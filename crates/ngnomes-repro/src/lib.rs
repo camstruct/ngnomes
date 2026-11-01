@@ -88,6 +88,11 @@ pub fn promote(graph: &ngnomes_discovery::graph::Graph, from: &VulnerabilityCand
     let frame = sig.frames.iter().find(|f| !f.starts_with("? ") && !outcome::is_driver_frame(f))?;
     let mut parts = frame.splitn(2, ' ');
     let func_name = parts.next().unwrap_or("?").to_string();
+    // The same defect seen through another tool (UBSan null-pointer vs ASan
+    // SEGV in the candidate's own function) is not a second finding.
+    if func_name == from.function_name && outcome::family_for(sig) == from.family {
+        return None;
+    }
     let loc = parts.next().unwrap_or("");
     let (file, line) = loc.rsplit_once(':').map(|(f, l)| (f.to_string(), l.parse::<u32>().unwrap_or(0))).unwrap_or((loc.to_string(), 0));
     let f = graph.find(&func_name);

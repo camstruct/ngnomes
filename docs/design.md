@@ -1571,3 +1571,32 @@ that change. Side note: both trees carry a confirmed `crc32_combine` /
 `gf2_matrix_times` read past the 32-entry operator array when `crc1` has
 bits above 31 — real, but reachable only through API misuse with wide
 `uLong` values, and not the target.
+
+## Second project end to end: zlib inflate subsystem (2026-11-01)
+
+`ngnomes ~/.cache/ngnomes-trials/zlib --targeted inflate.c inftrees.c
+inffast.c …` through all seven layers: 48 min, 512 model calls, 8.9M
+tokens. Layer 1 warm-started from the earlier full profile and validated
+a subset build (`zlib` target); Layer 2 annotated 26 functions; Layer 3
+confirmed 8 of 21 verified points; Layer 4 reproduced 3 of 3 clusters
+(the `inflateMark` sentinel collision by driver assertion with the
+function and landmark lines covered; NULL `gz_header` and NULL `next_in`
+dereferences under ASan); Layer 5 accepted 1 of 3 patches; Layer 6 wrote
+three advisories. The two rejected patches were rejected for the right
+reasons: the `inflateMark` fix changed the documented return value in
+`zlib.h` and the judge called it a specification violation; the
+`inflateSync` NULL check left the cluster's heap-overflow reproducer firing
+(`repro_mitigated = false`). Most confirmed findings are API-misuse-only
+(NULL header/next_in, Back-API streams passed to the ordinary API), which
+the reports label as such.
+
+Three defects in nGnomes itself: (1) the report screen matched `rce`
+inside "source"/"enforced"/"resource" and refused two descriptions —
+capability terms now match on word boundaries; (2) a UBSan null-pointer
+report at the candidate's own function was promoted as a second finding
+of the ASan SEGV it duplicated — same function + same family is no longer
+promoted; (3) with a *subset* build the test baseline is `ctest` failing
+on unbuilt targets (exit 8), so Layer 5's "no regression" comparison was
+vacuous — recorded as an open item: targeted scans should build the full
+tree in the patch container (or at least the test targets) before
+validating.

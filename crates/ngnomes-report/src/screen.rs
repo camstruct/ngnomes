@@ -17,6 +17,22 @@ pub struct ScreenResult {
     pub problems: Vec<String>,
 }
 
+/// Phrase match on word boundaries: `rce` must not match "source" and
+/// `shell` must not match "nutshell"; multi-word terms match as a sequence
+/// of whole words. Terms ending in a partial word (`weaponi`) match any
+/// word with that prefix.
+fn contains_phrase(text: &str, term: &str) -> bool {
+    let words: Vec<&str> = text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let parts: Vec<&str> = term.split_whitespace().collect();
+    if parts.is_empty() {
+        return false;
+    }
+    let prefix = term.ends_with('i') && term == "weaponi";
+    words.windows(parts.len()).any(|w| {
+        w.iter().zip(parts.iter()).enumerate().all(|(i, (word, part))| if prefix && i == parts.len() - 1 { word.starts_with(part) } else { word == part })
+    })
+}
+
 /// Identifier-like tokens that look like function calls (`name(`) or
 /// snake_case / camelCase names that are not plain English. Tokens that
 /// are file names (`name.c`, `name.h`) are not functions and are skipped.
@@ -58,7 +74,7 @@ pub fn screen(text: &str, known: &BTreeSet<String>, allowed_terms: &str, wrong_s
     let mut problems = Vec::new();
     let lower = text.to_ascii_lowercase();
     let allowed = allowed_terms.to_ascii_lowercase();
-    let matched: Vec<&str> = CAPABILITY_TERMS.iter().copied().filter(|t| lower.contains(t) && !allowed.contains(t)).collect();
+    let matched: Vec<&str> = CAPABILITY_TERMS.iter().copied().filter(|t| contains_phrase(&lower, t) && !contains_phrase(&allowed, t)).collect();
     for t in &matched {
         // "code execution" inside "remote code execution": report the longer one only.
         if matched.iter().any(|o| o != t && o.contains(t)) {
@@ -107,6 +123,8 @@ mod tests {
         let bad = "This allows remote code execution; parse_thing() is reached and suffix_object() writes to freed memory, a signed-integer-overflow.";
         let r = screen(bad, &known, "", &["signed-integer-overflow"]);
         assert_eq!(r.problems.len(), 3, "{:?}", r.problems);
+        let r = screen("The source buffer is enforced by the resource check in sort_list(); no payload-like data reaches it.", &known, "", &[]);
+        assert_eq!(r.problems, vec!["capability claim `payload` is not supported by the evidence".to_string()], "`rce` inside source/enforced/resource must not match: {:?}", r.problems);
         let r = screen("sort_list() leaves a stale tail. Triage severity is low.", &known, "", &[]);
         assert_eq!(r.problems.len(), 1, "{:?}", r.problems);
         let r = screen("A heap overflow allowing code execution in sort_list().", &known, "the candidate says: code execution possible", &[]);
