@@ -9,6 +9,7 @@
 
 pub mod app;
 pub mod config_view;
+pub mod logo;
 pub mod setup;
 pub mod setup_ui;
 pub mod state;

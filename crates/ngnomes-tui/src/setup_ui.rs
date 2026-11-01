@@ -19,8 +19,10 @@ use crate::setup::{Field, Setup, SetupResult};
 
 pub fn draw(f: &mut Frame, s: &Setup) {
     let area = f.area();
-    let rows = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(3), Constraint::Min(5), Constraint::Length(1)]).split(area);
-    f.render_widget(Paragraph::new(format!(" nGnomes · scan setup · {} ", s.root.display())).block(Block::default().borders(Borders::ALL)), rows[0]);
+    let rows = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(10), Constraint::Min(5), Constraint::Length(1)]).split(area);
+    let mut head = crate::logo::lines();
+    head.push(Line::from(format!(" scan setup · {}", s.root.display())));
+    f.render_widget(Paragraph::new(head).block(Block::default().borders(Borders::ALL)), rows[0]);
     let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(55), Constraint::Percentage(45)]).split(rows[1]);
     let items: Vec<ListItem> = s.values().iter().map(|(f, v)| ListItem::new(vec![Line::from(f.label()).style(Style::default().add_modifier(Modifier::BOLD)), Line::from(format!("    {v}"))])).collect();
     let mut st = ListState::default();
@@ -217,7 +219,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         terminal.draw(|f| draw(f, &s)).unwrap();
         let text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
-        assert!(text.contains("scan setup") && text.contains("Authorization basis"));
+        assert!(text.contains("scan setup") && text.contains("Authorization basis") && text.contains("reproduce"));
         std::fs::remove_dir_all(&root).ok();
     }
 }

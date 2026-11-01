@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/images/logo.svg" alt="nGnomes" width="160">
+
 # nGnomes
 
 **A multi-agent harness that finds, reproduces, and fixes vulnerabilities in C/C++ code — and shows you exactly how it did it.**

@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>nGnomes</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#161b22"/>
+      <stop offset="1" stop-color="#0b0f14"/>
+    </linearGradient>
+    <linearGradient id="hat" x1="0.3" y1="0" x2="0.7" y2="1">
+      <stop offset="0" stop-color="#ff7a7a"/>
+      <stop offset="0.55" stop-color="#e5484d"/>
+      <stop offset="1" stop-color="#b8343a"/>
+    </linearGradient>
+    <linearGradient id="beard" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#d6dde7"/>
+    </linearGradient>
+    <radialGradient id="glass" cx="0.35" cy="0.3" r="0.8">
+      <stop offset="0" stop-color="#9eeaf0" stop-opacity="0.55"/>
+      <stop offset="0.6" stop-color="#39c5cf" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#39c5cf" stop-opacity="0.05"/>
+    </radialGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#39c5cf" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#39c5cf" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="lensclip"><circle cx="188" cy="180" r="30"/></clipPath>
+  </defs>
+
+  <rect width="256" height="256" rx="56" fill="url(#bg)"/>
+  <circle cx="188" cy="180" r="72" fill="url(#glow)"/>
+
+  <!-- beard: full shield behind the face, tucked under the brim -->
+  <path d="M60 134 C 54 192, 86 242, 122 246 C 158 242, 190 192, 184 134 Z" fill="url(#beard)"/>
+  <!-- face -->
+  <circle cx="122" cy="154" r="31" fill="#f4c9a4"/>
+  <circle cx="110" cy="151" r="3.4" fill="#0d1117"/>
+  <circle cx="134" cy="151" r="3.4" fill="#0d1117"/>
+  <!-- moustache -->
+  <path d="M88 168 C 97 154, 115 152, 122 164 C 129 152, 147 154, 156 168 C 148 179, 133 182, 122 174 C 111 182, 96 179, 88 168 Z" fill="#ffffff"/>
+  <!-- nose -->
+  <circle cx="122" cy="164" r="9" fill="#e9a98a"/>
+  <circle cx="119" cy="161" r="3" fill="#ffffff" fill-opacity="0.35"/>
+
+  <!-- hat: concave-edged cone, rounded joins, soft highlight -->
+  <path d="M128 20 C 142 58, 172 94, 190 130 L 54 130 C 74 94, 106 62, 128 20 Z" fill="url(#hat)" stroke="url(#hat)" stroke-width="6" stroke-linejoin="round"/>
+  <path d="M128 20 C 122 52, 112 84, 94 130 L 54 130 C 74 94, 106 62, 128 20 Z" fill="#ffffff" fill-opacity="0.10"/>
+  <rect x="46" y="124" width="152" height="16" rx="8" fill="#a52d33"/>
+  <rect x="46" y="124" width="152" height="6" rx="3" fill="#ffffff" fill-opacity="0.12"/>
+
+  <!-- lens -->
+  <circle cx="188" cy="180" r="30" fill="url(#glass)"/>
+  <g clip-path="url(#lensclip)" fill="#0d1117" stroke="#0d1117" stroke-linecap="round" stroke-width="2.6">
+    <ellipse cx="188" cy="186" rx="8.5" ry="11.5" stroke="none"/>
+    <circle cx="188" cy="171" r="5.4" stroke="none"/>
+    <path d="M180 179 Q 172 177 167 171 M179 187 Q 170 188 165 193 M181 195 Q 174 199 172 207 M196 179 Q 204 177 209 171 M197 187 Q 206 188 211 193 M195 195 Q 202 199 204 207" fill="none"/>
+    <path d="M184 166 Q 181 160 178 158 M192 166 Q 195 160 198 158" fill="none" stroke-width="2"/>
+    <path d="M188 176 V 197" stroke="#39c5cf" stroke-width="1.6"/>
+  </g>
+  <circle cx="188" cy="180" r="30" fill="none" stroke="#39c5cf" stroke-width="8"/>
+  <circle cx="188" cy="180" r="30" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="2"/>
+  <path d="M168 162 A 26 26 0 0 1 182 155" stroke="#ffffff" stroke-opacity="0.6" stroke-width="3" stroke-linecap="round" fill="none"/>
+  <line x1="210" y1="202" x2="236" y2="228" stroke="#39c5cf" stroke-width="12" stroke-linecap="round"/>
+  <line x1="210" y1="202" x2="236" y2="228" stroke="#ffffff" stroke-opacity="0.25" stroke-width="3" stroke-linecap="round"/>
+</svg>

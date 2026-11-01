@@ -52,11 +52,19 @@ fn body(f: &mut Frame, area: Rect, app: &App) {
     let title = format!(" {} ({}){} ", app.view.title(), n, if app.filter.is_empty() { String::new() } else { format!(" filter: {}", app.filter) });
     let list = List::new(items).block(Block::default().borders(Borders::ALL).title(title)).highlight_style(Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD)).highlight_symbol("▶ ");
     f.render_stateful_widget(list, cols[0], &mut state);
+    let block = Block::default().borders(Borders::ALL).title(if app.detail.is_some() { " detail (loaded) " } else { " detail " });
+    if app.events.is_empty() && app.detail.is_none() {
+        let mut lines = crate::logo::lines();
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(" waiting for the first event…", Style::default().fg(Color::Gray))));
+        f.render_widget(Paragraph::new(lines).block(block), cols[1]);
+        return;
+    }
     let text = match &app.detail {
         Some(t) => t.clone(),
         None => app.detail_text(),
     };
-    let detail = Paragraph::new(text).wrap(Wrap { trim: false }).scroll((app.detail_scroll, 0)).block(Block::default().borders(Borders::ALL).title(if app.detail.is_some() { " detail (loaded) " } else { " detail " }));
+    let detail = Paragraph::new(text).wrap(Wrap { trim: false }).scroll((app.detail_scroll, 0)).block(block);
     f.render_widget(detail, cols[1]);
 }
 
