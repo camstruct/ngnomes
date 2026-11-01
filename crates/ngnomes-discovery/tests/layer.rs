@@ -167,7 +167,7 @@ impl LlmProvider for RoutingMock {
             }
         } else if system.contains("specialist in") {
             // Only the spatial specialist on pkt_parse returns a point.
-            let pts = if user.contains("Function: pkt_parse") && system.contains("out-of-bounds") {
+            let pts = if user.contains("Function: pkt_parse") && system.contains("out-of-bounds reads and writes") {
                 json!({"points": [{"title": "memcpy into p->buf may overflow", "family": "spatial", "cwe": "CWE-787", "landmarks": "the memcpy into p->buf after ok(n)", "description": "n up to 64 copies into buf[64]", "expected_signal": "asan", "severity": "high", "score": 0.7, "trigger_scaffold": "pkt_parse with n=64", "trigger_conditions": ["n = 64"]}]})
             } else {
                 json!({"points": []})

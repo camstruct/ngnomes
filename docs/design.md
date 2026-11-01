@@ -1556,3 +1556,18 @@ every definition (+0 functions) but clang added **309 call edges** (1,514
 hidden behind macros and function-like wrappers that the generalist and
 the verifier now see. On zlib-style trees (K&R, `OF(())`) the definition
 gain will matter too.
+
+### Bench: zlib CVE-2016-9843 (2026-11-01) — a recorded miss
+
+Fix commit resolved by message, both trees scanned (4.1M tokens), no
+detection on either tree. The defect — `crc32_big` pre-decrements the
+word pointer before the first access, forming an address before the
+buffer — is undefined behaviour without a dereference: no sanitizer
+reports it, and the generalist/pointer prompts were written around
+sanitizer-visible outcomes. The pointer-family guidance now names
+out-of-bounds pointer *formation* (pre-decrement idioms in unrolled
+`DO1`-style macros) as a pattern; the case stays in the bench to measure
+that change. Side note: both trees carry a confirmed `crc32_combine` /
+`gf2_matrix_times` read past the 32-entry operator array when `crc1` has
+bits above 31 — real, but reachable only through API misuse with wide
+`uLong` values, and not the target.
