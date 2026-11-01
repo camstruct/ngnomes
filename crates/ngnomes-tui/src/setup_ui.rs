@@ -19,7 +19,7 @@ use crate::setup::{Field, Setup, SetupResult};
 
 pub fn draw(f: &mut Frame, s: &Setup) {
     let area = f.area();
-    let rows = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(10), Constraint::Min(5), Constraint::Length(1)]).split(area);
+    let rows = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(11), Constraint::Min(5), Constraint::Length(1)]).split(area);
     let mut head = crate::logo::lines();
     head.push(Line::from(format!(" scan setup · {}", s.root.display())));
     f.render_widget(Paragraph::new(head).block(Block::default().borders(Borders::ALL)), rows[0]);

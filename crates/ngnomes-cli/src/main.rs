@@ -33,13 +33,14 @@ use ngnomes_orchestrator::{BroadcastSink, Event, InventoryLayer, Orchestrator};
 use ngnomes_sandbox::provider_for;
 use ngnomes_store::{FileStore, MemoryStore, Store};
 
-const BANNER: &str = "       /\\
-      /  \\          _ __   __ _ _ __   ___  _ __ ___   ___  ___
-     /    \\        | '_ \\ / _` | '_ \\ / _ \\| '_ ` _ \\ / _ \\/ __|
-    /______\\       | | | | (_| | | | | (_) | | | | | |  __/\\__ \\
-   [________]      |_| |_|\\__, |_| |_|\\___/|_| |_| |_|\\___||___/
-    ( o  o )              |___/      find · reproduce · fix
-     \\_~~_/ Q     vulnerability discovery & remediation harness · authorization-gated";
+const BANNER: &str = "      ▄▄██
+     ▄████▄          _ __   __ _ _ __   ___  _ __ ___   ___  ___
+    ▄██████▄        | '_ \\ / _` | '_ \\ / _ \\| '_ ` _ \\ / _ \\/ __|
+  ▄▄████████▄▄      | | | | (_| | | | | (_) | | | | | |  __/\\__ \\
+   ▄█▄████▄█▄       |_| |_|\\__, |_| |_|\\___/|_| |_| |_|\\___||___/
+  ████████████             |___/      find · reproduce · fix
+   ▀████████▀
+     ▀▀██▀▀         vulnerability discovery & remediation harness · authorization-gated";
 
 const USAGE: &str = "\
 usage: ngnomes [DIR] [OPTIONS]
