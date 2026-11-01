@@ -344,7 +344,7 @@ impl Store for FileStore {
 mod tests {
     use super::*;
     use ngnomes_core::domain::{now, CodeLocation, ScanStatus, Severity};
-    use ngnomes_core::scope::{ScanKind, ScanScope, TargetAuthorization};
+    use ngnomes_core::scope::{ScanKind, ScanScope};
     use uuid::Uuid;
 
     fn tmp() -> PathBuf {
@@ -355,7 +355,7 @@ mod tests {
         ScanRun::new(ScanScope {
             root: PathBuf::from("/tmp/proj"),
             kind: ScanKind::Full,
-            authorization: TargetAuthorization { operator: "cam".into(), authorized: true, basis: "b".into(), coordinated_disclosure: true },
+            operator: "cam".into(),
         })
     }
 

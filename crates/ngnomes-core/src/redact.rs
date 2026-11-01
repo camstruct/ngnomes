@@ -90,8 +90,10 @@ pub fn redact(text: &str) -> String {
             i = j;
             continue;
         }
-        out.push(c);
-        i += 1;
+        // Not a token start: copy the whole character (never a lone byte).
+        let ch = text[i..].chars().next().unwrap_or(c);
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -107,6 +109,12 @@ fn looks_like_secret(tok: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::redact;
+
+    #[test]
+    fn non_ascii_text_passes_through_unchanged() {
+        let t = "deterministic — enumeration · not mutation → fin (é)";
+        assert_eq!(redact(t), t);
+    }
 
     #[test]
     fn redacts_keys_tokens_headers_and_blocks_but_not_code() {

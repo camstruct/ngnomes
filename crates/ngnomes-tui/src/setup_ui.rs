@@ -47,7 +47,7 @@ pub fn draw(f: &mut Frame, s: &Setup) {
     } else if let Some(field) = s.editing {
         format!("editing {}\n\n{}▏\n\n(Enter to apply; Esc to cancel{})", field.label(), s.buffer, if field == Field::Hints { "; use ' / ' to separate several hints" } else { "" })
     } else {
-        "Fill in the fields, then select Start and press Enter.\n\nTargeted subtrees and a subsystem both narrow the scan to those paths; hints go to every agent as operator context; the authorization basis is recorded in the audit record.\n\nNothing runs until you press Start.".to_string()
+        "Fill in the fields, then select Start and press Enter.\n\nTargeted subtrees and a subsystem both narrow the scan to those paths; hints go to every agent as operator context.\n\nNothing runs until you press Start.".to_string()
     };
     f.render_widget(Paragraph::new(right).wrap(Wrap { trim: false }).block(Block::default().borders(Borders::ALL).title(" details ")), cols[1]);
     footer(f, rows[2], s);
@@ -106,7 +106,6 @@ pub fn key(s: &mut Setup, code: KeyCode) -> Action {
                 let v = std::mem::take(&mut s.buffer);
                 match field {
                     Field::Hints => s.hints = v.split(" / ").map(|h| h.trim()).filter(|h| !h.is_empty()).collect::<Vec<_>>().join("\n"),
-                    Field::Basis => s.basis = v,
                     Field::Model => s.model = v,
                     _ => {}
                 }
@@ -137,19 +136,12 @@ pub fn key(s: &mut Setup, code: KeyCode) -> Action {
                 s.editing = Some(Field::Hints);
                 s.buffer = s.hints.replace('\n', " / ");
             }
-            Field::Basis => {
-                s.editing = Some(Field::Basis);
-                s.buffer = s.basis.clone();
-            }
             Field::Provider => s.cycle_provider(),
             Field::Model => {
                 s.editing = Some(Field::Model);
                 s.buffer = s.model.clone();
             }
-            Field::Start => match s.result() {
-                Some(r) => return Action::Start(r),
-                None => s.message = "the authorization basis is required".into(),
-            },
+            Field::Start => return Action::Start(s.result()),
         },
         _ => {}
     }
@@ -189,22 +181,18 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     #[test]
-    fn keys_drive_the_form_and_start_requires_a_basis() {
+    fn keys_drive_the_form() {
         let root = std::env::temp_dir().join(format!("ngnomes-setupui-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("src")).unwrap();
-        let mut s = Setup::new(root.clone(), Provider::ClaudeCode, None, None, vec![]);
-        // Start without a basis is refused.
-        s.field = Field::ALL.len() - 1;
-        assert_eq!(key(&mut s, KeyCode::Enter), Action::Continue);
-        assert!(s.message.contains("required"));
-        // Basis via the editor.
-        s.field = 3;
+        let mut s = Setup::new(root.clone(), Provider::ClaudeCode, None, vec![]);
+        // Model via the editor.
+        s.field = 4;
         key(&mut s, KeyCode::Enter);
-        for c in "my project".chars() {
+        for c in "opus".chars() {
             key(&mut s, KeyCode::Char(c));
         }
         key(&mut s, KeyCode::Enter);
-        assert_eq!(s.basis, "my project");
+        assert_eq!(s.model, "opus");
         // Browse and mark src.
         s.field = 0;
         key(&mut s, KeyCode::Enter);
@@ -214,12 +202,12 @@ mod tests {
         assert_eq!(s.targeted, vec![std::path::PathBuf::from("src")]);
         s.field = Field::ALL.len() - 1;
         let Action::Start(r) = key(&mut s, KeyCode::Enter) else { panic!("expected start") };
-        assert_eq!(r.basis, "my project");
+        assert_eq!(r.model.as_deref(), Some("opus"));
         assert_eq!(key(&mut s, KeyCode::Char('q')), Action::Quit);
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         terminal.draw(|f| draw(f, &s)).unwrap();
         let text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
-        assert!(text.contains("scan setup") && text.contains("Authorization basis") && text.contains("reproduce"));
+        assert!(text.contains("scan setup") && text.contains("Model id") && text.contains("reproduce"));
         std::fs::remove_dir_all(&root).ok();
     }
 }

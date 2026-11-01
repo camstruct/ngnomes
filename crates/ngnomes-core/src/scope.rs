@@ -1,21 +1,14 @@
-//! Scan scope and the target-authorization gate.
-//!
-//! Authorization is a *structural* part of nGnomes, not a disclaimer. A scan
-//! cannot be constructed into a runnable state without an operator assertion
-//! that they are permitted to test the target, and the orchestrator calls
-//! [`TargetAuthorization::verify`] before any analysis stage runs.
+//! Scan scope: what is analyzed and who is running the scan.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-
-use crate::error::{Error, Result};
 
 /// Whether the whole project is analyzed or a caller-selected subset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScanKind {
     /// Analyze everything reachable from the project root.
     Full,
-    /// Analyze a subset — either a subtree path or a named subsystem that a
+    /// Analyze a subset: either subtree paths or a named subsystem that a
     /// Layer 2 agent identified (e.g. "memory-manager", "tls").
     Targeted {
         /// Subtree paths, relative to the project root, to include.
@@ -25,43 +18,6 @@ pub enum ScanKind {
     },
 }
 
-/// The operator's assertion that they are permitted to test a target.
-///
-/// nGnomes does not — and cannot — verify permission on the operator's behalf.
-/// What it can do is refuse to run until the operator has explicitly taken
-/// responsibility for that assertion, and record the basis for auditability.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TargetAuthorization {
-    /// Who is running the scan (for the audit record / disclosure report).
-    pub operator: String,
-    /// The operator has asserted they are authorized to test this target.
-    pub authorized: bool,
-    /// Free-text basis for the assertion ("my own project", "engagement
-    /// #1234", "maintainer invited security review", ...).
-    pub basis: String,
-    /// The operator intends to follow coordinated disclosure for anything
-    /// found. Surfaced in the report layer.
-    pub coordinated_disclosure: bool,
-}
-
-impl TargetAuthorization {
-    /// Returns `Ok(())` only if the operator has asserted authorization.
-    pub fn verify(&self) -> Result<()> {
-        if !self.authorized {
-            return Err(Error::Unauthorized(
-                "operator has not asserted authorization to test this target"
-                    .to_string(),
-            ));
-        }
-        if self.basis.trim().is_empty() {
-            return Err(Error::Unauthorized(
-                "authorization basis must be recorded".to_string(),
-            ));
-        }
-        Ok(())
-    }
-}
-
 /// The fully-resolved scope of a single scan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanScope {
@@ -69,57 +25,37 @@ pub struct ScanScope {
     pub root: PathBuf,
     /// Full or targeted.
     pub kind: ScanKind,
-    /// The operator's authorization assertion.
-    pub authorization: TargetAuthorization,
+    /// Who is running the scan, for the audit record and report credits.
+    #[serde(default, alias = "authorization", deserialize_with = "operator_compat")]
+    pub operator: String,
 }
 
-impl ScanScope {
-    /// Verify the scope is runnable. Call before any stage executes.
-    pub fn ensure_runnable(&self) -> Result<()> {
-        self.authorization.verify()
+/// Older scan records nested the operator inside an `authorization` object.
+fn operator_compat<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Compat {
+        Plain(String),
+        Nested { operator: String },
     }
+    Ok(match Compat::deserialize(d)? {
+        Compat::Plain(s) => s,
+        Compat::Nested { operator } => operator,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn auth(ok: bool, basis: &str) -> TargetAuthorization {
-        TargetAuthorization {
-            operator: "cam".into(),
-            authorized: ok,
-            basis: basis.into(),
-            coordinated_disclosure: true,
-        }
-    }
-
     #[test]
-    fn unauthorized_scope_is_rejected() {
-        let scope = ScanScope {
-            root: PathBuf::from("/tmp/proj"),
-            kind: ScanKind::Full,
-            authorization: auth(false, "my own project"),
-        };
-        assert!(scope.ensure_runnable().is_err());
-    }
-
-    #[test]
-    fn authorization_requires_a_recorded_basis() {
-        let scope = ScanScope {
-            root: PathBuf::from("/tmp/proj"),
-            kind: ScanKind::Full,
-            authorization: auth(true, "   "),
-        };
-        assert!(scope.ensure_runnable().is_err());
-    }
-
-    #[test]
-    fn authorized_scope_with_basis_runs() {
-        let scope = ScanScope {
-            root: PathBuf::from("/tmp/proj"),
-            kind: ScanKind::Full,
-            authorization: auth(true, "my own project"),
-        };
-        assert!(scope.ensure_runnable().is_ok());
+    fn scope_round_trips_and_reads_older_records() {
+        let scope = ScanScope { root: PathBuf::from("/tmp/proj"), kind: ScanKind::Full, operator: "cam".into() };
+        let json = serde_json::to_string(&scope).unwrap();
+        let back: ScanScope = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.operator, "cam");
+        let old = r#"{"root":"/tmp/proj","kind":"Full","authorization":{"operator":"old","authorized":true,"basis":"b","coordinated_disclosure":true}}"#;
+        let back: ScanScope = serde_json::from_str(old).unwrap();
+        assert_eq!(back.operator, "old");
     }
 }

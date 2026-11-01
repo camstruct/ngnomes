@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use ngnomes_analysis::{extract, FactsOptions};
 use ngnomes_core::config::Config;
 use ngnomes_core::domain::{now, BuildProfile, CodeLocation, CweFamily, ExpectedSignal, ReproOutcome, Severity, Verdict, Verification, VulnerabilityCandidate};
-use ngnomes_core::scope::{ScanKind, ScanScope, TargetAuthorization};
+use ngnomes_core::scope::{ScanKind, ScanScope};
 use ngnomes_llm::{ChatRequest, ChatResponse, LlmProvider, Role, ToolCall, Usage};
 use ngnomes_orchestrator::{inventory, Layer, LayerContext};
 use ngnomes_repro::ReproductionLayer;
@@ -37,7 +37,7 @@ fn fixture() -> PathBuf {
 }
 
 fn scope(root: &Path) -> ScanScope {
-    ScanScope { root: root.to_path_buf(), kind: ScanKind::Full, authorization: TargetAuthorization { operator: "cam".into(), authorized: true, basis: "fixture".into(), coordinated_disclosure: true } }
+    ScanScope { root: root.to_path_buf(), kind: ScanKind::Full, operator: "cam".into() }
 }
 
 #[allow(clippy::too_many_arguments)]

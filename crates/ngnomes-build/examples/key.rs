@@ -1,7 +1,7 @@
 //! Print the project key nGnomes would compute for a tree, to debug cache
 //! misses: `cargo run -p ngnomes-build --example key -- DIR [IMAGE]`.
 use ngnomes_core::config::SandboxConfig;
-use ngnomes_core::scope::{ScanKind, ScanScope, TargetAuthorization};
+use ngnomes_core::scope::{ScanKind, ScanScope};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -11,7 +11,7 @@ fn main() {
     if let Some(img) = args.get(2) {
         cfg.image = img.clone();
     }
-    let scope = ScanScope { root: root.clone(), kind: ScanKind::Full, authorization: TargetAuthorization { operator: "x".into(), authorized: true, basis: "debug".into(), coordinated_disclosure: true } };
+    let scope = ScanScope { root: root.clone(), kind: ScanKind::Full, operator: "x".into() };
     let inv = ngnomes_orchestrator::inventory::resolve(&scope).expect("inventory");
     let fp = ngnomes_build::layer::env_fingerprint(&cfg);
     let key = ngnomes_build::project_key(&root, &inv, &fp).expect("key");

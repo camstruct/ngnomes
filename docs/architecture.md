@@ -34,16 +34,14 @@ not only promised in prose.
 
 - No exploit development, no capability maximisation ("obtain a shell",
   "escalate privileges"), no chaining of findings toward an outcome.
-- No scanning of targets the operator has not asserted authorization for.
+- No permission checks. nGnomes runs on the tree in front of it; running
+  it on code you are not permitted to test is on you.
 
 **How the boundary is enforced**
 
 - `ReproOutcome` has only triage variants: crash, sanitizer error,
   assertion failure, hang, not reproduced. There is no data shape in which
   the pipeline can represent an attacker capability.
-- `ScanScope::ensure_runnable()` must pass before any layer runs. The CLI
-  refuses otherwise and records the stated authorization basis in the
-  audit record.
 - Reproducer sources are screened before they are compiled: process
   spawning, sockets and dynamic loading are refused. Reproduction
   containers have no network.
@@ -103,9 +101,7 @@ referenced below.
 ```mermaid
 flowchart TD
     OP([Operator]) --> CLI["ngnomes CLI / terminal UI"]
-    CLI --> GATE{Authorization gate}
-    GATE -- refused --> STOP([Nothing runs])
-    GATE -- authorized --> INV[Inventory<br/>sources, build files, evidence files]
+    CLI --> INV[Inventory<br/>sources, build files, evidence files]
     INV --> L1[1 · Build<br/>validated profile + snapshot image]
     L1 --> L2[2 · Context<br/>facts, briefings, subsystems, units, objects]
     L2 --> L3[3 · Discovery<br/>suspicious points, verified with quoted evidence]
@@ -143,20 +139,14 @@ sequenceDiagram
     participant L as Layer
     CLI->>CLI: resolve config (defaults → user → project → --config → flags)
     CLI->>O: run(scope, hints)
-    O->>O: scope.ensure_runnable()
-    alt refused
-        O->>S: ScanRun{Refused}
-        O-->>CLI: exit 1, no layer ran
-    else authorized
-        O->>S: ScanRun{Running}
-        loop each layer in order, under its time budget
-            O->>L: run(LayerContext)
-            L->>S: read inputs, write outputs, append events
-            L-->>O: LayerReport
-            O->>S: StageRecord (outcome, summary, tokens)
-        end
-        O-->>CLI: ScanRun{Completed | Failed | Cancelled}
+    O->>S: ScanRun{Running}
+    loop each layer in order, under its time budget
+        O->>L: run(LayerContext)
+        L->>S: read inputs, write outputs, append events
+        L-->>O: LayerReport
+        O->>S: StageRecord (outcome, summary, tokens)
     end
+    O-->>CLI: ScanRun{Completed | Failed | Cancelled}
 ```
 
 - **Layer contract.** A layer implements `Layer::run(&LayerContext)`. It
@@ -172,9 +162,9 @@ sequenceDiagram
   cheap, main or strong, mapped to a model per provider. Calls go through
   one ledger that enforces `pipeline.max_tokens_per_scan` and records
   calls and tokens per layer in the audit record.
-- **Audit record.** `ScanRun` (scope, authorization basis, status, a
-  `StageRecord` per layer) is written after the gate and after every
-  layer, so a crash mid-scan leaves an accurate record.
+- **Audit record.** `ScanRun` (scope, operator, status, a `StageRecord`
+  per layer) is written at the start and after every layer, so a crash
+  mid-scan leaves an accurate record.
 - **Resume.** `--resume <scan-id>` continues a scan from its data
   directory: layers that succeeded are skipped. `--only <layer>` re-runs
   specific layers on the stored inputs.
@@ -544,9 +534,9 @@ the same channel through a `guidance.txt` file. Every note is an event,
 appears in the stored transcripts, and is listed in the advisory.
 Guidance informs; it never decides.
 
-`ngnomes <dir> --tui` without `--authorized` opens the **setup form**
-first: browse the tree and mark subtrees, pick a subsystem from the last
-scan, add hints, give the authorization basis, choose provider and model.
+`ngnomes <dir> --setup` opens the **setup form** first: browse the tree
+and mark subtrees, pick a subsystem from the last scan, add hints, choose
+provider and model, then start the scan under the UI.
 
 ## C/C++ vulnerability classes
 
@@ -624,8 +614,8 @@ Everything a scan records lives under `<project>/.ngnomes/` (or
 ## Testing
 
 Unit tests sit beside each module and the workspace must stay green.
-The important properties have dedicated tests: a refused scan runs zero
-layers; `submit_*` tools refuse without a prior validation; file tools
+The important properties have dedicated tests: `submit_*` tools refuse
+without a prior validation; file tools
 stay confined and deny secrets; the outcome parser and the reproducer
 judge on real sanitizer output; the six patch criteria on a scripted
 sandbox; the report screens; config precedence; redaction; the TUI state

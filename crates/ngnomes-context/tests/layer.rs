@@ -7,7 +7,7 @@ use std::sync::Arc;
 use ngnomes_context::ContextLayer;
 use ngnomes_core::config::{Annotate, Config};
 use ngnomes_core::domain::EdgeSource;
-use ngnomes_core::scope::{ScanKind, ScanScope, TargetAuthorization};
+use ngnomes_core::scope::{ScanKind, ScanScope};
 use ngnomes_llm::{ChatResponse, LlmProvider, MockProvider, UnavailableProvider, Usage};
 use ngnomes_orchestrator::{inventory, Layer, LayerContext};
 use ngnomes_sandbox::{ScriptedProvider, ScriptedSandbox};
@@ -36,7 +36,7 @@ fn scope(root: &Path) -> ScanScope {
     ScanScope {
         root: root.to_path_buf(),
         kind: ScanKind::Full,
-        authorization: TargetAuthorization { operator: "cam".into(), authorized: true, basis: "fixture".into(), coordinated_disclosure: true },
+        operator: "cam".into(),
     }
 }
 

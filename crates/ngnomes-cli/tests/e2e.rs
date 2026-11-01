@@ -31,24 +31,12 @@ fn uuid_like() -> String {
 }
 
 #[test]
-fn refuses_without_authorization_and_runs_no_layer() {
+fn full_scan_runs_every_layer() {
     let dir = fixture();
-    let out = bin().arg(&dir).output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("refusing to scan"), "{err}");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(!stdout.contains("inventory"), "no layer may run: {stdout}");
-    fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
-fn authorized_full_scan_runs_the_inventory_layer() {
-    let dir = fixture();
-    let out = bin().arg(&dir).args(["--authorized", "my own project", "--operator", "tester"]).output().unwrap();
+    let out = bin().arg(&dir).args(["--operator", "tester"]).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "{stdout}");
-    assert!(stdout.contains("authorized : yes — my own project"), "{stdout}");
+    assert!(stdout.contains("operator   : tester"), "{stdout}");
     assert!(stdout.contains("✓ inventory: 2 source file(s), 1 build file(s), 0 evidence file(s)"), "{stdout}");
     assert!(stdout.contains("sandbox    : host"), "{stdout}");
     assert!(stdout.contains("✓ build: validated (make, full build, 1 attempt(s), 0 agent step(s), 0 object(s)"), "{stdout}");
@@ -67,10 +55,10 @@ fn authorized_full_scan_runs_the_inventory_layer() {
     }
     // --verbose renders the same stream live.
     let dir2 = fixture();
-    let out = bin().arg(&dir2).args(["--authorized", "my own project", "--verbose"]).output().unwrap();
+    let out = bin().arg(&dir2).args(["--verbose"]).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("scan started:") && stdout.contains("$ [") && stdout.contains("│ Succeeded:"), "{stdout}");
-    let out = bin().arg(&dir2).args(["--authorized", "my own project", "--events"]).output().unwrap();
+    let out = bin().arg(&dir2).args(["--events"]).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.lines().any(|l| l.starts_with("{\"seq\":") && l.contains("\"event\":\"scan_started\"")), "{stdout}");
     fs::remove_dir_all(&dir2).ok();
@@ -85,7 +73,7 @@ fn targeted_scan_limits_the_inventory() {
     let dir = fixture();
     let out = bin()
         .arg(&dir)
-        .args(["--authorized", "basis", "--targeted", "src/net"])
+        .args(["--targeted", "src/net"])
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -102,7 +90,7 @@ fn targeted_scan_limits_the_inventory() {
 fn a_failing_build_fails_the_scan_with_context() {
     let dir = fixture();
     fs::write(dir.join("Makefile"), "all:\n\t@echo 'fatal: libfoo missing' >&2; exit 2\n").unwrap();
-    let out = bin().arg(&dir).args(["--authorized", "basis"]).output().unwrap();
+    let out = bin().arg(&dir).args(["--operator", "tester"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("scan failed: build"), "{err}");
@@ -113,7 +101,7 @@ fn a_failing_build_fails_the_scan_with_context() {
 #[test]
 fn bad_targeted_path_fails_the_scan() {
     let dir = fixture();
-    let out = bin().arg(&dir).args(["--authorized", "basis", "--targeted", "missing"]).output().unwrap();
+    let out = bin().arg(&dir).args(["--targeted", "missing"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("scan failed: inventory"));
     fs::remove_dir_all(&dir).ok();
@@ -143,7 +131,7 @@ fn docker_backend_without_a_daemon_fails_with_guidance() {
     // Point the docker CLI at a socket that cannot exist so the test is
     // deterministic whether or not Docker is installed.
     c.env("DOCKER_HOST", "unix:///nonexistent/ngnomes.sock");
-    let out = c.arg(&dir).args(["--authorized", "basis"]).output().unwrap();
+    let out = c.arg(&dir).args(["--operator", "tester"]).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(stdout.contains("sandbox    : docker (ubuntu:24.04)"), "{stdout}");
@@ -159,5 +147,5 @@ fn usage_errors_exit_2() {
     assert_eq!(out.status.code(), Some(2));
     let out = bin().arg("--help").output().unwrap();
     assert_eq!(out.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("--authorized"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--targeted"));
 }

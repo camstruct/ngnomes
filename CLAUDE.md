@@ -24,8 +24,8 @@ code; keep them that way:
    reproduced). Do not add "shell", "privilege", or capability variants. Do not
    add features that maximize exploit capability or chain findings toward a
    target outcome.
-2. **Authorization gate.** No analysis stage runs before
-   `ScanScope::ensure_runnable()` / `TargetAuthorization::verify()` passes.
+2. **Sandboxed execution.** Everything an agent runs goes through
+   `Sandbox::exec`; reproduction and patch containers have no network.
 3. **Root-cause patches only.** No check-circumvention patches (see Layer 5):
    `ngnomes_patch::screen` refuses deleted asserts/guards/error paths and hang
    caps; keep it, and keep `validate` on fresh containers.
@@ -122,13 +122,13 @@ If a request would cross these lines, stop and raise it rather than implementing
   `Source::Live/Watch/Inspect`, keys, cancel/skip/pause/guidance through
   `Control`), `config_view` (editor over the flattened TOML, validated,
   written to `.ngnomes/config.toml`), `setup` + `setup_ui` (the scan-setup
-  form: subtree browser, subsystem picker, hints, basis, provider, model).
+  form: subtree browser, subsystem picker, hints, provider, model).
   No pipeline logic here.
 - `crates/ngnomes-cli` — `ngnomes` binary; `tests/e2e.rs` drives the built binary.
   `--resume <scan-id>` continues a scan (succeeded layers skipped); `--only`
   restricts to named layers; `--tui` runs under the UI; `inspect`/`watch
-  <scan-id>` open the UI on a stored scan without the authorization gate
-  (nothing is scanned).
+  <scan-id>` open the UI on a stored scan (nothing is scanned); `--setup`
+  opens the setup form before a `--tui` scan.
 - `bench/cases.json` + `scripts/bench.sh` — specificity bench on known CVEs
   (vulnerable vs fixed commit, targeted, `--no-build`).
 
@@ -179,7 +179,7 @@ If a request would cross these lines, stop and raise it rather than implementing
 cargo test        # must pass before and after changes (the live Docker test skips without a daemon)
 <PROVIDER>_API_KEY=... NGNOMES_PROVIDER=... scripts/trials.sh   # real-world Layer 1 trials; not part of cargo test
 cargo clippy --workspace --all-targets
-cargo run -p ngnomes-cli -- . --authorized "my own project"
+cargo run -p ngnomes-cli -- .
 cargo run -p ngnomes-cli -- . --print-config
 ```
 

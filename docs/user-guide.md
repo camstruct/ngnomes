@@ -24,23 +24,17 @@ ngnomes [DIR] [OPTIONS]
 `DIR` is the project root to analyze and defaults to the current
 directory.
 
-### Authorization is required
-
-nGnomes refuses to scan a target unless you assert that you are permitted
-to test it. The tool cannot verify permission for you, so it records your
-assertion and its basis in the scan's audit record.
-
 ```sh
-ngnomes .                                   # refused (exit 1)
-ngnomes . --authorized "my own project"     # proceeds
-ngnomes /src/libfoo --authorized "engagement #1234" --operator cam
+ngnomes .                                   # full scan of the current directory
+ngnomes /src/libfoo --operator cam --tui    # a project elsewhere, under the UI
 ```
+
+Run it only on code you are permitted to test; nGnomes does not check.
 
 ### Options
 
 | Option | Meaning |
 |---|---|
-| `--authorized "<basis>"` | Assert authorization and record why you are permitted |
 | `--operator <name>` | Operator name for the audit record and reports (default `$USER`) |
 | `--targeted <path>` | Restrict discovery to a subtree; repeatable. Facts still cover the whole tree |
 | `--hint <text>` | Free-text context for the agents; repeatable. `entry: fn_name` declares an extra entry point |
@@ -54,17 +48,18 @@ ngnomes /src/libfoo --authorized "engagement #1234" --operator cam
 | `--resume <scan-id>` | Continue a scan from this data directory. Layers that succeeded are skipped |
 | `--only <layer>` | With `--resume`: run exactly these layers (repeatable): `inventory`, `build`, `context`, `discovery`, `reproduction`, `patch`, `report` |
 | `--tui` | Run the scan inside the terminal UI |
+| `--setup` | Open the setup form first (subtrees, subsystem, hints, provider, model), then run under the UI |
 | `--verbose`, `-v` | Stream every agent step, tool call, command, model call and finding as text |
 | `--events` | Stream the raw event JSON lines instead, one object per line |
 | `--print-config` | Print the effective configuration as TOML and exit |
 | `-h`, `--help` | Show usage |
 
-Exit codes: `0` completed or cancelled, `1` refused or failed, `2` usage
+Exit codes: `0` completed or cancelled, `1` failed, `2` usage
 or configuration error.
 
 ### What a scan does
 
-After the gate passes, seven layers run in order. Each reads from and
+Seven layers run in order. Each reads from and
 writes to the data directory, so a scan can be resumed or re-run one
 layer at a time.
 
@@ -165,13 +160,13 @@ installation and other system changes are refused there.
 ## Terminal UI
 
 ```sh
-ngnomes . --authorized "my own project" --tui     # run a scan under the UI
-ngnomes . --tui                                    # open the setup form first
+ngnomes . --tui                                    # run a scan under the UI
+ngnomes . --setup                                  # open the setup form first
 ngnomes inspect <scan-id> .                        # open a finished scan
 ngnomes watch <scan-id> .                          # follow a scan running in another terminal
 ```
 
-`inspect` and `watch` need no `--authorized`: nothing is executed.
+`inspect` and `watch` execute nothing: they only read the store.
 
 ### Views
 
@@ -218,10 +213,9 @@ reproduced, accepted or confirmed.
 
 ### Setup form
 
-`ngnomes <dir> --tui` without `--authorized` opens the setup form: browse
-the tree and mark subtrees for a targeted scan, pick a subsystem from the
-last scan, add hints, give the authorization basis, choose the provider
-and model, then start.
+`ngnomes <dir> --setup` opens the setup form: browse the tree and mark
+subtrees for a targeted scan, pick a subsystem from the last scan, add
+hints, choose the provider and model, then start.
 
 ## Configuration
 
@@ -376,9 +370,9 @@ model:
 
 ```sh
 export ANTHROPIC_API_KEY=sk-ant-...
-ngnomes . --authorized "my project" --provider anthropic
+ngnomes . --provider anthropic
 # or keep the key in a file outside the repo:
-ngnomes . --authorized "my project" --provider anthropic --api-key-file ~/.config/ngnomes/anthropic.key
+ngnomes . --provider anthropic --api-key-file ~/.config/ngnomes/anthropic.key
 ```
 
 Keys are read from the environment variable or the key file and are never
@@ -395,8 +389,8 @@ If Claude Code is installed and logged in, `--provider claude-code`
 drives it headlessly on your subscription:
 
 ```sh
-ngnomes . --authorized "my project" --provider claude-code            # model alias: sonnet
-ngnomes . --authorized "my project" --provider claude-code --model opus
+ngnomes . --provider claude-code              # model alias: sonnet
+ngnomes . --provider claude-code --model opus
 ```
 
 - Claude Code's own tools are disabled, so it cannot run commands or edit
@@ -420,7 +414,7 @@ forget everything; delete `profiles/` to make the build layer re-learn.
 
 | Path | Contents |
 |---|---|
-| `scans/<id>/run.json` | the audit record: scope, authorization basis, status, per-layer outcomes and tokens |
+| `scans/<id>/run.json` | the audit record: scope, operator, status, per-layer outcomes and tokens |
 | `scans/<id>/*.jsonl` | facts, units, edges, candidates (by priority), clusters, reproducers, patches, reports |
 | `scans/<id>/events.jsonl` | one JSON line per model call, agent step, tool call, command, artifact and finding |
 | `scans/<id>/artifacts/` | content-addressed evidence: prompts, responses, tool results, command outputs, reproducer sources, logs, coverage, diffs, transcripts (gzip where large; secrets redacted) |

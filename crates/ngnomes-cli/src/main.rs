@@ -1,12 +1,11 @@
 //! The `ngnomes` entry point.
 //!
 //! Resolves the target directory and configuration, builds a [`ScanScope`],
-//! and hands it to the orchestrator. The orchestrator enforces the
-//! authorization gate; an unauthorized scan exits non-zero without running
-//! any layer. The interactive TUI lands in a later crate.
+//! and hands it to the orchestrator; `--tui` runs the same scan under the
+//! terminal UI, `inspect` and `watch` open a stored scan.
 //!
 //! Usage:
-//!   ngnomes [DIR] [--operator NAME] [--authorized "BASIS"] [--targeted PATH]...
+//!   ngnomes [DIR] [--operator NAME] [--targeted PATH]...
 //!           [--config FILE] [--provider NAME] [--model ID] [--api-key-file PATH]
 //!           [--max-parallel N] [--hint TEXT] [--sandbox docker|host]
 //!           [--print-config] [--help]
@@ -19,7 +18,7 @@ use std::sync::Arc;
 use ngnomes_core::config::{Config, Provider, SandboxBackend};
 use ngnomes_core::domain::{ScanStatus, StageOutcome};
 use ngnomes_core::pipeline::PipelineContext;
-use ngnomes_core::scope::{ScanKind, ScanScope, TargetAuthorization};
+use ngnomes_core::scope::{ScanKind, ScanScope};
 use ngnomes_llm::{LlmProvider, UnavailableProvider};
 use ngnomes_build::BuildLayer;
 use ngnomes_context::ContextLayer;
@@ -40,7 +39,7 @@ const BANNER: &str = "      ▄▄██
    ▄█▄████▄█▄       |_| |_|\\__, |_| |_|\\___/|_| |_| |_|\\___||___/
   ████████████             |___/      find · reproduce · fix
    ▀████████▀
-     ▀▀██▀▀         vulnerability discovery & remediation harness · authorization-gated";
+     ▀▀██▀▀         vulnerability discovery & remediation harness";
 
 const USAGE: &str = "\
 usage: ngnomes [DIR] [OPTIONS]
@@ -49,11 +48,9 @@ usage: ngnomes [DIR] [OPTIONS]
 
   DIR                      project root to analyze (default: current directory)
 
-authorization (required to run anything):
-  --authorized \"BASIS\"     assert you are permitted to test DIR and record why
-  --operator NAME          operator name for the audit record (default: $USER)
-
 scope:
+  --operator NAME          operator name for the audit record and report credits
+                           (default: $USER)
   --targeted PATH          restrict to a subtree; repeatable
   --hint TEXT              free-text context for the agents; repeatable
 
@@ -73,6 +70,8 @@ configuration:
   --only LAYER             with --resume, run exactly these layers (repeatable):
                            inventory, build, context, discovery, reproduction,
                            patch, report
+  --setup                  open the setup form first (subtrees, subsystem, hints,
+                           provider, model), then run the scan under the UI
   --tui                    run the scan inside the terminal UI (live views of
                            agents, commands, model calls, findings; i posts
                            guidance to an agent/cluster/layer, p pauses,
@@ -90,7 +89,6 @@ configuration:
 struct Args {
     dir: Option<PathBuf>,
     operator: Option<String>,
-    authorized_basis: Option<String>,
     targeted: Vec<PathBuf>,
     hints: Vec<String>,
     config: Option<PathBuf>,
@@ -106,6 +104,7 @@ struct Args {
     verbose: bool,
     events: bool,
     tui: bool,
+    setup: bool,
     /// `inspect` / `watch` with the scan id.
     mode: Option<(String, uuid::Uuid)>,
     help: bool,
@@ -121,6 +120,10 @@ fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, String> {
             "--print-config" => args.print_config = true,
             "--verbose" | "-v" => args.verbose = true,
             "--tui" => args.tui = true,
+            "--setup" => {
+                args.setup = true;
+                args.tui = true;
+            }
             "inspect" | "watch" if args.mode.is_none() && args.dir.is_none() => {
                 let v = value(&arg)?;
                 let id = v.parse().map_err(|_| format!("{arg}: not a scan id: {v}"))?;
@@ -134,7 +137,6 @@ fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, String> {
                 args.resume = Some(v.parse().map_err(|_| format!("--resume: not a scan id: {v}"))?);
             }
             "--operator" => args.operator = Some(value("--operator")?),
-            "--authorized" => args.authorized_basis = Some(value("--authorized")?),
             "--targeted" => args.targeted.push(PathBuf::from(value("--targeted")?)),
             "--hint" => args.hints.push(value("--hint")?),
             "--config" => args.config = Some(PathBuf::from(value("--config")?)),
@@ -188,7 +190,6 @@ fn llm_provider_for(cfg: &Config) -> Arc<dyn LlmProvider> {
 
 fn describe(ev: Event) {
     match ev {
-        Event::Refused { .. } => {}
         Event::Started { scan, layers } => println!("scan id    : {scan}\nlayers     : {layers}\n"),
         Event::LayerStarted { name, budget_secs } => {
             if budget_secs == 0 {
@@ -298,7 +299,7 @@ fn main() -> ExitCode {
         }
     }
 
-    // inspect / watch need no authorization: nothing is scanned.
+    // inspect / watch: nothing is scanned.
     if let Some((mode, scan)) = &args.mode {
         let data_dir = config.data_dir_for(&root);
         let store: Arc<dyn Store> = match FileStore::open(&data_dir) {
@@ -338,19 +339,10 @@ fn main() -> ExitCode {
     } else {
         ScanKind::Targeted { paths: args.targeted.clone(), subsystem: None }
     };
-    let scope = ScanScope {
-        root: root.clone(),
-        kind,
-        authorization: TargetAuthorization {
-            operator: args.operator.clone().unwrap_or_else(whoami),
-            authorized: args.authorized_basis.is_some(),
-            basis: args.authorized_basis.clone().unwrap_or_default(),
-            coordinated_disclosure: true,
-        },
-    };
+    let scope = ScanScope { root: root.clone(), kind, operator: args.operator.clone().unwrap_or_else(whoami) };
 
     println!("target     : {}", root.display());
-    println!("operator   : {}", scope.authorization.operator);
+    println!("operator   : {}", scope.operator);
     match &scope.kind {
         ScanKind::Full => println!("scan       : full"),
         ScanKind::Targeted { paths, .. } => println!("scan       : targeted ({} path(s))", paths.len()),
@@ -362,11 +354,10 @@ fn main() -> ExitCode {
     }
     println!("data dir   : {}", config.data_dir_for(&root).display());
 
-    // --tui without an authorization basis: the setup screen collects the
-    // scope, hints, provider and model, and the basis itself.
+    // --setup: the setup screen collects the scope, hints, provider and model.
     let mut scope = scope;
     let mut hints = args.hints.clone();
-    if args.tui && !scope.authorization.authorized {
+    if args.setup {
         let subsystems: Vec<SubsystemChoice> = FileStore::open(&config.data_dir_for(&root))
             .ok()
             .and_then(|s| {
@@ -376,7 +367,7 @@ fn main() -> ExitCode {
                 Some(subs.into_iter().map(|x| SubsystemChoice { name: x.name, paths: x.paths, risk: format!("{:?}", x.risk_level) }).collect())
             })
             .unwrap_or_default();
-        let mut setup = Setup::new(root.clone(), config.llm.provider, config.llm.model.clone(), None, subsystems);
+        let mut setup = Setup::new(root.clone(), config.llm.provider, config.llm.model.clone(), subsystems);
         if !args.targeted.is_empty() {
             setup.targeted = args.targeted.clone();
         }
@@ -392,7 +383,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
                 let kind = if r.targeted.is_empty() { ScanKind::Full } else { ScanKind::Targeted { paths: r.targeted.clone(), subsystem: r.subsystem.clone() } };
-                scope = ScanScope { root: root.clone(), kind, authorization: TargetAuthorization { operator: scope.authorization.operator.clone(), authorized: true, basis: r.basis.clone(), coordinated_disclosure: true } };
+                scope = ScanScope { root: root.clone(), kind, operator: scope.operator.clone() };
                 hints = r.hints.clone();
             }
             Ok(None) => return ExitCode::SUCCESS,
@@ -403,17 +394,7 @@ fn main() -> ExitCode {
         }
     }
 
-    // Gate preview for a friendly message; the orchestrator re-checks it and
-    // is the enforcement point.
-    if let Err(e) = scope.ensure_runnable() {
-        eprintln!("\nrefusing to scan: {e}");
-        eprintln!(
-            "Re-run with --authorized \"<why you are permitted to test this target>\",\n\
-             e.g. --authorized \"my own project\" or --authorized \"engagement #1234\"."
-        );
-        return ExitCode::FAILURE;
-    }
-    println!("authorized : yes — {}\n", scope.authorization.basis);
+    println!();
 
     let data_dir = config.data_dir_for(&root);
     let store: Arc<dyn Store> = match FileStore::open(&data_dir) {
@@ -527,10 +508,6 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        ScanStatus::Refused { reason } => {
-            eprintln!("\nrefusing to scan: {reason}");
-            ExitCode::FAILURE
-        }
         ScanStatus::Failed { reason } => {
             eprintln!("\nscan failed: {reason}");
             ExitCode::FAILURE
@@ -556,7 +533,7 @@ mod tests {
 
     #[test]
     fn parses_every_flag() {
-        let a = parse("/src/foo --operator cam --authorized basis --targeted src --targeted lib --hint h1 --model x/y --max-parallel 3 --config c.toml --sandbox host --provider anthropic --api-key-file /k --no-build --print-config --resume 4e35240f-d9f6-4810-bab1-fdaa330f3b26 --only reproduction --verbose --events")
+        let a = parse("/src/foo --operator cam --targeted src --targeted lib --hint h1 --model x/y --max-parallel 3 --config c.toml --sandbox host --provider anthropic --api-key-file /k --no-build --print-config --resume 4e35240f-d9f6-4810-bab1-fdaa330f3b26 --only reproduction --verbose --events")
             .unwrap();
         assert!(a.no_build && a.verbose && a.events);
         let m = parse("inspect 4e35240f-d9f6-4810-bab1-fdaa330f3b26 /src/foo --tui").unwrap();
@@ -571,7 +548,6 @@ mod tests {
         assert_eq!(a.api_key_file, Some(PathBuf::from("/k")));
         assert_eq!(a.dir, Some(PathBuf::from("/src/foo")));
         assert_eq!(a.operator.as_deref(), Some("cam"));
-        assert_eq!(a.authorized_basis.as_deref(), Some("basis"));
         assert_eq!(a.targeted.len(), 2);
         assert_eq!(a.hints, vec!["h1"]);
         assert_eq!(a.model.as_deref(), Some("x/y"));
@@ -583,7 +559,7 @@ mod tests {
     #[test]
     fn rejects_bad_input() {
         assert!(parse("--bogus").is_err());
-        assert!(parse("--authorized").is_err());
+        assert!(parse("--operator").is_err());
         assert!(parse("--max-parallel many").is_err());
         assert!(parse("--sandbox vm").is_err());
         assert!(parse("--provider bogus").is_err());

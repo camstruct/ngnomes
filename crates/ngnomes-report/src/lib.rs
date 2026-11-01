@@ -185,7 +185,7 @@ impl Layer for ReportLayer {
         let mut model_off: Option<String> = None;
         let mut screened = 0usize;
         for (n, (cl, c, r, p)) in todo.into_iter().take(cfg.max_reports.max(1)).enumerate() {
-            let mut rep = DisclosureReport::new(c.id, ctx.scope.authorization.coordinated_disclosure);
+            let mut rep = DisclosureReport::new(c.id, true);
             rep.identifier = format!("NGNOMES-{}-{}", scan8, existing_n + n + 1);
             rep.cluster = Some(cl.id);
             rep.cwes = c.cwe.iter().map(|x| x.0.clone()).collect();
@@ -328,7 +328,7 @@ impl Layer for ReportLayer {
                     _ => None,
                 })
                 .collect();
-            let md = markdown::report_markdown(&markdown::Facts { report: &rep, candidate: &c, reproducer: Some(&r), patch: p.as_ref(), operator: &ctx.scope.authorization.operator, disclosure_days: cfg.disclosure_days, cluster_members: cl.members.len(), guidance });
+            let md = markdown::report_markdown(&markdown::Facts { report: &rep, candidate: &c, reproducer: Some(&r), patch: p.as_ref(), operator: &ctx.scope.operator, disclosure_days: cfg.disclosure_days, cluster_members: cl.members.len(), guidance });
             write_dir(&dir, "REPORT.md", md.as_bytes())?;
             let record_json = serde_json::json!({ "report": &rep, "candidate": &c, "cluster": &cl, "reproducer": &r, "patch": &p });
             write_dir(&dir, "report.json", serde_json::to_string_pretty(&record_json)?.as_bytes())?;

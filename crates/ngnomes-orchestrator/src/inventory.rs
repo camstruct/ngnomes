@@ -223,7 +223,6 @@ impl Layer for InventoryLayer {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use ngnomes_core::scope::TargetAuthorization;
     use std::fs;
 
     /// A throwaway project tree with sources, headers, build files, a hidden
@@ -261,12 +260,7 @@ pub(crate) mod tests {
         ScanScope {
             root: root.to_path_buf(),
             kind,
-            authorization: TargetAuthorization {
-                operator: "cam".into(),
-                authorized: true,
-                basis: "test fixture".into(),
-                coordinated_disclosure: true,
-            },
+            operator: "cam".into(),
         }
     }
 

@@ -1298,14 +1298,12 @@ impl DisclosureReport {
 pub enum ScanStatus {
     /// Constructed but not yet started.
     Pending,
-    /// The authorization gate passed and layers are executing.
+    /// Layers are executing.
     Running,
     /// Every registered layer finished successfully.
     Completed,
     /// A layer failed; the orchestrator stopped at that layer.
     Failed { reason: String },
-    /// The authorization gate refused the scan. No layer ran.
-    Refused { reason: String },
     /// The operator cancelled; layers persisted what they had.
     Cancelled,
 }
@@ -1335,8 +1333,8 @@ pub struct StageRecord {
     pub tokens: TokenLedger,
 }
 
-/// The audit record of a whole scan: who ran it, against what, with what
-/// authorization basis, and how each layer ended.
+/// The audit record of a whole scan: who ran it, against what, and how
+/// each layer ended.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanRun {
     pub id: ScanId,
@@ -1361,12 +1359,6 @@ impl ScanRun {
             started_at: now(),
             finished_at: None,
         }
-    }
-
-    /// True if the run ended without ever executing a layer because the
-    /// authorization gate refused it.
-    pub fn was_refused(&self) -> bool {
-        matches!(self.status, ScanStatus::Refused { .. })
     }
 }
 
@@ -1457,19 +1449,13 @@ mod tests {
 
     #[test]
     fn scan_run_starts_pending_and_round_trips_through_json() {
-        use crate::scope::{ScanKind, ScanScope, TargetAuthorization};
+        use crate::scope::{ScanKind, ScanScope};
         let run = ScanRun::new(ScanScope {
             root: PathBuf::from("/tmp/proj"),
             kind: ScanKind::Full,
-            authorization: TargetAuthorization {
-                operator: "cam".into(),
-                authorized: true,
-                basis: "my own project".into(),
-                coordinated_disclosure: true,
-            },
+            operator: "cam".into(),
         });
         assert_eq!(run.status, ScanStatus::Pending);
-        assert!(!run.was_refused());
         let json = serde_json::to_string(&run).unwrap();
         let back: ScanRun = serde_json::from_str(&json).unwrap();
         assert_eq!(back.id, run.id);

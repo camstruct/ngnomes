@@ -252,7 +252,7 @@ mod tests {
     use ngnomes_core::config::Config;
     use ngnomes_core::domain::{now, SourceInventory};
     use ngnomes_core::pipeline::PipelineContext;
-    use ngnomes_core::scope::{ScanKind, ScanScope, TargetAuthorization};
+    use ngnomes_core::scope::{ScanKind, ScanScope};
     use ngnomes_llm::{MockProvider, UnavailableProvider};
     use ngnomes_orchestrator::{InventoryLayer, Orchestrator};
     use ngnomes_sandbox::{HostProvider, ScriptedProvider, ScriptedSandbox};
@@ -275,12 +275,7 @@ mod tests {
         ScanScope {
             root: root.to_path_buf(),
             kind: ScanKind::Full,
-            authorization: TargetAuthorization {
-                operator: "cam".into(),
-                authorized: true,
-                basis: "fixture".into(),
-                coordinated_disclosure: true,
-            },
+            operator: "cam".into(),
         }
     }
 

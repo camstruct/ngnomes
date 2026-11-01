@@ -430,17 +430,12 @@ mod tests {
     #[test]
     fn scan_run_upsert_replaces_in_place() {
         use ngnomes_core::domain::ScanStatus;
-        use ngnomes_core::scope::{ScanKind, ScanScope, TargetAuthorization};
+        use ngnomes_core::scope::{ScanKind, ScanScope};
         let store = MemoryStore::new();
         let mut run = ScanRun::new(ScanScope {
             root: PathBuf::from("/tmp/proj"),
             kind: ScanKind::Full,
-            authorization: TargetAuthorization {
-                operator: "cam".into(),
-                authorized: true,
-                basis: "my own project".into(),
-                coordinated_disclosure: true,
-            },
+            operator: "cam".into(),
         });
         store.put_scan_run(run.clone()).unwrap();
         run.status = ScanStatus::Completed;

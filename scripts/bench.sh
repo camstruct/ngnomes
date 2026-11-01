@@ -58,7 +58,7 @@ while IFS='|' read -r id project repo fix fix_grep file function family hint vul
     rm -rf "$tree"; git -C "$src" worktree prune >/dev/null 2>&1 || true
     git -C "$src" worktree add -q --detach "$tree" "$commit"
     log="$WORK/results/$RUN-$id-$version.log"
-    "$BIN" "$tree" --authorized "bench: public open-source project, known fixed CVE" --operator bench \
+    "$BIN" "$tree" --operator bench \
       --provider "$PROVIDER" --config "$CFG" --targeted "$file" --hint "$hint" >"$log" 2>&1 || true
     python3 -I - "$WORK/data" "$id" "$version" "$function" "$family" "$ENSEMBLE" "$log" <<'PY' >> "$OUT"
 import json, os, sys, glob

@@ -347,7 +347,7 @@ agent took.
 - **Replay rebuilds state from the stream.** Every view shows the scan as
   it was at that point; the derived state is rebuilt in under a
   millisecond for the thousands of events a scan produces.
-- **Inspect and watch need no authorization**, because nothing executes.
+- **Inspect and watch execute nothing**; they only read the store.
 
 ## Deferred and open
 

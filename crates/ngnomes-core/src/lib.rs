@@ -14,9 +14,8 @@
 //!   sanitizer report, a failed assertion, a hang. There is deliberately no
 //!   variant for "shell", "privilege escalation", or "capability achieved". A
 //!   minimal reproducer exists to demonstrate and verify, not to weaponize.
-//! * Every scan is gated by a [`scope::TargetAuthorization`]. The pipeline
-//!   refuses to run against a target the operator has not asserted they are
-//!   allowed to test.
+//! * Everything an agent executes runs in a sandbox, and every outcome that
+//!   matters is decided by code from execution evidence.
 //!
 //! Keep new code on the same side of that line.
 

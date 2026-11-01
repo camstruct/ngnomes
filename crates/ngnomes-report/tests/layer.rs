@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use ngnomes_core::config::Config;
 use ngnomes_core::domain::{now, CodeLocation, CrashSignature, CweFamily, DefectCluster, EvidenceLevel, ExpectedSignal, FunctionRecord, Patch, PatchValidation, ReachabilitySignals, ReproOutcome, Reproducer, RootCause, RunRecord, Severity, SourceInventory, Verdict, Verification, VulnerabilityCandidate};
-use ngnomes_core::scope::{ScanKind, ScanScope, TargetAuthorization};
+use ngnomes_core::scope::{ScanKind, ScanScope};
 use ngnomes_llm::{ChatRequest, ChatResponse, LlmProvider, Role, UnavailableProvider, Usage};
 use ngnomes_orchestrator::{Layer, LayerContext};
 use ngnomes_report::ReportLayer;
@@ -29,7 +29,7 @@ fn fixture() -> PathBuf {
 }
 
 fn scope(root: &Path) -> ScanScope {
-    ScanScope { root: root.to_path_buf(), kind: ScanKind::Full, authorization: TargetAuthorization { operator: "cam".into(), authorized: true, basis: "fixture".into(), coordinated_disclosure: true } }
+    ScanScope { root: root.to_path_buf(), kind: ScanKind::Full, operator: "cam".into() }
 }
 
 fn function(name: &str, line: u32) -> FunctionRecord {

@@ -1,20 +1,12 @@
 //! # ngnomes-orchestrator
 //!
-//! Runs a scan: verifies the authorization gate, resolves the in-scope source
-//! inventory, then executes registered [`Layer`]s in order, each under its
+//! Runs a scan: resolves the in-scope source inventory, then executes registered [`Layer`]s in order, each under its
 //! configured time budget, recording a [`ScanRun`] audit record in the store
 //! after every step.
 //!
 //! The crate owns the async runtime concerns that `ngnomes-core` deliberately
 //! leaves out: tokio tasks, bounded fan-out ([`AgentPool`]), and timeouts.
 //!
-//! ## Invariant
-//!
-//! No layer runs unless [`ScanScope::ensure_runnable`] passes. The gate is
-//! checked inside [`Orchestrator::run`], not left to callers, and the test
-//! suite asserts a refused scan executes zero layers.
-//!
-//! [`ScanScope::ensure_runnable`]: ngnomes_core::scope::ScanScope::ensure_runnable
 //! [`ScanRun`]: ngnomes_core::domain::ScanRun
 
 pub mod events;

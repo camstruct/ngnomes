@@ -142,7 +142,7 @@ pub async fn run(ctx: &LayerContext, inventory: &SourceInventory) -> Result<(Fac
     let inv = match &ctx.scope.kind {
         ngnomes_core::scope::ScanKind::Full => inventory.clone(),
         ngnomes_core::scope::ScanKind::Targeted { .. } => {
-            let full = ngnomes_core::scope::ScanScope { root: root.clone(), kind: ngnomes_core::scope::ScanKind::Full, authorization: ctx.scope.authorization.clone() };
+            let full = ngnomes_core::scope::ScanScope { root: root.clone(), kind: ngnomes_core::scope::ScanKind::Full, operator: ctx.scope.operator.clone() };
             ngnomes_orchestrator::inventory::resolve(&full).unwrap_or_else(|_| inventory.clone())
         }
     };

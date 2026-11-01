@@ -52,7 +52,7 @@ for p in $PROJECTS; do
     git clone -q --depth 1 "$(repo_for "$p")" "$dir"
   fi
   start=$(date +%s)
-  if "$BIN" "$dir" --authorized "trial: public open-source project, build only" \
+  if "$BIN" "$dir" \
        --operator trials --provider "$PROVIDER" ${NGNOMES_MODEL:+--model "$NGNOMES_MODEL"} \
        ${NGNOMES_API_KEY_FILE:+--api-key-file "$NGNOMES_API_KEY_FILE"} \
        >"$WORK/logs/$p.log" 2>&1; then status=ok; else status=FAIL; fi

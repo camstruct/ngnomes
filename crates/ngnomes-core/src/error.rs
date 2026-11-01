@@ -5,10 +5,6 @@ use thiserror::Error;
 /// The crate-wide error type.
 #[derive(Debug, Error)]
 pub enum Error {
-    /// A scan was requested against a target the operator has not asserted
-    /// authorization for. The pipeline treats this as a hard stop.
-    #[error("scan scope is not authorized: {0}")]
-    Unauthorized(String),
 
     /// A pipeline stage failed. Carries the stage name for diagnostics.
     #[error("pipeline stage `{stage}` failed: {source}")]

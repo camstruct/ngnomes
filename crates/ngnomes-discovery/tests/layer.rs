@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use ngnomes_analysis::{extract, FactsOptions};
 use ngnomes_core::config::Config;
 use ngnomes_core::domain::{now, AnalysisUnit, CodeLocation, CweFamily, FunctionUnit, Verdict};
-use ngnomes_core::scope::{ScanKind, ScanScope, TargetAuthorization};
+use ngnomes_core::scope::{ScanKind, ScanScope};
 use ngnomes_discovery::DiscoveryLayer;
 use ngnomes_llm::{ChatRequest, ChatResponse, LlmProvider, Role, ToolCall, UnavailableProvider, Usage};
 use ngnomes_orchestrator::{inventory, Layer, LayerContext};
@@ -37,7 +37,7 @@ fn scope(root: &Path) -> ScanScope {
     ScanScope {
         root: root.to_path_buf(),
         kind: ScanKind::Full,
-        authorization: TargetAuthorization { operator: "cam".into(), authorized: true, basis: "fixture".into(), coordinated_disclosure: true },
+        operator: "cam".into(),
     }
 }
 

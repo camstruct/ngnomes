@@ -1,6 +1,6 @@
 //! Scan setup: target directory and targeted subtrees (navigated in the
 //! UI), a subsystem picker from the last scan's Layer 2 result, hints,
-//! authorization basis, provider and model. Produces what the CLI needs
+//! provider and model. Produces what the CLI needs
 //! to start a scan; executes nothing itself.
 
 use std::path::{Path, PathBuf};
@@ -12,7 +12,6 @@ pub struct SetupResult {
     pub targeted: Vec<PathBuf>,
     pub subsystem: Option<String>,
     pub hints: Vec<String>,
-    pub basis: String,
     pub provider: Provider,
     pub model: Option<String>,
 }
@@ -22,20 +21,18 @@ pub enum Field {
     Targets,
     Subsystem,
     Hints,
-    Basis,
     Provider,
     Model,
     Start,
 }
 
 impl Field {
-    pub const ALL: [Field; 7] = [Field::Targets, Field::Subsystem, Field::Hints, Field::Basis, Field::Provider, Field::Model, Field::Start];
+    pub const ALL: [Field; 6] = [Field::Targets, Field::Subsystem, Field::Hints, Field::Provider, Field::Model, Field::Start];
     pub fn label(&self) -> &'static str {
         match self {
             Field::Targets => "Targeted subtrees (Enter: browse; empty = full scan)",
             Field::Subsystem => "Subsystem (from the last scan's Layer 2; Enter: pick)",
             Field::Hints => "Hints for the agents (Enter: edit; one per line)",
-            Field::Basis => "Authorization basis (required: why you may test this target)",
             Field::Provider => "Provider (Enter: cycle)",
             Field::Model => "Model id (Enter: edit; empty = provider default)",
             Field::Start => "Start the scan",
@@ -59,7 +56,6 @@ pub struct Setup {
     pub subsystems: Vec<SubsystemChoice>,
     pub subsystem: Option<usize>,
     pub hints: String,
-    pub basis: String,
     pub provider: Provider,
     pub model: String,
     /// Browsing the tree: current directory relative to root, its entries,
@@ -76,8 +72,8 @@ pub struct Setup {
 }
 
 impl Setup {
-    pub fn new(root: PathBuf, provider: Provider, model: Option<String>, basis: Option<String>, subsystems: Vec<SubsystemChoice>) -> Self {
-        Self { root, field: 0, targeted: vec![], subsystems, subsystem: None, hints: String::new(), basis: basis.unwrap_or_default(), provider, model: model.unwrap_or_default(), browsing: false, browse_dir: PathBuf::new(), browse_entries: vec![], browse_cursor: 0, picking: false, pick_cursor: 0, editing: None, buffer: String::new(), message: String::new() }
+    pub fn new(root: PathBuf, provider: Provider, model: Option<String>, subsystems: Vec<SubsystemChoice>) -> Self {
+        Self { root, field: 0, targeted: vec![], subsystems, subsystem: None, hints: String::new(), provider, model: model.unwrap_or_default(), browsing: false, browse_dir: PathBuf::new(), browse_entries: vec![], browse_cursor: 0, picking: false, pick_cursor: 0, editing: None, buffer: String::new(), message: String::new() }
     }
 
     pub fn field(&self) -> Field {
@@ -92,24 +88,16 @@ impl Setup {
                     Field::Targets => if self.targeted.is_empty() { "(full scan)".to_string() } else { self.targeted.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(", ") },
                     Field::Subsystem => self.subsystem.and_then(|i| self.subsystems.get(i)).map(|s| format!("{} ({} path(s), risk {})", s.name, s.paths.len(), s.risk)).unwrap_or_else(|| if self.subsystems.is_empty() { "(none known yet: run a scan first)".into() } else { "(none)".into() }),
                     Field::Hints => if self.hints.trim().is_empty() { "(none)".into() } else { self.hints.replace('\n', " / ") },
-                    Field::Basis => if self.basis.trim().is_empty() { "(required)".into() } else { self.basis.clone() },
                     Field::Provider => self.provider.as_str().to_string(),
                     Field::Model => if self.model.trim().is_empty() { "(provider default)".into() } else { self.model.clone() },
-                    Field::Start => if self.ready() { "ready".into() } else { "fill in the authorization basis first".into() },
+                    Field::Start => "ready".into(),
                 };
                 (*f, v)
             })
             .collect()
     }
 
-    pub fn ready(&self) -> bool {
-        !self.basis.trim().is_empty()
-    }
-
-    pub fn result(&self) -> Option<SetupResult> {
-        if !self.ready() {
-            return None;
-        }
+    pub fn result(&self) -> SetupResult {
         let mut targeted = self.targeted.clone();
         if let Some(s) = self.subsystem.and_then(|i| self.subsystems.get(i)) {
             for p in &s.paths {
@@ -118,7 +106,7 @@ impl Setup {
                 }
             }
         }
-        Some(SetupResult { targeted, subsystem: self.subsystem.and_then(|i| self.subsystems.get(i)).map(|s| s.name.clone()), hints: self.hints.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(), basis: self.basis.trim().to_string(), provider: self.provider, model: if self.model.trim().is_empty() { None } else { Some(self.model.trim().to_string()) } })
+        SetupResult { targeted, subsystem: self.subsystem.and_then(|i| self.subsystems.get(i)).map(|s| s.name.clone()), hints: self.hints.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(), provider: self.provider, model: if self.model.trim().is_empty() { None } else { Some(self.model.trim().to_string()) } }
     }
 
     // ---- browsing the tree
@@ -170,14 +158,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn setup_collects_targets_subsystem_hints_and_requires_a_basis() {
+    fn setup_collects_targets_subsystem_and_hints() {
         let root = std::env::temp_dir().join(format!("ngnomes-setup-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("src/net")).unwrap();
         std::fs::create_dir_all(root.join("lib")).unwrap();
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let subs = vec![SubsystemChoice { name: "tls".into(), paths: vec![PathBuf::from("src/net")], risk: "High".into() }];
-        let mut s = Setup::new(root.clone(), Provider::ClaudeCode, None, None, subs);
-        assert!(s.result().is_none(), "no basis yet");
+        let mut s = Setup::new(root.clone(), Provider::ClaudeCode, None, subs);
         s.browse(Path::new(""));
         assert_eq!(s.browse_entries, vec![PathBuf::from("lib"), PathBuf::from("src")], "hidden dirs skipped, sorted");
         s.browse_cursor = 1;
@@ -194,13 +181,11 @@ mod tests {
         assert!(!s.browsing);
         s.subsystem = Some(0);
         s.hints = "look at the parser\n\n  and the allocator ".into();
-        s.basis = "my own project".into();
         s.cycle_provider();
-        let r = s.result().unwrap();
+        let r = s.result();
         assert_eq!(r.targeted, vec![PathBuf::from("src/net")], "subsystem paths become targets");
         assert_eq!(r.subsystem.as_deref(), Some("tls"));
         assert_eq!(r.hints, vec!["look at the parser", "and the allocator"]);
-        assert_eq!(r.basis, "my own project");
         assert_ne!(r.provider, Provider::ClaudeCode);
         assert!(s.values().iter().any(|(f, v)| *f == Field::Start && v == "ready"));
         std::fs::remove_dir_all(&root).ok();

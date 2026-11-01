@@ -75,7 +75,9 @@ fn svg(terminal: &Terminal<TestBackend>, title: &str) -> String {
                 continue;
             }
             let esc = run.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-            let _ = write!(s, r##"<text x="{:.1}" y="{:.1}" fill="{}"{} xml:space="preserve">{esc}</text>"##, 12.0 + start as f32 * cw, 12.0 + y as f32 * ch + 13.0, color(fg, "#c9d1d9"), if bold { r##" font-weight="bold""## } else { "" });
+            // Pin the run to its cell span so fallback fonts cannot shift the columns.
+            let width = (x - start) as f32 * cw;
+            let _ = write!(s, r##"<text x="{:.1}" y="{:.1}" textLength="{width:.1}" lengthAdjust="spacingAndGlyphs" fill="{}"{} xml:space="preserve">{esc}</text>"##, 12.0 + start as f32 * cw, 12.0 + y as f32 * ch + 13.0, color(fg, "#c9d1d9"), if bold { r##" font-weight="bold""## } else { "" });
         }
     }
     s.push_str("</svg>");
@@ -119,4 +121,14 @@ fn main() {
         std::fs::write(format!("{out}/{name}"), svg(&terminal, view.title())).unwrap();
         println!("wrote {out}/{name}");
     }
+    // The setup form, with the mark in its header.
+    let root = store.scan_run(scan).ok().flatten().map(|r| r.scope.root).unwrap_or_default();
+    let subsystems = store.subsystems(scan).unwrap_or_default().into_iter().map(|x| ngnomes_tui::setup::SubsystemChoice { name: x.name, paths: x.paths, risk: format!("{:?}", x.risk_level) }).collect();
+    let mut setup = ngnomes_tui::setup::Setup::new(root, ngnomes_core::config::Provider::ClaudeCode, None, subsystems);
+    setup.hints = "look at the JSON Pointer code".into();
+    setup.subsystem = Some(0);
+    let mut terminal = Terminal::new(TestBackend::new(COLS, ROWS)).unwrap();
+    terminal.draw(|f| ngnomes_tui::setup_ui::draw(f, &setup)).unwrap();
+    std::fs::write(format!("{out}/tui-setup.svg"), svg(&terminal, "scan setup")).unwrap();
+    println!("wrote {out}/tui-setup.svg");
 }

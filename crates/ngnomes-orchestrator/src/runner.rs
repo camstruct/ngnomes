@@ -20,9 +20,7 @@ use crate::layer::{Layer, LayerContext, LayerReport};
 /// Progress events for a UI or log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// The authorization gate refused the scan; nothing ran.
-    Refused { reason: String },
-    /// The gate passed; layers will run.
+    /// Layers will run.
     Started { scan: String, layers: usize },
     LayerStarted { name: String, budget_secs: u64 },
     LayerFinished { name: String, outcome: StageOutcome, summary: String, tokens: TokenLedger },
@@ -85,7 +83,7 @@ impl Orchestrator {
         }
     }
 
-    /// Execute a scan. Returns the audit record; a refused or failed scan is
+    /// Execute a scan. Returns the audit record; a failed scan is
     /// reported through [`ScanRun::status`], not as `Err`. `Err` is reserved
     /// for the orchestrator itself being unable to persist the record.
     pub async fn run(&self, pipeline: PipelineContext) -> Result<ScanRun> {
@@ -109,16 +107,6 @@ impl Orchestrator {
     }
 
     async fn execute(&self, mut run: ScanRun, pipeline: PipelineContext, only: &[String]) -> Result<ScanRun> {
-        // ---- Gate. Nothing below this line executes for an unauthorized scope.
-        if let Err(e) = pipeline.scope.ensure_runnable() {
-            let reason = e.to_string();
-            run.status = ScanStatus::Refused { reason: reason.clone() };
-            run.finished_at = Some(now());
-            self.store.put_scan_run(run.clone())?;
-            self.emit(Event::Refused { reason });
-            return Ok(run);
-        }
-
         let succeeded: Vec<String> = run.stages.iter().filter(|s| s.outcome == StageOutcome::Succeeded).map(|s| s.stage.clone()).collect();
         let resuming = !run.stages.is_empty();
         let skip = |name: &str| -> bool {
@@ -338,31 +326,6 @@ mod tests {
         let store: Arc<dyn Store> = Arc::clone(store) as Arc<dyn Store>;
         let sandboxes = Arc::new(ngnomes_sandbox::ScriptedProvider::new(Arc::new(ngnomes_sandbox::ScriptedSandbox::new())));
         Orchestrator::new(Config::default(), store, Arc::new(MockProvider::always("{}")), sandboxes)
-    }
-
-    #[tokio::test]
-    async fn unauthorized_scan_runs_zero_layers_and_is_recorded_as_refused() {
-        let store = Arc::new(MemoryStore::new());
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let probe = Probe::new("l1", &order);
-        let runs = Arc::clone(&probe.runs);
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let ev = Arc::clone(&events);
-        let orch = orchestrator(&store)
-            .with_layer(InventoryLayer)
-            .with_layer(probe)
-            .with_observer(move |e| ev.lock().unwrap().push(e));
-
-        let mut s = scope(&std::env::temp_dir(), ScanKind::Full);
-        s.authorization.authorized = false;
-        let run = orch.run(PipelineContext::new(s)).await.unwrap();
-
-        assert!(run.was_refused());
-        assert!(run.stages.is_empty());
-        assert_eq!(runs.load(Ordering::SeqCst), 0);
-        assert!(store.inventory(run.id).unwrap().is_none());
-        assert!(store.scan_run(run.id).unwrap().unwrap().was_refused());
-        assert!(matches!(events.lock().unwrap()[0], Event::Refused { .. }));
     }
 
     #[tokio::test]

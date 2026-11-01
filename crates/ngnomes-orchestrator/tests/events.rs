@@ -11,7 +11,7 @@ use ngnomes_core::config::{Config, Tier};
 use ngnomes_core::error::Result;
 use ngnomes_core::events::{Event, ScanEvent, VecSink};
 use ngnomes_core::pipeline::PipelineContext;
-use ngnomes_core::scope::{ScanKind, ScanScope, TargetAuthorization};
+use ngnomes_core::scope::{ScanKind, ScanScope};
 use ngnomes_llm::{ChatMessage, ChatRequest, MockProvider, ToolSpec};
 use ngnomes_orchestrator::layer::gunzip;
 use ngnomes_orchestrator::{Layer, LayerContext, LayerReport, LedgeredLlm, Orchestrator, StoreSink};
@@ -57,7 +57,7 @@ fn scope() -> ScanScope {
     let root = std::env::temp_dir().join(format!("ngnomes-events-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("a.c"), "int a;").unwrap();
-    ScanScope { root, kind: ScanKind::Full, authorization: TargetAuthorization { operator: "cam".into(), authorized: true, basis: "fixture".into(), coordinated_disclosure: true } }
+    ScanScope { root, kind: ScanKind::Full, operator: "cam".into() }
 }
 
 fn kind(e: &ScanEvent) -> &'static str {

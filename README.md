@@ -22,11 +22,16 @@ the whole run streams live into a terminal UI you can watch, steer, pause
 and replay.
 
 > **Scope.** nGnomes demonstrates and fixes defects; it never weaponises
-> them. There is no exploit development, no capability chaining, and no
-> scan without an explicit authorization basis. See
+> them. There is no exploit development and no capability chaining. Run it
+> only on code you are permitted to test. See
 > [scope and non-goals](docs/architecture.md#scope-and-non-goals).
 
 ## See it
+
+<p align="center">
+  <img src="docs/images/tui-setup.svg" alt="Scan setup: subtrees, subsystem, hints, provider and model" width="100%">
+</p>
+<p align="center"><sub><code>ngnomes . --setup</code>: pick subtrees or a subsystem from the last scan, add hints, choose the model, start.</sub></p>
 
 <p align="center">
   <img src="docs/images/tui-agents.svg" alt="Agents view: every agent's steps and tool calls, live" width="100%">
@@ -72,12 +77,12 @@ export PATH="$PWD/target/release:$PATH"
 
 ```sh
 cd /path/to/your/c-project
-ngnomes . --authorized "my own project" --provider claude-code --tui
+ngnomes . --provider claude-code --tui
 ```
 
-The `--authorized` basis is required and recorded in the audit record.
 `--tui` opens the live UI (the key bar is at the bottom of the screen);
-without it the same scan prints one line per layer. Results land in
+without it the same scan prints one line per layer. `--setup` opens a
+form first to pick subtrees or a subsystem, add hints and choose the model. Results land in
 `.ngnomes/` next to the project: scan records, caches, evidence
 artifacts, and `reports/<scan>/` with one advisory directory per finding
 plus `INDEX.md` and `findings.sarif`.
@@ -86,7 +91,7 @@ With an API key instead of Claude Code:
 
 ```sh
 export OPENROUTER_API_KEY=sk-or-...      # or ANTHROPIC_API_KEY, OPENAI_API_KEY, ...
-ngnomes . --authorized "engagement #1234" --provider openrouter --model anthropic/claude-sonnet-4.5
+ngnomes . --provider openrouter --model anthropic/claude-sonnet-4.5
 ```
 
 Keys are read from the environment or `--api-key-file`; they are never
@@ -96,12 +101,12 @@ written to a config file.
 
 | Command | What it does |
 |---|---|
-| `ngnomes . --authorized "..."` | Full scan, plain output |
-| `ngnomes . --authorized "..." --tui` | The same scan inside the terminal UI |
-| `ngnomes . --tui` | Open the setup form first: pick subtrees or a subsystem, add hints, choose provider and model |
-| `ngnomes . --authorized "..." --targeted src/net` | Narrow discovery to a subtree (facts still cover the whole tree) |
-| `ngnomes . --authorized "..." --verbose` | Stream every agent step, command and model call as text |
-| `ngnomes . --authorized "..." --resume <scan-id>` | Continue a scan; layers that already succeeded are skipped |
+| `ngnomes .` | Full scan, plain output |
+| `ngnomes . --tui` | The same scan inside the terminal UI |
+| `ngnomes . --setup` | Open the setup form first: pick subtrees or a subsystem, add hints, choose provider and model |
+| `ngnomes . --targeted src/net` | Narrow discovery to a subtree (facts still cover the whole tree) |
+| `ngnomes . --verbose` | Stream every agent step, command and model call as text |
+| `ngnomes . --resume <scan-id>` | Continue a scan; layers that already succeeded are skipped |
 | `ngnomes inspect <scan-id> .` | Open a finished scan in the UI: transcripts, commands, prompts, findings, replay |
 | `ngnomes watch <scan-id> .` | Follow a scan running in another terminal |
 | `ngnomes . --print-config` | Show the effective configuration as TOML |
@@ -192,7 +197,7 @@ NGNOMES_PROVIDER=claude-code scripts/bench.sh --cases zlib-cve-2022-37434   # sp
 ```
 
 Read [CLAUDE.md](CLAUDE.md) first: it holds the scope invariants that must
-not be crossed (triage signals only, authorization gate, root-cause
+not be crossed (triage signals only, sandboxed execution, root-cause
 patches only) and the conventions each crate follows.
 
 ## License
