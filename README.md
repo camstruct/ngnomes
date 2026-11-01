@@ -8,7 +8,7 @@
 
 [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
-[![Scope: reproduce & remediate](https://img.shields.io/badge/scope-reproduce%20%26%20remediate-success.svg)](docs/architecture.md#scope-and-non-goals-read-first)
+[![Scope: reproduce & remediate](https://img.shields.io/badge/scope-reproduce%20%26%20remediate-success.svg)](docs/architecture.md#scope-and-non-goals)
 
 </div>
 
@@ -24,7 +24,7 @@ and replay.
 > **Scope.** nGnomes demonstrates and fixes defects; it never weaponises
 > them. There is no exploit development, no capability chaining, and no
 > scan without an explicit authorization basis. See
-> [scope and non-goals](docs/architecture.md#scope-and-non-goals-read-first).
+> [scope and non-goals](docs/architecture.md#scope-and-non-goals).
 
 ## See it
 
@@ -49,7 +49,7 @@ and replay.
 - **Writes the advisory** — AISLE-layout reports with the reproducer, patch, test and evidence files; prose by the model, facts and severity by code; an index and SARIF for tooling.
 - **Shows its work** — every model call, tool call, command and finding is an event; the TUI renders them live, lets you post guidance to a running agent, pause, skip a cluster, cancel, and replay a finished scan.
 
-Validated end to end on cJSON and zlib; Layer 1 on libpng and curl. Results and lessons are in [docs/design.md](docs/design.md).
+Run end to end on cJSON and zlib, with the build layer also exercised on libpng and curl. Numbers are in [docs/evaluation.md](docs/evaluation.md).
 
 ## Quick start
 
@@ -130,9 +130,8 @@ inventory → build → context → discovery → reproduction → patch → rep
 | 6 Report | an advisory directory, index, SARIF | severity, evidence level, duplicates |
 
 Every layer reads from and writes to a store under `.ngnomes/`, so a scan
-can be resumed, inspected mid-flight, or re-run one layer at a time. The
-full design, the scope changes made on purpose, and what each layer does
-as implemented are in [docs/architecture.md](docs/architecture.md).
+can be resumed, inspected mid-flight, or re-run one layer at a time. How
+each layer works, with diagrams, is in [docs/architecture.md](docs/architecture.md).
 
 ## Configuration
 
@@ -164,22 +163,30 @@ actually want), FuzzingBrain's direction-based search, OpenAnt's
 adversarial verification before dynamic testing, SyzHarness's hierarchical
 reachability feedback for harness repair, PVBench's finding that 42% of
 patches passing basic checks are still wrong, and the AIxCC post-mortem's
-lessons on reproduction, deduplication and patch validation. Each layer's
-design note cites the relevant parts: [docs/architecture.md](docs/architecture.md#research-grounding),
-[docs/design.md](docs/design.md).
+lessons on reproduction, deduplication and patch validation. What each
+layer takes from which paper, and why, is in [docs/design.md](docs/design.md).
 
 ## Status
 
 All six layers, the event stream and the TUI are implemented and have run
-end to end on real projects. Deferred by decision: a MongoDB store backend
-(the file store serves one operator) and CodeQL/Semgrep adapters (the
-static signals and the verifier do that job today). Known open items are
-tracked in [docs/design.md](docs/design.md).
+end to end on real projects. Not built, by decision: a MongoDB store
+backend (the file store serves one operator) and CodeQL/Semgrep adapters
+(the static signals and the verifier do that job today). Known
+limitations are listed at the end of [docs/architecture.md](docs/architecture.md#status-and-limitations).
+
+## Documentation
+
+| Document | Question it answers |
+|---|---|
+| [Architecture](docs/architecture.md) | How does it work? Every layer, with diagrams |
+| [Design rationale](docs/design.md) | Why is it built this way, and what does the research say? |
+| [Evaluation](docs/evaluation.md) | What happened when it ran on real projects? |
+| [User guide](docs/user-guide.md) | Every flag, setting, key and output file |
 
 ## Contributing
 
 ```sh
-cargo test                                  # 204 tests; the live Docker test skips without a daemon
+cargo test                                  # the live Docker test skips without a daemon
 cargo clippy --workspace --all-targets
 NGNOMES_PROVIDER=claude-code scripts/bench.sh --cases zlib-cve-2022-37434   # specificity bench on known CVEs
 ```

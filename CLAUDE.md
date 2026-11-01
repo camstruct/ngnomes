@@ -6,10 +6,13 @@ Guidance for any model working in this repo. Read before editing.
 
 A multi-agent, pipeline-based harness for **discovering and remediating**
 vulnerabilities in C/C++ code. `README.md` is the short project page;
-`docs/architecture.md` is the specification (scope, research grounding,
-every layer as designed and as implemented — what earlier notes call "the
-README"); `docs/design.md` holds design notes, decisions and trial results;
-`docs/user-guide.md` covers daily use.
+`docs/architecture.md` describes how every layer works (the
+specification); `docs/design.md` records why, per layer, with the research
+each choice rests on; `docs/evaluation.md` holds the measured results of
+real runs; `docs/user-guide.md` covers daily use. Keep the docs written
+for a human reader: no implementation diary, no "as implemented" asides,
+no open-question lists; record a change by updating the description and,
+if the reasoning changed, the rationale.
 
 ## Scope invariants — DO NOT violate
 
@@ -173,7 +176,7 @@ If a request would cross these lines, stop and raise it rather than implementing
 ## Build / test
 
 ```sh
-cargo test        # must pass before and after changes (204 tests; live Docker test skips without a daemon)
+cargo test        # must pass before and after changes (the live Docker test skips without a daemon)
 <PROVIDER>_API_KEY=... NGNOMES_PROVIDER=... scripts/trials.sh   # real-world Layer 1 trials; not part of cargo test
 cargo clippy --workspace --all-targets
 cargo run -p ngnomes-cli -- . --authorized "my own project"
@@ -192,7 +195,8 @@ sanitizer+coverage variants, network-less containers, code-parsed outcomes,
 reachability feedback, artifact store), Layer 5 patching (semantics, RCA,
 code-decided six-criteria acceptance, judge), Layer 6 reports (AISLE
 layout, screened prose, computed severity, SARIF), scan resume, the event
-stream with `--verbose`/`--events` (observability phase 1), the TUI with
+stream with `--verbose`/`--events`, the TUI with
 live/watch/inspect, guidance/pause, replay, setup form and config editor
-(phases 2–4). Not yet built — Mongo backend, clang-backed facts. See `docs/architecture.md`
-"Status & roadmap" and the design notes/review in `docs/design.md`.
+(phases 2–4), clang-backed facts. Not built, by decision: the Mongo backend
+and CodeQL/Semgrep adapters. See "Status and limitations" in
+`docs/architecture.md` and "Deferred and open" in `docs/design.md`.
