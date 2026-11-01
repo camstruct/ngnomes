@@ -6,7 +6,7 @@
 ## Installing
 
 ```sh
-git clone https://github.com/camstruct/ngnomes
+git clone https://github.com/camstruct/ngnomes.git
 cd ngnomes
 cargo build --release
 # binary at target/release/ngnomes

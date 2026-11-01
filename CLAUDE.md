@@ -5,8 +5,11 @@ Guidance for any model working in this repo. Read before editing.
 ## What this project is
 
 A multi-agent, pipeline-based harness for **discovering and remediating**
-vulnerabilities in C/C++ code. See `docs/design.md` for the full design; it is
-also a scoped project brief.
+vulnerabilities in C/C++ code. `README.md` is the short project page;
+`docs/architecture.md` is the specification (scope, research grounding,
+every layer as designed and as implemented — what earlier notes call "the
+README"); `docs/design.md` holds design notes, decisions and trial results;
+`docs/user-guide.md` covers daily use.
 
 ## Scope invariants — DO NOT violate
 
@@ -191,5 +194,5 @@ code-decided six-criteria acceptance, judge), Layer 6 reports (AISLE
 layout, screened prose, computed severity, SARIF), scan resume, the event
 stream with `--verbose`/`--events` (observability phase 1), the TUI with
 live/watch/inspect, guidance/pause, replay, setup form and config editor
-(phases 2–4). Not yet built — Mongo backend, clang-backed facts. See README "Status &
-roadmap" and the design notes/review in `docs/design.md`.
+(phases 2–4). Not yet built — Mongo backend, clang-backed facts. See `docs/architecture.md`
+"Status & roadmap" and the design notes/review in `docs/design.md`.

@@ -1,5 +1,9 @@
 # nGnomes — Design
 
+> Where these notes say "the README" they mean the project specification,
+> which now lives in [architecture.md](architecture.md); the top-level
+> README is the short project page.
+
 This document is the technical design of nGnomes **and** a self-contained,
 scoped project brief: it states what the tool is, what it deliberately is not,
 and how the pieces fit. It is safe to reuse as a kickoff description.
