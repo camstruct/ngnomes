@@ -1,0 +1,26 @@
+[package]
+name = "ngnomes-discovery"
+description = "Layer 3 of nGnomes: candidate discovery — suspicious points from CWE-tuned prompts, dedup, adversarial verification, priority scheduling."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+ngnomes-core = { path = "../ngnomes-core" }
+ngnomes-store = { path = "../ngnomes-store" }
+ngnomes-llm = { path = "../ngnomes-llm" }
+ngnomes-agent = { path = "../ngnomes-agent" }
+ngnomes-analysis = { path = "../ngnomes-analysis" }
+ngnomes-context = { path = "../ngnomes-context" }
+ngnomes-orchestrator = { path = "../ngnomes-orchestrator" }
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+ngnomes-sandbox = { path = "../ngnomes-sandbox" }

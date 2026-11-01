@@ -1,0 +1,224 @@
+//! Hierarchical reachability from gcov (`--coverage` builds, gcc or clang).
+//!
+//! After a run, `.gcda` files sit next to the objects. `gcov --json-format
+//! --stdout` on the candidate file's `.gcda` yields executed lines; code
+//! derives file / function / line reachability. Landmark lines come from
+//! the candidate's control-flow landmarks matched against the function
+//! body (models describe locations by landmarks, never line numbers).
+
+use ngnomes_core::domain::ReachabilitySignals;
+use serde::Deserialize;
+
+/// Marker touched before a run; `.gcda` files newer than it belong to it.
+pub const MARKER: &str = "/tmp/.ngnomes-run-marker";
+
+/// Shell to reset coverage counters before a run.
+pub fn reset_command() -> String {
+    format!("find . -name '*.gcda' -type f -delete 2>/dev/null; touch {MARKER}; true")
+}
+
+/// Where the dump lands inside the container (read with `read_file`:
+/// command output is tail-capped and gcov JSON for a big file exceeds it).
+pub const DUMP_PATH: &str = "/tmp/ngnomes-coverage.jsonl";
+
+/// Shell that writes the gcov JSON of every `.gcda` written by the run
+/// (gcc names them after the *object*, so `b.gcda` may hold `cJSON_Utils.c`)
+/// to [`DUMP_PATH`], one document per line; prints `NO_GCDA` or `DUMPED`.
+pub fn dump_command(_file: &str) -> String {
+    format!(
+        ": > {DUMP_PATH}; set -- $(find . -name '*.gcda' -type f -newer {MARKER} 2>/dev/null | head -60); \
+         if [ $# -eq 0 ]; then echo NO_GCDA; exit 0; fi; \
+         for g in \"$@\"; do d=$(dirname \"$g\"); b=$(basename \"$g\"); \
+           (cd \"$d\" && (gcov --json-format --stdout \"$b\" 2>/dev/null || llvm-cov gcov --json-format --stdout \"$b\" 2>/dev/null) | tr -d '\\n'; echo) >> {DUMP_PATH}; done; echo DUMPED"
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct GcovJson {
+    #[serde(default)]
+    files: Vec<GcovFile>,
+}
+#[derive(Debug, Deserialize)]
+struct GcovFile {
+    #[serde(default)]
+    file: String,
+    #[serde(default)]
+    functions: Vec<GcovFunction>,
+    #[serde(default)]
+    lines: Vec<GcovLine>,
+}
+#[derive(Debug, Deserialize)]
+struct GcovFunction {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    execution_count: u64,
+}
+#[derive(Debug, Deserialize)]
+struct GcovLine {
+    #[serde(default)]
+    line_number: u32,
+    #[serde(default)]
+    count: u64,
+}
+
+/// Derive reachability for the candidate's file and function from the gcov
+/// JSON. `function` is the function name, `(start, end)` its line range,
+/// `landmark_lines` the lines whose execution proves the suspect state was
+/// reached. `None` when the JSON is absent or unparseable (reachability
+/// unknown, not "unreached").
+pub fn reachability(json: &str, file: &str, function: &str, range: (u32, u32), landmark_lines: &[u32]) -> Option<ReachabilitySignals> {
+    let json = json.trim();
+    if json.is_empty() || json.starts_with("NO_GCDA") {
+        return None;
+    }
+    let base = file.rsplit('/').next().unwrap_or(file);
+    // One or more JSON documents (several objects' gcda, possibly
+    // concatenated); pick the one that covers the candidate's file.
+    let docs: Vec<GcovJson> = serde_json::Deserializer::from_str(json).into_iter::<GcovJson>().filter_map(|d| d.ok()).collect();
+    if docs.is_empty() {
+        return None;
+    }
+    let f = docs
+        .iter()
+        .flat_map(|d| d.files.iter())
+        .find(|f| f.file.rsplit('/').next().unwrap_or(&f.file) == base)
+        .or_else(|| if docs.len() == 1 { docs[0].files.first() } else { None })?;
+    let executed: Vec<u32> = f.lines.iter().filter(|l| l.count > 0).map(|l| l.line_number).collect();
+    let file_reached = !executed.is_empty();
+    let mut functions_reached: Vec<String> = f.functions.iter().filter(|g| g.execution_count > 0).map(|g| g.name.clone()).collect();
+    functions_reached.sort();
+    functions_reached.dedup();
+    let in_range = executed.iter().any(|&l| l >= range.0 && l <= range.1);
+    let function_reached = functions_reached.iter().any(|n| n == function) || in_range;
+    let lines_reached: Vec<u32> = landmark_lines.iter().copied().filter(|l| executed.contains(l)).collect();
+    Some(ReachabilitySignals { known: true, file_reached, function_reached, functions_reached, lines_reached, lines_expected: landmark_lines.to_vec() })
+}
+
+/// Lines inside the function body (absolute line numbers) that the
+/// landmark text points at: lines containing an identifier-call from the
+/// landmarks (`memcpy(`, `inflate_fast(`), or a field/identifier the
+/// landmarks name when no call matches. Empty when nothing matches, in
+/// which case line-level reachability is not claimed.
+pub fn landmark_lines(body: &str, body_start_line: u32, landmarks: &str) -> Vec<u32> {
+    let calls: Vec<String> = tokens(landmarks).into_iter().filter(|t| landmarks.contains(&format!("{t}("))).collect();
+    let idents: Vec<String> = tokens(landmarks).into_iter().filter(|t| t.len() >= 4 && !STOP.contains(&t.as_str())).collect();
+    let mut out = Vec::new();
+    for (i, line) in body.lines().enumerate() {
+        let n = body_start_line + i as u32;
+        let hit = calls.iter().any(|c| line.contains(&format!("{c}(")));
+        if hit {
+            out.push(n);
+        }
+    }
+    if out.is_empty() && !idents.is_empty() {
+        for (i, line) in body.lines().enumerate() {
+            let n = body_start_line + i as u32;
+            let hits = idents.iter().filter(|t| contains_ident(line, t)).count();
+            if hits >= 2 || (hits == 1 && idents.len() == 1) {
+                out.push(n);
+            }
+        }
+    }
+    out.truncate(12);
+    out
+}
+
+const STOP: &[&str] = &["after", "before", "then", "else", "branch", "loop", "when", "where", "with", "that", "this", "into", "from", "call", "called", "returns", "return", "which", "while", "inside", "block", "case", "first", "second", "function", "statement", "line", "lines", "check", "without", "being", "value", "values", "size", "length", "bytes", "null", "true", "false", "sizeof"];
+
+fn tokens(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if t.is_empty() || t.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if !out.iter().any(|o| o == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+fn contains_ident(line: &str, ident: &str) -> bool {
+    line.match_indices(ident).any(|(i, _)| {
+        let before = line[..i].chars().next_back().map(|c| c.is_ascii_alphanumeric() || c == '_').unwrap_or(false);
+        let after = line[i + ident.len()..].chars().next().map(|c| c.is_ascii_alphanumeric() || c == '_').unwrap_or(false);
+        !before && !after
+    })
+}
+
+/// Feedback text for the agent (SyzHarness-style diagnostic).
+pub fn diagnose(r: &ReachabilitySignals, file: &str, function: &str) -> String {
+    if !r.known {
+        return "reachability: unknown (no coverage data for this run — the process may have died before flushing counters, or the file is not compiled with --coverage)".into();
+    }
+    if !r.file_reached {
+        return format!("reachability: {file} was NEVER executed. The reproducer does not reach the right code at all: check initialisation, which API/entry you call, and whether this file is linked into what you run.");
+    }
+    if !r.function_reached {
+        let sample: Vec<&str> = r.functions_reached.iter().take(8).map(|s| s.as_str()).collect();
+        return format!("reachability: {file} executed but {function}() was NOT: wrong call, flags, mode or object state. Functions that did run: {}", if sample.is_empty() { "(none recorded)".to_string() } else { sample.join(", ") });
+    }
+    if r.lines_expected.is_empty() {
+        return format!("reachability: {function}() executed (no landmark lines could be located to check further).");
+    }
+    if r.lines_reached.is_empty() {
+        return format!("reachability: {function}() executed but none of the landmark lines ({}) did: the state constraints that lead to the suspect operation are not met — adjust sizes, flags, sequence or contents.", fmt_lines(&r.lines_expected));
+    }
+    format!("reachability: {function}() executed and landmark lines {} ran (of {}); the suspect operation executes but no signal fired — the triggering values/boundary are not yet right.", fmt_lines(&r.lines_reached), fmt_lines(&r.lines_expected))
+}
+
+fn fmt_lines(v: &[u32]) -> String {
+    v.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(",")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const JSON: &str = r#"{"format_version":"2","gcc_version":"13.2.0","files":[{"file":"src/inflate.c","functions":[{"name":"inflate","start_line":600,"end_line":1300,"execution_count":1},{"name":"inflateReset","execution_count":0}],"lines":[{"line_number":601,"count":1},{"line_number":650,"count":3},{"line_number":700,"count":0}]}]}"#;
+
+    #[test]
+    fn reachability_levels_are_derived_from_counts() {
+        let r = reachability(JSON, "src/inflate.c", "inflate", (600, 1300), &[650, 700]).unwrap();
+        assert!(r.known && r.file_reached && r.function_reached);
+        assert_eq!(r.functions_reached, vec!["inflate"]);
+        assert_eq!(r.lines_reached, vec![650]);
+        assert_eq!(r.lines_expected, vec![650, 700]);
+        let r = reachability(JSON, "inflate.c", "inflateReset", (1400, 1450), &[]).unwrap();
+        assert!(r.file_reached && !r.function_reached);
+        assert!(reachability("NO_GCDA\n", "a.c", "f", (1, 2), &[]).is_none());
+        assert!(reachability("", "a.c", "f", (1, 2), &[]).is_none());
+        assert!(reachability("garbage", "a.c", "f", (1, 2), &[]).is_none());
+        // Several documents, one per object; the right file is picked.
+        let other = r#"{"files":[{"file":"src/other.c","functions":[],"lines":[{"line_number":1,"count":1}]}]}"#;
+        let r = reachability(&format!("{other}\n{JSON}\n"), "src/inflate.c", "inflate", (600, 1300), &[650]).unwrap();
+        assert_eq!(r.lines_reached, vec![650]);
+        let r = reachability(&format!("{other}{JSON}"), "src/inflate.c", "inflate", (600, 1300), &[650]).unwrap();
+        assert_eq!(r.lines_reached, vec![650], "concatenated documents");
+        assert!(reachability(&format!("{other}\n{other}\n"), "src/inflate.c", "inflate", (600, 1300), &[]).is_none(), "ambiguous: no doc for the file");
+    }
+
+    #[test]
+    fn landmarks_map_to_body_lines_by_calls_then_identifiers() {
+        let body = "int f(char *p, size_t n) {\n    if (n > 4)\n        memcpy(p, src, n);\n    state->head->extra_len = len;\n    return 0;\n}";
+        assert_eq!(landmark_lines(body, 10, "in the if branch after the size check, the memcpy() into p"), vec![12]);
+        assert_eq!(landmark_lines(body, 10, "the write to state->head->extra_len after the length computation"), vec![13]);
+        assert!(landmark_lines(body, 10, "something unrelated entirely").is_empty());
+    }
+
+    #[test]
+    fn diagnostics_name_the_missing_level() {
+        let unknown = ReachabilitySignals::default();
+        assert!(diagnose(&unknown, "a.c", "f").contains("unknown"));
+        let r = ReachabilitySignals { known: true, ..Default::default() };
+        assert!(diagnose(&r, "a.c", "f").contains("NEVER executed"));
+        let r = ReachabilitySignals { known: true, file_reached: true, functions_reached: vec!["g".into()], ..Default::default() };
+        assert!(diagnose(&r, "a.c", "f").contains("f() was NOT"));
+        let r = ReachabilitySignals { known: true, file_reached: true, function_reached: true, lines_expected: vec![5], ..Default::default() };
+        assert!(diagnose(&r, "a.c", "f").contains("none of the landmark lines"));
+        let r = ReachabilitySignals { known: true, file_reached: true, function_reached: true, lines_expected: vec![5], lines_reached: vec![5], ..Default::default() };
+        assert!(diagnose(&r, "a.c", "f").contains("no signal fired"));
+        assert!(dump_command("src/inflate.c").contains("-newer") && dump_command("x").contains(DUMP_PATH) && reset_command().contains("touch"));
+    }
+}

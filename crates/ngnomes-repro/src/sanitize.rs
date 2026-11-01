@@ -1,0 +1,472 @@
+//! Lazily validated sanitizer + coverage build variants (design review #13).
+//!
+//! From the Layer 1 snapshot image: run the profile's `sanitized` variant
+//! (or derive one from the plain build), with `--coverage` added, then check
+//! by *evidence* that objects carry sanitizer symbols and coverage notes
+//! exist. On failure a short repair agent (same tools as Layer 1: `run`,
+//! `validate_variant`, `submit_variant`) fixes the commands; `submit` is
+//! only accepted after an identical validated proposal. The result is
+//! committed as `ngnomes/<name>-<variant>:<hash>` and recorded on the
+//! profile so later scans reuse it.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use ngnomes_agent::{AgentConfig, AgentLoop, AgentOutcome, Tool, ToolResult};
+use ngnomes_core::config::Tier;
+use ngnomes_core::domain::{BuildProfile, BuildVariant, CweFamily};
+use ngnomes_core::error::Result;
+use ngnomes_llm::ToolSpec;
+use ngnomes_orchestrator::LayerContext;
+use ngnomes_sandbox::{ExecOptions, Sandbox, SandboxSpec, EVIDENCE_PREFIX};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::ledger::LedgeredLlm;
+
+/// Which sanitizer variant a cluster needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Variant {
+    /// ASan + UBSan (+ LSan): spatial, temporal, pointer, integer, arithmetic, resource.
+    AddressUndefined,
+    /// TSan: concurrency. Cannot be linked together with ASan.
+    Thread,
+}
+
+impl Variant {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Variant::AddressUndefined => "address+undefined",
+            Variant::Thread => "thread",
+        }
+    }
+    pub fn for_family(family: CweFamily) -> Variant {
+        match family {
+            CweFamily::Concurrency => Variant::Thread,
+            _ => Variant::AddressUndefined,
+        }
+    }
+    /// Compiler and linker flags.
+    pub fn flags(&self, coverage: bool) -> String {
+        let san = match self {
+            Variant::AddressUndefined => "-fsanitize=address,undefined -fno-sanitize-recover=undefined",
+            Variant::Thread => "-fsanitize=thread",
+        };
+        let mut s = format!("{san} -fno-omit-frame-pointer -g -O1");
+        if coverage {
+            s.push_str(" --coverage");
+        }
+        s
+    }
+    /// Symbols whose presence proves the instrumentation is in.
+    pub fn symbol_pattern(&self) -> &'static str {
+        match self {
+            Variant::AddressUndefined => "__asan_init|__asan_report|__ubsan_handle|__asan_option",
+            Variant::Thread => "__tsan_init|__tsan_read|__tsan_write|__tsan_func",
+        }
+    }
+    /// Run-time options for reproducer executions.
+    pub fn runtime_env(&self) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        match self {
+            Variant::AddressUndefined => {
+                env.insert("ASAN_OPTIONS".into(), "detect_leaks=1:abort_on_error=0:handle_abort=1:symbolize=1:allocator_may_return_null=1:detect_stack_use_after_return=1:print_stacktrace=1".into());
+                env.insert("UBSAN_OPTIONS".into(), "print_stacktrace=1:halt_on_error=1:symbolize=1".into());
+                env.insert("LSAN_OPTIONS".into(), "exitcode=23".into());
+            }
+            Variant::Thread => {
+                env.insert("TSAN_OPTIONS".into(), "halt_on_error=1:symbolize=1:second_deadlock_stack=1".into());
+            }
+        }
+        env
+    }
+}
+
+/// The commands a variant build runs.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
+pub struct Plan {
+    pub configure: Vec<String>,
+    pub build: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+/// Derive the variant's commands from the profile: the declared sanitized
+/// variant when it exists (ASan/UBSan only), otherwise the plain build with
+/// the flags in `CFLAGS`/`CXXFLAGS`/`LDFLAGS`. Flags are also injected into
+/// explicit `-DCMAKE_C_FLAGS=` arguments, which CMake would otherwise let
+/// shadow the environment.
+pub fn plan(profile: &BuildProfile, variant: Variant, coverage: bool) -> Plan {
+    let base: &BuildVariant = match (variant, &profile.sanitized) {
+        (Variant::AddressUndefined, Some(s)) if !s.build.is_empty() || !s.configure.is_empty() => s,
+        _ => &profile.plain,
+    };
+    let flags = variant.flags(coverage);
+    let mut env = profile.plain.env.clone();
+    env.extend(base.env.clone());
+    for key in ["CFLAGS", "CXXFLAGS", "LDFLAGS"] {
+        let cur = env.get(key).cloned().unwrap_or_default();
+        let merged = merge_flags(&cur, &flags);
+        env.insert(key.into(), merged);
+    }
+    let configure = base.configure.iter().map(|c| inject_cmake_flags(c, &flags)).collect();
+    Plan { configure, build: base.build.clone(), env }
+}
+
+/// Add each flag of `add` that `existing` lacks.
+fn merge_flags(existing: &str, add: &str) -> String {
+    let mut out = existing.trim().to_string();
+    for f in add.split_whitespace() {
+        if !out.split_whitespace().any(|e| e == f) {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(f);
+        }
+    }
+    out
+}
+
+/// Append `flags` inside `-DCMAKE_C_FLAGS=…` / `-DCMAKE_CXX_FLAGS=…` /
+/// `-DCMAKE_EXE_LINKER_FLAGS=…` arguments (quoted or bare).
+pub fn inject_cmake_flags(cmd: &str, flags: &str) -> String {
+    let mut out = cmd.to_string();
+    for key in ["-DCMAKE_C_FLAGS=", "-DCMAKE_CXX_FLAGS=", "-DCMAKE_C_FLAGS:STRING=", "-DCMAKE_CXX_FLAGS:STRING="] {
+        let mut from = 0;
+        while let Some(i) = out[from..].find(key) {
+            let start = from + i + key.len();
+            let rest = &out[start..];
+            let (value_end, quoted) = match rest.chars().next() {
+                Some(q @ ('"' | '\'')) => (rest[1..].find(q).map(|e| start + 1 + e).unwrap_or(out.len()), true),
+                _ => (rest.find(' ').map(|e| start + e).unwrap_or(out.len()), false),
+            };
+            let value = if quoted { &out[start + 1..value_end] } else { &out[start..value_end] };
+            let merged = merge_flags(value, flags);
+            let replacement = if quoted { merged } else if merged.contains(' ') { format!("\"{merged}\"") } else { merged };
+            let (vs, ve) = if quoted { (start + 1, value_end) } else { (start, value_end) };
+            out.replace_range(vs..ve, &replacement);
+            from = vs + replacement.len();
+        }
+    }
+    out
+}
+
+/// What the variant build produced, collected by code.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VariantEvidence {
+    pub objects: u32,
+    pub sanitizer_symbols: u32,
+    pub gcno_files: u32,
+    pub gcov_available: bool,
+}
+
+impl VariantEvidence {
+    pub fn instrumented(&self) -> bool {
+        self.sanitizer_symbols > 0
+    }
+    pub fn coverage(&self) -> bool {
+        self.gcno_files > 0 && self.gcov_available
+    }
+}
+
+const MARKER: &str = "/tmp/.ngnomes-variant-marker";
+
+fn evidence_command(variant: Variant) -> String {
+    format!(
+        "{EVIDENCE_PREFIX} o=$(find . -path ./.git -prune -o -type f -newer {MARKER} \\( -name '*.o' -o -name '*.a' -o -name '*.so' -o -name '*.so.*' -o -name '*.lo' \\) -print 2>/dev/null | head -5000 | wc -l); echo OBJECTS=$o; \
+         n=$(find . -path ./.git -prune -o -type f -newer {MARKER} \\( -name '*.o' -o -name '*.so' -o -name '*.so.*' -o -perm -u+x \\) -print 2>/dev/null | grep -v '\\.sh$' | head -300 | xargs -r nm -A 2>/dev/null | grep -c -E '{}'); echo SAN=$n; \
+         g=$(find . -path ./.git -prune -o -type f -newer {MARKER} -name '*.gcno' -print 2>/dev/null | head -5000 | wc -l); echo GCNO=$g; \
+         if command -v gcov >/dev/null 2>&1 || command -v llvm-cov >/dev/null 2>&1; then echo GCOV=yes; else echo GCOV=no; fi",
+        variant.symbol_pattern()
+    )
+}
+
+pub fn parse_evidence(stdout: &str) -> VariantEvidence {
+    let mut ev = VariantEvidence::default();
+    for l in stdout.lines() {
+        let l = l.trim();
+        if let Some(v) = l.strip_prefix("OBJECTS=") {
+            ev.objects = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = l.strip_prefix("SAN=") {
+            ev.sanitizer_symbols = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = l.strip_prefix("GCNO=") {
+            ev.gcno_files = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = l.strip_prefix("GCOV=") {
+            ev.gcov_available = v.trim() == "yes";
+        }
+    }
+    ev
+}
+
+/// Run a plan in the sandbox and collect evidence. Sources are touched
+/// first so an in-tree build from the snapshot recompiles everything with
+/// the new flags instead of reusing the plain objects.
+pub async fn execute(sandbox: &dyn Sandbox, plan: &Plan, variant: Variant, timeout_secs: u64) -> Result<(bool, VariantEvidence, String)> {
+    let opts = ExecOptions::timeout(timeout_secs).with_env(plan.env.clone());
+    let prep = format!(
+        "{EVIDENCE_PREFIX} find . -path ./.git -prune -o -type f \\( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' \\) -exec touch {{}} + 2>/dev/null; find . -name '*.gcno' -delete 2>/dev/null; find . -name '*.gcda' -delete 2>/dev/null; touch {MARKER}"
+    );
+    sandbox.exec(&prep, &ExecOptions::timeout(300)).await?;
+    let mut log = String::new();
+    for cmd in plan.configure.iter().chain(plan.build.iter()) {
+        let out = sandbox.exec(cmd, &opts).await?;
+        log.push_str(&out.describe());
+        if !out.success() {
+            return Ok((false, VariantEvidence::default(), log));
+        }
+    }
+    let ev = sandbox.exec(&evidence_command(variant), &ExecOptions::timeout(600)).await?;
+    let evidence = parse_evidence(&ev.stdout);
+    log.push_str(&format!("[evidence] objects={} sanitizer_symbols={} gcno={} gcov={}\n", evidence.objects, evidence.sanitizer_symbols, evidence.gcno_files, evidence.gcov_available));
+    Ok((evidence.instrumented(), evidence, log))
+}
+
+// ---- repair agent -----------------------------------------------------------
+
+#[derive(Default)]
+struct State {
+    validated: Option<Plan>,
+    evidence: VariantEvidence,
+    last_log: String,
+    attempts: u32,
+}
+
+struct Run {
+    sandbox: Arc<dyn Sandbox>,
+    timeout: u64,
+}
+#[async_trait]
+impl Tool for Run {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: "run".into(), description: "Run a shell command in the build container (project work dir): inspect the tree, check compiler/sanitizer availability (`cc -fsanitize=address -x c - </dev/null`), try a step.".into(), parameters: json!({"type":"object","properties":{"command":{"type":"string"},"timeout_secs":{"type":"integer"}},"required":["command"]}) }
+    }
+    async fn call(&self, args: Value) -> Result<ToolResult> {
+        let cmd = args["command"].as_str().unwrap_or("").trim();
+        if cmd.is_empty() {
+            return Ok(ToolResult::error("command must not be empty"));
+        }
+        let secs = args["timeout_secs"].as_u64().unwrap_or(300).clamp(1, self.timeout);
+        Ok(ToolResult::text(self.sandbox.exec(cmd, &ExecOptions::timeout(secs)).await?.describe()))
+    }
+}
+
+struct Validate {
+    sandbox: Arc<dyn Sandbox>,
+    variant: Variant,
+    timeout: u64,
+    state: Arc<Mutex<State>>,
+}
+fn plan_schema() -> Value {
+    json!({"type":"object","properties":{
+        "configure":{"type":"array","items":{"type":"string"}},
+        "build":{"type":"array","items":{"type":"string"}},
+        "env":{"type":"object","description":"CFLAGS/CXXFLAGS/LDFLAGS etc. for every step"}},
+        "required":["build"]})
+}
+#[async_trait]
+impl Tool for Validate {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: "validate_variant".into(), description: "Execute a sanitizer build proposal (configure then build, with env) and check the evidence: objects must contain the sanitizer runtime symbols and, for coverage, .gcno notes must exist. A proposal must validate before it can be submitted.".into(), parameters: plan_schema() }
+    }
+    async fn call(&self, args: Value) -> Result<ToolResult> {
+        let plan: Plan = match serde_json::from_value(args) {
+            Ok(p) => p,
+            Err(e) => return Ok(ToolResult::error(format!("proposal does not match the schema: {e}"))),
+        };
+        let (ok, ev, log) = execute(self.sandbox.as_ref(), &plan, self.variant, self.timeout).await?;
+        let mut st = self.state.lock().unwrap();
+        st.attempts += 1;
+        st.last_log = log.clone();
+        if ok {
+            st.validated = Some(plan);
+            st.evidence = ev.clone();
+            Ok(ToolResult::text(format!("VALIDATED: {} object(s), {} sanitizer symbol reference(s), {} coverage note(s), gcov {}. Submit this exact proposal.\n{}", ev.objects, ev.sanitizer_symbols, ev.gcno_files, if ev.gcov_available { "available" } else { "MISSING" }, ngnomes_agent::truncate(&log, 6000))))
+        } else {
+            Ok(ToolResult::text(format!("NOT VALIDATED ({} object(s), {} sanitizer symbol reference(s)): either a step failed or nothing was compiled with the sanitizer flags.\n{}", ev.objects, ev.sanitizer_symbols, ngnomes_agent::truncate(&log, 12000))))
+        }
+    }
+}
+
+struct Submit {
+    state: Arc<Mutex<State>>,
+}
+#[async_trait]
+impl Tool for Submit {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: "submit_variant".into(), description: "Finish with the validated proposal (must be identical to the last VALIDATED one).".into(), parameters: plan_schema() }
+    }
+    async fn call(&self, args: Value) -> Result<ToolResult> {
+        let plan: Plan = match serde_json::from_value(args.clone()) {
+            Ok(p) => p,
+            Err(e) => return Ok(ToolResult::error(format!("proposal does not match the schema: {e}"))),
+        };
+        let st = self.state.lock().unwrap();
+        match &st.validated {
+            Some(v) if *v == plan => Ok(ToolResult::finish("accepted", args)),
+            Some(_) => Ok(ToolResult::error("this proposal differs from the one that validated; validate it first")),
+            None => Ok(ToolResult::error("no proposal has validated yet; call validate_variant")),
+        }
+    }
+}
+
+const REPAIR_SYSTEM: &str = "You repair a C/C++ build configuration so the project compiles with sanitizer instrumentation and gcov coverage inside a disposable container that already holds a working plain build. \
+Goal: a configure+build proposal whose objects reference the sanitizer runtime (ASan/UBSan or TSan) and carry .gcno coverage notes. Typical fixes: pass the flags through the build system's own variables (CMAKE_C_FLAGS, CFLAGS/LDFLAGS for autotools and make, -Db_sanitize for meson), use a separate build directory, drop -Werror, disable shared libs if the sanitizer runtime cannot be linked into them, make sure the link step gets the same flags. \
+Never install packages (no network). Validate with validate_variant, then submit the identical proposal with submit_variant. Do not claim success without validation.";
+
+/// Ensure the variant image exists for this profile: reuse, else build and
+/// validate (repairing with a short agent if needed), snapshot, record on
+/// the profile. `Ok(None)` means it could not be produced; the note says why.
+pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, variant: Variant) -> Result<(Option<String>, VariantEvidence, String)> {
+    let cfg = &ctx.config.reproduction;
+    if let Some(img) = profile.sanitized_images.get(variant.name()) {
+        if ctx.sandboxes.image_exists(img).await? {
+            return Ok((Some(img.clone()), VariantEvidence { sanitizer_symbols: 1, gcno_files: u32::from(cfg.coverage), gcov_available: cfg.coverage, objects: 0 }, format!("reused {img}")));
+        }
+    }
+    let Some(base) = profile.image.clone() else {
+        return Ok((None, VariantEvidence::default(), "the build profile has no snapshot image (host backend or snapshot disabled); reproduction needs the Docker backend".into()));
+    };
+    let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(base), false, format!("{}-{}", profile.key.name, variant.name().replace('+', "-")));
+    let sandbox = ctx.sandboxes.create(&spec).await?;
+    let first = plan(profile, variant, cfg.coverage);
+    let (mut ok, mut evidence, mut log) = execute(sandbox.as_ref(), &first, variant, cfg.sanitizer_build_timeout_secs).await?;
+    let mut final_plan = first.clone();
+    let mut agent_steps = 0;
+    if !ok {
+        let state: Arc<Mutex<State>> = Arc::default();
+        let tools: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(Run { sandbox: Arc::clone(&sandbox), timeout: cfg.sanitizer_build_timeout_secs }),
+            Arc::new(Validate { sandbox: Arc::clone(&sandbox), variant, timeout: cfg.sanitizer_build_timeout_secs, state: Arc::clone(&state) }),
+            Arc::new(Submit { state: Arc::clone(&state) }),
+        ];
+        let llm: Arc<dyn ngnomes_llm::LlmProvider> = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Main, cfg.max_tokens_per_cluster));
+        let agent = AgentLoop::new(llm, tools, AgentConfig { max_steps: cfg.sanitizer_max_agent_steps, ..AgentConfig::default() }.labelled(format!("repair sanitizer build: {}", variant.name())).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
+        let task = format!(
+            "Project: {} (build system {}). Container holds the validated plain build (snapshot {}).\nVariant wanted: {} with flags `{}`.\nThe derived proposal failed:\nconfigure: {:?}\nbuild: {:?}\nenv: {:?}\n\nOutput (tail):\n{}\n\nProfile notes: {}\nFix the proposal and validate it.",
+            profile.key.name,
+            profile.build_system,
+            profile.image.as_deref().unwrap_or("-"),
+            variant.name(),
+            variant.flags(cfg.coverage),
+            first.configure,
+            first.build,
+            first.env,
+            ngnomes_agent::truncate(&log, 8000),
+            profile.notes
+        );
+        match agent.run(REPAIR_SYSTEM, &task).await {
+            Ok(run) => {
+                agent_steps = run.steps;
+                if let AgentOutcome::Finished(v) = run.outcome {
+                    let st = state.lock().unwrap();
+                    if let Ok(p) = serde_json::from_value::<Plan>(v) {
+                        final_plan = p;
+                        evidence = st.evidence.clone();
+                        log = st.last_log.clone();
+                        ok = true;
+                    }
+                }
+            }
+            Err(e) => log.push_str(&format!("\nrepair agent unavailable: {e}")),
+        }
+    }
+    if !ok {
+        let _ = sandbox.destroy().await;
+        return Ok((None, evidence, format!("sanitizer variant `{}` did not validate ({agent_steps} repair step(s)); last output:\n{}", variant.name(), ngnomes_agent::truncate(&log, 4000))));
+    }
+    let tag = image_tag(profile, variant);
+    let image = match sandbox.snapshot(&tag).await {
+        Ok(Some(img)) => img,
+        Ok(None) => {
+            let _ = sandbox.destroy().await;
+            return Ok((None, evidence, "this sandbox backend cannot snapshot; reproduction needs Docker".into()));
+        }
+        Err(e) => {
+            let _ = sandbox.destroy().await;
+            return Err(e);
+        }
+    };
+    let _ = sandbox.destroy().await;
+    profile.sanitized_images.insert(variant.name().into(), image.clone());
+    if variant == Variant::AddressUndefined && profile.sanitized.as_ref().map(|s| s.build.is_empty() && s.configure.is_empty()).unwrap_or(true) {
+        profile.sanitized = Some(BuildVariant { configure: final_plan.configure.clone(), build: final_plan.build.clone(), env: final_plan.env.clone() });
+    }
+    ctx.store.put_build_profile(profile.clone())?;
+    let note = format!("built {} ({} sanitizer symbol reference(s), {} coverage note(s){})", tag, evidence.sanitizer_symbols, evidence.gcno_files, if agent_steps > 0 { format!(", repaired in {agent_steps} step(s)") } else { String::new() });
+    Ok((Some(image), evidence, note))
+}
+
+pub fn image_tag(profile: &BuildProfile, variant: Variant) -> String {
+    let base = ngnomes_build::layer::image_tag(&profile.key);
+    let (name, hash) = base.rsplit_once(':').unwrap_or((&base, "latest"));
+    format!("{name}-{}:{hash}", variant.name().replace('+', "-"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ngnomes_core::domain::ProjectKey;
+
+    fn profile() -> BuildProfile {
+        let mut p = BuildProfile::empty(ProjectKey { name: "zlib".into(), content_hash: "abcdef0123456789abcdef".into() });
+        p.plain.configure = vec!["./configure".into()];
+        p.plain.build = vec!["make -j4".into()];
+        p.plain.env.insert("CFLAGS".into(), "-O0".into());
+        p
+    }
+
+    #[test]
+    fn plan_derives_from_plain_when_no_sanitized_variant() {
+        let pl = plan(&profile(), Variant::AddressUndefined, true);
+        assert_eq!(pl.configure, vec!["./configure"]);
+        assert_eq!(pl.env["CFLAGS"], "-O0 -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1 --coverage");
+        assert!(pl.env["LDFLAGS"].contains("--coverage") && pl.env["LDFLAGS"].contains("-fsanitize=address"));
+        let t = plan(&profile(), Variant::Thread, false);
+        assert!(t.env["CFLAGS"].contains("-fsanitize=thread") && !t.env["CFLAGS"].contains("coverage"));
+    }
+
+    #[test]
+    fn plan_uses_declared_sanitized_variant_and_injects_cmake_flags() {
+        let mut p = profile();
+        p.sanitized = Some(BuildVariant { configure: vec!["cmake -S . -B asan -DCMAKE_C_FLAGS=\"-fsanitize=address -g\" -DBUILD_SHARED_LIBS=OFF".into()], build: vec!["cmake --build asan".into()], env: BTreeMap::new() });
+        let pl = plan(&p, Variant::AddressUndefined, true);
+        assert_eq!(pl.build, vec!["cmake --build asan"]);
+        assert_eq!(pl.configure[0], "cmake -S . -B asan -DCMAKE_C_FLAGS=\"-fsanitize=address -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -O1 --coverage\" -DBUILD_SHARED_LIBS=OFF");
+        assert!(pl.env["CFLAGS"].contains("--coverage"));
+        // TSan never uses the ASan variant.
+        let t = plan(&p, Variant::Thread, true);
+        assert_eq!(t.configure, vec!["./configure"]);
+        assert_eq!(inject_cmake_flags("cmake -B b -DCMAKE_C_FLAGS=-O2 -DX=1", "--coverage"), "cmake -B b -DCMAKE_C_FLAGS=\"-O2 --coverage\" -DX=1");
+        assert_eq!(inject_cmake_flags("cmake -B b", "--coverage"), "cmake -B b");
+    }
+
+    #[test]
+    fn evidence_parses_and_decides() {
+        let ev = parse_evidence("OBJECTS=12\nSAN=40\nGCNO=12\nGCOV=yes\n");
+        assert!(ev.instrumented() && ev.coverage());
+        assert_eq!(ev, VariantEvidence { objects: 12, sanitizer_symbols: 40, gcno_files: 12, gcov_available: true });
+        let ev = parse_evidence("OBJECTS=12\nSAN=0\nGCNO=12\nGCOV=no\n");
+        assert!(!ev.instrumented() && !ev.coverage());
+        assert!(evidence_command(Variant::Thread).contains("__tsan_init"));
+        assert_eq!(image_tag(&profile(), Variant::AddressUndefined), "ngnomes/zlib-address-undefined:abcdef012345");
+    }
+
+    #[tokio::test]
+    async fn execute_touches_sources_runs_steps_and_collects_evidence() {
+        let sb = ngnomes_sandbox::ScriptedSandbox::new();
+        sb.on_stdout("nm -A", "OBJECTS=3\nSAN=9\nGCNO=3\nGCOV=yes\n");
+        let pl = plan(&profile(), Variant::AddressUndefined, true);
+        let (ok, ev, log) = execute(&sb, &pl, Variant::AddressUndefined, 60).await.unwrap();
+        assert!(ok, "{log}");
+        assert_eq!(ev.sanitizer_symbols, 9);
+        let cmds = sb.commands();
+        assert!(cmds[0].contains("touch") && cmds[0].contains("*.gcno"));
+        assert_eq!(cmds[1], "./configure");
+        assert_eq!(cmds[2], "make -j4");
+        let sb2 = ngnomes_sandbox::ScriptedSandbox::new();
+        sb2.on("make", 2, "cc: error: unrecognized option --coverage");
+        let (ok, _, log) = execute(&sb2, &pl, Variant::AddressUndefined, 60).await.unwrap();
+        assert!(!ok && log.contains("unrecognized option"));
+    }
+}

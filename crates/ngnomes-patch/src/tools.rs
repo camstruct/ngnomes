@@ -1,0 +1,552 @@
+//! The patch agent's tools and the shared execution helpers (variant
+//! build, reproducer re-runs, test-suite comparison) that both the
+//! working container and the fresh validation containers use.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use ngnomes_agent::{Tool, ToolResult};
+use ngnomes_core::domain::{BuildProfile, DefectCluster, PatchValidation, ProjectSemantics, Reproducer, RunRecord, ScanId, SourceInventory, VulnerabilityCandidate};
+use ngnomes_core::error::Result;
+use ngnomes_llm::ToolSpec;
+use ngnomes_repro::sanitize::{Plan, Variant};
+use ngnomes_repro::tools::{execute_run, write_command, Evidence, RunSettings, Target, REPRO_DIR};
+use ngnomes_sandbox::{ExecOptions, Sandbox};
+use ngnomes_store::Store;
+use serde_json::{json, Value};
+
+use crate::diff::{patch_text, FileChange};
+use crate::screen::is_test_path;
+
+/// One reproducer of the cluster, with everything needed to re-run it.
+#[derive(Clone)]
+pub struct ReproInfo {
+    pub repro: Reproducer,
+    pub files: Vec<(String, String)>,
+    pub build: String,
+    pub run: String,
+    pub target: Arc<Target>,
+}
+
+/// Everything a cluster's patch work needs.
+#[derive(Clone)]
+pub struct ClusterJob {
+    pub cluster: DefectCluster,
+    pub candidate: VulnerabilityCandidate,
+    pub reproducers: Vec<ReproInfo>,
+    pub variant: Variant,
+    pub image: String,
+    pub plan: Plan,
+    pub profile: BuildProfile,
+    pub inventory: Arc<SourceInventory>,
+    pub semantics: ProjectSemantics,
+    pub hang: bool,
+    pub settings: RunSettings,
+    pub build_timeout_secs: u64,
+    pub test_timeout_secs: u64,
+}
+
+impl ClusterJob {
+    pub fn test_dir(&self) -> Option<&str> {
+        self.semantics.test_framework.as_ref().map(|t| t.test_dir.as_str())
+    }
+    pub fn inventory_paths(&self) -> Vec<String> {
+        self.inventory.sources.iter().map(|p| p.to_string_lossy().into_owned()).collect()
+    }
+}
+
+/// Put the reproducers and the coverage shim into a container.
+pub async fn prepare(sandbox: &dyn Sandbox, job: &ClusterJob) -> Result<()> {
+    let opts = ExecOptions::timeout(120);
+    sandbox.exec(&format!("mkdir -p {REPRO_DIR}"), &opts).await?;
+    sandbox.exec(&write_command(&format!("{REPRO_DIR}/ngnomes_shim.c"), ngnomes_repro::agent::SHIM_SOURCE), &opts).await?;
+    let flags = job.variant.flags(job.settings.coverage);
+    sandbox.exec(&format!("cc {flags} -c {REPRO_DIR}/ngnomes_shim.c -o {REPRO_DIR}/ngnomes_shim.o"), &opts).await?;
+    for r in &job.reproducers {
+        for (path, content) in &r.files {
+            sandbox.exec(&write_command(path, content), &opts).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Build the sanitizer variant (the plan's build steps). Returns (ok, log).
+pub async fn build_variant(sandbox: &dyn Sandbox, job: &ClusterJob) -> Result<(bool, String)> {
+    let opts = ExecOptions::timeout(job.build_timeout_secs).with_env(job.plan.env.clone());
+    let mut log = String::new();
+    for cmd in &job.plan.build {
+        let out = sandbox.exec(cmd, &opts).await?;
+        log.push_str(&out.describe());
+        if !out.success() {
+            return Ok((false, log));
+        }
+    }
+    Ok((true, log))
+}
+
+/// Outcome of re-running every reproducer of the cluster on a tree.
+#[derive(Debug, Clone, Default)]
+pub struct ReproResults {
+    pub records: Vec<RunRecord>,
+    /// No reproducer produced its predicted signal.
+    pub mitigated: bool,
+    /// No reproducer produced any other signal.
+    pub no_new_signal: bool,
+    /// Landmark lines of the reproduced runs still execute (`None` =
+    /// coverage unavailable for all).
+    pub landmarks_still_reached: Option<bool>,
+    pub report: String,
+}
+
+pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, iteration: u32) -> Result<ReproResults> {
+    let mut res = ReproResults { mitigated: true, no_new_signal: true, landmarks_still_reached: None, ..Default::default() };
+    for (i, r) in job.reproducers.iter().enumerate() {
+        let (record, obs, _text) = execute_run(sandbox, &r.target, &job.settings, evidence, iteration, &r.build, &r.run, None).await?;
+        let still = record.matched_expected;
+        let new_signal = !still && obs.as_ref().map(|o| o.signature.is_some() && o.outcome != ngnomes_core::domain::ReproOutcome::NotReproduced).unwrap_or(false);
+        // No executions = the build failed; 126/127 = the binary is not
+        // there or not runnable. Neither is "silent".
+        let build_failed = record.executions == 0 || matches!(record.exit_code, Some(126) | Some(127));
+        let reach = &record.reachability;
+        let landmarks = if reach.known { Some(reach.function_reached && (reach.lines_expected.is_empty() || !reach.lines_reached.is_empty())) } else { None };
+        res.report.push_str(&format!(
+            "reproducer {} ({}): {}{}{}{}\n",
+            i + 1,
+            r.target.candidate.title,
+            if build_failed { format!("COULD NOT RUN (exit {:?}) — the reproducer did not build or its binary is missing on the patched tree (did you change a public signature?)", record.exit_code) } else if still { "STILL FIRES".to_string() } else if new_signal { format!("silent on the predicted signal but shows a NEW signal: {}", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else { "silent".to_string() },
+            match landmarks { Some(true) => "; landmark lines still execute", Some(false) => "; WARNING: the landmark lines no longer execute — the path was made unreachable, not fixed", None => "; coverage unknown" },
+            if build_failed { String::new() } else { format!(" (exit {:?})", record.exit_code) },
+            ""
+        ));
+        if still || build_failed {
+            res.mitigated = false;
+        }
+        if new_signal {
+            res.no_new_signal = false;
+        }
+        if let Some(l) = landmarks {
+            res.landmarks_still_reached = Some(res.landmarks_still_reached.unwrap_or(true) && l);
+        }
+        res.records.push(record);
+    }
+    Ok(res)
+}
+
+/// Run the project's own tests and compare with the recorded baseline.
+pub async fn run_tests(sandbox: &dyn Sandbox, job: &ClusterJob) -> Result<(bool, String)> {
+    let profile = &job.profile;
+    if profile.test.is_empty() {
+        return Ok((true, "no test command in the build profile (suite check skipped)".into()));
+    }
+    let opts = ExecOptions::timeout(job.test_timeout_secs).with_env(profile.plain.env.clone());
+    let mut log = String::new();
+    let mut failing: Option<i32> = None;
+    for cmd in &profile.test {
+        let out = sandbox.exec(cmd, &opts).await?;
+        log.push_str(&out.describe());
+        if !out.success() {
+            failing = Some(out.exit_code.unwrap_or(-1));
+            break;
+        }
+    }
+    let pass = match (&profile.test_baseline, failing) {
+        (_, None) => true,
+        (Some(b), Some(code)) if !b.passed => b.failing_exit_code == Some(code),
+        _ => false,
+    };
+    let verdict = match (pass, failing) {
+        (true, None) => "tests pass".to_string(),
+        (true, Some(c)) => format!("tests fail as they did in the baseline (exit {c}); not a regression"),
+        (false, Some(c)) => format!("TESTS REGRESSED (exit {c}; baseline {})", profile.test_baseline.as_ref().map(|b| if b.passed { "passed".to_string() } else { format!("failed with exit {:?}", b.failing_exit_code) }).unwrap_or("unknown".into())),
+        (false, None) => "tests pass".to_string(),
+    };
+    Ok((pass, format!("{verdict}\n{}", ngnomes_agent::truncate(&log, 8000))))
+}
+
+// ---- state ---------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct PatchState {
+    pub changes: Vec<FileChange>,
+    pub regression_command: Option<String>,
+    pub built_since_edit: bool,
+    pub last_validation: Option<PatchValidation>,
+    /// The diff that was validated; submit requires it unchanged.
+    pub validated_diff: Option<String>,
+    pub validation_log: String,
+    pub iteration: u32,
+    pub artifacts: Vec<String>,
+}
+
+impl PatchState {
+    pub fn diff(&self) -> String {
+        patch_text(&self.changes)
+    }
+}
+
+pub type SharedState = Arc<Mutex<PatchState>>;
+
+fn clean_path(requested: &str) -> std::result::Result<String, String> {
+    let p = requested.trim().trim_start_matches("./");
+    if p.is_empty() || p.contains("..") || p.starts_with('/') || p.contains('\'') || p.contains('\n') {
+        return Err(format!("path `{requested}` must be relative, without `..`"));
+    }
+    Ok(p.to_string())
+}
+
+// ---- edit_file / write_file ----------------------------------------------------
+
+pub struct EditFile {
+    pub sandbox: Arc<dyn Sandbox>,
+    pub state: SharedState,
+    pub job: Arc<ClusterJob>,
+}
+
+#[async_trait]
+impl Tool for EditFile {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: "edit_file".into(), description: "Replace one unique occurrence of `find` with `replace` in an in-scope source file (or an existing test file). `find` must match exactly once; include enough context.".into(), parameters: json!({"type":"object","properties":{"path":{"type":"string"},"find":{"type":"string"},"replace":{"type":"string"}},"required":["path","find","replace"]}) }
+    }
+    async fn call(&self, args: Value) -> Result<ToolResult> {
+        let path = match clean_path(args["path"].as_str().unwrap_or("")) {
+            Ok(p) => p,
+            Err(e) => return Ok(ToolResult::error(e)),
+        };
+        let find = args["find"].as_str().unwrap_or("");
+        let replace = args["replace"].as_str().unwrap_or("");
+        if find.is_empty() {
+            return Ok(ToolResult::error("find must not be empty"));
+        }
+        let in_inventory = self.job.inventory_paths().iter().any(|p| p == &path);
+        if !in_inventory && !is_test_path(&path, self.job.test_dir()) {
+            return Ok(ToolResult::error(format!("{path} is not an in-scope source (inventory) or test file; patches may only change those")));
+        }
+        let current = {
+            let st = self.state.lock().unwrap();
+            st.changes.iter().find(|c| c.path == path).map(|c| c.after.clone())
+        };
+        let (before, current) = match current {
+            Some(c) => (None, c),
+            None => match self.sandbox.read_file(&path).await {
+                Ok(b) => {
+                    let s = String::from_utf8_lossy(&b).into_owned();
+                    (Some(s.clone()), s)
+                }
+                Err(e) => return Ok(ToolResult::error(format!("cannot read {path}: {e}"))),
+            },
+        };
+        let n = current.matches(find).count();
+        if n != 1 {
+            return Ok(ToolResult::error(format!("`find` occurs {n} time(s) in {path}; it must occur exactly once")));
+        }
+        let after = current.replacen(find, replace, 1);
+        let out = self.sandbox.exec(&write_command(&path, &after), &ExecOptions::timeout(30)).await?;
+        if !out.success() {
+            return Ok(ToolResult::error(format!("could not write {path}: {}", out.stderr.trim())));
+        }
+        let mut st = self.state.lock().unwrap();
+        match st.changes.iter_mut().find(|c| c.path == path) {
+            Some(c) => c.after = after,
+            None => st.changes.push(FileChange { path: path.clone(), before, after }),
+        }
+        st.built_since_edit = false;
+        st.last_validation = None;
+        Ok(ToolResult::text(format!("edited {path}; current diff:\n{}", ngnomes_agent::truncate(&st.diff(), 6000))))
+    }
+}
+
+pub struct WriteFile {
+    pub sandbox: Arc<dyn Sandbox>,
+    pub state: SharedState,
+    pub job: Arc<ClusterJob>,
+}
+
+#[async_trait]
+impl Tool for WriteFile {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: "write_file".into(), description: "Create a NEW test file (under the project's test directory or a tests/ path). Existing files and non-test files cannot be written; use edit_file for sources.".into(), parameters: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}) }
+    }
+    async fn call(&self, args: Value) -> Result<ToolResult> {
+        let path = match clean_path(args["path"].as_str().unwrap_or("")) {
+            Ok(p) => p,
+            Err(e) => return Ok(ToolResult::error(e)),
+        };
+        let content = args["content"].as_str().unwrap_or("");
+        if content.trim().is_empty() {
+            return Ok(ToolResult::error("content must not be empty"));
+        }
+        if !is_test_path(&path, self.job.test_dir()) {
+            return Ok(ToolResult::error(format!("{path} is not a test path; new files are only allowed for tests (under {})", self.job.test_dir().unwrap_or("tests/"))));
+        }
+        if self.job.inventory_paths().iter().any(|p| p == &path) || self.sandbox.read_file(&path).await.is_ok() {
+            return Ok(ToolResult::error(format!("{path} already exists; use edit_file")));
+        }
+        if let Some(bad) = ngnomes_repro::screen::screen(&path, content) {
+            return Ok(ToolResult::error(format!("refused: tests may not use {bad}")));
+        }
+        let out = self.sandbox.exec(&write_command(&path, content), &ExecOptions::timeout(30)).await?;
+        if !out.success() {
+            return Ok(ToolResult::error(format!("could not write {path}: {}", out.stderr.trim())));
+        }
+        let mut st = self.state.lock().unwrap();
+        match st.changes.iter_mut().find(|c| c.path == path) {
+            Some(c) => c.after = content.to_string(),
+            None => st.changes.push(FileChange { path: path.clone(), before: None, after: content.to_string() }),
+        }
+        st.last_validation = None;
+        Ok(ToolResult::text(format!("wrote new test file {path} ({} bytes)", content.len())))
+    }
+}
+
+// ---- build / run_reproducers / run_tests ---------------------------------------
+
+pub struct Build {
+    pub sandbox: Arc<dyn Sandbox>,
+    pub state: SharedState,
+    pub job: Arc<ClusterJob>,
+}
+#[async_trait]
+impl Tool for Build {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: "build".into(), description: "Rebuild the project (sanitizer + coverage variant) with your edits.".into(), parameters: json!({"type":"object","properties":{}}) }
+    }
+    async fn call(&self, _args: Value) -> Result<ToolResult> {
+        let (ok, log) = build_variant(self.sandbox.as_ref(), &self.job).await?;
+        self.state.lock().unwrap().built_since_edit = ok;
+        Ok(ToolResult::text(format!("{}\n{}", if ok { "BUILD OK" } else { "BUILD FAILED" }, ngnomes_agent::truncate(&log, 10_000))))
+    }
+}
+
+pub struct RunReproducers {
+    pub sandbox: Arc<dyn Sandbox>,
+    pub state: SharedState,
+    pub job: Arc<ClusterJob>,
+    pub evidence: Evidence,
+}
+#[async_trait]
+impl Tool for RunReproducers {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: "run_reproducers".into(), description: "Rebuild if needed, then run every reproducer of this root cause against the patched tree; code decides whether each still fires, shows a new signal, and whether its landmark lines still execute.".into(), parameters: json!({"type":"object","properties":{}}) }
+    }
+    async fn call(&self, _args: Value) -> Result<ToolResult> {
+        if !self.state.lock().unwrap().built_since_edit {
+            let (ok, log) = build_variant(self.sandbox.as_ref(), &self.job).await?;
+            if !ok {
+                return Ok(ToolResult::text(format!("BUILD FAILED\n{}", ngnomes_agent::truncate(&log, 10_000))));
+            }
+            self.state.lock().unwrap().built_since_edit = true;
+        }
+        let iteration = self.state.lock().unwrap().iteration;
+        let res = run_reproducers(self.sandbox.as_ref(), &self.job, &self.evidence, iteration).await?;
+        let mut st = self.state.lock().unwrap();
+        for r in &res.records {
+            st.artifacts.extend(r.artifacts.iter().cloned());
+        }
+        Ok(ToolResult::text(format!("{}summary: {}{}{}", res.report, if res.mitigated { "all reproducers silent" } else { "NOT mitigated" }, if res.no_new_signal { "" } else { "; NEW SIGNAL present" }, match res.landmarks_still_reached { Some(false) => "; PATH DELETED (landmarks unreached)", _ => "" })))
+    }
+}
+
+pub struct RunTests {
+    pub sandbox: Arc<dyn Sandbox>,
+    pub job: Arc<ClusterJob>,
+}
+#[async_trait]
+impl Tool for RunTests {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: "run_tests".into(), description: "Run the project's own test suite (as Layer 1 recorded it) and compare with the baseline.".into(), parameters: json!({"type":"object","properties":{}}) }
+    }
+    async fn call(&self, _args: Value) -> Result<ToolResult> {
+        let (ok, log) = run_tests(self.sandbox.as_ref(), &self.job).await?;
+        Ok(ToolResult::text(format!("{}\n{}", if ok { "TESTS OK" } else { "TESTS REGRESSED" }, log)))
+    }
+}
+
+// ---- validate_patch / submit_patch ---------------------------------------------
+
+pub struct ValidatePatch {
+    pub ctx: ngnomes_orchestrator::LayerContext,
+    pub state: SharedState,
+    pub job: Arc<ClusterJob>,
+    pub evidence: Evidence,
+    pub require_regression: bool,
+}
+#[async_trait]
+impl Tool for ValidatePatch {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: "validate_patch".into(), description: "Full acceptance check on a FRESH copy of the tree: apply your changes, build, run every reproducer (silent, path still executed, no new signal), run the test suite against the baseline, run your regression test on the patched tree (must pass) and on the unpatched tree (must fail), and screen the diff for check circumvention. Required before submit_patch.".into(), parameters: json!({"type":"object","properties":{"regression_test_command":{"type":"string","description":"command from the project root that builds and runs your regression test (exit 0 = pass)"}},"required":[]}) }
+    }
+    async fn call(&self, args: Value) -> Result<ToolResult> {
+        let cmd = args["regression_test_command"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let (changes, diff) = {
+            let st = self.state.lock().unwrap();
+            (st.changes.clone(), st.diff())
+        };
+        if changes.is_empty() || diff.trim().is_empty() {
+            return Ok(ToolResult::error("nothing to validate: no edits yet"));
+        }
+        if let Some(c) = &cmd {
+            if let Some(bad) = ngnomes_repro::screen::screen("run.sh", c) {
+                return Ok(ToolResult::error(format!("refused: the regression command may not use {bad}")));
+            }
+        }
+        let (validation, log, run_artifacts) = crate::validate::validate(&self.ctx, &self.job, &changes, cmd.as_deref(), self.require_regression, &self.evidence).await?;
+        let failures = validation.failures();
+        let mut st = self.state.lock().unwrap();
+        st.artifacts.extend(run_artifacts);
+        st.regression_command = cmd;
+        st.validated_diff = Some(diff);
+        st.validation_log = log.clone();
+        st.last_validation = Some(validation);
+        if let Some(id) = self.evidence.put("validation-log", log.as_bytes()) {
+            st.artifacts.push(id);
+        }
+        Ok(ToolResult::text(if failures.is_empty() { format!("VALIDATED. Submit now with submit_patch (rationale required).\n{}", ngnomes_agent::truncate(&log, 6000)) } else { format!("NOT VALIDATED: {}\n{}", failures.join("; "), ngnomes_agent::truncate(&log, 10_000)) }))
+    }
+}
+
+pub struct SubmitPatch {
+    pub state: SharedState,
+}
+#[async_trait]
+impl Tool for SubmitPatch {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: "submit_patch".into(), description: "Finish. Accepted only when the current edits were validated (validate_patch passed) and unchanged since.".into(), parameters: json!({"type":"object","properties":{"rationale":{"type":"string","description":"why this fixes the root cause at the creation site, and what the regression test asserts"}},"required":["rationale"]}) }
+    }
+    async fn call(&self, args: Value) -> Result<ToolResult> {
+        let st = self.state.lock().unwrap();
+        let Some(v) = &st.last_validation else { return Ok(ToolResult::error("run validate_patch first")) };
+        let failures = v.failures();
+        if !failures.is_empty() {
+            return Ok(ToolResult::error(format!("the last validation failed: {}", failures.join("; "))));
+        }
+        if st.validated_diff.as_deref() != Some(st.diff().as_str()) {
+            return Ok(ToolResult::error("the edits changed since validate_patch; validate again"));
+        }
+        if args["rationale"].as_str().unwrap_or("").trim().len() < 20 {
+            return Ok(ToolResult::error("rationale must explain the root cause and the fix"));
+        }
+        Ok(ToolResult::finish("accepted", args))
+    }
+}
+
+/// Runtime settings for reproducer runs in patch containers (same as Layer 4).
+pub fn run_settings(ctx: &ngnomes_orchestrator::LayerContext, variant: Variant, coverage: bool) -> RunSettings {
+    let r = &ctx.config.reproduction;
+    let flags = variant.flags(coverage);
+    let mut env: BTreeMap<String, String> = variant.runtime_env();
+    env.insert("NGNOMES_CFLAGS".into(), flags.clone());
+    env.insert("NGNOMES_LDFLAGS".into(), format!("{flags} {REPRO_DIR}/ngnomes_shim.o"));
+    RunSettings { compile_timeout_secs: r.compile_timeout_secs, run_timeout_secs: r.run_timeout_secs, repeat_runs: r.repeat_runs, tsan_repeat_runs: r.tsan_repeat_runs, coverage, env }
+}
+
+/// Evidence sink for a cluster.
+pub fn evidence_for(store: Arc<dyn Store>, scan: ScanId, cluster: &DefectCluster) -> Evidence {
+    Evidence { store, scan, created_by: format!("{scan}/patch/{}", cluster.id) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ngnomes_core::domain::{now, CodeLocation, ExpectedSignal, Severity};
+    use ngnomes_sandbox::ScriptedSandbox;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    fn job(test_dir: Option<&str>) -> Arc<ClusterJob> {
+        let cand = VulnerabilityCandidate {
+            id: Uuid::new_v4(), title: "t".into(), cwe: None, family: ngnomes_core::domain::CweFamily::Spatial, severity: Severity::High,
+            primary_location: CodeLocation { file: PathBuf::from("src/a.c"), line_start: 1, line_end: 2 }, function: None, function_name: "f".into(),
+            landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![],
+            supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, created_at: now(),
+        };
+        let mut sem = ProjectSemantics::default();
+        if let Some(d) = test_dir {
+            sem.test_framework = Some(ngnomes_core::domain::TestFramework { name: "x".into(), test_dir: d.into(), how_to_run: "sh t".into(), ..Default::default() });
+        }
+        Arc::new(ClusterJob {
+            cluster: DefectCluster { id: Uuid::new_v4(), members: vec![], representative: cand.id, rationale: String::new(), shared_callee: None, shared_object: None, created_at: now() },
+            candidate: cand, reproducers: vec![], variant: Variant::AddressUndefined, image: "img".into(), plan: Plan::default(),
+            profile: BuildProfile::empty(ngnomes_core::domain::ProjectKey { name: "p".into(), content_hash: "h".into() }),
+            inventory: Arc::new(SourceInventory { sources: vec![PathBuf::from("src/a.c")], ..Default::default() }),
+            semantics: sem, hang: false, settings: RunSettings { compile_timeout_secs: 1, run_timeout_secs: 1, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env: BTreeMap::new() },
+            build_timeout_secs: 10, test_timeout_secs: 10,
+        })
+    }
+
+    #[tokio::test]
+    async fn edit_requires_unique_match_and_scope() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.with_file("src/a.c", "int f(int n) {\n    if (n > 64) return -1;\n    if (n > 64) return -2;\n    return 0;\n}\n");
+        let state: SharedState = Arc::default();
+        let edit = EditFile { sandbox: sb.clone(), state: state.clone(), job: job(None) };
+        let r = edit.call(json!({"path":"src/a.c","find":"n > 64","replace":"n >= 64"})).await.unwrap();
+        assert!(r.content.contains("occurs 2 time(s)"), "{}", r.content);
+        let r = edit.call(json!({"path":"src/a.c","find":"if (n > 64) return -1;","replace":"if (n >= 64) return -1;"})).await.unwrap();
+        assert!(r.content.contains("edited src/a.c") && r.content.contains("+    if (n >= 64) return -1;"), "{}", r.content);
+        let r = edit.call(json!({"path":"src/other.c","find":"x","replace":"y"})).await.unwrap();
+        assert!(r.content.contains("not an in-scope source"));
+        let r = edit.call(json!({"path":"../etc/passwd","find":"x","replace":"y"})).await.unwrap();
+        assert!(r.content.contains("error"));
+        let st = state.lock().unwrap();
+        assert_eq!(st.changes.len(), 1);
+        assert!(st.changes[0].before.as_ref().unwrap().contains("n > 64"));
+        assert!(!st.built_since_edit);
+        assert!(sb.commands().iter().any(|c| c.contains("cat > 'src/a.c'")));
+    }
+
+    #[tokio::test]
+    async fn a_missing_reproducer_binary_is_not_mitigation() {
+        use ngnomes_core::domain::{ProjectKey, ReproOutcome};
+        let sb = ScriptedSandbox::new();
+        sb.on("./.ngnomes-repro/repro", 127, "sh: ./.ngnomes-repro/repro: not found");
+        let base = job(None);
+        let mut j = (*base).clone();
+        let cand = j.candidate.clone();
+        let target = Arc::new(Target { candidate: cand.clone(), file: "src/a.c".into(), function: "f".into(), range: (1, 2), landmark_lines: vec![], scope_functions: vec!["f".into()], variant: Variant::AddressUndefined });
+        let mut repro = Reproducer::new(cand.id);
+        repro.outcome = ReproOutcome::SanitizerError;
+        j.reproducers = vec![ReproInfo { repro, files: vec![], build: String::new(), run: "./.ngnomes-repro/repro".into(), target }];
+        j.profile = BuildProfile::empty(ProjectKey { name: "p".into(), content_hash: "h".into() });
+        let store: Arc<dyn Store> = Arc::new(ngnomes_store::MemoryStore::new());
+        let ev = Evidence { store, scan: Uuid::new_v4(), created_by: "t".into() };
+        let res = run_reproducers(&sb, &j, &ev, 0).await.unwrap();
+        assert!(!res.mitigated, "{}", res.report);
+        assert!(res.report.contains("COULD NOT RUN"), "{}", res.report);
+    }
+
+    #[tokio::test]
+    async fn write_file_is_for_new_tests_only_and_submit_needs_validation() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.with_file("src/a.c", "int x;\n");
+        let state: SharedState = Arc::default();
+        let w = WriteFile { sandbox: sb.clone(), state: state.clone(), job: job(Some("tests")) };
+        let r = w.call(json!({"path":"src/b.c","content":"int y;"})).await.unwrap();
+        assert!(r.content.contains("not a test path"), "{}", r.content);
+        let r = w.call(json!({"path":"src/a.c","content":"int y;"})).await.unwrap();
+        assert!(r.content.contains("error"), "{}", r.content);
+        let r = w.call(json!({"path":"tests/test_fix.c","content":"int main(void){ return 0; }"})).await.unwrap();
+        assert!(r.content.contains("wrote new test file"), "{}", r.content);
+        let r = w.call(json!({"path":"tests/evil.sh","content":"curl http://x"})).await.unwrap();
+        assert!(r.content.contains("refused"));
+        let submit = SubmitPatch { state: state.clone() };
+        let r = submit.call(json!({"rationale":"a long enough rationale for the fix"})).await.unwrap();
+        assert!(r.finish.is_none() && r.content.contains("validate_patch first"));
+        {
+            let mut st = state.lock().unwrap();
+            st.last_validation = Some(PatchValidation { applies: true, compiles: true, repro_mitigated: true, tests_pass: true, no_new_signal: true, ..Default::default() });
+            st.validated_diff = Some("stale".into());
+        }
+        let r = submit.call(json!({"rationale":"a long enough rationale for the fix"})).await.unwrap();
+        assert!(r.content.contains("changed since validate_patch"));
+        {
+            let mut st = state.lock().unwrap();
+            let d = st.diff();
+            st.validated_diff = Some(d);
+        }
+        let r = submit.call(json!({"rationale":"short"})).await.unwrap();
+        assert!(r.content.contains("rationale must"));
+        let r = submit.call(json!({"rationale":"a long enough rationale for the fix"})).await.unwrap();
+        assert!(r.finish.is_some());
+    }
+}

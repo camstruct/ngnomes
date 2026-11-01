@@ -1,0 +1,302 @@
+//! # ngnomes-repro — Layer 4, minimal reproduction
+//!
+//! See `docs/design.md`, "Layer 4 design note". In pipeline order:
+//!
+//! 1. **Intake**: confirmed candidates by priority, then plausible.
+//! 2. **Root-cause clustering** (`cluster`): the model proposes, the static
+//!    graph confirms; one reproduction per cluster.
+//! 3. **Sanitizer + coverage variant** (`sanitize`): built lazily from the
+//!    Layer 1 snapshot, validated by evidence, committed as an image.
+//! 4. **Reproduction** (`agent`, `tools`): a fresh network-less container
+//!    per cluster, iterations with growing step caps, prior context kept,
+//!    outcomes parsed by code (`outcome`), hierarchical reachability from
+//!    gcov (`coverage`), reproducer sources screened (`screen`).
+//! 5. **Unexpected signals** are promoted to new candidates (`source =
+//!    reproduction`), with the run that showed them as their reproducer.
+//!
+//! Everything that executes goes through `Sandbox::exec`; nothing here lets
+//! the model assert an outcome.
+
+pub mod agent;
+pub mod cluster;
+pub mod coverage;
+pub mod ledger;
+pub mod outcome;
+pub mod prompts;
+pub mod sanitize;
+pub mod screen;
+pub mod tools;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use ngnomes_core::config::{PipelineConfig, SandboxBackend, Tier};
+use ngnomes_core::domain::{now, CodeLocation, Reproducer, Severity, Verdict, Verification, VulnerabilityCandidate};
+use ngnomes_core::error::{Error, Result};
+use ngnomes_llm::{ChatMessage, ChatRequest};
+use ngnomes_orchestrator::{Layer, LayerContext, LayerReport};
+use uuid::Uuid;
+
+use crate::sanitize::Variant;
+
+pub const NAME: &str = "reproduction";
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ReproductionLayer;
+
+impl ReproductionLayer {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+/// Ask the cheap tier for root-cause clusters; fall back to code-only
+/// grouping when the model is unavailable.
+async fn propose_clusters(ctx: &LayerContext, ordered: &[VulnerabilityCandidate]) -> (cluster::Proposal, Option<String>) {
+    if ordered.len() < 2 {
+        return (cluster::fallback_proposal(ordered), None);
+    }
+    let listing: Vec<String> = ordered
+        .iter()
+        .map(|c| {
+            let path = c.verification.as_ref().map(|v| v.reachability_path.join(" → ")).unwrap_or_default();
+            format!("- id {} | {} | {} in {} | family {} | path: {} | {}", c.id, c.title, c.function_name, c.primary_location.file.display(), c.family.as_str(), path, ngnomes_context::sources::cap(&c.description, 300))
+        })
+        .collect();
+    let req = ChatRequest::new(vec![ChatMessage::system(prompts::CLUSTER_SYSTEM), ChatMessage::user(format!("Candidates:\n{}", listing.join("\n")))]).expect_json();
+    match ctx.complete_tier(Tier::Cheap, req).await {
+        Ok(resp) => match resp.json::<cluster::Proposal>() {
+            Ok(p) => (p, None),
+            Err(_) => (cluster::fallback_proposal(ordered), Some("cluster proposal was not valid JSON; grouped by function".into())),
+        },
+        Err(Error::Provider(m)) => (cluster::fallback_proposal(ordered), Some(m)),
+        Err(e) => (cluster::fallback_proposal(ordered), Some(e.to_string())),
+    }
+}
+
+/// A candidate created from an unexpected signal observed while reproducing
+/// another: execution evidence, confirmed by observation.
+pub fn promote(graph: &ngnomes_discovery::graph::Graph, from: &VulnerabilityCandidate, run: &ngnomes_core::domain::RunRecord, obs: &outcome::Observed) -> Option<VulnerabilityCandidate> {
+    let sig = obs.signature.as_ref()?;
+    // Only signals the *target* raised under a sanitizer are evidence of a
+    // second defect: driver assertions are the model's claims, and leaks
+    // from a driver that never frees are the driver's.
+    if outcome::driver_raised(sig) || sig.tool == "assertion" || sig.tool == "lsan" || sig.tool == "timeout" {
+        return None;
+    }
+    let frame = sig.frames.iter().find(|f| !f.starts_with("? ") && !outcome::is_driver_frame(f))?;
+    let mut parts = frame.splitn(2, ' ');
+    let func_name = parts.next().unwrap_or("?").to_string();
+    let loc = parts.next().unwrap_or("");
+    let (file, line) = loc.rsplit_once(':').map(|(f, l)| (f.to_string(), l.parse::<u32>().unwrap_or(0))).unwrap_or((loc.to_string(), 0));
+    let f = graph.find(&func_name);
+    let family = outcome::family_for(sig);
+    Some(VulnerabilityCandidate {
+        id: Uuid::new_v4(),
+        title: format!("{} {} observed in {} while reproducing \"{}\"", sig.tool, sig.kind, func_name, from.title),
+        cwe: None,
+        family,
+        severity: if sig.tool == "lsan" { Severity::Low } else { Severity::Medium },
+        primary_location: f.map(|f| CodeLocation { file: f.file.clone(), line_start: line.max(f.line_start), line_end: line.max(f.line_start) }).unwrap_or(CodeLocation { file: file.into(), line_start: line, line_end: line }),
+        function: f.map(|f| f.id),
+        function_name: func_name,
+        landmarks: format!("frame: {frame}"),
+        description: format!("Observed by execution: {}. Frames: {}. Found while reproducing candidate {} ({}); not predicted by Layer 3.", sig.headline, sig.frames.join(" ← "), from.id, from.title),
+        expected_signal: outcome::signal_for(sig, &obs.outcome),
+        trigger_scaffold: format!("build: {}\nrun: {}", run.build_command, run.run_command),
+        trigger_conditions: vec![],
+        supporting_units: vec![],
+        score: 1.0,
+        sources: vec!["reproduction".into()],
+        subsystem: None,
+        verification: Some(Verification { verdict: Some(Verdict::Confirmed), evidence: vec![sig.headline.clone()], reachability_path: vec![], corrected: false, reasoning: "observed during execution of a reproducer (not a static verdict); attacker reachability unassessed".into(), confidence: 0.9, attacker_reachable: false, api_misuse_only: false, model: "execution".into(), agent_steps: 0 }),
+        priority: from.priority / 2,
+        created_at: now(),
+    })
+}
+
+#[async_trait]
+impl Layer for ReproductionLayer {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn budget_secs(&self, cfg: &PipelineConfig) -> u64 {
+        // Per-candidate budget × clusters, bounded; the per-cluster loop
+        // also watches the layer deadline.
+        cfg.budgets.reproduction.saturating_mul(4)
+    }
+
+    async fn run(&self, ctx: &LayerContext) -> Result<LayerReport> {
+        let cfg = ctx.config.reproduction.clone();
+        let all = ctx.store.candidates(ctx.scan)?;
+        // Resume-safe: candidates that already have a reproducer record (or
+        // were promoted by one) are not reproduced again.
+        let done: Vec<Uuid> = ctx.store.reproducers(ctx.scan)?.into_iter().map(|r| r.candidate).collect();
+        let ordered = cluster::intake_excluding(&all, cfg.include_plausible, &done);
+        if ordered.is_empty() {
+            return Ok(LayerReport::new(format!("nothing to reproduce ({} candidate(s), none confirmed{})", all.len(), if cfg.include_plausible { " or plausible" } else { "" })));
+        }
+        if !ctx.config.build.enabled {
+            return Ok(LayerReport::new(format!("skipped: {} candidate(s) to reproduce but Layer 1 was disabled (build.enabled = false); reproduction needs the validated build", ordered.len())));
+        }
+        if ctx.sandboxes.backend() != SandboxBackend::Docker {
+            return Ok(LayerReport::new(format!("skipped: {} candidate(s) to reproduce but reproduction requires the Docker sandbox (network-less containers from the build snapshot); the host backend cannot provide that", ordered.len())));
+        }
+        let inventory = Arc::new(ctx.store.inventory(ctx.scan)?.ok_or_else(|| Error::Other("no source inventory for this scan".into()))?);
+        let fingerprint = ngnomes_build::layer::env_fingerprint(&ctx.config.sandbox);
+        let key = ngnomes_build::project_key(&ctx.scope.root, &inventory, &fingerprint)?;
+        let Some(mut profile) = ctx.store.build_profile(&key)?.filter(|p| p.validated) else {
+            return Ok(LayerReport::new(format!("skipped: {} candidate(s) to reproduce but no validated build profile for this tree", ordered.len())));
+        };
+        let graph = Arc::new(ngnomes_discovery::graph::Graph::load(ctx)?);
+        let sources = Arc::new(ngnomes_context::sources::SourceCache::new(ctx.scope.root.clone()));
+
+        // ---- clustering
+        let closures: HashMap<Uuid, cluster::Closure> = ordered.iter().map(|c| (c.id, cluster::closure(&graph, c))).collect();
+        let (proposal, cluster_note) = propose_clusters(ctx, &ordered).await;
+        let clusters = cluster::confirm(&ordered, &closures, &proposal);
+        let by_id: HashMap<Uuid, &VulnerabilityCandidate> = ordered.iter().map(|c| (c.id, c)).collect();
+        for cl in &clusters {
+            ctx.store.put_cluster(ctx.scan, cl.clone())?;
+            if cl.members.len() > 1 {
+                ctx.finding("cluster", cl.id, format!("{} candidates share a root cause ({})", cl.members.len(), by_id.get(&cl.representative).map(|c| c.function_name.as_str()).unwrap_or("?")));
+            }
+        }
+                let merged = clusters.iter().filter(|c| c.members.len() > 1).count();
+        let mut summary = format!("{} candidate(s) → {} root-cause cluster(s) ({} merged)", ordered.len(), clusters.len(), merged);
+        if let Some(n) = cluster_note {
+            summary.push_str(&format!(" [clustering fallback: {}]", n.lines().next().unwrap_or("")));
+        }
+
+        // ---- sanitizer variants, lazily
+        let todo: Vec<&ngnomes_core::domain::DefectCluster> = clusters.iter().take(cfg.max_clusters.max(1)).collect();
+        let mut images: HashMap<Variant, (String, bool)> = HashMap::new();
+        let mut variant_notes: Vec<String> = Vec::new();
+        for cl in &todo {
+            let rep = by_id[&cl.representative];
+            let v = Variant::for_family(rep.family);
+            if images.contains_key(&v) || variant_notes.iter().any(|n| n.starts_with(v.name())) {
+                continue;
+            }
+            match sanitize::ensure_image(ctx, &mut profile, v).await {
+                Ok((Some(img), ev, note)) => {
+                    variant_notes.push(format!("{}: {}", v.name(), note));
+                    images.insert(v, (img, ev.coverage()));
+                }
+                Ok((None, _, note)) => variant_notes.push(format!("{}: FAILED — {}", v.name(), note.lines().next().unwrap_or(""))),
+                Err(e) => variant_notes.push(format!("{}: error — {e}", v.name())),
+            }
+        }
+        summary.push_str(&format!("; variants: {}", variant_notes.join(" | ")));
+
+        // ---- reproduce, one container per cluster, bounded parallelism
+        let pool = ngnomes_orchestrator::AgentPool::new(ctx.config.pipeline.max_parallel_agents).with_progress(ctx.progress_fn("clusters"));
+        let jobs: Vec<(ngnomes_core::domain::DefectCluster, VulnerabilityCandidate, String, Variant, bool)> = todo
+            .iter()
+            .filter_map(|cl| {
+                let rep = by_id[&cl.representative];
+                let v = Variant::for_family(rep.family);
+                images.get(&v).map(|(img, cov)| ((*cl).clone(), rep.clone(), img.clone(), v, *cov))
+            })
+            .collect();
+        let skipped_no_variant = todo.len() - jobs.len();
+        let n_jobs = jobs.len();
+        let (ctx2, graph2, sources2, inv2) = (ctx.clone(), Arc::clone(&graph), Arc::clone(&sources), Arc::clone(&inventory));
+        let results = pool
+            .run_all(jobs, move |(cl, rep, img, v, cov)| {
+                let (ctx, graph, sources, inv) = (ctx2.clone(), Arc::clone(&graph2), Arc::clone(&sources2), Arc::clone(&inv2));
+                async move {
+                    if ctx.past(0.95) {
+                        return Ok(None);
+                    }
+                    agent::reproduce(&ctx, &graph, &sources, &inv, &cl, &rep, &img, v, cov).await.map(|r| Some((cl, rep, r)))
+                }
+            })
+            .await;
+
+        let (mut reproduced, mut flaky, mut non_viable, mut not_reproduced, mut skipped_time) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut promoted = 0usize;
+        let mut seen_signatures: HashSet<String> = HashSet::new();
+        let mut top: Option<String> = None;
+        let mut tokens = 0u64;
+        for r in results {
+            let Some((cl, rep, res)) = r? else {
+                skipped_time += 1;
+                continue;
+            };
+            tokens += res.tokens;
+            let repro = res.reproducer;
+            if repro.reproduced() {
+                reproduced += 1;
+                if let Some(s) = &repro.signature {
+                    seen_signatures.insert(s.key());
+                }
+                if top.is_none() {
+                    top = Some(format!("{} ({} {})", rep.title, repro.signature.as_ref().map(|s| s.tool.as_str()).unwrap_or("?"), repro.signature.as_ref().map(|s| s.kind.as_str()).unwrap_or("?")));
+                }
+                if repro.flaky {
+                    flaky += 1;
+                }
+            } else if repro.non_viable {
+                non_viable += 1;
+            } else {
+                not_reproduced += 1;
+            }
+            ctx.finding("reproducer", repro.id, format!("{}: {}{}", rep.title, if repro.reproduced() { "reproduced" } else if repro.non_viable { "non-viable" } else { "not reproduced" }, repro.signature.as_ref().map(|s| format!(" ({} {})", s.tool, s.kind)).unwrap_or_default()));
+            ctx.store.put_reproducer(ctx.scan, repro)?;
+            // Unexpected signals → new candidates with their own reproducer record.
+            for (run, obs) in res.unexpected {
+                let Some(sig) = &obs.signature else { continue };
+                if !seen_signatures.insert(sig.key()) {
+                    continue;
+                }
+                if let Some(cand) = promote(&graph, &rep, &run, &obs) {
+                    let mut r2 = Reproducer::new(cand.id);
+                    r2.cluster = Some(cl.id);
+                    r2.outcome = run.outcome.clone();
+                    r2.signature = run.signature.clone();
+                    r2.expected_matched = true;
+                    r2.sanitizer = Variant::for_family(rep.family).name().into();
+                    r2.iterations = run.iteration + 1;
+                    r2.build_and_run = format!("Build: {}\nRun:   {}", run.build_command, run.run_command);
+                    r2.reachability = run.reachability.clone();
+                    r2.artifacts = run.artifacts.clone();
+                    r2.runs = vec![run.clone()];
+                    r2.notes = format!("promoted from an unexpected signal while reproducing {}", rep.id);
+                    ctx.store.put_candidate(ctx.scan, cand)?;
+                    ctx.store.put_reproducer(ctx.scan, r2)?;
+                    promoted += 1;
+                }
+            }
+        }
+        summary.push_str(&format!("; reproduced {reproduced} of {n_jobs} cluster(s)"));
+        if flaky > 0 {
+            summary.push_str(&format!(" ({flaky} flaky)"));
+        }
+        if not_reproduced > 0 {
+            summary.push_str(&format!(", {not_reproduced} not reproduced"));
+        }
+        if non_viable > 0 {
+            summary.push_str(&format!(", {non_viable} non-viable (file never reached)"));
+        }
+        if skipped_time > 0 {
+            summary.push_str(&format!(", {skipped_time} skipped for time"));
+        }
+        if skipped_no_variant > 0 {
+            summary.push_str(&format!(", {skipped_no_variant} skipped (no sanitizer variant)"));
+        }
+        if clusters.len() > todo.len() {
+            summary.push_str(&format!(", {} cluster(s) beyond reproduction.max_clusters", clusters.len() - todo.len()));
+        }
+        if promoted > 0 {
+            summary.push_str(&format!("; {promoted} unexpected signal(s) promoted to candidates"));
+        }
+        if let Some(t) = top {
+            summary.push_str(&format!("; first: {t}"));
+        }
+        summary.push_str(&format!("; agent tokens {}k", tokens / 1000));
+        Ok(LayerReport::new(summary).with_tasks(n_jobs as u32))
+    }
+}

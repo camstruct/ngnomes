@@ -1,0 +1,475 @@
+//! The orchestrated Layer 1.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use ngnomes_core::config::{PipelineConfig, SandboxBackend, SandboxConfig};
+use ngnomes_core::domain::{BuildProfile, ProjectKey, TestBaseline};
+use ngnomes_core::error::{Error, Result};
+use ngnomes_orchestrator::{Layer, LayerContext, LayerReport};
+use ngnomes_sandbox::{ExecOptions, Sandbox, SandboxSpec};
+use serde::Serialize;
+
+use crate::agent::BuildAgent;
+use crate::key::project_key;
+
+pub const NAME: &str = "build";
+/// Shared-lab category where the validated profile is published for peers.
+pub const LAB_CATEGORY: &str = "build-profile";
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BuildLayer;
+
+impl BuildLayer {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[derive(Serialize)]
+struct LabEntry<'a> {
+    reused: bool,
+    profile: &'a BuildProfile,
+}
+
+/// What the profile's validity depends on besides the build files.
+pub fn env_fingerprint(cfg: &SandboxConfig) -> String {
+    match cfg.backend {
+        SandboxBackend::Docker => format!("docker|{}|{:?}", cfg.image, cfg.mount).to_ascii_lowercase(),
+        SandboxBackend::Host => "host".into(),
+    }
+}
+
+/// The most recent validated profile of an earlier version of this project.
+fn previous_profile(ctx: &LayerContext, key: &ProjectKey) -> Result<Option<BuildProfile>> {
+    Ok(ctx
+        .store
+        .build_profiles()?
+        .into_iter()
+        .filter(|p| p.validated && p.key.name == key.name && p.key != *key)
+        .max_by_key(|p| p.created_at))
+}
+
+/// Run the profile's test command once on the unpatched tree.
+async fn test_baseline(sandbox: &dyn Sandbox, profile: &BuildProfile, timeout_secs: u64) -> Result<Option<TestBaseline>> {
+    if profile.test.is_empty() {
+        return Ok(None);
+    }
+    let opts = ExecOptions::timeout(timeout_secs).with_env(profile.plain.env.clone());
+    let mut tail = String::new();
+    let mut duration_ms = 0;
+    let mut failing = None;
+    for cmd in &profile.test {
+        let out = sandbox.exec(cmd, &opts).await?;
+        duration_ms += out.duration_ms;
+        tail.push_str(&out.describe());
+        if !out.success() {
+            failing = Some(out.exit_code.unwrap_or(-1));
+            break;
+        }
+    }
+    let tail = ngnomes_agent::truncate(&tail, 8_000);
+    Ok(Some(TestBaseline { commands: profile.test.clone(), passed: failing.is_none(), failing_exit_code: failing, output_tail: tail, duration_ms }))
+}
+
+/// Start a container from the profile's snapshot image, read its compile
+/// database, and record the host-side export path.
+async fn export_from_image(ctx: &LayerContext, root: &Path, key: &ProjectKey, profile: &mut BuildProfile) -> Result<()> {
+    let (Some(image), Some(cc)) = (profile.image.clone(), profile.compile_commands.clone()) else { return Ok(()) };
+    let spec = SandboxSpec::new(root.to_path_buf(), Some(image), false, key.name.clone());
+    let sandbox = ctx.sandboxes.create(&spec).await?;
+    let result = sandbox.read_file(&cc.to_string_lossy()).await;
+    let _ = sandbox.destroy().await;
+    let bytes = result?;
+    let dir = ctx.config.data_dir_for(root).join("profiles");
+    let path = dir.join(format!("{}.compile_commands.json", &key.content_hash[..24]));
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(&path, &bytes)?;
+    profile.compile_db_export = Some(path);
+    Ok(())
+}
+
+/// Snapshot image tag for a project key.
+pub fn image_tag(profile_key: &ngnomes_core::domain::ProjectKey) -> String {
+    let name: String = profile_key
+        .name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' })
+        .collect();
+    format!("ngnomes/{}:{}", name.trim_matches('-'), &profile_key.content_hash[..12])
+}
+
+#[async_trait]
+impl Layer for BuildLayer {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn budget_secs(&self, cfg: &PipelineConfig) -> u64 {
+        cfg.budgets.build
+    }
+
+    async fn run(&self, ctx: &LayerContext) -> Result<LayerReport> {
+        if !ctx.config.build.enabled {
+            return Ok(LayerReport::new("skipped (build.enabled = false): no build, no compile database; reproduction and patching will not be possible for this scan"));
+        }
+        let inventory = ctx
+            .store
+            .inventory(ctx.scan)?
+            .ok_or_else(|| Error::Other("no source inventory for this scan: the inventory layer must run first".into()))?;
+        if inventory.sources.is_empty() {
+            return Ok(LayerReport::new("no C/C++ sources in scope; nothing to build"));
+        }
+
+        let root = ctx.scope.root.clone();
+        let fingerprint = env_fingerprint(&ctx.config.sandbox);
+        let key = project_key(&root, &inventory, &fingerprint)?;
+        let docker = ctx.sandboxes.backend() == SandboxBackend::Docker;
+
+        // ---- cache
+        if ctx.config.build.reuse_cached {
+            if let Some(mut profile) = ctx.store.build_profile(&key)?.filter(|p| p.validated) {
+                let image_ok = match (&profile.image, docker) {
+                    (Some(img), true) => ctx.sandboxes.image_exists(img).await?,
+                    (None, true) => false,
+                    (_, false) => true,
+                };
+                if image_ok {
+                    // Profiles stored before the export existed: fetch the
+                    // compile database from the snapshot image once.
+                    if profile.compile_db_export.is_none() && profile.compile_commands.is_some() && docker {
+                        if let Err(e) = export_from_image(ctx, &root, &key, &mut profile).await {
+                            profile.notes.push_str(&format!("\ncompile database export from image failed: {e}"));
+                        }
+                        ctx.store.put_build_profile(profile.clone())?;
+                    }
+                    ctx.publish(LAB_CATEGORY, &LabEntry { reused: true, profile: &profile })?;
+                    return Ok(LayerReport::new(format!(
+                        "reused cached build profile ({}, {}{}, key {})",
+                        profile.build_system,
+                        describe_scope(&profile),
+                        profile.image.as_ref().map(|i| format!(", image {i}")).unwrap_or_default(),
+                        &key.content_hash[..12]
+                    )));
+                }
+            }
+        }
+
+        // ---- sandbox
+        let base_image = docker.then(|| ctx.config.sandbox.image.clone());
+        let spec = SandboxSpec::new(root.clone(), None, ctx.config.sandbox.network, key.name.clone());
+        let sandbox = ctx.sandboxes.create(&spec).await?;
+
+        // ---- agent (warm-started from an earlier version where possible)
+        let previous = previous_profile(ctx, &key)?;
+        let llm: Arc<dyn ngnomes_llm::LlmProvider> = Arc::new(ngnomes_orchestrator::LedgeredLlm::new(ctx.clone(), ngnomes_core::config::Tier::Main, 0));
+        let agent = BuildAgent::new(llm, Arc::clone(&sandbox), ctx.config.build.clone()).with_observer(ctx.agent_observer()).with_steering(ctx.agent_steering());
+        let result = agent
+            .synthesize(&root, &inventory, key.clone(), &ctx.scope.kind, base_image, ctx.operator_hints.as_deref(), previous.as_ref())
+            .await;
+        let mut result = match result {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = sandbox.destroy().await;
+                return Err(e);
+            }
+        };
+        result.profile.env_fingerprint = fingerprint;
+
+        // ---- test baseline (informational: a red suite before any patch is
+        // something Layer 5 must know, not a reason to fail the build)
+        match test_baseline(sandbox.as_ref(), &result.profile, ctx.config.build.test_timeout_secs).await {
+            Ok(b) => result.profile.test_baseline = b,
+            Err(e) => result.profile.notes.push_str(&format!("\ntest baseline could not run: {e}")),
+        }
+
+        // ---- export the compile database for Layer 2
+        if let Some(cc) = result.profile.compile_commands.clone() {
+            match sandbox.read_file(&cc.to_string_lossy()).await {
+                Ok(bytes) => {
+                    let dir = ctx.config.data_dir_for(&root).join("profiles");
+                    let path = dir.join(format!("{}.compile_commands.json", &key.content_hash[..24]));
+                    match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &bytes)) {
+                        Ok(()) => result.profile.compile_db_export = Some(path),
+                        Err(e) => result.profile.notes.push_str(&format!("\ncompile database export failed: {e}")),
+                    }
+                }
+                Err(e) => result.profile.notes.push_str(&format!("\ncompile database could not be read from the sandbox: {e}")),
+            }
+        }
+
+        // ---- snapshot + persist
+        if docker && ctx.config.sandbox.snapshot {
+            match sandbox.snapshot(&image_tag(&key)).await {
+                Ok(img) => result.profile.image = img,
+                Err(e) => result.profile.notes.push_str(&format!("\nsnapshot failed: {e}")),
+            }
+        }
+        sandbox.destroy().await?;
+        ctx.store.put_build_profile(result.profile.clone())?;
+        ctx.publish(LAB_CATEGORY, &LabEntry { reused: false, profile: &result.profile })?;
+
+        let mut summary = format!(
+            "validated ({}, {}, {} attempt(s), {} agent step(s), {} object(s), key {})",
+            result.profile.build_system,
+            describe_scope(&result.profile),
+            result.attempts,
+            result.agent_steps,
+            result.profile.evidence.objects_built,
+            &key.content_hash[..12]
+        );
+        if previous.is_some() {
+            summary.push_str(", warm-started");
+        }
+        match &result.profile.test_baseline {
+            Some(b) if b.passed => summary.push_str(", tests: pass"),
+            Some(b) => summary.push_str(&format!(", tests: FAIL (exit {})", b.failing_exit_code.unwrap_or(-1))),
+            None => {}
+        }
+        if let Some(img) = &result.profile.image {
+            summary.push_str(&format!(", image {img}"));
+        }
+        if !result.profile.dependencies.is_empty() {
+            summary.push_str(&format!("; deps: {}", result.profile.dependencies.join(", ")));
+        }
+        Ok(LayerReport::new(summary).with_tasks(result.tool_calls.max(1)))
+    }
+}
+
+fn describe_scope(p: &BuildProfile) -> String {
+    match &p.validation {
+        ngnomes_core::domain::ValidationScope::Full => "full build".into(),
+        ngnomes_core::domain::ValidationScope::Subset { target } => format!("subset build `{target}`"),
+        ngnomes_core::domain::ValidationScope::None => "unvalidated".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ngnomes_core::config::Config;
+    use ngnomes_core::domain::{now, SourceInventory};
+    use ngnomes_core::pipeline::PipelineContext;
+    use ngnomes_core::scope::{ScanKind, ScanScope, TargetAuthorization};
+    use ngnomes_llm::{MockProvider, UnavailableProvider};
+    use ngnomes_orchestrator::{InventoryLayer, Orchestrator};
+    use ngnomes_sandbox::{HostProvider, ScriptedProvider, ScriptedSandbox};
+    use ngnomes_store::{MemoryStore, Store};
+    use serde_json::json;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    
+    use uuid::Uuid;
+
+    fn fixture() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("ngnomes-buildlayer-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("Makefile"), "all:\n\t@echo built\n").unwrap();
+        fs::write(root.join("src/a.c"), "int a;").unwrap();
+        root
+    }
+
+    fn scope(root: &Path) -> ScanScope {
+        ScanScope {
+            root: root.to_path_buf(),
+            kind: ScanKind::Full,
+            authorization: TargetAuthorization {
+                operator: "cam".into(),
+                authorized: true,
+                basis: "fixture".into(),
+                coordinated_disclosure: true,
+            },
+        }
+    }
+
+    fn ctx(root: &Path, store: Arc<MemoryStore>, sandboxes: Arc<dyn ngnomes_sandbox::SandboxProvider>, llm: Arc<dyn ngnomes_llm::LlmProvider>) -> LayerContext {
+        LayerContext::new(Uuid::new_v4(), scope(root), Arc::new(Config::default()), store, llm, sandboxes)
+    }
+
+    fn with_inventory(store: &MemoryStore, c: &LayerContext) {
+        store.put_inventory(c.scan, ngnomes_orchestrator::inventory::resolve(&c.scope).unwrap()).unwrap();
+    }
+
+    fn submitting_llm() -> Arc<MockProvider> {
+        let p = json!({"build_system":"make","configure":[],"build":["make -j4"],"test":["make check"],"compile_commands":".ngnomes/build/compile_commands.json"});
+        let llm = MockProvider::new();
+        llm.push_tool_call("validate_build", p.clone()).push_tool_call("submit_build", p);
+        Arc::new(llm)
+    }
+
+    #[tokio::test]
+    async fn requires_the_inventory_layer_first() {
+        let root = fixture();
+        let sb = Arc::new(ScriptedSandbox::new());
+        let c = ctx(&root, Arc::new(MemoryStore::new()), Arc::new(ScriptedProvider::new(sb)), submitting_llm());
+        let err = BuildLayer::new().run(&c).await.unwrap_err();
+        assert!(err.to_string().contains("inventory layer must run first"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn skips_when_nothing_is_in_scope() {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let sb = Arc::new(ScriptedSandbox::new());
+        let provider = Arc::new(ScriptedProvider::new(sb.clone()));
+        let c = ctx(&root, store.clone(), provider.clone(), submitting_llm());
+        store.put_inventory(c.scan, SourceInventory::default()).unwrap();
+        let r = BuildLayer::new().run(&c).await.unwrap();
+        assert!(r.summary.contains("nothing to build"));
+        assert!(provider.specs().is_empty(), "no sandbox is created");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn builds_snapshots_persists_and_reuses_while_the_image_exists() {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let sb = Arc::new(ScriptedSandbox::new());
+        let provider = Arc::new(ScriptedProvider::new(sb.clone()));
+
+        sb.with_file(".ngnomes/build/compile_commands.json", br#"[{"directory":"/work","file":"src/a.c"}]"#.to_vec());
+        let c1 = ctx(&root, store.clone(), provider.clone(), submitting_llm());
+        with_inventory(&store, &c1);
+        let r1 = BuildLayer::new().run(&c1).await.unwrap();
+        assert!(r1.summary.starts_with("validated (make, full build, 1 attempt(s), 2 agent step(s), 0 object(s)"), "{}", r1.summary);
+        assert!(r1.summary.contains(", tests: pass, image ngnomes/ngnomes-buildlayer-"), "{}", r1.summary);
+        assert_eq!(sb.build_commands(), vec!["make -j4", "make check"], "build, then the test baseline");
+        assert_eq!(sb.snapshots().len(), 1);
+        assert!(sb.is_destroyed());
+        let spec = &provider.specs()[0];
+        assert_eq!(spec.project_root, root);
+        assert!(spec.network, "build sandbox has network for dependency installation");
+        assert_eq!(c1.lab_entries(LAB_CATEGORY)[0]["reused"], false);
+        let fp = env_fingerprint(&c1.config.sandbox);
+        assert_eq!(fp, "docker|ubuntu:24.04|copy");
+        let stored = store.build_profile(&project_key(&root, &store.inventory(c1.scan).unwrap().unwrap(), &fp).unwrap()).unwrap().unwrap();
+        assert_eq!(stored.image.as_deref(), Some(sb.snapshots()[0].as_str()));
+        assert_eq!(stored.test, vec!["make check".to_string()]);
+        assert_eq!(stored.base_image.as_deref(), Some("ubuntu:24.04"));
+        assert_eq!(stored.env_fingerprint, fp);
+        let export = stored.compile_db_export.as_ref().expect("compile db exported");
+        assert!(export.starts_with(root.join(".ngnomes/profiles")), "{}", export.display());
+        assert!(fs::read_to_string(export).unwrap().contains("src/a.c"));
+        let baseline = stored.test_baseline.as_ref().unwrap();
+        assert!(baseline.passed && baseline.commands == vec!["make check".to_string()]);
+
+        // Second scan: image exists → reuse, no new sandbox.
+        let c2 = ctx(&root, store.clone(), provider.clone(), submitting_llm());
+        with_inventory(&store, &c2);
+        let r2 = BuildLayer::new().run(&c2).await.unwrap();
+        assert!(r2.summary.starts_with("reused cached build profile (make, full build, image ngnomes/"), "{}", r2.summary);
+        assert_eq!(provider.specs().len(), 1);
+        assert_eq!(c2.lab_entries(LAB_CATEGORY)[0]["reused"], true);
+
+        // Build files changed → new key → builds again, warm-started from the old profile.
+        fs::write(root.join("Makefile"), "all:\n\t@echo rebuilt\n").unwrap();
+        let llm3 = submitting_llm();
+        let c3 = ctx(&root, store.clone(), provider.clone(), llm3.clone());
+        with_inventory(&store, &c3);
+        let r3 = BuildLayer::new().run(&c3).await.unwrap();
+        assert!(r3.summary.starts_with("validated"), "{}", r3.summary);
+        assert!(r3.summary.contains("warm-started"), "{}", r3.summary);
+        assert!(llm3.requests()[0].messages[1].content.contains("previous version of this project validated"));
+        assert_eq!(provider.specs().len(), 2);
+        assert_eq!(store.build_profiles().unwrap().len(), 2);
+
+        // A failing test suite is recorded, not fatal.
+        fs::write(root.join("Makefile"), "all:\n\t@echo v3\n").unwrap();
+        sb.on("make check", 1, "1 test failed");
+        let c4 = ctx(&root, store.clone(), provider.clone(), submitting_llm());
+        with_inventory(&store, &c4);
+        let r4 = BuildLayer::new().run(&c4).await.unwrap();
+        assert!(r4.summary.contains("tests: FAIL (exit 1)"), "{}", r4.summary);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn a_cached_profile_without_an_export_gets_one_from_its_image() {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.with_file(".ngnomes/build/compile_commands.json", br#"[{"directory":"/work","file":"src/a.c"}]"#.to_vec());
+        let provider = Arc::new(ScriptedProvider::new(sb.clone()));
+        provider.with_image("ngnomes/old:000000000000");
+        let c = ctx(&root, store.clone(), provider.clone(), submitting_llm());
+        with_inventory(&store, &c);
+        let key = project_key(&root, &store.inventory(c.scan).unwrap().unwrap(), &env_fingerprint(&c.config.sandbox)).unwrap();
+        let mut p = BuildProfile::empty(key.clone());
+        p.validated = true;
+        p.image = Some("ngnomes/old:000000000000".into());
+        p.compile_commands = Some(PathBuf::from(".ngnomes/build/compile_commands.json"));
+        store.put_build_profile(p).unwrap();
+        let r = BuildLayer::new().run(&c).await.unwrap();
+        assert!(r.summary.starts_with("reused cached build profile"), "{}", r.summary);
+        let stored = store.build_profile(&key).unwrap().unwrap();
+        let export = stored.compile_db_export.expect("export recorded");
+        assert!(fs::read_to_string(&export).unwrap().contains("src/a.c"));
+        assert_eq!(provider.specs().len(), 1, "one short-lived container from the image");
+        assert_eq!(provider.specs()[0].image.as_deref(), Some("ngnomes/old:000000000000"));
+        assert!(!provider.specs()[0].network, "no network needed to read a file");
+        assert!(sb.is_destroyed());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn a_cached_profile_whose_image_is_gone_is_rebuilt() {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let sb = Arc::new(ScriptedSandbox::new());
+        let provider = Arc::new(ScriptedProvider::new(sb.clone()));
+        let c = ctx(&root, store.clone(), provider.clone(), submitting_llm());
+        with_inventory(&store, &c);
+        let key = project_key(&root, &store.inventory(c.scan).unwrap().unwrap(), &env_fingerprint(&c.config.sandbox)).unwrap();
+        let mut p = BuildProfile::empty(key);
+        p.validated = true;
+        p.image = Some("ngnomes/gone:000000000000".into());
+        p.created_at = now();
+        store.put_build_profile(p).unwrap();
+        sb.with_file(".ngnomes/build/compile_commands.json", br#"[{"directory":"/work","file":"src/a.c"}]"#.to_vec());
+        let r = BuildLayer::new().run(&c).await.unwrap();
+        assert!(r.summary.starts_with("validated"), "{}", r.summary);
+        assert_eq!(provider.specs().len(), 1);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn failure_destroys_the_sandbox() {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on("make", 2, "boom");
+        let provider = Arc::new(ScriptedProvider::new(sb.clone()));
+        let c = ctx(&root, store.clone(), provider, Arc::new(UnavailableProvider::new("no key")));
+        with_inventory(&store, &c);
+        let err = BuildLayer::new().run(&c).await.unwrap_err();
+        assert!(err.to_string().contains("boom"));
+        assert!(sb.is_destroyed());
+        assert!(sb.snapshots().is_empty());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn runs_end_to_end_on_the_host_backend_with_a_real_shell() {
+        let root = fixture();
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let mut cfg = Config::default();
+        cfg.sandbox.backend = SandboxBackend::Host;
+        let orch = Orchestrator::new(cfg, store.clone(), Arc::new(UnavailableProvider::new("no key")), Arc::new(HostProvider))
+            .with_layer(InventoryLayer)
+            .with_layer(BuildLayer::new());
+        let run = orch.run(PipelineContext::new(scope(&root))).await.unwrap();
+        assert_eq!(run.status, ngnomes_core::domain::ScanStatus::Completed, "{:?}", run.stages);
+        assert!(run.stages[1].summary.starts_with("validated (make, full build, 1 attempt(s), 0 agent step(s), 0 object(s)"), "{}", run.stages[1].summary);
+        assert!(!run.stages[1].summary.contains("image"), "host backend cannot snapshot");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn image_tags_are_docker_safe() {
+        let k = ProjectKey { name: "My Project!".into(), content_hash: "abcdef0123456789".into() };
+        assert_eq!(image_tag(&k), "ngnomes/my-project:abcdef012345");
+    }
+}

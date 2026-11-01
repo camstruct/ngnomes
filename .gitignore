@@ -1,0 +1,12 @@
+# build output
+/target/
+
+# per-project nGnomes data (scan records, caches, artifacts, reports) —
+# written next to a scanned tree, never meant for version control
+/.ngnomes/
+**/.ngnomes/
+
+# terminal captures and scratch
+*.typescript
+*.log
+*.tmp

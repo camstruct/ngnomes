@@ -1,0 +1,18 @@
+[package]
+name = "ngnomes-agent"
+description = "The shared tool-using agent loop every nGnomes layer builds on: tools, step budgets, transcripts, untrusted-content framing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+ngnomes-core = { path = "../ngnomes-core" }
+ngnomes-llm = { path = "../ngnomes-llm" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+async-trait.workspace = true
+tokio.workspace = true

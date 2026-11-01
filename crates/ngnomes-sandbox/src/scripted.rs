@@ -1,0 +1,159 @@
+//! Test doubles: a sandbox that answers from rules and records calls.
+
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use ngnomes_core::config::SandboxBackend;
+use ngnomes_core::error::Result;
+
+use crate::output::CommandOutput;
+use crate::{ExecOptions, Sandbox, SandboxProvider, SandboxSpec, EVIDENCE_PREFIX};
+
+type Answers = std::collections::VecDeque<(i32, String)>;
+
+#[derive(Debug, Default)]
+pub struct ScriptedSandbox {
+    /// (command substring, exit code, stderr). First match wins; no match = success.
+    rules: Mutex<Vec<(String, i32, String)>>,
+    /// (command substring, stdout) served for matching commands.
+    stdout_rules: Mutex<Vec<(String, String)>>,
+    /// (command substring, queue of (exit code, stderr)) consumed in order;
+    /// checked before `rules`, so a command can fail once then succeed.
+    seq_rules: Mutex<Vec<(String, Answers)>>,
+    /// (path, contents) served by `read_file`.
+    files: Mutex<Vec<(String, Vec<u8>)>>,
+    calls: Mutex<Vec<String>>,
+    snapshots: Mutex<Vec<String>>,
+    destroyed: Mutex<bool>,
+    pub allow_system_changes: bool,
+    pub fresh: bool,
+}
+
+impl ScriptedSandbox {
+    pub fn new() -> Self {
+        Self { allow_system_changes: true, ..Default::default() }
+    }
+    pub fn on(&self, pattern: impl Into<String>, code: i32, stderr: impl Into<String>) -> &Self {
+        self.rules.lock().unwrap().push((pattern.into(), code, stderr.into()));
+        self
+    }
+    /// Commands containing `pattern` get these (exit code, stderr) answers
+    /// in order, one per call; afterwards the ordinary rules apply.
+    pub fn on_sequence(&self, pattern: impl Into<String>, answers: Vec<(i32, &str)>) -> &Self {
+        self.seq_rules.lock().unwrap().push((pattern.into(), answers.into_iter().map(|(c, e)| (c, e.to_string())).collect()));
+        self
+    }
+    /// Commands containing `pattern` print `stdout`.
+    pub fn on_stdout(&self, pattern: impl Into<String>, stdout: impl Into<String>) -> &Self {
+        self.stdout_rules.lock().unwrap().push((pattern.into(), stdout.into()));
+        self
+    }
+    /// Commands recorded, excluding nGnomes' own evidence-collection commands.
+    pub fn build_commands(&self) -> Vec<String> {
+        self.commands().into_iter().filter(|c| !c.starts_with(EVIDENCE_PREFIX)).collect()
+    }
+    pub fn with_file(&self, path: impl Into<String>, contents: impl Into<Vec<u8>>) -> &Self {
+        self.files.lock().unwrap().push((path.into(), contents.into()));
+        self
+    }
+    pub fn commands(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+    pub fn snapshots(&self) -> Vec<String> {
+        self.snapshots.lock().unwrap().clone()
+    }
+    pub fn is_destroyed(&self) -> bool {
+        *self.destroyed.lock().unwrap()
+    }
+}
+
+#[async_trait]
+impl Sandbox for ScriptedSandbox {
+    fn backend(&self) -> &str {
+        "scripted"
+    }
+    fn workdir(&self) -> &str {
+        "/work"
+    }
+    fn allows_system_changes(&self) -> bool {
+        self.allow_system_changes
+    }
+    fn fresh(&self) -> bool {
+        self.fresh
+    }
+    async fn exec(&self, command: &str, _opts: &ExecOptions) -> Result<CommandOutput> {
+        self.calls.lock().unwrap().push(command.to_string());
+        let seq = self.seq_rules.lock().unwrap().iter_mut().find(|(p, q)| command.contains(p.as_str()) && !q.is_empty()).and_then(|(_, q)| q.pop_front());
+        let rule = self.rules.lock().unwrap().iter().find(|(p, _, _)| command.contains(p.as_str())).cloned();
+        let (code, stderr) = seq.or_else(|| rule.map(|(_, c, e)| (c, e))).unwrap_or((0, String::new()));
+        let stdout = self
+            .stdout_rules
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _)| command.contains(p.as_str()))
+            .map(|(_, o)| o.clone())
+            .unwrap_or_default();
+        Ok(CommandOutput {
+            command: command.to_string(),
+            exit_code: Some(code),
+            timed_out: false,
+            refused: false,
+            stdout,
+            stderr,
+            duration_ms: 1,
+        })
+    }
+    async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+        self.files
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, c)| c.clone())
+            .ok_or_else(|| ngnomes_core::error::Error::Other(format!("no such file in sandbox: {path}")))
+    }
+    async fn snapshot(&self, tag: &str) -> Result<Option<String>> {
+        self.snapshots.lock().unwrap().push(tag.to_string());
+        Ok(Some(tag.to_string()))
+    }
+    async fn destroy(&self) -> Result<()> {
+        *self.destroyed.lock().unwrap() = true;
+        Ok(())
+    }
+}
+
+/// Hands out one shared [`ScriptedSandbox`] so tests can inspect it.
+#[derive(Debug)]
+pub struct ScriptedProvider {
+    pub sandbox: Arc<ScriptedSandbox>,
+    pub images: Mutex<Vec<String>>,
+    pub specs: Mutex<Vec<SandboxSpec>>,
+}
+
+impl ScriptedProvider {
+    pub fn new(sandbox: Arc<ScriptedSandbox>) -> Self {
+        Self { sandbox, images: Mutex::new(vec![]), specs: Mutex::new(vec![]) }
+    }
+    pub fn with_image(&self, image: impl Into<String>) -> &Self {
+        self.images.lock().unwrap().push(image.into());
+        self
+    }
+    pub fn specs(&self) -> Vec<SandboxSpec> {
+        self.specs.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl SandboxProvider for ScriptedProvider {
+    fn backend(&self) -> SandboxBackend {
+        SandboxBackend::Docker
+    }
+    async fn create(&self, spec: &SandboxSpec) -> Result<Arc<dyn Sandbox>> {
+        self.specs.lock().unwrap().push(spec.clone());
+        Ok(self.sandbox.clone())
+    }
+    async fn image_exists(&self, image: &str) -> Result<bool> {
+        Ok(self.images.lock().unwrap().iter().any(|i| i == image) || self.sandbox.snapshots().iter().any(|i| i == image))
+    }
+}

@@ -1,0 +1,196 @@
+//! One cluster's patch work: a working container, root-cause analysis,
+//! iterations of the patch agent with carried context, the judge, and the
+//! final record.
+
+use std::sync::{Arc, Mutex};
+
+use ngnomes_agent::fs_tools::{Grep, ListDir, ReadFile};
+use ngnomes_agent::{AgentConfig, AgentLoop, AgentOutcome, Tool};
+use ngnomes_context::sources::SourceCache;
+use ngnomes_core::config::Tier;
+use ngnomes_core::domain::{Patch, RootCause};
+use ngnomes_core::error::Result;
+use ngnomes_discovery::graph::Graph;
+use ngnomes_discovery::verify::{Callees, Callers, FunctionSource, PathToEntry};
+use ngnomes_orchestrator::LayerContext;
+use ngnomes_repro::ledger::{is_budget, LedgeredLlm};
+use ngnomes_sandbox::{ResourceLimits, SandboxSpec};
+
+use crate::tools::{evidence_for, prepare, Build, ClusterJob, EditFile, PatchState, RunReproducers, RunTests, SharedState, SubmitPatch, ValidatePatch, WriteFile};
+use crate::{judge, prompts, rca};
+
+pub struct ClusterResult {
+    pub patch: Patch,
+    pub tokens: u64,
+}
+
+fn limits(ctx: &LayerContext) -> ResourceLimits {
+    let c = &ctx.config.patch;
+    ResourceLimits { memory: c.memory.clone(), cpus: c.cpus, pids_limit: c.pids_limit }
+}
+
+/// Reproduction evidence text for the RCA and patch prompts.
+pub fn repro_summary(job: &ClusterJob) -> String {
+    let mut s = String::new();
+    for (i, r) in job.reproducers.iter().enumerate() {
+        let rep = &r.repro;
+        s.push_str(&format!("--- reproducer {} for \"{}\": outcome {:?}{}\n", i + 1, r.target.candidate.title, rep.outcome, rep.signature.as_ref().map(|g| format!(", {} {} at {}", g.tool, g.kind, g.frames.iter().take(3).cloned().collect::<Vec<_>>().join(" ← "))).unwrap_or_default()));
+        s.push_str(&format!("{}\n", rep.build_and_run));
+        if rep.reachability.known {
+            s.push_str(&format!("landmark lines executed: {:?} of {:?}\n", rep.reachability.lines_reached, rep.reachability.lines_expected));
+        }
+        for (p, content) in &r.files {
+            s.push_str(&format!("[{p}]\n{}\n", ngnomes_agent::truncate(content, 3000)));
+        }
+    }
+    s
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn patch_cluster(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, job: Arc<ClusterJob>) -> Result<ClusterResult> {
+    let cfg = ctx.config.patch.clone();
+    let ctx = &ctx.tagged(None, Some(job.cluster.id));
+    let evidence = evidence_for(Arc::clone(&ctx.store), ctx.scan, &job.cluster);
+    let summary = repro_summary(&job);
+
+    // ---- root cause first (strong tier, read-only)
+    let rc: RootCause = rca::analyse(ctx, graph, sources, &job.inventory, &job.candidate, &summary).await?;
+
+    // ---- working container
+    let label = format!("patch-{}", job.candidate.function_name.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect::<String>());
+    let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(job.image.clone()), false, label).with_limits(limits(ctx));
+    let sandbox = ctx.sandboxes.create(&spec).await?;
+    let result = run_in(ctx, &sandbox, graph, sources, &job, rc, &summary, &evidence, &cfg).await;
+    let _ = sandbox.destroy().await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>, graph: &Arc<Graph>, sources: &Arc<SourceCache>, job: &Arc<ClusterJob>, rc: RootCause, summary: &str, evidence: &ngnomes_repro::tools::Evidence, cfg: &ngnomes_core::config::PatchConfig) -> Result<ClusterResult> {
+    prepare(sandbox.as_ref(), job).await?;
+    let require_regression = cfg.require_regression_test_with_framework && job.semantics.test_framework.is_some();
+    let state: SharedState = Arc::new(Mutex::new(PatchState::default()));
+    let root = ctx.scope.root.clone();
+    let tools: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(ListDir { root: root.clone() }),
+        Arc::new(ReadFile { root: root.clone() }),
+        Arc::new(Grep { root: root.clone(), inventory: Arc::clone(&job.inventory) }),
+        Arc::new(Callers(Arc::clone(graph))),
+        Arc::new(Callees(Arc::clone(graph))),
+        Arc::new(PathToEntry(Arc::clone(graph))),
+        Arc::new(FunctionSource(Arc::clone(graph), Arc::clone(sources))),
+        Arc::new(EditFile { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), job: Arc::clone(job) }),
+        Arc::new(WriteFile { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), job: Arc::clone(job) }),
+        Arc::new(Build { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), job: Arc::clone(job) }),
+        Arc::new(RunReproducers { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), job: Arc::clone(job), evidence: evidence.clone() }),
+        Arc::new(RunTests { sandbox: Arc::clone(sandbox), job: Arc::clone(job) }),
+        Arc::new(ValidatePatch { ctx: ctx.clone(), state: Arc::clone(&state), job: Arc::clone(job), evidence: evidence.clone(), require_regression }),
+        Arc::new(SubmitPatch { state: Arc::clone(&state) }),
+    ];
+    let llm = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Main, cfg.max_tokens_per_cluster));
+    let llm_dyn: Arc<dyn ngnomes_llm::LlmProvider> = llm.clone();
+    let semantics = prompts::semantics_summary(&job.semantics);
+    let function_source = graph.find(&rc.creation_site).or_else(|| graph.find(&job.candidate.function_name)).map(|f| ngnomes_context::sources::cap(&sources.function(f), 12_000)).unwrap_or_default();
+
+    let mut patch = Patch::new(job.candidate.id);
+    patch.cluster = Some(job.cluster.id);
+    patch.root_cause = Some(rc.clone());
+    let mut note = String::new();
+    let mut critique = String::new();
+    let mut transcripts: Vec<String> = Vec::new();
+    let mut rationale = String::new();
+    let mut accepted = false;
+    let mut iterations = 0;
+    for i in 0..cfg.max_iterations.max(1) {
+        if ctx.skip_requested() {
+            note.push_str("skipped by the operator; ");
+            break;
+        }
+        if ctx.past(0.95) {
+            note.push_str("layer deadline reached; ");
+            break;
+        }
+        let steps = cfg.step_schedule.get(i as usize).or(cfg.step_schedule.last()).copied().unwrap_or(16).max(4);
+        state.lock().unwrap().iteration = i;
+        let prior = if i == 0 {
+            String::new()
+        } else {
+            let st = state.lock().unwrap();
+            let failures = st.last_validation.as_ref().map(|v| v.failures()).unwrap_or_default();
+            prompts::prior_context(i, &st.diff(), &failures, &critique)
+        };
+        let task = prompts::patch_task(&job.candidate, &rc, &semantics, summary, &function_source, require_regression, &prior);
+        let agent = AgentLoop::new(Arc::clone(&llm_dyn), tools.clone(), AgentConfig { max_steps: steps, ..AgentConfig::default() }.labelled(format!("patch: {} (iteration {})", job.candidate.function_name, i + 1)).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
+        iterations = i + 1;
+        let run = match agent.run(prompts::PATCH_SYSTEM, &task).await {
+            Ok(r) => r,
+            Err(e) if is_budget(&e) => {
+                note.push_str(&format!("stopped: {e}; "));
+                break;
+            }
+            Err(ngnomes_core::error::Error::Provider(m)) => {
+                note.push_str(&format!("model unavailable: {m}; "));
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        transcripts.push(serde_json::to_string(&run.transcript).unwrap_or_default());
+        let submitted = match run.outcome {
+            AgentOutcome::Finished(v) => {
+                rationale = v["rationale"].as_str().unwrap_or("").to_string();
+                true
+            }
+            _ => false,
+        };
+        if !submitted {
+            continue;
+        }
+        // Judge (can only reject).
+        let diff = state.lock().unwrap().diff();
+        if cfg.judge {
+            let verdict = judge::judge(ctx, &job.candidate, &rc, &diff, &job.semantics.contracts).await;
+            let ok = verdict.verdict == "root_cause";
+            critique = if ok { String::new() } else { format!("{}: {}", verdict.verdict, verdict.reasoning) };
+            if let Some(v) = state.lock().unwrap().last_validation.as_mut() {
+                v.judge = Some(verdict);
+            }
+            if !ok {
+                note.push_str(&format!("judge rejected iteration {}: {}; ", i + 1, critique.lines().next().unwrap_or("")));
+                continue;
+            }
+        }
+        accepted = true;
+        break;
+    }
+
+    let st = state.lock().unwrap();
+    patch.diff = st.diff();
+    patch.rationale = rationale;
+    patch.files_changed = st.changes.iter().map(|c| c.path.clone()).collect();
+    // New or edited: the project's existing test files are where tests go.
+    patch.regression_test = st.changes.iter().find(|c| crate::screen::is_test_path(&c.path, job.test_dir())).map(|c| c.path.clone());
+    patch.regression_test_command = st.regression_command.clone();
+    patch.validation = st.last_validation.clone().unwrap_or_default();
+    patch.iterations = iterations;
+    patch.artifacts = st.artifacts.clone();
+    if !patch.diff.is_empty() {
+        if let Some(id) = evidence.put("diff", patch.diff.as_bytes()) {
+            patch.artifacts.push(id);
+        }
+    }
+    if !st.validation_log.is_empty() {
+        if let Some(id) = evidence.put("validation-log", st.validation_log.as_bytes()) {
+            patch.artifacts.push(id);
+        }
+    }
+    for t in &transcripts {
+        if let Some(id) = evidence.put("transcript", t.as_bytes()) {
+            patch.artifacts.push(id);
+        }
+    }
+    if !accepted && note.is_empty() {
+        note.push_str(if patch.diff.is_empty() { "no edits were made; " } else if st.last_validation.is_none() { "edits were never validated; " } else { "validation did not pass; " });
+    }
+    patch.notes = note.trim_end_matches("; ").to_string();
+    Ok(ClusterResult { patch, tokens: llm.used() })
+}

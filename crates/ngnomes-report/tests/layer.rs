@@ -1,0 +1,207 @@
+//! Layer 6 end to end: records in → report directory, index and SARIF out;
+//! the facts screen rejects a capability claim and the fallback works.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use ngnomes_core::config::Config;
+use ngnomes_core::domain::{now, CodeLocation, CrashSignature, CweFamily, DefectCluster, EvidenceLevel, ExpectedSignal, FunctionRecord, Patch, PatchValidation, ReachabilitySignals, ReproOutcome, Reproducer, RootCause, RunRecord, Severity, SourceInventory, Verdict, Verification, VulnerabilityCandidate};
+use ngnomes_core::scope::{ScanKind, ScanScope, TargetAuthorization};
+use ngnomes_llm::{ChatRequest, ChatResponse, LlmProvider, Role, UnavailableProvider, Usage};
+use ngnomes_orchestrator::{Layer, LayerContext};
+use ngnomes_report::ReportLayer;
+use ngnomes_sandbox::{ScriptedProvider, ScriptedSandbox};
+use ngnomes_store::{MemoryStore, Store};
+use serde_json::json;
+use uuid::Uuid;
+
+fn fixture() -> PathBuf {
+    let root = std::env::temp_dir().join(format!("ngnomes-report-{}", Uuid::new_v4()));
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join(".git/refs/heads")).unwrap();
+    fs::write(root.join("src/pkt.c"), "static int ok(unsigned n) { return n <= 65; }\nint pkt_parse(void) { return ok(65); }\n").unwrap();
+    fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(root.join(".git/refs/heads/main"), "abcdef0123456789abcdef0123456789abcdef01\n").unwrap();
+    fs::write(root.join("CHANGELOG.md"), "1.0\n- Fix pkt_parse off-by-one on 64-byte input\n").unwrap();
+    root
+}
+
+fn scope(root: &Path) -> ScanScope {
+    ScanScope { root: root.to_path_buf(), kind: ScanKind::Full, authorization: TargetAuthorization { operator: "cam".into(), authorized: true, basis: "fixture".into(), coordinated_disclosure: true } }
+}
+
+fn function(name: &str, line: u32) -> FunctionRecord {
+    FunctionRecord { id: Uuid::new_v4(), file: PathBuf::from("src/pkt.c"), name: name.into(), signature: String::new(), params: vec![], return_type: "int".into(), line_start: line, line_end: line + 1, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: Some(1), compiled: None, touches: vec![] }
+}
+
+fn candidate(name: &str, title: &str, priority: u32) -> VulnerabilityCandidate {
+    VulnerabilityCandidate { id: Uuid::new_v4(), title: title.into(), cwe: Some(ngnomes_core::domain::Cwe("CWE-787".into())), family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: PathBuf::from("src/pkt.c"), line_start: 2, line_end: 3 }, function: None, function_name: name.into(), landmarks: "the memcpy after ok()".into(), description: "ok() admits 65 bytes for a 64-byte buffer".into(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 0.9, sources: vec!["generalist".into()], subsystem: None, verification: Some(Verification { verdict: Some(Verdict::Confirmed), evidence: vec!["return n <= 65".into()], reachability_path: vec!["main".into(), "pkt_parse".into()], reasoning: "off by one".into(), confidence: 0.9, attacker_reachable: true, ..Default::default() }), priority, created_at: now() }
+}
+
+/// Facts, a reproduced cluster with a validated patch, and one unverified candidate.
+fn seed(store: &MemoryStore, scan: Uuid) -> (Uuid, Uuid) {
+    store.put_inventory(scan, SourceInventory { sources: vec![PathBuf::from("src/pkt.c")], ..Default::default() }).unwrap();
+    for (n, l) in [("ok", 1), ("pkt_parse", 2), ("main", 5)] {
+        store.put_function(scan, function(n, l)).unwrap();
+    }
+    let c = candidate("pkt_parse", "memcpy into p->buf overflows by one", 90);
+    let other = candidate("ok", "ok() accepts 65", 40);
+    store.put_candidate(scan, c.clone()).unwrap();
+    store.put_candidate(scan, other).unwrap();
+    let cl = DefectCluster { id: Uuid::new_v4(), members: vec![c.id], representative: c.id, rationale: String::new(), shared_callee: None, shared_object: None, created_at: now() };
+    store.put_cluster(scan, cl.clone()).unwrap();
+    let src = store.put_artifact(scan, "reproducer-source", "t", b"/* header */\nint main(void){return 0;}\n").unwrap();
+    let report = store.put_artifact(scan, "sanitizer-report", "t", b"==1==ERROR: AddressSanitizer: heap-buffer-overflow\n").unwrap();
+    let sig = CrashSignature { tool: "asan".into(), kind: "heap-buffer-overflow".into(), frames: vec!["pkt_parse src/pkt.c:2".into()], headline: "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6".into() };
+    let mut r = Reproducer::new(c.id);
+    r.cluster = Some(cl.id);
+    r.outcome = ReproOutcome::SanitizerError;
+    r.expected_matched = true;
+    r.signature = Some(sig.clone());
+    r.files = vec![".ngnomes-repro/repro.c".into()];
+    r.artifacts = vec![src.id, report.id];
+    r.build_and_run = "Build: cc repro.c\nRun:   ./repro".into();
+    r.reachability = ReachabilitySignals { known: true, file_reached: true, function_reached: true, lines_reached: vec![2], lines_expected: vec![2], ..Default::default() };
+    r.runs = vec![RunRecord { matched_expected: true, build_command: "cc repro.c".into(), run_command: "./repro".into(), executions: 1, signature: Some(sig), outcome: ReproOutcome::SanitizerError, ..Default::default() }];
+    store.put_reproducer(scan, r).unwrap();
+    let vlog = store.put_artifact(scan, "validation-log", "t", b"reproducer 1: silent; landmark lines still execute\n").unwrap();
+    let mut p = Patch::new(c.id);
+    p.cluster = Some(cl.id);
+    p.diff = "--- a/src/pkt.c\n+++ b/src/pkt.c\n@@ -1,1 +1,1 @@\n-static int ok(unsigned n) { return n <= 65; }\n+static int ok(unsigned n) { return n <= 64; }\n--- /dev/null\n+++ b/tests/test_regress.c\n@@ -0,0 +1,1 @@\n+int main(void){return 0;}\n".into();
+    p.rationale = "ok() is the creation site; the test asserts 65 bytes are rejected".into();
+    p.root_cause = Some(RootCause { creation_site: "ok".into(), manifestation_site: "pkt_parse".into(), invariant_violated: "n must be <= 64".into(), fix_strategy: "tighten ok()".into(), ..Default::default() });
+    p.files_changed = vec!["src/pkt.c".into(), "tests/test_regress.c".into()];
+    p.regression_test = Some("tests/test_regress.c".into());
+    p.validation = PatchValidation { applies: true, compiles: true, repro_mitigated: true, tests_pass: true, no_new_signal: true, landmarks_still_reached: Some(true), regression_test_required: true, regression_test_fails_before: Some(true), regression_test_passes_after: Some(true), ..Default::default() };
+    p.artifacts = vec![vlog.id];
+    store.put_patch(scan, p).unwrap();
+    (c.id, cl.id)
+}
+
+fn ctx(root: &Path, store: Arc<MemoryStore>, llm: Arc<dyn LlmProvider>, config: Config) -> LayerContext {
+    LayerContext::new(Uuid::new_v4(), scope(root), Arc::new(config), store, llm, Arc::new(ScriptedProvider::new(Arc::new(ScriptedSandbox::new()))))
+}
+
+/// First draft claims code execution; the retry is clean.
+struct ProseMock {
+    requests: Mutex<Vec<ChatRequest>>,
+}
+#[async_trait]
+impl LlmProvider for ProseMock {
+    fn name(&self) -> &str {
+        "prose"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        let n = {
+            let mut r = self.requests.lock().unwrap();
+            r.push(req.clone());
+            r.len()
+        };
+        let user = req.messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.clone()).collect::<String>();
+        let text = if n == 1 {
+            json!({"title": "Heap overflow in pkt_parse enables remote code execution", "description": "pkt_parse() copies 65 bytes into a 64-byte buffer, allowing remote code execution."})
+        } else {
+            assert!(user.contains("refused by the facts screen"), "{user}");
+            json!({"title": "Off-by-one heap buffer overflow in pkt_parse", "description": "pkt_parse() in src/pkt.c copies up to 65 bytes into a 64-byte buffer because ok() admits n == 65. A caller passing 65 bytes triggers a heap-buffer-overflow under AddressSanitizer. The patch tightens ok() to n <= 64 and the regression test asserts that 65 bytes are rejected."})
+        };
+        let mut resp = ChatResponse::text(text.to_string());
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 50 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+#[tokio::test]
+async fn writes_report_directory_index_and_sarif_with_screened_prose() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = Arc::new(ProseMock { requests: Mutex::new(vec![]) });
+    let mut cfg = Config::default();
+    let data = std::env::temp_dir().join(format!("ngnomes-report-data-{}", Uuid::new_v4()));
+    cfg.data_dir = Some(data.clone());
+    let c = ctx(&root, store.clone(), llm.clone(), cfg);
+    let (cand, cluster) = seed(&store, c.scan);
+
+    let report = ReportLayer::new().run(&c).await.unwrap();
+    let s = &report.summary;
+    assert!(s.starts_with("1 report(s) written to"), "{s}");
+    assert!(s.contains("(1 unverified candidate(s) listed in INDEX.md)"), "{s}");
+    assert!(s.contains("HIGH [reproduced; patch validated] Off-by-one heap buffer overflow in pkt_parse"), "{s}");
+    assert_eq!(llm.requests.lock().unwrap().len(), 2, "first draft refused, second accepted");
+
+    let reps = store.reports(c.scan).unwrap();
+    assert_eq!(reps.len(), 1);
+    let r = &reps[0];
+    assert_eq!(r.candidate, cand);
+    assert_eq!(r.cluster, Some(cluster));
+    assert!(r.identifier.starts_with("NGNOMES-") && r.identifier.ends_with("-1"));
+    assert_eq!(r.severity, Severity::High);
+    assert_eq!(r.evidence_level, EvidenceLevel::ReproducedPatchValidated);
+    assert_eq!(r.commit.as_deref(), Some("abcdef0123456789abcdef0123456789abcdef01"));
+    assert_eq!(r.cwes, vec!["CWE-787"]);
+    assert!(r.coordinated_disclosure);
+    assert!(r.screen_notes.iter().any(|n| n.contains("capability claim")), "{:?}", r.screen_notes);
+    assert_eq!(r.duplicates.len(), 1, "CHANGELOG line mentioning pkt_parse: {:?}", r.duplicates);
+    assert!(r.description.contains("heap-buffer-overflow"));
+
+    let dir = data.join(&r.directory);
+    let md = fs::read_to_string(dir.join("REPORT.md")).unwrap();
+    for h in ["## Description", "## Severity", "## Timeline", "## Affected Products", "## Proof of Concept", "## Remediation", "## Possibly Already Known", "## Credits", "## References"] {
+        assert!(md.contains(h), "missing {h}:\n{md}");
+    }
+    assert!(md.contains("embargoed") && md.contains("CVSS: not assessed") && md.contains("`pkt_parse`"), "{md}");
+    assert!(md.contains("Build: cc repro.c"));
+    assert!(md.contains("planned public disclosure: 90 days"));
+    assert!(dir.join("fix.patch").exists() && dir.join("reproducer/repro.c").exists());
+    assert!(dir.join("evidence/sanitizer-report.txt").exists() && dir.join("evidence/validation-log.txt").exists());
+    let test_patch = fs::read_to_string(dir.join("tests/test_regress.c.patch")).unwrap();
+    assert!(test_patch.starts_with("--- /dev/null\n+++ b/tests/test_regress.c"), "{test_patch}");
+    let rj: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+    assert_eq!(rj["report"]["identifier"], r.identifier);
+    let scan_dir = dir.parent().unwrap();
+    let index = fs::read_to_string(scan_dir.join("INDEX.md")).unwrap();
+    assert!(index.contains(&r.identifier) && index.contains("## Unverified candidates") && index.contains("ok() accepts 65"), "{index}");
+    let sarif: serde_json::Value = serde_json::from_str(&fs::read_to_string(scan_dir.join("findings.sarif")).unwrap()).unwrap();
+    assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "CWE-787");
+    assert_eq!(sarif["runs"][0]["results"][0]["level"], "error");
+
+    // Resume-safe: nothing new to write, index still regenerated.
+    let again = ReportLayer::new().run(&c).await.unwrap();
+    assert!(again.summary.starts_with("0 report(s) written"), "{}", again.summary);
+    assert_eq!(store.reports(c.scan).unwrap().len(), 1);
+    fs::remove_dir_all(&root).ok();
+    fs::remove_dir_all(&data).ok();
+}
+
+#[tokio::test]
+async fn without_a_model_the_description_is_generated_by_code() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let mut cfg = Config::default();
+    let data = std::env::temp_dir().join(format!("ngnomes-report-data-{}", Uuid::new_v4()));
+    cfg.data_dir = Some(data.clone());
+    let c = ctx(&root, store.clone(), Arc::new(UnavailableProvider::new("no key")), cfg);
+    seed(&store, c.scan);
+    let report = ReportLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("MODEL PROSE UNAVAILABLE"), "{}", report.summary);
+    let r = &store.reports(c.scan).unwrap()[0];
+    assert_eq!(r.title, "memcpy into p->buf overflows by one");
+    assert!(r.description.contains("Reproduced: asan heap-buffer-overflow"), "{}", r.description);
+    assert!(r.screen_notes.iter().any(|n| n.contains("generated by code")));
+    fs::remove_dir_all(&root).ok();
+    fs::remove_dir_all(&data).ok();
+}
+
+#[tokio::test]
+async fn nothing_to_report_without_findings() {
+    let root = fixture();
+    let c = ctx(&root, Arc::new(MemoryStore::new()), Arc::new(UnavailableProvider::new("no")), Config::default());
+    let report = ReportLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.starts_with("nothing to report"), "{}", report.summary);
+    fs::remove_dir_all(&root).ok();
+}

@@ -1,0 +1,23 @@
+[package]
+name = "ngnomes-build"
+description = "Layer 1 of nGnomes: build-environment synthesis — an exploration agent learns, validates (by building, in a sandbox), and caches how to build the target."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+ngnomes-core = { path = "../ngnomes-core" }
+ngnomes-store = { path = "../ngnomes-store" }
+ngnomes-llm = { path = "../ngnomes-llm" }
+ngnomes-agent = { path = "../ngnomes-agent" }
+ngnomes-sandbox = { path = "../ngnomes-sandbox" }
+ngnomes-orchestrator = { path = "../ngnomes-orchestrator" }
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+sha2.workspace = true
+uuid.workspace = true

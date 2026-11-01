@@ -1,0 +1,67 @@
+//! Prompt text for the reproducer agent.
+
+use ngnomes_core::domain::{ExpectedSignal, VulnerabilityCandidate};
+
+pub const SYSTEM: &str = "You write MINIMAL REPRODUCERS for suspected defects in a C/C++ project, inside a disposable container that holds the project built with sanitizer instrumentation and coverage. \
+A reproducer demonstrates the defect by making the sanitizer (or an assertion, crash or hang) fire at the predicted place; it does not corrupt further, gain control, or do anything beyond triggering the signal. It must be deterministic. \
+It may enumerate an explicit, bounded set of inputs (sizes, flags, sequences) in a loop when the exact triggering value is uncertain — enumeration, not random mutation. \
+Two forms are allowed: (1) a C/C++ driver linked against the built library, or (2) an input file plus a shell script that feeds it to a built binary. Compile with the flags in $NGNOMES_CFLAGS and link with $NGNOMES_LDFLAGS (sanitizer + coverage + a shim that flushes coverage on a sanitizer death). \
+Workflow: read the candidate, look at the function source and the path from an entry point, look at how the project's own tests call the API (test_examples), write the files with write_reproducer, build and run with run_reproducer, read the parsed outcome and the reachability diagnostic, and iterate. \
+run_reproducer tells you by code whether the observed signal matches what the candidate predicts (class and location); only then can submit_reproducer be accepted. A crash elsewhere, or a different sanitizer error, is not a reproduction of THIS candidate — keep going, but note it. \
+Reachability feedback is hierarchical: file never executed → you are not reaching the code at all (initialisation, wrong API, not linked); function not executed → wrong call, flags or state; landmark lines not executed → the state constraints are not met; lines executed but no signal → the values/boundary are wrong. \
+Rules that the tools enforce: the target's code is used AS BUILT — never copy, patch, wrap with -include/-imacros, or redefine its types/macros; frames inside .ngnomes-repro/ are the driver and never count as the predicted place, whatever you name your functions; an assert() in your own driver only counts for logic-class candidates and only when coverage shows the target function executed — memory-safety candidates must make the target itself fault under the sanitizer. \
+Do not use system(), exec*, fork, sockets, dlopen or network tools; they are refused. Keep the reproducer small and self-explanatory. Never claim success in text; the tools decide.";
+
+#[allow(clippy::too_many_arguments)]
+pub fn task(c: &VulnerabilityCandidate, function_source: &str, path: &[String], variant: &str, flags: &str, test_hint: &str, members: usize, prior: &str) -> String {
+    let v = c.verification.as_ref();
+    format!(
+        "Candidate to reproduce{}:\ntitle: {}\nfunction: {} in {} (lines {}-{})\nfamily: {} {}\nexpected signal: {}\nlandmarks: {}\ndescription: {}\ntrigger scaffold: {}\ntrigger conditions: {}\nverifier evidence: {}\nverifier reasoning: {}\nstatic path from entry: {}\n\nFunction source:\n```c\n{}\n```\n\nBuild: the container holds the project built as the `{}` variant (flags `{}`). Put your files under .ngnomes-repro/ (write_reproducer). For a C driver, include the project's headers from the tree (e.g. -I. -Isrc) and link the built library or objects you find with list_dir/grep; $NGNOMES_CFLAGS/$NGNOMES_LDFLAGS carry the sanitizer, coverage and shim flags — always use them.\n{}{}\nStart with test_examples and path_to_entry, then write and run.",
+        if members > 1 { format!(" (representative of {members} candidates sharing this root cause)") } else { String::new() },
+        c.title,
+        c.function_name,
+        c.primary_location.file.display(),
+        c.primary_location.line_start,
+        c.primary_location.line_end,
+        c.family.as_str(),
+        c.cwe.as_ref().map(|x| x.0.clone()).unwrap_or_default(),
+        signal_text(c.expected_signal),
+        c.landmarks,
+        c.description,
+        c.trigger_scaffold,
+        c.trigger_conditions.join("; "),
+        v.map(|v| v.evidence.join(" | ")).unwrap_or_default(),
+        v.map(|v| v.reasoning.clone()).unwrap_or_default(),
+        if path.is_empty() { "(none in static graph)".to_string() } else { path.join(" → ") },
+        function_source,
+        variant,
+        flags,
+        if test_hint.is_empty() { String::new() } else { format!("Hint from the project's tests: {test_hint}\n") },
+        prior
+    )
+}
+
+pub fn signal_text(s: ExpectedSignal) -> &'static str {
+    match s {
+        ExpectedSignal::Asan => "AddressSanitizer error (overflow / use-after-free / double-free …)",
+        ExpectedSignal::Ubsan => "UndefinedBehaviorSanitizer runtime error",
+        ExpectedSignal::Tsan => "ThreadSanitizer data race / deadlock",
+        ExpectedSignal::Msan => "uninitialised-value use (MSan; ASan accepted)",
+        ExpectedSignal::Assertion => "assertion failure",
+        ExpectedSignal::Crash => "fatal signal (SEGV/ABRT/FPE)",
+        ExpectedSignal::Hang => "hang (time limit exceeded)",
+        ExpectedSignal::Unknown => "any triage signal",
+    }
+}
+
+/// Prior-iteration context, so the next iteration edits instead of restarting.
+pub fn prior_context(iteration: u32, files: &[(String, String)], runs_summary: &str, diagnosis: &str) -> String {
+    let mut s = format!("\n=== Prior iterations ({iteration} so far) ===\n");
+    for (path, content) in files {
+        s.push_str(&format!("--- {path} (your last version) ---\n{}\n", ngnomes_agent::truncate(content, 6000)));
+    }
+    s.push_str(&format!("--- runs ---\n{runs_summary}\n--- last diagnostic ---\n{diagnosis}\nRevise the reproducer (do not start from scratch unless the approach is wrong).\n"));
+    s
+}
+
+pub const CLUSTER_SYSTEM: &str = "You group verified vulnerability candidates by ROOT CAUSE. Two candidates share a root cause when fixing one defect (one missing check, one wrong invariant, one object corruption) removes both — typically the same callee reached from different call sites, or the same object invariant violated by different writers. Different defects in the same function are NOT one cluster. Answer with ONE JSON object: {\"clusters\":[{\"members\":[\"<id>\",\"<id>\"],\"rationale\":\"one sentence\"}]}. Only list clusters with two or more members; everything else is a singleton.";

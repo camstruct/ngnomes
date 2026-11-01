@@ -1,0 +1,30 @@
+[package]
+name = "ngnomes-patch"
+description = "Layer 5 of nGnomes: root-cause patches — project semantics, root-cause analysis, a patch agent validated by code (fresh-tree apply, build, every cluster reproducer silent with the path still executed, test baseline, PoC+ regression test, circumvention screen, reflection judge)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+ngnomes-core = { path = "../ngnomes-core" }
+ngnomes-store = { path = "../ngnomes-store" }
+ngnomes-llm = { path = "../ngnomes-llm" }
+ngnomes-agent = { path = "../ngnomes-agent" }
+ngnomes-sandbox = { path = "../ngnomes-sandbox" }
+ngnomes-build = { path = "../ngnomes-build" }
+ngnomes-context = { path = "../ngnomes-context" }
+ngnomes-discovery = { path = "../ngnomes-discovery" }
+ngnomes-repro = { path = "../ngnomes-repro" }
+ngnomes-orchestrator = { path = "../ngnomes-orchestrator" }
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+ngnomes-analysis = { path = "../ngnomes-analysis" }

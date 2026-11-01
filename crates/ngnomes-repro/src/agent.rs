@@ -1,0 +1,301 @@
+//! One cluster's reproduction: a fresh network-less container from the
+//! sanitized snapshot, then up to `max_iterations` agent episodes with a
+//! growing step cap. Prior-iteration context (the last reproducer files,
+//! every run's verdict, the last diagnostic) is carried into the next
+//! episode so the agent revises instead of restarting. Early termination
+//! when the file is never reached. The result is decided from the runs.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use ngnomes_agent::fs_tools::{Grep, ListDir, ReadFile};
+use ngnomes_agent::{AgentConfig, AgentLoop, AgentOutcome, Tool};
+use ngnomes_context::sources::SourceCache;
+use ngnomes_core::config::Tier;
+use ngnomes_core::domain::{DefectCluster, ReproOutcome, Reproducer, SourceInventory, VulnerabilityCandidate};
+use ngnomes_core::error::Result;
+use ngnomes_discovery::graph::Graph;
+use ngnomes_discovery::verify::{Callees, Callers, FunctionSource, PathToEntry};
+use ngnomes_orchestrator::LayerContext;
+use ngnomes_sandbox::{ExecOptions, ResourceLimits, Sandbox, SandboxSpec};
+
+use crate::ledger::{is_budget, LedgeredLlm};
+use crate::outcome::Observed;
+use crate::sanitize::Variant;
+use crate::tools::{execute_run, Evidence, ReproState, RunReproducer, RunSettings, SharedState, SubmitReproducer, Target, TestExamples, WriteReproducer, REPRO_DIR};
+use crate::{coverage, prompts};
+
+/// Source of the coverage shim linked into C reproducers: flushes gcov
+/// counters when a sanitizer kills the process, so crashing runs still
+/// yield line coverage.
+pub const SHIM_SOURCE: &str = "/* nGnomes coverage shim: dump gcov counters on sanitizer death, abort() and fatal signals. */\n\
+#include <signal.h>\n\
+extern void __gcov_dump(void) __attribute__((weak));\n\
+extern void __sanitizer_set_death_callback(void (*)(void)) __attribute__((weak));\n\
+static void ngnomes_on_death(void) { if (__gcov_dump) __gcov_dump(); }\n\
+static void ngnomes_on_signal(int sig) { ngnomes_on_death(); signal(sig, SIG_DFL); raise(sig); }\n\
+__attribute__((constructor)) static void ngnomes_shim_init(void) {\n\
+    if (__sanitizer_set_death_callback) __sanitizer_set_death_callback(ngnomes_on_death);\n\
+    signal(SIGABRT, ngnomes_on_signal); signal(SIGSEGV, ngnomes_on_signal); signal(SIGFPE, ngnomes_on_signal); signal(SIGBUS, ngnomes_on_signal); signal(SIGILL, ngnomes_on_signal);\n\
+}\n";
+
+pub struct ClusterResult {
+    pub reproducer: Reproducer,
+    /// Runs that showed a signal other than the predicted one.
+    pub unexpected: Vec<(ngnomes_core::domain::RunRecord, Observed)>,
+    pub tokens: u64,
+    pub note: String,
+}
+
+fn limits(ctx: &LayerContext) -> ResourceLimits {
+    let c = &ctx.config.reproduction;
+    ResourceLimits { memory: c.memory.clone(), cpus: c.cpus, pids_limit: c.pids_limit }
+}
+
+/// Build the target description from the graph.
+pub fn target_for(graph: &Graph, sources: &SourceCache, c: &VulnerabilityCandidate, variant: Variant) -> Target {
+    let f = c.function.and_then(|id| graph.get(id)).or_else(|| graph.find(&c.function_name)).cloned();
+    let (file, range, landmark_lines) = match &f {
+        Some(f) => {
+            let body = sources.function(f);
+            (f.file.to_string_lossy().into_owned(), (f.line_start, f.line_end), coverage::landmark_lines(&body, f.line_start, &c.landmarks))
+        }
+        None => (c.primary_location.file.to_string_lossy().into_owned(), (c.primary_location.line_start, c.primary_location.line_end), vec![]),
+    };
+    let closure = crate::cluster::closure(graph, c);
+    let mut scope_functions: Vec<String> = closure.functions.into_iter().collect();
+    // Functions the candidate's own text names are predicted places too (the
+    // description may say where the corruption *manifests*, e.g. a callee).
+    let text = format!("{} {} {} {}", c.title, c.landmarks, c.description, c.trigger_scaffold);
+    for tok in text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
+        if tok.len() >= 4 && !scope_functions.iter().any(|f| f == tok) && graph.find(tok).is_some() {
+            scope_functions.push(tok.to_string());
+        }
+    }
+    Target { candidate: c.clone(), file, function: c.function_name.clone(), range, landmark_lines, scope_functions, variant }
+}
+
+fn runs_summary(state: &ReproState) -> String {
+    state
+        .runs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            format!(
+                "run {} (iteration {}): {:?}{}{} | build: {} | run: {}",
+                i + 1,
+                r.iteration + 1,
+                r.outcome,
+                r.signature.as_ref().map(|s| format!(" {} {} [{}]", s.tool, s.kind, s.frames.iter().take(2).cloned().collect::<Vec<_>>().join(" ← "))).unwrap_or_default(),
+                if r.matched_expected { " MATCHED" } else { "" },
+                ngnomes_agent::truncate(&r.build_command, 200),
+                ngnomes_agent::truncate(&r.run_command, 120)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Code-generated header for a reproducer file.
+pub fn header(c: &VulnerabilityCandidate, rep: &Reproducer, flags: &str, shell: bool) -> String {
+    let (open, line, close) = if shell { ("#", "# ", "") } else { ("/*", " * ", " */") };
+    let mut s = format!("{open} nGnomes minimal reproducer — {} (candidate {})\n", c.title, c.candidate_short());
+    s.push_str(&format!("{line}Defect: {} in {}() at {} (family {})\n", c.cwe.as_ref().map(|x| x.0.as_str()).unwrap_or("CWE-?"), c.function_name, c.primary_location.file.display(), c.family.as_str()));
+    s.push_str(&format!("{line}Sanitizer variant: {} (NGNOMES_CFLAGS=\"{}\")\n", rep.sanitizer, flags));
+    for l in rep.build_and_run.lines() {
+        s.push_str(&format!("{line}{l}\n"));
+    }
+    if let Some(sig) = &rep.signature {
+        s.push_str(&format!("{line}Observed: {}\n", sig.headline));
+    }
+    s.push_str(&format!("{line}Purpose: demonstrate the defect for triage and patch verification only.\n{close}\n"));
+    s
+}
+
+trait Short {
+    fn candidate_short(&self) -> String;
+}
+impl Short for VulnerabilityCandidate {
+    fn candidate_short(&self) -> String {
+        self.id.to_string()[..8].to_string()
+    }
+}
+
+/// Reproduce one cluster. Never fails the layer for a model/budget error:
+/// the note says what happened and the record carries what was observed.
+#[allow(clippy::too_many_arguments)]
+pub async fn reproduce(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, image: &str, variant: Variant, coverage_available: bool) -> Result<ClusterResult> {
+    let cfg = ctx.config.reproduction.clone();
+    let coverage_on = cfg.coverage && coverage_available;
+    let label = format!("repro-{}", rep.function_name.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect::<String>());
+    let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(image.to_string()), false, label).with_limits(limits(ctx));
+    let ctx = &ctx.tagged(None, Some(cluster.id));
+    let sandbox = ctx.sandboxes.create(&spec).await?;
+    let result = run_in(ctx, &sandbox, graph, sources, inventory, cluster, rep, variant, coverage_on, &cfg).await;
+    let _ = sandbox.destroy().await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, variant: Variant, coverage_on: bool, cfg: &ngnomes_core::config::ReproductionConfig) -> Result<ClusterResult> {
+    let flags = variant.flags(coverage_on);
+    // Prepare the reproducer dir and the coverage shim.
+    let prep = ExecOptions::timeout(120);
+    sandbox.exec(&format!("mkdir -p {REPRO_DIR}"), &prep).await?;
+    let mut ldflags = flags.clone();
+    if coverage_on {
+        sandbox.exec(&crate::tools::write_command(&format!("{REPRO_DIR}/ngnomes_shim.c"), SHIM_SOURCE), &prep).await?;
+        let shim = sandbox.exec(&format!("cc {flags} -c {REPRO_DIR}/ngnomes_shim.c -o {REPRO_DIR}/ngnomes_shim.o"), &prep).await?;
+        if shim.success() {
+            ldflags.push_str(&format!(" {REPRO_DIR}/ngnomes_shim.o"));
+        }
+    }
+    let mut env: BTreeMap<String, String> = variant.runtime_env();
+    env.insert("NGNOMES_CFLAGS".into(), flags.clone());
+    env.insert("NGNOMES_LDFLAGS".into(), ldflags);
+
+    let target = Arc::new(target_for(graph, sources, rep, variant));
+    let settings = RunSettings { compile_timeout_secs: cfg.compile_timeout_secs, run_timeout_secs: cfg.run_timeout_secs, repeat_runs: cfg.repeat_runs, tsan_repeat_runs: cfg.tsan_repeat_runs, coverage: coverage_on, env };
+    let evidence = Evidence { store: Arc::clone(&ctx.store), scan: ctx.scan, created_by: format!("{}/reproduction/{}", ctx.scan, rep.id) };
+    let state: SharedState = Arc::new(Mutex::new(ReproState::default()));
+    let root = ctx.scope.root.clone();
+    let tools: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(ListDir { root: root.clone() }),
+        Arc::new(ReadFile { root: root.clone() }),
+        Arc::new(Grep { root: root.clone(), inventory: Arc::clone(inventory) }),
+        Arc::new(Callers(Arc::clone(graph))),
+        Arc::new(Callees(Arc::clone(graph))),
+        Arc::new(PathToEntry(Arc::clone(graph))),
+        Arc::new(FunctionSource(Arc::clone(graph), Arc::clone(sources))),
+        Arc::new(TestExamples { graph: Arc::clone(graph), sources: Arc::clone(sources) }),
+        Arc::new(WriteReproducer { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), root: root.clone(), inventory: Arc::clone(inventory) }),
+        Arc::new(RunReproducer { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), target: Arc::clone(&target), settings: settings.clone(), evidence: evidence.clone() }),
+        Arc::new(SubmitReproducer { state: Arc::clone(&state) }),
+    ];
+    let llm = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Main, cfg.max_tokens_per_cluster));
+    let llm_dyn: Arc<dyn ngnomes_llm::LlmProvider> = llm.clone();
+
+    let function_source = graph.find(&rep.function_name).map(|f| ngnomes_context::sources::cap(&sources.function(f), 12_000)).unwrap_or_default();
+    let path = rep.function.map(|id| graph.path_to_entry(id)).unwrap_or_default();
+    let test_hint = crate::tools::test_hint(graph, &rep.function_name);
+
+    let mut note = String::new();
+    let mut iterations = 0u32;
+    let mut unreached = 0u32;
+    let mut submitted = false;
+    let mut transcripts: Vec<String> = Vec::new();
+    for i in 0..cfg.max_iterations.max(1) {
+        if ctx.skip_requested() {
+            note.push_str("skipped by the operator; ");
+            break;
+        }
+        if ctx.past(0.95) {
+            note.push_str("layer deadline reached; ");
+            break;
+        }
+        let steps = cfg.step_schedule.get(i as usize).or(cfg.step_schedule.last()).copied().unwrap_or(12).max(2);
+        state.lock().unwrap().iteration = i;
+        let prior = if i == 0 {
+            String::new()
+        } else {
+            let st = state.lock().unwrap();
+            let diag = st.last_run().map(|r| coverage::diagnose(&r.reachability, &target.file, &target.function)).unwrap_or_default();
+            prompts::prior_context(i, &st.files, &runs_summary(&st), &diag)
+        };
+        let task = prompts::task(rep, &function_source, &path, variant.name(), &flags, &test_hint, cluster.members.len(), &prior);
+        let agent = AgentLoop::new(Arc::clone(&llm_dyn), tools.clone(), AgentConfig { max_steps: steps, ..AgentConfig::default() }.labelled(format!("reproduce: {} (iteration {})", rep.function_name, i + 1)).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
+        iterations = i + 1;
+        let run = match agent.run(prompts::SYSTEM, &task).await {
+            Ok(r) => r,
+            Err(e) if is_budget(&e) => {
+                note.push_str(&format!("stopped: {e}; "));
+                break;
+            }
+            Err(ngnomes_core::error::Error::Provider(m)) => {
+                note.push_str(&format!("model unavailable: {m}; "));
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        transcripts.push(serde_json::to_string(&run.transcript).unwrap_or_default());
+        let (matched, file_reached_any, known_any) = {
+            let st = state.lock().unwrap();
+            let runs_this: Vec<_> = st.runs.iter().filter(|r| r.iteration == i).collect();
+            (st.last_matched.is_some(), runs_this.iter().any(|r| r.reachability.file_reached), runs_this.iter().any(|r| r.reachability.known))
+        };
+        if matches!(run.outcome, AgentOutcome::Finished(_)) {
+            submitted = true;
+        }
+        if matched {
+            break;
+        }
+        if known_any && !file_reached_any {
+            unreached += 1;
+            if unreached >= cfg.give_up_after_unreached.max(1) {
+                note.push_str(&format!("non-viable: the candidate's file was never executed in {unreached} iteration(s); "));
+                break;
+            }
+        }
+    }
+
+    // Decide from the runs.
+    let mut reproducer = Reproducer::new(rep.id);
+    reproducer.cluster = Some(cluster.id);
+    reproducer.sanitizer = variant.name().into();
+    reproducer.iterations = iterations;
+    reproducer.non_viable = note.contains("non-viable");
+    let (matched_idx, chosen_run) = {
+        let st = state.lock().unwrap();
+        let matched_idx = st.last_matched;
+        let chosen = matched_idx.or_else(|| st.runs.iter().rposition(|r| r.outcome != ReproOutcome::NotReproduced)).or_else(|| if st.runs.is_empty() { None } else { Some(st.runs.len() - 1) });
+        (matched_idx, chosen.map(|i| st.runs[i].clone()))
+    };
+    if let Some(r) = chosen_run {
+        reproducer.outcome = if matched_idx.is_some() { r.outcome.clone() } else { ReproOutcome::NotReproduced };
+        reproducer.expected_matched = matched_idx.is_some();
+        reproducer.signature = r.signature.clone();
+        reproducer.reachability = r.reachability.clone();
+        reproducer.build_and_run = format!("Build: {}\nRun:   {}\nExecutions: {}", if r.build_command.is_empty() { "(nothing to build)".to_string() } else { r.build_command.clone() }, r.run_command, r.executions.max(1));
+        if matched_idx.is_some() && !submitted {
+            note.push_str("matched by evidence although the agent did not submit; ");
+        }
+    }
+
+    // Confirmation re-run: the signal must repeat.
+    if let Some(idx) = matched_idx {
+        let run_cmd = state.lock().unwrap().runs[idx].run_command.clone();
+        let (record, _obs, _report) = execute_run(sandbox.as_ref(), &target, &settings, &evidence, iterations, "", &run_cmd, None).await?;
+        let repeated = record.matched_expected;
+        let mut st = state.lock().unwrap();
+        st.runs.push(record);
+        st.observed.push(None);
+        if !repeated {
+            reproducer.flaky = true;
+            note.push_str("signal did not repeat on the confirmation run (flaky); ");
+        }
+    }
+
+    let st = state.lock().unwrap();
+    reproducer.runs = st.runs.clone();
+    reproducer.files = st.files.iter().map(|(p, _)| p.clone()).collect();
+    reproducer.artifacts = st.artifacts.clone();
+    for (p, content) in &st.files {
+        let shell = !(p.ends_with(".c") || p.ends_with(".cc") || p.ends_with(".cpp") || p.ends_with(".cxx") || p.ends_with(".h"));
+        let bytes = if p.ends_with(".c") || p.ends_with(".cc") || p.ends_with(".cpp") || p.ends_with(".cxx") || p.ends_with(".sh") {
+            format!("{}{content}", header(rep, &reproducer, &flags, shell))
+        } else {
+            content.clone()
+        };
+        if let Some(id) = evidence.put("reproducer-source", bytes.as_bytes()) {
+            reproducer.artifacts.push(id);
+        }
+    }
+    for t in &transcripts {
+        if let Some(id) = evidence.put("transcript", t.as_bytes()) {
+            reproducer.artifacts.push(id);
+        }
+    }
+    reproducer.notes = note.trim_end_matches("; ").to_string();
+    let unexpected = st.unexpected();
+    Ok(ClusterResult { reproducer, unexpected, tokens: llm.used(), note: String::new() })
+}

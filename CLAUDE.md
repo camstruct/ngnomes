@@ -1,0 +1,195 @@
+# CLAUDE.md — nGnomes
+
+Guidance for any model working in this repo. Read before editing.
+
+## What this project is
+
+A multi-agent, pipeline-based harness for **discovering and remediating**
+vulnerabilities in C/C++ code. See `docs/design.md` for the full design; it is
+also a scoped project brief.
+
+## Scope invariants — DO NOT violate
+
+nGnomes is **reproduce-and-remediate, not exploitation**. These are enforced in
+code; keep them that way:
+
+1. **No capability/weaponization.** `domain::ReproOutcome` must stay limited to
+   triage signals (crash, sanitizer error, assertion failure, hang, not
+   reproduced). Do not add "shell", "privilege", or capability variants. Do not
+   add features that maximize exploit capability or chain findings toward a
+   target outcome.
+2. **Authorization gate.** No analysis stage runs before
+   `ScanScope::ensure_runnable()` / `TargetAuthorization::verify()` passes.
+3. **Root-cause patches only.** No check-circumvention patches (see Layer 5):
+   `ngnomes_patch::screen` refuses deleted asserts/guards/error paths and hang
+   caps; keep it, and keep `validate` on fresh containers.
+
+If a request would cross these lines, stop and raise it rather than implementing.
+
+## Layout
+
+- `crates/ngnomes-core` — domain model, `config` (defaults + TOML precedence),
+  `Stage`/`Agent` traits, `SharedLab`, scope gate. **Runtime-free.**
+- `crates/ngnomes-store` — `Store` trait; `FileStore` (default, JSON/JSONL under the
+  data dir, content-addressed artifacts under `scans/<id>/artifacts/`) and
+  `MemoryStore` (tests). Mongo optional later behind the same trait.
+- `crates/ngnomes-llm` — `LlmProvider` trait; `OpenAiCompatProvider` (OpenRouter,
+  OpenAI, Google, Groq, DeepSeek, Ollama, custom), `AnthropicProvider` (Messages
+  API), `ClaudeCodeProvider` (`claude -p` headless: `--tools ""`, `--json-schema`
+  tool calls, `--resume` sessions), `from_config` factory, `MockProvider`,
+  `UnavailableProvider`. Transport only; no prompting policy here. Provider
+  defaults live in `core::config::Provider`.
+- `crates/ngnomes-orchestrator` — tokio runner. `Layer` trait (store-mediated),
+  `LayerContext` (emits events: `emit`/`progress`/`note`/`finding`,
+  `tagged(agent, cluster)`, `agent_observer()`; `complete_tier` stores the
+  full prompt/response as redacted gzip artifacts and emits `ModelCall`),
+  `AgentPool` (bounded fan-out, `with_progress`), `InventoryLayer`,
+  `Orchestrator` (gate → layers in order → `ScanRun` audit record;
+  `with_event_sink` for the live feed; `StoreSink` always on;
+  `TracingProvider`/`TracingSandbox` record every command), `LedgeredLlm`
+  (the one provider wrapper every agent uses). `core::events` holds the
+  event model, `core::redact` the redaction every stored/displayed text
+  goes through.
+- `crates/ngnomes-sandbox` — `Sandbox` / `SandboxProvider`. `DockerSandbox`
+  (copy-in, limits, in-container `timeout`, `docker commit` snapshots),
+  `HostSandbox` (opt-in; `guard::system_change` refuses installs),
+  `ScriptedSandbox`/`ScriptedProvider` for tests.
+- `crates/ngnomes-agent` — `AgentLoop` + `Tool` trait. Finishing tools end a
+  run with a value; tool results are framed as untrusted data.
+- `crates/ngnomes-build` — Layer 1. `key` (ProjectKey = name + build-file hash
+  + generated configs + env fingerprint), `evidence` (artifact checks by code),
+  `detect` (heuristics = prompt hint + model-free fallback), `proposal`
+  (structured profile the model submits), `tools` (list_dir/read_file/grep
+  confined to root; run/validate_build in the sandbox; submit_build requires a
+  prior identical VALIDATED), `agent::BuildAgent`, `layer::BuildLayer`
+  (cache → sandbox → agent → snapshot → store).
+- `crates/ngnomes-analysis` — Layer 2 facts, no model: `clang` (AST-dump
+  parser, compile-database → syntax-only commands, merge into tree-sitter
+  facts; `extract_raw` → merge → `finalize`), `parse` (tree-sitter C/C++),
+  `extract` (functions, types, calls, touches), `fallback` (macro-tolerant
+  scanner for K&R definitions and `OF(())` prototypes — tree-sitter gives up on
+  zlib's inflate.c), `entry` (entry points), `graph` (resolution, reachability),
+  `objects` (SharedObject aggregation). Debug a file with
+  `cargo run -p ngnomes-analysis --example parse_report -- FILE`.
+- `crates/ngnomes-context` — Layer 2 passes on `LayerContext`: `facts`,
+  `briefing` (cheap tier, cached by file hash, discrepancies), `subsystems`
+  (strong), `units` (main, reachable-first, cached by body hash), `objects`
+  (strong narratives), `edges`. `prompts.rs` holds all prompt text.
+- `crates/ngnomes-discovery` — Layer 3: `graph` (store → indexed graph),
+  `signals` (CWE families from static cues), `prompts`, `generate` (schedule,
+  generalist cheap tier, signal-gated specialists main tier), `points` (parse,
+  dedup), `verify` (strong-tier agent with fs + facts tools; `submit_verdict`
+  refuses unquoted rejections/confirmations), `priority`, `corpus`.
+- `crates/ngnomes-repro` — Layer 4: `cluster` (intake order, model-proposed /
+  graph-confirmed root-cause clusters), `sanitize` (ASan+UBSan or TSan variant
+  with `--coverage`, evidence = sanitizer symbols + `.gcno`, repair agent,
+  snapshot recorded in `BuildProfile::sanitized_images`), `outcome` (sanitizer/
+  assertion/signal/timeout grammar → `ReproOutcome` + `CrashSignature`,
+  predicted-class/family/place checks), `coverage` (gcov JSON → hierarchical
+  `ReachabilitySignals`, landmark→line mapping, diagnostics), `screen`
+  (reproducer source deny-list), `tools` (`write_reproducer`, `run_reproducer`,
+  `submit_reproducer` accepted only after a matched run, `test_examples`),
+  `agent` (per-cluster container + iterations with growing step caps and
+  carried context), `lib` (layer; promotes unexpected signals to candidates).
+  Debug a cache miss with `cargo run -p ngnomes-build --example key -- DIR`.
+- `crates/ngnomes-patch` — Layer 5: `semantics` (per-tree conventions, cached
+  by tree hash; git only inside the sandbox), `rca` (strong-tier root cause,
+  functions must exist in facts), `tools` (`edit_file`/`write_file` confined
+  to inventory sources + new tests, `build`, `run_reproducers`, `run_tests`,
+  `validate_patch`, `submit_patch` accepted only after a passing validation
+  of the identical diff), `validate` (fresh containers: apply, build,
+  reproducers silent + landmarks still reached + no new signal, suite vs
+  baseline, PoC+ test fails-before/passes-after), `screen` (deleted
+  asserts/guards/error paths, hang caps, scope), `diff` (unified diffs by
+  code), `judge` (strong tier, reject-only), `agent`, `lib`. Patches never
+  touch the checkout.
+- `crates/ngnomes-report` — Layer 6: `severity` (triage severity + evidence
+  level by code), `screen` (prose: known functions, observed signal, no
+  capability claims), `identity` (git commit from `.git/HEAD`, local
+  CHANGELOG/reflog duplicate hints — reads only), `upstream` (opt-in
+  GitHub/NVD query), `markdown` (AISLE layout + index), `sarif`, `lib`
+  (directories under `<data>/reports/<scan>/`). Keep the screen and the
+  computed severity: the model never asserts impact.
+- `crates/ngnomes-tui` — ratatui UI: `state` (the stream folded into layers,
+  agents, commands, model calls, findings; replay cutoff; pure, tested),
+  `ui` (render, tested with `TestBackend`), `app` (`Session` with
+  `Source::Live/Watch/Inspect`, keys, cancel/skip/pause/guidance through
+  `Control`), `config_view` (editor over the flattened TOML, validated,
+  written to `.ngnomes/config.toml`), `setup` + `setup_ui` (the scan-setup
+  form: subtree browser, subsystem picker, hints, basis, provider, model).
+  No pipeline logic here.
+- `crates/ngnomes-cli` — `ngnomes` binary; `tests/e2e.rs` drives the built binary.
+  `--resume <scan-id>` continues a scan (succeeded layers skipped); `--only`
+  restricts to named layers; `--tui` runs under the UI; `inspect`/`watch
+  <scan-id>` open the UI on a stored scan without the authorization gate
+  (nothing is scanned).
+- `bench/cases.json` + `scripts/bench.sh` — specificity bench on known CVEs
+  (vulnerable vs fixed commit, targeted, `--no-build`).
+
+## Conventions
+
+- Keep `ngnomes-core` runtime-free (no tokio). Async lives in `ngnomes-orchestrator`.
+- Every new type that flows between layers is a plain serde struct in `core::domain`.
+- New pipeline layers implement `ngnomes_orchestrator::Layer`: read inputs from
+  the `Store`, fan out via `AgentPool`, write outputs to the `Store`, return a
+  `LayerReport`. Pick the time budget from `PipelineConfig::budgets`.
+- Agents call the LLM only through `Arc<dyn LlmProvider>`; test them with
+  `MockProvider` (scripted responses + request capture). No network in tests.
+- API keys are never written to config files; config names the env var.
+- Anything that executes commands goes through `Sandbox::exec`. Docker is the
+  default; the host backend must stay opt-in and must keep refusing system
+  changes. Tests use `ScriptedSandbox`; never shell out directly from a layer.
+- New agents are built on `ngnomes_agent::AgentLoop` with `Tool`s. File-reading
+  tools must go through `tools::confine` (root-confined, secrets denied).
+  Outcomes that matter (validated, reproduced, mitigated) are decided by code
+  from execution evidence, never by the model asserting them (Layer 4:
+  `outcome::parse` + `tools::judge`; `submit_reproducer` refuses otherwise).
+- Reproduction containers start from the sanitized snapshot with
+  `network: false` and `ResourceLimits`; reproducer sources go through
+  `screen::screen` before they are compiled. Keep both.
+- Model calls go through `LayerContext::complete_tier(tier, req)` (directly or
+  via `LedgeredLlm` inside an `AgentLoop`) so the token ledger,
+  `pipeline.max_tokens_per_scan` and the event stream apply; never call
+  `llm.complete` from a layer directly. Pick the tier per task (cheap = bulk,
+  strong = planning). Give every `AgentLoop` a `.labelled(..)` and
+  `.observed(ctx.agent_observer())`, and run cluster work under
+  `ctx.tagged(None, Some(cluster.id))` so events are attributable; check
+  `ctx.skip_requested()` at iteration boundaries of cluster work; add
+  `.steered(ctx.agent_steering())` so pause and operator guidance reach the
+  agent. Guidance informs only: never let a note change a code-decided
+  outcome (`Control` has no such API; keep it that way).
+- Facts the model is not allowed to invent (call graph, entry points, touches)
+  come from `ngnomes-analysis`; model output that contradicts them is recorded
+  as a discrepancy, never merged. Header declarations travel on
+  `Facts::declarations` (never a thread-local: extraction may run on another
+  thread than entry marking).
+- Add unit tests alongside new modules; `cargo test` must stay green.
+- License: BSD-3-Clause (maintainer's decision over the spec's GPLv3); keep
+  `license` fields in sync.
+
+## Build / test
+
+```sh
+cargo test        # must pass before and after changes (204 tests; live Docker test skips without a daemon)
+<PROVIDER>_API_KEY=... NGNOMES_PROVIDER=... scripts/trials.sh   # real-world Layer 1 trials; not part of cargo test
+cargo clippy --workspace --all-targets
+cargo run -p ngnomes-cli -- . --authorized "my own project"
+cargo run -p ngnomes-cli -- . --print-config
+```
+
+## Current state
+
+Built: core model, config (providers, tiers, token cap), file store, LLM
+providers (OpenAI-compatible, Anthropic, Claude Code headless) with tool
+calling, sandbox (Docker + host), shared agent loop, orchestrator with token
+ledger, Layer 1 build synthesis (validated on cJSON/zlib/libpng/curl), Layer 2
+static facts + model passes with content-hash caching, Layer 3 discovery with
+adversarial verification and a CVE bench, Layer 4 reproduction (clustering,
+sanitizer+coverage variants, network-less containers, code-parsed outcomes,
+reachability feedback, artifact store), Layer 5 patching (semantics, RCA,
+code-decided six-criteria acceptance, judge), Layer 6 reports (AISLE
+layout, screened prose, computed severity, SARIF), scan resume, the event
+stream with `--verbose`/`--events` (observability phase 1), the TUI with
+live/watch/inspect, guidance/pause, replay, setup form and config editor
+(phases 2–4). Not yet built — Mongo backend, clang-backed facts. See README "Status &
+roadmap" and the design notes/review in `docs/design.md`.

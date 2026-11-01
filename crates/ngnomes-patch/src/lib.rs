@@ -1,0 +1,226 @@
+//! # ngnomes-patch — Layer 5, root-cause patch + tests
+//!
+//! See `docs/design.md`, "Layer 5 design note". Per reproduced cluster:
+//! project semantics (once per tree, `semantics`), root-cause analysis
+//! (`rca`), a patch agent in a working container (`tools`, `agent`),
+//! acceptance decided by code on fresh containers (`validate`, `screen`,
+//! `diff`), and a reflection judge that can only reject (`judge`).
+//! Patches stay in the data directory; nothing touches the checkout.
+
+pub mod agent;
+pub mod diff;
+pub mod judge;
+pub mod prompts;
+pub mod rca;
+pub mod screen;
+pub mod semantics;
+pub mod tools;
+pub mod validate;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use ngnomes_core::config::{PipelineConfig, SandboxBackend};
+use ngnomes_core::domain::{CweFamily, DefectCluster, ExpectedSignal, Reproducer, VulnerabilityCandidate};
+use ngnomes_core::error::{Error, Result};
+use ngnomes_orchestrator::{Layer, LayerContext, LayerReport};
+use ngnomes_repro::sanitize::Variant;
+use ngnomes_sandbox::SandboxSpec;
+use uuid::Uuid;
+
+use crate::tools::{ClusterJob, ReproInfo};
+
+pub const NAME: &str = "patch";
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PatchLayer;
+
+impl PatchLayer {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+/// Reproducer files from the artifact store (headers included; they are
+/// comments). Artifacts of kind `reproducer-source` follow `files` order.
+fn reproducer_files(ctx: &LayerContext, r: &Reproducer) -> Vec<(String, String)> {
+    let kinds: HashMap<String, String> = ctx.store.artifacts(ctx.scan).ok().unwrap_or_default().into_iter().map(|a| (a.id, a.kind)).collect();
+    let sources: Vec<&String> = r.artifacts.iter().filter(|id| kinds.get(*id).map(|k| k == "reproducer-source").unwrap_or(false)).collect();
+    r.files
+        .iter()
+        .zip(sources.iter())
+        .filter_map(|(path, id)| ctx.store.artifact_bytes(ctx.scan, id).ok().flatten().map(|b| (path.clone(), String::from_utf8_lossy(&b).into_owned())))
+        .collect()
+}
+
+/// The matched run's build/run commands: the last matched run that
+/// actually built something (Layer 4's confirmation re-run has an empty
+/// build command and would leave the binary uncompiled on a fresh tree).
+pub fn commands(r: &Reproducer) -> Option<(String, String)> {
+    let matched = r.runs.iter().rev().filter(|x| x.matched_expected);
+    let with_build = matched.clone().find(|x| !x.build_command.trim().is_empty());
+    with_build.or_else(|| matched.clone().next()).map(|x| (x.build_command.clone(), x.run_command.clone()))
+}
+
+#[async_trait]
+impl Layer for PatchLayer {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn budget_secs(&self, cfg: &PipelineConfig) -> u64 {
+        cfg.budgets.patching.saturating_mul(4)
+    }
+
+    async fn run(&self, ctx: &LayerContext) -> Result<LayerReport> {
+        let cfg = ctx.config.patch.clone();
+        let reproducers = ctx.store.reproducers(ctx.scan)?;
+        let clusters = ctx.store.clusters(ctx.scan)?;
+        let candidates: HashMap<Uuid, VulnerabilityCandidate> = ctx.store.candidates(ctx.scan)?.into_iter().map(|c| (c.id, c)).collect();
+        let existing: Vec<Uuid> = ctx.store.patches(ctx.scan)?.into_iter().filter_map(|p| p.cluster).collect();
+        // Clusters with a reproduced representative, in store order (priority).
+        let mut todo: Vec<(DefectCluster, VulnerabilityCandidate, Vec<Reproducer>)> = Vec::new();
+        for cl in &clusters {
+            if existing.contains(&cl.id) {
+                continue;
+            }
+            let Some(rep) = candidates.get(&cl.representative) else { continue };
+            let mine: Vec<Reproducer> = reproducers.iter().filter(|r| r.cluster == Some(cl.id) && r.reproduced() && commands(r).is_some()).cloned().collect();
+            if mine.iter().any(|r| r.candidate == rep.id) {
+                todo.push((cl.clone(), rep.clone(), mine));
+            }
+        }
+        if todo.is_empty() {
+            return Ok(LayerReport::new(format!("nothing to patch ({} cluster(s), {} reproducer(s), none reproduced for a cluster representative{})", clusters.len(), reproducers.len(), if existing.is_empty() { "" } else { " without a patch already" })));
+        }
+        if ctx.sandboxes.backend() != SandboxBackend::Docker {
+            return Ok(LayerReport::new(format!("skipped: {} cluster(s) to patch but patching requires the Docker sandbox", todo.len())));
+        }
+        let inventory = Arc::new(ctx.store.inventory(ctx.scan)?.ok_or_else(|| Error::Other("no source inventory for this scan".into()))?);
+        let fingerprint = ngnomes_build::layer::env_fingerprint(&ctx.config.sandbox);
+        let key = ngnomes_build::project_key(&ctx.scope.root, &inventory, &fingerprint)?;
+        let Some(profile) = ctx.store.build_profile(&key)?.filter(|p| p.validated) else {
+            return Ok(LayerReport::new(format!("skipped: {} cluster(s) to patch but no validated build profile for this tree", todo.len())));
+        };
+        let graph = Arc::new(ngnomes_discovery::graph::Graph::load(ctx)?);
+        let sources = Arc::new(ngnomes_context::sources::SourceCache::new(ctx.scope.root.clone()));
+
+        // ---- semantics, once (container from the plain image for git history)
+        let sem_image = profile.image.clone();
+        let sem_spec = SandboxSpec::new(ctx.scope.root.clone(), sem_image, false, "semantics");
+        let sem_sandbox = ctx.sandboxes.create(&sem_spec).await?;
+        let sem = semantics::ensure(ctx, &inventory, &sem_sandbox).await;
+        let _ = sem_sandbox.destroy().await;
+        let (semantics, cached) = sem?;
+        let mut summary = format!("{} cluster(s) to patch; semantics {} ({})", todo.len(), if cached { "cached" } else { "mined" }, semantics.test_framework.as_ref().map(|t| format!("tests: {} in {}", t.name, t.test_dir)).unwrap_or_else(|| "no test framework identified".into()));
+
+        // ---- jobs
+        let coverage = ctx.config.reproduction.coverage;
+        let mut jobs: Vec<Arc<ClusterJob>> = Vec::new();
+        let mut skipped_no_image = 0;
+        for (cl, rep, mine) in todo.into_iter().take(cfg.max_clusters.max(1)) {
+            let variant = Variant::for_family(rep.family);
+            let Some(image) = profile.sanitized_images.get(variant.name()).cloned() else {
+                skipped_no_image += 1;
+                continue;
+            };
+            let settings = tools::run_settings(ctx, variant, coverage);
+            let mut infos = Vec::new();
+            for r in mine {
+                let Some((build, run)) = commands(&r) else { continue };
+                let cand = candidates.get(&r.candidate).cloned().unwrap_or_else(|| rep.clone());
+                let target = Arc::new(ngnomes_repro::agent::target_for(&graph, &sources, &cand, variant));
+                infos.push(ReproInfo { files: reproducer_files(ctx, &r), repro: r, build, run, target });
+            }
+            let hang = rep.expected_signal == ExpectedSignal::Hang || rep.family == CweFamily::Concurrency;
+            jobs.push(Arc::new(ClusterJob {
+                cluster: cl,
+                candidate: rep,
+                reproducers: infos,
+                variant,
+                image,
+                plan: ngnomes_repro::sanitize::plan(&profile, variant, coverage),
+                profile: profile.clone(),
+                inventory: Arc::clone(&inventory),
+                semantics: semantics.clone(),
+                hang,
+                settings,
+                build_timeout_secs: cfg.build_timeout_secs,
+                test_timeout_secs: ctx.config.build.test_timeout_secs,
+            }));
+        }
+        let n_jobs = jobs.len();
+
+        // ---- patch, bounded parallelism
+        let pool = ngnomes_orchestrator::AgentPool::new(ctx.config.pipeline.max_parallel_agents).with_progress(ctx.progress_fn("clusters"));
+        let (ctx2, graph2, sources2) = (ctx.clone(), Arc::clone(&graph), Arc::clone(&sources));
+        let results = pool
+            .run_all(jobs, move |job| {
+                let (ctx, graph, sources) = (ctx2.clone(), Arc::clone(&graph2), Arc::clone(&sources2));
+                async move {
+                    if ctx.past(0.95) {
+                        return Ok(None);
+                    }
+                    agent::patch_cluster(&ctx, &graph, &sources, job).await.map(Some)
+                }
+            })
+            .await;
+        let (mut accepted, mut rejected, mut skipped_time) = (0usize, 0usize, 0usize);
+        let mut tokens = 0u64;
+        let mut first: Option<String> = None;
+        for r in results {
+            let Some(res) = r? else {
+                skipped_time += 1;
+                continue;
+            };
+            tokens += res.tokens;
+            let p = res.patch;
+            if p.validation.is_accepted() {
+                accepted += 1;
+                if first.is_none() {
+                    first = Some(format!("{} ({} file(s){})", candidates.get(&p.candidate).map(|c| c.title.clone()).unwrap_or_default(), p.files_changed.len(), if p.regression_test.is_some() { ", with regression test" } else { "" }));
+                }
+            } else {
+                rejected += 1;
+            }
+            ctx.finding("patch", p.id, format!("{}: {}", candidates.get(&p.candidate).map(|c| c.title.clone()).unwrap_or_default(), if p.validation.is_accepted() { "accepted".to_string() } else { format!("not accepted ({})", p.validation.failures().join("; ")) }));
+            ctx.store.put_patch(ctx.scan, p)?;
+        }
+        summary.push_str(&format!("; accepted {accepted} of {n_jobs} patch(es)"));
+        if rejected > 0 {
+            summary.push_str(&format!(", {rejected} not accepted"));
+        }
+        if skipped_time > 0 {
+            summary.push_str(&format!(", {skipped_time} skipped for time"));
+        }
+        if skipped_no_image > 0 {
+            summary.push_str(&format!(", {skipped_no_image} skipped (no sanitizer image)"));
+        }
+        if let Some(f) = first {
+            summary.push_str(&format!("; first: {f}"));
+        }
+        summary.push_str(&format!("; agent tokens {}k", tokens / 1000));
+        Ok(LayerReport::new(summary).with_tasks(n_jobs as u32))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ngnomes_core::domain::RunRecord;
+
+    #[test]
+    fn commands_prefer_a_matched_run_that_builds() {
+        let mut r = Reproducer::new(Uuid::new_v4());
+        r.runs = vec![
+            RunRecord { build_command: "cc a.c".into(), run_command: "./a".into(), matched_expected: true, ..Default::default() },
+            RunRecord { build_command: String::new(), run_command: "./a".into(), matched_expected: true, ..Default::default() },
+        ];
+        assert_eq!(commands(&r), Some(("cc a.c".into(), "./a".into())));
+        r.runs[0].matched_expected = false;
+        assert_eq!(commands(&r), Some((String::new(), "./a".into())));
+        r.runs[1].matched_expected = false;
+        assert_eq!(commands(&r), None);
+    }
+}

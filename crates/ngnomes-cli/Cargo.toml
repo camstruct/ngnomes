@@ -1,0 +1,30 @@
+[package]
+name = "ngnomes-cli"
+description = "The `ngnomes` command-line entry point."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "ngnomes"
+path = "src/main.rs"
+
+[dependencies]
+ngnomes-core = { path = "../ngnomes-core" }
+ngnomes-store = { path = "../ngnomes-store" }
+ngnomes-llm = { path = "../ngnomes-llm" }
+ngnomes-orchestrator = { path = "../ngnomes-orchestrator" }
+ngnomes-build = { path = "../ngnomes-build" }
+ngnomes-context = { path = "../ngnomes-context" }
+ngnomes-discovery = { path = "../ngnomes-discovery" }
+ngnomes-repro = { path = "../ngnomes-repro" }
+ngnomes-patch = { path = "../ngnomes-patch" }
+ngnomes-report = { path = "../ngnomes-report" }
+ngnomes-tui = { path = "../ngnomes-tui" }
+ngnomes-sandbox = { path = "../ngnomes-sandbox" }
+tokio.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

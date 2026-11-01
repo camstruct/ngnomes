@@ -1,0 +1,16 @@
+[package]
+name = "ngnomes-store"
+description = "Storage abstraction for nGnomes with an in-memory backend (MongoDB backend to follow behind a feature flag)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+ngnomes-core = { path = "../ngnomes-core" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+sha2.workspace = true

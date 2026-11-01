@@ -1,0 +1,422 @@
+//! Clang-backed facts (design review #5): function definitions and call
+//! edges from `clang -fsyntax-only -Xclang -ast-dump=json`, run inside the
+//! build container with the compile database's own flags, so macros and
+//! conditional compilation are resolved the way the real build sees them.
+//! Tree-sitter stays the source of types and touches; clang adds the
+//! definitions and calls it missed and marks what was compiled.
+//!
+//! No model is involved. The JSON walk is sequential because clang omits
+//! `loc.file` when it equals the previous node's.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use ngnomes_core::domain::{FunctionRecord, Param};
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::Facts;
+
+/// A function definition as clang saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClangFunction {
+    pub name: String,
+    /// Absolute path as clang reports it.
+    pub file: String,
+    pub line_start: u32,
+    pub line_end: u32,
+    pub is_static: bool,
+    /// Callee names in body order, deduplicated.
+    pub calls: Vec<String>,
+}
+
+/// Walk the AST JSON; return definitions (declarations with a body).
+pub fn parse_ast(json: &str) -> Vec<ClangFunction> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else { return vec![] };
+    let mut out = Vec::new();
+    let mut file = String::new();
+    walk(&root, &mut file, &mut out);
+    out
+}
+
+fn update_file(node: &Value, file: &mut String) {
+    if let Some(loc) = node.get("loc") {
+        for key in ["file", "spellingLoc", "expansionLoc"] {
+            match (key, loc.get(key)) {
+                ("file", Some(Value::String(f))) => *file = f.clone(),
+                (_, Some(Value::Object(inner))) => {
+                    if let Some(Value::String(f)) = inner.get("file") {
+                        *file = f.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn line_of(loc: Option<&Value>) -> Option<u32> {
+    let loc = loc?;
+    if let Some(l) = loc.get("line").and_then(Value::as_u64) {
+        return Some(l as u32);
+    }
+    for key in ["spellingLoc", "expansionLoc"] {
+        if let Some(l) = loc.get(key).and_then(|x| x.get("line")).and_then(Value::as_u64) {
+            return Some(l as u32);
+        }
+    }
+    None
+}
+
+fn walk(node: &Value, file: &mut String, out: &mut Vec<ClangFunction>) {
+    update_file(node, file);
+    if node.get("kind").and_then(Value::as_str) == Some("FunctionDecl") && node.get("isImplicit").and_then(Value::as_bool) != Some(true) {
+        let inner = node.get("inner").and_then(Value::as_array);
+        let body = inner.and_then(|v| v.iter().find(|c| c.get("kind").and_then(Value::as_str) == Some("CompoundStmt")));
+        if let (Some(body), Some(name)) = (body, node.get("name").and_then(Value::as_str)) {
+            let start = line_of(node.get("loc")).or_else(|| line_of(node.get("range").and_then(|r| r.get("begin")))).unwrap_or(0);
+            let end = line_of(node.get("range").and_then(|r| r.get("end"))).or_else(|| line_of(body.get("range").and_then(|r| r.get("end")))).unwrap_or(start);
+            let mut calls = Vec::new();
+            collect_calls(body, &mut calls);
+            out.push(ClangFunction { name: name.to_string(), file: file.clone(), line_start: start, line_end: end.max(start), is_static: node.get("storageClass").and_then(Value::as_str) == Some("static"), calls });
+            // Parameters' default/initialisers do not contain calls worth walking; done.
+            return;
+        }
+    }
+    if let Some(children) = node.get("inner").and_then(Value::as_array) {
+        for c in children {
+            walk(c, file, out);
+        }
+    }
+}
+
+/// Callee of a CallExpr: the first DeclRefExpr under its first child
+/// (through implicit casts / parens); nested calls are collected too.
+fn collect_calls(node: &Value, out: &mut Vec<String>) {
+    if node.get("kind").and_then(Value::as_str) == Some("CallExpr") {
+        if let Some(callee) = node.get("inner").and_then(Value::as_array).and_then(|v| v.first()).and_then(first_declref) {
+            if !out.contains(&callee) {
+                out.push(callee);
+            }
+        }
+    }
+    if let Some(children) = node.get("inner").and_then(Value::as_array) {
+        for c in children {
+            collect_calls(c, out);
+        }
+    }
+}
+
+fn first_declref(node: &Value) -> Option<String> {
+    if node.get("kind").and_then(Value::as_str) == Some("DeclRefExpr") {
+        return node.get("referencedDecl").and_then(|d| d.get("name")).and_then(Value::as_str).map(String::from);
+    }
+    node.get("inner").and_then(Value::as_array).and_then(|v| v.iter().find_map(first_declref))
+}
+
+// ---- compile database ------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileCommand {
+    pub directory: String,
+    pub file: String,
+    /// The compiler invocation, split.
+    pub args: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    directory: Option<String>,
+    file: String,
+    command: Option<String>,
+    arguments: Option<Vec<String>>,
+}
+
+pub fn compile_commands(bytes: &[u8]) -> Vec<CompileCommand> {
+    let entries: Vec<Entry> = serde_json::from_slice(bytes).unwrap_or_default();
+    entries
+        .into_iter()
+        .filter_map(|e| {
+            let args = match (e.arguments, e.command) {
+                (Some(a), _) => a,
+                (None, Some(c)) => shell_split(&c),
+                _ => return None,
+            };
+            Some(CompileCommand { directory: e.directory.unwrap_or_else(|| ".".into()), file: e.file, args })
+        })
+        .collect()
+}
+
+/// POSIX-ish word splitting with quotes and backslashes.
+pub fn shell_split(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    let mut has = false;
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), ch) if ch == q => quote = None,
+            (Some('"'), '\\') => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            (Some(_), ch) => cur.push(ch),
+            (None, '"') | (None, '\'') => {
+                quote = Some(c);
+                has = true;
+            }
+            (None, '\\') => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                    has = true;
+                }
+            }
+            (None, ch) if ch.is_whitespace() => {
+                if has || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    has = false;
+                }
+            }
+            (None, ch) => {
+                cur.push(ch);
+                has = true;
+            }
+        }
+    }
+    if has || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Turn a compile command into a clang syntax-only AST dump of the same
+/// translation unit: drop the compiler, `-o X`, `-c`, outputs and
+/// dependency flags; keep includes, defines, standards, sysroots.
+pub fn ast_dump_args(cmd: &CompileCommand) -> Vec<String> {
+    let mut out: Vec<String> = vec!["clang".into()];
+    let mut it = cmd.args.iter().skip(1).peekable();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-o" | "-MF" | "-MT" | "-MQ" => {
+                it.next();
+            }
+            "-c" | "-MD" | "-MMD" | "-M" | "-MM" | "-MP" | "-pipe" => {}
+            x if x.starts_with("-o") && x.len() > 2 && !x.starts_with("-objc") => {}
+            x if x.starts_with("-W") && !x.starts_with("-Wp,") => {}
+            x if x.starts_with("-f") && (x.contains("sanitize") || x == "--coverage" || x.starts_with("-fprofile") || x.starts_with("-flto") || x.starts_with("-fstack-clash")) => {}
+            "--coverage" => {}
+            x if x.starts_with("-m") && (x.starts_with("-march") || x.starts_with("-mtune")) => out.push(x.to_string()),
+            x if x == cmd.file || Path::new(x) == Path::new(&cmd.file) => {}
+            x => out.push(x.to_string()),
+        }
+    }
+    out.extend(["-w", "-fsyntax-only", "-Wno-everything", "-Xclang", "-ast-dump=json"].iter().map(|s| s.to_string()));
+    out.push(cmd.file.clone());
+    out
+}
+
+/// Shell line to run inside the container; the JSON goes to `out_path`.
+pub fn ast_dump_command(cmd: &CompileCommand, out_path: &str) -> String {
+    let args: Vec<String> = ast_dump_args(cmd).iter().map(|a| shell_quote(a)).collect();
+    format!("cd {} && {} > {} 2>/tmp/ngnomes-clang.err", shell_quote(&cmd.directory), args.join(" "), shell_quote(out_path))
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=+:,@%".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+// ---- merge -----------------------------------------------------------------------
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MergeStats {
+    pub files: usize,
+    pub functions_seen: usize,
+    pub functions_added: usize,
+    pub calls_added: usize,
+    pub marked_compiled: usize,
+}
+
+/// Map a clang absolute path to a project-relative path: strip `workdir`
+/// (the container's project root) or `host_root`.
+pub fn relative(file: &str, workdir: &str, host_root: &Path) -> Option<PathBuf> {
+    let wd = format!("{}/", workdir.trim_end_matches('/'));
+    if let Some(rest) = file.strip_prefix(&wd) {
+        return Some(PathBuf::from(normalize(rest)));
+    }
+    let hr = format!("{}/", host_root.to_string_lossy().trim_end_matches('/'));
+    file.strip_prefix(&hr).map(|r| PathBuf::from(normalize(r)))
+}
+
+fn normalize(p: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
+    }
+    out.join("/")
+}
+
+/// Merge clang's definitions into tree-sitter's facts. Call before the
+/// graph is resolved (`finalize`).
+pub fn merge(facts: &mut Facts, found: &[ClangFunction], workdir: &str, host_root: &Path) -> MergeStats {
+    let mut stats = MergeStats::default();
+    let mut files: HashSet<String> = HashSet::new();
+    let mut index: HashMap<(PathBuf, String), usize> = facts.functions.iter().enumerate().map(|(i, f)| ((f.file.clone(), f.name.clone()), i)).collect();
+    let mut sources: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    for cf in found {
+        let Some(rel) = relative(&cf.file, workdir, host_root) else { continue };
+        files.insert(cf.file.clone());
+        stats.functions_seen += 1;
+        match index.get(&(rel.clone(), cf.name.clone())).copied() {
+            Some(i) => {
+                let f = &mut facts.functions[i];
+                for c in &cf.calls {
+                    if !f.calls.contains(c) {
+                        f.calls.push(c.clone());
+                        stats.calls_added += 1;
+                    }
+                }
+                if f.compiled != Some(true) {
+                    f.compiled = Some(true);
+                    stats.marked_compiled += 1;
+                }
+                if cf.is_static {
+                    f.is_static = true;
+                }
+            }
+            None => {
+                let lines = sources.entry(rel.clone()).or_insert_with(|| std::fs::read_to_string(host_root.join(&rel)).map(|s| s.lines().map(String::from).collect()).unwrap_or_default());
+                let body: String = lines.iter().skip(cf.line_start.saturating_sub(1) as usize).take((cf.line_end.saturating_sub(cf.line_start) + 1) as usize).cloned().collect::<Vec<_>>().join("\n");
+                let signature = lines.get(cf.line_start.saturating_sub(1) as usize).cloned().unwrap_or_else(|| cf.name.clone());
+                facts.functions.push(FunctionRecord {
+                    id: Uuid::new_v4(),
+                    file: rel.clone(),
+                    name: cf.name.clone(),
+                    signature: signature.trim().to_string(),
+                    params: Vec::<Param>::new(),
+                    return_type: String::new(),
+                    line_start: cf.line_start,
+                    line_end: cf.line_end,
+                    body_hash: format!("{:x}", Sha256::digest(body.as_bytes())),
+                    is_static: cf.is_static,
+                    calls: cf.calls.clone(),
+                    entry: None,
+                    reachable: false,
+                    call_depth: None,
+                    compiled: Some(true),
+                    touches: vec![],
+                });
+                index.insert((rel, cf.name.clone()), facts.functions.len() - 1);
+                stats.functions_added += 1;
+                stats.calls_added += cf.calls.len();
+                facts.recovered_functions += 1;
+            }
+        }
+    }
+    stats.files = files.len();
+    stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AST: &str = r#"{"kind":"TranslationUnitDecl","inner":[
+      {"kind":"FunctionDecl","name":"memcpy","loc":{"file":"/usr/include/string.h","line":47},"storageClass":"extern"},
+      {"kind":"FunctionDecl","name":"helper","loc":{"file":"/work/src/t.c","line":4,"col":11},"range":{"begin":{},"end":{"line":4}},"storageClass":"static","inner":[
+        {"kind":"ParmVarDecl","name":"n"},
+        {"kind":"CompoundStmt","range":{"begin":{"line":4},"end":{"line":4}},"inner":[{"kind":"ReturnStmt","inner":[{"kind":"BinaryOperator","inner":[{"kind":"ImplicitCastExpr","inner":[{"kind":"DeclRefExpr","referencedDecl":{"name":"n"}}]}]}]}]}]},
+      {"kind":"FunctionDecl","name":"entry","loc":{"line":5,"col":5},"range":{"begin":{},"end":{"line":10}},"inner":[
+        {"kind":"CompoundStmt","range":{"begin":{"line":6},"end":{"line":10}},"inner":[
+          {"kind":"IfStmt","inner":[{"kind":"BinaryOperator","inner":[{"kind":"CallExpr","inner":[{"kind":"ImplicitCastExpr","inner":[{"kind":"DeclRefExpr","referencedDecl":{"name":"helper"}}]},{"kind":"IntegerLiteral"}]}]},
+            {"kind":"CallExpr","range":{"begin":{"line":8}},"inner":[{"kind":"ImplicitCastExpr","inner":[{"kind":"DeclRefExpr","referencedDecl":{"name":"memcpy"}}]},{"kind":"MemberExpr","name":"buf","inner":[{"kind":"DeclRefExpr","referencedDecl":{"name":"p"}}]}]}]},
+          {"kind":"ReturnStmt","inner":[{"kind":"CallExpr","inner":[{"kind":"ImplicitCastExpr","inner":[{"kind":"DeclRefExpr","referencedDecl":{"name":"helper"}}]}]}]}]}]},
+      {"kind":"FunctionDecl","name":"prototype_only","loc":{"line":12}}
+    ]}"#;
+
+    #[test]
+    fn parses_definitions_calls_files_and_storage() {
+        let fns = parse_ast(AST);
+        assert_eq!(fns.len(), 2, "{fns:?}");
+        assert_eq!(fns[0], ClangFunction { name: "helper".into(), file: "/work/src/t.c".into(), line_start: 4, line_end: 4, is_static: true, calls: vec![] });
+        assert_eq!(fns[1].name, "entry");
+        assert_eq!(fns[1].file, "/work/src/t.c", "file inherited from the previous node");
+        assert_eq!((fns[1].line_start, fns[1].line_end), (5, 10));
+        assert_eq!(fns[1].calls, vec!["helper", "memcpy"]);
+        assert!(!fns[1].is_static);
+        assert!(parse_ast("not json").is_empty());
+    }
+
+    #[test]
+    fn compile_commands_become_syntax_only_dumps() {
+        let db = br#"[{"directory":"/work/.ngnomes/build","command":"/usr/bin/cc -DX=1 -I/work/include -std=c89 -Wall -Werror -g -fPIC -o CMakeFiles/a.dir/a.c.o -c /work/a.c","file":"/work/a.c"},{"directory":"/work","arguments":["gcc","-I.","-c","b.c","-o","b.o"],"file":"b.c"}]"#;
+        let cmds = compile_commands(db);
+        assert_eq!(cmds.len(), 2);
+        let args = ast_dump_args(&cmds[0]);
+        assert_eq!(args[0], "clang");
+        assert!(args.contains(&"-DX=1".to_string()) && args.contains(&"-I/work/include".to_string()) && args.contains(&"-std=c89".to_string()));
+        assert!(!args.iter().any(|a| a == "-o" || a == "-c" || a.starts_with("-W") && a != "-Wno-everything" || a == "CMakeFiles/a.dir/a.c.o"), "{args:?}");
+        assert!(args.ends_with(&["-Xclang".to_string(), "-ast-dump=json".to_string(), "/work/a.c".to_string()]), "{args:?}");
+        let line = ast_dump_command(&cmds[1], "/tmp/ast.json");
+        assert!(line.starts_with("cd /work && clang -I. ") && line.contains("-fsyntax-only") && line.ends_with("b.c > /tmp/ast.json 2>/tmp/ngnomes-clang.err"), "{line}");
+        assert_eq!(shell_split(r#"cc -DMSG="hello world" 'a b' c\ d"#), vec!["cc", "-DMSG=hello world", "a b", "c d"]);
+    }
+
+    #[test]
+    fn merge_adds_missing_definitions_and_calls() {
+        let root = std::env::temp_dir().join(format!("ngnomes-clang-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/t.c"), "#include <string.h>\n#define LOCAL static\nstruct pkt { char buf[8]; };\nLOCAL int helper(int n) { return n + 1; }\nint entry(struct pkt *p, const char *s)\n{\n    if (helper(1) > 0)\n        memcpy(p->buf, s, 8);\n    return helper(2);\n}\n").unwrap();
+        let mut facts = Facts::default();
+        // Tree-sitter saw `entry` but not the macro-prefixed `helper`, and missed one call.
+        facts.functions.push(FunctionRecord { id: uuid::Uuid::new_v4(), file: PathBuf::from("src/t.c"), name: "entry".into(), signature: "int entry(struct pkt *p, const char *s)".into(), params: vec![], return_type: "int".into(), line_start: 5, line_end: 10, body_hash: "x".into(), is_static: false, calls: vec!["memcpy".into()], entry: None, reachable: false, call_depth: None, compiled: None, touches: vec![] });
+        let found = parse_ast(AST);
+        let stats = merge(&mut facts, &found, "/work", &root);
+        assert_eq!(stats, MergeStats { files: 1, functions_seen: 2, functions_added: 1, calls_added: 1, marked_compiled: 1 });
+        let helper = facts.functions.iter().find(|f| f.name == "helper").unwrap();
+        assert!(helper.is_static && helper.compiled == Some(true) && helper.file == Path::new("src/t.c"));
+        assert_eq!(helper.signature, "LOCAL int helper(int n) { return n + 1; }");
+        assert!(!helper.body_hash.is_empty() && helper.body_hash != "x");
+        let entry = facts.functions.iter().find(|f| f.name == "entry").unwrap();
+        assert_eq!(entry.calls, vec!["memcpy", "helper"]);
+        assert_eq!(relative("/work/a/../b.c", "/work", &root), Some(PathBuf::from("b.c")));
+        assert_eq!(relative("/elsewhere/b.c", "/work", &root), None);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Live: only when clang is on the host.
+    #[test]
+    fn host_clang_dump_parses() {
+        let Ok(out) = std::process::Command::new("clang").arg("--version").output() else { return };
+        if !out.status.success() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ngnomes-clang-live-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("t.c");
+        std::fs::write(&src, "#include <string.h>\n#define LOCAL static\nstruct pkt { char buf[8]; };\nLOCAL int helper(int n) { return n + 1; }\nint entry(struct pkt *p, const char *s)\n{\n    if (helper(1) > 0)\n        memcpy(p->buf, s, 8);\n    return helper(2);\n}\n").unwrap();
+        let cmd = CompileCommand { directory: dir.to_string_lossy().into_owned(), file: src.to_string_lossy().into_owned(), args: vec!["cc".into(), "-c".into(), src.to_string_lossy().into_owned(), "-o".into(), "t.o".into()] };
+        let args = ast_dump_args(&cmd);
+        let out = std::process::Command::new(&args[0]).args(&args[1..]).output().unwrap();
+        let fns = parse_ast(&String::from_utf8_lossy(&out.stdout));
+        let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["helper", "entry"], "{:?}", String::from_utf8_lossy(&out.stderr));
+        assert!(fns[0].is_static);
+        assert_eq!(fns[1].calls, vec!["helper", "memcpy"]);
+        assert_eq!((fns[1].line_start, fns[1].line_end), (5, 10));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

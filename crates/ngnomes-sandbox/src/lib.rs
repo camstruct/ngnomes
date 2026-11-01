@@ -1,0 +1,141 @@
+//! # ngnomes-sandbox
+//!
+//! Every command nGnomes runs on behalf of an agent — build steps,
+//! dependency installation, reproducers, test suites, debuggers — goes
+//! through a [`Sandbox`]. The default backend is a Docker container holding
+//! a *copy* of the project; the operator's checkout is never modified and
+//! nothing an agent does can touch the host. The host backend exists for
+//! development and trusted trees, is opt-in, and refuses system changes.
+//!
+//! A [`SandboxProvider`] creates sandboxes from a [`SandboxSpec`]; layers
+//! hold a provider and create what they need (the build layer: one
+//! container that is snapshotted into a reusable image; Layer 4 later: one
+//! fresh, network-less container per reproduction).
+
+pub mod docker;
+pub mod guard;
+pub mod host;
+pub mod output;
+pub mod scripted;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use ngnomes_core::config::{SandboxBackend, SandboxConfig};
+use ngnomes_core::error::Result;
+
+pub use docker::{DockerProvider, DockerSandbox};
+pub use guard::system_change;
+pub use host::{HostProvider, HostSandbox};
+pub use output::{tail, CommandOutput, CAPTURE_LIMIT};
+pub use scripted::{ScriptedProvider, ScriptedSandbox};
+
+/// Prefix nGnomes puts on its own bookkeeping commands (markers, artifact
+/// counts) so logs and test doubles can tell them from build steps.
+pub const EVIDENCE_PREFIX: &str = ": ngnomes-evidence;";
+
+/// Per-command options.
+#[derive(Debug, Clone)]
+pub struct ExecOptions {
+    /// Working directory inside the sandbox; `None` = the project work dir.
+    pub cwd: Option<String>,
+    pub timeout: Duration,
+    pub env: BTreeMap<String, String>,
+}
+
+impl ExecOptions {
+    pub fn timeout(secs: u64) -> Self {
+        Self { cwd: None, timeout: Duration::from_secs(secs.max(1)), env: BTreeMap::new() }
+    }
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+    pub fn in_dir(mut self, cwd: impl Into<String>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+}
+
+/// Per-sandbox resource limits overriding the configured defaults
+/// (reproduction containers are much smaller than build containers).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResourceLimits {
+    /// Docker `--memory`; empty = the configured default.
+    pub memory: String,
+    /// Docker `--cpus`; 0 = the configured default.
+    pub cpus: f32,
+    /// Docker `--pids-limit`; 0 = the configured default.
+    pub pids_limit: u32,
+}
+
+/// What a layer asks for when it needs an environment.
+#[derive(Debug, Clone)]
+pub struct SandboxSpec {
+    /// The project to copy (or bind) into the sandbox.
+    pub project_root: PathBuf,
+    /// Image to start from; `None` = the configured base image.
+    pub image: Option<String>,
+    /// Allow network (dependency installation). Reproduction should say no.
+    pub network: bool,
+    /// Short label for container names and logs.
+    pub label: String,
+    /// Tighter limits than the configured defaults, if any.
+    pub limits: Option<ResourceLimits>,
+}
+
+impl SandboxSpec {
+    /// A network-less sandbox from an image (or the base image).
+    pub fn new(project_root: PathBuf, image: Option<String>, network: bool, label: impl Into<String>) -> Self {
+        Self { project_root, image, network, label: label.into(), limits: None }
+    }
+    pub fn with_limits(mut self, limits: ResourceLimits) -> Self {
+        self.limits = Some(limits);
+        self
+    }
+}
+
+/// An isolated environment holding a copy of the project.
+#[async_trait]
+pub trait Sandbox: Send + Sync {
+    /// "docker", "host", "scripted".
+    fn backend(&self) -> &str;
+    /// Absolute path of the project copy inside the sandbox.
+    fn workdir(&self) -> &str;
+    /// True when installing packages / changing the system is acceptable
+    /// here because the environment is disposable.
+    fn allows_system_changes(&self) -> bool;
+    /// True when the work dir is a fresh copy with no prior build output, so
+    /// a successful build must have produced artifacts.
+    fn fresh(&self) -> bool;
+    /// Run a shell command.
+    async fn exec(&self, command: &str, opts: &ExecOptions) -> Result<CommandOutput>;
+    /// Read a file out of the sandbox (path relative to the work dir or absolute).
+    async fn read_file(&self, path: &str) -> Result<Vec<u8>>;
+    /// Persist the environment as a reusable image. `Ok(None)` when the
+    /// backend cannot snapshot.
+    async fn snapshot(&self, tag: &str) -> Result<Option<String>>;
+    /// Tear the environment down. Idempotent.
+    async fn destroy(&self) -> Result<()>;
+}
+
+/// Creates sandboxes.
+#[async_trait]
+pub trait SandboxProvider: Send + Sync {
+    fn backend(&self) -> SandboxBackend;
+    async fn create(&self, spec: &SandboxSpec) -> Result<Arc<dyn Sandbox>>;
+    /// Whether a snapshot image is available locally.
+    async fn image_exists(&self, image: &str) -> Result<bool>;
+}
+
+/// Build the configured provider. Docker availability is checked lazily on
+/// first `create`, so constructing a provider never touches the daemon.
+pub fn provider_for(cfg: &SandboxConfig) -> Arc<dyn SandboxProvider> {
+    match cfg.backend {
+        SandboxBackend::Docker => Arc::new(DockerProvider::new(cfg.clone())),
+        SandboxBackend::Host => Arc::new(HostProvider),
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "ngnomes-orchestrator"
+description = "Async pipeline orchestrator for nGnomes: authorization gate, ordered layers with time budgets, bounded agent pools, and the scan audit record."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+flate2.workspace = true
+ngnomes-agent = { path = "../ngnomes-agent" }
+ngnomes-core = { path = "../ngnomes-core" }
+ngnomes-store = { path = "../ngnomes-store" }
+ngnomes-llm = { path = "../ngnomes-llm" }
+ngnomes-sandbox = { path = "../ngnomes-sandbox" }
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+ignore.workspace = true
+uuid.workspace = true

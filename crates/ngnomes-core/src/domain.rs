@@ -1,0 +1,1477 @@
+//! The domain model that flows between pipeline layers.
+//!
+//! Types here are intentionally storage-agnostic (plain serde structs) so they
+//! can be persisted to MongoDB, an in-memory store, or serialized into a
+//! report without coupling the core model to any backend.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use uuid::Uuid;
+
+/// Seconds since the Unix epoch. Avoids pulling a datetime dependency into the
+/// core model; higher layers can format as needed.
+pub type UnixSeconds = i64;
+
+/// Current wall-clock time in Unix seconds.
+pub fn now() -> UnixSeconds {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Identifier for a single scan run.
+pub type ScanId = Uuid;
+
+/// Stable key identifying a project (and a specific state of it) so Layer 1
+/// build profiles can be reused across re-targets of the same project/version.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProjectKey {
+    /// Human-facing project name.
+    pub name: String,
+    /// Content hash of the build-relevant inputs (e.g. hash of build files),
+    /// so a changed build setup yields a different key.
+    pub content_hash: String,
+}
+
+/// Commands for one build configuration (plain or sanitized).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildVariant {
+    /// Configure/generate steps (e.g. `cmake -S . -B build ...`).
+    pub configure: Vec<String>,
+    /// Full build steps.
+    pub build: Vec<String>,
+    /// Extra environment for this variant (e.g. `CFLAGS=-fsanitize=address`).
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+/// What a validated profile was actually proven against.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValidationScope {
+    /// Never executed successfully.
+    None,
+    /// The full build completed.
+    Full,
+    /// Only a subset target completed — the norm for very large trees
+    /// (kernel, browsers), where a full build is neither needed nor cheap.
+    Subset { target: String },
+}
+
+/// What a validated build actually produced. Collected by code from the
+/// sandbox after the steps succeeded; the model never fills this in.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BuildEvidence {
+    /// Object/archive/shared-object files written by the build.
+    pub objects_built: u32,
+    /// Executables written by the build (sample, relative paths).
+    pub binaries: Vec<String>,
+    /// Entries in `compile_commands.json`, if the profile declared one.
+    pub compile_commands_entries: Option<u32>,
+    /// Fraction of in-scope sources that appear in the compile database.
+    pub compile_commands_coverage: Option<f32>,
+    /// Whether a sampled object file carries DWARF debug info
+    /// (`None` = could not determine, e.g. no readelf).
+    pub debug_info: Option<bool>,
+}
+
+/// Result of running the project's own test command once, before any patch.
+/// Layer 5 compares against this instead of assuming the suite is green.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TestBaseline {
+    pub commands: Vec<String>,
+    /// Every command exited 0.
+    pub passed: bool,
+    /// Exit code of the first failing command, if any.
+    pub failing_exit_code: Option<i32>,
+    /// Tail of the combined output (for the audit record and Layer 5 diffs).
+    pub output_tail: String,
+    pub duration_ms: u64,
+}
+
+/// Layer 1 output: how to build the target, cached for reuse keyed by
+/// [`ProjectKey`]. Everything later layers need to *use* the build lives
+/// here: a subset-build template for minimum-viable builds, the test command
+/// for Layer 5, a sanitizer variant for Layer 4, and the compile database for
+/// Layer 2.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildProfile {
+    pub key: ProjectKey,
+    /// Detected/declared build system ("cmake", "kbuild", ...; "unknown").
+    pub build_system: String,
+    /// Base container image the environment was built from.
+    pub base_image: Option<String>,
+    /// Snapshot image with dependencies installed and the validated build
+    /// done. Reusing it skips setup entirely. `None` on the host backend.
+    pub image: Option<String>,
+    /// Dependency installation steps. Only ever executed inside a sandbox.
+    pub setup: Vec<String>,
+    /// The plain (debug, unoptimized) build.
+    pub plain: BuildVariant,
+    /// Template for building a subset; `{target}` is replaced by a path,
+    /// directory, or target name (kernel: `make {target}`; CMake:
+    /// `cmake --build build --target {target}`).
+    pub build_subset: Option<String>,
+    /// How to run the project's own test suite (Layer 5 functionality check).
+    pub test: Vec<String>,
+    /// Sanitizer build (ASan/UBSan or KASAN config fragments), validated
+    /// lazily by Layer 4 when first needed.
+    pub sanitized: Option<BuildVariant>,
+    /// Where `compile_commands.json` lands, relative to the project root.
+    pub compile_commands: Option<PathBuf>,
+    /// Host-side copy of the compile database, exported after validation
+    /// (under the data dir) so Layer 2 can read it without the container.
+    #[serde(default)]
+    pub compile_db_export: Option<PathBuf>,
+    /// Toolchain/libraries the build needs.
+    pub dependencies: Vec<String>,
+    /// Whether the profile was executed successfully (see `validation`).
+    pub validated: bool,
+    pub validation: ValidationScope,
+    /// What the validated build produced.
+    #[serde(default)]
+    pub evidence: BuildEvidence,
+    /// The test command's result on the unpatched tree, if `test` is set.
+    #[serde(default)]
+    pub test_baseline: Option<TestBaseline>,
+    /// Snapshot images of validated sanitizer+coverage variants, keyed by
+    /// variant name ("address+undefined", "thread"). Built lazily by
+    /// Layer 4 from `image`, validated by evidence (sanitizer symbols,
+    /// coverage notes), reused across scans.
+    #[serde(default)]
+    pub sanitized_images: BTreeMap<String, String>,
+    /// Backend / base image / mount mode the profile was validated in. Part
+    /// of the project key, so a changed environment never reuses a profile.
+    #[serde(default)]
+    pub env_fingerprint: String,
+    /// Validation attempts it took (1 = first try).
+    pub attempts: u32,
+    /// Agent exploration steps consumed (0 for heuristic-only profiles).
+    pub agent_steps: u32,
+    /// Agent notes about the build (quirks, caveats, what was skipped).
+    pub notes: String,
+    pub created_at: UnixSeconds,
+}
+
+impl BuildProfile {
+    /// An empty, unvalidated profile for a key.
+    pub fn empty(key: ProjectKey) -> Self {
+        Self {
+            key,
+            build_system: "unknown".into(),
+            base_image: None,
+            image: None,
+            setup: Vec::new(),
+            plain: BuildVariant::default(),
+            build_subset: None,
+            test: Vec::new(),
+            sanitized: None,
+            compile_commands: None,
+            compile_db_export: None,
+            dependencies: Vec::new(),
+            validated: false,
+            validation: ValidationScope::None,
+            evidence: BuildEvidence::default(),
+            test_baseline: None,
+            sanitized_images: BTreeMap::new(),
+            env_fingerprint: String::new(),
+            attempts: 0,
+            agent_steps: 0,
+            notes: String::new(),
+            created_at: now(),
+        }
+    }
+
+    /// Render the subset template for a target, if the profile has one.
+    pub fn subset_command(&self, target: &str) -> Option<String> {
+        self.build_subset.as_ref().map(|t| t.replace("{target}", target))
+    }
+}
+
+/// A CWE identifier, e.g. `CWE-416` (use-after-free).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cwe(pub String);
+
+/// Triage severity. Deliberately coarse; triage, not scoring theater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Severity {
+    Info,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+/// A span in a source file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeLocation {
+    /// Path relative to the project root.
+    pub file: PathBuf,
+    pub line_start: u32,
+    pub line_end: u32,
+}
+
+/// Model-call accounting for a layer or a whole scan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenLedger {
+    pub calls: u32,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+impl TokenLedger {
+    pub fn total(&self) -> u64 {
+        self.prompt_tokens + self.completion_tokens
+    }
+    pub fn add(&mut self, prompt: u64, completion: u64) {
+        self.calls += 1;
+        self.prompt_tokens += prompt;
+        self.completion_tokens += completion;
+    }
+    pub fn merge(&mut self, other: &TokenLedger) {
+        self.calls += other.calls;
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layer 2 — static facts (produced by code, never by a model)
+// ---------------------------------------------------------------------------
+
+/// Why a function counts as an entry point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    /// Non-static function declared in a public header.
+    PublicApi,
+    Main,
+    /// `LLVMFuzzerTestOneInput` and friends — read for entry information
+    /// only; nGnomes never runs a fuzzer.
+    FuzzHarness,
+    /// A function in a test program.
+    TestProgram,
+    /// Named by the operator.
+    Hint,
+}
+
+/// A parameter or struct field: name and the type as written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Param {
+    pub name: String,
+    pub type_text: String,
+}
+
+/// How a function touches a value of some struct type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchKind {
+    Read,
+    Write,
+    Alloc,
+    Free,
+    Lock,
+    Unlock,
+    /// Passed whole to another function (possible mutation out of sight).
+    PassedToCall,
+}
+
+/// One static observation: `function` touches `type_name[.field]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectTouch {
+    pub type_name: String,
+    pub field: Option<String>,
+    pub kind: TouchKind,
+    pub line: u32,
+}
+
+/// A function definition as parsed from source.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionRecord {
+    pub id: Uuid,
+    /// Relative to the project root.
+    pub file: PathBuf,
+    pub name: String,
+    /// Declarator text as written (`int parse(const char *s, size_t n)`).
+    pub signature: String,
+    pub params: Vec<Param>,
+    pub return_type: String,
+    pub line_start: u32,
+    pub line_end: u32,
+    /// SHA-256 of the body text; the incremental-analysis key.
+    pub body_hash: String,
+    pub is_static: bool,
+    /// Callee identifiers found in the body (deduplicated, in order).
+    pub calls: Vec<String>,
+    pub entry: Option<EntryKind>,
+    /// Reachable from some entry point over resolved call edges.
+    pub reachable: bool,
+    /// BFS depth from the nearest entry point.
+    pub call_depth: Option<u32>,
+    /// Whether the file appears in the build's compile database
+    /// (`None` = no database available).
+    pub compiled: Option<bool>,
+    pub touches: Vec<ObjectTouch>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TypeKind {
+    Struct,
+    Union,
+    Enum,
+    Class,
+    Typedef,
+}
+
+/// A type definition as parsed from source.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TypeRecord {
+    pub id: Uuid,
+    pub file: PathBuf,
+    pub name: String,
+    pub kind: TypeKind,
+    pub fields: Vec<Param>,
+    pub line_start: u32,
+    pub line_end: u32,
+}
+
+/// A resolved (or unresolved) call relationship.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallEdge {
+    pub from: Uuid,
+    /// `None` when the callee is not defined in scope (library, macro, …).
+    pub to: Option<Uuid>,
+    pub callee: String,
+    pub sites: u32,
+}
+
+/// Summary of how one function touches a shared object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectToucher {
+    pub function: Uuid,
+    pub name: String,
+    pub file: PathBuf,
+    pub kinds: Vec<TouchKind>,
+    pub fields: Vec<String>,
+    /// The function is reachable from an entry point.
+    pub reachable: bool,
+}
+
+/// The model's lifespan narrative for a shared object.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObjectNarrative {
+    pub ownership: String,
+    pub invariants: Vec<String>,
+    /// Functions that mutate the object outside the obvious call chains.
+    pub off_path_mutators: Vec<String>,
+    /// Field pairs/sets whose consistency matters (buf/len, ptr/count…).
+    pub race_prone_fields: Vec<String>,
+    pub notes: String,
+    pub model: String,
+}
+
+/// The README's object-lifespan analysis as a first-class record: every
+/// function that touches a struct type during its life, from static facts,
+/// plus the model's narrative on top.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedObject {
+    pub id: Uuid,
+    pub type_name: String,
+    pub type_id: Option<Uuid>,
+    pub touched_by: Vec<ObjectToucher>,
+    pub alloc_sites: Vec<String>,
+    pub free_sites: Vec<String>,
+    /// Functions that lock/unlock around accesses.
+    pub lock_functions: Vec<String>,
+    /// Higher = more interesting to Layer 3 (touch breadth, reachability).
+    pub priority: u32,
+    pub narrative: Option<ObjectNarrative>,
+}
+
+// ---------------------------------------------------------------------------
+// Layer 2 — model-written context
+// ---------------------------------------------------------------------------
+
+/// One function's one-line summary inside a file briefing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionBrief {
+    pub name: String,
+    pub summary: String,
+}
+
+/// Layer 2 base unit: the per-file security briefing (Aisle-style agent
+/// decomposition of a single file, given that file's static facts as
+/// context). This is the "node" in the project relationship graph.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalysisUnit {
+    pub id: Uuid,
+    pub location: CodeLocation,
+    /// SHA-256 of the file contents; the incremental-analysis key.
+    #[serde(default)]
+    pub file_hash: String,
+    /// Plain-language summary of what this code does.
+    pub summary: String,
+    /// Where untrusted/external input enters this unit.
+    pub untrusted_inputs: Vec<String>,
+    /// Fixed-size buffers worth tracking for overflow reasoning.
+    pub fixed_size_buffers: Vec<String>,
+    /// Parameters/fields that may be NULL.
+    pub nullable: Vec<String>,
+    /// Functions this unit calls (outgoing edges, by symbol) — as the model
+    /// saw them; compare with `CallEdge`s for discrepancies.
+    pub calls: Vec<String>,
+    /// Object-lifespan notes: how this unit mutates shared/long-lived objects,
+    /// including off-path mutations relevant to races and state corruption.
+    pub lifespan_notes: Vec<String>,
+    /// Invariants the code relies on (sizes, ordering, ownership).
+    #[serde(default)]
+    pub invariants: Vec<String>,
+    /// Project conventions visible here (error handling, locking, naming).
+    #[serde(default)]
+    pub conventions: Vec<String>,
+    #[serde(default)]
+    pub functions: Vec<FunctionBrief>,
+    /// Claims the model made that the static facts contradict.
+    #[serde(default)]
+    pub discrepancies: Vec<String>,
+    #[serde(default)]
+    pub model: String,
+    pub created_at: UnixSeconds,
+}
+
+/// Trust level of an input as the model judged it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trust {
+    Untrusted,
+    Validated,
+    Internal,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputNote {
+    pub name: String,
+    pub trust: Trust,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalleeAssumption {
+    pub callee: String,
+    pub assumption: String,
+}
+
+/// Per-function annotation (OpenAnt-style self-contained unit: the function,
+/// its file briefing, and its callees inlined to a token budget).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionUnit {
+    pub id: Uuid,
+    pub function: Uuid,
+    pub name: String,
+    pub file: PathBuf,
+    pub body_hash: String,
+    pub purpose: String,
+    pub inputs: Vec<InputNote>,
+    /// Buffer/length pairs and index/bound relationships.
+    pub size_relations: Vec<String>,
+    pub null_assumptions: Vec<String>,
+    pub ownership: Vec<String>,
+    /// Shared/global state this function changes.
+    pub side_effects: Vec<String>,
+    pub error_paths: Vec<String>,
+    /// What this function assumes its callees guarantee — the semantic
+    /// relationship edges.
+    pub assumes_of_callees: Vec<CalleeAssumption>,
+    pub risk_notes: Vec<String>,
+    /// Callees that were inlined into the context.
+    pub context_functions: Vec<String>,
+    pub model: String,
+    pub created_at: UnixSeconds,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskLevel {
+    Low,
+    Medium,
+    High,
+}
+
+/// A business unit / subsystem (FuzzingBrain's "direction"): what the
+/// operator picks for a targeted scan and what Layer 3 schedules by.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Subsystem {
+    pub id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub entry_functions: Vec<String>,
+    pub core_functions: Vec<String>,
+    pub paths: Vec<PathBuf>,
+    pub risk_level: RiskLevel,
+    pub risk_reason: String,
+    pub model: String,
+}
+
+/// Where a relationship edge came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeSource {
+    Static,
+    Model,
+}
+
+/// Layer 2 relationship: an edge extending analysis across units.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelationshipEdge {
+    pub id: Uuid,
+    pub from: Uuid,
+    pub to: Uuid,
+    /// What the relationship is (call, field_write, assumes, aliases, ...).
+    pub kind: String,
+    /// Cross-file reasoning that justifies the edge.
+    pub rationale: String,
+    #[serde(default = "edge_source_default")]
+    pub source: EdgeSource,
+}
+
+fn edge_source_default() -> EdgeSource {
+    EdgeSource::Model
+}
+
+// ---------------------------------------------------------------------------
+// Layer 3 — candidate discovery
+// ---------------------------------------------------------------------------
+
+/// The README's C/C++ vulnerability-class families (Layer 3 prompting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CweFamily {
+    /// OOB read/write, stack/heap overflow, off-by-one (CWE-125/787/121/122/193).
+    Spatial,
+    /// UAF, double free, invalid free, uninitialised use (CWE-416/415/590/457).
+    Temporal,
+    /// NULL deref, dangling pointers, type confusion (CWE-476/843).
+    Pointer,
+    /// Overflow/underflow/signedness/truncation feeding sizes (CWE-190/191/194/195/197).
+    Integer,
+    /// Races, TOCTOU, deadlock (CWE-362/367/833).
+    Concurrency,
+    /// Format string, command injection, path traversal (CWE-134/78/22).
+    Input,
+    /// Leaks, unchecked returns, error handling (CWE-401/772/252).
+    Resource,
+    /// Divide by zero, wrong buffer-size calculation (CWE-369/131).
+    Arithmetic,
+}
+
+impl CweFamily {
+    pub const ALL: &'static [CweFamily] = &[
+        CweFamily::Spatial,
+        CweFamily::Temporal,
+        CweFamily::Pointer,
+        CweFamily::Integer,
+        CweFamily::Concurrency,
+        CweFamily::Input,
+        CweFamily::Resource,
+        CweFamily::Arithmetic,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CweFamily::Spatial => "spatial",
+            CweFamily::Temporal => "temporal",
+            CweFamily::Pointer => "pointer",
+            CweFamily::Integer => "integer",
+            CweFamily::Concurrency => "concurrency",
+            CweFamily::Input => "input",
+            CweFamily::Resource => "resource",
+            CweFamily::Arithmetic => "arithmetic",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<CweFamily> {
+        let s = s.trim().to_ascii_lowercase();
+        CweFamily::ALL.iter().copied().find(|f| f.as_str() == s)
+    }
+
+    /// Family for a CWE id such as `CWE-416`.
+    pub fn for_cwe(cwe: &str) -> Option<CweFamily> {
+        let n: u32 = cwe.trim().trim_start_matches("CWE-").trim_start_matches("cwe-").parse().ok()?;
+        Some(match n {
+            125 | 787 | 121 | 122 | 193 | 119 | 120 | 124 | 126 | 127 | 170 | 805 | 806 => CweFamily::Spatial,
+            416 | 415 | 590 | 457 | 825 | 908 | 909 => CweFamily::Temporal,
+            476 | 843 | 822 | 824 => CweFamily::Pointer,
+            190 | 191 | 194 | 195 | 196 | 197 | 681 => CweFamily::Integer,
+            362 | 367 | 366 | 833 | 764 | 667 => CweFamily::Concurrency,
+            134 | 78 | 22 | 77 | 88 | 73 => CweFamily::Input,
+            401 | 772 | 252 | 404 | 775 | 391 | 703 => CweFamily::Resource,
+            369 | 131 | 128 | 682 => CweFamily::Arithmetic,
+            _ => return None,
+        })
+    }
+
+    /// The CWEs the README lists for this family, for prompts.
+    pub fn cwes(&self) -> &'static str {
+        match self {
+            CweFamily::Spatial => "CWE-125/787 out-of-bounds read/write, CWE-121/122 stack/heap buffer overflow, CWE-193 off-by-one",
+            CweFamily::Temporal => "CWE-416 use-after-free, CWE-415 double free, CWE-590 invalid free, CWE-457 use of uninitialised memory",
+            CweFamily::Pointer => "CWE-476 NULL dereference, dangling pointers, CWE-843 type confusion",
+            CweFamily::Integer => "CWE-190 overflow/wraparound, CWE-191 underflow, CWE-194/195/197 signedness and lossy conversions feeding allocations or indices",
+            CweFamily::Concurrency => "CWE-362 races on shared object state, CWE-367 TOCTOU, CWE-833 deadlock",
+            CweFamily::Input => "CWE-134 format string, CWE-78 command injection, CWE-22 path traversal",
+            CweFamily::Resource => "CWE-401/772 resource leaks, CWE-252 unchecked return values, improper error handling",
+            CweFamily::Arithmetic => "CWE-369 divide by zero, CWE-131 incorrect calculation of buffer size",
+        }
+    }
+}
+
+/// The triage signal a reproducer is expected to produce for a point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpectedSignal {
+    Asan,
+    Ubsan,
+    Tsan,
+    Msan,
+    Assertion,
+    Crash,
+    Hang,
+    Unknown,
+}
+
+impl ExpectedSignal {
+    pub fn parse(s: &str) -> ExpectedSignal {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "asan" | "addresssanitizer" | "address" => ExpectedSignal::Asan,
+            "ubsan" | "undefinedbehaviorsanitizer" | "undefined" => ExpectedSignal::Ubsan,
+            "tsan" | "threadsanitizer" | "thread" => ExpectedSignal::Tsan,
+            "msan" | "memorysanitizer" | "memory" => ExpectedSignal::Msan,
+            "assertion" | "assert" => ExpectedSignal::Assertion,
+            "crash" | "segv" | "sigsegv" | "abort" => ExpectedSignal::Crash,
+            "hang" | "timeout" | "deadlock" => ExpectedSignal::Hang,
+            _ => ExpectedSignal::Unknown,
+        }
+    }
+}
+
+/// The adversarial verifier's conclusion about a point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// Dropped: the verifier quoted code that prevents the defect.
+    Rejected,
+    /// Not refuted, but something could not be established statically.
+    Plausible,
+    /// Path traced from an entry point and the missing/wrong guard shown.
+    Confirmed,
+}
+
+/// What the verifier established, with the evidence it quoted.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Verification {
+    pub verdict: Option<Verdict>,
+    /// Source quotes the verdict rests on (guards checked, missing checks).
+    pub evidence: Vec<String>,
+    /// Function names from an entry point to the suspicious location.
+    pub reachability_path: Vec<String>,
+    /// The verifier rewrote the description because the story was wrong
+    /// but the location right.
+    pub corrected: bool,
+    pub reasoning: String,
+    /// 0.0–1.0.
+    pub confidence: f32,
+    /// Untrusted (attacker-influenced) data can reach the defect through
+    /// normal use of the project.
+    pub attacker_reachable: bool,
+    /// Only reachable by calling the API outside its documented contract
+    /// (e.g. passing INT_MIN where the docs say 8..15). Real, but low value.
+    pub api_misuse_only: bool,
+    pub model: String,
+    pub agent_steps: u32,
+}
+
+/// Layer 3 output: a suspicious point / candidate defect, before any
+/// reproduction is attempted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VulnerabilityCandidate {
+    pub id: Uuid,
+    pub title: String,
+    pub cwe: Option<Cwe>,
+    #[serde(default = "family_default")]
+    pub family: CweFamily,
+    pub severity: Severity,
+    pub primary_location: CodeLocation,
+    /// The function the point lives in.
+    #[serde(default)]
+    pub function: Option<Uuid>,
+    #[serde(default)]
+    pub function_name: String,
+    /// Control-flow landmarks instead of line numbers (models hallucinate
+    /// line numbers): "in the else branch after X(), the memcpy …".
+    #[serde(default)]
+    pub landmarks: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "signal_default")]
+    pub expected_signal: ExpectedSignal,
+    /// The trigger scaffold: call/state sequence needed to reach the suspect
+    /// state (recovered logic, not a weaponized payload).
+    pub trigger_scaffold: String,
+    /// Concrete conditions believed necessary to manifest the defect — for
+    /// Layer 4 to test, not asserted as true.
+    pub trigger_conditions: Vec<String>,
+    /// Analysis units supporting this candidate.
+    pub supporting_units: Vec<Uuid>,
+    /// Generator confidence, 0.0–1.0.
+    #[serde(default)]
+    pub score: f32,
+    /// Which passes produced it ("generalist", "specialist:spatial", "ensemble:2").
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub subsystem: Option<String>,
+    #[serde(default)]
+    pub verification: Option<Verification>,
+    /// FuzzingBrain-style triage priority (higher = look first).
+    pub priority: u32,
+    pub created_at: UnixSeconds,
+}
+
+fn family_default() -> CweFamily {
+    CweFamily::Spatial
+}
+fn signal_default() -> ExpectedSignal {
+    ExpectedSignal::Unknown
+}
+
+impl VulnerabilityCandidate {
+    pub fn verdict(&self) -> Option<Verdict> {
+        self.verification.as_ref().and_then(|v| v.verdict)
+    }
+}
+
+/// What a reproduction attempt observed.
+///
+/// NOTE (scope): these are *triage signals* — evidence that a defect is real
+/// and, later, evidence that a patch removes it. There is intentionally no
+/// variant describing an attacker capability (shell, privilege gain, etc.). A
+/// reproducer in nGnomes demonstrates and verifies; it does not weaponize.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReproOutcome {
+    /// Process crashed (signal / abort).
+    Crash,
+    /// A sanitizer (ASan/UBSan/TSan/MSan) reported an error.
+    SanitizerError,
+    /// An assertion or invariant check failed.
+    AssertionFailure,
+    /// Execution hung past the time budget (possible deadlock/livelock).
+    HangTimeout,
+    /// The attempt ran but did not manifest the defect within budget.
+    #[default]
+    NotReproduced,
+}
+
+/// Coverage-style diagnostic signals fed back for harness repair (Layer 4).
+///
+/// Hierarchical (SyzHarness): file → function → line. Each level tells the
+/// agent which prerequisite is missing: file not reached = initialisation
+/// or API sequence wrong; function not reached = wrong call/flags; lines
+/// not reached = state constraints not met.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReachabilitySignals {
+    /// Coverage data was available for this run (`false` = every other
+    /// field is unknown, not "not reached").
+    pub known: bool,
+    pub file_reached: bool,
+    pub function_reached: bool,
+    pub functions_reached: Vec<String>,
+    /// Landmark lines (inside the candidate's function) that executed.
+    pub lines_reached: Vec<u32>,
+    /// Landmark lines the layer looked for.
+    pub lines_expected: Vec<u32>,
+}
+
+/// A parsed crash/sanitizer signature: what kind of failure, and the
+/// in-tree frames (`function file:line`) nearest the fault. Used to check a
+/// reproducer hit the predicted defect and to deduplicate observations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CrashSignature {
+    /// "asan", "ubsan", "tsan", "msan", "lsan", "signal", "assertion", "timeout".
+    pub tool: String,
+    /// e.g. "heap-buffer-overflow", "signed-integer-overflow", "SEGV", "data-race".
+    pub kind: String,
+    /// Innermost in-tree frames first: "function file:line".
+    pub frames: Vec<String>,
+    /// First report line, verbatim (for reports and dedup).
+    pub headline: String,
+}
+
+impl CrashSignature {
+    /// Stable key for deduplication: tool, kind and the first two frames.
+    pub fn key(&self) -> String {
+        let frames: Vec<&str> = self.frames.iter().take(2).map(|s| s.as_str()).collect();
+        format!("{}|{}|{}", self.tool, self.kind, frames.join("|"))
+    }
+}
+
+/// One execution of a reproducer, decided by code from the captured output.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunRecord {
+    pub iteration: u32,
+    pub build_command: String,
+    pub run_command: String,
+    /// Executions of `run_command` (stateful bugs may need several).
+    pub executions: u32,
+    pub exit_code: Option<i32>,
+    pub outcome: ReproOutcome,
+    pub signature: Option<CrashSignature>,
+    /// The observed signal is the one the candidate predicted *and* a frame
+    /// lies in the candidate's function or on its path.
+    pub matched_expected: bool,
+    pub reachability: ReachabilitySignals,
+    /// Artifact ids (build log, run log, sanitizer report, coverage).
+    pub artifacts: Vec<String>,
+    pub duration_ms: u64,
+}
+
+/// Layer 4 output: a minimal reproducer used for triage and patch verification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Reproducer {
+    pub id: Uuid,
+    /// The cluster representative (or the promoted candidate for a
+    /// reproducer that surfaced an unexpected signal).
+    pub candidate: Uuid,
+    #[serde(default)]
+    pub cluster: Option<Uuid>,
+    pub outcome: ReproOutcome,
+    /// How the minimal reproducer is built and run (goes into a header comment).
+    pub build_and_run: String,
+    /// Diagnostic coverage from the last attempt.
+    pub reachability: ReachabilitySignals,
+    /// Iteration count that produced this result (monotonic refinement).
+    pub iterations: u32,
+    /// Sanitizer variant the reproducer was validated against ("address+undefined", "thread").
+    #[serde(default)]
+    pub sanitizer: String,
+    #[serde(default)]
+    pub signature: Option<CrashSignature>,
+    /// The final run produced the predicted signal in the predicted place.
+    #[serde(default)]
+    pub expected_matched: bool,
+    /// The signal did not repeat on the confirmation run.
+    #[serde(default)]
+    pub flaky: bool,
+    /// The agent never even reached the candidate's file; stopped early.
+    #[serde(default)]
+    pub non_viable: bool,
+    #[serde(default)]
+    pub runs: Vec<RunRecord>,
+    /// Reproducer files inside the sandbox work dir, relative paths.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Artifact ids: reproducer sources, logs, transcripts.
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+    pub created_at: UnixSeconds,
+}
+
+impl Reproducer {
+    /// An empty, not-reproduced record for a candidate.
+    pub fn new(candidate: Uuid) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            candidate,
+            cluster: None,
+            outcome: ReproOutcome::NotReproduced,
+            build_and_run: String::new(),
+            reachability: ReachabilitySignals::default(),
+            iterations: 0,
+            sanitizer: String::new(),
+            signature: None,
+            expected_matched: false,
+            flaky: false,
+            non_viable: false,
+            runs: Vec::new(),
+            files: Vec::new(),
+            artifacts: Vec::new(),
+            notes: String::new(),
+            created_at: now(),
+        }
+    }
+
+    /// Reproduced: the predicted signal was observed in the predicted place.
+    pub fn reproduced(&self) -> bool {
+        self.expected_matched && self.outcome != ReproOutcome::NotReproduced
+    }
+}
+
+/// A group of candidates that share one root cause (same callee on their
+/// paths or the same corrupted object), reproduced once. The model
+/// proposes clusters; the static graph confirms every merge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DefectCluster {
+    pub id: Uuid,
+    pub members: Vec<Uuid>,
+    /// The member nearest the creation site: the one most other members'
+    /// paths pass through.
+    pub representative: Uuid,
+    pub rationale: String,
+    /// What the graph confirmed the merge on.
+    #[serde(default)]
+    pub shared_callee: Option<String>,
+    #[serde(default)]
+    pub shared_object: Option<String>,
+    pub created_at: UnixSeconds,
+}
+
+/// A content-addressed evidence file: reproducer source, command output,
+/// sanitizer report, coverage dump, agent transcript, diff. Domain records
+/// reference artifacts by id so reports can cite them and re-runs can diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Artifact {
+    /// SHA-256 of the bytes.
+    pub id: String,
+    /// "reproducer-source", "build-log", "run-log", "sanitizer-report",
+    /// "coverage", "transcript", "diff".
+    pub kind: String,
+    /// Where the bytes live (data-dir relative for the file store).
+    pub path: PathBuf,
+    /// "scan/<layer>/<agent or candidate>".
+    pub created_by: String,
+    pub bytes: u64,
+    /// `None` = plain bytes; "gzip" = gzip-compressed text.
+    #[serde(default)]
+    pub encoding: Option<String>,
+    pub created_at: UnixSeconds,
+}
+
+/// How the project tests itself, as the semantics agent found it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TestFramework {
+    /// "unity", "ctest", "check", "cmocka", "custom", …
+    pub name: String,
+    /// Directory where tests live, relative to the root.
+    pub test_dir: String,
+    /// How a new test is added (file naming, registration, build wiring).
+    pub how_to_add: String,
+    /// How to run a single test / the suite from the project root.
+    pub how_to_run: String,
+    /// A representative test file to imitate.
+    pub example_file: String,
+}
+
+/// Per-project conventions mined once per tree (README Layer 5
+/// "project-semantics agent"): what a patch must look like to be accepted
+/// by this project's maintainers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectSemantics {
+    pub id: Uuid,
+    /// SHA-256 over the inventory's file hashes; the cache key.
+    pub tree_hash: String,
+    /// Formatting and naming conventions (indentation, braces, prefixes).
+    pub style: Vec<String>,
+    /// How errors are handled and reported (return codes, goto cleanup,
+    /// allocation hooks, logging).
+    pub error_handling: Vec<String>,
+    pub test_framework: Option<TestFramework>,
+    /// Documented API contracts relevant to patches (ownership, NULL
+    /// tolerance, length semantics).
+    pub contracts: Vec<String>,
+    /// How this project has fixed bugs before (from history or changelog).
+    pub fix_examples: Vec<String>,
+    pub notes: String,
+    pub model: String,
+    pub created_at: UnixSeconds,
+}
+
+/// The root-cause analysis that precedes synthesis (AIxCC SoK: separate
+/// RCA from patching). Functions named here must exist in the facts.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RootCause {
+    /// Where the corrupted state is first formed.
+    pub creation_site: String,
+    pub creation_landmarks: String,
+    /// Where the sanitizer/assertion fires.
+    pub manifestation_site: String,
+    pub invariant_violated: String,
+    pub fix_strategy: String,
+    /// Required when creation ≠ manifestation: why the fix belongs at the
+    /// creation site and what a usage-site check would miss.
+    pub why_not_at_manifestation: String,
+    pub confidence: f32,
+    pub model: String,
+}
+
+/// What the reflection judge concluded about a candidate patch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JudgeVerdict {
+    /// "root_cause" | "superficial" | "bypassable" | "specification_violation"
+    pub verdict: String,
+    pub reasoning: String,
+    pub model: String,
+}
+
+/// Criteria a candidate patch must satisfy to be considered valid. All
+/// decided by code from execution evidence (the judge's verdict is the one
+/// model opinion, and it can only reject).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PatchValidation {
+    /// Patch applies cleanly to a fresh copy of the tree.
+    pub applies: bool,
+    /// Patched tree compiles.
+    pub compiles: bool,
+    /// Every reproducer of the cluster no longer manifests the defect.
+    pub repro_mitigated: bool,
+    /// Existing functionality tests still pass (no failures beyond the
+    /// recorded baseline).
+    pub tests_pass: bool,
+    /// The reproduced run's landmark lines still execute on the patched
+    /// tree (`None` = coverage unavailable). `Some(false)` means the path
+    /// was deleted, not fixed.
+    pub landmarks_still_reached: Option<bool>,
+    /// No reproducer produced a *different* signal on the patched tree.
+    pub no_new_signal: bool,
+    /// A PoC+ regression test was required (a test framework is known).
+    pub regression_test_required: bool,
+    /// The regression test fails on the unpatched tree …
+    pub regression_test_fails_before: Option<bool>,
+    /// … and passes on the patched tree.
+    pub regression_test_passes_after: Option<bool>,
+    /// Check-circumvention / scope findings from the diff screen; any entry
+    /// rejects the patch.
+    pub circumvention_flags: Vec<String>,
+    pub judge: Option<JudgeVerdict>,
+}
+
+impl PatchValidation {
+    /// A patch is accepted only when every criterion holds.
+    pub fn is_accepted(&self) -> bool {
+        let regression_ok = if self.regression_test_required {
+            self.regression_test_fails_before == Some(true) && self.regression_test_passes_after == Some(true)
+        } else {
+            self.regression_test_passes_after != Some(false) && self.regression_test_fails_before != Some(false)
+        };
+        self.applies
+            && self.compiles
+            && self.repro_mitigated
+            && self.tests_pass
+            && self.landmarks_still_reached != Some(false)
+            && self.no_new_signal
+            && self.circumvention_flags.is_empty()
+            && self.judge.as_ref().map(|j| j.verdict == "root_cause").unwrap_or(true)
+            && regression_ok
+    }
+
+    /// Short list of what failed, for summaries and agent feedback.
+    pub fn failures(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        if !self.applies {
+            v.push("does not apply to a fresh tree".into());
+        }
+        if !self.compiles {
+            v.push("does not compile".into());
+        }
+        if !self.repro_mitigated {
+            v.push("a reproducer still fires".into());
+        }
+        if self.landmarks_still_reached == Some(false) {
+            v.push("the reproduced path no longer executes (deleted, not fixed)".into());
+        }
+        if !self.no_new_signal {
+            v.push("a reproducer shows a new signal".into());
+        }
+        if !self.tests_pass {
+            v.push("test suite regressed against the baseline".into());
+        }
+        if self.regression_test_required && self.regression_test_fails_before != Some(true) {
+            v.push("regression test does not fail on the unpatched tree".into());
+        }
+        if self.regression_test_passes_after == Some(false) {
+            v.push("regression test fails on the patched tree".into());
+        }
+        for f in &self.circumvention_flags {
+            v.push(format!("screen: {f}"));
+        }
+        if let Some(j) = &self.judge {
+            if j.verdict != "root_cause" {
+                v.push(format!("judge: {}", j.verdict));
+            }
+        }
+        v
+    }
+}
+
+/// Layer 5 output: a root-cause-oriented patch plus its validation record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Patch {
+    pub id: Uuid,
+    pub candidate: Uuid,
+    #[serde(default)]
+    pub cluster: Option<Uuid>,
+    /// Unified diff.
+    pub diff: String,
+    /// Why this fixes the root cause (at the creation site, not a usage-site
+    /// band-aid or a check-circumvention).
+    pub rationale: String,
+    #[serde(default)]
+    pub root_cause: Option<RootCause>,
+    /// Files the diff touches, relative paths.
+    #[serde(default)]
+    pub files_changed: Vec<String>,
+    /// Path of the PoC+ regression test added, if any, and how to run it.
+    #[serde(default)]
+    pub regression_test: Option<String>,
+    #[serde(default)]
+    pub regression_test_command: Option<String>,
+    pub validation: PatchValidation,
+    #[serde(default)]
+    pub iterations: u32,
+    /// Artifact ids: diff, validation logs, transcripts.
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+    pub created_at: UnixSeconds,
+}
+
+impl Patch {
+    pub fn new(candidate: Uuid) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            candidate,
+            cluster: None,
+            diff: String::new(),
+            rationale: String::new(),
+            root_cause: None,
+            files_changed: Vec::new(),
+            regression_test: None,
+            regression_test_command: None,
+            validation: PatchValidation::default(),
+            iterations: 0,
+            artifacts: Vec::new(),
+            notes: String::new(),
+            created_at: now(),
+        }
+    }
+}
+
+/// How much evidence stands behind a report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceLevel {
+    /// Verifier confirmed statically; never reproduced.
+    StaticallyConfirmed,
+    /// Layer 4 reproduced the predicted signal.
+    Reproduced,
+    /// Reproduced and a patch passed Layer 5's acceptance criteria.
+    ReproducedPatchValidated,
+}
+
+/// A possible prior report or fix found by the duplicate check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateHint {
+    /// "changelog", "git-log", "github-issue", "nvd".
+    pub source: String,
+    pub reference: String,
+    pub excerpt: String,
+}
+
+/// Layer 6 output: the disclosure report, in AISLE's advisory layout.
+/// Prose (`title`, `description`) is the model's, screened by code;
+/// everything else is computed from the records.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisclosureReport {
+    pub id: Uuid,
+    /// Stable identifier for humans: NGNOMES-<scan8>-<n>.
+    #[serde(default)]
+    pub identifier: String,
+    pub candidate: Uuid,
+    #[serde(default)]
+    pub cluster: Option<Uuid>,
+    #[serde(default)]
+    pub title: String,
+    /// One block: root cause, how it is triggered, impact, remediation.
+    #[serde(default)]
+    pub description: String,
+    /// Kept for the README's wording; the Aisle layout folds them into
+    /// `description`.
+    #[serde(default)]
+    pub introduction: String,
+    #[serde(default)]
+    pub explanation: String,
+    #[serde(default)]
+    pub impact: String,
+    #[serde(default)]
+    pub cwes: Vec<String>,
+    #[serde(default = "severity_default")]
+    pub severity: Severity,
+    #[serde(default = "evidence_default")]
+    pub evidence_level: EvidenceLevel,
+    /// Project name, commit/tree identity, file, function.
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub tree_hash: String,
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub function: String,
+    #[serde(default)]
+    pub reproducer: Option<Uuid>,
+    #[serde(default)]
+    pub patch: Option<Uuid>,
+    #[serde(default)]
+    pub duplicates: Vec<DuplicateHint>,
+    /// What the facts screen changed or refused in the prose.
+    #[serde(default)]
+    pub screen_notes: Vec<String>,
+    /// Report directory, relative to the data dir.
+    #[serde(default)]
+    pub directory: String,
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+    /// Operator intends coordinated disclosure (carried from scope).
+    pub coordinated_disclosure: bool,
+    pub created_at: UnixSeconds,
+}
+
+fn severity_default() -> Severity {
+    Severity::Medium
+}
+fn evidence_default() -> EvidenceLevel {
+    EvidenceLevel::StaticallyConfirmed
+}
+
+impl DisclosureReport {
+    pub fn new(candidate: Uuid, coordinated_disclosure: bool) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            identifier: String::new(),
+            candidate,
+            cluster: None,
+            title: String::new(),
+            description: String::new(),
+            introduction: String::new(),
+            explanation: String::new(),
+            impact: String::new(),
+            cwes: Vec::new(),
+            severity: Severity::Medium,
+            evidence_level: EvidenceLevel::StaticallyConfirmed,
+            project: String::new(),
+            commit: None,
+            tree_hash: String::new(),
+            file: String::new(),
+            function: String::new(),
+            reproducer: None,
+            patch: None,
+            duplicates: Vec::new(),
+            screen_notes: Vec::new(),
+            directory: String::new(),
+            artifacts: Vec::new(),
+            coordinated_disclosure,
+            created_at: now(),
+        }
+    }
+}
+
+
+/// Lifecycle state of a scan run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScanStatus {
+    /// Constructed but not yet started.
+    Pending,
+    /// The authorization gate passed and layers are executing.
+    Running,
+    /// Every registered layer finished successfully.
+    Completed,
+    /// A layer failed; the orchestrator stopped at that layer.
+    Failed { reason: String },
+    /// The authorization gate refused the scan. No layer ran.
+    Refused { reason: String },
+    /// The operator cancelled; layers persisted what they had.
+    Cancelled,
+}
+
+/// How a single layer execution ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StageOutcome {
+    Succeeded,
+    Failed(String),
+    /// Exceeded its configured time budget.
+    TimedOut { budget_secs: u64 },
+}
+
+/// Audit record for one layer execution within a scan run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageRecord {
+    pub stage: String,
+    pub started_at: UnixSeconds,
+    pub finished_at: UnixSeconds,
+    pub outcome: StageOutcome,
+    /// Free-text summary the layer reported (counts, notes).
+    pub summary: String,
+    /// Number of agent tasks the layer fanned out.
+    pub agent_tasks: u32,
+    /// Model calls and tokens this layer consumed.
+    #[serde(default)]
+    pub tokens: TokenLedger,
+}
+
+/// The audit record of a whole scan: who ran it, against what, with what
+/// authorization basis, and how each layer ended.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanRun {
+    pub id: ScanId,
+    pub scope: crate::scope::ScanScope,
+    pub status: ScanStatus,
+    pub stages: Vec<StageRecord>,
+    /// Totals across all layers.
+    #[serde(default)]
+    pub tokens: TokenLedger,
+    pub started_at: UnixSeconds,
+    pub finished_at: Option<UnixSeconds>,
+}
+
+impl ScanRun {
+    pub fn new(scope: crate::scope::ScanScope) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            scope,
+            status: ScanStatus::Pending,
+            stages: Vec::new(),
+            tokens: TokenLedger::default(),
+            started_at: now(),
+            finished_at: None,
+        }
+    }
+
+    /// True if the run ended without ever executing a layer because the
+    /// authorization gate refused it.
+    pub fn was_refused(&self) -> bool {
+        matches!(self.status, ScanStatus::Refused { .. })
+    }
+}
+
+/// The set of source files a scan will analyze, resolved from the scope.
+///
+/// Produced before Layer 1 so every later layer shares one view of what is
+/// in scope (a full tree or the targeted subtrees).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SourceInventory {
+    /// C/C++ source and header files, relative to the project root.
+    pub sources: Vec<PathBuf>,
+    /// Build-system files detected (CMakeLists.txt, Makefile, meson.build,
+    /// configure.ac, ...), relative to the project root. Input for Layer 1.
+    pub build_files: Vec<PathBuf>,
+    /// Build *evidence*: CI configs, Dockerfiles, INSTALL/BUILDING/README
+    /// docs, top-level scripts. Not hashed into the project key, but the
+    /// richest source for how maintainers actually build.
+    #[serde(default)]
+    pub evidence: Vec<PathBuf>,
+    /// Total bytes across `sources`.
+    pub total_bytes: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_accepted_only_when_all_criteria_hold() {
+        let mut v = PatchValidation { applies: true, compiles: true, repro_mitigated: true, tests_pass: true, no_new_signal: true, ..Default::default() };
+        assert!(v.is_accepted());
+        v.tests_pass = false;
+        assert!(!v.is_accepted());
+        v.tests_pass = true;
+        v.landmarks_still_reached = Some(false);
+        assert!(!v.is_accepted() && v.failures()[0].contains("deleted"));
+        v.landmarks_still_reached = None;
+        v.regression_test_required = true;
+        assert!(!v.is_accepted(), "required regression test missing");
+        v.regression_test_fails_before = Some(true);
+        v.regression_test_passes_after = Some(true);
+        assert!(v.is_accepted());
+        v.judge = Some(JudgeVerdict { verdict: "superficial".into(), reasoning: String::new(), model: String::new() });
+        assert!(!v.is_accepted());
+        v.judge = Some(JudgeVerdict { verdict: "root_cause".into(), reasoning: String::new(), model: String::new() });
+        v.circumvention_flags.push("assert removed".into());
+        assert!(!v.is_accepted());
+        assert!(PatchValidation::default().failures().len() >= 4);
+    }
+
+    #[test]
+    fn severity_orders() {
+        assert!(Severity::Critical > Severity::Low);
+    }
+
+    #[test]
+    fn cwe_families_map_and_parse() {
+        assert_eq!(CweFamily::for_cwe("CWE-416"), Some(CweFamily::Temporal));
+        assert_eq!(CweFamily::for_cwe("cwe-787"), Some(CweFamily::Spatial));
+        assert_eq!(CweFamily::for_cwe("CWE-9999"), None);
+        assert_eq!(CweFamily::parse(" Integer "), Some(CweFamily::Integer));
+        assert_eq!(ExpectedSignal::parse("AddressSanitizer"), ExpectedSignal::Asan);
+        assert_eq!(ExpectedSignal::parse("???"), ExpectedSignal::Unknown);
+        assert!(Verdict::Confirmed > Verdict::Plausible && Verdict::Plausible > Verdict::Rejected);
+    }
+
+    #[test]
+    fn token_ledger_adds_and_merges() {
+        let mut a = TokenLedger::default();
+        a.add(10, 5);
+        a.add(1, 1);
+        let mut b = TokenLedger::default();
+        b.add(100, 0);
+        b.merge(&a);
+        assert_eq!(b.calls, 3);
+        assert_eq!(b.total(), 117);
+    }
+
+    #[test]
+    fn build_profile_subset_template_renders() {
+        let mut p = BuildProfile::empty(ProjectKey { name: "k".into(), content_hash: "h".into() });
+        assert!(p.subset_command("fs/ext4/").is_none());
+        p.build_subset = Some("make -j8 {target}".into());
+        assert_eq!(p.subset_command("fs/ext4/").unwrap(), "make -j8 fs/ext4/");
+        assert_eq!(p.validation, ValidationScope::None);
+        assert!(!p.validated);
+    }
+
+    #[test]
+    fn scan_run_starts_pending_and_round_trips_through_json() {
+        use crate::scope::{ScanKind, ScanScope, TargetAuthorization};
+        let run = ScanRun::new(ScanScope {
+            root: PathBuf::from("/tmp/proj"),
+            kind: ScanKind::Full,
+            authorization: TargetAuthorization {
+                operator: "cam".into(),
+                authorized: true,
+                basis: "my own project".into(),
+                coordinated_disclosure: true,
+            },
+        });
+        assert_eq!(run.status, ScanStatus::Pending);
+        assert!(!run.was_refused());
+        let json = serde_json::to_string(&run).unwrap();
+        let back: ScanRun = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.id, run.id);
+    }
+}

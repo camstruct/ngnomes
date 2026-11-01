@@ -1,0 +1,895 @@
+//! Configuration with safe, effective defaults.
+//!
+//! Every setting here is meant to be editable from the TUI later, but the
+//! defaults must already be good enough that `ngnomes --authorized "..."`
+//! works with nothing but an API key in the environment.
+//!
+//! Resolution order (later wins): built-in defaults → user config
+//! (`$XDG_CONFIG_HOME/ngnomes/config.toml`) → project config
+//! (`<root>/.ngnomes/config.toml`) → explicit `--config` file → CLI flags.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+use crate::error::{Error, Result};
+
+/// Name of the per-project data directory created inside the target.
+pub const PROJECT_DATA_DIR: &str = ".ngnomes";
+/// Config file name inside either config location.
+pub const CONFIG_FILE: &str = "config.toml";
+
+/// Default OpenRouter model when the operator has not chosen one.
+pub const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-4.5";
+/// Default OpenRouter endpoint.
+pub const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
+/// Environment variable consulted for the API key by default.
+pub const DEFAULT_API_KEY_ENV: &str = "OPENROUTER_API_KEY";
+
+/// Which API dialect a provider speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Wire {
+    /// OpenAI `chat/completions` with `tools` (OpenRouter, OpenAI, Google's
+    /// compatibility endpoint, Groq, DeepSeek, Ollama, vLLM, …).
+    OpenAi,
+    /// Anthropic Messages API with native tool use.
+    Anthropic,
+    /// The Claude Code CLI in headless mode (`claude -p`), on the operator's
+    /// Claude subscription login. Tool calls go through structured output.
+    ClaudeCode,
+}
+
+/// A model provider. Each has sensible defaults for endpoint, key variable
+/// and model; `custom` is any OpenAI-compatible server the operator names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    /// Any frontier or open-weight model through one key.
+    OpenRouter,
+    /// Anthropic directly (console.anthropic.com API key).
+    Anthropic,
+    /// Claude Code installed locally, using its own login; no key.
+    #[serde(rename = "claude-code")]
+    ClaudeCode,
+    /// OpenAI directly.
+    OpenAi,
+    /// Google AI Studio / Gemini through its OpenAI-compatible endpoint.
+    Google,
+    Groq,
+    DeepSeek,
+    /// A local Ollama server; no key needed.
+    Ollama,
+    /// Any OpenAI-compatible endpoint; `base_url` and `model` are required.
+    Custom,
+}
+
+/// Which model a task should use: bulk/cheap work, the main analysis
+/// model, or the strongest model for planning and verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tier {
+    Cheap,
+    Main,
+    Strong,
+}
+
+/// Provider defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderDefaults {
+    pub wire: Wire,
+    pub base_url: &'static str,
+    pub api_key_env: &'static str,
+    pub model: &'static str,
+    pub key_required: bool,
+    /// Default models for [cheap, main, strong]; empty = `model`.
+    pub tiers: [&'static str; 3],
+}
+
+impl Provider {
+    pub const ALL: &'static [Provider] = &[
+        Provider::OpenRouter,
+        Provider::Anthropic,
+        Provider::ClaudeCode,
+        Provider::OpenAi,
+        Provider::Google,
+        Provider::Groq,
+        Provider::DeepSeek,
+        Provider::Ollama,
+        Provider::Custom,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Provider::OpenRouter => "openrouter",
+            Provider::Anthropic => "anthropic",
+            Provider::ClaudeCode => "claude-code",
+            Provider::OpenAi => "openai",
+            Provider::Google => "google",
+            Provider::Groq => "groq",
+            Provider::DeepSeek => "deepseek",
+            Provider::Ollama => "ollama",
+            Provider::Custom => "custom",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Provider> {
+        Provider::ALL.iter().copied().find(|p| p.as_str() == s.trim().to_ascii_lowercase())
+    }
+
+    pub fn defaults(&self) -> ProviderDefaults {
+        use Wire::*;
+        match self {
+            Provider::OpenRouter => ProviderDefaults { wire: OpenAi, base_url: DEFAULT_BASE_URL, api_key_env: DEFAULT_API_KEY_ENV, model: DEFAULT_MODEL, key_required: true, tiers: ["anthropic/claude-haiku-4.5", DEFAULT_MODEL, DEFAULT_MODEL] },
+            Provider::Anthropic => ProviderDefaults { wire: Anthropic, base_url: "https://api.anthropic.com", api_key_env: "ANTHROPIC_API_KEY", model: "claude-sonnet-5-5", key_required: true, tiers: ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"] },
+            // base_url doubles as the executable to run; override to point at a
+            // specific `claude` binary.
+            Provider::ClaudeCode => ProviderDefaults { wire: ClaudeCode, base_url: "claude", api_key_env: "NGNOMES_CLAUDE_CODE_UNUSED", model: "sonnet", key_required: false, tiers: ["haiku", "sonnet", "opus"] },
+            Provider::OpenAi => ProviderDefaults { wire: OpenAi, base_url: "https://api.openai.com/v1", api_key_env: "OPENAI_API_KEY", model: "gpt-5", key_required: true, tiers: ["gpt-5-mini", "gpt-5", "gpt-5"] },
+            Provider::Google => ProviderDefaults { wire: OpenAi, base_url: "https://generativelanguage.googleapis.com/v1beta/openai", api_key_env: "GEMINI_API_KEY", model: "gemini-2.5-pro", key_required: true, tiers: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-pro"] },
+            Provider::Groq => ProviderDefaults { wire: OpenAi, base_url: "https://api.groq.com/openai/v1", api_key_env: "GROQ_API_KEY", model: "llama-3.3-70b-versatile", key_required: true, tiers: ["", "", ""] },
+            Provider::DeepSeek => ProviderDefaults { wire: OpenAi, base_url: "https://api.deepseek.com/v1", api_key_env: "DEEPSEEK_API_KEY", model: "deepseek-chat", key_required: true, tiers: ["", "", "deepseek-reasoner"] },
+            Provider::Ollama => ProviderDefaults { wire: OpenAi, base_url: "http://localhost:11434/v1", api_key_env: "OLLAMA_API_KEY", model: "qwen2.5-coder:14b", key_required: false, tiers: ["", "", ""] },
+            Provider::Custom => ProviderDefaults { wire: OpenAi, base_url: "", api_key_env: "LLM_API_KEY", model: "", key_required: false, tiers: ["", "", ""] },
+        }
+    }
+}
+
+/// Per-tier model overrides. `None` = provider default for that tier, or
+/// `llm.model` when the provider has no tier defaults.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TierConfig {
+    pub cheap: Option<String>,
+    pub main: Option<String>,
+    pub strong: Option<String>,
+}
+
+/// Model/provider settings. Keys are never stored in config files; only the
+/// name of the environment variable (or a file path) that holds them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LlmConfig {
+    pub provider: Provider,
+    /// Model id in the provider's own naming. `None` = provider default.
+    /// When set, it also becomes the default for every tier.
+    pub model: Option<String>,
+    pub tiers: TierConfig,
+    /// Endpoint base URL. `None` = provider default.
+    pub base_url: Option<String>,
+    /// Environment variable holding the API key. `None` = provider default.
+    pub api_key_env: Option<String>,
+    /// A file containing the key (first line), consulted after the env var.
+    pub api_key_file: Option<PathBuf>,
+    /// Sampling temperature for analysis prompts.
+    pub temperature: f32,
+    /// Hard cap on output tokens per call.
+    pub max_output_tokens: u32,
+    /// Per-request timeout.
+    pub request_timeout_secs: u64,
+    /// Retries on transient failures (429 / 5xx / network).
+    pub max_retries: u32,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            provider: Provider::OpenRouter,
+            model: None,
+            tiers: TierConfig::default(),
+            base_url: None,
+            api_key_env: None,
+            api_key_file: None,
+            temperature: 0.2,
+            max_output_tokens: 8192,
+            request_timeout_secs: 120,
+            max_retries: 3,
+        }
+    }
+}
+
+impl LlmConfig {
+    pub fn wire(&self) -> Wire {
+        self.provider.defaults().wire
+    }
+    pub fn effective_model(&self) -> String {
+        self.model.clone().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| self.provider.defaults().model.to_string())
+    }
+
+    /// The model to use for a tier: explicit tier override → explicit
+    /// `llm.model` → provider tier default → provider default model.
+    pub fn model_for(&self, tier: Tier) -> String {
+        let explicit = match tier {
+            Tier::Cheap => &self.tiers.cheap,
+            Tier::Main => &self.tiers.main,
+            Tier::Strong => &self.tiers.strong,
+        };
+        if let Some(m) = explicit.as_ref().filter(|m| !m.trim().is_empty()) {
+            return m.clone();
+        }
+        if let Some(m) = self.model.as_ref().filter(|m| !m.trim().is_empty()) {
+            return m.clone();
+        }
+        let d = self.provider.defaults();
+        let t = d.tiers[match tier {
+            Tier::Cheap => 0,
+            Tier::Main => 1,
+            Tier::Strong => 2,
+        }];
+        if t.is_empty() { d.model.to_string() } else { t.to_string() }
+    }
+    pub fn effective_base_url(&self) -> String {
+        self.base_url.clone().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| self.provider.defaults().base_url.to_string())
+    }
+    pub fn effective_api_key_env(&self) -> String {
+        self.api_key_env.clone().filter(|e| !e.trim().is_empty()).unwrap_or_else(|| self.provider.defaults().api_key_env.to_string())
+    }
+    pub fn key_required(&self) -> bool {
+        self.provider.defaults().key_required
+    }
+
+    /// Resolve the API key: the environment variable first, then the key
+    /// file's first line.
+    pub fn api_key(&self) -> Option<String> {
+        if let Some(k) = std::env::var(self.effective_api_key_env()).ok().filter(|k| !k.trim().is_empty()) {
+            return Some(k.trim().to_string());
+        }
+        let path = self.api_key_file.as_ref()?;
+        let text = std::fs::read_to_string(path).ok()?;
+        text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).map(String::from)
+    }
+
+    /// Human-facing hint on where the key is expected.
+    pub fn key_hint(&self) -> String {
+        match &self.api_key_file {
+            Some(f) => format!("set {} or put the key in {}", self.effective_api_key_env(), f.display()),
+            None => format!("set the {} environment variable (or llm.api_key_file / --api-key-file)", self.effective_api_key_env()),
+        }
+    }
+}
+
+/// Where commands run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxBackend {
+    /// A Docker container per scan phase; the default and the only backend
+    /// in which dependency installation is allowed.
+    Docker,
+    /// Run directly on the operator's machine. Opt-in; no package
+    /// installation, no isolation. For development and trusted trees only.
+    Host,
+}
+
+/// How the project tree gets into the container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MountMode {
+    /// Bind-mount read-only and copy into the container's work dir. The
+    /// operator's checkout is never modified.
+    Copy,
+    /// Bind-mount read-write. Fast for huge trees, but builds and patches
+    /// touch the operator's checkout.
+    Bind,
+}
+
+/// Isolation settings shared by every layer that executes anything.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SandboxConfig {
+    pub backend: SandboxBackend,
+    /// Base image for new environments.
+    pub image: String,
+    /// Allow network inside the container (needed to install build deps;
+    /// reproduction containers should run with this off).
+    pub network: bool,
+    /// Docker `--memory` value, e.g. "8g". Empty = unlimited.
+    pub memory: String,
+    /// Docker `--cpus` value. 0 = unlimited.
+    pub cpus: f32,
+    /// Docker `--pids-limit`.
+    pub pids_limit: u32,
+    pub mount: MountMode,
+    /// Work directory inside the container holding the project copy.
+    pub workdir: String,
+    /// Snapshot the container into an image after a validated build so the
+    /// environment is reused across scans.
+    pub snapshot: bool,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            backend: SandboxBackend::Docker,
+            image: "ubuntu:24.04".into(),
+            network: true,
+            memory: "8g".into(),
+            cpus: 0.0,
+            pids_limit: 4096,
+            mount: MountMode::Copy,
+            workdir: "/work".into(),
+            snapshot: true,
+        }
+    }
+}
+
+/// Layer 1 (build synthesis) settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuildConfig {
+    /// Run Layer 1 at all. Off for analysis-only runs (bench, quick looks);
+    /// Layers 4–5 need a build and will refuse without one.
+    pub enabled: bool,
+    /// How many validation attempts (heuristic + agent-revised) before giving up.
+    pub max_attempts: u32,
+    /// Exploration steps (tool calls) the build agent may spend.
+    pub max_agent_steps: u32,
+    /// Timeout for a single build step.
+    pub step_timeout_secs: u64,
+    /// Timeout for the test-suite baseline run (whole suite). Real suites
+    /// (curl: ~8 min) take longer than builds; Layer 5 pays this per patch.
+    pub test_timeout_secs: u64,
+    /// Out-of-tree build directory, relative to the project root.
+    pub build_dir: PathBuf,
+    /// Reuse a cached, validated profile for the same project key.
+    pub reuse_cached: bool,
+    /// Above this many in-scope source files the agent validates a subset
+    /// build instead of the full build.
+    pub subset_threshold_files: usize,
+}
+
+impl Default for BuildConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_attempts: 4,
+            max_agent_steps: 60,
+            step_timeout_secs: 20 * 60,
+            test_timeout_secs: 30 * 60,
+            build_dir: PathBuf::from(".ngnomes/build"),
+            reuse_cached: true,
+            subset_threshold_files: 2000,
+        }
+    }
+}
+
+/// Time budgets per layer, in seconds. `0` means no budget.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayerBudgets {
+    pub build: u64,
+    pub relationships: u64,
+    pub discovery: u64,
+    /// Per-candidate budget for minimal reproduction (Layer 4 terminates on
+    /// reproduction or this limit).
+    pub reproduction: u64,
+    pub patching: u64,
+    pub reporting: u64,
+}
+
+impl Default for LayerBudgets {
+    fn default() -> Self {
+        Self {
+            build: 30 * 60,
+            relationships: 60 * 60,
+            discovery: 60 * 60,
+            reproduction: 20 * 60,
+            patching: 30 * 60,
+            reporting: 10 * 60,
+        }
+    }
+}
+
+/// Execution settings for the orchestrator.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PipelineConfig {
+    /// Maximum agents running concurrently within one layer.
+    pub max_parallel_agents: usize,
+    pub budgets: LayerBudgets,
+    /// Hard cap on model tokens (prompt + completion) per scan; a layer
+    /// that would exceed it stops. `0` = unlimited.
+    pub max_tokens_per_scan: u64,
+}
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        Self {
+            max_parallel_agents: 4,
+            budgets: LayerBudgets::default(),
+            max_tokens_per_scan: 20_000_000,
+        }
+    }
+}
+
+/// Which functions get model annotation in Layer 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Annotate {
+    /// Entry-reachable functions and subsystem core functions (OpenAnt).
+    Reachable,
+    All,
+    /// Static facts and file briefings only.
+    None,
+}
+
+/// Layer 2 (relationship composition) settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextConfig {
+    pub annotate: Annotate,
+    /// Upper bound on functions annotated per scan.
+    pub max_functions_annotated: usize,
+    /// Characters of a file included in its briefing prompt (Aisle caps
+    /// file size for the same reason).
+    pub max_file_chars: usize,
+    /// Approximate character budget for a function unit's context.
+    pub unit_context_chars: usize,
+    /// Transitive callee depth inlined into a function unit.
+    pub callee_depth: u32,
+    pub max_subsystems: usize,
+    /// Shared objects that get a model narrative, by priority.
+    pub max_objects_narrated: usize,
+    /// Files excluded from briefings by path prefix (tests, third-party…).
+    pub skip_prefixes: Vec<String>,
+    /// Run clang (inside the build container, with the compile database's
+    /// flags) to add the definitions and calls tree-sitter misses.
+    pub clang: bool,
+    /// Wall-clock cap for the clang pass.
+    pub clang_timeout_secs: u64,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            annotate: Annotate::Reachable,
+            max_functions_annotated: 3000,
+            max_file_chars: 60_000,
+            unit_context_chars: 40_000,
+            callee_depth: 3,
+            max_subsystems: 12,
+            max_objects_narrated: 20,
+            skip_prefixes: vec![],
+            clang: true,
+            clang_timeout_secs: 600,
+        }
+    }
+}
+
+/// Layer 3 (candidate discovery) settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscoveryConfig {
+    /// Run the CWE-family specialist prompts where signals flag a family.
+    pub specialists: bool,
+    /// Independent generalist runs per function (2 = ensemble, unioned
+    /// before dedup). Opt-in; benchmark before relying on it.
+    pub ensemble: u32,
+    /// Generator score below which a point is not sent to the verifier.
+    pub min_score_to_verify: f32,
+    /// Upper bound on strong-tier verifications per scan.
+    pub max_points_verified: usize,
+    /// Tool-calling steps the verifier may spend per point.
+    pub verifier_max_steps: u32,
+    /// Upper bound on functions hunted per scan (core pool first).
+    pub max_functions: usize,
+    /// Few-shot examples per family taken from the corpus/lab.
+    pub corpus_examples: usize,
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            specialists: true,
+            ensemble: 1,
+            min_score_to_verify: 0.3,
+            max_points_verified: 60,
+            verifier_max_steps: 16,
+            max_functions: 2000,
+            corpus_examples: 3,
+        }
+    }
+}
+
+/// Layer 4 (minimal reproduction) settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReproductionConfig {
+    /// Root-cause clusters reproduced per scan, in priority order.
+    pub max_clusters: usize,
+    /// Reproduce `plausible` candidates after every `confirmed` one.
+    pub include_plausible: bool,
+    /// Agent episodes per cluster; each gets the matching step cap from
+    /// `step_schedule` (SyzHarness: budgets grow across iterations).
+    pub max_iterations: u32,
+    pub step_schedule: Vec<u32>,
+    /// Stop a cluster after this many iterations without file-level
+    /// reachability (a missing prerequisite, not insufficient effort).
+    pub give_up_after_unreached: u32,
+    /// Timeout for one execution of a reproducer.
+    pub run_timeout_secs: u64,
+    /// Timeout for compiling a reproducer.
+    pub compile_timeout_secs: u64,
+    /// Executions per run for temporal/pointer families when the first
+    /// shows nothing (stateful bugs; AIxCC SoK).
+    pub repeat_runs: u32,
+    /// Executions per run under ThreadSanitizer.
+    pub tsan_repeat_runs: u32,
+    /// Build with `--coverage` and collect gcov reachability after runs.
+    pub coverage: bool,
+    /// Timeout for the sanitizer variant build.
+    pub sanitizer_build_timeout_secs: u64,
+    /// Steps the variant-repair agent may spend when the sanitizer build fails.
+    pub sanitizer_max_agent_steps: u32,
+    /// Container limits for reproduction (OpenAnt: 512 MB / 1 CPU / 120 s).
+    pub memory: String,
+    pub cpus: f32,
+    pub pids_limit: u32,
+    /// Model tokens one cluster may consume before the layer moves on.
+    pub max_tokens_per_cluster: u64,
+}
+
+impl Default for ReproductionConfig {
+    fn default() -> Self {
+        Self {
+            max_clusters: 10,
+            include_plausible: true,
+            max_iterations: 5,
+            step_schedule: vec![8, 12, 16, 20, 24],
+            give_up_after_unreached: 2,
+            run_timeout_secs: 60,
+            compile_timeout_secs: 10 * 60,
+            repeat_runs: 3,
+            tsan_repeat_runs: 20,
+            coverage: true,
+            sanitizer_build_timeout_secs: 20 * 60,
+            sanitizer_max_agent_steps: 30,
+            memory: "1g".into(),
+            cpus: 1.0,
+            pids_limit: 256,
+            max_tokens_per_cluster: 1_500_000,
+        }
+    }
+}
+
+/// Layer 5 (root-cause patch + tests) settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PatchConfig {
+    /// Clusters patched per scan, in priority order.
+    pub max_clusters: usize,
+    /// Patch confirmed clusters that were never reproduced (static-only,
+    /// labelled as such). Off by default.
+    pub patch_unreproduced: bool,
+    /// Agent episodes per cluster and their step caps.
+    pub max_iterations: u32,
+    pub step_schedule: Vec<u32>,
+    /// Steps for the root-cause-analysis agent and the semantics agent.
+    pub rca_max_steps: u32,
+    pub semantics_max_steps: u32,
+    /// Ask the strong tier to judge the final diff (can only reject).
+    pub judge: bool,
+    /// A PoC+ regression test is mandatory when a test framework is known.
+    pub require_regression_test_with_framework: bool,
+    /// Timeout for one build of the patched tree.
+    pub build_timeout_secs: u64,
+    /// Container limits for patch work (builds need more than reproduction).
+    pub memory: String,
+    pub cpus: f32,
+    pub pids_limit: u32,
+    pub max_tokens_per_cluster: u64,
+}
+
+impl Default for PatchConfig {
+    fn default() -> Self {
+        Self {
+            max_clusters: 10,
+            patch_unreproduced: false,
+            max_iterations: 4,
+            step_schedule: vec![14, 18, 22, 26],
+            rca_max_steps: 14,
+            semantics_max_steps: 20,
+            judge: true,
+            require_regression_test_with_framework: true,
+            build_timeout_secs: 20 * 60,
+            memory: "4g".into(),
+            cpus: 2.0,
+            pids_limit: 1024,
+            max_tokens_per_cluster: 2_000_000,
+        }
+    }
+}
+
+/// Layer 6 (disclosure report) settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReportConfig {
+    /// Reports written per scan (reproduced clusters, priority order).
+    pub max_reports: usize,
+    /// Word budget for the model-written description.
+    pub max_description_words: usize,
+    /// Query the project's GitHub issues and NVD for prior reports, by
+    /// function name only. The only network use after setup; off by default.
+    pub check_upstream: bool,
+    /// Days until planned public disclosure, for the timeline (AISLE's CNA
+    /// policy: 90).
+    pub disclosure_days: u32,
+    /// Also write `findings.sarif` beside the reports.
+    pub sarif: bool,
+}
+
+impl Default for ReportConfig {
+    fn default() -> Self {
+        Self { max_reports: 20, max_description_words: 300, check_upstream: false, disclosure_days: 90, sarif: true }
+    }
+}
+
+/// Event stream and evidence retention.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObservabilityConfig {
+    /// Store the full prompt and response of every model call as
+    /// (compressed, redacted, content-addressed) artifacts.
+    pub store_model_io: bool,
+    /// Stop storing full model I/O once this many megabytes (compressed)
+    /// have been written for a scan; events and previews continue.
+    pub max_model_io_mb: u64,
+    /// Store full tool results and command outputs longer than the
+    /// in-event excerpt as artifacts.
+    pub store_tool_output: bool,
+    /// Characters kept inline in an event (previews, tails).
+    pub excerpt_chars: usize,
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self { store_model_io: true, max_model_io_mb: 512, store_tool_output: true, excerpt_chars: 400 }
+    }
+}
+
+/// Top-level configuration.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub llm: LlmConfig,
+    pub pipeline: PipelineConfig,
+    pub sandbox: SandboxConfig,
+    pub build: BuildConfig,
+    pub context: ContextConfig,
+    pub discovery: DiscoveryConfig,
+    pub reproduction: ReproductionConfig,
+    pub patch: PatchConfig,
+    pub report: ReportConfig,
+    pub observability: ObservabilityConfig,
+    /// Where target data and artifacts are written. `None` means
+    /// `<root>/.ngnomes`.
+    pub data_dir: Option<PathBuf>,
+}
+
+impl Config {
+    /// Parse a TOML document. Unknown keys are ignored so older binaries can
+    /// read newer config files.
+    pub fn from_toml(text: &str) -> Result<Self> {
+        toml::from_str(text).map_err(|e| Error::Config(e.to_string()))
+    }
+
+    /// Render as TOML (for `--print-config` and the TUI editor). Goes
+    /// through a `toml::Value` so top-level scalars such as `data_dir` are
+    /// emitted before the tables regardless of field order.
+    pub fn to_toml(&self) -> Result<String> {
+        let value = toml::Value::try_from(self).map_err(|e| Error::Config(e.to_string()))?;
+        toml::to_string_pretty(&value).map_err(|e| Error::Config(e.to_string()))
+    }
+
+    /// Load a config file if it exists; `Ok(None)` when it does not.
+    pub fn load_file(path: &Path) -> Result<Option<Self>> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::from_toml(&text).map(Some).map_err(|e| {
+                Error::Config(format!("{}: {e}", path.display()))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::Config(format!("{}: {e}", path.display()))),
+        }
+    }
+
+    /// Resolve the configuration for a project root following the documented
+    /// precedence. `explicit` is the `--config` path, if any; it must exist.
+    pub fn resolve(root: &Path, explicit: Option<&Path>) -> Result<Self> {
+        let mut cfg = Self::default();
+        if let Some(user) = user_config_path() {
+            if let Some(c) = Self::load_file(&user)? {
+                cfg = c;
+            }
+        }
+        if let Some(c) = Self::load_file(&root.join(PROJECT_DATA_DIR).join(CONFIG_FILE))? {
+            cfg = c;
+        }
+        if let Some(p) = explicit {
+            cfg = Self::load_file(p)?.ok_or_else(|| {
+                Error::Config(format!("config file not found: {}", p.display()))
+            })?;
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// The effective data directory for a given project root.
+    pub fn data_dir_for(&self, root: &Path) -> PathBuf {
+        self.data_dir
+            .clone()
+            .unwrap_or_else(|| root.join(PROJECT_DATA_DIR))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.llm.effective_model().trim().is_empty() {
+            return Err(Error::Config("llm.model must be set for this provider".into()));
+        }
+        if self.llm.effective_base_url().trim().is_empty() {
+            return Err(Error::Config("llm.base_url must be set for this provider".into()));
+        }
+        if self.pipeline.max_parallel_agents == 0 {
+            return Err(Error::Config(
+                "pipeline.max_parallel_agents must be at least 1".into(),
+            ));
+        }
+        if !(0.0..=2.0).contains(&self.llm.temperature) {
+            return Err(Error::Config("llm.temperature must be within 0.0..=2.0".into()));
+        }
+        if self.build.max_attempts == 0 {
+            return Err(Error::Config("build.max_attempts must be at least 1".into()));
+        }
+        if self.build.max_agent_steps == 0 {
+            return Err(Error::Config("build.max_agent_steps must be at least 1".into()));
+        }
+        if self.sandbox.image.trim().is_empty() {
+            return Err(Error::Config("sandbox.image must not be empty".into()));
+        }
+        if self.sandbox.workdir.trim().is_empty() || !self.sandbox.workdir.starts_with('/') {
+            return Err(Error::Config("sandbox.workdir must be an absolute path".into()));
+        }
+        if self.discovery.ensemble == 0 || self.discovery.ensemble > 4 {
+            return Err(Error::Config("discovery.ensemble must be 1..=4".into()));
+        }
+        Ok(())
+    }
+}
+
+/// `$XDG_CONFIG_HOME/ngnomes/config.toml`, falling back to
+/// `~/.config/ngnomes/config.toml`.
+pub fn user_config_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("ngnomes").join(CONFIG_FILE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_toml_works_with_a_data_dir_set() {
+        let cfg = Config { data_dir: Some(std::path::PathBuf::from("/tmp/x")), ..Default::default() };
+        let text = cfg.to_toml().expect("top-level scalar after tables must still serialize");
+        assert!(text.starts_with("data_dir = \"/tmp/x\""), "{text}");
+        assert_eq!(Config::from_toml(&text).unwrap(), cfg);
+    }
+
+    #[test]
+    fn defaults_are_valid_and_round_trip_through_toml() {
+        let cfg = Config::default();
+        cfg.validate().unwrap();
+        let text = cfg.to_toml().unwrap();
+        let back = Config::from_toml(&text).unwrap();
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn partial_file_overrides_only_named_keys() {
+        let cfg = Config::from_toml(
+            r#"
+            [llm]
+            model = "deepseek/deepseek-v4-pro"
+            [pipeline]
+            max_parallel_agents = 8
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.llm.effective_model(), "deepseek/deepseek-v4-pro");
+        assert_eq!(cfg.llm.effective_base_url(), DEFAULT_BASE_URL);
+        assert_eq!(cfg.pipeline.max_parallel_agents, 8);
+        assert_eq!(cfg.pipeline.budgets, LayerBudgets::default());
+    }
+
+    #[test]
+    fn unknown_keys_are_ignored() {
+        let cfg = Config::from_toml("future_setting = true\n[llm]\nmodel = \"x/y\"\n").unwrap();
+        assert_eq!(cfg.llm.effective_model(), "x/y");
+    }
+
+    #[test]
+    fn invalid_values_are_rejected() {
+        assert!(Config::from_toml("[pipeline]\nmax_parallel_agents = 0\n")
+            .unwrap()
+            .validate()
+            .is_err());
+        assert!(Config::from_toml("[llm]\nprovider = \"custom\"\n").unwrap().validate().is_err(), "custom needs base_url and model");
+        assert!(Config::from_toml("[llm]\nprovider = \"custom\"\nbase_url = \"http://x/v1\"\nmodel = \"m\"\n").unwrap().validate().is_ok());
+        assert!(Config::from_toml("[llm]\ntemperature = 3.0\n").unwrap().validate().is_err());
+        assert!(Config::from_toml("[build]\nmax_attempts = 0\n").unwrap().validate().is_err());
+        assert!(Config::from_toml("[sandbox]\nworkdir = \"work\"\n").unwrap().validate().is_err());
+        let c = Config::from_toml("[sandbox]\nbackend = \"host\"\nmount = \"bind\"\n").unwrap();
+        assert_eq!(c.sandbox.backend, SandboxBackend::Host);
+        assert_eq!(c.sandbox.mount, MountMode::Bind);
+    }
+
+    #[test]
+    fn providers_have_defaults_and_parse_by_name() {
+        let a = Config::from_toml("[llm]\nprovider = \"anthropic\"\n").unwrap().llm;
+        assert_eq!(a.effective_model(), "claude-sonnet-5-5");
+        assert_eq!(a.effective_api_key_env(), "ANTHROPIC_API_KEY");
+        assert_eq!(a.wire(), Wire::Anthropic);
+        assert!(a.key_required());
+        let cc = Config::from_toml("[llm]\nprovider = \"claude-code\"\n").unwrap().llm;
+        assert_eq!(cc.model_for(Tier::Cheap), "haiku");
+        assert_eq!(cc.model_for(Tier::Strong), "opus");
+        let pinned = Config::from_toml("[llm]\nprovider = \"claude-code\"\nmodel = \"opus\"\n[llm.tiers]\ncheap = \"haiku\"\n").unwrap().llm;
+        assert_eq!(pinned.model_for(Tier::Cheap), "haiku");
+        assert_eq!(pinned.model_for(Tier::Main), "opus");
+        let groq = Config::from_toml("[llm]\nprovider = \"groq\"\n").unwrap().llm;
+        assert_eq!(groq.model_for(Tier::Strong), "llama-3.3-70b-versatile");
+        assert_eq!(cc.wire(), Wire::ClaudeCode);
+        assert!(!cc.key_required());
+        assert_eq!(cc.effective_model(), "sonnet");
+        assert_eq!(cc.effective_base_url(), "claude");
+        let o = Config::from_toml("[llm]\nprovider = \"ollama\"\n").unwrap().llm;
+        assert!(!o.key_required());
+        assert_eq!(o.effective_base_url(), "http://localhost:11434/v1");
+        assert_eq!(Provider::parse(" Groq "), Some(Provider::Groq));
+        assert_eq!(Provider::parse("nope"), None);
+        for p in Provider::ALL {
+            assert_eq!(Provider::parse(p.as_str()), Some(*p));
+        }
+        assert!(Config::from_toml("[llm]\nprovider = \"bogus\"\n").is_err());
+    }
+
+    #[test]
+    fn api_key_comes_from_env_then_file() {
+        let tmp = std::env::temp_dir().join(format!("ngnomes-key-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, "# my key\n\n  sk-from-file  \n").unwrap();
+        let cfg = LlmConfig {
+            api_key_env: Some("NGNOMES_TEST_KEY_UNSET_123".into()),
+            api_key_file: Some(tmp.clone()),
+            ..LlmConfig::default()
+        };
+        assert_eq!(cfg.api_key().as_deref(), Some("sk-from-file"));
+        assert!(cfg.key_hint().contains("NGNOMES_TEST_KEY_UNSET_123"));
+        let none = LlmConfig { api_key_env: Some("NGNOMES_TEST_KEY_UNSET_123".into()), ..LlmConfig::default() };
+        assert!(none.api_key().is_none());
+        std::fs::remove_file(&tmp).ok();
+    }
+
+    #[test]
+    fn data_dir_defaults_inside_the_target() {
+        let cfg = Config::default();
+        assert_eq!(
+            cfg.data_dir_for(Path::new("/src/libfoo")),
+            PathBuf::from("/src/libfoo/.ngnomes")
+        );
+    }
+
+    #[test]
+    fn missing_explicit_config_is_an_error_but_missing_defaults_are_not() {
+        let tmp = std::env::temp_dir().join(format!("ngnomes-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(Config::resolve(&tmp, Some(&tmp.join("nope.toml"))).is_err());
+        // Project-local config is picked up.
+        std::fs::create_dir_all(tmp.join(PROJECT_DATA_DIR)).unwrap();
+        std::fs::write(
+            tmp.join(PROJECT_DATA_DIR).join(CONFIG_FILE),
+            "[pipeline]\nmax_parallel_agents = 2\n",
+        )
+        .unwrap();
+        let cfg = Config::resolve(&tmp, None).unwrap();
+        assert_eq!(cfg.pipeline.max_parallel_agents, 2);
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+}

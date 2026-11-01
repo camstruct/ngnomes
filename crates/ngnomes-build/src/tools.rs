@@ -1,0 +1,382 @@
+//! Tools the build agent can call.
+//!
+//! Read-only inspection (`list_dir`, `read_file`, `grep`) runs host-side
+//! against the operator's checkout, confined to the project root and with
+//! secret-looking files denied. Execution (`run`, `validate_build`) goes
+//! through the sandbox. `submit_build` finishes the run and is only accepted
+//! after the identical proposal has been validated.
+
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use ngnomes_agent::{Tool, ToolResult};
+use ngnomes_core::config::BuildConfig;
+use ngnomes_core::domain::{BuildEvidence, SourceInventory};
+use ngnomes_core::error::Result;
+use ngnomes_llm::ToolSpec;
+use ngnomes_sandbox::{CommandOutput, ExecOptions, Sandbox};
+use serde_json::{json, Value};
+
+use crate::evidence;
+use crate::proposal::Proposal;
+
+pub use ngnomes_agent::fs_tools::{confine, Grep, ListDir, ReadFile};
+
+// ---- run ---------------------------------------------------------------------
+
+pub struct Run {
+    pub sandbox: Arc<dyn Sandbox>,
+    pub timeout_secs: u64,
+}
+
+#[async_trait]
+impl Tool for Run {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "run".into(),
+            description: "Run a shell command inside the sandbox, in the project work directory. Use it to inspect the environment, check tool versions, try a configure step, or install dependencies (sandbox only).".into(),
+            parameters: json!({"type":"object","properties":{
+                "command":{"type":"string"},
+                "timeout_secs":{"type":"integer","description":"default 300"}},
+                "required":["command"]}),
+        }
+    }
+    async fn call(&self, args: Value) -> Result<ToolResult> {
+        let command = args["command"].as_str().unwrap_or("").trim();
+        if command.is_empty() {
+            return Ok(ToolResult::error("command must not be empty"));
+        }
+        let secs = args["timeout_secs"].as_u64().unwrap_or(300).clamp(1, self.timeout_secs.max(1));
+        let out = self.sandbox.exec(command, &ExecOptions::timeout(secs)).await?;
+        Ok(ToolResult::text(out.describe()))
+    }
+}
+
+// ---- validate_build / submit_build ----------------------------------------------
+
+/// State shared between validation and submission.
+#[derive(Debug, Default)]
+pub struct ValidationState {
+    pub attempts: u32,
+    /// The last proposal that validated successfully.
+    pub validated: Option<Proposal>,
+    /// Evidence collected for `validated`.
+    pub evidence: BuildEvidence,
+    /// Output of the last validation run, for the layer's error report.
+    pub last_outputs: Vec<CommandOutput>,
+    pub last_error: Option<String>,
+}
+
+pub type SharedState = Arc<Mutex<ValidationState>>;
+
+fn proposal_schema() -> Value {
+    json!({"type":"object","properties":{
+        "build_system":{"type":"string"},
+        "setup":{"type":"array","items":{"type":"string"},"description":"dependency installation commands (sandbox only)"},
+        "configure":{"type":"array","items":{"type":"string"}},
+        "build":{"type":"array","items":{"type":"string"},"description":"full build commands"},
+        "build_subset":{"type":"string","description":"template to build one target/directory, with {target}"},
+        "validate_target":{"type":"string","description":"if set, validation builds only this target via build_subset"},
+        "test":{"type":"array","items":{"type":"string"},"description":"how to run the project's own test suite"},
+        "sanitized":{"type":"object","properties":{"configure":{"type":"array","items":{"type":"string"}},"build":{"type":"array","items":{"type":"string"}},"env":{"type":"object"}}},
+        "env":{"type":"object","description":"environment variables for all steps"},
+        "compile_commands":{"type":"string","description":"path of compile_commands.json after configure, relative to the project root"},
+        "dependencies":{"type":"array","items":{"type":"string"}},
+        "notes":{"type":"string"}},
+        "required":["build_system","configure","build"]})
+}
+
+fn parse_proposal(args: &Value) -> std::result::Result<Proposal, String> {
+    serde_json::from_value(args.clone()).map_err(|e| format!("proposal does not match the schema: {e}"))
+}
+
+pub struct ValidateBuild {
+    pub sandbox: Arc<dyn Sandbox>,
+    pub cfg: BuildConfig,
+    pub state: SharedState,
+    pub inventory: Arc<SourceInventory>,
+}
+
+#[async_trait]
+impl Tool for ValidateBuild {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "validate_build".into(),
+            description: "Execute a build proposal in the sandbox (setup, configure, then the full build or — when validate_target is set — the subset build), then check what it produced: object files, binaries, debug info, and the compile database if declared. A build that compiles nothing, or declares a compile_commands path that does not exist, does not validate. A proposal must validate before it can be submitted.".into(),
+            parameters: proposal_schema(),
+        }
+    }
+    async fn call(&self, args: Value) -> Result<ToolResult> {
+        let proposal = match parse_proposal(&args) {
+            Ok(p) => p,
+            Err(e) => return Ok(ToolResult::error(e)),
+        };
+        let steps = match proposal.validation_steps() {
+            Ok(s) => s,
+            Err(e) => return Ok(ToolResult::error(e)),
+        };
+        if !proposal.setup.is_empty() && !self.sandbox.allows_system_changes() {
+            return Ok(ToolResult::error(
+                "this sandbox does not allow dependency installation (host backend): drop `setup`, \
+                 list what is missing in `dependencies`, and build with what is installed",
+            ));
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.attempts >= self.cfg.max_attempts {
+                return Ok(ToolResult::error(format!(
+                    "validation budget exhausted ({} attempts); submit the last validated proposal if there is one, otherwise explain what is missing",
+                    self.cfg.max_attempts
+                )));
+            }
+            st.attempts += 1;
+        }
+
+        let opts = ExecOptions::timeout(self.cfg.step_timeout_secs).with_env(proposal.env.clone());
+        evidence::mark(self.sandbox.as_ref()).await?;
+        let mut outputs = Vec::new();
+        let mut ok = true;
+        for step in &steps {
+            let out = self.sandbox.exec(step, &opts).await?;
+            ok = out.success();
+            outputs.push(out);
+            if !ok {
+                break;
+            }
+        }
+        let mut report = outputs.iter().map(|o| o.describe()).collect::<Vec<_>>().join("\n");
+        let (attempts, max) = (self.state.lock().unwrap().attempts, self.cfg.max_attempts);
+
+        if !ok {
+            let mut st = self.state.lock().unwrap();
+            st.last_outputs = outputs;
+            st.last_error = Some(report.clone());
+            return Ok(ToolResult::text(format!(
+                "FAILED ({attempts} of {max} attempts used). Fix the cause shown below and validate again.\n\n{report}"
+            )));
+        }
+
+        // Steps exited 0: now check the build actually produced something.
+        let ev = evidence::collect(self.sandbox.as_ref(), &self.inventory, proposal.compile_commands.as_deref()).await?;
+        let mut problems = Vec::new();
+        if let Some(cc) = &proposal.compile_commands {
+            if ev.compile_commands_entries.is_none() {
+                problems.push(format!("compile_commands `{cc}` was declared but does not exist after the build"));
+            } else if ev.compile_commands_entries == Some(0) {
+                problems.push(format!("compile_commands `{cc}` exists but has no entries"));
+            }
+        }
+        let nothing_built = ev.objects_built == 0 && ev.binaries.is_empty();
+        if nothing_built && self.sandbox.fresh() {
+            problems.push("the build produced no object files or executables in a fresh environment: nothing was compiled (wrong target, no-op rule, or the subset target matched nothing)".into());
+        }
+        report.push_str(&format!(
+            "\n--- evidence ---\nobjects built: {}\nbinaries: {}\ndebug info in objects: {}\ncompile database: {}\n",
+            ev.objects_built,
+            if ev.binaries.is_empty() { "none".to_string() } else { ev.binaries.join(", ") },
+            ev.debug_info.map(|b| if b { "yes" } else { "NO — add -g / a Debug build type" }).unwrap_or("unknown"),
+            match (ev.compile_commands_entries, ev.compile_commands_coverage) {
+                (Some(n), Some(c)) => format!("{n} entries, covers {:.0}% of in-scope sources", c * 100.0),
+                _ => "not declared / not found".to_string(),
+            }
+        ));
+        if nothing_built && !self.sandbox.fresh() {
+            report.push_str("warning: no new object files or executables (already built or no-op build); accepted because this environment is not a fresh copy\n");
+        }
+
+        let mut st = self.state.lock().unwrap();
+        st.last_outputs = outputs;
+        if problems.is_empty() {
+            st.validated = Some(proposal);
+            st.evidence = ev;
+            st.last_error = None;
+            Ok(ToolResult::text(format!(
+                "VALIDATED ({attempts} of {max} attempts used). All {} step(s) succeeded and the build produced artifacts. You may now call submit_build with exactly this proposal.\n\n{report}",
+                steps.len()
+            )))
+        } else {
+            let msg = format!("steps exited 0 but validation FAILED:\n- {}", problems.join("\n- "));
+            st.last_error = Some(format!("{msg}\n{report}"));
+            Ok(ToolResult::text(format!(
+                "FAILED ({attempts} of {max} attempts used). {msg}\n\n{report}"
+            )))
+        }
+    }
+}
+
+pub struct SubmitBuild {
+    pub state: SharedState,
+}
+
+#[async_trait]
+impl Tool for SubmitBuild {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "submit_build".into(),
+            description: "Finish with the validated build proposal. Must be identical to a proposal that validate_build reported as VALIDATED.".into(),
+            parameters: proposal_schema(),
+        }
+    }
+    async fn call(&self, args: Value) -> Result<ToolResult> {
+        let proposal = match parse_proposal(&args) {
+            Ok(p) => p,
+            Err(e) => return Ok(ToolResult::error(e)),
+        };
+        let st = self.state.lock().unwrap();
+        match &st.validated {
+            Some(v) if *v == proposal => Ok(ToolResult::finish("submitted", serde_json::to_value(&proposal)?)),
+            Some(_) => Ok(ToolResult::error(
+                "submitted proposal differs from the last VALIDATED one; validate this exact proposal first or submit the validated one",
+            )),
+            None => Ok(ToolResult::error("nothing has been validated yet; call validate_build first")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ngnomes_sandbox::ScriptedSandbox;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn fixture() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("ngnomes-tools-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("Makefile"), "all:\n\tcc -o x src/a.c\n").unwrap();
+        fs::write(root.join("src/a.c"), "int main(void){return 0;}\n").unwrap();
+        fs::write(root.join(".env"), "SECRET=1").unwrap();
+        fs::write(root.join("README.md"), "Build with make.\n").unwrap();
+        root
+    }
+
+    #[test]
+    fn confine_blocks_escapes_and_secrets() {
+        let root = fixture();
+        assert!(confine(&root, "Makefile").is_ok());
+        assert!(confine(&root, "./src/a.c").is_ok());
+        assert_eq!(confine(&root, "").unwrap().1, PathBuf::from("."));
+        assert!(confine(&root, "../etc/passwd").unwrap_err().contains(".."));
+        assert!(confine(&root, "/etc/passwd").unwrap_err().contains("outside"));
+        assert!(confine(&root, ".env").unwrap_err().contains("secret"));
+        assert!(confine(&root, "nope.c").is_err());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn read_list_and_grep_work_within_the_root() {
+        let root = fixture();
+        let inv = Arc::new(SourceInventory {
+            sources: vec![PathBuf::from("src/a.c")],
+            build_files: vec![PathBuf::from("Makefile")],
+            evidence: vec![PathBuf::from("README.md")],
+            total_bytes: 0,
+        });
+        let ls = ListDir { root: root.clone() }.call(json!({"path": "."})).await.unwrap();
+        assert!(ls.content.contains("src/") && ls.content.contains("Makefile"));
+
+        let rf = ReadFile { root: root.clone() }.call(json!({"path": "Makefile", "max_bytes": 4})).await.unwrap();
+        assert!(rf.content.starts_with("all:"));
+        assert!(rf.content.contains("continue with offset=4"));
+        let rf = ReadFile { root: root.clone() }.call(json!({"path": ".env"})).await.unwrap();
+        assert!(rf.content.contains("secret"));
+
+        let g = Grep { root: root.clone(), inventory: inv }.call(json!({"pattern": "MAKE"})).await.unwrap();
+        assert!(g.content.contains("README.md:1: Build with make."), "{}", g.content);
+        assert!(!g.content.contains("SECRET"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn validate_then_submit_requires_the_identical_proposal() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on("make broken", 2, "no rule");
+        let state: SharedState = Arc::default();
+        let cfg = BuildConfig { max_attempts: 2, ..BuildConfig::default() };
+        let validate = ValidateBuild { sandbox: sb.clone(), cfg, state: state.clone(), inventory: Arc::default() };
+        let submit = SubmitBuild { state: state.clone() };
+
+        let good = json!({"build_system":"make","configure":[],"build":["make all"]});
+        let bad = json!({"build_system":"make","configure":[],"build":["make broken"]});
+
+        assert!(submit.call(good.clone()).await.unwrap().content.contains("nothing has been validated"));
+        let r = validate.call(bad.clone()).await.unwrap();
+        assert!(r.content.starts_with("FAILED (1 of 2"), "{}", r.content);
+        assert!(r.content.contains("no rule"));
+        let r = validate.call(good.clone()).await.unwrap();
+        assert!(r.content.starts_with("VALIDATED (2 of 2"), "{}", r.content);
+        assert!(submit.call(bad).await.unwrap().content.contains("differs"));
+        let fin = submit.call(good.clone()).await.unwrap();
+        assert_eq!(fin.finish.unwrap()["build"][0], "make all");
+        // Budget exhausted.
+        let r = validate.call(good).await.unwrap();
+        assert!(r.content.contains("budget exhausted"));
+        assert_eq!(sb.build_commands(), vec!["make broken", "make all"]);
+    }
+
+    #[tokio::test]
+    async fn validation_demands_artifacts_in_a_fresh_environment() {
+        let mut sb = ScriptedSandbox::new();
+        sb.fresh = true;
+        let sb = Arc::new(sb);
+        let state: SharedState = Arc::default();
+        let validate = ValidateBuild { sandbox: sb.clone(), cfg: BuildConfig::default(), state: state.clone(), inventory: Arc::default() };
+        let p = json!({"build_system":"make","configure":[],"build":["make"]});
+        // Steps succeed but nothing was written.
+        let r = validate.call(p.clone()).await.unwrap();
+        assert!(r.content.contains("FAILED"), "{}", r.content);
+        assert!(r.content.contains("nothing was compiled"));
+        assert!(state.lock().unwrap().validated.is_none());
+        // A direct-to-executable build (no .o files) still counts.
+        sb.on_stdout("-perm -u+x", "./src/hello\n");
+        let r = validate.call(p.clone()).await.unwrap();
+        assert!(r.content.starts_with("VALIDATED"), "{}", r.content);
+        assert!(r.content.contains("binaries: src/hello"));
+        // Now objects appear too.
+        sb.on_stdout("wc -l", "7\n").on_stdout("readelf", "no\n");
+        let r = validate.call(p).await.unwrap();
+        assert!(r.content.starts_with("VALIDATED"), "{}", r.content);
+        assert!(r.content.contains("objects built: 7"));
+        assert!(r.content.contains("NO — add -g"));
+        assert_eq!(state.lock().unwrap().evidence.objects_built, 7);
+    }
+
+    #[tokio::test]
+    async fn a_declared_compile_database_must_exist() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        let state: SharedState = Arc::default();
+        let inv = Arc::new(SourceInventory { sources: vec![PathBuf::from("src/a.c")], ..Default::default() });
+        let validate = ValidateBuild { sandbox: sb.clone(), cfg: BuildConfig::default(), state: state.clone(), inventory: inv };
+        let p = json!({"build_system":"cmake","configure":["cmake -S . -B b"],"build":["cmake --build b"],"compile_commands":"b/compile_commands.json"});
+        let r = validate.call(p.clone()).await.unwrap();
+        assert!(r.content.contains("declared but does not exist"), "{}", r.content);
+        sb.with_file("b/compile_commands.json", br#"[{"directory":"/work","file":"src/a.c"}]"#.to_vec());
+        let r = validate.call(p).await.unwrap();
+        assert!(r.content.starts_with("VALIDATED"), "{}", r.content);
+        assert!(r.content.contains("1 entries, covers 100%"), "{}", r.content);
+    }
+
+    #[tokio::test]
+    async fn setup_is_refused_where_system_changes_are_not_allowed() {
+        let mut sb = ScriptedSandbox::new();
+        sb.allow_system_changes = false;
+        let validate = ValidateBuild { sandbox: Arc::new(sb), cfg: BuildConfig::default(), state: Arc::default(), inventory: Arc::default() };
+        let r = validate
+            .call(json!({"build_system":"make","setup":["apt-get install -y make"],"configure":[],"build":["make"]}))
+            .await
+            .unwrap();
+        assert!(r.content.contains("does not allow dependency installation"));
+        let r = validate.call(json!({"build_system":"make","configure":[],"build":[]})).await.unwrap();
+        assert!(r.content.contains("no build steps"));
+    }
+
+    #[tokio::test]
+    async fn run_tool_goes_through_the_sandbox() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        let run = Run { sandbox: sb.clone(), timeout_secs: 60 };
+        let r = run.call(json!({"command": "cc --version", "timeout_secs": 5})).await.unwrap();
+        assert!(r.content.contains("$ cc --version"));
+        assert!(run.call(json!({"command": ""})).await.unwrap().content.starts_with("error"));
+        assert_eq!(sb.commands(), vec!["cc --version"]);
+    }
+}
