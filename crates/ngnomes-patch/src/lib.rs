@@ -154,15 +154,21 @@ impl Layer for PatchLayer {
 
         // ---- patch, bounded parallelism
         let pool = ngnomes_orchestrator::AgentPool::new(ctx.config.pipeline.max_parallel_agents).with_progress(ctx.progress_fn("clusters"));
-        let (ctx2, graph2, sources2) = (ctx.clone(), Arc::clone(&graph), Arc::clone(&sources));
+        let (ctx2, graph2, sources2, titles) = (ctx.clone(), Arc::clone(&graph), Arc::clone(&sources), Arc::new(candidates.iter().map(|(id, c)| (*id, c.title.clone())).collect::<HashMap<_, _>>()));
         let results = pool
             .run_all(jobs, move |job| {
-                let (ctx, graph, sources) = (ctx2.clone(), Arc::clone(&graph2), Arc::clone(&sources2));
+                let (ctx, graph, sources, titles) = (ctx2.clone(), Arc::clone(&graph2), Arc::clone(&sources2), Arc::clone(&titles));
                 async move {
                     if ctx.past(0.95) {
                         return Ok(None);
                     }
-                    agent::patch_cluster(&ctx, &graph, &sources, job).await.map(Some)
+                    let res = agent::patch_cluster(&ctx, &graph, &sources, job).await?;
+                    // Stored as soon as the cluster is decided, so a cancelled
+                    // layer keeps every finished patch and `watch` sees it.
+                    let p = &res.patch;
+                    ctx.finding("patch", p.id, format!("{}: {}", titles.get(&p.candidate).cloned().unwrap_or_default(), if p.validation.is_accepted() { "accepted".to_string() } else { format!("not accepted ({})", p.validation.failures().join("; ")) }));
+                    ctx.store.put_patch(ctx.scan, p.clone())?;
+                    Ok(Some(res))
                 }
             })
             .await;
@@ -184,8 +190,6 @@ impl Layer for PatchLayer {
             } else {
                 rejected += 1;
             }
-            ctx.finding("patch", p.id, format!("{}: {}", candidates.get(&p.candidate).map(|c| c.title.clone()).unwrap_or_default(), if p.validation.is_accepted() { "accepted".to_string() } else { format!("not accepted ({})", p.validation.failures().join("; ")) }));
-            ctx.store.put_patch(ctx.scan, p)?;
         }
         summary.push_str(&format!("; accepted {accepted} of {n_jobs} patch(es)"));
         if rejected > 0 {
