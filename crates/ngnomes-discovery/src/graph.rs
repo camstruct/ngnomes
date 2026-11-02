@@ -24,6 +24,11 @@ pub struct Graph {
     /// `XmlAttributeValueTok`) can show what it expands to instead of
     /// reporting that no such function exists.
     pub macros: HashMap<String, Vec<MacroDef>>,
+    /// Whether any function in the tree uses threads or locks. A
+    /// single-threaded library (libexpat) still drew 139 concurrency
+    /// specialist runs and 73 of 300 verifications, confirming only API
+    /// misuse; without threads the family is re-entrancy at most.
+    pub threaded: bool,
 }
 
 /// One `#define`, with its continuation lines.
@@ -102,6 +107,10 @@ impl Graph {
             }
         }
         let units = ctx.store.function_units(ctx.scan)?.into_iter().map(|u| (u.function, u)).collect();
+        let threaded = functions.iter().any(|f| {
+            f.touches.iter().any(|t| matches!(t.kind, ngnomes_core::domain::TouchKind::Lock | ngnomes_core::domain::TouchKind::Unlock))
+                || f.calls.iter().any(|c| c.starts_with("pthread_") || c.starts_with("thrd_") || c.starts_with("mtx_") || c.starts_with("atomic_") || c.starts_with("__sync_") || c.starts_with("__atomic_") || c == "CreateThread" || c == "_beginthreadex")
+        });
         let briefings = ctx.store.units(ctx.scan)?.into_iter().map(|u| (u.location.file.clone(), u)).collect();
         Ok(Self {
             functions,
@@ -116,6 +125,7 @@ impl Graph {
             subsystems: ctx.store.subsystems(ctx.scan)?,
             types: ctx.store.types(ctx.scan)?,
             macros,
+            threaded,
         })
     }
 

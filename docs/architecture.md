@@ -383,6 +383,11 @@ flowchart TD
   hang), a score, and the trigger scaffold and conditions as hypotheses.
 - **Specialists** run only for families flagged by static signals or the
   generalist, so the eight family prompts are not paid for every function.
+  The input family is also flagged wherever Layer 2 marked a parameter
+  untrusted, since a parser validates bytes without calling the functions
+  the static cues look for. The concurrency family runs only in trees that
+  use threads or locks, or for functions whose annotation mentions
+  re-entrancy; elsewhere its points keep half their score.
 - The **verifier** has file reads, grep, callers, callees, path to entry,
   function source, Layer 2 units and object lifespans. It must trace a
   path from an entry point and check every guard. It may correct a

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use ngnomes_core::domain::{CweFamily, FunctionRecord, FunctionUnit, TouchKind};
+use ngnomes_core::domain::{CweFamily, FunctionRecord, FunctionUnit, TouchKind, Trust};
 
 const SPATIAL_CALLS: &[&str] = &["memcpy", "memmove", "strcpy", "strcat", "strncpy", "strncat", "sprintf", "vsprintf", "snprintf", "vsnprintf", "memset", "gets", "fgets", "read", "recv", "recvfrom", "fread", "scanf", "sscanf", "strlen", "bcopy"];
 const TEMPORAL_CALLS: &[&str] = &["free", "realloc", "kfree", "xfree"];
@@ -63,10 +63,19 @@ pub fn families(f: &FunctionRecord, unit: Option<&FunctionUnit>, source: &str) -
     if has_call(CONCURRENCY_CALLS) || f.touches.iter().any(|t| matches!(t.kind, TouchKind::Lock | TouchKind::Unlock)) || mentions_any(&unit_text, &["race", "lock", "thread", "concurren", "toctou", "atomic"]) {
         out.insert(CweFamily::Concurrency);
     }
-    // Input / format / injection.
-    if has_call(INPUT_CALLS) || mentions_any(&unit_text, &["format string", "path traversal", "command injection", "injection"]) {
+    // Input / format / injection, and any function Layer 2 says takes
+    // untrusted data: on libexpat the input specialist confirmed 5 of its
+    // 6 verified points but ran on 36 of 357 functions, because a parser
+    // validates bytes without ever calling printf or open.
+    if has_call(INPUT_CALLS)
+        || mentions_any(&unit_text, &["format string", "path traversal", "command injection", "injection"])
+        || unit.map(|u| u.inputs.iter().any(|i| i.trust == Trust::Untrusted)).unwrap_or(false)
+    {
         out.insert(CweFamily::Input);
     }
+    // Concurrency only where the tree has concurrency: see `threaded` in
+    // the discovery graph; the caller drops the family for single-threaded
+    // trees unless the unit mentions re-entrancy.
     // Resource handling: only a stated leak / unchecked-result concern.
     if mentions_any(&unit_text, &["leak", "unchecked", "not checked", "not released", "not freed"]) {
         out.insert(CweFamily::Resource);
@@ -119,5 +128,32 @@ mod tests {
         assert!(fams.is_empty(), "indexing, allocating and NULL-check text are not signals on their own: {fams:?}");
         let freed = func(&["free"], vec![ObjectTouch { type_name: "foo".into(), field: None, kind: TouchKind::Free, line: 1 }]);
         assert!(families(&freed, None, "free(p);").contains(&CweFamily::Temporal));
+    }
+
+    #[test]
+    fn an_untrusted_input_in_the_annotation_flags_the_input_family() {
+        use ngnomes_core::domain::{FunctionUnit, InputNote, Trust};
+        let f = func(&["helper"], vec![]);
+        let unit = |trust: Trust| FunctionUnit {
+            id: uuid::Uuid::new_v4(),
+            function: f.id,
+            name: "f".into(),
+            file: PathBuf::from("a.c"),
+            body_hash: String::new(),
+            purpose: String::new(),
+            inputs: vec![InputNote { name: "ptr".into(), trust, note: "document bytes".into() }],
+            size_relations: vec![],
+            null_assumptions: vec![],
+            ownership: vec![],
+            side_effects: vec![],
+            error_paths: vec![],
+            assumes_of_callees: vec![],
+            risk_notes: vec![],
+            context_functions: vec![],
+            model: String::new(),
+            created_at: 0,
+        };
+        assert!(families(&f, Some(&unit(Trust::Untrusted)), "return ptr[0];").contains(&CweFamily::Input));
+        assert!(!families(&f, Some(&unit(Trust::Internal)), "return ptr[0];").contains(&CweFamily::Input));
     }
 }

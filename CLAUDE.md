@@ -91,7 +91,8 @@ If a request would cross these lines, stop and raise it rather than implementing
   (strong), `units` (main, reachable-first, cached by body hash), `objects`
   (strong narratives), `edges`. `prompts.rs` holds all prompt text.
 - `crates/ngnomes-discovery` — Layer 3: `graph` (store → indexed graph),
-  `signals` (CWE families from static cues), `prompts`, `generate` (schedule,
+  `signals` (CWE families from static cues + Layer 2 trust; concurrency only in
+  threaded trees, see `Graph::threaded`), `prompts`, `generate` (schedule,
   generalist cheap tier, signal-gated specialists main tier), `points` (parse,
   dedup), `verify` (strong-tier agent with fs + facts tools; `submit_verdict`
   refuses unquoted rejections/confirmations), `priority`, `corpus`.

@@ -120,6 +120,14 @@ async fn hunt_one(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::F
     let src = sources.function(f);
     let mut points = Vec::new();
     let mut families = signals::families(f, graph.units.get(&f.id), &src);
+    let reentrant = graph.units.get(&f.id).map(|u| {
+        let t = format!("{} {} {}", u.risk_notes.join(" "), u.side_effects.join(" "), u.assumes_of_callees.iter().map(|a| a.assumption.as_str()).collect::<Vec<_>>().join(" ")).to_ascii_lowercase();
+        t.contains("re-entr") || t.contains("reentr") || t.contains("callback")
+    }).unwrap_or(false);
+    let keep_concurrency = graph.threaded || reentrant;
+    if !keep_concurrency {
+        families.remove(&CweFamily::Concurrency);
+    }
     let mut generalist_calls = 0;
     let mut specialist_calls = 0;
 
@@ -133,7 +141,9 @@ async fn hunt_one(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::F
         generalist_calls += 1;
         let parsed: PointsJson = resp.json().unwrap_or_default();
         for fam in parsed.families.iter().filter_map(|s| CweFamily::parse(s)) {
-            families.insert(fam);
+            if fam != CweFamily::Concurrency || keep_concurrency {
+                families.insert(fam);
+            }
         }
         let tag = if run == 0 { "generalist".to_string() } else { format!("ensemble:{}", run + 1) };
         points.extend(parsed.points.into_iter().filter_map(|p| candidate(p, f, &tag, None, subsystem.clone())));
@@ -150,6 +160,13 @@ async fn hunt_one(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::F
             specialist_calls += 1;
             let parsed: PointsJson = resp.json().unwrap_or_default();
             points.extend(parsed.points.into_iter().filter_map(|p| candidate(p, f, &format!("specialist:{}", fam.as_str()), Some(fam), subsystem.clone())));
+        }
+    }
+    if !graph.threaded {
+        // What remains of the family in a single-threaded tree is misuse
+        // or re-entrancy: verified after the rest, not never.
+        for p in points.iter_mut().filter(|p| p.family == CweFamily::Concurrency) {
+            p.score *= 0.5;
         }
     }
     Ok(FnResult::Points { points, generalist_calls, specialist_calls, families })
