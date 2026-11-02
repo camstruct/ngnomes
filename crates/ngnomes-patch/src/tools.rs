@@ -401,7 +401,8 @@ impl Tool for ValidatePatch {
         if let Some(id) = self.evidence.put("validation-log", log.as_bytes()) {
             st.artifacts.push(id);
         }
-        Ok(ToolResult::text(if failures.is_empty() { format!("VALIDATED. Submit now with submit_patch (rationale required).\n{}", ngnomes_agent::truncate(&log, 6000)) } else { format!("NOT VALIDATED: {}\n{}", failures.join("; "), ngnomes_agent::truncate(&log, 10_000)) }))
+        let advice = crate::screen::comment_density_note(&changes).map(|n| format!("Advice (not a failure): {n} Validate again after trimming.\n")).unwrap_or_default();
+        Ok(ToolResult::text(if failures.is_empty() { format!("VALIDATED. Submit now with submit_patch (rationale required).\n{advice}{}", ngnomes_agent::truncate(&log, 6000)) } else { format!("NOT VALIDATED: {}\n{advice}{}", failures.join("; "), ngnomes_agent::truncate(&log, 10_000)) }))
     }
 }
 

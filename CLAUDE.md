@@ -123,7 +123,7 @@ If a request would cross these lines, stop and raise it rather than implementing
   level by code), `screen` (prose: known functions, observed signal, no
   capability claims), `identity` (git commit from `.git/HEAD`, local
   CHANGELOG/reflog duplicate hints — reads only), `upstream` (opt-in
-  GitHub/NVD query), `markdown` (AISLE layout + index), `sarif`, `lib`
+  GitHub/NVD query), `markdown` (advisory layout + index), `sarif`, `lib`
   (directories under `<data>/reports/<scan>/`). Keep the screen and the
   computed severity: the model never asserts impact.
 - `crates/ngnomes-tui` — ratatui UI: `state` (the stream folded into layers,
@@ -205,7 +205,7 @@ static facts + model passes with content-hash caching, Layer 3 discovery with
 adversarial verification and a CVE bench, Layer 4 reproduction (clustering,
 sanitizer+coverage variants, network-less containers, code-parsed outcomes,
 reachability feedback, artifact store), Layer 5 patching (semantics, RCA,
-code-decided six-criteria acceptance, judge), Layer 6 reports (AISLE
+code-decided six-criteria acceptance, judge), Layer 6 reports (advisory
 layout, screened prose, computed severity, SARIF), scan resume, the event
 stream with `--verbose`/`--events`, the TUI with
 live/watch/inspect, guidance/pause, replay, setup form and config editor

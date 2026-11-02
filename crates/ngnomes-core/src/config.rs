@@ -609,8 +609,8 @@ pub struct ReportConfig {
     /// Query the project's GitHub issues and NVD for prior reports, by
     /// function name only. The only network use after setup; off by default.
     pub check_upstream: bool,
-    /// Days until planned public disclosure, for the timeline (AISLE's CNA
-    /// policy: 90).
+    /// Days until planned public disclosure, for the timeline (90, the
+    /// usual CNA policy).
     pub disclosure_days: u32,
     /// Also write `findings.sarif` beside the reports.
     pub sarif: bool,

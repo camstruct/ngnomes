@@ -1,6 +1,6 @@
 [package]
 name = "ngnomes-report"
-description = "Layer 6 of nGnomes: disclosure reports in AISLE's advisory layout — prose by the model and screened by code, evidence, severity and duplicates computed from the records; per-report directories, a scan index and SARIF."
+description = "Layer 6 of nGnomes: disclosure reports in a short advisory layout — prose by the model and screened by code, evidence, severity and duplicates computed from the records; per-report directories, a scan index and SARIF."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -65,6 +65,34 @@ pub fn screen(changes: &[FileChange], inventory: &[String], test_dir: Option<&st
     flags
 }
 
+/// Comment density of the added lines, as advice (never a rejection: a
+/// comment is a maintainer's call). Returns a note when more than one
+/// added line in three is a comment, so the agent can trim narration
+/// before it submits; a lone comment on a short fix is left alone.
+pub fn comment_density_note(changes: &[FileChange]) -> Option<String> {
+    let mut heavy = Vec::new();
+    for c in changes {
+        let (_, added) = removed_added(&crate::diff::unified(c));
+        let lines: Vec<&str> = added.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+        let comments = lines.iter().filter(|l| is_comment_line(l)).count();
+        let code_lines = lines.len() - comments;
+        if comments >= 2 && comments * 3 > lines.len() {
+            heavy.push(format!("{}: {} of {} added lines are comments", c.path, comments, comments + code_lines));
+        }
+    }
+    (!heavy.is_empty()).then(|| format!("comment density: {}. Keep a comment only where the code would otherwise be ambiguous; remove any that restate a line, name the bug or say what a test is for.", heavy.join("; ")))
+}
+
+fn is_comment_line(l: &str) -> bool {
+    let l = l.trim_start();
+    l.starts_with("//") || l.starts_with("/*") || l.starts_with("* ") || l == "*" || l.starts_with("*/") || l.starts_with("#endif /*") || {
+        // Code with a trailing comment counts as a comment when the code
+        // part is only a brace or a label.
+        let c = code(l);
+        (l.contains("//") || l.contains("/*")) && (c.is_empty() || c == "{" || c == "}" || c == "};" || c.ends_with(':'))
+    }
+}
+
 fn code(l: &str) -> &str {
     l.split("//").next().unwrap_or(l).trim()
 }
@@ -125,5 +153,17 @@ mod tests {
         assert!(f.iter().any(|x| x.contains("iteration cap")), "{f:?}");
         assert!(screen(&[change("src/b.c", loop_before, capped)], &inv, None, false).is_empty(), "not a hang cluster");
         assert!(is_test_path("test/unity/test_parse.c", None) && !is_test_path("src/parse.c", None));
+    }
+
+    #[test]
+    fn narrated_patches_get_a_density_note_and_plain_ones_do_not() {
+        let before = "int f(int n) {\n    use(n);\n    return 0;\n}\n";
+        let plain = "int f(int n) {\n    if (n < 0) {\n        return -1;\n    }\n    use(n);\n    return 0;\n}\n";
+        assert!(comment_density_note(&[change("src/a.c", before, plain)]).is_none());
+        let one = "int f(int n) {\n    /* n is a byte count, not a character count */\n    if (n < 0) {\n        return -1;\n    }\n    use(n);\n    return 0;\n}\n";
+        assert!(comment_density_note(&[change("src/a.c", before, one)]).is_none(), "one comment on a short fix is fine");
+        let narrated = "int f(int n) {\n    /* Detect and prevent a negative count. */\n    /* This was the root cause of the crash. */\n    if (n < 0) {\n        return -1; // reject it\n    }\n    use(n);\n    return 0;\n}\n";
+        let note = comment_density_note(&[change("src/a.c", before, narrated)]).expect("note");
+        assert!(note.contains("src/a.c: 2 of 5 added lines"), "{note}");
     }
 }

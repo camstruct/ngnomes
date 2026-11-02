@@ -433,7 +433,8 @@ gunzip -c .ngnomes/scans/<id>/artifacts/<artifact-id>
 
 ### Reading a report
 
-Each `REPORT.md` follows the advisory layout used by AISLE: Description,
+Each `REPORT.md` follows a short advisory layout (inspired by AISLE's
+published advisories, which are not involved in any way): Description,
 Severity, Timeline, Affected Products, Proof of Concept, Remediation,
 Possibly Already Known, Credits, References. Reports are drafts for your
 review before anything is sent. The severity is a triage rating computed

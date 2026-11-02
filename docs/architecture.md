@@ -494,7 +494,11 @@ flowchart TD
   explicit justification.
 - **The patch agent** may edit inventory sources and add test files. It
   may not edit build files. The suite runs at validation time, not on
-  every build.
+  every build. The diff should read as the maintainer's own code: a
+  comment is allowed only where the code would otherwise be ambiguous,
+  and `validate_patch` reports the comment density of the added lines as
+  advice (more than one line in three) so the agent trims narration
+  before it submits; it never rejects for it.
 - **Acceptance is six criteria, decided by code on fresh containers**,
   shown in the diagram. A reproducer whose landmark lines no longer
   execute after the patch was not fixed: its path was deleted.
@@ -519,8 +523,9 @@ flowchart LR
     DIR --> IDX[INDEX.md + findings.sarif]
 ```
 
-One report per reproduced root cause, in the advisory layout used by
-AISLE: header with identifier, discoverer, status and CWE tags;
+One report per reproduced root cause, in a short advisory layout inspired
+by AISLE's published advisories (the report itself never names them):
+header with identifier, discoverer, status and CWE tags;
 **Description**; **Severity** (triage severity, computed; CVSS not
 assessed); **Timeline**; **Affected Products**; **Proof of Concept**
 (validated build and run commands, observed signal and frames, coverage);

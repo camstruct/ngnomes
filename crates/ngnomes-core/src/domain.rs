@@ -1196,7 +1196,8 @@ pub struct DuplicateHint {
     pub excerpt: String,
 }
 
-/// Layer 6 output: the disclosure report, in AISLE's advisory layout.
+/// Layer 6 output: the disclosure report, in the advisory layout (short
+/// metadata around one Description block, as AISLE publishes them).
 /// Prose (`title`, `description`) is the model's, screened by code;
 /// everything else is computed from the records.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1213,7 +1214,7 @@ pub struct DisclosureReport {
     /// One block: root cause, how it is triggered, impact, remediation.
     #[serde(default)]
     pub description: String,
-    /// Kept for the README's wording; the Aisle layout folds them into
+    /// Kept for the README's wording; the advisory layout folds them into
     /// `description`.
     #[serde(default)]
     pub introduction: String,

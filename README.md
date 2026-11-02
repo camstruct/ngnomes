@@ -51,7 +51,7 @@ and replay.
 - **Hunts for defects** — a high-recall generalist, CWE-family specialists gated by static signals, and an adversarial verifier that must quote the code to confirm or reject.
 - **Reproduces them** — one container per root cause, sanitizer + coverage builds, outcomes parsed from the sanitizer output, and file/function/line reachability fed back until the predicted signal fires in the predicted place.
 - **Fixes the root cause** — a patch agent validated on fresh containers: applies, builds, every reproducer silent with the path still executed, no test regression, a regression test that fails before and passes after, no deleted checks, and an independent review for symptom suppression.
-- **Writes the advisory** — AISLE-layout reports with the reproducer, patch, test and evidence files; prose by the model, facts and severity by code; an index and SARIF for tooling.
+- **Writes the advisory** — advisory-layout reports with the reproducer, patch, test and evidence files; prose by the model, facts and severity by code; an index and SARIF for tooling.
 - **Shows its work** — every model call, tool call, command and finding is an event; the TUI renders them live, lets you post guidance to a running agent, pause, skip a cluster, cancel, and replay a finished scan.
 
 Run end to end on cJSON and zlib, with the build layer also exercised on libpng and curl. Numbers are in [docs/evaluation.md](docs/evaluation.md).

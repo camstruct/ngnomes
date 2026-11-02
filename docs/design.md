@@ -306,10 +306,11 @@ OpenAnt labels evidence levels explicitly.
   written by a model; severity, evidence level, identity, timeline, proof
   of concept and remediation are computed from the records, and every
   attached file is a copy of an artifact.
-- **AISLE's advisory layout** rather than the original three sections
-  (introduction, explanation, impact), which fold into the Description.
-  AISLE's published advisories are short, with one Description block and
-  metadata around it, and that is what reviewers are used to.
+- **An advisory layout inspired by AISLE's** rather than the original
+  three sections (introduction, explanation, impact), which fold into the
+  Description. AISLE's published advisories are short, with one
+  Description block and metadata around it, and that is what reviewers
+  are used to. The reports are nGnomes' own: nothing in them names AISLE.
 - **A facts screen on the prose.** Function names must exist in the facts
   or the record, the signal named must be the one observed, and
   capability or severity claims are refused. One retry, then a

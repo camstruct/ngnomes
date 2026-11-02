@@ -1,4 +1,4 @@
-//! Report assembly by code: AISLE's advisory layout in Markdown, the scan
+//! Report assembly by code: the advisory layout in Markdown, the scan
 //! index, and the per-report directory contents.
 
 use ngnomes_core::domain::{DisclosureReport, Patch, Reproducer, VulnerabilityCandidate};
@@ -55,7 +55,7 @@ pub fn report_markdown(f: &Facts) -> String {
     if let Some(p) = f.patch {
         s.push_str(&format!("- {} — patch {}\n", date(p.created_at), if p.validation.is_accepted() { "validated" } else { "attempted, not accepted" }));
     }
-    s.push_str(&format!("- {} — report drafted\n- planned public disclosure: {} days after notifying the maintainers (AISLE CNA policy default), earlier by agreement\n\n", date(r.created_at), f.disclosure_days));
+    s.push_str(&format!("- {} — report drafted\n- planned public disclosure: {} days after notifying the maintainers, earlier by agreement\n\n", date(r.created_at), f.disclosure_days));
     s.push_str("## Affected Products\n\n");
     s.push_str("| Project | Commit / tree | File | Function |\n|---|---|---|---|\n");
     s.push_str(&format!("| {} | {} | `{}` | `{}` |\n\n", r.project, r.commit.clone().unwrap_or_else(|| format!("tree {}", &r.tree_hash[..12.min(r.tree_hash.len())])), r.file, r.function));

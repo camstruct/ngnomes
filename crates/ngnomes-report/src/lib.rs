@@ -1,6 +1,6 @@
 //! # ngnomes-report — Layer 6, disclosure report
 //!
-//! One report per reproduced root-cause cluster, in AISLE's advisory
+//! One report per reproduced root-cause cluster, in an advisory
 //! layout. The model writes the title and the Description block from the
 //! record; code screens the prose (`screen`), computes severity and the
 //! evidence level (`severity`), finds local duplicate hints (`identity`),
