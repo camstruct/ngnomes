@@ -296,6 +296,23 @@ impl App {
         self.agents.iter().filter(|a| a.status == "running").count()
     }
 
+    /// What is happening right now, for the title: the running agents, or
+    /// when none is (briefings, annotations and discovery's generation are
+    /// pooled model calls, not agents) the running layer and its progress.
+    pub fn activity(&self) -> String {
+        let agents = self.running_agents();
+        if agents > 0 {
+            return format!("{agents} agent(s) running");
+        }
+        match self.layers.iter().find(|l| l.status == "running") {
+            Some(l) => {
+                let p = progress_text(l);
+                if p.is_empty() { format!("{} running", l.name) } else { format!("{}: {p}", l.name) }
+            }
+            None => "0 agent(s) running".into(),
+        }
+    }
+
     pub fn elapsed_secs(&self, now_ms: i64) -> i64 {
         match (self.started_ms, self.finished_ms) {
             (Some(s), Some(f)) => (f - s) / 1000,
@@ -597,5 +614,29 @@ mod tests {
         assert_eq!(app.events.len(), 12);
         assert_eq!(app.agents[0].status, "finished");
         assert!(app.is_finished());
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+    use ngnomes_core::events::{Event, ScanEvent};
+
+    fn ev(seq: u64, layer: &str, event: Event) -> ScanEvent {
+        ScanEvent { seq, ts_ms: 1000 * seq as i64, scan: Uuid::nil(), layer: layer.into(), agent: None, cluster: None, event }
+    }
+
+    #[test]
+    fn title_activity_falls_back_to_the_running_layers_progress() {
+        let mut app = App::new(1000);
+        app.apply(ev(0, "", Event::ScanStarted { layers: vec!["context".into()], target: "/t".into(), resumed: false }));
+        assert_eq!(app.activity(), "0 agent(s) running");
+        app.apply(ev(1, "context", Event::LayerStarted { budget_secs: 60 }));
+        assert_eq!(app.activity(), "context running");
+        app.apply(ev(2, "context", Event::LayerProgress { what: "function units".into(), done: 12, total: 354 }));
+        assert_eq!(app.activity(), "context: function units 12/354");
+        let a = Uuid::new_v4();
+        app.apply(ScanEvent { agent: Some(a), ..ev(3, "context", Event::AgentStarted { label: "x".into(), max_steps: 3 }) });
+        assert_eq!(app.activity(), "1 agent(s) running");
     }
 }

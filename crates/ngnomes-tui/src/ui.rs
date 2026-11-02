@@ -22,7 +22,7 @@ pub fn draw(f: &mut Frame, app: &App, now_ms: i64) {
 fn header(f: &mut Frame, area: Rect, app: &App, now_ms: i64) {
     let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(60), Constraint::Percentage(40)]).split(area);
     let elapsed = app.elapsed_secs(now_ms);
-    let title = format!(" nGnomes · {} · scan {} · {}{} · {}m{:02}s · {} agent(s) running ", if app.target.is_empty() { "(no scan)".to_string() } else { app.target.clone() }, app.scan.map(|s| s.to_string()[..8].to_string()).unwrap_or_else(|| "-".into()), app.status, if app.paused { " ⏸ PAUSED" } else { "" }, elapsed / 60, elapsed % 60, app.running_agents());
+    let title = format!(" nGnomes · {} · scan {} · {}{} · {}m{:02}s · {} ", if app.target.is_empty() { "(no scan)".to_string() } else { app.target.clone() }, app.scan.map(|s| s.to_string()[..8].to_string()).unwrap_or_else(|| "-".into()), app.status, if app.paused { " ⏸ PAUSED" } else { "" }, elapsed / 60, elapsed % 60, app.activity());
     let title = match app.replay { Some(n) => format!("{title}· REPLAY {n}/{} ", app.all.len()), None => title };
     let left = Paragraph::new(vec![Line::from(title), Line::from(if app.message.is_empty() { String::new() } else { format!(" {}", app.message) })]).block(Block::default().borders(Borders::ALL));
     f.render_widget(left, cols[0]);
