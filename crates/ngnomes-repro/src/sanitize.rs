@@ -341,7 +341,7 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
             Arc::new(Submit { state: Arc::clone(&state) }),
         ];
         let llm: Arc<dyn ngnomes_llm::LlmProvider> = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Main, cfg.max_tokens_per_cluster));
-        let agent = AgentLoop::new(llm, tools, AgentConfig { max_steps: cfg.sanitizer_max_agent_steps, ..AgentConfig::default() }.labelled(format!("repair sanitizer build: {}", variant.name())).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
+        let agent = AgentLoop::new(llm, tools, AgentConfig { max_steps: cfg.sanitizer_max_agent_steps, ..AgentConfig::default() }.nudged(2).labelled(format!("repair sanitizer build: {}", variant.name())).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
         let task = format!(
             "Project: {} (build system {}). Container holds the validated plain build (snapshot {}).\nVariant wanted: {} with flags `{}`.\nThe derived proposal failed:\nconfigure: {:?}\nbuild: {:?}\nenv: {:?}\n\nOutput (tail):\n{}\n\nProfile notes: {}\nFix the proposal and validate it.",
             profile.key.name,

@@ -91,6 +91,11 @@ pub struct AgentConfig {
     pub id: uuid::Uuid,
     pub observer: Option<Arc<dyn AgentObserver>>,
     pub steering: Option<Arc<dyn Steering>>,
+    /// How many times a text reply with steps remaining is answered with a
+    /// reminder that only tool calls act, instead of ending the run. On
+    /// libexpat 28 of 38 reproducer runs ended in prose, many at step 2 of
+    /// 24, and every one cost an iteration.
+    pub answer_nudges: u32,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -101,13 +106,18 @@ impl std::fmt::Debug for AgentConfig {
 
 impl Default for AgentConfig {
     fn default() -> Self {
-        Self { max_steps: 40, max_tool_output_chars: 24_000, model: None, temperature: None, label: String::new(), id: uuid::Uuid::new_v4(), observer: None, steering: None }
+        Self { max_steps: 40, max_tool_output_chars: 24_000, model: None, temperature: None, label: String::new(), id: uuid::Uuid::new_v4(), observer: None, steering: None, answer_nudges: 0 }
     }
 }
 
 impl AgentConfig {
     pub fn labelled(mut self, label: impl Into<String>) -> Self {
         self.label = label.into();
+        self
+    }
+    /// Answer up to `n` premature text replies with a reminder to use tools.
+    pub fn nudged(mut self, n: u32) -> Self {
+        self.answer_nudges = n;
         self
     }
     pub fn observed(mut self, observer: Option<Arc<dyn AgentObserver>>) -> Self {
@@ -176,6 +186,7 @@ impl AgentLoop {
         let specs = self.specs();
         let mut usage = Usage::default();
         let mut tool_calls = 0u32;
+        let mut nudges = 0u32;
         let mut steps = 0u32;
         let obs = self.cfg.observer.clone();
         let id = self.cfg.id;
@@ -218,6 +229,13 @@ impl AgentLoop {
             messages.push(resp.as_message());
 
             if resp.tool_calls.is_empty() {
+                if nudges < self.cfg.answer_nudges && steps < self.cfg.max_steps {
+                    nudges += 1;
+                    messages.push(ChatMessage::user(
+                        "[harness] That reply was text: nothing is recorded and the run has not ended. Only tool calls act, and only a finishing tool ends the run with a result. Continue with tool calls; use the remaining steps to try another approach if the last one failed.",
+                    ));
+                    continue;
+                }
                 finish("answered", steps, tool_calls, &usage);
                 return Ok(AgentRun { outcome: AgentOutcome::Answered(resp.content), transcript: messages, steps, tool_calls, usage });
             }
@@ -342,6 +360,25 @@ mod tests {
         let run = agent.run("sys", "task").await.unwrap();
         assert_eq!(run.outcome, AgentOutcome::Answered("all done".into()));
         assert_eq!(run.steps, 1);
+    }
+
+    #[tokio::test]
+    async fn a_premature_text_reply_is_nudged_back_to_tools() {
+        let llm = Arc::new(MockProvider::new());
+        llm.push("I think the bug is in foo; nothing submitted.").push_tool_call("submit", json!({"answer": 1}));
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Submit)];
+        let agent = AgentLoop::new(llm.clone(), tools, AgentConfig { max_steps: 6, ..AgentConfig::default() }.nudged(1));
+        let run = agent.run("sys", "task").await.unwrap();
+        assert_eq!(run.outcome, AgentOutcome::Finished(json!({"answer": 1})));
+        assert_eq!(run.steps, 2);
+        let nudge = &run.transcript[3];
+        assert!(nudge.role == ngnomes_llm::Role::User && nudge.content.contains("Only tool calls act"), "{}", nudge.content);
+        // Without nudges the same transcript ends at the text reply.
+        let llm = Arc::new(MockProvider::new());
+        llm.push("done, I think.").push_tool_call("submit", json!({"answer": 1}));
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Submit)];
+        let run = AgentLoop::new(llm, tools, AgentConfig { max_steps: 6, ..AgentConfig::default() }).run("sys", "task").await.unwrap();
+        assert!(matches!(run.outcome, AgentOutcome::Answered(_)));
     }
 
     #[tokio::test]

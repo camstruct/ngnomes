@@ -247,7 +247,7 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
                     skipped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     return Ok(());
                 }
-                let agent = AgentLoop::new(llm, (*tools).clone(), AgentConfig { max_steps, ..AgentConfig::default() }.labelled(label).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
+                let agent = AgentLoop::new(llm, (*tools).clone(), AgentConfig { max_steps, ..AgentConfig::default() }.nudged(2).labelled(label).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
                 let r = agent.run(VERIFIER_SYSTEM, &prompt).await;
                 results.lock().unwrap().push((i, r));
                 Ok::<(), ngnomes_core::error::Error>(())

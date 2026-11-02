@@ -155,7 +155,9 @@ If a request would cross these lines, stop and raise it rather than implementing
 - Anything that executes commands goes through `Sandbox::exec`. Docker is the
   default; the host backend must stay opt-in and must keep refusing system
   changes. Tests use `ScriptedSandbox`; never shell out directly from a layer.
-- New agents are built on `ngnomes_agent::AgentLoop` with `Tool`s. File-reading
+- New agents are built on `ngnomes_agent::AgentLoop` with `Tool`s; agents that
+  must end through a finishing tool take `.nudged(2)` so a premature text
+  reply is answered with a reminder instead of ending the run. File-reading
   tools must go through `tools::confine` (root-confined, secrets denied).
   Outcomes that matter (validated, reproduced, mitigated) are decided by code
   from execution evidence, never by the model asserting them (Layer 4:

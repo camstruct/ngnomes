@@ -91,7 +91,7 @@ impl BuildAgent {
         let agent = AgentLoop::new(
             self.llm.clone(),
             tools,
-            AgentConfig { max_steps: self.cfg.max_agent_steps, ..AgentConfig::default() }.labelled("build: synthesize profile").observed(self.observer.clone()).steered(self.steering.clone()),
+            AgentConfig { max_steps: self.cfg.max_agent_steps, ..AgentConfig::default() }.nudged(2).labelled("build: synthesize profile").observed(self.observer.clone()).steered(self.steering.clone()),
         );
         let task = task_prompt(root, inventory, &detection, scan_kind, &self.cfg, self.sandbox.as_ref(), base_image.as_deref(), hints, previous);
 

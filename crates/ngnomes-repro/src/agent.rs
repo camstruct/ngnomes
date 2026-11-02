@@ -204,7 +204,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
             prompts::prior_context(i, &st.files, &runs_summary(&st), &diag)
         };
         let task = prompts::task(rep, &function_source, &path, variant.name(), &flags, &test_hint, cluster.members.len(), &prior);
-        let agent = AgentLoop::new(Arc::clone(&llm_dyn), tools.clone(), AgentConfig { max_steps: steps, ..AgentConfig::default() }.labelled(format!("reproduce: {} (iteration {})", rep.function_name, i + 1)).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
+        let agent = AgentLoop::new(Arc::clone(&llm_dyn), tools.clone(), AgentConfig { max_steps: steps, ..AgentConfig::default() }.nudged(2).labelled(format!("reproduce: {} (iteration {})", rep.function_name, i + 1)).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
         iterations = i + 1;
         let run = match agent.run(prompts::SYSTEM, &task).await {
             Ok(r) => r,
