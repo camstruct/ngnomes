@@ -1,5 +1,6 @@
 //! Re-render the files of stored reports from their `report.json`, without
-//! model calls: REPORT.md, fix.patch and the reproducer headers. Use it
+//! model calls: REPORT.md, fix.patch, the reproducer headers and the
+//! evidence paths. Use it
 //! after a change to the report layout, or to a credit, on reports a scan
 //! already wrote.
 //!
@@ -12,7 +13,7 @@ use std::path::Path;
 
 use ngnomes_core::domain::{BuildProfile, DefectCluster, DisclosureReport, Patch, Reproducer, VulnerabilityCandidate};
 use ngnomes_report::markdown::{report_markdown, Facts};
-use ngnomes_report::{portable_source, sanitized_build_commands};
+use ngnomes_report::{portable_source, portable_text, sanitized_build_commands};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -57,6 +58,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let flags = ngnomes_repro::portable::flags_for(&rec.reproducer.sanitizer);
         rewrite_reproducers(&dir.join("reproducer"), &rec, &flags)?;
+        for name in ["sanitizer-report.txt", "run-log.txt"] {
+            let path = dir.join("evidence").join(name);
+            if let Ok(b) = std::fs::read(&path) {
+                std::fs::write(&path, portable_text(&b))?;
+            }
+        }
         println!("{}: re-rendered", dir.display());
     }
     Ok(())

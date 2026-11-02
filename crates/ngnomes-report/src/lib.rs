@@ -282,13 +282,13 @@ impl Layer for ReportLayer {
                 match artifacts_meta.get(id).map(String::as_str) {
                     Some("sanitizer-report") => {
                         if let Some(b) = ctx.store.artifact_bytes(ctx.scan, id)? {
-                            write_dir(&dir.join("evidence"), "sanitizer-report.txt", &b)?;
+                            write_dir(&dir.join("evidence"), "sanitizer-report.txt", &portable_text(&b))?;
                             copied.push(id.clone());
                         }
                     }
                     Some("run-log") => {
                         if let Some(b) = ctx.store.artifact_bytes(ctx.scan, id)? {
-                            write_dir(&dir.join("evidence"), "run-log.txt", &b)?;
+                            write_dir(&dir.join("evidence"), "run-log.txt", &portable_text(&b))?;
                             copied.push(id.clone());
                         }
                     }
@@ -388,8 +388,33 @@ pub fn portable_source(bytes: &[u8], c: &VulnerabilityCandidate, r: &Reproducer,
     if !shell && !text.starts_with("/* nGnomes minimal reproducer") {
         return bytes.to_vec();
     }
-    let body = strip_header(text, shell);
+    let body = without_coverage_calls(strip_header(text, shell));
     format!("{}{body}", ngnomes_repro::agent::header(c, r, flags, shell, true)).into_bytes()
+}
+
+/// Evidence text with the container's workdir prefix removed, so frames
+/// name files relative to the project root.
+pub fn portable_text(bytes: &[u8]) -> Vec<u8> {
+    match std::str::from_utf8(bytes) {
+        Ok(t) => t.replace(&format!("{}/", ngnomes_repro::portable::CONTAINER_WORKDIR), "").into_bytes(),
+        Err(_) => bytes.to_vec(),
+    }
+}
+
+/// The source without the whole-line `__gcov_dump` declaration and calls
+/// the agent adds to flush coverage before an abort: the portable build
+/// has no coverage, so they would not link.
+fn without_coverage_calls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let t = line.trim();
+        let decl = t.trim_start_matches("extern ").starts_with("void __gcov_dump(void);");
+        if decl || t == "__gcov_dump();" {
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 /// The source after its code-generated header: past the first `*/` line
@@ -410,6 +435,7 @@ fn strip_header(text: &str, shell: bool) -> &str {
 mod portable_tests {
     use super::strip_header;
 
+
     #[test]
     fn the_generated_header_is_stripped_and_the_body_kept() {
         let c = "/* nGnomes minimal reproducer — t (candidate x)\n * Build: cc $NGNOMES_CFLAGS a.c\n */\n#include <stdio.h>\nint main(void) { return 0; }\n";
@@ -417,5 +443,12 @@ mod portable_tests {
         let sh = "# nGnomes minimal reproducer — t (candidate x)\n# Run:   sh run.sh\n#\nset -e\n./bin < input\n";
         assert_eq!(strip_header(sh, true), "set -e\n./bin < input\n");
         assert_eq!(strip_header("int x;\n", false), "int x;\n");
+    }
+
+    #[test]
+    fn coverage_flushes_and_container_paths_are_removed() {
+        let src = "#include <assert.h>\nextern void __gcov_dump(void);\nint main(void) {\n  __gcov_dump();\n  if (x) { __gcov_dump(); abort(); }\n  return 0;\n}\n";
+        assert_eq!(super::without_coverage_calls(src), "#include <assert.h>\nint main(void) {\n  if (x) { __gcov_dump(); abort(); }\n  return 0;\n}\n");
+        assert_eq!(String::from_utf8(super::portable_text(b"#0 0x1 in f /work/src/a.c:3\n")).unwrap(), "#0 0x1 in f src/a.c:3\n");
     }
 }
