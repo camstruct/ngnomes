@@ -168,6 +168,13 @@ pub struct LlmConfig {
     pub request_timeout_secs: u64,
     /// Retries on transient failures (429 / 5xx / network).
     pub max_retries: u32,
+    /// When the provider reports its usage allowance exhausted (a
+    /// subscription's rolling window), every model call holds and one
+    /// probe is sent this often until a call goes through.
+    pub usage_limit_probe_secs: u64,
+    /// Give up holding after this long and let the layer stop its model
+    /// passes as for any provider failure. 0 = hold indefinitely.
+    pub usage_limit_max_wait_secs: u64,
 }
 
 impl Default for LlmConfig {
@@ -183,6 +190,8 @@ impl Default for LlmConfig {
             max_output_tokens: 8192,
             request_timeout_secs: 120,
             max_retries: 3,
+            usage_limit_probe_secs: 300,
+            usage_limit_max_wait_secs: 6 * 3600,
         }
     }
 }

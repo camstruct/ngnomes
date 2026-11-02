@@ -22,6 +22,11 @@ pub enum Error {
     #[error("llm provider error: {0}")]
     Provider(String),
 
+    /// The provider's usage allowance is exhausted until it resets; the
+    /// orchestrator holds model calls and probes rather than failing.
+    #[error("usage limit reached: {0}")]
+    UsageLimit(String),
+
     /// Configuration could not be loaded or is invalid.
     #[error("configuration error: {0}")]
     Config(String),

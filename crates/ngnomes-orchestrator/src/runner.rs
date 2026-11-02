@@ -254,13 +254,28 @@ async fn watch_guidance_file(path: std::path::PathBuf, control: Arc<crate::layer
     }
 }
 
+/// Run a layer under its time budget. Time the scan spent holding for a
+/// provider usage limit does not count, so the deadline moves out by the
+/// held time each time it is reached.
 async fn run_with_budget(layer: &dyn Layer, ctx: &LayerContext, budget_secs: u64) -> Result<LayerReport> {
     if budget_secs == 0 {
         return layer.run(ctx).await;
     }
-    match tokio::time::timeout(Duration::from_secs(budget_secs), layer.run(ctx)).await {
-        Ok(r) => r,
-        Err(_) => Err(Error::Timeout { stage: layer.name().to_string(), budget_secs }),
+    let started = std::time::Instant::now();
+    let budget = Duration::from_secs(budget_secs);
+    let held_before = ctx.control.held_time();
+    let run = layer.run(ctx);
+    tokio::pin!(run);
+    loop {
+        let deadline = started + budget + ctx.control.held_time().saturating_sub(held_before);
+        tokio::select! {
+            r = &mut run => return r,
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                if std::time::Instant::now() >= started + budget + ctx.control.held_time().saturating_sub(held_before) {
+                    return Err(Error::Timeout { stage: layer.name().to_string(), budget_secs });
+                }
+            }
+        }
     }
 }
 
@@ -425,6 +440,86 @@ mod tests {
         let run = orch.run(PipelineContext::new(scope(&std::env::temp_dir(), ScanKind::Full))).await.unwrap();
         assert!(matches!(run.status, ScanStatus::Failed { ref reason } if reason.contains("token budget exhausted")), "{:?}", run.status);
         assert_eq!(run.stages[0].tokens.calls, 2, "the call that crossed the cap is counted; the next is refused");
+    }
+
+    /// A provider whose first `limited` calls report an exhausted usage
+    /// allowance, then answer.
+    struct Limited {
+        remaining: AtomicUsize,
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl ngnomes_llm::LlmProvider for Limited {
+        fn name(&self) -> &str {
+            "limited"
+        }
+        fn default_model(&self) -> &str {
+            "m"
+        }
+        async fn complete(&self, _req: ngnomes_llm::ChatRequest) -> Result<ngnomes_llm::ChatResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.remaining.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                return Err(Error::UsageLimit("You have hit your 5-hour limit · resets 3pm".into()));
+            }
+            Ok(ngnomes_llm::ChatResponse { model: "m".into(), content: "ok".into(), usage: ngnomes_llm::Usage { prompt_tokens: 10, completion_tokens: 1 }, tool_calls: vec![] })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_usage_limit_holds_model_calls_and_probes_until_it_lifts() {
+        let store = Arc::new(MemoryStore::new());
+        let llm = Arc::new(Limited { remaining: AtomicUsize::new(2), calls: AtomicUsize::new(0) });
+        let sandboxes = Arc::new(ngnomes_sandbox::ScriptedProvider::new(Arc::new(ngnomes_sandbox::ScriptedSandbox::new())));
+        let mut cfg = Config::default();
+        cfg.llm.usage_limit_probe_secs = 1;
+        cfg.pipeline.budgets.build = 1;
+        let orch = Orchestrator::new(cfg, store.clone() as Arc<dyn Store>, llm.clone(), sandboxes.clone()).with_layer(Spender);
+        let t0 = std::time::Instant::now();
+        let run = orch.run(PipelineContext::new(scope(&std::env::temp_dir(), ScanKind::Full))).await.unwrap();
+        assert_eq!(run.status, ScanStatus::Completed, "{:?}", run.status);
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 5, "two refused probes, then three answers");
+        assert_eq!(run.stages[0].tokens.calls, 3, "refused probes are not model calls");
+        assert!(t0.elapsed() >= Duration::from_secs(2), "held twice for the probe interval");
+        let notes: Vec<String> = store.events(run.id).unwrap().into_iter().filter_map(|e| match e.event { ngnomes_core::events::Event::Note { text } => Some(text), _ => None }).collect();
+        assert_eq!(notes.iter().filter(|n| n.starts_with("usage limit reached")).count(), 2, "{notes:?}");
+        assert!(notes.iter().any(|n| n.starts_with("usage limit lifted")), "{notes:?}");
+
+        // Holding past the maximum wait fails the call like any provider error.
+        let llm = Arc::new(Limited { remaining: AtomicUsize::new(100), calls: AtomicUsize::new(0) });
+        let mut cfg = Config::default();
+        cfg.llm.usage_limit_probe_secs = 1;
+        cfg.llm.usage_limit_max_wait_secs = 2;
+        let orch = Orchestrator::new(cfg, store.clone() as Arc<dyn Store>, llm.clone(), sandboxes).with_layer(Spender);
+        let run = orch.run(PipelineContext::new(scope(&std::env::temp_dir(), ScanKind::Full))).await.unwrap();
+        assert!(matches!(run.status, ScanStatus::Failed { ref reason } if reason.contains("usage limit still in force")), "{:?}", run.status);
+        assert!(llm.calls.load(Ordering::SeqCst) <= 4);
+    }
+
+    /// A layer that is held for a usage limit, then works past its budget.
+    struct Holder;
+    #[async_trait]
+    impl Layer for Holder {
+        fn name(&self) -> &str {
+            "holder"
+        }
+        fn budget_secs(&self, _: &PipelineConfig) -> u64 {
+            1
+        }
+        async fn run(&self, ctx: &LayerContext) -> Result<LayerReport> {
+            ctx.control.hold(Duration::from_secs(2));
+            ctx.control.wait_if_paused().await;
+            assert!(ctx.fraction_elapsed() < 0.5, "held time is not elapsed time");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Ok(LayerReport::new("held then worked"))
+        }
+    }
+
+    #[tokio::test]
+    async fn held_time_does_not_count_against_a_layer_budget() {
+        let store = Arc::new(MemoryStore::new());
+        let orch = orchestrator(&store).with_layer(Holder);
+        let run = orch.run(PipelineContext::new(scope(&std::env::temp_dir(), ScanKind::Full))).await.unwrap();
+        assert_eq!(run.status, ScanStatus::Completed, "{:?}", run.status);
     }
 
     #[tokio::test]

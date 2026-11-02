@@ -165,6 +165,12 @@ sequenceDiagram
 - **Audit record.** `ScanRun` (scope, operator, status, a `StageRecord`
   per layer) is written at the start and after every layer, so a crash
   mid-scan leaves an accurate record.
+- **Usage limits.** A provider that reports its allowance exhausted (a
+  subscription's rolling window, a 429) does not fail the layer: every
+  model call of the scan holds, one probe goes out per interval, and
+  work continues from the same step once a call succeeds. Held time is
+  excluded from the layer budgets. Only after a configured maximum wait
+  is it treated as a provider failure.
 - **Resume.** `--resume <scan-id>` continues a scan from its data
   directory: layers that succeeded are skipped. `--only <layer>` re-runs
   specific layers on the stored inputs. Layers checkpoint inside

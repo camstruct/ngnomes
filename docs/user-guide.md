@@ -247,6 +247,8 @@ temperature = 0.2
 max_output_tokens = 8192
 request_timeout_secs = 120
 max_retries = 3
+usage_limit_probe_secs = 300    # when the provider's usage allowance is exhausted: hold every model call, probe this often
+usage_limit_max_wait_secs = 21600  # stop holding after this long (0 = hold until it lifts)
 
 [llm.tiers]                     # per-task models; defaults per provider (claude-code: haiku / sonnet / opus)
 # cheap = "haiku"               # file briefings, generalist discovery, clustering
@@ -405,9 +407,16 @@ ngnomes . --provider claude-code --model opus
 - Set `NGNOMES_CLAUDE_BIN` (or `llm.base_url`) to point at a specific
   `claude` binary.
 
-Usage counts against your Claude plan's limits. Whether your plan permits
-driving Claude Code from another program is governed by Anthropic's terms
-for that plan; nGnomes only runs the CLI you already use.
+Usage counts against your Claude plan's limits. When a window's
+allowance runs out, the CLI refuses calls until it resets; nGnomes then
+holds every model call of the scan, probes once every
+`llm.usage_limit_probe_secs`, and continues where it was once a call goes
+through. The hold is announced as a note in the event stream and does
+not count against the layer budgets; after `llm.usage_limit_max_wait_secs`
+the layer stops its model passes as for any provider failure. Whether
+your plan permits driving Claude Code from another program is governed by
+Anthropic's terms for that plan; nGnomes only runs the CLI you already
+use.
 
 ## Output
 

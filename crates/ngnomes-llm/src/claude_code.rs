@@ -209,6 +209,23 @@ fn hash_prefix(messages: &[ChatMessage]) -> u64 {
     h.finish()
 }
 
+/// Whether an error text from the CLI reports an exhausted usage
+/// allowance (the subscription's rolling windows) or a rate limit, as
+/// opposed to a refusal, a bad request or a crash. Those messages name the
+/// limit and when it resets; Claude Code's own wait-for-reset mode is not
+/// used because a headless call that sleeps for hours would exceed the
+/// per-call timeout, so the orchestrator holds and probes instead.
+pub fn is_usage_limit(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("usage limit")
+        || t.contains("rate limit")
+        || t.contains("rate_limit")
+        || t.contains("hit your limit")
+        || t.contains("(429)")
+        || t.contains("429 ")
+        || (t.contains("limit") && (t.contains("reset") || t.contains("try again")))
+}
+
 /// Split a transcript into (system text, the rest).
 fn split_system(messages: &[ChatMessage]) -> (String, Vec<ChatMessage>) {
     let system = messages.iter().filter(|m| m.role == Role::System).map(|m| m.content.clone()).collect::<Vec<_>>().join("\n\n");
@@ -317,6 +334,10 @@ impl LlmProvider for ClaudeCodeProvider {
                 }
             };
             match self.invoke(&args, &prompt).await {
+                Ok(res) if res.is_error && is_usage_limit(&res.result) => {
+                    return Err(Error::UsageLimit(res.result.trim().chars().take(300).collect()));
+                }
+                Err(e) if is_usage_limit(&e.to_string()) => return Err(Error::UsageLimit(e.to_string().chars().take(300).collect())),
                 Ok(res) if !res.is_error => {
                     let resp = response_from(&res, &model, call_seq)?;
                     if !res.session_id.is_empty() {
@@ -460,6 +481,32 @@ mod tests {
         let log = std::fs::read_to_string(dir.join("calls.log")).unwrap();
         assert!(log.contains("[assistant]") && log.contains("\"tool\":\"read_file\"") && log.contains("Tool result for call c1"), "{log}");
         assert!(!log.contains("--resume"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn usage_limit_messages_are_recognised_and_refusals_are_not() {
+        assert!(is_usage_limit("You've hit your 5-hour limit · resets 3pm (America/New_York)"));
+        assert!(is_usage_limit("Claude AI usage limit reached|1793650000"));
+        assert!(is_usage_limit("Request rejected (429) · this may be transient"));
+        assert!(is_usage_limit("claude reported an error: rate limited"));
+        assert!(!is_usage_limit("safeguards flagged this session"));
+        assert!(!is_usage_limit("prompt is too long: 250000 tokens > 200000 maximum"));
+        assert!(!is_usage_limit("context limit exceeded"));
+    }
+
+    #[tokio::test]
+    async fn a_usage_limit_result_is_its_own_error_and_is_not_retried() {
+        let dir = std::env::temp_dir().join(format!("ngnomes-cc-limit-{}", uuid::Uuid::new_v4()));
+        let limit = r#"{"type":"result","subtype":"success","is_error":true,"result":"You have hit your 5-hour limit · resets 3pm (America/New_York)","session_id":"s1","usage":{"input_tokens":0,"output_tokens":0}}"#;
+        let bin = fake_claude(&dir, &[limit, limit, limit, limit]);
+        let mut c = cfg(&bin);
+        c.max_retries = 3;
+        let p = ClaudeCodeProvider::from_config(&c).unwrap();
+        let e = p.complete(ChatRequest::new(vec![ChatMessage::user("hi")])).await.unwrap_err();
+        assert!(matches!(e, Error::UsageLimit(ref m) if m.contains("resets 3pm")), "{e}");
+        let calls = std::fs::read_to_string(dir.join("calls.log")).unwrap();
+        assert_eq!(calls.lines().count(), 1, "no retries on a usage limit");
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -123,6 +123,10 @@ type PauseHook = Arc<dyn Fn(bool) + Send + Sync>;
 pub struct Control {
     cancel: std::sync::atomic::AtomicBool,
     paused: std::sync::atomic::AtomicBool,
+    /// Model calls hold until this instant (a provider usage limit).
+    held_until: Mutex<Option<std::time::Instant>>,
+    /// Milliseconds spent holding, which layer budgets do not count.
+    held_ms: AtomicU64,
     skips: Mutex<std::collections::HashSet<Uuid>>,
     notes: Mutex<Vec<Note>>,
     delivered: Mutex<std::collections::HashSet<(u64, Uuid)>>,
@@ -163,9 +167,31 @@ impl Control {
     pub fn paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
     }
-    /// Block (asynchronously) while paused; returns at once when cancelled.
+    /// Hold every model call for `dur` (a provider usage limit). Returns
+    /// whether this started a hold rather than joining one in progress,
+    /// so only the first caller announces it.
+    pub fn hold(&self, dur: std::time::Duration) -> bool {
+        let now = std::time::Instant::now();
+        let mut held = self.held_until.lock().unwrap();
+        let in_progress = held.map(|h| h > now).unwrap_or(false);
+        let until = now + dur;
+        if !in_progress {
+            *held = Some(until);
+            self.held_ms.fetch_add(dur.as_millis() as u64, Ordering::SeqCst);
+        }
+        !in_progress
+    }
+    pub fn held(&self) -> bool {
+        self.held_until.lock().unwrap().map(|h| h > std::time::Instant::now()).unwrap_or(false)
+    }
+    /// Time spent holding so far; layer budgets exclude it.
+    pub fn held_time(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.held_ms.load(Ordering::SeqCst))
+    }
+    /// Block (asynchronously) while paused or held; returns at once when
+    /// cancelled.
     pub async fn wait_if_paused(&self) {
-        while self.paused() && !self.cancelled() {
+        while (self.paused() || self.held()) && !self.cancelled() {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     }
@@ -282,7 +308,8 @@ impl LayerContext {
         match self.deadline {
             Some(d) => {
                 let total = d.saturating_duration_since(self.started).as_secs_f64();
-                if total <= 0.0 { 1.0 } else { (self.started.elapsed().as_secs_f64() / total).min(1.0) }
+                let elapsed = self.started.elapsed().saturating_sub(self.control.held_time()).as_secs_f64();
+                if total <= 0.0 { 1.0 } else { (elapsed / total).min(1.0) }
             }
             None => 0.0,
         }
@@ -319,7 +346,7 @@ impl LayerContext {
         let t0 = std::time::Instant::now();
         let tier_name = req.model.as_ref().and_then(|m| self.tier_of(m));
         let prompt_text = render_messages(&req);
-        let resp = self.llm.complete(req).await?;
+        let resp = self.complete_holding_on_usage_limit(req).await?;
         let latency_ms = t0.elapsed().as_millis() as u64;
         let (p, c) = (resp.usage.prompt_tokens as u64, resp.usage.completion_tokens as u64);
         self.ledger.lock().unwrap().add(p, c);
@@ -340,6 +367,42 @@ impl LayerContext {
         }
         self.emit(Event::ModelCall { tier: tier_name, model: resp.model.clone(), prompt_tokens: resp.usage.prompt_tokens, completion_tokens: resp.usage.completion_tokens, latency_ms, prompt_artifact, response_artifact, preview: preview(&redact(&resp.content), 160) });
         Ok(resp)
+    }
+
+    /// Call the provider; when it reports its usage allowance exhausted,
+    /// hold every model call of the scan and probe again every
+    /// `llm.usage_limit_probe_secs` until a call goes through or
+    /// `llm.usage_limit_max_wait_secs` has passed. Held time is excluded
+    /// from the layer budgets.
+    async fn complete_holding_on_usage_limit(&self, req: ChatRequest) -> Result<ChatResponse> {
+        let probe = std::time::Duration::from_secs(self.config.llm.usage_limit_probe_secs.max(1));
+        let max_wait = self.config.llm.usage_limit_max_wait_secs;
+        let first_hit: Option<std::time::Instant> = None;
+        let mut first_hit = first_hit;
+        loop {
+            match self.llm.complete(req.clone()).await {
+                Err(Error::UsageLimit(msg)) => {
+                    let since = first_hit.get_or_insert_with(std::time::Instant::now).elapsed();
+                    if self.control.cancelled() {
+                        return Err(Error::UsageLimit(msg));
+                    }
+                    if max_wait > 0 && since.as_secs() >= max_wait {
+                        return Err(Error::Provider(format!("usage limit still in force after {}s of holding: {msg}", since.as_secs())));
+                    }
+                    if self.control.hold(probe) {
+                        self.note(format!("usage limit reached ({msg}); holding every model call, probing again in {}s", probe.as_secs()));
+                    }
+                    self.control.wait_if_paused().await;
+                }
+                Ok(resp) => {
+                    if let Some(t) = first_hit {
+                        self.note(format!("usage limit lifted after {}s; model calls continue", t.elapsed().as_secs()));
+                    }
+                    return Ok(resp);
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     fn tier_of(&self, model: &str) -> Option<String> {
