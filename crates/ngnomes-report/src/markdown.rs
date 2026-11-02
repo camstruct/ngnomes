@@ -8,8 +8,12 @@ pub struct Facts<'a> {
     pub candidate: &'a VulnerabilityCandidate,
     pub reproducer: Option<&'a Reproducer>,
     pub patch: Option<&'a Patch>,
+    /// Name credited as the discoverer (`report.credit`, else the operator).
     pub operator: &'a str,
     pub disclosure_days: u32,
+    /// The sanitized project build the reproducer ran against (configure
+    /// and build commands, flags spelled out), for the proof of concept.
+    pub sanitized_build: Vec<String>,
     pub cluster_members: usize,
     /// Operator guidance that applied to this finding (scan-wide or its cluster).
     pub guidance: Vec<(String, String)>,
@@ -65,7 +69,12 @@ pub fn report_markdown(f: &Facts) -> String {
     s.push_str("## Proof of Concept\n\n");
     match f.reproducer {
         Some(rep) => {
-            s.push_str(&format!("Reproducer files are in `reproducer/`. {}\n\n```\n{}\n```\n\n", if rep.flaky { "The signal did not repeat on every run (flaky)." } else { "The signal repeats on a confirmation run." }, rep.build_and_run.trim()));
+            let flags = ngnomes_repro::portable::flags_for(&rep.sanitizer);
+            s.push_str(&format!("Reproducer files are in `reproducer/`. {} Commands are relative to the project root.\n\n", if rep.flaky { "The signal did not repeat on every run (flaky)." } else { "The signal repeats on a confirmation run." }));
+            if !f.sanitized_build.is_empty() {
+                s.push_str(&format!("Project built with sanitizers ({}):\n\n```\n{}\n```\n\n", rep.sanitizer, f.sanitized_build.join("\n")));
+            }
+            s.push_str(&format!("Reproducer (compiler flags `{}`):\n\n```\n{}\n```\n\n", flags, ngnomes_repro::portable::build_and_run(rep.build_and_run.trim(), &flags)));
             if let Some(g) = &rep.signature {
                 s.push_str(&format!("Observed: `{}`", g.headline.trim()));
                 if !g.frames.is_empty() {
@@ -109,9 +118,9 @@ pub fn report_markdown(f: &Facts) -> String {
         s.push('\n');
     }
     s.push_str("## Credits\n\n");
-    s.push_str(&format!("{} (operator), nGnomes pipeline.\n\n", f.operator));
+    s.push_str(&format!("{}, with the nGnomes pipeline.\n\n", f.operator));
     s.push_str("## References\n\n");
-    s.push_str("- `report.json` — the structured record (candidate, reproducer, patch, validation)\n- `reproducer/` — reproducer sources with their validated build/run header\n");
+    s.push_str("- `report.json` — the structured record (candidate, reproducer, patch, validation)\n- `reproducer/` — reproducer sources, each headed by its build and run commands\n");
     if f.patch.is_some() {
         s.push_str("- `fix.patch`, `tests/` — the patch and the regression test\n");
     }

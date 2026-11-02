@@ -35,6 +35,13 @@ pub enum Variant {
 }
 
 impl Variant {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "address+undefined" => Some(Variant::AddressUndefined),
+            "thread" => Some(Variant::Thread),
+            _ => None,
+        }
+    }
     pub fn name(&self) -> &'static str {
         match self {
             Variant::AddressUndefined => "address+undefined",

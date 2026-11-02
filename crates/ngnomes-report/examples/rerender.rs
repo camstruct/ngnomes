@@ -1,0 +1,74 @@
+//! Re-render the files of stored reports from their `report.json`, without
+//! model calls: REPORT.md, fix.patch and the reproducer headers. Use it
+//! after a change to the report layout, or to a credit, on reports a scan
+//! already wrote.
+//!
+//!   cargo run -p ngnomes-report --example rerender -- REPORTS_DIR PROFILE.json [CREDIT] [DISCLOSURE_DAYS]
+//!
+//! REPORTS_DIR is `<data>/reports/<scan>/`; PROFILE.json is the build
+//! profile under `<data>/profiles/` the scan used.
+
+use std::path::Path;
+
+use ngnomes_core::domain::{BuildProfile, DefectCluster, DisclosureReport, Patch, Reproducer, VulnerabilityCandidate};
+use ngnomes_report::markdown::{report_markdown, Facts};
+use ngnomes_report::{portable_source, sanitized_build_commands};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct Record {
+    report: DisclosureReport,
+    candidate: VulnerabilityCandidate,
+    cluster: DefectCluster,
+    reproducer: Reproducer,
+    patch: Option<Patch>,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [reports_dir, profile_path, rest @ ..] = args.as_slice() else {
+        eprintln!("usage: rerender REPORTS_DIR PROFILE.json [CREDIT] [DISCLOSURE_DAYS]");
+        std::process::exit(2);
+    };
+    let credit = rest.first().cloned();
+    let disclosure_days: u32 = rest.get(1).map(|d| d.parse()).transpose()?.unwrap_or(90);
+    let profile: BuildProfile = serde_json::from_slice(&std::fs::read(profile_path)?)?;
+    let mut entries: Vec<_> = std::fs::read_dir(reports_dir)?.filter_map(|e| e.ok()).filter(|e| e.path().join("report.json").is_file()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let dir = entry.path();
+        let rec: Record = serde_json::from_slice(&std::fs::read(dir.join("report.json"))?)?;
+        let operator = credit.clone().unwrap_or_else(|| "operator".into());
+        let sanitized_build = sanitized_build_commands(&profile, &rec.reproducer.sanitizer);
+        let md = report_markdown(&Facts {
+            report: &rec.report,
+            candidate: &rec.candidate,
+            reproducer: Some(&rec.reproducer),
+            patch: rec.patch.as_ref(),
+            operator: &operator,
+            disclosure_days,
+            sanitized_build,
+            cluster_members: rec.cluster.members.len(),
+            guidance: vec![],
+        });
+        std::fs::write(dir.join("REPORT.md"), md)?;
+        if let Some(p) = &rec.patch {
+            std::fs::write(dir.join("fix.patch"), &p.diff)?;
+        }
+        let flags = ngnomes_repro::portable::flags_for(&rec.reproducer.sanitizer);
+        rewrite_reproducers(&dir.join("reproducer"), &rec, &flags)?;
+        println!("{}: re-rendered", dir.display());
+    }
+    Ok(())
+}
+
+fn rewrite_reproducers(dir: &Path, rec: &Record, flags: &str) -> std::io::Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for f in std::fs::read_dir(dir)?.filter_map(|e| e.ok()) {
+        let bytes = std::fs::read(f.path())?;
+        std::fs::write(f.path(), portable_source(&bytes, &rec.candidate, &rec.reproducer, flags))?;
+    }
+    Ok(())
+}

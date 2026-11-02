@@ -123,7 +123,8 @@ If a request would cross these lines, stop and raise it rather than implementing
   level by code), `screen` (prose: known functions, observed signal, no
   capability claims), `identity` (git commit from `.git/HEAD`, local
   CHANGELOG/reflog duplicate hints — reads only), `upstream` (opt-in
-  GitHub/NVD query), `markdown` (advisory layout + index), `sarif`, `lib`
+  GitHub/NVD query), `markdown` (advisory layout + index; proof of concept rendered portable
+  via `ngnomes_repro::portable`), `sarif`, `lib`
   (directories under `<data>/reports/<scan>/`). Keep the screen and the
   computed severity: the model never asserts impact.
 - `crates/ngnomes-tui` — ratatui UI: `state` (the stream folded into layers,

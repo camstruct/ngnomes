@@ -97,12 +97,21 @@ fn runs_summary(state: &ReproState) -> String {
 }
 
 /// Code-generated header for a reproducer file.
-pub fn header(c: &VulnerabilityCandidate, rep: &Reproducer, flags: &str, shell: bool) -> String {
+/// `portable` renders the commands for a reader outside the container
+/// (flags spelled out, coverage dropped, paths relative to the project
+/// root; see `portable`); the stored reproducer keeps what actually ran.
+pub fn header(c: &VulnerabilityCandidate, rep: &Reproducer, flags: &str, shell: bool, portable: bool) -> String {
     let (open, line, close) = if shell { ("#", "# ", "") } else { ("/*", " * ", " */") };
     let mut s = format!("{open} nGnomes minimal reproducer — {} (candidate {})\n", c.title, c.candidate_short());
     s.push_str(&format!("{line}Defect: {} in {}() at {} (family {})\n", c.cwe.as_ref().map(|x| x.0.as_str()).unwrap_or("CWE-?"), c.function_name, c.primary_location.file.display(), c.family.as_str()));
-    s.push_str(&format!("{line}Sanitizer variant: {} (NGNOMES_CFLAGS=\"{}\")\n", rep.sanitizer, flags));
-    for l in rep.build_and_run.lines() {
+    if portable {
+        s.push_str(&format!("{line}Sanitizer variant: {} (compiler flags: {})\n", rep.sanitizer, flags));
+        s.push_str(&format!("{line}Commands run from the project root, with the sanitized build in place:\n"));
+    } else {
+        s.push_str(&format!("{line}Sanitizer variant: {} (NGNOMES_CFLAGS=\"{}\")\n", rep.sanitizer, flags));
+    }
+    let commands = if portable { crate::portable::build_and_run(&rep.build_and_run, flags) } else { rep.build_and_run.clone() };
+    for l in commands.lines() {
         s.push_str(&format!("{line}{l}\n"));
     }
     if let Some(sig) = &rep.signature {
@@ -300,7 +309,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     for (p, content) in &st.files {
         let shell = !(p.ends_with(".c") || p.ends_with(".cc") || p.ends_with(".cpp") || p.ends_with(".cxx") || p.ends_with(".h"));
         let bytes = if p.ends_with(".c") || p.ends_with(".cc") || p.ends_with(".cpp") || p.ends_with(".cxx") || p.ends_with(".sh") {
-            format!("{}{content}", header(rep, &reproducer, &flags, shell))
+            format!("{}{content}", header(rep, &reproducer, &flags, shell, false))
         } else {
             content.clone()
         };

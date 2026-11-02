@@ -22,6 +22,7 @@ pub mod cluster;
 pub mod coverage;
 pub mod ledger;
 pub mod outcome;
+pub mod portable;
 pub mod prompts;
 pub mod sanitize;
 pub mod screen;

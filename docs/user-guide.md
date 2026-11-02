@@ -343,6 +343,7 @@ max_reports = 20
 max_description_words = 300
 check_upstream = false          # query GitHub issues / NVD by function name (network); off by default
 disclosure_days = 90            # planned public disclosure date in the timeline
+credit = ""                     # name credited as discoverer; the operator when empty
 sarif = true
 
 [observability]

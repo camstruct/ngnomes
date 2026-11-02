@@ -143,6 +143,12 @@ impl Layer for ReportLayer {
         let data_dir = ctx.config.data_dir_for(&root);
         let reports_dir = data_dir.join("reports").join(ctx.scan.to_string());
         let scan8 = ctx.scan.to_string()[..8].to_string();
+        // The validated build profile, for the proof of concept's build commands.
+        let profile = {
+            let fingerprint = ngnomes_build::layer::env_fingerprint(&ctx.config.sandbox);
+            ngnomes_build::project_key(&root, &inventory, &fingerprint).ok().and_then(|k| ctx.store.build_profile(&k).ok().flatten())
+        };
+        let credit = if cfg.credit.trim().is_empty() { ctx.scope.operator.clone() } else { cfg.credit.trim().to_string() };
 
         // ---- intake: reproduced cluster representatives, in store order
         let mut todo: Vec<(DefectCluster, VulnerabilityCandidate, Reproducer, Option<Patch>)> = Vec::new();
@@ -264,10 +270,11 @@ impl Layer for ReportLayer {
             let mut copied: Vec<String> = Vec::new();
             // reproducer sources (artifacts in `files` order)
             let srcs: Vec<&String> = r.artifacts.iter().filter(|id| artifacts_meta.get(*id).map(|k| k == "reproducer-source").unwrap_or(false)).collect();
+            let flags = ngnomes_repro::portable::flags_for(&r.sanitizer);
             for (path, id) in r.files.iter().zip(srcs.iter()) {
                 if let Some(b) = ctx.store.artifact_bytes(ctx.scan, id)? {
                     let name = path.rsplit('/').next().unwrap_or(path);
-                    write_dir(&dir.join("reproducer"), name, &b)?;
+                    write_dir(&dir.join("reproducer"), name, &portable_source(&b, &c, &r, &flags))?;
                     copied.push((*id).clone());
                 }
             }
@@ -328,7 +335,8 @@ impl Layer for ReportLayer {
                     _ => None,
                 })
                 .collect();
-            let md = markdown::report_markdown(&markdown::Facts { report: &rep, candidate: &c, reproducer: Some(&r), patch: p.as_ref(), operator: &ctx.scope.operator, disclosure_days: cfg.disclosure_days, cluster_members: cl.members.len(), guidance });
+            let sanitized_build = profile.as_ref().map(|pr| sanitized_build_commands(pr, &r.sanitizer)).unwrap_or_default();
+            let md = markdown::report_markdown(&markdown::Facts { report: &rep, candidate: &c, reproducer: Some(&r), patch: p.as_ref(), operator: &credit, disclosure_days: cfg.disclosure_days, sanitized_build, cluster_members: cl.members.len(), guidance });
             write_dir(&dir, "REPORT.md", md.as_bytes())?;
             let record_json = serde_json::json!({ "report": &rep, "candidate": &c, "cluster": &cl, "reproducer": &r, "patch": &p });
             write_dir(&dir, "report.json", serde_json::to_string_pretty(&record_json)?.as_bytes())?;
@@ -356,5 +364,58 @@ impl Layer for ReportLayer {
             summary.push_str(&format!("; MODEL PROSE UNAVAILABLE: {}", m.lines().next().unwrap_or("")));
         }
         Ok(LayerReport::new(summary).with_tasks(written.len() as u32))
+    }
+}
+
+/// The sanitized build the reproducer ran against, as commands a reader can
+/// run from the project root (coverage dropped; see `portable`).
+pub fn sanitized_build_commands(profile: &ngnomes_core::domain::BuildProfile, sanitizer: &str) -> Vec<String> {
+    use ngnomes_repro::sanitize::{plan, Variant};
+    let variant = Variant::from_name(sanitizer).unwrap_or(Variant::AddressUndefined);
+    let plan = plan(profile, variant, false);
+    let mut out: Vec<String> = plan.env.iter().filter(|(_, v)| !v.trim().is_empty()).map(|(k, v)| format!("export {k}='{v}'")).collect();
+    out.extend(plan.configure);
+    out.extend(plan.build);
+    out
+}
+
+/// A reproducer source for the report: the code-generated header the
+/// reproduction stage wrote (harness variables, container paths) replaced
+/// by one whose commands a maintainer can run.
+pub fn portable_source(bytes: &[u8], c: &VulnerabilityCandidate, r: &Reproducer, flags: &str) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(bytes) else { return bytes.to_vec() };
+    let shell = text.starts_with("# nGnomes minimal reproducer");
+    if !shell && !text.starts_with("/* nGnomes minimal reproducer") {
+        return bytes.to_vec();
+    }
+    let body = strip_header(text, shell);
+    format!("{}{body}", ngnomes_repro::agent::header(c, r, flags, shell, true)).into_bytes()
+}
+
+/// The source after its code-generated header: past the first `*/` line
+/// for C, past the leading `#` lines for shell.
+fn strip_header(text: &str, shell: bool) -> &str {
+    if shell {
+        let mut rest = text;
+        while rest.starts_with('#') {
+            rest = rest.split_once('\n').map(|(_, r)| r).unwrap_or("");
+        }
+        rest
+    } else {
+        text.split_once("*/\n").map(|(_, r)| r).unwrap_or(text)
+    }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::strip_header;
+
+    #[test]
+    fn the_generated_header_is_stripped_and_the_body_kept() {
+        let c = "/* nGnomes minimal reproducer — t (candidate x)\n * Build: cc $NGNOMES_CFLAGS a.c\n */\n#include <stdio.h>\nint main(void) { return 0; }\n";
+        assert_eq!(strip_header(c, false), "#include <stdio.h>\nint main(void) { return 0; }\n");
+        let sh = "# nGnomes minimal reproducer — t (candidate x)\n# Run:   sh run.sh\n#\nset -e\n./bin < input\n";
+        assert_eq!(strip_header(sh, true), "set -e\n./bin < input\n");
+        assert_eq!(strip_header("int x;\n", false), "int x;\n");
     }
 }

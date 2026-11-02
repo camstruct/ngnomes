@@ -614,11 +614,14 @@ pub struct ReportConfig {
     pub disclosure_days: u32,
     /// Also write `findings.sarif` beside the reports.
     pub sarif: bool,
+    /// Name credited as the discoverer in advisories; the operator name
+    /// (`--operator`, else the login) when empty.
+    pub credit: String,
 }
 
 impl Default for ReportConfig {
     fn default() -> Self {
-        Self { max_reports: 20, max_description_words: 300, check_upstream: false, disclosure_days: 90, sarif: true }
+        Self { max_reports: 20, max_description_words: 300, check_upstream: false, disclosure_days: 90, sarif: true, credit: String::new() }
     }
 }
 

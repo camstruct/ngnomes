@@ -531,7 +531,15 @@ assessed); **Timeline**; **Affected Products**; **Proof of Concept**
 (validated build and run commands, observed signal and frames, coverage);
 **Remediation** (what the patch passed and why); **Possibly Already
 Known**; **Operator Guidance** when notes applied; **Credits**;
-**References**. The model writes only the Description. The index lists
+**References**. The model writes only the Description. The proof of
+concept is written for a reader outside the harness: the sanitized build's
+configure and build commands with the flags spelled out, and the
+reproducer's build and run commands with the harness variables expanded,
+coverage dropped and container paths made relative to the project root;
+the reproducer sources get the same portable header. The discoverer is
+`report.credit`, else the operator. `cargo run -p ngnomes-report --example
+rerender -- REPORTS_DIR PROFILE.json [CREDIT]` re-renders stored reports
+without model calls after a layout change. The index lists
 confirmed-but-unreproduced candidates as *unverified* so nothing confirmed
 is silently dropped. Reports are drafts for the operator's review and
 stay in the gitignored data directory.
