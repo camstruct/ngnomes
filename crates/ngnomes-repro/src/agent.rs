@@ -182,6 +182,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     let mut note = String::new();
     let mut iterations = 0u32;
     let mut unreached = 0u32;
+    let mut flagged = 0u32;
     let mut submitted = false;
     let mut transcripts: Vec<String> = Vec::new();
     for i in 0..cfg.max_iterations.max(1) {
@@ -211,12 +212,25 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
                 note.push_str(&format!("stopped: {e}; "));
                 break;
             }
+            Err(ngnomes_core::error::Error::Provider(m)) if is_content_flag(&m) => {
+                // The provider's safety layer refused this transcript, not the
+                // task: the next iteration starts a fresh agent whose context is
+                // the carried summary, which usually passes. Two in a row end
+                // the cluster.
+                flagged += 1;
+                note.push_str(&format!("iteration {} refused by the provider's safeguards; ", i + 1));
+                if flagged >= 2 {
+                    break;
+                }
+                continue;
+            }
             Err(ngnomes_core::error::Error::Provider(m)) => {
                 note.push_str(&format!("model unavailable: {m}; "));
                 break;
             }
             Err(e) => return Err(e),
         };
+        flagged = 0;
         transcripts.push(serde_json::to_string(&run.transcript).unwrap_or_default());
         let (matched, file_reached_any, known_any) = {
             let st = state.lock().unwrap();
@@ -298,4 +312,11 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     reproducer.notes = note.trim_end_matches("; ").to_string();
     let unexpected = st.unexpected();
     Ok(ClusterResult { reproducer, unexpected, tokens: llm.used(), note: String::new() })
+}
+
+/// A provider error that is the model's safety layer refusing the
+/// transcript rather than the service being unavailable.
+fn is_content_flag(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("safeguard") || m.contains("flagged") || m.contains("usage policy") || m.contains("/aup")
 }

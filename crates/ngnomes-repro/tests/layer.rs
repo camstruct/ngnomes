@@ -308,3 +308,48 @@ async fn skips_without_build_or_candidates() {
     assert!(report.summary.starts_with("nothing to reproduce (0 candidate(s)"), "{}", report.summary);
     fs::remove_dir_all(&root).ok();
 }
+
+/// The provider's safety layer refusing one transcript (claude-code on
+/// libexpat: "safeguards flagged this session") costs that iteration, not
+/// the cluster: the next iteration starts fresh and reproduces.
+struct FlagOnce {
+    inner: Arc<RoutingMock>,
+    flagged: std::sync::atomic::AtomicBool,
+}
+#[async_trait]
+impl LlmProvider for FlagOnce {
+    fn name(&self) -> &str {
+        "flag-once"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        let repro_agent = req.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS"));
+        if repro_agent && !self.flagged.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Err(ngnomes_core::error::Error::Provider("claude-code: giving up after 4 attempt(s): claude reported an error: API Error: Sonnet 5.5's safeguards flagged this session (https://www.anthropic.com/legal/aup)".into()));
+        }
+        self.inner.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_safeguard_refusal_costs_one_iteration_not_the_cluster() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = Arc::new(FlagOnce { inner: RoutingMock::new(), flagged: std::sync::atomic::AtomicBool::new(false) });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.reproduction.max_iterations = 3;
+    let sb = scripted(ASAN);
+    let c = ctx(&root, store.clone(), llm, cfg.clone(), sb.clone());
+    let (a, _b) = seed(&root, &store, c.scan, &cfg);
+
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("reproduced 1 of 1 cluster(s)"), "{}", report.summary);
+    let r = store.reproducers(c.scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.expected_matched, "{}", r.notes);
+    assert_eq!(r.iterations, 2, "the refused iteration counts, the second reproduces");
+    assert!(r.notes.contains("iteration 1 refused by the provider's safeguards"), "{}", r.notes);
+    fs::remove_dir_all(&root).ok();
+}
