@@ -483,10 +483,38 @@ fn main() -> ExitCode {
         }
         runtime.block_on(handle).unwrap_or_else(|e| Err(ngnomes_core::error::Error::Other(format!("scan task failed: {e}"))))
     } else {
+        // SIGINT/SIGTERM cancel the scan the way the UI's `c` does: layers
+        // persist what they have and destroy their containers. A second
+        // SIGINT exits at once.
+        let control = orchestrator.control();
         runtime.block_on(async {
-            match args.resume {
-                Some(id) => orchestrator.resume(id, pipeline, &args.only).await,
-                None => orchestrator.run(pipeline).await,
+            let scan = async {
+                match args.resume {
+                    Some(id) => orchestrator.resume(id, pipeline, &args.only).await,
+                    None => orchestrator.run(pipeline).await,
+                }
+            };
+            tokio::pin!(scan);
+            let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            loop {
+                tokio::select! {
+                    r = &mut scan => break r,
+                    _ = tokio::signal::ctrl_c() => {
+                        if control.cancelled() {
+                            eprintln!("second interrupt: exiting now");
+                            std::process::exit(130);
+                        }
+                        eprintln!("\ninterrupt: cancelling the scan (layers persist what they have, containers are removed)…");
+                        control.cancel();
+                    }
+                    _ = async { match sigterm.as_mut() { Some(s) => s.recv().await, None => std::future::pending().await } } => {
+                        if control.cancelled() {
+                            std::process::exit(143);
+                        }
+                        eprintln!("\nterminated: cancelling the scan (layers persist what they have, containers are removed)…");
+                        control.cancel();
+                    }
+                }
             }
         })
     };

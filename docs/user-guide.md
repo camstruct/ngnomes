@@ -55,7 +55,9 @@ Run it only on code you are permitted to test; nGnomes does not check.
 | `-h`, `--help` | Show usage |
 
 Exit codes: `0` completed or cancelled, `1` failed, `2` usage
-or configuration error.
+or configuration error. `Ctrl-C` or `SIGTERM` cancels the scan the way
+the UI's `c` does: layers persist what they have and remove their
+containers; a second signal exits at once.
 
 ### What a scan does
 
