@@ -119,8 +119,10 @@ impl Layer for ContextLayer {
             }
         }
 
-        // ---- 4. function units (targeted scans: only the targeted files)
-        let in_scope: std::collections::BTreeSet<std::path::PathBuf> = inventory.sources.iter().cloned().collect();
+        // ---- 4. function units (targeted scans: only the targeted files;
+        // skip_prefixes drop tests and the like from every scan)
+        let in_scope: std::collections::BTreeSet<std::path::PathBuf> =
+            inventory.sources.iter().filter(|p| !ctx.config.context.skips(p)).cloned().collect();
         let mut unit_ids = Vec::new();
         if model_off.is_none() {
             let u = units::run(ctx, &facts, &subsystems, &sources, &in_scope).await?;

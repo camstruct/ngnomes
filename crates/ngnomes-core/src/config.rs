@@ -428,7 +428,9 @@ pub struct ContextConfig {
     pub max_subsystems: usize,
     /// Shared objects that get a model narrative, by priority.
     pub max_objects_narrated: usize,
-    /// Files excluded from briefings by path prefix (tests, third-party…).
+    /// Files excluded from briefings, function units and hunting by path
+    /// prefix (tests, examples, third-party…). The facts and the call
+    /// graph still cover them, so reachability through them is kept.
     pub skip_prefixes: Vec<String>,
     /// Run clang (inside the build container, with the compile database's
     /// flags) to add the definitions and calls tree-sitter misses.
@@ -451,6 +453,15 @@ impl Default for ContextConfig {
             clang: true,
             clang_timeout_secs: 600,
         }
+    }
+}
+
+impl ContextConfig {
+    /// Whether a project-relative source path falls under `skip_prefixes`.
+    pub fn skips(&self, path: &std::path::Path) -> bool {
+        let s = path.to_string_lossy();
+        let s = s.trim_start_matches("./");
+        self.skip_prefixes.iter().any(|pre| s.starts_with(pre.trim_start_matches("./")))
     }
 }
 
@@ -695,23 +706,37 @@ impl Config {
 
     /// Resolve the configuration for a project root following the documented
     /// precedence. `explicit` is the `--config` path, if any; it must exist.
+    /// Each file overlays only the keys it names, so a project file that
+    /// sets `[pipeline]` keeps the user file's `[report]`.
     pub fn resolve(root: &Path, explicit: Option<&Path>) -> Result<Self> {
-        let mut cfg = Self::default();
+        let mut texts = Vec::new();
         if let Some(user) = user_config_path() {
-            if let Some(c) = Self::load_file(&user)? {
-                cfg = c;
+            if let Some(t) = read_optional(&user)? {
+                texts.push((user, t));
             }
         }
-        if let Some(c) = Self::load_file(&root.join(PROJECT_DATA_DIR).join(CONFIG_FILE))? {
-            cfg = c;
+        let project = root.join(PROJECT_DATA_DIR).join(CONFIG_FILE);
+        if let Some(t) = read_optional(&project)? {
+            texts.push((project, t));
         }
         if let Some(p) = explicit {
-            cfg = Self::load_file(p)?.ok_or_else(|| {
-                Error::Config(format!("config file not found: {}", p.display()))
-            })?;
+            let t = read_optional(p)?.ok_or_else(|| Error::Config(format!("config file not found: {}", p.display())))?;
+            texts.push((p.to_path_buf(), t));
         }
+        let cfg = Self::from_layers(texts.iter().map(|(p, t)| (p.as_path(), t.as_str())))?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Overlay TOML documents in order, later keys winning table by table,
+    /// and deserialize the result with the defaults for whatever none sets.
+    pub fn from_layers<'a>(layers: impl IntoIterator<Item = (&'a Path, &'a str)>) -> Result<Self> {
+        let mut merged = toml::Value::Table(toml::map::Map::new());
+        for (path, text) in layers {
+            let value: toml::Value = toml::from_str(text).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
+            merge_toml(&mut merged, value);
+        }
+        merged.try_into().map_err(|e: toml::de::Error| Error::Config(e.to_string()))
     }
 
     /// The effective data directory for a given project root.
@@ -755,6 +780,32 @@ impl Config {
     }
 }
 
+fn read_optional(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::Config(format!("{}: {e}", path.display()))),
+    }
+}
+
+/// Deep-merge `over` into `base`: tables merge key by key, anything else
+/// (scalars, arrays) is replaced by the later value.
+fn merge_toml(base: &mut toml::Value, over: toml::Value) {
+    match (base, over) {
+        (toml::Value::Table(b), toml::Value::Table(o)) => {
+            for (k, v) in o {
+                match b.get_mut(&k) {
+                    Some(existing) if existing.is_table() && v.is_table() => merge_toml(existing, v),
+                    _ => {
+                        b.insert(k, v);
+                    }
+                }
+            }
+        }
+        (b, o) => *b = o,
+    }
+}
+
 /// `$XDG_CONFIG_HOME/ngnomes/config.toml`, falling back to
 /// `~/.config/ngnomes/config.toml`.
 pub fn user_config_path() -> Option<PathBuf> {
@@ -767,6 +818,50 @@ pub fn user_config_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skip_prefixes_match_files_and_directories_by_project_relative_prefix() {
+        let cfg = ContextConfig { skip_prefixes: vec!["test".into(), "./python/".into()], ..Default::default() };
+        assert!(cfg.skips(std::path::Path::new("testapi.c")));
+        assert!(cfg.skips(std::path::Path::new("test/runtest.c")));
+        assert!(cfg.skips(std::path::Path::new("./python/libxml.c")));
+        assert!(!cfg.skips(std::path::Path::new("parser.c")));
+        assert!(!cfg.skips(std::path::Path::new("src/test.c")));
+        assert!(!ContextConfig::default().skips(std::path::Path::new("testapi.c")));
+    }
+
+    #[test]
+    fn later_layers_overlay_only_the_keys_they_name() {
+        let user = r#"
+            [llm.tiers]
+            cheap = "sonnet"
+            [context]
+            annotate = "all"
+            skip_prefixes = ["vendor/"]
+            [report]
+            credit = "Someone"
+        "#;
+        let project = r#"
+            [pipeline]
+            max_parallel_agents = 6
+            [context]
+            skip_prefixes = ["tests/"]
+        "#;
+        let explicit = "[report]\nmax_reports = 3\n";
+        let cfg = Config::from_layers([
+            (Path::new("user.toml"), user),
+            (Path::new("project.toml"), project),
+            (Path::new("explicit.toml"), explicit),
+        ])
+        .unwrap();
+        assert_eq!(cfg.llm.tiers.cheap.as_deref(), Some("sonnet"));
+        assert_eq!(cfg.context.annotate, Annotate::All, "untouched key of a table the project file also names");
+        assert_eq!(cfg.context.skip_prefixes, vec!["tests/".to_string()], "arrays are replaced, not appended");
+        assert_eq!(cfg.pipeline.max_parallel_agents, 6);
+        assert_eq!(cfg.report.credit, "Someone", "a table no later file names survives");
+        assert_eq!(cfg.report.max_reports, 3);
+        assert!(Config::from_layers([(Path::new("bad.toml"), "[pipeline\n")]).is_err());
+    }
 
     #[test]
     fn to_toml_works_with_a_data_dir_set() {

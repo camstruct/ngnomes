@@ -351,8 +351,11 @@ flowchart LR
 4. **Function units** (main tier, one function per call). The function,
    its briefing, the types it touches and its callees inlined to a budget.
    By default only entry-reachable functions and subsystem cores are
-   annotated; `context.annotate = "all"` widens it. Cached by body hash,
-   so a new version re-annotates only what changed.
+   annotated; `context.annotate = "all"` widens it. Files under
+   `context.skip_prefixes` (tests, examples, bindings) are neither
+   briefed, annotated nor hunted in any scan, though the facts and the
+   graph still cover them so reachability through them is kept. Cached
+   by body hash, so a new version re-annotates only what changed.
 5. **Object lifespans.** A first-class record per struct type with every
    touching function from the facts, plus a strong-tier narrative for the
    most-touched objects: ownership, invariants, off-path mutators,

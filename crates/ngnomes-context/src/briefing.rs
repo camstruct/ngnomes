@@ -134,13 +134,8 @@ pub struct BriefingOutcome {
     pub model_off: Option<String>,
 }
 
-fn skipped(cfg: &ngnomes_core::config::ContextConfig, p: &Path) -> bool {
-    let s = p.to_string_lossy();
-    cfg.skip_prefixes.iter().any(|pre| s.starts_with(pre.trim_start_matches("./")))
-}
-
 pub async fn run(ctx: &LayerContext, inventory: &SourceInventory, facts: &Arc<Facts>, sources: &Arc<SourceCache>) -> Result<BriefingOutcome> {
-    let files: Vec<PathBuf> = inventory.sources.iter().filter(|p| !skipped(&ctx.config.context, p)).cloned().collect();
+    let files: Vec<PathBuf> = inventory.sources.iter().filter(|p| !ctx.config.context.skips(p)).cloned().collect();
     let pool = AgentPool::new(ctx.config.pipeline.max_parallel_agents).with_progress(ctx.progress_fn("briefings"));
     let ctx2 = ctx.clone();
     let facts2 = Arc::clone(facts);

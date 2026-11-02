@@ -221,7 +221,8 @@ hints, choose the provider and model, then start.
 ## Configuration
 
 Everything has a safe default. Settings come from TOML files, later
-sources winning:
+sources winning key by key, so a file that names only `[pipeline]`
+leaves every other section as the earlier files set it:
 
 1. built-in defaults
 2. `$XDG_CONFIG_HOME/ngnomes/config.toml` (usually `~/.config/ngnomes/config.toml`)
@@ -292,7 +293,7 @@ unit_context_chars = 40000      # function unit context (callees inlined to this
 callee_depth = 3
 max_subsystems = 12
 max_objects_narrated = 20
-skip_prefixes = []              # e.g. ["third_party/", "tests/"]
+skip_prefixes = []              # not briefed, annotated or hunted; e.g. ["third_party/", "tests/"]
 clang = true                    # run clang in the build image (if installed there) to complete the call graph
 clang_timeout_secs = 600
 

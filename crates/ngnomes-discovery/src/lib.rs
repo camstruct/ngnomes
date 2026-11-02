@@ -76,12 +76,16 @@ impl Layer for DiscoveryLayer {
         let sources = Arc::new(ngnomes_context::sources::SourceCache::new(ctx.scope.root.clone()));
         let corpus = corpus::load(ctx)?;
 
-        // ---- 1. schedule (targeted scans hunt only the targeted files)
+        // ---- 1. schedule (targeted scans hunt only the targeted files;
+        // skip_prefixes drop tests and the like from every scan)
         let in_scope: std::collections::BTreeSet<std::path::PathBuf> = ctx
             .store
             .inventory(ctx.scan)?
             .map(|i| i.sources.into_iter().collect())
-            .unwrap_or_else(|| graph.functions.iter().map(|f| f.file.clone()).collect());
+            .unwrap_or_else(|| graph.functions.iter().map(|f| f.file.clone()).collect::<std::collections::BTreeSet<_>>())
+            .into_iter()
+            .filter(|p| !ctx.config.context.skips(p))
+            .collect();
         let plan = generate::schedule(&graph, &ctx.config.discovery, &in_scope);
         let mut summary = format!("hunted {} functions ({} core)", plan.functions.len(), plan.core);
 
