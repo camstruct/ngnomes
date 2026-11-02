@@ -215,7 +215,11 @@ CPU and pid limits, `no-new-privileges`, and network only in the build
 container where dependencies are installed. After a validated build the
 container is committed to an image tagged by project key and removed. A
 guard removes containers even on panic, and every resource carries the
-label `ngnomes=1`.
+label `ngnomes=1`. A command longer than 64 KiB, such as a heredoc that
+writes a whole source file, is fed to the shell on stdin, since Linux
+caps a single argument at 128 KiB; the host backend does the same. One
+cluster's failure in the reproduction or patch pool is recorded as a note
+and does not fail the layer.
 
 The host backend (`--sandbox host`) is an explicit opt-in for development
 on trusted trees. It runs commands in the real checkout with no isolation

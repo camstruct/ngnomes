@@ -57,18 +57,33 @@ impl Sandbox for HostSandbox {
         }
         let cwd = opts.cwd.as_ref().map(|c| self.resolve(c)).unwrap_or_else(|| self.root.clone());
         let started = Instant::now();
+        // Past the argument limit the script goes to `sh -s` on stdin.
+        let via_stdin = command.len() > crate::docker::STDIN_COMMAND_BYTES;
         let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg("-c")
-            .arg(command)
-            .current_dir(&cwd)
+        if via_stdin {
+            cmd.arg("-s");
+        } else {
+            cmd.arg("-c").arg(command);
+        }
+        cmd.current_dir(&cwd)
             .envs(&opts.env)
-            .stdin(std::process::Stdio::null())
+            .stdin(if via_stdin { std::process::Stdio::piped() } else { std::process::Stdio::null() })
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| Error::Other(format!("spawning `{command}` in {}: {e}", cwd.display())))?;
+        if via_stdin {
+            if let Some(mut pipe) = child.stdin.take() {
+                use tokio::io::AsyncWriteExt;
+                let bytes = command.as_bytes().to_vec();
+                tokio::spawn(async move {
+                    let _ = pipe.write_all(&bytes).await;
+                    let _ = pipe.shutdown().await;
+                });
+            }
+        }
         let result = tokio::time::timeout(opts.timeout, child.wait_with_output()).await;
         let duration_ms = started.elapsed().as_millis() as u64;
         Ok(match result {

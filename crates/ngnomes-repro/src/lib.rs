@@ -232,10 +232,19 @@ impl Layer for ReproductionLayer {
         let mut seen_signatures: HashSet<String> = HashSet::new();
         let mut top: Option<String> = None;
         let mut tokens = 0u64;
+        let mut failed = 0usize;
         for r in results {
-            let Some((cl, rep, res)) = r? else {
-                skipped_time += 1;
-                continue;
+            let (cl, rep, res) = match r {
+                Ok(Some(x)) => x,
+                Ok(None) => {
+                    skipped_time += 1;
+                    continue;
+                }
+                Err(e) => {
+                    failed += 1;
+                    ctx.note(format!("a reproduction cluster failed: {e}"));
+                    continue;
+                }
             };
             tokens += res.tokens;
             let repro = res.reproducer;
@@ -281,6 +290,9 @@ impl Layer for ReproductionLayer {
             }
         }
         summary.push_str(&format!("; reproduced {reproduced} of {n_jobs} cluster(s)"));
+        if failed > 0 {
+            summary.push_str(&format!(", {failed} failed (see notes)"));
+        }
         if flaky > 0 {
             summary.push_str(&format!(" ({flaky} flaky)"));
         }

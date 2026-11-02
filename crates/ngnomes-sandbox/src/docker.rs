@@ -26,16 +26,34 @@ use crate::{ExecOptions, Sandbox, SandboxProvider, SandboxSpec};
 /// resources can be found: `docker ps -a --filter label=ngnomes`.
 pub const LABEL: &str = "ngnomes";
 
+/// Commands longer than this are fed to the shell on stdin (`sh -s`)
+/// rather than as an argument: Linux caps one argument at 128 KiB, and a
+/// heredoc that writes a whole source file (xmlparse.c is 300 KB) is one
+/// argument.
+pub const STDIN_COMMAND_BYTES: usize = 64 * 1024;
+
 async fn docker(args: &[String], timeout: Duration) -> Result<CommandOutput> {
+    docker_with_stdin(args, None, timeout).await
+}
+
+async fn docker_with_stdin(args: &[String], stdin: Option<&[u8]>, timeout: Duration) -> Result<CommandOutput> {
     let started = Instant::now();
-    let child = tokio::process::Command::new("docker")
+    let mut child = tokio::process::Command::new("docker")
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| Error::Other(format!("cannot run `docker`: {e}. Is Docker installed and on PATH?")))?;
+    if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        use tokio::io::AsyncWriteExt;
+        let bytes = bytes.to_vec();
+        tokio::spawn(async move {
+            let _ = pipe.write_all(&bytes).await;
+            let _ = pipe.shutdown().await;
+        });
+    }
     let command = format!("docker {}", args.join(" "));
     match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(out) => {
@@ -107,7 +125,12 @@ pub fn create_args(cfg: &SandboxConfig, spec: &SandboxSpec, name: &str) -> Vec<S
 
 /// Arguments for `docker exec` — pure.
 pub fn exec_args(name: &str, workdir: &str, command: &str, opts: &ExecOptions) -> Vec<String> {
-    let mut a: Vec<String> = vec!["exec".into(), "-w".into()];
+    let via_stdin = command.len() > STDIN_COMMAND_BYTES;
+    let mut a: Vec<String> = vec!["exec".into()];
+    if via_stdin {
+        a.push("-i".into());
+    }
+    a.push("-w".into());
     a.push(match &opts.cwd {
         Some(c) if Path::new(c).is_absolute() => c.clone(),
         Some(c) => format!("{}/{}", workdir.trim_end_matches('/'), c),
@@ -124,8 +147,12 @@ pub fn exec_args(name: &str, workdir: &str, command: &str, opts: &ExecOptions) -
     a.push("10".into());
     a.push(opts.timeout.as_secs().max(1).to_string());
     a.push("sh".into());
-    a.push("-c".into());
-    a.push(command.into());
+    if via_stdin {
+        a.push("-s".into());
+    } else {
+        a.push("-c".into());
+        a.push(command.into());
+    }
     a
 }
 
@@ -159,8 +186,9 @@ impl Sandbox for DockerSandbox {
 
     async fn exec(&self, command: &str, opts: &ExecOptions) -> Result<CommandOutput> {
         let args = exec_args(&self.name, &self.workdir, command, opts);
+        let stdin = (command.len() > STDIN_COMMAND_BYTES).then_some(command.as_bytes());
         // Backstop: the in-container `timeout` should fire first.
-        let mut out = docker(&args, opts.timeout + Duration::from_secs(30)).await?;
+        let mut out = docker_with_stdin(&args, stdin, opts.timeout + Duration::from_secs(30)).await?;
         out.command = command.to_string();
         // GNU timeout exits 124; busybox timeout passes the child's status
         // through (143 = SIGTERM, 137 = SIGKILL). Only call it a timeout when
@@ -379,6 +407,12 @@ mod tests {
         assert_eq!(a[2], "/work/src");
         let a = exec_args("n", "/work", "ls", &ExecOptions::timeout(1).in_dir("/tmp"));
         assert_eq!(a[2], "/tmp");
+        // A command past the argument limit goes to `sh -s` on stdin.
+        let long = "x".repeat(STDIN_COMMAND_BYTES + 1);
+        let a = exec_args("n", "/work", &long, &ExecOptions::timeout(1));
+        assert_eq!(a[1], "-i");
+        assert_eq!(&a[a.len() - 2..], ["sh", "-s"]);
+        assert!(!a.iter().any(|x| x.len() > STDIN_COMMAND_BYTES));
     }
 
     /// Live test: runs only when a Docker daemon is reachable.
@@ -404,6 +438,15 @@ mod tests {
         assert_eq!(sb.read_file("hello.txt").await.unwrap(), b"changed\n");
         let t = sb.exec("sleep 30", &ExecOptions::timeout(1)).await.unwrap();
         assert!(t.timed_out, "{}", t.describe());
+        // A heredoc writing a 300 KB file is one shell argument past the
+        // kernel's limit; it must go through stdin and still work.
+        let big = "0123456789abcdef\n".repeat(300 * 1024 / 17);
+        let script = format!("cat > big.txt <<'NGNOMES_EOF'\n{big}NGNOMES_EOF\nwc -c < big.txt");
+        assert!(script.len() > STDIN_COMMAND_BYTES);
+        let w = sb.exec(&script, &ExecOptions::timeout(30)).await.unwrap();
+        assert!(w.success(), "{}", w.describe());
+        assert_eq!(w.stdout.trim(), big.len().to_string());
+        assert_eq!(sb.read_file("big.txt").await.unwrap(), big.as_bytes());
         let net = sb.exec("wget -q -T 3 -O /dev/null http://example.com", &ExecOptions::timeout(15)).await.unwrap();
         assert!(!net.success(), "network must be off");
         let tag = format!("ngnomes/test:{}", &uuid::Uuid::new_v4().to_string()[..8]);

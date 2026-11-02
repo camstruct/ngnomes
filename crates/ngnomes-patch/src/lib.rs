@@ -172,13 +172,23 @@ impl Layer for PatchLayer {
                 }
             })
             .await;
-        let (mut accepted, mut rejected, mut skipped_time) = (0usize, 0usize, 0usize);
+        let (mut accepted, mut rejected, mut skipped_time, mut failed) = (0usize, 0usize, 0usize, 0usize);
         let mut tokens = 0u64;
         let mut first: Option<String> = None;
         for r in results {
-            let Some(res) = r? else {
-                skipped_time += 1;
-                continue;
+            let res = match r {
+                Ok(Some(res)) => res,
+                Ok(None) => {
+                    skipped_time += 1;
+                    continue;
+                }
+                Err(e) => {
+                    // One cluster's failure (a sandbox error, a provider
+                    // outage) is recorded, not inherited by the eleven others.
+                    failed += 1;
+                    ctx.note(format!("a patch cluster failed: {e}"));
+                    continue;
+                }
             };
             tokens += res.tokens;
             let p = res.patch;
@@ -197,6 +207,9 @@ impl Layer for PatchLayer {
         }
         if skipped_time > 0 {
             summary.push_str(&format!(", {skipped_time} skipped for time"));
+        }
+        if failed > 0 {
+            summary.push_str(&format!(", {failed} failed (see notes)"));
         }
         if skipped_no_image > 0 {
             summary.push_str(&format!(", {skipped_no_image} skipped (no sanitizer image)"));
