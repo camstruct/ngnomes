@@ -78,11 +78,10 @@ fn targeted_scan_limits_the_inventory() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("scan       : targeted (1 path(s))"), "{stdout}");
-    assert!(stdout.contains("✓ inventory: 1 source file(s), 0 build file(s), 0 evidence file(s)"), "{stdout}");
-    // Nothing to detect and no model: the build layer fails loudly.
-    assert_eq!(out.status.code(), Some(1), "{stdout}");
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("unknown build system and no model available"), "{err}");
+    // Sources from the subtree; the build file from the whole tree, so the
+    // build layer sees the same project as a full scan.
+    assert!(stdout.contains("✓ inventory: 1 source file(s), 1 build file(s), 0 evidence file(s)"), "{stdout}");
+    assert!(stdout.contains("Scan completed: 7 layer(s) ran"), "{stdout}");
     fs::remove_dir_all(&dir).ok();
 }
 

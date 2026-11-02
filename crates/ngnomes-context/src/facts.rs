@@ -99,6 +99,7 @@ async fn clang_pass(ctx: &LayerContext, facts: &mut Facts, inventory: &SourceInv
     }
     let started = std::time::Instant::now();
     let mut found = Vec::new();
+    let mut tables = Vec::new();
     let mut failed = 0usize;
     let mut done = 0usize;
     let out_path = "/tmp/ngnomes-ast.json";
@@ -110,11 +111,12 @@ async fn clang_pass(ctx: &LayerContext, facts: &mut Facts, inventory: &SourceInv
         match sandbox.exec(&line, &ExecOptions::timeout(120)).await {
             Ok(o) if o.success() => match sandbox.read_file(out_path).await {
                 Ok(bytes) => {
-                    let parsed = clang::parse_ast(&String::from_utf8_lossy(&bytes));
-                    if parsed.is_empty() {
+                    let parsed = clang::parse_ast_full(&String::from_utf8_lossy(&bytes));
+                    if parsed.functions.is_empty() {
                         failed += 1;
                     }
-                    found.extend(parsed);
+                    found.extend(parsed.functions);
+                    tables.extend(parsed.tables);
                     done += 1;
                 }
                 Err(_) => failed += 1,
@@ -123,7 +125,7 @@ async fn clang_pass(ctx: &LayerContext, facts: &mut Facts, inventory: &SourceInv
         }
     }
     let _ = sandbox.destroy().await;
-    let stats = clang::merge(facts, &found, &workdir, &ctx.scope.root);
+    let stats = clang::merge(facts, &found, &tables, &workdir, &ctx.scope.root);
     ctx.progress("clang facts", done as u64, cmds.len() as u64);
     ClangOutcome { ran: true, note: format!("{done}/{} file(s){}, +{} function(s), +{} call(s), {}s", cmds.len(), if failed > 0 { format!(" ({failed} failed)") } else { String::new() }, stats.functions_added, stats.calls_added, started.elapsed().as_secs()), stats }
 }

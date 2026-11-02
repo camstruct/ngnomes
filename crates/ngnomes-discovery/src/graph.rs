@@ -117,6 +117,9 @@ impl Graph {
             files_parsed: 0,
             recovered_functions: 0,
             declarations: Default::default(),
+            refs: Default::default(),
+            tables: Default::default(),
+            name_aliases: Default::default(),
         }
     }
 }

@@ -242,8 +242,11 @@ model turn.
 The scan scope is resolved once into the C/C++ sources and build files
 later layers consume. Hidden entries and anything in `.gitignore` are
 skipped, except CI workflows, Dockerfiles and build documentation, which
-are collected as *evidence files* for the build agent. Targeted paths
-must resolve inside the project root.
+are collected as *evidence files* for the build agent. A targeted scan
+takes its sources from the selected subtrees and its build files and
+evidence from the whole tree, so the build profile and its cache key are
+the same whichever part of a project is scanned. Targeted paths must
+resolve inside the project root.
 
 ### Layer 1 · Build-environment synthesis
 
@@ -278,13 +281,19 @@ flowchart TD
   marker, executables, debug info in a sampled object, and the compile
   database's coverage of in-scope sources. A fresh environment that
   compiled nothing does not validate.
-- **Large and targeted scans validate a subset build.** Above
-  `build.subset_threshold_files`, or when the scan is targeted, the agent
-  must prove a `build_subset` template on a small target inside the
-  operator's paths. The profile records what was proven.
+- **Large scans validate a subset build.** Above
+  `build.subset_threshold_files` the agent must prove a `build_subset`
+  template on a small target, inside the operator's paths when the scan
+  is targeted. A small project is built in full even when the scan is
+  targeted, so its test suite exists for Layer 5. The profile records
+  what was proven.
+- **clang goes into the image.** When the clang facts pass is enabled,
+  the layer installs `clang` into the validated container before the
+  snapshot, so Layer 2 can run it with the network off.
 - **The test baseline is recorded.** After submission the test command
   runs once on the unpatched tree. A red suite is recorded, not fatal;
-  Layer 5 compares against the baseline rather than assuming green.
+  Layer 5 compares against the baseline rather than assuming green. A
+  runner that finds no tests records no baseline at all.
 - **The environment is cached, not only the steps.** The validated
   container becomes an image tagged by project key. The key covers the
   build files, generated configs and the environment fingerprint, so a
@@ -320,7 +329,13 @@ flowchart LR
    everything after a bad macro. When the build image has `clang`, each
    compiled file is also parsed with `clang -fsyntax-only -ast-dump=json`
    using the compile database's own flags, and the definitions and calls
-   hidden behind macros and conditional compilation are merged in.
+   hidden behind macros and conditional compilation are merged in. A
+   function stamped out under a name macro (`PREFIX(scanLt)`, included
+   once per encoding) is one record, matched to each of clang's expanded
+   names by its starting line. Functions whose address is taken, directly
+   or through a file-scope table of pointers, get *indirect* call edges
+   from whoever references them or the table, so dispatch through
+   function pointers keeps them reachable.
 2. **File briefings** (cheap tier, fully parallel). One call per file:
    what it does, where untrusted input enters, fixed-size buffers,
    nullable parameters, conventions. The file's own facts are the input;
@@ -642,8 +657,8 @@ one operator; the `Store` trait is the seam). CodeQL and Semgrep adapters
   formation without a dereference, pure logic errors) are reproducible
   only through driver assertions, which the judge accepts only for
   logic-class candidates with coverage.
-- When a targeted scan validated a *subset* build, the test baseline may
-  be vacuous (the suite fails on unbuilt targets), which weakens Layer 5's
+- When a large project validated a *subset* build, the test suite is not
+  built and no baseline exists, which leaves Layer 5 without its
   regression criterion. Full builds do not have this problem.
 - The prose quality of briefings, units and descriptions depends on the
   chosen models; the code-decided outcomes do not.

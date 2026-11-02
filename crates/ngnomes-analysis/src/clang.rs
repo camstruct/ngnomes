@@ -30,12 +30,34 @@ pub struct ClangFunction {
     pub is_static: bool,
     /// Callee names in body order, deduplicated.
     pub calls: Vec<String>,
+    /// Functions whose address the body takes (named outside a call).
+    pub refs: Vec<String>,
+}
+
+/// A file-scope variable whose initializer names functions: a dispatch
+/// table, as clang sees it after preprocessing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClangTable {
+    pub name: String,
+    pub file: String,
+    pub functions: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ClangAst {
+    pub functions: Vec<ClangFunction>,
+    pub tables: Vec<ClangTable>,
 }
 
 /// Walk the AST JSON; return definitions (declarations with a body).
 pub fn parse_ast(json: &str) -> Vec<ClangFunction> {
-    let Ok(root) = serde_json::from_str::<Value>(json) else { return vec![] };
-    let mut out = Vec::new();
+    parse_ast_full(json).functions
+}
+
+/// Functions and file-scope dispatch tables from an `-ast-dump=json` dump.
+pub fn parse_ast_full(json: &str) -> ClangAst {
+    let Ok(root) = serde_json::from_str::<Value>(json) else { return ClangAst::default() };
+    let mut out = ClangAst::default();
     let mut file = String::new();
     walk(&root, &mut file, &mut out);
     out
@@ -70,9 +92,21 @@ fn line_of(loc: Option<&Value>) -> Option<u32> {
     None
 }
 
-fn walk(node: &Value, file: &mut String, out: &mut Vec<ClangFunction>) {
+fn walk(node: &Value, file: &mut String, out: &mut ClangAst) {
     update_file(node, file);
-    if node.get("kind").and_then(Value::as_str) == Some("FunctionDecl") && node.get("isImplicit").and_then(Value::as_bool) != Some(true) {
+    let kind = node.get("kind").and_then(Value::as_str);
+    if kind == Some("VarDecl") {
+        // Only reached at file scope: function bodies are not descended into.
+        if let Some(name) = node.get("name").and_then(Value::as_str) {
+            let mut functions = Vec::new();
+            collect_refs(node, &mut functions, None);
+            if !functions.is_empty() {
+                out.tables.push(ClangTable { name: name.to_string(), file: file.clone(), functions });
+            }
+        }
+        return;
+    }
+    if kind == Some("FunctionDecl") && node.get("isImplicit").and_then(Value::as_bool) != Some(true) {
         let inner = node.get("inner").and_then(Value::as_array);
         let body = inner.and_then(|v| v.iter().find(|c| c.get("kind").and_then(Value::as_str) == Some("CompoundStmt")));
         if let (Some(body), Some(name)) = (body, node.get("name").and_then(Value::as_str)) {
@@ -80,7 +114,9 @@ fn walk(node: &Value, file: &mut String, out: &mut Vec<ClangFunction>) {
             let end = line_of(node.get("range").and_then(|r| r.get("end"))).or_else(|| line_of(body.get("range").and_then(|r| r.get("end")))).unwrap_or(start);
             let mut calls = Vec::new();
             collect_calls(body, &mut calls);
-            out.push(ClangFunction { name: name.to_string(), file: file.clone(), line_start: start, line_end: end.max(start), is_static: node.get("storageClass").and_then(Value::as_str) == Some("static"), calls });
+            let mut refs = Vec::new();
+            collect_refs(body, &mut refs, None);
+            out.functions.push(ClangFunction { name: name.to_string(), file: file.clone(), line_start: start, line_end: end.max(start), is_static: node.get("storageClass").and_then(Value::as_str) == Some("static"), calls, refs });
             // Parameters' default/initialisers do not contain calls worth walking; done.
             return;
         }
@@ -107,6 +143,39 @@ fn collect_calls(node: &Value, out: &mut Vec<String>) {
             collect_calls(c, out);
         }
     }
+}
+
+/// Functions referenced outside a callee position: the address-taken
+/// ones. `skip` is the callee DeclRefExpr of the enclosing call.
+fn collect_refs(node: &Value, out: &mut Vec<String>, skip: Option<&Value>) {
+    if node.get("kind").and_then(Value::as_str) == Some("DeclRefExpr") {
+        if skip.map(|s| std::ptr::eq(s, node)).unwrap_or(false) {
+            return;
+        }
+        let decl = node.get("referencedDecl");
+        if decl.and_then(|d| d.get("kind")).and_then(Value::as_str) == Some("FunctionDecl") {
+            if let Some(name) = decl.and_then(|d| d.get("name")).and_then(Value::as_str) {
+                if !out.contains(&name.to_string()) {
+                    out.push(name.to_string());
+                }
+            }
+        }
+        return;
+    }
+    let children = node.get("inner").and_then(Value::as_array);
+    let callee = if node.get("kind").and_then(Value::as_str) == Some("CallExpr") { children.and_then(|v| v.first()).and_then(first_declref_node) } else { None };
+    if let Some(children) = children {
+        for c in children {
+            collect_refs(c, out, callee.or(skip));
+        }
+    }
+}
+
+fn first_declref_node(node: &Value) -> Option<&Value> {
+    if node.get("kind").and_then(Value::as_str) == Some("DeclRefExpr") {
+        return Some(node);
+    }
+    node.get("inner").and_then(Value::as_array).and_then(|v| v.iter().find_map(first_declref_node))
 }
 
 fn first_declref(node: &Value) -> Option<String> {
@@ -271,22 +340,48 @@ fn normalize(p: &str) -> String {
 
 /// Merge clang's definitions into tree-sitter's facts. Call before the
 /// graph is resolved (`finalize`).
-pub fn merge(facts: &mut Facts, found: &[ClangFunction], workdir: &str, host_root: &Path) -> MergeStats {
+pub fn merge(facts: &mut Facts, found: &[ClangFunction], tables: &[ClangTable], workdir: &str, host_root: &Path) -> MergeStats {
+    for t in tables {
+        let Some(rel) = relative(&t.file, workdir, host_root) else { continue };
+        let entry = facts.tables.entry((rel, t.name.clone())).or_default();
+        for f in &t.functions {
+            if !entry.contains(f) {
+                entry.push(f.clone());
+            }
+        }
+    }
     let mut stats = MergeStats::default();
     let mut files: HashSet<String> = HashSet::new();
     let mut index: HashMap<(PathBuf, String), usize> = facts.functions.iter().enumerate().map(|(i, f)| ((f.file.clone(), f.name.clone()), i)).collect();
+    // A definition stamped out under a macro (`PREFIX(scan)` included three
+    // times) has one textual record but several clang names: match those
+    // by starting line.
+    let by_line: HashMap<(PathBuf, u32), usize> = facts.functions.iter().enumerate().map(|(i, f)| ((f.file.clone(), f.line_start), i)).collect();
     let mut sources: HashMap<PathBuf, Vec<String>> = HashMap::new();
     for cf in found {
         let Some(rel) = relative(&cf.file, workdir, host_root) else { continue };
         files.insert(cf.file.clone());
         stats.functions_seen += 1;
-        match index.get(&(rel.clone(), cf.name.clone())).copied() {
+        match index.get(&(rel.clone(), cf.name.clone())).copied().or_else(|| by_line.get(&(rel.clone(), cf.line_start)).copied()) {
             Some(i) => {
                 let f = &mut facts.functions[i];
+                if f.name != cf.name {
+                    // The same definition under another expansion of its
+                    // name macro: calls and tables use the expanded name.
+                    facts.name_aliases.insert(cf.name.clone(), f.id);
+                }
                 for c in &cf.calls {
                     if !f.calls.contains(c) {
                         f.calls.push(c.clone());
                         stats.calls_added += 1;
+                    }
+                }
+                if !cf.refs.is_empty() {
+                    let refs = facts.refs.entry(f.id).or_default();
+                    for r in &cf.refs {
+                        if !refs.contains(r) {
+                            refs.push(r.clone());
+                        }
                     }
                 }
                 if f.compiled != Some(true) {
@@ -351,7 +446,7 @@ mod tests {
     fn parses_definitions_calls_files_and_storage() {
         let fns = parse_ast(AST);
         assert_eq!(fns.len(), 2, "{fns:?}");
-        assert_eq!(fns[0], ClangFunction { name: "helper".into(), file: "/work/src/t.c".into(), line_start: 4, line_end: 4, is_static: true, calls: vec![] });
+        assert_eq!(fns[0], ClangFunction { name: "helper".into(), file: "/work/src/t.c".into(), line_start: 4, line_end: 4, is_static: true, calls: vec![], refs: vec![] });
         assert_eq!(fns[1].name, "entry");
         assert_eq!(fns[1].file, "/work/src/t.c", "file inherited from the previous node");
         assert_eq!((fns[1].line_start, fns[1].line_end), (5, 10));
@@ -384,7 +479,7 @@ mod tests {
         // Tree-sitter saw `entry` but not the macro-prefixed `helper`, and missed one call.
         facts.functions.push(FunctionRecord { id: uuid::Uuid::new_v4(), file: PathBuf::from("src/t.c"), name: "entry".into(), signature: "int entry(struct pkt *p, const char *s)".into(), params: vec![], return_type: "int".into(), line_start: 5, line_end: 10, body_hash: "x".into(), is_static: false, calls: vec!["memcpy".into()], entry: None, reachable: false, call_depth: None, compiled: None, touches: vec![] });
         let found = parse_ast(AST);
-        let stats = merge(&mut facts, &found, "/work", &root);
+        let stats = merge(&mut facts, &found, &[], "/work", &root);
         assert_eq!(stats, MergeStats { files: 1, functions_seen: 2, functions_added: 1, calls_added: 1, marked_compiled: 1 });
         let helper = facts.functions.iter().find(|f| f.name == "helper").unwrap();
         assert!(helper.is_static && helper.compiled == Some(true) && helper.file == Path::new("src/t.c"));
@@ -394,6 +489,43 @@ mod tests {
         assert_eq!(entry.calls, vec!["memcpy", "helper"]);
         assert_eq!(relative("/work/a/../b.c", "/work", &root), Some(PathBuf::from("b.c")));
         assert_eq!(relative("/elsewhere/b.c", "/work", &root), None);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn address_taken_functions_and_tables_are_parsed_and_merged_by_line() {
+        let ast = r#"{"kind":"TranslationUnitDecl","inner":[
+          {"kind":"FunctionDecl","name":"normal_scanLt","loc":{"file":"/work/lib/tok_impl.c","line":2},"range":{"begin":{},"end":{"line":4}},"storageClass":"static","inner":[
+            {"kind":"CompoundStmt","range":{"begin":{"line":2},"end":{"line":4}},"inner":[
+              {"kind":"CallExpr","inner":[{"kind":"ImplicitCastExpr","inner":[{"kind":"DeclRefExpr","referencedDecl":{"kind":"FunctionDecl","name":"normal_scanEnd"}}]}]},
+              {"kind":"BinaryOperator","inner":[{"kind":"DeclRefExpr","referencedDecl":{"kind":"VarDecl","name":"cb"}},{"kind":"ImplicitCastExpr","inner":[{"kind":"DeclRefExpr","referencedDecl":{"kind":"FunctionDecl","name":"handler"}}]}]}]}]},
+          {"kind":"VarDecl","name":"normal_table","loc":{"file":"/work/lib/tok.c","line":9},"inner":[
+            {"kind":"InitListExpr","inner":[{"kind":"ImplicitCastExpr","inner":[{"kind":"DeclRefExpr","referencedDecl":{"kind":"FunctionDecl","name":"normal_scanLt"}}]},{"kind":"ImplicitCastExpr","inner":[{"kind":"DeclRefExpr","referencedDecl":{"kind":"FunctionDecl","name":"registered"}}]}]}]},
+          {"kind":"VarDecl","name":"plain_int","inner":[{"kind":"IntegerLiteral"}]}
+        ]}"#;
+        let ast = parse_ast_full(ast);
+        assert_eq!(ast.functions.len(), 1);
+        assert_eq!(ast.functions[0].calls, vec!["normal_scanEnd"]);
+        assert_eq!(ast.functions[0].refs, vec!["handler"], "the callee is not a reference");
+        assert_eq!(ast.tables, vec![ClangTable { name: "normal_table".into(), file: "/work/lib/tok.c".into(), functions: vec!["normal_scanLt".into(), "registered".into()] }]);
+
+        let root = std::env::temp_dir().join(format!("ngnomes-clang-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::write(root.join("lib/tok_impl.c"), "
+static int PREFIX(scanLt)(int n) {
+  return n;
+}
+").unwrap();
+        let mut facts = Facts::default();
+        let id = uuid::Uuid::new_v4();
+        facts.functions.push(FunctionRecord { id, file: PathBuf::from("lib/tok_impl.c"), name: "scanLt".into(), signature: "static int PREFIX(scanLt)(int n)".into(), params: vec![], return_type: "int".into(), line_start: 2, line_end: 4, body_hash: "x".into(), is_static: true, calls: vec!["scanEnd".into()], entry: None, reachable: false, call_depth: None, compiled: None, touches: vec![] });
+        let stats = merge(&mut facts, &ast.functions, &ast.tables, "/work", &root);
+        assert_eq!(stats.functions_added, 0, "matched by line, not duplicated");
+        assert_eq!(facts.functions.len(), 1);
+        assert_eq!(facts.name_aliases.get("normal_scanLt"), Some(&id));
+        assert_eq!(facts.functions[0].calls, vec!["scanEnd", "normal_scanEnd"]);
+        assert_eq!(facts.refs.get(&id).cloned().unwrap_or_default(), vec!["handler"]);
+        assert_eq!(facts.tables.get(&(PathBuf::from("lib/tok.c"), "normal_table".into())).cloned().unwrap_or_default(), vec!["normal_scanLt", "registered"]);
         std::fs::remove_dir_all(&root).ok();
     }
 

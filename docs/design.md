@@ -69,9 +69,14 @@ on this and the ones that failed here found nothing.
 - **The environment is cached as an image**, not only the steps. Snapshot
   images are 700 MB to 1 GB each, which is cheap next to re-running the
   agent and installing dependencies on every scan.
-- **Subset builds for large and targeted scans.** Validating a full build
-  of a kernel-sized tree is not practical, and a targeted scan only needs
-  the targeted subsystem to compile. The profile records what was proven.
+- **Subset builds for large projects only.** Validating a full build of a
+  kernel-sized tree is not practical. A targeted scan of a small project
+  still builds everything: a subset build leaves the test suite out, and
+  Layer 5's regression criterion then has nothing to compare against.
+  The profile records what was proven.
+- **clang is a harness need, not a project dependency.** The build layer
+  installs it by code rather than asking the agent, so the facts pass can
+  rely on it in every snapshot.
 - **The test baseline is recorded, not required to be green.** Layer 5
   compares against it.
 
@@ -126,6 +131,14 @@ recovery can swallow half a file after one macro-typed K&R definition, and
 a function that was never parsed is never hunted. The fallback scanner and
 the clang pass exist because of this. Clang adds call edges hidden behind
 macros and wrappers even where tree-sitter already had every definition.
+libexpat showed two more gaps: its tokenizer is one source file included
+three times under a name macro, which tree-sitter recorded as twenty-eight
+functions all named `PREFIX`, and it is dispatched through tables of
+function pointers that no by-name call resolution reaches. The historically
+most bug-dense part of the library was unreachable and unannotated. Name
+macros are now seen through, and address-taken functions get indirect
+edges, because a graph that misses function-pointer dispatch misses the
+code that parsers route every byte through.
 
 ## Layer 3 · Discovery
 
@@ -355,11 +368,10 @@ agent took.
   The file store serves one operator.
 - **CodeQL and Semgrep** adapters in the analysis crate. The static
   signals and the verifier cover the need today.
-- **Subset builds and the test baseline.** A targeted scan that validated
-  a subset build records a test baseline in which the suite fails on
-  unbuilt targets, which makes Layer 5's regression comparison vacuous.
-  The patch container should build the full tree, or at least the test
-  targets, before validating.
+- **Subset builds and the test baseline.** A large project that validated
+  a subset build has no test baseline, which leaves Layer 5 without its
+  regression comparison. The patch container should build the test
+  targets before validating.
 - **Minimum viable build reduction.** Reducing a build to the exact
   dependency subtree of one reproducer needs Layer 2's graph and a
   concrete candidate. Layer 1 contributes the subset template, the

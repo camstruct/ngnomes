@@ -80,6 +80,53 @@ pub fn declarator_name<'a>(node: Node<'a>, src: &'a [u8]) -> Option<String> {
     }
 }
 
+/// `NAME` spelled as a macro: upper-case letters, digits and underscores.
+pub fn is_macro_like(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') && s.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+/// The name a macro wraps in a call-shaped node: `PREFIX(scanComment)` →
+/// `scanComment`. Projects that stamp one source out several times
+/// (expat's `xmltok_impl.c`) declare and call functions this way, so the
+/// grammar sees a call to `PREFIX` where the code means the inner name.
+/// `node` is a `function_declarator` or `call_expression` whose callee is
+/// the macro and whose only argument is a bare identifier.
+pub fn macro_wrapped_name<'a>(node: Node<'a>, src: &'a [u8]) -> Option<String> {
+    let (head, args) = match node.kind() {
+        "function_declarator" => (node.child_by_field_name("declarator")?, node.child_by_field_name("parameters")?),
+        "call_expression" => (node.child_by_field_name("function")?, node.child_by_field_name("arguments")?),
+        _ => return None,
+    };
+    if head.kind() != "identifier" || !is_macro_like(text(head, src)) {
+        return None;
+    }
+    let mut c = args.walk();
+    let kids: Vec<Node<'a>> = args.named_children(&mut c).collect();
+    if kids.len() != 1 {
+        return None;
+    }
+    let inner = kids[0];
+    let name = match inner.kind() {
+        "identifier" | "type_identifier" => text(inner, src),
+        "parameter_declaration" if inner.child_by_field_name("declarator").is_none() => inner.child_by_field_name("type").map(|t| text(t, src))?,
+        _ => return None,
+    };
+    let ok = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !is_macro_like(name);
+    ok.then(|| name.to_string())
+}
+
+/// The name a function declarator declares, seeing through a macro
+/// wrapper around the name.
+pub fn declared_name<'a>(fd: Node<'a>, src: &'a [u8]) -> Option<String> {
+    let inner = fd.child_by_field_name("declarator")?;
+    if inner.kind() == "function_declarator" {
+        if let Some(n) = macro_wrapped_name(inner, src) {
+            return Some(n);
+        }
+    }
+    declarator_name(inner, src)
+}
+
 /// The innermost `function_declarator` in a declarator chain, if any.
 pub fn function_declarator<'a>(node: Node<'a>) -> Option<Node<'a>> {
     let mut found = None;

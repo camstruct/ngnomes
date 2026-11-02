@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use tree_sitter::Node;
 use uuid::Uuid;
 
-use crate::parse::{base_type, declarator_name, function_declarator, lang_for, lines, parse, text, walk, Lang};
+use crate::parse::{base_type, declarator_name, declared_name, function_declarator, is_macro_like, lang_for, lines, macro_wrapped_name, parse, text, walk, Lang};
 use crate::Facts;
 
 /// Function prototypes seen per file (for public-API detection).
@@ -124,7 +124,7 @@ fn extract_file(rel: &Path, lang: Lang, src: &[u8], root: Node, facts: &mut Fact
     walk(root, &mut |n| {
         match n.kind() {
             "function_definition" => {
-                if let Some(f) = function_record(rel, lang, src, n) {
+                if let Some(f) = function_record(rel, lang, src, n, &mut facts.refs) {
                     facts.functions.push(f);
                 }
                 false
@@ -135,9 +135,20 @@ fn extract_file(rel: &Path, lang: Lang, src: &[u8], root: Node, facts: &mut Fact
                 for c in n.named_children(&mut cur) {
                     if c.kind().ends_with("declarator") {
                         if let Some(fd) = function_declarator(c) {
-                            if let Some(name) = fd.child_by_field_name("declarator").and_then(|d| declarator_name(d, src)) {
+                            if let Some(name) = declared_name(fd, src) {
                                 if is_header {
                                     decls.by_file.entry(rel.to_path_buf()).or_default().insert(name);
+                                }
+                            }
+                        }
+                    }
+                    // File-scope initializers: `static const struct enc big2 = { f, g }`.
+                    if c.kind() == "init_declarator" {
+                        if let (Some(d), Some(v)) = (c.child_by_field_name("declarator"), c.child_by_field_name("value")) {
+                            if let Some(name) = declarator_name(d, src) {
+                                let idents = identifiers_in(v, src);
+                                if !idents.is_empty() {
+                                    facts.tables.insert((rel.to_path_buf(), name), idents);
                                 }
                             }
                         }
@@ -225,11 +236,11 @@ fn type_record(rel: &Path, src: &[u8], n: Node) -> Option<TypeRecord> {
     Some(TypeRecord { id: Uuid::new_v4(), file: rel.to_path_buf(), name, kind, fields, line_start: ls, line_end: le })
 }
 
-fn function_record(rel: &Path, _lang: Lang, src: &[u8], n: Node) -> Option<FunctionRecord> {
+fn function_record(rel: &Path, _lang: Lang, src: &[u8], n: Node, refs_out: &mut HashMap<Uuid, Vec<String>>) -> Option<FunctionRecord> {
     let body = n.child_by_field_name("body")?;
     let declarator = n.child_by_field_name("declarator")?;
     let fd = function_declarator(declarator)?;
-    let name = fd.child_by_field_name("declarator").and_then(|d| declarator_name(d, src))?;
+    let name = declared_name(fd, src)?;
     let return_type = n.child_by_field_name("type").map(|t| text(t, src).to_string()).unwrap_or_default();
     let signature = text(n, src)[..body.start_byte().saturating_sub(n.start_byte())].split_whitespace().collect::<Vec<_>>().join(" ");
     let is_static = {
@@ -287,12 +298,20 @@ fn function_record(rel: &Path, _lang: Lang, src: &[u8], n: Node) -> Option<Funct
     };
     let type_of = |ident: &str| -> Option<String> { env.get(ident).cloned().filter(|t| !t.is_empty()) };
 
+    let mut refs: Vec<String> = Vec::new();
+    let mut seen_refs: HashSet<String> = HashSet::new();
     walk(body, &mut |x| {
         match x.kind() {
             "call_expression" => {
+                // `MACRO(name)(args)`: the inner call-shaped node wraps the
+                // name; the outer one is the call.
+                if is_name_wrapper(x) {
+                    return true;
+                }
                 let Some(fun) = x.child_by_field_name("function") else { return true };
                 let callee = match fun.kind() {
                     "identifier" => text(fun, src).to_string(),
+                    "call_expression" => macro_wrapped_name(fun, src).unwrap_or_default(),
                     "field_expression" => fun.child_by_field_name("field").map(|f| text(f, src).to_string()).unwrap_or_default(),
                     "qualified_identifier" | "scoped_identifier" => text(fun, src).rsplit("::").next().unwrap_or("").to_string(),
                     "template_function" => fun.child_by_field_name("name").map(|f| text(f, src).to_string()).unwrap_or_default(),
@@ -342,6 +361,13 @@ fn function_record(rel: &Path, _lang: Lang, src: &[u8], n: Node) -> Option<Funct
                 }
                 true
             }
+            "identifier" => {
+                let s = text(x, src);
+                if !env.contains_key(s) && !is_macro_like(s) && !in_call_position(x) && seen_refs.insert(s.to_string()) {
+                    refs.push(s.to_string());
+                }
+                true
+            }
             "assignment_expression" | "init_declarator" => {
                 // `p = malloc(...)` / `struct foo *p = foo_new(...)`: Alloc on p's type.
                 let (lhs, rhs) = if x.kind() == "assignment_expression" {
@@ -370,8 +396,12 @@ fn function_record(rel: &Path, _lang: Lang, src: &[u8], n: Node) -> Option<Funct
     });
 
     let (ls, le) = lines(n);
+    let id = Uuid::new_v4();
+    if !refs.is_empty() {
+        refs_out.insert(id, refs);
+    }
     Some(FunctionRecord {
-        id: Uuid::new_v4(),
+        id,
         file: rel.to_path_buf(),
         name,
         signature,
@@ -388,6 +418,39 @@ fn function_record(rel: &Path, _lang: Lang, src: &[u8], n: Node) -> Option<Funct
         compiled: None,
         touches,
     })
+}
+
+/// A call-shaped node that only wraps a name: the `function` of an
+/// enclosing call (`PREFIX(f)(args)`).
+fn is_name_wrapper(x: Node) -> bool {
+    x.parent().map(|p| p.kind() == "call_expression" && p.child_by_field_name("function").map(|f| f.id() == x.id()).unwrap_or(false)).unwrap_or(false)
+}
+
+/// An identifier that names what is being called, or the name inside a
+/// macro wrapper (`PREFIX(f)`), rather than a value being referenced.
+fn in_call_position(id: Node) -> bool {
+    let Some(p) = id.parent() else { return false };
+    if p.kind() == "call_expression" {
+        return p.child_by_field_name("function").map(|f| f.id() == id.id()).unwrap_or(false);
+    }
+    p.kind() == "argument_list" && p.parent().map(is_name_wrapper).unwrap_or(false)
+}
+
+/// Identifiers referenced in an initializer, deduplicated, macro-like
+/// names and callees excluded.
+fn identifiers_in<'a>(v: Node<'a>, src: &'a [u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    walk(v, &mut |x| {
+        if x.kind() == "identifier" {
+            let s = text(x, src);
+            if !is_macro_like(s) && !in_call_position(x) && seen.insert(s.to_string()) {
+                out.push(s.to_string());
+            }
+        }
+        true
+    });
+    out
 }
 
 /// Projects hide `static` behind macros (`local` in zlib, `LOCAL`,

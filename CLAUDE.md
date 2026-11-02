@@ -49,7 +49,9 @@ If a request would cross these lines, stop and raise it rather than implementing
   `LayerContext` (emits events: `emit`/`progress`/`note`/`finding`,
   `tagged(agent, cluster)`, `agent_observer()`; `complete_tier` stores the
   full prompt/response as redacted gzip artifacts and emits `ModelCall`),
-  `AgentPool` (bounded fan-out, `with_progress`), `InventoryLayer`,
+  `AgentPool` (bounded fan-out, `with_progress`), `InventoryLayer` (targeted
+  scans: sources from the subtrees, build files and evidence from the whole
+  tree),
   `Orchestrator` (gate → layers in order → `ScanRun` audit record;
   `with_event_sink` for the live feed; `StoreSink` always on;
   `TracingProvider`/`TracingSandbox` record every command), `LedgeredLlm`
@@ -67,16 +69,23 @@ If a request would cross these lines, stop and raise it rather than implementing
   `detect` (heuristics = prompt hint + model-free fallback), `proposal`
   (structured profile the model submits), `tools` (list_dir/read_file/grep
   confined to root; run/validate_build in the sandbox; submit_build requires a
-  prior identical VALIDATED), `agent::BuildAgent`, `layer::BuildLayer`
-  (cache → sandbox → agent → snapshot → store).
+  prior identical VALIDATED), `agent::BuildAgent` (subset builds only above
+  the size threshold; small targeted projects build in full so the tests
+  exist), `layer::BuildLayer` (cache → sandbox → agent → clang installed by
+  code when `context.clang` → test baseline, none if the runner found no
+  tests → snapshot → store).
 - `crates/ngnomes-analysis` — Layer 2 facts, no model: `clang` (AST-dump
   parser, compile-database → syntax-only commands, merge into tree-sitter
   facts; `extract_raw` → merge → `finalize`), `parse` (tree-sitter C/C++),
-  `extract` (functions, types, calls, touches), `fallback` (macro-tolerant
-  scanner for K&R definitions and `OF(())` prototypes — tree-sitter gives up on
-  zlib's inflate.c), `entry` (entry points), `graph` (resolution, reachability),
-  `objects` (SharedObject aggregation). Debug a file with
-  `cargo run -p ngnomes-analysis --example parse_report -- FILE`.
+  `extract` (functions, types, calls, touches; sees through name macros like
+  expat's `PREFIX(scanLt)`; records references outside call position and
+  file-scope pointer tables), `fallback` (macro-tolerant scanner for K&R
+  definitions and `OF(())` prototypes — tree-sitter gives up on zlib's
+  inflate.c), `entry` (entry points), `graph` (resolution incl. clang name
+  aliases, indirect edges for address-taken functions through tables,
+  reachability), `objects` (SharedObject aggregation). Debug a file with
+  `cargo run -p ngnomes-analysis --example parse_report -- FILE`, a tree with
+  `cargo run -p ngnomes-analysis --example facts_report -- DIR [FILE]`.
 - `crates/ngnomes-context` — Layer 2 passes on `LayerContext`: `facts`,
   `briefing` (cheap tier, cached by file hash, discrepancies), `subsystems`
   (strong), `units` (main, reachable-first, cached by body hash), `objects`

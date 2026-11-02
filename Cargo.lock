@@ -965,6 +965,7 @@ name = "ngnomes-analysis"
 version = "0.1.0"
 dependencies = [
  "ngnomes-core",
+ "ngnomes-orchestrator",
  "serde",
  "serde_json",
  "sha2",

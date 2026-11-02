@@ -43,6 +43,17 @@ pub struct Facts {
     pub recovered_functions: usize,
     /// Function prototypes seen per header (public-API detection).
     pub declarations: extract::Declarations,
+    /// Identifiers each function references outside a call position (its
+    /// own parameters, locals and macro-like names excluded): candidates
+    /// for address-taken functions and function-pointer tables.
+    pub refs: std::collections::HashMap<uuid::Uuid, Vec<String>>,
+    /// File-scope initializers, `(file, variable)` → identifiers in the
+    /// value: the dispatch tables address-taken functions live in.
+    pub tables: std::collections::HashMap<(PathBuf, String), Vec<String>>,
+    /// Other names a definition is known by: what clang calls a function
+    /// stamped out under a name macro (`normal_scanLt` → the record for
+    /// `PREFIX(scanLt)`).
+    pub name_aliases: std::collections::HashMap<String, uuid::Uuid>,
 }
 
 impl Facts {

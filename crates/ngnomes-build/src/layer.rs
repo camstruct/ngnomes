@@ -69,8 +69,46 @@ async fn test_baseline(sandbox: &dyn Sandbox, profile: &BuildProfile, timeout_se
             break;
         }
     }
+    if failing.is_some() && found_no_tests(&tail) {
+        // The runner ran but had nothing to run (ctest exit 8 after a build
+        // that left the tests out): no baseline, rather than a red one that
+        // a patched tree would trivially match.
+        return Ok(None);
+    }
     let tail = ngnomes_agent::truncate(&tail, 8_000);
     Ok(Some(TestBaseline { commands: profile.test.clone(), passed: failing.is_none(), failing_exit_code: failing, output_tail: tail, duration_ms }))
+}
+
+/// The test runner reported an empty suite.
+fn found_no_tests(output: &str) -> bool {
+    output.contains("No tests were found") || output.contains("no tests to run") || output.contains("No tests found")
+}
+
+/// Install clang into the build container when Layer 2's clang pass is
+/// enabled, so the snapshot can run it with the network off. Done by code,
+/// not the agent: it is a harness need, not a project dependency.
+async fn ensure_clang(sandbox: &dyn Sandbox, profile: &mut BuildProfile) -> bool {
+    let opts = ExecOptions::timeout(600);
+    if sandbox.exec("command -v clang >/dev/null 2>&1", &opts).await.map(|o| o.success()).unwrap_or(false) {
+        return true;
+    }
+    let install = "(command -v apt-get >/dev/null 2>&1 && apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends clang) \
+                   || (command -v apk >/dev/null 2>&1 && apk add --no-cache clang) \
+                   || (command -v dnf >/dev/null 2>&1 && dnf install -y clang)";
+    match sandbox.exec(install, &opts).await {
+        Ok(o) if o.success() => {
+            profile.notes.push_str("\nclang installed into the image for the facts pass");
+            true
+        }
+        Ok(o) => {
+            profile.notes.push_str(&format!("\nclang could not be installed for the facts pass (exit {:?})", o.exit_code));
+            false
+        }
+        Err(e) => {
+            profile.notes.push_str(&format!("\nclang could not be installed for the facts pass: {e}"));
+            false
+        }
+    }
 }
 
 /// Start a container from the profile's snapshot image, read its compile
@@ -178,10 +216,22 @@ impl Layer for BuildLayer {
         };
         result.profile.env_fingerprint = fingerprint;
 
+        // ---- clang for Layer 2 (into the snapshot, while the network is on)
+        let clang_ready = if ctx.config.context.clang && docker && sandbox.allows_system_changes() {
+            ctx.note("installing clang into the build image for the facts pass");
+            ensure_clang(sandbox.as_ref(), &mut result.profile).await
+        } else {
+            false
+        };
+
         // ---- test baseline (informational: a red suite before any patch is
         // something Layer 5 must know, not a reason to fail the build)
         match test_baseline(sandbox.as_ref(), &result.profile, ctx.config.build.test_timeout_secs).await {
-            Ok(b) => result.profile.test_baseline = b,
+            Ok(Some(b)) => result.profile.test_baseline = Some(b),
+            Ok(None) if !result.profile.test.is_empty() => {
+                result.profile.notes.push_str("\nthe test command found no tests to run (the validated build left the suite out); no baseline recorded");
+            }
+            Ok(None) => {}
             Err(e) => result.profile.notes.push_str(&format!("\ntest baseline could not run: {e}")),
         }
 
@@ -226,7 +276,11 @@ impl Layer for BuildLayer {
         match &result.profile.test_baseline {
             Some(b) if b.passed => summary.push_str(", tests: pass"),
             Some(b) => summary.push_str(&format!(", tests: FAIL (exit {})", b.failing_exit_code.unwrap_or(-1))),
+            None if !result.profile.test.is_empty() => summary.push_str(", tests: none found"),
             None => {}
+        }
+        if clang_ready {
+            summary.push_str(", clang ready");
         }
         if let Some(img) = &result.profile.image {
             summary.push_str(&format!(", image {img}"));
@@ -280,7 +334,46 @@ mod tests {
     }
 
     fn ctx(root: &Path, store: Arc<MemoryStore>, sandboxes: Arc<dyn ngnomes_sandbox::SandboxProvider>, llm: Arc<dyn ngnomes_llm::LlmProvider>) -> LayerContext {
-        LayerContext::new(Uuid::new_v4(), scope(root), Arc::new(Config::default()), store, llm, sandboxes)
+        let mut cfg = Config::default();
+        cfg.context.clang = false;
+        LayerContext::new(Uuid::new_v4(), scope(root), Arc::new(cfg), store, llm, sandboxes)
+    }
+
+    #[tokio::test]
+    async fn installs_clang_for_the_facts_pass_when_enabled() {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.with_file(".ngnomes/build/compile_commands.json", br#"[{"directory":"/work","file":"src/a.c"}]"#.to_vec());
+        sb.on("command -v clang", 1, "");
+        let provider = Arc::new(ScriptedProvider::new(sb.clone()));
+        let c = LayerContext::new(Uuid::new_v4(), scope(&root), Arc::new(Config::default()), store.clone(), submitting_llm(), provider);
+        with_inventory(&store, &c);
+        let r = BuildLayer::new().run(&c).await.unwrap();
+        assert!(r.summary.contains(", clang ready"), "{}", r.summary);
+        let cmds = sb.commands();
+        assert!(cmds.iter().any(|c| c.contains("apt-get install -y -qq --no-install-recommends clang")), "{cmds:?}");
+        let profile = store.build_profiles().unwrap().pop().unwrap();
+        assert!(profile.notes.contains("clang installed into the image"), "{}", profile.notes);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn an_empty_suite_records_no_baseline() {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.with_file(".ngnomes/build/compile_commands.json", br#"[{"directory":"/work","file":"src/a.c"}]"#.to_vec());
+        sb.on("make check", 8, "No tests were found!!!");
+        let provider = Arc::new(ScriptedProvider::new(sb.clone()));
+        let c = ctx(&root, store.clone(), provider, submitting_llm());
+        with_inventory(&store, &c);
+        let r = BuildLayer::new().run(&c).await.unwrap();
+        assert!(r.summary.contains(", tests: none found"), "{}", r.summary);
+        let profile = store.build_profiles().unwrap().pop().unwrap();
+        assert!(profile.test_baseline.is_none());
+        assert!(profile.notes.contains("found no tests to run"), "{}", profile.notes);
+        fs::remove_dir_all(&root).ok();
     }
 
     fn with_inventory(store: &MemoryStore, c: &LayerContext) {

@@ -346,6 +346,10 @@ pub struct CallEdge {
     pub to: Option<Uuid>,
     pub callee: String,
     pub sites: u32,
+    /// The callee's address is taken (directly or through a file-scope
+    /// table of function pointers) rather than called by name.
+    #[serde(default)]
+    pub indirect: bool,
 }
 
 /// Summary of how one function touches a shared object.

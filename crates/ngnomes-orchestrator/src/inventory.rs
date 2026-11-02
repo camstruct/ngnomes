@@ -4,9 +4,12 @@
 //! scope: C/C++ sources and headers plus the build-system files Layer 1 will
 //! study. Hidden entries (including the `.ngnomes` data directory and `.git`)
 //! and anything matched by the project's `.gitignore` files are skipped, so a
-//! previous build tree or vendored dependency does not pollute the scope. For
-//! a targeted scan only the selected subtrees are walked, and every selected
-//! path must exist inside the project root.
+//! previous build tree or vendored dependency does not pollute the scope. A
+//! targeted scan takes its sources from the selected subtrees only, but its
+//! build files and evidence from the whole tree: the project builds the same
+//! way whatever part of it is scanned, so the build profile (and its cache
+//! key) is shared with a full scan. Every selected path must exist inside
+//! the project root.
 
 use std::path::{Path, PathBuf};
 
@@ -115,10 +118,11 @@ fn is_build_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The directories to walk for a scope, as absolute paths.
-fn walk_roots(scope: &ScanScope) -> Result<Vec<PathBuf>> {
+/// The subtrees whose sources are in scope, as absolute paths; `None` for
+/// the whole tree.
+fn source_roots(scope: &ScanScope) -> Result<Option<Vec<PathBuf>>> {
     match &scope.kind {
-        ScanKind::Full => Ok(vec![scope.root.clone()]),
+        ScanKind::Full => Ok(None),
         ScanKind::Targeted { paths, .. } => {
             let root = scope.root.canonicalize().map_err(|e| {
                 Error::Other(format!("project root {}: {e}", scope.root.display()))
@@ -137,7 +141,7 @@ fn walk_roots(scope: &ScanScope) -> Result<Vec<PathBuf>> {
                 }
                 out.push(abs);
             }
-            Ok(out)
+            Ok(Some(out))
         }
     }
 }
@@ -149,11 +153,12 @@ pub fn resolve(scope: &ScanScope) -> Result<SourceInventory> {
         .canonicalize()
         .map_err(|e| Error::Other(format!("project root {}: {e}", scope.root.display())))?;
     let mut inv = SourceInventory::default();
-    for walk_root in walk_roots(scope)? {
+    let source_roots = source_roots(scope)?;
+    {
+        let walk_root = &root;
         // Hidden entries and .gitignore rules apply even outside a git
-        // checkout (require_git(false)); .gitignore files above `walk_root`
-        // but inside `root` are honored for targeted scans.
-        let mut builder = WalkBuilder::new(&walk_root);
+        // checkout (require_git(false)).
+        let mut builder = WalkBuilder::new(walk_root);
         builder
             .follow_links(false)
             // Hidden entries are filtered below so CI directories can be allowlisted.
@@ -175,8 +180,10 @@ pub fn resolve(scope: &ScanScope) -> Result<SourceInventory> {
             let path = entry.path();
             let rel = path.strip_prefix(&root).unwrap_or(path).to_path_buf();
             if is_source(path) {
-                inv.total_bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
-                inv.sources.push(rel);
+                if source_roots.as_ref().map(|roots| roots.iter().any(|r| path.starts_with(r))).unwrap_or(true) {
+                    inv.total_bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    inv.sources.push(rel);
+                }
             } else if is_build_file(path) {
                 inv.build_files.push(rel);
             } else if is_evidence(&rel) {
@@ -293,12 +300,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn targeted_scan_walks_only_selected_subtrees() {
+    fn targeted_scan_takes_sources_from_the_subtree_and_build_evidence_from_the_tree() {
         let root = fixture_project();
         let kind = ScanKind::Targeted { paths: vec![PathBuf::from("src/net")], subsystem: None };
         let inv = resolve(&scope(&root, kind)).unwrap();
         assert_eq!(inv.sources, vec![PathBuf::from("src/net/tcp.cpp")]);
-        assert_eq!(inv.build_files, vec![PathBuf::from("src/net/Makefile")]);
+        assert_eq!(inv.build_files, vec![PathBuf::from("CMakeLists.txt"), PathBuf::from("src/net/Makefile")]);
+        assert_eq!(inv.evidence.len(), 4);
         fs::remove_dir_all(&root).ok();
     }
 

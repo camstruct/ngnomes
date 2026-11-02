@@ -70,9 +70,8 @@ layer at a time.
 2. **build** learns the project's build from that evidence, proves it by
    building in a container, snapshots the container to an image, and
    caches the profile by project key. Later scans of an unchanged build
-   reuse both and run nothing. Large projects and targeted scans are
-   validated with a subset build. The test suite runs once to record a
-   baseline.
+   reuse both and run nothing. Large projects are validated with a
+   subset build. The test suite runs once to record a baseline.
 3. **context** parses every file into functions, types, a call graph,
    entry points, reachability and per-type field touches, then asks the
    model for a briefing per file, the list of subsystems, an annotation

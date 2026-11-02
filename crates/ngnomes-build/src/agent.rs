@@ -233,7 +233,8 @@ fn task_prompt(
     p.push_str(&format!("Use this out-of-tree build directory: {}\n", cfg.build_dir.display()));
     p.push_str(&format!("Budgets: {} validation attempts, {} seconds per step.\n", cfg.max_attempts, cfg.step_timeout_secs));
 
-    if inventory.sources.len() > cfg.subset_threshold_files {
+    let large = inventory.sources.len() > cfg.subset_threshold_files;
+    if large {
         p.push_str(&format!(
             "\nThis is a LARGE project ({} files > {} threshold): validate a SUBSET build (build_subset + validate_target), not the full build.\n",
             inventory.sources.len(),
@@ -243,9 +244,14 @@ fn task_prompt(
     if let ScanKind::Targeted { paths, subsystem } = scan_kind {
         let ps: Vec<_> = paths.iter().map(|x| x.display().to_string()).collect();
         p.push_str(&format!(
-            "\nOperator's area of interest (targeted scan): {}{}. Prefer a validate_target inside it.\n",
+            "\nOperator's area of interest (targeted scan): {}{}. {}\n",
             ps.join(", "),
-            subsystem.as_ref().map(|s| format!(" (subsystem: {s})")).unwrap_or_default()
+            subsystem.as_ref().map(|s| format!(" (subsystem: {s})")).unwrap_or_default(),
+            if large {
+                "Prefer a validate_target inside it."
+            } else {
+                "The project is small, so validate the FULL build (no validate_target) with its tests enabled: later stages need the test suite built, not just this area."
+            }
         ));
     }
     if let Some(prev) = previous {
