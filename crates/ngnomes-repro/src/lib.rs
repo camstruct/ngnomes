@@ -216,7 +216,13 @@ impl Layer for ReproductionLayer {
                     if ctx.past(0.95) {
                         return Ok(None);
                     }
-                    agent::reproduce(&ctx, &graph, &sources, &inv, &cl, &rep, &img, v, cov).await.map(|r| Some((cl, rep, r)))
+                    let res = agent::reproduce(&ctx, &graph, &sources, &inv, &cl, &rep, &img, v, cov).await?;
+                    // Stored as soon as the cluster is decided, so a cancelled
+                    // layer keeps every finished cluster and `watch` sees it.
+                    let repro = &res.reproducer;
+                    ctx.finding("reproducer", repro.id, format!("{}: {}{}", rep.title, if repro.reproduced() { "reproduced" } else if repro.non_viable { "non-viable" } else { "not reproduced" }, repro.signature.as_ref().map(|s| format!(" ({} {})", s.tool, s.kind)).unwrap_or_default()));
+                    ctx.store.put_reproducer(ctx.scan, repro.clone())?;
+                    Ok(Some((cl, rep, res)))
                 }
             })
             .await;
@@ -249,8 +255,6 @@ impl Layer for ReproductionLayer {
             } else {
                 not_reproduced += 1;
             }
-            ctx.finding("reproducer", repro.id, format!("{}: {}{}", rep.title, if repro.reproduced() { "reproduced" } else if repro.non_viable { "non-viable" } else { "not reproduced" }, repro.signature.as_ref().map(|s| format!(" ({} {})", s.tool, s.kind)).unwrap_or_default()));
-            ctx.store.put_reproducer(ctx.scan, repro)?;
             // Unexpected signals → new candidates with their own reproducer record.
             for (run, obs) in res.unexpected {
                 let Some(sig) = &obs.signature else { continue };
