@@ -481,8 +481,8 @@ mod tests {
         assert_eq!(run.stages[0].tokens.calls, 3, "refused probes are not model calls");
         assert!(t0.elapsed() >= Duration::from_secs(2), "held twice for the probe interval");
         let notes: Vec<String> = store.events(run.id).unwrap().into_iter().filter_map(|e| match e.event { ngnomes_core::events::Event::Note { text } => Some(text), _ => None }).collect();
-        assert_eq!(notes.iter().filter(|n| n.starts_with("usage limit reached")).count(), 2, "{notes:?}");
-        assert!(notes.iter().any(|n| n.starts_with("usage limit lifted")), "{notes:?}");
+        assert_eq!(notes.iter().filter(|n| n.starts_with("usage limit reached")).count(), 1, "one announcement per streak: {notes:?}");
+        assert_eq!(notes.iter().filter(|n| n.starts_with("usage limit lifted")).count(), 1, "{notes:?}");
 
         // Holding past the maximum wait fails the call like any provider error.
         let llm = Arc::new(Limited { remaining: AtomicUsize::new(100), calls: AtomicUsize::new(0) });

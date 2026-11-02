@@ -127,6 +127,9 @@ pub struct Control {
     held_until: Mutex<Option<std::time::Instant>>,
     /// Milliseconds spent holding, which layer budgets do not count.
     held_ms: AtomicU64,
+    /// Consecutive holds without a successful call in between, for the
+    /// announcement cadence.
+    hold_streak: AtomicU64,
     skips: Mutex<std::collections::HashSet<Uuid>>,
     notes: Mutex<Vec<Note>>,
     delivered: Mutex<std::collections::HashSet<(u64, Uuid)>>,
@@ -168,18 +171,24 @@ impl Control {
         self.paused.load(Ordering::SeqCst)
     }
     /// Hold every model call for `dur` (a provider usage limit). Returns
-    /// whether this started a hold rather than joining one in progress,
-    /// so only the first caller announces it.
-    pub fn hold(&self, dur: std::time::Duration) -> bool {
+    /// the number of this hold in the current streak (1 for a fresh one),
+    /// or 0 when joining a hold already in progress, so one caller
+    /// announces each hold and the announcements can thin out.
+    pub fn hold(&self, dur: std::time::Duration) -> u64 {
         let now = std::time::Instant::now();
         let mut held = self.held_until.lock().unwrap();
         let in_progress = held.map(|h| h > now).unwrap_or(false);
-        let until = now + dur;
-        if !in_progress {
-            *held = Some(until);
-            self.held_ms.fetch_add(dur.as_millis() as u64, Ordering::SeqCst);
+        if in_progress {
+            return 0;
         }
-        !in_progress
+        *held = Some(now + dur);
+        self.held_ms.fetch_add(dur.as_millis() as u64, Ordering::SeqCst);
+        self.hold_streak.fetch_add(1, Ordering::SeqCst) + 1
+    }
+    /// A call went through: the next hold starts a new streak. Returns
+    /// the length of the streak that ended.
+    pub fn hold_lifted(&self) -> u64 {
+        self.hold_streak.swap(0, Ordering::SeqCst)
     }
     pub fn held(&self) -> bool {
         self.held_until.lock().unwrap().map(|h| h > std::time::Instant::now()).unwrap_or(false)
@@ -389,14 +398,20 @@ impl LayerContext {
                     if max_wait > 0 && since.as_secs() >= max_wait {
                         return Err(Error::Provider(format!("usage limit still in force after {}s of holding: {msg}", since.as_secs())));
                     }
-                    if self.control.hold(probe) {
-                        self.note(format!("usage limit reached ({msg}); holding every model call, probing again in {}s", probe.as_secs()));
+                    // Announce the first hold of a streak, then one in six
+                    // (every half hour at the default interval).
+                    match self.control.hold(probe) {
+                        1 => self.note(format!("usage limit reached ({msg}); holding every model call, probing every {}s", probe.as_secs())),
+                        n if n > 1 && n % 6 == 1 => self.note(format!("still holding for the usage limit after {}s ({msg})", since.as_secs())),
+                        _ => {}
                     }
                     self.control.wait_if_paused().await;
                 }
                 Ok(resp) => {
                     if let Some(t) = first_hit {
-                        self.note(format!("usage limit lifted after {}s; model calls continue", t.elapsed().as_secs()));
+                        if self.control.hold_lifted() > 0 {
+                            self.note(format!("usage limit lifted after {}s; model calls continue", t.elapsed().as_secs()));
+                        }
                     }
                     return Ok(resp);
                 }
