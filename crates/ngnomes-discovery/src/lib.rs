@@ -102,6 +102,9 @@ impl Layer for DiscoveryLayer {
             gen.points.len()
         ));
         let mut model_off = gen.model_off;
+        if gen.resumed > 0 {
+            summary.push_str(&format!("; {} function(s) resumed from stored points", gen.resumed));
+        }
         if gen.skipped_for_time > 0 {
             summary.push_str(&format!("; {} function(s) skipped for time", gen.skipped_for_time));
         }
@@ -132,6 +135,9 @@ impl Layer for DiscoveryLayer {
                 }
             }
             summary.push_str(&format!("; verified {verified}: {confirmed} confirmed, {plausible} plausible, {rejected} rejected"));
+            if v.resumed > 0 {
+                summary.push_str(&format!(" ({} verdict(s) kept from an earlier run)", v.resumed));
+            }
             if v.skipped_for_time > 0 {
                 summary.push_str(&format!(" ({} skipped for time)", v.skipped_for_time));
             }

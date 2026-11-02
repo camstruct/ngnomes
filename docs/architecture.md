@@ -167,7 +167,12 @@ sequenceDiagram
   mid-scan leaves an accurate record.
 - **Resume.** `--resume <scan-id>` continues a scan from its data
   directory: layers that succeeded are skipped. `--only <layer>` re-runs
-  specific layers on the stored inputs.
+  specific layers on the stored inputs. Layers checkpoint inside
+  themselves as well: briefings and units are cached by content hash,
+  discovery stores each function's points as it finishes and its
+  verdicts every few verifications and hunts or verifies only what is
+  missing, and reproduction and patching skip clusters that already
+  have a record.
 
 ### Events and artifacts
 

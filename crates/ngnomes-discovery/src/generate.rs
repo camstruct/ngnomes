@@ -49,6 +49,9 @@ pub fn schedule(graph: &Graph, cfg: &DiscoveryConfig, in_scope: &BTreeSet<std::p
 
 pub struct Generated {
     pub points: Vec<VulnerabilityCandidate>,
+    /// Functions whose points were already in the store from an earlier,
+    /// interrupted run of this scan and were not hunted again.
+    pub resumed: usize,
     pub generalist_calls: u32,
     pub specialist_calls: u32,
     pub specialist_families: String,
@@ -111,6 +114,10 @@ fn function_prompt(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::
 /// layer budget, leaving the rest for verification and persistence.
 pub const GENERATION_DEADLINE: f64 = 0.6;
 
+/// Artifact kind marking a hunted function that produced no points; its
+/// `created_by` is `discovery/<function id>`.
+const HUNTED_EMPTY: &str = "hunted-empty";
+
 async fn hunt_one(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::Facts, sources: &SourceCache, id: Uuid, corpus: &Corpus) -> Result<FnResult> {
     if ctx.past(GENERATION_DEADLINE) {
         return Ok(FnResult::Skipped);
@@ -169,20 +176,42 @@ async fn hunt_one(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::F
             p.score *= 0.5;
         }
     }
+    // Checkpoint: a resumed run skips this function and keeps its points.
+    // A function without points leaves a marker so it is not hunted again.
+    for p in &points {
+        ctx.store.put_candidate(ctx.scan, p.clone())?;
+    }
+    if points.is_empty() {
+        ctx.store.put_artifact(ctx.scan, HUNTED_EMPTY, &format!("discovery/{}", f.id), f.id.to_string().as_bytes())?;
+    }
     Ok(FnResult::Points { points, generalist_calls, specialist_calls, families })
 }
 
 pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, plan: &Plan, corpus: &Arc<Corpus>) -> Result<Generated> {
     let facts = Arc::new(graph.as_facts());
+    // Points stored by an interrupted run of this scan: their functions
+    // are not hunted again (a fresh run needs `candidates.jsonl` removed).
+    let stored = ctx.store.candidates(ctx.scan)?;
+    let mut hunted: BTreeSet<Uuid> = stored.iter().filter_map(|p| p.function).collect();
+    for a in ctx.store.artifacts(ctx.scan)?.iter().filter(|a| a.kind == HUNTED_EMPTY) {
+        if let Some(id) = a.created_by.strip_prefix("discovery/").and_then(|s| s.parse::<Uuid>().ok()) {
+            hunted.insert(id);
+        }
+    }
+    let to_hunt: Vec<Uuid> = plan.functions.iter().copied().filter(|id| !hunted.contains(id)).collect();
+    let resumed = plan.functions.len() - to_hunt.len();
+    if resumed > 0 {
+        ctx.note(format!("resuming: {} function(s) already hunted ({} stored point(s)), {} to go", resumed, stored.len(), to_hunt.len()));
+    }
     let pool = AgentPool::new(ctx.config.pipeline.max_parallel_agents).with_progress(ctx.progress_fn("generation"));
     let (ctx2, graph2, sources2, corpus2, facts2) = (ctx.clone(), Arc::clone(graph), Arc::clone(sources), Arc::clone(corpus), Arc::clone(&facts));
     let results = pool
-        .run_all(plan.functions.clone(), move |id| {
+        .run_all(to_hunt, move |id| {
             let (ctx, graph, sources, corpus, facts) = (ctx2.clone(), Arc::clone(&graph2), Arc::clone(&sources2), Arc::clone(&corpus2), Arc::clone(&facts2));
             async move { hunt_one(&ctx, &graph, &facts, &sources, id, &corpus).await }
         })
         .await;
-    let mut out = Generated { points: vec![], generalist_calls: 0, specialist_calls: 0, specialist_families: String::new(), model_off: None, skipped_for_time: 0 };
+    let mut out = Generated { points: stored, resumed, generalist_calls: 0, specialist_calls: 0, specialist_families: String::new(), model_off: None, skipped_for_time: 0 };
     let mut fam_counts: BTreeMap<CweFamily, u32> = BTreeMap::new();
     for r in results {
         match r? {

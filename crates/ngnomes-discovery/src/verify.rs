@@ -174,16 +174,22 @@ impl Tool for SubmitVerdict {
 }
 
 pub struct VerifyOutcome {
+    /// Verdicts recorded by this run.
     pub verified: usize,
+    /// Verdicts already in the store from an interrupted run of this scan.
+    pub resumed: usize,
     pub model_off: Option<String>,
     /// Points not verified because the time budget ran low.
     pub skipped_for_time: usize,
 }
 
+/// Verdicts are written to the store every this many completions, so an
+/// interrupted run keeps most of its strong-tier work.
+const CHECKPOINT_EVERY: usize = 5;
+
 /// Verification stops starting new points past this fraction of the budget.
 pub const VERIFICATION_DEADLINE: f64 = 0.92;
 
-type IndexedRuns = Arc<Mutex<Vec<(usize, std::result::Result<ngnomes_agent::AgentRun, ngnomes_core::error::Error>)>>>;
 
 fn point_prompt(graph: &Graph, p: &VulnerabilityCandidate) -> String {
     let path = p.function.map(|id| graph.path_to_entry(id)).unwrap_or_default();
@@ -216,8 +222,10 @@ const PER_FUNCTION_FIRST: usize = 3;
 /// so a cap that cuts inside a score band keeps the entry-near points of
 /// risky subsystems rather than whichever file came first. No function
 /// takes more than a few slots until every function has had its turn.
+/// Points that already carry a verdict are not selected; the caller
+/// lowers the cap by their number.
 pub fn selection(points: &[VulnerabilityCandidate], min_score: f32, cap: usize) -> Vec<usize> {
-    let mut ranked: Vec<usize> = (0..points.len()).filter(|&i| points[i].score >= min_score).collect();
+    let mut ranked: Vec<usize> = (0..points.len()).filter(|&i| points[i].score >= min_score && points[i].verification.is_none()).collect();
     ranked.sort_by(|&a, &b| {
         points[b].priority.cmp(&points[a].priority).then_with(|| points[b].score.partial_cmp(&points[a].score).unwrap_or(std::cmp::Ordering::Equal))
     });
@@ -240,7 +248,11 @@ pub fn selection(points: &[VulnerabilityCandidate], min_score: f32, cap: usize) 
 
 pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, points: &mut [VulnerabilityCandidate]) -> Result<VerifyOutcome> {
     let cfg = &ctx.config.discovery;
-    let order = selection(points, cfg.min_score_to_verify, cfg.max_points_verified);
+    let resumed = points.iter().filter(|p| p.verification.is_some()).count();
+    let order = selection(points, cfg.min_score_to_verify, cfg.max_points_verified.saturating_sub(resumed));
+    if resumed > 0 {
+        ctx.note(format!("resuming: {} verdict(s) already stored, {} point(s) to verify", resumed, order.len()));
+    }
 
     let inventory = Arc::new(ctx.store.inventory(ctx.scan)?.unwrap_or_else(|| SourceInventory { sources: graph.functions.iter().map(|f| f.file.clone()).collect(), ..Default::default() }));
     let root = ctx.scope.root.clone();
@@ -260,19 +272,21 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
     let tools = Arc::new(tools);
     let max_steps = cfg.verifier_max_steps;
 
-    let mut out = VerifyOutcome { verified: 0, model_off: None, skipped_for_time: 0 };
+    let mut out = VerifyOutcome { verified: 0, resumed, model_off: None, skipped_for_time: 0 };
     let skipped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let skipped2 = Arc::clone(&skipped);
     let ctx_for_deadline = ctx.clone();
-    // Verify in parallel but write results back by index.
+    // Verify in parallel; verdicts land in a shared copy that is
+    // checkpointed to the store and copied back at the end.
     let pool = ngnomes_orchestrator::AgentPool::new(ctx.config.pipeline.max_parallel_agents).with_progress(ctx.progress_fn("verification"));
     let jobs: Vec<(usize, String, String)> = order.iter().map(|&i| (i, point_prompt(graph, &points[i]), format!("verify: {} / {}", points[i].function_name, points[i].family.as_str()))).collect();
     let (llm2, tools2) = (Arc::clone(&llm), Arc::clone(&tools));
-    let results: IndexedRuns = Arc::default();
-    let results2 = Arc::clone(&results);
+    let shared: Arc<Mutex<Checkpoint>> = Arc::new(Mutex::new(Checkpoint { points: points.to_vec(), verified: 0, model_off: None, error: None }));
+    let shared2 = Arc::clone(&shared);
+    let model = ctx.config.llm.model_for(Tier::Strong);
     let _ = pool
         .run_all(jobs, move |(i, prompt, label)| {
-            let (llm, tools, results, skipped, ctx) = (Arc::clone(&llm2), Arc::clone(&tools2), Arc::clone(&results2), Arc::clone(&skipped2), ctx_for_deadline.clone());
+            let (llm, tools, shared, skipped, ctx, model) = (Arc::clone(&llm2), Arc::clone(&tools2), Arc::clone(&shared2), Arc::clone(&skipped2), ctx_for_deadline.clone(), model.clone());
             async move {
                 if ctx.past(VERIFICATION_DEADLINE) {
                     skipped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -280,68 +294,91 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
                 }
                 let agent = AgentLoop::new(llm, (*tools).clone(), AgentConfig { max_steps, ..AgentConfig::default() }.nudged(2).labelled(label).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
                 let r = agent.run(VERIFIER_SYSTEM, &prompt).await;
-                results.lock().unwrap().push((i, r));
+                let mut cp = shared.lock().unwrap();
+                match r {
+                    Ok(run) => {
+                        apply(&mut cp.points[i], run, model);
+                        cp.verified += 1;
+                        if cp.verified % CHECKPOINT_EVERY == 0 {
+                            if let Err(e) = ctx.store.replace_candidates(ctx.scan, cp.points.clone()) {
+                                ctx.note(format!("verification checkpoint not written: {e}"));
+                            }
+                        }
+                    }
+                    Err(e) => match crate::model_gate(&e) {
+                        Some(m) => {
+                            if cp.model_off.is_none() {
+                                cp.model_off = Some(m);
+                            }
+                        }
+                        None => {
+                            if cp.error.is_none() {
+                                cp.error = Some(e);
+                            }
+                        }
+                    },
+                }
                 Ok::<(), ngnomes_core::error::Error>(())
             }
         })
         .await;
 
     out.skipped_for_time = skipped.load(std::sync::atomic::Ordering::SeqCst);
-    let results = std::mem::take(&mut *results.lock().unwrap());
-    for (i, r) in results {
-        let run = match r {
-            Ok(run) => run,
-            Err(e) => match crate::model_gate(&e) {
-                Some(m) => {
-                    if out.model_off.is_none() {
-                        out.model_off = Some(m);
-                    }
-                    continue;
-                }
-                None => return Err(e),
-            },
-        };
-        let p = &mut points[i];
-        let model = ctx.config.llm.model_for(Tier::Strong);
-        p.verification = Some(match run.outcome {
-            AgentOutcome::Finished(v) => {
-                let j: VerdictJson = serde_json::from_value(v).unwrap_or_default();
-                let verdict = match j.verdict.as_str() {
-                    "confirmed" => Verdict::Confirmed,
-                    "rejected" => Verdict::Rejected,
-                    _ => Verdict::Plausible,
-                };
-                if !j.corrected_description.trim().is_empty() {
-                    p.description = j.corrected_description.clone();
-                }
-                if !j.trigger_scaffold.trim().is_empty() {
-                    p.trigger_scaffold = j.trigger_scaffold.clone();
-                }
-                if !j.trigger_conditions.is_empty() {
-                    p.trigger_conditions = j.trigger_conditions.clone();
-                }
-                if !j.severity.trim().is_empty() {
-                    p.severity = severity(&j.severity);
-                }
-                Verification {
-                    verdict: Some(verdict),
-                    evidence: j.evidence,
-                    reachability_path: j.reachability_path,
-                    corrected: !j.corrected_description.trim().is_empty(),
-                    reasoning: j.reasoning,
-                    confidence: j.confidence.clamp(0.0, 1.0),
-                    attacker_reachable: j.attacker_reachable.unwrap_or(false),
-                    api_misuse_only: j.api_misuse_only.unwrap_or(false),
-                    model,
-                    agent_steps: run.steps,
-                }
-            }
-            AgentOutcome::Answered(text) => Verification { verdict: Some(Verdict::Plausible), reasoning: format!("verifier stopped without a verdict: {}", text.chars().take(500).collect::<String>()), confidence: 0.3, model, agent_steps: run.steps, ..Default::default() },
-            AgentOutcome::StepsExhausted => Verification { verdict: Some(Verdict::Plausible), reasoning: "verifier exhausted its step budget without a verdict".into(), confidence: 0.3, model, agent_steps: run.steps, ..Default::default() },
-        });
-        out.verified += 1;
+    let cp = std::mem::replace(&mut *shared.lock().unwrap(), Checkpoint { points: vec![], verified: 0, model_off: None, error: None });
+    points.clone_from_slice(&cp.points);
+    out.verified = cp.verified;
+    out.model_off = cp.model_off;
+    if let Some(e) = cp.error {
+        return Err(e);
     }
     Ok(out)
+}
+
+struct Checkpoint {
+    points: Vec<VulnerabilityCandidate>,
+    verified: usize,
+    model_off: Option<String>,
+    error: Option<ngnomes_core::error::Error>,
+}
+
+/// Record the verifier's outcome on the point.
+fn apply(p: &mut VulnerabilityCandidate, run: ngnomes_agent::AgentRun, model: String) {
+    p.verification = Some(match run.outcome {
+        AgentOutcome::Finished(v) => {
+            let j: VerdictJson = serde_json::from_value(v).unwrap_or_default();
+            let verdict = match j.verdict.as_str() {
+                "confirmed" => Verdict::Confirmed,
+                "rejected" => Verdict::Rejected,
+                _ => Verdict::Plausible,
+            };
+            if !j.corrected_description.trim().is_empty() {
+                p.description = j.corrected_description.clone();
+            }
+            if !j.trigger_scaffold.trim().is_empty() {
+                p.trigger_scaffold = j.trigger_scaffold.clone();
+            }
+            if !j.trigger_conditions.is_empty() {
+                p.trigger_conditions = j.trigger_conditions.clone();
+            }
+            if !j.severity.trim().is_empty() {
+                p.severity = severity(&j.severity);
+            }
+            Verification {
+                verdict: Some(verdict),
+                evidence: j.evidence,
+                reachability_path: j.reachability_path,
+                corrected: !j.corrected_description.trim().is_empty(),
+                reasoning: j.reasoning,
+                confidence: j.confidence.clamp(0.0, 1.0),
+                attacker_reachable: j.attacker_reachable.unwrap_or(false),
+                api_misuse_only: j.api_misuse_only.unwrap_or(false),
+                model,
+                agent_steps: run.steps,
+            }
+        }
+        AgentOutcome::Answered(text) => Verification { verdict: Some(Verdict::Plausible), reasoning: format!("verifier stopped without a verdict: {}", text.chars().take(500).collect::<String>()), confidence: 0.3, model, agent_steps: run.steps, ..Default::default() },
+        AgentOutcome::StepsExhausted => Verification { verdict: Some(Verdict::Plausible), reasoning: "verifier exhausted its step budget without a verdict".into(), confidence: 0.3, model, agent_steps: run.steps, ..Default::default() },
+    });
 }
 
 #[cfg(test)]

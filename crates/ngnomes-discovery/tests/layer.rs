@@ -260,6 +260,43 @@ async fn ensemble_runs_the_generalist_twice_and_unions() {
 }
 
 #[tokio::test]
+async fn an_interrupted_run_resumes_from_stored_points_and_verdicts() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.discovery.max_points_verified = 1;
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone());
+
+    // First run: every function hunted, one verdict recorded.
+    let report = DiscoveryLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("generalist: 4 call(s)"), "{}", report.summary);
+    assert!(report.summary.contains("verified 1:"), "{}", report.summary);
+    let generalist_calls = llm.count("specialist in") + 4;
+    let verifier_calls = llm.count("VERIFIER");
+    assert!(verifier_calls >= 2);
+
+    // Second run of the same scan with a wider cap: nothing is hunted
+    // again, the stored verdict is kept and the remaining point verified.
+    let mut cfg2 = cfg;
+    cfg2.discovery.max_points_verified = 10;
+    let c2 = LayerContext { config: Arc::new(cfg2), ..c.clone() };
+    let report = DiscoveryLayer::new().run(&c2).await.unwrap();
+    let s = &report.summary;
+    assert!(s.contains("4 function(s) resumed from stored points"), "{s}");
+    assert!(s.contains("generalist: 0 call(s)"), "{s}");
+    assert!(s.contains("deduped: 2"), "{s}");
+    assert!(s.contains("verified 1: 1 confirmed, 0 plausible, 1 rejected (1 verdict(s) kept from an earlier run)"), "{s}");
+    assert_eq!(llm.count("specialist in") + 4, generalist_calls, "no generation on resume");
+    assert_eq!(llm.count("VERIFIER"), verifier_calls + 2, "one more verification, two turns");
+    let cands = store.candidates(c.scan).unwrap();
+    assert_eq!(cands.len(), 2);
+    assert!(cands.iter().all(|p| p.verification.is_some()));
+    fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
 async fn an_expired_budget_skips_work_but_keeps_generated_points() {
     let root = fixture();
     let store = Arc::new(MemoryStore::new());

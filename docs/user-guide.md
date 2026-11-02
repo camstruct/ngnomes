@@ -45,7 +45,7 @@ Run it only on code you are permitted to test; nGnomes does not check.
 | `--max-parallel <n>` | Maximum agents running concurrently within a layer |
 | `--sandbox docker\|host` | Where agents execute commands. `docker` (default) isolates everything; `host` runs on your machine with no isolation and refuses dependency installation |
 | `--no-build` | Skip the build layer: analysis only, so nothing can be reproduced or patched |
-| `--resume <scan-id>` | Continue a scan from this data directory. Layers that succeeded are skipped |
+| `--resume <scan-id>` | Continue a scan from this data directory. Layers that succeeded are skipped; an interrupted discovery hunts and verifies only what it had not stored (remove `candidates.jsonl` for a fresh one) |
 | `--only <layer>` | With `--resume`: run exactly these layers (repeatable): `inventory`, `build`, `context`, `discovery`, `reproduction`, `patch`, `report` |
 | `--tui` | Run the scan inside the terminal UI |
 | `--setup` | Open the setup form first (subtrees, subsystem, hints, provider, model), then run under the UI |
