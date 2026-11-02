@@ -194,7 +194,6 @@ pub async fn run(ctx: &LayerContext, facts: &Arc<Facts>, subsystems: &[Subsystem
             UnitResult::Fresh(u) => {
                 out.calls += 1;
                 out.units.push(u.id);
-                ctx.store.cache_function_unit(&u)?;
                 ctx.store.put_function_unit(ctx.scan, u)?;
             }
             UnitResult::ModelOff(r) => {
@@ -258,5 +257,7 @@ async fn unit_one(ctx: &LayerContext, facts: &Facts, sources: &SourceCache, f: &
         model: resp.model,
         created_at: now(),
     };
+    // Cached as soon as it exists, so a cancelled run keeps what it paid for.
+    ctx.store.cache_function_unit(&unit)?;
     Ok(UnitResult::Fresh(unit))
 }

@@ -168,7 +168,6 @@ pub async fn run(ctx: &LayerContext, inventory: &SourceInventory, facts: &Arc<Fa
                 out.units += 1;
                 out.calls += 1;
                 out.discrepancies += u.discrepancies.len();
-                ctx.store.cache_unit(&u)?;
                 ctx.store.put_unit(ctx.scan, u)?;
             }
             Ok(BriefResult::ModelOff(reason)) => {
@@ -234,6 +233,8 @@ async fn brief_one(ctx: &LayerContext, facts: &Facts, sources: &SourceCache, fil
         model: resp.model,
         created_at: now(),
     };
+    // Cached as soon as it exists, so a cancelled run keeps what it paid for.
+    ctx.store.cache_unit(&unit)?;
     Ok(BriefResult::Fresh(unit))
 }
 
