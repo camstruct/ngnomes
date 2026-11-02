@@ -84,7 +84,10 @@ fn line_of(loc: Option<&Value>) -> Option<u32> {
     if let Some(l) = loc.get("line").and_then(Value::as_u64) {
         return Some(l as u32);
     }
-    for key in ["spellingLoc", "expansionLoc"] {
+    // A name produced by a macro is spelled at the macro's definition and
+    // expanded where the function is written: the expansion is the line
+    // the source and tree-sitter know.
+    for key in ["expansionLoc", "spellingLoc"] {
         if let Some(l) = loc.get(key).and_then(|x| x.get("line")).and_then(Value::as_u64) {
             return Some(l as u32);
         }
@@ -355,14 +358,21 @@ pub fn merge(facts: &mut Facts, found: &[ClangFunction], tables: &[ClangTable], 
     let mut index: HashMap<(PathBuf, String), usize> = facts.functions.iter().enumerate().map(|(i, f)| ((f.file.clone(), f.name.clone()), i)).collect();
     // A definition stamped out under a macro (`PREFIX(scan)` included three
     // times) has one textual record but several clang names: match those
-    // by starting line.
-    let by_line: HashMap<(PathBuf, u32), usize> = facts.functions.iter().enumerate().map(|(i, f)| ((f.file.clone(), f.line_start), i)).collect();
+    // by position. clang locates a function at its name, tree-sitter at
+    // the first token of the definition, so the match is by line range.
+    let mut by_file: HashMap<PathBuf, Vec<(u32, u32, usize)>> = HashMap::new();
+    for (i, f) in facts.functions.iter().enumerate() {
+        by_file.entry(f.file.clone()).or_default().push((f.line_start, f.line_end, i));
+    }
+    let by_range = |rel: &PathBuf, line: u32| -> Option<usize> {
+        by_file.get(rel)?.iter().filter(|(s, e, _)| *s <= line && line <= *e).min_by_key(|(s, e, _)| e - s).map(|&(_, _, i)| i)
+    };
     let mut sources: HashMap<PathBuf, Vec<String>> = HashMap::new();
     for cf in found {
         let Some(rel) = relative(&cf.file, workdir, host_root) else { continue };
         files.insert(cf.file.clone());
         stats.functions_seen += 1;
-        match index.get(&(rel.clone(), cf.name.clone())).copied().or_else(|| by_line.get(&(rel.clone(), cf.line_start)).copied()) {
+        match index.get(&(rel.clone(), cf.name.clone())).copied().or_else(|| by_range(&rel, cf.line_start)) {
             Some(i) => {
                 let f = &mut facts.functions[i];
                 if f.name != cf.name {
@@ -495,7 +505,7 @@ mod tests {
     #[test]
     fn address_taken_functions_and_tables_are_parsed_and_merged_by_line() {
         let ast = r#"{"kind":"TranslationUnitDecl","inner":[
-          {"kind":"FunctionDecl","name":"normal_scanLt","loc":{"file":"/work/lib/tok_impl.c","line":2},"range":{"begin":{},"end":{"line":4}},"storageClass":"static","inner":[
+          {"kind":"FunctionDecl","name":"normal_scanLt","loc":{"spellingLoc":{"file":"/work/lib/tok.c","line":4},"expansionLoc":{"file":"/work/lib/tok_impl.c","line":3}},"range":{"begin":{},"end":{"line":4}},"storageClass":"static","inner":[
             {"kind":"CompoundStmt","range":{"begin":{"line":2},"end":{"line":4}},"inner":[
               {"kind":"CallExpr","inner":[{"kind":"ImplicitCastExpr","inner":[{"kind":"DeclRefExpr","referencedDecl":{"kind":"FunctionDecl","name":"normal_scanEnd"}}]}]},
               {"kind":"BinaryOperator","inner":[{"kind":"DeclRefExpr","referencedDecl":{"kind":"VarDecl","name":"cb"}},{"kind":"ImplicitCastExpr","inner":[{"kind":"DeclRefExpr","referencedDecl":{"kind":"FunctionDecl","name":"handler"}}]}]}]}]},
@@ -505,6 +515,7 @@ mod tests {
         ]}"#;
         let ast = parse_ast_full(ast);
         assert_eq!(ast.functions.len(), 1);
+        assert_eq!((ast.functions[0].file.as_str(), ast.functions[0].line_start), ("/work/lib/tok_impl.c", 3), "expansion, not spelling");
         assert_eq!(ast.functions[0].calls, vec!["normal_scanEnd"]);
         assert_eq!(ast.functions[0].refs, vec!["handler"], "the callee is not a reference");
         assert_eq!(ast.tables, vec![ClangTable { name: "normal_table".into(), file: "/work/lib/tok.c".into(), functions: vec!["normal_scanLt".into(), "registered".into()] }]);
@@ -520,7 +531,7 @@ static int PREFIX(scanLt)(int n) {
         let id = uuid::Uuid::new_v4();
         facts.functions.push(FunctionRecord { id, file: PathBuf::from("lib/tok_impl.c"), name: "scanLt".into(), signature: "static int PREFIX(scanLt)(int n)".into(), params: vec![], return_type: "int".into(), line_start: 2, line_end: 4, body_hash: "x".into(), is_static: true, calls: vec!["scanEnd".into()], entry: None, reachable: false, call_depth: None, compiled: None, touches: vec![] });
         let stats = merge(&mut facts, &ast.functions, &ast.tables, "/work", &root);
-        assert_eq!(stats.functions_added, 0, "matched by line, not duplicated");
+        assert_eq!(stats.functions_added, 0, "matched by line range, not duplicated");
         assert_eq!(facts.functions.len(), 1);
         assert_eq!(facts.name_aliases.get("normal_scanLt"), Some(&id));
         assert_eq!(facts.functions[0].calls, vec!["scanEnd", "normal_scanEnd"]);
