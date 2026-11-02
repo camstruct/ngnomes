@@ -20,6 +20,7 @@ pub struct AgentPool {
     permits: Arc<Semaphore>,
     max_parallel: usize,
     progress: Option<Progress>,
+    control: Option<Arc<crate::layer::Control>>,
 }
 
 impl std::fmt::Debug for AgentPool {
@@ -32,12 +33,19 @@ impl AgentPool {
     /// `max_parallel` is clamped to at least 1.
     pub fn new(max_parallel: usize) -> Self {
         let n = max_parallel.max(1);
-        Self { permits: Arc::new(Semaphore::new(n)), max_parallel: n, progress: None }
+        Self { permits: Arc::new(Semaphore::new(n)), max_parallel: n, progress: None, control: None }
     }
 
     /// Called with (done, total) after every task completes.
     pub fn with_progress(mut self, f: Progress) -> Self {
         self.progress = Some(f);
+        self
+    }
+
+    /// Once the operator cancels, tasks that have not started return
+    /// `Error::Cancelled` instead of running; running ones finish.
+    pub fn cancellable(mut self, control: Arc<crate::layer::Control>) -> Self {
+        self.control = Some(control);
         self
     }
 
@@ -59,8 +67,12 @@ impl AgentPool {
         for (idx, task) in tasks.into_iter().enumerate() {
             let permits = Arc::clone(&self.permits);
             let work = Arc::clone(&work);
+            let control = self.control.clone();
             set.spawn(async move {
                 let _permit = permits.acquire_owned().await.expect("semaphore closed");
+                if control.as_ref().map(|c| c.cancelled()).unwrap_or(false) {
+                    return (idx, Err(Error::Cancelled));
+                }
                 (idx, work(task).await)
             });
         }
@@ -98,6 +110,27 @@ impl AgentPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_cancelled_control_stops_tasks_that_have_not_started() {
+        let control = Arc::new(crate::layer::Control::default());
+        let pool = AgentPool::new(1).cancellable(Arc::clone(&control));
+        let c2 = Arc::clone(&control);
+        let results = pool
+            .run_all(vec![1u32, 2, 3], move |n| {
+                let c = Arc::clone(&c2);
+                async move {
+                    if n == 1 {
+                        c.cancel();
+                    }
+                    Ok(n * 10)
+                }
+            })
+            .await;
+        assert_eq!(results[0].as_ref().unwrap(), &10, "the running task finishes");
+        assert!(matches!(results[1], Err(Error::Cancelled)));
+        assert!(matches!(results[2], Err(Error::Cancelled)));
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 

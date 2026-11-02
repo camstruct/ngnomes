@@ -153,7 +153,7 @@ impl Layer for PatchLayer {
         let n_jobs = jobs.len();
 
         // ---- patch, bounded parallelism
-        let pool = ngnomes_orchestrator::AgentPool::new(ctx.config.pipeline.max_parallel_agents).with_progress(ctx.progress_fn("clusters"));
+        let pool = ctx.pool("clusters");
         let (ctx2, graph2, sources2, titles) = (ctx.clone(), Arc::clone(&graph), Arc::clone(&sources), Arc::new(candidates.iter().map(|(id, c)| (*id, c.title.clone())).collect::<HashMap<_, _>>()));
         let results = pool
             .run_all(jobs, move |job| {

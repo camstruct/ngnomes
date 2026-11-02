@@ -581,9 +581,11 @@ clusters, reproducers, patches and reports with the events of the same
 cluster), **Artifacts**, **Events** (the raw timeline with filter) and
 **Config** (every setting, editable, written to the project config).
 
-Operator controls: cancel gracefully, skip a cluster, pause every agent
-before its next model call, and post **guidance** to an agent, cluster,
-layer or the scan. Guidance reaches agents as a labelled user message at
+Operator controls: cancel gracefully (running agents finish their step,
+pools start nothing new, the layer persists what it has and the record
+closes as cancelled), skip a cluster, pause every agent before its next
+model call, and post **guidance** to an agent, cluster, layer or the
+scan. Guidance reaches agents as a labelled user message at
 their next turn and non-agent passes as a prompt appendix. Scripts have
 the same channel through a `guidance.txt` file. Every note is an event,
 appears in the stored transcripts, and is listed in the advisory.

@@ -10,7 +10,7 @@ use ngnomes_core::config::Tier;
 use ngnomes_core::domain::{now, AnalysisUnit, CodeLocation, FunctionBrief, SourceInventory};
 use ngnomes_core::error::Result;
 use ngnomes_llm::{ChatMessage, ChatRequest};
-use ngnomes_orchestrator::{AgentPool, LayerContext};
+use ngnomes_orchestrator::LayerContext;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -136,7 +136,7 @@ pub struct BriefingOutcome {
 
 pub async fn run(ctx: &LayerContext, inventory: &SourceInventory, facts: &Arc<Facts>, sources: &Arc<SourceCache>) -> Result<BriefingOutcome> {
     let files: Vec<PathBuf> = inventory.sources.iter().filter(|p| !ctx.config.context.skips(p)).cloned().collect();
-    let pool = AgentPool::new(ctx.config.pipeline.max_parallel_agents).with_progress(ctx.progress_fn("briefings"));
+    let pool = ctx.pool("briefings");
     let ctx2 = ctx.clone();
     let facts2 = Arc::clone(facts);
     let sources2 = Arc::clone(sources);

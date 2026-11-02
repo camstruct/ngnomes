@@ -278,7 +278,7 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
     let ctx_for_deadline = ctx.clone();
     // Verify in parallel; verdicts land in a shared copy that is
     // checkpointed to the store and copied back at the end.
-    let pool = ngnomes_orchestrator::AgentPool::new(ctx.config.pipeline.max_parallel_agents).with_progress(ctx.progress_fn("verification"));
+    let pool = ctx.pool("verification");
     let jobs: Vec<(usize, String, String)> = order.iter().map(|&i| (i, point_prompt(graph, &points[i]), format!("verify: {} / {}", points[i].function_name, points[i].family.as_str()))).collect();
     let (llm2, tools2) = (Arc::clone(&llm), Arc::clone(&tools));
     let shared: Arc<Mutex<Checkpoint>> = Arc::new(Mutex::new(Checkpoint { points: points.to_vec(), verified: 0, model_off: None, error: None }));

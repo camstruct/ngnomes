@@ -206,7 +206,7 @@ impl Orchestrator {
             self.emit(Event::LayerFinished { name: name.clone(), outcome: outcome.clone(), summary, tokens });
 
             if let Err(e) = result {
-                run.status = ScanStatus::Failed { reason: format!("{name}: {e}") };
+                run.status = if self.control.cancelled() { ScanStatus::Cancelled } else { ScanStatus::Failed { reason: format!("{name}: {e}") } };
                 run.finished_at = Some(now());
                 self.store.put_scan_run(run.clone())?;
                 scan_emitter.emit(StreamEvent::ScanFinished { status: format!("{:?}", run.status), tokens: run.tokens });

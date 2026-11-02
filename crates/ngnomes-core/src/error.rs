@@ -27,6 +27,11 @@ pub enum Error {
     #[error("usage limit reached: {0}")]
     UsageLimit(String),
 
+    /// The operator cancelled the scan; work that had not started was
+    /// not started and the layer stops with what it has persisted.
+    #[error("cancelled by the operator")]
+    Cancelled,
+
     /// Configuration could not be loaded or is invalid.
     #[error("configuration error: {0}")]
     Config(String),

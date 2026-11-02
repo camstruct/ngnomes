@@ -207,7 +207,7 @@ impl Layer for ReproductionLayer {
         summary.push_str(&format!("; variants: {}", variant_notes.join(" | ")));
 
         // ---- reproduce, one container per cluster, bounded parallelism
-        let pool = ngnomes_orchestrator::AgentPool::new(ctx.config.pipeline.max_parallel_agents).with_progress(ctx.progress_fn("clusters"));
+        let pool = ctx.pool("clusters");
         let jobs: Vec<(ngnomes_core::domain::DefectCluster, VulnerabilityCandidate, String, Variant, bool)> = todo
             .iter()
             .filter_map(|cl| {

@@ -8,7 +8,7 @@ use ngnomes_core::config::{Annotate, Tier};
 use ngnomes_core::domain::{now, CalleeAssumption, FunctionRecord, FunctionUnit, InputNote, Subsystem, Trust};
 use ngnomes_core::error::Result;
 use ngnomes_llm::{ChatMessage, ChatRequest};
-use ngnomes_orchestrator::{AgentPool, LayerContext};
+use ngnomes_orchestrator::LayerContext;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -170,7 +170,7 @@ pub async fn run(ctx: &LayerContext, facts: &Arc<Facts>, subsystems: &[Subsystem
     let selected: Vec<Uuid> = select(facts, subsystems, &ctx.config.context, in_scope).into_iter().map(|f| f.id).collect();
     let n = selected.len();
     let briefings: Arc<HashMap<std::path::PathBuf, String>> = Arc::new(ctx.store.units(ctx.scan)?.into_iter().map(|u| (u.location.file, u.summary)).collect());
-    let pool = AgentPool::new(ctx.config.pipeline.max_parallel_agents).with_progress(ctx.progress_fn("function units"));
+    let pool = ctx.pool("function units");
     let (ctx2, facts2, sources2) = (ctx.clone(), Arc::clone(facts), Arc::clone(sources));
 
     let results = pool

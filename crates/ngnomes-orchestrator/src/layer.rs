@@ -420,6 +420,13 @@ impl LayerContext {
         self.complete(req).await
     }
 
+    /// A bounded pool for this layer: `pipeline.max_parallel_agents` wide,
+    /// reporting progress under `label`, starting nothing new once the
+    /// operator cancels.
+    pub fn pool(&self, label: &str) -> crate::AgentPool {
+        crate::AgentPool::new(self.config.pipeline.max_parallel_agents).with_progress(self.progress_fn(label)).cancellable(Arc::clone(&self.control))
+    }
+
     pub fn tokens_used(&self) -> TokenLedger {
         *self.ledger.lock().unwrap()
     }

@@ -8,7 +8,7 @@ use ngnomes_core::config::{DiscoveryConfig, Tier};
 use ngnomes_core::domain::{CweFamily, RiskLevel, VulnerabilityCandidate};
 use ngnomes_core::error::Result;
 use ngnomes_llm::{ChatMessage, ChatRequest};
-use ngnomes_orchestrator::{AgentPool, LayerContext};
+use ngnomes_orchestrator::LayerContext;
 use uuid::Uuid;
 
 use crate::corpus::Corpus;
@@ -203,7 +203,7 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
     if resumed > 0 {
         ctx.note(format!("resuming: {} function(s) already hunted ({} stored point(s)), {} to go", resumed, stored.len(), to_hunt.len()));
     }
-    let pool = AgentPool::new(ctx.config.pipeline.max_parallel_agents).with_progress(ctx.progress_fn("generation"));
+    let pool = ctx.pool("generation");
     let (ctx2, graph2, sources2, corpus2, facts2) = (ctx.clone(), Arc::clone(graph), Arc::clone(sources), Arc::clone(corpus), Arc::clone(&facts));
     let results = pool
         .run_all(to_hunt, move |id| {
