@@ -173,3 +173,70 @@ findings are reachable only through API misuse (NULL header, NULL input,
 back-API streams passed to the ordinary API), which the reports label as
 such. The run also exposed the subset-build test-baseline limitation
 recorded in [Design rationale](design.md).
+
+## End to end: libexpat master, library subtree
+
+A targeted scan of `expat/lib` (37 files, 1,153 functions in the whole
+tree) at commit f1368246, under the recall-maximising settings described
+in the user guide's configuration section: the generalist on the main
+model with three passes per function, verifier cap 300, score threshold
+0.15, every function annotated, 60 clusters allowed downstream.
+
+| | |
+|---|---|
+| Model calls, tokens | 6,744, 116.2 M (plus 5.1 M of patch work discarded by the failure described below) |
+| Layer 1 | full CMake build with tests, first attempt, clang installed, image 94b0d304d10f |
+| Layer 2 | 1,043 reachable functions, 1,097 indirect call edges (the tokenizer is dispatched through function-pointer tables), 357 units, 4.7 M tokens |
+| Layer 3 | 1,071 generalist and 1,659 specialist calls; 5,895 raw points, 1,366 after dedup; verified 300: 23 confirmed, 10 plausible, 267 rejected; 75.8 M tokens |
+| Layer 4 | 33 candidates in 26 clusters; 13 reproduced (4 ASan heap-use-after-free, 9 driver assertions) plus one promoted ASan signal; 21.2 M tokens |
+| Layer 5 | 14 clusters; 11 patches accepted with regression tests, 3 stopped at the per-cluster token cap; 20.4 M tokens |
+| Layer 6 | 14 advisories: 4 HIGH, 4 MEDIUM, 3 LOW, 3 INFO; `INDEX.md` lists 10 unverified candidates; SARIF; 0.2 M tokens |
+
+**What was found.** The ASan-confirmed clusters: a child parser freed
+after its root parser reads the freed root's accounting; the event
+pointers left into the caller's buffer after an error return on
+`XML_Parse`'s direct path; a parser reset with live child parsers; and
+the default handler re-read inside `reportDefault`'s conversion loop
+without a NULL check, so a handler that clears itself from inside a
+callback produces a NULL function-pointer call. The assertion-confirmed
+ones are logic defects: the UTF-16 surrogate-split guard in
+`little2_toUtf16` inspects the end of the input rather than the cut
+point; a suspend after the XML declaration of an external entity leaves
+the processor unswitched; the hash salt can be zeroed with its set flag
+left true, or overwritten after the tables are populated; `isPublicId`
+accepts non-ASCII bytes; the incomplete-UTF-8 trim miscounts a lead byte;
+the urandom path treats a short read as failure; and `XML_ParseBuffer`
+truncates `isFinal`. The accepted patches are root-cause fixes by the
+judge's reading, each with a Check-framework regression test that fails
+before and passes after.
+
+**What the settings bought.** Fifteen of the 33 confirmed or plausible
+points scored 0.2 and would not have been verified at the default
+threshold of 0.3. Precision by score bucket was 7.5% at 0.2, 18% at 0.3
+and 36% at 0.5, so the lower threshold costs about 190 rejected
+verifications per 15 findings. The input family confirmed 5 of its 6
+verified points but ran on 36 functions; the concurrency family ran on
+139 and took 73 verifications in a single-threaded library, confirming
+only API misuse. Both gates were changed afterwards (see the discovery
+section of the architecture).
+
+**What went wrong, and was fixed.** The tokenizer (`xmltok_impl.c`,
+included three times under a name macro) was first recorded as 28
+functions named `PREFIX`, all unreachable; the clang pass then
+duplicated them under their expanded names. A targeted scan collected
+build files only from its subtree, so the build agent chose a subset
+build and the test suite was never built. The patch layer died at its
+last step because a heredoc writing `xmlparse.c` exceeded the kernel's
+argument limit, and one failed cluster failed the layer and discarded
+eleven finished patches; briefings, units, reproducers and patches were
+only persisted after their whole pool. Every one of these is now
+handled, and the measurements above come from the fixed runs.
+
+**What remains.** Under the claude-code provider, the models' own
+safeguards refused the reproducer prompts of three clusters on both
+tiers, including the two highest-priority findings (an unchecked NULL
+from `lookup` in `getAttributeId` and the `doProlog` scaffold index);
+`reportDefault` was refused on the main tier and reproduced on the
+strong one. These clusters keep the verifier's evidence in the index.
+The three unpatched clusters ran out of their 3 M per-cluster tokens
+after four or five edit rounds on the 300 KB source file.
