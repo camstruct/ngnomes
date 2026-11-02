@@ -20,10 +20,72 @@ pub struct Graph {
     pub objects: Vec<SharedObject>,
     pub subsystems: Vec<Subsystem>,
     pub types: Vec<TypeRecord>,
+    /// `#define` lines by name, so a tool asked about a macro (expat's
+    /// `XmlAttributeValueTok`) can show what it expands to instead of
+    /// reporting that no such function exists.
+    pub macros: HashMap<String, Vec<MacroDef>>,
+}
+
+/// One `#define`, with its continuation lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacroDef {
+    pub file: std::path::PathBuf,
+    pub line: u32,
+    pub text: String,
+}
+
+/// Function-like and object-like macro definitions in `text`.
+pub fn macro_defs(file: &std::path::Path, text: &str) -> Vec<(String, MacroDef)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i].trim_start();
+        let name = l
+            .strip_prefix('#')
+            .map(str::trim_start)
+            .and_then(|r| r.strip_prefix("define"))
+            .filter(|r| r.starts_with(char::is_whitespace))
+            .map(str::trim_start)
+            .map(|r| r.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("").to_string())
+            .filter(|n| !n.is_empty());
+        if let Some(name) = name {
+            let mut end = i;
+            while end + 1 < lines.len() && lines[end].trim_end().ends_with('\\') && end - i < 12 {
+                end += 1;
+            }
+            out.push((name, MacroDef { file: file.to_path_buf(), line: i as u32 + 1, text: lines[i..=end].join("\n") }));
+            i = end;
+        }
+        i += 1;
+    }
+    out
 }
 
 impl Graph {
+    /// The reply for a name that is not a function: the macro definition
+    /// when there is one, else the plain miss.
+    pub fn not_found(&self, name: &str) -> String {
+        match self.macros.get(name) {
+            Some(defs) => {
+                let shown: Vec<String> = defs.iter().take(3).map(|d| format!("{}:{}:\n{}", d.file.display(), d.line, d.text)).collect();
+                format!("`{name}` is not a function in the facts; it is a macro. Definition:\n{}\nLook up the function it expands to.", shown.join("\n"))
+            }
+            None => format!("no function named `{name}` in the facts"),
+        }
+    }
+
     pub fn load(ctx: &LayerContext) -> Result<Self> {
+        let mut macros: HashMap<String, Vec<MacroDef>> = HashMap::new();
+        if let Some(inv) = ctx.store.inventory(ctx.scan)? {
+            for rel in &inv.sources {
+                if let Ok(text) = std::fs::read_to_string(ctx.scope.root.join(rel)) {
+                    for (name, def) in macro_defs(rel, &text) {
+                        macros.entry(name).or_default().push(def);
+                    }
+                }
+            }
+        }
         let functions = ctx.store.functions(ctx.scan)?;
         let call_edges = ctx.store.call_edges(ctx.scan)?;
         let by_id: HashMap<Uuid, usize> = functions.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
@@ -53,6 +115,7 @@ impl Graph {
             objects: ctx.store.objects(ctx.scan)?,
             subsystems: ctx.store.subsystems(ctx.scan)?,
             types: ctx.store.types(ctx.scan)?,
+            macros,
         })
     }
 

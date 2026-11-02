@@ -28,7 +28,7 @@ impl Tool for Callers {
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let name = args["name"].as_str().unwrap_or("");
-        let Some(f) = self.0.find(name) else { return Ok(ToolResult::error(format!("no function named `{name}` in the facts"))) };
+        let Some(f) = self.0.find(name) else { return Ok(ToolResult::error(self.0.not_found(name))) };
         let list: Vec<String> = self.0.callers.get(&f.id).into_iter().flatten().filter_map(|id| self.0.get(*id)).map(|c| format!("{} ({}:{}){}", c.name, c.file.display(), c.line_start, c.entry.map(|e| format!(" ENTRY:{e:?}")).unwrap_or_default())).collect();
         Ok(ToolResult::text(if list.is_empty() { "no callers in scope".into() } else { list.join("\n") }))
     }
@@ -42,7 +42,7 @@ impl Tool for Callees {
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let name = args["name"].as_str().unwrap_or("");
-        let Some(f) = self.0.find(name) else { return Ok(ToolResult::error(format!("no function named `{name}` in the facts"))) };
+        let Some(f) = self.0.find(name) else { return Ok(ToolResult::error(self.0.not_found(name))) };
         let mut out: Vec<String> = Vec::new();
         for e in self.0.call_edges.iter().filter(|e| e.from == f.id) {
             match e.to.and_then(|id| self.0.get(id)) {
@@ -64,7 +64,7 @@ impl Tool for PathToEntry {
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let name = args["name"].as_str().unwrap_or("");
-        let Some(f) = self.0.find(name) else { return Ok(ToolResult::error(format!("no function named `{name}` in the facts"))) };
+        let Some(f) = self.0.find(name) else { return Ok(ToolResult::error(self.0.not_found(name))) };
         let path = self.0.path_to_entry(f.id);
         Ok(ToolResult::text(if path.is_empty() { "not reachable from any known entry point (static graph; may still be reachable through function pointers or external callers)".into() } else { path.join(" → ") }))
     }
@@ -78,7 +78,7 @@ impl Tool for FunctionSource {
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let name = args["name"].as_str().unwrap_or("");
-        let Some(f) = self.0.find(name) else { return Ok(ToolResult::error(format!("no function named `{name}` in the facts"))) };
+        let Some(f) = self.0.find(name) else { return Ok(ToolResult::error(self.0.not_found(name))) };
         Ok(ToolResult::text(format!("// {}:{}-{}\n{}", f.file.display(), f.line_start, f.line_end, self.1.function(f))))
     }
 }
@@ -91,7 +91,7 @@ impl Tool for Annotation {
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let name = args["name"].as_str().unwrap_or("");
-        let Some(f) = self.0.find(name) else { return Ok(ToolResult::error(format!("no function named `{name}`"))) };
+        let Some(f) = self.0.find(name) else { return Ok(ToolResult::error(self.0.not_found(name))) };
         match self.0.units.get(&f.id) {
             Some(u) => Ok(ToolResult::text(serde_json::to_string_pretty(u)?)),
             None => Ok(ToolResult::text("no annotation for this function (not in the annotated set)")),

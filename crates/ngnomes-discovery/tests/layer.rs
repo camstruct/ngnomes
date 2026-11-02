@@ -21,7 +21,7 @@ fn fixture() -> PathBuf {
     let root = std::env::temp_dir().join(format!("ngnomes-disc-{}", Uuid::new_v4()));
     let files: &[(&str, &str)] = &[
         ("include/pkt.h", "struct pkt; typedef struct pkt pkt_t;\nint pkt_parse(pkt_t *p, const unsigned char *d, unsigned n);\npkt_t *pkt_new(void);\n"),
-        ("src/pkt_internal.h", "struct pkt { unsigned char buf[64]; unsigned len; };\n"),
+        ("src/pkt_internal.h", "struct pkt { unsigned char buf[64]; unsigned len; };\n#define PKT_PARSE(p, d, n) \\\n  pkt_parse((p), (d), (n))\n#define PKT_MAX 64\n"),
         ("src/pkt.c", "#include <string.h>\n#include <stdlib.h>\n#include \"pkt.h\"\n#include \"pkt_internal.h\"\nstatic int ok(unsigned n) { return n <= 64; }\npkt_t *pkt_new(void) { pkt_t *p = malloc(sizeof *p); p->len = 0; return p; }\nint pkt_parse(pkt_t *p, const unsigned char *d, unsigned n) { if (!ok(n)) return -1; memcpy(p->buf, d, n); p->len = n; return 0; }\n"),
         ("src/main.c", "#include \"pkt.h\"\nint main(void) { pkt_t *p = pkt_new(); return pkt_parse(p, (const unsigned char*)\"x\", 1); }\n"),
     ];
@@ -290,5 +290,24 @@ async fn without_units_or_model_the_layer_explains_itself() {
     let c2 = LayerContext { scan: Uuid::new_v4(), store: empty.clone(), ..c.clone() };
     let report = DiscoveryLayer::new().run(&c2).await.unwrap();
     assert!(report.summary.contains("context layer must run first"), "{}", report.summary);
+    fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn facts_tools_answer_a_macro_name_with_its_definition() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let c = ctx(&root, store.clone(), RoutingMock::new(), Config::default());
+    seed(&root, &store, c.scan);
+    let graph = Arc::new(ngnomes_discovery::graph::Graph::load(&c).unwrap());
+    assert_eq!(graph.macros["PKT_MAX"][0].text, "#define PKT_MAX 64");
+    let def = &graph.macros["PKT_PARSE"][0];
+    assert_eq!((def.file.to_str().unwrap(), def.line), ("src/pkt_internal.h", 2));
+    assert!(def.text.ends_with("pkt_parse((p), (d), (n))"), "{}", def.text);
+    let tool = ngnomes_discovery::verify::Callers(Arc::clone(&graph));
+    let r = ngnomes_agent::Tool::call(&tool, serde_json::json!({"name": "PKT_PARSE"})).await.unwrap();
+    assert!(r.content.contains("is a macro") && r.content.contains("pkt_parse((p), (d), (n))"), "{}", r.content);
+    let r = ngnomes_agent::Tool::call(&tool, serde_json::json!({"name": "nothing"})).await.unwrap();
+    assert!(r.content.contains("no function named `nothing`"), "{}", r.content);
     fs::remove_dir_all(&root).ok();
 }
