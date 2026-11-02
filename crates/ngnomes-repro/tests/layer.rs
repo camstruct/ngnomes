@@ -353,3 +353,24 @@ async fn a_safeguard_refusal_costs_one_iteration_not_the_cluster() {
     assert!(r.notes.contains("iteration 1 refused by the provider's safeguards"), "{}", r.notes);
     fs::remove_dir_all(&root).ok();
 }
+
+/// On resume, a stored cluster whose representative was tried stands for
+/// its members: they are not re-clustered into representatives of their own.
+#[tokio::test]
+async fn resume_counts_stored_cluster_members_as_done() {
+    use ngnomes_core::domain::{DefectCluster, Reproducer};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new();
+    let cfg = Config::default();
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), scripted(ASAN));
+    let (a, b) = seed(&root, &store, c.scan, &cfg);
+    store.put_reproducer(c.scan, Reproducer::new(a)).unwrap();
+    store
+        .put_cluster(c.scan, DefectCluster { id: Uuid::new_v4(), members: vec![a, b], representative: a, rationale: "same path".into(), shared_callee: None, shared_object: None, created_at: now() })
+        .unwrap();
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.starts_with("nothing to reproduce"), "{}", report.summary);
+    assert_eq!(llm.count("MINIMAL REPRODUCERS"), 0);
+    fs::remove_dir_all(&root).ok();
+}

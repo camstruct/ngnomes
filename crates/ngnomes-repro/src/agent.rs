@@ -174,6 +174,10 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     ];
     let llm = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Main, cfg.max_tokens_per_cluster));
     let llm_dyn: Arc<dyn ngnomes_llm::LlmProvider> = llm.clone();
+    // After a safeguard refusal the next iteration runs on the strong tier:
+    // the refusals seen so far were one model's classifier, on prompts the
+    // other tier accepted.
+    let llm_strong: Arc<dyn ngnomes_llm::LlmProvider> = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Strong, cfg.max_tokens_per_cluster));
 
     let function_source = graph.find(&rep.function_name).map(|f| ngnomes_context::sources::cap(&sources.function(f), 12_000)).unwrap_or_default();
     let path = rep.function.map(|id| graph.path_to_entry(id)).unwrap_or_default();
@@ -204,7 +208,8 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
             prompts::prior_context(i, &st.files, &runs_summary(&st), &diag)
         };
         let task = prompts::task(rep, &function_source, &path, variant.name(), &flags, &test_hint, cluster.members.len(), &prior);
-        let agent = AgentLoop::new(Arc::clone(&llm_dyn), tools.clone(), AgentConfig { max_steps: steps, ..AgentConfig::default() }.nudged(2).labelled(format!("reproduce: {} (iteration {})", rep.function_name, i + 1)).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
+        let provider = if flagged > 0 { Arc::clone(&llm_strong) } else { Arc::clone(&llm_dyn) };
+        let agent = AgentLoop::new(provider, tools.clone(), AgentConfig { max_steps: steps, ..AgentConfig::default() }.nudged(2).labelled(format!("reproduce: {} (iteration {}{})", rep.function_name, i + 1, if flagged > 0 { ", strong tier" } else { "" })).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
         iterations = i + 1;
         let run = match agent.run(prompts::SYSTEM, &task).await {
             Ok(r) => r,
@@ -230,7 +235,6 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
             }
             Err(e) => return Err(e),
         };
-        flagged = 0;
         transcripts.push(serde_json::to_string(&run.transcript).unwrap_or_default());
         let (matched, file_reached_any, known_any) = {
             let st = state.lock().unwrap();

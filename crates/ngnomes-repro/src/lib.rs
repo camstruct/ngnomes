@@ -138,7 +138,16 @@ impl Layer for ReproductionLayer {
         let all = ctx.store.candidates(ctx.scan)?;
         // Resume-safe: candidates that already have a reproducer record (or
         // were promoted by one) are not reproduced again.
-        let done: Vec<Uuid> = ctx.store.reproducers(ctx.scan)?.into_iter().map(|r| r.candidate).collect();
+        let mut done: Vec<Uuid> = ctx.store.reproducers(ctx.scan)?.into_iter().map(|r| r.candidate).collect();
+        // A stored cluster whose representative was tried stands for its
+        // members too; otherwise a resume re-clusters the members and tries
+        // each as a representative of its own.
+        for cl in ctx.store.clusters(ctx.scan)? {
+            if done.contains(&cl.representative) {
+                let extra: Vec<Uuid> = cl.members.iter().copied().filter(|m| !done.contains(m)).collect();
+                done.extend(extra);
+            }
+        }
         let ordered = cluster::intake_excluding(&all, cfg.include_plausible, &done);
         if ordered.is_empty() {
             return Ok(LayerReport::new(format!("nothing to reproduce ({} candidate(s), none confirmed{})", all.len(), if cfg.include_plausible { " or plausible" } else { "" })));
