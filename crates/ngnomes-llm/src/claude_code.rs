@@ -139,7 +139,11 @@ pub fn turn_schema(tools: &[ToolSpec]) -> Value {
     });
     if !names.is_empty() {
         props["tool"] = json!({"type": "string", "enum": names, "description": "tool to call (action=call)"});
-        props["arguments"] = json!({"type": "object", "description": "arguments for the tool (action=call)"});
+        // The arguments must match one tool's own schema: with an untyped
+        // object the model occasionally emitted `{}` (3 of 224 calls on
+        // libexpat). The API refuses anyOf at the root, not here.
+        let shapes: Vec<Value> = tools.iter().map(|t| t.parameters.clone()).collect();
+        props["arguments"] = json!({"anyOf": shapes, "description": "arguments for the tool (action=call), in that tool's schema"});
     }
     json!({"type": "object", "properties": props, "required": ["action"]})
 }
@@ -371,6 +375,7 @@ mod tests {
     fn schema_and_preamble_list_the_tools() {
         let s = turn_schema(&[spec()]);
         assert_eq!(s["properties"]["tool"]["enum"][0], "read_file");
+        assert_eq!(s["properties"]["arguments"]["anyOf"][0]["properties"]["path"]["type"], "string");
         assert_eq!(s["required"][0], "action");
         assert!(turn_schema(&[])["properties"].get("tool").is_none());
         let p = tools_preamble(&[spec()]);
