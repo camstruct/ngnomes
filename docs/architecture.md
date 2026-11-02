@@ -400,7 +400,11 @@ flowchart TD
   path from an entry point and check every guard. It may correct a
   description. It may reject only by quoting the code that prevents the
   defect; an unquoted rejection is refused by the tool. Plausible points
-  are kept with lower priority.
+  are kept with lower priority. Which points it sees is bounded by
+  `discovery.max_points_verified`: candidates above the score threshold
+  are ranked by the structural priority (score, subsystem risk, proximity
+  to an entry point), a few per function first so one noisy function
+  cannot fill the cap, then the rest.
 - Layer 3 is **static**. Its trigger conditions are hypotheses that
   Layer 4 tests in the sandbox.
 - A **specificity bench** (`scripts/bench.sh`, `bench/cases.json`) runs

@@ -205,11 +205,42 @@ fn point_prompt(graph: &Graph, p: &VulnerabilityCandidate) -> String {
     )
 }
 
+/// Points per function taken in the first pass of the selection; the
+/// remaining slots go to the rest in priority order.
+const PER_FUNCTION_FIRST: usize = 3;
+
+/// Which points get a verifier run, as indices into `points`, in order.
+/// Candidates at or above the score threshold are ranked by the
+/// structural priority Layer 3 assigned before verification (score ×
+/// subsystem risk × proximity to an entry point), score breaking ties,
+/// so a cap that cuts inside a score band keeps the entry-near points of
+/// risky subsystems rather than whichever file came first. No function
+/// takes more than a few slots until every function has had its turn.
+pub fn selection(points: &[VulnerabilityCandidate], min_score: f32, cap: usize) -> Vec<usize> {
+    let mut ranked: Vec<usize> = (0..points.len()).filter(|&i| points[i].score >= min_score).collect();
+    ranked.sort_by(|&a, &b| {
+        points[b].priority.cmp(&points[a].priority).then_with(|| points[b].score.partial_cmp(&points[a].score).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let mut per_function: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut first = Vec::new();
+    let mut rest = Vec::new();
+    for i in ranked {
+        let n = per_function.entry(points[i].function_name.as_str()).or_insert(0);
+        if *n < PER_FUNCTION_FIRST {
+            *n += 1;
+            first.push(i);
+        } else {
+            rest.push(i);
+        }
+    }
+    first.extend(rest);
+    first.truncate(cap);
+    first
+}
+
 pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, points: &mut [VulnerabilityCandidate]) -> Result<VerifyOutcome> {
     let cfg = &ctx.config.discovery;
-    let mut order: Vec<usize> = (0..points.len()).filter(|&i| points[i].score >= cfg.min_score_to_verify).collect();
-    order.sort_by(|&a, &b| points[b].score.partial_cmp(&points[a].score).unwrap_or(std::cmp::Ordering::Equal));
-    order.truncate(cfg.max_points_verified);
+    let order = selection(points, cfg.min_score_to_verify, cfg.max_points_verified);
 
     let inventory = Arc::new(ctx.store.inventory(ctx.scan)?.unwrap_or_else(|| SourceInventory { sources: graph.functions.iter().map(|f| f.file.clone()).collect(), ..Default::default() }));
     let root = ctx.scope.root.clone();
@@ -311,4 +342,59 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
         out.verified += 1;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point(function: &str, score: f32, priority: u32) -> VulnerabilityCandidate {
+        use ngnomes_core::domain::{CodeLocation, CweFamily, ExpectedSignal, Severity};
+        VulnerabilityCandidate {
+            id: uuid::Uuid::new_v4(),
+            title: format!("bug in {function}"),
+            cwe: None,
+            family: CweFamily::Spatial,
+            severity: Severity::Medium,
+            primary_location: CodeLocation { file: std::path::PathBuf::from("a.c"), line_start: 1, line_end: 2 },
+            function: None,
+            function_name: function.into(),
+            landmarks: String::new(),
+            description: String::new(),
+            expected_signal: ExpectedSignal::Asan,
+            trigger_scaffold: String::new(),
+            trigger_conditions: vec![],
+            supporting_units: vec![],
+            score,
+            sources: vec![],
+            subsystem: None,
+            verification: None,
+            priority,
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn selection_ranks_by_priority_then_score_and_spreads_across_functions() {
+        let points = vec![
+            point("a", 0.5, 40), // 0
+            point("a", 0.5, 39), // 1
+            point("a", 0.5, 38), // 2
+            point("a", 0.5, 37), // 3  fourth of `a`: deferred behind other functions
+            point("b", 0.3, 36), // 4
+            point("c", 0.4, 10), // 5  low priority but still ahead of a's fourth? no: rest keeps priority order
+            point("d", 0.1, 90), // 6  below the threshold
+            point("b", 0.3, 36), // 7  tie with 4: equal score, stable order
+        ];
+        let order = selection(&points, 0.15, 10);
+        assert_eq!(order, vec![0, 1, 2, 4, 7, 5, 3]);
+        assert_eq!(selection(&points, 0.15, 4), vec![0, 1, 2, 4]);
+        assert!(selection(&points, 0.15, 0).is_empty());
+    }
+
+    #[test]
+    fn selection_falls_back_to_score_when_priorities_are_unset() {
+        let points = vec![point("a", 0.2, 0), point("b", 0.9, 0), point("c", 0.5, 0)];
+        assert_eq!(selection(&points, 0.0, 10), vec![1, 2, 0]);
+    }
 }
