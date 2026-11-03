@@ -70,22 +70,48 @@ impl ClaudeCodeProvider {
         Ok(())
     }
 
+    /// The prompt goes over stdin and a long system prompt through a
+    /// file: a single process argument is capped by the kernel (128 KiB on
+    /// Linux) and a verifier prompt or transcript can exceed it.
     async fn invoke(&self, args: &[String], prompt: &str) -> Result<CliResult> {
+        let mut args: Vec<String> = args.to_vec();
+        let mut system_file = None;
+        if let Some(i) = args.iter().position(|a| a == "--system-prompt") {
+            if args.get(i + 1).map(|s| s.len() > SYSTEM_PROMPT_ARG_MAX).unwrap_or(false) {
+                let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+                let path = std::env::temp_dir().join(format!("ngnomes-system-{}-{nonce}.md", std::process::id()));
+                std::fs::write(&path, &args[i + 1]).map_err(|e| Error::Provider(format!("writing the system prompt file: {e}")))?;
+                args[i] = "--system-prompt-file".into();
+                args[i + 1] = path.to_string_lossy().into_owned();
+                system_file = Some(path);
+            }
+        }
         let mut cmd = tokio::process::Command::new(&self.bin);
-        cmd.args(args)
-            .arg(prompt)
+        cmd.args(&args)
             // Allow running from inside another Claude Code session.
             .env_remove("CLAUDECODE")
             .env_remove("CLAUDE_CODE_ENTRYPOINT")
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let child = cmd.spawn().map_err(|e| Error::Provider(format!("cannot run `{}`: {e}", self.bin)))?;
-        let out = tokio::time::timeout(self.timeout, child.wait_with_output())
+        let mut child = cmd.spawn().map_err(|e| Error::Provider(format!("cannot run `{}`: {e}", self.bin)))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            // A CLI that exits before reading closes the pipe; its exit
+            // status and output are what matter then.
+            let _ = stdin.write_all(prompt.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+        let out = tokio::time::timeout(self.timeout, child.wait_with_output());
+        let out = out
             .await
             .map_err(|_| Error::Provider(format!("claude -p exceeded {}s", self.timeout.as_secs())))?
-            .map_err(|e| Error::Provider(format!("waiting for claude: {e}")))?;
+            .map_err(|e| Error::Provider(format!("waiting for claude: {e}")));
+        if let Some(path) = system_file {
+            let _ = std::fs::remove_file(path);
+        }
+        let out = out?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         if !out.status.success() && stdout.trim().is_empty() {
@@ -208,6 +234,9 @@ fn hash_prefix(messages: &[ChatMessage]) -> u64 {
     }
     h.finish()
 }
+
+/// System prompts longer than this travel in a file (`--system-prompt-file`).
+const SYSTEM_PROMPT_ARG_MAX: usize = 32 * 1024;
 
 /// Whether an error text from the CLI reports an exhausted usage
 /// allowance (the subscription's rolling windows) or a rate limit, as
@@ -372,7 +401,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 9.9.9; exit 0; fi\n\
              n=$(cat '{d}/count' 2>/dev/null || echo 0)\n\
-             printf 'ARGS: %s\\n' \"$(echo \"$*\" | tr '\\n' ' ')\" >> '{d}/calls.log'\n\
+             printf 'ARGS: %s STDIN: %s\\n' \"$(echo \"$*\" | tr '\\n' ' ')\" \"$(cat | tr '\\n' ' ')\" >> '{d}/calls.log'\n\
              n=$((n+1)); echo $n > '{d}/count'\n\
              sed -n \"${{n}}p\" '{d}/responses.jsonl'\n",
             d = dir.display()
@@ -447,7 +476,7 @@ mod tests {
         assert!(first.contains("-p --output-format json --tools  --model sonnet --json-schema"), "{first}");
         assert!(first.contains("--system-prompt be a build agent"), "{first}");
         assert!(first.contains("## read_file"), "tool preamble goes into the system prompt: {first}");
-        assert!(first.trim_end().ends_with("build it"), "{first}");
+        assert!(first.trim_end().ends_with("STDIN: build it"), "the prompt goes over stdin: {first}");
         assert!(!first.contains("--resume"));
 
         // Turn 2: assistant call + tool result → resume with only the new turn.
@@ -507,6 +536,24 @@ mod tests {
         assert!(matches!(e, Error::UsageLimit(ref m) if m.contains("resets 3pm")), "{e}");
         let calls = std::fs::read_to_string(dir.join("calls.log")).unwrap();
         assert_eq!(calls.lines().count(), 1, "no retries on a usage limit");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn prompts_beyond_the_argument_limit_still_reach_the_cli() {
+        let dir = std::env::temp_dir().join(format!("ngnomes-cc-long-{}", uuid::Uuid::new_v4()));
+        let ok = r#"{"type":"result","subtype":"success","is_error":false,"result":"fine","session_id":"s1","usage":{"input_tokens":1,"output_tokens":1}}"#;
+        let bin = fake_claude(&dir, &[ok]);
+        let p = ClaudeCodeProvider::from_config(&cfg(&bin)).unwrap();
+        let system = "S".repeat(SYSTEM_PROMPT_ARG_MAX + 10);
+        let prompt = "P".repeat(300 * 1024);
+        let r = p.complete(ChatRequest::new(vec![ChatMessage::system(system), ChatMessage::user(prompt)])).await.unwrap();
+        assert_eq!(r.content, "fine");
+        let log = std::fs::read_to_string(dir.join("calls.log")).unwrap();
+        assert!(log.contains("--system-prompt-file "), "{}", &log[..200]);
+        assert!(!log.contains("SSSSSSSS"), "the long system prompt is not an argument");
+        assert!(log.contains(&"P".repeat(300 * 1024)), "the whole prompt arrived over stdin");
+        assert!(!std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("ngnomes-system-")), "system prompt files are removed");
         std::fs::remove_dir_all(&dir).ok();
     }
 

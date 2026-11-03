@@ -48,12 +48,38 @@ pub fn severity(s: &str) -> Severity {
     }
 }
 
+/// Upper bounds on model-written fields. A model that loops can emit a
+/// field of hundreds of kilobytes (one libxml2 specialist produced 188 KB
+/// of trigger conditions); past these sizes the text carries nothing a
+/// verifier can use and it must still fit a process argument.
+const MAX_TITLE: usize = 200;
+const MAX_TEXT: usize = 4_000;
+const MAX_CONDITIONS: usize = 12;
+const MAX_CONDITION: usize = 400;
+
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
 /// Build a candidate from a parsed point. `family_hint` is the specialist's
 /// family (wins over the model's text).
 pub fn candidate(p: PointJson, f: &FunctionRecord, source: &str, family_hint: Option<CweFamily>, subsystem: Option<String>) -> Option<VulnerabilityCandidate> {
     if p.title.trim().is_empty() && p.description.trim().is_empty() {
         return None;
     }
+    let p = PointJson {
+        title: clip(&p.title, MAX_TITLE),
+        description: clip(&p.description, MAX_TEXT),
+        landmarks: clip(&p.landmarks, MAX_TEXT),
+        trigger_scaffold: clip(&p.trigger_scaffold, MAX_TEXT),
+        trigger_conditions: p.trigger_conditions.iter().take(MAX_CONDITIONS).map(|c| clip(c, MAX_CONDITION)).collect(),
+        ..p
+    };
     let family = family_hint
         .or_else(|| CweFamily::parse(&p.family))
         .or_else(|| CweFamily::for_cwe(&p.cwe))
@@ -172,6 +198,23 @@ pub fn dedup_with(points: Vec<VulnerabilityCandidate>, callers: &HashMap<Uuid, V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_model_fields_are_clipped() {
+        let f = func("f");
+        let p = PointJson {
+            title: "t".repeat(1000),
+            description: "d".repeat(10_000),
+            trigger_conditions: (0..50).map(|_| "c".repeat(1000)).collect(),
+            ..Default::default()
+        };
+        let c = candidate(p, &f, "generalist", None, None).unwrap();
+        assert_eq!(c.title.chars().count(), MAX_TITLE + 1);
+        assert_eq!(c.description.chars().count(), MAX_TEXT + 1);
+        assert_eq!(c.trigger_conditions.len(), MAX_CONDITIONS);
+        assert_eq!(c.trigger_conditions[0].chars().count(), MAX_CONDITION + 1);
+        assert!(serde_json::to_string(&c).unwrap().len() < 20_000);
+    }
     use std::path::PathBuf;
 
     fn func(name: &str) -> FunctionRecord {
