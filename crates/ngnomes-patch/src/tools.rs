@@ -432,13 +432,13 @@ impl Tool for SubmitPatch {
 }
 
 /// Runtime settings for reproducer runs in patch containers (same as Layer 4).
-pub fn run_settings(ctx: &ngnomes_orchestrator::LayerContext, variant: Variant, coverage: bool) -> RunSettings {
+pub fn run_settings(ctx: &ngnomes_orchestrator::LayerContext, variant: Variant, coverage: bool, dirs: ngnomes_repro::sanitize::BuildDirs) -> RunSettings {
     let r = &ctx.config.reproduction;
     let flags = variant.flags(coverage);
     let mut env: BTreeMap<String, String> = variant.runtime_env();
     env.insert("NGNOMES_CFLAGS".into(), flags.clone());
     env.insert("NGNOMES_LDFLAGS".into(), format!("{flags} {REPRO_DIR}/ngnomes_shim.o"));
-    RunSettings { compile_timeout_secs: r.compile_timeout_secs, run_timeout_secs: r.run_timeout_secs, repeat_runs: r.repeat_runs, tsan_repeat_runs: r.tsan_repeat_runs, coverage, env }
+    RunSettings { compile_timeout_secs: r.compile_timeout_secs, run_timeout_secs: r.run_timeout_secs, repeat_runs: r.repeat_runs, tsan_repeat_runs: r.tsan_repeat_runs, coverage, env, dirs }
 }
 
 /// Evidence sink for a cluster.
@@ -470,7 +470,7 @@ mod tests {
             candidate: cand, reproducers: vec![], variant: Variant::AddressUndefined, image: "img".into(), plan: Plan::default(),
             profile: BuildProfile::empty(ngnomes_core::domain::ProjectKey { name: "p".into(), content_hash: "h".into() }),
             inventory: Arc::new(SourceInventory { sources: vec![PathBuf::from("src/a.c")], ..Default::default() }),
-            semantics: sem, hang: false, settings: RunSettings { compile_timeout_secs: 1, run_timeout_secs: 1, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env: BTreeMap::new() },
+            semantics: sem, hang: false, settings: RunSettings { compile_timeout_secs: 1, run_timeout_secs: 1, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env: BTreeMap::new(), dirs: Default::default() },
             build_timeout_secs: 10, test_timeout_secs: 10,
         })
     }

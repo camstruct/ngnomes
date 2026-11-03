@@ -14,10 +14,10 @@ Rules that the tools enforce: the target's code is used AS BUILT — never copy,
 Do not use system(), exec*, fork, sockets, dlopen or network tools; they are refused. Keep the reproducer small and self-explanatory. Never claim success in text; the tools decide.";
 
 #[allow(clippy::too_many_arguments)]
-pub fn task(c: &VulnerabilityCandidate, function_source: &str, path: &[String], variant: &str, flags: &str, test_hint: &str, members: usize, prior: &str) -> String {
+pub fn task(c: &VulnerabilityCandidate, function_source: &str, path: &[String], variant: &str, flags: &str, build_note: &str, test_hint: &str, members: usize, prior: &str) -> String {
     let v = c.verification.as_ref();
     format!(
-        "Candidate to reproduce{}:\ntitle: {}\nfunction: {} in {} (lines {}-{})\nfamily: {} {}\nexpected signal: {}\nlandmarks: {}\ndescription: {}\ntrigger scaffold: {}\ntrigger conditions: {}\nverifier evidence: {}\nverifier reasoning: {}\nstatic path from entry: {}\n\nFunction source:\n```c\n{}\n```\n\nBuild: the container holds the project built as the `{}` variant (flags `{}`). Put your files under .ngnomes-repro/ (write_reproducer). For a C driver, include the project's headers from the tree (e.g. -I. -Isrc) and link the built library or objects you find with list_dir/grep; $NGNOMES_CFLAGS/$NGNOMES_LDFLAGS carry the sanitizer, coverage and shim flags — always use them.\n{}{}\nStart with test_examples and path_to_entry, then write and run.",
+        "Candidate to reproduce{}:\ntitle: {}\nfunction: {} in {} (lines {}-{})\nfamily: {} {}\nexpected signal: {}\nlandmarks: {}\ndescription: {}\ntrigger scaffold: {}\ntrigger conditions: {}\nverifier evidence: {}\nverifier reasoning: {}\nstatic path from entry: {}\n\nFunction source:\n```c\n{}\n```\n\nBuild: the container holds the project built as the `{}` variant (flags `{}`). Put your files under .ngnomes-repro/ (write_reproducer). For a C driver, include the project's headers from the tree (e.g. -I. -Isrc) and link the built library or objects you find with list_dir/grep; $NGNOMES_CFLAGS/$NGNOMES_LDFLAGS carry the sanitizer, coverage and shim flags — always use them. {}\n{}{}\nStart with test_examples and path_to_entry, then write and run.",
         if members > 1 { format!(" (representative of {members} candidates sharing this root cause)") } else { String::new() },
         c.title,
         c.function_name,
@@ -37,6 +37,7 @@ pub fn task(c: &VulnerabilityCandidate, function_source: &str, path: &[String], 
         function_source,
         variant,
         flags,
+        build_note,
         if test_hint.is_empty() { String::new() } else { format!("Hint from the project's tests: {test_hint}\n") },
         prior
     )

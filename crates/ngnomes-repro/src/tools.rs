@@ -52,6 +52,10 @@ pub struct RunSettings {
     pub coverage: bool,
     /// Sanitizer runtime options plus NGNOMES_CFLAGS / NGNOMES_LDFLAGS.
     pub env: BTreeMap<String, String>,
+    /// The sanitized and plain build directories; a command that uses the
+    /// plain one is refused, since its library is not instrumented and a
+    /// patch rebuilt into the sanitized tree would never reach it.
+    pub dirs: crate::sanitize::BuildDirs,
 }
 
 #[derive(Debug, Default)]
@@ -360,6 +364,12 @@ impl Tool for RunReproducer {
         if let Some(bad) = screen::screen("run.sh", &format!("{build}\n{run}")) {
             return Ok(ToolResult::error(format!("refused: commands may not use {bad}")));
         }
+        if let Some(plain) = self.settings.dirs.plain_used(&format!("{build}\n{run}")) {
+            return Ok(ToolResult::error(format!(
+                "refused: `{plain}` is the plain, uninstrumented build; link and run against the sanitized build in `{}` so the sanitizer sees the project's code and a patch rebuilt there reaches the reproducer",
+                self.settings.dirs.sanitized.as_deref().unwrap_or("?")
+            )));
+        }
         if let Some(flag) = screen::screen_command(&build) {
             return Ok(ToolResult::error(format!("refused: `{flag}` changes how the project's sources are compiled; reproducers call the project's code as built (link the built library/objects, or compile the project's sources unchanged with $NGNOMES_CFLAGS)")));
         }
@@ -498,7 +508,7 @@ mod tests {
     }
 
     fn settings() -> RunSettings {
-        RunSettings { compile_timeout_secs: 60, run_timeout_secs: 10, repeat_runs: 3, tsan_repeat_runs: 5, coverage: true, env: BTreeMap::new() }
+        RunSettings { compile_timeout_secs: 60, run_timeout_secs: 10, repeat_runs: 3, tsan_repeat_runs: 5, coverage: true, env: BTreeMap::new(), dirs: crate::sanitize::BuildDirs { sanitized: Some(".ngnomes/build-asan".into()), plain: Some(".ngnomes/build".into()) } }
     }
 
     fn evidence() -> (Evidence, Arc<MemoryStore>) {
@@ -537,6 +547,8 @@ mod tests {
         let state: SharedState = Arc::default();
         let (ev, store) = evidence();
         let run = RunReproducer { sandbox: sb.clone(), state: state.clone(), target: target(), settings: settings(), evidence: ev };
+        let r = run.call(json!({"build":"cc repro.c -L.ngnomes/build -lfoo -o out","run":".ngnomes-repro/repro"})).await.unwrap();
+        assert!(r.content.contains("refused") && r.content.contains(".ngnomes/build-asan"), "the plain build is refused: {}", r.content);
         let r = run.call(json!({"build":"cc repro.c -o out","run":".ngnomes-repro/repro"})).await.unwrap();
         assert!(r.content.contains("MATCH"), "{}", r.content);
         assert!(r.content.contains("landmark lines 650 ran"), "{}", r.content);

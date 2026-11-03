@@ -459,7 +459,10 @@ flowchart TD
 - **Two reproducer forms.** A C driver linked against the built library,
   or an input file plus a script that feeds a built binary. A driver may
   enumerate an explicit, bounded set of inputs; there is no mutation
-  engine.
+  engine. The agent is told where the sanitized build lives, and a
+  command that links or runs the plain, uninstrumented build is refused:
+  the sanitizer would not see the project's code, and a patch rebuilt
+  into the sanitized tree would never reach the driver.
 - **Code decides.** The sanitizer, assertion, signal and timeout output is
   parsed into an outcome and a crash signature (tool, kind, in-tree
   frames). The signal must be the class and family the candidate

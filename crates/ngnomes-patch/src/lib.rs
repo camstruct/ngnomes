@@ -125,7 +125,8 @@ impl Layer for PatchLayer {
                 skipped_no_image += 1;
                 continue;
             };
-            let settings = tools::run_settings(ctx, variant, coverage);
+            let plan = ngnomes_repro::sanitize::plan(&profile, variant, coverage);
+            let settings = tools::run_settings(ctx, variant, coverage, ngnomes_repro::sanitize::BuildDirs::of(&profile, &plan));
             let mut infos = Vec::new();
             for r in mine {
                 let Some((build, run)) = commands(&r) else { continue };
@@ -140,7 +141,7 @@ impl Layer for PatchLayer {
                 reproducers: infos,
                 variant,
                 image,
-                plan: ngnomes_repro::sanitize::plan(&profile, variant, coverage),
+                plan,
                 profile: profile.clone(),
                 inventory: Arc::clone(&inventory),
                 semantics: semantics.clone(),

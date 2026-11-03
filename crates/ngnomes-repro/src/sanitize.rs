@@ -129,6 +129,73 @@ pub fn plan(profile: &BuildProfile, variant: Variant, coverage: bool) -> Plan {
     Plan { configure, build: base.build.clone(), env }
 }
 
+/// The out-of-tree build directory named by configure/build commands
+/// (`cmake -B dir`, `cmake --build dir`, `make/ninja -C dir`, `meson
+/// setup dir`); `None` for in-tree builds.
+pub fn build_dir(commands: &[String]) -> Option<String> {
+    for cmd in commands {
+        let words: Vec<&str> = cmd.split_whitespace().collect();
+        for (i, w) in words.iter().enumerate() {
+            let next = || words.get(i + 1).map(|n| n.trim_matches(|c| c == '\'' || c == '"').to_string()).filter(|n| !n.starts_with('-'));
+            match *w {
+                "-B" | "-C" | "--build" | "--builddir" => {
+                    if let Some(d) = next() {
+                        return Some(d.trim_end_matches('/').to_string());
+                    }
+                }
+                _ if w.starts_with("-B") && w.len() > 2 => return Some(w[2..].trim_end_matches('/').to_string()),
+                _ if w.starts_with("-C") && w.len() > 2 => return Some(w[2..].trim_end_matches('/').to_string()),
+                "setup" if words.first().map(|f| f.ends_with("meson")).unwrap_or(false) => {
+                    if let Some(d) = next() {
+                        return Some(d.trim_end_matches('/').to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Where the sanitized and the plain builds live, so a reproducer that
+/// links the uninstrumented plain build can be refused.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildDirs {
+    pub sanitized: Option<String>,
+    pub plain: Option<String>,
+}
+
+impl BuildDirs {
+    pub fn of(profile: &BuildProfile, plan: &Plan) -> Self {
+        let mut cmds = plan.configure.clone();
+        cmds.extend(plan.build.clone());
+        let mut plain_cmds = profile.plain.configure.clone();
+        plain_cmds.extend(profile.plain.build.clone());
+        Self { sanitized: build_dir(&cmds), plain: build_dir(&plain_cmds) }
+    }
+
+    /// The plain build directory `text` refers to when it differs from the
+    /// sanitized one (a path token, so `build` does not match `build-asan`).
+    pub fn plain_used(&self, text: &str) -> Option<&str> {
+        let (Some(plain), Some(san)) = (self.plain.as_deref(), self.sanitized.as_deref()) else { return None };
+        if plain == san {
+            return None;
+        }
+        let bytes = text.as_bytes();
+        let mut from = 0;
+        while let Some(pos) = text[from..].find(plain) {
+            let end = from + pos + plain.len();
+            let next = bytes.get(end).copied();
+            let boundary = next.map(|c| !(c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b'.')).unwrap_or(true);
+            if boundary {
+                return Some(plain);
+            }
+            from = end;
+        }
+        None
+    }
+}
+
 /// Add each flag of `add` that `existing` lacks.
 fn merge_flags(existing: &str, add: &str) -> String {
     let mut out = existing.trim().to_string();
@@ -440,6 +507,23 @@ mod tests {
         assert!(pl.env["LDFLAGS"].contains("--coverage") && pl.env["LDFLAGS"].contains("-fsanitize=address"));
         let t = plan(&profile(), Variant::Thread, false);
         assert!(t.env["CFLAGS"].contains("-fsanitize=thread") && !t.env["CFLAGS"].contains("coverage"));
+    }
+
+    #[test]
+    fn build_dirs_are_parsed_and_the_plain_one_is_detected_as_a_path_token() {
+        let v = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(build_dir(&v(&["cmake -S . -B .ngnomes/build-asan -G Ninja", "cmake --build .ngnomes/build-asan -j8"])).as_deref(), Some(".ngnomes/build-asan"));
+        assert_eq!(build_dir(&v(&["cmake --build build/"])).as_deref(), Some("build"));
+        assert_eq!(build_dir(&v(&["make -C out -j4"])).as_deref(), Some("out"));
+        assert_eq!(build_dir(&v(&["meson setup bdir -Dfoo=1", "ninja -C bdir"])).as_deref(), Some("bdir"));
+        assert_eq!(build_dir(&v(&["./configure", "make -j8"])), None);
+        let d = BuildDirs { sanitized: Some(".ngnomes/build-asan".into()), plain: Some(".ngnomes/build".into()) };
+        assert_eq!(d.plain_used("cc -I.ngnomes/build-asan r.c -L.ngnomes/build-asan -lxml2"), None);
+        assert_eq!(d.plain_used("cc r.c -L.ngnomes/build -lxml2"), Some(".ngnomes/build"));
+        assert_eq!(d.plain_used("LD_LIBRARY_PATH=$PWD/.ngnomes/build/ ./r"), Some(".ngnomes/build"));
+        assert_eq!(d.plain_used("B=/work/.ngnomes/build; cc -L$B"), Some(".ngnomes/build"));
+        assert_eq!(BuildDirs { sanitized: Some("build".into()), plain: Some("build".into()) }.plain_used("-Lbuild"), None, "same directory: nothing to refuse");
+        assert_eq!(BuildDirs::default().plain_used("-L.ngnomes/build"), None);
     }
 
     #[test]

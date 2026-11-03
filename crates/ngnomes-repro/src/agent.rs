@@ -133,20 +133,20 @@ impl Short for VulnerabilityCandidate {
 /// Reproduce one cluster. Never fails the layer for a model/budget error:
 /// the note says what happened and the record carries what was observed.
 #[allow(clippy::too_many_arguments)]
-pub async fn reproduce(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, image: &str, variant: Variant, coverage_available: bool) -> Result<ClusterResult> {
+pub async fn reproduce(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, image: &str, variant: Variant, coverage_available: bool, dirs: &crate::sanitize::BuildDirs) -> Result<ClusterResult> {
     let cfg = ctx.config.reproduction.clone();
     let coverage_on = cfg.coverage && coverage_available;
     let label = format!("repro-{}", rep.function_name.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect::<String>());
     let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(image.to_string()), false, label).with_limits(limits(ctx));
     let ctx = &ctx.tagged(None, Some(cluster.id));
     let sandbox = ctx.sandboxes.create(&spec).await?;
-    let result = run_in(ctx, &sandbox, graph, sources, inventory, cluster, rep, variant, coverage_on, &cfg).await;
+    let result = run_in(ctx, &sandbox, graph, sources, inventory, cluster, rep, variant, coverage_on, &cfg, dirs).await;
     let _ = sandbox.destroy().await;
     result
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, variant: Variant, coverage_on: bool, cfg: &ngnomes_core::config::ReproductionConfig) -> Result<ClusterResult> {
+async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, variant: Variant, coverage_on: bool, cfg: &ngnomes_core::config::ReproductionConfig, dirs: &crate::sanitize::BuildDirs) -> Result<ClusterResult> {
     let flags = variant.flags(coverage_on);
     // Prepare the reproducer dir and the coverage shim.
     let prep = ExecOptions::timeout(120);
@@ -164,7 +164,12 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     env.insert("NGNOMES_LDFLAGS".into(), ldflags);
 
     let target = Arc::new(target_for(graph, sources, rep, variant));
-    let settings = RunSettings { compile_timeout_secs: cfg.compile_timeout_secs, run_timeout_secs: cfg.run_timeout_secs, repeat_runs: cfg.repeat_runs, tsan_repeat_runs: cfg.tsan_repeat_runs, coverage: coverage_on, env };
+    let settings = RunSettings { compile_timeout_secs: cfg.compile_timeout_secs, run_timeout_secs: cfg.run_timeout_secs, repeat_runs: cfg.repeat_runs, tsan_repeat_runs: cfg.tsan_repeat_runs, coverage: coverage_on, env, dirs: dirs.clone() };
+    let build_note = match (&dirs.sanitized, &dirs.plain) {
+        (Some(san), Some(plain)) if san != plain => format!("The sanitized build is in `{san}`: include and link from there. `{plain}` is the plain, uninstrumented build and is refused."),
+        (Some(san), _) => format!("The sanitized build is in `{san}`: include and link from there."),
+        _ => String::new(),
+    };
     let evidence = Evidence { store: Arc::clone(&ctx.store), scan: ctx.scan, created_by: format!("{}/reproduction/{}", ctx.scan, rep.id) };
     let state: SharedState = Arc::new(Mutex::new(ReproState::default()));
     let root = ctx.scope.root.clone();
@@ -216,7 +221,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
             let diag = st.last_run().map(|r| coverage::diagnose(&r.reachability, &target.file, &target.function)).unwrap_or_default();
             prompts::prior_context(i, &st.files, &runs_summary(&st), &diag)
         };
-        let task = prompts::task(rep, &function_source, &path, variant.name(), &flags, &test_hint, cluster.members.len(), &prior);
+        let task = prompts::task(rep, &function_source, &path, variant.name(), &flags, &build_note, &test_hint, cluster.members.len(), &prior);
         let provider = if flagged > 0 { Arc::clone(&llm_strong) } else { Arc::clone(&llm_dyn) };
         let agent = AgentLoop::new(provider, tools.clone(), AgentConfig { max_steps: steps, ..AgentConfig::default() }.nudged(2).labelled(format!("reproduce: {} (iteration {}{})", rep.function_name, i + 1, if flagged > 0 { ", strong tier" } else { "" })).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
         iterations = i + 1;

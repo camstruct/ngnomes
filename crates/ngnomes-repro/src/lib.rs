@@ -208,25 +208,28 @@ impl Layer for ReproductionLayer {
 
         // ---- reproduce, one container per cluster, bounded parallelism
         let pool = ctx.pool("clusters");
-        let jobs: Vec<(ngnomes_core::domain::DefectCluster, VulnerabilityCandidate, String, Variant, bool)> = todo
+        let jobs: Vec<(ngnomes_core::domain::DefectCluster, VulnerabilityCandidate, String, Variant, bool, sanitize::BuildDirs)> = todo
             .iter()
             .filter_map(|cl| {
                 let rep = by_id[&cl.representative];
                 let v = Variant::for_family(rep.family);
-                images.get(&v).map(|(img, cov)| ((*cl).clone(), rep.clone(), img.clone(), v, *cov))
+                images.get(&v).map(|(img, cov)| {
+                    let dirs = sanitize::BuildDirs::of(&profile, &sanitize::plan(&profile, v, *cov));
+                    ((*cl).clone(), rep.clone(), img.clone(), v, *cov, dirs)
+                })
             })
             .collect();
         let skipped_no_variant = todo.len() - jobs.len();
         let n_jobs = jobs.len();
         let (ctx2, graph2, sources2, inv2) = (ctx.clone(), Arc::clone(&graph), Arc::clone(&sources), Arc::clone(&inventory));
         let results = pool
-            .run_all(jobs, move |(cl, rep, img, v, cov)| {
+            .run_all(jobs, move |(cl, rep, img, v, cov, dirs)| {
                 let (ctx, graph, sources, inv) = (ctx2.clone(), Arc::clone(&graph2), Arc::clone(&sources2), Arc::clone(&inv2));
                 async move {
                     if ctx.past(0.95) {
                         return Ok(None);
                     }
-                    let res = agent::reproduce(&ctx, &graph, &sources, &inv, &cl, &rep, &img, v, cov).await?;
+                    let res = agent::reproduce(&ctx, &graph, &sources, &inv, &cl, &rep, &img, v, cov, &dirs).await?;
                     // Stored as soon as the cluster is decided, so a cancelled
                     // layer keeps every finished cluster and `watch` sees it.
                     let repro = &res.reproducer;
