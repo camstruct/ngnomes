@@ -190,7 +190,20 @@ impl Layer for ReportLayer {
         let mut written: Vec<(DisclosureReport, VulnerabilityCandidate)> = Vec::new();
         let mut model_off: Option<String> = None;
         let mut screened = 0usize;
-        for (n, (cl, c, r, p)) in todo.into_iter().take(cfg.max_reports.max(1)).enumerate() {
+        for (n, (cl, c, mut r, p)) in todo.into_iter().take(cfg.max_reports.max(1)).enumerate() {
+            if r.allocation_failure_injected.is_none() && r.expected_matched {
+                // Records written before the flag existed: decide it from
+                // the stored sources and commands.
+                let meta: HashMap<String, String> = ctx.store.artifacts(ctx.scan)?.into_iter().map(|a| (a.id, a.kind)).collect();
+                let mut texts = Vec::new();
+                for id in r.artifacts.iter().filter(|id| meta.get(*id).map(|k| k == "reproducer-source").unwrap_or(false)) {
+                    if let Some(b) = ctx.store.artifact_bytes(ctx.scan, id)? {
+                        texts.push(String::from_utf8_lossy(&b).into_owned());
+                    }
+                }
+                let (b, run) = build_and_run_of(&r.build_and_run);
+                r.allocation_failure_injected = ngnomes_repro::screen::allocation_failure_injection(texts.iter().map(String::as_str), &b, &run);
+            }
             let mut rep = DisclosureReport::new(c.id, true);
             rep.identifier = format!("NGNOMES-{}-{}", scan8, existing_n + n + 1);
             rep.cluster = Some(cl.id);
@@ -429,6 +442,20 @@ fn strip_header(text: &str, shell: bool) -> &str {
     } else {
         text.split_once("*/\n").map(|(_, r)| r).unwrap_or(text)
     }
+}
+
+/// The build and run commands of a stored `build_and_run` text.
+pub fn build_and_run_of(text: &str) -> (String, String) {
+    let mut b = String::new();
+    let mut r = String::new();
+    for line in text.lines() {
+        if let Some(x) = line.strip_prefix("Build: ") {
+            b = x.trim().to_string();
+        } else if let Some(x) = line.strip_prefix("Run:   ") {
+            r = x.trim().to_string();
+        }
+    }
+    (b, r)
 }
 
 #[cfg(test)]

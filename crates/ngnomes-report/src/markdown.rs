@@ -50,7 +50,7 @@ pub fn report_markdown(f: &Facts) -> String {
     s.push_str(r.description.trim());
     s.push_str("\n\n");
     s.push_str("## Severity\n\n");
-    s.push_str(&format!("**{}** (triage severity computed from the observed signal, reachability and reproducibility; CVSS: not assessed). Evidence level: {}.{}\n\n", crate::severity::label(r.severity), crate::severity::evidence_label(r.evidence_level), c.verification.as_ref().map(|v| format!(" Verifier's opinion: {:?}; attacker-reachable: {}; API misuse only: {}.", c.severity, v.attacker_reachable, v.api_misuse_only)).unwrap_or_default()));
+    s.push_str(&format!("**{}** (triage severity computed from the observed signal, reachability and reproducibility; CVSS: not assessed). Evidence level: {}.{}{}\n\n", crate::severity::label(r.severity), crate::severity::evidence_label(r.evidence_level), c.verification.as_ref().map(|v| format!(" Verifier's opinion: {:?}; attacker-reachable: {}; API misuse only: {}.", c.severity, v.attacker_reachable, v.api_misuse_only)).unwrap_or_default(), f.reproducer.and_then(|rep| rep.allocation_failure_injected.as_deref()).map(|m| format!(" The trigger requires an allocation failure: the reproducer injects one (`{m}`), so the defect lies on an out-of-memory path and the severity is one step lower than the signal alone would give.")).unwrap_or_default()));
     s.push_str("## Timeline\n\n");
     s.push_str(&format!("- {} — discovered (static analysis, verified)\n", date(c.created_at)));
     if let Some(rep) = f.reproducer {

@@ -311,6 +311,10 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     reproducer.runs = st.runs.clone();
     reproducer.files = st.files.iter().map(|(p, _)| p.clone()).collect();
     reproducer.artifacts = st.artifacts.clone();
+    if reproducer.expected_matched {
+        let (b, r) = st.runs.iter().rev().find(|r| r.matched_expected).map(|r| (r.build_command.clone(), r.run_command.clone())).unwrap_or_default();
+        reproducer.allocation_failure_injected = crate::screen::allocation_failure_injection(st.files.iter().map(|(_, c)| c.as_str()), &b, &r);
+    }
     for (p, content) in &st.files {
         let shell = !(p.ends_with(".c") || p.ends_with(".cc") || p.ends_with(".cpp") || p.ends_with(".cxx") || p.ends_with(".h"));
         let bytes = if p.ends_with(".c") || p.ends_with(".cc") || p.ends_with(".cpp") || p.ends_with(".cxx") || p.ends_with(".sh") {

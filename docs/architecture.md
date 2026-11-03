@@ -551,7 +551,11 @@ flowchart LR
 One report per reproduced root cause, in a short advisory layout inspired
 by AISLE's published advisories (the report itself never names them):
 header with identifier, discoverer, status and CWE tags;
-**Description**; **Severity** (triage severity, computed; CVSS not
+**Description**; **Severity** (triage severity computed from the
+observed signal's kind, raised a step when the verifier found the path
+attacker-reachable, lowered a step for API misuse only, for a signal
+that did not repeat, and for a reproducer that injects allocation
+failures, which code detects from its sources and commands; CVSS not
 assessed); **Timeline**; **Affected Products**; **Proof of Concept**
 (validated build and run commands, observed signal and frames, coverage);
 **Remediation** (what the patch passed and why); **Possibly Already

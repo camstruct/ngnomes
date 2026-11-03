@@ -53,6 +53,11 @@ pub fn compute(c: &VulnerabilityCandidate, r: Option<&Reproducer>) -> Severity {
     if r.map(|r| r.flaky).unwrap_or(false) {
         s = down(s);
     }
+    // A defect that needs an injected allocation failure is on an
+    // out-of-memory path: real, but not a trigger an input controls.
+    if r.map(|r| r.allocation_failure_injected.is_some()).unwrap_or(false) {
+        s = down(s);
+    }
     if s == Severity::Critical {
         s = Severity::High;
     }
@@ -122,6 +127,9 @@ mod tests {
         assert_eq!(compute(&cand(false, false), Some(&r)), Severity::High);
         assert_eq!(compute(&cand(true, false), Some(&r)), Severity::High, "capped at High");
         assert_eq!(compute(&cand(false, true), Some(&r)), Severity::Medium);
+        r.allocation_failure_injected = Some("xmlMemSetup".into());
+        assert_eq!(compute(&cand(false, false), Some(&r)), Severity::Medium, "an injected allocation failure steps down");
+        r.allocation_failure_injected = None;
         r.flaky = true;
         assert_eq!(compute(&cand(false, true), Some(&r)), Severity::Low);
         r.flaky = false;

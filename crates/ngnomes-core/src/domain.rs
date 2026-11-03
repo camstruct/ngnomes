@@ -882,6 +882,11 @@ pub struct Reproducer {
     /// The agent never even reached the candidate's file; stopped early.
     #[serde(default)]
     pub non_viable: bool,
+    /// The reproducer injects allocation failures (the marker found in its
+    /// sources or commands, e.g. `xmlMemSetup`, `--wrap=malloc`); decided
+    /// by code and lowers the computed severity one step.
+    #[serde(default)]
+    pub allocation_failure_injected: Option<String>,
     #[serde(default)]
     pub runs: Vec<RunRecord>,
     /// Reproducer files inside the sandbox work dir, relative paths.
@@ -911,6 +916,7 @@ impl Reproducer {
             expected_matched: false,
             flaky: false,
             non_viable: false,
+            allocation_failure_injected: None,
             runs: Vec::new(),
             files: Vec::new(),
             artifacts: Vec::new(),

@@ -38,7 +38,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let dir = entry.path();
-        let rec: Record = serde_json::from_slice(&std::fs::read(dir.join("report.json"))?)?;
+        let mut rec: Record = serde_json::from_slice(&std::fs::read(dir.join("report.json"))?)?;
+        if rec.reproducer.allocation_failure_injected.is_none() && rec.reproducer.expected_matched {
+            let mut texts = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(dir.join("reproducer")) {
+                for f in rd.flatten() {
+                    texts.push(std::fs::read_to_string(f.path()).unwrap_or_default());
+                }
+            }
+            let (b, r) = ngnomes_report::build_and_run_of(&rec.reproducer.build_and_run);
+            rec.reproducer.allocation_failure_injected = ngnomes_repro::screen::allocation_failure_injection(texts.iter().map(String::as_str), &b, &r);
+        }
+        rec.report.severity = ngnomes_report::severity::compute(&rec.candidate, Some(&rec.reproducer));
+        std::fs::write(dir.join("report.json"), serde_json::to_vec_pretty(&serde_json::json!({ "report": &rec.report, "candidate": &rec.candidate, "cluster": &rec.cluster, "reproducer": &rec.reproducer, "patch": &rec.patch }))?)?;
         let operator = credit.clone().unwrap_or_else(|| "operator".into());
         let sanitized_build = sanitized_build_commands(&profile, &rec.reproducer.sanitizer);
         let md = report_markdown(&Facts {

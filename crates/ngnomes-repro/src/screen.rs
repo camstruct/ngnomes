@@ -97,9 +97,46 @@ fn in_comment_or_string(prefix: &str) -> bool {
     line.contains("//") || line.matches('"').count() % 2 == 1
 }
 
+/// Markers of allocation-failure injection in reproducer sources (an
+/// allocator hook or interposition, an address-space limit) and in the
+/// build or run commands (symbol wrapping, preloading). Returns the first
+/// marker found; a reproducer that needs one demonstrates a defect on an
+/// out-of-memory path, which the severity computation steps down.
+pub fn allocation_failure_injection<'a>(sources: impl IntoIterator<Item = &'a str>, build: &str, run: &str) -> Option<String> {
+    const SOURCE_MARKERS: &[&str] = &["xmlMemSetup", "xmlGcMemSetup", "__malloc_hook", "mallopt(", "RLIMIT_AS", "RLIMIT_DATA", "setrlimit(", "ENOMEM"];
+    const DEFINITIONS: &[&str] = &["void *malloc(", "void* malloc(", "void *calloc(", "void* calloc(", "void *realloc(", "void* realloc("];
+    for src in sources {
+        for m in SOURCE_MARKERS {
+            if src.contains(m) {
+                return Some(m.trim_end_matches('(').to_string());
+            }
+        }
+        if DEFINITIONS.iter().any(|d| src.contains(d)) {
+            return Some("allocator interposition".into());
+        }
+    }
+    if build.contains("--wrap=malloc") || build.contains("--wrap=calloc") || build.contains("--wrap=realloc") {
+        return Some("--wrap=malloc".into());
+    }
+    if run.contains("LD_PRELOAD=") {
+        return Some("LD_PRELOAD".into());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allocation_failure_injection_is_found_in_sources_and_commands() {
+        assert_eq!(allocation_failure_injection(["int main(void){ xmlMemSetup(f, m, r, s); }"], "", "").as_deref(), Some("xmlMemSetup"));
+        assert_eq!(allocation_failure_injection(["static int n; void *malloc(size_t s) { return n++ > 3 ? NULL : __libc_malloc(s); }"], "", "").as_deref(), Some("allocator interposition"));
+        assert_eq!(allocation_failure_injection(["struct rlimit l = {1<<20,1<<20}; setrlimit(RLIMIT_AS, &l);"], "", "").as_deref(), Some("RLIMIT_AS"));
+        assert_eq!(allocation_failure_injection(["int main(void){return 0;}"], "cc r.c -Wl,--wrap=malloc", "").as_deref(), Some("--wrap=malloc"));
+        assert_eq!(allocation_failure_injection(["int main(void){return 0;}"], "", "LD_PRELOAD=./fail.so ./r").as_deref(), Some("LD_PRELOAD"));
+        assert_eq!(allocation_failure_injection(["int main(void){ xmlStrdup(\"a\"); return 0; }"], "cc r.c -o r", "./r"), None);
+    }
 
     #[test]
     fn library_calls_pass_and_process_calls_are_refused() {
