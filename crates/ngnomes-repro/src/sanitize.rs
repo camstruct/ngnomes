@@ -105,6 +105,14 @@ pub struct Plan {
 /// explicit `-DCMAKE_C_FLAGS=` arguments, which CMake would otherwise let
 /// shadow the environment.
 pub fn plan(profile: &BuildProfile, variant: Variant, coverage: bool) -> Plan {
+    // A variant that was validated (and possibly repaired by the agent)
+    // keeps its exact commands: the thread variant of a CMake tree builds
+    // into its own directory, which the plain build would never touch.
+    if let Some(v) = profile.variants.get(variant.name()).filter(|v| !v.build.is_empty() || !v.configure.is_empty()) {
+        let mut env = profile.plain.env.clone();
+        env.extend(v.env.clone());
+        return Plan { configure: v.configure.clone(), build: v.build.clone(), env };
+    }
     let base: &BuildVariant = match (variant, &profile.sanitized) {
         (Variant::AddressUndefined, Some(s)) if !s.build.is_empty() || !s.configure.is_empty() => s,
         _ => &profile.plain,
@@ -396,6 +404,7 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
     };
     let _ = sandbox.destroy().await;
     profile.sanitized_images.insert(variant.name().into(), image.clone());
+    profile.variants.insert(variant.name().into(), BuildVariant { configure: final_plan.configure.clone(), build: final_plan.build.clone(), env: final_plan.env.clone() });
     if variant == Variant::AddressUndefined && profile.sanitized.as_ref().map(|s| s.build.is_empty() && s.configure.is_empty()).unwrap_or(true) {
         profile.sanitized = Some(BuildVariant { configure: final_plan.configure.clone(), build: final_plan.build.clone(), env: final_plan.env.clone() });
     }
@@ -431,6 +440,18 @@ mod tests {
         assert!(pl.env["LDFLAGS"].contains("--coverage") && pl.env["LDFLAGS"].contains("-fsanitize=address"));
         let t = plan(&profile(), Variant::Thread, false);
         assert!(t.env["CFLAGS"].contains("-fsanitize=thread") && !t.env["CFLAGS"].contains("coverage"));
+    }
+
+    #[test]
+    fn plan_prefers_the_validated_commands_of_the_variant() {
+        let mut p = profile();
+        p.variants.insert("thread".into(), BuildVariant { configure: vec!["cmake -S . -B .ngnomes/build-tsan -DCMAKE_C_FLAGS='-fsanitize=thread'".into()], build: vec!["cmake --build .ngnomes/build-tsan -j8".into()], env: BTreeMap::from([("X".to_string(), "1".to_string())]) });
+        let t = plan(&p, Variant::Thread, true);
+        assert_eq!(t.build, vec!["cmake --build .ngnomes/build-tsan -j8"]);
+        assert_eq!(t.configure[0], "cmake -S . -B .ngnomes/build-tsan -DCMAKE_C_FLAGS='-fsanitize=thread'", "stored commands are not re-injected");
+        assert_eq!(t.env["X"], "1");
+        let a = plan(&p, Variant::AddressUndefined, true);
+        assert_eq!(a.configure, vec!["./configure"], "other variants still derive from the plain build");
     }
 
     #[test]

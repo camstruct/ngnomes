@@ -519,7 +519,11 @@ flowchart TD
   before it submits; it never rejects for it.
 - **Acceptance is six criteria, decided by code on fresh containers**,
   shown in the diagram. A reproducer whose landmark lines no longer
-  execute after the patch was not fixed: its path was deleted.
+  execute after the patch was not fixed: its path was deleted. The
+  patched tree is rebuilt with the exact commands the reproducer's
+  sanitizer variant validated under (kept in the build profile per
+  variant), and each reproducer is recompiled from its recorded build
+  command before it runs.
 - **The judge** reads the diff against the root cause and the documented
   contracts and can only reject, sending its critique into the next
   iteration. It can never accept a patch the code rejected.

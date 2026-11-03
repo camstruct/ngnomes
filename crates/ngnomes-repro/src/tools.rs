@@ -337,15 +337,23 @@ impl Tool for RunReproducer {
             name: "run_reproducer".into(),
             description: "Build (optional) and run the reproducer in the container. Returns the outcome decided by code: parsed sanitizer/assertion/signal/timeout, the crash signature with in-tree frames, whether it matches the candidate's predicted signal and location, and hierarchical reachability (file/function/landmark lines) from coverage.".into(),
             parameters: json!({"type":"object","properties":{
-                "build":{"type":"string","description":"shell to compile, e.g. cc $NGNOMES_CFLAGS -I. .ngnomes-repro/repro.c -o .ngnomes-repro/repro build/libfoo.a $NGNOMES_LDFLAGS; empty if nothing to build"},
+                "build":{"type":"string","description":"shell to compile, e.g. cc $NGNOMES_CFLAGS -I. .ngnomes-repro/repro.c -o .ngnomes-repro/repro build/libfoo.a $NGNOMES_LDFLAGS; empty reuses this session's last build command (a fresh tree must be able to rebuild the driver), or nothing to build if there never was one"},
                 "run":{"type":"string","description":"shell to execute, e.g. .ngnomes-repro/repro or sh .ngnomes-repro/run.sh"},
                 "repeat":{"type":"integer","description":"executions (stateful bugs may need several); default chosen by family"}},
                 "required":["run"]}),
         }
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
-        let build = args["build"].as_str().unwrap_or("").trim().to_string();
+        let mut build = args["build"].as_str().unwrap_or("").trim().to_string();
         let run = args["run"].as_str().unwrap_or("").trim().to_string();
+        // An empty build after a compiled run reuses that run's build
+        // command: the record must let a fresh tree rebuild the driver,
+        // and the binary must match the sources as they are now.
+        if build.is_empty() {
+            if let Some(prev) = self.state.lock().unwrap().runs.iter().rev().find(|r| !r.build_command.trim().is_empty()) {
+                build = prev.build_command.trim().to_string();
+            }
+        }
         if run.is_empty() {
             return Ok(ToolResult::error("run must not be empty"));
         }
@@ -545,6 +553,14 @@ mod tests {
         assert!(r.finish.is_none() && r.content.contains("exactly"));
         let r = submit.call(json!({"build":"cc repro.c -o out","run":".ngnomes-repro/repro","summary":"s"})).await.unwrap();
         assert!(r.finish.is_some());
+
+        // A later run with an empty build carries the compile command
+        // forward, so the record can rebuild the driver on a fresh tree.
+        let r = run.call(json!({"build":"","run":".ngnomes-repro/repro"})).await.unwrap();
+        assert!(r.content.contains("MATCH"), "{}", r.content);
+        assert_eq!(state.lock().unwrap().runs.last().unwrap().build_command, "cc repro.c -o out");
+        let r = submit.call(json!({"build":"","run":".ngnomes-repro/repro","summary":"s"})).await.unwrap();
+        assert!(r.finish.is_none() && r.content.contains("cc repro.c -o out"), "{}", r.content);
     }
 
     #[tokio::test]

@@ -142,6 +142,10 @@ pub struct BuildProfile {
     /// coverage notes), reused across scans.
     #[serde(default)]
     pub sanitized_images: BTreeMap<String, String>,
+    /// The validated configure/build commands behind each sanitizer image,
+    /// by variant name; Layer 5 rebuilds a patched tree with these.
+    #[serde(default)]
+    pub variants: BTreeMap<String, BuildVariant>,
     /// Backend / base image / mount mode the profile was validated in. Part
     /// of the project key, so a changed environment never reuses a profile.
     #[serde(default)]
@@ -176,6 +180,7 @@ impl BuildProfile {
             evidence: BuildEvidence::default(),
             test_baseline: None,
             sanitized_images: BTreeMap::new(),
+            variants: BTreeMap::new(),
             env_fingerprint: String::new(),
             attempts: 0,
             agent_steps: 0,
