@@ -178,6 +178,8 @@ pub struct VerifyOutcome {
     pub verified: usize,
     /// Verdicts already in the store from an interrupted run of this scan.
     pub resumed: usize,
+    /// Points whose verifier failed on the model; they stay unverified.
+    pub model_errors: usize,
     pub model_off: Option<String>,
     /// Points not verified because the time budget ran low.
     pub skipped_for_time: usize,
@@ -272,7 +274,7 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
     let tools = Arc::new(tools);
     let max_steps = cfg.verifier_max_steps;
 
-    let mut out = VerifyOutcome { verified: 0, resumed, model_off: None, skipped_for_time: 0 };
+    let mut out = VerifyOutcome { verified: 0, resumed, model_errors: 0, model_off: None, skipped_for_time: 0 };
     let skipped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let skipped2 = Arc::clone(&skipped);
     let ctx_for_deadline = ctx.clone();
@@ -281,7 +283,7 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
     let pool = ctx.pool("verification");
     let jobs: Vec<(usize, String, String)> = order.iter().map(|&i| (i, point_prompt(graph, &points[i]), format!("verify: {} / {}", points[i].function_name, points[i].family.as_str()))).collect();
     let (llm2, tools2) = (Arc::clone(&llm), Arc::clone(&tools));
-    let shared: Arc<Mutex<Checkpoint>> = Arc::new(Mutex::new(Checkpoint { points: points.to_vec(), verified: 0, model_off: None, error: None }));
+    let shared: Arc<Mutex<Checkpoint>> = Arc::new(Mutex::new(Checkpoint { points: points.to_vec(), verified: 0, model_errors: 0, model_off: None, error: None }));
     let shared2 = Arc::clone(&shared);
     let model = ctx.config.llm.model_for(Tier::Strong);
     let _ = pool
@@ -307,6 +309,7 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
                     }
                     Err(e) => match crate::model_gate(&e) {
                         Some(m) => {
+                            cp.model_errors += 1;
                             if cp.model_off.is_none() {
                                 cp.model_off = Some(m);
                             }
@@ -324,10 +327,11 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
         .await;
 
     out.skipped_for_time = skipped.load(std::sync::atomic::Ordering::SeqCst);
-    let cp = std::mem::replace(&mut *shared.lock().unwrap(), Checkpoint { points: vec![], verified: 0, model_off: None, error: None });
+    let cp = std::mem::replace(&mut *shared.lock().unwrap(), Checkpoint { points: vec![], verified: 0, model_errors: 0, model_off: None, error: None });
     points.clone_from_slice(&cp.points);
     out.verified = cp.verified;
-    out.model_off = cp.model_off;
+    out.model_errors = cp.model_errors;
+    out.model_off = if crate::generate::model_stopped(cp.verified, cp.model_errors) { cp.model_off } else { None };
     if let Some(e) = cp.error {
         return Err(e);
     }
@@ -337,6 +341,7 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
 struct Checkpoint {
     points: Vec<VulnerabilityCandidate>,
     verified: usize,
+    model_errors: usize,
     model_off: Option<String>,
     error: Option<ngnomes_core::error::Error>,
 }

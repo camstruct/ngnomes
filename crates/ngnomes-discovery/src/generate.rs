@@ -58,6 +58,8 @@ pub struct Generated {
     pub model_off: Option<String>,
     /// Functions not hunted because the time budget ran low.
     pub skipped_for_time: usize,
+    /// Functions whose model call failed; a resumed run hunts them again.
+    pub model_errors: usize,
 }
 
 enum FnResult {
@@ -108,6 +110,14 @@ fn function_prompt(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::
     p.push_str("\n=== context ===\n");
     p.push_str(&context);
     p
+}
+
+/// Whether provider failures mean the model is gone rather than that a
+/// few calls failed: nothing succeeded at all, or more than a tenth of
+/// the attempts (and at least three) failed. A lone failure among
+/// thousands of calls leaves its function for a resumed run.
+pub fn model_stopped(succeeded: usize, failed: usize) -> bool {
+    failed > 0 && (succeeded == 0 || (failed >= 3 && failed * 10 >= succeeded + failed))
 }
 
 /// Generation stops starting new functions past this fraction of the
@@ -211,11 +221,14 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
             async move { hunt_one(&ctx, &graph, &facts, &sources, id, &corpus).await }
         })
         .await;
-    let mut out = Generated { points: stored, resumed, generalist_calls: 0, specialist_calls: 0, specialist_families: String::new(), model_off: None, skipped_for_time: 0 };
+    let mut out = Generated { points: stored, resumed, generalist_calls: 0, specialist_calls: 0, specialist_families: String::new(), model_off: None, skipped_for_time: 0, model_errors: 0 };
     let mut fam_counts: BTreeMap<CweFamily, u32> = BTreeMap::new();
+    let mut hunted_ok = 0usize;
+    let mut first_error = None;
     for r in results {
         match r? {
             FnResult::Points { points, generalist_calls, specialist_calls, families } => {
+                hunted_ok += 1;
                 out.points.extend(points);
                 out.generalist_calls += generalist_calls;
                 out.specialist_calls += specialist_calls;
@@ -224,13 +237,31 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
                 }
             }
             FnResult::ModelOff(m) => {
-                if out.model_off.is_none() {
-                    out.model_off = Some(m);
+                out.model_errors += 1;
+                if first_error.is_none() {
+                    first_error = Some(m);
                 }
             }
             FnResult::Skipped => out.skipped_for_time += 1,
         }
     }
+    if model_stopped(hunted_ok, out.model_errors) {
+        out.model_off = first_error;
+    }
     out.specialist_families = fam_counts.iter().map(|(f, n)| format!("{}:{n}", f.as_str())).collect::<Vec<_>>().join(" ");
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_few_failures_among_many_calls_do_not_stop_the_model() {
+        assert!(!model_stopped(2858, 1));
+        assert!(!model_stopped(100, 2));
+        assert!(model_stopped(0, 1), "nothing worked at all");
+        assert!(model_stopped(10, 3), "more than a tenth");
+        assert!(!model_stopped(0, 0));
+    }
 }

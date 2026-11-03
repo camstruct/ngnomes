@@ -108,6 +108,9 @@ impl Layer for DiscoveryLayer {
         if gen.skipped_for_time > 0 {
             summary.push_str(&format!("; {} function(s) skipped for time", gen.skipped_for_time));
         }
+        if gen.model_errors > 0 {
+            summary.push_str(&format!("; {} function(s) failed on the model (a resumed run hunts them again)", gen.model_errors));
+        }
 
         // ---- 4. dedup (within function, across families, caller→callee)
         let mut points = points::dedup_with(gen.points, &graph.callers);
@@ -140,6 +143,9 @@ impl Layer for DiscoveryLayer {
             }
             if v.skipped_for_time > 0 {
                 summary.push_str(&format!(" ({} skipped for time)", v.skipped_for_time));
+            }
+            if v.model_errors > 0 {
+                summary.push_str(&format!(" ({} failed on the model, left unverified)", v.model_errors));
             }
         }
 
