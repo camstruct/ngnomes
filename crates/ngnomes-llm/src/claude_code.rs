@@ -54,6 +54,27 @@ impl ClaudeCodeProvider {
         })
     }
 
+    /// Flags that keep the CLI's own context out of every call: without
+    /// them each `claude -p` carries the user's MCP tool schemas, skills,
+    /// settings and dynamic system-prompt sections (measured at 5.8 k
+    /// tokens per call against 0.6 k with these flags). The empty MCP
+    /// config is a file because the flag takes paths.
+    fn lean_flags(&self) -> Vec<String> {
+        let mut flags = vec![
+            "--disable-slash-commands".to_string(),
+            "--setting-sources".to_string(),
+            String::new(),
+            "--exclude-dynamic-system-prompt-sections".to_string(),
+        ];
+        let empty = std::env::temp_dir().join("ngnomes-empty-mcp.json");
+        if std::fs::read_to_string(&empty).map(|t| t.trim() == EMPTY_MCP).unwrap_or(false) || std::fs::write(&empty, EMPTY_MCP).is_ok() {
+            flags.push("--strict-mcp-config".into());
+            flags.push("--mcp-config".into());
+            flags.push(empty.to_string_lossy().into_owned());
+        }
+        flags
+    }
+
     /// Fail with guidance if the CLI is not runnable.
     pub async fn check_available(&self) -> Result<()> {
         let out = tokio::process::Command::new(&self.bin)
@@ -235,6 +256,8 @@ fn hash_prefix(messages: &[ChatMessage]) -> u64 {
     h.finish()
 }
 
+const EMPTY_MCP: &str = "{\"mcpServers\":{}}";
+
 /// System prompts longer than this travel in a file (`--system-prompt-file`).
 const SYSTEM_PROMPT_ARG_MAX: usize = 32 * 1024;
 
@@ -322,6 +345,7 @@ impl LlmProvider for ClaudeCodeProvider {
             "--model".into(),
             model.clone(),
         ];
+        base.extend(self.lean_flags());
         if !req.tools.is_empty() {
             base.push("--json-schema".into());
             base.push(turn_schema(&req.tools).to_string());
@@ -473,7 +497,8 @@ mod tests {
         assert_eq!(r1.tool_calls[0].name, "read_file");
         let log = std::fs::read_to_string(dir.join("calls.log")).unwrap();
         let first = log.lines().next().unwrap();
-        assert!(first.contains("-p --output-format json --tools  --model sonnet --json-schema"), "{first}");
+        assert!(first.contains("-p --output-format json --tools  --model sonnet --disable-slash-commands --setting-sources  --exclude-dynamic-system-prompt-sections --strict-mcp-config --mcp-config "), "{first}");
+        assert!(first.contains("ngnomes-empty-mcp.json --json-schema"), "{first}");
         assert!(first.contains("--system-prompt be a build agent"), "{first}");
         assert!(first.contains("## read_file"), "tool preamble goes into the system prompt: {first}");
         assert!(first.trim_end().ends_with("STDIN: build it"), "the prompt goes over stdin: {first}");
