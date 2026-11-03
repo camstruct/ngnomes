@@ -34,6 +34,9 @@ pub struct ReproInfo {
 pub struct ClusterJob {
     pub cluster: DefectCluster,
     pub candidate: VulnerabilityCandidate,
+    /// Every function of the tree (file and line range), to map a diff's
+    /// hunks and a signal's frame to functions.
+    pub functions: Arc<Vec<ngnomes_core::domain::FunctionRecord>>,
     pub reproducers: Vec<ReproInfo>,
     pub variant: Variant,
     pub image: String,
@@ -97,14 +100,79 @@ pub struct ReproResults {
     /// coverage unavailable for all).
     pub landmarks_still_reached: Option<bool>,
     pub report: String,
+    /// Signals raised in functions the patch did not touch: a further
+    /// defect further along the path, not this patch's doing. Promoted to
+    /// candidates by validation.
+    pub further: Vec<(RunRecord, ngnomes_repro::outcome::Observed)>,
 }
 
-pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, iteration: u32) -> Result<ReproResults> {
+/// `(path, first line, last line)` of every hunk in a unified diff, on
+/// the patched side.
+pub fn changed_ranges(diff: &str) -> Vec<(String, u32, u32)> {
+    let mut out = Vec::new();
+    let mut file = String::new();
+    for line in diff.lines() {
+        if let Some(p) = line.strip_prefix("+++ ") {
+            file = p.trim().trim_start_matches("b/").to_string();
+        } else if let Some(h) = line.strip_prefix("@@ ") {
+            if let Some(plus) = h.split_whitespace().find(|w| w.starts_with('+')) {
+                let mut it = plus[1..].split(',');
+                let start: u32 = it.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                let len: u32 = it.next().and_then(|n| n.parse().ok()).unwrap_or(1);
+                if !file.is_empty() && file != "/dev/null" {
+                    out.push((file.clone(), start, start + len.max(1) - 1));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Names of the functions whose bodies a diff's hunks overlap.
+pub fn changed_functions(diff: &str, functions: &[ngnomes_core::domain::FunctionRecord]) -> std::collections::BTreeSet<String> {
+    let ranges = changed_ranges(diff);
+    functions
+        .iter()
+        .filter(|f| {
+            let path = f.file.to_string_lossy();
+            ranges.iter().any(|(p, a, b)| (path == *p || path.ends_with(&format!("/{p}")) || p.ends_with(&format!("/{path}"))) && f.line_start <= *b && f.line_end >= *a)
+        })
+        .map(|f| f.name.clone())
+        .collect()
+}
+
+/// The function of a signal's first in-tree frame.
+pub fn signal_function(sig: &ngnomes_core::domain::CrashSignature) -> Option<String> {
+    sig.frames.iter().find(|f| !f.starts_with("? ") && !ngnomes_repro::outcome::is_driver_frame(f)).map(|f| f.split(' ').next().unwrap_or("?").to_string())
+}
+
+/// Run every reproducer of the cluster against the patched tree. `diff`
+/// is the current patch, so a signal raised in a function it does not
+/// touch can be told from one it caused.
+pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, iteration: u32, diff: &str) -> Result<ReproResults> {
     let mut res = ReproResults { mitigated: true, no_new_signal: true, landmarks_still_reached: None, ..Default::default() };
+    let changed = changed_functions(diff, &job.functions);
     for (i, r) in job.reproducers.iter().enumerate() {
         let (record, obs, _text) = execute_run(sandbox, &r.target, &job.settings, evidence, iteration, &r.build, &r.run, None).await?;
         let still = record.matched_expected;
-        let new_signal = !still && obs.as_ref().map(|o| o.signature.is_some() && o.outcome != ngnomes_core::domain::ReproOutcome::NotReproduced).unwrap_or(false);
+        let mut new_signal = !still && obs.as_ref().map(|o| o.signature.is_some() && o.outcome != ngnomes_core::domain::ReproOutcome::NotReproduced).unwrap_or(false);
+        // A signal the target raised in a function the patch did not touch
+        // (and not the defect's own) is a further defect along the path,
+        // not this patch's fault: it becomes a candidate instead.
+        let mut elsewhere: Option<String> = None;
+        if new_signal {
+            if let Some(o) = obs.as_ref() {
+                if let Some(sig) = o.signature.as_ref() {
+                    if let Some(func) = signal_function(sig) {
+                        if !ngnomes_repro::outcome::driver_raised(sig) && func != job.candidate.function_name && !changed.contains(&func) {
+                            new_signal = false;
+                            elsewhere = Some(func);
+                            res.further.push((record.clone(), o.clone()));
+                        }
+                    }
+                }
+            }
+        }
         // No executions = the build failed; 126/127 = the binary is not
         // there or not runnable. Neither is "silent".
         let build_failed = record.executions == 0 || matches!(record.exit_code, Some(126) | Some(127));
@@ -114,7 +182,7 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
             "reproducer {} ({}): {}{}{}{}\n",
             i + 1,
             r.target.candidate.title,
-            if build_failed { format!("COULD NOT RUN (exit {:?}) — the reproducer did not build or its binary is missing on the patched tree (did you change a public signature?)", record.exit_code) } else if still { "STILL FIRES".to_string() } else if new_signal { format!("silent on the predicted signal but shows a NEW signal: {}", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else { "silent".to_string() },
+            if build_failed { format!("COULD NOT RUN (exit {:?}) — the reproducer did not build or its binary is missing on the patched tree (did you change a public signature?)", record.exit_code) } else if still { "STILL FIRES".to_string() } else if new_signal { format!("silent on the predicted signal but shows a NEW signal: {}", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else if let Some(func) = &elsewhere { format!("silent on the predicted signal; a further signal in {func}(), which the patch does not touch, is recorded as a new candidate and does not count against this patch ({})", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else { "silent".to_string() },
             match landmarks { Some(true) => "; landmark lines still execute", Some(false) => "; WARNING: the landmark lines no longer execute — the path was made unreachable, not fixed", None => "; coverage unknown" },
             if build_failed { String::new() } else { format!(" (exit {:?})", record.exit_code) },
             ""
@@ -338,7 +406,8 @@ impl Tool for RunReproducers {
             self.state.lock().unwrap().built_since_edit = true;
         }
         let iteration = self.state.lock().unwrap().iteration;
-        let res = run_reproducers(self.sandbox.as_ref(), &self.job, &self.evidence, iteration).await?;
+        let diff = self.state.lock().unwrap().diff();
+        let res = run_reproducers(self.sandbox.as_ref(), &self.job, &self.evidence, iteration, &diff).await?;
         let mut st = self.state.lock().unwrap();
         for r in &res.records {
             st.artifacts.extend(r.artifacts.iter().cloned());
@@ -449,6 +518,18 @@ pub fn evidence_for(store: Arc<dyn Store>, scan: ScanId, cluster: &DefectCluster
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hunks_map_to_the_functions_they_overlap() {
+        let diff = "--- a/src/a.c\n+++ b/src/a.c\n@@ -10,3 +10,4 @@\n x\n+y\n z\n--- /dev/null\n+++ b/tests/t.c\n@@ -0,0 +1,5 @@\n+int main(void){return 0;}\n";
+        assert_eq!(changed_ranges(diff), vec![("src/a.c".to_string(), 10, 13), ("tests/t.c".to_string(), 1, 5)]);
+        let f = |name: &str, file: &str, a: u32, b: u32| ngnomes_core::domain::FunctionRecord { id: Uuid::new_v4(), name: name.into(), file: PathBuf::from(file), signature: String::new(), params: vec![], return_type: String::new(), line_start: a, line_end: b, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, touches: vec![] };
+        let fns = vec![f("before", "src/a.c", 1, 9), f("hit", "src/a.c", 5, 11), f("after", "src/a.c", 20, 30), f("other", "src/b.c", 10, 12)];
+        let changed = changed_functions(diff, &fns);
+        assert_eq!(changed.into_iter().collect::<Vec<_>>(), vec!["hit".to_string()]);
+        let sig = ngnomes_core::domain::CrashSignature { tool: "asan".into(), kind: "heap-use-after-free".into(), frames: vec!["? ??:0".into(), "xmlFree memory.c:12".into(), "xmlFreeNode tree.c:3".into()], ..Default::default() };
+        assert_eq!(signal_function(&sig).as_deref(), Some("xmlFree"));
+    }
     use ngnomes_core::domain::{now, CodeLocation, ExpectedSignal, Severity};
     use ngnomes_sandbox::ScriptedSandbox;
     use std::path::PathBuf;
@@ -467,7 +548,7 @@ mod tests {
         }
         Arc::new(ClusterJob {
             cluster: DefectCluster { id: Uuid::new_v4(), members: vec![], representative: cand.id, rationale: String::new(), shared_callee: None, shared_object: None, created_at: now() },
-            candidate: cand, reproducers: vec![], variant: Variant::AddressUndefined, image: "img".into(), plan: Plan::default(),
+            candidate: cand, functions: Arc::new(vec![]), reproducers: vec![], variant: Variant::AddressUndefined, image: "img".into(), plan: Plan::default(),
             profile: BuildProfile::empty(ngnomes_core::domain::ProjectKey { name: "p".into(), content_hash: "h".into() }),
             inventory: Arc::new(SourceInventory { sources: vec![PathBuf::from("src/a.c")], ..Default::default() }),
             semantics: sem, hang: false, settings: RunSettings { compile_timeout_secs: 1, run_timeout_secs: 1, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env: BTreeMap::new(), dirs: Default::default() },
@@ -511,7 +592,7 @@ mod tests {
         j.profile = BuildProfile::empty(ProjectKey { name: "p".into(), content_hash: "h".into() });
         let store: Arc<dyn Store> = Arc::new(ngnomes_store::MemoryStore::new());
         let ev = Evidence { store, scan: Uuid::new_v4(), created_by: "t".into() };
-        let res = run_reproducers(&sb, &j, &ev, 0).await.unwrap();
+        let res = run_reproducers(&sb, &j, &ev, 0, "").await.unwrap();
         assert!(!res.mitigated, "{}", res.report);
         assert!(res.report.contains("COULD NOT RUN"), "{}", res.report);
     }

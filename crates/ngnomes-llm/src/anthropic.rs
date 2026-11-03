@@ -202,6 +202,8 @@ struct WireResponse {
 struct WireUsage {
     input_tokens: Option<u32>,
     output_tokens: Option<u32>,
+    cache_read_input_tokens: Option<u32>,
+    cache_creation_input_tokens: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -233,7 +235,7 @@ pub fn parse_response(text: &str) -> Result<ChatResponse> {
         content,
         usage: wire
             .usage
-            .map(|u| Usage { prompt_tokens: u.input_tokens.unwrap_or(0), completion_tokens: u.output_tokens.unwrap_or(0) })
+            .map(|u| Usage { prompt_tokens: u.input_tokens.unwrap_or(0) + u.cache_read_input_tokens.unwrap_or(0) + u.cache_creation_input_tokens.unwrap_or(0), completion_tokens: u.output_tokens.unwrap_or(0), cached_tokens: u.cache_read_input_tokens.unwrap_or(0) })
             .unwrap_or_default(),
         tool_calls,
     })

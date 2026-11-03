@@ -423,7 +423,7 @@ mod tests {
     async fn token_usage_is_recorded_and_capped() {
         let store = Arc::new(MemoryStore::new());
         let llm = Arc::new(MockProvider::new());
-        llm.push_response(ngnomes_llm::ChatResponse { model: "m".into(), content: "ok".into(), usage: ngnomes_llm::Usage { prompt_tokens: 100, completion_tokens: 10 }, tool_calls: vec![] });
+        llm.push_response(ngnomes_llm::ChatResponse { model: "m".into(), content: "ok".into(), usage: ngnomes_llm::Usage { prompt_tokens: 100, completion_tokens: 10, cached_tokens: 0 }, tool_calls: vec![] });
         let sandboxes = Arc::new(ngnomes_sandbox::ScriptedProvider::new(Arc::new(ngnomes_sandbox::ScriptedSandbox::new())));
         let orch = Orchestrator::new(Config::default(), store.clone() as Arc<dyn Store>, llm.clone(), sandboxes.clone()).with_layer(Spender);
         let run = orch.run(PipelineContext::new(scope(&std::env::temp_dir(), ScanKind::Full))).await.unwrap();
@@ -461,7 +461,7 @@ mod tests {
             if self.remaining.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
                 return Err(Error::UsageLimit("You have hit your 5-hour limit · resets 3pm".into()));
             }
-            Ok(ngnomes_llm::ChatResponse { model: "m".into(), content: "ok".into(), usage: ngnomes_llm::Usage { prompt_tokens: 10, completion_tokens: 1 }, tool_calls: vec![] })
+            Ok(ngnomes_llm::ChatResponse { model: "m".into(), content: "ok".into(), usage: ngnomes_llm::Usage { prompt_tokens: 10, completion_tokens: 1, cached_tokens: 0 }, tool_calls: vec![] })
         }
     }
 

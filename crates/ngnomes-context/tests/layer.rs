@@ -49,7 +49,7 @@ fn ctx(root: &Path, store: Arc<MemoryStore>, llm: Arc<dyn LlmProvider>, config: 
 }
 
 fn with_usage(content: serde_json::Value) -> ChatResponse {
-    ChatResponse { model: "mock".into(), content: content.to_string(), usage: Usage { prompt_tokens: 50, completion_tokens: 10 }, tool_calls: vec![] }
+    ChatResponse { model: "mock".into(), content: content.to_string(), usage: Usage { prompt_tokens: 50, completion_tokens: 10, cached_tokens: 0 }, tool_calls: vec![] }
 }
 
 /// A model that answers every pass with plausible JSON, keyed on the system prompt.

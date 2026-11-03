@@ -334,10 +334,10 @@ impl LayerContext {
     pub async fn complete(&self, req: ChatRequest) -> Result<ChatResponse> {
         let cap = self.config.pipeline.max_tokens_per_scan;
         if cap > 0 {
-            let used = self.scan_ledger.lock().unwrap().total();
+            let used = self.scan_ledger.lock().unwrap().fresh();
             if used >= cap {
                 return Err(Error::Other(format!(
-                    "token budget exhausted: {used} of {cap} tokens used this scan (pipeline.max_tokens_per_scan)"
+                    "token budget exhausted: {used} of {cap} fresh tokens used this scan (pipeline.max_tokens_per_scan; cache reads are not counted)"
                 )));
             }
         }
@@ -357,9 +357,9 @@ impl LayerContext {
         let prompt_text = render_messages(&req);
         let resp = self.complete_holding_on_usage_limit(req).await?;
         let latency_ms = t0.elapsed().as_millis() as u64;
-        let (p, c) = (resp.usage.prompt_tokens as u64, resp.usage.completion_tokens as u64);
-        self.ledger.lock().unwrap().add(p, c);
-        self.scan_ledger.lock().unwrap().add(p, c);
+        let (p, c, cached) = (resp.usage.prompt_tokens as u64, resp.usage.completion_tokens as u64, resp.usage.cached_tokens as u64);
+        self.ledger.lock().unwrap().add(p, c, cached);
+        self.scan_ledger.lock().unwrap().add(p, c, cached);
         // Full prompt/response as compressed, redacted artifacts (under the cap).
         let (mut prompt_artifact, mut response_artifact) = (None, None);
         let obs = &self.config.observability;
@@ -374,7 +374,7 @@ impl LayerContext {
                 }
             }
         }
-        self.emit(Event::ModelCall { tier: tier_name, model: resp.model.clone(), prompt_tokens: resp.usage.prompt_tokens, completion_tokens: resp.usage.completion_tokens, latency_ms, prompt_artifact, response_artifact, preview: preview(&redact(&resp.content), 160) });
+        self.emit(Event::ModelCall { tier: tier_name, model: resp.model.clone(), prompt_tokens: resp.usage.prompt_tokens, completion_tokens: resp.usage.completion_tokens, cached_tokens: resp.usage.cached_tokens, latency_ms, prompt_artifact, response_artifact, preview: preview(&redact(&resp.content), 160) });
         Ok(resp)
     }
 

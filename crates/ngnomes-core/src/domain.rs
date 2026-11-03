@@ -224,21 +224,34 @@ pub struct TokenLedger {
     pub calls: u32,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// Prompt tokens served from the provider's cache (a subset of
+    /// `prompt_tokens`); budgets and caps leave them out.
+    #[serde(default)]
+    pub cached_tokens: u64,
 }
 
 impl TokenLedger {
+    /// Every token sent and received, cache reads included.
     pub fn total(&self) -> u64 {
         self.prompt_tokens + self.completion_tokens
     }
-    pub fn add(&mut self, prompt: u64, completion: u64) {
+    /// What the calls cost: prompt tokens not served from cache, plus
+    /// completions. `pipeline.max_tokens_per_scan` and the per-cluster
+    /// caps count these.
+    pub fn fresh(&self) -> u64 {
+        self.prompt_tokens.saturating_sub(self.cached_tokens) + self.completion_tokens
+    }
+    pub fn add(&mut self, prompt: u64, completion: u64, cached: u64) {
         self.calls += 1;
         self.prompt_tokens += prompt;
         self.completion_tokens += completion;
+        self.cached_tokens += cached.min(prompt);
     }
     pub fn merge(&mut self, other: &TokenLedger) {
         self.calls += other.calls;
         self.prompt_tokens += other.prompt_tokens;
         self.completion_tokens += other.completion_tokens;
+        self.cached_tokens += other.cached_tokens;
     }
 }
 
@@ -1072,6 +1085,9 @@ pub struct PatchValidation {
     /// rejects the patch.
     pub circumvention_flags: Vec<String>,
     pub judge: Option<JudgeVerdict>,
+    /// Signals the patched tree raised in functions the patch did not
+    /// touch; recorded as new candidates, not counted against the patch.
+    pub further_signals: Vec<String>,
 }
 
 impl PatchValidation {
@@ -1403,6 +1419,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_ledger_counts_cache_reads_in_the_total_but_not_in_what_the_caps_see() {
+        let mut l = TokenLedger::default();
+        l.add(1000, 50, 800);
+        l.add(200, 10, 500);
+        assert_eq!(l.calls, 2);
+        assert_eq!(l.total(), 1260);
+        assert_eq!(l.cached_tokens, 1000, "cache reads never exceed the prompt they were part of");
+        assert_eq!(l.fresh(), 260);
+        let mut m = TokenLedger::default();
+        m.merge(&l);
+        assert_eq!(m.fresh(), 260);
+    }
+
+    #[test]
     fn patch_accepted_only_when_all_criteria_hold() {
         let mut v = PatchValidation { applies: true, compiles: true, repro_mitigated: true, tests_pass: true, no_new_signal: true, ..Default::default() };
         assert!(v.is_accepted());
@@ -1444,10 +1474,10 @@ mod tests {
     #[test]
     fn token_ledger_adds_and_merges() {
         let mut a = TokenLedger::default();
-        a.add(10, 5);
-        a.add(1, 1);
+        a.add(10, 5, 0);
+        a.add(1, 1, 0);
         let mut b = TokenLedger::default();
-        b.add(100, 0);
+        b.add(100, 0, 0);
         b.merge(&a);
         assert_eq!(b.calls, 3);
         assert_eq!(b.total(), 117);

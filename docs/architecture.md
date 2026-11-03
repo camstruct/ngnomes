@@ -160,8 +160,11 @@ sequenceDiagram
   killed scan keeps what it had.
 - **Model tiers and the token ledger.** Every model call names a tier,
   cheap, main or strong, mapped to a model per provider. Calls go through
-  one ledger that enforces `pipeline.max_tokens_per_scan` and records
-  calls and tokens per layer in the audit record.
+  one ledger that records calls, tokens and cache reads per layer in the
+  audit record. `pipeline.max_tokens_per_scan` and the per-cluster caps
+  count fresh tokens only: prompt tokens the provider served from its
+  cache are reported but not charged against them, since an agent's
+  context is re-read on every step.
 - **Audit record.** `ScanRun` (scope, operator, status, a `StageRecord`
   per layer) is written at the start and after every layer, so a crash
   mid-scan leaves an accurate record.
@@ -522,7 +525,12 @@ flowchart TD
   before it submits; it never rejects for it.
 - **Acceptance is six criteria, decided by code on fresh containers**,
   shown in the diagram. A reproducer whose landmark lines no longer
-  execute after the patch was not fixed: its path was deleted. The
+  execute after the patch was not fixed: its path was deleted. A signal
+  the patched tree raises in a function the diff does not touch (and
+  that is not the defect's own) is a further defect along the path, not
+  this patch's doing: it is promoted to a candidate for the next
+  reproduction run and does not fail the patch; a signal inside the
+  patched functions still does. The
   patched tree is rebuilt with the exact commands the reproducer's
   sanitizer variant validated under (kept in the build profile per
   variant), and each reproducer is recompiled from its recorded build

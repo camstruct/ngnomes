@@ -110,7 +110,7 @@ impl LlmProvider for ProseMock {
             json!({"title": "Off-by-one heap buffer overflow in pkt_parse", "description": "pkt_parse() in src/pkt.c copies up to 65 bytes into a 64-byte buffer because ok() admits n == 65. A caller passing 65 bytes triggers a heap-buffer-overflow under AddressSanitizer. The patch tightens ok() to n <= 64 and the regression test asserts that 65 bytes are rejected."})
         };
         let mut resp = ChatResponse::text(text.to_string());
-        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 50 };
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 50, cached_tokens: 0 };
         resp.model = "mock".into();
         Ok(resp)
     }

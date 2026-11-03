@@ -140,7 +140,7 @@ impl LlmProvider for RoutingMock {
         self.requests.lock().unwrap().push(req.clone());
         let system = req.messages.iter().find(|m| m.role == Role::System).map(|m| m.content.clone()).unwrap_or_default();
         let user = req.messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.clone()).collect::<Vec<_>>().join("\n");
-        let usage = Usage { prompt_tokens: 100, completion_tokens: 20 };
+        let usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
         let mut resp = if system.contains("VERIFIER") {
             // Agent loop: first turn asks for source, second submits.
             let last_is_tool = req.messages.last().map(|m| m.role == Role::Tool).unwrap_or(false);

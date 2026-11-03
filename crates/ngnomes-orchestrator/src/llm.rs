@@ -38,10 +38,10 @@ impl LlmProvider for LedgeredLlm {
     }
     async fn complete(&self, req: ChatRequest) -> Result<ChatResponse> {
         if self.cap > 0 && self.used() >= self.cap {
-            return Err(Error::Other(format!("cluster token cap reached ({} of {} tokens)", self.used(), self.cap)));
+            return Err(Error::Other(format!("cluster token cap reached ({} of {} fresh tokens; cache reads are not counted)", self.used(), self.cap)));
         }
         let resp = self.ctx.complete_tier(self.tier, req).await?;
-        self.used.fetch_add(resp.usage.total() as u64, Ordering::SeqCst);
+        self.used.fetch_add(resp.usage.fresh() as u64, Ordering::SeqCst);
         Ok(resp)
     }
 }

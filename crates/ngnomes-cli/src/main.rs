@@ -200,7 +200,7 @@ fn describe(ev: Event) {
         }
         Event::LayerFinished { name, outcome, summary, tokens } => match outcome {
             StageOutcome::Succeeded if tokens.calls > 0 => {
-                println!("✓ {name}: {summary} [{} model call(s), {} tokens]", tokens.calls, tokens.total())
+                println!("✓ {name}: {summary} [{} model call(s), {} tokens, {} fresh]", tokens.calls, tokens.total(), tokens.fresh())
             }
             StageOutcome::Succeeded => println!("✓ {name}: {summary}"),
             // Full reason goes to stderr with the final status; keep the progress line short.
@@ -529,10 +529,11 @@ fn main() -> ExitCode {
     match run.status {
         ScanStatus::Completed => {
             println!(
-                "\nScan completed: {} layer(s) ran, {} model call(s), {} tokens.",
+                "\nScan completed: {} layer(s) ran, {} model call(s), {} tokens ({} fresh, the rest served from the prompt cache).",
                 run.stages.len(),
                 run.tokens.calls,
-                run.tokens.total()
+                run.tokens.total(),
+                run.tokens.fresh()
             );
             ExitCode::SUCCESS
         }

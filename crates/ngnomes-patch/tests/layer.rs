@@ -170,7 +170,7 @@ impl LlmProvider for RoutingMock {
         } else {
             ChatResponse::text("{}")
         };
-        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20 };
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
         resp.model = "mock".into();
         Ok(resp)
     }

@@ -157,11 +157,20 @@ impl ChatRequest {
 pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+    /// Prompt tokens served from the provider's prompt cache (a subset of
+    /// `prompt_tokens`); zero when the provider does not report them.
+    #[serde(default)]
+    pub cached_tokens: u32,
 }
 
 impl Usage {
     pub fn total(&self) -> u32 {
         self.prompt_tokens + self.completion_tokens
+    }
+    /// Tokens the call actually cost: everything but the cache reads.
+    /// Budgets and caps count these.
+    pub fn fresh(&self) -> u32 {
+        self.prompt_tokens.saturating_sub(self.cached_tokens) + self.completion_tokens
     }
 }
 

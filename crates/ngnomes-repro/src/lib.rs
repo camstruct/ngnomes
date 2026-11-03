@@ -78,7 +78,7 @@ async fn propose_clusters(ctx: &LayerContext, ordered: &[VulnerabilityCandidate]
 
 /// A candidate created from an unexpected signal observed while reproducing
 /// another: execution evidence, confirmed by observation.
-pub fn promote(graph: &ngnomes_discovery::graph::Graph, from: &VulnerabilityCandidate, run: &ngnomes_core::domain::RunRecord, obs: &outcome::Observed) -> Option<VulnerabilityCandidate> {
+pub fn promote(functions: &[ngnomes_core::domain::FunctionRecord], from: &VulnerabilityCandidate, run: &ngnomes_core::domain::RunRecord, obs: &outcome::Observed) -> Option<VulnerabilityCandidate> {
     let sig = obs.signature.as_ref()?;
     // Only signals the *target* raised under a sanitizer are evidence of a
     // second defect: driver assertions are the model's claims, and leaks
@@ -96,7 +96,7 @@ pub fn promote(graph: &ngnomes_discovery::graph::Graph, from: &VulnerabilityCand
     }
     let loc = parts.next().unwrap_or("");
     let (file, line) = loc.rsplit_once(':').map(|(f, l)| (f.to_string(), l.parse::<u32>().unwrap_or(0))).unwrap_or((loc.to_string(), 0));
-    let f = graph.find(&func_name);
+    let f = functions.iter().find(|f| f.name == func_name);
     let family = outcome::family_for(sig);
     Some(VulnerabilityCandidate {
         id: Uuid::new_v4(),
@@ -283,7 +283,7 @@ impl Layer for ReproductionLayer {
                 if !seen_signatures.insert(sig.key()) {
                     continue;
                 }
-                if let Some(cand) = promote(&graph, &rep, &run, &obs) {
+                if let Some(cand) = promote(&graph.functions, &rep, &run, &obs) {
                     let mut r2 = Reproducer::new(cand.id);
                     r2.cluster = Some(cl.id);
                     r2.outcome = run.outcome.clone();

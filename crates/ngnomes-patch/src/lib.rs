@@ -138,6 +138,7 @@ impl Layer for PatchLayer {
             jobs.push(Arc::new(ClusterJob {
                 cluster: cl,
                 candidate: rep,
+                functions: Arc::new(graph.functions.clone()),
                 reproducers: infos,
                 variant,
                 image,

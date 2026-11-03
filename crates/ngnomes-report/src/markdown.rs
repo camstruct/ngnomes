@@ -98,6 +98,9 @@ pub fn report_markdown(f: &Facts) -> String {
             if let Some(rc) = &p.root_cause {
                 s.push_str(&format!("Root cause: {} (creation site `{}`; manifests in `{}`).\n\n", rc.invariant_violated.trim(), rc.creation_site, rc.manifestation_site));
             }
+            if !p.validation.further_signals.is_empty() {
+                s.push_str(&format!("With this defect fixed, the reproducer ran on and raised a further signal in code the patch does not touch; it is recorded as a separate candidate and is not part of this report: {}.\n\n", p.validation.further_signals.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join("; ")));
+            }
         }
         Some(p) => s.push_str(&format!("A patch was attempted but not accepted ({}); `fix.patch` is included for reference only.\n\n", p.validation.failures().join("; "))),
         None => s.push_str("No patch was produced.\n\n"),

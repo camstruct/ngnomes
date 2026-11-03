@@ -293,6 +293,7 @@ pub fn response_from(res: &CliResult, model: &str, call_seq: u64) -> Result<Chat
     let usage = Usage {
         prompt_tokens: res.usage.input_tokens + res.usage.cache_read_input_tokens + res.usage.cache_creation_input_tokens,
         completion_tokens: res.usage.output_tokens,
+        cached_tokens: res.usage.cache_read_input_tokens,
     };
     let Some(so) = &res.structured_output else {
         // No schema in play (no tools): the plain result is the answer.

@@ -257,7 +257,7 @@ usage_limit_max_wait_secs = 21600  # stop holding after this long (0 = hold unti
 
 [pipeline]
 max_parallel_agents = 4
-max_tokens_per_scan = 20000000  # hard cap on prompt+completion tokens per scan; 0 = unlimited
+max_tokens_per_scan = 20000000  # hard cap on fresh tokens per scan (prompt tokens served from the provider's cache are not counted); 0 = unlimited
 
 [pipeline.budgets]              # seconds; 0 = unbounded
 build = 1800
@@ -324,7 +324,7 @@ sanitizer_max_agent_steps = 30  # repair agent when the derived sanitizer build 
 memory = "1g"                   # reproduction container limits
 cpus = 1.0
 pids_limit = 256
-max_tokens_per_cluster = 1500000
+max_tokens_per_cluster = 1500000 # fresh tokens, as above
 
 [patch]
 max_clusters = 10               # reproduced clusters patched per scan
@@ -339,7 +339,7 @@ build_timeout_secs = 1200
 memory = "4g"                   # patch containers (builds)
 cpus = 2.0
 pids_limit = 1024
-max_tokens_per_cluster = 2000000
+max_tokens_per_cluster = 2000000 # fresh tokens, as above
 
 [report]
 max_reports = 20

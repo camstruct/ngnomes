@@ -306,6 +306,12 @@ site, never check-circumvention, informed by mined project semantics.
 - **Nothing is applied to the checkout.** The diff is in the report; the
   operator applies it.
 
+- **A further signal elsewhere is a candidate, not a failure.** Four of
+  libxml2's patches were refused because fixing one out-of-memory check
+  let the reproducer reach the next one. The diff's hunks are mapped to
+  functions through the facts; a signal whose first in-tree frame is in
+  a function the patch did not touch is promoted and the patch is judged
+  on its own defect. A signal inside a patched function still fails it.
 - **Each sanitizer variant keeps its validated commands.** The profile
   stores the configure and build commands every variant was proven with,
   and the patch container rebuilds with them. Only the address variant's

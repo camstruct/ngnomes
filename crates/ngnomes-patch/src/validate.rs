@@ -72,12 +72,26 @@ pub async fn validate(ctx: &LayerContext, job: &ClusterJob, changes: &[FileChang
             return Ok(());
         }
         prepare(sb.as_ref(), job).await?;
-        let rr = run_reproducers(sb.as_ref(), job, evidence, 99).await?;
+        let rr = run_reproducers(sb.as_ref(), job, evidence, 99, &crate::diff::patch_text(changes)).await?;
         artifacts.extend(rr.records.iter().flat_map(|r| r.artifacts.iter().cloned()));
         v.repro_mitigated = rr.mitigated;
         v.no_new_signal = rr.no_new_signal;
         v.landmarks_still_reached = rr.landmarks_still_reached;
         log.push_str(&rr.report);
+        // Signals elsewhere on the patched tree become candidates for the
+        // next reproduction run (once each, by title).
+        for (run, obs) in &rr.further {
+            if let Some(cand) = ngnomes_repro::promote(&job.functions, &job.candidate, run, obs) {
+                let known = ctx.store.candidates(ctx.scan)?.iter().any(|c| c.title == cand.title);
+                if !known {
+                    ctx.note(format!("further signal on the patched tree promoted to a candidate: {}", cand.title));
+                    ctx.store.put_candidate(ctx.scan, cand.clone())?;
+                }
+                if !v.further_signals.contains(&cand.title) {
+                    v.further_signals.push(cand.title);
+                }
+            }
+        }
         let (tests_ok, tlog) = run_tests(sb.as_ref(), job).await?;
         v.tests_pass = tests_ok;
         log.push_str(&ngnomes_agent::truncate(&tlog, 3000));

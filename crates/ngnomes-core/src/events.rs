@@ -29,7 +29,7 @@ pub enum Event {
     AgentStep { step: u32, max_steps: u32, tool_calls: u32, text_preview: String },
     ToolCall { tool: String, args: String, result: String, duration_ms: u64, result_artifact: Option<String> },
     AgentFinished { outcome: String, steps: u32, tool_calls: u32, tokens: u64 },
-    ModelCall { tier: Option<String>, model: String, prompt_tokens: u32, completion_tokens: u32, latency_ms: u64, prompt_artifact: Option<String>, response_artifact: Option<String>, preview: String },
+    ModelCall { tier: Option<String>, model: String, prompt_tokens: u32, completion_tokens: u32, #[serde(default)] cached_tokens: u32, latency_ms: u64, prompt_artifact: Option<String>, response_artifact: Option<String>, preview: String },
     SandboxExec { container: String, command: String, exit_code: Option<i32>, timed_out: bool, duration_ms: u64, output_tail: String, artifact: Option<String> },
     ArtifactWritten { artifact_kind: String, id: String, bytes: u64 },
     /// A record was created or updated: "candidate", "cluster", "reproducer", "patch", "report".

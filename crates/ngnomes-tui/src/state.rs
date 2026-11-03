@@ -273,8 +273,8 @@ impl App {
                     a.events.push(idx);
                 }
             }
-            Event::ModelCall { prompt_tokens, completion_tokens, .. } => {
-                self.tokens.add(*prompt_tokens as u64, *completion_tokens as u64);
+            Event::ModelCall { prompt_tokens, completion_tokens, cached_tokens, .. } => {
+                self.tokens.add(*prompt_tokens as u64, *completion_tokens as u64, *cached_tokens as u64);
                 let l = self.layer_mut(&layer);
                 l.calls += 1;
                 l.tokens += (*prompt_tokens + *completion_tokens) as u64;
@@ -530,7 +530,7 @@ fn event_detail(e: &ScanEvent) -> String {
                 s.push_str("\n[Enter] loads the full output");
             }
         }
-        Event::ModelCall { tier, model, prompt_tokens, completion_tokens, latency_ms, prompt_artifact, response_artifact, preview } => {
+        Event::ModelCall { tier, model, prompt_tokens, completion_tokens, latency_ms, prompt_artifact, response_artifact, preview, .. } => {
             s.push_str(&format!("tier: {}  model: {model}\ntokens: {prompt_tokens} prompt + {completion_tokens} completion  latency: {latency_ms} ms\n\n{preview}\n", tier.clone().unwrap_or_default()));
             if prompt_artifact.is_some() || response_artifact.is_some() {
                 s.push_str("\n[Enter] loads the full prompt and response");
@@ -565,13 +565,13 @@ mod tests {
         app.apply(ev(1, "discovery", None, None, Event::LayerStarted { budget_secs: 60 }));
         app.apply(ev(2, "discovery", None, None, Event::LayerProgress { what: "generation".into(), done: 3, total: 10 }));
         app.apply(ev(3, "discovery", Some(a), Some(c), Event::AgentStarted { label: "verify: f".into(), max_steps: 8 }));
-        app.apply(ev(4, "discovery", Some(a), Some(c), Event::ModelCall { tier: Some("strong".into()), model: "opus".into(), prompt_tokens: 100, completion_tokens: 10, latency_ms: 5, prompt_artifact: Some("abc".into()), response_artifact: None, preview: "ok".into() }));
+        app.apply(ev(4, "discovery", Some(a), Some(c), Event::ModelCall { tier: Some("strong".into()), model: "opus".into(), cached_tokens: 0, prompt_tokens: 100, completion_tokens: 10, latency_ms: 5, prompt_artifact: Some("abc".into()), response_artifact: None, preview: "ok".into() }));
         app.apply(ev(5, "discovery", Some(a), Some(c), Event::AgentStep { step: 1, max_steps: 8, tool_calls: 1, text_preview: String::new() }));
         app.apply(ev(6, "discovery", Some(a), Some(c), Event::ToolCall { tool: "grep".into(), args: "{}".into(), result: "x".into(), duration_ms: 1, result_artifact: None }));
         app.apply(ev(7, "discovery", None, None, Event::SandboxExec { container: "b".into(), command: "make".into(), exit_code: Some(0), timed_out: false, duration_ms: 9, output_tail: String::new(), artifact: None }));
         app.apply(ev(8, "discovery", None, Some(c), Event::Finding { record: "candidate".into(), id: Uuid::new_v4(), summary: "bug".into() }));
         app.apply(ev(9, "discovery", Some(a), Some(c), Event::AgentFinished { outcome: "finished".into(), steps: 1, tool_calls: 1, tokens: 110 }));
-        app.apply(ev(10, "discovery", None, None, Event::LayerFinished { outcome: "Succeeded".into(), summary: "done".into(), tokens: TokenLedger { calls: 1, prompt_tokens: 100, completion_tokens: 10 } }));
+        app.apply(ev(10, "discovery", None, None, Event::LayerFinished { outcome: "Succeeded".into(), summary: "done".into(), tokens: TokenLedger { calls: 1, prompt_tokens: 100, completion_tokens: 10, cached_tokens: 0 } }));
         assert_eq!(app.layers.len(), 2);
         let d = &app.layers[1];
         assert_eq!((d.name.as_str(), d.status.as_str(), d.calls, d.tokens), ("discovery", "Succeeded", 1, 110));

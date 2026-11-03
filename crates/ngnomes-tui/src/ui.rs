@@ -26,7 +26,7 @@ fn header(f: &mut Frame, area: Rect, app: &App, now_ms: i64) {
     let title = match app.replay { Some(n) => format!("{title}· REPLAY {n}/{} ", app.all.len()), None => title };
     let left = Paragraph::new(vec![Line::from(title), Line::from(if app.message.is_empty() { String::new() } else { format!(" {}", app.message) })]).block(Block::default().borders(Borders::ALL));
     f.render_widget(left, cols[0]);
-    let used = app.tokens.total();
+    let used = app.tokens.fresh();
     let cap = app.token_cap;
     let ratio = if cap == 0 { 0.0 } else { (used as f64 / cap as f64).min(1.0) };
     let label = if cap == 0 { format!("{} calls · {} tokens (no cap)", app.tokens.calls, used) } else { format!("{} calls · {} / {} tokens ({:.0}%)", app.tokens.calls, used, cap, ratio * 100.0) };
