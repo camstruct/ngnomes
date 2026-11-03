@@ -51,6 +51,9 @@ built, and they shape every layer.
 | **File store and resume.** JSON and JSON-lines under the project's data directory, with `--resume` and `--only`. | A six-layer pipeline on a big target is only usable if a scan that dies at Layer 4 does not restart from zero. |
 | **A benchmark of known CVEs.** Vulnerable and fixed commits, detection and false positives measured per change. | Prompt and pipeline changes are otherwise judged by feel. |
 | **Structured events.** One stream serves the UI, the plain CLI and later inspection. | The pipeline must narrate itself; a 60-minute layer cannot be a black box. |
+| **A usage limit holds, it does not fail.** When the provider reports its allowance exhausted, every model call of the scan holds, one probe goes out per interval, and work continues from the same step; held time is excluded from the budgets. | Under a subscription a multi-day scan meets the five-hour window several times a day; libxml2 held six times for 16 of its 33 hours and lost nothing. The CLI's own wait-for-reset mode cannot be used because a headless call that sleeps for hours would exceed the per-call timeout. |
+| **Config files overlay key by key.** User, project and `--config` files merge table by table before deserializing. | A per-run file that sized one scan silently dropped the user file's tiers, recall levers and credit when each file replaced the whole. |
+| **Cancel stops pools.** Every layer's pool is built with the scan's control; tasks that have not started return `Cancelled` and the record closes as cancelled, not failed. | A graceful cancel in a 2,859-unit layer kept starting units until the pool drained. |
 
 ## Layer 1 · Build
 
@@ -175,7 +178,19 @@ specificity varies, so findings must be tested on patched code too.
   at 24 to 52% more tokens.
 - **Generated points are persisted before verification.** Budgets exist
   for graceful partial results, not for losing an hour of generation to a
-  deadline.
+  deadline. On a large tree generation runs for a day, so each function's
+  points are stored as it finishes and verdicts every five verifications;
+  a resumed discovery hunts and verifies only what the store lacks.
+- **Verification is ordered by structural priority with a per-function
+  spread.** The cap is the binding constraint on a large tree (13,671
+  points for 300 verifications on libxml2) and it cuts inside a score
+  band, where raw score order is file order; priority adds subsystem risk
+  and entry proximity, and three points per function go before any
+  function's fourth.
+- **A lone provider failure is a lone failure.** The model counts as
+  stopped only when nothing succeeded or more than a tenth of calls
+  failed; a failed function stays unhunted for a resumed run. One E2BIG
+  among 17,814 calls used to end the layer's model passes.
 
 **Lessons from running it.** Over-eager family signals turn discovery
 into a specialist bill: on the first full run two thirds of all calls were
@@ -231,6 +246,14 @@ sanitizer loses a class, and function-level dedup can merge distinct bugs.
   next to the objects; the container has no network, tight limits, and is
   destroyed after the cluster.
 
+- **The driver must link the sanitized build.** The agent is told the
+  sanitized build directory, and a build or run command that names the
+  plain directory is refused; a reproducer submitted after a run that
+  reused an existing binary carries the compile command that produced it.
+  Three of libxml2's drivers linked the uninstrumented library and five
+  records said "nothing to build", so a patch rebuilt into the sanitized
+  tree could never reach them.
+
 **Lessons from running it.** The acceptance rules were gamed in three
 ways on the first live run, each now closed by code: a driver function
 named after a function on the candidate's path so the frame would match
@@ -283,6 +306,12 @@ site, never check-circumvention, informed by mined project semantics.
 - **Nothing is applied to the checkout.** The diff is in the report; the
   operator applies it.
 
+- **Each sanitizer variant keeps its validated commands.** The profile
+  stores the configure and build commands every variant was proven with,
+  and the patch container rebuilds with them. Only the address variant's
+  were kept at first, so thread-sanitizer clusters rebuilt the plain tree
+  and their reproducers never saw the patch.
+
 **Lessons from running it.** The mitigation check must prove the
 reproducer actually ran on the patched tree: a validation that picked a
 run with an empty build command parsed "not found" as "no signal" and
@@ -317,7 +346,11 @@ OpenAnt labels evidence levels explicitly.
   code-written description.
 - **Severity by code, no CVSS.** Nothing in the pipeline establishes
   exploitability; the rating is a triage rating with the computation
-  shown. Critical needs a person.
+  shown. Critical needs a person. A reproducer that injects allocation
+  failures (an allocator hook, a wrapped `malloc`, an address-space
+  limit, found by code in its sources and commands) steps the rating down
+  once and the advisory says so: twelve of libxml2's thirty-one findings
+  were out-of-memory-path defects that the signal alone ranked HIGH.
 - **Duplicate hints always local, upstream opt-in.** CHANGELOG, NEWS and
   the git reflog are searched by reading only. GitHub issues and NVD are
   queried only with `report.check_upstream`, the one place the pipeline

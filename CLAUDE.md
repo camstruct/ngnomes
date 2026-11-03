@@ -166,6 +166,14 @@ If a request would cross these lines, stop and raise it rather than implementing
 - Reproduction containers start from the sanitized snapshot with
   `network: false` and `ResourceLimits`; reproducer sources go through
   `screen::screen` before they are compiled. Keep both.
+- A provider usage limit (`Error::UsageLimit`, classified by the
+  claude-code provider) never fails a layer: `LayerContext::complete`
+  holds every model call through `Control::hold` and probes until it
+  lifts; held time is excluded from budgets. Keep that path, and keep
+  the lean CLI flags that drop Claude Code's own context from each call.
+- Layers checkpoint inside themselves (units by hash, discovery points per
+  function and verdicts every five, clusters per record); `ctx.pool(..)`
+  builds every pool so a cancel starts nothing new. Keep new layers on it.
 - Model calls go through `LayerContext::complete_tier(tier, req)` (directly or
   via `LedgeredLlm` inside an `AgentLoop`) so the token ledger,
   `pipeline.max_tokens_per_scan` and the event stream apply; never call

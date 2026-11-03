@@ -240,3 +240,71 @@ from `lookup` in `getAttributeId` and the `doProlog` scaffold index);
 strong one. These clusters keep the verifier's evidence in the index.
 The three unpatched clusters ran out of their 3 M per-cluster tokens
 after four or five edit rounds on the 300 KB source file.
+
+## End to end: libxml2 master, whole tree
+
+A full scan of libxml2 at commit 2034036d (156 source files, 175 k
+lines) under the recall-maximising settings, with the tests, examples,
+fuzzers and bindings excluded from briefing, annotation and hunting by
+`context.skip_prefixes` (the graph still covers them), one generalist
+pass per function, six agents in parallel and the claude-code provider.
+
+| | |
+|---|---|
+| Model calls, tokens | 24,980, 547.5 M |
+| Wall clock | 33 hours, 16 of them holding for the provider's five-hour usage window (six holds, 51 % duty cycle) |
+| Layer 1 | full CMake build with tests, first attempt in 3 steps, clang installed, image 4dc44bbbca73 |
+| Layer 2 | 3,575 functions (3,337 reachable), 16 subsystems, 109 briefings, 2,859 units at about 30 k tokens each; 17.6 M tokens, 2.4 hours |
+| Layer 3 | 2,859 generalist and 14,955 specialist calls; 49,043 raw points, 13,671 after dedup; verified 299: 159 confirmed, 11 plausible, 129 rejected; 437 M tokens, 26 hours including 13 held |
+| Layer 4 | 170 candidates in 116 clusters, 60 attempted: 31 reproduced plus 19 unexpected signals promoted; 50 records with sanitizer or assertion evidence; 57.7 M tokens, 1.3 hours |
+| Layer 5 | 31 clusters; 19 patches accepted with regression tests; 34.3 M tokens, 1.9 hours |
+| Layer 6 | 31 advisories: 14 HIGH, 10 MEDIUM, 5 LOW, 2 INFO; 12 flagged as needing an injected allocation failure; `INDEX.md` lists 103 unverified candidates; SARIF |
+
+**What was found.** The evidence behind the 50 reproduced records: 15
+heap use-after-free, 9 heap buffer overflow, 7 NULL dereference, 5
+segmentation fault, 3 signed overflow, 2 bad free, 2 misaligned access,
+2 driver assertions, a stack underflow, a double free, a data race and a
+hang. Input-triggered findings with validated patches include a
+type-confused `xmlHashScan` call in `xmlConvertSGMLCatalog` that reads the
+stack past an `xmlCatalog **`, `xmlStrsub` passing an unclamped length to
+`xmlStrndup`, `xmlStrQEqual` over-reading on two empty strings, a
+use-after-free in `xmlDOMWrapRemoveNode` when a namespace-map hit skips the
+attributes, `xmlReplaceNode` leaving `doc->intSubset` dangling after a
+DTD is replaced, and a dangling locator after `xmlSchemaValidateFile`
+frees its parser context. Twelve findings reproduce only when the
+reproducer injects an allocation failure through `xmlMemSetup`; they are
+defects on out-of-memory paths (a NULL write in `xmlCatalogNormalizePublic`,
+a dangling `*prefixOut` in `xmlSplitQName`, a freed `ctxt->myDoc` in
+`xmlCtxtParseDtd`), reported one severity step lower and labelled as such.
+
+**What the settings bought.** The verifier cap bound everything: 13,671
+points competed for 300 verifications and the cut fell inside the 0.5
+score band, so nothing scored below 0.4 was ever verified. Precision by
+generator score was 40 % at 0.5, 54 % at 0.6, 73 % at 0.7 and 93 % at
+0.8, so the cap, not the threshold, is the lever on a tree this size.
+Specialists were 83 % of the generation calls; the spatial and pointer
+specialists ran on nearly every function. The concurrency family ran on
+900 functions because the tree uses threads and confirmed 20 points, 32
+rejected.
+
+**What went wrong, and was fixed.** A project config file replaced the
+user config instead of overlaying it; `skip_prefixes` only excluded files
+from briefings; a lone verifier prompt built from a 188 KB specialist
+answer exceeded the kernel's argument limit and stopped the layer's model
+passes; the thread variant's repaired build commands were not stored, so
+patch containers for thread-sanitizer clusters rebuilt the plain tree;
+five reproducers were submitted without the build command that had
+produced their binary; three drivers linked the uninstrumented plain
+build; every `claude -p` carried 5.8 k tokens of the CLI's own context;
+and the usage limit would have failed a layer rather than paused it.
+Every one of these is handled now; discovery also checkpoints its points
+per function and its verdicts every five verifications, and verification
+is ordered by structural priority with a per-function spread.
+
+**What remains.** 56 clusters sat beyond `reproduction.max_clusters`
+and can be taken by resuming the scan with a higher cap. Of the twelve
+patches not accepted, five still fired their reproducer, four mitigated
+the predicted signal but exposed a further one on the same out-of-memory
+path, and three stopped at the 3 M per-cluster cap. Under a subscription
+the five-hour window, not the token budgets, set the pace: about two
+hours of six-way work per window.
