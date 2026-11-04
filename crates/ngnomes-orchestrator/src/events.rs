@@ -191,4 +191,7 @@ impl ngnomes_agent::Steering for AgentSteering {
         self.control.wait_if_paused().await;
         self.control.pending_for_agent(id, &self.layer, self.cluster).into_iter().map(|n| n.text).collect()
     }
+    async fn stop(&self) -> bool {
+        self.control.cancelled()
+    }
 }

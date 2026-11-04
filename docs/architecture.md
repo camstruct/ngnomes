@@ -602,9 +602,9 @@ clusters, reproducers, patches and reports with the events of the same
 cluster), **Artifacts**, **Events** (the raw timeline with filter) and
 **Config** (every setting, editable, written to the project config).
 
-Operator controls: cancel gracefully (running agents finish their step,
-pools start nothing new, the layer persists what it has and the record
-closes as cancelled), skip a cluster, pause every agent before its next
+Operator controls: cancel gracefully (running agents stop before their
+next model call, pools start nothing new, the layer persists what it has
+and the record closes as cancelled), skip a cluster, pause every agent before its next
 model call, and post **guidance** to an agent, cluster, layer or the
 scan. Guidance reaches agents as a labelled user message at
 their next turn and non-agent passes as a prompt appendix. Scripts have
