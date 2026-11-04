@@ -476,33 +476,32 @@ mod tests {
         }
     }
 
+    /// A tool that asks for a stop when it runs.
+    struct StopTool(Arc<Stopper>);
+    #[async_trait]
+    impl Tool for StopTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "echo".into(), description: "echo".into(), parameters: json!({"type":"object"}) }
+        }
+        async fn call(&self, _args: Value) -> Result<ToolResult> {
+            self.0 .0.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(ToolResult::text("echoed"))
+        }
+    }
+
     #[tokio::test]
     async fn a_stop_request_ends_the_run_before_the_next_model_call() {
         let llm = Arc::new(MockProvider::new());
-        llm.push_tool_call("echo", json!({"text": "a"})).push_tool_call("echo", json!({"text": "b"})).push_tool_call("submit", json!({}));
+        llm.push_tool_call("echo", json!({"text": "a"})).push_tool_call("submit", json!({}));
         let stopper = Arc::new(Stopper(std::sync::atomic::AtomicBool::new(false)));
-        let echo = Arc::new(Echo { calls: Mutex::new(vec![]) });
-        let tools: Vec<Arc<dyn Tool>> = vec![echo.clone(), Arc::new(Submit)];
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(StopTool(stopper.clone())), Arc::new(Submit)];
         let agent = AgentLoop::new(llm.clone(), tools, AgentConfig { max_steps: 5, ..AgentConfig::default() }.steered(Some(stopper.clone())));
-        // Stop after the first tool call: the echo tool flips the flag via the test's own hook below.
-        let s2 = stopper.clone();
-        let handle = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            s2.0.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
-        let r = agent.run("sys", "task").await;
-        handle.await.unwrap();
-        match r {
-            Err(Error::Cancelled) => {}
-            Ok(run) => assert_eq!(run.outcome, AgentOutcome::Finished(json!({"ok": 1})), "ran to completion before the stop landed"),
-            Err(e) => panic!("{e}"),
-        }
+        assert!(matches!(agent.run("sys", "task").await, Err(Error::Cancelled)), "the stop lands after the first tool call, before the second model call");
+        assert_eq!(llm.call_count(), 1);
         // A run that starts stopped makes no model call at all.
-        stopper.0.store(true, std::sync::atomic::Ordering::SeqCst);
-        let before = llm.call_count();
         let agent = AgentLoop::new(llm.clone(), vec![Arc::new(Submit)], AgentConfig { max_steps: 5, ..AgentConfig::default() }.steered(Some(stopper.clone())));
         assert!(matches!(agent.run("sys", "task").await, Err(Error::Cancelled)));
-        assert_eq!(llm.call_count(), before);
+        assert_eq!(llm.call_count(), 1);
     }
 
     #[tokio::test]
