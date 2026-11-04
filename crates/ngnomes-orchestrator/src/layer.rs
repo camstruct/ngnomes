@@ -123,13 +123,15 @@ type PauseHook = Arc<dyn Fn(bool) + Send + Sync>;
 pub struct Control {
     cancel: std::sync::atomic::AtomicBool,
     paused: std::sync::atomic::AtomicBool,
-    /// Model calls hold until this instant (a provider usage limit).
-    held_until: Mutex<Option<std::time::Instant>>,
+    /// Per model: calls to it hold until this instant (a provider usage
+    /// limit). Limits are per model family (a weekly cap on the strong
+    /// model leaves the main one usable), so a hold never spans models.
+    held_until: Mutex<std::collections::HashMap<String, std::time::Instant>>,
     /// Milliseconds spent holding, which layer budgets do not count.
     held_ms: AtomicU64,
-    /// Consecutive holds without a successful call in between, for the
-    /// announcement cadence.
-    hold_streak: AtomicU64,
+    /// Per model: consecutive holds without a successful call in between,
+    /// for the announcement cadence.
+    hold_streak: Mutex<std::collections::HashMap<String, u64>>,
     skips: Mutex<std::collections::HashSet<Uuid>>,
     notes: Mutex<Vec<Note>>,
     delivered: Mutex<std::collections::HashSet<(u64, Uuid)>>,
@@ -170,37 +172,49 @@ impl Control {
     pub fn paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
     }
-    /// Hold every model call for `dur` (a provider usage limit). Returns
-    /// the number of this hold in the current streak (1 for a fresh one),
-    /// or 0 when joining a hold already in progress, so one caller
-    /// announces each hold and the announcements can thin out.
-    pub fn hold(&self, dur: std::time::Duration) -> u64 {
+    /// Hold every call to `model` for `dur` (a provider usage limit).
+    /// Returns the number of this hold in the model's current streak (1
+    /// for a fresh one), or 0 when joining a hold already in progress, so
+    /// one caller announces each hold and the announcements can thin out.
+    pub fn hold(&self, model: &str, dur: std::time::Duration) -> u64 {
         let now = std::time::Instant::now();
         let mut held = self.held_until.lock().unwrap();
-        let in_progress = held.map(|h| h > now).unwrap_or(false);
-        if in_progress {
+        if held.get(model).map(|h| *h > now).unwrap_or(false) {
             return 0;
         }
-        *held = Some(now + dur);
-        self.held_ms.fetch_add(dur.as_millis() as u64, Ordering::SeqCst);
-        self.hold_streak.fetch_add(1, Ordering::SeqCst) + 1
+        held.insert(model.to_string(), now + dur);
+        // Budgets stop while any model is held; overlapping holds of two
+        // models count once, since the later one joins the earlier.
+        if held.values().filter(|h| **h > now).count() == 1 {
+            self.held_ms.fetch_add(dur.as_millis() as u64, Ordering::SeqCst);
+        }
+        let mut streaks = self.hold_streak.lock().unwrap();
+        let n = streaks.entry(model.to_string()).or_insert(0);
+        *n += 1;
+        *n
     }
-    /// A call went through: the next hold starts a new streak. Returns
-    /// the length of the streak that ended.
-    pub fn hold_lifted(&self) -> u64 {
-        self.hold_streak.swap(0, Ordering::SeqCst)
+    /// A call to `model` went through: its next hold starts a new streak.
+    /// Returns the length of the streak that ended.
+    pub fn hold_lifted(&self, model: &str) -> u64 {
+        self.hold_streak.lock().unwrap().remove(model).unwrap_or(0)
     }
-    pub fn held(&self) -> bool {
-        self.held_until.lock().unwrap().map(|h| h > std::time::Instant::now()).unwrap_or(false)
+    pub fn held(&self, model: &str) -> bool {
+        self.held_until.lock().unwrap().get(model).map(|h| *h > std::time::Instant::now()).unwrap_or(false)
     }
     /// Time spent holding so far; layer budgets exclude it.
     pub fn held_time(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.held_ms.load(Ordering::SeqCst))
     }
-    /// Block (asynchronously) while paused or held; returns at once when
-    /// cancelled.
+    /// Block (asynchronously) while paused; returns at once when cancelled.
     pub async fn wait_if_paused(&self) {
-        while (self.paused() || self.held()) && !self.cancelled() {
+        while self.paused() && !self.cancelled() {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    /// Block while paused or while `model` is held; returns at once when
+    /// cancelled.
+    pub async fn wait_if_paused_or_held(&self, model: &str) {
+        while (self.paused() || self.held(model)) && !self.cancelled() {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     }
@@ -341,7 +355,7 @@ impl LayerContext {
                 )));
             }
         }
-        self.control.wait_if_paused().await;
+        self.control.wait_if_paused_or_held(req.model.as_deref().unwrap_or("")).await;
         // Non-agent calls (no tools) get the scan/layer/cluster guidance
         // appended; agents receive theirs through `Steering`.
         let mut req = req;
@@ -386,6 +400,7 @@ impl LayerContext {
     async fn complete_holding_on_usage_limit(&self, req: ChatRequest) -> Result<ChatResponse> {
         let probe = std::time::Duration::from_secs(self.config.llm.usage_limit_probe_secs.max(1));
         let max_wait = self.config.llm.usage_limit_max_wait_secs;
+        let model = req.model.clone().unwrap_or_default();
         let first_hit: Option<std::time::Instant> = None;
         let mut first_hit = first_hit;
         loop {
@@ -400,17 +415,17 @@ impl LayerContext {
                     }
                     // Announce the first hold of a streak, then one in six
                     // (every half hour at the default interval).
-                    match self.control.hold(probe) {
-                        1 => self.note(format!("usage limit reached ({msg}); holding every model call, probing every {}s", probe.as_secs())),
-                        n if n > 1 && n % 6 == 1 => self.note(format!("still holding for the usage limit after {}s ({msg})", since.as_secs())),
+                    match self.control.hold(&model, probe) {
+                        1 => self.note(format!("usage limit reached for {model} ({msg}); holding its calls, probing every {}s; other models continue", probe.as_secs())),
+                        n if n > 1 && n % 6 == 1 => self.note(format!("still holding {model} for the usage limit after {}s ({msg})", since.as_secs())),
                         _ => {}
                     }
-                    self.control.wait_if_paused().await;
+                    self.control.wait_if_paused_or_held(&model).await;
                 }
                 Ok(resp) => {
                     if let Some(t) = first_hit {
-                        if self.control.hold_lifted() > 0 {
-                            self.note(format!("usage limit lifted after {}s; model calls continue", t.elapsed().as_secs()));
+                        if self.control.hold_lifted(&model) > 0 {
+                            self.note(format!("usage limit lifted for {model} after {}s; its calls continue", t.elapsed().as_secs()));
                         }
                     }
                     return Ok(resp);

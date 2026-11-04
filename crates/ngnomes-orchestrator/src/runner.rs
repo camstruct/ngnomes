@@ -506,12 +506,25 @@ mod tests {
             1
         }
         async fn run(&self, ctx: &LayerContext) -> Result<LayerReport> {
-            ctx.control.hold(Duration::from_secs(2));
-            ctx.control.wait_if_paused().await;
+            ctx.control.hold("m", Duration::from_secs(2));
+            ctx.control.wait_if_paused_or_held("m").await;
             assert!(ctx.fraction_elapsed() < 0.5, "held time is not elapsed time");
             tokio::time::sleep(Duration::from_millis(500)).await;
             Ok(LayerReport::new("held then worked"))
         }
+    }
+
+    #[tokio::test]
+    async fn a_hold_on_one_model_does_not_stop_another() {
+        let control = Arc::new(crate::layer::Control::default());
+        assert_eq!(control.hold("opus", Duration::from_secs(60)), 1);
+        assert!(control.held("opus"));
+        assert!(!control.held("sonnet"));
+        assert_eq!(control.hold("opus", Duration::from_secs(60)), 0, "joining a hold in progress");
+        assert_eq!(control.hold("sonnet", Duration::from_millis(1)), 1, "its own streak");
+        assert_eq!(control.held_time(), Duration::from_secs(60), "overlapping holds count once");
+        assert_eq!(control.hold_lifted("opus"), 1, "joins do not extend the streak");
+        assert_eq!(control.hold_lifted("opus"), 0);
     }
 
     #[tokio::test]

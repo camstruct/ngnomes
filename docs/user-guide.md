@@ -409,7 +409,8 @@ ngnomes . --provider claude-code --model opus
 
 Usage counts against your Claude plan's limits. When a window's
 allowance runs out, the CLI refuses calls until it resets; nGnomes then
-holds every model call of the scan, probes once every
+holds every call to that model (the limits are per model: a weekly cap
+on the strong tier leaves the others working), probes once every
 `llm.usage_limit_probe_secs`, and continues where it was once a call goes
 through. The hold is announced as a note in the event stream and does
 not count against the layer budgets; after `llm.usage_limit_max_wait_secs`
