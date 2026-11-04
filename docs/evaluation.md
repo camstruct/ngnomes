@@ -301,10 +301,26 @@ Every one of these is handled now; discovery also checkpoints its points
 per function and its verdicts every five verifications, and verification
 is ordered by structural priority with a per-function spread.
 
-**What remains.** 56 clusters sat beyond `reproduction.max_clusters`
-and can be taken by resuming the scan with a higher cap. Of the twelve
-patches not accepted, five still fired their reproducer, four mitigated
-the predicted signal but exposed a further one on the same out-of-memory
-path, and three stopped at the 3 M per-cluster cap. Under a subscription
-the five-hour window, not the token budgets, set the pace: about two
-hours of six-way work per window.
+**The second pass.** Resuming the scan with the cap raised took the
+clusters left out: 76 candidates (the 56 clusters' members plus the 19
+promoted signals) formed 50 clusters, 36 reproduced, 8 more signals
+promoted, at 45.6 M tokens of which 5.3 M were fresh. Patching ran on
+those 36 and on the three clusters that had stopped at the token cap in
+the first pass, now counting fresh tokens only: 30 of 39 accepted, one
+of the three retries among them, for 23 M tokens of which 2.7 M fresh.
+The combined set is 67 advisories (16 HIGH, 23 MEDIUM, 24 LOW, 4 INFO),
+49 with a validated patch, 13 flagged as needing an injected allocation
+failure, from 94 reproduced records; the index lists 57 unverified
+candidates. The whole scan came to 28,355 calls and 617 M tokens, 558 M
+of them fresh. Both passes together ran 36 of their 51 hours holding
+for the five-hour window; the weekly cap on the strong model arrived
+during the last four patches, and since the main tier kept answering,
+the hold is now per model.
+
+**What remains.** Of the eighteen patches not accepted across both
+passes, nine still fired their reproducer, six mitigated the predicted
+signal but raised a further one inside the patched function or the
+defect's own, two made the reproduced path unreachable rather than
+fixing it, and one was rejected by the judge. Under a subscription the
+usage windows, not the token budgets, set the pace: about two hours of
+six-way work per five-hour window.
