@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use ngnomes_agent::{Tool, ToolResult};
-use ngnomes_core::domain::{BuildProfile, DefectCluster, PatchValidation, ProjectSemantics, Reproducer, RunRecord, ScanId, SourceInventory, VulnerabilityCandidate};
+use ngnomes_core::domain::{BuildProfile, DefectCluster, PatchValidation, ProjectSemantics, Reproducer, RunRecord, ScanId, SourceInventory, TestConventions, VulnerabilityCandidate};
 use ngnomes_core::error::Result;
 use ngnomes_llm::ToolSpec;
 use ngnomes_repro::sanitize::{Plan, Variant};
@@ -17,7 +17,10 @@ use ngnomes_store::Store;
 use serde_json::{json, Value};
 
 use crate::diff::{patch_text, FileChange};
-use crate::screen::is_test_path;
+use crate::screen::Scope;
+use crate::suite::SuitePlan;
+use crate::testing::TestPaths;
+use crate::validate::Regression;
 
 /// One reproducer of the cluster, with everything needed to re-run it.
 #[derive(Clone)]
@@ -44,6 +47,15 @@ pub struct ClusterJob {
     pub profile: BuildProfile,
     pub inventory: Arc<SourceInventory>,
     pub semantics: ProjectSemantics,
+    /// How the project writes its tests, and where they live.
+    pub tests: TestConventions,
+    pub paths: TestPaths,
+    /// How the project's suite runs in this variant's containers.
+    pub suite: SuitePlan,
+    /// A regression test is mandatory (the conventions are known).
+    pub require_tests: bool,
+    /// Files holding the cluster's defects: sources, wherever they live.
+    pub defect_files: Vec<String>,
     pub hang: bool,
     pub settings: RunSettings,
     pub build_timeout_secs: u64,
@@ -51,8 +63,20 @@ pub struct ClusterJob {
 }
 
 impl ClusterJob {
-    pub fn test_dir(&self) -> Option<&str> {
-        self.semantics.test_framework.as_ref().map(|t| t.test_dir.as_str())
+    /// The project's own suite decides the regression test: it is known,
+    /// required, and passes on the unpatched tree.
+    pub fn suite_decides(&self) -> bool {
+        self.require_tests && self.suite.decides_regression()
+    }
+    pub fn scope<'a>(&'a self, inventory: &'a [String]) -> Scope<'a> {
+        Scope { inventory, tests: &self.paths, defect_files: &self.defect_files, hang: self.hang }
+    }
+    /// Changes a regression test consists of: test files and the files
+    /// that register them.
+    pub fn test_changes(&self, changes: &[FileChange]) -> Vec<FileChange> {
+        let inventory = self.inventory_paths();
+        let scope = self.scope(&inventory);
+        changes.iter().filter(|c| scope.is_test(&c.path) || self.paths.is_registration(&c.path)).cloned().collect()
     }
     pub fn inventory_paths(&self) -> Vec<String> {
         self.inventory.sources.iter().map(|p| p.to_string_lossy().into_owned()).collect()
@@ -201,37 +225,6 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
     Ok(res)
 }
 
-/// Run the project's own tests and compare with the recorded baseline.
-pub async fn run_tests(sandbox: &dyn Sandbox, job: &ClusterJob) -> Result<(bool, String)> {
-    let profile = &job.profile;
-    if profile.test.is_empty() {
-        return Ok((true, "no test command in the build profile (suite check skipped)".into()));
-    }
-    let opts = ExecOptions::timeout(job.test_timeout_secs).with_env(profile.plain.env.clone());
-    let mut log = String::new();
-    let mut failing: Option<i32> = None;
-    for cmd in &profile.test {
-        let out = sandbox.exec(cmd, &opts).await?;
-        log.push_str(&out.describe());
-        if !out.success() {
-            failing = Some(out.exit_code.unwrap_or(-1));
-            break;
-        }
-    }
-    let pass = match (&profile.test_baseline, failing) {
-        (_, None) => true,
-        (Some(b), Some(code)) if !b.passed => b.failing_exit_code == Some(code),
-        _ => false,
-    };
-    let verdict = match (pass, failing) {
-        (true, None) => "tests pass".to_string(),
-        (true, Some(c)) => format!("tests fail as they did in the baseline (exit {c}); not a regression"),
-        (false, Some(c)) => format!("TESTS REGRESSED (exit {c}; baseline {})", profile.test_baseline.as_ref().map(|b| if b.passed { "passed".to_string() } else { format!("failed with exit {:?}", b.failing_exit_code) }).unwrap_or("unknown".into())),
-        (false, None) => "tests pass".to_string(),
-    };
-    Ok((pass, format!("{verdict}\n{}", ngnomes_agent::truncate(&log, 8000))))
-}
-
 // ---- state ---------------------------------------------------------------------
 
 #[derive(Default)]
@@ -240,6 +233,10 @@ pub struct PatchState {
     pub regression_command: Option<String>,
     pub built_since_edit: bool,
     pub last_validation: Option<PatchValidation>,
+    /// A test in the project's suite was validated and did not fail on
+    /// the unpatched tree: the suite cannot show this defect, so a
+    /// standalone driver is accepted from here on.
+    pub suite_attempt_failed: bool,
     /// The diff that was validated; submit requires it unchanged.
     pub validated_diff: Option<String>,
     pub validation_log: String,
@@ -274,7 +271,7 @@ pub struct EditFile {
 #[async_trait]
 impl Tool for EditFile {
     fn spec(&self) -> ToolSpec {
-        ToolSpec { name: "edit_file".into(), description: "Replace one unique occurrence of `find` with `replace` in an in-scope source file (or an existing test file). `find` must match exactly once; include enough context.".into(), parameters: json!({"type":"object","properties":{"path":{"type":"string"},"find":{"type":"string"},"replace":{"type":"string"}},"required":["path","find","replace"]}) }
+        ToolSpec { name: "edit_file".into(), description: "Replace one unique occurrence of `find` with `replace` in an in-scope source file, or add to an existing test file or to a file that registers tests (existing test lines may not be changed or removed). `find` must match exactly once; include enough context.".into(), parameters: json!({"type":"object","properties":{"path":{"type":"string"},"find":{"type":"string"},"replace":{"type":"string"}},"required":["path","find","replace"]}) }
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let path = match clean_path(args["path"].as_str().unwrap_or("")) {
@@ -287,7 +284,7 @@ impl Tool for EditFile {
             return Ok(ToolResult::error("find must not be empty"));
         }
         let in_inventory = self.job.inventory_paths().iter().any(|p| p == &path);
-        if !in_inventory && !is_test_path(&path, self.job.test_dir()) {
+        if !in_inventory && !self.job.paths.is_test(&path) && !self.job.paths.is_registration(&path) {
             return Ok(ToolResult::error(format!("{path} is not an in-scope source (inventory) or test file; patches may only change those")));
         }
         let current = {
@@ -333,7 +330,7 @@ pub struct WriteFile {
 #[async_trait]
 impl Tool for WriteFile {
     fn spec(&self) -> ToolSpec {
-        ToolSpec { name: "write_file".into(), description: "Create a NEW test file (under the project's test directory or a tests/ path). Existing files and non-test files cannot be written; use edit_file for sources.".into(), parameters: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}) }
+        ToolSpec { name: "write_file".into(), description: "Create a NEW test file where the project's conventions put one. Existing files and non-test files cannot be written; use edit_file to append to an existing test file.".into(), parameters: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}) }
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let path = match clean_path(args["path"].as_str().unwrap_or("")) {
@@ -344,8 +341,12 @@ impl Tool for WriteFile {
         if content.trim().is_empty() {
             return Ok(ToolResult::error("content must not be empty"));
         }
-        if !is_test_path(&path, self.job.test_dir()) {
-            return Ok(ToolResult::error(format!("{path} is not a test path; new files are only allowed for tests (under {})", self.job.test_dir().unwrap_or("tests/"))));
+        let place = self.job.paths.describe();
+        if !self.job.paths.is_test(&path) {
+            return Ok(ToolResult::error(format!("{path} is not a test path; new files are only allowed for tests ({})", if place.is_empty() { "under tests/".to_string() } else { place })));
+        }
+        if self.job.suite_decides() && !self.job.paths.recorded(&path) && !self.state.lock().unwrap().suite_attempt_failed {
+            return Ok(ToolResult::error(format!("{path} is outside the project's test suites, so the project's test command would never run it. Tests of this project: {place}. A standalone driver is accepted only after a test in the suite failed validate_patch's regression check.")));
         }
         if self.job.inventory_paths().iter().any(|p| p == &path) || self.sandbox.read_file(&path).await.is_ok() {
             return Ok(ToolResult::error(format!("{path} already exists; use edit_file")));
@@ -418,16 +419,24 @@ impl Tool for RunReproducers {
 
 pub struct RunTests {
     pub sandbox: Arc<dyn Sandbox>,
+    pub state: SharedState,
     pub job: Arc<ClusterJob>,
 }
 #[async_trait]
 impl Tool for RunTests {
     fn spec(&self) -> ToolSpec {
-        ToolSpec { name: "run_tests".into(), description: "Run the project's own test suite (as Layer 1 recorded it) and compare with the baseline.".into(), parameters: json!({"type":"object","properties":{}}) }
+        ToolSpec { name: "run_tests".into(), description: "Rebuild if needed, then run the project's own test suite against the patched build and compare with its result on the unpatched tree. A test you added to the suite runs with it.".into(), parameters: json!({"type":"object","properties":{}}) }
     }
     async fn call(&self, _args: Value) -> Result<ToolResult> {
-        let (ok, log) = run_tests(self.sandbox.as_ref(), &self.job).await?;
-        Ok(ToolResult::text(format!("{}\n{}", if ok { "TESTS OK" } else { "TESTS REGRESSED" }, log)))
+        if !self.state.lock().unwrap().built_since_edit {
+            let (ok, log) = build_variant(self.sandbox.as_ref(), &self.job).await?;
+            if !ok {
+                return Ok(ToolResult::text(format!("BUILD FAILED\n{}", ngnomes_agent::truncate(&log, 10_000))));
+            }
+            self.state.lock().unwrap().built_since_edit = true;
+        }
+        let run = crate::suite::run(self.sandbox.as_ref(), &self.job.suite, self.job.test_timeout_secs).await?;
+        Ok(ToolResult::text(format!("{}\n{}", if run.ok { "TESTS OK" } else { "TESTS REGRESSED" }, run.log)))
     }
 }
 
@@ -438,18 +447,38 @@ pub struct ValidatePatch {
     pub state: SharedState,
     pub job: Arc<ClusterJob>,
     pub evidence: Evidence,
-    pub require_regression: bool,
 }
+
+impl ValidatePatch {
+    /// What decides the regression criterion for these changes, or why
+    /// the request is refused.
+    fn regression(&self, command: Option<String>, changes: &[FileChange], suite_attempt_failed: bool) -> std::result::Result<Regression, String> {
+        let job = &self.job;
+        let in_suite = changes.iter().any(|c| job.paths.recorded(&c.path) && !job.defect_files.contains(&c.path));
+        let has_test = !job.test_changes(changes).is_empty();
+        match command {
+            Some(_) if job.suite_decides() && !suite_attempt_failed => Err(format!(
+                "this project's own test command decides the regression test: put the test in the project's suite ({}) and call validate_patch without regression_test_command. A standalone command is accepted only after a test in the suite failed the regression check.",
+                job.paths.describe()
+            )),
+            Some(c) => Ok(Regression::Command(c)),
+            None if job.suite_decides() && !in_suite => Err(format!("no test in the project's suite yet: {}. Then call validate_patch again.", job.paths.describe())),
+            None if job.suite.decides_regression() && has_test => Ok(Regression::Suite),
+            None => Ok(Regression::None),
+        }
+    }
+}
+
 #[async_trait]
 impl Tool for ValidatePatch {
     fn spec(&self) -> ToolSpec {
-        ToolSpec { name: "validate_patch".into(), description: "Full acceptance check on a FRESH copy of the tree: apply your changes, build, run every reproducer (silent, path still executed, no new signal), run the test suite against the baseline, run your regression test on the patched tree (must pass) and on the unpatched tree (must fail), and screen the diff for check circumvention. Required before submit_patch.".into(), parameters: json!({"type":"object","properties":{"regression_test_command":{"type":"string","description":"command from the project root that builds and runs your regression test (exit 0 = pass)"}},"required":[]}) }
+        ToolSpec { name: "validate_patch".into(), description: "Full acceptance check on a FRESH copy of the tree: apply your changes, build, run every reproducer (silent, path still executed, no new signal), run the project's test suite against its baseline, check the regression test (passes on the patched tree, fails on the unpatched tree with only your test changes applied), and screen the diff for check circumvention. A test in the project's suite is checked by the project's own test command: give no command. Required before submit_patch.".into(), parameters: json!({"type":"object","properties":{"regression_test_command":{"type":"string","description":"only for a standalone driver: the command from the project root that builds and runs it (exit 0 = pass)"}},"required":[]}) }
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let cmd = args["regression_test_command"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let (changes, diff) = {
+        let (changes, diff, attempt_failed) = {
             let st = self.state.lock().unwrap();
-            (st.changes.clone(), st.diff())
+            (st.changes.clone(), st.diff(), st.suite_attempt_failed)
         };
         if changes.is_empty() || diff.trim().is_empty() {
             return Ok(ToolResult::error("nothing to validate: no edits yet"));
@@ -459,18 +488,33 @@ impl Tool for ValidatePatch {
                 return Ok(ToolResult::error(format!("refused: the regression command may not use {bad}")));
             }
         }
-        let (validation, log, run_artifacts) = crate::validate::validate(&self.ctx, &self.job, &changes, cmd.as_deref(), self.require_regression, &self.evidence).await?;
+        let regression = match self.regression(cmd, &changes, attempt_failed) {
+            Ok(r) => r,
+            Err(why) => return Ok(ToolResult::error(why)),
+        };
+        let (validation, log, run_artifacts) = crate::validate::validate(&self.ctx, &self.job, &changes, &regression, &self.evidence).await?;
         let failures = validation.failures();
+        // The suite ran with the test in it and still passed on the
+        // unpatched tree: it cannot show this defect.
+        let undetected = regression == Regression::Suite && validation.applies && validation.compiles && validation.regression_test_fails_before == Some(false);
         let mut st = self.state.lock().unwrap();
+        st.suite_attempt_failed |= undetected;
         st.artifacts.extend(run_artifacts);
-        st.regression_command = cmd;
+        st.regression_command = match &regression {
+            Regression::Suite => Some(self.job.suite.command_line()),
+            Regression::Command(c) => Some(c.clone()),
+            Regression::None => None,
+        };
         st.validated_diff = Some(diff);
         st.validation_log = log.clone();
         st.last_validation = Some(validation);
         if let Some(id) = self.evidence.put("validation-log", log.as_bytes()) {
             st.artifacts.push(id);
         }
-        let advice = crate::screen::comment_density_note(&changes).map(|n| format!("Advice (not a failure): {n} Validate again after trimming.\n")).unwrap_or_default();
+        let mut advice = crate::screen::comment_density_note(&changes).map(|n| format!("Advice (not a failure): {n} Validate again after trimming.\n")).unwrap_or_default();
+        if undetected {
+            advice.push_str("The project's suite passed on the unpatched tree with your test in it. Make the test detect the defect: assert the value, state or error the specification requires at the point the defect corrupts it. If this suite cannot express the defect at all, a standalone driver is now accepted: write it and pass regression_test_command.\n");
+        }
         Ok(ToolResult::text(if failures.is_empty() { format!("VALIDATED. Submit now with submit_patch (rationale required).\n{advice}{}", ngnomes_agent::truncate(&log, 6000)) } else { format!("NOT VALIDATED: {}\n{advice}{}", failures.join("; "), ngnomes_agent::truncate(&log, 10_000)) }))
     }
 }
@@ -542,16 +586,21 @@ mod tests {
             landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![],
             supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, created_at: now(),
         };
-        let mut sem = ProjectSemantics::default();
+        // With a test directory: conventions known, and a suite that
+        // passes on the unpatched tree, so the suite decides.
+        let mut tests = TestConventions::default();
+        let mut suite = SuitePlan::default();
         if let Some(d) = test_dir {
-            sem.test_framework = Some(ngnomes_core::domain::TestFramework { name: "x".into(), test_dir: d.into(), how_to_run: "sh t".into(), ..Default::default() });
+            tests.suites = vec![ngnomes_core::domain::TestSuite { name: "x".into(), files: vec![format!("{d}/basic_tests.c")], dirs: vec![d.into()], ..Default::default() }];
+            suite = SuitePlan { commands: vec!["make check".into()], baseline: Some(ngnomes_core::domain::TestBaseline { commands: vec![], passed: true, failing_exit_code: None, output_tail: String::new(), duration_ms: 0 }), mode: "address+undefined build".into(), ..Default::default() };
         }
+        let paths = TestPaths::of(&tests);
         Arc::new(ClusterJob {
             cluster: DefectCluster { id: Uuid::new_v4(), members: vec![], representative: cand.id, rationale: String::new(), shared_callee: None, shared_object: None, created_at: now() },
             candidate: cand, functions: Arc::new(vec![]), reproducers: vec![], variant: Variant::AddressUndefined, image: "img".into(), plan: Plan::default(),
             profile: BuildProfile::empty(ngnomes_core::domain::ProjectKey { name: "p".into(), content_hash: "h".into() }),
             inventory: Arc::new(SourceInventory { sources: vec![PathBuf::from("src/a.c")], ..Default::default() }),
-            semantics: sem, hang: false, settings: RunSettings { compile_timeout_secs: 1, run_timeout_secs: 1, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env: BTreeMap::new(), dirs: Default::default() },
+            semantics: ProjectSemantics::default(), require_tests: tests.known(), tests, paths, suite, defect_files: vec!["src/a.c".into()], hang: false, settings: RunSettings { compile_timeout_secs: 1, run_timeout_secs: 1, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env: BTreeMap::new(), dirs: Default::default() },
             build_timeout_secs: 10, test_timeout_secs: 10,
         })
     }
@@ -575,6 +624,25 @@ mod tests {
         assert!(st.changes[0].before.as_ref().unwrap().contains("n > 64"));
         assert!(!st.built_since_edit);
         assert!(sb.commands().iter().any(|c| c.contains("cat > 'src/a.c'")));
+    }
+
+    #[test]
+    fn the_suite_decides_the_regression_test_until_it_proved_unable() {
+        let store: Arc<dyn Store> = Arc::new(ngnomes_store::MemoryStore::new());
+        let ctx = ngnomes_orchestrator::LayerContext::new(Uuid::new_v4(), ngnomes_core::scope::ScanScope { root: PathBuf::from("."), kind: ngnomes_core::scope::ScanKind::Full, operator: "t".into() }, Arc::new(ngnomes_core::config::Config::default()), store.clone(), Arc::new(ngnomes_llm::MockProvider::new()), Arc::new(ngnomes_sandbox::ScriptedProvider::new(Arc::new(ScriptedSandbox::new()))));
+        let tool = |job: Arc<ClusterJob>| ValidatePatch { ctx: ctx.clone(), state: Arc::default(), job, evidence: Evidence { store: store.clone(), scan: Uuid::new_v4(), created_by: "t".into() } };
+        let fix = FileChange { path: "src/a.c".into(), before: Some("a".into()), after: "b".into() };
+        let appended = FileChange { path: "tests/basic_tests.c".into(), before: Some("a\n".into()), after: "a\nb\n".into() };
+        let driver = FileChange { path: "regress/test_fix.c".into(), before: None, after: "int main(void){return 0;}".into() };
+        let known = tool(job(Some("tests")));
+        assert_eq!(known.regression(None, &[fix.clone(), appended.clone()], false), Ok(Regression::Suite));
+        assert!(known.regression(None, std::slice::from_ref(&fix), false).unwrap_err().contains("no test in the project's suite yet: append to tests/basic_tests.c"));
+        assert!(known.regression(Some("cc t.c && ./a.out".into()), &[fix.clone(), appended.clone()], false).unwrap_err().contains("decides the regression test"));
+        assert_eq!(known.regression(Some("cc t.c".into()), &[fix.clone(), appended.clone(), driver.clone()], true), Ok(Regression::Command("cc t.c".into())));
+        // Conventions unknown: a standalone command, or nothing.
+        let unknown = tool(job(None));
+        assert_eq!(unknown.regression(Some("cc t.c".into()), &[fix.clone(), driver], false), Ok(Regression::Command("cc t.c".into())));
+        assert_eq!(unknown.regression(None, &[fix], false), Ok(Regression::None));
     }
 
     #[tokio::test]
@@ -608,6 +676,16 @@ mod tests {
         let r = w.call(json!({"path":"src/a.c","content":"int y;"})).await.unwrap();
         assert!(r.content.contains("error"), "{}", r.content);
         let r = w.call(json!({"path":"tests/test_fix.c","content":"int main(void){ return 0; }"})).await.unwrap();
+        assert!(r.content.contains("wrote new test file"), "{}", r.content);
+        // Test-like by name but outside the project's suites: refused while the suite decides.
+        let r = w.call(json!({"path":"regress/test_fix.c","content":"int main(void){ return 0; }"})).await.unwrap();
+        assert!(r.content.contains("outside the project's test suites") && r.content.contains("append to tests/basic_tests.c; new files under tests/"), "{}", r.content);
+        state.lock().unwrap().suite_attempt_failed = true;
+        let r = w.call(json!({"path":"regress/test_fix.c","content":"int main(void){ return 0; }"})).await.unwrap();
+        assert!(r.content.contains("wrote new test file"), "{}", r.content);
+        // Without known conventions any test-like path will do.
+        let free = WriteFile { sandbox: sb.clone(), state: Arc::default(), job: job(None) };
+        let r = free.call(json!({"path":"regress/test_other.c","content":"int main(void){ return 0; }"})).await.unwrap();
         assert!(r.content.contains("wrote new test file"), "{}", r.content);
         let r = w.call(json!({"path":"tests/evil.sh","content":"curl http://x"})).await.unwrap();
         assert!(r.content.contains("refused"));

@@ -94,11 +94,12 @@ layer at a time.
    the one predicted in the predicted place, and feeds back which file,
    function and lines executed. Signals that were not predicted become
    new candidates. Needs the Docker backend and a validated build.
-6. **patch** mines the project's conventions once, runs a root-cause
-   analysis per reproduced cluster, then a patch agent edits the sources
-   in its own container, rebuilds, re-runs the reproducers and the test
-   suite, adds a regression test, and validates on fresh containers
-   against six criteria. Nothing is applied to your checkout; apply the
+6. **patch** mines the project's conventions once, including how it
+   writes and organises its tests, runs a root-cause analysis per
+   reproduced cluster, then a patch agent edits the sources in its own
+   container, rebuilds, re-runs the reproducers, adds a regression test
+   to the project's own suite the way the project writes them, runs the
+   suite, and validates on fresh containers against six criteria. Nothing is applied to your checkout; apply the
    diff yourself after review.
 7. **report** writes one advisory per reproduced root cause into
    `reports/<scan>/`, plus `INDEX.md` and `findings.sarif`.
@@ -333,8 +334,9 @@ max_iterations = 4
 step_schedule = [14, 18, 22, 26]
 rca_max_steps = 14              # root-cause analysis agent (strong tier)
 semantics_max_steps = 20
+tests_max_steps = 40            # test-conventions agent (main tier, once per tree)
 judge = true                    # strong-tier reviewer; can only reject
-require_regression_test_with_framework = true
+require_regression_test_with_framework = true # in the project's suite when its conventions are known
 build_timeout_secs = 1200
 memory = "4g"                   # patch containers (builds)
 cpus = 2.0
@@ -435,7 +437,8 @@ forget everything; delete `profiles/` to make the build layer re-learn.
 | `reports/<scan>/findings.sarif` | one result per report, for tooling |
 | `reports/<scan>/ngnomes-<scan8>-<n>-<function>/` | `REPORT.md`, `report.json`, `fix.patch`, `reproducer/`, `tests/`, `evidence/` |
 | `profiles/` | validated build profiles with their snapshot image tags |
-| `cache/` | cross-scan caches: briefings, function units, project semantics, corpus |
+| `scans/<id>/test_conventions.json` | how the project writes its tests, as the patch layer found it |
+| `cache/` | cross-scan caches: briefings, function units, project semantics, test conventions, corpus |
 
 To read a stored prompt or response directly:
 

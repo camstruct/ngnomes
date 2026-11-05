@@ -185,3 +185,111 @@ impl Tool for Grep {
     }
 }
 
+
+// ---- grep over the whole tree ------------------------------------------------
+
+/// `grep` over every text file under the root, not only the inventory:
+/// a targeted scan's inventory leaves out the tests, which is exactly
+/// what an agent studying the project's tests has to search.
+pub struct GrepTree {
+    pub root: PathBuf,
+}
+
+const TREE_MAX_FILES: usize = 20_000;
+const TREE_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn walk(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        if out.len() >= TREE_MAX_FILES {
+            return;
+        }
+        let name = e.file_name();
+        let child = rel.join(&name);
+        let Ok(kind) = e.file_type() else { continue };
+        if kind.is_dir() {
+            // VCS data, nGnomes' own data and build output are not the project.
+            if !name.to_string_lossy().starts_with('.') {
+                walk(&e.path(), &child, out);
+            }
+        } else if kind.is_file() && !looks_secret(&child) && e.metadata().map(|m| m.len() <= TREE_MAX_FILE_BYTES).unwrap_or(false) {
+            out.push(child);
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for GrepTree {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "grep".into(),
+            description: "Case-insensitive substring search over every text file of the project, tests and build files included. Returns 'path:line: text' matches (max 200). Narrow with path_prefix.".into(),
+            parameters: json!({"type":"object","properties":{
+                "pattern":{"type":"string"},
+                "path_prefix":{"type":"string","description":"only search files under this relative path (optional)"}},
+                "required":["pattern"]}),
+        }
+    }
+    async fn call(&self, args: Value) -> Result<ToolResult> {
+        let pattern = args["pattern"].as_str().unwrap_or("").to_ascii_lowercase();
+        if pattern.trim().is_empty() {
+            return Ok(ToolResult::error("pattern must not be empty"));
+        }
+        let prefix = args["path_prefix"].as_str().map(|p| p.trim_start_matches("./").trim_end_matches('/').to_string()).filter(|p| !p.is_empty() && p != ".");
+        let (start, rel) = match &prefix {
+            Some(p) => match confine(&self.root, p) {
+                Ok((full, rel)) => (full, rel),
+                Err(e) => return Ok(ToolResult::error(e)),
+            },
+            None => (self.root.clone(), PathBuf::new()),
+        };
+        let mut files = Vec::new();
+        if start.is_file() {
+            files.push(rel);
+        } else {
+            walk(&start, &rel, &mut files);
+        }
+        let mut hits = Vec::new();
+        'files: for rel in &files {
+            let Ok(text) = std::fs::read_to_string(self.root.join(rel)) else { continue };
+            for (i, line) in text.lines().enumerate() {
+                if line.to_ascii_lowercase().contains(&pattern) {
+                    let shown: String = line.chars().take(240).collect();
+                    hits.push(format!("{}:{}: {}", rel.display(), i + 1, shown.trim()));
+                    if hits.len() >= 200 {
+                        hits.push("… (truncated at 200 matches; narrow with path_prefix)".into());
+                        break 'files;
+                    }
+                }
+            }
+        }
+        Ok(ToolResult::text(if hits.is_empty() { "no matches".into() } else { hits.join("\n") }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn grep_tree_reaches_files_outside_the_inventory() {
+        let root = std::env::temp_dir().join(format!("ngnomes-greptree-{}", uuid::Uuid::new_v4()));
+        for (p, body) in [("lib/a.c", "int a(void);\n"), ("tests/basic_tests.c", "START_TEST(test_a)\n  tcase_add_test(tc, test_a);\n"), (".git/config", "tcase_add_test\n"), ("tests/.env", "tcase_add_test\n")] {
+            let full = root.join(p);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, body).unwrap();
+        }
+        let grep = GrepTree { root: root.clone() };
+        let r = grep.call(json!({"pattern": "TCASE_ADD_TEST"})).await.unwrap();
+        assert_eq!(r.content.trim(), "tests/basic_tests.c:2: tcase_add_test(tc, test_a);", "{}", r.content);
+        let r = grep.call(json!({"pattern": "int a", "path_prefix": "tests"})).await.unwrap();
+        assert_eq!(r.content, "no matches");
+        let r = grep.call(json!({"pattern": "int a", "path_prefix": "lib/a.c"})).await.unwrap();
+        assert!(r.content.starts_with("lib/a.c:1:"), "{}", r.content);
+        let r = grep.call(json!({"pattern": "x", "path_prefix": "../etc"})).await.unwrap();
+        assert!(r.content.contains("must not contain"), "{}", r.content);
+        std::fs::remove_dir_all(&root).ok();
+    }
+}

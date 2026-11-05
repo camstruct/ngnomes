@@ -27,8 +27,9 @@ code; keep them that way:
 2. **Sandboxed execution.** Everything an agent runs goes through
    `Sandbox::exec`; reproduction and patch containers have no network.
 3. **Root-cause patches only.** No check-circumvention patches (see Layer 5):
-   `ngnomes_patch::screen` refuses deleted asserts/guards/error paths and hang
-   caps; keep it, and keep `validate` on fresh containers.
+   `ngnomes_patch::screen` refuses deleted asserts/guards/error paths, hang
+   caps, altered existing tests and build-file changes beyond registering a
+   new test file; keep it, and keep `validate` on fresh containers.
 
 If a request would cross these lines, stop and raise it rather than implementing.
 
@@ -109,16 +110,26 @@ If a request would cross these lines, stop and raise it rather than implementing
   carried context), `lib` (layer; promotes unexpected signals to candidates).
   Debug a cache miss with `cargo run -p ngnomes-build --example key -- DIR`.
 - `crates/ngnomes-patch` — Layer 5: `semantics` (per-tree conventions, cached
-  by tree hash; git only inside the sandbox), `rca` (strong-tier root cause,
-  functions must exist in facts), `tools` (`edit_file`/`write_file` confined
-  to inventory sources + new tests, `build`, `run_reproducers`, `run_tests`,
-  `validate_patch`, `submit_patch` accepted only after a passing validation
-  of the identical diff), `validate` (fresh containers: apply, build,
-  reproducers silent + landmarks still reached + no new signal, suite vs
-  baseline, PoC+ test fails-before/passes-after), `screen` (deleted
-  asserts/guards/error paths, hang caps, scope), `diff` (unified diffs by
-  code), `judge` (strong tier, reject-only), `agent`, `lib`. Patches never
-  touch the checkout.
+  by tree hash; git only inside the sandbox), `testing` (per-tree test
+  conventions: suites, files, how a test is added, a quoted template;
+  `submit_test_conventions` refuses paths the tree lacks and unquoted
+  examples; `TestPaths`; cached by tree hash + named-file hashes, never
+  when empty; a refused last submission keeps its sound suites), `suite` (the project's test command retargeted to the
+  variant build, baseline per variant on the pristine image, plain rebuild
+  as the fallback), `rca` (strong-tier root cause, functions must exist in
+  facts), `tools` (`edit_file`/`write_file` confined to inventory sources +
+  tests, `build`, `run_reproducers`, `run_tests`, `validate_patch`: the
+  suite decides the regression test, a standalone command only after a
+  suite attempt failed to detect the defect; `submit_patch` accepted only
+  after a passing validation of the identical diff), `validate` (fresh
+  containers: apply, build, reproducers silent + landmarks still reached +
+  no new signal, suite vs baseline, PoC+ test fails-before/passes-after),
+  `screen` (deleted asserts/guards/error paths, hang caps, scope, existing
+  tests add-only, build files only to register a new test file), `diff`
+  (unified diffs by code), `judge` (strong tier, reject-only), `agent`,
+  `lib`. Patches never touch the checkout. Debug the conventions and the
+  suite of a scanned tree with `cargo run -p ngnomes-patch --example
+  test_conventions -- DIR SCAN_ID [PROVIDER] [--suite-only]`.
 - `crates/ngnomes-report` — Layer 6: `severity` (triage severity + evidence
   level by code), `screen` (prose: known functions, observed signal, no
   capability claims), `identity` (git commit from `.git/HEAD`, local
@@ -213,8 +224,9 @@ ledger, Layer 1 build synthesis (validated on cJSON/zlib/libpng/curl), Layer 2
 static facts + model passes with content-hash caching, Layer 3 discovery with
 adversarial verification and a CVE bench, Layer 4 reproduction (clustering,
 sanitizer+coverage variants, network-less containers, code-parsed outcomes,
-reachability feedback, artifact store), Layer 5 patching (semantics, RCA,
-code-decided six-criteria acceptance, judge), Layer 6 reports (advisory
+reachability feedback, artifact store), Layer 5 patching (semantics, test conventions, RCA,
+code-decided six-criteria acceptance with the regression test in the
+project's own suite, judge), Layer 6 reports (advisory
 layout, screened prose, computed severity, SARIF), scan resume, the event
 stream with `--verbose`/`--events`, the TUI with
 live/watch/inspect, guidance/pause, replay, setup form and config editor

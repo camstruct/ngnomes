@@ -68,7 +68,6 @@ pub async fn patch_cluster(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc
 #[allow(clippy::too_many_arguments)]
 async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>, graph: &Arc<Graph>, sources: &Arc<SourceCache>, job: &Arc<ClusterJob>, rc: RootCause, summary: &str, evidence: &ngnomes_repro::tools::Evidence, cfg: &ngnomes_core::config::PatchConfig) -> Result<ClusterResult> {
     prepare(sandbox.as_ref(), job).await?;
-    let require_regression = cfg.require_regression_test_with_framework && job.semantics.test_framework.is_some();
     let state: SharedState = Arc::new(Mutex::new(PatchState::default()));
     let root = ctx.scope.root.clone();
     let tools: Vec<Arc<dyn Tool>> = vec![
@@ -83,13 +82,14 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
         Arc::new(WriteFile { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), job: Arc::clone(job) }),
         Arc::new(Build { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), job: Arc::clone(job) }),
         Arc::new(RunReproducers { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), job: Arc::clone(job), evidence: evidence.clone() }),
-        Arc::new(RunTests { sandbox: Arc::clone(sandbox), job: Arc::clone(job) }),
-        Arc::new(ValidatePatch { ctx: ctx.clone(), state: Arc::clone(&state), job: Arc::clone(job), evidence: evidence.clone(), require_regression }),
+        Arc::new(RunTests { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), job: Arc::clone(job) }),
+        Arc::new(ValidatePatch { ctx: ctx.clone(), state: Arc::clone(&state), job: Arc::clone(job), evidence: evidence.clone() }),
         Arc::new(SubmitPatch { state: Arc::clone(&state) }),
     ];
     let llm = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Main, cfg.max_tokens_per_cluster));
     let llm_dyn: Arc<dyn ngnomes_llm::LlmProvider> = llm.clone();
     let semantics = prompts::semantics_summary(&job.semantics);
+    let tests = prompts::tests_summary(&job.tests, &job.suite, job.require_tests);
     let function_source = graph.find(&rc.creation_site).or_else(|| graph.find(&job.candidate.function_name)).map(|f| ngnomes_context::sources::cap(&sources.function(f), 12_000)).unwrap_or_default();
 
     let mut patch = Patch::new(job.candidate.id);
@@ -119,7 +119,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
             let failures = st.last_validation.as_ref().map(|v| v.failures()).unwrap_or_default();
             prompts::prior_context(i, &st.diff(), &failures, &critique)
         };
-        let task = prompts::patch_task(&job.candidate, &rc, &semantics, summary, &function_source, require_regression, &prior);
+        let task = prompts::patch_task(&job.candidate, &rc, &semantics, summary, &function_source, &tests, &prior);
         let agent = AgentLoop::new(Arc::clone(&llm_dyn), tools.clone(), AgentConfig { max_steps: steps, ..AgentConfig::default() }.nudged(2).labelled(format!("patch: {} (iteration {})", job.candidate.function_name, i + 1)).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
         iterations = i + 1;
         let run = match agent.run(prompts::PATCH_SYSTEM, &task).await {
@@ -167,8 +167,10 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
     patch.diff = st.diff();
     patch.rationale = rationale;
     patch.files_changed = st.changes.iter().map(|c| c.path.clone()).collect();
-    // New or edited: the project's existing test files are where tests go.
-    patch.regression_test = st.changes.iter().find(|c| crate::screen::is_test_path(&c.path, job.test_dir())).map(|c| c.path.clone());
+    // The test file the patch adds to or creates: one in the project's
+    // suites first, any other test file otherwise.
+    let test_files: Vec<&str> = st.changes.iter().map(|c| c.path.as_str()).filter(|p| job.paths.is_test(p) && !job.defect_files.iter().any(|f| f == p)).collect();
+    patch.regression_test = test_files.iter().find(|p| job.paths.recorded(p)).or(test_files.first()).map(|p| p.to_string());
     patch.regression_test_command = st.regression_command.clone();
     patch.validation = st.last_validation.clone().unwrap_or_default();
     patch.iterations = iterations;

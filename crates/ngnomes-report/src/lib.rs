@@ -97,7 +97,12 @@ fn record_text(c: &VulnerabilityCandidate, r: Option<&Reproducer>, p: Option<&Pa
         if let Some(rc) = &p.root_cause {
             s.push_str(&format!("root cause: creation site {} ({}); manifestation {}; invariant: {}; fix strategy: {}\n", rc.creation_site, rc.creation_landmarks, rc.manifestation_site, rc.invariant_violated, rc.fix_strategy));
         }
-        s.push_str(&format!("patch {}: files {}; rationale: {}\nregression test: {}\n", if p.validation.is_accepted() { "VALIDATED" } else { "not accepted" }, p.files_changed.join(", "), p.rationale, p.regression_test.clone().unwrap_or_else(|| "none".into())));
+        s.push_str(&format!("patch {}: files {}; rationale: {}\nregression test: {}\n", if p.validation.is_accepted() { "VALIDATED" } else { "not accepted" }, p.files_changed.join(", "), p.rationale, match (&p.regression_test, p.validation.regression_test_kind) {
+            (Some(t), Some(ngnomes_core::domain::RegressionKind::ProjectSuite)) => format!("{t} (in the project's own suite)"),
+            (Some(t), Some(ngnomes_core::domain::RegressionKind::Standalone)) => format!("{t} (a standalone driver)"),
+            (Some(t), None) => t.clone(),
+            (None, _) => "none".into(),
+        }));
         s.push_str(&format!("diff:\n{}\n", ngnomes_agent::truncate(&p.diff, 6000)));
     }
     s

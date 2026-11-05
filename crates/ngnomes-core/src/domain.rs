@@ -984,20 +984,73 @@ pub struct Artifact {
     pub created_at: UnixSeconds,
 }
 
-/// How the project tests itself, as the semantics agent found it.
+/// A real test quoted from the tree: the template a new test imitates.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct TestFramework {
-    /// "unity", "ctest", "check", "cmocka", "custom", …
+pub struct TestExample {
+    pub file: String,
+    /// The test's own name (function, case or input file).
     pub name: String,
-    /// Directory where tests live, relative to the root.
-    pub test_dir: String,
-    /// How a new test is added (file naming, registration, build wiring).
-    pub how_to_add: String,
-    /// How to run a single test / the suite from the project root.
-    pub how_to_run: String,
-    /// A representative test file to imitate.
-    pub example_file: String,
+    /// The test verbatim; the submission is refused unless `file` contains it.
+    pub snippet: String,
+}
+
+/// One of the project's test suites and how a test is added to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TestSuite {
+    pub name: String,
+    /// "C unit tests registered in a runner", "golden files", "shell script", …
+    pub kind: String,
+    /// Which code and which kinds of defect are tested here.
+    pub covers: String,
+    /// Existing test sources new tests are appended to.
+    pub files: Vec<String>,
+    /// Directories that hold the suite's tests and data; new files go here.
+    pub dirs: Vec<String>,
+    /// How a test is appended to an existing file (macro, naming,
+    /// registration call, helpers).
+    pub add_test: String,
+    /// When a new file is warranted and how it is named and wired in;
+    /// empty when tests are only ever appended.
+    pub new_file: String,
+    /// Build or runner files a new test file must be listed in.
+    pub registration: Vec<String>,
+    pub example: TestExample,
+}
+
+/// How this project writes and organises its tests, mined once per tree
+/// at the start of Layer 5. Every path exists and every example is quoted
+/// from its file, checked by code when the record is submitted.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TestConventions {
+    pub id: Uuid,
+    /// The cache key (see [`ProjectSemantics::tree_hash`]).
+    pub tree_hash: String,
+    pub suites: Vec<TestSuite>,
+    pub notes: String,
+    /// Content hash of every file the record names. Tests may live outside
+    /// the inventory, so a cached record is reused only while these match.
+    pub fingerprint: BTreeMap<String, String>,
+    pub model: String,
+    pub created_at: UnixSeconds,
+}
+
+impl TestConventions {
+    pub fn known(&self) -> bool {
+        !self.suites.is_empty()
+    }
+}
+
+/// Where a patch's regression test lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegressionKind {
+    /// In the project's own suite, decided by the project's test command.
+    ProjectSuite,
+    /// A separate driver with its own build-and-run command.
+    Standalone,
 }
 
 /// Per-project conventions mined once per tree (README Layer 5
@@ -1014,7 +1067,6 @@ pub struct ProjectSemantics {
     /// How errors are handled and reported (return codes, goto cleanup,
     /// allocation hooks, logging).
     pub error_handling: Vec<String>,
-    pub test_framework: Option<TestFramework>,
     /// Documented API contracts relevant to patches (ownership, NULL
     /// tolerance, length semantics).
     pub contracts: Vec<String>,
@@ -1075,8 +1127,11 @@ pub struct PatchValidation {
     pub landmarks_still_reached: Option<bool>,
     /// No reproducer produced a *different* signal on the patched tree.
     pub no_new_signal: bool,
-    /// A PoC+ regression test was required (a test framework is known).
+    /// A PoC+ regression test was required (the project's test
+    /// conventions are known).
     pub regression_test_required: bool,
+    /// Where the test that was validated lives (`None` = no test).
+    pub regression_test_kind: Option<RegressionKind>,
     /// The regression test fails on the unpatched tree …
     pub regression_test_fails_before: Option<bool>,
     /// … and passes on the patched tree.
@@ -1130,7 +1185,9 @@ impl PatchValidation {
         if !self.tests_pass {
             v.push("test suite regressed against the baseline".into());
         }
-        if self.regression_test_required && self.regression_test_fails_before != Some(true) {
+        if self.regression_test_required && self.regression_test_fails_before.is_none() && self.regression_test_passes_after.is_none() {
+            v.push("no regression test".into());
+        } else if self.regression_test_required && self.regression_test_fails_before != Some(true) {
             v.push("regression test does not fail on the unpatched tree".into());
         }
         if self.regression_test_passes_after == Some(false) {

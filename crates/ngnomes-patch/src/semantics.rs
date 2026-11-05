@@ -1,7 +1,8 @@
 //! Project-semantics mining (README Layer 5): once per tree, cached by
-//! tree hash. A main-tier agent reads style files, docs, tests and — when
-//! the clone is not shallow — the fix history, then submits a structured
-//! record. Git runs inside the sandbox, never on the host.
+//! tree hash. A main-tier agent reads style files, docs and — when the
+//! clone is not shallow — the fix history, then submits a structured
+//! record. Git runs inside the sandbox, never on the host. How the
+//! project tests itself is a separate study (`testing`).
 
 use std::sync::Arc;
 
@@ -9,7 +10,7 @@ use async_trait::async_trait;
 use ngnomes_agent::fs_tools::{Grep, ListDir, ReadFile};
 use ngnomes_agent::{AgentConfig, AgentLoop, AgentOutcome, Tool, ToolResult};
 use ngnomes_core::config::Tier;
-use ngnomes_core::domain::{now, ProjectSemantics, SourceInventory, TestFramework};
+use ngnomes_core::domain::{now, ProjectSemantics, SourceInventory};
 use ngnomes_core::error::Result;
 use ngnomes_llm::ToolSpec;
 use ngnomes_orchestrator::LayerContext;
@@ -78,7 +79,6 @@ struct SemanticsJson {
     style: Vec<String>,
     #[serde(deserialize_with = "ngnomes_context::sources::flex_list")]
     error_handling: Vec<String>,
-    test_framework: Option<TestFrameworkJson>,
     #[serde(deserialize_with = "ngnomes_context::sources::flex_list")]
     contracts: Vec<String>,
     #[serde(deserialize_with = "ngnomes_context::sources::flex_list")]
@@ -86,32 +86,16 @@ struct SemanticsJson {
     #[serde(deserialize_with = "ngnomes_context::sources::flex_string")]
     notes: String,
 }
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct TestFrameworkJson {
-    #[serde(deserialize_with = "ngnomes_context::sources::flex_string")]
-    name: String,
-    #[serde(deserialize_with = "ngnomes_context::sources::flex_string")]
-    test_dir: String,
-    #[serde(deserialize_with = "ngnomes_context::sources::flex_string")]
-    how_to_add: String,
-    #[serde(deserialize_with = "ngnomes_context::sources::flex_string")]
-    how_to_run: String,
-    #[serde(deserialize_with = "ngnomes_context::sources::flex_string")]
-    example_file: String,
-}
-
 struct Submit;
 #[async_trait]
 impl Tool for Submit {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "submit_semantics".into(),
-            description: "Finish with the project's conventions. Leave test_framework null if no framework exists in the tree.".into(),
+            description: "Finish with the project's conventions.".into(),
             parameters: json!({"type":"object","properties":{
                 "style":{"type":"array","items":{"type":"string"}},
                 "error_handling":{"type":"array","items":{"type":"string"}},
-                "test_framework":{"type":["object","null"],"properties":{"name":{"type":"string"},"test_dir":{"type":"string"},"how_to_add":{"type":"string"},"how_to_run":{"type":"string"},"example_file":{"type":"string"}}},
                 "contracts":{"type":"array","items":{"type":"string"}},
                 "fix_examples":{"type":"array","items":{"type":"string"}},
                 "notes":{"type":"string"}},
@@ -119,11 +103,6 @@ impl Tool for Submit {
         }
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
-        if let Some(t) = args.get("test_framework").filter(|t| t.is_object()) {
-            if t["how_to_run"].as_str().unwrap_or("").trim().is_empty() || t["test_dir"].as_str().unwrap_or("").trim().is_empty() {
-                return Ok(ToolResult::error("test_framework needs test_dir and how_to_run (a command from the project root); if you cannot find them, set test_framework to null"));
-            }
-        }
         Ok(ToolResult::finish("recorded", args))
     }
 }
@@ -131,7 +110,8 @@ impl Tool for Submit {
 /// Mine (or reuse) the semantics for this tree.
 pub async fn ensure(ctx: &LayerContext, inventory: &Arc<SourceInventory>, sandbox: &Arc<dyn Sandbox>) -> Result<(ProjectSemantics, bool)> {
     let hash = tree_hash(&ctx.scope.root, inventory);
-    if let Some(s) = ctx.store.cached_semantics(&hash)? {
+    // A record without conventions is a run that was cut short; mine again.
+    if let Some(s) = ctx.store.cached_semantics(&hash)?.filter(|s| !s.style.is_empty() || !s.error_handling.is_empty()) {
         ctx.store.put_semantics(ctx.scan, s.clone())?;
         return Ok((s, true));
     }
@@ -145,10 +125,10 @@ pub async fn ensure(ctx: &LayerContext, inventory: &Arc<SourceInventory>, sandbo
     ];
     let cfg = &ctx.config.patch;
     let llm: Arc<dyn ngnomes_llm::LlmProvider> = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Main, cfg.max_tokens_per_cluster));
-    let agent = AgentLoop::new(llm, tools, AgentConfig { max_steps: cfg.semantics_max_steps, ..AgentConfig::default() }.labelled("project semantics").observed(ctx.agent_observer()).steered(ctx.agent_steering()));
+    let agent = AgentLoop::new(llm, tools, AgentConfig { max_steps: cfg.semantics_max_steps, ..AgentConfig::default() }.nudged(2).labelled("project semantics").observed(ctx.agent_observer()).steered(ctx.agent_steering()));
     let evidence: Vec<String> = inventory.evidence.iter().map(|p| p.to_string_lossy().into_owned()).collect();
     let task = format!(
-        "Project root: {}\n{} source file(s); build files: {}; evidence files (docs, CI): {}\nStart with list_dir on the root and the test directory, read CONTRIBUTING/README/style files, look at one existing test, call git_history, then submit_semantics.",
+        "Project root: {}\n{} source file(s); build files: {}; evidence files (docs, CI): {}\nStart with list_dir on the root, read CONTRIBUTING/README/style files and two or three source files, call git_history, then submit_semantics.",
         root.display(),
         inventory.sources.len(),
         inventory.build_files.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(", "),
@@ -156,23 +136,26 @@ pub async fn ensure(ctx: &LayerContext, inventory: &Arc<SourceInventory>, sandbo
     );
     let model = ctx.config.llm.model_for(Tier::Main);
     let mut sem = ProjectSemantics { id: uuid::Uuid::new_v4(), tree_hash: hash, model, created_at: now(), ..Default::default() };
+    let mut submitted = false;
     match agent.run(crate::prompts::SEMANTICS_SYSTEM, &task).await {
         Ok(run) => {
             if let AgentOutcome::Finished(v) = run.outcome {
+                submitted = true;
                 let j: SemanticsJson = serde_json::from_value(v).unwrap_or_default();
                 sem.style = j.style;
                 sem.error_handling = j.error_handling;
                 sem.contracts = j.contracts;
                 sem.fix_examples = j.fix_examples;
                 sem.notes = j.notes;
-                sem.test_framework = j.test_framework.filter(|t| !t.how_to_run.trim().is_empty()).map(|t| TestFramework { name: t.name, test_dir: t.test_dir, how_to_add: t.how_to_add, how_to_run: t.how_to_run, example_file: t.example_file });
             } else {
                 sem.notes = "semantics agent ended without submitting".into();
             }
         }
         Err(e) => sem.notes = format!("semantics unavailable: {e}"),
     }
-    ctx.store.cache_semantics(&sem)?;
+    if submitted {
+        ctx.store.cache_semantics(&sem)?;
+    }
     ctx.store.put_semantics(ctx.scan, sem.clone())?;
     Ok((sem, false))
 }

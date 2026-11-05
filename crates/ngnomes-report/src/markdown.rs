@@ -91,7 +91,12 @@ pub fn report_markdown(f: &Facts) -> String {
     s.push_str("## Remediation\n\n");
     match f.patch {
         Some(p) if p.validation.is_accepted() => {
-            s.push_str(&format!("`fix.patch` ({}) was validated: applies to a clean tree, builds, every reproducer is silent while the reproduced path still executes, the project's test suite shows no regression{}, and the diff passed the check-circumvention screen and an independent review for root-cause fixing.\n\n", p.files_changed.iter().map(|x| format!("`{x}`")).collect::<Vec<_>>().join(", "), if p.regression_test.is_some() { ", and the added regression test fails before and passes after the fix" } else { "" }));
+            s.push_str(&format!("`fix.patch` ({}) was validated: applies to a clean tree, builds, every reproducer is silent while the reproduced path still executes, the project's test suite shows no regression{}, and the diff passed the check-circumvention screen and an independent review for root-cause fixing.\n\n", p.files_changed.iter().map(|x| format!("`{x}`")).collect::<Vec<_>>().join(", "), match (p.regression_test.is_some(), p.validation.regression_test_kind) {
+                (true, Some(ngnomes_core::domain::RegressionKind::ProjectSuite)) => ", and the regression test added to the project's own suite fails before and passes after the fix",
+                (true, Some(ngnomes_core::domain::RegressionKind::Standalone)) => ", and the added regression test, a standalone driver outside the project's suite, fails before and passes after the fix",
+                (true, None) => ", and the added regression test fails before and passes after the fix",
+                (false, _) => "",
+            }));
             if !p.rationale.trim().is_empty() {
                 s.push_str(&format!("{}\n\n", p.rationale.trim()));
             }

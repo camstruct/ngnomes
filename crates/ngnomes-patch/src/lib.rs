@@ -1,7 +1,9 @@
 //! # ngnomes-patch — Layer 5, root-cause patch + tests
 //!
-//! See `docs/design.md`, "Layer 5 design note". Per reproduced cluster:
-//! project semantics (once per tree, `semantics`), root-cause analysis
+//! See `docs/design.md`, "Layer 5 design note". Once per tree: project
+//! semantics (`semantics`) and the project's test conventions
+//! (`testing`); once per sanitizer variant: how the project's suite runs
+//! against the patched build (`suite`). Per reproduced cluster: root-cause analysis
 //! (`rca`), a patch agent in a working container (`tools`, `agent`),
 //! acceptance decided by code on fresh containers (`validate`, `screen`,
 //! `diff`), and a reflection judge that can only reject (`judge`).
@@ -14,6 +16,8 @@ pub mod prompts;
 pub mod rca;
 pub mod screen;
 pub mod semantics;
+pub mod suite;
+pub mod testing;
 pub mod tools;
 pub mod validate;
 
@@ -113,11 +117,26 @@ impl Layer for PatchLayer {
         let sem = semantics::ensure(ctx, &inventory, &sem_sandbox).await;
         let _ = sem_sandbox.destroy().await;
         let (semantics, cached) = sem?;
-        let mut summary = format!("{} cluster(s) to patch; semantics {} ({})", todo.len(), if cached { "cached" } else { "mined" }, semantics.test_framework.as_ref().map(|t| format!("tests: {} in {}", t.name, t.test_dir)).unwrap_or_else(|| "no test framework identified".into()));
+
+        // ---- test conventions, once: where the fixes are about to land
+        let mut areas: Vec<String> = todo.iter().map(|(_, rep, _)| rep.primary_location.file.to_string_lossy().into_owned()).collect();
+        areas.sort();
+        areas.dedup();
+        let (tests, tests_cached) = testing::ensure(ctx, &inventory, &profile, &areas).await?;
+        let paths = testing::TestPaths::of(&tests);
+        let require_tests = cfg.require_regression_test_with_framework && tests.known();
+        let mut summary = format!(
+            "{} cluster(s) to patch; semantics {}; test conventions {} ({})",
+            todo.len(),
+            if cached { "cached" } else { "mined" },
+            if tests_cached { "cached" } else { "mined" },
+            if tests.known() { format!("{} suite(s): {}", tests.suites.len(), tests.suites.iter().map(|s| s.name.clone()).collect::<Vec<_>>().join(", ")) } else { "none identified".into() }
+        );
 
         // ---- jobs
         let coverage = ctx.config.reproduction.coverage;
         let mut jobs: Vec<Arc<ClusterJob>> = Vec::new();
+        let mut suites: HashMap<&'static str, suite::SuitePlan> = HashMap::new();
         let mut skipped_no_image = 0;
         for (cl, rep, mine) in todo.into_iter().take(cfg.max_clusters.max(1)) {
             let variant = Variant::for_family(rep.family);
@@ -127,6 +146,18 @@ impl Layer for PatchLayer {
             };
             let plan = ngnomes_repro::sanitize::plan(&profile, variant, coverage);
             let settings = tools::run_settings(ctx, variant, coverage, ngnomes_repro::sanitize::BuildDirs::of(&profile, &plan));
+            // Measured once per variant on its pristine image.
+            let suite = match suites.get(variant.name()) {
+                Some(s) => s.clone(),
+                None => {
+                    let s = suite::plan(ctx, &profile, &plan, variant, &image).await?;
+                    suites.insert(variant.name(), s.clone());
+                    s
+                }
+            };
+            let mut defect_files: Vec<String> = cl.members.iter().filter_map(|id| candidates.get(id)).chain(std::iter::once(&rep)).map(|c| c.primary_location.file.to_string_lossy().into_owned()).collect();
+            defect_files.sort();
+            defect_files.dedup();
             let mut infos = Vec::new();
             for r in mine {
                 let Some((build, run)) = commands(&r) else { continue };
@@ -146,6 +177,11 @@ impl Layer for PatchLayer {
                 profile: profile.clone(),
                 inventory: Arc::clone(&inventory),
                 semantics: semantics.clone(),
+                tests: tests.clone(),
+                paths: paths.clone(),
+                suite,
+                require_tests,
+                defect_files,
                 hang,
                 settings,
                 build_timeout_secs: cfg.build_timeout_secs,

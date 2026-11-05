@@ -1,5 +1,7 @@
-//! Layer 5 end to end on a fixture: semantics, RCA, patch agent, fresh-tree
-//! validation with a PoC+ regression test, judge, and the record.
+//! Layer 5 end to end on a fixture: semantics, test conventions, RCA,
+//! patch agent, fresh-tree validation with a PoC+ regression test in the
+//! project's suite (or a standalone driver where the suite cannot decide),
+//! judge, and the record.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use ngnomes_analysis::{extract, FactsOptions};
 use ngnomes_core::config::Config;
-use ngnomes_core::domain::{now, BuildProfile, CodeLocation, CrashSignature, CweFamily, DefectCluster, ExpectedSignal, ReachabilitySignals, ReproOutcome, Reproducer, RunRecord, Severity, TestBaseline, Verdict, Verification, VulnerabilityCandidate};
+use ngnomes_core::domain::{now, BuildProfile, CodeLocation, CrashSignature, CweFamily, DefectCluster, ExpectedSignal, ReachabilitySignals, RegressionKind, ReproOutcome, Reproducer, RunRecord, Severity, TestBaseline, Verdict, Verification, VulnerabilityCandidate};
 use ngnomes_core::scope::{ScanKind, ScanScope};
 use ngnomes_llm::{ChatRequest, ChatResponse, LlmProvider, Role, ToolCall, Usage};
 use ngnomes_orchestrator::{inventory, Layer, LayerContext};
@@ -20,6 +22,9 @@ use uuid::Uuid;
 
 const PKT_C: &str = "#include <string.h>\n#include <stdlib.h>\n#include \"pkt.h\"\n#include \"pkt_internal.h\"\nstatic int ok(unsigned n) { return n <= 65; }\npkt_t *pkt_new(void) { pkt_t *p = malloc(sizeof *p); p->len = 0; return p; }\nint pkt_parse(pkt_t *p, const unsigned char *d, unsigned n) {\n    if (!ok(n)) return -1;\n    memcpy(p->buf, d, n);\n    p->len = n;\n    return 0;\n}\n";
 
+const TEST_C: &str = "#include \"pkt.h\"\nstatic int test_small(void) {\n    pkt_t *p = pkt_new();\n    return pkt_parse(p, (const unsigned char*)\"abc\", 3);\n}\nint main(void) {\n    int failed = 0;\n    failed += test_small() != 0;\n    return failed;\n}\n";
+const NEW_TEST: &str = "static int test_too_long(void) {\n    unsigned char d[80] = {0};\n    pkt_t *p = pkt_new();\n    return pkt_parse(p, d, 65) == -1 ? 0 : 1;\n}\n";
+
 fn fixture() -> PathBuf {
     let root = std::env::temp_dir().join(format!("ngnomes-patch-{}", Uuid::new_v4()));
     let files: &[(&str, &str)] = &[
@@ -27,7 +32,7 @@ fn fixture() -> PathBuf {
         ("src/pkt_internal.h", "struct pkt { unsigned char buf[64]; unsigned len; };\n"),
         ("src/pkt.c", PKT_C),
         ("src/main.c", "#include \"pkt.h\"\nint main(void) { pkt_t *p = pkt_new(); return pkt_parse(p, (const unsigned char*)\"x\", 1); }\n"),
-        ("test/test_pkt.c", "#include \"pkt.h\"\nint main(void) { pkt_t *p = pkt_new(); return pkt_parse(p, (const unsigned char*)\"abc\", 3); }\n"),
+        ("test/test_pkt.c", TEST_C),
         ("Makefile", "all:\n\tcc -Iinclude -Isrc src/pkt.c src/main.c -o pkt\ntest:\n\tcc -Iinclude -Isrc src/pkt.c test/test_pkt.c -o t && ./t\n"),
     ];
     for (p, body) in files {
@@ -122,14 +127,33 @@ fn ctx(root: &Path, store: Arc<MemoryStore>, llm: Arc<dyn LlmProvider>, config: 
 
 const GCOV: &str = r#"{"files":[{"file":"src/pkt.c","functions":[{"name":"pkt_parse","execution_count":1},{"name":"ok","execution_count":1}],"lines":[{"line_number":5,"count":1},{"line_number":8,"count":1},{"line_number":9,"count":1}]}]}"#;
 
-/// Semantics, RCA, patch agent (edit → reproducers → test → validate → submit), judge.
+/// What the scripted agents do about tests.
+#[derive(Clone, Copy, PartialEq)]
+enum Tests {
+    /// Conventions are found; the test is appended to the project's suite.
+    InSuite,
+    /// Conventions are found, but the suite passes on the unpatched tree
+    /// with the test in it; a standalone driver follows.
+    Fallback,
+    /// The conventions agent never submits; a standalone driver.
+    Unknown,
+    /// The conventions agent keeps submitting one sound suite beside one
+    /// the tree contradicts, until its steps run out.
+    Salvage,
+}
+
+/// Semantics, test conventions, RCA, patch agent, judge.
 struct RoutingMock {
     requests: Mutex<Vec<ChatRequest>>,
     judge_verdict: &'static str,
+    tests: Tests,
 }
 impl RoutingMock {
     fn new(judge_verdict: &'static str) -> Arc<Self> {
-        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict })
+        Self::with(judge_verdict, Tests::InSuite)
+    }
+    fn with(judge_verdict: &'static str, tests: Tests) -> Arc<Self> {
+        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict, tests })
     }
     fn count(&self, needle: &str) -> usize {
         self.requests.lock().unwrap().iter().filter(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains(needle))).count()
@@ -148,7 +172,26 @@ impl LlmProvider for RoutingMock {
         let system = req.messages.iter().find(|m| m.role == Role::System).map(|m| m.content.clone()).unwrap_or_default();
         let tool_msgs: Vec<&str> = req.messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.as_str()).collect();
         let mut resp = if system.contains("how its maintainers would want a bug fix") {
-            ChatResponse::calls(vec![ToolCall { id: "s".into(), name: "submit_semantics".into(), arguments: json!({"style": ["4-space indent", "K&R braces"], "error_handling": ["return -1 on error"], "test_framework": {"name": "make test", "test_dir": "test", "how_to_add": "add test/test_<name>.c with a main returning 0 on success", "how_to_run": "make test", "example_file": "test/test_pkt.c"}, "contracts": ["pkt_parse accepts up to 64 bytes"], "fix_examples": []}) }])
+            ChatResponse::calls(vec![ToolCall { id: "s".into(), name: "submit_semantics".into(), arguments: json!({"style": ["4-space indent", "K&R braces"], "error_handling": ["return -1 on error"], "contracts": ["pkt_parse accepts up to 64 bytes"], "fix_examples": []}) }])
+        } else if system.contains("write, organise and wire their tests") {
+            let suite = |snippet: &str| json!({"suites": [{"name": "make test", "kind": "one C program of test functions", "covers": "src/pkt.c: parsing and lengths", "files": ["test/test_pkt.c"], "dirs": ["test"],
+                "add_test": "add a static int test_<what>(void) returning 0 on success above main, and a `failed += test_<what>() != 0;` line in main", "new_file": "", "registration": ["Makefile"],
+                "example": {"file": "test/test_pkt.c", "name": "test_small", "snippet": snippet}}]});
+            match (self.tests, tool_msgs.len()) {
+                (Tests::Unknown, _) => ChatResponse::text("the tests are in test/"),
+                (Tests::Salvage, _) => {
+                    let mut record = suite("static int test_small(void) {\n    pkt_t *p = pkt_new();\n    return pkt_parse(p, (const unsigned char*)\"abc\", 3);\n}");
+                    let mut ghost = record["suites"][0].clone();
+                    ghost["name"] = json!("fuzz corpus");
+                    ghost["files"] = json!(["fuzz/regress.c"]);
+                    record["suites"].as_array_mut().unwrap().push(ghost);
+                    ChatResponse::calls(vec![ToolCall { id: "t".into(), name: "submit_test_conventions".into(), arguments: record }])
+                }
+                (_, 0) => ChatResponse::calls(vec![ToolCall { id: "g".into(), name: "grep".into(), arguments: json!({"pattern": "test_small", "path_prefix": "test"}) }]),
+                // An invented example is refused; the quoted one is accepted.
+                (_, 1) => ChatResponse::calls(vec![ToolCall { id: "t0".into(), name: "submit_test_conventions".into(), arguments: suite("static int test_null(void) {\n    return pkt_parse(NULL, NULL, 0) == -1 ? 0 : 1;\n}") }]),
+                _ => ChatResponse::calls(vec![ToolCall { id: "t1".into(), name: "submit_test_conventions".into(), arguments: suite("static int test_small(void) {\n    pkt_t *p = pkt_new();\n    return pkt_parse(p, (const unsigned char*)\"abc\", 3);\n}") }]),
+            }
         } else if system.contains("ROOT-CAUSE ANALYSIS") {
             match tool_msgs.len() {
                 0 => ChatResponse::calls(vec![ToolCall { id: "e".into(), name: "reproduction_evidence".into(), arguments: json!({}) }]),
@@ -157,12 +200,32 @@ impl LlmProvider for RoutingMock {
             }
         } else if system.contains("ROOT-CAUSE PATCH") {
             let last = tool_msgs.last().copied().unwrap_or("");
-            match tool_msgs.len() {
-                0 => ChatResponse::calls(vec![ToolCall { id: "e1".into(), name: "edit_file".into(), arguments: json!({"path": "src/pkt.c", "find": "return n <= 65;", "replace": "return n <= 64;"}) }]),
-                1 => ChatResponse::calls(vec![ToolCall { id: "r1".into(), name: "run_reproducers".into(), arguments: json!({}) }]),
-                2 => ChatResponse::calls(vec![ToolCall { id: "w1".into(), name: "write_file".into(), arguments: json!({"path": "test/test_regress.c", "content": "#include \"pkt.h\"\nint main(void){ unsigned char d[80]={0}; pkt_t *p = pkt_new(); return pkt_parse(p, d, 65) == -1 ? 0 : 1; }\n"}) }]),
-                3 => ChatResponse::calls(vec![ToolCall { id: "v1".into(), name: "validate_patch".into(), arguments: json!({"regression_test_command": REGRESS}) }]),
-                _ if last.contains("VALIDATED.") => ChatResponse::calls(vec![ToolCall { id: "s1".into(), name: "submit_patch".into(), arguments: json!({"rationale": "ok() is the creation site: it admitted n == 65 for a 64-byte buffer; the test asserts pkt_parse rejects 65"}) }]),
+            let call = |id: &str, name: &str, arguments: serde_json::Value| ChatResponse::calls(vec![ToolCall { id: id.into(), name: name.into(), arguments }]);
+            let fix = || call("e1", "edit_file", json!({"path": "src/pkt.c", "find": "return n <= 65;", "replace": "return n <= 64;"}));
+            let add = || call("t1", "edit_file", json!({"path": "test/test_pkt.c", "find": "int main(void) {", "replace": format!("{NEW_TEST}int main(void) {{")}));
+            let register = || call("t2", "edit_file", json!({"path": "test/test_pkt.c", "find": "    return failed;", "replace": "    failed += test_too_long() != 0;\n    return failed;"}));
+            let driver = || call("w1", "write_file", json!({"path": "test/test_regress.c", "content": "#include \"pkt.h\"\nint main(void){ unsigned char d[80]={0}; pkt_t *p = pkt_new(); return pkt_parse(p, d, 65) == -1 ? 0 : 1; }\n"}));
+            let standalone = || call("v1", "validate_patch", json!({"regression_test_command": REGRESS}));
+            let submit = || call("s1", "submit_patch", json!({"rationale": "ok() is the creation site: it admitted n == 65 for a 64-byte buffer; the test asserts pkt_parse rejects 65"}));
+            let flow = if self.tests == Tests::Salvage { Tests::InSuite } else { self.tests };
+            match (flow, tool_msgs.len()) {
+                (_, 0) => fix(),
+                (Tests::InSuite, 1) => call("r1", "run_reproducers", json!({})),
+                // A standalone command is refused while the suite decides.
+                (Tests::InSuite, 2) => standalone(),
+                (Tests::InSuite, 3) => add(),
+                (Tests::InSuite, 4) => register(),
+                (Tests::InSuite, 5) => call("rt", "run_tests", json!({})),
+                (Tests::InSuite, 6) => call("v2", "validate_patch", json!({})),
+                (Tests::Fallback, 1) => add(),
+                (Tests::Fallback, 2) => register(),
+                (Tests::Fallback, 3) => call("v0", "validate_patch", json!({})),
+                (Tests::Fallback, 4) => driver(),
+                (Tests::Fallback, 5) => standalone(),
+                (Tests::Unknown, 1) => call("r1", "run_reproducers", json!({})),
+                (Tests::Unknown, 2) => driver(),
+                (Tests::Unknown, 3) => standalone(),
+                _ if last.contains("VALIDATED.") && !last.contains("NOT VALIDATED") => submit(),
                 _ => ChatResponse::text("giving up"),
             }
         } else if system.contains("strict reviewer") {
@@ -179,11 +242,19 @@ impl LlmProvider for RoutingMock {
 fn scripted() -> Arc<ScriptedSandbox> {
     let sb = Arc::new(ScriptedSandbox::new());
     sb.with_file("src/pkt.c", PKT_C);
+    sb.with_file("test/test_pkt.c", TEST_C);
     sb.on_stdout("gcov", "DUMPED");
     sb.with_file(ngnomes_repro::coverage::DUMP_PATH, GCOV);
-    // Regression command: passes on the patched tree (first call), fails on the unpatched one (second).
+    // A standalone driver: passes on the patched tree (first call), fails on the unpatched one (second).
     sb.on_sequence("/tmp/regress", vec![(0, ""), (1, "regression: pkt_parse accepted 65 bytes")]);
     sb
+}
+
+/// The project's suite with the new test in it: passes on the pristine
+/// variant image, in the working container and on the patched tree, and
+/// fails on the unpatched tree.
+fn suite_detects(sb: &ScriptedSandbox) {
+    sb.on_sequence("make test", vec![(0, ""), (0, ""), (0, ""), (2, "test_too_long failed")]);
 }
 
 #[tokio::test]
@@ -194,18 +265,33 @@ async fn patches_validates_on_fresh_trees_and_records_everything() {
     let mut cfg = Config::default();
     cfg.pipeline.max_parallel_agents = 1;
     let sb = scripted();
+    suite_detects(&sb);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     let (cand, cluster) = seed(&root, &store, c.scan, &cfg);
 
     let report = PatchLayer::new().run(&c).await.unwrap();
     let s = &report.summary;
-    assert!(s.starts_with("1 cluster(s) to patch; semantics mined (tests: make test in test)"), "{s}");
+    assert!(s.starts_with("1 cluster(s) to patch; semantics mined; test conventions mined (1 suite(s): make test)"), "{s}");
     assert!(s.contains("accepted 1 of 1 patch(es)"), "{s}");
     assert!(s.contains("first: memcpy into p->buf overflows by one (2 file(s), with regression test)"), "{s}");
-    assert_eq!(llm.count("how its maintainers"), 1);
+    assert_eq!(llm.count("would want a bug fix"), 1);
+    assert_eq!(llm.count("write, organise and wire their tests"), 3, "a search, a refused record, the accepted one");
     assert_eq!(llm.count("ROOT-CAUSE ANALYSIS"), 3, "evidence, a refused submission, the accepted one");
-    assert_eq!(llm.count("ROOT-CAUSE PATCH"), 5, "edit, reproducers, test, validate, submit");
+    assert_eq!(llm.count("ROOT-CAUSE PATCH"), 8, "fix, reproducers, refused standalone command, test, registration, suite, validate, submit");
     assert_eq!(llm.count("strict reviewer"), 1);
+
+    // The conventions are evidence from the tree, persisted and cached.
+    let tests = store.test_conventions(c.scan).unwrap().unwrap();
+    assert_eq!(tests.suites[0].files, vec!["test/test_pkt.c"]);
+    assert!(tests.fingerprint.contains_key("test/test_pkt.c") && tests.fingerprint.contains_key("Makefile"));
+    assert!(store.cached_test_conventions(&tests.tree_hash).unwrap().is_some());
+    // The patch agent was told where and how this project tests.
+    let task = llm.requests.lock().unwrap().iter().find(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains("ROOT-CAUSE PATCH"))).unwrap().messages.iter().find(|m| m.role == Role::User).unwrap().content.clone();
+    for needle in ["suite `make test`", "test files to append to: test/test_pkt.c", "failed += test_<what>() != 0;", "static int test_small(void) {", "REQUIRED, in one of these suites", "`make test` against the address+undefined build; passes on the unpatched tree"] {
+        assert!(task.contains(needle), "{needle}: {task}");
+    }
+    let refused = llm.requests.lock().unwrap().iter().flat_map(|r| r.messages.clone()).any(|m| m.role == Role::Tool && m.content.contains("this project's own test command decides the regression test"));
+    assert!(refused, "a standalone command is refused while the suite decides");
 
     let patches = store.patches(c.scan).unwrap();
     assert_eq!(patches.len(), 1);
@@ -217,14 +303,16 @@ async fn patches_validates_on_fresh_trees_and_records_everything() {
     assert!(v.applies && v.compiles && v.repro_mitigated && v.tests_pass && v.no_new_signal);
     assert_eq!(v.landmarks_still_reached, Some(true));
     assert!(v.regression_test_required);
+    assert_eq!(v.regression_test_kind, Some(RegressionKind::ProjectSuite));
     assert_eq!((v.regression_test_fails_before, v.regression_test_passes_after), (Some(true), Some(true)));
-    assert!(v.circumvention_flags.is_empty());
+    assert!(v.circumvention_flags.is_empty(), "{:?}", v.circumvention_flags);
     assert_eq!(v.judge.as_ref().unwrap().verdict, "root_cause");
     assert!(p.diff.contains("--- a/src/pkt.c\n+++ b/src/pkt.c") && p.diff.contains("-static int ok(unsigned n) { return n <= 65; }\n+static int ok(unsigned n) { return n <= 64; }"), "{}", p.diff);
-    assert!(p.diff.contains("+++ b/test/test_regress.c"));
-    assert_eq!(p.files_changed, vec!["src/pkt.c", "test/test_regress.c"]);
-    assert_eq!(p.regression_test.as_deref(), Some("test/test_regress.c"));
-    assert_eq!(p.regression_test_command.as_deref(), Some(REGRESS));
+    assert!(p.diff.contains("--- a/test/test_pkt.c\n+++ b/test/test_pkt.c") && p.diff.contains("+static int test_too_long(void) {") && p.diff.contains("+    failed += test_too_long() != 0;"), "{}", p.diff);
+    assert!(!p.diff.lines().any(|l| l.starts_with('-') && !l.starts_with("---") && l.contains("test_small")), "the existing test is untouched: {}", p.diff);
+    assert_eq!(p.files_changed, vec!["src/pkt.c", "test/test_pkt.c"]);
+    assert_eq!(p.regression_test.as_deref(), Some("test/test_pkt.c"));
+    assert_eq!(p.regression_test_command.as_deref(), Some("make test"));
     let rc = p.root_cause.as_ref().unwrap();
     assert_eq!(rc.creation_site, "ok");
     assert!(p.rationale.contains("creation site"));
@@ -233,16 +321,19 @@ async fn patches_validates_on_fresh_trees_and_records_everything() {
 
     // Semantics persisted and cached by tree hash.
     let sem = store.semantics(c.scan).unwrap().unwrap();
-    assert_eq!(sem.test_framework.as_ref().unwrap().test_dir, "test");
+    assert_eq!(sem.style, vec!["4-space indent", "K&R braces"]);
     assert!(store.cached_semantics(&sem.tree_hash).unwrap().is_some());
 
-    // Containers: semantics, working, validate (patched), baseline (test-only); every one torn down.
+    // Containers: semantics, suite baseline, working, validate (patched), baseline (test changes only); every one torn down.
     let cmds = sb.commands();
     assert!(cmds.iter().filter(|c| c.as_str() == "make").count() >= 3, "variant builds in the working + two validation containers: {cmds:?}");
-    assert_eq!(cmds.iter().filter(|c| c.contains("/tmp/regress")).count(), 2);
-    assert!(cmds.iter().any(|c| c.contains("cat > 'test/test_regress.c'")));
-    assert!(cmds.iter().any(|c| c.contains("cat > 'src/pkt.c'") && c.contains("n <= 64")));
-    assert!(cmds.iter().any(|c| c.contains("make test")));
+    assert_eq!(cmds.iter().filter(|c| c.as_str() == "make test").count(), 4, "pristine image, working container, patched tree, unpatched tree: {cmds:?}");
+    assert_eq!(cmds.iter().filter(|c| c.contains("/tmp/regress")).count(), 0, "no standalone driver ran");
+    // The unpatched-tree check carries the test changes and not the fix:
+    // the fix is written twice (working container, patched tree), the
+    // finished test three times (working, patched, unpatched).
+    assert_eq!(cmds.iter().filter(|c| c.contains("cat > 'src/pkt.c'") && c.contains("n <= 64")).count(), 2, "{cmds:?}");
+    assert_eq!(cmds.iter().filter(|c| c.contains("cat > 'test/test_pkt.c'") && c.contains("failed += test_too_long")).count(), 3, "{cmds:?}");
     assert!(sb.is_destroyed());
 
     // Artifacts.
@@ -257,6 +348,74 @@ async fn patches_validates_on_fresh_trees_and_records_everything() {
 }
 
 #[tokio::test]
+async fn a_standalone_driver_is_accepted_only_after_the_suite_proved_unable() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::with("root_cause", Tests::Fallback);
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    // `make test` passes everywhere, the unpatched tree included.
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let report = PatchLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("accepted 1 of 1 patch(es)"), "{}", report.summary);
+    let tool_results: Vec<String> = llm.requests.lock().unwrap().iter().flat_map(|r| r.messages.clone()).filter(|m| m.role == Role::Tool).map(|m| m.content).collect();
+    assert!(tool_results.iter().any(|t| t.contains("NOT VALIDATED: regression test does not fail on the unpatched tree") && t.contains("a standalone driver is now accepted")), "{tool_results:?}");
+    let p = &store.patches(c.scan).unwrap()[0];
+    assert!(p.validation.is_accepted(), "{:?}", p.validation.failures());
+    assert_eq!(p.validation.regression_test_kind, Some(RegressionKind::Standalone));
+    assert_eq!(p.regression_test_command.as_deref(), Some(REGRESS));
+    assert_eq!(sb.commands().iter().filter(|c| c.contains("/tmp/regress")).count(), 2);
+    fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn a_run_that_ends_on_a_refused_record_keeps_the_suites_the_tree_bears_out() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::with("root_cause", Tests::Salvage);
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.patch.tests_max_steps = 3;
+    let sb = scripted();
+    suite_detects(&sb);
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let report = PatchLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("test conventions mined (1 suite(s): make test)") && report.summary.contains("accepted 1 of 1 patch(es)"), "{}", report.summary);
+    let tests = store.test_conventions(c.scan).unwrap().unwrap();
+    assert_eq!(tests.suites.len(), 1);
+    assert!(tests.notes.contains("without what the tree contradicted: fuzz corpus: `fuzz/regress.c` is not a file in the tree"), "{}", tests.notes);
+    assert!(store.cached_test_conventions(&tests.tree_hash).unwrap().is_some());
+    assert_eq!(store.patches(c.scan).unwrap()[0].validation.regression_test_kind, Some(RegressionKind::ProjectSuite));
+    fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn without_conventions_the_test_is_best_effort_and_nothing_is_cached() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::with("root_cause", Tests::Unknown);
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let report = PatchLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("test conventions mined (none identified)") && report.summary.contains("accepted 1 of 1 patch(es)"), "{}", report.summary);
+    assert_eq!(llm.count("write, organise and wire their tests"), 3, "a text reply is answered with a reminder, twice");
+    let tests = store.test_conventions(c.scan).unwrap().unwrap();
+    assert!(!tests.known() && tests.notes.contains("ended without submitting"), "{}", tests.notes);
+    assert!(store.cached_test_conventions(&tests.tree_hash).unwrap().is_none(), "a run that was cut short decides no later scan");
+    let p = &store.patches(c.scan).unwrap()[0];
+    assert!(!p.validation.regression_test_required);
+    assert_eq!(p.validation.regression_test_kind, Some(RegressionKind::Standalone));
+    assert_eq!(p.regression_test.as_deref(), Some("test/test_regress.c"));
+    fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
 async fn judge_rejection_keeps_the_patch_unaccepted() {
     let root = fixture();
     let store = Arc::new(MemoryStore::new());
@@ -265,6 +424,7 @@ async fn judge_rejection_keeps_the_patch_unaccepted() {
     cfg.pipeline.max_parallel_agents = 1;
     cfg.patch.max_iterations = 1;
     let sb = scripted();
+    suite_detects(&sb);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     seed(&root, &store, c.scan, &cfg);
     let report = PatchLayer::new().run(&c).await.unwrap();

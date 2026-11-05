@@ -582,12 +582,16 @@ pub struct PatchConfig {
     /// Agent episodes per cluster and their step caps.
     pub max_iterations: u32,
     pub step_schedule: Vec<u32>,
-    /// Steps for the root-cause-analysis agent and the semantics agent.
+    /// Steps for the root-cause-analysis agent, the semantics agent and
+    /// the test-conventions agent.
     pub rca_max_steps: u32,
     pub semantics_max_steps: u32,
+    pub tests_max_steps: u32,
     /// Ask the strong tier to judge the final diff (can only reject).
     pub judge: bool,
-    /// A PoC+ regression test is mandatory when a test framework is known.
+    /// A PoC+ regression test is mandatory when the project's test
+    /// conventions are known, and it must live in the project's suite
+    /// when that suite passes on the unpatched tree.
     pub require_regression_test_with_framework: bool,
     /// Timeout for one build of the patched tree.
     pub build_timeout_secs: u64,
@@ -607,6 +611,7 @@ impl Default for PatchConfig {
             step_schedule: vec![14, 18, 22, 26],
             rca_max_steps: 14,
             semantics_max_steps: 20,
+            tests_max_steps: 40,
             judge: true,
             require_regression_test_with_framework: true,
             build_timeout_secs: 20 * 60,

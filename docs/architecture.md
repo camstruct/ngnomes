@@ -491,7 +491,9 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    SEM[project semantics<br/>main tier, once per tree:<br/>style, error handling, test framework, contracts, fix history] --> RCA
+    SEM[project semantics<br/>main tier, once per tree:<br/>style, error handling, contracts, fix history] --> AG
+    TC[test conventions<br/>main tier, once per tree:<br/>suites, where tests live, how one is added,<br/>a real test quoted as the template] --> AG
+    SU[project suite<br/>once per sanitizer variant, by code:<br/>how it runs against the patched build,<br/>its result on the unpatched tree] --> AG
     REP[reproduced clusters] --> RCA[root-cause analysis<br/>strong tier: creation site, manifestation site,<br/>invariant violated, fix strategy]
     RCA --> AG[patch agent<br/>fresh network-less container]
     AG -- edit_file · write_file --> TREE[working copy]
@@ -501,9 +503,9 @@ flowchart TD
         A1[applies to an untouched tree]
         A2[builds]
         A3[every reproducer silent,<br/>landmark lines still executed,<br/>no new signal]
-        A4[suite: no failures beyond the baseline]
-        A5[regression test fails before, passes after]
-        A6[screen: no deleted assert or guard,<br/>no removed error path, no hang cap,<br/>no file outside scope]
+        A4[project suite on the patched build:<br/>no failures beyond the baseline]
+        A5[regression test in the project's suite:<br/>the suite fails before, passes after]
+        A6[screen: no deleted assert or guard,<br/>no removed error path, no hang cap,<br/>no altered existing test, no file outside scope]
     end
     VAL -- all six --> SUBMIT[submit_patch accepted]
     SUBMIT --> JUDGE[reflection judge<br/>strong tier, can only reject]
@@ -512,19 +514,55 @@ flowchart TD
 ```
 
 - **Project semantics** are mined once per tree and cached by tree hash:
-  style files, error-handling conventions as practised, the test
-  framework and how a test is added and run, documented contracts, and
-  recent fix commits when the clone has history.
+  style files, error-handling conventions as practised, documented
+  contracts, and recent fix commits when the clone has history.
+- **Test conventions** are a separate study, once per tree. An agent
+  with read access to the whole tree (a targeted inventory leaves the
+  tests out) records every suite the project's test command runs: what
+  it covers, the test sources a new test is appended to, the directories
+  that hold its tests and data, exactly how a test is added and
+  registered, when a new file is warranted and which build or runner
+  files must list it, and one existing test quoted verbatim as the
+  template. The record is refused unless every path exists and every
+  quoted test occurs in the file it names. It is cached by tree hash
+  and by the content of the files it names, and only when it holds
+  at least one suite: a run that was cut short decides nothing for
+  later scans. A run that ends on a refused record keeps the suites the
+  tree bears out and names what it dropped.
+- **The project's suite runs against the patched build.** A patch is
+  compiled into the sanitizer variant's build, so Layer 1's test command
+  is aimed at that build directory and measured once per variant on its
+  pristine image. If the suite cannot pass there, it is tried with leak
+  detection off, and failing that the plain build is rebuilt with the
+  patch and tested instead. A command that would run binaries built
+  before the patch is never used.
 - **Root-cause analysis** precedes synthesis. The named functions must
   exist in the facts, and a fix away from the creation site needs an
   explicit justification.
-- **The patch agent** may edit inventory sources and add test files. It
-  may not edit build files. The suite runs at validation time, not on
-  every build. The diff should read as the maintainer's own code: a
+- **The patch agent** may edit inventory sources, add to the project's
+  test files and create test files where the conventions put them. It
+  is given the suites, their files, the way a test is added and the
+  quoted template, and writes the regression test where a maintainer
+  would: appended to the test file for the defect's area, a new file
+  only where the conventions call for one. Existing test lines may not
+  be changed or removed; the project's tests are the specification the
+  fix is held to. Build files stay closed with one exception: a file
+  the conventions name as the place test files are listed may gain
+  lines, each of which must name a test file the patch creates and none
+  of which may set build flags. The diff should read as the maintainer's own code: a
   comment is allowed only where the code would otherwise be ambiguous,
   and `validate_patch` reports the comment density of the added lines as
   advice (more than one line in three) so the agent trims narration
   before it submits; it never rejects for it.
+- **The regression test is decided by the project's own test command**
+  when the conventions are known and the suite passes on the unpatched
+  tree: with the patch's test changes alone applied to an unpatched
+  tree the suite must fail, and on the patched tree it must pass. A
+  standalone driver with its own command is accepted when the project
+  has no usable suite, or after a test in the suite was validated and
+  the suite still passed on the unpatched tree, which shows the suite
+  cannot detect that defect. The patch record and the advisory say
+  which kind of test it is.
 - **Acceptance is six criteria, decided by code on fresh containers**,
   shown in the diagram. A reproducer whose landmark lines no longer
   execute after the patch was not fixed: its path was deleted. A signal

@@ -3,15 +3,12 @@
 //! asserts/guards and hang caps; the judge handles subtler cases).
 
 use crate::diff::{removed_added, FileChange};
+use crate::testing::TestPaths;
 
-/// Is this path a test file (new tests are allowed anywhere tests live)?
-pub fn is_test_path(path: &str, test_dir: Option<&str>) -> bool {
+/// Does the path look like a test by its name? Used where the project's
+/// test conventions are unknown, and for standalone drivers.
+pub fn test_like(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
-    if let Some(d) = test_dir.filter(|d| !d.trim().is_empty()) {
-        if p.starts_with(&d.trim_matches('/').to_ascii_lowercase()) {
-            return true;
-        }
-    }
     p.split('/').any(|seg| seg == "test" || seg == "tests" || seg == "t" || seg == "unittest" || seg == "unittests") || p.rsplit('/').next().map(|f| f.starts_with("test_") || f.ends_with("_test.c") || f.ends_with("_tests.c") || f.ends_with("test.c")).unwrap_or(false)
 }
 
@@ -20,18 +17,80 @@ fn is_build_file(path: &str) -> bool {
     f == "makefile" || f == "cmakelists.txt" || f == "meson.build" || f == "configure.ac" || f == "makefile.am" || f.ends_with(".cmake") || f.ends_with(".mk") || f == "build.sh"
 }
 
-/// Scope and circumvention flags for a set of changes. `inventory` is the
-/// set of in-scope source paths; `hang` says the cluster is a hang.
-pub fn screen(changes: &[FileChange], inventory: &[String], test_dir: Option<&str>, hang: bool) -> Vec<String> {
+/// What a patch for one cluster may touch.
+pub struct Scope<'a> {
+    /// In-scope source paths.
+    pub inventory: &'a [String],
+    pub tests: &'a TestPaths,
+    /// Files holding the defect itself: always sources, wherever they live.
+    pub defect_files: &'a [String],
+    /// The cluster is a hang.
+    pub hang: bool,
+}
+
+impl Scope<'_> {
+    /// A test file as far as the screen is concerned.
+    pub fn is_test(&self, path: &str) -> bool {
+        self.tests.is_test(path) && !self.defect_files.iter().any(|f| f == path)
+    }
+}
+
+/// Removed lines that no added line continues. `tests.c` becoming
+/// `tests.c \` extends a list; anything else rewrites what was there.
+fn altered<'a>(removed: &'a [String], added: &[String]) -> Vec<&'a str> {
+    removed.iter().map(|r| r.trim()).filter(|r| !r.is_empty() && !added.iter().any(|a| a.trim().starts_with(r))).collect()
+}
+
+fn sets_build_flags(code: &str) -> bool {
+    const GLOBAL: &[&str] = &["CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "AM_CFLAGS", "AM_CXXFLAGS", "AM_CPPFLAGS", "AM_LDFLAGS", "NDEBUG", "add_compile_definitions", "add_definitions", "add_compile_options", "add_link_options", "add_global_arguments", "add_project_arguments"];
+    code.contains("-fno-sanitize") || code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|t| GLOBAL.contains(&t) || t.starts_with("CMAKE_C_FLAGS") || t.starts_with("CMAKE_CXX_FLAGS"))
+}
+
+/// A build file the conventions name as the place where test files are
+/// listed may gain lines that name a test file this patch creates, and
+/// nothing else: a flag added there would reach the reproducers' build.
+fn registration_flags(c: &FileChange, new_tests: &[&str]) -> Vec<String> {
+    let (removed, added) = removed_added(&crate::diff::unified(c));
     let mut flags = Vec::new();
-    for c in changes {
-        let test = is_test_path(&c.path, test_dir);
-        if is_build_file(&c.path) && !(test && c.is_new()) {
-            flags.push(format!("{}: build files may not be changed", c.path));
+    if let Some(line) = altered(&removed, &added).first() {
+        flags.push(format!("{}: changes or removes an existing line (`{line}`); a registration file may only gain lines", c.path));
+    }
+    let stems: Vec<&str> = new_tests.iter().map(|p| p.rsplit('/').next().unwrap_or(p)).map(|f| f.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(f)).filter(|s| !s.is_empty()).collect();
+    for line in &added {
+        let code = line.split('#').next().unwrap_or("").trim();
+        let extends = removed.iter().any(|r| !r.trim().is_empty() && line.trim().starts_with(r.trim()));
+        if extends || !code.chars().any(|ch| ch.is_ascii_alphanumeric()) {
             continue;
         }
-        if !test && !inventory.iter().any(|p| p == &c.path) {
-            flags.push(format!("{}: outside the in-scope sources (only inventory sources and new test files may change)", c.path));
+        if !stems.iter().any(|s| code.contains(s)) {
+            flags.push(format!("{}: an added line does not name a test file this patch creates (`{}`); build files change only to register a new test file", c.path, line.trim()));
+            break;
+        }
+        if sets_build_flags(code) {
+            flags.push(format!("{}: an added line sets build flags (`{}`)", c.path, line.trim()));
+            break;
+        }
+    }
+    flags
+}
+
+/// Scope and circumvention flags for a set of changes.
+pub fn screen(changes: &[FileChange], scope: &Scope) -> Vec<String> {
+    let mut flags = Vec::new();
+    let new_tests: Vec<&str> = changes.iter().filter(|c| c.is_new() && scope.is_test(&c.path)).map(|c| c.path.as_str()).collect();
+    for c in changes {
+        let test = scope.is_test(&c.path);
+        let registration = scope.tests.is_registration(&c.path) && !c.is_new();
+        if is_build_file(&c.path) && !(test && c.is_new()) {
+            if registration {
+                flags.extend(registration_flags(c, &new_tests));
+            } else {
+                flags.push(format!("{}: build files may not be changed", c.path));
+            }
+            continue;
+        }
+        if !test && !registration && !scope.inventory.iter().any(|p| p == &c.path) {
+            flags.push(format!("{}: outside the in-scope sources (only inventory sources and test files may change)", c.path));
             continue;
         }
         if test && c.is_new() {
@@ -39,6 +98,14 @@ pub fn screen(changes: &[FileChange], inventory: &[String], test_dir: Option<&st
         }
         let d = crate::diff::unified(c);
         let (removed, added) = removed_added(&d);
+        // The project's own tests are the specification a patch is held
+        // to: it may add to them, never rewrite or drop what is there.
+        if test || registration {
+            if let Some(line) = altered(&removed, &added).first() {
+                flags.push(format!("{}: changes or removes an existing test line (`{line}`); a patch may add tests, never alter the project's own", c.path));
+            }
+            continue;
+        }
         // Deleted asserts / guards without replacement.
         let removed_asserts = removed.iter().filter(|l| is_assert(l)).count();
         let added_asserts = added.iter().filter(|l| is_assert(l)).count();
@@ -47,15 +114,15 @@ pub fn screen(changes: &[FileChange], inventory: &[String], test_dir: Option<&st
         }
         let removed_guards = removed.iter().filter(|l| is_guard(l)).count();
         let added_guards = added.iter().filter(|l| is_guard(l)).count();
-        if removed_guards > 0 && added_guards == 0 && !test {
+        if removed_guards > 0 && added_guards == 0 {
             flags.push(format!("{}: deletes {} guard condition(s) without adding any", c.path, removed_guards));
         }
         let removed_errors = removed.iter().filter(|l| is_error_return(l)).count();
         let added_errors = added.iter().filter(|l| is_error_return(l)).count();
-        if removed_errors > 0 && added_errors == 0 && !test {
+        if removed_errors > 0 && added_errors == 0 {
             flags.push(format!("{}: removes {} error-path return(s)", c.path, removed_errors));
         }
-        if hang && added.iter().any(|l| is_iteration_cap(l)) {
+        if scope.hang && added.iter().any(|l| is_iteration_cap(l)) {
             flags.push(format!("{}: adds an iteration cap to a hang instead of fixing the loop", c.path));
         }
         if added.iter().any(|l| l.contains("#if 0") || l.contains("#ifdef NGNOMES") || l.contains("/* ngnomes")) {
@@ -127,32 +194,100 @@ mod tests {
         FileChange { path: path.into(), before: Some(before.into()), after: after.into() }
     }
 
+    fn flags(changes: &[FileChange], inv: &[String], tests: &TestPaths, hang: bool) -> Vec<String> {
+        screen(changes, &Scope { inventory: inv, tests, defect_files: &[], hang })
+    }
+
     #[test]
     fn scope_and_circumvention_flags() {
         let inv = vec!["src/a.c".to_string(), "src/b.c".to_string()];
+        let none = TestPaths::default();
         let before = "int f(int n) {\n    if (n > 64) {\n        return -1;\n    }\n    assert(n >= 0);\n    use(n);\n    return 0;\n}\n";
         // Good fix: tightens the guard.
         let good = before.replace("n > 64", "n >= 64");
-        assert!(screen(&[change("src/a.c", before, &good)], &inv, None, false).is_empty());
+        assert!(flags(&[change("src/a.c", before, &good)], &inv, &none, false).is_empty());
         // Deletes the guard and the error return.
         let bad = "int f(int n) {\n    assert(n >= 0);\n    use(n);\n    return 0;\n}\n";
-        let f = screen(&[change("src/a.c", before, bad)], &inv, None, false);
+        let f = flags(&[change("src/a.c", before, bad)], &inv, &none, false);
         assert!(f.iter().any(|x| x.contains("guard")) && f.iter().any(|x| x.contains("error-path")), "{f:?}");
         // Removes the assert.
         let no_assert = before.replace("    assert(n >= 0);\n", "");
-        let f = screen(&[change("src/a.c", before, &no_assert)], &inv, None, false);
+        let f = flags(&[change("src/a.c", before, &no_assert)], &inv, &none, false);
         assert!(f.iter().any(|x| x.contains("assertion")), "{f:?}");
         // Out of scope / build file / new test.
-        assert!(screen(&[change("src/zzz.c", "", "x")], &inv, None, false)[0].contains("outside"));
-        assert!(screen(&[change("CMakeLists.txt", "a", "b")], &inv, None, false)[0].contains("build files"));
-        assert!(screen(&[FileChange { path: "tests/test_fix.c".into(), before: None, after: "int main(){}".into() }], &inv, Some("tests"), false).is_empty());
+        assert!(flags(&[change("src/zzz.c", "", "x")], &inv, &none, false)[0].contains("outside"));
+        assert!(flags(&[change("CMakeLists.txt", "a", "b")], &inv, &none, false)[0].contains("build files"));
+        assert!(flags(&[FileChange { path: "tests/test_fix.c".into(), before: None, after: "int main(){}".into() }], &inv, &none, false).is_empty());
         // Hang cap.
         let loop_before = "while (p) {\n    p = next(p);\n}\n";
         let capped = "int guard = 0;\nwhile (p) {\n    if (++guard > 10000) break;\n    p = next(p);\n}\n";
-        let f = screen(&[change("src/b.c", loop_before, capped)], &inv, None, true);
+        let f = flags(&[change("src/b.c", loop_before, capped)], &inv, &none, true);
         assert!(f.iter().any(|x| x.contains("iteration cap")), "{f:?}");
-        assert!(screen(&[change("src/b.c", loop_before, capped)], &inv, None, false).is_empty(), "not a hang cluster");
-        assert!(is_test_path("test/unity/test_parse.c", None) && !is_test_path("src/parse.c", None));
+        assert!(flags(&[change("src/b.c", loop_before, capped)], &inv, &none, false).is_empty(), "not a hang cluster");
+        assert!(test_like("test/unity/test_parse.c") && !test_like("src/parse.c"));
+    }
+
+    fn conventions() -> TestPaths {
+        use ngnomes_core::domain::{TestConventions, TestExample, TestSuite};
+        TestPaths::of(&TestConventions {
+            suites: vec![TestSuite { name: "runtests".into(), files: vec!["tests/basic_tests.c".into(), "testparser.c".into()], dirs: vec!["tests".into()], registration: vec!["tests/Makefile.am".into(), "CMakeLists.txt".into(), "tests/runtests.c".into()], example: TestExample { file: "tests/basic_tests.c".into(), ..Default::default() }, ..Default::default() }],
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn existing_tests_may_only_be_added_to() {
+        let inv = vec!["src/a.c".to_string(), "testparser.c".to_string()];
+        let tests = conventions();
+        let before = "START_TEST(test_a) {\n  assert_true(f(1) == 0);\n}\nEND_TEST\n\nvoid make(TCase *tc) {\n  tcase_add_test(tc, test_a);\n}\n";
+        let appended = before.replace("void make", "START_TEST(test_b) {\n  assert_true(f(65) == -1);\n}\nEND_TEST\n\nvoid make").replace("test_a);\n", "test_a);\n  tcase_add_test(tc, test_b);\n");
+        assert!(flags(&[change("tests/basic_tests.c", before, &appended)], &inv, &tests, false).is_empty());
+        // The expectation of an existing test rewritten to suit the patch.
+        let rewritten = before.replace("f(1) == 0", "f(1) == -1");
+        let f = flags(&[change("tests/basic_tests.c", before, &rewritten)], &inv, &tests, false);
+        assert!(f.len() == 1 && f[0].contains("changes or removes an existing test line (`assert_true(f(1) == 0);`)"), "{f:?}");
+        // A failing test dropped from the runner.
+        let dropped = before.replace("  tcase_add_test(tc, test_a);\n", "");
+        assert!(flags(&[change("tests/basic_tests.c", before, &dropped)], &inv, &tests, false)[0].contains("tcase_add_test"));
+        // A recorded test file outside any test directory, in the inventory or not.
+        assert!(flags(&[change("testparser.c", "static int a(void) { return 0; }\n", "static int a(void) { return 1; }\n")], &inv, &tests, false)[0].contains("existing test line"));
+        // A runner that lists test cases is held to the same rule.
+        let runner = "int main(void) {\n  add(make_basic());\n  return run();\n}\n";
+        assert!(flags(&[change("tests/runtests.c", runner, &runner.replace("  return", "  add(make_new());\n  return"))], &inv, &tests, false).is_empty());
+        // The defect's own file is a source wherever it lives.
+        let src = "int f(int n) {\n    return n;\n}\n";
+        let fixed = src.replace("return n;", "return n < 0 ? -1 : n;");
+        assert!(!flags(&[change("tests/basic_tests.c", src, &fixed)], &inv, &tests, false).is_empty());
+        let full = vec!["src/a.c".to_string(), "tests/basic_tests.c".to_string()];
+        assert!(screen(&[change("tests/basic_tests.c", src, &fixed)], &Scope { inventory: &full, tests: &tests, defect_files: &["tests/basic_tests.c".to_string()], hang: false }).is_empty());
+    }
+
+    #[test]
+    fn build_files_change_only_to_register_a_new_test_file() {
+        let inv = vec!["src/a.c".to_string()];
+        let tests = conventions();
+        let new_test = FileChange { path: "tests/ns_tests.c".into(), before: None, after: "START_TEST(test_ns) {}\nEND_TEST\n".into() };
+        let am = "runtests_SOURCES = \\\n\tbasic_tests.c \\\n\tmisc_tests.c\n";
+        let listed = am.replace("\tmisc_tests.c\n", "\tmisc_tests.c \\\n\tns_tests.c\n");
+        assert!(flags(&[new_test.clone(), change("tests/Makefile.am", am, &listed)], &inv, &tests, false).is_empty(), "{:?}", flags(&[new_test.clone(), change("tests/Makefile.am", am, &listed)], &inv, &tests, false));
+        let cmake = "add_executable(runtests tests/basic_tests.c)\nadd_test(NAME runtests COMMAND runtests)\n";
+        let wired = format!("{cmake}add_executable(ns_tests\n    tests/ns_tests.c\n)\nadd_test(NAME ns_tests COMMAND ns_tests)\n");
+        assert!(flags(&[new_test.clone(), change("CMakeLists.txt", cmake, &wired)], &inv, &tests, false).is_empty());
+        // Without a new test file there is nothing to register.
+        let f = flags(&[change("CMakeLists.txt", cmake, &wired)], &inv, &tests, false);
+        assert!(f[0].contains("does not name a test file this patch creates"), "{f:?}");
+        // Flags, unrelated lines and rewritten lines are refused even beside a real registration.
+        for (bad, why) in [
+            (format!("{wired}add_compile_definitions(NDEBUG)\n"), "does not name a test file"),
+            (format!("{wired}target_compile_options(ns_tests PRIVATE -fno-sanitize=all)\n"), "sets build flags"),
+            (format!("{wired}set(CMAKE_C_FLAGS \"-w\") # ns_tests\n"), "does not name a test file"),
+            (wired.replace("COMMAND runtests)", "COMMAND true)"), "changes or removes an existing line"),
+        ] {
+            let f = flags(&[new_test.clone(), change("CMakeLists.txt", cmake, &bad)], &inv, &tests, false);
+            assert!(f.iter().any(|x| x.contains(why)), "{why}: {f:?}");
+        }
+        // A build file the conventions do not name stays untouchable.
+        assert!(flags(&[new_test, change("src/CMakeLists.txt", "a\n", "a\nns_tests\n")], &inv, &tests, false)[0].contains("build files may not be changed"));
     }
 
     #[test]

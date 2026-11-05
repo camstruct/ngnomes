@@ -23,7 +23,7 @@ use std::sync::Mutex;
 
 use ngnomes_core::domain::{
     now, AnalysisUnit, Artifact, BuildProfile, CallEdge, DefectCluster, DisclosureReport, FunctionRecord,
-    FunctionUnit, Patch, ProjectKey, ProjectSemantics, RelationshipEdge, Reproducer, ScanId, ScanRun,
+    FunctionUnit, Patch, ProjectKey, ProjectSemantics, RelationshipEdge, Reproducer, ScanId, ScanRun, TestConventions,
     SharedObject, SourceInventory, Subsystem, TypeRecord, VulnerabilityCandidate,
 };
 use ngnomes_core::error::{Error, Result};
@@ -46,6 +46,7 @@ impl FileStore {
         fs::create_dir_all(dir.join("cache").join("units"))?;
         fs::create_dir_all(dir.join("cache").join("function-units"))?;
         fs::create_dir_all(dir.join("cache").join("semantics"))?;
+        fs::create_dir_all(dir.join("cache").join("test-conventions"))?;
         let gi = dir.join(".gitignore");
         if !gi.exists() {
             fs::write(&gi, "# nGnomes data directory: never commit.\n*\n")?;
@@ -296,6 +297,18 @@ impl Store for FileStore {
     fn cache_semantics(&self, s: &ProjectSemantics) -> Result<()> {
         self.write_json(&self.cache_path("semantics", &s.tree_hash), s)
     }
+    fn put_test_conventions(&self, scan: ScanId, t: TestConventions) -> Result<()> {
+        self.write_json(&self.scan_dir(scan).join("test_conventions.json"), &t)
+    }
+    fn test_conventions(&self, scan: ScanId) -> Result<Option<TestConventions>> {
+        self.read_json(&self.scan_dir(scan).join("test_conventions.json"))
+    }
+    fn cached_test_conventions(&self, tree_hash: &str) -> Result<Option<TestConventions>> {
+        self.read_json(&self.cache_path("test-conventions", tree_hash))
+    }
+    fn cache_test_conventions(&self, t: &TestConventions) -> Result<()> {
+        self.write_json(&self.cache_path("test-conventions", &t.tree_hash), t)
+    }
     fn put_patch(&self, scan: ScanId, patch: Patch) -> Result<()> {
         self.append_line(scan, "patches.jsonl", &patch)
     }
@@ -470,6 +483,11 @@ mod tests {
         store.cache_semantics(&sem).unwrap();
         assert_eq!(store.semantics(s).unwrap().unwrap().style, vec!["4 spaces"]);
         assert!(store.cached_semantics("th1").unwrap().is_some() && store.cached_semantics("x").unwrap().is_none());
+        let tests = ngnomes_core::domain::TestConventions { tree_hash: "th1".into(), suites: vec![ngnomes_core::domain::TestSuite { name: "runtests".into(), ..Default::default() }], ..Default::default() };
+        store.put_test_conventions(s, tests.clone()).unwrap();
+        store.cache_test_conventions(&tests).unwrap();
+        assert_eq!(store.test_conventions(s).unwrap().unwrap().suites[0].name, "runtests");
+        assert!(store.cached_test_conventions("th1").unwrap().is_some() && store.cached_test_conventions("x").unwrap().is_none());
         let mut rep = DisclosureReport::new(Uuid::new_v4(), true);
         rep.impact = "m".into();
         store.put_report(s, rep).unwrap();

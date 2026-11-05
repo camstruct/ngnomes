@@ -238,6 +238,14 @@ tiers, including the two highest-priority findings (an unchecked NULL
 from `lookup` in `getAttributeId` and the `doProlog` scaffold index);
 `reportDefault` was refused on the main tier and reproduced on the
 strong one. These clusters keep the verifier's evidence in the index.
+
+**Where the regression tests went.** Eleven of the fourteen patch
+records added their test to one of expat's own `*_tests.c` files and ran
+the project's `runtests` for it; three wrote a standalone file compiled
+by their own `cc` command. Of the eleven accepted patches, eight have
+their test in the project's files. The conventions agent of that run
+had recorded `make check` for a tree built with CMake, so each patch
+agent derived its own command.
 The three unpatched clusters ran out of their 3 M per-cluster tokens
 after four or five edit rounds on the 300 KB source file.
 
@@ -324,3 +332,62 @@ defect's own, two made the reproduced path unreachable rather than
 fixing it, and one was rejected by the judge. Under a subscription the
 usage windows, not the token budgets, set the pace: about two hours of
 six-way work per five-hour window.
+
+**Where the regression tests went.** None of the 67 patch records put
+its test into libxml2's own suites. The conventions agent ended on a
+text reply after five tool calls, its empty record was cached and
+reused by the second pass, and every patch agent was told the project
+had no test framework: each wrote a standalone driver under a `tests/`
+directory the project does not have, compiled by its own command;
+`testparser.c` and the golden-file suites were never touched. The suite
+criterion of these patches ran `ctest` on the plain build directory,
+which validation does not rebuild, so the 49 accepted patches were
+checked against their reproducers and their own drivers but not against
+libxml2's test suite with the patch compiled in. Both causes are
+removed in the patch layer (see the Layer 5 choices in
+[Design rationale](design.md)); these patches have not been validated
+again under the new rules.
+
+## Layer 5 · Test conventions on libxml2 and libexpat
+
+The test-conventions agent and the suite measurement, run on the stored
+trees and images of the two scans above (`cargo run -p ngnomes-patch
+--example test_conventions`). No patch has been produced under the new
+rules yet; these are the inputs a patch agent would now receive.
+
+| Tree | Model calls | Prompt tokens (of which cache reads) | Completion | Suites recorded |
+|---|---|---|---|---|
+| libxml2 | 35 | 1.23 M (1.18 M) | 15 k | 8: `runtest` (golden files under `test/` and `result/`), `runsuite`, `testparser`, `testcatalog`, `testchar`, `testrecurse`, and the `scripts` and `catalogs` script suites |
+| libexpat | 12 | 134 k (123 k) | 3.8 k | 1: `runtests` (minicheck), six `*_tests.c` files, new files registered in `expat/CMakeLists.txt`, `expat/tests/Makefile.am` and `runtests.c` |
+
+For libxml2 the record tells a patch agent to append a `static int
+testXxx(void)` to `testparser.c` and register it with `err |=
+testXxx();` in `main`, inside the feature guards the neighbouring tests
+use, and quotes `testInvalidCharRecovery` as the template; for parser
+output it names the input and expected-output directories of `runtest`.
+For libexpat it gives the `START_TEST … END_TEST` shape, the
+`tcase_add_test` registration in each file's `make_*_test_case`, the
+`g_chunkSize` guard for tests that parse nothing, and the three files a
+new `<area>_tests.c` must be listed in.
+
+The first run on libxml2 ended without a record: after 23 steps of
+reading it submitted three times and was refused each time, twice for
+reasons that were the harness's. A list field meant for paths had no
+description and received prose, and a rule that an example be at least
+thirty characters refused a genuine two-line script test. Short
+examples are now accepted when they are the whole file, the field says
+what it wants, and a run that ends on a refused record keeps the suites
+the tree bears out.
+
+How the suite runs in each sanitizer image, measured without a model:
+
+| Tree | Variant | How the suite runs | On the unpatched tree |
+|---|---|---|---|
+| libxml2 | address+undefined | `ctest --test-dir .ngnomes/build-asan -j8`, the variant's own build | passes |
+| libxml2 | thread | plain build rebuilt with the patch, then `ctest --test-dir .ngnomes/build -j8` | passes |
+| libexpat | address+undefined | `ctest --test-dir .ngnomes/build-asan`, the variant's own build | passes |
+| libexpat | thread | `ctest --test-dir .ngnomes/build`, which the thread variant builds into | passes |
+
+Both variants of libxml2 took 3.6 minutes to measure and both of
+libexpat 7.9 minutes; expat's `runtests` repeats every test across
+chunk sizes and is slow under the sanitizers.

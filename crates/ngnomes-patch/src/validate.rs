@@ -3,16 +3,31 @@
 //! the path still executed, suite not regressed, PoC+ regression test
 //! fails-before / passes-after, circumvention screen. The judge runs
 //! afterwards in `agent` and can only reject.
+//!
+//! A regression test in the project's suite is decided by the project's
+//! own test command: the suite passes on the patched tree, and fails on
+//! the unpatched tree once the patch's test changes alone are applied.
 
-use ngnomes_core::domain::PatchValidation;
+use ngnomes_core::domain::{PatchValidation, RegressionKind};
 use ngnomes_core::error::Result;
 use ngnomes_orchestrator::LayerContext;
 use ngnomes_repro::tools::{write_command, Evidence};
 use ngnomes_sandbox::{ExecOptions, ResourceLimits, Sandbox, SandboxSpec};
 
 use crate::diff::FileChange;
-use crate::screen::{is_test_path, screen};
-use crate::tools::{build_variant, prepare, run_reproducers, run_tests, ClusterJob};
+use crate::screen::screen;
+use crate::tools::{build_variant, prepare, run_reproducers, ClusterJob};
+
+/// What decides the regression criterion of one validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Regression {
+    /// No test was offered.
+    None,
+    /// The project's suite, with the patch's test changes in it.
+    Suite,
+    /// A standalone driver's own build-and-run command.
+    Command(String),
+}
 
 fn limits(ctx: &LayerContext) -> ResourceLimits {
     let c = &ctx.config.patch;
@@ -51,13 +66,19 @@ async fn apply(sandbox: &dyn Sandbox, changes: &[FileChange], log: &mut String) 
     Ok(ok)
 }
 
-pub async fn validate(ctx: &LayerContext, job: &ClusterJob, changes: &[FileChange], regression: Option<&str>, require_regression: bool, evidence: &Evidence) -> Result<(PatchValidation, String, Vec<String>)> {
-    let mut v = PatchValidation { regression_test_required: require_regression, ..Default::default() };
+pub async fn validate(ctx: &LayerContext, job: &ClusterJob, changes: &[FileChange], regression: &Regression, evidence: &Evidence) -> Result<(PatchValidation, String, Vec<String>)> {
+    let kind = match regression {
+        Regression::None => None,
+        Regression::Suite => Some(RegressionKind::ProjectSuite),
+        Regression::Command(_) => Some(RegressionKind::Standalone),
+    };
+    let mut v = PatchValidation { regression_test_required: job.require_tests, regression_test_kind: kind, ..Default::default() };
     let mut log = String::new();
     let mut artifacts: Vec<String> = Vec::new();
-    v.circumvention_flags = screen(changes, &job.inventory_paths(), job.test_dir(), job.hang);
-    if require_regression && regression.is_none() {
-        log.push_str("a regression test command is required for this project (test framework known) and none was given\n");
+    let inventory = job.inventory_paths();
+    v.circumvention_flags = screen(changes, &job.scope(&inventory));
+    if job.require_tests && *regression == Regression::None {
+        log.push_str("a regression test is required for this project (its test conventions are known) and none was offered\n");
     }
 
     // ---- patched tree
@@ -92,14 +113,21 @@ pub async fn validate(ctx: &LayerContext, job: &ClusterJob, changes: &[FileChang
                 }
             }
         }
-        let (tests_ok, tlog) = run_tests(sb.as_ref(), job).await?;
-        v.tests_pass = tests_ok;
-        log.push_str(&ngnomes_agent::truncate(&tlog, 3000));
-        log.push('\n');
-        if let Some(cmd) = regression {
-            let out = sb.exec(cmd, &ExecOptions::timeout(job.test_timeout_secs).with_env(job.settings.env.clone())).await?;
-            v.regression_test_passes_after = Some(out.success());
-            log.push_str(&format!("regression test on the patched tree: {}\n{}\n", if out.success() { "passes" } else { "FAILS" }, ngnomes_agent::truncate(&out.describe(), 3000)));
+        let suite = crate::suite::run(sb.as_ref(), &job.suite, job.test_timeout_secs).await?;
+        v.tests_pass = suite.ok;
+        log.push_str(&format!("project suite on the patched tree ({}): {}\n", job.suite.mode, ngnomes_agent::truncate(&suite.log, 3000)));
+        match regression {
+            Regression::Suite => {
+                // The one suite run serves both criteria.
+                v.regression_test_passes_after = Some(suite.passed);
+                log.push_str(&format!("regression test (in the project's suite) on the patched tree: {}\n", if suite.passed { "passes" } else { "FAILS" }));
+            }
+            Regression::Command(cmd) => {
+                let out = sb.exec(cmd, &ExecOptions::timeout(job.test_timeout_secs).with_env(job.settings.env.clone())).await?;
+                v.regression_test_passes_after = Some(out.success());
+                log.push_str(&format!("regression test on the patched tree: {}\n{}\n", if out.success() { "passes" } else { "FAILS" }, ngnomes_agent::truncate(&out.describe(), 3000)));
+            }
+            Regression::None => {}
         }
         Ok(())
     }
@@ -107,22 +135,32 @@ pub async fn validate(ctx: &LayerContext, job: &ClusterJob, changes: &[FileChang
     let _ = sb.destroy().await;
     result?;
 
-    // ---- unpatched tree + the test files only: the regression test must fail.
-    if let Some(cmd) = regression {
-        let test_only: Vec<FileChange> = changes.iter().filter(|c| is_test_path(&c.path, job.test_dir())).cloned().collect();
+    // ---- unpatched tree + the test changes only: the regression test must fail.
+    if *regression != Regression::None {
+        let test_only = job.test_changes(changes);
         let sb = fresh(ctx, job, "baseline").await?;
         let result: Result<()> = async {
             apply(sb.as_ref(), &test_only, &mut log).await?;
-            let (built, _) = build_variant(sb.as_ref(), job).await?;
+            let (built, blog) = build_variant(sb.as_ref(), job).await?;
             if !built {
-                log.push_str("unpatched tree with the test files did not build\n");
+                log.push_str(&format!("unpatched tree with the test changes did not build (a test must compile against the unpatched sources):\n{}\n", ngnomes_agent::truncate(&blog, 2000)));
                 v.regression_test_fails_before = Some(false);
                 return Ok(());
             }
             prepare(sb.as_ref(), job).await?;
-            let out = sb.exec(cmd, &ExecOptions::timeout(job.test_timeout_secs).with_env(job.settings.env.clone())).await?;
-            v.regression_test_fails_before = Some(!out.success());
-            log.push_str(&format!("regression test on the UNPATCHED tree: {}\n{}\n", if out.success() { "passes (it does not detect the defect)" } else { "fails as required" }, ngnomes_agent::truncate(&out.describe(), 2000)));
+            let (failed, output) = match regression {
+                Regression::Suite => {
+                    let run = crate::suite::run(sb.as_ref(), &job.suite, job.test_timeout_secs).await?;
+                    (!run.passed, run.log)
+                }
+                Regression::Command(cmd) => {
+                    let out = sb.exec(cmd, &ExecOptions::timeout(job.test_timeout_secs).with_env(job.settings.env.clone())).await?;
+                    (!out.success(), out.describe())
+                }
+                Regression::None => return Ok(()),
+            };
+            v.regression_test_fails_before = Some(failed);
+            log.push_str(&format!("regression test on the UNPATCHED tree: {}\n{}\n", if failed { "fails as required" } else { "passes (it does not detect the defect)" }, ngnomes_agent::truncate(&output, 2000)));
             Ok(())
         }
         .await;

@@ -295,14 +295,56 @@ site, never check-circumvention, informed by mined project semantics.
   asynchronously beside Layer 2. The orchestrator is sequential and
   nothing earlier consumes them. Git history is used when the clone is
   not shallow; docs, tests and style files otherwise.
-- **The regression test is required when a test framework was
-  identified**, best-effort otherwise, with the status visible in the
-  record.
+- **The regression test is required when the project's test
+  conventions are known**, best-effort otherwise, with the status
+  visible in the record.
+- **Test conventions are their own study, checked against the tree.**
+  One agent used to cover style, error handling, contracts, fix history
+  and tests in twenty steps, and returned one framework, one directory
+  and a run command nobody had executed. On libxml2 it ended on a text
+  reply, the empty result was cached, and all 67 regression tests of
+  that scan were standalone drivers in a directory the project does not
+  have; its own `testparser.c` was never touched. On libexpat it
+  recorded `make check` for a tree built with CMake and noted that it
+  had not read the CMake wiring; 11 of 14 tests still landed in the
+  project's files, each with a different hand-written command. A
+  dedicated agent now records every suite with the files to append to,
+  the registration steps and a quoted existing test, and code refuses a
+  record that names a path the tree lacks or a test the file does not
+  contain. A maintainer can merge a test written in their suite; a
+  standalone driver is only evidence.
+- **The project's test command decides the regression test, not a
+  command the agent writes.** A free-form command lets a one-line `cc`
+  invocation satisfy the criterion wherever the test lives. With a
+  suite that passes on the unpatched tree, a failure after adding the
+  test is that test's, so fails-before and passes-after are read from
+  the suite itself. The standalone fallback opens only after a test in
+  the suite was validated and did not fail on the unpatched tree: some
+  defects (a race the suite's build cannot show, an injected allocation
+  failure) are beyond a suite, and a correct fix should not be lost for
+  it, but the fallback cannot be taken without trying.
+- **The suite runs against the build the patch was compiled into.**
+  Validation rebuilt the sanitizer variant and then ran Layer 1's test
+  command, which names the plain build directory: on out-of-tree builds
+  the suite criterion was checking binaries built before the patch. The
+  command is retargeted to the variant's directory and its baseline
+  measured per variant; the suite then runs under the sanitizers, so a
+  memory error in a regression test fails it without an assertion.
+- **A patch may add tests, never alter the project's own.** With tests
+  written into existing files, an agent whose fix breaks a neighbouring
+  test could rewrite or delete that test and pass the suite. The screen
+  refuses any changed or removed line in an existing test file. A fix
+  that legitimately changes documented output is refused with it, on
+  purpose: that decision belongs to the maintainer.
+- **Build files open only to register a new test file.** A new test
+  file is useless unless the build lists it, but a build file is also
+  where a flag such as `NDEBUG` would silence a reproducer. Additions
+  are allowed in the files the conventions name, each added line must
+  name a test file the patch creates, and lines that set build flags
+  are refused.
 - **Unreproduced clusters are skipped.** A patch without a reproducer has
   no oracle.
-- **Edits are limited to inventory sources plus new test files.** No
-  build-file changes, so the test's own build command is the agent's
-  responsibility.
+- **Edits are limited to inventory sources and test files.**
 - **Nothing is applied to the checkout.** The diff is in the report; the
   operator applies it.
 
