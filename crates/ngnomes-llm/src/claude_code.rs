@@ -200,7 +200,7 @@ pub fn tools_preamble(tools: &[ToolSpec]) -> String {
     if tools.is_empty() {
         return String::new();
     }
-    let mut s = String::from("\n\n# Tools\n\nYou work by calling tools, one per turn. Each turn respond with action=\"call\" plus `tool` and `arguments` (matching the tool's parameter schema), or action=\"answer\" with your final `answer`. Tool results arrive in the next user message.\n");
+    let mut s = String::from("\n\n# Tools\n\nYou work by calling tools, one per turn. Each turn respond with action=\"call\" plus `tool` and `arguments` (matching the tool's parameter schema), or action=\"answer\" with your final `answer`. Tool results arrive in the next user message.\n\nThe tools below exist only through that structured reply: they are not functions you can invoke directly, and a direct invocation fails with \"No such tool available\". That failure says nothing about the tools; reply with action=\"call\" instead of answering without them.\n");
     for t in tools {
         s.push_str(&format!("\n## {}\n{}\nParameters (JSON schema): {}\n", t.name, t.description, t.parameters));
     }
@@ -455,6 +455,7 @@ mod tests {
         assert!(turn_schema(&[])["properties"].get("tool").is_none());
         let p = tools_preamble(&[spec()]);
         assert!(p.contains("## read_file") && p.contains("action=\"call\""));
+        assert!(p.contains("not functions you can invoke directly"), "the model must not try native tool calls: {p}");
         assert!(tools_preamble(&[]).is_empty());
     }
 
