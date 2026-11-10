@@ -297,6 +297,7 @@ callee_depth = 3
 max_subsystems = 12
 max_objects_narrated = 20
 skip_prefixes = []              # not briefed, annotated or hunted; e.g. ["third_party/", "tests/"]
+skip_excluded = true            # leave out definitions the build's configuration removes (needs the clang pass)
 clang = true                    # run clang in the build image (if installed there) to complete the call graph
 clang_timeout_secs = 600
 

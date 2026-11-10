@@ -82,11 +82,20 @@ on this and the ones that failed here found nothing.
   rely on it in every snapshot.
 - **The test baseline is recorded, not required to be green.** Layer 5
   compares against it.
+- **A test command is evidence only if it ran tests.** The agent tends to
+  write the test command from memory, and a wrong one can exit 0 having
+  run nothing (`ctest` on a tree whose suite is driven by its own
+  runner). Every later comparison against that baseline would pass
+  trivially, so validation runs the command and refuses an empty suite
+  while the agent can still correct it.
 
 **Lessons from running it.** Well-documented CMake projects need three or
 four agent steps; the exploration budget is rarely the constraint. The
 test baseline needs its own timeout, because suites outlast builds and
-Layer 5 pays that cost per patch. Compile-database coverage below 100% is
+Layer 5 pays that cost per patch. On curl the first proposal named bare
+`ctest`, which found no tests and exited 0; refused, the agent found the
+project's `test-ci` target and then the `testdeps` target it needs, and
+the baseline became 1,776 passing tests. Compile-database coverage below 100% is
 normal (contrib, examples and platform-specific sources are inventoried
 but never compiled) and is the right signal for Layer 2 to prioritise
 compiled units.
@@ -117,6 +126,22 @@ per call because models skip functions when handed many.
   the cost measured on a thousand-file tree say most of it would be
   wasted. Entry-reachable functions and subsystem cores are annotated;
   `context.annotate = "all"` widens it.
+- **What the build leaves out is not hunted.** The compile database
+  says which files are compiled, not which definitions: every TLS, SSH
+  and QUIC backend of curl is a compiled file whose body the
+  preprocessor empties unless that backend was selected. A finding there
+  cannot be reproduced, and a patch cannot be validated, against the
+  build the scan has. clang's AST of each unit is the evidence for what
+  exists, so definitions absent from it are excluded from units and
+  hunting; covering them takes a scan of another build configuration.
+  On curl with OpenSSL and libssh2 this removed 1,005 of 4,337 in-scope
+  definitions, among them the `#else` stub of every disabled feature.
+- **Function ids are derived, not minted.** A random id per run meant a
+  re-run of the layer on the same scan left the earlier generation in
+  the store beside the new one, and nothing tied a candidate's function
+  to its new record. An id computed from file, name and starting line
+  is stable across runs of the same tree, and the layer replaces its
+  own output when it runs again.
 - **Subsystems come from one strong-tier call.** They serve two purposes:
   FuzzingBrain's directions for scheduling Layer 3, and the operator's
   "pick a subsystem" scan selection.

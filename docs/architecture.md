@@ -178,7 +178,9 @@ sequenceDiagram
   is it treated as a provider failure.
 - **Resume.** `--resume <scan-id>` continues a scan from its data
   directory: layers that succeeded are skipped. `--only <layer>` re-runs
-  specific layers on the stored inputs. Layers checkpoint inside
+  specific layers on the stored inputs. A context layer that runs again
+  replaces the facts and context it stored before, with the same
+  function ids, so later layers' records still resolve. Layers checkpoint inside
   themselves as well: briefings and units are cached by content hash,
   discovery stores each function's points as it finishes and its
   verdicts every few verifications and hunts or verifies only what is
@@ -300,7 +302,8 @@ flowchart TD
   steps and then checks what was produced: object files newer than a
   marker, executables, debug info in a sampled object, and the compile
   database's coverage of in-scope sources. A fresh environment that
-  compiled nothing does not validate.
+  compiled nothing does not validate, unless an earlier attempt of the
+  same run already compiled the tree.
 - **Large scans validate a subset build.** Above
   `build.subset_threshold_files` the agent must prove a `build_subset`
   template on a small target, inside the operator's paths when the scan
@@ -310,10 +313,17 @@ flowchart TD
 - **clang goes into the image.** When the clang facts pass is enabled,
   the layer installs `clang` into the validated container before the
   snapshot, so Layer 2 can run it with the network off.
-- **The test baseline is recorded.** After submission the test command
-  runs once on the unpatched tree. A red suite is recorded, not fatal;
-  Layer 5 compares against the baseline rather than assuming green. A
-  runner that finds no tests records no baseline at all.
+- **The test command is run before it is accepted.** After a full build
+  validates, `validate_build` runs the proposed test command once on the
+  unpatched tree. A runner that reports an empty suite, whatever it
+  exits with, fails the validation, so the agent looks up how the
+  maintainers run the tests; a suite that runs and fails validates, with
+  its output shown in case the command is at fault.
+- **The test baseline is recorded.** That run is the baseline; profiles
+  that did not go through it (subset builds, the model-free fallback)
+  run the command once after submission. A red suite is recorded, not
+  fatal; Layer 5 compares against the baseline rather than assuming
+  green. A runner that finds no tests records no baseline at all.
 - **The environment is cached, not only the steps.** The validated
   container becomes an image tagged by project key. The key covers the
   build files, generated configs and the environment fingerprint, so a
@@ -352,7 +362,15 @@ flowchart LR
    hidden behind macros and conditional compilation are merged in. A
    function stamped out under a name macro (`PREFIX(scanLt)`, included
    once per encoding) is one record, matched to each of clang's expanded
-   names by its starting line. Functions whose address is taken, directly
+   names by its starting line. A definition that clang did not find in
+   a unit it parsed cleanly is marked *excluded*: the text is there but
+   the build's configuration removes it (the other arm of an `#ifdef`, a
+   TLS backend that was not selected, another platform's code). Only a
+   complete clang pass makes that call, and only for files compiled as
+   units, never for headers or sources included into others. A function
+   id is derived from the file, name and starting line, so the facts
+   pass yields the same ids each time it runs on a tree. Functions whose
+   address is taken, directly
    or through a file-scope table of pointers, get *indirect* call edges
    from whoever references them or the table, so dispatch through
    function pointers keeps them reachable.
@@ -370,8 +388,11 @@ flowchart LR
    annotated; `context.annotate = "all"` widens it. Files under
    `context.skip_prefixes` (tests, examples, bindings) are neither
    briefed, annotated nor hunted in any scan, though the facts and the
-   graph still cover them so reachability through them is kept. Cached
-   by body hash, so a new version re-annotates only what changed.
+   graph still cover them so reachability through them is kept. Excluded
+   definitions are left out as well (`context.skip_excluded`, on by
+   default): nothing found in them could be reproduced or patched
+   against this build. Cached by body hash, so a new version
+   re-annotates only what changed.
 5. **Object lifespans.** A first-class record per struct type with every
    touching function from the facts, plus a strong-tier narrative for the
    most-touched objects: ownership, invariants, off-path mutators,

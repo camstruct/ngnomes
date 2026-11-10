@@ -69,15 +69,17 @@ If a request would cross these lines, stop and raise it rather than implementing
   + generated configs + env fingerprint), `evidence` (artifact checks by code),
   `detect` (heuristics = prompt hint + model-free fallback), `proposal`
   (structured profile the model submits), `tools` (list_dir/read_file/grep
-  confined to root; run/validate_build in the sandbox; submit_build requires a
-  prior identical VALIDATED), `agent::BuildAgent` (subset builds only above
+  confined to root; run/validate_build in the sandbox, validate_build runs
+  the test command after a full build and refuses one that runs no tests;
+  submit_build requires a prior identical VALIDATED), `agent::BuildAgent` (subset builds only above
   the size threshold; small targeted projects build in full so the tests
   exist), `layer::BuildLayer` (cache → sandbox → agent → clang installed by
-  code when `context.clang` → test baseline, none if the runner found no
-  tests → snapshot → store).
+  code when `context.clang` → test baseline, taken from validation's run,
+  none if the runner found no tests → snapshot → store).
 - `crates/ngnomes-analysis` — Layer 2 facts, no model: `clang` (AST-dump
   parser, compile-database → syntax-only commands, merge into tree-sitter
-  facts; `extract_raw` → merge → `finalize`), `parse` (tree-sitter C/C++),
+  facts; `extract_raw` → merge → `mark_excluded` → `finalize`; a definition
+  absent from a cleanly parsed unit is `excluded`, i.e. not in this build), `parse` (tree-sitter C/C++),
   `extract` (functions, types, calls, touches; sees through name macros like
   expat's `PREFIX(scanLt)`; records references outside call position and
   file-scope pointer tables), `fallback` (macro-tolerant scanner for K&R
@@ -201,6 +203,10 @@ If a request would cross these lines, stop and raise it rather than implementing
   as a discrepancy, never merged. Header declarations travel on
   `Facts::declarations` (never a thread-local: extraction may run on another
   thread than entry marking).
+- Function ids come from `ngnomes_analysis::function_id` (file, name,
+  starting line), never `Uuid::new_v4`; the context layer starts with
+  `Store::clear_context`, so a re-run replaces its output and later
+  layers' references still resolve.
 - Add unit tests alongside new modules; `cargo test` must stay green.
 - License: BSD-3-Clause (maintainer's decision over the spec's GPLv3); keep
   `license` fields in sync.
