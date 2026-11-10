@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ngnomes_core::config::{PipelineConfig, SandboxBackend, SandboxConfig};
-use ngnomes_core::domain::{BuildProfile, ProjectKey, TestBaseline};
+use ngnomes_core::domain::{BuildProfile, ProjectKey};
 use ngnomes_core::error::{Error, Result};
 use ngnomes_orchestrator::{Layer, LayerContext, LayerReport};
 use ngnomes_sandbox::{ExecOptions, Sandbox, SandboxSpec};
@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use crate::agent::BuildAgent;
 use crate::key::project_key;
+use crate::tools::{run_tests, TestRun};
 
 pub const NAME: &str = "build";
 /// Shared-lab category where the validated profile is published for peers.
@@ -52,36 +53,11 @@ fn previous_profile(ctx: &LayerContext, key: &ProjectKey) -> Result<Option<Build
 }
 
 /// Run the profile's test command once on the unpatched tree.
-async fn test_baseline(sandbox: &dyn Sandbox, profile: &BuildProfile, timeout_secs: u64) -> Result<Option<TestBaseline>> {
+async fn test_baseline(sandbox: &dyn Sandbox, profile: &BuildProfile, timeout_secs: u64) -> Result<Option<TestRun>> {
     if profile.test.is_empty() {
         return Ok(None);
     }
-    let opts = ExecOptions::timeout(timeout_secs).with_env(profile.plain.env.clone());
-    let mut tail = String::new();
-    let mut duration_ms = 0;
-    let mut failing = None;
-    for cmd in &profile.test {
-        let out = sandbox.exec(cmd, &opts).await?;
-        duration_ms += out.duration_ms;
-        tail.push_str(&out.describe());
-        if !out.success() {
-            failing = Some(out.exit_code.unwrap_or(-1));
-            break;
-        }
-    }
-    if failing.is_some() && found_no_tests(&tail) {
-        // The runner ran but had nothing to run (ctest exit 8 after a build
-        // that left the tests out): no baseline, rather than a red one that
-        // a patched tree would trivially match.
-        return Ok(None);
-    }
-    let tail = ngnomes_agent::truncate(&tail, 8_000);
-    Ok(Some(TestBaseline { commands: profile.test.clone(), passed: failing.is_none(), failing_exit_code: failing, output_tail: tail, duration_ms }))
-}
-
-/// The test runner reported an empty suite.
-fn found_no_tests(output: &str) -> bool {
-    output.contains("No tests were found") || output.contains("no tests to run") || output.contains("No tests found")
+    run_tests(sandbox, &profile.test, &profile.plain.env, timeout_secs).await.map(Some)
 }
 
 /// Install clang into the build container when Layer 2's clang pass is
@@ -226,9 +202,14 @@ impl Layer for BuildLayer {
 
         // ---- test baseline (informational: a red suite before any patch is
         // something Layer 5 must know, not a reason to fail the build)
-        match test_baseline(sandbox.as_ref(), &result.profile, ctx.config.build.test_timeout_secs).await {
-            Ok(Some(b)) => result.profile.test_baseline = Some(b),
-            Ok(None) if !result.profile.test.is_empty() => {
+        // Validation already ran the suite of a full build in this container.
+        let tests = match result.tests.take() {
+            Some(run) => Ok(Some(run)),
+            None => test_baseline(sandbox.as_ref(), &result.profile, ctx.config.build.test_timeout_secs).await,
+        };
+        match tests {
+            Ok(Some(TestRun::Ran(b))) => result.profile.test_baseline = Some(b),
+            Ok(Some(TestRun::Empty(_))) => {
                 result.profile.notes.push_str("\nthe test command found no tests to run (the validated build left the suite out); no baseline recorded");
             }
             Ok(None) => {}
@@ -359,21 +340,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_suite_records_no_baseline() {
+    async fn an_empty_suite_is_refused_until_the_test_command_is_corrected() {
         let root = fixture();
         let store = Arc::new(MemoryStore::new());
         let sb = Arc::new(ScriptedSandbox::new());
         sb.with_file(".ngnomes/build/compile_commands.json", br#"[{"directory":"/work","file":"src/a.c"}]"#.to_vec());
-        sb.on("make check", 8, "No tests were found!!!");
+        // ctest exits 0 on an empty suite: the output decides.
+        sb.on("ctest", 0, "No tests were found!!!");
+        let wrong = json!({"build_system":"make","configure":[],"build":["make -j4"],"test":["ctest"],"compile_commands":".ngnomes/build/compile_commands.json"});
+        let right = json!({"build_system":"make","configure":[],"build":["make -j4"],"test":["make check"],"compile_commands":".ngnomes/build/compile_commands.json"});
+        let llm = MockProvider::new();
+        llm.push_tool_call("validate_build", wrong.clone()).push_tool_call("submit_build", wrong).push_tool_call("validate_build", right.clone()).push_tool_call("submit_build", right);
+        let llm = Arc::new(llm);
         let provider = Arc::new(ScriptedProvider::new(sb.clone()));
-        let c = ctx(&root, store.clone(), provider, submitting_llm());
+        let c = ctx(&root, store.clone(), provider, llm.clone());
         with_inventory(&store, &c);
         let r = BuildLayer::new().run(&c).await.unwrap();
-        assert!(r.summary.contains(", tests: none found"), "{}", r.summary);
+        assert!(r.summary.contains(", tests: pass"), "{}", r.summary);
+        let requests = llm.requests();
+        let refused = requests.iter().flat_map(|r| r.messages.iter()).any(|m| m.content.contains("ran no tests"));
+        assert!(refused, "the agent is told its test command ran nothing");
         let profile = store.build_profiles().unwrap().pop().unwrap();
-        assert!(profile.test_baseline.is_none());
-        assert!(profile.notes.contains("found no tests to run"), "{}", profile.notes);
+        assert_eq!(profile.test, vec!["make check".to_string()]);
+        assert!(profile.test_baseline.unwrap().passed);
+        assert_eq!(sb.commands().iter().filter(|c| c.as_str() == "make check").count(), 1, "validation's run is the baseline");
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn an_empty_suite_records_no_baseline_whatever_the_exit_code() {
+        for code in [0, 8] {
+            let sb = ScriptedSandbox::new();
+            sb.on("ctest", code, "No tests were found!!!");
+            let test = vec!["make testdeps".to_string(), "ctest".to_string()];
+            let run = run_tests(&sb, &test, &Default::default(), 60).await.unwrap();
+            assert!(matches!(run, TestRun::Empty(_)), "exit {code}: {run:?}");
+        }
     }
 
     fn with_inventory(store: &MemoryStore, c: &LayerContext) {

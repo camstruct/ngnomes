@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use ngnomes_agent::{Tool, ToolResult};
 use ngnomes_core::config::BuildConfig;
-use ngnomes_core::domain::{BuildEvidence, SourceInventory};
+use ngnomes_core::domain::{BuildEvidence, SourceInventory, TestBaseline};
 use ngnomes_core::error::Result;
 use ngnomes_llm::ToolSpec;
 use ngnomes_sandbox::{CommandOutput, ExecOptions, Sandbox};
@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 
 use crate::evidence;
 use crate::proposal::Proposal;
+use std::collections::BTreeMap;
 
 pub use ngnomes_agent::fs_tools::{confine, Grep, ListDir, ReadFile};
 
@@ -65,6 +66,52 @@ pub struct ValidationState {
     /// Output of the last validation run, for the layer's error report.
     pub last_outputs: Vec<CommandOutput>,
     pub last_error: Option<String>,
+    /// What the test command of `validated` did on the unpatched tree, when
+    /// validation ran it (full builds that declare one).
+    pub tests: Option<TestRun>,
+    /// An earlier attempt of this run compiled the tree: a later attempt that
+    /// finds everything up to date is not a no-op build.
+    pub compiled: bool,
+}
+
+/// One run of a profile's test command on the unpatched tree.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TestRun {
+    /// The runner had nothing to run, whatever it exited with: no baseline,
+    /// rather than one a patched tree would trivially match.
+    Empty(String),
+    Ran(TestBaseline),
+}
+
+/// The test runner reported an empty suite.
+fn found_no_tests(output: &str) -> bool {
+    ["No tests were found", "no tests to run", "No tests found", "No tests defined", "no tests ran", "collected 0 items"].iter().any(|m| output.contains(m))
+}
+
+/// Run a test command sequence once, stopping at the first failure.
+pub async fn run_tests(sandbox: &dyn Sandbox, commands: &[String], env: &BTreeMap<String, String>, timeout_secs: u64) -> Result<TestRun> {
+    let opts = ExecOptions::timeout(timeout_secs).with_env(env.clone());
+    let mut tail = String::new();
+    let mut duration_ms = 0;
+    let mut failing = None;
+    let mut last = String::new();
+    for cmd in commands {
+        let out = sandbox.exec(cmd, &opts).await?;
+        duration_ms += out.duration_ms;
+        last = out.describe();
+        tail.push_str(&last);
+        if !out.success() {
+            failing = Some(out.exit_code.unwrap_or(-1));
+            break;
+        }
+    }
+    // ctest exits 0 on an empty suite unless told otherwise, and 8 with
+    // --no-tests=error: the runner's own words decide, not the exit code.
+    if found_no_tests(&last) {
+        return Ok(TestRun::Empty(ngnomes_agent::truncate(&last, 2_000)));
+    }
+    let tail = ngnomes_agent::truncate(&tail, 8_000);
+    Ok(TestRun::Ran(TestBaseline { commands: commands.to_vec(), passed: failing.is_none(), failing_exit_code: failing, output_tail: tail, duration_ms }))
 }
 
 pub type SharedState = Arc<Mutex<ValidationState>>;
@@ -102,7 +149,7 @@ impl Tool for ValidateBuild {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "validate_build".into(),
-            description: "Execute a build proposal in the sandbox (setup, configure, then the full build or — when validate_target is set — the subset build), then check what it produced: object files, binaries, debug info, and the compile database if declared. A build that compiles nothing, or declares a compile_commands path that does not exist, does not validate. A proposal must validate before it can be submitted.".into(),
+            description: "Execute a build proposal in the sandbox (setup, configure, then the full build or — when validate_target is set — the subset build), then check what it produced: object files, binaries, debug info, and the compile database if declared. After a full build the `test` commands run once on the unpatched tree. A build that compiles nothing, declares a compile_commands path that does not exist, or names a test command that runs no tests, does not validate; a suite that runs and fails does, with its output shown. A proposal must validate before it can be submitted.".into(),
             parameters: proposal_schema(),
         }
     }
@@ -167,7 +214,11 @@ impl Tool for ValidateBuild {
             }
         }
         let nothing_built = ev.objects_built == 0 && ev.binaries.is_empty();
-        if nothing_built && self.sandbox.fresh() {
+        let fresh = self.sandbox.fresh() && !self.state.lock().unwrap().compiled;
+        if !nothing_built {
+            self.state.lock().unwrap().compiled = true;
+        }
+        if nothing_built && fresh {
             problems.push("the build produced no object files or executables in a fresh environment: nothing was compiled (wrong target, no-op rule, or the subset target matched nothing)".into());
         }
         report.push_str(&format!(
@@ -180,8 +231,29 @@ impl Tool for ValidateBuild {
                 _ => "not declared / not found".to_string(),
             }
         ));
-        if nothing_built && !self.sandbox.fresh() {
-            report.push_str("warning: no new object files or executables (already built or no-op build); accepted because this environment is not a fresh copy\n");
+        if nothing_built && !fresh {
+            report.push_str("warning: no new object files or executables (already built or no-op build); accepted because this environment is not a fresh copy or an earlier attempt compiled the tree\n");
+        }
+
+        // The suite later layers judge patches against: run it now, while the
+        // agent can still correct a command that runs nothing. Subset builds
+        // leave the tests out, so only a full build is asked to show them.
+        let mut tests = None;
+        if problems.is_empty() && proposal.validate_target.is_none() && !proposal.test.is_empty() {
+            let run = run_tests(self.sandbox.as_ref(), &proposal.test, &proposal.env, self.cfg.test_timeout_secs).await?;
+            match &run {
+                TestRun::Empty(tail) => {
+                    problems.push("the `test` commands ran no tests: the runner reported an empty suite. Find how the maintainers run the suite (CI workflows, the tests directory, its README and build files) and whether tests need a configure option or a build target first; set `test` to [] only if the project has no suite".into());
+                    report.push_str(&format!("\n--- test command ---\n{tail}\n"));
+                }
+                TestRun::Ran(b) if b.passed => report.push_str(&format!("\n--- test command ---\npassed in {} ms\n{}\n", b.duration_ms, ngnomes_agent::truncate(&b.output_tail, 1_500))),
+                TestRun::Ran(b) => report.push_str(&format!(
+                    "\n--- test command ---\nFAILED (exit {}) on the unpatched tree. If the command itself is wrong (missing runner, target or dependency), fix it and validate again; if the suite really is red here, submit as is.\n{}\n",
+                    b.failing_exit_code.unwrap_or(-1),
+                    ngnomes_agent::truncate(&b.output_tail, 3_000)
+                )),
+            }
+            tests = Some(run);
         }
 
         let mut st = self.state.lock().unwrap();
@@ -189,6 +261,7 @@ impl Tool for ValidateBuild {
         if problems.is_empty() {
             st.validated = Some(proposal);
             st.evidence = ev;
+            st.tests = tests;
             st.last_error = None;
             Ok(ToolResult::text(format!(
                 "VALIDATED ({attempts} of {max} attempts used). All {} step(s) succeeded and the build produced artifacts. You may now call submit_build with exactly this proposal.\n\n{report}",
@@ -354,6 +427,21 @@ mod tests {
         let r = validate.call(p).await.unwrap();
         assert!(r.content.starts_with("VALIDATED"), "{}", r.content);
         assert!(r.content.contains("1 entries, covers 100%"), "{}", r.content);
+    }
+
+    #[tokio::test]
+    async fn an_up_to_date_rebuild_after_a_compiled_attempt_is_not_a_no_op() {
+        let mut sb = ScriptedSandbox::new();
+        sb.fresh = true;
+        let sb = Arc::new(sb);
+        let state: SharedState = Arc::default();
+        let validate = ValidateBuild { sandbox: sb.clone(), cfg: BuildConfig::default(), state: state.clone(), inventory: Arc::default() };
+        let p = json!({"build_system":"make","configure":[],"build":["make"]});
+        let r = validate.call(p.clone()).await.unwrap();
+        assert!(r.content.contains("produced no object files"), "{}", r.content);
+        state.lock().unwrap().compiled = true;
+        let r = validate.call(p).await.unwrap();
+        assert!(r.content.starts_with("VALIDATED") && r.content.contains("an earlier attempt compiled the tree"), "{}", r.content);
     }
 
     #[tokio::test]

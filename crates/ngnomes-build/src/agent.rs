@@ -30,7 +30,7 @@ How to work:
 
 Large projects: when the project is big (thousands of files; kernels, browsers, large frameworks) do not validate a full build. Set build_subset to a template that builds one directory or target ({target}), choose validate_target as a small, representative target — preferably inside the operator's area of interest — and validate that. Record how to build everything in `build` anyway.
 
-Also fill in: `test` (how maintainers run the test suite; empty if none), `sanitized` (a second configuration with AddressSanitizer+UBSan, or for the Linux kernel the KASAN/UBSAN config fragments), `compile_commands` (path after configure), `dependencies` (packages/tools needed), `notes` (quirks, what you skipped and why). Keep steps minimal and reproducible: no tests, no install, no cleaning unless required.";
+Also fill in: `test` (how maintainers run the test suite, taken from the CI workflows or the tests' own documentation rather than from memory; validation runs it after a full build and refuses a command that runs no tests; empty if the project has none), `sanitized` (a second configuration with AddressSanitizer+UBSan, or for the Linux kernel the KASAN/UBSAN config fragments), `compile_commands` (path after configure), `dependencies` (packages/tools needed), `notes` (quirks, what you skipped and why). Keep steps minimal and reproducible: no tests, no install, no cleaning unless required.";
 
 /// What the agent produced, plus the record of how.
 #[derive(Debug, Clone)]
@@ -40,6 +40,8 @@ pub struct BuildResult {
     pub agent_steps: u32,
     pub tool_calls: u32,
     pub transcript: Vec<ChatMessage>,
+    /// The test command's run during validation, when validation ran it.
+    pub tests: Option<crate::tools::TestRun>,
 }
 
 pub struct BuildAgent {
@@ -111,7 +113,8 @@ impl BuildAgent {
                 profile.evidence = state.lock().unwrap().evidence.clone();
                 profile.attempts = attempts;
                 profile.agent_steps = run.steps;
-                Ok(BuildResult { profile, attempts, agent_steps: run.steps, tool_calls: run.tool_calls, transcript: run.transcript })
+                let tests = state.lock().unwrap().tests.clone();
+                Ok(BuildResult { profile, attempts, agent_steps: run.steps, tool_calls: run.tool_calls, transcript: run.transcript, tests })
             }
             AgentOutcome::Answered(text) => {
                 let st = state.lock().unwrap();
@@ -198,7 +201,7 @@ impl BuildAgent {
         profile.validation = scope;
         profile.evidence = ev;
         profile.attempts = 1;
-        Ok(BuildResult { profile, attempts: 1, agent_steps: 0, tool_calls: 0, transcript: vec![] })
+        Ok(BuildResult { profile, attempts: 1, agent_steps: 0, tool_calls: 0, transcript: vec![], tests: None })
     }
 }
 
@@ -370,12 +373,15 @@ mod tests {
         assert_eq!(res.profile.base_image.as_deref(), Some("ubuntu:24.04"));
         assert_eq!(res.profile.evidence.compile_commands_entries, Some(1));
         assert_eq!(res.profile.evidence.compile_commands_coverage, Some(1.0));
-        // Commands: cmake --version, bad configure (fails), then setup+good configure+build.
+        // Commands: cmake --version, bad configure (fails), then setup+good
+        // configure+build and the suite of the validated build.
         let cmds = sb.build_commands();
         assert_eq!(cmds[0], "cmake --version");
         assert!(cmds[1].starts_with("cmake -S . -B .ngnomes/build"));
         assert!(cmds[2].starts_with("apt-get update"));
-        assert_eq!(cmds.len(), 5, "{cmds:?}");
+        assert_eq!(cmds.len(), 6, "{cmds:?}");
+        assert_eq!(cmds[5], "ctest --test-dir .ngnomes/build");
+        assert!(matches!(res.tests, Some(crate::tools::TestRun::Ran(ref b)) if b.passed));
         // The transcript shows the CI file content and the rejection.
         let text: String = res.transcript.iter().map(|m| m.content.clone()).collect::<Vec<_>>().join("\n");
         assert!(text.contains("-DUSE_FOO=OFF && cmake --build build"));
