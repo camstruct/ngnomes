@@ -68,6 +68,23 @@ impl Facts {
     }
 }
 
+/// The id of a function definition, derived from where it is: the same
+/// definition gets the same id every time the facts pass runs, so a
+/// re-run of the pass on a scan keeps the ids candidates, units and
+/// reproducers already refer to.
+pub fn function_id(file: &Path, name: &str, line_start: u32) -> uuid::Uuid {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(file.to_string_lossy().as_bytes());
+    h.update([0]);
+    h.update(name.as_bytes());
+    h.update([0]);
+    h.update(line_start.to_le_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&h.finalize()[..16]);
+    uuid::Builder::from_sha1_bytes(bytes).into_uuid()
+}
+
 /// Inputs to the facts pass beyond the inventory.
 #[derive(Debug, Default, Clone)]
 pub struct FactsOptions {
@@ -98,7 +115,7 @@ pub fn finalize(facts: &mut Facts, inventory: &SourceInventory, opts: &FactsOpti
     graph::mark_reachability(facts);
     if let Some(compiled) = &opts.compiled_files {
         for f in &mut facts.functions {
-            if f.compiled != Some(true) {
+            if f.compiled != Some(true) && !f.excluded {
                 f.compiled = Some(compiled.contains(&f.file));
             }
         }

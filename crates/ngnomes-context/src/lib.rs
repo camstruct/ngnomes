@@ -77,6 +77,11 @@ impl Layer for ContextLayer {
             return Ok(LayerReport::new("no C/C++ sources in scope; nothing to analyze"));
         }
 
+        // A re-run (resume after a cancel, `--only context`) replaces what
+        // an earlier run of this layer stored; briefings and units replay
+        // from the cross-scan caches.
+        ctx.store.clear_context(ctx.scan)?;
+
         // ---- 1. facts (tree-sitter, then clang in the build image when possible)
         let (facts, clang) = facts::run(ctx, &inventory).await?;
         let sources = Arc::new(sources::SourceCache::new(ctx.scope.root.clone()));

@@ -15,7 +15,6 @@ use ngnomes_core::domain::{FunctionRecord, Param};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 use crate::Facts;
 
@@ -47,6 +46,8 @@ pub struct ClangTable {
 pub struct ClangAst {
     pub functions: Vec<ClangFunction>,
     pub tables: Vec<ClangTable>,
+    /// The dump was a well-formed AST (an empty unit is still one).
+    pub well_formed: bool,
 }
 
 /// Walk the AST JSON; return definitions (declarations with a body).
@@ -57,7 +58,7 @@ pub fn parse_ast(json: &str) -> Vec<ClangFunction> {
 /// Functions and file-scope dispatch tables from an `-ast-dump=json` dump.
 pub fn parse_ast_full(json: &str) -> ClangAst {
     let Ok(root) = serde_json::from_str::<Value>(json) else { return ClangAst::default() };
-    let mut out = ClangAst::default();
+    let mut out = ClangAst { well_formed: root.get("kind").and_then(Value::as_str) == Some("TranslationUnitDecl"), ..Default::default() };
     let mut file = String::new();
     walk(&root, &mut file, &mut out);
     out
@@ -372,7 +373,14 @@ pub fn merge(facts: &mut Facts, found: &[ClangFunction], tables: &[ClangTable], 
         let Some(rel) = relative(&cf.file, workdir, host_root) else { continue };
         files.insert(cf.file.clone());
         stats.functions_seen += 1;
-        match index.get(&(rel.clone(), cf.name.clone())).copied().or_else(|| by_range(&rel, cf.line_start)) {
+        // Both arms of an `#ifdef` can define the same name: the record at
+        // clang's line is the one that was compiled, not the last by name.
+        let at_line = by_range(&rel, cf.line_start);
+        let hit = match at_line {
+            Some(i) if facts.functions[i].name == cf.name => Some(i),
+            _ => index.get(&(rel.clone(), cf.name.clone())).copied().or(at_line),
+        };
+        match hit {
             Some(i) => {
                 let f = &mut facts.functions[i];
                 if f.name != cf.name {
@@ -407,7 +415,7 @@ pub fn merge(facts: &mut Facts, found: &[ClangFunction], tables: &[ClangTable], 
                 let body: String = lines.iter().skip(cf.line_start.saturating_sub(1) as usize).take((cf.line_end.saturating_sub(cf.line_start) + 1) as usize).cloned().collect::<Vec<_>>().join("\n");
                 let signature = lines.get(cf.line_start.saturating_sub(1) as usize).cloned().unwrap_or_else(|| cf.name.clone());
                 facts.functions.push(FunctionRecord {
-                    id: Uuid::new_v4(),
+                    id: crate::function_id(&rel, &cf.name, cf.line_start),
                     file: rel.clone(),
                     name: cf.name.clone(),
                     signature: signature.trim().to_string(),
@@ -422,6 +430,7 @@ pub fn merge(facts: &mut Facts, found: &[ClangFunction], tables: &[ClangTable], 
                     reachable: false,
                     call_depth: None,
                     compiled: Some(true),
+                    excluded: false,
                     touches: vec![],
                 });
                 index.insert((rel, cf.name.clone()), facts.functions.len() - 1);
@@ -435,9 +444,57 @@ pub fn merge(facts: &mut Facts, found: &[ClangFunction], tables: &[ClangTable], 
     stats
 }
 
+/// Mark the definitions the preprocessor removed. `units` are the files
+/// clang parsed without error as translation units (absolute paths); call
+/// after [`merge`], which marks every definition clang saw. What is left
+/// unmarked in such a file exists in the text but not in the build: the
+/// other arm of an `#ifdef`, a backend this configuration leaves out.
+/// Files clang did not parse as a unit (headers, sources included into
+/// others, failed units) are left alone.
+pub fn mark_excluded(facts: &mut Facts, units: &[String], workdir: &str, host_root: &Path) -> usize {
+    let parsed: HashSet<PathBuf> = units.iter().filter_map(|u| relative(u, workdir, host_root)).collect();
+    let mut n = 0;
+    for f in &mut facts.functions {
+        if f.compiled != Some(true) && parsed.contains(&f.file) {
+            f.compiled = Some(false);
+            f.excluded = true;
+            n += 1;
+        }
+    }
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn definitions_absent_from_a_parsed_unit_are_excluded() {
+        let root = PathBuf::from("/nonexistent");
+        let rec = |file: &str, name: &str, a: u32, b: u32| FunctionRecord { id: uuid::Uuid::new_v4(), file: PathBuf::from(file), name: name.into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: a, line_end: b, body_hash: "x".into(), is_static: false, calls: vec![], entry: None, reachable: false, call_depth: None, compiled: None, excluded: false, touches: vec![] };
+        let mut facts = Facts::default();
+        // tls.c: `send` defined in both arms of an #ifdef, `other_backend` only without the feature.
+        facts.functions.push(rec("lib/tls.c", "send", 10, 20));
+        facts.functions.push(rec("lib/tls.c", "send", 30, 40));
+        facts.functions.push(rec("lib/tls.c", "other_backend", 50, 60));
+        // Not parsed as a unit: an included source and a unit that failed.
+        facts.functions.push(rec("lib/impl.inc.c", "stamped", 1, 5));
+        facts.functions.push(rec("lib/broken.c", "f", 1, 5));
+        let found = vec![ClangFunction { file: "/work/lib/tls.c".into(), name: "send".into(), line_start: 11, line_end: 20, is_static: false, calls: vec![], refs: vec![] }];
+        merge(&mut facts, &found, &[], "/work", &root);
+        let n = mark_excluded(&mut facts, &["/work/lib/tls.c".into()], "/work", &root);
+        assert_eq!(n, 2);
+        let state: Vec<(u32, Option<bool>, bool)> = facts.functions.iter().map(|f| (f.line_start, f.compiled, f.excluded)).collect();
+        assert_eq!(state, vec![(10, Some(true), false), (30, Some(false), true), (50, Some(false), true), (1, None, false), (1, None, false)]);
+        // The file-level mark from the compile database does not undo it.
+        let opts = crate::FactsOptions { compiled_files: Some([PathBuf::from("lib/tls.c"), PathBuf::from("lib/broken.c")].into_iter().collect()), ..Default::default() };
+        crate::finalize(&mut facts, &Default::default(), &opts);
+        let f = |line: u32, file: &str| facts.functions.iter().find(|f| f.line_start == line && f.file == Path::new(file)).unwrap().clone();
+        assert!(f(30, "lib/tls.c").excluded && f(30, "lib/tls.c").compiled == Some(false));
+        assert_eq!(f(1, "lib/broken.c").compiled, Some(true));
+        assert_eq!(f(1, "lib/impl.inc.c").compiled, Some(false));
+        assert!(!f(1, "lib/impl.inc.c").excluded);
+    }
 
     const AST: &str = r#"{"kind":"TranslationUnitDecl","inner":[
       {"kind":"FunctionDecl","name":"memcpy","loc":{"file":"/usr/include/string.h","line":47},"storageClass":"extern"},
@@ -487,7 +544,7 @@ mod tests {
         std::fs::write(root.join("src/t.c"), "#include <string.h>\n#define LOCAL static\nstruct pkt { char buf[8]; };\nLOCAL int helper(int n) { return n + 1; }\nint entry(struct pkt *p, const char *s)\n{\n    if (helper(1) > 0)\n        memcpy(p->buf, s, 8);\n    return helper(2);\n}\n").unwrap();
         let mut facts = Facts::default();
         // Tree-sitter saw `entry` but not the macro-prefixed `helper`, and missed one call.
-        facts.functions.push(FunctionRecord { id: uuid::Uuid::new_v4(), file: PathBuf::from("src/t.c"), name: "entry".into(), signature: "int entry(struct pkt *p, const char *s)".into(), params: vec![], return_type: "int".into(), line_start: 5, line_end: 10, body_hash: "x".into(), is_static: false, calls: vec!["memcpy".into()], entry: None, reachable: false, call_depth: None, compiled: None, touches: vec![] });
+        facts.functions.push(FunctionRecord { id: uuid::Uuid::new_v4(), file: PathBuf::from("src/t.c"), name: "entry".into(), signature: "int entry(struct pkt *p, const char *s)".into(), params: vec![], return_type: "int".into(), line_start: 5, line_end: 10, body_hash: "x".into(), is_static: false, calls: vec!["memcpy".into()], entry: None, reachable: false, call_depth: None, compiled: None, excluded: false, touches: vec![] });
         let found = parse_ast(AST);
         let stats = merge(&mut facts, &found, &[], "/work", &root);
         assert_eq!(stats, MergeStats { files: 1, functions_seen: 2, functions_added: 1, calls_added: 1, marked_compiled: 1 });
@@ -529,7 +586,7 @@ static int PREFIX(scanLt)(int n) {
 ").unwrap();
         let mut facts = Facts::default();
         let id = uuid::Uuid::new_v4();
-        facts.functions.push(FunctionRecord { id, file: PathBuf::from("lib/tok_impl.c"), name: "scanLt".into(), signature: "static int PREFIX(scanLt)(int n)".into(), params: vec![], return_type: "int".into(), line_start: 2, line_end: 4, body_hash: "x".into(), is_static: true, calls: vec!["scanEnd".into()], entry: None, reachable: false, call_depth: None, compiled: None, touches: vec![] });
+        facts.functions.push(FunctionRecord { id, file: PathBuf::from("lib/tok_impl.c"), name: "scanLt".into(), signature: "static int PREFIX(scanLt)(int n)".into(), params: vec![], return_type: "int".into(), line_start: 2, line_end: 4, body_hash: "x".into(), is_static: true, calls: vec!["scanEnd".into()], entry: None, reachable: false, call_depth: None, compiled: None, excluded: false, touches: vec![] });
         let stats = merge(&mut facts, &ast.functions, &ast.tables, "/work", &root);
         assert_eq!(stats.functions_added, 0, "matched by line range, not duplicated");
         assert_eq!(facts.functions.len(), 1);

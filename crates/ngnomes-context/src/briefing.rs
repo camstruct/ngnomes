@@ -256,6 +256,7 @@ mod tests {
             reachable: false,
             call_depth: None,
             compiled: None,
+            excluded: false,
             touches: vec![],
         });
         let claims = vec![

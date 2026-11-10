@@ -44,6 +44,11 @@ pub trait Store: Send + Sync {
     fn put_inventory(&self, scan: ScanId, inventory: SourceInventory) -> Result<()>;
     fn inventory(&self, scan: ScanId) -> Result<Option<SourceInventory>>;
 
+    /// Drop everything Layer 2 wrote for a scan (facts and model-written
+    /// context), so a re-run of the layer replaces its output instead of
+    /// appending a second generation. The cross-scan caches are kept.
+    fn clear_context(&self, scan: ScanId) -> Result<()>;
+
     // ---- Layer 2 static facts
     fn put_function(&self, scan: ScanId, f: FunctionRecord) -> Result<()>;
     fn functions(&self, scan: ScanId) -> Result<Vec<FunctionRecord>>;
@@ -195,6 +200,19 @@ impl Store for MemoryStore {
         Ok(self.scans.lock().unwrap().get(&scan).and_then(|s| s.inventory.clone()))
     }
 
+    fn clear_context(&self, scan: ScanId) -> Result<()> {
+        if let Some(s) = self.scans.lock().unwrap().get_mut(&scan) {
+            s.functions.clear();
+            s.types.clear();
+            s.call_edges.clear();
+            s.objects.clear();
+            s.subsystems.clear();
+            s.units.clear();
+            s.function_units.clear();
+            s.edges.clear();
+        }
+        Ok(())
+    }
     fn put_function(&self, scan: ScanId, f: FunctionRecord) -> Result<()> {
         self.scans.lock().unwrap().entry(scan).or_default().functions.push(f);
         Ok(())

@@ -149,6 +149,18 @@ impl Store for FileStore {
         self.read_json(&self.scan_dir(scan).join("inventory.json"))
     }
 
+    fn clear_context(&self, scan: ScanId) -> Result<()> {
+        let _g = self.write_lock.lock().unwrap();
+        let dir = self.scan_dir(scan);
+        for file in ["functions.jsonl", "types.jsonl", "call_edges.jsonl", "objects.jsonl", "subsystems.jsonl", "units.jsonl", "function_units.jsonl", "edges.jsonl"] {
+            match fs::remove_file(dir.join(file)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
+        Ok(())
+    }
     fn put_function(&self, scan: ScanId, f: FunctionRecord) -> Result<()> {
         self.append_line(scan, "functions.jsonl", &f)
     }
@@ -496,6 +508,12 @@ mod tests {
         assert_eq!(store.reproducers(s).unwrap().len(), 1);
         assert_eq!(store.patches(s).unwrap().len(), 1);
         assert_eq!(store.reports(s).unwrap()[0].impact, "m");
+        // Clearing Layer 2's output keeps the caches and the later layers' records.
+        store.clear_context(s).unwrap();
+        assert!(store.units(s).unwrap().is_empty() && store.edges(s).unwrap().is_empty());
+        assert!(store.cached_unit("fh1").unwrap().is_some());
+        assert_eq!(store.reproducers(s).unwrap().len(), 1);
+        store.clear_context(s).unwrap();
         fs::remove_dir_all(&dir).ok();
     }
 }

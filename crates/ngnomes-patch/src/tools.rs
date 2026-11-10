@@ -567,7 +567,7 @@ mod tests {
     fn hunks_map_to_the_functions_they_overlap() {
         let diff = "--- a/src/a.c\n+++ b/src/a.c\n@@ -10,3 +10,4 @@\n x\n+y\n z\n--- /dev/null\n+++ b/tests/t.c\n@@ -0,0 +1,5 @@\n+int main(void){return 0;}\n";
         assert_eq!(changed_ranges(diff), vec![("src/a.c".to_string(), 10, 13), ("tests/t.c".to_string(), 1, 5)]);
-        let f = |name: &str, file: &str, a: u32, b: u32| ngnomes_core::domain::FunctionRecord { id: Uuid::new_v4(), name: name.into(), file: PathBuf::from(file), signature: String::new(), params: vec![], return_type: String::new(), line_start: a, line_end: b, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, touches: vec![] };
+        let f = |name: &str, file: &str, a: u32, b: u32| ngnomes_core::domain::FunctionRecord { id: Uuid::new_v4(), name: name.into(), file: PathBuf::from(file), signature: String::new(), params: vec![], return_type: String::new(), line_start: a, line_end: b, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![] };
         let fns = vec![f("before", "src/a.c", 1, 9), f("hit", "src/a.c", 5, 11), f("after", "src/a.c", 20, 30), f("other", "src/b.c", 10, 12)];
         let changed = changed_functions(diff, &fns);
         assert_eq!(changed.into_iter().collect::<Vec<_>>(), vec!["hit".to_string()]);

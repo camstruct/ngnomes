@@ -234,6 +234,7 @@ mod tests {
             reachable: true,
             call_depth: None,
             compiled: None,
+            excluded: false,
             touches: vec![],
         }
     }

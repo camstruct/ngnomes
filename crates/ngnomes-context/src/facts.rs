@@ -102,6 +102,7 @@ async fn clang_pass(ctx: &LayerContext, facts: &mut Facts, inventory: &SourceInv
     let mut tables = Vec::new();
     let mut failed = 0usize;
     let mut done = 0usize;
+    let mut units: Vec<String> = Vec::new();
     let out_path = "/tmp/ngnomes-ast.json";
     for cmd in &cmds {
         if started.elapsed().as_secs() > cfg.clang_timeout_secs || ctx.past(0.35) {
@@ -115,8 +116,12 @@ async fn clang_pass(ctx: &LayerContext, facts: &mut Facts, inventory: &SourceInv
                     if parsed.functions.is_empty() {
                         failed += 1;
                     }
+                    let well_formed = parsed.well_formed;
                     found.extend(parsed.functions);
                     tables.extend(parsed.tables);
+                    if well_formed {
+                        units.push(if Path::new(&cmd.file).is_absolute() { cmd.file.clone() } else { format!("{}/{}", cmd.directory.trim_end_matches('/'), cmd.file) });
+                    }
                     done += 1;
                 }
                 Err(_) => failed += 1,
@@ -126,8 +131,22 @@ async fn clang_pass(ctx: &LayerContext, facts: &mut Facts, inventory: &SourceInv
     }
     let _ = sandbox.destroy().await;
     let stats = clang::merge(facts, &found, &tables, &workdir, &ctx.scope.root);
+    // Only a complete pass can say what the build leaves out: a function of
+    // a file compiled twice may be in the unit that was not reached.
+    let excluded = if done == cmds.len() { clang::mark_excluded(facts, &units, &workdir, &ctx.scope.root) } else { 0 };
     ctx.progress("clang facts", done as u64, cmds.len() as u64);
-    ClangOutcome { ran: true, note: format!("{done}/{} file(s){}, +{} function(s), +{} call(s), {}s", cmds.len(), if failed > 0 { format!(" ({failed} failed)") } else { String::new() }, stats.functions_added, stats.calls_added, started.elapsed().as_secs()), stats }
+    ClangOutcome {
+        ran: true,
+        note: format!(
+            "{done}/{} file(s){}, +{} function(s), +{} call(s), {excluded} definition(s) not in this build, {}s",
+            cmds.len(),
+            if failed > 0 { format!(" ({failed} failed)") } else { String::new() },
+            stats.functions_added,
+            stats.calls_added,
+            started.elapsed().as_secs()
+        ),
+        stats,
+    }
 }
 
 pub async fn run(ctx: &LayerContext, inventory: &SourceInventory) -> Result<(Facts, ClangOutcome)> {

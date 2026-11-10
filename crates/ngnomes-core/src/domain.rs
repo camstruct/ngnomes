@@ -331,6 +331,12 @@ pub struct FunctionRecord {
     /// Whether the file appears in the build's compile database
     /// (`None` = no database available).
     pub compiled: Option<bool>,
+    /// The file was compiled but this definition was not: clang parsed the
+    /// unit with the build's flags and the function is absent from it
+    /// (removed by the preprocessor in this configuration, e.g. another
+    /// TLS backend). Such code cannot run in the build the scan works on.
+    #[serde(default)]
+    pub excluded: bool,
     pub touches: Vec<ObjectTouch>,
 }
 

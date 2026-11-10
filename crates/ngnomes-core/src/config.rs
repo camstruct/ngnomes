@@ -441,6 +441,11 @@ pub struct ContextConfig {
     /// prefix (tests, examples, third-party…). The facts and the call
     /// graph still cover them, so reachability through them is kept.
     pub skip_prefixes: Vec<String>,
+    /// Leave out of function units and hunting the definitions clang proved
+    /// absent from the build (`FunctionRecord::excluded`): they cannot be
+    /// reproduced or patched against it. Scan another build configuration
+    /// to cover them.
+    pub skip_excluded: bool,
     /// Run clang (inside the build container, with the compile database's
     /// flags) to add the definitions and calls tree-sitter misses.
     pub clang: bool,
@@ -459,6 +464,7 @@ impl Default for ContextConfig {
             max_subsystems: 12,
             max_objects_narrated: 20,
             skip_prefixes: vec![],
+            skip_excluded: true,
             clang: true,
             clang_timeout_secs: 600,
         }

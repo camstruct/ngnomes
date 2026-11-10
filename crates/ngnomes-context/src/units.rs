@@ -48,7 +48,7 @@ struct UnitJson {
 /// the targeted files (all files for a full scan).
 pub fn select<'a>(facts: &'a Facts, subsystems: &[Subsystem], cfg: &ngnomes_core::config::ContextConfig, in_scope: &BTreeSet<std::path::PathBuf>) -> Vec<&'a FunctionRecord> {
     let core: BTreeSet<&str> = subsystems.iter().flat_map(|s| s.core_functions.iter().chain(s.entry_functions.iter()).map(String::as_str)).collect();
-    let scoped = facts.functions.iter().filter(|f| in_scope.contains(&f.file));
+    let scoped = facts.functions.iter().filter(|f| in_scope.contains(&f.file) && !(cfg.skip_excluded && f.excluded));
     let mut chosen: Vec<&FunctionRecord> = match cfg.annotate {
         Annotate::None => return vec![],
         Annotate::All => scoped.collect(),

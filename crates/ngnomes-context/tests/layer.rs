@@ -171,6 +171,18 @@ async fn without_a_model_the_layer_still_delivers_facts() {
     assert_eq!(store.units(c.scan).unwrap().len(), 0);
     assert!(store.edges(c.scan).unwrap().iter().all(|e| e.source == EdgeSource::Static));
     assert_eq!(c.tokens_used().calls, 0);
+
+    // A re-run of the layer on the same scan (a resume) replaces its output
+    // and reproduces the same function ids, so nothing that refers to a
+    // function is left pointing at a stale generation.
+    let ids = |s: &MemoryStore| s.functions(c.scan).unwrap().iter().map(|f| f.id).collect::<std::collections::BTreeSet<_>>();
+    let (first, edges, objects) = (ids(&store), store.call_edges(c.scan).unwrap().len(), store.objects(c.scan).unwrap().len());
+    assert_eq!(first.len(), 6, "ids are distinct");
+    ContextLayer::new().run(&c).await.unwrap();
+    assert_eq!(store.functions(c.scan).unwrap().len(), 6);
+    assert_eq!(ids(&store), first);
+    assert_eq!(store.call_edges(c.scan).unwrap().len(), edges);
+    assert_eq!(store.objects(c.scan).unwrap().len(), objects);
     fs::remove_dir_all(&root).ok();
 }
 

@@ -95,7 +95,7 @@ fn recover_missing(rel: &Path, bytes: &[u8], facts: &mut Facts, decls: &mut Decl
         }
         facts.recovered_functions += 1;
         facts.functions.push(FunctionRecord {
-            id: Uuid::new_v4(),
+            id: crate::function_id(rel, &d.name, d.line_start),
             file: rel.to_path_buf(),
             name: d.name.clone(),
             signature: d.signature,
@@ -110,6 +110,7 @@ fn recover_missing(rel: &Path, bytes: &[u8], facts: &mut Facts, decls: &mut Decl
             reachable: false,
             call_depth: None,
             compiled: None,
+            excluded: false,
             touches: vec![],
         });
     }
@@ -396,7 +397,7 @@ fn function_record(rel: &Path, _lang: Lang, src: &[u8], n: Node, refs_out: &mut 
     });
 
     let (ls, le) = lines(n);
-    let id = Uuid::new_v4();
+    let id = crate::function_id(rel, &name, ls);
     if !refs.is_empty() {
         refs_out.insert(id, refs);
     }
@@ -416,6 +417,7 @@ fn function_record(rel: &Path, _lang: Lang, src: &[u8], n: Node, refs_out: &mut 
         reachable: false,
         call_depth: None,
         compiled: None,
+        excluded: false,
         touches,
     })
 }
