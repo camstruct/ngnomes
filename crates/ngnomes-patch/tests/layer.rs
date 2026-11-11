@@ -438,6 +438,27 @@ async fn judge_rejection_keeps_the_patch_unaccepted() {
 }
 
 #[tokio::test]
+async fn the_next_iteration_is_given_the_last_validation_report() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new("superficial");
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.patch.max_iterations = 2;
+    let sb = scripted();
+    suite_detects(&sb);
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    PatchLayer::new().run(&c).await.unwrap();
+    assert_eq!(store.patches(c.scan).unwrap()[0].iterations, 2);
+    let tasks: Vec<String> = llm.requests.lock().unwrap().iter().flat_map(|r| r.messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.clone())).collect();
+    let second = tasks.iter().find(|t| t.contains("=== Prior iterations")).expect("a second iteration task");
+    assert!(second.contains("Report of the last validation run"), "the second iteration sees what the first validation reported: {second}");
+    assert!(second.contains("Reviewer critique of the last submission"));
+    fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
 async fn skips_without_reproduced_clusters() {
     let root = fixture();
     let store = Arc::new(MemoryStore::new());

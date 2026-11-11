@@ -52,13 +52,30 @@ fn sets_build_flags(code: &str) -> bool {
 fn registration_flags(c: &FileChange, new_tests: &[&str]) -> Vec<String> {
     let (removed, added) = removed_added(&crate::diff::unified(c));
     let mut flags = Vec::new();
-    if let Some(line) = altered(&removed, &added).first() {
+    let names: Vec<&str> = new_tests.iter().map(|p| p.rsplit('/').next().unwrap_or(p)).collect();
+    let stems: Vec<&str> = names.iter().map(|f| f.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(f)).filter(|s| !s.is_empty()).collect();
+    // `test1 \` becoming `test1 test2 \` lists a new test on an existing
+    // line: every word that was there stays, in order, and each word put
+    // between them is the new test file itself.
+    let lists = |old: &str, new: &str| {
+        let mut kept = old.split_whitespace().peekable();
+        let only_tests = new.split_whitespace().all(|w| {
+            if kept.peek() == Some(&w) {
+                kept.next();
+                true
+            } else {
+                names.contains(&w) || stems.contains(&w)
+            }
+        });
+        only_tests && kept.peek().is_none()
+    };
+    let continued = |old: &str| added.iter().any(|a| a.trim().starts_with(old) || lists(old, a));
+    if let Some(line) = removed.iter().map(|r| r.trim()).find(|r| !r.is_empty() && !continued(r)) {
         flags.push(format!("{}: changes or removes an existing line (`{line}`); a registration file may only gain lines", c.path));
     }
-    let stems: Vec<&str> = new_tests.iter().map(|p| p.rsplit('/').next().unwrap_or(p)).map(|f| f.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(f)).filter(|s| !s.is_empty()).collect();
     for line in &added {
         let code = line.split('#').next().unwrap_or("").trim();
-        let extends = removed.iter().any(|r| !r.trim().is_empty() && line.trim().starts_with(r.trim()));
+        let extends = removed.iter().map(|r| r.trim()).any(|r| !r.is_empty() && (line.trim().starts_with(r) || lists(r, line)));
         if extends || !code.chars().any(|ch| ch.is_ascii_alphanumeric()) {
             continue;
         }
@@ -285,6 +302,15 @@ mod tests {
         ] {
             let f = flags(&[new_test.clone(), change("CMakeLists.txt", cmake, &bad)], &inv, &tests, false);
             assert!(f.iter().any(|x| x.contains(why)), "{why}: {f:?}");
+        }
+        // A list kept several to a line gains the new file's name on an
+        // existing line; any other word put there is refused.
+        let row = "runtests_SOURCES = basic_tests.c misc_tests.c \\\n\tlast_tests.c\n";
+        let joined = row.replace("misc_tests.c \\", "misc_tests.c ns_tests.c \\");
+        assert!(flags(&[new_test.clone(), change("tests/Makefile.am", row, &joined)], &inv, &tests, false).is_empty());
+        for bad in [row.replace("misc_tests.c \\", "misc_tests.c ns_tests.c -DNDEBUG \\"), row.replace("basic_tests.c misc_tests.c", "basic_tests.c ns_tests.c")] {
+            let f = flags(&[new_test.clone(), change("tests/Makefile.am", row, &bad)], &inv, &tests, false);
+            assert!(f.iter().any(|x| x.contains("changes or removes an existing line")), "{f:?}");
         }
         // A build file the conventions do not name stays untouchable.
         assert!(flags(&[new_test, change("src/CMakeLists.txt", "a\n", "a\nns_tests\n")], &inv, &tests, false)[0].contains("build files may not be changed"));

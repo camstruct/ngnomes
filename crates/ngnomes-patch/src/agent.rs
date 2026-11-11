@@ -97,6 +97,8 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
     patch.root_cause = Some(rc.clone());
     let mut note = String::new();
     let mut critique = String::new();
+    // The closing text of an iteration that ended without submitting.
+    let mut handover = String::new();
     let mut transcripts: Vec<String> = Vec::new();
     let mut rationale = String::new();
     let mut accepted = false;
@@ -117,7 +119,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
         } else {
             let st = state.lock().unwrap();
             let failures = st.last_validation.as_ref().map(|v| v.failures()).unwrap_or_default();
-            prompts::prior_context(i, &st.diff(), &failures, &critique)
+            prompts::prior_context(i, &st.diff(), &failures, &st.validation_log, &handover, &critique)
         };
         let task = prompts::patch_task(&job.candidate, &rc, &semantics, summary, &function_source, &tests, &prior);
         let agent = AgentLoop::new(Arc::clone(&llm_dyn), tools.clone(), AgentConfig { max_steps: steps, ..AgentConfig::default() }.nudged(2).labelled(format!("patch: {} (iteration {})", job.candidate.function_name, i + 1)).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
@@ -135,12 +137,17 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
             Err(e) => return Err(e),
         };
         transcripts.push(serde_json::to_string(&run.transcript).unwrap_or_default());
+        handover.clear();
         let submitted = match run.outcome {
             AgentOutcome::Finished(v) => {
                 rationale = v["rationale"].as_str().unwrap_or("").to_string();
                 true
             }
-            _ => false,
+            AgentOutcome::Answered(text) => {
+                handover = text;
+                false
+            }
+            AgentOutcome::StepsExhausted => false,
         };
         if !submitted {
             continue;

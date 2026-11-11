@@ -139,10 +139,18 @@ pub fn patch_task(c: &VulnerabilityCandidate, rc: &RootCause, semantics: &str, r
     )
 }
 
-pub fn prior_context(iteration: u32, diff: &str, failures: &[String], critique: &str) -> String {
+pub fn prior_context(iteration: u32, diff: &str, failures: &[String], report: &str, handover: &str, critique: &str) -> String {
     let mut s = format!("\n=== Prior iterations ({iteration} so far) ===\nYour changes so far (unified diff):\n{}\n", if diff.is_empty() { "(none)".to_string() } else { ngnomes_agent::truncate(diff, 8000) });
     if !failures.is_empty() {
         s.push_str(&format!("Last validation failed on: {}\n", failures.join("; ")));
+    }
+    // What the failure looked like, not only its name: the compiler
+    // error, the signal that still fired, the test that went red.
+    if !report.trim().is_empty() {
+        s.push_str(&format!("Report of the last validation run (edits made after it are not reflected):\n{}\n", ngnomes_agent::truncate(report, 5000)));
+    }
+    if !handover.trim().is_empty() {
+        s.push_str(&format!("Where the last iteration said it stopped (its own account, unverified):\n{}\n", ngnomes_agent::truncate(handover, 2500)));
     }
     if !critique.is_empty() {
         s.push_str(&format!("Reviewer critique of the last submission: {critique}\n"));
