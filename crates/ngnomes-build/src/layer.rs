@@ -60,28 +60,30 @@ async fn test_baseline(sandbox: &dyn Sandbox, profile: &BuildProfile, timeout_se
     run_tests(sandbox, &profile.test, &profile.plain.env, timeout_secs).await.map(Some)
 }
 
-/// Install clang into the build container when Layer 2's clang pass is
-/// enabled, so the snapshot can run it with the network off. Done by code,
-/// not the agent: it is a harness need, not a project dependency.
-async fn ensure_clang(sandbox: &dyn Sandbox, profile: &mut BuildProfile) -> bool {
+/// Install a tool the harness itself needs into the build container, so
+/// the snapshot can run it with the network off. Done by code, not the
+/// agent: it is a harness need, not a project dependency.
+async fn ensure_tool(sandbox: &dyn Sandbox, profile: &mut BuildProfile, tool: &str, purpose: &str) -> bool {
     let opts = ExecOptions::timeout(600);
-    if sandbox.exec("command -v clang >/dev/null 2>&1", &opts).await.map(|o| o.success()).unwrap_or(false) {
+    if sandbox.exec(&format!("command -v {tool} >/dev/null 2>&1"), &opts).await.map(|o| o.success()).unwrap_or(false) {
         return true;
     }
-    let install = "(command -v apt-get >/dev/null 2>&1 && apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends clang) \
-                   || (command -v apk >/dev/null 2>&1 && apk add --no-cache clang) \
-                   || (command -v dnf >/dev/null 2>&1 && dnf install -y clang)";
-    match sandbox.exec(install, &opts).await {
+    let install = format!(
+        "(command -v apt-get >/dev/null 2>&1 && apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends {tool}) \
+         || (command -v apk >/dev/null 2>&1 && apk add --no-cache {tool}) \
+         || (command -v dnf >/dev/null 2>&1 && dnf install -y {tool})"
+    );
+    match sandbox.exec(&install, &opts).await {
         Ok(o) if o.success() => {
-            profile.notes.push_str("\nclang installed into the image for the facts pass");
+            profile.notes.push_str(&format!("\n{tool} installed into the image for {purpose}"));
             true
         }
         Ok(o) => {
-            profile.notes.push_str(&format!("\nclang could not be installed for the facts pass (exit {:?})", o.exit_code));
+            profile.notes.push_str(&format!("\n{tool} could not be installed for {purpose} (exit {:?})", o.exit_code));
             false
         }
         Err(e) => {
-            profile.notes.push_str(&format!("\nclang could not be installed for the facts pass: {e}"));
+            profile.notes.push_str(&format!("\n{tool} could not be installed for {purpose}: {e}"));
             false
         }
     }
@@ -195,10 +197,15 @@ impl Layer for BuildLayer {
         // ---- clang for Layer 2 (into the snapshot, while the network is on)
         let clang_ready = if ctx.config.context.clang && docker && sandbox.allows_system_changes() {
             ctx.note("installing clang into the build image for the facts pass");
-            ensure_clang(sandbox.as_ref(), &mut result.profile).await
+            ensure_tool(sandbox.as_ref(), &mut result.profile, "clang", "the facts pass").await
         } else {
             false
         };
+
+        // ---- git for Layer 5's history tool, when the tree is a checkout
+        if root.join(".git").exists() && docker && sandbox.allows_system_changes() {
+            ensure_tool(sandbox.as_ref(), &mut result.profile, "git", "the patch layer's history tool").await;
+        }
 
         // ---- test baseline (informational: a red suite before any patch is
         // something Layer 5 must know, not a reason to fail the build)
@@ -336,6 +343,25 @@ mod tests {
         assert!(cmds.iter().any(|c| c.contains("apt-get install -y -qq --no-install-recommends clang")), "{cmds:?}");
         let profile = store.build_profiles().unwrap().pop().unwrap();
         assert!(profile.notes.contains("clang installed into the image"), "{}", profile.notes);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn installs_git_when_the_tree_is_a_checkout() {
+        let root = fixture();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let store = Arc::new(MemoryStore::new());
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.with_file(".ngnomes/build/compile_commands.json", br#"[{"directory":"/work","file":"src/a.c"}]"#.to_vec());
+        sb.on("command -v git", 1, "");
+        let provider = Arc::new(ScriptedProvider::new(sb.clone()));
+        let c = ctx(&root, store.clone(), provider, submitting_llm());
+        with_inventory(&store, &c);
+        BuildLayer::new().run(&c).await.unwrap();
+        let cmds = sb.commands();
+        assert!(cmds.iter().any(|c| c.contains("--no-install-recommends git")), "{cmds:?}");
+        let profile = store.build_profiles().unwrap().pop().unwrap();
+        assert!(profile.notes.contains("git installed into the image"), "{}", profile.notes);
         fs::remove_dir_all(&root).ok();
     }
 

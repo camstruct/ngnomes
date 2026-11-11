@@ -302,7 +302,7 @@ pub async fn ensure(ctx: &LayerContext, inventory: &Arc<SourceInventory>, profil
     let llm: Arc<dyn ngnomes_llm::LlmProvider> = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Main, cfg.max_tokens_per_cluster));
     let agent = AgentLoop::new(llm, tools, AgentConfig { max_steps: cfg.tests_max_steps, ..AgentConfig::default() }.nudged(2).labelled("test conventions").observed(ctx.agent_observer()).steered(ctx.agent_steering()));
     let task = crate::prompts::tests_task(&root, inventory, profile, areas);
-    let mut record = TestConventions { id: uuid::Uuid::new_v4(), tree_hash: hash, model: ctx.config.llm.model_for(Tier::Main), created_at: now(), ..Default::default() };
+    let mut record = TestConventions { id: uuid::Uuid::new_v4(), tree_hash: hash, model: ctx.model_for(Tier::Main), created_at: now(), ..Default::default() };
     let outcome = agent.run(crate::prompts::TESTS_SYSTEM, &task).await;
     let (finished, ended) = match outcome {
         Ok(run) => match run.outcome {

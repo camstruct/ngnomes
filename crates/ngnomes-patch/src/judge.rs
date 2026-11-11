@@ -29,7 +29,7 @@ pub fn normalise(v: &str) -> String {
 }
 
 pub async fn judge(ctx: &LayerContext, c: &VulnerabilityCandidate, rc: &RootCause, diff: &str, contracts: &[String]) -> JudgeVerdict {
-    let model = ctx.config.llm.model_for(Tier::Strong);
+    let model = ctx.model_for(Tier::Strong);
     let user = format!(
         "Defect: {}\nfunction: {} in {}\ndescription: {}\n\nRoot-cause analysis: creation site {} ({}); manifestation {}; invariant: {}; strategy: {}\nDocumented contracts: {}\n\nUnified diff:\n```diff\n{}\n```",
         c.title,

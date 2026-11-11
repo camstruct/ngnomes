@@ -519,6 +519,9 @@ impl Default for DiscoveryConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReproductionConfig {
+    /// One model for every call this layer makes, whatever the tier;
+    /// unset = the tier models of `[llm.tiers]`.
+    pub model: Option<String>,
     /// Root-cause clusters reproduced per scan, in priority order.
     pub max_clusters: usize,
     /// Reproduce `plausible` candidates after every `confirmed` one.
@@ -556,6 +559,7 @@ pub struct ReproductionConfig {
 impl Default for ReproductionConfig {
     fn default() -> Self {
         Self {
+            model: None,
             max_clusters: 10,
             include_plausible: true,
             max_iterations: 5,
@@ -580,6 +584,9 @@ impl Default for ReproductionConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PatchConfig {
+    /// One model for every call this layer makes, whatever the tier;
+    /// unset = the tier models of `[llm.tiers]`.
+    pub model: Option<String>,
     /// Clusters patched per scan, in priority order.
     pub max_clusters: usize,
     /// Patch confirmed clusters that were never reproduced (static-only,
@@ -611,6 +618,7 @@ pub struct PatchConfig {
 impl Default for PatchConfig {
     fn default() -> Self {
         Self {
+            model: None,
             max_clusters: 10,
             patch_unreproduced: false,
             max_iterations: 4,
@@ -699,6 +707,17 @@ pub struct Config {
 }
 
 impl Config {
+    /// The model a layer uses for a tier: the layer's own `model` when
+    /// it sets one (`[reproduction]`, `[patch]`), the tier's otherwise.
+    pub fn model_in(&self, layer: &str, tier: Tier) -> String {
+        let own = match layer {
+            "reproduction" => &self.reproduction.model,
+            "patch" => &self.patch.model,
+            _ => &None,
+        };
+        own.as_ref().filter(|m| !m.trim().is_empty()).cloned().unwrap_or_else(|| self.llm.model_for(tier))
+    }
+
     /// Parse a TOML document. Unknown keys are ignored so older binaries can
     /// read newer config files.
     pub fn from_toml(text: &str) -> Result<Self> {
@@ -949,6 +968,10 @@ mod tests {
         let cc = Config::from_toml("[llm]\nprovider = \"claude-code\"\n").unwrap().llm;
         assert_eq!(cc.model_for(Tier::Cheap), "haiku");
         assert_eq!(cc.model_for(Tier::Strong), "opus");
+        let layered = Config::from_toml("[llm]\nprovider = \"claude-code\"\n[patch]\nmodel = \"claude-fable-5-2\"\n").unwrap();
+        assert_eq!(layered.model_in("patch", Tier::Cheap), "claude-fable-5-2");
+        assert_eq!(layered.model_in("reproduction", Tier::Strong), "opus");
+        assert_eq!(layered.model_in("discovery", Tier::Cheap), "haiku");
         let pinned = Config::from_toml("[llm]\nprovider = \"claude-code\"\nmodel = \"opus\"\n[llm.tiers]\ncheap = \"haiku\"\n").unwrap().llm;
         assert_eq!(pinned.model_for(Tier::Cheap), "haiku");
         assert_eq!(pinned.model_for(Tier::Main), "opus");

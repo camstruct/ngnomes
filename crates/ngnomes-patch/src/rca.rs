@@ -110,7 +110,7 @@ pub async fn analyse(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<Sourc
     let function_source = graph.find(&c.function_name).map(|f| ngnomes_context::sources::cap(&sources.function(f), 10_000)).unwrap_or_default();
     let path = c.function.map(|id| graph.path_to_entry(id)).unwrap_or_default();
     let task = crate::prompts::rca_task(c, repro_summary, &function_source, &path);
-    let model = ctx.config.llm.model_for(Tier::Strong);
+    let model = ctx.model_for(Tier::Strong);
     let fallback = RootCause { creation_site: c.function_name.clone(), creation_landmarks: c.landmarks.clone(), manifestation_site: c.function_name.clone(), invariant_violated: c.description.clone(), fix_strategy: c.trigger_scaffold.clone(), confidence: 0.2, model: model.clone(), ..Default::default() };
     match agent.run(crate::prompts::RCA_SYSTEM, &task).await {
         Ok(run) => match run.outcome {

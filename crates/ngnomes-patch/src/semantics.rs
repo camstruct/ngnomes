@@ -36,6 +36,10 @@ pub fn tree_hash(root: &std::path::Path, inventory: &SourceInventory) -> String 
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The copied-in checkout is owned by another user than the container's;
+/// git refuses it ("dubious ownership") unless told the directory is safe.
+const GIT: &str = "git -c safe.directory='*'";
+
 struct GitHistory {
     sandbox: Arc<dyn Sandbox>,
 }
@@ -47,17 +51,25 @@ impl Tool for GitHistory {
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let pattern = args["pattern"].as_str().filter(|p| !p.trim().is_empty() && !p.contains('\'')).unwrap_or("fix|overflow|leak|crash|cve|use-after|null|bound");
         let count = args["count"].as_u64().unwrap_or(8).clamp(1, 20);
-        let probe = self.sandbox.exec("git rev-parse --is-shallow-repository 2>/dev/null; git rev-list --count HEAD 2>/dev/null", &ExecOptions::timeout(30)).await?;
+        let probe = self.sandbox.exec(&format!("{GIT} rev-parse --is-shallow-repository 2>/dev/null; {GIT} rev-list --count HEAD 2>/dev/null"), &ExecOptions::timeout(30)).await?;
         let lines: Vec<&str> = probe.stdout.lines().collect();
         if !probe.success() || lines.is_empty() {
-            return Ok(ToolResult::text("no git history in the tree (not a git checkout); use CHANGELOG/NEWS/docs instead"));
+            // Say which it is: a checkout whose image lacks git is a
+            // harness gap, not a property of the project.
+            let state = self.sandbox.exec("test -e .git && echo checkout; command -v git >/dev/null 2>&1 && echo git", &ExecOptions::timeout(30)).await?;
+            let why = match (state.stdout.contains("checkout"), state.stdout.lines().any(|l| l.trim() == "git")) {
+                (true, false) => "git history unavailable: the tree is a checkout but git is not installed in the build image",
+                (true, true) => "git history unavailable: git could not read the checkout",
+                _ => "no git history in the tree (not a git checkout)",
+            };
+            return Ok(ToolResult::text(format!("{why}; use CHANGELOG/NEWS/docs instead")));
         }
         let shallow = lines.first().map(|l| l.trim() == "true").unwrap_or(true);
         let commits: u32 = lines.get(1).and_then(|l| l.trim().parse().ok()).unwrap_or(0);
         if shallow || commits < 3 {
             return Ok(ToolResult::text(format!("git history unavailable: {} ({} commit(s) reachable); use CHANGELOG/NEWS/docs instead", if shallow { "shallow clone" } else { "too few commits" }, commits)));
         }
-        let cmd = format!("git log -n {count} -i -E --grep='{pattern}' --format='%h %s' 2>/dev/null");
+        let cmd = format!("{GIT} log -n {count} -i -E --grep='{pattern}' --format='%h %s' 2>/dev/null");
         let log = self.sandbox.exec(&cmd, &ExecOptions::timeout(60)).await?;
         let mut out = String::new();
         for l in log.stdout.lines().take(count as usize) {
@@ -65,7 +77,7 @@ impl Tool for GitHistory {
             if sha.is_empty() {
                 continue;
             }
-            let show = self.sandbox.exec(&format!("git show --stat -p --format='%h %s%n%b' {sha} -- '*.c' '*.h' '*.cc' '*.cpp' 2>/dev/null | head -120"), &ExecOptions::timeout(60)).await?;
+            let show = self.sandbox.exec(&format!("{GIT} show --stat -p --format='%h %s%n%b' {sha} -- '*.c' '*.h' '*.cc' '*.cpp' 2>/dev/null | head -120"), &ExecOptions::timeout(60)).await?;
             out.push_str(&format!("=== {l}\n{}\n", ngnomes_agent::truncate(&show.stdout, 3000)));
         }
         Ok(ToolResult::text(if out.is_empty() { "no matching commits".into() } else { out }))
@@ -134,7 +146,7 @@ pub async fn ensure(ctx: &LayerContext, inventory: &Arc<SourceInventory>, sandbo
         inventory.build_files.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(", "),
         if evidence.is_empty() { "none".into() } else { evidence.join(", ") }
     );
-    let model = ctx.config.llm.model_for(Tier::Main);
+    let model = ctx.model_for(Tier::Main);
     let mut sem = ProjectSemantics { id: uuid::Uuid::new_v4(), tree_hash: hash, model, created_at: now(), ..Default::default() };
     let mut submitted = false;
     match agent.run(crate::prompts::SEMANTICS_SYSTEM, &task).await {
@@ -158,4 +170,21 @@ pub async fn ensure(ctx: &LayerContext, inventory: &Arc<SourceInventory>, sandbo
     }
     ctx.store.put_semantics(ctx.scan, sem.clone())?;
     Ok((sem, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ngnomes_sandbox::ScriptedSandbox;
+
+    #[tokio::test]
+    async fn a_checkout_without_git_in_the_image_is_reported_as_such() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on("rev-parse", 127, "");
+        sb.on_stdout("test -e .git", "checkout\n");
+        let r = GitHistory { sandbox: sb.clone() }.call(json!({})).await.unwrap();
+        let text = format!("{r:?}");
+        assert!(text.contains("git is not installed in the build image"), "{text}");
+        assert!(sb.commands()[0].contains("safe.directory"), "{:?}", sb.commands());
+    }
 }

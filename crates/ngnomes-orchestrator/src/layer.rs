@@ -437,7 +437,7 @@ impl LayerContext {
 
     fn tier_of(&self, model: &str) -> Option<String> {
         for t in [Tier::Cheap, Tier::Main, Tier::Strong] {
-            if self.config.llm.model_for(t) == model {
+            if self.model_for(t) == model {
                 return Some(format!("{t:?}").to_ascii_lowercase());
             }
         }
@@ -446,8 +446,14 @@ impl LayerContext {
 
     /// [`Self::complete`] with the model chosen for a tier.
     pub async fn complete_tier(&self, tier: Tier, mut req: ChatRequest) -> Result<ChatResponse> {
-        req.model = Some(self.config.llm.model_for(tier));
+        req.model = Some(self.model_for(tier));
         self.complete(req).await
+    }
+
+    /// The model this layer's calls use for a tier (a layer may pin one
+    /// model for all of them).
+    pub fn model_for(&self, tier: Tier) -> String {
+        self.config.model_in(&self.emitter.layer, tier)
     }
 
     /// A bounded pool for this layer: `pipeline.max_parallel_agents` wide,
