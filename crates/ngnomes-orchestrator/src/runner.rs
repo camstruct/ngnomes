@@ -183,6 +183,13 @@ impl Orchestrator {
             };
 
             let result = run_with_budget(layer.as_ref(), &ctx, budget).await;
+            // A layer the operator cancelled did not finish, whatever it
+            // returned: its pool gave the unstarted work back as failures.
+            // Recorded as succeeded, a resume would skip what is left.
+            let result = match result {
+                Ok(_) if self.control.cancelled() => Err(Error::Cancelled),
+                r => r,
+            };
             let tokens = ctx.tokens_used();
             run.tokens = *scan_ledger.lock().unwrap();
 
@@ -533,6 +540,31 @@ mod tests {
         let orch = orchestrator(&store).with_layer(Holder);
         let run = orch.run(PipelineContext::new(scope(&std::env::temp_dir(), ScanKind::Full))).await.unwrap();
         assert_eq!(run.status, ScanStatus::Completed, "{:?}", run.status);
+    }
+
+    struct Interrupted;
+    #[async_trait]
+    impl Layer for Interrupted {
+        fn name(&self) -> &str {
+            "interrupted"
+        }
+        async fn run(&self, ctx: &LayerContext) -> Result<LayerReport> {
+            ctx.control.cancel();
+            Ok(LayerReport::new("3 of 9 done, 6 failed"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_layer_is_not_recorded_as_succeeded() {
+        let store = Arc::new(MemoryStore::new());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let after = Probe::new("after", &order);
+        let after_runs = Arc::clone(&after.runs);
+        let orch = orchestrator(&store).with_layer(Interrupted).with_layer(after);
+        let run = orch.run(PipelineContext::new(scope(&std::env::temp_dir(), ScanKind::Full))).await.unwrap();
+        assert_eq!(run.status, ScanStatus::Cancelled);
+        assert!(matches!(run.stages[0].outcome, StageOutcome::Failed(_)), "a resume must run it again: {:?}", run.stages[0].outcome);
+        assert_eq!(after_runs.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

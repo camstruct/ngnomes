@@ -81,9 +81,12 @@ impl AgentPool {
         let mut done = 0usize;
         let mut slots: Vec<Option<Result<R>>> = Vec::new();
         while let Some(joined) = set.join_next().await {
-            done += 1;
-            if let Some(p) = &self.progress {
-                p(done, total);
+            // Work a cancel stopped is not done: progress stays where it was.
+            if !matches!(joined, Ok((_, Err(Error::Cancelled)))) {
+                done += 1;
+                if let Some(p) = &self.progress {
+                    p(done, total);
+                }
             }
             match joined {
                 Ok((idx, res)) => {
@@ -133,6 +136,26 @@ mod tests {
     }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn cancelled_tasks_do_not_count_as_progress() {
+        let control = Arc::new(crate::layer::Control::default());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s2 = Arc::clone(&seen);
+        let pool = AgentPool::new(1).cancellable(Arc::clone(&control)).with_progress(Arc::new(move |done, total| s2.lock().unwrap().push((done, total))));
+        let c2 = Arc::clone(&control);
+        pool.run_all(vec![1u32, 2, 3], move |n| {
+            let c = Arc::clone(&c2);
+            async move {
+                if n == 1 {
+                    c.cancel();
+                }
+                Ok(n)
+            }
+        })
+        .await;
+        assert_eq!(*seen.lock().unwrap(), vec![(1, 3)]);
+    }
 
     #[tokio::test]
     async fn results_are_index_aligned_and_concurrency_is_bounded() {

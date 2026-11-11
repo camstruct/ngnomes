@@ -196,6 +196,9 @@ impl Layer for ReportLayer {
         let mut model_off: Option<String> = None;
         let mut screened = 0usize;
         for (n, (cl, c, mut r, p)) in todo.into_iter().take(cfg.max_reports.max(1)).enumerate() {
+            if ctx.control.cancelled() {
+                break;
+            }
             if r.allocation_failure_injected.is_none() && r.expected_matched {
                 // Records written before the flag existed: decide it from
                 // the stored sources and commands.

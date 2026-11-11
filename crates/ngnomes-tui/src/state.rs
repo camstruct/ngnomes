@@ -82,6 +82,11 @@ pub struct App {
     pub status: String,
     pub started_ms: Option<i64>,
     pub finished_ms: Option<i64>,
+    /// Running time of the earlier runs of a resumed scan.
+    pub earlier_ms: i64,
+    /// Timestamp of the last folded event (ends a run that left no
+    /// `ScanFinished`, e.g. a killed process).
+    pub last_ms: Option<i64>,
     pub layers: Vec<LayerState>,
     pub events: Vec<ScanEvent>,
     /// Sequence number of the first event in `events` (ring buffer).
@@ -212,7 +217,13 @@ impl App {
             Event::ScanStarted { layers, target, resumed } => {
                 self.target = target.clone();
                 self.status = if *resumed { "running (resumed)".into() } else { "running".into() };
+                // A resume starts a new run in the same stream: bank the
+                // earlier run's time and reopen the clock.
+                if let Some(s) = self.started_ms {
+                    self.earlier_ms += (self.finished_ms.or(self.last_ms).unwrap_or(s) - s).max(0);
+                }
                 self.started_ms = Some(ev.ts_ms);
+                self.finished_ms = None;
                 for l in layers {
                     self.layer_mut(l);
                 }
@@ -229,6 +240,7 @@ impl App {
                 l.status = "running".into();
                 l.budget_secs = *budget_secs;
                 l.started_ms = Some(ev.ts_ms);
+                l.finished_ms = None;
             }
             Event::LayerProgress { what, done, total } => {
                 self.layer_mut(&layer).progress.insert(what.clone(), (*done, *total));
@@ -289,6 +301,7 @@ impl App {
             Event::Guidance { .. } => self.findings.push(idx),
             Event::ArtifactWritten { .. } | Event::Note { .. } => {}
         }
+        self.last_ms = Some(ev.ts_ms);
         self.events.push(ev);
     }
 
@@ -314,11 +327,12 @@ impl App {
     }
 
     pub fn elapsed_secs(&self, now_ms: i64) -> i64 {
-        match (self.started_ms, self.finished_ms) {
-            (Some(s), Some(f)) => (f - s) / 1000,
-            (Some(s), None) => (now_ms - s) / 1000,
+        let current = match (self.started_ms, self.finished_ms) {
+            (Some(s), Some(f)) => f - s,
+            (Some(s), None) => now_ms - s,
             _ => 0,
-        }
+        };
+        (self.earlier_ms + current.max(0)) / 1000
     }
 
     pub fn is_finished(&self) -> bool {
@@ -554,6 +568,24 @@ mod tests {
 
     fn ev(seq: u64, layer: &str, agent: Option<Uuid>, cluster: Option<Uuid>, event: Event) -> ScanEvent {
         ScanEvent { seq, ts_ms: 1000 * seq as i64, scan: Uuid::nil(), layer: layer.into(), agent, cluster, event }
+    }
+
+    #[test]
+    fn a_resumed_scan_sums_the_time_of_its_runs() {
+        let start = |resumed| Event::ScanStarted { layers: vec!["discovery".into()], target: "t".into(), resumed };
+        let mut app = App::new(0);
+        app.apply(ev(10, "", None, None, start(false)));
+        app.apply(ev(70, "", None, None, Event::ScanFinished { status: "Cancelled".into(), tokens: TokenLedger::default() }));
+        assert_eq!(app.elapsed_secs(999_000), 60);
+        // Resumed an hour later: the pause is not running time, and the
+        // earlier finish must not be measured against the new start.
+        app.apply(ev(3700, "", None, None, start(true)));
+        assert!(!app.is_finished());
+        assert_eq!(app.elapsed_secs(3_730_000), 90);
+        // A run that died without a finish event ends at its last event.
+        app.apply(ev(3720, "discovery", None, None, Event::LayerStarted { budget_secs: 1 }));
+        app.apply(ev(9000, "", None, None, start(true)));
+        assert_eq!(app.elapsed_secs(9_005_000), 85);
     }
 
     #[test]
