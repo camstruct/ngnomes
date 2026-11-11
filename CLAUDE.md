@@ -74,7 +74,7 @@ If a request would cross these lines, stop and raise it rather than implementing
   submit_build requires a prior identical VALIDATED), `agent::BuildAgent` (subset builds only above
   the size threshold; small targeted projects build in full so the tests
   exist), `layer::BuildLayer` (cache → sandbox → agent → clang installed by
-  code when `context.clang` → test baseline, taken from validation's run,
+  code when `context.clang`, git when the tree is a checkout → test baseline, taken from validation's run,
   none if the runner found no tests → snapshot → store).
 - `crates/ngnomes-analysis` — Layer 2 facts, no model: `clang` (AST-dump
   parser, compile-database → syntax-only commands, merge into tree-sitter

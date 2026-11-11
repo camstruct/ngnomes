@@ -313,6 +313,11 @@ flowchart TD
 - **clang goes into the image.** When the clang facts pass is enabled,
   the layer installs `clang` into the validated container before the
   snapshot, so Layer 2 can run it with the network off.
+- **git goes into the image when the tree is a checkout.** Layer 5's
+  project-semantics pass reads the project's earlier bug fixes with git
+  inside the sandbox, so the layer installs `git` the same way; without
+  it the history tool says the image lacks git, not that the tree has no
+  history.
 - **The test command is run before it is accepted.** After a full build
   validates, `validate_build` runs the proposed test command once on the
   unpatched tree. A runner that reports an empty suite, whatever it
@@ -492,13 +497,25 @@ flowchart TD
 - **Code decides.** The sanitizer, assertion, signal and timeout output is
   parsed into an outcome and a crash signature (tool, kind, in-tree
   frames). The signal must be the class and family the candidate
-  predicted, with a frame in its function or on its path. Frames inside
+  predicted, with a frame in its function or on its path. ASan and UBSan
+  share a build and count as one class, so an out-of-bounds index that
+  UBSan reports first still answers an ASan prediction; the family check
+  decides whether the kind is this defect's. A leak report counts only
+  for a resource-family candidate. A data race is placed by the frames
+  of both accesses, and a race on a coverage counter is the
+  instrumentation's own and is ignored. Frames inside
   the reproducer's own files never count as the predicted place; a
   driver-raised assertion counts only for logic-class candidates and only
   when coverage shows the candidate's function executed. A match must
   repeat once or is marked flaky.
 - **Reachability feedback.** Coverage is collected on every run, with a
-  shim that flushes counters on sanitizer death. The agent learns whether
+  shim that flushes counters on sanitizer death. A library writes one
+  counter file per object, so the candidate file's own are converted
+  first and a bounded number of others after them; when none covers the
+  file, it is reported as not executed only if the dump can tell (every
+  counter file was converted, or the build has an object for the file
+  and the run wrote nothing for it) and as unknown otherwise. The thread
+  variant updates its counters atomically. The agent learns whether
   the file, the function and the landmark lines executed, which tells it
   what is missing: initialisation, the right call, or the state
   constraints. A cluster whose file is never executed is dropped early.
@@ -570,7 +587,9 @@ flowchart TD
   fix is held to. Build files stay closed with one exception: a file
   the conventions name as the place test files are listed may gain
   lines, each of which must name a test file the patch creates and none
-  of which may set build flags. The diff should read as the maintainer's own code: a
+  of which may set build flags; where the list keeps several names to a
+  line, the new file's name may join an existing line as long as every
+  word that was there stays. The diff should read as the maintainer's own code: a
   comment is allowed only where the code would otherwise be ambiguous,
   and `validate_patch` reports the comment density of the added lines as
   advice (more than one line in three) so the agent trims narration
@@ -596,6 +615,13 @@ flowchart TD
   sanitizer variant validated under (kept in the build profile per
   variant), and each reproducer is recompiled from its recorded build
   command before it runs.
+- **A patch that is not accepted is tried again**, up to
+  `patch.max_iterations` times with a growing step cap. The edits stay
+  in the container, and the next iteration is given the diff so far,
+  the criteria the last validation failed, that validation's report
+  (the compiler error, the signal that still fired, the test that went
+  red), the previous agent's own account of where it stopped when it
+  ended without submitting, and the judge's critique.
 - **The judge** reads the diff against the root cause and the documented
   contracts and can only reject, sending its critique into the next
   iteration. It can never accept a patch the code rejected.

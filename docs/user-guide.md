@@ -311,6 +311,7 @@ max_functions = 2000
 corpus_examples = 3
 
 [reproduction]
+# model = "..."                 # one model for every call of this layer, whatever the tier
 max_clusters = 10               # root-cause clusters reproduced per scan, priority order
 include_plausible = true        # after every confirmed candidate
 max_iterations = 5              # agent episodes per cluster
@@ -329,6 +330,7 @@ pids_limit = 256
 max_tokens_per_cluster = 1500000 # fresh tokens, as above
 
 [patch]
+# model = "..."                 # one model for every call of this layer, whatever the tier
 max_clusters = 10               # reproduced clusters patched per scan
 patch_unreproduced = false      # confirmed-but-unreproduced clusters are skipped
 max_iterations = 4
