@@ -319,7 +319,7 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
         }
         return (true, format!("MATCH (driver assertion): {}() executed and the reproducer's check on its result failed — accepted as a demonstration of a logic defect; the predicted signal was {}. submit_reproducer will be accepted for this exact build/run", target.function, crate::prompts::signal_text(c.expected_signal)));
     }
-    if !outcome::signal_class_matches(c.expected_signal, obs) {
+    if !outcome::signal_class_matches(c.expected_signal, c.family, obs) {
         return (false, format!("observed {:?} ({} {}) but the candidate predicts {} — a different signal class; this is NOT a reproduction of this candidate (recorded as a side observation)", obs.outcome, sig.tool, sig.kind, crate::prompts::signal_text(c.expected_signal)));
     }
     if sig.frames.iter().all(|f| outcome::is_driver_frame(f)) {

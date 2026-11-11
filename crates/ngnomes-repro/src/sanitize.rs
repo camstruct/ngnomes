@@ -63,6 +63,11 @@ impl Variant {
         let mut s = format!("{san} -fno-omit-frame-pointer -g -O1");
         if coverage {
             s.push_str(" --coverage");
+            // Plain gcov counters race under threads, and ThreadSanitizer
+            // reports every one of them.
+            if matches!(self, Variant::Thread) {
+                s.push_str(" -fprofile-update=atomic");
+            }
         }
         s
     }

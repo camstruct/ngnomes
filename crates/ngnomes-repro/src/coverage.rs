@@ -21,15 +21,31 @@ pub fn reset_command() -> String {
 /// command output is tail-capped and gcov JSON for a big file exceeds it).
 pub const DUMP_PATH: &str = "/tmp/ngnomes-coverage.jsonl";
 
-/// Shell that writes the gcov JSON of every `.gcda` written by the run
-/// (gcc names them after the *object*, so `b.gcda` may hold `cJSON_Utils.c`)
+/// Counter files converted beside the candidate's own.
+const OTHERS: usize = 40;
+
+/// Shell that writes the gcov JSON of the `.gcda` files written by the run
 /// to [`DUMP_PATH`], one document per line; prints `NO_GCDA` or `DUMPED`.
-pub fn dump_command(_file: &str) -> String {
+/// A library leaves one `.gcda` per object, far more than is worth
+/// converting and storing per run, so the ones for the candidate's file
+/// come first (gcc names them after the *object*: `url.c.gcda`,
+/// `url.gcda`, `libcurl_la-url.gcda`) and [`OTHERS`] more follow, which
+/// is where a header's functions and an amalgamated unit show up. A last
+/// line says whether the dump decides the file's absence: every counter
+/// file was converted, or the build has an object of that name and this
+/// run wrote no counters for it.
+pub fn dump_command(file: &str) -> String {
+    let base = file.rsplit('/').next().unwrap_or(file);
+    let stem: String = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base).chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+')).collect();
+    let named = |ext: &str| if stem.is_empty() { "-false".to_string() } else { format!("\\( -name '{stem}.{ext}' -o -name '{stem}.*.{ext}' -o -name '*-{stem}.{ext}' \\)") };
+    let (own, own_notes) = (named("gcda"), named("gcno"));
     format!(
-        ": > {DUMP_PATH}; set -- $(find . -name '*.gcda' -type f -newer {MARKER} 2>/dev/null | head -60); \
+        ": > {DUMP_PATH}; total=$(find . -name '*.gcda' -type f -newer {MARKER} 2>/dev/null | wc -l); \
+         set -- $( {{ find . -name '*.gcda' -type f -newer {MARKER} {own} 2>/dev/null | head -8; find . -name '*.gcda' -type f -newer {MARKER} 2>/dev/null | head -{OTHERS}; }} | awk '!seen[$0]++'); \
          if [ $# -eq 0 ]; then echo NO_GCDA; exit 0; fi; \
          for g in \"$@\"; do d=$(dirname \"$g\"); b=$(basename \"$g\"); \
-           (cd \"$d\" && (gcov --json-format --stdout \"$b\" 2>/dev/null || llvm-cov gcov --json-format --stdout \"$b\" 2>/dev/null) | tr -d '\\n'; echo) >> {DUMP_PATH}; done; echo DUMPED"
+           (cd \"$d\" && (gcov --json-format --stdout \"$b\" 2>/dev/null || llvm-cov gcov --json-format --stdout \"$b\" 2>/dev/null) | tr -d '\\n'; echo) >> {DUMP_PATH}; done; \
+         if [ $# -ge \"$total\" ] || [ -n \"$(find . -name '*.gcno' -type f {own_notes} 2>/dev/null | head -1)\" ]; then echo '{{\"files\":[],\"decisive\":true}}' >> {DUMP_PATH}; fi; echo DUMPED"
     )
 }
 
@@ -37,6 +53,9 @@ pub fn dump_command(_file: &str) -> String {
 struct GcovJson {
     #[serde(default)]
     files: Vec<GcovFile>,
+    /// The dump's closing line: a file it does not cover did not run.
+    #[serde(default)]
+    decisive: bool,
 }
 #[derive(Debug, Deserialize)]
 struct GcovFile {
@@ -79,11 +98,15 @@ pub fn reachability(json: &str, file: &str, function: &str, range: (u32, u32), l
     if docs.is_empty() {
         return None;
     }
-    let f = docs
-        .iter()
-        .flat_map(|d| d.files.iter())
-        .find(|f| f.file.rsplit('/').next().unwrap_or(&f.file) == base)
-        .or_else(|| if docs.len() == 1 { docs[0].files.first() } else { None })?;
+    // The same source can sit in several objects (a shared and a static
+    // library, a test binary): the one that ran is the one that counts.
+    let covering: Vec<&GcovFile> = docs.iter().flat_map(|d| d.files.iter()).filter(|f| f.file.rsplit('/').next().unwrap_or(&f.file) == base).collect();
+    let ran = |f: &&GcovFile| f.lines.iter().any(|l| l.count > 0);
+    let Some(f) = covering.iter().copied().find(ran).or(covering.first().copied()).or_else(|| if docs.len() == 1 { docs[0].files.first() } else { None }) else {
+        // Counters were written and none is this file's: the file did
+        // not run when the dump can tell, unknown otherwise.
+        return docs.iter().any(|d| d.decisive).then(|| ReachabilitySignals { known: true, lines_expected: landmark_lines.to_vec(), ..Default::default() });
+    };
     let executed: Vec<u32> = f.lines.iter().filter(|l| l.count > 0).map(|l| l.line_number).collect();
     let file_reached = !executed.is_empty();
     let mut functions_reached: Vec<String> = f.functions.iter().filter(|g| g.execution_count > 0).map(|g| g.name.clone()).collect();
@@ -197,6 +220,15 @@ mod tests {
         let r = reachability(&format!("{other}{JSON}"), "src/inflate.c", "inflate", (600, 1300), &[650]).unwrap();
         assert_eq!(r.lines_reached, vec![650], "concatenated documents");
         assert!(reachability(&format!("{other}\n{other}\n"), "src/inflate.c", "inflate", (600, 1300), &[]).is_none(), "ambiguous: no doc for the file");
+        // The dump says it can tell: the file was not in this run.
+        let r = reachability(&format!("{other}\n{other}\n{{\"files\":[],\"decisive\":true}}\n"), "src/inflate.c", "inflate", (600, 1300), &[650]).unwrap();
+        assert!(r.known && !r.file_reached && !r.function_reached && r.lines_expected == vec![650]);
+        // Two objects hold the file; the one that ran is read.
+        let idle = JSON.replace("\"execution_count\":1", "\"execution_count\":0").replace("\"count\":1", "\"count\":0").replace("\"count\":3", "\"count\":0");
+        let r = reachability(&format!("{idle}\n{JSON}\n"), "src/inflate.c", "inflate", (600, 1300), &[650]).unwrap();
+        assert!(r.function_reached, "{r:?}");
+        let cmd = dump_command("lib/urlapi.c");
+        assert!(cmd.contains("-name 'urlapi.gcda' -o -name 'urlapi.*.gcda'") && cmd.contains("-name 'urlapi.*.gcno'"), "{cmd}");
     }
 
     #[test]

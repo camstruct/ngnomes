@@ -137,7 +137,13 @@ fn parse_sanitizer(text: &str, tree_markers: &[&str]) -> Option<CrashSignature> 
         } else {
             continue;
         };
-        let mut frames = frames_after(&lines[i..], tree_markers);
+        // A race on a gcov counter is the coverage instrumentation racing
+        // with itself, not the project: look for the next report.
+        if tool == "tsan" && on_coverage_counter(&lines[i..]) {
+            continue;
+        }
+        // A race is two accesses: the frames of both stacks place it.
+        let mut frames = frames_after(&lines[i..], tree_markers, if tool == "tsan" { 2 } else { 1 });
         if tool == "ubsan" {
             if let Some(loc) = ubsan_location(l) {
                 frames.insert(0, loc);
@@ -252,12 +258,20 @@ fn ubsan_location(l: &str) -> Option<String> {
 /// Sanitizer stack frames (`#N 0x… in func file:line:col`), innermost first,
 /// keeping only in-tree frames. Stops at the first blank line after frames
 /// begin so the allocation/free histories of ASan reports are not mixed in.
-fn frames_after(lines: &[&str], tree_markers: &[&str]) -> Vec<String> {
+/// True when the ThreadSanitizer report starting at `lines[0]` names a
+/// gcov counter (`__gcov0.fn`) as the racing location.
+fn on_coverage_counter(lines: &[&str]) -> bool {
+    lines.iter().skip(1).map(|l| l.trim()).take_while(|l| !l.starts_with("SUMMARY:") && !l.starts_with("WARNING: ThreadSanitizer:")).any(|l| l.starts_with("Location is global '__gcov"))
+}
+
+/// In-tree frames of the first `stacks` stack traces after the headline.
+fn frames_after(lines: &[&str], tree_markers: &[&str], stacks: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut started = false;
+    let mut seen = 0;
     for raw in lines.iter().skip(1) {
         let l = raw.trim();
-        if l.starts_with('#') && l.contains(" in ") {
+        if is_frame_line(l) {
             started = true;
             if let Some(f) = frame(l, tree_markers) {
                 if !out.contains(&f) {
@@ -265,6 +279,14 @@ fn frames_after(lines: &[&str], tree_markers: &[&str]) -> Vec<String> {
                 }
             }
         } else if started && l.is_empty() {
+            started = false;
+            seen += 1;
+            if seen >= stacks {
+                break;
+            }
+        } else if seen > 0 && !l.is_empty() && !l.starts_with("Previous ") {
+            // Past the access stacks: where the threads were created or
+            // the memory allocated says nothing about the fault's place.
             break;
         }
         if out.len() >= 8 {
@@ -274,15 +296,26 @@ fn frames_after(lines: &[&str], tree_markers: &[&str]) -> Vec<String> {
     out
 }
 
+/// `#0 0x55e4 in inflate …` (ASan, UBSan, LSan) or `#0 inflate …` (TSan).
+fn is_frame_line(l: &str) -> bool {
+    l.strip_prefix('#').map(|r| r.starts_with(|c: char| c.is_ascii_digit()) && r.split_whitespace().count() >= 3).unwrap_or(false)
+}
+
 fn frame(l: &str, tree_markers: &[&str]) -> Option<String> {
-    // `#0 0x55e4 in inflate /work/inflate.c:1234:9` or `… in inflate (/work/libz.so+0x1234)`
-    let rest = l.split(" in ").nth(1)?.trim();
+    // `#0 0x55e4 in inflate /work/inflate.c:1234:9`, `… in inflate (/work/libz.so+0x1234)`,
+    // or ThreadSanitizer's `#0 inflate /work/inflate.c:1234 (libz.so+0x1234) (BuildId: …)`.
+    let rest = match l.split_once(" in ") {
+        Some((_, rest)) => rest.trim(),
+        None => l.split_once(' ')?.1.trim(),
+    };
     let mut parts = rest.splitn(2, ' ');
     let func = parts.next()?.trim();
     let loc = parts.next()?.trim();
     if loc.starts_with('(') {
         return None; // unsymbolised library frame
     }
+    // Drop a trailing `(module+0x…) (BuildId: …)`.
+    let loc = loc.split(" (").next().unwrap_or(loc).trim();
     let in_tree = tree_markers.is_empty() || tree_markers.iter().any(|m| !m.is_empty() && loc.contains(m));
     if !in_tree {
         return None;
@@ -326,15 +359,21 @@ fn excerpt(text: &str, headline: &str) -> String {
 /// Does the observed signal belong to the class the candidate predicted?
 /// Coarse on purpose: ASan for a crash prediction is fine (stronger
 /// evidence), a leak for a predicted overflow is not.
-pub fn signal_class_matches(expected: ExpectedSignal, obs: &Observed) -> bool {
+/// Does the observed signal belong to the class the candidate predicts?
+/// AddressSanitizer and UBSan run in the same build and a prediction of
+/// one is routinely reported by the other (an out-of-bounds index is
+/// UBSan's before it is ASan's), so they are one class; whether the kind
+/// is this defect's is the family check's call. A leak report counts only
+/// for a resource-family candidate: for any other it is a side effect.
+pub fn signal_class_matches(expected: ExpectedSignal, family: CweFamily, obs: &Observed) -> bool {
     let tool = obs.signature.as_ref().map(|s| s.tool.as_str()).unwrap_or("");
+    let leak_predicted = tool == "lsan" && family == CweFamily::Resource;
     match expected {
-        ExpectedSignal::Asan => matches!(tool, "asan"),
-        ExpectedSignal::Ubsan => matches!(tool, "ubsan"),
+        ExpectedSignal::Asan | ExpectedSignal::Ubsan => matches!(tool, "asan" | "ubsan") || leak_predicted,
         ExpectedSignal::Tsan => matches!(tool, "tsan"),
         ExpectedSignal::Msan => matches!(tool, "msan" | "asan"),
         ExpectedSignal::Assertion => obs.outcome == ReproOutcome::AssertionFailure,
-        ExpectedSignal::Crash => matches!(obs.outcome, ReproOutcome::Crash | ReproOutcome::SanitizerError) && tool != "lsan",
+        ExpectedSignal::Crash => matches!(obs.outcome, ReproOutcome::Crash | ReproOutcome::SanitizerError) && (tool != "lsan" || leak_predicted),
         ExpectedSignal::Hang => obs.outcome == ReproOutcome::HangTimeout,
         ExpectedSignal::Unknown => obs.outcome != ReproOutcome::NotReproduced,
     }
@@ -466,9 +505,10 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert!(frame_in(&sig, &["inflate".to_string()]));
         assert!(!frame_in(&sig, &["inflateInit2_".to_string()]), "allocation history is not the fault frame");
         assert!(frame_in_file(&sig, "src/inflate.c"));
-        assert!(signal_class_matches(ExpectedSignal::Asan, &o));
-        assert!(signal_class_matches(ExpectedSignal::Crash, &o));
-        assert!(!signal_class_matches(ExpectedSignal::Ubsan, &o));
+        assert!(signal_class_matches(ExpectedSignal::Asan, CweFamily::Spatial, &o));
+        assert!(signal_class_matches(ExpectedSignal::Crash, CweFamily::Spatial, &o));
+        assert!(signal_class_matches(ExpectedSignal::Ubsan, CweFamily::Spatial, &o), "one build, one class");
+        assert!(!signal_class_matches(ExpectedSignal::Tsan, CweFamily::Spatial, &o));
         assert!(family_matches(CweFamily::Spatial, &o));
         assert!(!family_matches(CweFamily::Temporal, &o));
         assert_eq!(sig.key(), "asan|heap-buffer-overflow|inflate inflate.c:1234|main .ngnomes-repro/repro.c:20");
@@ -498,18 +538,19 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         let s = parse(&out(Some(139), "", false), &[]);
         assert_eq!(s.outcome, ReproOutcome::Crash);
         assert_eq!(s.signature.as_ref().unwrap().kind, "SEGV");
-        assert!(signal_class_matches(ExpectedSignal::Crash, &s));
-        assert!(!signal_class_matches(ExpectedSignal::Asan, &s));
+        assert!(signal_class_matches(ExpectedSignal::Crash, CweFamily::Pointer, &s));
+        assert!(!signal_class_matches(ExpectedSignal::Asan, CweFamily::Pointer, &s));
         let t = parse(&out(Some(124), "", true), &[]);
         assert_eq!(t.outcome, ReproOutcome::HangTimeout);
-        assert!(signal_class_matches(ExpectedSignal::Hang, &t));
+        assert!(signal_class_matches(ExpectedSignal::Hang, CweFamily::Resource, &t));
         let n = parse(&out(Some(0), "all good\n", false), &[]);
         assert_eq!(n.outcome, ReproOutcome::NotReproduced);
         assert!(n.signature.is_none());
-        assert!(!signal_class_matches(ExpectedSignal::Unknown, &n));
+        assert!(!signal_class_matches(ExpectedSignal::Unknown, CweFamily::Input, &n));
         let leak = parse(&out(Some(23), "==1==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 8 byte(s) in 1 object(s) allocated from:\n    #0 0x1 in malloc x\n    #1 0x2 in mk /work/a.c:3\n", false), &["/work/"]);
         assert_eq!(leak.signature.as_ref().unwrap().kind, "leak");
-        assert!(!signal_class_matches(ExpectedSignal::Crash, &leak), "a leak is not a crash");
+        assert!(!signal_class_matches(ExpectedSignal::Crash, CweFamily::Temporal, &leak), "a leak is not a crash");
+        assert!(signal_class_matches(ExpectedSignal::Asan, CweFamily::Resource, &leak), "a predicted leak is reported by LeakSanitizer");
         assert!(family_matches(CweFamily::Resource, &leak));
     }
 
@@ -539,6 +580,16 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert_eq!(sig.kind, "data-race");
         assert_eq!(sig.frames, vec!["writer r.c:10"]);
         assert_eq!(family_for(&sig), CweFamily::Concurrency);
+        // The report as gcc's runtime prints it: no ` in `, a module and a
+        // build id after the location, two access stacks, then the threads.
+        let real = "WARNING: ThreadSanitizer: data race (pid=499)\n  Read of size 8 at 0x55 by thread T2:\n    #0 keylog_open lib/vtls/keylog.c:60 (libcurl-d.so.4+0x2870) (BuildId: 8c24)\n    #1 thrB .ngnomes-repro/repro.c:61 (repro+0x2af2) (BuildId: 8c24)\n\n  Previous write of size 8 at 0x55 by thread T1:\n    #0 keylog_close lib/vtls/keylog.c:90 (libcurl-d.so.4+0x2883) (BuildId: 8c24)\n    #1 thrA .ngnomes-repro/repro.c:45 (repro+0x2db7) (BuildId: 8c24)\n\n  Location is global 'keylog_file_fp' of size 8 at 0x55 (libcurl-d.so.4+0x84e0)\n\n  Thread T2 (tid=502, running) created by main thread at:\n    #0 pthread_create ../../../../src/libsanitizer/tsan/tsan_interceptors_posix.cpp:1022 (libtsan.so.2+0x5ac1a) (BuildId: 2a13)\n    #1 main .ngnomes-repro/repro.c:79 (repro+0x32fb) (BuildId: 8c24)\n\nSUMMARY: ThreadSanitizer: data race lib/vtls/keylog.c:60 in keylog_open\n";
+        let sig = parse(&out(Some(66), real, false), &[]).signature.unwrap();
+        assert_eq!(sig.frames, vec!["keylog_open lib/vtls/keylog.c:60", "thrB .ngnomes-repro/repro.c:61", "keylog_close lib/vtls/keylog.c:90", "thrA .ngnomes-repro/repro.c:45"]);
+        // A race on a coverage counter is skipped; the report after it counts.
+        let counter = real.replace("global 'keylog_file_fp'", "global '__gcov0.keylog_open'");
+        assert!(parse(&out(Some(66), &counter, false), &[]).signature.is_none());
+        let both = format!("{counter}=====\n{real}");
+        assert_eq!(parse(&out(Some(66), &both, false), &[]).signature.unwrap().frames.len(), 4);
         let u = parse(&out(Some(1), "==1==ERROR: AddressSanitizer: heap-use-after-free on address 0x6\n    #0 0x1 in suffix_object /work/cJSON.c:100:5\n", false), &["/work/"]);
         assert!(family_matches(CweFamily::Temporal, &u));
         assert!(!family_matches(CweFamily::Spatial, &u));
