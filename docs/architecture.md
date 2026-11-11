@@ -687,6 +687,13 @@ clusters, reproducers, patches and reports with the events of the same
 cluster), **Artifacts**, **Events** (the raw timeline with filter) and
 **Config** (every setting, editable, written to the project config).
 
+The UI's cost per frame does not grow with the scan. Watch mode keeps a
+cursor into the event stream and the artifact index and reads only what
+was appended since; the views hold the most recent 50,000 events in
+memory, with everything older still in the store; and a list formats
+only the rows on screen, around the selection. Full prompts, responses
+and command output stay on disk as artifacts until a row is opened.
+
 Operator controls: cancel gracefully (running agents stop before their
 next model call, pools start nothing new, the layer persists what it has
 and the record closes as cancelled), skip a cluster, pause every agent before its next

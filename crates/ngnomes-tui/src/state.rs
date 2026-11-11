@@ -2,6 +2,7 @@
 //! model calls and findings. Pure (no terminal), so it is unit-tested and
 //! identical for live, watch and inspect modes.
 
+use std::sync::Arc;
 use std::collections::{BTreeMap, HashMap};
 
 use ngnomes_core::domain::TokenLedger;
@@ -119,7 +120,12 @@ pub struct App {
     pub all: Vec<ScanEvent>,
     /// Replay cutoff: number of events folded in; `None` = live/complete.
     pub replay: Option<usize>,
+    /// [`App::ids`] of an append-only view, kept until it grows.
+    row_cache: std::cell::RefCell<Option<(RowKey, Arc<Vec<usize>>)>>,
 }
+
+/// View, filter, events, artifacts, first sequence number.
+type RowKey = (usize, String, usize, usize, u64);
 
 impl App {
     pub fn new(token_cap: u64) -> Self {
@@ -339,27 +345,79 @@ impl App {
         self.finished_ms.is_some()
     }
 
-    /// The list the current view shows, as (index into events or agents, line).
-    pub fn rows(&self) -> Vec<(usize, String)> {
-        let f = self.filter.to_ascii_lowercase();
-        let keep = |s: &str| f.is_empty() || s.to_ascii_lowercase().contains(&f);
+    /// The line of one row of the current view (`i` indexes events,
+    /// agents, layers, artifacts or config lines, as the view dictates).
+    pub fn line(&self, i: usize) -> String {
         match self.view {
-            View::Pipeline => self.layers.iter().enumerate().map(|(i, l)| (i, format!("{:<12} {:<10} {}", l.name, l.status, progress_text(l)))).filter(|(_, s)| keep(s)).collect(),
-            View::Agents => self.agents.iter().enumerate().rev().map(|(i, a)| (i, format!("{:<9} {:<8} {:>2}/{:<2} {:>3} calls {:<14} {:>7} tok  {}", a.status, a.layer, a.step, a.max_steps, a.tool_calls, a.last_tool, a.tokens, a.label))).filter(|(_, s)| keep(s)).collect(),
-            View::Commands => self.commands.iter().rev().map(|&i| (i, match &self.events[i].event { Event::SandboxExec { container, command, exit_code, timed_out, duration_ms, .. } => format!("{:<8} {:<24} {:>6} ms  {}", if *timed_out { "TIMEOUT".to_string() } else { format!("exit {}", exit_code.map(|c| c.to_string()).unwrap_or("sig".into())) }, truncate(container, 24), duration_ms, first_line(command)), _ => String::new() })).filter(|(_, s)| keep(s)).collect(),
-            View::Models => self.model_calls.iter().rev().map(|&i| (i, match &self.events[i].event { Event::ModelCall { tier, model, prompt_tokens, completion_tokens, latency_ms, preview, .. } => format!("{:<6} {:<10} {:>7}+{:<5} {:>6} ms  {}", tier.clone().unwrap_or_default(), truncate(model, 10), prompt_tokens, completion_tokens, latency_ms, preview), _ => String::new() })).filter(|(_, s)| keep(s)).collect(),
-            View::Findings => self.findings.iter().rev().map(|&i| (i, match &self.events[i].event { Event::Finding { record, summary, .. } => format!("{:<10} {:<10} {}", self.events[i].layer, record, summary), Event::Guidance { target, text } => format!("{:<10} {:<10} → {target}: {text}", "operator", "guidance"), _ => String::new() })).filter(|(_, s)| keep(s)).collect(),
-            View::Artifacts => self.artifacts.iter().enumerate().rev().map(|(i, a)| (i, format!("{:<18} {:>9} B {:<5} {}", a.kind, a.bytes, a.encoding.clone().unwrap_or_default(), &a.id[..12.min(a.id.len())]))).filter(|(_, s)| keep(s)).collect(),
-            View::Events => self.events.iter().enumerate().rev().map(|(i, e)| (i, format!("{:>6} {:<12} {}", e.seq, e.layer, event_line(e)))).filter(|(_, s)| keep(s)).collect(),
-            View::Config => self.config.as_ref().map(|c| c.rows().into_iter().enumerate().filter(|(_, s)| keep(s)).collect()).unwrap_or_default(),
+            View::Pipeline => self.layers.get(i).map(|l| format!("{:<12} {:<10} {}", l.name, l.status, progress_text(l))).unwrap_or_default(),
+            View::Agents => self.agents.get(i).map(|a| format!("{:<9} {:<8} {:>2}/{:<2} {:>3} calls {:<14} {:>7} tok  {}", a.status, a.layer, a.step, a.max_steps, a.tool_calls, a.last_tool, a.tokens, a.label)).unwrap_or_default(),
+            View::Commands => match self.events.get(i).map(|e| &e.event) {
+                Some(Event::SandboxExec { container, command, exit_code, timed_out, duration_ms, .. }) => format!("{:<8} {:<24} {:>6} ms  {}", if *timed_out { "TIMEOUT".to_string() } else { format!("exit {}", exit_code.map(|c| c.to_string()).unwrap_or("sig".into())) }, truncate(container, 24), duration_ms, first_line(command)),
+                _ => String::new(),
+            },
+            View::Models => match self.events.get(i).map(|e| &e.event) {
+                Some(Event::ModelCall { tier, model, prompt_tokens, completion_tokens, latency_ms, preview, .. }) => format!("{:<6} {:<10} {:>7}+{:<5} {:>6} ms  {}", tier.clone().unwrap_or_default(), truncate(model, 10), prompt_tokens, completion_tokens, latency_ms, preview),
+                _ => String::new(),
+            },
+            View::Findings => match self.events.get(i).map(|e| (&e.layer, &e.event)) {
+                Some((layer, Event::Finding { record, summary, .. })) => format!("{:<10} {:<10} {}", layer, record, summary),
+                Some((_, Event::Guidance { target, text })) => format!("{:<10} {:<10} → {target}: {text}", "operator", "guidance"),
+                _ => String::new(),
+            },
+            View::Artifacts => self.artifacts.get(i).map(|a| format!("{:<18} {:>9} B {:<5} {}", a.kind, a.bytes, a.encoding.clone().unwrap_or_default(), &a.id[..12.min(a.id.len())])).unwrap_or_default(),
+            View::Events => self.events.get(i).map(|e| format!("{:>6} {:<12} {}", e.seq, e.layer, event_line(e))).unwrap_or_default(),
+            View::Config => self.config.as_ref().and_then(|c| c.rows().into_iter().nth(i)).unwrap_or_default(),
         }
+    }
+
+    /// The rows of the current view in display order (newest first), as
+    /// indexes for [`Self::line`], with the filter applied. Nothing is
+    /// formatted unless a filter needs the text, and the answer for the
+    /// append-only views is kept until something is appended: a frame
+    /// costs what is on screen, not what the scan has produced.
+    pub fn ids(&self) -> Arc<Vec<usize>> {
+        let append_only = matches!(self.view, View::Commands | View::Models | View::Findings | View::Artifacts | View::Events);
+        let key = (self.view.index(), self.filter.clone(), self.events.len(), self.artifacts.len(), self.first_seq);
+        if append_only {
+            if let Some((k, ids)) = &*self.row_cache.borrow() {
+                if *k == key {
+                    return Arc::clone(ids);
+                }
+            }
+        }
+        let all: Vec<usize> = match self.view {
+            View::Pipeline => (0..self.layers.len()).collect(),
+            View::Agents => (0..self.agents.len()).rev().collect(),
+            View::Commands => self.commands.iter().rev().copied().collect(),
+            View::Models => self.model_calls.iter().rev().copied().collect(),
+            View::Findings => self.findings.iter().rev().copied().collect(),
+            View::Artifacts => (0..self.artifacts.len()).rev().collect(),
+            View::Events => (0..self.events.len()).rev().collect(),
+            View::Config => (0..self.config.as_ref().map(|c| c.rows().len()).unwrap_or(0)).collect(),
+        };
+        let f = self.filter.to_ascii_lowercase();
+        let ids = Arc::new(if f.is_empty() { all } else { all.into_iter().filter(|&i| self.line(i).to_ascii_lowercase().contains(&f)).collect() });
+        if append_only {
+            *self.row_cache.borrow_mut() = Some((key, Arc::clone(&ids)));
+        }
+        ids
+    }
+
+    /// The index behind the selected row, if the view has any row.
+    pub fn selected_id(&self) -> Option<usize> {
+        let ids = self.ids();
+        ids.get(self.selected[self.view.index()].min(ids.len().saturating_sub(1))).copied()
+    }
+
+    /// Every row of the current view with its text (tests and exports;
+    /// the screen formats only the rows it shows).
+    pub fn rows(&self) -> Vec<(usize, String)> {
+        self.ids().iter().map(|&i| (i, self.line(i))).collect()
     }
 
     /// Detail text for the selected row (without loading artifacts).
     pub fn detail_text(&self) -> String {
-        let rows = self.rows();
-        let sel = self.selected[self.view.index()].min(rows.len().saturating_sub(1));
-        let Some(&(i, _)) = rows.get(sel) else { return String::new() };
+        let Some(i) = self.selected_id() else { return String::new() };
         match self.view {
             View::Pipeline => {
                 let l = &self.layers[i];
@@ -420,9 +478,7 @@ impl App {
 
     /// Artifact ids the selected row refers to (for Enter).
     pub fn selected_artifacts(&self) -> Vec<(String, String)> {
-        let rows = self.rows();
-        let sel = self.selected[self.view.index()].min(rows.len().saturating_sub(1));
-        let Some(&(i, _)) = rows.get(sel) else { return vec![] };
+        let Some(i) = self.selected_id() else { return vec![] };
         match self.view {
             View::Models => match &self.events[i].event {
                 Event::ModelCall { prompt_artifact, response_artifact, .. } => [("prompt", prompt_artifact), ("response", response_artifact)].into_iter().filter_map(|(n, a)| a.clone().map(|a| (n.to_string(), a))).collect(),
@@ -444,9 +500,7 @@ impl App {
     }
 
     pub fn selected_cluster(&self) -> Option<Uuid> {
-        let rows = self.rows();
-        let sel = self.selected[self.view.index()].min(rows.len().saturating_sub(1));
-        let &(i, _) = rows.get(sel)?;
+        let i = self.selected_id()?;
         match self.view {
             View::Agents => self.agents[i].cluster,
             View::Findings | View::Events | View::Commands | View::Models => self.events[i].cluster,
@@ -455,7 +509,7 @@ impl App {
     }
 
     pub fn move_selection(&mut self, delta: i64) {
-        let n = self.rows().len();
+        let n = self.ids().len();
         let v = self.view.index();
         if n == 0 {
             self.selected[v] = 0;

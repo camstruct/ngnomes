@@ -20,6 +20,9 @@ use tokio::sync::broadcast;
 use crate::state::{App, View};
 use crate::ui;
 
+/// How often a watched scan's store is asked for new events.
+const WATCH_POLL_MS: i64 = 250;
+
 /// Where new events come from.
 pub enum Source {
     /// Live broadcast from an in-process scan.
@@ -36,22 +39,25 @@ pub struct Session {
     pub scan: Option<ScanId>,
     pub control: Option<Arc<Control>>,
     pub source: Source,
-    seen: usize,
+    /// Store cursors: only what was appended since is read.
+    events_cursor: u64,
+    artifacts_cursor: u64,
+    polled_ms: i64,
     artifacts_refreshed_ms: i64,
 }
 
 impl Session {
     pub fn new(app: App, store: Arc<dyn Store>, scan: Option<ScanId>, control: Option<Arc<Control>>, source: Source) -> Self {
-        Self { app, store, scan, control, source, seen: 0, artifacts_refreshed_ms: 0 }
+        Self { app, store, scan, control, source, events_cursor: 0, artifacts_cursor: 0, polled_ms: 0, artifacts_refreshed_ms: 0 }
     }
 
     /// Preload a scan's stored stream (inspect/watch).
     pub fn load_stored(&mut self) {
         if let Some(scan) = self.scan {
-            if let Ok(events) = self.store.events(scan) {
-                for ev in events.into_iter().skip(self.seen) {
+            if let Ok((events, next)) = self.store.events_after(scan, self.events_cursor) {
+                self.events_cursor = next;
+                for ev in events {
                     self.app.apply(ev);
-                    self.seen += 1;
                 }
             }
         }
@@ -72,14 +78,21 @@ impl Session {
                     Err(_) => break,
                 }
             },
-            Source::Watch { .. } => self.load_stored(),
+            Source::Watch { .. } => {
+                let now = now_ms();
+                if now - self.polled_ms >= WATCH_POLL_MS {
+                    self.polled_ms = now;
+                    self.load_stored();
+                }
+            }
             Source::Inspect => {}
         }
         let now = now_ms();
         if now - self.artifacts_refreshed_ms > 2000 {
             if let Some(scan) = self.scan {
-                if let Ok(a) = self.store.artifacts(scan) {
-                    self.app.artifacts = a;
+                if let Ok((new, next)) = self.store.artifacts_after(scan, self.artifacts_cursor) {
+                    self.artifacts_cursor = next;
+                    self.app.artifacts.extend(new);
                 }
             }
             self.artifacts_refreshed_ms = now;
@@ -111,9 +124,7 @@ impl Session {
     /// The target a guidance note typed now would go to: the selected
     /// agent, else the selected row's cluster, else its layer, else the scan.
     pub fn note_target(&self) -> Target {
-        let rows = self.app.rows();
-        let sel = self.app.selected[self.app.view.index()].min(rows.len().saturating_sub(1));
-        if let Some(&(i, _)) = rows.get(sel) {
+        if let Some(i) = self.app.selected_id() {
             match self.app.view {
                 View::Agents => {
                     let a = &self.app.agents[i];

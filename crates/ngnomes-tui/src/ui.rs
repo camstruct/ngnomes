@@ -42,12 +42,17 @@ fn tabs(f: &mut Frame, area: Rect, app: &App) {
 
 fn body(f: &mut Frame, area: Rect, app: &App) {
     let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(48), Constraint::Percentage(52)]).split(area);
-    let rows = app.rows();
-    let items: Vec<ListItem> = rows.iter().map(|(_, s)| ListItem::new(Line::from(Span::raw(s.clone())))).collect();
-    let n = rows.len();
+    // Only the rows on screen are formatted: a window of the list's
+    // height that keeps the selection in view.
+    let ids = app.ids();
+    let n = ids.len();
+    let sel = app.selected[app.view.index()].min(n.saturating_sub(1));
+    let height = (cols[0].height.saturating_sub(2) as usize).max(1);
+    let start = sel.saturating_sub(height / 2).min(n.saturating_sub(height));
+    let items: Vec<ListItem> = ids.iter().skip(start).take(height).map(|&i| ListItem::new(Line::from(Span::raw(app.line(i))))).collect();
     let mut state = ListState::default();
     if n > 0 {
-        state.select(Some(app.selected[app.view.index()].min(n - 1)));
+        state.select(Some(sel - start));
     }
     let title = format!(" {} ({}){} ", app.view.title(), n, if app.filter.is_empty() { String::new() } else { format!(" filter: {}", app.filter) });
     let list = List::new(items).block(Block::default().borders(Borders::ALL).title(title)).highlight_style(Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD)).highlight_symbol("▶ ");
@@ -101,5 +106,33 @@ mod tests {
         terminal.draw(|f| draw(f, &app, 5000)).unwrap();
         let text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("nGnomes") && text.contains("/proj") && text.contains("make") && text.contains("Commands"));
+    }
+
+    #[test]
+    fn a_long_list_draws_the_window_around_the_selection() {
+        let mut app = App::new(0);
+        for seq in 0..5000u64 {
+            app.apply(ScanEvent { seq, ts_ms: 0, scan: uuid::Uuid::nil(), layer: "l".into(), agent: None, cluster: None, event: Event::Note { text: format!("note-{seq}-end") } });
+        }
+        app.set_view(View::Events);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let screen = |t: &Terminal<TestBackend>| -> String { t.backend().buffer().content().iter().map(|c| c.symbol()).collect() };
+        terminal.draw(|f| draw(f, &app, 0)).unwrap();
+        let text = screen(&terminal);
+        assert!(text.contains("(5000)") && text.contains("note-4999-end") && !text.contains("note-2500-end"), "newest first");
+        // Scrolled to the middle and to the end, the selected row is on screen.
+        app.move_selection(2499);
+        terminal.draw(|f| draw(f, &app, 0)).unwrap();
+        assert!(screen(&terminal).contains("▶   2500 "), "{}", screen(&terminal));
+        app.move_selection(100_000);
+        terminal.draw(|f| draw(f, &app, 0)).unwrap();
+        assert!(screen(&terminal).contains("note-0-end"));
+        // The filter still sees every row, and a new event shows up.
+        app.filter = "note-42-".into();
+        assert_eq!(app.ids().len(), 1);
+        app.filter.clear();
+        app.apply(ScanEvent { seq: 5000, ts_ms: 0, scan: uuid::Uuid::nil(), layer: "l".into(), agent: None, cluster: None, event: Event::Note { text: "latest".into() } });
+        assert_eq!(app.ids().len(), 5001);
+        assert!(app.line(app.ids()[0]).contains("latest"));
     }
 }

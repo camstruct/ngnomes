@@ -121,6 +121,33 @@ impl FileStore {
     }
 }
 
+impl FileStore {
+    /// The complete lines of an append-only file past byte `offset`, and
+    /// the offset after the last of them. A line still being written is
+    /// left for the next call; a file shorter than `offset` was replaced
+    /// and is read from its start.
+    fn read_lines_after<T: DeserializeOwned>(&self, scan: ScanId, file: &str, offset: u64) -> Result<(Vec<T>, u64)> {
+        use std::io::{Read, Seek, SeekFrom};
+        let path = self.scan_dir(scan).join(file);
+        let mut f = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let len = f.metadata()?.len();
+        let offset = if offset > len { 0 } else { offset };
+        if offset == len {
+            return Ok((Vec::new(), offset));
+        }
+        f.seek(SeekFrom::Start(offset))?;
+        let mut bytes = Vec::with_capacity((len - offset) as usize);
+        f.read_to_end(&mut bytes)?;
+        let Some(end) = bytes.iter().rposition(|b| *b == b'\n') else { return Ok((Vec::new(), offset)) };
+        let out = bytes[..end].split(|b| *b == b'\n').filter(|l| !l.iter().all(|b| b.is_ascii_whitespace())).filter_map(|l| serde_json::from_slice(l).ok()).collect();
+        Ok((out, offset + end as u64 + 1))
+    }
+}
+
 impl Store for FileStore {
     fn put_scan_run(&self, run: ScanRun) -> Result<()> {
         self.write_json(&self.scan_dir(run.id).join("run.json"), &run)
@@ -284,6 +311,12 @@ impl Store for FileStore {
     }
     fn artifacts(&self, scan: ScanId) -> Result<Vec<Artifact>> {
         self.read_lines(scan, "artifacts.jsonl")
+    }
+    fn events_after(&self, scan: ScanId, cursor: u64) -> Result<(Vec<ScanEvent>, u64)> {
+        self.read_lines_after(scan, "events.jsonl", cursor)
+    }
+    fn artifacts_after(&self, scan: ScanId, cursor: u64) -> Result<(Vec<Artifact>, u64)> {
+        self.read_lines_after(scan, "artifacts.jsonl", cursor)
     }
     fn artifact_bytes(&self, scan: ScanId, id: &str) -> Result<Option<Vec<u8>>> {
         let safe: String = id.chars().filter(|c| c.is_ascii_hexdigit()).collect();
@@ -516,4 +549,36 @@ mod tests {
         store.clear_context(s).unwrap();
         fs::remove_dir_all(&dir).ok();
     }
+    #[test]
+    fn a_follower_reads_only_what_was_appended() {
+        use ngnomes_core::events::{Event, ScanEvent};
+        let dir = std::env::temp_dir().join(format!("ngnomes-follow-{}", Uuid::new_v4()));
+        let store = FileStore::open(&dir).unwrap();
+        let s = Uuid::new_v4();
+        let ev = |seq| ScanEvent { seq, ts_ms: 0, scan: s, layer: "l".into(), agent: None, cluster: None, event: Event::Note { text: format!("n{seq}") } };
+        assert_eq!(store.events_after(s, 0).unwrap().1, 0, "no stream yet");
+        store.append_event(s, &ev(1)).unwrap();
+        store.append_event(s, &ev(2)).unwrap();
+        let (first, cursor) = store.events_after(s, 0).unwrap();
+        assert_eq!(first.len(), 2);
+        assert!(store.events_after(s, cursor).unwrap().0.is_empty());
+        // A line still being written waits for its newline.
+        let path = dir.join("scans").join(s.to_string()).join("events.jsonl");
+        let whole = serde_json::to_string(&ev(3)).unwrap();
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(&whole.as_bytes()[..10]).unwrap();
+        let (none, same) = store.events_after(s, cursor).unwrap();
+        assert!(none.is_empty() && same == cursor);
+        f.write_all(&whole.as_bytes()[10..]).unwrap();
+        f.write_all(b"\n").unwrap();
+        let (third, next) = store.events_after(s, cursor).unwrap();
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].seq, 3);
+        assert_eq!(store.events(s).unwrap().len(), 3);
+        // A replaced, shorter file is read from its start.
+        std::fs::write(&path, format!("{whole}\n")).unwrap();
+        assert_eq!(store.events_after(s, next).unwrap().0.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
 }

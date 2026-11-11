@@ -100,6 +100,20 @@ pub trait Store: Send + Sync {
     fn append_event(&self, scan: ScanId, event: &ScanEvent) -> Result<()>;
     fn events(&self, scan: ScanId) -> Result<Vec<ScanEvent>>;
     fn artifacts(&self, scan: ScanId) -> Result<Vec<Artifact>>;
+    /// The events appended after `cursor` (0 = from the start), and the
+    /// cursor to pass next time. A reader that follows a running scan
+    /// asks for what is new instead of reading the stream back whole.
+    fn events_after(&self, scan: ScanId, cursor: u64) -> Result<(Vec<ScanEvent>, u64)> {
+        let all = self.events(scan)?;
+        let next = all.len() as u64;
+        Ok((all.into_iter().skip(cursor as usize).collect(), next))
+    }
+    /// The artifact records added after `cursor`, as [`Store::events_after`].
+    fn artifacts_after(&self, scan: ScanId, cursor: u64) -> Result<(Vec<Artifact>, u64)> {
+        let all = self.artifacts(scan)?;
+        let next = all.len() as u64;
+        Ok((all.into_iter().skip(cursor as usize).collect(), next))
+    }
     fn artifact_bytes(&self, scan: ScanId, id: &str) -> Result<Option<Vec<u8>>>;
 
     // ---- Layer 5
