@@ -4,7 +4,8 @@
 //! layout. The model writes the title and the Description block from the
 //! record; code screens the prose (`screen`), computes severity and the
 //! evidence level (`severity`), finds local duplicate hints (`identity`),
-//! optionally queries upstream (`upstream`), assembles the Markdown and the
+//! optionally queries upstream (`upstream`), carries what the project's
+//! own documents ask of a report (`ngnomes_guidelines`), assembles the Markdown and the
 //! index (`markdown`), writes the report directory with copies of every
 //! artifact, and exports SARIF (`sarif`). Reports stay in the data
 //! directory (gitignored); the scope's disclosure intent is on every page.
@@ -173,6 +174,16 @@ impl Layer for ReportLayer {
             return Ok(LayerReport::new(format!("nothing to report ({} candidate(s), none confirmed or reproduced)", candidates.len())));
         }
         std::fs::create_dir_all(&reports_dir)?;
+        // What the project's own documents ask of a vulnerability report:
+        // the record the patch layer mined, or mined here from the tree
+        // and the pages it links to (no container, so no lint).
+        let guidelines = match ctx.store.guidelines(ctx.scan)? {
+            Some(g) => g,
+            None if todo.is_empty() => Default::default(),
+            None => ngnomes_guidelines::ensure(ctx, &std::sync::Arc::new(inventory.clone()), None, &[]).await?.0,
+        };
+        let report_rules: Vec<ngnomes_core::domain::GuidelineRule> = guidelines.rules_for(&["report"]).cloned().collect();
+        let report_guidance = if report_rules.is_empty() { String::new() } else { format!("\n\nWhat this project asks of a vulnerability report (from its own documents). Follow it for wording and for what the description covers, within the hard rules above:\n{}", ngnomes_guidelines::rules_text(&guidelines, &["report"])) };
         let commit = identity::git_commit(&root);
         let tree_hash = {
             use ngnomes_context::sources::sha256_hex;
@@ -243,7 +254,7 @@ impl Layer for ReportLayer {
             if model_off.is_none() {
                 let mut feedback = String::new();
                 for _attempt in 0..2 {
-                    let req = ChatRequest::new(vec![ChatMessage::system(prompts::SYSTEM), ChatMessage::user(format!("Record:\n{record}\n\nWord budget for the description: {}.{}", cfg.max_description_words, feedback))]).expect_json();
+                    let req = ChatRequest::new(vec![ChatMessage::system(prompts::SYSTEM), ChatMessage::user(format!("Record:\n{record}{report_guidance}\n\nWord budget for the description: {}.{}", cfg.max_description_words, feedback))]).expect_json();
                     match ctx.complete_tier(Tier::Main, req).await {
                         Ok(resp) => {
                             let j: ProseJson = resp.json().unwrap_or_default();
@@ -357,7 +368,7 @@ impl Layer for ReportLayer {
                 })
                 .collect();
             let sanitized_build = profile.as_ref().map(|pr| sanitized_build_commands(pr, &r.sanitizer)).unwrap_or_default();
-            let md = markdown::report_markdown(&markdown::Facts { report: &rep, candidate: &c, reproducer: Some(&r), patch: p.as_ref(), operator: &credit, disclosure_days: cfg.disclosure_days, sanitized_build, cluster_members: cl.members.len(), guidance });
+            let md = markdown::report_markdown(&markdown::Facts { report: &rep, candidate: &c, reproducer: Some(&r), patch: p.as_ref(), operator: &credit, disclosure_days: cfg.disclosure_days, sanitized_build, cluster_members: cl.members.len(), guidance, project_rules: &report_rules });
             write_dir(&dir, "REPORT.md", md.as_bytes())?;
             let record_json = serde_json::json!({ "report": &rep, "candidate": &c, "cluster": &cl, "reproducer": &r, "patch": &p });
             write_dir(&dir, "report.json", serde_json::to_string_pretty(&record_json)?.as_bytes())?;

@@ -305,7 +305,7 @@ site, never check-circumvention, informed by mined project semantics.
 
 **Choices.**
 
-- **Six criteria, not four.** The PoC+ regression test (fails before,
+- **Seven criteria, not four.** The PoC+ regression test (fails before,
   passes after) and landmark reachability after the patch are added to
   applies, builds, mitigated and suite-green. A path made dead is not a
   fix.
@@ -385,7 +385,23 @@ site, never check-circumvention, informed by mined project semantics.
   were kept at first, so thread-sanitizer clusters rebuilt the plain tree
   and their reproducers never saw the patch.
 
-**Lessons from running it.** The mitigation check must prove the
+- **The project's documents and its lint, not inferred style.** The
+  semantics pass infers conventions from the code; a maintainer reviews
+  against the written style guide and the project's own checker. The
+  guidelines pass therefore records rules only with a quoted passage,
+  and a lint command only after it caught a planted violation, so
+  neither can be invented. The lint is found per project and compared
+  against its result on the unpatched tree, because projects lint in
+  different ways and some do not pass their own lint; a named tool or a
+  "must exit 0" rule would fit one project and fail the next. Pages
+  outside the tree are opt-in and limited to what the project itself
+  links, since a style guide often lives on the project's website but a
+  free web search would hand the agent an unbounded, injectable input.
+
+**Lessons from running it.** Thirty-two accepted curl patches had been
+validated on build, reproducers and 1,776 tests, and one still carried
+a regression test that curl's own `checksrc` rejects (a banned
+function): the suite passing says nothing about style. The mitigation check must prove the
 reproducer actually ran on the patched tree: a validation that picked a
 run with an empty build command parsed "not found" as "no signal" and
 accepted vacuously. Exit codes 126 and 127 are now "could not run", never
@@ -428,6 +444,8 @@ OpenAnt labels evidence levels explicitly.
   the git reflog are searched by reading only. GitHub issues and NVD are
   queried only with `report.check_upstream`, the one place the pipeline
   would contact the internet with anything derived from a finding.
+  (Fetching guideline pages, `guidelines.fetch_external`, sends only
+  URLs the project itself published.)
 - **Full reports only for reproduced clusters**; confirmed-but-unreproduced
   candidates are listed in the index as unverified.
 

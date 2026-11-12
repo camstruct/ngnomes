@@ -131,7 +131,7 @@ inventory → build → context → discovery → reproduction → patch → rep
 | 2 Context | facts, briefings, subsystems, function units, object lifespans | facts the model may not contradict |
 | 3 Discovery | prioritised candidates with quoted-evidence verdicts | verdicts require quotes |
 | 4 Reproduction | a reproducer per root cause, sanitizer report, coverage | predicted signal in the predicted place, repeated |
-| 5 Patch | a root-cause diff and a regression test | six acceptance criteria on a fresh tree |
+| 5 Patch | a root-cause diff and a regression test | seven acceptance criteria on a fresh tree |
 | 6 Report | an advisory directory, index, SARIF | severity, evidence level, duplicates |
 
 Every layer reads from and writes to a store under `.ngnomes/`, so a scan

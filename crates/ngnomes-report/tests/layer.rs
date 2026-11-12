@@ -126,10 +126,17 @@ async fn writes_report_directory_index_and_sarif_with_screened_prose() {
     cfg.data_dir = Some(data.clone());
     let c = ctx(&root, store.clone(), llm.clone(), cfg);
     let (cand, cluster) = seed(&store, c.scan);
+    // What the patch layer learned from the project's documents.
+    let rule = |topic: &str, rule: &str, source: &str| ngnomes_core::domain::GuidelineRule { topic: topic.into(), rule: rule.into(), source: source.into(), quote: String::new() };
+    store
+        .put_guidelines(c.scan, ngnomes_core::domain::ProjectGuidelines { rules: vec![rule("code_style", "Indent with two spaces.", "docs/STYLE.md"), rule("report", "Send the report privately to the security address, never to the public tracker.", "https://example.org/dev/security.html")], ..Default::default() })
+        .unwrap();
 
     let report = ReportLayer::new().run(&c).await.unwrap();
     let s = &report.summary;
     assert!(s.starts_with("1 report(s) written to"), "{s}");
+    let asked = llm.requests.lock().unwrap()[0].messages.iter().find(|m| m.role == Role::User).unwrap().content.clone();
+    assert!(asked.contains("What this project asks of a vulnerability report") && asked.contains("from https://example.org/dev/security.html:\n- Send the report privately") && !asked.contains("two spaces"), "{asked}");
     assert!(s.contains("(1 unverified candidate(s) listed in INDEX.md)"), "{s}");
     assert!(s.contains("HIGH [reproduced; patch validated] Off-by-one heap buffer overflow in pkt_parse"), "{s}");
     assert_eq!(llm.requests.lock().unwrap().len(), 2, "first draft refused, second accepted");
@@ -151,6 +158,7 @@ async fn writes_report_directory_index_and_sarif_with_screened_prose() {
 
     let dir = data.join(&r.directory);
     let md = fs::read_to_string(dir.join("REPORT.md")).unwrap();
+    assert!(md.contains("## Reporting to the Project") && md.contains("- Send the report privately to the security address, never to the public tracker. (<https://example.org/dev/security.html>)") && !md.contains("two spaces"), "{md}");
     for h in ["## Description", "## Severity", "## Timeline", "## Affected Products", "## Proof of Concept", "## Remediation", "## Possibly Already Known", "## Credits", "## References"] {
         assert!(md.contains(h), "missing {h}:\n{md}");
     }

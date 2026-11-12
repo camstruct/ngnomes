@@ -1049,6 +1049,85 @@ impl TestConventions {
     }
 }
 
+/// One document the project's guidelines were read from: a file of the
+/// tree, or a page the tree links to.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuidelineDocument {
+    /// Path relative to the root, or an `https://` URL.
+    pub source: String,
+    pub title: String,
+    /// Read from outside the tree.
+    pub external: bool,
+}
+
+/// One rule the project asks of contributions or of vulnerability
+/// reports, with the passage of its document that states it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuidelineRule {
+    /// `code_style`, `contribution` (how a change is prepared and
+    /// described) or `report` (how a vulnerability is written up and
+    /// where it is sent).
+    pub topic: String,
+    pub rule: String,
+    /// The document that states it (a [`GuidelineDocument::source`]).
+    pub source: String,
+    /// The passage, quoted from the document.
+    pub quote: String,
+}
+
+/// A check the project runs over its own sources (style checker, linter,
+/// format check). Recorded only after code watched it flag `probe_text`
+/// appended to `probe_file`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LintCommand {
+    pub name: String,
+    /// Run from the project root; exit 0 = clean.
+    pub command: String,
+    /// What it checks, in the project's words.
+    pub covers: String,
+    pub probe_file: String,
+    pub probe_text: String,
+}
+
+/// What the project itself says about how changes and vulnerability
+/// reports are to be written (style guides, contribution rules, security
+/// policy), and the checks it runs over its sources. Evidence, not
+/// opinion: every rule is quoted from a document that was read, every
+/// lint command was seen to detect a violation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectGuidelines {
+    pub id: Uuid,
+    /// The cache key (see [`ProjectSemantics::tree_hash`]).
+    pub tree_hash: String,
+    pub documents: Vec<GuidelineDocument>,
+    pub rules: Vec<GuidelineRule>,
+    pub lint: Vec<LintCommand>,
+    /// Pages outside the tree could be read when this was mined.
+    pub external_allowed: bool,
+    /// Lint commands could be tried in a container when this was mined.
+    pub lint_checked: bool,
+    /// Content hash of every tree file the record names.
+    pub fingerprint: BTreeMap<String, String>,
+    pub notes: String,
+    pub model: String,
+    pub created_at: UnixSeconds,
+}
+
+impl ProjectGuidelines {
+    pub fn known(&self) -> bool {
+        !self.rules.is_empty() || !self.lint.is_empty()
+    }
+
+    /// The rules of the given topics, in record order.
+    pub fn rules_for<'a>(&'a self, topics: &'a [&str]) -> impl Iterator<Item = &'a GuidelineRule> {
+        self.rules.iter().filter(move |r| topics.contains(&r.topic.as_str()))
+    }
+}
+
 /// Where a patch's regression test lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1145,6 +1224,10 @@ pub struct PatchValidation {
     /// Check-circumvention / scope findings from the diff screen; any entry
     /// rejects the patch.
     pub circumvention_flags: Vec<String>,
+    /// The project's own lint reports nothing on the patched tree that it
+    /// does not report on the unpatched one (`None` = the project has no
+    /// lint the harness could run).
+    pub lint_clean: Option<bool>,
     pub judge: Option<JudgeVerdict>,
     /// Signals the patched tree raised in functions the patch did not
     /// touch; recorded as new candidates, not counted against the patch.
@@ -1166,6 +1249,7 @@ impl PatchValidation {
             && self.landmarks_still_reached != Some(false)
             && self.no_new_signal
             && self.circumvention_flags.is_empty()
+            && self.lint_clean != Some(false)
             && self.judge.as_ref().map(|j| j.verdict == "root_cause").unwrap_or(true)
             && regression_ok
     }
@@ -1190,6 +1274,9 @@ impl PatchValidation {
         }
         if !self.tests_pass {
             v.push("test suite regressed against the baseline".into());
+        }
+        if self.lint_clean == Some(false) {
+            v.push("the project's lint reports new findings".into());
         }
         if self.regression_test_required && self.regression_test_fails_before.is_none() && self.regression_test_passes_after.is_none() {
             v.push("no regression test".into());

@@ -19,22 +19,7 @@ use ngnomes_sandbox::{ExecOptions, Sandbox};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-/// SHA-256 over the sorted (path, content hash) pairs of the inventory.
-pub fn tree_hash(root: &std::path::Path, inventory: &SourceInventory) -> String {
-    use sha2::{Digest, Sha256};
-    let mut paths: Vec<_> = inventory.sources.iter().chain(inventory.build_files.iter()).collect();
-    paths.sort();
-    let mut h = Sha256::new();
-    for p in paths {
-        h.update(p.to_string_lossy().as_bytes());
-        h.update(b"\0");
-        if let Ok(bytes) = std::fs::read(root.join(p)) {
-            h.update(Sha256::digest(&bytes));
-        }
-        h.update(b"\n");
-    }
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
-}
+pub use ngnomes_guidelines::tree_hash;
 
 /// The copied-in checkout is owned by another user than the container's;
 /// git refuses it ("dubious ownership") unless told the directory is safe.

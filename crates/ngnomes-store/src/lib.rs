@@ -26,7 +26,7 @@ use std::sync::Mutex;
 
 use ngnomes_core::domain::{
     now, AnalysisUnit, Artifact, BuildProfile, CallEdge, DefectCluster, DisclosureReport, FunctionRecord,
-    FunctionUnit, Patch, ProjectKey, ProjectSemantics, RelationshipEdge, Reproducer, ScanId, ScanRun, TestConventions,
+    FunctionUnit, Patch, ProjectKey, ProjectSemantics, RelationshipEdge, Reproducer, ScanId, ScanRun, ProjectGuidelines, TestConventions,
     SharedObject, SourceInventory, Subsystem, TypeRecord, VulnerabilityCandidate,
 };
 use ngnomes_core::error::Result;
@@ -127,6 +127,11 @@ pub trait Store: Send + Sync {
     /// Cross-scan cache keyed by tree hash.
     fn cached_test_conventions(&self, tree_hash: &str) -> Result<Option<TestConventions>>;
     fn cache_test_conventions(&self, t: &TestConventions) -> Result<()>;
+    fn put_guidelines(&self, scan: ScanId, g: ProjectGuidelines) -> Result<()>;
+    fn guidelines(&self, scan: ScanId) -> Result<Option<ProjectGuidelines>>;
+    /// Project guidelines mined for a tree with this hash, from any scan.
+    fn cached_guidelines(&self, tree_hash: &str) -> Result<Option<ProjectGuidelines>>;
+    fn cache_guidelines(&self, g: &ProjectGuidelines) -> Result<()>;
     fn put_patch(&self, scan: ScanId, patch: Patch) -> Result<()>;
     fn patches(&self, scan: ScanId) -> Result<Vec<Patch>>;
 
@@ -165,6 +170,7 @@ struct ScanData {
     reproducers: Vec<Reproducer>,
     semantics: Option<ProjectSemantics>,
     test_conventions: Option<TestConventions>,
+    guidelines: Option<ProjectGuidelines>,
     artifacts: Vec<Artifact>,
     artifact_bytes: HashMap<String, Vec<u8>>,
     events: Vec<ScanEvent>,
@@ -181,6 +187,7 @@ pub struct MemoryStore {
     unit_cache: Mutex<HashMap<String, AnalysisUnit>>,
     function_unit_cache: Mutex<HashMap<String, FunctionUnit>>,
     semantics_cache: Mutex<HashMap<String, ProjectSemantics>>,
+    guidelines_cache: Mutex<HashMap<String, ProjectGuidelines>>,
     tests_cache: Mutex<HashMap<String, TestConventions>>,
 }
 
@@ -385,6 +392,20 @@ impl Store for MemoryStore {
     }
     fn cache_test_conventions(&self, t: &TestConventions) -> Result<()> {
         self.tests_cache.lock().unwrap().insert(t.tree_hash.clone(), t.clone());
+        Ok(())
+    }
+    fn put_guidelines(&self, scan: ScanId, g: ProjectGuidelines) -> Result<()> {
+        self.scans.lock().unwrap().entry(scan).or_default().guidelines = Some(g);
+        Ok(())
+    }
+    fn guidelines(&self, scan: ScanId) -> Result<Option<ProjectGuidelines>> {
+        Ok(self.scans.lock().unwrap().get(&scan).and_then(|s| s.guidelines.clone()))
+    }
+    fn cached_guidelines(&self, tree_hash: &str) -> Result<Option<ProjectGuidelines>> {
+        Ok(self.guidelines_cache.lock().unwrap().get(tree_hash).cloned())
+    }
+    fn cache_guidelines(&self, g: &ProjectGuidelines) -> Result<()> {
+        self.guidelines_cache.lock().unwrap().insert(g.tree_hash.clone(), g.clone());
         Ok(())
     }
     fn put_patch(&self, scan: ScanId, patch: Patch) -> Result<()> {

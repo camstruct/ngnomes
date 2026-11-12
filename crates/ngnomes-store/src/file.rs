@@ -23,7 +23,7 @@ use std::sync::Mutex;
 
 use ngnomes_core::domain::{
     now, AnalysisUnit, Artifact, BuildProfile, CallEdge, DefectCluster, DisclosureReport, FunctionRecord,
-    FunctionUnit, Patch, ProjectKey, ProjectSemantics, RelationshipEdge, Reproducer, ScanId, ScanRun, TestConventions,
+    FunctionUnit, Patch, ProjectKey, ProjectSemantics, ProjectGuidelines, RelationshipEdge, Reproducer, ScanId, ScanRun, TestConventions,
     SharedObject, SourceInventory, Subsystem, TypeRecord, VulnerabilityCandidate,
 };
 use ngnomes_core::error::{Error, Result};
@@ -47,6 +47,7 @@ impl FileStore {
         fs::create_dir_all(dir.join("cache").join("function-units"))?;
         fs::create_dir_all(dir.join("cache").join("semantics"))?;
         fs::create_dir_all(dir.join("cache").join("test-conventions"))?;
+        fs::create_dir_all(dir.join("cache").join("guidelines"))?;
         let gi = dir.join(".gitignore");
         if !gi.exists() {
             fs::write(&gi, "# nGnomes data directory: never commit.\n*\n")?;
@@ -353,6 +354,18 @@ impl Store for FileStore {
     }
     fn cache_test_conventions(&self, t: &TestConventions) -> Result<()> {
         self.write_json(&self.cache_path("test-conventions", &t.tree_hash), t)
+    }
+    fn put_guidelines(&self, scan: ScanId, g: ProjectGuidelines) -> Result<()> {
+        self.write_json(&self.scan_dir(scan).join("guidelines.json"), &g)
+    }
+    fn guidelines(&self, scan: ScanId) -> Result<Option<ProjectGuidelines>> {
+        self.read_json(&self.scan_dir(scan).join("guidelines.json"))
+    }
+    fn cached_guidelines(&self, tree_hash: &str) -> Result<Option<ProjectGuidelines>> {
+        self.read_json(&self.cache_path("guidelines", tree_hash))
+    }
+    fn cache_guidelines(&self, g: &ProjectGuidelines) -> Result<()> {
+        self.write_json(&self.cache_path("guidelines", &g.tree_hash), g)
     }
     fn put_patch(&self, scan: ScanId, patch: Patch) -> Result<()> {
         self.append_line(scan, "patches.jsonl", &patch)

@@ -99,7 +99,7 @@ layer at a time.
    reproduced cluster, then a patch agent edits the sources in its own
    container, rebuilds, re-runs the reproducers, adds a regression test
    to the project's own suite the way the project writes them, runs the
-   suite, and validates on fresh containers against six criteria. Nothing is applied to your checkout; apply the
+   suite, and validates on fresh containers against seven criteria. Nothing is applied to your checkout; apply the
    diff yourself after review.
 7. **report** writes one advisory per reproduced root cause into
    `reports/<scan>/`, plus `INDEX.md` and `findings.sarif`.
@@ -353,6 +353,16 @@ check_upstream = false          # query GitHub issues / NVD by function name (ne
 disclosure_days = 90            # planned public disclosure date in the timeline
 credit = ""                     # name credited as discoverer; the operator when empty
 sarif = true
+
+[guidelines]
+enabled = true                  # mine what the project's documents ask of changes and reports
+fetch_external = false          # also read pages the tree links to (https, network); off by default
+urls = []                       # further pages the agent may read, e.g. the project's style guide
+max_pages = 12
+max_steps = 40
+lint = true                     # find the project's own lint and hold patches to it
+lint_timeout_secs = 600
+max_rules = 60
 
 [observability]
 store_model_io = true           # full prompts and responses as artifacts

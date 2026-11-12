@@ -1,9 +1,10 @@
 //! # ngnomes-patch — Layer 5, root-cause patch + tests
 //!
 //! See `docs/design.md`, "Layer 5 design note". Once per tree: project
-//! semantics (`semantics`) and the project's test conventions
-//! (`testing`); once per sanitizer variant: how the project's suite runs
-//! against the patched build (`suite`). Per reproduced cluster: root-cause analysis
+//! semantics (`semantics`), the project's own guidelines and lint
+//! (`ngnomes_guidelines`) and its test conventions (`testing`); once per
+//! sanitizer variant: how the project's suite runs against the patched
+//! build (`suite`) and what its lint reports on the unpatched tree. Per reproduced cluster: root-cause analysis
 //! (`rca`), a patch agent in a working container (`tools`, `agent`),
 //! acceptance decided by code on fresh containers (`validate`, `screen`,
 //! `diff`), and a reflection judge that can only reject (`judge`).
@@ -67,6 +68,11 @@ pub fn commands(r: &Reproducer) -> Option<(String, String)> {
     with_build.or_else(|| matched.clone().next()).map(|x| (x.build_command.clone(), x.run_command.clone()))
 }
 
+/// The test files and directories a regression test may land in.
+pub fn touched_by_tests(tests: &ngnomes_core::domain::TestConventions) -> Vec<String> {
+    tests.suites.iter().flat_map(|s| s.dirs.iter().chain(s.files.iter()).cloned()).collect()
+}
+
 #[async_trait]
 impl Layer for PatchLayer {
     fn name(&self) -> &str {
@@ -123,6 +129,18 @@ impl Layer for PatchLayer {
         areas.sort();
         areas.dedup();
         let (tests, tests_cached) = testing::ensure(ctx, &inventory, &profile, &areas).await?;
+
+        // ---- the project's own guidelines and lint, once (a container
+        // holding the built project, no network). The lint has to cover
+        // what patches change: the defect files and the tests.
+        let mut touched = areas.clone();
+        touched.extend(touched_by_tests(&tests));
+        touched.sort();
+        touched.dedup();
+        let lint_sandbox = ctx.sandboxes.create(&SandboxSpec::new(ctx.scope.root.clone(), profile.image.clone(), false, "guidelines")).await?;
+        let guide = ngnomes_guidelines::ensure(ctx, &inventory, Some((&lint_sandbox, &profile.plain.env)), &touched).await;
+        let _ = lint_sandbox.destroy().await;
+        let (guidelines, guidelines_cached) = guide?;
         let paths = testing::TestPaths::of(&tests);
         let require_tests = cfg.require_regression_test_with_framework && tests.known();
         let mut summary = format!(
@@ -132,11 +150,23 @@ impl Layer for PatchLayer {
             if tests_cached { "cached" } else { "mined" },
             if tests.known() { format!("{} suite(s): {}", tests.suites.len(), tests.suites.iter().map(|s| s.name.clone()).collect::<Vec<_>>().join(", ")) } else { "none identified".into() }
         );
+        if ctx.config.guidelines.enabled {
+            summary.push_str(&format!(
+                "; guidelines {} ({} rule(s) from {} document(s), {} external; lint: {})",
+                if guidelines_cached { "cached" } else { "mined" },
+                guidelines.rules.len(),
+                guidelines.documents.len(),
+                guidelines.documents.iter().filter(|d| d.external).count(),
+                if guidelines.lint.is_empty() { "none".to_string() } else { guidelines.lint.iter().map(|l| l.name.clone()).collect::<Vec<_>>().join(", ") }
+            ));
+        }
 
         // ---- jobs
         let coverage = ctx.config.reproduction.coverage;
         let mut jobs: Vec<Arc<ClusterJob>> = Vec::new();
         let mut suites: HashMap<&'static str, suite::SuitePlan> = HashMap::new();
+        let mut lints: HashMap<&'static str, ngnomes_guidelines::lint::LintPlan> = HashMap::new();
+        let lint_timeout_secs = ctx.config.guidelines.lint_timeout_secs;
         let mut skipped_no_image = 0;
         for (cl, rep, mine) in todo.into_iter().take(cfg.max_clusters.max(1)) {
             let variant = Variant::for_family(rep.family);
@@ -153,6 +183,28 @@ impl Layer for PatchLayer {
                     let s = suite::plan(ctx, &profile, &plan, variant, &image).await?;
                     suites.insert(variant.name(), s.clone());
                     s
+                }
+            };
+            // The lint likewise: what it reports on the unpatched tree in
+            // this variant's containers, and whether it works there at all.
+            let lint = match lints.get(variant.name()) {
+                Some(l) => l.clone(),
+                None => {
+                    let l = if guidelines.lint.is_empty() {
+                        Default::default()
+                    } else {
+                        let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(image.clone()), false, "lint-baseline").with_limits(ngnomes_sandbox::ResourceLimits { memory: cfg.memory.clone(), cpus: cfg.cpus, pids_limit: cfg.pids_limit });
+                        let sb = ctx.sandboxes.create(&spec).await?;
+                        let l = ngnomes_guidelines::lint::plan(sb.as_ref(), &guidelines.lint, lint_timeout_secs, &plan.env).await;
+                        let _ = sb.destroy().await;
+                        let l = l?;
+                        for n in &l.notes {
+                            ctx.note(format!("lint ({}): {n}", variant.name()));
+                        }
+                        l
+                    };
+                    lints.insert(variant.name(), l.clone());
+                    l
                 }
             };
             let mut defect_files: Vec<String> = cl.members.iter().filter_map(|id| candidates.get(id)).chain(std::iter::once(&rep)).map(|c| c.primary_location.file.to_string_lossy().into_owned()).collect();
@@ -180,6 +232,9 @@ impl Layer for PatchLayer {
                 tests: tests.clone(),
                 paths: paths.clone(),
                 suite,
+                guidelines: guidelines.clone(),
+                lint,
+                lint_timeout_secs,
                 require_tests,
                 defect_files,
                 hang,

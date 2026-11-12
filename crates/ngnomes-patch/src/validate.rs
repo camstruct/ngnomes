@@ -1,6 +1,7 @@
 //! Acceptance decided by code on fresh containers (design review #1,
-//! PVBench): apply to an untouched tree, build, reproducers silent with
-//! the path still executed, suite not regressed, PoC+ regression test
+//! PVBench): apply to an untouched tree, build, the project's lint
+//! reports nothing new, reproducers silent with the path still executed,
+//! suite not regressed, PoC+ regression test
 //! fails-before / passes-after, circumvention screen. The judge runs
 //! afterwards in `agent` and can only reject.
 //!
@@ -92,6 +93,10 @@ pub async fn validate(ctx: &LayerContext, job: &ClusterJob, changes: &[FileChang
             log.push_str(&ngnomes_agent::truncate(&blog, 6000));
             return Ok(());
         }
+        // The project's own lint, before anything is added to the tree.
+        let lint = ngnomes_guidelines::lint::check(sb.as_ref(), &job.lint, job.lint_timeout_secs, &job.plan.env).await?;
+        v.lint_clean = lint.clean;
+        log.push_str(&lint.report);
         prepare(sb.as_ref(), job).await?;
         let rr = run_reproducers(sb.as_ref(), job, evidence, 99, &crate::diff::patch_text(changes)).await?;
         artifacts.extend(rr.records.iter().flat_map(|r| r.artifacts.iter().cloned()));

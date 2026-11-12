@@ -16,7 +16,7 @@ use ngnomes_orchestrator::LayerContext;
 use ngnomes_repro::ledger::{is_budget, LedgeredLlm};
 use ngnomes_sandbox::{ResourceLimits, SandboxSpec};
 
-use crate::tools::{evidence_for, prepare, Build, ClusterJob, EditFile, PatchState, RunReproducers, RunTests, SharedState, SubmitPatch, ValidatePatch, WriteFile};
+use crate::tools::{evidence_for, prepare, Build, ClusterJob, EditFile, PatchState, RunLint, RunReproducers, RunTests, SharedState, SubmitPatch, ValidatePatch, WriteFile};
 use crate::{judge, prompts, rca};
 
 pub struct ClusterResult {
@@ -83,12 +83,13 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
         Arc::new(Build { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), job: Arc::clone(job) }),
         Arc::new(RunReproducers { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), job: Arc::clone(job), evidence: evidence.clone() }),
         Arc::new(RunTests { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), job: Arc::clone(job) }),
+        Arc::new(RunLint { sandbox: Arc::clone(sandbox), job: Arc::clone(job) }),
         Arc::new(ValidatePatch { ctx: ctx.clone(), state: Arc::clone(&state), job: Arc::clone(job), evidence: evidence.clone() }),
         Arc::new(SubmitPatch { state: Arc::clone(&state) }),
     ];
     let llm = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Main, cfg.max_tokens_per_cluster));
     let llm_dyn: Arc<dyn ngnomes_llm::LlmProvider> = llm.clone();
-    let semantics = prompts::semantics_summary(&job.semantics);
+    let semantics = format!("{}{}", prompts::semantics_summary(&job.semantics), prompts::guidelines_summary(&job.guidelines, &job.lint));
     let tests = prompts::tests_summary(&job.tests, &job.suite, job.require_tests);
     let function_source = graph.find(&rc.creation_site).or_else(|| graph.find(&job.candidate.function_name)).map(|f| ngnomes_context::sources::cap(&sources.function(f), 12_000)).unwrap_or_default();
 

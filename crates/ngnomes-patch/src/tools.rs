@@ -52,6 +52,11 @@ pub struct ClusterJob {
     pub paths: TestPaths,
     /// How the project's suite runs in this variant's containers.
     pub suite: SuitePlan,
+    /// What the project's documents ask of a change.
+    pub guidelines: ngnomes_core::domain::ProjectGuidelines,
+    /// The project's lint as it runs in this variant's containers.
+    pub lint: ngnomes_guidelines::lint::LintPlan,
+    pub lint_timeout_secs: u64,
     /// A regression test is mandatory (the conventions are known).
     pub require_tests: bool,
     /// Files holding the cluster's defects: sources, wherever they live.
@@ -440,6 +445,25 @@ impl Tool for RunTests {
     }
 }
 
+pub struct RunLint {
+    pub sandbox: Arc<dyn Sandbox>,
+    pub job: Arc<ClusterJob>,
+}
+#[async_trait]
+impl Tool for RunLint {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: "run_lint".into(), description: "Run the project's own source checks (style checker, linter) on the tree with your edits and list what they report that they do not report on the unpatched tree. validate_patch refuses a patch with new findings.".into(), parameters: json!({"type":"object","properties":{}}) }
+    }
+    async fn call(&self, _args: Value) -> Result<ToolResult> {
+        let run = ngnomes_guidelines::lint::check(self.sandbox.as_ref(), &self.job.lint, self.job.lint_timeout_secs, &self.job.plan.env).await?;
+        Ok(ToolResult::text(match run.clean {
+            None => "this project has no lint the harness could run; follow the style rules in the task".to_string(),
+            Some(true) => format!("LINT OK\n{}", run.report),
+            Some(false) => format!("LINT FINDINGS\n{}", run.report),
+        }))
+    }
+}
+
 // ---- validate_patch / submit_patch ---------------------------------------------
 
 pub struct ValidatePatch {
@@ -472,7 +496,7 @@ impl ValidatePatch {
 #[async_trait]
 impl Tool for ValidatePatch {
     fn spec(&self) -> ToolSpec {
-        ToolSpec { name: "validate_patch".into(), description: "Full acceptance check on a FRESH copy of the tree: apply your changes, build, run every reproducer (silent, path still executed, no new signal), run the project's test suite against its baseline, check the regression test (passes on the patched tree, fails on the unpatched tree with only your test changes applied), and screen the diff for check circumvention. A test in the project's suite is checked by the project's own test command: give no command. Required before submit_patch.".into(), parameters: json!({"type":"object","properties":{"regression_test_command":{"type":"string","description":"only for a standalone driver: the command from the project root that builds and runs it (exit 0 = pass)"}},"required":[]}) }
+        ToolSpec { name: "validate_patch".into(), description: "Full acceptance check on a FRESH copy of the tree: apply your changes, build, run every reproducer (silent, path still executed, no new signal), run the project's own lint (nothing new may be reported), run the project's test suite against its baseline, check the regression test (passes on the patched tree, fails on the unpatched tree with only your test changes applied), and screen the diff for check circumvention. A test in the project's suite is checked by the project's own test command: give no command. Required before submit_patch.".into(), parameters: json!({"type":"object","properties":{"regression_test_command":{"type":"string","description":"only for a standalone driver: the command from the project root that builds and runs it (exit 0 = pass)"}},"required":[]}) }
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let cmd = args["regression_test_command"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -600,7 +624,7 @@ mod tests {
             candidate: cand, functions: Arc::new(vec![]), reproducers: vec![], variant: Variant::AddressUndefined, image: "img".into(), plan: Plan::default(),
             profile: BuildProfile::empty(ngnomes_core::domain::ProjectKey { name: "p".into(), content_hash: "h".into() }),
             inventory: Arc::new(SourceInventory { sources: vec![PathBuf::from("src/a.c")], ..Default::default() }),
-            semantics: ProjectSemantics::default(), require_tests: tests.known(), tests, paths, suite, defect_files: vec!["src/a.c".into()], hang: false, settings: RunSettings { compile_timeout_secs: 1, run_timeout_secs: 1, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env: BTreeMap::new(), dirs: Default::default() },
+            semantics: ProjectSemantics::default(), require_tests: tests.known(), tests, paths, suite, guidelines: Default::default(), lint: Default::default(), lint_timeout_secs: 10, defect_files: vec!["src/a.c".into()], hang: false, settings: RunSettings { compile_timeout_secs: 1, run_timeout_secs: 1, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env: BTreeMap::new(), dirs: Default::default() },
             build_timeout_secs: 10, test_timeout_secs: 10,
         })
     }

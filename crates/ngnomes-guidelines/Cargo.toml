@@ -1,0 +1,26 @@
+[package]
+name = "ngnomes-guidelines"
+description = "Project guidelines for nGnomes: what a project's own documents ask of changes and of vulnerability reports (quoted rules from the tree and from pages it links to), and the lint it runs over its sources, verified by code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+ngnomes-core = { path = "../ngnomes-core" }
+ngnomes-store = { path = "../ngnomes-store" }
+ngnomes-llm = { path = "../ngnomes-llm" }
+ngnomes-agent = { path = "../ngnomes-agent" }
+ngnomes-sandbox = { path = "../ngnomes-sandbox" }
+ngnomes-context = { path = "../ngnomes-context" }
+ngnomes-repro = { path = "../ngnomes-repro" }
+ngnomes-orchestrator = { path = "../ngnomes-orchestrator" }
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+reqwest.workspace = true

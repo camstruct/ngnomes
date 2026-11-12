@@ -16,6 +16,7 @@ members = [
     "crates/ngnomes-context",
     "crates/ngnomes-discovery",
     "crates/ngnomes-repro",
+    "crates/ngnomes-guidelines",
     "crates/ngnomes-patch",
     "crates/ngnomes-report",
     "crates/ngnomes-tui",

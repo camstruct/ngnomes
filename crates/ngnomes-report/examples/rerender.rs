@@ -63,6 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             sanitized_build,
             cluster_members: rec.cluster.members.len(),
             guidance: vec![],
+            project_rules: &[],
         });
         std::fs::write(dir.join("REPORT.md"), md)?;
         if let Some(p) = &rec.patch {

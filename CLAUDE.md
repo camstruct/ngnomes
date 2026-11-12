@@ -111,6 +111,19 @@ If a request would cross these lines, stop and raise it rather than implementing
   `agent` (per-cluster container + iterations with growing step caps and
   carried context), `lib` (layer; promotes unexpected signals to candidates).
   Debug a cache miss with `cargo run -p ngnomes-build --example key -- DIR`.
+- `crates/ngnomes-guidelines` — once per tree, before patches and reports:
+  `lib` (main-tier agent over the project's own documents; rules under
+  `code_style`/`contribution`/`report`, each quoted from a tree file or a
+  fetched page, `submit_guidelines` refuses the rest; cached by tree hash
+  + named-file hashes; `tree_hash`), `fetch` (opt-in
+  `guidelines.fetch_external`: https, public hosts, only URLs written in
+  the tree, same-host links of pages read, or `guidelines.urls`; by code
+  on the host, never from a container), `lint` (project-agnostic:
+  `try_lint` records a command only after it flagged a planted probe;
+  `plan` re-measures per variant image; `check`/`regression` compare a
+  tree with the unpatched baseline). Keep it tool-agnostic: no linter is
+  named in code. Debug on a scanned tree with `cargo run -p ngnomes-patch
+  --example guidelines -- DIR SCAN_ID [PROVIDER]`.
 - `crates/ngnomes-patch` — Layer 5: `semantics` (per-tree conventions, cached
   by tree hash; git only inside the sandbox), `testing` (per-tree test
   conventions: suites, files, how a test is added, a quoted template;
@@ -124,8 +137,8 @@ If a request would cross these lines, stop and raise it rather than implementing
   suite decides the regression test, a standalone command only after a
   suite attempt failed to detect the defect; `submit_patch` accepted only
   after a passing validation of the identical diff), `validate` (fresh
-  containers: apply, build, reproducers silent + landmarks still reached +
-  no new signal, suite vs baseline, PoC+ test fails-before/passes-after),
+  containers: apply, build, the project's lint reports nothing new, reproducers
+  silent + landmarks still reached + no new signal, suite vs baseline, PoC+ test fails-before/passes-after),
   `screen` (deleted asserts/guards/error paths, hang caps, scope, existing
   tests add-only, build files only to register a new test file), `diff`
   (unified diffs by code), `judge` (strong tier, reject-only), `agent`,
@@ -231,7 +244,7 @@ static facts + model passes with content-hash caching, Layer 3 discovery with
 adversarial verification and a CVE bench, Layer 4 reproduction (clustering,
 sanitizer+coverage variants, network-less containers, code-parsed outcomes,
 reachability feedback, artifact store), Layer 5 patching (semantics, test conventions, RCA,
-code-decided six-criteria acceptance with the regression test in the
+project guidelines and lint, code-decided seven-criteria acceptance with the regression test in the
 project's own suite, judge), Layer 6 reports (advisory
 layout, screened prose, computed severity, SARIF), scan resume, the event
 stream with `--verbose`/`--events`, the TUI with

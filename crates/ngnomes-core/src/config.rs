@@ -646,7 +646,7 @@ pub struct ReportConfig {
     /// Word budget for the model-written description.
     pub max_description_words: usize,
     /// Query the project's GitHub issues and NVD for prior reports, by
-    /// function name only. The only network use after setup; off by default.
+    /// function name only. Network use; off by default.
     pub check_upstream: bool,
     /// Days until planned public disclosure, for the timeline (90, the
     /// usual CNA policy).
@@ -661,6 +661,36 @@ pub struct ReportConfig {
 impl Default for ReportConfig {
     fn default() -> Self {
         Self { max_reports: 20, max_description_words: 300, check_upstream: false, disclosure_days: 90, sarif: true, credit: String::new() }
+    }
+}
+
+/// Project guidelines: what the project's own documents ask of changes
+/// and of vulnerability reports, and the lint it runs over its sources.
+/// Mined once per tree before patches and reports are written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuidelinesConfig {
+    pub enabled: bool,
+    /// Read guideline pages outside the tree (`https` only, and only
+    /// pages the tree links to, pages those link to on the same host, and
+    /// `urls`). Network use; off by default.
+    pub fetch_external: bool,
+    /// Pages the operator points the agent at, beyond what the tree links.
+    pub urls: Vec<String>,
+    /// Pages fetched per tree at most.
+    pub max_pages: u32,
+    pub max_steps: u32,
+    /// Find the project's lint and hold patches to it.
+    pub lint: bool,
+    /// Timeout for one run of a lint command.
+    pub lint_timeout_secs: u64,
+    /// Rules kept per tree at most.
+    pub max_rules: usize,
+}
+
+impl Default for GuidelinesConfig {
+    fn default() -> Self {
+        Self { enabled: true, fetch_external: false, urls: Vec::new(), max_pages: 12, max_steps: 40, lint: true, lint_timeout_secs: 600, max_rules: 60 }
     }
 }
 
@@ -700,6 +730,7 @@ pub struct Config {
     pub reproduction: ReproductionConfig,
     pub patch: PatchConfig,
     pub report: ReportConfig,
+    pub guidelines: GuidelinesConfig,
     pub observability: ObservabilityConfig,
     /// Where target data and artifacts are written. `None` means
     /// `<root>/.ngnomes`.

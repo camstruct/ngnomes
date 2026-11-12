@@ -150,13 +150,18 @@ struct RoutingMock {
     requests: Mutex<Vec<ChatRequest>>,
     judge_verdict: &'static str,
     tests: Tests,
+    /// The guidelines agent finds a style document and a lint command.
+    guidelines: bool,
 }
 impl RoutingMock {
     fn new(judge_verdict: &'static str) -> Arc<Self> {
         Self::with(judge_verdict, Tests::InSuite)
     }
     fn with(judge_verdict: &'static str, tests: Tests) -> Arc<Self> {
-        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict, tests })
+        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict, tests, guidelines: false })
+    }
+    fn with_guidelines() -> Arc<Self> {
+        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict: "root_cause", tests: Tests::InSuite, guidelines: true })
     }
     fn count(&self, needle: &str) -> usize {
         self.requests.lock().unwrap().iter().filter(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains(needle))).count()
@@ -176,6 +181,11 @@ impl LlmProvider for RoutingMock {
         let tool_msgs: Vec<&str> = req.messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.as_str()).collect();
         let mut resp = if system.contains("how its maintainers would want a bug fix") {
             ChatResponse::calls(vec![ToolCall { id: "s".into(), name: "submit_semantics".into(), arguments: json!({"style": ["4-space indent", "K&R braces"], "error_handling": ["return -1 on error"], "contracts": ["pkt_parse accepts up to 64 bytes"], "fix_examples": []}) }])
+        } else if system.contains("ask of a contribution") && self.guidelines {
+            match tool_msgs.len() {
+                0 => ChatResponse::calls(vec![ToolCall { id: "l".into(), name: "try_lint".into(), arguments: json!({"name": "style", "command": "make style", "covers": "src/ and test/", "probe_file": "src/pkt.c", "probe_text": "\tint tabbed;"}) }]),
+                _ => ChatResponse::calls(vec![ToolCall { id: "g".into(), name: "submit_guidelines".into(), arguments: json!({"rules": [{"topic": "code_style", "rule": "Never call strcpy; use the bounded copy helpers.", "source": "docs/STYLE.md", "quote": "strcpy is banned in this code base."}], "lint": [{"command": "make style"}]}) }]),
+            }
         } else if system.contains("write, organise and wire their tests") {
             let suite = |snippet: &str| json!({"suites": [{"name": "make test", "kind": "one C program of test functions", "covers": "src/pkt.c: parsing and lengths", "files": ["test/test_pkt.c"], "dirs": ["test"],
                 "add_test": "add a static int test_<what>(void) returning 0 on success above main, and a `failed += test_<what>() != 0;` line in main", "new_file": "", "registration": ["Makefile"],
@@ -485,6 +495,48 @@ async fn edits_the_agent_never_validated_are_validated_once_by_code() {
     assert!(p.validation.is_accepted(), "{} / {:?} / {}", report.summary, p.validation.failures(), p.notes);
     assert!(p.rationale.contains("ran out of steps"), "{}", p.rationale);
     assert_eq!(p.validation.judge.as_ref().unwrap().verdict, "root_cause");
+    fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn a_patch_is_held_to_the_projects_own_rules_and_lint() {
+    let root = fixture();
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::write(root.join("docs/STYLE.md"), "# Style\n\nstrcpy is banned in this code base.\n").unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::with_guidelines();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.patch.max_iterations = 2;
+    let sb = scripted();
+    // Pristine baseline; then per iteration: the working container, the
+    // patched tree, the unpatched tree with the test.
+    sb.on_sequence("make test", vec![(0, ""), (0, ""), (0, ""), (2, "test_too_long failed"), (0, ""), (0, ""), (2, "test_too_long failed")]);
+    // The guidelines agent's trial and the variant's baseline each run the
+    // lint clean and then on the probe; the first validation finds the
+    // patch's test in breach, the second finds nothing.
+    sb.on_sequence("make style", vec![(0, ""), (1, "src/pkt.c:13: tab in indent"), (0, ""), (1, "src/pkt.c:13: tab in indent"), (1, "test/test_pkt.c:9: warning: use of strcpy is banned")]);
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+
+    let report = PatchLayer::new().run(&c).await.unwrap();
+    let s = &report.summary;
+    assert!(s.contains("guidelines mined (1 rule(s) from 1 document(s), 0 external; lint: style)"), "{s}");
+    let g = store.guidelines(c.scan).unwrap().unwrap();
+    assert_eq!((g.lint[0].command.as_str(), g.lint_checked, g.external_allowed), ("make style", true, false));
+    let tasks: Vec<String> = llm.requests.lock().unwrap().iter().filter(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains("ROOT-CAUSE PATCH"))).map(|r| r.messages.iter().find(|m| m.role == Role::User).unwrap().content.clone()).collect();
+    for needle in ["The project's own rules for a change", "from docs/STYLE.md:\n- Never call strcpy; use the bounded copy helpers.", "The project's lint: `make style`."] {
+        assert!(tasks[0].contains(needle), "{needle}: {}", tasks[0]);
+    }
+    // The first validation was refused for the lint alone, and the next
+    // iteration was shown what the lint said.
+    let refused = llm.requests.lock().unwrap().iter().flat_map(|r| r.messages.clone()).find(|m| m.role == Role::Tool && m.content.contains("NOT VALIDATED: the project")).unwrap().content;
+    assert!(refused.contains("NOT VALIDATED: the project's lint reports new findings\n") && refused.contains("NEW FINDINGS") && refused.contains("use of strcpy is banned"), "{refused}");
+    let second = tasks.last().unwrap();
+    assert!(second.contains("Last validation failed on: the project's lint reports new findings") && second.contains("test/test_pkt.c:9: warning: use of strcpy is banned"), "{second}");
+    let p = &store.patches(c.scan).unwrap()[0];
+    assert!(p.validation.is_accepted(), "{s} / {:?} / {}", p.validation.failures(), p.notes);
+    assert_eq!((p.validation.lint_clean, p.iterations), (Some(true), 2));
     fs::remove_dir_all(&root).ok();
 }
 

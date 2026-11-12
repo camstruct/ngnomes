@@ -17,6 +17,8 @@ pub struct Facts<'a> {
     pub cluster_members: usize,
     /// Operator guidance that applied to this finding (scan-wide or its cluster).
     pub guidance: Vec<(String, String)>,
+    /// What the project's own documents ask of a vulnerability report.
+    pub project_rules: &'a [ngnomes_core::domain::GuidelineRule],
 }
 
 fn date(ts: i64) -> String {
@@ -91,12 +93,12 @@ pub fn report_markdown(f: &Facts) -> String {
     s.push_str("## Remediation\n\n");
     match f.patch {
         Some(p) if p.validation.is_accepted() => {
-            s.push_str(&format!("`fix.patch` ({}) was validated: applies to a clean tree, builds, every reproducer is silent while the reproduced path still executes, the project's test suite shows no regression{}, and the diff passed the check-circumvention screen and an independent review for root-cause fixing.\n\n", p.files_changed.iter().map(|x| format!("`{x}`")).collect::<Vec<_>>().join(", "), match (p.regression_test.is_some(), p.validation.regression_test_kind) {
+            s.push_str(&format!("`fix.patch` ({}) was validated: applies to a clean tree, builds, every reproducer is silent while the reproduced path still executes, the project's test suite shows no regression{}{}, and the diff passed the check-circumvention screen and an independent review for root-cause fixing.\n\n", p.files_changed.iter().map(|x| format!("`{x}`")).collect::<Vec<_>>().join(", "), match (p.regression_test.is_some(), p.validation.regression_test_kind) {
                 (true, Some(ngnomes_core::domain::RegressionKind::ProjectSuite)) => ", and the regression test added to the project's own suite fails before and passes after the fix",
                 (true, Some(ngnomes_core::domain::RegressionKind::Standalone)) => ", and the added regression test, a standalone driver outside the project's suite, fails before and passes after the fix",
                 (true, None) => ", and the added regression test fails before and passes after the fix",
                 (false, _) => "",
-            }));
+            }, if p.validation.lint_clean == Some(true) { ", the project's own lint reports nothing new" } else { "" }));
             if !p.rationale.trim().is_empty() {
                 s.push_str(&format!("{}\n\n", p.rationale.trim()));
             }
@@ -114,6 +116,14 @@ pub fn report_markdown(f: &Facts) -> String {
         s.push_str("## Possibly Already Known\n\n");
         for d in &r.duplicates {
             s.push_str(&format!("- {} `{}`: {}\n", d.source, d.reference, d.excerpt));
+        }
+        s.push('\n');
+    }
+    if !f.project_rules.is_empty() {
+        s.push_str("## Reporting to the Project\n\n");
+        s.push_str("The project's own documents ask the following of a vulnerability report; check this advisory against them before it is sent:\n\n");
+        for rule in f.project_rules {
+            s.push_str(&format!("- {} ({})\n", rule.rule, if rule.source.starts_with("https://") { format!("<{}>", rule.source) } else { format!("`{}`", rule.source) }));
         }
         s.push('\n');
     }

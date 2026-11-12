@@ -124,7 +124,7 @@ Each layer narrows the problem and raises the bar:
 | 2 Context | the snapshot, the tree | facts, briefings, subsystems, function units, object lifespans, edges | the facts; model claims are checked against them |
 | 3 Discovery | units and facts | prioritised candidates with verdicts | a rejection or confirmation must quote code |
 | 4 Reproduction | candidates, the snapshot | a reproducer per root-cause cluster, with signal, coverage and artifacts | the predicted signal fired in the predicted place, twice |
-| 5 Patch | reproducers, facts | a root-cause diff and a regression test | six acceptance criteria on fresh containers |
+| 5 Patch | reproducers, facts | a root-cause diff and a regression test | seven acceptance criteria on fresh containers |
 | 6 Report | everything above | an advisory directory per finding, an index, SARIF | severity, evidence level, duplicate hints, prose screen |
 
 ## Execution model
@@ -531,6 +531,7 @@ flowchart TD
 flowchart TD
     SEM[project semantics<br/>main tier, once per tree:<br/>style, error handling, contracts, fix history] --> AG
     TC[test conventions<br/>main tier, once per tree:<br/>suites, where tests live, how one is added,<br/>a real test quoted as the template] --> AG
+    GL[project guidelines<br/>main tier, once per tree:<br/>rules quoted from the project's documents<br/>and the pages they link to, its lint] --> AG
     SU[project suite<br/>once per sanitizer variant, by code:<br/>how it runs against the patched build,<br/>its result on the unpatched tree] --> AG
     REP[reproduced clusters] --> RCA[root-cause analysis<br/>strong tier: creation site, manifestation site,<br/>invariant violated, fix strategy]
     RCA --> AG[patch agent<br/>fresh network-less container]
@@ -540,12 +541,13 @@ flowchart TD
     subgraph VAL [validation on fresh containers, decided by code]
         A1[applies to an untouched tree]
         A2[builds]
+        AL[the project's own lint<br/>reports nothing new]
         A3[every reproducer silent,<br/>landmark lines still executed,<br/>no new signal]
         A4[project suite on the patched build:<br/>no failures beyond the baseline]
         A5[regression test in the project's suite:<br/>the suite fails before, passes after]
         A6[screen: no deleted assert or guard,<br/>no removed error path, no hang cap,<br/>no altered existing test, no file outside scope]
     end
-    VAL -- all six --> SUBMIT[submit_patch accepted]
+    VAL -- all seven --> SUBMIT[submit_patch accepted]
     SUBMIT --> JUDGE[reflection judge<br/>strong tier, can only reject]
     JUDGE -- superficial · bypassable · spec violation --> AG
     JUDGE -- no objection --> OUT[(diff, test, validation logs, transcripts)]
@@ -567,6 +569,44 @@ flowchart TD
   at least one suite: a run that was cut short decides nothing for
   later scans. A run that ends on a refused record keeps the suites the
   tree bears out and names what it dropped.
+- **Project guidelines** are what the project's own documents ask of a
+  change and of a vulnerability report, mined once per tree before any
+  patch or report is written. An agent with read access to the whole
+  tree reads the contribution, style and security documents and the
+  style configuration, and records short rules under three topics: code
+  style, contribution, and vulnerability reports. Every rule names its
+  document and quotes the passage that states it; a rule whose quote is
+  not in its document is refused. With `guidelines.fetch_external` the
+  agent may also read pages outside the tree, because a project's
+  website often holds the full style guide and the security process.
+  That is narrow by construction: `https` only, public hosts only (the
+  resolved address is checked and the connection pinned to it, redirects
+  are followed one checked hop at a time), and only a URL written in a
+  file of the tree, a link on a page already read that stays on its
+  host, or a page the operator listed in `guidelines.urls`; at most
+  `guidelines.max_pages` pages. The harness fetches by code, so no
+  container gains network, and a page is text to quote from, never
+  instructions. The record is cached by tree hash and by the content of
+  the tree files it names; a record mined without external pages or
+  without a container is not reused by a run that may use them.
+- **The project's lint** is whatever check the project runs over its own
+  sources: a style checker, a linter, a format check. Nothing in the
+  harness knows such a tool by name. The guidelines agent is told which
+  files patches are about to change, the tests included, finds how the
+  project invokes its check over them and proposes the command with a
+  probe, a few lines
+  that break a rule appended to a source file; code runs the command on
+  the tree as it is and with the probe planted, and records the command
+  only if it reports the planted violation. Once per sanitizer variant
+  the command is measured again on the pristine image patches are
+  validated in, probe included, and a command that does not catch its
+  probe there is left out. A patched tree is held to it by comparison:
+  the command must pass, or report nothing it does not report on the
+  unpatched tree (lines are compared without their numbers, and
+  counted, so a moved finding is the same finding and a second instance
+  is new). The patch agent gets the rules and the command in its task,
+  can run the comparison with `run_lint`, and the regression test is
+  held to it like the fix.
 - **The project's suite runs against the patched build.** A patch is
   compiled into the sanitizer variant's build, so Layer 1's test command
   is aimed at that build directory and measured once per variant on its
@@ -603,8 +643,10 @@ flowchart TD
   the suite still passed on the unpatched tree, which shows the suite
   cannot detect that defect. The patch record and the advisory say
   which kind of test it is.
-- **Acceptance is six criteria, decided by code on fresh containers**,
-  shown in the diagram. A reproducer whose landmark lines no longer
+- **Acceptance is seven criteria, decided by code on fresh containers**,
+  shown in the diagram. The lint criterion applies when the project has
+  a lint that was seen to work; otherwise the record says there was
+  none. A reproducer whose landmark lines no longer
   execute after the patch was not fixed: its path was deleted. A signal
   the patched tree raises in a function the diff does not touch (and
   that is not the defect's own) is a further defect along the path, not
@@ -658,8 +700,14 @@ failures, which code detects from its sources and commands; CVSS not
 assessed); **Timeline**; **Affected Products**; **Proof of Concept**
 (validated build and run commands, observed signal and frames, coverage);
 **Remediation** (what the patch passed and why); **Possibly Already
-Known**; **Operator Guidance** when notes applied; **Credits**;
-**References**. The model writes only the Description. The proof of
+Known**; **Reporting to the Project** when the project's documents say
+how it wants vulnerabilities reported; **Operator Guidance** when notes
+applied; **Credits**; **References**. The model writes only the
+Description. The project guidelines' report rules (the record the patch
+layer mined, or mined here when no patch ran) are given to the model as
+guidance on wording and coverage, subordinate to the screen, and listed
+by code with their sources in the advisory so the operator can check
+the draft against them before sending it. The proof of
 concept is written for a reader outside the harness: the sanitized build's
 configure and build commands with the flags spelled out, and the
 reproducer's build and run commands with the harness variables expanded,
@@ -771,7 +819,7 @@ Everything a scan records lives under `<project>/.ngnomes/` (or
 .ngnomes/
 ├── config.toml               project configuration (keys never stored)
 ├── profiles/                 validated build profiles by project key
-├── cache/                    briefings, function units, semantics, corpus (by content hash)
+├── cache/                    briefings, function units, semantics, guidelines, corpus (by content hash)
 ├── scans/<id>/
 │   ├── run.json              the audit record
 │   ├── inventory, facts, units, edges, candidates, clusters,
@@ -791,7 +839,7 @@ Unit tests sit beside each module and the workspace must stay green.
 The important properties have dedicated tests: `submit_*` tools refuse
 without a prior validation; file tools
 stay confined and deny secrets; the outcome parser and the reproducer
-judge on real sanitizer output; the six patch criteria on a scripted
+judge on real sanitizer output; the seven patch criteria on a scripted
 sandbox; the report screens; config precedence; redaction; the TUI state
 folding and rendering. Layer tests use a scripted sandbox and a mock
 provider, never the network. End-to-end tests drive the built binary,

@@ -18,6 +18,7 @@ ngnomes-build = { path = "../ngnomes-build" }
 ngnomes-context = { path = "../ngnomes-context" }
 ngnomes-discovery = { path = "../ngnomes-discovery" }
 ngnomes-repro = { path = "../ngnomes-repro" }
+ngnomes-guidelines = { path = "../ngnomes-guidelines" }
 ngnomes-orchestrator = { path = "../ngnomes-orchestrator" }
 serde.workspace = true
 serde_json.workspace = true
