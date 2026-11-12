@@ -1245,6 +1245,19 @@ pub struct Patch {
 }
 
 impl Patch {
+    /// Why the patch was not accepted, for summaries and advisories. A
+    /// patch whose last edits were never validated carries an empty
+    /// validation record: that is "not checked", which the notes say,
+    /// not a failure of every criterion.
+    pub fn why_not_accepted(&self) -> String {
+        let never_ran = !self.validation.applies && !self.validation.compiles;
+        if never_ran && !self.notes.trim().is_empty() {
+            return self.notes.clone();
+        }
+        let why = self.validation.failures();
+        if why.is_empty() { self.notes.clone() } else { why.join("; ") }
+    }
+
     pub fn new(candidate: Uuid) -> Self {
         Self {
             id: Uuid::new_v4(),

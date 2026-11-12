@@ -107,7 +107,7 @@ pub fn report_markdown(f: &Facts) -> String {
                 s.push_str(&format!("With this defect fixed, the reproducer ran on and raised a further signal in code the patch does not touch; it is recorded as a separate candidate and is not part of this report: {}.\n\n", p.validation.further_signals.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join("; ")));
             }
         }
-        Some(p) => s.push_str(&format!("A patch was attempted but not accepted ({}); `fix.patch` is included for reference only.\n\n", p.validation.failures().join("; "))),
+        Some(p) => s.push_str(&format!("A patch was attempted but not accepted ({}); `fix.patch` is included for reference only.\n\n", p.why_not_accepted())),
         None => s.push_str("No patch was produced.\n\n"),
     }
     if !r.duplicates.is_empty() {

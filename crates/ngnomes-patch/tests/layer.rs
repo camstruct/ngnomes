@@ -137,6 +137,9 @@ enum Tests {
     Fallback,
     /// The conventions agent never submits; a standalone driver.
     Unknown,
+    /// Conventions are found and the test goes into the suite, but the
+    /// patch agent stops without validating or submitting.
+    Unchecked,
     /// The conventions agent keeps submitting one sound suite beside one
     /// the tree contradicts, until its steps run out.
     Salvage,
@@ -217,6 +220,8 @@ impl LlmProvider for RoutingMock {
                 (Tests::InSuite, 4) => register(),
                 (Tests::InSuite, 5) => call("rt", "run_tests", json!({})),
                 (Tests::InSuite, 6) => call("v2", "validate_patch", json!({})),
+                (Tests::Unchecked, 1) => add(),
+                (Tests::Unchecked, 2) => register(),
                 (Tests::Fallback, 1) => add(),
                 (Tests::Fallback, 2) => register(),
                 (Tests::Fallback, 3) => call("v0", "validate_patch", json!({})),
@@ -433,6 +438,10 @@ async fn judge_rejection_keeps_the_patch_unaccepted() {
     assert!(!p.validation.is_accepted());
     assert_eq!(p.validation.judge.as_ref().unwrap().verdict, "superficial");
     assert!(p.notes.contains("judge rejected iteration 1"), "{}", p.notes);
+    assert_eq!(p.why_not_accepted(), "judge: superficial");
+    let mut unchecked = ngnomes_core::domain::Patch::new(p.candidate);
+    unchecked.notes = "edits were never validated".into();
+    assert_eq!(unchecked.why_not_accepted(), "edits were never validated", "an empty record is not a failure of every criterion");
     assert!(!p.diff.is_empty(), "the diff is still recorded for the audit");
     fs::remove_dir_all(&root).ok();
 }
@@ -455,6 +464,27 @@ async fn the_next_iteration_is_given_the_last_validation_report() {
     let second = tasks.iter().find(|t| t.contains("=== Prior iterations")).expect("a second iteration task");
     assert!(second.contains("Report of the last validation run"), "the second iteration sees what the first validation reported: {second}");
     assert!(second.contains("Reviewer critique of the last submission"));
+    fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn edits_the_agent_never_validated_are_validated_once_by_code() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::with("root_cause", Tests::Unchecked);
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.patch.max_iterations = 1;
+    let sb = scripted();
+    // Pristine baseline, the patched tree, the unpatched tree with the test.
+    sb.on_sequence("make test", vec![(0, ""), (0, ""), (2, "test_too_long failed")]);
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let report = PatchLayer::new().run(&c).await.unwrap();
+    let p = &store.patches(c.scan).unwrap()[0];
+    assert!(p.validation.is_accepted(), "{} / {:?} / {}", report.summary, p.validation.failures(), p.notes);
+    assert!(p.rationale.contains("ran out of steps"), "{}", p.rationale);
+    assert_eq!(p.validation.judge.as_ref().unwrap().verdict, "root_cause");
     fs::remove_dir_all(&root).ok();
 }
 

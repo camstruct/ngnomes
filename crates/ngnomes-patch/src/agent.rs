@@ -170,6 +170,54 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
         break;
     }
 
+    // The agent ran out of steps with edits it never checked. What those
+    // edits are worth is the code's call, so the code makes it once: the
+    // record then says what the checks found, and a patch that passes
+    // them and the judge is accepted like any other.
+    let unchecked = !accepted && {
+        let st = state.lock().unwrap();
+        !st.changes.is_empty() && st.last_validation.is_none()
+    };
+    if unchecked && !ctx.skip_requested() && !ctx.past(0.95) {
+        ctx.note(format!("{}: the agent stopped with unvalidated edits; validating them once", job.candidate.function_name));
+        // A standalone command only where the suite was already shown
+        // unable to detect the defect.
+        let command = {
+            let st = state.lock().unwrap();
+            st.regression_command.clone().filter(|c| st.suite_attempt_failed && *c != job.suite.command_line())
+        };
+        let check = ValidatePatch { ctx: ctx.clone(), state: Arc::clone(&state), job: Arc::clone(job), evidence: evidence.clone() };
+        let args = command.map(|c| serde_json::json!({ "regression_test_command": c })).unwrap_or_else(|| serde_json::json!({}));
+        match check.call(args).await {
+            Ok(_) => {
+                let passed = state.lock().unwrap().last_validation.as_ref().map(|v| v.failures().is_empty());
+                match passed {
+                    Some(true) => {
+                        let diff = state.lock().unwrap().diff();
+                        let verdict = if cfg.judge { Some(judge::judge(ctx, &job.candidate, &rc, &diff, &job.semantics.contracts).await) } else { None };
+                        let ok = verdict.as_ref().map(|v| v.verdict == "root_cause").unwrap_or(true);
+                        if let Some(v) = verdict {
+                            if !ok {
+                                note.push_str(&format!("judge rejected the final edits: {}; ", v.verdict));
+                            }
+                            if let Some(val) = state.lock().unwrap().last_validation.as_mut() {
+                                val.judge = Some(v);
+                            }
+                        }
+                        if ok {
+                            accepted = true;
+                            rationale = "The agent ran out of steps before submitting; the harness validated its last edits.".into();
+                        }
+                    }
+                    Some(false) => note.push_str("the agent stopped before validating; the final validation did not pass; "),
+                    // The tool refused to run (no test where one is required).
+                    None => note.push_str("edits were never validated; "),
+                }
+            }
+            Err(e) => note.push_str(&format!("edits were never validated (final validation failed to run: {e}); ")),
+        }
+    }
+
     let st = state.lock().unwrap();
     patch.diff = st.diff();
     patch.rationale = rationale;

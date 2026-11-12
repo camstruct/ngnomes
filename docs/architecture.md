@@ -621,7 +621,11 @@ flowchart TD
   the criteria the last validation failed, that validation's report
   (the compiler error, the signal that still fired, the test that went
   red), the previous agent's own account of where it stopped when it
-  ended without submitting, and the judge's critique.
+  ended without submitting, and the judge's critique. Edits the agent
+  left unvalidated when its last iteration ended are validated once by
+  code, so the record says what the checks found; a patch that passes
+  them and the judge is accepted, with a rationale that says the agent
+  did not submit it.
 - **The judge** reads the diff against the root cause and the documented
   contracts and can only reject, sending its critique into the next
   iteration. It can never accept a patch the code rejected.

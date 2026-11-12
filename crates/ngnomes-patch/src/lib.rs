@@ -204,7 +204,7 @@ impl Layer for PatchLayer {
                     // Stored as soon as the cluster is decided, so a cancelled
                     // layer keeps every finished patch and `watch` sees it.
                     let p = &res.patch;
-                    ctx.finding("patch", p.id, format!("{}: {}", titles.get(&p.candidate).cloned().unwrap_or_default(), if p.validation.is_accepted() { "accepted".to_string() } else { format!("not accepted ({})", p.validation.failures().join("; ")) }));
+                    ctx.finding("patch", p.id, format!("{}: {}", titles.get(&p.candidate).cloned().unwrap_or_default(), if p.validation.is_accepted() { "accepted".to_string() } else { format!("not accepted ({})", p.why_not_accepted()) }));
                     ctx.store.put_patch(ctx.scan, p.clone())?;
                     Ok(Some(res))
                 }
