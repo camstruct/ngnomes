@@ -201,27 +201,20 @@ pub async fn by_number(ctx: &LayerContext, job: &ClusterJob) -> Result<Renamed> 
     let Some(prior) = job.prior.as_ref() else { return Ok(Renamed::NotApplicable) };
     let root = ctx.scope.root.clone();
     let created = created_files(&prior.diff);
-    let (old, new) = {
-        let taken = job.taken.lock().unwrap();
+    // Choosing the number and reserving the names is one step under the
+    // lock: patches renamed in parallel must not pick the same number.
+    let (old, new, changes) = {
+        let mut taken = job.taken.lock().unwrap();
         let colliding: Vec<String> = created.iter().filter(|f| taken.get(*f).map(|o| *o != job.cluster.id).unwrap_or(false)).cloned().collect();
         let Some(old) = shared_number(&colliding) else { return Ok(Renamed::NotApplicable) };
         let used = |n: &str| taken.keys().any(|k| numbers(base(k)).iter().any(|x| x == n)) || created.iter().any(|f| in_tree(&root, f, n));
         let Some(new) = free_number(&old, used) else { return Ok(Renamed::NotApplicable) };
-        (old, new)
-    };
-    let diff = renumbered(&prior.diff, &old, &new);
-    let Some(changes) = changes_of(&root, &diff) else { return Ok(Renamed::NotApplicable) };
-    // Reserve the names before the check, so a patch renamed in parallel
-    // does not pick the same number.
-    {
-        let mut taken = job.taken.lock().unwrap();
-        for f in created_files(&diff) {
-            if taken.get(&f).map(|o| *o != job.cluster.id).unwrap_or(false) {
-                return Ok(Renamed::NotApplicable);
-            }
-            taken.insert(f, job.cluster.id);
+        let Some(changes) = changes_of(&root, &renumbered(&prior.diff, &old, &new)) else { return Ok(Renamed::NotApplicable) };
+        for c in changes.iter().filter(|c| c.is_new()) {
+            taken.insert(c.path.clone(), job.cluster.id);
         }
-    }
+        (old, new, changes)
+    };
 
     let cfg = &ctx.config.patch;
     let spec = SandboxSpec::new(root, Some(job.image.clone()), false, "patch-rename").with_limits(ResourceLimits { memory: cfg.memory.clone(), cpus: cfg.cpus, pids_limit: cfg.pids_limit });
