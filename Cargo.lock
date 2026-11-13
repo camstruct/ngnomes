@@ -1004,6 +1004,7 @@ dependencies = [
  "ngnomes-llm",
  "ngnomes-orchestrator",
  "ngnomes-patch",
+ "ngnomes-publish",
  "ngnomes-report",
  "ngnomes-repro",
  "ngnomes-sandbox",
@@ -1134,6 +1135,25 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "ngnomes-publish"
+version = "0.1.0"
+dependencies = [
+ "ngnomes-context",
+ "ngnomes-core",
+ "ngnomes-guidelines",
+ "ngnomes-llm",
+ "ngnomes-orchestrator",
+ "ngnomes-patch",
+ "ngnomes-report",
+ "ngnomes-sandbox",
+ "ngnomes-store",
+ "serde",
+ "serde_json",
  "tokio",
  "uuid",
 ]

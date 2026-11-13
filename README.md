@@ -109,6 +109,7 @@ written to a config file.
 | `ngnomes . --resume <scan-id>` | Continue a scan; layers that already succeeded are skipped |
 | `ngnomes inspect <scan-id> .` | Open a finished scan in the UI: transcripts, commands, prompts, findings, replay |
 | `ngnomes watch <scan-id> .` | Follow a scan running in another terminal |
+| `ngnomes publish <scan-id> .` | Prepare a branch and pull-request / issue drafts per advisory; `--push` sends the branches to your fork after you confirm |
 | `ngnomes . --print-config` | Show the effective configuration as TOML |
 
 In the UI: `1`–`8` switch views, `Enter` loads the full evidence behind a

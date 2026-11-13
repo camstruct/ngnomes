@@ -57,6 +57,13 @@ pub struct ClusterJob {
     /// The project's lint as it runs in this variant's containers.
     pub lint: ngnomes_guidelines::lint::LintPlan,
     pub lint_timeout_secs: u64,
+    /// New files the scan's patches create, by the cluster that owns the
+    /// name: two patches that both add "the next free test" cannot be
+    /// applied together.
+    pub taken: Taken,
+    /// An accepted patch whose new file names collide with another
+    /// patch's; it is written again under free names.
+    pub prior: Option<ngnomes_core::domain::Patch>,
     /// A regression test is mandatory (the conventions are known).
     pub require_tests: bool,
     /// Files holding the cluster's defects: sources, wherever they live.
@@ -86,6 +93,22 @@ impl ClusterJob {
     pub fn inventory_paths(&self) -> Vec<String> {
         self.inventory.sources.iter().map(|p| p.to_string_lossy().into_owned()).collect()
     }
+}
+
+pub type Taken = Arc<Mutex<BTreeMap<String, uuid::Uuid>>>;
+
+/// Paths a unified diff creates.
+pub fn created_files(diff: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut lines = diff.lines().peekable();
+    while let Some(l) = lines.next() {
+        if l.trim_end() == "--- /dev/null" {
+            if let Some(p) = lines.peek().and_then(|n| n.strip_prefix("+++ ")) {
+                out.push(p.trim().trim_start_matches("b/").to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Put the reproducers and the coverage shim into a container.
@@ -359,6 +382,15 @@ impl Tool for WriteFile {
         if let Some(bad) = ngnomes_repro::screen::screen(&path, content) {
             return Ok(ToolResult::error(format!("refused: tests may not use {bad}")));
         }
+        {
+            let mut taken = self.job.taken.lock().unwrap();
+            if taken.get(&path).map(|owner| *owner != self.job.cluster.id).unwrap_or(false) {
+                let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                let near: Vec<&str> = taken.keys().filter(|k| k.rsplit_once('/').map(|(d, _)| d).unwrap_or("") == dir).map(String::as_str).collect();
+                return Ok(ToolResult::error(format!("{path} is the name another patch of this scan gives its new file; the two could not be applied together. Choose a name no patch uses. Taken in {dir}/: {}", near.join(", "))));
+            }
+            taken.insert(path.clone(), self.job.cluster.id);
+        }
         let out = self.sandbox.exec(&write_command(&path, content), &ExecOptions::timeout(30)).await?;
         if !out.success() {
             return Ok(ToolResult::error(format!("could not write {path}: {}", out.stderr.trim())));
@@ -624,7 +656,7 @@ mod tests {
             candidate: cand, functions: Arc::new(vec![]), reproducers: vec![], variant: Variant::AddressUndefined, image: "img".into(), plan: Plan::default(),
             profile: BuildProfile::empty(ngnomes_core::domain::ProjectKey { name: "p".into(), content_hash: "h".into() }),
             inventory: Arc::new(SourceInventory { sources: vec![PathBuf::from("src/a.c")], ..Default::default() }),
-            semantics: ProjectSemantics::default(), require_tests: tests.known(), tests, paths, suite, guidelines: Default::default(), lint: Default::default(), lint_timeout_secs: 10, defect_files: vec!["src/a.c".into()], hang: false, settings: RunSettings { compile_timeout_secs: 1, run_timeout_secs: 1, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env: BTreeMap::new(), dirs: Default::default() },
+            semantics: ProjectSemantics::default(), require_tests: tests.known(), tests, paths, suite, guidelines: Default::default(), lint: Default::default(), lint_timeout_secs: 10, taken: Default::default(), prior: None, defect_files: vec!["src/a.c".into()], hang: false, settings: RunSettings { compile_timeout_secs: 1, run_timeout_secs: 1, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env: BTreeMap::new(), dirs: Default::default() },
             build_timeout_secs: 10, test_timeout_secs: 10,
         })
     }
@@ -707,6 +739,11 @@ mod tests {
         state.lock().unwrap().suite_attempt_failed = true;
         let r = w.call(json!({"path":"regress/test_fix.c","content":"int main(void){ return 0; }"})).await.unwrap();
         assert!(r.content.contains("wrote new test file"), "{}", r.content);
+        // A name another patch of the scan gives its new file is refused.
+        w.job.taken.lock().unwrap().insert("tests/test_other.c".into(), Uuid::new_v4());
+        let r = w.call(json!({"path":"tests/test_other.c","content":"int main(void){ return 0; }"})).await.unwrap();
+        assert!(r.content.contains("another patch of this scan") && r.content.contains("Taken in tests/: tests/test_fix.c, tests/test_other.c"), "{}", r.content);
+        assert_eq!(created_files("--- a/x.c\n+++ b/x.c\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/tests/t9.c\n@@ -0,0 +1 @@\n+x\n"), vec!["tests/t9.c".to_string()]);
         // Without known conventions any test-like path will do.
         let free = WriteFile { sandbox: sb.clone(), state: Arc::default(), job: job(None) };
         let r = free.call(json!({"path":"regress/test_other.c","content":"int main(void){ return 0; }"})).await.unwrap();

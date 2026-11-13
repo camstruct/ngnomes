@@ -455,6 +455,45 @@ every honest description. Capability terms must match on word
 boundaries. Prose that states a severity is refused, since the code
 computes it.
 
+## Publishing
+
+- **A command, not a layer.** A scan must never end by pushing. Forking,
+  pushing and what is said to a maintainer are the operator's acts, so
+  publishing is a separate command with two gates: it prepares
+  everything locally first, and pushes only on `--push` and a yes.
+- **Settings in the configuration, intent on the command line.** Where
+  the fork is, how branches are named, what is drafted and which
+  severities are withheld are stable per operator or per project and
+  live in `[publish]`. Whether to push is decided each time and has no
+  configuration key.
+- **Drafts, not submissions.** Projects differ on where a finding goes
+  (curl: HackerOne for vulnerabilities, pull requests for ordinary
+  fixes, and reports written by the reporter, with AI use disclosed).
+  The tool cannot make that call, and a maintainer should hear from a
+  person. So it writes the texts and the list of the project's own
+  rules beside them, and stops.
+- **Withholding by severity.** A fix branch on a public fork is a public
+  description of the defect. The default keeps HIGH and above off any
+  remote; the operator can lower or lift it knowingly.
+- **The forge's client for the fork.** `gh` and `glab` already hold the
+  operator's login; using them means nGnomes never reads a token, in
+  keeping with keys never entering its configuration.
+- **Host git, by code.** Pushing needs the operator's credentials, which
+  live on the host, so this is the one place commands run outside the
+  sandbox: fixed `git` and client invocations built by code, in a clone
+  under the data directory. No agent runs them and no model text is
+  executed.
+
+**Lessons from running it.** In the curl scan sixteen new test files were
+claimed by more than one accepted patch (`test3308` by five): agents
+working in parallel each took the next free number. Each patch was
+valid alone and no two could be merged. Names are now reserved across a
+scan's patches, and a collision in stored patches is repaired. Having
+the agent re-type an accepted patch to change a number cost a full
+validation each and, in the first attempt, lost a fix that had passed
+(the re-typed version let its reproducer fire again); a number is now
+replaced by code and only the rename is re-checked.
+
 ## Observability and the terminal UI
 
 **The goal** was real-time transparency into what the tool is doing,

@@ -541,6 +541,92 @@ async fn a_patch_is_held_to_the_projects_own_rules_and_lint() {
 }
 
 #[tokio::test]
+async fn a_patch_sharing_a_new_file_name_with_another_is_written_again() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new("root_cause");
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted();
+    suite_detects(&sb);
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    let (cand, cluster) = seed(&root, &store, c.scan, &cfg);
+    // Two accepted patches that both create test/test_next.c: another
+    // cluster's, stored first, and this cluster's.
+    let accepted = ngnomes_core::domain::PatchValidation { applies: true, compiles: true, repro_mitigated: true, tests_pass: true, no_new_signal: true, ..Default::default() };
+    let diff = "--- a/src/pkt.c\n+++ b/src/pkt.c\n@@ -5 +5 @@\n-static int ok(unsigned n) { return n <= 65; }\n+static int ok(unsigned n) { return n <= 64; }\n--- /dev/null\n+++ b/test/test_next.c\n@@ -0,0 +1 @@\n+int main(void){ return 0; }\n";
+    let mut other = ngnomes_core::domain::Patch::new(Uuid::new_v4());
+    other.cluster = Some(Uuid::new_v4());
+    other.diff = diff.into();
+    other.validation = accepted.clone();
+    store.put_patch(c.scan, other.clone()).unwrap();
+    let mut mine = ngnomes_core::domain::Patch::new(cand);
+    mine.cluster = Some(cluster);
+    mine.diff = diff.into();
+    mine.validation = accepted;
+    mine.root_cause = Some(ngnomes_core::domain::RootCause { creation_site: "ok".into(), manifestation_site: "pkt_parse".into(), invariant_violated: "n <= 64".into(), fix_strategy: "tighten ok()".into(), ..Default::default() });
+    store.put_patch(c.scan, mine.clone()).unwrap();
+
+    let report = PatchLayer::new().run(&c).await.unwrap();
+    let s = &report.summary;
+    assert!(s.contains("1 of 1 patch(es) sharing a new file name with another written again under free names"), "{s}");
+    assert_eq!(llm.count("ROOT-CAUSE ANALYSIS"), 0, "the accepted patch keeps its analysis");
+    let task = llm.requests.lock().unwrap().iter().find(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains("ROOT-CAUSE PATCH"))).unwrap().messages.iter().find(|m| m.role == Role::User).unwrap().content.clone();
+    assert!(task.contains("This defect already has an accepted patch") && task.contains("Its new file(s) test/test_next.c carry names") && task.contains("+int main(void){ return 0; }"), "{task}");
+    // The record is replaced in place; the other patch is untouched.
+    let patches = store.patches(c.scan).unwrap();
+    assert_eq!(patches.len(), 2);
+    assert_eq!((patches[0].id, patches[0].diff.as_str()), (other.id, diff));
+    assert_eq!(patches[1].id, mine.id);
+    assert!(patches[1].validation.is_accepted() && !patches[1].diff.contains("test_next.c") && patches[1].diff.contains("test_too_long"), "{}", patches[1].diff);
+    // Nothing collides any more: a second run has nothing to do.
+    let again = PatchLayer::new().run(&c).await.unwrap();
+    assert!(again.summary.starts_with("nothing to patch"), "{}", again.summary);
+    fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn a_numbered_test_name_is_changed_by_code_and_only_the_rename_is_checked() {
+    let root = fixture();
+    fs::write(root.join("test/test707.c"), "int main(void){ return 0; }\n").unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new("root_cause");
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    let (cand, cluster) = seed(&root, &store, c.scan, &cfg);
+    let accepted = ngnomes_core::domain::PatchValidation { applies: true, compiles: true, repro_mitigated: true, tests_pass: true, no_new_signal: true, ..Default::default() };
+    let diff = ngnomes_patch::diff::patch_text(&[
+        ngnomes_patch::diff::FileChange { path: "src/pkt.c".into(), before: Some(PKT_C.into()), after: PKT_C.replace("n <= 65", "n <= 64") },
+        ngnomes_patch::diff::FileChange { path: "test/test708.c".into(), before: None, after: "/* test708 */\nint main(void){ return 8; }\n".into() },
+    ]);
+    let mut other = ngnomes_core::domain::Patch::new(Uuid::new_v4());
+    other.cluster = Some(Uuid::new_v4());
+    other.diff = diff.clone();
+    other.validation = accepted.clone();
+    store.put_patch(c.scan, other).unwrap();
+    let mut mine = ngnomes_core::domain::Patch::new(cand);
+    mine.cluster = Some(cluster);
+    mine.diff = diff;
+    mine.regression_test = Some("test/test708.c".into());
+    mine.validation = accepted;
+    store.put_patch(c.scan, mine.clone()).unwrap();
+
+    let report = PatchLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("1 of 1 patch(es) sharing a new file name with another written again under free names"), "{}", report.summary);
+    assert_eq!(llm.count("ROOT-CAUSE PATCH") + llm.count("ROOT-CAUSE ANALYSIS"), 0, "no agent is needed to change a number");
+    let p = &store.patches(c.scan).unwrap()[1];
+    assert_eq!((p.id, p.regression_test.as_deref()), (mine.id, Some("test/test709.c")));
+    assert!(p.diff.contains("+++ b/test/test709.c") && p.diff.contains("+/* test709 */") && p.diff.contains("return 8;") && p.diff.contains("+static int ok(unsigned n) { return n <= 64; }"), "{}", p.diff);
+    assert!(p.notes.contains("renumbered by code (708 → 709)") && p.validation.is_accepted(), "{}", p.notes);
+    // The renamed tree was built and the suite run once on it; no reproducer ran again.
+    let commands = sb.commands();
+    assert!(commands.iter().any(|c| c.contains("cat > 'test/test709.c'")) && !commands.iter().any(|c| c.contains(".ngnomes-repro/repro")), "{commands:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
 async fn skips_without_reproduced_clusters() {
     let root = fixture();
     let store = Arc::new(MemoryStore::new());

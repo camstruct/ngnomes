@@ -340,6 +340,7 @@ semantics_max_steps = 20
 tests_max_steps = 40            # test-conventions agent (main tier, once per tree)
 judge = true                    # strong-tier reviewer; can only reject
 require_regression_test_with_framework = true # in the project's suite when its conventions are known
+resolve_collisions = true       # rewrite a patch whose new file names another patch of the scan uses
 build_timeout_secs = 1200
 memory = "4g"                   # patch containers (builds)
 cpus = 2.0
@@ -363,6 +364,17 @@ max_steps = 40
 lint = true                     # find the project's own lint and hold patches to it
 lint_timeout_secs = 600
 max_rules = 60
+
+[publish]                       # `ngnomes publish`; nothing here runs during a scan
+remote = ""                     # your fork (git URL); empty = fork origin with gh / glab
+forge = "auto"                  # auto (by host name), github, gitlab
+protocol = "ssh"                # ssh or https, for a fork made by the client
+base = ""                       # upstream branch the changes target; empty = the checkout's branch
+branch_prefix = "ngnomes/"
+draft = "pr"                    # pr, issue or both
+withhold_severity = "high"      # no branch and no push at or above this; "none" withholds nothing
+author_name = ""                # commit author; empty = your git identity
+author_email = ""
 
 [observability]
 store_model_io = true           # full prompts and responses as artifacts
@@ -471,6 +483,38 @@ The evidence level says whether the finding was reproduced and whether
 the patch was validated. The reproducer directory contains the exact
 build and run commands that produced the signal, so a maintainer can
 reproduce without nGnomes.
+
+## Publishing branches and drafts
+
+After a scan, `ngnomes publish` prepares what you would send upstream.
+It never runs on its own, and it pushes nothing unless you ask.
+
+```sh
+ngnomes publish SCAN_ID .                 # branches + drafts, locally
+ngnomes publish SCAN_ID . --draft both    # pull-request and issue drafts
+ngnomes publish SCAN_ID . --advisory 7    # one advisory only
+ngnomes publish SCAN_ID . --push          # then push to your fork (asks first)
+```
+
+The first form clones your checkout's history into
+`.ngnomes/publish/<scan>/repo` and, for every advisory with an accepted
+patch, makes a branch at the scanned commit with the fix and its tests
+in one commit. Your checkout is not touched. Beside the clone you get
+`PLAN.md` and one directory per advisory with `PR.md` and/or
+`ISSUE.md`, `COMMIT_MSG` and `NOTES.md` (the project's own rules to
+check the draft against). Read them: they are drafts, and several
+projects require that a report is written in your own words and that
+AI use is disclosed.
+
+Advisories rated at or above `publish.withhold_severity` get no branch
+and are never pushed, because a fork of a public project is public.
+Send those through the project's private security channel.
+
+`--push` pushes the prepared branches to `publish.remote`, or, when that
+is empty, to a fork of the checkout's `origin` made with `gh` or `glab`
+(install the one for your forge and sign in). It prints the address at
+which each pull or merge request can be opened; opening it is yours to
+do.
 
 ## Benchmarks and trials
 

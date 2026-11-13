@@ -23,6 +23,7 @@ ngnomes-discovery = { path = "../ngnomes-discovery" }
 ngnomes-repro = { path = "../ngnomes-repro" }
 ngnomes-patch = { path = "../ngnomes-patch" }
 ngnomes-report = { path = "../ngnomes-report" }
+ngnomes-publish = { path = "../ngnomes-publish" }
 ngnomes-tui = { path = "../ngnomes-tui" }
 ngnomes-sandbox = { path = "../ngnomes-sandbox" }
 tokio.workspace = true

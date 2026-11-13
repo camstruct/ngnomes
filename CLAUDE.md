@@ -142,7 +142,11 @@ If a request would cross these lines, stop and raise it rather than implementing
   `screen` (deleted asserts/guards/error paths, hang caps, scope, existing
   tests add-only, build files only to register a new test file), `diff`
   (unified diffs by code), `judge` (strong tier, reject-only), `agent`,
-  `lib`. Patches never touch the checkout. Debug the conventions and the
+  `lib` (new file names are reserved across a scan's patches; a stored
+  accepted patch that shares one with an earlier patch is renumbered by
+  code in `rename` with a reduced re-check, or written again by the agent
+  when the name is not a number,
+  `Store::replace_patch` only when accepted). Patches never touch the checkout. Debug the conventions and the
   suite of a scanned tree with `cargo run -p ngnomes-patch --example
   test_conventions -- DIR SCAN_ID [PROVIDER] [--suite-only]`.
 - `crates/ngnomes-report` — Layer 6: `severity` (triage severity + evidence
@@ -153,6 +157,18 @@ If a request would cross these lines, stop and raise it rather than implementing
   via `ngnomes_repro::portable`), `sarif`, `lib`
   (directories under `<data>/reports/<scan>/`). Keep the screen and the
   computed severity: the model never asserts impact.
+- `crates/ngnomes-publish` — `ngnomes publish SCAN_ID`, operator-invoked,
+  not a layer: `lib` (`plan`: branch / draft only / withheld at
+  `publish.withhold_severity`; `prepare`: private clone under
+  `<data>/publish/<scan>/repo`, one commit per advisory at the scanned
+  commit; `push` only from the CLI's `--push` + confirmation), `draft`
+  (commit message: cheap tier with the contribution rules, checked by
+  code, code-written fallback; `PR.md`/`ISSUE.md`/`NOTES.md` by code),
+  `forge` (origin parsing, `gh`/`glab` fork, compare URLs), `git`
+  (`Runner`: argv built by code, no shell). The one place host commands
+  run: keep it to fixed git/client invocations in the private clone,
+  never the checkout, never model-supplied text, never opening anything
+  upstream, and never pushing without the operator's explicit step.
 - `crates/ngnomes-tui` — ratatui UI: `state` (the stream folded into layers,
   agents, commands, model calls, findings; replay cutoff; pure, tested),
   `ui` (render, tested with `TestBackend`), `app` (`Session` with
@@ -248,6 +264,7 @@ project guidelines and lint, code-decided seven-criteria acceptance with the reg
 project's own suite, judge), Layer 6 reports (advisory
 layout, screened prose, computed severity, SARIF), scan resume, the event
 stream with `--verbose`/`--events`, the TUI with
+publishing (branches and drafts, explicit push),
 live/watch/inspect, guidance/pause, replay, setup form and config editor
 (phases 2–4), clang-backed facts. Not built, by decision: the Mongo backend
 and CodeQL/Semgrep adapters. See "Status and limitations" in

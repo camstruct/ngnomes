@@ -720,6 +720,83 @@ confirmed-but-unreproduced candidates as *unverified* so nothing confirmed
 is silently dropped. Reports are drafts for the operator's review and
 stay in the gitignored data directory.
 
+## Publishing
+
+`ngnomes publish SCAN_ID [DIR]` turns a finished scan's advisories into
+something a maintainer can take: a branch per advisory and drafts of
+the pull request and the issue. It is not a pipeline layer. The
+operator runs it, and it stops before anything leaves the machine
+unless told otherwise.
+
+```mermaid
+flowchart LR
+    REP[advisories · patches · project guidelines] --> PLAN{per advisory}
+    PLAN -- accepted patch --> BR[branch at the scanned commit<br/>in a private clone:<br/>fix and tests in one commit]
+    PLAN -- no accepted patch --> ISS[issue draft only]
+    PLAN -- at or above publish.withhold_severity --> PRIV[issue draft for the<br/>project's private channel,<br/>no branch]
+    BR --> DR[PR.md · COMMIT_MSG · NOTES.md]
+    BR -. "--push, confirmed" .-> FORK[(the operator's fork)]
+```
+
+- **A private clone, never the checkout.** The checkout's committed
+  history is cloned into `<data>/publish/<scan>/repo`; branches are made
+  there, at the commit the scan ran on (the commit every patch was
+  validated against). The checkout is read and nothing else.
+- **One branch, one commit, per advisory.** `<prefix><identifier>-<function>`
+  holds the validated diff, fix and tests together, applied with `git
+  apply` and committed under the operator's git identity (or
+  `publish.author_*`). A patch that does not apply gets no branch and
+  says why.
+- **The commit message is the one text a model writes here**, because
+  its form is the project's: the cheap tier is given the contribution
+  rules from the project guidelines, the advisory and the diff. Code
+  checks the answer (one subject line of at most 72 characters, a body,
+  the report screen for capability claims and unknown functions), asks
+  once more with the refusal, and otherwise writes `<area>: fix <title>`
+  with the patch's rationale itself. The body is wrapped by code.
+- **Drafts are assembled by code** from the advisory, whose prose was
+  screened when it was written: `PR.md` (title, description, the change,
+  what the validation established, the disclosure note), `ISSUE.md`
+  (description, where, how to reproduce from the advisory's proof of
+  concept, the branch that fixes it), and `NOTES.md` for the operator
+  with the project's own contribution and reporting rules to check the
+  draft against. `--draft pr|issue|both` chooses; an advisory without a
+  branch always gets the issue. Every draft says the finding came from
+  an AI-assisted pipeline.
+- **Severe findings are withheld.** A fork of a public project is
+  public, so an advisory at or above `publish.withhold_severity`
+  (`high` by default) gets no branch and is never pushed; its issue
+  draft is for the project's private security channel, and its notes
+  say so.
+- **Pushing is explicit.** `--push` lists what would go where, warns
+  that a public repository publishes the fix, and asks; without a
+  terminal it refuses unless `--yes` is given. The fork is
+  `publish.remote`, or one made with the forge's own client (`gh repo
+  fork`, `glab repo fork`), which holds the operator's credentials so
+  nGnomes holds none. Only the prepared branches are pushed, without
+  force unless `--force`. Afterwards the plan lists the address at which
+  each pull or merge request is opened. nGnomes opens no pull request
+  and no issue on the upstream project.
+- The host commands this needs (`git`, and the client for a fork) are
+  built by code argument by argument and run without a shell, in the
+  private clone. No model output is executed.
+
+Two accepted patches of one scan may each have created "the next free"
+test file. Patch containers refuse a new file whose name another patch
+of the scan already uses, and when stored patches collide (the scan
+predates that, or was resumed), the patch layer gives the later one free
+names (`patch.resolve_collisions`). Where the shared name is a number of
+three or more digits, the usual case of a numbered suite, code replaces
+that number in the names of the files the patch creates and in the
+lines it adds, and nothing else: the fix is the one that was validated,
+so only what a rename can break is checked again on a fresh container
+(the tree builds, the lint reports nothing new, the suite passes with
+the test under its new name). Otherwise the patch agent writes the
+patch again under free names, keeping the root-cause analysis, and it
+is validated like any patch. Either way the record is replaced only by
+one that passed. The publishing plan remarks on
+any collision that is left.
+
 ## Terminal UI
 
 The UI is a view over the event stream. Three modes share one state:
@@ -800,8 +877,10 @@ nGnomes/
     ├── ngnomes-context       Layer 2 model passes
     ├── ngnomes-discovery     Layer 3
     ├── ngnomes-repro         Layer 4
+    ├── ngnomes-guidelines    project guidelines and lint, before Layers 5 and 6
     ├── ngnomes-patch         Layer 5
     ├── ngnomes-report        Layer 6
+    ├── ngnomes-publish       `ngnomes publish`: branches and drafts from a finished scan
     ├── ngnomes-tui           terminal UI
     └── ngnomes-cli           the ngnomes binary
 ```
@@ -820,6 +899,7 @@ Everything a scan records lives under `<project>/.ngnomes/` (or
 ├── config.toml               project configuration (keys never stored)
 ├── profiles/                 validated build profiles by project key
 ├── cache/                    briefings, function units, semantics, guidelines, corpus (by content hash)
+├── publish/<scan>/           `ngnomes publish`: repo/ (private clone), PLAN.md, drafts per advisory
 ├── scans/<id>/
 │   ├── run.json              the audit record
 │   ├── inventory, facts, units, edges, candidates, clusters,

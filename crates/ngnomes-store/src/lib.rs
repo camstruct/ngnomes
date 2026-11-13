@@ -127,6 +127,8 @@ pub trait Store: Send + Sync {
     /// Cross-scan cache keyed by tree hash.
     fn cached_test_conventions(&self, tree_hash: &str) -> Result<Option<TestConventions>>;
     fn cache_test_conventions(&self, t: &TestConventions) -> Result<()>;
+    /// Replace the patch record of `patch.cluster` (appended when there is none).
+    fn replace_patch(&self, scan: ScanId, patch: Patch) -> Result<()>;
     fn put_guidelines(&self, scan: ScanId, g: ProjectGuidelines) -> Result<()>;
     fn guidelines(&self, scan: ScanId) -> Result<Option<ProjectGuidelines>>;
     /// Project guidelines mined for a tree with this hash, from any scan.
@@ -392,6 +394,15 @@ impl Store for MemoryStore {
     }
     fn cache_test_conventions(&self, t: &TestConventions) -> Result<()> {
         self.tests_cache.lock().unwrap().insert(t.tree_hash.clone(), t.clone());
+        Ok(())
+    }
+    fn replace_patch(&self, scan: ScanId, patch: Patch) -> Result<()> {
+        let mut scans = self.scans.lock().unwrap();
+        let patches = &mut scans.entry(scan).or_default().patches;
+        match patches.iter_mut().find(|p| p.cluster == patch.cluster) {
+            Some(p) => *p = patch,
+            None => patches.push(patch),
+        }
         Ok(())
     }
     fn put_guidelines(&self, scan: ScanId, g: ProjectGuidelines) -> Result<()> {

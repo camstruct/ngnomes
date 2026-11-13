@@ -15,6 +15,7 @@ pub mod diff;
 pub mod judge;
 pub mod prompts;
 pub mod rca;
+pub mod rename;
 pub mod screen;
 pub mod semantics;
 pub mod suite;
@@ -88,11 +89,26 @@ impl Layer for PatchLayer {
         let reproducers = ctx.store.reproducers(ctx.scan)?;
         let clusters = ctx.store.clusters(ctx.scan)?;
         let candidates: HashMap<Uuid, VulnerabilityCandidate> = ctx.store.candidates(ctx.scan)?.into_iter().map(|c| (c.id, c)).collect();
-        let existing: Vec<Uuid> = ctx.store.patches(ctx.scan)?.into_iter().filter_map(|p| p.cluster).collect();
+        let stored = ctx.store.patches(ctx.scan)?;
+        let existing: Vec<Uuid> = stored.iter().filter_map(|p| p.cluster).collect();
+        // New files the accepted patches create, by owner. Patches written
+        // in parallel each take "the next free" test name; the first keeps
+        // it and the later ones are written again under free names.
+        let mut names: std::collections::BTreeMap<String, Uuid> = Default::default();
+        let mut repair: HashMap<Uuid, ngnomes_core::domain::Patch> = HashMap::new();
+        for p in stored.iter().filter(|p| p.validation.is_accepted()) {
+            let Some(cluster) = p.cluster else { continue };
+            for f in tools::created_files(&p.diff) {
+                if *names.entry(f).or_insert(cluster) != cluster && cfg.resolve_collisions {
+                    repair.insert(cluster, p.clone());
+                }
+            }
+        }
+        let taken: tools::Taken = Arc::new(std::sync::Mutex::new(names));
         // Clusters with a reproduced representative, in store order (priority).
         let mut todo: Vec<(DefectCluster, VulnerabilityCandidate, Vec<Reproducer>)> = Vec::new();
         for cl in &clusters {
-            if existing.contains(&cl.id) {
+            if existing.contains(&cl.id) && !repair.contains_key(&cl.id) {
                 continue;
             }
             let Some(rep) = candidates.get(&cl.representative) else { continue };
@@ -218,6 +234,7 @@ impl Layer for PatchLayer {
                 infos.push(ReproInfo { files: reproducer_files(ctx, &r), repro: r, build, run, target });
             }
             let hang = rep.expected_signal == ExpectedSignal::Hang || rep.family == CweFamily::Concurrency;
+            let prior = repair.get(&cl.id).cloned();
             jobs.push(Arc::new(ClusterJob {
                 cluster: cl,
                 candidate: rep,
@@ -235,6 +252,8 @@ impl Layer for PatchLayer {
                 guidelines: guidelines.clone(),
                 lint,
                 lint_timeout_secs,
+                taken: Arc::clone(&taken),
+                prior,
                 require_tests,
                 defect_files,
                 hang,
@@ -243,7 +262,8 @@ impl Layer for PatchLayer {
                 test_timeout_secs: ctx.config.build.test_timeout_secs,
             }));
         }
-        let n_jobs = jobs.len();
+        let jobs_repairs = jobs.iter().filter(|j| j.prior.is_some()).count();
+        let n_jobs = jobs.len() - jobs_repairs;
 
         // ---- patch, bounded parallelism
         let pool = ctx.pool("clusters");
@@ -255,17 +275,54 @@ impl Layer for PatchLayer {
                     if ctx.past(0.95) {
                         return Ok(None);
                     }
-                    let res = agent::patch_cluster(&ctx, &graph, &sources, job).await?;
+                    let prior = job.prior.clone();
+                    let title = titles.get(&job.candidate.id).cloned().unwrap_or_default();
+                    // A numbered name is changed by code: the fix stays the
+                    // one that was validated.
+                    match rename::by_number(&ctx.tagged(None, Some(job.cluster.id)), &job).await? {
+                        rename::Renamed::Done(p) => {
+                            ctx.finding("patch", p.id, format!("{title}: its new files were renumbered; rebuilt, linted and the suite re-run"));
+                            ctx.store.replace_patch(ctx.scan, (*p).clone())?;
+                            return Ok(Some(agent::ClusterResult { patch: *p, tokens: 0, renamed: Some(true) }));
+                        }
+                        rename::Renamed::Failed(why) => {
+                            ctx.note(format!("{title}: renumbering its new files did not pass ({why}); the accepted patch is kept and still shares a file name with another"));
+                            return Ok(Some(agent::ClusterResult { patch: prior.expect("only a patch with a prior is renamed"), tokens: 0, renamed: Some(false) }));
+                        }
+                        rename::Renamed::NotApplicable => {}
+                    }
+                    let mut res = agent::patch_cluster(&ctx, &graph, &sources, job).await?;
                     // Stored as soon as the cluster is decided, so a cancelled
                     // layer keeps every finished patch and `watch` sees it.
-                    let p = &res.patch;
-                    ctx.finding("patch", p.id, format!("{}: {}", titles.get(&p.candidate).cloned().unwrap_or_default(), if p.validation.is_accepted() { "accepted".to_string() } else { format!("not accepted ({})", p.why_not_accepted()) }));
-                    ctx.store.put_patch(ctx.scan, p.clone())?;
+                    match prior {
+                        // Written again for its file names: the accepted
+                        // patch is replaced only by an accepted one.
+                        Some(old) if res.patch.validation.is_accepted() => {
+                            res.patch.id = old.id;
+                            ctx.finding("patch", old.id, format!("{title}: accepted again under file names no other patch uses"));
+                            ctx.store.replace_patch(ctx.scan, res.patch.clone())?;
+                        }
+                        Some(old) => {
+                            ctx.note(format!("{title}: could not be written again under free file names ({}); the accepted patch is kept and still shares a file name with another", res.patch.why_not_accepted()));
+                            res.patch = old;
+                            res.renamed = Some(false);
+                            return Ok(Some(res));
+                        }
+                        None => {
+                            let p = &res.patch;
+                            ctx.finding("patch", p.id, format!("{title}: {}", if p.validation.is_accepted() { "accepted".to_string() } else { format!("not accepted ({})", p.why_not_accepted()) }));
+                            ctx.store.put_patch(ctx.scan, p.clone())?;
+                            return Ok(Some(res));
+                        }
+                    }
+                    res.renamed = Some(true);
                     Ok(Some(res))
                 }
             })
             .await;
         let (mut accepted, mut rejected, mut skipped_time, mut failed) = (0usize, 0usize, 0usize, 0usize);
+        let (mut renamed, mut still_colliding) = (0usize, 0usize);
+        let n_repairs = jobs_repairs;
         let mut tokens = 0u64;
         let mut first: Option<String> = None;
         for r in results {
@@ -284,6 +341,17 @@ impl Layer for PatchLayer {
                 }
             };
             tokens += res.tokens;
+            match res.renamed {
+                Some(true) => {
+                    renamed += 1;
+                    continue;
+                }
+                Some(false) => {
+                    still_colliding += 1;
+                    continue;
+                }
+                None => {}
+            }
             let p = res.patch;
             if p.validation.is_accepted() {
                 accepted += 1;
@@ -297,6 +365,9 @@ impl Layer for PatchLayer {
         summary.push_str(&format!("; accepted {accepted} of {n_jobs} patch(es)"));
         if rejected > 0 {
             summary.push_str(&format!(", {rejected} not accepted"));
+        }
+        if n_repairs > 0 {
+            summary.push_str(&format!("; {renamed} of {n_repairs} patch(es) sharing a new file name with another written again under free names{}", if still_colliding > 0 { format!(", {still_colliding} kept as they were") } else { String::new() }));
         }
         if skipped_time > 0 {
             summary.push_str(&format!(", {skipped_time} skipped for time"));

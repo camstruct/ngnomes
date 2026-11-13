@@ -45,6 +45,8 @@ const USAGE: &str = "\
 usage: ngnomes [DIR] [OPTIONS]
        ngnomes inspect SCAN_ID [DIR]     open the TUI on a finished scan
        ngnomes watch SCAN_ID [DIR]       follow a scan another process is running
+       ngnomes publish SCAN_ID [DIR]     prepare a branch and drafts per advisory
+                                         (nothing is pushed without --push)
 
   DIR                      project root to analyze (default: current directory)
 
@@ -83,6 +85,16 @@ configuration:
                            commands, model calls, findings (live, human-readable)
   --events                 stream the raw event JSON lines (for piping)
   --print-config           print the effective configuration as TOML and exit
+
+publish (after a scan; see [publish] in the configuration):
+  --draft pr|issue|both    what is drafted for each advisory (default: publish.draft)
+  --advisory ID            only this advisory (identifier or its number); repeatable
+  --no-model               write the commit messages by code, without a model call
+  --push                   after preparing, push the branches to your fork
+                           (publish.remote, or a fork made with gh / glab);
+                           asks for confirmation
+  --yes                    with --push, do not ask
+  --force                  with --push, overwrite branches that exist on the fork
   -h, --help               show this help";
 
 #[derive(Debug, Default)]
@@ -105,8 +117,14 @@ struct Args {
     events: bool,
     tui: bool,
     setup: bool,
-    /// `inspect` / `watch` with the scan id.
+    /// `inspect` / `watch` / `publish` with the scan id.
     mode: Option<(String, uuid::Uuid)>,
+    draft: Option<String>,
+    advisories: Vec<String>,
+    no_model: bool,
+    push: bool,
+    yes: bool,
+    force: bool,
     help: bool,
 }
 
@@ -124,7 +142,13 @@ fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, String> {
                 args.setup = true;
                 args.tui = true;
             }
-            "inspect" | "watch" if args.mode.is_none() && args.dir.is_none() => {
+            "--draft" => args.draft = Some(value("--draft")?),
+            "--advisory" => args.advisories.push(value("--advisory")?),
+            "--no-model" => args.no_model = true,
+            "--push" => args.push = true,
+            "--yes" => args.yes = true,
+            "--force" => args.force = true,
+            "inspect" | "watch" | "publish" if args.mode.is_none() && args.dir.is_none() => {
                 let v = value(&arg)?;
                 let id = v.parse().map_err(|_| format!("{arg}: not a scan id: {v}"))?;
                 args.mode = Some((arg.clone(), id));
@@ -236,6 +260,110 @@ fn render(ev: &ScanEvent) -> Option<String> {
     Some(line)
 }
 
+/// `ngnomes publish`: branches and drafts in a private clone; a push
+/// only with `--push` and the operator's yes.
+fn publish(args: &Args, config: &Config, root: &std::path::Path, scan: uuid::Uuid) -> ExitCode {
+    use ngnomes_publish::git::HostRunner;
+    let fail = |e: String| {
+        eprintln!("error: {e}");
+        ExitCode::from(2)
+    };
+    let cfg = &config.publish;
+    let Some(draft) = ngnomes_publish::Draft::parse(args.draft.as_deref().unwrap_or(&cfg.draft)) else {
+        return fail("--draft / publish.draft must be pr, issue or both".into());
+    };
+    let data_dir = config.data_dir_for(root);
+    let store: Arc<dyn Store> = match FileStore::open(&data_dir) {
+        Ok(s) => Arc::new(s),
+        Err(e) => return fail(format!("cannot open data directory {}: {e}", data_dir.display())),
+    };
+    if store.scan_run(scan).ok().flatten().is_none() {
+        return fail(format!("no scan {scan} in {}", data_dir.display()));
+    }
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(r) => r,
+        Err(e) => return fail(format!("runtime: {e}")),
+    };
+    // The model writes commit messages only; without one they are written by code.
+    let ctx = if args.no_model {
+        None
+    } else {
+        match ngnomes_llm::from_config(&config.llm) {
+            Ok(llm) => {
+                let scope = ScanScope { root: root.to_path_buf(), kind: ScanKind::Full, operator: args.operator.clone().unwrap_or_else(whoami) };
+                Some(ngnomes_orchestrator::LayerContext::new(scan, scope, Arc::new(config.clone()), Arc::clone(&store), llm, ngnomes_sandbox::provider_for(&config.sandbox)))
+            }
+            Err(e) => {
+                eprintln!("note: no model ({e}); commit messages are written by code");
+                None
+            }
+        }
+    };
+    let opts = ngnomes_publish::Options { draft, only: args.advisories.clone(), no_model: args.no_model };
+    let prepared = match runtime.block_on(ngnomes_publish::prepare(ctx.as_ref(), store.as_ref(), scan, root, &data_dir, cfg, &HostRunner, &opts)) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    print!("{}", ngnomes_publish::plan_text(&prepared, None));
+    let n = prepared.branches().len();
+    println!("\n{n} branch(es) prepared in {}; drafts and PLAN.md in {}.", prepared.repo.display(), prepared.dir.display());
+    if !args.push {
+        println!("Nothing was pushed. Review the branches and drafts, then run again with --push.");
+        return ExitCode::SUCCESS;
+    }
+    if n == 0 {
+        println!("There is nothing to push.");
+        return ExitCode::SUCCESS;
+    }
+    let target = if cfg.remote.trim().is_empty() {
+        match &prepared.upstream {
+            Some(up) => format!("your fork of {} (created with `{}` if it does not exist)", up.web(), ngnomes_publish::forge::fork_command(up).join(" ")),
+            None => return fail("the checkout's `origin` is not a GitHub or GitLab URL nGnomes recognises; set publish.remote to your fork".into()),
+        }
+    } else {
+        cfg.remote.trim().to_string()
+    };
+    println!("\nAbout to push {n} branch(es) to {target}.");
+    println!("If that repository is public, each fix and its description become public the moment they are pushed.");
+    if !args.yes {
+        use std::io::{BufRead, IsTerminal, Write};
+        if !std::io::stdin().is_terminal() {
+            return fail("--push needs a confirmation; run it in a terminal, or add --yes".into());
+        }
+        print!("Push? [y/N] ");
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut answer);
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            println!("Nothing was pushed.");
+            return ExitCode::SUCCESS;
+        }
+    }
+    let (url, fork) = match ngnomes_publish::resolve_fork(&HostRunner, &prepared, cfg) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    let mut failed = 0;
+    for (branch, result) in ngnomes_publish::push(&HostRunner, &prepared, &url, args.force) {
+        match result {
+            Ok(()) => println!("pushed  {branch}"),
+            Err(e) => {
+                failed += 1;
+                println!("FAILED  {branch}: {e}");
+            }
+        }
+    }
+    let plan = ngnomes_publish::plan_text(&prepared, fork.as_ref());
+    let _ = std::fs::write(prepared.dir.join("PLAN.md"), &plan);
+    if let Some(i) = plan.find("\n## Opening the pull requests") {
+        print!("{}", &plan[i..]);
+    }
+    if failed > 0 {
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args = match parse_args(env::args().skip(1)) {
         Ok(a) => a,
@@ -296,6 +424,12 @@ fn main() -> ExitCode {
                 eprintln!("error: {e}");
                 return ExitCode::from(2);
             }
+        }
+    }
+
+    if let Some((mode, scan)) = &args.mode {
+        if mode == "publish" {
+            return publish(&args, &config, &root, *scan);
         }
     }
 

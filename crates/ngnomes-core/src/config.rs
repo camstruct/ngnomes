@@ -606,6 +606,10 @@ pub struct PatchConfig {
     /// conventions are known, and it must live in the project's suite
     /// when that suite passes on the unpatched tree.
     pub require_regression_test_with_framework: bool,
+    /// When two accepted patches of a scan create the same new file (the
+    /// same "next free" test name), write the later one again under
+    /// names no other patch uses.
+    pub resolve_collisions: bool,
     /// Timeout for one build of the patched tree.
     pub build_timeout_secs: u64,
     /// Container limits for patch work (builds need more than reproduction).
@@ -628,6 +632,7 @@ impl Default for PatchConfig {
             tests_max_steps: 40,
             judge: true,
             require_regression_test_with_framework: true,
+            resolve_collisions: true,
             build_timeout_secs: 20 * 60,
             memory: "4g".into(),
             cpus: 2.0,
@@ -694,6 +699,41 @@ impl Default for GuidelinesConfig {
     }
 }
 
+/// `ngnomes publish`: branches and drafts from a finished scan. Nothing
+/// here runs during a scan; the operator invokes it, and pushing needs
+/// `--push` and a confirmation on top.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PublishConfig {
+    /// The operator's fork, as a git remote URL. Empty = fork the
+    /// project's `origin` with the forge's own client (`gh`, `glab`).
+    pub remote: String,
+    /// `auto` (from the host name), `github` or `gitlab`.
+    pub forge: String,
+    /// `ssh` or `https`, for the URL of a fork made by the client.
+    pub protocol: String,
+    /// The upstream branch the changes are meant for. Empty = the branch
+    /// the checkout is on.
+    pub base: String,
+    /// Branches are named `<prefix><identifier>-<function>`.
+    pub branch_prefix: String,
+    /// What is drafted for each advisory: `pr`, `issue` or `both`.
+    pub draft: String,
+    /// Advisories at or above this severity get no branch and are never
+    /// pushed: a public fork would disclose them. `none` withholds
+    /// nothing.
+    pub withhold_severity: String,
+    /// Commit author; empty = git's own configuration.
+    pub author_name: String,
+    pub author_email: String,
+}
+
+impl Default for PublishConfig {
+    fn default() -> Self {
+        Self { remote: String::new(), forge: "auto".into(), protocol: "ssh".into(), base: String::new(), branch_prefix: "ngnomes/".into(), draft: "pr".into(), withhold_severity: "high".into(), author_name: String::new(), author_email: String::new() }
+    }
+}
+
 /// Event stream and evidence retention.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -731,6 +771,7 @@ pub struct Config {
     pub patch: PatchConfig,
     pub report: ReportConfig,
     pub guidelines: GuidelinesConfig,
+    pub publish: PublishConfig,
     pub observability: ObservabilityConfig,
     /// Where target data and artifacts are written. `None` means
     /// `<root>/.ngnomes`.

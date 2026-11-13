@@ -22,6 +22,8 @@ use crate::{judge, prompts, rca};
 pub struct ClusterResult {
     pub patch: Patch,
     pub tokens: u64,
+    /// For a patch written again for its file names: whether it was.
+    pub renamed: Option<bool>,
 }
 
 fn limits(ctx: &LayerContext) -> ResourceLimits {
@@ -54,7 +56,11 @@ pub async fn patch_cluster(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc
     let summary = repro_summary(&job);
 
     // ---- root cause first (strong tier, read-only)
-    let rc: RootCause = rca::analyse(ctx, graph, sources, &job.inventory, &job.candidate, &summary).await?;
+    // A patch written again for its file names keeps its analysis.
+    let rc: RootCause = match job.prior.as_ref().and_then(|p| p.root_cause.clone()) {
+        Some(rc) => rc,
+        None => rca::analyse(ctx, graph, sources, &job.inventory, &job.candidate, &summary).await?,
+    };
 
     // ---- working container
     let label = format!("patch-{}", job.candidate.function_name.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect::<String>());
@@ -104,7 +110,10 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
     let mut rationale = String::new();
     let mut accepted = false;
     let mut iterations = 0;
-    for i in 0..cfg.max_iterations.max(1) {
+    // Writing an accepted patch again is a small job; it does not get the
+    // budget of an open one.
+    let max_iterations = if job.prior.is_some() { cfg.max_iterations.clamp(1, 2) } else { cfg.max_iterations.max(1) };
+    for i in 0..max_iterations {
         if ctx.skip_requested() {
             note.push_str("skipped by the operator; ");
             break;
@@ -116,7 +125,11 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
         let steps = cfg.step_schedule.get(i as usize).or(cfg.step_schedule.last()).copied().unwrap_or(16).max(4);
         state.lock().unwrap().iteration = i;
         let prior = if i == 0 {
-            String::new()
+            job.prior.as_ref().map(|p| {
+                let taken = job.taken.lock().unwrap();
+                let colliding: Vec<String> = crate::tools::created_files(&p.diff).into_iter().filter(|f| taken.get(f).map(|o| *o != job.cluster.id).unwrap_or(false)).collect();
+                prompts::collision_context(&p.diff, &colliding)
+            }).unwrap_or_default()
         } else {
             let st = state.lock().unwrap();
             let failures = st.last_validation.as_ref().map(|v| v.failures()).unwrap_or_default();
@@ -250,5 +263,5 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
         note.push_str(if patch.diff.is_empty() { "no edits were made; " } else if st.last_validation.is_none() { "edits were never validated; " } else { "validation did not pass; " });
     }
     patch.notes = note.trim_end_matches("; ").to_string();
-    Ok(ClusterResult { patch, tokens: llm.used() })
+    Ok(ClusterResult { patch, tokens: llm.used(), renamed: None })
 }

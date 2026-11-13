@@ -355,6 +355,24 @@ impl Store for FileStore {
     fn cache_test_conventions(&self, t: &TestConventions) -> Result<()> {
         self.write_json(&self.cache_path("test-conventions", &t.tree_hash), t)
     }
+    fn replace_patch(&self, scan: ScanId, patch: Patch) -> Result<()> {
+        let mut all: Vec<Patch> = self.read_lines(scan, "patches.jsonl")?;
+        match all.iter_mut().find(|p| p.cluster == patch.cluster) {
+            Some(p) => *p = patch,
+            None => all.push(patch),
+        }
+        let _g = self.write_lock.lock().unwrap();
+        let path = self.scan_dir(scan).join("patches.jsonl");
+        let mut text = String::new();
+        for p in &all {
+            text.push_str(&serde_json::to_string(p)?);
+            text.push('\n');
+        }
+        let tmp = path.with_extension("jsonl.tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
     fn put_guidelines(&self, scan: ScanId, g: ProjectGuidelines) -> Result<()> {
         self.write_json(&self.scan_dir(scan).join("guidelines.json"), &g)
     }

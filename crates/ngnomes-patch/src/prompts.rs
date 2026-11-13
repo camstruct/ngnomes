@@ -153,6 +153,16 @@ pub fn patch_task(c: &VulnerabilityCandidate, rc: &RootCause, semantics: &str, r
     )
 }
 
+/// The task addition for a patch that is written again because its new
+/// files carry names another patch of the scan uses.
+pub fn collision_context(prior_diff: &str, colliding: &[String]) -> String {
+    format!(
+        "\n=== This defect already has an accepted patch ===\nIts new file(s) {} carry names another accepted patch of this scan also creates, so the two cannot be applied to the same tree. Make the SAME fix and the SAME regression test again, changing only the names: give every new file a name no patch uses (write_file refuses a taken one and lists them) and adjust whatever refers to the name (registration lines, identifiers derived from it, data files). Do not redesign the fix. The accepted patch:\n{}\n",
+        colliding.join(", "),
+        ngnomes_agent::truncate(prior_diff, 14_000)
+    )
+}
+
 pub fn prior_context(iteration: u32, diff: &str, failures: &[String], report: &str, handover: &str, critique: &str) -> String {
     let mut s = format!("\n=== Prior iterations ({iteration} so far) ===\nYour changes so far (unified diff):\n{}\n", if diff.is_empty() { "(none)".to_string() } else { ngnomes_agent::truncate(diff, 8000) });
     if !failures.is_empty() {
