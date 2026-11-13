@@ -83,9 +83,6 @@ async fn branches_and_drafts_are_prepared_privately_and_pushed_only_on_request()
     finding(&store, scan, 3, Severity::Low, &head, None);
     finding(&store, scan, 4, Severity::Low, &head, Some(("tests/t1.c", true)));
     finding(&store, scan, 5, Severity::Low, &head, Some(("tests/t5.c", false)));
-    std::fs::create_dir_all(data.join("reports").join(scan.to_string()).join("ngnomes-abc12345-3-ok")).unwrap();
-    std::fs::write(data.join("reports").join(scan.to_string()).join("ngnomes-abc12345-3-ok/REPORT.md"), "# X\n\n## Proof of Concept\n\ncc repro.c && ./a.out\n\n## Remediation\n\nnone\n").unwrap();
-
     let opts = Options { draft: Draft::PullRequest, only: vec![], no_model: true };
     let p = prepare(None, &store, scan, &root, &data, &cfg(), &HostRunner, &opts).await.unwrap();
     assert_eq!((p.base_commit.as_str(), p.base_branch.as_str()), (head.as_str(), "trunk"));
@@ -108,11 +105,11 @@ async fn branches_and_drafts_are_prepared_privately_and_pushed_only_on_request()
     // Drafts: a pull request where there is a branch, an issue where there is none.
     let read = |i: usize, f: &str| std::fs::read_to_string(p.items[i].dir.join(f)).unwrap_or_default();
     let pr = read(0, "PR.md");
-    assert!(pr.starts_with("a: fix off-by-one in ok admits 65 bytes\n\nok() in src/a.c admits") && pr.contains("fails without the fix and passes with it") && pr.contains("the project's own lint reports nothing new") && pr.contains("AI-assisted"), "{pr}");
+    assert_eq!(pr, "a: fix off-by-one in ok admits 65 bytes\n\nok() is the single check every caller relies on; it now rejects 65.\n\nThe added test (`tests/t1.c`) fails without this change and passes with it. The existing test suite passes and the project's own lint reports nothing new.\n\nFound with nGnomes, an AI-assisted analysis pipeline.\n");
     assert_eq!(read(0, "ISSUE.md"), "", "only the pull request was asked for");
     assert!(read(0, "COMMIT_MSG").contains("ok() is the single check every caller relies on"));
     assert!(read(1, "NOTES.md").contains("WITHHELD: rated High") && read(1, "PR.md").is_empty() && read(1, "ISSUE.md").contains("Off-by-one"));
-    assert!(read(2, "ISSUE.md").contains("### How to reproduce\n\ncc repro.c && ./a.out") && read(2, "NOTES.md").contains("No branch: it has no patch."));
+    assert!(read(2, "ISSUE.md").starts_with("Off-by-one in ok admits 65 bytes\n\nok() in src/a.c admits n == 65 for a 64-byte buffer.\n\nWhere: `src/a.c`, `ok` (commit ") && read(2, "NOTES.md").contains("No branch: it has no patch."));
     assert!(read(3, "NOTES.md").contains("creates `tests/t1.c`, as does NGNOMES-abc12345-1"));
     assert!(read(4, "NOTES.md").contains("its patch was not accepted"));
     let plan = std::fs::read_to_string(p.dir.join("PLAN.md")).unwrap();

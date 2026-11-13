@@ -93,6 +93,7 @@ pub struct Item {
     /// The commit on the branch.
     pub commit: Option<String>,
     pub subject: String,
+    pub body: String,
     /// Things the operator should know (a shared file name, a commit
     /// message written by code).
     pub remarks: Vec<String>,
@@ -156,7 +157,7 @@ pub fn plan(reports: &[DisclosureReport], patches: &[Patch], cfg: &PublishConfig
                 }
             }
         }
-        items.push(Item { branch: branch_name(&cfg.branch_prefix, report), dir: dir.join(report.identifier.to_ascii_lowercase()), report: report.clone(), patch, decision, commit: None, subject: String::new(), remarks });
+        items.push(Item { branch: branch_name(&cfg.branch_prefix, report), dir: dir.join(report.identifier.to_ascii_lowercase()), report: report.clone(), patch, decision, commit: None, subject: String::new(), body: String::new(), remarks });
     }
     Ok(items)
 }
@@ -201,6 +202,7 @@ pub async fn prepare(ctx: Option<&LayerContext>, store: &dyn Store, scan: ScanId
     let patches = store.patches(scan).map_err(err)?;
     let guidelines: ProjectGuidelines = store.guidelines(scan).map_err(err)?.unwrap_or_default();
     let known: BTreeSet<String> = store.functions(scan).map_err(err)?.into_iter().map(|f| f.name).collect();
+    let reproducers = store.reproducers(scan).map_err(err)?;
     let dir = data_dir.join("publish").join(scan.to_string());
     let mut items = plan(&reports, &patches, cfg, &opts.only, &dir)?;
     if items.is_empty() {
@@ -230,15 +232,10 @@ pub async fn prepare(ctx: Option<&LayerContext>, store: &dyn Store, scan: ScanId
 
     let report_rules: Vec<_> = guidelines.rules_for(&["report"]).collect();
     let contribution_rules: Vec<_> = guidelines.rules_for(&["contribution", "code_style"]).filter(|r| r.topic == "contribution").collect();
-    let reports_dir = data_dir.join("reports").join(scan.to_string());
     for item in &mut items {
         let report = &item.report;
-        let advisory = std::fs::read_dir(&reports_dir)
-            .ok()
-            .and_then(|rd| rd.filter_map(|e| e.ok()).find(|e| e.file_name().to_string_lossy().starts_with(&format!("{}-", report.identifier.to_ascii_lowercase()))))
-            .and_then(|e| std::fs::read_to_string(e.path().join("REPORT.md")).ok())
-            .unwrap_or_default();
-        let proof = draft::section(&advisory, "Proof of Concept");
+        let reproducer = reproducers.iter().find(|r| Some(r.id) == report.reproducer);
+        let model = if opts.no_model { None } else { ctx };
         let mut lines: Vec<String> = Vec::new();
         match &item.decision {
             Decision::Branch => {
@@ -250,7 +247,7 @@ pub async fn prepare(ctx: Option<&LayerContext>, store: &dyn Store, scan: ScanId
                 let kept = std::fs::read_to_string(item.dir.join("COMMIT_MSG")).ok().filter(|_| std::fs::read_to_string(item.dir.join(".diff")).map(|s| s.trim() == stamp).unwrap_or(false)).and_then(|m| m.split_once("\n\n").map(|(s, b)| (s.trim().to_string(), b.trim_end().to_string()))).filter(|(s, _)| !s.is_empty() && !s.contains('\n'));
                 let (subject, body, by_model) = match kept {
                     Some((s, b)) => (s, b, true),
-                    None => draft::commit_message(if opts.no_model { None } else { ctx }, report, patch, &guidelines, &known).await,
+                    None => draft::commit_message(model, report, patch, &guidelines, &known).await,
                 };
                 if !by_model && !opts.no_model {
                     item.remarks.push("the commit message was written by code; reword it to the project's style".into());
@@ -261,7 +258,7 @@ pub async fn prepare(ctx: Option<&LayerContext>, store: &dyn Store, scan: ScanId
                         write(&item.dir.join("COMMIT_MSG"), &format!("{subject}\n\n{body}\n"))?;
                         write(&item.dir.join(".diff"), &stamp)?;
                         if opts.draft.pr() {
-                            write(&item.dir.join("PR.md"), &draft::pull_request(&subject, report, patch))?;
+                            write(&item.dir.join("PR.md"), &draft::pull_request(&subject, &body, patch, reproducer))?;
                         }
                         lines.push(format!("Branch `{}` holds one commit on {}.", item.branch, &base_commit[..12.min(base_commit.len())]));
                     }
@@ -271,13 +268,19 @@ pub async fn prepare(ctx: Option<&LayerContext>, store: &dyn Store, scan: ScanId
                     }
                 }
                 item.subject = subject;
+                item.body = body;
             }
             Decision::DraftOnly(why) => lines.push(format!("No branch: {why}.")),
             Decision::Withheld => lines.push(format!("WITHHELD: rated {:?}, at or above publish.withhold_severity. No branch was made and nothing is pushed, because a fork of a public project is public. Send the issue text through the project's private security channel.", report.severity)),
         }
         // An issue draft where asked, and always where there is no pull request to carry the finding.
         if opts.draft.issue() || item.commit.is_none() {
-            write(&item.dir.join("ISSUE.md"), &draft::issue(report, &proof, item.commit.as_ref().map(|_| item.branch.as_str())))?;
+            // With a commit, its message is the summary; otherwise one is written.
+            let (title, summary) = match item.commit {
+                Some(_) => (report.title.clone(), item.body.clone()),
+                None => draft::summary(model, report, &known).await,
+            };
+            write(&item.dir.join("ISSUE.md"), &draft::issue(&title, &summary, report, reproducer, item.commit.as_ref().map(|_| item.branch.as_str())))?;
         }
         lines.extend(item.remarks.iter().cloned());
         lines.push("The drafts are for you to read, correct and send; nGnomes opens nothing on the project.".into());

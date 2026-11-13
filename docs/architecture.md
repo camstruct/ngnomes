@@ -747,25 +747,30 @@ flowchart LR
   apply` and committed under the operator's git identity (or
   `publish.author_*`). A patch that does not apply gets no branch and
   says why.
-- **The commit message is the one text a model writes here**, because
-  its form is the project's: the cheap tier is given the contribution
-  rules from the project guidelines, the advisory and the diff. Code
-  checks the answer (one subject line of at most 72 characters, a body,
-  the report screen for capability claims and unknown functions), asks
-  once more with the refusal, and otherwise writes `<area>: fix <title>`
-  with the patch's rationale itself. The body is wrapped by code. A
-  `COMMIT_MSG` already written for the same diff is kept on the next
-  run, so a message the operator edited is the one that is committed
-  and pushed.
-- **Drafts are assembled by code** from the advisory, whose prose was
-  screened when it was written: `PR.md` (title, description, the change,
-  what the validation established, the disclosure note), `ISSUE.md`
-  (description, where, how to reproduce from the advisory's proof of
-  concept, the branch that fixes it), and `NOTES.md` for the operator
-  with the project's own contribution and reporting rules to check the
-  draft against. `--draft pr|issue|both` chooses; an advisory without a
-  branch always gets the issue. Every draft says the finding came from
-  an AI-assisted pipeline.
+- **Short texts, for a maintainer who has the diff open.** The commit
+  message is written by the cheap tier to the project's contribution
+  rules, from the advisory and the diff: what was wrong, what the
+  change does, that a test was added, in at most about a hundred words.
+  Code checks it (one subject line of at most 72 characters, a body of
+  at most 700, the report screen for capability claims and unknown
+  functions), asks once more with the refusal, and otherwise writes
+  `<area>: fix <title>` with the opening of the patch's rationale. The
+  body is wrapped by code. A `COMMIT_MSG` already written for the same
+  diff is kept on the next run, so a message the operator edited is the
+  one that is committed and pushed.
+- **Drafts carry what the reader needs and leave the rest in the
+  advisory.** `PR.md` is the commit's subject and body, one line on
+  what the reproduction showed before the fix, one on what was tested
+  (the added test fails without the change and passes with it, the
+  suite, the lint), and the disclosure that the finding came from an
+  AI-assisted pipeline. `ISSUE.md` is a title and a summary of at most
+  eighty words (the commit body where there is a branch; otherwise
+  written by the cheap tier under the same checks, or the opening of
+  the advisory), where the defect is, what was observed, the
+  reproducer's build and run lines, and the branch that fixes it.
+  `NOTES.md` is for the operator: the project's own contribution and
+  reporting rules to check the draft against. `--draft pr|issue|both`
+  chooses; an advisory without a branch always gets the issue.
 - **Severe findings are withheld.** A fork of a public project is
   public, so an advisory at or above `publish.withhold_severity`
   (`high` by default) gets no branch and is never pushed; its issue

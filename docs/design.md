@@ -484,7 +484,14 @@ computes it.
   under the data directory. No agent runs them and no model text is
   executed.
 
-**Lessons from running it.** In the curl scan sixteen new test files were
+**Lessons from running it.** The first drafts pasted the advisory into
+the pull request and let the commit message run to thirty lines: right
+for a report, wrong for a maintainer reading a five-line diff. Commit
+bodies and summaries are now bounded by code and the drafts carry only
+the problem, the change, what was observed and what was tested. Text
+cut for a model's context carried a "[truncated: N more chars]" marker
+into six advisories through the code-written description; prose for a
+reader is now clipped on a sentence, without a marker. In the curl scan sixteen new test files were
 claimed by more than one accepted patch (`test3308` by five): agents
 working in parallel each took the next free number. Each patch was
 valid alone and no two could be merged. Names are now reserved across a

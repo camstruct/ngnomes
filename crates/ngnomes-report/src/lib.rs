@@ -61,26 +61,24 @@ fn slug(s: &str) -> String {
 /// Code-written fallback description when the model is unavailable or its
 /// prose fails the screen twice.
 fn fallback_description(c: &VulnerabilityCandidate, r: Option<&Reproducer>, p: Option<&Patch>) -> String {
-    let mut s = format!("{} in `{}` ({}). {}", c.title, c.function_name, c.primary_location.file.display(), c.description.trim());
-    if let Some(v) = &c.verification {
-        if !v.reasoning.trim().is_empty() {
-            s.push_str(&format!(" Verifier: {}", ngnomes_context::sources::cap(v.reasoning.trim(), 600)));
-        }
-    }
-    if let Some(r) = r {
-        if let Some(g) = &r.signature {
-            s.push_str(&format!(" Reproduced: {} {} ({}).", g.tool, g.kind, g.headline.trim()));
-        }
+    use ngnomes_context::sources::clip;
+    let sentence = |t: &str| {
+        let t = t.trim();
+        if t.ends_with(['.', '!', '?', '…']) { t.to_string() } else { format!("{t}.") }
+    };
+    let mut s = format!("{} in `{}` ({}). {}", c.title.trim().trim_end_matches('.'), c.function_name, c.primary_location.file.display(), sentence(&clip(&c.description, 900)));
+    if let Some(g) = r.and_then(|r| r.signature.as_ref()) {
+        s.push_str(&format!("\n\nReproduced: {} {} ({}).", g.tool, g.kind, g.headline.trim()));
     }
     if let Some(p) = p {
-        if let Some(rc) = &p.root_cause {
-            s.push_str(&format!(" Root cause: {}", ngnomes_context::sources::cap(rc.invariant_violated.trim(), 600)));
+        if let Some(rc) = p.root_cause.as_ref().filter(|rc| !rc.invariant_violated.trim().is_empty()) {
+            s.push_str(&format!("\n\nRoot cause: {}", sentence(&clip(&rc.invariant_violated, 500))));
         }
-        if p.validation.is_accepted() {
-            s.push_str(&format!(" Fix: {}", ngnomes_context::sources::cap(p.rationale.trim(), 600)));
+        if p.validation.is_accepted() && !p.rationale.trim().is_empty() {
+            s.push_str(&format!("\n\nFix: {}", sentence(&clip(&p.rationale, 500))));
         }
     }
-    ngnomes_context::sources::cap(&s, 2400)
+    s
 }
 
 fn record_text(c: &VulnerabilityCandidate, r: Option<&Reproducer>, p: Option<&Patch>, members: usize) -> String {
