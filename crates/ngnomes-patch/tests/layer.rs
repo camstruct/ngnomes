@@ -499,6 +499,28 @@ async fn edits_the_agent_never_validated_are_validated_once_by_code() {
 }
 
 #[tokio::test]
+async fn a_reproducer_that_does_not_build_on_the_unpatched_tree_ends_the_cluster() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new("root_cause");
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted();
+    suite_detects(&sb);
+    // The stored driver does not compile, before any edit was made.
+    sb.on(BUILD, 1, "repro.c:4:25: error: expected ';' before 'int'");
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let report = PatchLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("accepted 0 of 1 patch(es)"), "{}", report.summary);
+    assert_eq!(llm.count("ROOT-CAUSE PATCH"), 0, "no patch can be validated, so none is attempted");
+    let p = &store.patches(c.scan).unwrap()[0];
+    assert!(p.diff.is_empty() && !p.validation.is_accepted());
+    assert!(p.notes.contains("does not build on the unpatched tree") && p.notes.contains("expected ';' before 'int'"), "{}", p.notes);
+    fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
 async fn a_patch_is_held_to_the_projects_own_rules_and_lint() {
     let root = fixture();
     fs::create_dir_all(root.join("docs")).unwrap();

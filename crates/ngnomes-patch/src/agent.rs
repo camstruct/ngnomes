@@ -16,7 +16,7 @@ use ngnomes_orchestrator::LayerContext;
 use ngnomes_repro::ledger::{is_budget, LedgeredLlm};
 use ngnomes_sandbox::{ResourceLimits, SandboxSpec};
 
-use crate::tools::{evidence_for, prepare, Build, ClusterJob, EditFile, PatchState, RunLint, RunReproducers, RunTests, SharedState, SubmitPatch, ValidatePatch, WriteFile};
+use crate::tools::{evidence_for, prepare, run_reproducers, Build, ClusterJob, EditFile, PatchState, RunLint, RunReproducers, RunTests, SharedState, SubmitPatch, ValidatePatch, WriteFile};
 use crate::{judge, prompts, rca};
 
 pub struct ClusterResult {
@@ -40,6 +40,9 @@ pub fn repro_summary(job: &ClusterJob) -> String {
         s.push_str(&format!("{}\n", rep.build_and_run));
         if rep.reachability.known {
             s.push_str(&format!("landmark lines executed: {:?} of {:?}\n", rep.reachability.lines_reached, rep.reachability.lines_expected));
+        }
+        if !r.report.is_empty() {
+            s.push_str(&format!("sanitizer report of that run:\n{}\n", ngnomes_agent::truncate(&r.report, 5000)));
         }
         for (p, content) in &r.files {
             s.push_str(&format!("[{p}]\n{}\n", ngnomes_agent::truncate(content, 3000)));
@@ -112,7 +115,17 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
     let mut iterations = 0;
     // Writing an accepted patch again is a small job; it does not get the
     // budget of an open one.
-    let max_iterations = if job.prior.is_some() { cfg.max_iterations.clamp(1, 2) } else { cfg.max_iterations.max(1) };
+    let mut max_iterations = if job.prior.is_some() { cfg.max_iterations.clamp(1, 2) } else { cfg.max_iterations.max(1) };
+    // A reproducer that does not build on the unpatched tree can never be
+    // shown silent on a patched one: no patch would be accepted, whatever
+    // it changed. Say so instead of spending the iterations.
+    let baseline = run_reproducers(sandbox.as_ref(), job, evidence, 0, "").await?;
+    if let Some(why) = baseline.unbuilt.first() {
+        let last = why.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        ctx.note(format!("{}: its reproducer does not build on the unpatched tree, so no patch could be validated; nothing was attempted", job.candidate.function_name));
+        note.push_str(&format!("the reproducer does not build on the unpatched tree ({}), so no patch could be validated and none was attempted; ", ngnomes_agent::truncate(last, 300)));
+        max_iterations = 0;
+    }
     for i in 0..max_iterations {
         if ctx.skip_requested() {
             note.push_str("skipped by the operator; ");

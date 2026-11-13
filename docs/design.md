@@ -299,6 +299,12 @@ to match either: a use-after-free predicted behind a race can only be
 reported by ThreadSanitizer in the thread build, which the class check
 refused, and the thread image predated atomic coverage counters, so
 every report was the instrumentation's own race.
+A fifth followed from the fourth: retried, one of them matched on a
+race between two functions the candidate never mentions, because a
+function of the candidate's file stood three frames up one of the
+stacks. Both threads had merely come through it. No fix to the
+predicted defect could silence that report, and five patch iterations
+proved it. A race is now placed by its accesses, not by their callers.
 
 ## Layer 5 · Patch
 
@@ -417,7 +423,19 @@ now sent through the CI configuration for every such step. The mitigation check 
 reproducer actually ran on the patched tree: a validation that picked a
 run with an empty build command parsed "not found" as "no signal" and
 accepted vacuously. Exit codes 126 and 127 are now "could not run", never
-mitigation, and validation logs are kept as artifacts. The judge did its
+mitigation, and validation logs are kept as artifacts. "Could not run"
+then hid a defect of the harness for four curl clusters: the header
+comment written into a stored driver quoted its build command, a glob
+in that command (`/usr/lib/*/lib…`) closed the comment, and the driver
+never compiled again. The patch agent was told only that it could not
+run and went looking for a signature it had not changed. The header no
+longer can end its own comment, the driver is replayed on the
+unpatched tree before any work starts, and the agent is shown the
+compiler's output instead of a guess. A race cannot be fixed from one
+stack either, so the sanitizer's whole report travels with the
+reproduction. And a test-case file for curl was refused for containing
+the word "curl", which the reproducer screen lists as a network tool:
+in a project's own tests its name is its product. The judge did its
 job on zlib: a fix that changed a documented return value was rejected as
 a specification violation even though every code criterion passed.
 

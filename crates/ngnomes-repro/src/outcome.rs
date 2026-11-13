@@ -415,21 +415,74 @@ pub fn is_driver_frame(frame: &str) -> bool {
     frame.split_whitespace().nth(1).map(|loc| loc.contains(DRIVER_DIR)).unwrap_or(false)
 }
 
+/// The two accesses of a data-race report: for each access stack, its
+/// innermost frames in the project (the access and its caller), driver
+/// and sanitizer-runtime frames left out. Where the threads were created
+/// and where the memory was allocated say nothing about the race's place.
+pub fn race_accesses(report: &str) -> Vec<Vec<String>> {
+    let mut stacks: Vec<Vec<String>> = Vec::new();
+    let mut current: Option<Vec<String>> = None;
+    for raw in report.lines() {
+        let l = raw.trim();
+        if is_frame_line(l) {
+            if let Some(stack) = current.as_mut() {
+                if stack.len() < 2 {
+                    // No tree markers here: a frame with a source line
+                    // that is not the system's or the driver's is the project's.
+                    let located = |f: &String| f.split_whitespace().nth(1).map(|loc| loc.contains(':') && !loc.starts_with('<') && !loc.starts_with("/usr/")).unwrap_or(false);
+                    if let Some(f) = frame(l, &[]).filter(|f| !is_driver_frame(f) && located(f)) {
+                        stack.push(f);
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(done) = current.take() {
+            stacks.push(done);
+            if stacks.len() == 2 {
+                break;
+            }
+        }
+        let access = ["Read of size", "Write of size", "Atomic read of size", "Atomic write of size", "Previous read of size", "Previous write of size", "Previous atomic read of size", "Previous atomic write of size"];
+        if access.iter().any(|a| l.starts_with(a)) {
+            current = Some(Vec::new());
+        }
+    }
+    if let Some(done) = current {
+        if stacks.len() < 2 {
+            stacks.push(done);
+        }
+    }
+    stacks
+}
+
+fn names(frame: &str, functions: &[String]) -> bool {
+    let name = frame.split_whitespace().next().unwrap_or("");
+    functions.iter().any(|g| g == name)
+}
+
+fn in_file(frame: &str, file: &str) -> bool {
+    let base = file.rsplit('/').next().unwrap_or(file);
+    frame.split_whitespace().nth(1).map(|loc| loc.rsplit('/').next().unwrap_or(loc).starts_with(&format!("{base}:"))).unwrap_or(false)
+}
+
+/// Is one of a race's accesses in the predicted place: a frame of
+/// `accesses` that names one of `functions` or lies in `file`?
+pub fn access_in(accesses: &[Vec<String>], functions: &[String], file: &str) -> bool {
+    accesses.iter().flatten().any(|f| names(f, functions) || in_file(f, file))
+}
+
 /// True when some *target* frame names one of `functions` (the candidate's
 /// function, the functions on its path/callees, and the functions its
 /// description names). Driver frames are ignored.
 pub fn frame_in(sig: &CrashSignature, functions: &[String]) -> bool {
-    sig.frames.iter().filter(|f| !is_driver_frame(f)).any(|f| {
-        let name = f.split_whitespace().next().unwrap_or("");
-        functions.iter().any(|g| g == name)
-    })
+    sig.frames.iter().filter(|f| !is_driver_frame(f)).any(|f| names(f, functions))
 }
 
 /// True when some target frame is in `file` (basename comparison;
 /// amalgamated units and `#line` directives make full paths unreliable).
 pub fn frame_in_file(sig: &CrashSignature, file: &str) -> bool {
-    let base = file.rsplit('/').next().unwrap_or(file);
-    sig.frames.iter().filter(|f| !is_driver_frame(f)).any(|f| f.split_whitespace().nth(1).map(|loc| loc.rsplit('/').next().unwrap_or(loc).starts_with(&format!("{base}:"))).unwrap_or(false))
+    sig.frames.iter().filter(|f| !is_driver_frame(f)).any(|f| in_file(f, file))
 }
 
 /// The signal was raised by the reproducer itself (an `assert()` in the
@@ -595,6 +648,16 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         let real = "WARNING: ThreadSanitizer: data race (pid=499)\n  Read of size 8 at 0x55 by thread T2:\n    #0 keylog_open lib/vtls/keylog.c:60 (libcurl-d.so.4+0x2870) (BuildId: 8c24)\n    #1 thrB .ngnomes-repro/repro.c:61 (repro+0x2af2) (BuildId: 8c24)\n\n  Previous write of size 8 at 0x55 by thread T1:\n    #0 keylog_close lib/vtls/keylog.c:90 (libcurl-d.so.4+0x2883) (BuildId: 8c24)\n    #1 thrA .ngnomes-repro/repro.c:45 (repro+0x2db7) (BuildId: 8c24)\n\n  Location is global 'keylog_file_fp' of size 8 at 0x55 (libcurl-d.so.4+0x84e0)\n\n  Thread T2 (tid=502, running) created by main thread at:\n    #0 pthread_create ../../../../src/libsanitizer/tsan/tsan_interceptors_posix.cpp:1022 (libtsan.so.2+0x5ac1a) (BuildId: 2a13)\n    #1 main .ngnomes-repro/repro.c:79 (repro+0x32fb) (BuildId: 8c24)\n\nSUMMARY: ThreadSanitizer: data race lib/vtls/keylog.c:60 in keylog_open\n";
         let sig = parse(&out(Some(66), real, false), &[]).signature.unwrap();
         assert_eq!(sig.frames, vec!["keylog_open lib/vtls/keylog.c:60", "thrB .ngnomes-repro/repro.c:61", "keylog_close lib/vtls/keylog.c:90", "thrA .ngnomes-repro/repro.c:45"]);
+        // The two accesses place the race: the access and its caller in
+        // each stack, without the driver's frames.
+        assert_eq!(race_accesses(real), vec![vec!["keylog_open lib/vtls/keylog.c:60".to_string()], vec!["keylog_close lib/vtls/keylog.c:90".to_string()]]);
+        let deep = "WARNING: ThreadSanitizer: data race (pid=820)\n  Read of size 4 at 0x72 by thread T2 (mutexes: write M0):\n    #0 url_match_connect_config /work/lib/url.c:608 (libcurl-d.so.4+0x15) (BuildId: f8)\n    #1 url_match_conn /work/lib/url.c:969 (libcurl-d.so.4+0x15)\n    #2 Curl_cpool_find /work/lib/conncache.c:821 (libcurl-d.so.4+0x7a) (BuildId: f8)\n    #3 worker .ngnomes-repro/repro.c:60 (repro+0x29) (BuildId: 1e)\n\n  Previous write of size 4 at 0x72 by thread T1:\n    #0 cf_dns_connect /work/lib/vdns/cf-dns.c:321 (libcurl-d.so.4+0x16) (BuildId: f8)\n    #1 Curl_conn_connect /work/lib/connect.c:321 (libcurl-d.so.4+0x7c) (BuildId: f8)\n    #2 worker .ngnomes-repro/repro.c:60 (repro+0x29) (BuildId: 1e)\n\n  Location is heap block of size 664 at 0x72 allocated by thread T1:\n    #0 calloc ../../../../src/libsanitizer/tsan/tsan_interceptors_posix.cpp:685 (libtsan.so.2+0x54) (BuildId: 2a)\n    #1 allocate_conn /work/lib/url.c:1084 (libcurl-d.so.4+0x15) (BuildId: f8)\n\nSUMMARY: ThreadSanitizer: data race /work/lib/url.c:608 in url_match_connect_config\n";
+        let accesses = race_accesses(deep);
+        assert_eq!(accesses, vec![vec!["url_match_connect_config lib/url.c:608".to_string(), "url_match_conn lib/url.c:969".to_string()], vec!["cf_dns_connect lib/vdns/cf-dns.c:321".to_string(), "Curl_conn_connect lib/connect.c:321".to_string()]]);
+        // A caller further up in the candidate's file does not place it.
+        assert!(!access_in(&accesses, &["cpool_remove_conn".to_string(), "Curl_cpool_find".to_string()], "lib/conncache.c"));
+        assert!(access_in(&accesses, &["cf_dns_connect".to_string()], "lib/conncache.c"));
+        assert!(access_in(&accesses, &[], "lib/url.c"));
         // A race on a coverage counter is skipped; the report after it counts.
         let counter = real.replace("global 'keylog_file_fp'", "global '__gcov0.keylog_open'");
         assert!(parse(&out(Some(66), &counter, false), &[]).signature.is_none());

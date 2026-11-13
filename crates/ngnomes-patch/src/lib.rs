@@ -50,14 +50,29 @@ impl PatchLayer {
 
 /// Reproducer files from the artifact store (headers included; they are
 /// comments). Artifacts of kind `reproducer-source` follow `files` order.
-fn reproducer_files(ctx: &LayerContext, r: &Reproducer) -> Vec<(String, String)> {
-    let kinds: HashMap<String, String> = ctx.store.artifacts(ctx.scan).ok().unwrap_or_default().into_iter().map(|a| (a.id, a.kind)).collect();
+fn reproducer_files(ctx: &LayerContext, kinds: &HashMap<String, String>, r: &Reproducer) -> Vec<(String, String)> {
     let sources: Vec<&String> = r.artifacts.iter().filter(|id| kinds.get(*id).map(|k| k == "reproducer-source").unwrap_or(false)).collect();
     r.files
         .iter()
         .zip(sources.iter())
-        .filter_map(|(path, id)| ctx.store.artifact_bytes(ctx.scan, id).ok().flatten().map(|b| (path.clone(), String::from_utf8_lossy(&b).into_owned())))
+        // A header written before `*/` in a command was escaped ends its
+        // comment early; such a file never compiled here.
+        .filter_map(|(path, id)| ctx.store.artifact_bytes(ctx.scan, id).ok().flatten().map(|b| (path.clone(), ngnomes_repro::agent::repair_header(&String::from_utf8_lossy(&b)))))
         .collect()
+}
+
+/// The sanitizer's report of the reproducer's last matched run: for a
+/// race, the two access stacks the fix has to bring under one lock.
+fn sanitizer_report(ctx: &LayerContext, kinds: &HashMap<String, String>, r: &Reproducer) -> String {
+    r.runs
+        .iter()
+        .rev()
+        .filter(|run| run.matched_expected)
+        .flat_map(|run| run.artifacts.iter())
+        .find(|id| kinds.get(*id).map(|k| k == "sanitizer-report").unwrap_or(false))
+        .and_then(|id| ctx.store.artifact_bytes(ctx.scan, id).ok().flatten())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default()
 }
 
 /// The matched run's build/run commands: the last matched run that
@@ -227,11 +242,12 @@ impl Layer for PatchLayer {
             defect_files.sort();
             defect_files.dedup();
             let mut infos = Vec::new();
+            let kinds: HashMap<String, String> = ctx.store.artifacts(ctx.scan).ok().unwrap_or_default().into_iter().map(|a| (a.id, a.kind)).collect();
             for r in mine {
                 let Some((build, run)) = commands(&r) else { continue };
                 let cand = candidates.get(&r.candidate).cloned().unwrap_or_else(|| rep.clone());
                 let target = Arc::new(ngnomes_repro::agent::target_for(&graph, &sources, &cand, variant));
-                infos.push(ReproInfo { files: reproducer_files(ctx, &r), repro: r, build, run, target });
+                infos.push(ReproInfo { files: reproducer_files(ctx, &kinds, &r), report: sanitizer_report(ctx, &kinds, &r), repro: r, build, run, target });
             }
             let hang = rep.expected_signal == ExpectedSignal::Hang || rep.family == CweFamily::Concurrency;
             let prior = repair.get(&cl.id).cloned();

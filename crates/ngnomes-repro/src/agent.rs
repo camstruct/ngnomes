@@ -102,8 +102,7 @@ fn runs_summary(state: &ReproState) -> String {
 /// root; see `portable`); the stored reproducer keeps what actually ran.
 pub fn header(c: &VulnerabilityCandidate, rep: &Reproducer, flags: &str, shell: bool, portable: bool) -> String {
     let (open, line, close) = if shell { ("#", "# ", "") } else { ("/*", " * ", " */") };
-    let mut s = format!("{open} nGnomes minimal reproducer — {} (candidate {})\n", c.title, c.candidate_short());
-    s.push_str(&format!("{line}Defect: {} in {}() at {} (family {})\n", c.cwe.as_ref().map(|x| x.0.as_str()).unwrap_or("CWE-?"), c.function_name, c.primary_location.file.display(), c.family.as_str()));
+    let mut s = format!("{line}Defect: {} in {}() at {} (family {})\n", c.cwe.as_ref().map(|x| x.0.as_str()).unwrap_or("CWE-?"), c.function_name, c.primary_location.file.display(), c.family.as_str());
     if portable {
         s.push_str(&format!("{line}Sanitizer variant: {} (compiler flags: {})\n", rep.sanitizer, flags));
         s.push_str(&format!("{line}Commands run from the project root, with the sanitized build in place:\n"));
@@ -117,8 +116,27 @@ pub fn header(c: &VulnerabilityCandidate, rep: &Reproducer, flags: &str, shell: 
     if let Some(sig) = &rep.signature {
         s.push_str(&format!("{line}Observed: {}\n", sig.headline));
     }
-    s.push_str(&format!("{line}Purpose: demonstrate the defect for triage and patch verification only.\n{close}\n"));
-    s
+    s.push_str(&format!("{line}{PURPOSE}\n"));
+    let title = format!(" nGnomes minimal reproducer — {} (candidate {})\n", c.title, c.candidate_short());
+    let inner = format!("{title}{s}");
+    // Inside a C comment the text must not end it: a glob such as
+    // `/usr/lib/*/libfoo.so` in a command would, and the file would no
+    // longer compile. `*\/` reads the same to a shell.
+    let inner = if shell { inner } else { inner.replace("*/", "*\\/") };
+    format!("{open}{inner}{close}\n")
+}
+
+const PURPOSE: &str = "Purpose: demonstrate the defect for triage and patch verification only.";
+
+/// A stored C reproducer whose header comment ends early (a `*/` inside a
+/// recorded command) made compilable again. Other text is returned as is.
+pub fn repair_header(text: &str) -> String {
+    if !text.starts_with("/* nGnomes minimal reproducer") {
+        return text.to_string();
+    }
+    let Some(purpose) = text.find(&format!("\n * {PURPOSE}\n")) else { return text.to_string() };
+    let (head, rest) = text.split_at(purpose);
+    format!("/*{}{rest}", head[2..].replace("*/", "*\\/"))
 }
 
 trait Short {

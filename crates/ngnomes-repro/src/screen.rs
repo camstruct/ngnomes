@@ -71,6 +71,31 @@ pub fn screen(path: &str, content: &str) -> Option<String> {
     }
 }
 
+/// Screen for a test file a patch adds to the project's own suite. C
+/// sources are held to the reproducer rules. Any other file is held to
+/// the denied words, less the project's own name: a test of a project
+/// called `curl` names the binary it tests, which is not the network
+/// tool the list is about. The interpreter idioms (`socket`, `exec(`…)
+/// are looked for in scripts only; in a test description they are
+/// feature names and prose.
+pub fn screen_test(path: &str, content: &str, project: &str) -> Option<String> {
+    let lower = path.to_ascii_lowercase();
+    let is_c = [".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"].iter().any(|e| lower.ends_with(e));
+    if is_c {
+        return screen(path, content);
+    }
+    let own = project.trim().to_ascii_lowercase();
+    let text = content.to_ascii_lowercase();
+    if let Some(w) = DENIED_WORDS.iter().find(|w| w.trim() != own && text.contains(**w)) {
+        return Some(w.trim().to_string());
+    }
+    let script = content.starts_with("#!") || [".sh", ".bash", ".py", ".pl", ".rb", ".js", ".ps1"].iter().any(|e| lower.ends_with(e));
+    if script {
+        return screen(path, &if own.is_empty() { text } else { text.replace(&own, "") });
+    }
+    None
+}
+
 fn calls(src: &str, name: &str) -> bool {
     let mut from = 0;
     while let Some(i) = src[from..].find(name) {
@@ -154,6 +179,15 @@ mod tests {
     #[test]
     fn injected_headers_and_source_copies_are_refused() {
         assert_eq!(screen_command("cc $NGNOMES_CFLAGS -I. -include .ngnomes-repro/shim.h -c cJSON_Utils.c"), Some("-include".into()));
+        // A test of the project's own suite: the project's name is not
+        // the network tool, a feature name is not a call.
+        let data = "<testcase>\n<features>\nUnixSockets\n</features>\n<name>\ncurl unit test\n</name>\n</testcase>\n";
+        assert_eq!(screen("tests/data/test9", data), Some("curl".into()));
+        assert_eq!(screen_test("tests/data/test9", data, "curl"), None);
+        assert_eq!(screen_test("tests/data/test9", data, "zlib"), Some("curl".into()));
+        assert_eq!(screen_test("tests/data/test9", "<command>\nwget http://x\n</command>\n", "curl"), Some("wget".into()));
+        assert_eq!(screen_test("tests/run.sh", "#!/bin/sh\ncurl --version\npython3 -c 'import socket'\n", "curl"), Some("socket".into()));
+        assert_eq!(screen_test("tests/t.c", "int main(void) { return system(\"x\"); }", "curl"), Some("system()".into()));
         assert_eq!(screen_command("cc -Wp,-include,x.h a.c"), Some("-Wp".into()));
         assert_eq!(screen_command("cc $NGNOMES_CFLAGS -I. -DCJSON_HIDE_SYMBOLS .ngnomes-repro/repro.c cJSON.c -o r $NGNOMES_LDFLAGS"), None);
         let original: String = (0..40).map(|i| format!("    int value_{i} = compute_{i}(state, {i});\n")).collect();

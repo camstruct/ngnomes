@@ -104,12 +104,15 @@ If a request would cross these lines, stop and raise it rather than implementing
   with `--coverage`, evidence = sanitizer symbols + `.gcno`, repair agent,
   snapshot recorded in `BuildProfile::sanitized_images`), `outcome` (sanitizer/
   assertion/signal/timeout grammar → `ReproOutcome` + `CrashSignature`,
-  predicted-class/family/place checks), `coverage` (gcov JSON → hierarchical
+  predicted-class/family/place checks; `race_accesses`: a data race is
+  placed by its two accesses, not by a caller they share), `coverage` (gcov JSON → hierarchical
   `ReachabilitySignals`, landmark→line mapping, diagnostics), `screen`
-  (reproducer source deny-list), `tools` (`write_reproducer`, `run_reproducer`,
+  (reproducer source deny-list; `screen_test` for a patch's new test
+  files, where the project's own name is not a denied word), `tools` (`write_reproducer`, `run_reproducer`,
   `submit_reproducer` accepted only after a matched run, `test_examples`),
   `agent` (per-cluster container + iterations with growing step caps and
-  carried context), `lib` (layer; promotes unexpected signals to candidates).
+  carried context; `header` never lets a recorded command end its own
+  comment, `repair_header` mends stored files), `lib` (layer; promotes unexpected signals to candidates).
   Debug a cache miss with `cargo run -p ngnomes-build --example key -- DIR`.
 - `crates/ngnomes-guidelines` — once per tree, before patches and reports:
   `lib` (main-tier agent over the project's own documents; rules under
@@ -132,8 +135,9 @@ If a request would cross these lines, stop and raise it rather than implementing
   when empty; a refused last submission keeps its sound suites), `suite` (the project's test command retargeted to the
   variant build, baseline per variant on the pristine image, plain rebuild
   as the fallback), `rca` (strong-tier root cause, functions must exist in
-  facts), `tools` (`edit_file`/`write_file` confined to inventory sources +
-  tests, `build`, `run_reproducers`, `run_tests`, `validate_patch`: the
+  facts; given the sanitizer report of the reproduction), `tools` (`edit_file`/`write_file` confined to inventory sources +
+  tests, `build`, `run_reproducers` (answers with the build output or the current
+  sanitizer report), `run_tests`, `validate_patch`: the
   suite decides the regression test, a standalone command only after a
   suite attempt failed to detect the defect; `submit_patch` accepted only
   after a passing validation of the identical diff), `validate` (fresh
@@ -141,7 +145,9 @@ If a request would cross these lines, stop and raise it rather than implementing
   silent + landmarks still reached + no new signal, suite vs baseline, PoC+ test fails-before/passes-after),
   `screen` (deleted asserts/guards/error paths, hang caps, scope, existing
   tests add-only, build files only to register a new test file), `diff`
-  (unified diffs by code), `judge` (strong tier, reject-only), `agent`,
+  (unified diffs by code), `judge` (strong tier, reject-only), `agent` (replays the reproducers
+  on the unpatched tree first; one that does not build ends the cluster
+  with the reason),
   `lib` (new file names are reserved across a scan's patches; a stored
   accepted patch that shares one with an earlier patch is renumbered by
   code in `rename` with a reduced re-check, or written again by the agent

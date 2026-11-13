@@ -30,6 +30,9 @@ pub struct ReproInfo {
     pub build: String,
     pub run: String,
     pub target: Arc<Target>,
+    /// The sanitizer's report of the matched run (both access stacks of
+    /// a race), empty when none was stored.
+    pub report: String,
 }
 
 /// Everything a cluster's patch work needs.
@@ -152,6 +155,9 @@ pub struct ReproResults {
     /// coverage unavailable for all).
     pub landmarks_still_reached: Option<bool>,
     pub report: String,
+    /// Build output of each reproducer that did not compile or whose
+    /// binary was missing.
+    pub unbuilt: Vec<String>,
     /// Signals raised in functions the patch did not touch: a further
     /// defect further along the path, not this patch's doing. Promoted to
     /// candidates by validation.
@@ -205,7 +211,7 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
     let mut res = ReproResults { mitigated: true, no_new_signal: true, landmarks_still_reached: None, ..Default::default() };
     let changed = changed_functions(diff, &job.functions);
     for (i, r) in job.reproducers.iter().enumerate() {
-        let (record, obs, _text) = execute_run(sandbox, &r.target, &job.settings, evidence, iteration, &r.build, &r.run, None).await?;
+        let (record, obs, text) = execute_run(sandbox, &r.target, &job.settings, evidence, iteration, &r.build, &r.run, None).await?;
         let still = record.matched_expected;
         let mut new_signal = !still && obs.as_ref().map(|o| o.signature.is_some() && o.outcome != ngnomes_core::domain::ReproOutcome::NotReproduced).unwrap_or(false);
         // A signal the target raised in a function the patch did not touch
@@ -234,11 +240,22 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
             "reproducer {} ({}): {}{}{}{}\n",
             i + 1,
             r.target.candidate.title,
-            if build_failed { format!("COULD NOT RUN (exit {:?}) — the reproducer did not build or its binary is missing on the patched tree (did you change a public signature?)", record.exit_code) } else if still { "STILL FIRES".to_string() } else if new_signal { format!("silent on the predicted signal but shows a NEW signal: {}", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else if let Some(func) = &elsewhere { format!("silent on the predicted signal; a further signal in {func}(), which the patch does not touch, is recorded as a new candidate and does not count against this patch ({})", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else { "silent".to_string() },
+            if build_failed { format!("COULD NOT RUN (exit {:?}) — the reproducer did not build or its binary is missing on this tree; the output below says why (a signature it calls may have changed)", record.exit_code) } else if still { "STILL FIRES".to_string() } else if new_signal { format!("silent on the predicted signal but shows a NEW signal: {}", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else if let Some(func) = &elsewhere { format!("silent on the predicted signal; a further signal in {func}(), which the patch does not touch, is recorded as a new candidate and does not count against this patch ({})", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else { "silent".to_string() },
             match landmarks { Some(true) => "; landmark lines still execute", Some(false) => "; WARNING: the landmark lines no longer execute — the path was made unreachable, not fixed", None => "; coverage unknown" },
             if build_failed { String::new() } else { format!(" (exit {:?})", record.exit_code) },
             ""
         ));
+        // What the agent needs to act on it: why the driver did not
+        // build, or what the sanitizer still reports (both stacks).
+        if build_failed {
+            let tail = tail_of(&text, 2500);
+            res.report.push_str(&format!("{}\n", indent(&tail)));
+            res.unbuilt.push(tail);
+        } else if still || new_signal {
+            if let Some(o) = obs.as_ref().filter(|o| !o.report.is_empty()) {
+                res.report.push_str(&format!("{}\n", indent(&ngnomes_agent::truncate(&o.report, 3500))));
+            }
+        }
         if still || build_failed {
             res.mitigated = false;
         }
@@ -251,6 +268,23 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
         res.records.push(record);
     }
     Ok(res)
+}
+
+/// The last `max` bytes of `text`, cut at a line start.
+fn tail_of(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut at = text.len() - max;
+    while !text.is_char_boundary(at) {
+        at += 1;
+    }
+    let rest = &text[at..];
+    rest.split_once('\n').map(|(_, r)| r).unwrap_or(rest).to_string()
+}
+
+fn indent(text: &str) -> String {
+    text.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n")
 }
 
 // ---- state ---------------------------------------------------------------------
@@ -379,7 +413,7 @@ impl Tool for WriteFile {
         if self.job.inventory_paths().iter().any(|p| p == &path) || self.sandbox.read_file(&path).await.is_ok() {
             return Ok(ToolResult::error(format!("{path} already exists; use edit_file")));
         }
-        if let Some(bad) = ngnomes_repro::screen::screen(&path, content) {
+        if let Some(bad) = ngnomes_repro::screen::screen_test(&path, content, &self.job.profile.key.name) {
             return Ok(ToolResult::error(format!("refused: tests may not use {bad}")));
         }
         {
@@ -712,13 +746,15 @@ mod tests {
         let target = Arc::new(Target { candidate: cand.clone(), file: "src/a.c".into(), function: "f".into(), range: (1, 2), landmark_lines: vec![], scope_functions: vec!["f".into()], variant: Variant::AddressUndefined });
         let mut repro = Reproducer::new(cand.id);
         repro.outcome = ReproOutcome::SanitizerError;
-        j.reproducers = vec![ReproInfo { repro, files: vec![], build: String::new(), run: "./.ngnomes-repro/repro".into(), target }];
+        j.reproducers = vec![ReproInfo { repro, files: vec![], report: String::new(), build: String::new(), run: "./.ngnomes-repro/repro".into(), target }];
         j.profile = BuildProfile::empty(ProjectKey { name: "p".into(), content_hash: "h".into() });
         let store: Arc<dyn Store> = Arc::new(ngnomes_store::MemoryStore::new());
         let ev = Evidence { store, scan: Uuid::new_v4(), created_by: "t".into() };
         let res = run_reproducers(&sb, &j, &ev, 0, "").await.unwrap();
         assert!(!res.mitigated, "{}", res.report);
         assert!(res.report.contains("COULD NOT RUN"), "{}", res.report);
+        // Why it could not run is part of the answer.
+        assert!(res.report.contains("repro: not found") && res.unbuilt.len() == 1, "{}", res.report);
     }
 
     #[tokio::test]

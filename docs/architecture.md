@@ -501,8 +501,12 @@ flowchart TD
   share a build and count as one class, so an out-of-bounds index that
   UBSan reports first still answers an ASan prediction; the family check
   decides whether the kind is this defect's. A leak report counts only
-  for a resource-family candidate. A data race is placed by the frames
-  of both accesses, and a race on a coverage counter is the
+  for a resource-family candidate. A data race is placed by its two
+  accesses: the innermost project frames of either access stack must be
+  in the candidate's function, its file or on its path. A frame of that
+  file further up is a caller the racing threads share, and the race
+  below it may belong to any other code; such a report is kept as a side
+  observation. A race on a coverage counter is the
   instrumentation's own and is ignored. A concurrency candidate is
   reproduced in the ThreadSanitizer build, so a memory error it
   predicts behind a race is answered by ThreadSanitizer's report. A run
@@ -626,7 +630,15 @@ flowchart TD
   before the patch is never used.
 - **Root-cause analysis** precedes synthesis. The named functions must
   exist in the facts, and a fix away from the creation site needs an
-  explicit justification.
+  explicit justification. The analysis and the patch agent are given
+  the reproduction as it was observed: the driver, its commands and the
+  sanitizer's report, which for a race holds both access stacks.
+- **The reproducer is replayed on the unpatched tree first.** A driver
+  that does not build there can never be shown silent on a patched
+  tree, so no patch for the cluster could be accepted; the record says
+  why and no iteration is spent. During the work `run_reproducers`
+  answers with the build output when a driver stops compiling and with
+  the sanitizer's current report when the signal still fires.
 - **The patch agent** may edit inventory sources, add to the project's
   test files and create test files where the conventions put them. It
   is given the suites, their files, the way a test is added and the
@@ -634,7 +646,10 @@ flowchart TD
   would: appended to the test file for the defect's area, a new file
   only where the conventions call for one. Existing test lines may not
   be changed or removed; the project's tests are the specification the
-  fix is held to. Build files stay closed with one exception: a file
+  fix is held to. A new test file passes the reproducers' source screen:
+  C sources may not spawn processes, open sockets or load code, and
+  other files may not name network or privilege tools. The project's own
+  name is not one of them: a test of curl names curl. Build files stay closed with one exception: a file
   the conventions name as the place test files are listed may gain
   lines, each of which must name a test file the patch creates and none
   of which may set build flags; where the list keeps several names to a

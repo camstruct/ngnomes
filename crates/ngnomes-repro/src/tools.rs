@@ -332,6 +332,14 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
     if sig.frames.iter().all(|f| outcome::is_driver_frame(f)) {
         return (false, "the signal carries no frames in the project's code, so the location cannot be checked: build with $NGNOMES_CFLAGS/$NGNOMES_LDFLAGS so reports are symbolised, and make the target itself fault".into());
     }
+    // A data race is placed by its two accesses, not by whoever called
+    // them: a frame of the candidate's file far up one stack is a caller
+    // both threads share, and the race under it may be any other code's.
+    let accesses = if sig.tool == "tsan" && sig.kind.contains("race") { outcome::race_accesses(&obs.report) } else { Vec::new() };
+    if !accesses.is_empty() && !outcome::access_in(&accesses, &target.scope_functions, &target.file) {
+        let racing: Vec<&str> = accesses.iter().filter_map(|a| a.first()).map(String::as_str).collect();
+        return (false, format!("{} {} fits the prediction, but neither racing access ({}) is in {}, in its file or on its path: this race is between other code, not the predicted defect (side observation). Make the candidate's own unsynchronised access race", sig.tool, sig.kind, racing.join(" and "), target.function));
+    }
     let in_place = outcome::frame_in(sig, &target.scope_functions) || outcome::frame_in_file(sig, &target.file);
     let family_ok = outcome::family_matches(c.family, obs);
     match (in_place, family_ok) {
@@ -660,6 +668,46 @@ mod tests {
         let uaf = ngnomes_core::domain::CrashSignature { tool: "asan".into(), kind: "heap-use-after-free".into(), frames: vec!["suffix_object cJSON.c:2001".into(), "main .ngnomes-repro/repro.c:8".into()], headline: String::new() };
         let (ok, why) = judge(&p, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(uaf), report: String::new() }, &ReachabilitySignals::default());
         assert!(ok, "{why}");
+    }
+
+    #[test]
+    fn a_race_is_placed_by_its_accesses_not_by_a_shared_caller() {
+        let mut t = (*target()).clone();
+        t.candidate.family = CweFamily::Concurrency;
+        t.candidate.expected_signal = ExpectedSignal::Tsan;
+        t.variant = Variant::Thread;
+        // Both threads race below inflate(), in code the candidate does
+        // not name: inflate() is only the caller they share.
+        let report = "WARNING: ThreadSanitizer: data race (pid=1)\n  Read of size 4 at 0x7 by thread T2:\n    #0 match_config /work/url.c:608 (lib.so+0x1)\n    #1 match_conn /work/url.c:969 (lib.so+0x1)\n    #2 inflate /work/inflate.c:700 (lib.so+0x1)\n\n  Previous write of size 4 at 0x7 by thread T1:\n    #0 dns_connect /work/dns.c:321 (lib.so+0x1)\n    #1 conn_connect /work/connect.c:321 (lib.so+0x1)\n\nSUMMARY: ThreadSanitizer: data race /work/url.c:608 in match_config\n";
+        let sig = ngnomes_core::domain::CrashSignature { tool: "tsan".into(), kind: "data-race".into(), frames: vec!["match_config url.c:608".into(), "match_conn url.c:969".into(), "inflate inflate.c:700".into()], headline: String::new() };
+        let obs = Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig.clone()), report: report.into() };
+        let (ok, why) = judge(&t, &obs, &ngnomes_core::domain::ReachabilitySignals::default());
+        assert!(!ok && why.contains("neither racing access (match_config url.c:608 and dns_connect dns.c:321)"), "{why}");
+        // The candidate's own access racing is the predicted defect.
+        let own = report.replace("#0 dns_connect /work/dns.c:321", "#0 inflate /work/inflate.c:650");
+        let (ok, why) = judge(&t, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig.clone()), report: own }, &ngnomes_core::domain::ReachabilitySignals::default());
+        assert!(ok, "{why}");
+        // Without the report text the frames decide, as before.
+        let (ok, why) = judge(&t, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig), report: String::new() }, &ngnomes_core::domain::ReachabilitySignals::default());
+        assert!(ok, "{why}");
+    }
+
+    #[test]
+    fn a_header_never_ends_its_own_comment() {
+        let c = candidate();
+        let mut r = ngnomes_core::domain::Reproducer::new(c.id);
+        r.build_and_run = "Build: cc $NGNOMES_CFLAGS r.c $(ls /usr/lib/*/libfoo.so* | head -1)\nRun:   ./r".into();
+        let h = crate::agent::header(&c, &r, "-g", false, false);
+        assert_eq!(h.matches("*/").count(), 1, "{h}");
+        assert!(h.ends_with(" */\n") && h.contains("/usr/lib/*\\/libfoo.so*"), "{h}");
+        // A script's header is line comments: nothing to protect.
+        assert!(crate::agent::header(&c, &r, "-g", true, false).contains("/usr/lib/*/libfoo.so*"));
+        // A stored file written before is made compilable again, once.
+        let broken = format!("{}int main(void) {{ return 0; }} /* done */\n", h.replace("*\\/", "*/"));
+        let fixed = crate::agent::repair_header(&broken);
+        assert_eq!(fixed, format!("{h}int main(void) {{ return 0; }} /* done */\n"));
+        assert_eq!(crate::agent::repair_header(&fixed), fixed);
+        assert_eq!(crate::agent::repair_header("int x;\n"), "int x;\n");
     }
 
     #[tokio::test]
