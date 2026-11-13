@@ -401,12 +401,45 @@ const REPAIR_SYSTEM: &str = "You repair a C/C++ build configuration so the proje
 Goal: a configure+build proposal whose objects reference the sanitizer runtime (ASan/UBSan or TSan) and carry .gcno coverage notes. Typical fixes: pass the flags through the build system's own variables (CMAKE_C_FLAGS, CFLAGS/LDFLAGS for autotools and make, -Db_sanitize for meson), use a separate build directory, drop -Werror, disable shared libs if the sanitizer runtime cannot be linked into them, make sure the link step gets the same flags. \
 Never install packages (no network). Validate with validate_variant, then submit the identical proposal with submit_variant. Do not claim success without validation.";
 
+/// Flags of `wanted` that the recorded variant was not built with.
+pub fn missing_flags(v: &BuildVariant, wanted: &str) -> Vec<String> {
+    let built: Vec<&str> = v.env.values().map(String::as_str).chain(v.configure.iter().map(String::as_str)).chain(v.build.iter().map(String::as_str)).collect();
+    if built.is_empty() {
+        return Vec::new();
+    }
+    wanted.split_whitespace().filter(|w| !built.iter().any(|t| t.contains(w))).map(String::from).collect()
+}
+
+/// Bring a recorded variant up to the flags it is missing: appended where
+/// the flags travel in the environment, and the record dropped (so the
+/// commands are derived afresh) where they are written into a command.
+pub fn refresh_flags(profile: &mut BuildProfile, name: &str, missing: &[String]) {
+    profile.sanitized_images.remove(name);
+    let Some(v) = profile.variants.get_mut(name) else { return };
+    let keys: Vec<String> = ["CFLAGS", "CXXFLAGS", "LDFLAGS"].iter().filter(|k| v.env.get(**k).map(|f| f.contains("-fsanitize")).unwrap_or(false)).map(|k| k.to_string()).collect();
+    if keys.is_empty() {
+        profile.variants.remove(name);
+        return;
+    }
+    for k in keys {
+        if let Some(f) = v.env.get_mut(&k) {
+            f.push_str(&format!(" {}", missing.join(" ")));
+        }
+    }
+}
+
 /// Ensure the variant image exists for this profile: reuse, else build and
 /// validate (repairing with a short agent if needed), snapshot, record on
 /// the profile. `Ok(None)` means it could not be produced; the note says why.
 pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, variant: Variant) -> Result<(Option<String>, VariantEvidence, String)> {
     let cfg = &ctx.config.reproduction;
-    if let Some(img) = profile.sanitized_images.get(variant.name()) {
+    // An image built with other flags than this variant asks for today is
+    // not this variant's image.
+    let missing = profile.variants.get(variant.name()).map(|v| missing_flags(v, &variant.flags(cfg.coverage))).unwrap_or_default();
+    if !missing.is_empty() {
+        ctx.note(format!("the {} image was built without {}; rebuilding it", variant.name(), missing.join(" ")));
+        refresh_flags(profile, variant.name(), &missing);
+    } else if let Some(img) = profile.sanitized_images.get(variant.name()) {
         if ctx.sandboxes.image_exists(img).await? {
             return Ok((Some(img.clone()), VariantEvidence { sanitizer_symbols: 1, gcno_files: u32::from(cfg.coverage), gcov_available: cfg.coverage, objects: 0 }, format!("reused {img}")));
         }
@@ -502,6 +535,27 @@ mod tests {
         p.plain.build = vec!["make -j4".into()];
         p.plain.env.insert("CFLAGS".into(), "-O0".into());
         p
+    }
+
+    #[test]
+    fn an_image_built_without_todays_flags_is_rebuilt() {
+        let mut p = profile();
+        let old = "-fsanitize=thread -fno-omit-frame-pointer -g -O1 --coverage";
+        p.sanitized_images.insert("thread".into(), "img:1".into());
+        p.variants.insert("thread".into(), BuildVariant { configure: vec!["cmake -S . -B b".into()], build: vec!["cmake --build b".into()], env: [("CFLAGS", old), ("LDFLAGS", old), ("CC", "gcc")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() });
+        let wanted = Variant::Thread.flags(true);
+        let missing = missing_flags(&p.variants["thread"], &wanted);
+        assert_eq!(missing, vec!["-fprofile-update=atomic".to_string()]);
+        refresh_flags(&mut p, "thread", &missing);
+        assert!(!p.sanitized_images.contains_key("thread"), "the old image is not reused");
+        assert_eq!(p.variants["thread"].env["CFLAGS"], format!("{old} -fprofile-update=atomic"));
+        assert_eq!(p.variants["thread"].env["CC"], "gcc");
+        assert!(missing_flags(&p.variants["thread"], &wanted).is_empty(), "once rebuilt it is current");
+        // Flags written into a command cannot be patched: the commands are derived again.
+        p.variants.insert("thread".into(), BuildVariant { configure: vec![format!("cmake -DCMAKE_C_FLAGS='{old}' -S . -B b")], build: vec![], env: Default::default() });
+        refresh_flags(&mut p, "thread", &missing);
+        assert!(!p.variants.contains_key("thread"));
+        assert!(missing_flags(&BuildVariant::default(), &wanted).is_empty(), "nothing recorded, nothing stale");
     }
 
     #[test]

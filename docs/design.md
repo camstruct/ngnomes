@@ -290,6 +290,15 @@ was incomplete (dangling-pointer kinds belong to the pointer family, and
 functions the candidate's own text names count as predicted places). With
 honest rules the agent converged faster and cheaper: the accepted
 reproducers are nine-line drivers that call the public API as built.
+A fourth appeared in the curl scan: any timeout counted as the hang of
+a concurrency candidate, so three race candidates were "reproduced" by
+stress loops that outran their sixty seconds under ThreadSanitizer.
+No patch could ever silence those, and none did. A timeout is now a
+hang only where a hang was predicted. The same three had no honest way
+to match either: a use-after-free predicted behind a race can only be
+reported by ThreadSanitizer in the thread build, which the class check
+refused, and the thread image predated atomic coverage counters, so
+every report was the instrumentation's own race.
 
 ## Layer 5 · Patch
 

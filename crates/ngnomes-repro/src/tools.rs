@@ -301,8 +301,15 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
     }
     let Some(sig) = &obs.signature else { return (false, "no signature".into()) };
     if obs.outcome == ReproOutcome::HangTimeout {
-        let ok = c.expected_signal == ExpectedSignal::Hang || c.family == CweFamily::Concurrency;
-        return (ok, if ok { "MATCH: hang observed as predicted (location cannot be checked for hangs)".into() } else { "hang observed but the candidate does not predict one (side observation)".into() });
+        // Only a predicted hang is one. A reproducer that hammers a race
+        // under a sanitizer and runs out of time has shown that it is
+        // slow, and a patch could never make that go away.
+        let ok = c.expected_signal == ExpectedSignal::Hang;
+        return (ok, if ok {
+            "MATCH: hang observed as predicted (location cannot be checked for hangs)".into()
+        } else {
+            "the run exceeded its time limit, but this candidate does not predict a hang: running out of time proves nothing. Bound the reproducer's work so it finishes well inside the limit, do not redirect the target's output away, and let the sanitizer report the defect".into()
+        });
     }
     // A failing assert() in the reproducer itself demonstrates a *logic*
     // defect only: the value the driver expected is the model's claim, so
@@ -518,6 +525,25 @@ mod tests {
 
     const ASAN: &str = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6\nWRITE of size 1\n    #0 0x1 in inflate /work/inflate.c:1234:9\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:20\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow\n";
     const GCOV: &str = r#"{"files":[{"file":"inflate.c","functions":[{"name":"inflate","execution_count":1}],"lines":[{"line_number":650,"count":1}]}]}"#;
+
+    #[test]
+    fn running_out_of_time_is_a_hang_only_where_one_is_predicted() {
+        let timeout = outcome::Observed { outcome: ReproOutcome::HangTimeout, signature: Some(ngnomes_core::domain::CrashSignature { tool: "timeout".into(), kind: "hang".into(), ..Default::default() }), report: String::new() };
+        let reach = ngnomes_core::domain::ReachabilitySignals::default();
+        let with = |family: CweFamily, expected: ExpectedSignal| {
+            let mut t = (*target()).clone();
+            t.candidate.family = family;
+            t.candidate.expected_signal = expected;
+            judge(&t, &timeout, &reach)
+        };
+        assert!(with(CweFamily::Resource, ExpectedSignal::Hang).0);
+        assert!(with(CweFamily::Concurrency, ExpectedSignal::Hang).0, "a predicted deadlock");
+        // A race hunted with a stress loop that is merely slow under the sanitizer.
+        for expected in [ExpectedSignal::Tsan, ExpectedSignal::Asan] {
+            let (ok, why) = with(CweFamily::Concurrency, expected);
+            assert!(!ok && why.contains("does not predict a hang") && why.contains("Bound the reproducer's work"), "{why}");
+        }
+    }
 
     #[tokio::test]
     async fn write_screens_and_records_files() {

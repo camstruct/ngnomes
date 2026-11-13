@@ -364,12 +364,17 @@ fn excerpt(text: &str, headline: &str) -> String {
 /// one is routinely reported by the other (an out-of-bounds index is
 /// UBSan's before it is ASan's), so they are one class; whether the kind
 /// is this defect's is the family check's call. A leak report counts only
-/// for a resource-family candidate: for any other it is a side effect.
+/// for a resource-family candidate: for any other it is a side effect. A
+/// concurrency candidate is reproduced in the ThreadSanitizer build,
+/// where a memory-error prediction (a use-after-free behind a race) can
+/// only ever surface as ThreadSanitizer's report; where it was raised is
+/// the place check's call.
 pub fn signal_class_matches(expected: ExpectedSignal, family: CweFamily, obs: &Observed) -> bool {
     let tool = obs.signature.as_ref().map(|s| s.tool.as_str()).unwrap_or("");
     let leak_predicted = tool == "lsan" && family == CweFamily::Resource;
+    let race_reported = tool == "tsan" && family == CweFamily::Concurrency;
     match expected {
-        ExpectedSignal::Asan | ExpectedSignal::Ubsan => matches!(tool, "asan" | "ubsan") || leak_predicted,
+        ExpectedSignal::Asan | ExpectedSignal::Ubsan => matches!(tool, "asan" | "ubsan") || leak_predicted || race_reported,
         ExpectedSignal::Tsan => matches!(tool, "tsan"),
         ExpectedSignal::Msan => matches!(tool, "msan" | "asan"),
         ExpectedSignal::Assertion => obs.outcome == ReproOutcome::AssertionFailure,
@@ -509,6 +514,11 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert!(signal_class_matches(ExpectedSignal::Crash, CweFamily::Spatial, &o));
         assert!(signal_class_matches(ExpectedSignal::Ubsan, CweFamily::Spatial, &o), "one build, one class");
         assert!(!signal_class_matches(ExpectedSignal::Tsan, CweFamily::Spatial, &o));
+        // A use-after-free behind a race is hunted in the thread build,
+        // where only ThreadSanitizer can report it.
+        let race = Observed { outcome: ReproOutcome::SanitizerError, signature: Some(CrashSignature { tool: "tsan".into(), kind: "data-race".into(), ..Default::default() }), report: String::new() };
+        assert!(signal_class_matches(ExpectedSignal::Asan, CweFamily::Concurrency, &race));
+        assert!(!signal_class_matches(ExpectedSignal::Asan, CweFamily::Temporal, &race));
         assert!(family_matches(CweFamily::Spatial, &o));
         assert!(!family_matches(CweFamily::Temporal, &o));
         assert_eq!(sig.key(), "asan|heap-buffer-overflow|inflate inflate.c:1234|main .ngnomes-repro/repro.c:20");

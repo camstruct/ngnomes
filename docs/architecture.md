@@ -503,7 +503,14 @@ flowchart TD
   decides whether the kind is this defect's. A leak report counts only
   for a resource-family candidate. A data race is placed by the frames
   of both accesses, and a race on a coverage counter is the
-  instrumentation's own and is ignored. Frames inside
+  instrumentation's own and is ignored. A concurrency candidate is
+  reproduced in the ThreadSanitizer build, so a memory error it
+  predicts behind a race is answered by ThreadSanitizer's report. A run
+  that exceeds its time limit is a hang only for a candidate that
+  predicts one: a stress loop that is slow under a sanitizer has shown
+  nothing, and the agent is told to bound it. A sanitizer image is
+  reused only while it was built with the flags its variant asks for;
+  otherwise it is rebuilt. Frames inside
   the reproducer's own files never count as the predicted place; a
   driver-raised assertion counts only for logic-class candidates and only
   when coverage shows the candidate's function executed. A match must
