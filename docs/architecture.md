@@ -596,8 +596,11 @@ flowchart TD
   instructions. The record is cached by tree hash and by the content of
   the tree files it names; a record mined without external pages or
   without a container is not reused by a run that may use them.
-- **The project's lint** is whatever check the project runs over its own
-  sources: a style checker, a linter, a format check. Nothing in the
+- **The project's lint** is every check the project runs over its own
+  sources and tests without building or running the product: a style
+  checker, a linter, a format check, a linter for the test cases
+  themselves. The agent reads the CI configuration for them, since a
+  pull request fails when any one does. Nothing in the
   harness knows such a tool by name. The guidelines agent is told which
   files patches are about to change, the tests included, finds how the
   project invokes its check over them and proposes the command with a

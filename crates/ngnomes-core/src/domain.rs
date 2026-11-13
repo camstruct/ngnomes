@@ -1112,6 +1112,9 @@ pub struct ProjectGuidelines {
     pub lint_checked: bool,
     /// Content hash of every tree file the record names.
     pub fingerprint: BTreeMap<String, String>,
+    /// Which generation of the study wrote this; an older record is
+    /// mined again.
+    pub version: u32,
     pub notes: String,
     pub model: String,
     pub created_at: UnixSeconds,

@@ -410,7 +410,10 @@ site, never check-circumvention, informed by mined project semantics.
 **Lessons from running it.** Thirty-two accepted curl patches had been
 validated on build, reproducers and 1,776 tests, and one still carried
 a regression test that curl's own `checksrc` rejects (a banned
-function): the suite passing says nothing about style. The mitigation check must prove the
+function): the suite passing says nothing about style. The first pull request then failed
+on a second check, a linter for the test-case files that only the CI
+workflow mentions: one lint is not the project's lint, so the agent is
+now sent through the CI configuration for every such step. The mitigation check must prove the
 reproducer actually ran on the patched tree: a validation that picked a
 run with an empty build command parsed "not found" as "no signal" and
 accepted vacuously. Exit codes 126 and 127 are now "could not run", never
