@@ -753,7 +753,10 @@ flowchart LR
   checks the answer (one subject line of at most 72 characters, a body,
   the report screen for capability claims and unknown functions), asks
   once more with the refusal, and otherwise writes `<area>: fix <title>`
-  with the patch's rationale itself. The body is wrapped by code.
+  with the patch's rationale itself. The body is wrapped by code. A
+  `COMMIT_MSG` already written for the same diff is kept on the next
+  run, so a message the operator edited is the one that is committed
+  and pushed.
 - **Drafts are assembled by code** from the advisory, whose prose was
   screened when it was written: `PR.md` (title, description, the change,
   what the validation established, the disclosure note), `ISSUE.md`

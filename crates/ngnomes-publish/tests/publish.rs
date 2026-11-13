@@ -122,6 +122,14 @@ async fn branches_and_drafts_are_prepared_privately_and_pushed_only_on_request()
     assert_eq!(git(&HostRunner, &root, &["status", "--porcelain"], None).unwrap(), "");
     assert_eq!(git(&HostRunner, &root, &["branch", "--format=%(refname:short)"], None).unwrap().trim(), "trunk");
 
+    // A message edited after preparing is what the next run commits.
+    std::fs::write(p.items[0].dir.join("COMMIT_MSG"), "a: reject a length of 65\n\nThe buffer holds 64 bytes.\n").unwrap();
+    let again = prepare(None, &store, scan, &root, &data, &cfg(), &HostRunner, &opts).await.unwrap();
+    assert_eq!(again.items[0].subject, "a: reject a length of 65");
+    assert_eq!(git(&HostRunner, &again.repo, &["log", "--format=%s%n%b", "-1", branch], None).unwrap().trim(), "a: reject a length of 65\nThe buffer holds 64 bytes.");
+    assert!(std::fs::read_to_string(again.items[0].dir.join("PR.md")).unwrap().starts_with("a: reject a length of 65\n"));
+    let p = again;
+
     // Preparing again is harmless, and a selection narrows it.
     let one = prepare(None, &store, scan, &root, &data, &cfg(), &HostRunner, &Options { draft: Draft::Both, only: vec!["4".into()], no_model: true }).await.unwrap();
     assert_eq!(one.items.len(), 1);

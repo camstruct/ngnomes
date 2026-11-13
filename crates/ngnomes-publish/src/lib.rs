@@ -243,7 +243,15 @@ pub async fn prepare(ctx: Option<&LayerContext>, store: &dyn Store, scan: ScanId
         match &item.decision {
             Decision::Branch => {
                 let patch = item.patch.as_ref().expect("a branch has a patch");
-                let (subject, body, by_model) = draft::commit_message(if opts.no_model { None } else { ctx }, report, patch, &guidelines, &known).await;
+                // A message already written for this very diff is kept: the
+                // operator may have edited it, and a push must send what
+                // was reviewed.
+                let stamp = ngnomes_context::sources::sha256_hex(patch.diff.as_bytes());
+                let kept = std::fs::read_to_string(item.dir.join("COMMIT_MSG")).ok().filter(|_| std::fs::read_to_string(item.dir.join(".diff")).map(|s| s.trim() == stamp).unwrap_or(false)).and_then(|m| m.split_once("\n\n").map(|(s, b)| (s.trim().to_string(), b.trim_end().to_string()))).filter(|(s, _)| !s.is_empty() && !s.contains('\n'));
+                let (subject, body, by_model) = match kept {
+                    Some((s, b)) => (s, b, true),
+                    None => draft::commit_message(if opts.no_model { None } else { ctx }, report, patch, &guidelines, &known).await,
+                };
                 if !by_model && !opts.no_model {
                     item.remarks.push("the commit message was written by code; reword it to the project's style".into());
                 }
@@ -251,6 +259,7 @@ pub async fn prepare(ctx: Option<&LayerContext>, store: &dyn Store, scan: ScanId
                     Ok(sha) => {
                         item.commit = Some(sha);
                         write(&item.dir.join("COMMIT_MSG"), &format!("{subject}\n\n{body}\n"))?;
+                        write(&item.dir.join(".diff"), &stamp)?;
                         if opts.draft.pr() {
                             write(&item.dir.join("PR.md"), &draft::pull_request(&subject, report, patch))?;
                         }

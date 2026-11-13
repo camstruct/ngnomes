@@ -108,11 +108,7 @@ pub fn fork_command(upstream: &Repo) -> Vec<String> {
         Forge::GitHub => "gh",
         Forge::GitLab => "glab",
     };
-    let mut v: Vec<String> = [client, "repo", "fork", &upstream.path, "--clone=false"].iter().map(|s| s.to_string()).collect();
-    if upstream.forge == Forge::GitHub {
-        v.push("--remote=false".into());
-    }
-    v
+    [client, "repo", "fork", &upstream.path, "--clone=false"].iter().map(|s| s.to_string()).collect()
 }
 
 fn login_command(forge: Forge) -> Vec<&'static str> {
@@ -179,7 +175,7 @@ mod tests {
         let fork = Repo { path: "cam/curl".into(), ..up.clone() };
         assert_eq!(compare_url(&up, &fork, "ngnomes/x-1", "master"), "https://github.com/curl/curl/compare/master...cam:ngnomes/x-1?expand=1");
         assert_eq!(new_issue_url(&up), "https://github.com/curl/curl/issues/new");
-        assert_eq!(fork_command(&up).join(" "), "gh repo fork curl/curl --clone=false --remote=false");
+        assert_eq!(fork_command(&up).join(" "), "gh repo fork curl/curl --clone=false");
         let up = parse_remote("https://gitlab.gnome.org/GNOME/libxml2.git", "auto").unwrap();
         let fork = Repo { path: "cam/libxml2".into(), ..up.clone() };
         assert!(compare_url(&up, &fork, "ngnomes/x-1", "master").starts_with("https://gitlab.gnome.org/cam/libxml2/-/merge_requests/new?merge_request%5Bsource_branch%5D=ngnomes/x-1"));
