@@ -139,6 +139,8 @@ pub trait Store: Send + Sync {
 
     fn put_report(&self, scan: ScanId, report: DisclosureReport) -> Result<()>;
     fn reports(&self, scan: ScanId) -> Result<Vec<DisclosureReport>>;
+    /// Replace the scan's reports with this list.
+    fn replace_reports(&self, scan: ScanId, reports: Vec<DisclosureReport>) -> Result<()>;
 
     /// Cache a validated build profile for reuse across re-targets.
     fn put_build_profile(&self, profile: BuildProfile) -> Result<()>;
@@ -429,6 +431,10 @@ impl Store for MemoryStore {
 
     fn put_report(&self, scan: ScanId, report: DisclosureReport) -> Result<()> {
         self.scans.lock().unwrap().entry(scan).or_default().reports.push(report);
+        Ok(())
+    }
+    fn replace_reports(&self, scan: ScanId, reports: Vec<DisclosureReport>) -> Result<()> {
+        self.scans.lock().unwrap().entry(scan).or_default().reports = reports;
         Ok(())
     }
     fn reports(&self, scan: ScanId) -> Result<Vec<DisclosureReport>> {

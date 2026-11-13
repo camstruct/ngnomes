@@ -155,7 +155,9 @@ If a request would cross these lines, stop and raise it rather than implementing
   CHANGELOG/reflog duplicate hints — reads only), `upstream` (opt-in
   GitHub/NVD query), `markdown` (advisory layout + index; proof of concept rendered portable
   via `ngnomes_repro::portable`), `sarif`, `lib`
-  (directories under `<data>/reports/<scan>/`). Keep the screen and the
+  (directories under `<data>/reports/<scan>/`; a report whose reproducer
+  or patch was replaced is rewritten under its identifier, one whose
+  cluster is no longer reproduced is withdrawn). Keep the screen and the
   computed severity: the model never asserts impact.
 - `crates/ngnomes-publish` — `ngnomes publish SCAN_ID`, operator-invoked,
   not a layer: `lib` (`plan`: branch / draft only / withheld at

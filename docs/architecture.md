@@ -722,7 +722,12 @@ coverage dropped and container paths made relative to the project root;
 the reproducer sources get the same portable header. The discoverer is
 `report.credit`, else the operator. `cargo run -p ngnomes-report --example
 rerender -- REPORTS_DIR PROFILE.json [CREDIT]` re-renders stored reports
-without model calls after a layout change. The index lists
+without model calls after a layout change. A report is kept while it still describes its
+cluster's reproducer and patch. When either was replaced by a later
+run, the report is written again under the identifier it had, so
+identifiers (and what was named after them) stay put; when its cluster
+is no longer reproduced, the report is withdrawn; a new report takes
+the number after the highest ever used. The index lists
 confirmed-but-unreproduced candidates as *unverified* so nothing confirmed
 is silently dropped. Reports are drafts for the operator's review and
 stay in the gitignored data directory.

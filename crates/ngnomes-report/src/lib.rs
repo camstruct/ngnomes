@@ -139,7 +139,11 @@ impl Layer for ReportLayer {
         let clusters: Vec<DefectCluster> = ctx.store.clusters(ctx.scan)?;
         let reproducers: Vec<Reproducer> = ctx.store.reproducers(ctx.scan)?;
         let patches: Vec<Patch> = ctx.store.patches(ctx.scan)?;
-        let existing: Vec<Uuid> = ctx.store.reports(ctx.scan)?.into_iter().filter_map(|r| r.cluster).collect();
+        // Reports already written, by cluster. One is kept while it still
+        // describes the cluster's reproducer and patch; when either was
+        // replaced it is written again under the same identifier, and when
+        // the cluster is no longer reproduced it is withdrawn.
+        let mut stored: Vec<DisclosureReport> = ctx.store.reports(ctx.scan)?;
         let functions: BTreeSet<String> = ctx.store.functions(ctx.scan)?.into_iter().map(|f| f.name).collect();
         let inventory = ctx.store.inventory(ctx.scan)?.unwrap_or_default();
         let root = ctx.scope.root.clone();
@@ -156,13 +160,20 @@ impl Layer for ReportLayer {
 
         // ---- intake: reproduced cluster representatives, in store order
         let mut todo: Vec<(DefectCluster, VulnerabilityCandidate, Reproducer, Option<Patch>)> = Vec::new();
+        let mut reportable: BTreeSet<Uuid> = BTreeSet::new();
+        let mut kept_ids: HashMap<Uuid, String> = HashMap::new();
         for cl in &clusters {
-            if existing.contains(&cl.id) {
-                continue;
-            }
             let Some(c) = candidates.get(&cl.representative) else { continue };
             let Some(r) = reproducers.iter().find(|r| r.cluster == Some(cl.id) && r.candidate == c.id && r.reproduced()) else { continue };
             let p = patches.iter().filter(|p| p.cluster == Some(cl.id)).max_by_key(|p| (p.validation.is_accepted(), p.created_at)).cloned();
+            reportable.insert(cl.id);
+            if let Some(prior) = stored.iter().find(|s| s.cluster == Some(cl.id)) {
+                let same_patch = prior.patch == p.as_ref().map(|p| p.id) && p.as_ref().map(|p| p.diff.is_empty() || std::fs::read_to_string(data_dir.join(&prior.directory).join("fix.patch")).map(|d| d == p.diff).unwrap_or(false)).unwrap_or(true);
+                if prior.reproducer == Some(r.id) && same_patch {
+                    continue;
+                }
+                kept_ids.insert(cl.id, prior.identifier.clone());
+            }
             todo.push((cl.clone(), c.clone(), r.clone(), p));
         }
         let reported_candidates: BTreeSet<Uuid> = clusters.iter().filter(|cl| reproducers.iter().any(|r| r.cluster == Some(cl.id) && r.reproduced())).flat_map(|cl| cl.members.iter().copied()).collect();
@@ -199,12 +210,32 @@ impl Layer for ReportLayer {
             sha256_hex(acc.as_bytes())
         };
         let repo = identity::github_repo(&root);
-        let existing_n = ctx.store.reports(ctx.scan)?.len();
+        // Withdraw reports of clusters that are no longer reproduced, and
+        // the ones about to be written again.
+        let mut withdrawn = 0usize;
+        let (keep, drop): (Vec<DisclosureReport>, Vec<DisclosureReport>) = std::mem::take(&mut stored).into_iter().partition(|s| s.cluster.map(|c| reportable.contains(&c) && !kept_ids.contains_key(&c)).unwrap_or(true));
+        for old in &drop {
+            let dir = data_dir.join(&old.directory);
+            if !old.directory.is_empty() && dir.starts_with(&reports_dir) && dir != reports_dir {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            if !old.cluster.map(|c| reportable.contains(&c)).unwrap_or(false) {
+                withdrawn += 1;
+                ctx.note(format!("{} withdrawn: its cluster is no longer reproduced", old.identifier));
+            }
+        }
+        stored = keep;
+        if !drop.is_empty() {
+            ctx.store.replace_reports(ctx.scan, stored.clone())?;
+        }
+        // A new report takes the number after the highest ever used.
+        let number = |r: &DisclosureReport| r.identifier.rsplit('-').next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+        let mut next_number = stored.iter().chain(drop.iter()).map(number).max().unwrap_or(0);
 
         let mut written: Vec<(DisclosureReport, VulnerabilityCandidate)> = Vec::new();
         let mut model_off: Option<String> = None;
         let mut screened = 0usize;
-        for (n, (cl, c, mut r, p)) in todo.into_iter().take(cfg.max_reports.max(1)).enumerate() {
+        for (cl, c, mut r, p) in todo.into_iter().take(cfg.max_reports.max(1)) {
             if ctx.control.cancelled() {
                 break;
             }
@@ -222,7 +253,10 @@ impl Layer for ReportLayer {
                 r.allocation_failure_injected = ngnomes_repro::screen::allocation_failure_injection(texts.iter().map(String::as_str), &b, &run);
             }
             let mut rep = DisclosureReport::new(c.id, true);
-            rep.identifier = format!("NGNOMES-{}-{}", scan8, existing_n + n + 1);
+            rep.identifier = kept_ids.get(&cl.id).cloned().unwrap_or_else(|| {
+                next_number += 1;
+                format!("NGNOMES-{scan8}-{next_number}")
+            });
             rep.cluster = Some(cl.id);
             rep.cwes = c.cwe.iter().map(|x| x.0.clone()).collect();
             rep.severity = severity::compute(&c, Some(&r));
@@ -371,7 +405,10 @@ impl Layer for ReportLayer {
             let record_json = serde_json::json!({ "report": &rep, "candidate": &c, "cluster": &cl, "reproducer": &r, "patch": &p });
             write_dir(&dir, "report.json", serde_json::to_string_pretty(&record_json)?.as_bytes())?;
             ctx.finding("report", rep.id, format!("{} {} [{}] {}", rep.identifier, severity::label(rep.severity), severity::evidence_label(rep.evidence_level), rep.title));
-            ctx.store.put_report(ctx.scan, rep.clone())?;
+            // Stored as soon as it is written, in identifier order.
+            stored.push(rep.clone());
+            stored.sort_by_key(number);
+            ctx.store.replace_reports(ctx.scan, stored.clone())?;
             written.push((rep, c));
         }
 
@@ -389,6 +426,9 @@ impl Layer for ReportLayer {
         }
         if screened > 0 {
             summary.push_str(&format!("; {screened} description(s) fell back to code after the facts screen"));
+        }
+        if withdrawn > 0 {
+            summary.push_str(&format!("; {withdrawn} report(s) withdrawn (no longer reproduced)"));
         }
         if let Some(m) = model_off {
             summary.push_str(&format!("; MODEL PROSE UNAVAILABLE: {}", m.lines().next().unwrap_or("")));

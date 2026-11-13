@@ -394,6 +394,19 @@ impl Store for FileStore {
     fn put_report(&self, scan: ScanId, report: DisclosureReport) -> Result<()> {
         self.append_line(scan, "reports.jsonl", &report)
     }
+    fn replace_reports(&self, scan: ScanId, reports: Vec<DisclosureReport>) -> Result<()> {
+        let _g = self.write_lock.lock().unwrap();
+        let path = self.scan_dir(scan).join("reports.jsonl");
+        let mut text = String::new();
+        for r in &reports {
+            text.push_str(&serde_json::to_string(r)?);
+            text.push('\n');
+        }
+        let tmp = path.with_extension("jsonl.tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
     fn reports(&self, scan: ScanId) -> Result<Vec<DisclosureReport>> {
         self.read_lines(scan, "reports.jsonl")
     }

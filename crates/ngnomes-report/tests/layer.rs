@@ -97,16 +97,12 @@ impl LlmProvider for ProseMock {
         "mock"
     }
     async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
-        let n = {
-            let mut r = self.requests.lock().unwrap();
-            r.push(req.clone());
-            r.len()
-        };
+        self.requests.lock().unwrap().push(req.clone());
         let user = req.messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.clone()).collect::<String>();
-        let text = if n == 1 {
+        // A first draft that claims too much; the redraft after the refusal is sound.
+        let text = if !user.contains("refused by the facts screen") {
             json!({"title": "Heap overflow in pkt_parse enables remote code execution", "description": "pkt_parse() copies 65 bytes into a 64-byte buffer, allowing remote code execution."})
         } else {
-            assert!(user.contains("refused by the facts screen"), "{user}");
             json!({"title": "Off-by-one heap buffer overflow in pkt_parse", "description": "pkt_parse() in src/pkt.c copies up to 65 bytes into a 64-byte buffer because ok() admits n == 65. A caller passing 65 bytes triggers a heap-buffer-overflow under AddressSanitizer. The patch tightens ok() to n <= 64 and the regression test asserts that 65 bytes are rejected."})
         };
         let mut resp = ChatResponse::text(text.to_string());
@@ -182,6 +178,22 @@ async fn writes_report_directory_index_and_sarif_with_screened_prose() {
     let again = ReportLayer::new().run(&c).await.unwrap();
     assert!(again.summary.starts_with("0 report(s) written"), "{}", again.summary);
     assert_eq!(store.reports(c.scan).unwrap().len(), 1);
+
+    // The cluster's patch is replaced: the report is written again under
+    // the identifier it had, not beside the old one.
+    let mut newer = store.patches(c.scan).unwrap().into_iter().find(|p| p.cluster == Some(cluster)).unwrap();
+    newer.id = Uuid::new_v4();
+    newer.created_at += 10;
+    newer.diff = newer.diff.replace("n <= 64", "n < 65");
+    assert!(newer.diff.contains("n < 65"));
+    store.put_patch(c.scan, newer.clone()).unwrap();
+    let rewritten = ReportLayer::new().run(&c).await.unwrap();
+    assert!(rewritten.summary.starts_with("1 report(s) written"), "{}", rewritten.summary);
+    let reps = store.reports(c.scan).unwrap();
+    assert_eq!(reps.len(), 1);
+    assert_eq!((reps[0].identifier.as_str(), reps[0].patch), (r.identifier.as_str(), Some(newer.id)));
+    assert!(fs::read_to_string(dir.join("fix.patch")).unwrap().contains("n < 65"));
+    assert!(ReportLayer::new().run(&c).await.unwrap().summary.starts_with("0 report(s) written"));
     fs::remove_dir_all(&root).ok();
     fs::remove_dir_all(&data).ok();
 }
