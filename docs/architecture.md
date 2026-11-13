@@ -766,8 +766,10 @@ flowchart LR
   AI-assisted pipeline. `ISSUE.md` is a title and a summary of at most
   eighty words (the commit body where there is a branch; otherwise
   written by the cheap tier under the same checks, or the opening of
-  the advisory), where the defect is, what was observed, the
-  reproducer's build and run lines, and the branch that fixes it.
+  the advisory), where the defect is, what was observed, a line saying
+  the reproducer is attached (the notes tell the operator which files
+  to attach), and the branch that fixes it. Paragraphs are put on one
+  line each, since a forge shows a commit message's wrapping as breaks.
   `NOTES.md` is for the operator: the project's own contribution and
   reporting rules to check the draft against. `--draft pr|issue|both`
   chooses; an advisory without a branch always gets the issue.

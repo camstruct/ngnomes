@@ -202,13 +202,28 @@ pub fn observed(r: Option<&Reproducer>) -> Option<String> {
     })
 }
 
+/// Paragraphs on one line each: a forge renders a line break inside a
+/// description as one, so the 72-column wrapping of a commit message
+/// would show. Trailers and indented lines stay as they are.
+pub fn unwrap(text: &str) -> String {
+    text.trim()
+        .split("\n\n")
+        .map(|para| if para.lines().any(|l| l.starts_with(' ') || l.starts_with('\t') || l.starts_with('>')) || para.lines().all(|l| l.split_once(": ").map(|(k, _)| !k.contains(' ') && k.contains('-')).unwrap_or(false)) { para.to_string() } else { para.split_whitespace().collect::<Vec<_>>().join(" ") })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// What the validation established, in a sentence.
 pub fn tested(patch: &Patch) -> String {
     let v = &patch.validation;
-    let mut s = match (&patch.regression_test, v.regression_test_kind) {
-        (Some(test), Some(RegressionKind::Standalone)) => format!("The added test (`{test}`, a standalone program) fails without this change and passes with it. "),
-        (Some(test), _) => format!("The added test (`{test}`) fails without this change and passes with it. "),
-        (None, _) => String::new(),
+    // The test is the file the patch creates; where it appended to an
+    // existing file, the one the record names.
+    let created = ngnomes_patch::tools::created_files(&patch.diff);
+    let test = if created.is_empty() { patch.regression_test.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>() } else { created.iter().map(|t| format!("`{t}`")).collect() }.join(", ");
+    let mut s = match (test.is_empty() || patch.regression_test.is_none(), v.regression_test_kind) {
+        (true, _) => String::new(),
+        (false, Some(RegressionKind::Standalone)) => format!("The added test ({test}, a standalone program) fails without this change and passes with it. "),
+        (false, _) => format!("The added test ({test}) fails without this change and passes with it. "),
     };
     s.push_str(match v.lint_clean {
         Some(true) => "The existing test suite passes and the project's own lint reports nothing new.",
@@ -221,7 +236,7 @@ pub fn tested(patch: &Patch) -> String {
 /// maintainer can take in at a glance — the commit's own account, what
 /// was observed, what was tested.
 pub fn pull_request(subject: &str, body: &str, patch: &Patch, reproducer: Option<&Reproducer>) -> String {
-    let mut s = format!("{subject}\n\n{}\n\n", body.trim());
+    let mut s = format!("{subject}\n\n{}\n\n", unwrap(body));
     if let Some(o) = observed(reproducer) {
         s.push_str(&format!("Before the fix: {o}.\n\n"));
     }
@@ -229,22 +244,16 @@ pub fn pull_request(subject: &str, body: &str, patch: &Patch, reproducer: Option
     s
 }
 
-/// The reproducer's own build and run lines, without the advisory around them.
-fn commands(reproducer: Option<&Reproducer>) -> String {
-    reproducer.map(|r| r.build_and_run.lines().map(str::trim).filter(|l| l.starts_with("Build:") || l.starts_with("Run:")).collect::<Vec<_>>().join("\n")).unwrap_or_default()
-}
-
 /// The issue draft: the title on the first line, then where, what was
 /// observed, and how to see it.
 pub fn issue(title: &str, summary: &str, report: &DisclosureReport, reproducer: Option<&Reproducer>, branch: Option<&str>) -> String {
-    let mut s = format!("{}\n\n{}\n\n", title.trim(), summary.trim());
+    let mut s = format!("{}\n\n{}\n\n", title.trim(), unwrap(summary));
     s.push_str(&format!("Where: `{}`, `{}`{}\n\n", report.file, report.function, report.commit.as_ref().map(|c| format!(" (commit {})", &c[..12.min(c.len())])).unwrap_or_default()));
     if let Some(o) = observed(reproducer) {
         s.push_str(&format!("Observed: {o}{}.\n\n", reproducer.filter(|r| !r.sanitizer.is_empty()).map(|r| format!(", in a build with `-fsanitize={}`", r.sanitizer.replace('+', ","))).unwrap_or_default()));
     }
-    let cmds = commands(reproducer);
-    if !cmds.is_empty() {
-        s.push_str(&format!("Reproducer (source available on request):\n\n```\n{cmds}\n```\n\n"));
+    if reproducer.map(|r| !r.files.is_empty()).unwrap_or(false) {
+        s.push_str("A standalone reproducer with its build and run commands is attached.\n\n");
     }
     if let Some(b) = branch {
         s.push_str(&format!("A fix with a regression test is on the branch `{b}`.\n\n"));
@@ -314,14 +323,15 @@ mod tests {
         let mut r = Reproducer::new(uuid::Uuid::new_v4());
         r.sanitizer = "address+undefined".into();
         r.signature = Some(CrashSignature { tool: "asan".into(), kind: "heap-use-after-free".into(), frames: vec!["? ??:0".into(), "Curl_node_next lib/llist.c:249".into()], ..Default::default() });
-        r.build_and_run = "Build: cc repro.c -o repro\nRun:   ./repro\nExecutions: 1".into();
+        r.files = vec![".ngnomes-repro/repro.c".into()];
         let mut patch = Patch::new(uuid::Uuid::new_v4());
-        patch.regression_test = Some("tests/data/test1949".into());
+        patch.regression_test = Some("tests/data/Makefile.am".into());
+        patch.diff = "--- a/tests/data/Makefile.am\n+++ b/tests/data/Makefile.am\n@@ -1 +1 @@\n-a\n+a test1949\n--- /dev/null\n+++ b/tests/data/test1949\n@@ -0,0 +1 @@\n+x\n".into();
         patch.validation = PatchValidation { lint_clean: Some(true), ..Default::default() };
-        let pr = pull_request("headers: clear anchors on reset", "The anchors were left dangling.\n\nClear them.", &patch, Some(&r));
+        let pr = pull_request("headers: clear anchors on reset", "The anchors were left\ndangling.\n\nClear them.", &patch, Some(&r));
         assert_eq!(pr, "headers: clear anchors on reset\n\nThe anchors were left dangling.\n\nClear them.\n\nBefore the fix: AddressSanitizer heap-use-after-free in `Curl_node_next`.\n\nThe added test (`tests/data/test1949`) fails without this change and passes with it. The existing test suite passes and the project's own lint reports nothing new.\n\nFound with nGnomes, an AI-assisted analysis pipeline.\n");
         let issue = issue("Stale anchor read", "A stale anchor is read.", &report, Some(&r), None);
-        assert_eq!(issue, "Stale anchor read\n\nA stale anchor is read.\n\nWhere: `lib/headers.c`, `curl_easy_nextheader` (commit 890ab61207da)\n\nObserved: AddressSanitizer heap-use-after-free in `Curl_node_next`, in a build with `-fsanitize=address,undefined`.\n\nReproducer (source available on request):\n\n```\nBuild: cc repro.c -o repro\nRun:   ./repro\n```\n\nFound with nGnomes, an AI-assisted analysis pipeline.\n");
+        assert_eq!(issue, "Stale anchor read\n\nA stale anchor is read.\n\nWhere: `lib/headers.c`, `curl_easy_nextheader` (commit 890ab61207da)\n\nObserved: AddressSanitizer heap-use-after-free in `Curl_node_next`, in a build with `-fsanitize=address,undefined`.\n\nA standalone reproducer with its build and run commands is attached.\n\nFound with nGnomes, an AI-assisted analysis pipeline.\n");
         r.signature = None;
         r.outcome = ReproOutcome::HangTimeout;
         assert_eq!(observed(Some(&r)).as_deref(), Some("the reproducer does not finish (hang)"));

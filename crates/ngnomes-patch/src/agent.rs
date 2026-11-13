@@ -238,7 +238,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
     patch.files_changed = st.changes.iter().map(|c| c.path.clone()).collect();
     // The test file the patch adds to or creates: one in the project's
     // suites first, any other test file otherwise.
-    let test_files: Vec<&str> = st.changes.iter().map(|c| c.path.as_str()).filter(|p| job.paths.is_test(p) && !job.defect_files.iter().any(|f| f == p)).collect();
+    let test_files: Vec<&str> = st.changes.iter().map(|c| c.path.as_str()).filter(|p| job.paths.is_test(p) && !job.paths.is_registration(p) && !job.defect_files.iter().any(|f| f == p)).collect();
     patch.regression_test = test_files.iter().find(|p| job.paths.recorded(p)).or(test_files.first()).map(|p| p.to_string());
     patch.regression_test_command = st.regression_command.clone();
     patch.validation = st.last_validation.clone().unwrap_or_default();

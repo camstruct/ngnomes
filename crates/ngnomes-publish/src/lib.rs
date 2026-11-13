@@ -230,11 +230,17 @@ pub async fn prepare(ctx: Option<&LayerContext>, store: &dyn Store, scan: ScanId
         None => git(runner, &repo, &["rev-parse", "HEAD"], None)?.trim().to_string(),
     };
 
+    let reports_dir = data_dir.join("reports").join(scan.to_string());
     let report_rules: Vec<_> = guidelines.rules_for(&["report"]).collect();
     let contribution_rules: Vec<_> = guidelines.rules_for(&["contribution", "code_style"]).filter(|r| r.topic == "contribution").collect();
     for item in &mut items {
         let report = &item.report;
         let reproducer = reproducers.iter().find(|r| Some(r.id) == report.reproducer);
+        let advisory = std::fs::read_dir(&reports_dir).ok().and_then(|rd| rd.filter_map(|e| e.ok()).find(|e| e.file_name().to_string_lossy().starts_with(&format!("{}-", report.identifier.to_ascii_lowercase())))).map(|e| e.path());
+        // Drafts of an earlier run with other options are not left behind.
+        for stale in ["PR.md", "ISSUE.md"] {
+            let _ = std::fs::remove_file(item.dir.join(stale));
+        }
         let model = if opts.no_model { None } else { ctx };
         let mut lines: Vec<String> = Vec::new();
         match &item.decision {
@@ -281,6 +287,9 @@ pub async fn prepare(ctx: Option<&LayerContext>, store: &dyn Store, scan: ScanId
                 None => draft::summary(model, report, &known).await,
             };
             write(&item.dir.join("ISSUE.md"), &draft::issue(&title, &summary, report, reproducer, item.commit.as_ref().map(|_| item.branch.as_str())))?;
+            if let Some(dir) = advisory.as_ref().map(|d| d.join("reproducer")).filter(|d| d.is_dir()) {
+                lines.push(format!("The issue says a reproducer is attached: attach the files in {} when you file it.", dir.display()));
+            }
         }
         lines.extend(item.remarks.iter().cloned());
         lines.push("The drafts are for you to read, correct and send; nGnomes opens nothing on the project.".into());
