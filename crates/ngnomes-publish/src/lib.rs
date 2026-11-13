@@ -172,6 +172,10 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 /// Commit one advisory's patch on its branch in the private clone.
 #[allow(clippy::too_many_arguments)]
 fn commit(runner: &dyn Runner, repo: &Path, cfg: &PublishConfig, base: &str, branch: &str, diff: &str, subject: &str, body: &str) -> Result<String, String> {
+    // What makes a commit the same commit to a reader: tree, parent, author, message.
+    let content = |rev: &str| git(runner, repo, &["log", "-1", "--format=%T%n%P%n%an%n%ae%n%B", rev], None).ok();
+    let earlier = git(runner, repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}^{{commit}}")], None).ok().map(|s| s.trim().to_string());
+    let earlier = earlier.and_then(|sha| content(&sha).map(|c| (sha, c)));
     git(runner, repo, &["checkout", "--quiet", "--force", "-B", branch, base], None)?;
     let applied = git(runner, repo, &["apply", "--index", "--whitespace=nowarn", "-"], Some(diff));
     if let Err(e) = applied {
@@ -188,6 +192,13 @@ fn commit(runner: &dyn Runner, repo: &Path, cfg: &PublishConfig, base: &str, bra
     args.extend(["commit", "--quiet", "--no-verify", "--no-gpg-sign", "-F", "-"].map(String::from));
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     git(runner, repo, &argv, Some(&format!("{subject}\n\n{body}\n"))).map_err(|e| format!("{e} (set your git identity, or publish.author_name and publish.author_email)"))?;
+    // Preparing again must not move a branch whose commit says the same:
+    // a new hash would be a forced push to a branch under review.
+    if let Some((sha, before)) = earlier {
+        if content("HEAD").as_deref() == Some(before.as_str()) {
+            git(runner, repo, &["reset", "--quiet", "--hard", &sha], None)?;
+        }
+    }
     Ok(git(runner, repo, &["rev-parse", "HEAD"], None)?.trim().to_string())
 }
 

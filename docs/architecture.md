@@ -787,7 +787,10 @@ flowchart LR
   `<area>: fix <title>` with the opening of the patch's rationale. The
   body is wrapped by code. A `COMMIT_MSG` already written for the same
   diff is kept on the next run, so a message the operator edited is the
-  one that is committed and pushed.
+  one that is committed and pushed. A branch whose commit would have
+  the same tree, parent, author and message keeps the commit it has,
+  so preparing and pushing again does not move a branch that is under
+  review.
 - **Drafts carry what the reader needs and leave the rest in the
   advisory.** `PR.md` is the commit's subject and body, one line on
   what the reproduction showed before the fix, one on what was tested

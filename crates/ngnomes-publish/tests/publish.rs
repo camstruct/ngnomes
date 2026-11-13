@@ -127,6 +127,13 @@ async fn branches_and_drafts_are_prepared_privately_and_pushed_only_on_request()
     assert!(std::fs::read_to_string(again.items[0].dir.join("PR.md")).unwrap().starts_with("a: reject a length of 65\n"));
     let p = again;
 
+    // An unchanged commit keeps its hash, so pushing again moves nothing.
+    let head_of = |b: &str| git(&HostRunner, &p.repo, &["rev-parse", b], None).unwrap();
+    let before = head_of(branch);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    prepare(None, &store, scan, &root, &data, &cfg(), &HostRunner, &opts).await.unwrap();
+    assert_eq!(head_of(branch), before);
+
     // Preparing again is harmless, and a selection narrows it.
     let one = prepare(None, &store, scan, &root, &data, &cfg(), &HostRunner, &Options { draft: Draft::Both, only: vec!["4".into()], no_model: true }).await.unwrap();
     assert_eq!(one.items.len(), 1);
