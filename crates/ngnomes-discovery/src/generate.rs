@@ -13,8 +13,10 @@ use uuid::Uuid;
 
 use crate::corpus::Corpus;
 use crate::graph::Graph;
+use crate::history::History;
+use crate::rules::Ledger;
 use crate::points::{candidate, PointsJson};
-use crate::prompts::{generalist_system, specialist_system};
+use crate::prompts::{generalist_system, history_system, rule_check_system, specialist_system};
 use crate::signals;
 
 pub struct Plan {
@@ -55,6 +57,10 @@ pub struct Generated {
     pub generalist_calls: u32,
     pub specialist_calls: u32,
     pub specialist_families: String,
+    /// Variant hunts against the project's past fixes.
+    pub history_calls: u32,
+    /// Functions checked against the rules that govern them.
+    pub rule_calls: u32,
     pub model_off: Option<String>,
     /// Functions not hunted because the time budget ran low.
     pub skipped_for_time: usize,
@@ -63,7 +69,7 @@ pub struct Generated {
 }
 
 enum FnResult {
-    Points { points: Vec<VulnerabilityCandidate>, generalist_calls: u32, specialist_calls: u32, families: BTreeSet<CweFamily> },
+    Points { points: Vec<VulnerabilityCandidate>, generalist_calls: u32, specialist_calls: u32, history_calls: u32, rule_calls: u32, families: BTreeSet<CweFamily> },
     ModelOff(String),
     /// Not started: the layer's time budget is nearly spent.
     Skipped,
@@ -97,6 +103,27 @@ fn function_prompt(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::
     if !path.is_empty() {
         p.push_str(&format!("path from entry point: {}\n", path.join(" → ")));
     }
+    // What the callees do with memory in this project: without it a call
+    // to the project's own `free` reads like any other call.
+    if ctx.config.context.roles {
+        let roles = graph.callee_roles(f);
+        if !roles.is_empty() {
+            p.push_str("memory roles of the functions called here:\n");
+            for r in roles.iter().take(MAX_ROLE_LINES) {
+                p.push_str(&format!("  {r}\n"));
+            }
+        }
+    }
+    // Who produced the state this function trusts.
+    if ctx.config.discovery.field_flows {
+        let flows = graph.flows.consumed_by(f, MAX_FLOW_LINES);
+        if !flows.is_empty() {
+            p.push_str("fields read here and written elsewhere (the writer decides whether the value can be trusted):\n");
+            for fl in &flows {
+                p.push_str(&format!("  {}.{} ← {}\n", fl.type_name, fl.field, fl.writers.join(", ")));
+            }
+        }
+    }
     for o in graph.objects.iter().filter(|o| o.touched_by.iter().any(|t| t.function == f.id)).take(2) {
         if let Some(n) = &o.narrative {
             p.push_str(&format!("\nshared object {}: ownership: {}; invariants: {}; race-prone: {}\n", o.type_name, n.ownership, n.invariants.join("; "), n.race_prone_fields.join("; ")));
@@ -104,13 +131,21 @@ fn function_prompt(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::
     }
     let examples = corpus.examples(family, ctx.config.discovery.corpus_examples);
     if !examples.is_empty() {
-        p.push_str("\n=== examples of confirmed points in this project/class (for calibration) ===\n");
+        p.push_str("\n=== points confirmed earlier in this project (for calibration of detail and score only: they are not a list of what to look for, and most defects look like none of them) ===\n");
         p.push_str(&examples);
     }
     p.push_str("\n=== context ===\n");
     p.push_str(&context);
     p
 }
+
+/// A logic point the generalist scored at least this much sends the
+/// function to the logic specialist, whatever the function is called.
+pub const LOGIC_POINT_SCORE: f32 = 0.3;
+
+/// Lines of callee roles and of field producers in one function prompt.
+const MAX_ROLE_LINES: usize = 16;
+const MAX_FLOW_LINES: usize = 8;
 
 /// Whether provider failures mean the model is gone rather than that a
 /// few calls failed: nothing succeeded at all, or more than a tenth of
@@ -124,19 +159,50 @@ pub fn model_stopped(succeeded: usize, failed: usize) -> bool {
 /// layer budget, leaving the rest for verification and persistence.
 pub const GENERATION_DEADLINE: f64 = 0.6;
 
-/// Artifact kind marking a hunted function that produced no points; its
-/// `created_by` is `discovery/<function id>`.
+/// Artifact kind marking a hunted function that has no points in the
+/// store (it produced none, or dedup merged them all into another
+/// function's); its `created_by` is `discovery/<function id>`.
 const HUNTED_EMPTY: &str = "hunted-empty";
 
-async fn hunt_one(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::Facts, sources: &SourceCache, id: Uuid, corpus: &Corpus) -> Result<FnResult> {
+/// Functions marked as hunted without a stored point.
+pub fn marked_hunted(ctx: &LayerContext) -> Result<BTreeSet<Uuid>> {
+    Ok(ctx.store.artifacts(ctx.scan)?.iter().filter(|a| a.kind == HUNTED_EMPTY).filter_map(|a| a.created_by.strip_prefix("discovery/").and_then(|s| s.parse::<Uuid>().ok())).collect())
+}
+
+/// Keep the functions whose points dedup merged away from being hunted
+/// again by a resumed run: `raw` are the points before dedup, `kept`
+/// after. Returns how many were marked.
+pub fn mark_merged(ctx: &LayerContext, raw: &BTreeSet<Uuid>, kept: &[VulnerabilityCandidate]) -> Result<usize> {
+    let kept: BTreeSet<Uuid> = kept.iter().filter_map(|p| p.function).collect();
+    let marked = marked_hunted(ctx)?;
+    let mut n = 0;
+    for id in raw.iter().filter(|id| !kept.contains(id) && !marked.contains(id)) {
+        ctx.store.put_artifact(ctx.scan, HUNTED_EMPTY, &format!("discovery/{id}"), id.to_string().as_bytes())?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// What the hunters are given beyond the function itself.
+pub struct Lenses {
+    pub history: History,
+    pub ledger: Ledger,
+}
+
+async fn hunt_one(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::Facts, sources: &SourceCache, id: Uuid, corpus: &Corpus, lenses: &Lenses) -> Result<FnResult> {
+    let history = &lenses.history;
     if ctx.past(GENERATION_DEADLINE) {
         return Ok(FnResult::Skipped);
     }
-    let Some(f) = graph.get(id) else { return Ok(FnResult::Points { points: vec![], generalist_calls: 0, specialist_calls: 0, families: BTreeSet::new() }) };
+    let Some(f) = graph.get(id) else { return Ok(FnResult::Points { points: vec![], generalist_calls: 0, specialist_calls: 0, history_calls: 0, rule_calls: 0, families: BTreeSet::new() }) };
     let subsystem = graph.subsystem_of(f).map(|(n, _)| n.to_string());
     let src = sources.function(f);
     let mut points = Vec::new();
-    let mut families = signals::families(f, graph.units.get(&f.id), &src);
+    let mut families = signals::families(f, graph.units.get(&f.id), &src, &|name| graph.releases(name));
+    let logic = ctx.config.discovery.logic;
+    if !logic {
+        families.remove(&CweFamily::Logic);
+    }
     let reentrant = graph.units.get(&f.id).map(|u| {
         let t = format!("{} {} {}", u.risk_notes.join(" "), u.side_effects.join(" "), u.assumes_of_callees.iter().map(|a| a.assumption.as_str()).collect::<Vec<_>>().join(" ")).to_ascii_lowercase();
         t.contains("re-entr") || t.contains("reentr") || t.contains("callback")
@@ -150,7 +216,7 @@ async fn hunt_one(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::F
 
     // Generalist (× ensemble).
     for run in 0..ctx.config.discovery.ensemble.max(1) {
-        let req = ChatRequest::new(vec![ChatMessage::system(generalist_system()), ChatMessage::user(function_prompt(ctx, graph, facts, sources, f, corpus, None))]).expect_json();
+        let req = ChatRequest::new(vec![ChatMessage::system(generalist_system(logic)), ChatMessage::user(function_prompt(ctx, graph, facts, sources, f, corpus, None))]).expect_json();
         let resp = match ctx.complete_tier(Tier::Cheap, req).await {
             Ok(r) => r,
             Err(e) => return match crate::model_gate(&e) { Some(m) => Ok(FnResult::ModelOff(m)), None => Err(e) },
@@ -158,9 +224,15 @@ async fn hunt_one(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::F
         generalist_calls += 1;
         let parsed: PointsJson = resp.json().unwrap_or_default();
         for fam in parsed.families.iter().filter_map(|s| CweFamily::parse(s)) {
-            if fam != CweFamily::Concurrency || keep_concurrency {
+            // The generalist ticks `logic` for any functional oddity (37
+            // of 43 curl protocol handlers): a tick is no signal. A logic
+            // point it scored is.
+            if (fam != CweFamily::Concurrency || keep_concurrency) && fam != CweFamily::Logic {
                 families.insert(fam);
             }
+        }
+        if logic && parsed.points.iter().any(|p| CweFamily::parse(&p.family) == Some(CweFamily::Logic) && p.score >= LOGIC_POINT_SCORE) {
+            families.insert(CweFamily::Logic);
         }
         let tag = if run == 0 { "generalist".to_string() } else { format!("ensemble:{}", run + 1) };
         points.extend(parsed.points.into_iter().filter_map(|p| candidate(p, f, &tag, None, subsystem.clone())));
@@ -179,6 +251,56 @@ async fn hunt_one(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::F
             points.extend(parsed.points.into_iter().filter_map(|p| candidate(p, f, &format!("specialist:{}", fam.as_str()), Some(fam), subsystem.clone())));
         }
     }
+    // Variants of the project's past fixes, where this function uses what
+    // a fix touched.
+    let mut history_calls = 0;
+    if let Some(brief) = history.brief(f.id) {
+        let user = format!("{brief}\n{}", function_prompt(ctx, graph, facts, sources, f, corpus, None));
+        let req = ChatRequest::new(vec![ChatMessage::system(history_system()), ChatMessage::user(user)]).expect_json();
+        let resp = match ctx.complete_tier(Tier::Main, req).await {
+            Ok(r) => r,
+            Err(e) => return match crate::model_gate(&e) { Some(m) => Ok(FnResult::ModelOff(m)), None => Err(e) },
+        };
+        history_calls += 1;
+        let parsed: PointsJson = resp.json().unwrap_or_default();
+        let patterns: Vec<&ngnomes_core::domain::FixPattern> = history.sites.get(&f.id).into_iter().flatten().map(|&i| &history.patterns[i]).collect();
+        for p in parsed.points {
+            // The pattern the point names, or the only one there is.
+            let named = p.pattern.trim().to_ascii_lowercase();
+            let of = patterns.iter().find(|x| !named.is_empty() && x.commit.starts_with(&named)).or(if patterns.len() == 1 { patterns.first() } else { None });
+            let source = match of {
+                Some(x) => format!("history:{}", crate::history::short(&x.commit)),
+                None => "history".to_string(),
+            };
+            let hint = if CweFamily::parse(&p.family).is_none() { of.and_then(|x| x.family) } else { None };
+            points.extend(candidate(p, f, &source, hint, subsystem.clone()));
+        }
+    }
+    // The rules this function is held to: the one hunter that starts
+    // from what the code should do.
+    let mut rule_calls = 0;
+    if let Some(brief) = lenses.ledger.brief(f.id).filter(|_| logic) {
+        let user = format!("{brief}\n{}", function_prompt(ctx, graph, facts, sources, f, corpus, None));
+        let req = ChatRequest::new(vec![ChatMessage::system(rule_check_system()), ChatMessage::user(user)]).expect_json();
+        let resp = match ctx.complete_tier(Tier::Main, req).await {
+            Ok(r) => r,
+            Err(e) => return match crate::model_gate(&e) { Some(m) => Ok(FnResult::ModelOff(m)), None => Err(e) },
+        };
+        rule_calls += 1;
+        let parsed: PointsJson = resp.json().unwrap_or_default();
+        let of_function: Vec<&ngnomes_core::domain::ProjectRule> = lenses.ledger.sites.get(&f.id).into_iter().flatten().map(|&i| &lenses.ledger.rules[i]).collect();
+        for mut p in parsed.points {
+            // A point without one of this function's rules has nothing to stand on.
+            let Some(rule) = of_function.iter().find(|r| r.id == p.rule.trim()).or(if of_function.len() == 1 { of_function.first() } else { None }) else { continue };
+            p.description = format!("{}\nRule ({}): \"{}\"", p.description.trim(), rule.source, rule.quote);
+            let hint = if CweFamily::parse(&p.family).is_none() { Some(CweFamily::Logic) } else { None };
+            points.extend(candidate(p, f, &format!("rule:{}", rule.id), hint, subsystem.clone()));
+        }
+    }
+    if !logic {
+        // A point the generalist filed under a class that is switched off.
+        points.retain(|p| p.family != CweFamily::Logic);
+    }
     if !graph.threaded {
         // What remains of the family in a single-threaded tree is misuse
         // or re-entrancy: verified after the rest, not never.
@@ -194,40 +316,52 @@ async fn hunt_one(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::F
     if points.is_empty() {
         ctx.store.put_artifact(ctx.scan, HUNTED_EMPTY, &format!("discovery/{}", f.id), f.id.to_string().as_bytes())?;
     }
-    Ok(FnResult::Points { points, generalist_calls, specialist_calls, families })
+    Ok(FnResult::Points { points, generalist_calls, specialist_calls, history_calls, rule_calls, families })
 }
 
-pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, plan: &Plan, corpus: &Arc<Corpus>) -> Result<Generated> {
+pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, plan: &Plan, corpus: &Arc<Corpus>, lenses: &Arc<Lenses>) -> Result<Generated> {
     let facts = Arc::new(graph.as_facts());
     // Points stored by an interrupted run of this scan: their functions
     // are not hunted again (a fresh run needs `candidates.jsonl` removed).
     let stored = ctx.store.candidates(ctx.scan)?;
     let mut hunted: BTreeSet<Uuid> = stored.iter().filter_map(|p| p.function).collect();
-    for a in ctx.store.artifacts(ctx.scan)?.iter().filter(|a| a.kind == HUNTED_EMPTY) {
-        if let Some(id) = a.created_by.strip_prefix("discovery/").and_then(|s| s.parse::<Uuid>().ok()) {
-            hunted.insert(id);
+    hunted.extend(marked_hunted(ctx)?);
+    let mut to_hunt: Vec<Uuid> = plan.functions.iter().copied().filter(|id| !hunted.contains(id)).collect();
+    // A scan whose discovery already ran to the end hunted all of these:
+    // their points were merged into other functions' by its dedup, at a
+    // time when that left no mark. Mark them now instead of paying for
+    // them twice.
+    if !to_hunt.is_empty() && !stored.is_empty() {
+        let before = ctx.store.scan_run(ctx.scan)?.and_then(|r| crate::hunted_in_full(&r.stages));
+        if before.map(|n| n >= plan.functions.len()).unwrap_or(false) {
+            for id in &to_hunt {
+                ctx.store.put_artifact(ctx.scan, HUNTED_EMPTY, &format!("discovery/{id}"), id.to_string().as_bytes())?;
+            }
+            ctx.note(format!("{} function(s) without stored points were hunted by this scan's earlier, complete discovery run (their points merged into other functions'); marked, not hunted again", to_hunt.len()));
+            to_hunt.clear();
         }
     }
-    let to_hunt: Vec<Uuid> = plan.functions.iter().copied().filter(|id| !hunted.contains(id)).collect();
     let resumed = plan.functions.len() - to_hunt.len();
     if resumed > 0 {
         ctx.note(format!("resuming: {} function(s) already hunted ({} stored point(s)), {} to go", resumed, stored.len(), to_hunt.len()));
     }
     let pool = ctx.pool("generation");
-    let (ctx2, graph2, sources2, corpus2, facts2) = (ctx.clone(), Arc::clone(graph), Arc::clone(sources), Arc::clone(corpus), Arc::clone(&facts));
+    let (ctx2, graph2, sources2, corpus2, facts2, history2) = (ctx.clone(), Arc::clone(graph), Arc::clone(sources), Arc::clone(corpus), Arc::clone(&facts), Arc::clone(lenses));
     let results = pool
         .run_all(to_hunt, move |id| {
-            let (ctx, graph, sources, corpus, facts) = (ctx2.clone(), Arc::clone(&graph2), Arc::clone(&sources2), Arc::clone(&corpus2), Arc::clone(&facts2));
-            async move { hunt_one(&ctx, &graph, &facts, &sources, id, &corpus).await }
+            let (ctx, graph, sources, corpus, facts, lenses) = (ctx2.clone(), Arc::clone(&graph2), Arc::clone(&sources2), Arc::clone(&corpus2), Arc::clone(&facts2), Arc::clone(&history2));
+            async move { hunt_one(&ctx, &graph, &facts, &sources, id, &corpus, &lenses).await }
         })
         .await;
-    let mut out = Generated { points: stored, resumed, generalist_calls: 0, specialist_calls: 0, specialist_families: String::new(), model_off: None, skipped_for_time: 0, model_errors: 0 };
+    let mut out = Generated { points: stored, resumed, generalist_calls: 0, specialist_calls: 0, specialist_families: String::new(), history_calls: 0, rule_calls: 0, model_off: None, skipped_for_time: 0, model_errors: 0 };
     let mut fam_counts: BTreeMap<CweFamily, u32> = BTreeMap::new();
     let mut hunted_ok = 0usize;
     let mut first_error = None;
     for r in results {
         match r? {
-            FnResult::Points { points, generalist_calls, specialist_calls, families } => {
+            FnResult::Points { points, generalist_calls, specialist_calls, history_calls, rule_calls, families } => {
+                out.history_calls += history_calls;
+                out.rule_calls += rule_calls;
                 hunted_ok += 1;
                 out.points.extend(points);
                 out.generalist_calls += generalist_calls;

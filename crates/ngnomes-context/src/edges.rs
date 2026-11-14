@@ -8,6 +8,9 @@ use ngnomes_core::error::Result;
 use ngnomes_orchestrator::LayerContext;
 use uuid::Uuid;
 
+/// Consumers recorded per producer of a field.
+const MAX_FIELD_READERS: usize = 20;
+
 pub struct EdgesOutcome {
     pub static_edges: usize,
     pub semantic_edges: usize,
@@ -51,6 +54,18 @@ pub fn run(ctx: &LayerContext, facts: &Facts, unit_ids: &[Uuid]) -> Result<Edges
             })?;
             out.static_edges += 1;
         }
+    }
+    // Producer → consumer: who writes a field another function reads.
+    for (writer, reader, type_name, field) in ngnomes_analysis::flows::FieldFlows::build(&facts.functions).pairs(MAX_FIELD_READERS) {
+        ctx.store.put_edge(ctx.scan, RelationshipEdge {
+            id: Uuid::new_v4(),
+            from: writer,
+            to: reader,
+            kind: "field_flow".into(),
+            rationale: format!("writes {type_name}.{field}, which the other reads"),
+            source: EdgeSource::Static,
+        })?;
+        out.static_edges += 1;
     }
     // Semantic: what units assume of their callees.
     if !unit_ids.is_empty() {

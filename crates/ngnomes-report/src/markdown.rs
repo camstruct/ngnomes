@@ -51,6 +51,14 @@ pub fn report_markdown(f: &Facts) -> String {
     s.push_str("## Description\n\n");
     s.push_str(r.description.trim());
     s.push_str("\n\n");
+    // A logic defect is a defect against a rule: the rule is shown as
+    // the project wrote it, by code, not paraphrased by a model.
+    if let Some(v) = c.verification.as_ref().filter(|v| !v.rule.is_empty()) {
+        s.push_str("The rule this behaviour breaks, as the project states it:\n\n");
+        for q in &v.rule {
+            s.push_str(&format!("> {}\n>\n> — `{}`\n\n", q.quote.split_whitespace().collect::<Vec<_>>().join(" "), q.file));
+        }
+    }
     s.push_str("## Severity\n\n");
     s.push_str(&format!("**{}** (triage severity computed from the observed signal, reachability and reproducibility; CVSS: not assessed). Evidence level: {}.{}{}\n\n", crate::severity::label(r.severity), crate::severity::evidence_label(r.evidence_level), c.verification.as_ref().map(|v| format!(" Verifier's opinion: {:?}; attacker-reachable: {}; API misuse only: {}.", c.severity, v.attacker_reachable, v.api_misuse_only)).unwrap_or_default(), f.reproducer.and_then(|rep| rep.allocation_failure_injected.as_deref()).map(|m| format!(" The trigger requires an allocation failure: the reproducer injects one (`{m}`), so the defect lies on an out-of-memory path and the severity is one step lower than the signal alone would give.")).unwrap_or_default()));
     s.push_str("## Timeline\n\n");
@@ -149,8 +157,9 @@ pub fn report_markdown(f: &Facts) -> String {
     s
 }
 
-/// `INDEX.md` for the scan: reports first, then unverified candidates.
-pub fn index_markdown(reports: &[(DisclosureReport, VulnerabilityCandidate)], unverified: &[VulnerabilityCandidate], scan: &str) -> String {
+/// `INDEX.md` for the scan: reports first, then unverified candidates,
+/// then the candidates set aside as documented behaviour.
+pub fn index_markdown(reports: &[(DisclosureReport, VulnerabilityCandidate)], unverified: &[VulnerabilityCandidate], documented: &[VulnerabilityCandidate], scan: &str) -> String {
     let mut s = format!("# nGnomes findings — scan {scan}\n\n");
     s.push_str(&format!("{} report(s); {} confirmed candidate(s) not reproduced (unverified, listed below).\n\n", reports.len(), unverified.len()));
     if !reports.is_empty() {
@@ -166,12 +175,45 @@ pub fn index_markdown(reports: &[(DisclosureReport, VulnerabilityCandidate)], un
         for c in unverified {
             s.push_str(&format!("| {} | {} | {} | `{}` `{}` | {} |\n", c.priority, c.family.as_str(), c.title.replace('|', "/"), c.primary_location.file.display(), c.function_name, c.verification.as_ref().map(|v| v.evidence.first().cloned().unwrap_or_default()).unwrap_or_default().replace('|', "/").chars().take(120).collect::<String>()));
         }
+        s.push('\n');
+    }
+    if !documented.is_empty() {
+        s.push_str("## Documented behaviour (not reproduced, not reported)\n\n");
+        s.push_str("The trigger of each needs the application to break a rule the project's documentation states, so the library works as documented. Listed for the record only.\n\n");
+        s.push_str("| Title | Location | Documentation |\n|---|---|---|\n");
+        let cell = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").replace('|', "/");
+        for c in documented {
+            let rule = c.verification.as_ref().and_then(|v| v.contract.first()).map(|q| format!("`{}`: \"{}\"", q.file, cell(&q.quote).chars().take(200).collect::<String>())).unwrap_or_default();
+            s.push_str(&format!("| {} | `{}` `{}` | {} |\n", cell(&c.title), c.primary_location.file.display(), c.function_name, rule));
+        }
     }
     s
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_index_lists_documented_behaviour_with_its_rule() {
+        use ngnomes_core::domain::*;
+        let v = Verification { verdict: Some(Verdict::Confirmed), api_misuse_only: true, contract: vec![ContractQuote { file: "doc/reference.html".into(), quote: "Parent parsers\n   must outlive subparsers.".into() }], ..Default::default() };
+        let c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "Child freed after its parent".into(), cwe: None, family: CweFamily::Temporal, severity: Severity::Low, primary_location: CodeLocation { file: "lib/p.c".into(), line_start: 1, line_end: 1 }, function: None, function_name: "parser_free".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(v), priority: 1, created_at: 0 };
+        let index = super::index_markdown(&[], &[], &[c], "s");
+        assert!(index.contains("## Documented behaviour (not reproduced, not reported)"), "{index}");
+        assert!(index.contains("| Child freed after its parent | `lib/p.c` `parser_free` | `doc/reference.html`: \"Parent parsers must outlive subparsers.\" |"), "{index}");
+        assert!(!index.contains("## Unverified candidates"), "{index}");
+    }
+
+    #[test]
+    fn a_logic_advisory_quotes_the_rule_it_rests_on() {
+        use ngnomes_core::domain::*;
+        let v = Verification { verdict: Some(Verdict::Confirmed), rule: vec![ContractQuote { file: "docs/opts/PINNEDPUBLICKEY.md".into(), quote: "libcurl aborts the connection\n   if the key does not match.".into() }], ..Default::default() };
+        let c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "Pin not enforced without a certificate".into(), cwe: None, family: CweFamily::Logic, severity: Severity::Low, primary_location: CodeLocation { file: "lib/tls.c".into(), line_start: 1, line_end: 1 }, function: None, function_name: "check_peer".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Assertion, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(v), priority: 1, created_at: 0 };
+        let mut report = DisclosureReport::new(c.id, true);
+        report.description = "The pin is skipped.".into();
+        let md = super::report_markdown(&super::Facts { report: &report, candidate: &c, reproducer: None, patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[] });
+        assert!(md.contains("The pin is skipped.\n\nThe rule this behaviour breaks, as the project states it:\n\n> libcurl aborts the connection if the key does not match.\n>\n> — `docs/opts/PINNEDPUBLICKEY.md`\n\n## Severity"), "{md}");
+    }
+
     #[test]
     fn dates_are_utc_civil() {
         assert_eq!(super::date(0), "1970-01-01");

@@ -169,7 +169,12 @@ actually want), FuzzingBrain's direction-based search, OpenAnt's
 adversarial verification before dynamic testing, SyzHarness's hierarchical
 reachability feedback for harness repair, PVBench's finding that 42% of
 patches passing basic checks are still wrong, and the AIxCC post-mortem's
-lessons on reproduction, deduplication and patch validation. What each
+lessons on reproduction, deduplication and patch validation. Later
+work added three things: defects that corrupt no memory are found
+against a quoted rule and reproduced by asserting it (ProtocolGuard),
+a project's past fixes are patterns to look for again (Bugstone), and
+a hunter must be told which functions are the project's own `malloc`
+and `free` (an empirical study of project-scale detection). What each
 layer takes from which paper, and why, is in [docs/design.md](docs/design.md).
 
 ## Status

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ngnomes_context::ContextLayer;
 use ngnomes_core::config::{Annotate, Config};
-use ngnomes_core::domain::EdgeSource;
+use ngnomes_core::domain::{EdgeSource, RoleKind, RoleSource};
 use ngnomes_core::scope::{ScanKind, ScanScope};
 use ngnomes_llm::{ChatResponse, LlmProvider, MockProvider, UnavailableProvider, Usage};
 use ngnomes_orchestrator::{inventory, Layer, LayerContext};
@@ -80,6 +80,7 @@ fn scripted_model() -> Arc<MockProvider> {
         "risk_notes": ["memcpy length comes from n"],
         "off_path_mutators": ["pkt_new sets len"],
         "race_prone_fields": ["buf/len"],
+        "roles": [{"name": "pkt_new", "role": "allocator", "may_return_null": true, "note": "a new packet"}, {"name": "pkt_parse", "role": "deallocator", "param": "p"}],
         "notes": "n/a"
     })));
     Arc::new(m)
@@ -134,11 +135,19 @@ async fn full_layer_with_a_model_then_cached_rescan() {
     assert_eq!(objs[0].narrative.as_ref().unwrap().race_prone_fields, vec!["buf/len"]);
     assert_eq!(store.subsystems(c.scan).unwrap()[0].name, "packet parsing");
 
-    // Tokens were accounted: 5 briefings + 1 subsystems + 6 units + 1 object.
+    // API roles: malloc by its name; pkt_new proposed by the model and
+    // kept because it returns a pointer and reaches malloc. The claim
+    // about pkt_parse, which was never asked about, goes nowhere.
+    assert!(s.contains("api roles: 1 by name, 1 of 1 project function(s) (1 allocate, 0 release, 0 clear; 0 cached, 0 refused by the facts)"), "{s}");
+    let roles = store.api_roles(c.scan).unwrap();
+    assert_eq!(roles.iter().map(|r| (r.name.as_str(), r.kind, r.source)).collect::<Vec<_>>(), vec![("malloc", RoleKind::Allocator, RoleSource::Name), ("pkt_new", RoleKind::Allocator, RoleSource::Model)]);
+    assert!(roles[1].may_return_null && roles[1].function.is_some());
+
+    // Tokens were accounted: 5 briefings + 1 subsystems + 6 units + 1 object + 1 roles batch.
     let used = c.tokens_used();
-    assert_eq!(used.calls, 13, "{used:?}");
-    assert_eq!(used.total(), 13 * 60);
-    assert_eq!(report.agent_tasks, 13);
+    assert_eq!(used.calls, 14, "{used:?}");
+    assert_eq!(used.total(), 14 * 60);
+    assert_eq!(report.agent_tasks, 14);
 
     // ---- Second scan of the same tree: briefings and units come from cache.
     let before = llm.call_count();
@@ -147,6 +156,7 @@ async fn full_layer_with_a_model_then_cached_rescan() {
     assert!(r2.summary.contains("briefings: 5 (5 cached"), "{}", r2.summary);
     assert!(r2.summary.contains("function units: 6 of 6 selected (6 cached)"), "{}", r2.summary);
     assert_eq!(llm.call_count() - before, 2, "only subsystems and the object narrative are re-asked");
+    assert!(r2.summary.contains("1 of 1 project function(s) (1 allocate, 0 release, 0 clear; 1 cached"), "{}", r2.summary);
 
     // ---- Edit one function: only it is re-annotated.
     fs::write(root.join("src/unused.c"), "static int lonely(void) { return 2; }\nint orphan(void) { return lonely(); }\n").unwrap();

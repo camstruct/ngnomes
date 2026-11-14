@@ -165,6 +165,17 @@ impl LlmProvider for RoutingMock {
                     }),
                 }])
             }
+        } else if system.contains("You classify C/C++ functions") {
+            ChatResponse::text(json!({"roles": [{"name": "pkt_new", "role": "allocator", "may_return_null": true, "note": "a new packet"}]}).to_string())
+        } else if system.contains("You read ONE commit") {
+            ChatResponse::text(json!({"defect": true, "family": "spatial", "cwe": "cwe-787", "flaw": "the length was accepted up to and including the buffer size before the copy", "fix": "reject a length equal to the capacity", "anchors": ["ok()", "memcpy", "not_in_the_tree"]}).to_string())
+        } else if system.contains("variant analysis") {
+            let pts = if user.contains("Function: pkt_parse") {
+                json!({"points": [{"pattern": "abc123", "title": "length gate repeats the inclusive bound the earlier fix removed", "family": "", "cwe": "CWE-787", "landmarks": "the ok(n) gate ahead of the copy", "description": "same inclusive bound", "expected_signal": "asan", "severity": "high", "score": 0.6, "trigger_scaffold": "", "trigger_conditions": []}]})
+            } else {
+                json!({"points": []})
+            };
+            ChatResponse::text(pts.to_string())
         } else if system.contains("specialist in") {
             // Only the spatial specialist on pkt_parse returns a point.
             let pts = if user.contains("Function: pkt_parse") && system.contains("out-of-bounds reads and writes") {
@@ -346,5 +357,454 @@ async fn facts_tools_answer_a_macro_name_with_its_definition() {
     assert!(r.content.contains("is a macro") && r.content.contains("pkt_parse((p), (d), (n))"), "{}", r.content);
     let r = ngnomes_agent::Tool::call(&tool, serde_json::json!({"name": "nothing"})).await.unwrap();
     assert!(r.content.contains("no function named `nothing`"), "{}", r.content);
+    fs::remove_dir_all(&root).ok();
+}
+
+const FIX_SHA: &str = "abc1230000000000000000000000000000000001";
+const FIX_SHOW: &str = "pkt: reject a length equal to the capacity\n\n---ngnomes-diff---\ndiff --git a/src/pkt.c b/src/pkt.c\n--- a/src/pkt.c\n+++ b/src/pkt.c\n@@ -7,1 +7,1 @@ int pkt_copy(pkt_t *p, const unsigned char *d, unsigned n)\n-  if (!ok(n)) return -1;\n+  if (!ok(n) || n == 64) return -1;\n@@ -9,1 +9,1 @@ int pkt_parse(pkt_t *p, const unsigned char *d, unsigned n)\n   return 0;\n";
+
+#[tokio::test]
+async fn fix_history_is_mined_through_the_sandbox_and_checked_against_the_facts() {
+    use ngnomes_discovery::{graph::Graph, history};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new();
+    let c = ctx(&root, store.clone(), llm.clone(), Config::default());
+    let graph = Graph::load(&c).unwrap();
+    let scope: std::collections::BTreeSet<PathBuf> = store.inventory(c.scan).unwrap().unwrap().sources.into_iter().collect();
+
+    let sb = Arc::new(ScriptedSandbox::new());
+    sb.on_stdout("rev-parse", "false\n500\n");
+    sb.on_stdout("log --no-merges", format!("{FIX_SHA}\tpkt: reject a length equal to the capacity\nnot-a-hash\tjunk\n"));
+    sb.on_stdout("show --format", FIX_SHOW);
+    let sandbox: Arc<dyn ngnomes_sandbox::Sandbox> = sb.clone();
+    let mined = history::mine(&c, &sandbox, &graph, &scope, 10).await.unwrap();
+    assert_eq!(mined.patterns.len(), 1, "{}", mined.note);
+    let p = &mined.patterns[0];
+    assert_eq!(p.commit, FIX_SHA);
+    assert_eq!(p.anchors, vec!["ok", "memcpy"], "identifiers the facts do not know are dropped");
+    assert_eq!(p.fixed_functions, vec!["pkt_parse"], "pkt_copy is in the hunk header but not in the tree");
+    assert_eq!((p.family, p.cwe.as_str()), (Some(CweFamily::Spatial), "CWE-787"));
+    assert!(p.diff.contains("n == 64"));
+    assert_eq!(mined.calls, 1);
+    assert!(mined.note.contains("1 read, 1 pattern(s)"), "{}", mined.note);
+    assert!(sb.commands().iter().all(|cmd| cmd.starts_with("git -c safe.directory")), "{:?}", sb.commands());
+
+    // The fixed function first, then whoever else uses an anchor.
+    let hunted: Vec<Uuid> = graph.functions.iter().map(|f| f.id).collect();
+    let sites = history::plan(&mined.patterns, &graph, &hunted, 12);
+    let names: Vec<&str> = graph.functions.iter().filter(|f| sites.contains_key(&f.id)).map(|f| f.name.as_str()).collect();
+    assert_eq!(names, vec!["ok", "pkt_parse"], "the fixed function, and the anchor itself; nothing else calls ok() or memcpy");
+
+    // A commit is read once: the second scan answers from the cache.
+    let again = history::mine(&c, &sandbox, &graph, &scope, 10).await.unwrap();
+    assert_eq!((again.patterns.len(), again.calls), (1, 0));
+    assert_eq!(llm.count("You read ONE commit"), 1);
+
+    // A shallow clone has nothing to learn from.
+    let shallow = Arc::new(ScriptedSandbox::new());
+    shallow.on_stdout("rev-parse", "true\n1\n");
+    let sandbox: Arc<dyn ngnomes_sandbox::Sandbox> = shallow;
+    let none = history::mine(&c, &sandbox, &graph, &scope, 10).await.unwrap();
+    assert!(none.patterns.is_empty() && none.note.contains("shallow clone"), "{}", none.note);
+    // A long history is read back to the date of the commit a window
+    // ago, not to `HEAD~N`, which a history of merges does not have.
+    let long = Arc::new(ScriptedSandbox::new());
+    long.on_stdout("rev-parse", "false\n6000\n");
+    long.on_stdout("--skip=5000", "2024-01-02T03:04:05+00:00\n");
+    let sandbox: Arc<dyn ngnomes_sandbox::Sandbox> = long.clone();
+    history::mine(&c, &sandbox, &graph, &scope, 10).await.unwrap();
+    let lists: Vec<String> = long.commands().into_iter().filter(|cmd| cmd.contains("log --no-merges")).collect();
+    assert_eq!(lists.len(), history::KINDS.len());
+    assert!(lists.iter().all(|cmd| cmd.contains("--since=2024-01-02T03:04:05+00:00 HEAD") && !cmd.contains("HEAD~")), "{lists:?}");
+
+    // An image built before git went into build images says so.
+    let stale = Arc::new(ScriptedSandbox::new());
+    stale.on_stdout("test -e .git", "checkout\n");
+    let sandbox: Arc<dyn ngnomes_sandbox::Sandbox> = stale;
+    let none = history::mine(&c, &sandbox, &graph, &scope, 10).await.unwrap();
+    assert!(none.patterns.is_empty() && none.note.contains("git is not installed in the build image"), "{}", none.note);
+    fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn hunters_are_told_the_memory_roles_and_hunt_variants_of_past_fixes() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.discovery.specialists = false;
+    cfg.discovery.max_points_verified = 0;
+    let c = ctx(&root, store.clone(), llm.clone(), cfg);
+    // A pattern stored for this scan (as a resumed scan would find it).
+    store
+        .put_fix_patterns(c.scan, vec![ngnomes_core::domain::FixPattern { commit: FIX_SHA.into(), subject: "pkt: reject a length equal to the capacity".into(), family: Some(CweFamily::Spatial), flaw: "inclusive bound".into(), fix: "exclusive bound".into(), anchors: vec!["ok".into()], diff: "-  if (!ok(n)) return -1;".into(), ..Default::default() }])
+        .unwrap();
+
+    let report = DiscoveryLayer::new().run(&c).await.unwrap();
+    let s = &report.summary;
+    // Roles: computed here because the stored context has none.
+    assert!(s.contains("api roles: 1 by name, 1 of 1 project function(s) (1 allocate"), "{s}");
+    assert_eq!(store.api_roles(c.scan).unwrap().iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), vec!["malloc", "pkt_new"]);
+    assert!(s.contains("fix history: 1 stored pattern(s), 2 function(s) to hunt for variants, 2 variant hunt(s)"), "{s}");
+
+    let requests = llm.requests.lock().unwrap().clone();
+    let user_of = |needle: &str, function: &str| {
+        requests
+            .iter()
+            .find(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains(needle)) && r.messages.iter().any(|m| m.role == Role::User && m.content.contains(&format!("Function: {function}"))))
+            .map(|r| r.messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.clone()).collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default()
+    };
+    let main_prompt = user_of("vulnerability hunter screening", "main");
+    assert!(main_prompt.contains("memory roles of the functions called here:\n  pkt_new: returns an object the caller owns; can return NULL\n"), "{main_prompt}");
+    let new_prompt = user_of("vulnerability hunter screening", "pkt_new");
+    assert!(new_prompt.contains("  malloc: returns an object the caller owns; can return NULL (by its name)"), "{new_prompt}");
+    // The variant hunter saw the pattern and the function.
+    let variant_prompt = user_of("variant analysis", "pkt_parse");
+    assert!(variant_prompt.contains("--- pattern abc1230000 (spatial)") && variant_prompt.contains("what was wrong: inclusive bound"), "{variant_prompt}");
+    assert_eq!(llm.count("variant analysis"), 2, "the anchor and its one caller, not the other two functions");
+
+    let cands = store.candidates(c.scan).unwrap();
+    let variant = cands.iter().find(|p| p.sources.iter().any(|s| s == "history:abc1230000")).expect("the variant point is a candidate");
+    assert_eq!((variant.function_name.as_str(), variant.family), ("pkt_parse", CweFamily::Spatial));
+
+    // With the features off the hunters get the plain prompt.
+    let store2 = Arc::new(MemoryStore::new());
+    let llm2 = RoutingMock::new();
+    let mut off = Config::default();
+    off.pipeline.max_parallel_agents = 1;
+    off.discovery.specialists = false;
+    off.discovery.max_points_verified = 0;
+    off.discovery.history = false;
+    off.discovery.logic = false;
+    off.context.roles = false;
+    let c2 = ctx(&root, store2.clone(), llm2.clone(), off);
+    store2.put_fix_patterns(c2.scan, vec![ngnomes_core::domain::FixPattern { commit: FIX_SHA.into(), anchors: vec!["ok".into()], ..Default::default() }]).unwrap();
+    let report = DiscoveryLayer::new().run(&c2).await.unwrap();
+    assert!(!report.summary.contains("api roles") && !report.summary.contains("variant hunt"), "{}", report.summary);
+    assert_eq!(llm2.count("variant analysis") + llm2.count("You classify"), 0);
+    assert!(llm2.requests.lock().unwrap().iter().all(|r| r.messages.iter().all(|m| !m.content.contains("memory roles of the functions") && !m.content.contains("logic —"))));
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A generalist that ticks `logic` for one function and reports a scored
+/// logic point for another.
+struct LogicMock {
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+#[async_trait]
+impl LlmProvider for LogicMock {
+    fn name(&self) -> &str {
+        "logic"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        self.requests.lock().unwrap().push(req.clone());
+        let system = req.messages.iter().find(|m| m.role == Role::System).map(|m| m.content.clone()).unwrap_or_default();
+        let user = req.messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.clone()).collect::<Vec<_>>().join("\n");
+        let body = if !system.contains("vulnerability hunter screening") {
+            json!({"points": [], "roles": []})
+        } else if user.contains("Function: main") {
+            json!({"families": ["logic"], "points": [{"title": "status ignored", "family": "logic", "landmarks": "the return", "description": "d", "expected_signal": "crash", "severity": "low", "score": 0.1}]})
+        } else if user.contains("Function: pkt_new") {
+            json!({"families": ["logic"], "points": [{"title": "packet accepted without its length being set from the peer's", "family": "logic", "landmarks": "after malloc", "description": "d", "expected_signal": "asan", "severity": "medium", "score": 0.4}]})
+        } else {
+            json!({"families": [], "points": []})
+        };
+        let mut resp = ChatResponse::text(body.to_string());
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+#[tokio::test]
+async fn the_logic_specialist_follows_a_scored_point_not_a_tick() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = Arc::new(LogicMock { requests: Mutex::new(vec![]) });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.discovery.max_points_verified = 0;
+    cfg.discovery.history = false;
+    let c = ctx(&root, store.clone(), llm.clone(), cfg);
+    DiscoveryLayer::new().run(&c).await.unwrap();
+    let logic_runs: Vec<String> = llm
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains("specialist in security decisions that do not hold")))
+        .map(|r| r.messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.clone()).collect::<Vec<_>>().join("\n"))
+        .collect();
+    assert_eq!(logic_runs.len(), 1, "main was only ticked, and its point scored 0.1");
+    assert!(logic_runs[0].contains("Function: pkt_new"));
+    let cands = store.candidates(c.scan).unwrap();
+    let p = cands.iter().find(|p| p.function_name == "pkt_new").unwrap();
+    assert_eq!((p.family, p.expected_signal), (CweFamily::Logic, ngnomes_core::domain::ExpectedSignal::Assertion), "a logic point has one signal, whatever the model wrote");
+    fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn a_function_whose_points_were_merged_away_is_not_hunted_again() {
+    use ngnomes_discovery::{generate, points};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let c = ctx(&root, store.clone(), RoutingMock::new(), Config::default());
+    let fns = store.functions(c.scan).unwrap();
+    let (a, b) = (&fns[0], &fns[1]);
+    let kept = points::candidate(points::PointJson { title: "t".into(), ..Default::default() }, a, "generalist", None, None).unwrap();
+    let raw: std::collections::BTreeSet<Uuid> = [a.id, b.id].into_iter().collect();
+    assert_eq!(generate::mark_merged(&c, &raw, std::slice::from_ref(&kept)).unwrap(), 1);
+    assert_eq!(generate::marked_hunted(&c).unwrap().into_iter().collect::<Vec<_>>(), vec![b.id]);
+    assert_eq!(generate::mark_merged(&c, &raw, &[kept]).unwrap(), 0, "marked once");
+    fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn a_scan_whose_discovery_ran_to_the_end_is_not_hunted_again() {
+    use ngnomes_core::domain::{ScanRun, StageOutcome, StageRecord};
+    use ngnomes_discovery::hunted_in_full;
+    let stage = |outcome: StageOutcome, summary: &str| StageRecord { stage: "discovery".into(), started_at: 0, finished_at: 1, outcome, summary: summary.into(), agent_tasks: 0, tokens: Default::default() };
+    let done = stage(StageOutcome::Succeeded, "hunted 4 functions (3 core); generalist: 4 call(s); raw points: 3; deduped: 2");
+    assert_eq!(hunted_in_full(std::slice::from_ref(&done)), Some(4));
+    assert_eq!(hunted_in_full(&[done.clone(), stage(StageOutcome::Failed("cancelled by the operator".into()), "")]), Some(4), "a later cancelled run does not undo it");
+    assert_eq!(hunted_in_full(&[stage(StageOutcome::Succeeded, "hunted 4 functions (3 core); 2 function(s) skipped for time")]), None);
+    assert_eq!(hunted_in_full(&[stage(StageOutcome::Succeeded, "hunted 4 functions (3 core); 1 function(s) failed on the model (a resumed run hunts them again)")]), None);
+    assert_eq!(hunted_in_full(&[stage(StageOutcome::Failed("x".into()), "hunted 4 functions")]), None);
+    assert_eq!(hunted_in_full(&[StageRecord { stage: "context".into(), ..done.clone() }]), None);
+
+    // A store as an earlier version left it: one function has a point,
+    // the others have neither points nor marks, the record says all four
+    // were hunted.
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.discovery.max_points_verified = 0;
+    cfg.discovery.history = false;
+    cfg.context.roles = false;
+    let c = ctx(&root, store.clone(), llm.clone(), cfg);
+    let fns = store.functions(c.scan).unwrap();
+    let parse = fns.iter().find(|f| f.name == "pkt_parse").unwrap();
+    store.put_candidate(c.scan, ngnomes_discovery::points::candidate(ngnomes_discovery::points::PointJson { title: "overflow".into(), score: 0.5, ..Default::default() }, parse, "generalist", None, None).unwrap()).unwrap();
+    let mut run = ScanRun::new(scope(&root));
+    run.id = c.scan;
+    run.stages.push(done);
+    store.put_scan_run(run).unwrap();
+
+    let report = DiscoveryLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("generalist: 0 call(s)") && report.summary.contains("4 function(s) resumed"), "{}", report.summary);
+    assert_eq!(llm.count("vulnerability hunter screening"), 0);
+    assert_eq!(ngnomes_discovery::generate::marked_hunted(&c).unwrap().len(), 3);
+
+    // Without that record the same store is an interrupted run: the rest is hunted.
+    let store2 = Arc::new(MemoryStore::new());
+    let llm2 = RoutingMock::new();
+    let mut cfg2 = Config::default();
+    cfg2.pipeline.max_parallel_agents = 1;
+    cfg2.discovery.max_points_verified = 0;
+    cfg2.discovery.history = false;
+    cfg2.context.roles = false;
+    let c2 = ctx(&root, store2.clone(), llm2.clone(), cfg2);
+    let parse = store2.functions(c2.scan).unwrap().into_iter().find(|f| f.name == "pkt_parse").unwrap();
+    store2.put_candidate(c2.scan, ngnomes_discovery::points::candidate(ngnomes_discovery::points::PointJson { title: "overflow".into(), score: 0.5, ..Default::default() }, &parse, "generalist", None, None).unwrap()).unwrap();
+    let report = DiscoveryLayer::new().run(&c2).await.unwrap();
+    assert!(report.summary.contains("generalist: 3 call(s)"), "{}", report.summary);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A small library about sessions and tickets: nothing in it resembles a
+/// project the pipeline has been run on.
+fn session_fixture() -> PathBuf {
+    let root = std::env::temp_dir().join(format!("ngnomes-sess-{}", Uuid::new_v4()));
+    let files: &[(&str, &str)] = &[
+        ("include/sess.h", "struct sess { int opts; int strict; int age; };\nint sess_match(const struct sess *a, const struct sess *b);\nvoid sess_set_opts(struct sess *s, int o);\nvoid sess_default(struct sess *s);\nint ticket_resume(struct sess *s, int now);\n"),
+        ("src/sess.c", "#include \"sess.h\"\nint sess_match(const struct sess *a, const struct sess *b) { return a->opts == b->opts; }\nvoid sess_set_opts(struct sess *s, int o) { s->opts = o; s->strict = o & 1; }\nvoid sess_default(struct sess *s) { s->strict = 1; }\nint ticket_resume(struct sess *s, int now) { if (s->age > 0) return 1; return now; }\n"),
+        ("src/main.c", "#include \"sess.h\"\nint main(void) { struct sess a = {0}, b = {0}; sess_set_opts(&a, 2); sess_default(&b); return sess_match(&a, &b) + ticket_resume(&a, 3); }\n"),
+        ("docs/sessions.md", "# Sessions\n\nA ticket MUST NOT be used to resume a session after it has expired; the resume call must reject it.\n\nThe protocol is specified in https://specs.example.org/rfc9999 .\n"),
+        ("docs/history.md", "# History\n\nThe library was first released long ago.\n"),
+    ];
+    for (p, body) in files {
+        let full = root.join(p);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, body).unwrap();
+    }
+    root
+}
+
+/// A verifier that rejects on an argument about a field the function
+/// never touches, and then either accounts for the field's writers or
+/// gives the point the benefit of the doubt.
+struct DerivedFieldMock {
+    complies: bool,
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+#[async_trait]
+impl LlmProvider for DerivedFieldMock {
+    fn name(&self) -> &str {
+        "derived"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        self.requests.lock().unwrap().push(req.clone());
+        let system = req.messages.iter().find(|m| m.role == Role::System).map(|m| m.content.clone()).unwrap_or_default();
+        let user = req.messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.clone()).collect::<Vec<_>>().join("\n");
+        let mut resp = if system.contains("VERIFIER") {
+            let owed = req.messages.last().map(|m| m.role == Role::Tool && m.content.contains("not yet accounted for")).unwrap_or(false);
+            let mut verdict = json!({"verdict": "rejected", "evidence": ["return a->opts == b->opts;"], "confidence": 0.9, "attacker_reachable": false, "api_misuse_only": false,
+                "reasoning": "strict is always derived from opts in sess_set_opts, and opts is compared, so two matching sessions agree on strict"});
+            if owed && self.complies {
+                verdict["writers_checked"] = json!([{"function": "sess_set_opts", "quote": "s->strict = o & 1;"}, {"function": "sess_default", "quote": "s->strict = 1;"}]);
+            } else if owed {
+                verdict["verdict"] = json!("plausible");
+                verdict["reasoning"] = json!("sess_default sets strict without touching opts, so equal opts do not make strict equal");
+            }
+            ChatResponse::calls(vec![ToolCall { id: "c".into(), name: "submit_verdict".into(), arguments: verdict }])
+        } else if system.contains("vulnerability hunter screening") && user.contains("Function: sess_match") {
+            ChatResponse::text(json!({"families": [], "points": [{"title": "match ignores the strict flag", "family": "pointer", "landmarks": "the comparison", "description": "strict is not compared", "expected_signal": "crash", "severity": "medium", "score": 0.6}]}).to_string())
+        } else {
+            ChatResponse::text(json!({"families": [], "points": [], "roles": [], "rules": []}).to_string())
+        };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+#[tokio::test]
+async fn a_rejection_that_leans_on_a_field_must_account_for_its_writers() {
+    use ngnomes_discovery::{graph::Graph, verify::outside_fields};
+    let root = session_fixture();
+    for complies in [false, true] {
+        let store = Arc::new(MemoryStore::new());
+        let llm = Arc::new(DerivedFieldMock { complies, requests: Mutex::new(vec![]) });
+        let mut cfg = Config::default();
+        cfg.pipeline.max_parallel_agents = 1;
+        cfg.discovery.specialists = false;
+        cfg.discovery.history = false;
+        cfg.discovery.rules = false;
+        let c = ctx(&root, store.clone(), llm.clone(), cfg);
+
+        // By the facts: `strict` is not touched by sess_match and has two writers; `opts` is its own.
+        let graph = Graph::load(&c).unwrap();
+        let m = graph.find("sess_match").unwrap().id;
+        let outside = outside_fields(&graph, Some(m), "strict is derived from opts, which is compared");
+        assert_eq!(outside.iter().map(|o| (o.type_name.as_str(), o.field.as_str(), o.writers.clone())).collect::<Vec<_>>(), vec![("sess", "strict", vec!["sess_default".to_string(), "sess_set_opts".to_string()])]);
+        assert!(outside_fields(&graph, Some(m), "the two opts values are compared directly").is_empty());
+
+        DiscoveryLayer::new().run(&c).await.unwrap();
+        let cands = store.candidates(c.scan).unwrap();
+        let p = cands.iter().find(|p| p.function_name == "sess_match").unwrap();
+        let refused: Vec<String> = llm.requests.lock().unwrap().iter().flat_map(|r| r.messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.clone()).collect::<Vec<_>>()).filter(|t| t.contains("not yet accounted for")).collect();
+        assert!(refused.iter().any(|t| t.contains("`sess.strict` is written by sess_default, sess_set_opts")), "{refused:?}");
+        if complies {
+            assert_eq!(p.verdict(), Some(Verdict::Rejected), "every writer quoted from its own source: the rejection stands");
+        } else {
+            assert_eq!(p.verdict(), Some(Verdict::Plausible), "{:?}", p.verification);
+        }
+    }
+    fs::remove_dir_all(&root).ok();
+}
+
+/// Extracts rules from passages, checks a function against them, and
+/// confirms against a rule of the ledger.
+struct RuleMock {
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+#[async_trait]
+impl LlmProvider for RuleMock {
+    fn name(&self) -> &str {
+        "rules"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        self.requests.lock().unwrap().push(req.clone());
+        let system = req.messages.iter().find(|m| m.role == Role::System).map(|m| m.content.clone()).unwrap_or_default();
+        let user = req.messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.clone()).collect::<Vec<_>>().join("\n");
+        let mut resp = if system.contains("VERIFIER") {
+            ChatResponse::calls(vec![ToolCall { id: "c".into(), name: "submit_verdict".into(), arguments: json!({"verdict": "confirmed", "evidence": ["if (s->age > 0) return 1;"], "confidence": 0.9, "attacker_reachable": true, "api_misuse_only": false, "reasoning": "any positive age resumes",
+                "rule": [{"file": "https://specs.example.org/rfc9999", "quote": "A client MUST reject a ticket whose age exceeds the lifetime the server stated"}]}) }])
+        } else if system.contains("list what the passage REQUIRES") {
+            let rules = if user.starts_with("Passage of `https://specs.example.org/rfc9999`") {
+                json!([{"rule": "A ticket older than its lifetime is rejected.", "quote": "A client MUST reject a ticket whose age exceeds the lifetime the server stated", "subjects": ["ticket", "resume"]}])
+            } else {
+                json!([{"rule": "An expired ticket never resumes a session.", "quote": "A ticket MUST NOT be used to resume a session after it has expired", "subjects": ["ticket", "resume", "session"]},
+                       {"rule": "Invented.", "quote": "Tickets MUST be rotated every hour by the server.", "subjects": ["ticket"]}])
+            };
+            ChatResponse::text(json!({"rules": rules}).to_string())
+        } else if system.contains("against rules it is held to") {
+            // The id of the rule that came from the specification.
+            let id = user.split("--- rule ").filter(|part| part.contains("rfc9999")).filter_map(|part| part.split_whitespace().next()).next().unwrap_or("").to_string();
+            ChatResponse::text(json!({"points": [{"rule": id, "title": "a ticket past its lifetime still resumes", "family": "", "landmarks": "the age test", "description": "any positive age is accepted", "expected_signal": "asan", "severity": "medium", "score": 0.7}]}).to_string())
+        } else {
+            ChatResponse::text(json!({"families": [], "points": [], "roles": []}).to_string())
+        };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+#[tokio::test]
+async fn rules_are_collected_placed_checked_and_confirmed_against_the_ledger() {
+    use ngnomes_agent::fetch::Scripted;
+    let root = session_fixture();
+    let spec = "1. Introduction\n\nThis document describes tickets.\n\n5.1 Resumption\n\nA client MUST reject a ticket whose age exceeds the lifetime\n   the server stated; the session is then not resumed.\n";
+    let fetcher = Arc::new(Scripted::default().with("https://specs.example.org/rfc9999", "text/plain", spec));
+    let store = Arc::new(MemoryStore::new());
+    let llm = Arc::new(RuleMock { requests: Mutex::new(vec![]) });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.discovery.specialists = false;
+    cfg.discovery.history = false;
+    cfg.guidelines.fetch_external = true;
+    let c = ctx(&root, store.clone(), llm.clone(), cfg);
+
+    let report = DiscoveryLayer::with_fetcher(fetcher.clone()).run(&c).await.unwrap();
+    let s = &report.summary;
+    assert!(s.contains("rules: 1 of 1 document(s) read, 1 specification(s) fetched, 2 rule(s), 2 placed in 1 function(s), 0 about nothing the hunted code mentions, 1 rule check(s)"), "{s}");
+    assert_eq!(*fetcher.asked.lock().unwrap(), vec!["https://specs.example.org/rfc9999".to_string()], "only the address the tree's own document gives");
+
+    // The ledger: one rule from the tree, one from the specification, the invented quote dropped.
+    let rules = store.project_rules(c.scan).unwrap();
+    let mut by_source: Vec<(&str, bool)> = rules.iter().map(|r| (r.source.as_str(), r.external)).collect();
+    by_source.sort();
+    assert_eq!(by_source, vec![("docs/sessions.md", false), ("https://specs.example.org/rfc9999", true)]);
+
+    // The check ran on the function the rules are about, and only there.
+    let checks: Vec<String> = llm.requests.lock().unwrap().iter().filter(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains("against rules it is held to"))).map(|r| r.messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.clone()).collect::<Vec<_>>().join("\n")).collect();
+    assert_eq!(checks.len(), 1);
+    assert!(checks[0].contains("Function: ticket_resume") && checks[0].contains("passage: \"A ticket MUST NOT be used to resume a session after it has expired\""), "{}", checks[0]);
+
+    // The point carries its rule, is a logic point whatever the model wrote, and is confirmed against the ledger.
+    let cands = store.candidates(c.scan).unwrap();
+    let p = cands.iter().find(|p| p.sources.iter().any(|s| s.starts_with("rule:"))).expect("a rule point");
+    assert_eq!((p.function_name.as_str(), p.family, p.expected_signal), ("ticket_resume", CweFamily::Logic, ngnomes_core::domain::ExpectedSignal::Assertion));
+    assert!(p.description.contains("Rule (https://specs.example.org/rfc9999): \"A client MUST reject a ticket whose age exceeds the lifetime the server stated\""), "{}", p.description);
+    assert_eq!(p.verdict(), Some(Verdict::Confirmed), "{:?}", p.verification);
+    assert_eq!(p.verification.as_ref().unwrap().rule[0].file, "https://specs.example.org/rfc9999");
+
+    // Without leave to read outside the tree nothing is fetched, and the tree's own rule still stands.
+    let store2 = Arc::new(MemoryStore::new());
+    let fetcher2 = Arc::new(Scripted::default().with("https://specs.example.org/rfc9999", "text/plain", spec));
+    let mut offline = Config::default();
+    offline.pipeline.max_parallel_agents = 1;
+    offline.discovery.specialists = false;
+    offline.discovery.history = false;
+    offline.discovery.max_points_verified = 0;
+    let c2 = ctx(&root, store2.clone(), Arc::new(RuleMock { requests: Mutex::new(vec![]) }), offline);
+    let report = DiscoveryLayer::with_fetcher(fetcher2.clone()).run(&c2).await.unwrap();
+    assert!(report.summary.contains("rules: 1 of 1 document(s) read, 1 rule(s)"), "{}", report.summary);
+    assert!(fetcher2.asked.lock().unwrap().is_empty());
     fs::remove_dir_all(&root).ok();
 }

@@ -15,8 +15,43 @@ fn mentions_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
 }
 
-/// Families worth a specialist pass for this function.
-pub fn families(f: &FunctionRecord, unit: Option<&FunctionUnit>, source: &str) -> BTreeSet<CweFamily> {
+/// The vocabulary of a security decision, taken from the names of the
+/// CWE entries the logic family covers (certificate validation,
+/// authentication, authorization, protection mechanisms, session
+/// exposure, signature verification) and from nothing else: no word is
+/// here because some project names its functions with it. A project's
+/// own vocabulary reaches the specialist through Layer 2's statement of
+/// what a function is for, or through a logic point the generalist scored.
+const DECISION_WORDS: &[&str] = &["pin", "pinned", "pinning", "acl", "login", "sign", "signed", "deny", "denied", "x509"];
+/// The same, as prefixes (`verify`, `verification`; `auth`, `authz`).
+const DECISION_PREFIXES: &[&str] = &["verif", "auth", "cert", "trust", "secur", "cred", "passw", "permi", "privil", "polic", "signature", "allow"];
+/// What Layer 2 says a function is for, in the same vocabulary.
+const DECISION_PURPOSES: &[&str] = &["authenticat", "authoriz", "certificate", "verification", "signature", "trust", "policy", "permission", "bypass", "credential", "session", "secure", "pinn", "access control", "privilege", "downgrade"];
+
+fn name_words(name: &str) -> Vec<String> {
+    let mut spaced = String::new();
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if c.is_ascii_uppercase() && prev_lower {
+            spaced.push('_');
+        }
+        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        spaced.push(c.to_ascii_lowercase());
+    }
+    spaced.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
+}
+
+/// Whether the function takes, or feeds, a security decision: the gate of
+/// the logic specialist. Memory-safety cues say nothing here; what does is
+/// what the function is called and what Layer 2 says it is for.
+pub fn decides(f: &FunctionRecord, unit: Option<&FunctionUnit>) -> bool {
+    let named = name_words(&f.name).iter().any(|w| DECISION_WORDS.contains(&w.as_str()) || DECISION_PREFIXES.iter().any(|p| w.starts_with(p)));
+    named || unit.map(|u| mentions_any(&u.purpose.to_ascii_lowercase(), DECISION_PURPOSES)).unwrap_or(false)
+}
+
+/// Families worth a specialist pass for this function. `releases` says
+/// whether a callee releases memory in this project (its API roles).
+pub fn families(f: &FunctionRecord, unit: Option<&FunctionUnit>, source: &str, releases: &dyn Fn(&str) -> bool) -> BTreeSet<CweFamily> {
     let mut out = BTreeSet::new();
     let calls: BTreeSet<&str> = f.calls.iter().map(String::as_str).collect();
     let has_call = |names: &[&str]| names.iter().any(|n| calls.contains(n) || calls.iter().any(|c| c.ends_with(&format!("_{n}"))));
@@ -43,8 +78,10 @@ pub fn families(f: &FunctionRecord, unit: Option<&FunctionUnit>, source: &str) -
     if has_call(SPATIAL_CALLS) || unit.map(|u| !u.size_relations.is_empty()).unwrap_or(false) || mentions_any(&unit_text, &["overflow", "out of bounds", "out-of-bounds", "off-by-one", "off by one"]) {
         out.insert(CweFamily::Spatial);
     }
-    // Temporal: frees here, or a stated lifetime concern.
+    // Temporal: frees here (libc's names or the project's own release
+    // functions), or a stated lifetime concern.
     if has_call(TEMPORAL_CALLS)
+        || f.calls.iter().any(|c| releases(c))
         || f.touches.iter().any(|t| matches!(t.kind, TouchKind::Free))
         || mentions_any(&unit_text, &["dangling", "use-after", "use after", "double free", "uninitialis", "uninitializ", "freed"])
     {
@@ -84,6 +121,9 @@ pub fn families(f: &FunctionRecord, unit: Option<&FunctionUnit>, source: &str) -
     if mentions_any(source, &[" / ", " % ", "/=", "%="]) || mentions_any(&unit_text, &["divide", "division", "size calculation", "modulo"]) {
         out.insert(CweFamily::Arithmetic);
     }
+    if decides(f, unit) {
+        out.insert(CweFamily::Logic);
+    }
     out
 }
 
@@ -118,17 +158,21 @@ mod tests {
     #[test]
     fn families_follow_calls_touches_and_source() {
         let f = func(&["memcpy", "free", "strtol", "pthread_mutex_lock", "system"], vec![]);
-        let fams = families(&f, None, "int x = a / b;");
+        let fams = families(&f, None, "int x = a / b;", &|_| false);
         for want in [CweFamily::Spatial, CweFamily::Temporal, CweFamily::Integer, CweFamily::Concurrency, CweFamily::Input, CweFamily::Arithmetic] {
             assert!(fams.contains(&want), "{want:?} missing from {fams:?}");
         }
         assert!(!fams.contains(&CweFamily::Resource), "no leak signal: {fams:?}");
         assert!(!fams.contains(&CweFamily::Pointer), "no NULL signal: {fams:?}");
         let quiet = func(&["helper", "malloc", "foo_new"], vec![ObjectTouch { type_name: "foo".into(), field: None, kind: TouchKind::Alloc, line: 1 }]);
-        let fams = families(&quiet, None, "if (p == NULL) return; q = malloc(n); return helper(p->x) + buf[i];");
+        let fams = families(&quiet, None, "if (p == NULL) return; q = malloc(n); return helper(p->x) + buf[i];", &|_| false);
         assert!(fams.is_empty(), "indexing, allocating and NULL-check text are not signals on their own: {fams:?}");
         let freed = func(&["free"], vec![ObjectTouch { type_name: "foo".into(), field: None, kind: TouchKind::Free, line: 1 }]);
-        assert!(families(&freed, None, "free(p);").contains(&CweFamily::Temporal));
+        assert!(families(&freed, None, "free(p);", &|_| false).contains(&CweFamily::Temporal));
+        // The project's own release function is known by its role, not its name.
+        let own = func(&["cookie_drop"], vec![]);
+        assert!(!families(&own, None, "cookie_drop(c);", &|_| false).contains(&CweFamily::Temporal));
+        assert!(families(&own, None, "cookie_drop(c);", &|n| n == "cookie_drop").contains(&CweFamily::Temporal));
     }
 
     #[test]
@@ -154,7 +198,33 @@ mod tests {
             model: String::new(),
             created_at: 0,
         };
-        assert!(families(&f, Some(&unit(Trust::Untrusted)), "return ptr[0];").contains(&CweFamily::Input));
-        assert!(!families(&f, Some(&unit(Trust::Internal)), "return ptr[0];").contains(&CweFamily::Input));
+        assert!(families(&f, Some(&unit(Trust::Untrusted)), "return ptr[0];", &|_| false).contains(&CweFamily::Input));
+        assert!(!families(&f, Some(&unit(Trust::Internal)), "return ptr[0];", &|_| false).contains(&CweFamily::Input));
+    }
+
+    #[test]
+    fn a_security_decision_is_known_by_its_name_or_its_purpose() {
+        let named = |n: &str| {
+            let mut f = func(&[], vec![]);
+            f.name = n.into();
+            decides(&f, None)
+        };
+        for n in ["check_peer_cert", "tls_check_pinned_key", "xmlCheckAuthority", "verifyHost", "acl_allows", "do_login", "x509_store_setup", "credentialsMatch", "sig_verify"] {
+            assert!(named(n), "{n}");
+        }
+        // Ordinary names, and names that are a security decision only in
+        // some project's own vocabulary: the gate knows no project.
+        for n in ["pingpong_step", "inflate", "signal_handler", "dyn_addn", "parse_range", "tokenize", "parse_cookie_header", "match_config", "is_public_suffix", "hsts_parse", "conn_reuse", "redirect_follow"] {
+            assert!(!named(n), "{n}");
+        }
+        let mut f = func(&[], vec![]);
+        f.name = "conn_is_usable".into();
+        let unit = |purpose: &str| ngnomes_core::domain::FunctionUnit {
+            id: uuid::Uuid::new_v4(), function: f.id, name: f.name.clone(), file: PathBuf::from("a.c"), body_hash: String::new(), purpose: purpose.into(),
+            inputs: vec![], size_relations: vec![], null_assumptions: vec![], ownership: vec![], side_effects: vec![], error_paths: vec![], assumes_of_callees: vec![], risk_notes: vec![], context_functions: vec![], model: String::new(), created_at: 0,
+        };
+        assert!(decides(&f, Some(&unit("Decides whether a cached session may be resumed for this peer."))));
+        assert!(!decides(&f, Some(&unit("Appends bytes to a dynamic buffer."))));
+        assert!(families(&f, Some(&unit("Checks the peer certificate.")), "", &|_| false).contains(&CweFamily::Logic));
     }
 }

@@ -300,6 +300,7 @@ skip_prefixes = []              # not briefed, annotated or hunted; e.g. ["third
 skip_excluded = true            # leave out definitions the build's configuration removes (needs the clang pass)
 clang = true                    # run clang in the build image (if installed there) to complete the call graph
 clang_timeout_secs = 600
+roles = true                    # work out the project's own allocators and release functions (cheap tier, checked against the facts)
 
 [discovery]
 specialists = true              # CWE-family prompts where signals flag a family
@@ -309,6 +310,16 @@ max_points_verified = 60        # strong-tier verifications per scan
 verifier_max_steps = 16
 max_functions = 2000
 corpus_examples = 3
+logic = true                    # hunt security decisions that do not hold; confirmed only against a quoted rule
+history = true                  # learn patterns from the project's past fixes (git, in the build image) and hunt their variants
+history_max_fixes = 40          # fixing commits read, newest first
+history_max_sites = 12          # functions hunted per pattern
+field_flows = true              # show each function who writes the fields it reads
+rules = true                    # collect what the project's documents require and check the functions each rule governs
+rules_max_documents = 30        # documents read, the ones that say most about the scanned code first
+rules_max_chunks = 40           # passages sent to the model
+rules_max_checks = 120          # functions checked against their rules
+rule_urls = []                  # specifications to read beyond those the tree links to (needs guidelines.fetch_external)
 
 [reproduction]
 # model = "..."                 # one model for every call of this layer, whatever the tier
@@ -458,7 +469,7 @@ forget everything; delete `profiles/` to make the build layer re-learn.
 | `scans/<id>/*.jsonl` | facts, units, edges, candidates (by priority), clusters, reproducers, patches, reports |
 | `scans/<id>/events.jsonl` | one JSON line per model call, agent step, tool call, command, artifact and finding |
 | `scans/<id>/artifacts/` | content-addressed evidence: prompts, responses, tool results, command outputs, reproducer sources, logs, coverage, diffs, transcripts (gzip where large; secrets redacted) |
-| `reports/<scan>/INDEX.md` | the findings overview, including confirmed-but-unreproduced candidates as unverified |
+| `reports/<scan>/INDEX.md` | the findings overview, including confirmed-but-unreproduced candidates as unverified and candidates set aside as documented behaviour, each with the rule it would break |
 | `reports/<scan>/findings.sarif` | one result per report, for tooling |
 | `reports/<scan>/ngnomes-<scan8>-<n>-<function>/` | `REPORT.md`, `report.json`, `fix.patch`, `reproducer/`, `tests/`, `evidence/` |
 | `profiles/` | validated build profiles with their snapshot image tags |
@@ -521,13 +532,32 @@ do.
 ```sh
 NGNOMES_PROVIDER=claude-code scripts/bench.sh --cases zlib-cve-2022-37434   # one case
 NGNOMES_PROVIDER=claude-code scripts/bench.sh                               # every case in bench/cases.json
+NGNOMES_PROVIDER=claude-code scripts/bench.sh --baseline --cases curl-cve-2026-80255   # the same case without the logic specialist, history, roles and field flows
 NGNOMES_PROVIDER=claude-code scripts/trials.sh                              # Layer 1 on cJSON, zlib, libpng, curl
 ```
 
+```sh
+scripts/selfbench.sh ~/src/someproject -n 12                                # cases from that project's own recent fixes
+NGNOMES_PROVIDER=claude-code scripts/bench.sh --file bench/self-someproject.json --max-verified 30
+```
+
+The second pair makes a bench out of any checkout: `selfbench.sh`
+picks recent small fixing commits the way the fix-history pass does
+and writes one case per commit, with no model involved. The cases are
+unreviewed; the result is worth reading across a dozen of them, not
+one at a time. The plain figure counts any surviving point in a fixed
+function, the "naming what the fix changed" figure only those that
+mention an identifier the fix touched.
+
 The bench runs each known CVE on its vulnerable and its fixed commit,
 targeted at the defect's file with the build skipped, and reports
-detection, false positives on the fixed tree, rank and tokens. Neither
-script is part of `cargo test`: both are slow and use a model.
+detection, false positives on the fixed tree, rank and tokens. A
+detection is a surviving point in the case's function with its family
+that also matches the case's `match` pattern, when it has one; the
+`seen` column of the result says under which family and verdict the
+same defect turned up otherwise. The bench skips the build, so the fix
+history, which reads git in the build image, does not take part in it.
+Neither script is part of `cargo test`: both are slow and use a model.
 
 Debugging helpers:
 

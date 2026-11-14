@@ -9,6 +9,7 @@
 //! cache/function-units/<body_hash>.json # function annotations, cross-scan
 //! scans/<scan_id>/run.json
 //! scans/<scan_id>/inventory.json
+//! scans/<scan_id>/{api_roles,fix_patterns,project_rules}.json
 //! scans/<scan_id>/{units,edges,candidates,clusters,reproducers,patches,reports,artifacts,events}.jsonl
 //! scans/<scan_id>/artifacts/<sha256>      # content-addressed evidence bytes
 //! ```
@@ -22,8 +23,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use ngnomes_core::domain::{
-    now, AnalysisUnit, Artifact, BuildProfile, CallEdge, DefectCluster, DisclosureReport, FunctionRecord,
-    FunctionUnit, Patch, ProjectKey, ProjectSemantics, ProjectGuidelines, RelationshipEdge, Reproducer, ScanId, ScanRun, TestConventions,
+    now, AnalysisUnit, ApiRole, Artifact, BuildProfile, CallEdge, DefectCluster, DisclosureReport, FixPattern, FunctionRecord,
+    FunctionUnit, Patch, ProjectKey, ProjectRule, ProjectSemantics, ProjectGuidelines, RelationshipEdge, Reproducer, ScanId, ScanRun, TestConventions,
     SharedObject, SourceInventory, Subsystem, TypeRecord, VulnerabilityCandidate,
 };
 use ngnomes_core::error::{Error, Result};
@@ -180,7 +181,7 @@ impl Store for FileStore {
     fn clear_context(&self, scan: ScanId) -> Result<()> {
         let _g = self.write_lock.lock().unwrap();
         let dir = self.scan_dir(scan);
-        for file in ["functions.jsonl", "types.jsonl", "call_edges.jsonl", "objects.jsonl", "subsystems.jsonl", "units.jsonl", "function_units.jsonl", "edges.jsonl"] {
+        for file in ["functions.jsonl", "types.jsonl", "call_edges.jsonl", "objects.jsonl", "subsystems.jsonl", "units.jsonl", "function_units.jsonl", "edges.jsonl", "api_roles.json"] {
             match fs::remove_file(dir.join(file)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -243,6 +244,24 @@ impl Store for FileStore {
     }
     fn cache_function_unit(&self, unit: &FunctionUnit) -> Result<()> {
         self.write_json(&self.cache_path("function-units", &unit.body_hash), unit)
+    }
+    fn put_api_roles(&self, scan: ScanId, roles: Vec<ApiRole>) -> Result<()> {
+        self.write_json(&self.scan_dir(scan).join("api_roles.json"), &roles)
+    }
+    fn api_roles(&self, scan: ScanId) -> Result<Vec<ApiRole>> {
+        Ok(self.read_json(&self.scan_dir(scan).join("api_roles.json"))?.unwrap_or_default())
+    }
+    fn put_project_rules(&self, scan: ScanId, rules: Vec<ProjectRule>) -> Result<()> {
+        self.write_json(&self.scan_dir(scan).join("project_rules.json"), &rules)
+    }
+    fn project_rules(&self, scan: ScanId) -> Result<Vec<ProjectRule>> {
+        Ok(self.read_json(&self.scan_dir(scan).join("project_rules.json"))?.unwrap_or_default())
+    }
+    fn put_fix_patterns(&self, scan: ScanId, patterns: Vec<FixPattern>) -> Result<()> {
+        self.write_json(&self.scan_dir(scan).join("fix_patterns.json"), &patterns)
+    }
+    fn fix_patterns(&self, scan: ScanId) -> Result<Vec<FixPattern>> {
+        Ok(self.read_json(&self.scan_dir(scan).join("fix_patterns.json"))?.unwrap_or_default())
     }
     fn put_edge(&self, scan: ScanId, edge: RelationshipEdge) -> Result<()> {
         self.append_line(scan, "edges.jsonl", &edge)

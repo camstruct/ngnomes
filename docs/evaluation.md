@@ -93,6 +93,153 @@ no sanitizer reports, and the prompts were written around
 sanitizer-visible outcomes. The pointer-family guidance now describes
 pointer formation; the case stays in the bench to measure the change.
 
+### Logic defects: curl's 2026 advisories against the stored scan
+
+Six curl advisories were fixed in 8.22.0: one use-after-free and five
+decisions that did not hold. The full-tree curl scan ran on master after
+8.23.0, where all six are fixed, so it measures the fixed side only. It
+ran with the eight memory, integer, concurrency, resource and injection
+families.
+
+| Advisory | Function fixed | In the scanned build | Points in the function | Verified |
+|---|---|---|---|---|
+| CVE-2026-80229 provider use-after-free | `Curl_ossl_ctx_init` | yes | 8 | none |
+| CVE-2026-80230 pin not enforced without a certificate | `Curl_ossl_check_peer_cert` | yes | 6 | none |
+| CVE-2026-80231 reuse across native-CA settings | `match_ssl_primary_config` | yes | 5 | none |
+| CVE-2026-80255 `Secure` lost to a tab | `parse_cookie_header` | yes | 11 | none |
+| CVE-2026-82208 cached store over a callback's (wolfSSL) | `Curl_wssl_setup_x509_store` | no: the OpenSSL build excludes it | not hunted | |
+| CVE-2026-82209 cookie scoped to a public suffix | `is_public_suffix`, `Curl_cookie_add` | yes | 28 | none |
+
+No point in these functions was verified, so the fixed side shows no
+false positive. What the points were about is the finding: 53 of the 58
+are memory, integer, concurrency or resource concerns. Five are of the
+advisories' kind ("possibly incomplete field coverage in reuse match"
+in `match_ssl_primary_config`, "verification skipped when no peer
+cert" in `Curl_ossl_check_peer_cert`, a public-suffix decision that
+diverges from the stored domain in `is_public_suffix`). All five were
+filed under the input family, for want of a closer one, at scores of
+0.03 to 0.2, and none reached the verifier. The
+six advisories are bench cases now.
+
+### Logic defects: three of the advisories on the bench
+
+Three cases (reuse across native-CA settings, `Secure` lost to a tab,
+a cookie scoped to a public suffix), each on its vulnerable and its
+fixed commit, 30 verifications per scan, few-shot examples off, with
+the logic specialist, API roles and field flows on and, on the
+vulnerable side, off. The gate and prompts were the class-vocabulary
+ones; the eight older family prompts were still the earlier wording.
+The two cookie cases share their trees. The fix history takes no part
+in a bench run.
+
+| Case | Features off | Features on | Fixed tree, features on |
+|---|---|---|---|
+| reuse across native-CA settings | missed | missed | no false positive |
+| `Secure` lost to a tab | missed | missed | no false positive |
+| cookie scoped to a public suffix | missed | missed | no false positive |
+
+Detection 0 of 3 either way; false positives 0 of 3. Tokens: 22.8 M for
+the four scans with the features on, 10.8 M for the two without; on the
+same tree the features cost 2% more on the small file (4.71 M against
+4.61 M) and 10% more on the cookie file (6.76 M against 6.15 M).
+
+The three misses are two different failures.
+
+- **Reuse across native-CA settings: lost at verification.** The
+  generalist raised "connection reuse ignores fields" in
+  `match_ssl_primary_config` at 0.15; the logic specialist did not run
+  there (the gate does not select a function named for matching a
+  configuration, and the point scored under 0.3). The verifier
+  listed the compared fields, considered the native-CA flag by name,
+  and rejected: the flag is derived from an options bitmask that is
+  compared. It is also set by a build-time default, so equal bitmasks
+  do not make it equal. A rejection must quote code; this one did, and
+  the argument built on the quotes was wrong.
+- **The two cookie defects: never generated.** The logic specialist ran
+  on 10 of the file's 39 functions, both cookie functions among them,
+  and raised logic points there about other things (a leading-dot
+  domain rule, a prefix check, overlay protection). No point from any
+  pass mentions the tab in the delimiter set or the public-suffix test
+  against the stored domain. Both are departures from the cookie
+  specification that the code does not look wrong for: a hunter that
+  starts from the function has nothing to measure them against.
+
+What the features did change on the cookie file: the same weakness in
+`replace_existing` (a secure-cookie overlay check that compares a path
+prefix without a path boundary) was filed under arithmetic at 0.25 and
+left unverified without them, and with them was a logic point
+confirmed against a comment in the file that states the intended
+boundary. It is a static verdict, not reproduced, and not one of the
+bench cases.
+
+Three things were built from these misses and have not been measured
+yet: the rule ledger (for the two that were never raised), the
+writers a rejection must account for (for the one that was rejected),
+and a bench generated from a project's own fixes, so that the next
+measurement is not taken on the three cases the changes were designed
+after. The hand-picked cases no longer carry operator hints; every
+result above this line was taken with them. On libxml2 and libexpat
+the generator lists 729 and 322 fixing commits and writes eight cases
+each in seconds, spread over the kinds of defect (security, memory,
+concurrency, leak, unlabelled fix); half of them get a pattern of
+identifiers the fix changed.
+
+### API roles, fix history and the logic specialist on curl
+
+Run on a copy of the curl scan's records (3,332 hunted functions), with
+the build image given git for the purpose: the image predates git being
+installed into build images, and the pass reports that and stops
+otherwise.
+
+**API roles.** 179 names without a definition in the facts got a role
+from the name (118 release, 61 allocate: `curlx_free`, `Curl_safefree`,
+`X509_free`, `BIO_new` …). 324 functions of the tree were candidates;
+the model gave 266 of them a role in 41 calls and 158 k tokens: 87
+allocate, 78 release the object, 101 release what it owns. None was
+refused by the facts. The distinction the model was asked for shows:
+`curl_easy_cleanup(curl)` and `Curl_hsts_cleanup(hp)` release the
+object, `Curl_dynhds_free(dynhds)` and `curl_easy_reset(curl)` only
+what it owns. Functions flagged for the temporal family by a call rose
+from 514 (libc names and the `_free` suffix) to 763.
+
+**Fix history.** Of 40,391 commits, 366 were listed (181 name a defect
+class), 40 passed the size and scope filter and were read (40 calls,
+102 k tokens), 27 became patterns: 18 resource (memory leaks on error
+paths dominate recent curl fixes that name a class), 4 logic, 3
+integer, 2 pointer. Commits are now read in turn from each
+kind of defect, which on this history makes the first 60 read ten of
+each kind instead of mostly leaks; that ordering has not been run
+through the model yet. They selected 102 functions for a variant hunt.
+One commit that is no defect fix got through (a stack-size change for
+one platform); its only anchor selects nothing.
+
+**Logic specialist.** A resumed discovery re-hunted the functions whose
+points an earlier dedup had merged away (see the Layer 3 lessons); it
+was stopped after 43 functions, all protocol handlers. The generalist
+ticked the logic family for 37 of them and the specialist ran on each,
+though the name-and-purpose gate selects none of the 43: the tick no
+longer selects the specialist. (That run's gate and specialist prompt
+still carried words and patterns taken from the curl advisories; both
+have since been rewritten from the class vocabulary alone, and the
+numbers below are from before that.) Of the 120 logic points, the nine scored
+0.4 or higher were kept and eight verified (575 k tokens):
+
+| Verdict | Point | Rule quoted from the tree |
+|---|---|---|
+| confirmed | `smtp_do`: with a custom request, recipient data goes to the command line without the CR/LF check the VRFY branch applies | the comment and error text of `smtp_parse_address` in `lib/smtp.c` |
+| confirmed | `mqtt_doing`: a well-formed zero-length PINGRESP in the CONNACK state skips CONNACK verification | a comment in `lib/mqtt.c` and the description of `tests/data/test2206` |
+| confirmed | `mqtt_doing`: the CONNACK state never checks the packet type | the sibling path's type check in `lib/mqtt.c`; MQTT 3.1.1 named as the outside rule |
+| plausible | `oldap_do`: the TLS I/O layer is installed again on every request of a reused connection | a comment; whether the library deduplicates is outside the tree |
+| plausible | `tftp_multi_statemach`: a socket error event is stored and never dispatched | a `bail out` comment |
+| rejected | `oldap_connecting`: STARTTLS failure with `CURLUSESSL_TRY` falls back to plaintext | the option's documentation says this level is insecure: documented behaviour |
+| rejected | `oldap_connecting`: protocol-version fallback skips the TLS requirement | the guard quoted |
+| rejected | `ssh_connect`: a known-hosts read failure weakens verification | verification fails closed on the empty collection |
+
+No confirmation was attempted without a rule. The three confirmed
+points are static verdicts on current curl master, not reproduced; they
+live in the copy and are not part of the scan's advisories. The
+verifier did not use the field-flow tool on these eight points.
+
 ## Layer 4 · Reproduction on cJSON
 
 Three root-cause clusters from the cJSON scan, run on the existing
@@ -238,6 +385,19 @@ tiers, including the two highest-priority findings (an unchecked NULL
 from `lookup` in `getAttributeId` and the `doProlog` scaffold index);
 `reportDefault` was refused on the main tier and reproduced on the
 strong one. These clusters keep the verifier's evidence in the index.
+
+**What the maintainer said.** Of the first four advisories reviewed
+upstream, two were declined as documented behaviour (a subparser used
+or freed after its parent parser, which the reference manual forbids:
+"Parent parsers must outlive subparsers") and two were accepted as
+valid defects without an attack vector, fixed independently on
+master (the dangling event pointers of `XML_Parse`'s direct path and the
+`reportDefault` handler call). The two declined advisories were rated
+HIGH. Their verifier had found no free-ordering rule in `expat.h`, the
+only documentation inside the scanned subtree, and one of the two points
+had no verdict at all. Discovery now reads the documentation of the
+whole tree and sets documented behaviour aside before reproduction (see
+the discovery section of the architecture).
 
 **Where the regression tests went.** Eleven of the fourteen patch
 records added their test to one of expat's own `*_tests.c` files and ran

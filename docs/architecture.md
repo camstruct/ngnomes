@@ -318,6 +318,12 @@ flowchart TD
   inside the sandbox, so the layer installs `git` the same way; without
   it the history tool says the image lacks git, not that the tree has no
   history.
+  A profile validated before this was so is not rebuilt for it: the
+  history passes of Layers 3 and 5 start one container from its
+  snapshot with the network on, run the same fixed install command and
+  commit the container under the image's own name. No agent runs there
+  and nothing of the project is executed. It is skipped when the
+  configuration turns the network or snapshots off.
 - **The test command is run before it is accepted.** After a full build
   validates, `validate_build` runs the proposed test command once on the
   unpatched tree. A runner that reports an empty suite, whatever it
@@ -350,6 +356,7 @@ flowchart LR
     F --> SUB[subsystems<br/>strong tier, once]
     F & BR --> FU[function units<br/>main tier, reachable first]
     F --> OBJ[shared objects<br/>+ strong-tier lifespan narratives]
+    F --> RO[API roles<br/>cheap tier proposes, facts decide]
     F & FU --> ED[edges<br/>structural from facts, semantic from units]
 ```
 
@@ -361,7 +368,11 @@ flowchart LR
    write, allocation, free and lock per struct type. A macro-tolerant
    fallback scanner recovers what the grammar gives up on: K&R
    definitions, decorated prototypes, files where error recovery swallowed
-   everything after a bad macro. When the build image has `clang`, each
+   everything after a bad macro. What a project hides behind words of
+   its own is read from the project, not guessed: a word is `static`
+   when the tree has a `#define` that says so, and a macro that wraps a
+   parameter list for pre-ANSI compilers is known by its shape (a
+   macro-style word before a doubled parenthesis), whatever it is called. When the build image has `clang`, each
    compiled file is also parsed with `clang -fsyntax-only -ast-dump=json`
    using the compile database's own flags, and the definitions and calls
    hidden behind macros and conditional compilation are merged in. A
@@ -403,10 +414,31 @@ flowchart LR
    most-touched objects: ownership, invariants, off-path mutators,
    race-prone field sets. This is what lets Layer 3 ask "who else mutates
    this?" for state and race bugs.
-6. **Edges.** Structural edges (call, mutates, allocates, frees, reads)
+6. **API roles.** Which functions allocate and which release memory in
+   this project and in the libraries it calls: `curlx_free`, `xmlFree`
+   and `X509_free` are a project's `free`, and no fixed list of names
+   knows them. A name the facts hold no definition for (a library
+   function or a macro) gets its role from the name alone. A function of
+   the tree is a candidate when it is named as a release and its calls
+   reach one, or returns a pointer and its calls reach an allocation;
+   the cheap tier classifies candidates a few per call as *allocator*
+   (returns an owned object, may return NULL), *deallocator* (releases
+   the object a parameter points to) or *clears* (releases what a
+   parameter owns; the parameter stays valid). A claim is kept only
+   where the facts agree: the parameter exists and is a pointer, the
+   return type is a pointer, the calls reach an allocator or
+   deallocator. Refused claims are counted. Cached by body hash;
+   `context.roles = false` turns the pass off. A scan whose context
+   layer ran before roles existed gets them at the start of Layer 3.
+7. **Edges.** Structural edges (call, mutates, allocates, frees, reads)
    from facts; semantic edges (assumes) from each unit's stated
-   assumptions about its callees. Every edge records whether it came from
-   code or model.
+   assumptions about its callees. A *field flow* edge runs from each
+   function that writes a struct field to the functions that read it,
+   the producer and the consumers of a length, a cursor or a flag; a
+   field more than six functions write is ambient state and gets none.
+   Only direct accesses through a typed variable (`p->len`) are in the
+   facts, so a write through an alias or a nested member is not seen.
+   Every edge records whether it came from code or model.
 
 Without a model the layer still delivers the facts and says so.
 
@@ -415,9 +447,11 @@ Without a model the layer still delivers the facts and says so.
 ```mermaid
 flowchart TD
     S[schedule<br/>core pool first: subsystem entry and core functions,<br/>touchers of top objects, high-risk subsystems] --> G[generalist<br/>cheap tier, high recall, whole CWE checklist]
-    S --> SIG[static signals<br/>memcpy · free · strtol · locks · division …]
-    G & SIG --> SP[specialists<br/>main tier, one few-shot prompt per flagged CWE family]
-    G & SP --> D[dedup<br/>function + family + overlapping landmarks,<br/>caller → callee]
+    S --> SIG[static signals<br/>memcpy · release roles · strtol · locks · division ·<br/>functions that take a security decision]
+    G & SIG --> SP[specialists<br/>main tier, one prompt per flagged CWE family,<br/>written as causes of the class]
+    H[fix history<br/>git log in a network-less container<br/>→ patterns, anchors checked against the facts] --> VH[variant hunt<br/>main tier, functions that use what a fix touched]
+    S --> VH
+    G & SP & VH --> D[dedup<br/>function + family + overlapping landmarks,<br/>caller → callee]
     D --> V[adversarial verifier<br/>strong tier, read-only tools]
     V --> C[confirmed]
     V --> P[plausible]
@@ -430,28 +464,162 @@ flowchart TD
   *suspicious points*: control-flow landmarks (never line numbers), the
   CWE family, the triage signal expected (ASan, UBSan, TSan, assertion,
   hang), a score, and the trigger scaffold and conditions as hypotheses.
+- Every hunter is told two things about the function beyond its code:
+  the **memory roles** of the functions it calls (Layer 2's API roles,
+  so a call to the project's own release function reads as a release),
+  and, for the fields it reads, **which other functions write them**
+  (the field flows; sizing fields first, at most eight).
 - **Specialists** run only for families flagged by static signals or the
-  generalist, so the eight family prompts are not paid for every function.
+  generalist, so the nine family prompts are not paid for every function.
+  Each prompt states how defects of its family come about and where
+  they hide, as causes, and says that the list is not a checklist; none
+  describes a particular past bug. Points confirmed earlier in the same
+  project are shown as calibration of detail and score, labelled as
+  such, and never cross from one project to another, even in a data
+  directory several projects share.
+  The temporal family is flagged by a call to any function with a
+  release role, not only by libc's names.
   The input family is also flagged wherever Layer 2 marked a parameter
   untrusted, since a parser validates bytes without calling the functions
   the static cues look for. The concurrency family runs only in trees that
   use threads or locks, or for functions whose annotation mentions
   re-entrancy; elsewhere its points keep half their score.
-- The **verifier** has file reads, grep, callers, callees, path to entry,
-  function source, Layer 2 units and object lifespans. It must trace a
-  path from an entry point and check every guard. It may correct a
-  description. It may reject only by quoting the code that prevents the
-  defect; an unquoted rejection is refused by the tool. Plausible points
-  are kept with lower priority. Which points it sees is bounded by
+- The **logic** family covers security decisions that do not hold while
+  no memory is corrupted: a check one path skips, a reuse or cache key
+  that leaves out what the decision depends on, an attribute parsed two
+  ways, a stated rule not enforced. Its gate is not a memory cue but
+  what the function is: its name or what Layer 2 says it is for, read
+  against the vocabulary of the CWE entries the family covers (verify,
+  authenticate, authorize, certificate, credential, signature, trust,
+  policy, permission, privilege, session, pin). No word is in that list
+  because a project names its functions with it; a project's own
+  vocabulary reaches the specialist through Layer 2's statement of
+  purpose or through the generalist. The
+  generalist ticking the family does not select the specialist, since
+  it ticks it for any functional oddity; a logic point the generalist
+  itself scored 0.3 or higher does. A logic
+  point always expects an assertion, and its description names the rule.
+  `discovery.logic = false` removes the class from every prompt.
+- **Fix history** turns the project's own past fixes into things to look
+  for. Git runs in a container started from the build snapshot with no
+  network, never on the host. Commits are listed by the kind of defect
+  their message names (security, memory, concurrency, found by a
+  sanitizer or fuzzer, leak, and the unlabelled fix), within the last
+  5,000 commits, and read in turn from each kind, newest first, up to
+  `discovery.history_max_fixes`, so the kind a project fixes most often
+  cannot take every slot. A commit that changes more than 120 lines or
+  touches nothing in scope is skipped. An image built before git went
+  into build images gets it installed once, by code (below). The main tier reads each
+  commit and either says it is no defect fix or generalises it: what was
+  wrong, what the fix did, and the identifiers (functions, macros,
+  fields) whose other uses could repeat the mistake. Code keeps only
+  identifiers the facts know and drops a pattern left with nothing to
+  hang on. For each pattern the functions the commit fixed are hunted
+  first (was the fix complete?), then the functions that call or touch
+  an anchor, nearest the fix first, up to `discovery.history_max_sites`;
+  an anchor more than forty hunted functions use is a generic helper and
+  selects nothing. Each selected function gets one **variant hunt**
+  with the patterns and their diffs; what it reports is a suspicious
+  point like any other, marked `history:<commit>`. A commit is read
+  once (cached by hash). Without a build image, in a shallow clone or
+  with `discovery.history = false` the pass says so and is skipped.
+- The **verifier** has file reads, grep over the whole tree (a targeted
+  scan's inventory leaves out the documentation), callers, callees, path
+  to entry, function source, Layer 2 units, object lifespans and the
+  writers and readers of a struct field; the callee list carries each
+  callee's memory role. It must
+  trace a path from an entry point and check every guard. It may correct
+  a description. It may reject only by quoting the code that prevents the
+  defect; an unquoted rejection is refused by the tool. A rejection
+  whose text names a struct field the suspicious function never touches
+  ("that flag is always derived from the options, which are compared")
+  is an argument about other code: the tool finds the functions that
+  write the field in the facts and refuses the rejection until each
+  one's write is quoted from that function's own source. Fields with
+  many writers are ambient state and are not asked about. Plausible points
+  are kept with lower priority. A run that ends without a verdict is
+  repeated once.
+- The verifier separates **who decides the trigger**. Input data alone
+  makes a point attacker-reachable. A trigger the calling application
+  decides (its call order, the lifetime of what it owns, what its
+  callbacks do, a build option) sends the verifier to the project's
+  documentation: it quotes what the documentation says about the call
+  sequence, each passage with its file, and `submit_verdict` refuses a
+  passage that is not in that file. A submission for an
+  application-decided trigger with no passage is answered once with a
+  reminder to search. A point whose trigger breaks a quoted rule
+  (`api_misuse_only` with a passage) is **documented behaviour**: it is
+  not reproduced, not patched and not reported, and `INDEX.md` lists it
+  with the rule. Which points it sees is bounded by
   `discovery.max_points_verified`: candidates above the score threshold
   are ranked by the structural priority (score, subsystem risk, proximity
   to an entry point), a few per function first so one noisy function
   cannot fill the cap, then the rest.
-- Layer 3 is **static**. Its trigger conditions are hypotheses that
-  Layer 4 tests in the sandbox.
+- The **rule ledger** hunts from the other end. Every other hunter
+  starts from a function and asks what could go wrong in it; that does
+  not find code that looks right and does what its project, or the
+  specification the project implements, says it must not. Code chooses
+  the documents: the tree's documentation, ranked by how much
+  requirement language (must, never, only, reject …) each holds about
+  the words the hunted functions are named with, and, when
+  `guidelines.fetch_external` allows pages outside the tree, the
+  specifications those documents and the hunted sources link to (an
+  address with a numbered `rfc` in it, or `discovery.rule_urls`),
+  fetched by the same allow-listed fetcher as guideline pages and kept
+  as artifacts. The main tier reads the most relevant passages and
+  lists what each requires, every rule with the verbatim passage that
+  states it and the terms it is about; a rule whose quote is not in
+  its passage is dropped. Code then places each rule: in the hunted
+  functions named for what it is about, or, where none is so named, in
+  those whose text mentions the most of it, a few functions per rule
+  and a few rules per function, up to `discovery.rules_max_checks`. A
+  rule about nothing the code mentions is counted and placed nowhere.
+  Each such function gets one **rule check**: the model compares the
+  passage, literally, with what the code accepts, and reports a point
+  only with the lines that depart from it. The point is marked
+  `rule:<id>`, carries the passage in its description, is a logic
+  point, and goes to the verifier like any other. Nothing in the pass
+  knows a project or a protocol; `discovery.rules = false` turns it off.
+- A **logic point is confirmed against a rule**, since no sanitizer will
+  speak for it. The verifier quotes where the project states what should
+  happen (the option's documentation, a header or source comment, a
+  test, or the code that enforces the same rule on a sibling path), each
+  passage with its file, and `submit_verdict` checks the passage against
+  the file as it does for contract quotes. Without one the point cannot
+  be `confirmed`, by the tool and again by code when the verdict is
+  recorded: a rule found only in an outside specification is named and
+  the point stays `plausible`, unless the passage is in the scan's rule
+  ledger, where code checked it against the fetched document; a
+  hardening the project never promised is rejected. The rule travels with the candidate into reproduction and
+  into the advisory, which prints it under the description as the
+  project wrote it.
+- Layer 3 is **static**: it never runs the target. Its trigger
+  conditions are hypotheses that Layer 4 tests in the sandbox. The one
+  command it issues is `git`, read-only, for the fix history.
+- **Dedup and resume.** A point that carries a verdict is never merged
+  away or rewritten: two verified points stay two, and a verified point
+  absorbs an unverified duplicate, so the layer can run again over its
+  own stored points without losing a verdict. A function whose points
+  all merged into another's is marked as hunted. A scan whose audit
+  record shows a discovery run that succeeded with nothing skipped has
+  hunted its whole plan; functions it left without points or marks are
+  marked rather than hunted again.
 - A **specificity bench** (`scripts/bench.sh`, `bench/cases.json`) runs
   known CVEs on the vulnerable and the fixed commit and reports detection,
-  false positives on fixed code, rank and tokens.
+  false positives on fixed code, rank and tokens. A case may name
+  alternative functions and families and a pattern the point must
+  match; `--baseline` runs with the logic specialist, fix history, API
+  roles and field flows off, to measure what they add. No case carries
+  an operator hint.
+- A **self-made bench** (`scripts/selfbench.sh REPO`) writes cases
+  nobody picked: recent small fixing commits of any checkout, chosen by
+  the fix-history pass's own rules (the script reads them from the
+  code), one of each kind of defect in turn. The commit before a fix
+  is a tree with a known defect in a known function. Such a case
+  expects no family; beside plain detection the bench reports how many
+  detections name an identifier the fix changed. The cases are
+  unreviewed, so the figures mean something across many cases and
+  nothing for one.
 
 ### Layer 4 · Minimal reproduction
 
@@ -459,7 +627,7 @@ One agent per root cause, in a disposable container, judged by code.
 
 ```mermaid
 flowchart TD
-    IN[candidates<br/>confirmed first, then plausible] --> CL[root-cause clustering<br/>cheap tier proposes · static graph confirms]
+    IN[candidates<br/>confirmed first, then plausible<br/>documented behaviour left out] --> CL[root-cause clustering<br/>cheap tier proposes · static graph confirms]
     CL --> SAN{sanitizer + coverage image<br/>for this project?}
     SAN -- no --> SB["build ASan+UBSan (or TSan) with --coverage<br/>from the snapshot · evidence: sanitizer symbols + .gcno"]
     SB --> SIMG[(sanitized image)]
@@ -517,8 +685,12 @@ flowchart TD
   otherwise it is rebuilt. Frames inside
   the reproducer's own files never count as the predicted place; a
   driver-raised assertion counts only for logic-class candidates and only
-  when coverage shows the candidate's function executed. A match must
-  repeat once or is marked flaky.
+  when coverage shows the candidate's function executed. A candidate of
+  the logic family matches on nothing else: its task carries the rule
+  the verifier quoted, the driver reaches the state through the public
+  API and asserts that rule on what the target observably did, and a
+  sanitizer error met on the way is a different defect, promoted like
+  any unexpected signal. A match must repeat once or is marked flaky.
 - **Reachability feedback.** Coverage is collected on every run, with a
   shim that flushes counters on sanitizer death. A library writes one
   counter file per object, so the candidate file's own are converted
@@ -719,7 +891,8 @@ by AISLE's published advisories (the report itself never names them):
 header with identifier, discoverer, status and CWE tags;
 **Description**; **Severity** (triage severity computed from the
 observed signal's kind, raised a step when the verifier found the path
-attacker-reachable, lowered a step for API misuse only, for a signal
+attacker-reachable, lowered a step for API misuse only (informational
+when the misuse breaks a rule quoted from the documentation), for a signal
 that did not repeat, and for a reproducer that injects allocation
 failures, which code detects from its sources and commands; CVSS not
 assessed); **Timeline**; **Affected Products**; **Proof of Concept**
@@ -893,7 +1066,8 @@ Layer 3's prompting is organised around these CWE families:
 | Concurrency | data races and races on shared object state (CWE-362), TOCTOU (CWE-367), deadlock (CWE-833) |
 | Input, format and injection | format string (CWE-134), command injection (CWE-78), path traversal (CWE-22) |
 | Resource handling | leaks (CWE-401/772), unchecked return values (CWE-252), improper error handling |
-| Arithmetic and logic | divide by zero (CWE-369), incorrect buffer-size calculation (CWE-131) |
+| Arithmetic | divide by zero (CWE-369), incorrect buffer-size calculation (CWE-131) |
+| Logic | a certificate, key or credential check a path skips (CWE-295/287), a policy enforced on one path and not another (CWE-863/693), state reused across a boundary its reuse key ignores (CWE-488), an attribute parsed two ways (CWE-436), a stated rule not enforced (CWE-573) |
 
 Each candidate is a structured record: location, CWE family, landmarks,
 expected signal, trigger scaffold, trigger conditions, verdict with quoted
@@ -941,12 +1115,12 @@ Everything a scan records lives under `<project>/.ngnomes/` (or
 .ngnomes/
 ├── config.toml               project configuration (keys never stored)
 ├── profiles/                 validated build profiles by project key
-├── cache/                    briefings, function units, semantics, guidelines, corpus (by content hash)
+├── cache/                    briefings, function units, roles, fix history, rules, semantics, guidelines, corpus (by content hash)
 ├── publish/<scan>/           `ngnomes publish`: repo/ (private clone), PLAN.md, drafts per advisory
 ├── scans/<id>/
 │   ├── run.json              the audit record
-│   ├── inventory, facts, units, edges, candidates, clusters,
-│   │   reproducers, patches, reports   (.json / .jsonl)
+│   ├── inventory, facts, units, edges, api_roles, fix_patterns, project_rules,
+│   │   candidates, clusters, reproducers, patches, reports   (.json / .jsonl)
 │   ├── events.jsonl          the event stream
 │   ├── guidance.txt          operator notes for scripted runs
 │   └── artifacts/            content-addressed evidence (indexed by artifacts.jsonl)
@@ -984,9 +1158,17 @@ one operator; the `Store` trait is the seam). CodeQL and Semgrep adapters
   and bounded enumeration. Defects that need precise timing or
   multi-process state are the hardest class.
 - Defects with no sanitizer-visible outcome (out-of-bounds pointer
-  formation without a dereference, pure logic errors) are reproducible
+  formation without a dereference, logic errors) are reproducible
   only through driver assertions, which the judge accepts only for
-  logic-class candidates with coverage.
+  logic-class candidates with coverage. The assertion is written by the
+  agent; that it states the quoted rule is checked by the patch that
+  must turn it green and by the person who reads the advisory, not by
+  code. A logic defect that needs a network peer to show (a handshake,
+  a redirect) is not reproduced: reproduction containers have no
+  network.
+- The fix history needs a build image; the bench skips the build and so
+  runs without it.
+- Field flows cover direct accesses through a typed variable only.
 - When a large project validated a *subset* build, the test suite is not
   built and no baseline exists, which leaves Layer 5 without its
   regression criterion. Full builds do not have this problem.

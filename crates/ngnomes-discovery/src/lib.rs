@@ -8,6 +8,15 @@
 //!    function against the README's CWE checklist, sanitizer-aware.
 //! 3. **Specialists** (main tier): CWE-family few-shot prompts, only for
 //!    families flagged by static signals or the generalist.
+//!    The **logic** family (a security decision that does not hold) is
+//!    gated on what a function is called and is for, not on memory cues.
+//!    **History** (main tier) runs beside them: the project's recent
+//!    fixing commits, read through git in a network-less container and
+//!    generalised into patterns; each is looked for in the functions that
+//!    use what the fix touched, the fixed function included.
+//!    The **rule ledger** starts from the other end: what the project's
+//!    documents and the specifications they link to require, each rule
+//!    quoted, checked against the functions it governs.
 //! 4. **Dedup**: same function + family + overlapping landmarks merge.
 //! 5. **Adversarial verification** (strong tier, tool-using agent): trace a
 //!    path from an entry point, check every guard, correct or reject with
@@ -20,8 +29,10 @@
 pub mod corpus;
 pub mod generate;
 pub mod graph;
+pub mod history;
 pub mod points;
 pub mod priority;
+pub mod rules;
 pub mod prompts;
 pub mod signals;
 pub mod verify;
@@ -36,13 +47,38 @@ use ngnomes_orchestrator::{Layer, LayerContext, LayerReport};
 
 pub const NAME: &str = "discovery";
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct DiscoveryLayer;
+#[derive(Clone)]
+pub struct DiscoveryLayer {
+    /// Reads the specifications a tree links to, when the operator
+    /// allows pages outside the tree. Tests script their own.
+    fetcher: Arc<dyn ngnomes_agent::fetch::Fetcher>,
+}
+
+impl Default for DiscoveryLayer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl DiscoveryLayer {
     pub fn new() -> Self {
-        Self
+        Self { fetcher: Arc::new(ngnomes_agent::fetch::HttpFetcher) }
     }
+    pub fn with_fetcher(fetcher: Arc<dyn ngnomes_agent::fetch::Fetcher>) -> Self {
+        Self { fetcher }
+    }
+}
+
+/// How many functions the last finished discovery run of a scan hunted,
+/// when it hunted every function it planned: its record succeeded and
+/// its summary names none skipped for time or lost to the model. Such a
+/// run left no function unhunted, whatever the store still shows.
+pub fn hunted_in_full(stages: &[ngnomes_core::domain::StageRecord]) -> Option<usize> {
+    let last = stages.iter().rev().find(|s| s.stage == NAME && matches!(s.outcome, ngnomes_core::domain::StageOutcome::Succeeded))?;
+    if ["skipped for time", "failed on the model", "MODEL PASSES STOPPED"].iter().any(|w| last.summary.contains(w)) {
+        return None;
+    }
+    last.summary.strip_prefix("hunted ")?.split_whitespace().next()?.parse().ok()
 }
 
 pub(crate) fn model_gate(e: &Error) -> Option<String> {
@@ -63,7 +99,7 @@ impl Layer for DiscoveryLayer {
     }
 
     async fn run(&self, ctx: &LayerContext) -> Result<LayerReport> {
-        let graph = Arc::new(graph::Graph::load(ctx)?);
+        let mut graph = graph::Graph::load(ctx)?;
         if graph.functions.is_empty() {
             return Ok(LayerReport::new("no functions in the store; the context layer must run first"));
         }
@@ -89,9 +125,26 @@ impl Layer for DiscoveryLayer {
         let plan = generate::schedule(&graph, &ctx.config.discovery, &in_scope);
         let mut summary = format!("hunted {} functions ({} core)", plan.functions.len(), plan.core);
 
+        // ---- 1b. what the hunters are told beyond the function: the
+        // project's memory roles (computed here for a scan whose context
+        // layer predates them) and the patterns of its past fixes.
+        if ctx.config.context.roles && graph.roles.is_empty() {
+            let facts = Arc::new(graph.as_facts());
+            let r = ngnomes_context::roles::run(ctx, &facts, &sources, &in_scope, true).await?;
+            summary.push_str(&format!("; {}", r.summary()));
+            graph.set_roles(r.roles);
+        }
+        let history = history::prepare(ctx, &graph, &in_scope, &plan.functions).await?;
+        ctx.note(history.note.clone());
+        let ledger = rules::prepare(ctx, &graph, &sources, &plan.functions, &self.fetcher).await?;
+        ctx.note(ledger.note.clone());
+        let lenses = Arc::new(generate::Lenses { history, ledger });
+        let (history, ledger) = (&lenses.history, &lenses.ledger);
+        let graph = Arc::new(graph);
+
         // ---- 2+3. generate
         let t0 = ctx.tokens_used();
-        let gen = generate::run(ctx, &graph, &sources, &plan, &corpus).await?;
+        let gen = generate::run(ctx, &graph, &sources, &plan, &corpus, &lenses).await?;
         let t_gen = ctx.tokens_used().total() - t0.total();
         summary.push_str(&format!(
             "; generalist: {} call(s){}; specialists: {} call(s) [{}]; raw points: {}",
@@ -101,6 +154,12 @@ impl Layer for DiscoveryLayer {
             gen.specialist_families,
             gen.points.len()
         ));
+        if !history.patterns.is_empty() || gen.history_calls > 0 {
+            summary.push_str(&format!("; {}, {} variant hunt(s)", history.note, gen.history_calls));
+        }
+        if !ledger.rules.is_empty() || gen.rule_calls > 0 {
+            summary.push_str(&format!("; {}, {} rule check(s)", ledger.note, gen.rule_calls));
+        }
         let mut model_off = gen.model_off;
         if gen.resumed > 0 {
             summary.push_str(&format!("; {} function(s) resumed from stored points", gen.resumed));
@@ -113,8 +172,12 @@ impl Layer for DiscoveryLayer {
         }
 
         // ---- 4. dedup (within function, across families, caller→callee)
+        let hunted_with_points: std::collections::BTreeSet<uuid::Uuid> = gen.points.iter().filter_map(|p| p.function).collect();
         let mut points = points::dedup_with(gen.points, &graph.callers);
         summary.push_str(&format!("; deduped: {}", points.len()));
+        // A function whose points all merged into a callee's has none of
+        // its own left: without a marker a resumed run would hunt it again.
+        generate::mark_merged(ctx, &hunted_with_points, &points)?;
         // Persist now: a kill during verification keeps the generated points.
         priority::assign(&mut points, &graph);
         ctx.store.replace_candidates(ctx.scan, points.clone())?;
@@ -163,6 +226,6 @@ impl Layer for DiscoveryLayer {
         if let Some(reason) = model_off {
             summary.push_str(&format!("; MODEL PASSES STOPPED: {reason}"));
         }
-        Ok(LayerReport::new(summary).with_tasks((gen.generalist_calls + gen.specialist_calls + verified as u32).max(1)))
+        Ok(LayerReport::new(summary).with_tasks((gen.generalist_calls + gen.specialist_calls + gen.history_calls + history.calls + gen.rule_calls + ledger.calls + verified as u32).max(1)))
     }
 }

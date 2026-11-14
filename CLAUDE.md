@@ -63,7 +63,9 @@ If a request would cross these lines, stop and raise it rather than implementing
   (copy-in, limits, in-container `timeout`, `docker commit` snapshots),
   `HostSandbox` (opt-in; `guard::system_change` refuses installs),
   `ScriptedSandbox`/`ScriptedProvider` for tests.
-- `crates/ngnomes-agent` — `AgentLoop` + `Tool` trait. Finishing tools end a
+- `crates/ngnomes-agent` — `AgentLoop` + `Tool` trait; `fetch` (the
+  allow-listed page fetcher: https, public hosts, by code on the host,
+  used for guideline pages and linked specifications). Finishing tools end a
   run with a value; tool results are framed as untrusted data.
 - `crates/ngnomes-build` — Layer 1. `key` (ProjectKey = name + build-file hash
   + generated configs + env fingerprint), `evidence` (artifact checks by code),
@@ -80,25 +82,58 @@ If a request would cross these lines, stop and raise it rather than implementing
   parser, compile-database → syntax-only commands, merge into tree-sitter
   facts; `extract_raw` → merge → `mark_excluded` → `finalize`; a definition
   absent from a cleanly parsed unit is `excluded`, i.e. not in this build), `parse` (tree-sitter C/C++),
-  `extract` (functions, types, calls, touches; sees through name macros like
-  expat's `PREFIX(scanLt)`; records references outside call position and
-  file-scope pointer tables), `fallback` (macro-tolerant scanner for K&R
-  definitions and `OF(())` prototypes — tree-sitter gives up on zlib's
-  inflate.c), `entry` (entry points), `graph` (resolution incl. clang name
+  `extract` (functions, types, calls, touches; sees through name macros
+  such as `PREFIX(scanLt)` by shape; `static` aliases are read from the
+  tree's `#define`s, never guessed; records references outside call
+  position and file-scope pointer tables), `fallback` (macro-tolerant
+  scanner for K&R definitions and prototypes wrapped as `NAME((args))`,
+  known by shape — tree-sitter gives up on such files), `entry` (entry points), `graph` (resolution incl. clang name
   aliases, indirect edges for address-taken functions through tables,
-  reachability), `objects` (SharedObject aggregation). Debug a file with
+  reachability), `objects` (SharedObject aggregation), `flows` (who writes
+  and who reads each struct field, from the touches; fields with more than
+  six writers are ambient). Debug a file with
   `cargo run -p ngnomes-analysis --example parse_report -- FILE`, a tree with
   `cargo run -p ngnomes-analysis --example facts_report -- DIR [FILE]`.
 - `crates/ngnomes-context` — Layer 2 passes on `LayerContext`: `facts`,
   `briefing` (cheap tier, cached by file hash, discrepancies), `subsystems`
   (strong), `units` (main, reachable-first, cached by body hash), `objects`
-  (strong narratives), `edges`. `prompts.rs` holds all prompt text.
+  (strong narratives), `roles` (API roles: allocator / deallocator /
+  clears; undefined names by name, tree functions proposed by the cheap
+  tier and kept only where the facts agree, cached by body hash; run by
+  Layer 3 too when a stored context has none), `edges` (incl.
+  `field_flow` producer → consumer). `prompts.rs` holds all prompt text.
 - `crates/ngnomes-discovery` — Layer 3: `graph` (store → indexed graph),
-  `signals` (CWE families from static cues + Layer 2 trust; concurrency only in
-  threaded trees, see `Graph::threaded`), `prompts`, `generate` (schedule,
-  generalist cheap tier, signal-gated specialists main tier), `points` (parse,
-  dedup), `verify` (strong-tier agent with fs + facts tools; `submit_verdict`
-  refuses unquoted rejections/confirmations), `priority`, `corpus`.
+  `signals` (CWE families from static cues + Layer 2 trust; temporal from
+  any callee with a release role; concurrency only in threaded trees, see
+  `Graph::threaded`; `decides` gates the logic family on what a function
+  is called or is for, in the vocabulary of the family's CWE entries
+  only, never on memory cues or a project's own words), `prompts`, `generate`
+  (schedule, generalist cheap tier, signal-gated specialists main tier,
+  one variant hunt per function a fix pattern selects; prompts carry
+  callee roles and field producers), `history` (fixing commits read with
+  git through `Sandbox::exec` in a network-less container from the build
+  snapshot; main tier generalises each into a `FixPattern`; anchors must
+  be identifiers in the facts; commits are read in turn from each kind
+  of defect a message names, within the last 5,000; an image without
+  git gets it through `ngnomes_build::layer::backfill_tool`; `plan`
+  picks the sites by code; cached by commit), `rules` (the rule ledger:
+  documents chosen by code for requirement language about the scanned
+  code's own words, plus linked specifications through
+  `ngnomes_agent::fetch` when `guidelines.fetch_external`; main tier
+  extracts rules, each with a quote that must be in its passage; `plan`
+  places them by code; one rule check per governed function, points
+  marked `rule:<id>`), `points` (parse, dedup; a
+  point with a verdict is never merged away or rewritten; a logic point
+  always expects an assertion), `verify` (strong-tier agent with fs + facts tools incl.
+  `field_flow`; `submit_verdict`
+  refuses unquoted rejections/confirmations and contract passages that
+  are not in their file; a rejection that names a struct field the
+  function never touches must quote every writer of it
+  (`outside_fields`, `writers_checked[]`); a `logic` point is confirmed
+  only with `rule[]` quoted from a tree file or taken from the scan's
+  ledger, by the tool and again by `logic_verdict`; grep covers the whole tree so the documentation
+  is found; `api_misuse_only` with a quoted rule is documented behaviour:
+  never reproduced or reported, listed in `INDEX.md`), `priority`, `corpus`.
 - `crates/ngnomes-repro` — Layer 4: `cluster` (intake order, model-proposed /
   graph-confirmed root-cause clusters), `sanitize` (ASan+UBSan or TSan variant
   with `--coverage`, evidence = sanitizer symbols + `.gcno`, repair agent,
@@ -109,7 +144,9 @@ If a request would cross these lines, stop and raise it rather than implementing
   `ReachabilitySignals`, landmark→line mapping, diagnostics), `screen`
   (reproducer source deny-list; `screen_test` for a patch's new test
   files, where the project's own name is not a denied word), `tools` (`write_reproducer`, `run_reproducer`,
-  `submit_reproducer` accepted only after a matched run, `test_examples`),
+  `submit_reproducer` accepted only after a matched run, `test_examples`;
+  a logic candidate matches only on an assertion, the driver's with
+  coverage or the target's own, and its task carries the quoted rule),
   `agent` (per-cluster container + iterations with growing step caps and
   carried context; `header` never lets a recorded command end its own
   comment, `repair_header` mends stored files), `lib` (layer; promotes unexpected signals to candidates).
@@ -143,7 +180,9 @@ If a request would cross these lines, stop and raise it rather than implementing
   after a passing validation of the identical diff), `validate` (fresh
   containers: apply, build, the project's lint reports nothing new, reproducers
   silent + landmarks still reached + no new signal, suite vs baseline, PoC+ test fails-before/passes-after),
-  `screen` (deleted asserts/guards/error paths, hang caps, scope, existing
+  `screen` (deleted asserts/guards/error paths, each known by shape: any
+  call named `*assert*`, any `if`, any jump to a label or return of an
+  error status; hang caps, scope, existing
   tests add-only, build files only to register a new test file), `diff`
   (unified diffs by code), `judge` (strong tier, reject-only), `agent` (replays the reproducers
   on the unpatched tree first; one that does not build ends the cluster
@@ -190,8 +229,15 @@ If a request would cross these lines, stop and raise it rather than implementing
   restricts to named layers; `--tui` runs under the UI; `inspect`/`watch
   <scan-id>` open the UI on a stored scan (nothing is scanned); `--setup`
   opens the setup form before a `--tui` scan.
+- `scripts/selfbench.sh REPO` — writes bench cases from any checkout's
+  own recent fixes (same commit-listing rules as the history pass, read
+  from `cargo run -p ngnomes-discovery --example fix_kinds`; no model);
+  run them with `bench.sh --file`. Prefer it to hand-picked cases when
+  judging a change.
 - `bench/cases.json` + `scripts/bench.sh` — specificity bench on known CVEs
-  (vulnerable vs fixed commit, targeted, `--no-build`).
+  (vulnerable vs fixed commit, targeted, `--no-build`; a case may list
+  alternative functions/families and a `match` pattern; `--baseline`
+  switches off logic, history, roles and field flows).
 
 ## Conventions
 
@@ -235,6 +281,19 @@ If a request would cross these lines, stop and raise it rather than implementing
   `.steered(ctx.agent_steering())` so pause and operator guidance reach the
   agent. Guidance informs only: never let a note change a code-decided
   outcome (`Control` has no such API; keep it that way).
+- **Nothing in code is fitted to a project.** Word lists, gates, prompt
+  patterns and thresholds come from the defect classes (CWE entries, C
+  and libc semantics), never from the names or habits of a project that
+  is scanned or benchmarked; project vocabulary belongs in that
+  project's facts, units, documents and history, where the model reads
+  it. Project names appear in tests and docs as examples only. When a
+  bench case is missed, fix the class, not the case.
+- Layer 3 never runs the target. Its one command is read-only `git` for
+  the fix history, through `Sandbox::exec` like everything else.
+- A defect with no sanitizer-visible outcome is real only against a rule
+  quoted from the tree and checked by code (`Verification::rule`); keep
+  the logic family on that footing rather than on the model's opinion of
+  what the code should do.
 - Facts the model is not allowed to invent (call graph, entry points, touches)
   come from `ngnomes-analysis`; model output that contradicts them is recorded
   as a discrepancy, never merged. Header declarations travel on
@@ -264,8 +323,10 @@ Built: core model, config (providers, tiers, token cap), file store, LLM
 providers (OpenAI-compatible, Anthropic, Claude Code headless) with tool
 calling, sandbox (Docker + host), shared agent loop, orchestrator with token
 ledger, Layer 1 build synthesis (validated on cJSON/zlib/libpng/curl), Layer 2
-static facts + model passes with content-hash caching, Layer 3 discovery with
-adversarial verification and a CVE bench, Layer 4 reproduction (clustering,
+static facts + model passes with content-hash caching, API roles and field
+flows, Layer 3 discovery with adversarial verification, a logic family
+confirmed against quoted rules, variant hunting from the fix history, and a
+CVE bench, Layer 4 reproduction (clustering,
 sanitizer+coverage variants, network-less containers, code-parsed outcomes,
 reachability feedback, artifact store), Layer 5 patching (semantics, test conventions, RCA,
 project guidelines and lint, code-decided seven-criteria acceptance with the regression test in the

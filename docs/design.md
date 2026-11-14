@@ -22,6 +22,11 @@ as design requirements, not footnotes.
 | [*OpenAnt*](https://arxiv.org/pdf/2606.19149) | Per-function analysis units with callees inlined; reachability from entry points as the main cost control; adversarial verification before dynamic testing; labelled evidence levels. |
 | [*Patch Validation in Automated Vulnerability Repair*](https://arxiv.org/pdf/2603.06858) (PVBench) | 42% of patches passing build, PoC and tests still fail behaviour tests derived from the PoC; functionality preservation against the project's own suite is a hard criterion. |
 | [*SyzHarness*](https://arxiv.org/pdf/2609.23889) | Hierarchical file, function and line reachability fed back as a diagnostic for harness repair; growing budgets per iteration; prior iterations retained. Its fuzzing half is not adopted. |
+| [*ProtocolGuard*](https://www.ndss-symposium.org/wp-content/uploads/2026-f521-paper.pdf) (NDSS '26) | Defects that corrupt no memory have no oracle until a rule is stated: rules taken from the specification, the code checked against each, and the inconsistency turned into an assertion that execution can fail. 158 non-compliance bugs in 11 protocol implementations, 70 confirmed. Its fuzzing step is not adopted. |
+| [*The History Is the Detector*](https://arxiv.org/abs/2609.05335) (Bugstone-E2E) | Fixing commits become detection rules anchored on identifiers; candidate sites are found by code and only then judged by a model. Its limits are stated: one-off design flaws and stateful invariants have no rule. |
+| [*LLM-based Vulnerability Detection at Project Scale: An Empirical Study*](https://arxiv.org/abs/2601.19239) | Misses in C/C++ trace to incomplete modelling of the project's own APIs, above all its allocators and deallocators; false positives to benign program points taken for relevant ones and to context cut at the function boundary (the caller's cleanup, a guard on the path). |
+| [*Root-Cause-Driven Automated Vulnerability Repair*](https://arxiv.org/abs/2605.04251) (Kumushi) | Plausible-patch rates no longer separate patchers; what does is whether the fix lands where the bad value is produced. Its case studies fix the producer of a cursor where a baseline guarded the consumer. Its fuzzing-based localization is not adopted. |
+| curl's [2026 advisories](https://curl.se/docs/security.html) fixed in 8.22.0 | Six defects found by an outside AI system after other tools reported none: one use-after-free and five decisions that did not hold (a pin not enforced, a connection reused across trust settings, an attribute lost to a tab, a cached trust store reinstalled over a callback's, a cookie scoped to a public suffix). None of the five has a sanitizer-visible outcome. |
 
 **Ensemble philosophy** (Team Atlantis, from the SoK): any technique with
 a unique contribution is worth incorporating, and independent approaches
@@ -49,10 +54,11 @@ built, and they shape every layer.
 | **Two-phase network.** Dependencies are installed with network on, the container is committed, and every later command runs in containers started from the snapshot with network off. | A reproducer or a prompt-injected command must not be able to exfiltrate source or reach the internet. |
 | **Secrets and redaction.** File tools deny secret-looking paths; every stored or displayed text passes a redaction pass; keys are never written to config. | Source goes to a third-party model and the snapshot image persists. |
 | **File store and resume.** JSON and JSON-lines under the project's data directory, with `--resume` and `--only`. | A six-layer pipeline on a big target is only usable if a scan that dies at Layer 4 does not restart from zero. |
-| **A benchmark of known CVEs.** Vulnerable and fixed commits, detection and false positives measured per change. | Prompt and pipeline changes are otherwise judged by feel. |
+| **A benchmark of known CVEs, and one made from each project's own fixes.** Vulnerable and fixed commits, detection and false positives measured per change. | Prompt and pipeline changes are otherwise judged by feel. A fixed list of picked cases has the opposite fault: whatever is built while looking at it is measured by it. Cases generated from the history of whatever project is at hand, by rules nobody tuned, cannot be built towards. |
 | **Structured events.** One stream serves the UI, the plain CLI and later inspection. | The pipeline must narrate itself; a 60-minute layer cannot be a black box. |
 | **A usage limit holds, it does not fail.** When the provider reports its allowance exhausted, every model call of the scan holds, one probe goes out per interval, and work continues from the same step; held time is excluded from the budgets. | Under a subscription a multi-day scan meets the five-hour window several times a day; libxml2 held six times for 16 of its 33 hours and lost nothing. The CLI's own wait-for-reset mode cannot be used because a headless call that sleeps for hours would exceed the per-call timeout. |
 | **Config files overlay key by key.** User, project and `--config` files merge table by table before deserializing. | A per-run file that sized one scan silently dropped the user file's tiers, recall levers and credit when each file replaced the whole. |
+| **Nothing in the code knows a project.** Word lists, prompt patterns, thresholds and gates are written from the defect classes (CWE entries, language and libc semantics), never from how a scanned or benchmarked project names or does things. What a project calls things reaches the model through that project's own facts, annotations, documents and history. | The bench cases are real fixes in a handful of projects, and anything fitted to them is measured by them: the first gate of the logic specialist listed `cookie`, `hsts`, `netrc`, `suffix` and `match` because the curl advisories were in functions so named, and its prompt described their fixes. A tool that finds what it was told to find proves nothing about the next project. The same review found the older code doing it in smaller ways: specialist prompts that listed past findings of benchmarked projects as patterns (a member freed while a key aliases it, a named unrolled-loop macro), an assertion screen that knew one project's assert macro by name, an out-of-memory detector that knew one library's allocator hook, a list of words projects were guessed to mean `static` by. Each now states the class (how such defects come about; any call with `assert` in its name; an allocator the reproducer defines and hands over; whatever the tree `#define`s as `static`), and each recognises what it recognised before. |
 | **Cancel stops pools.** Every layer's pool is built with the scan's control; tasks that have not started return `Cancelled` and the record closes as cancelled, not failed. | A graceful cancel in a 2,859-unit layer kept starting units until the pool drained. |
 
 ## Layer 1 · Build
@@ -77,6 +83,14 @@ on this and the ones that failed here found nothing.
   still builds everything: a subset build leaves the test suite out, and
   Layer 5's regression criterion then has nothing to compare against.
   The profile records what was proven.
+- **A tool the harness needs later is added to the image, not a reason
+  to rebuild.** Git went into build images when Layer 5 began to read
+  history; every profile validated before that lacked it, and the only
+  remedy was to validate the build again, minutes of agent work for
+  one package. The history passes now install it into the existing
+  snapshot by code. The container that does it has the network on and
+  runs one fixed command, which is the build layer's own two-phase
+  rule applied after the fact.
 - **clang is a harness need, not a project dependency.** The build layer
   installs it by code rather than asking the agent, so the facts pass can
   rely on it in every snapshot.
@@ -152,6 +166,32 @@ per call because models skip functions when handed many.
 - **tree-sitter first, clang when the image has it.** CodeQL and Semgrep
   were deferred: licensing on non-open targets, heavy setup, and nothing
   in the pipeline needs them yet.
+- **The project's allocators are facts to establish, not names to
+  list.** The temporal signal and the touches knew `free`, `kfree`,
+  `xfree` and a `_free` suffix. The empirical study traces most C/C++
+  misses, for specialised tools and general agents alike, to exactly
+  this: the tool does not know which project functions allocate and
+  release. A role is therefore a record. Names the tree does not define
+  are classified by name, because there is no body to read. Functions
+  of the tree are classified by the model, because whether
+  `Curl_cookie_cleanup(ci)` releases `ci` or only what `ci` owns is in
+  the body and decides whether a later use is a defect; the claim stands
+  only where the call graph reaches a deallocator and the parameter is a
+  pointer. A third role, the function that takes ownership of what it is
+  passed, was left out: nothing in the facts can confirm or refute it.
+  Candidates are gated by name before the model sees them, since on curl
+  910 functions with a pointer parameter reach a deallocator within two
+  calls and Layer 2's ownership notes mention a release for 885 of them;
+  184 are named as one.
+- **Producer and consumer of a field are joined by code.** Layer 2
+  recorded who touches a struct type; which function writes the length
+  another one trusts was left to the model to work out from inlined
+  callees, and the writer is usually not a callee. The touches already
+  hold every direct field read and write, so the relation is a join.
+  It is shown to hunters, queried by the verifier and by root-cause
+  analysis, and stored as edges. On curl, 2,250 fields are written and
+  the median field has one writer, which is what makes the writer worth
+  naming; fields with more than six are left out as ambient state.
 
 **Lessons from running it.** Facts coverage is a precondition for
 everything above it, and it must be measured per file. tree-sitter's error
@@ -190,11 +230,110 @@ specificity varies, so findings must be tested on patched code too.
 - **Rejection requires quoted evidence.** The `submit_verdict` tool
   refuses an unquoted rejection or confirmation. Plausible points survive
   with lower priority rather than being deleted.
+- **Documented behaviour is decided from the documentation, by quote.**
+  A reproducer is itself a caller of the API, so a sanitizer report
+  proves that a call sequence faults, not that a conforming application
+  can produce it. On libexpat the maintainer answered two of fourteen
+  advisories, both rated HIGH, with "works as expected and documented":
+  each freed a parent parser before its subparser, which the reference
+  manual forbids. The verifier had searched only the scanned subtree,
+  where the header is silent, and read the silence as permission; the
+  rule is in `doc/reference.html`. The verifier therefore searches the
+  whole tree, is asked for the documentation's word whenever the
+  application rather than the input decides the trigger, and its
+  passages are checked against their files like every other quote. A
+  quoted rule keeps the point out of reproduction, which is also where
+  the cost of such a point lies. Misuse without a quoted rule (a NULL
+  where none is expected) is still reproduced and reported one step
+  lower: nothing shows the project considers it out of contract.
 - **Layer 3 is static.** The original design had the discovery agent
   "guess at the value space and validate with a debugger". Only Layer 4
   has the build, the sanitizer variant and the container, and a second
   place that runs code doubles the isolation surface. Trigger conditions
-  are hypotheses Layer 4 tests.
+  are hypotheses Layer 4 tests. Reading the fix history is the one
+  command Layer 3 issues: `git`, read-only, in a network-less container
+  from the build snapshot. It executes nothing of the target.
+- **A ninth family for decisions that do not hold.** The eight families
+  were memory, integer, concurrency and resource classes plus injection,
+  and every signal that selects a specialist was a memory cue. Five of
+  the six curl defects of 2026 are none of these. On the curl scan the
+  generalist did notice the kind ("possibly incomplete field coverage
+  in reuse match", "cache key ignores CRL/flag state"), filed it under
+  the input family for want of a better one, scored it 0.08 to 0.1 and
+  it was never verified: a class without a name, a specialist or an
+  oracle is not hunted. The logic family gives it all three. Its gate
+  is what a function is called or is for, in the vocabulary of the CWE
+  entries the family covers and no other. On curl that selects 400 of
+  3,332 hunted functions and two of the four functions the logic
+  defects present in that build were fixed in; the other two are a
+  comparison of settings and a public-suffix test, which no general
+  vocabulary names, and they reach the specialist only if the
+  generalist scores a logic point there. A list that also held
+  `cookie`, `match` and `suffix` selected all four, and would have
+  selected nothing of the kind in a project that is not an HTTP client.
+- **A logic point is confirmed against a quoted rule.** A sanitizer
+  report is its own evidence; "this should have been rejected" is an
+  opinion until something says so. ProtocolGuard takes its rules from
+  the specification. nGnomes takes them from the tree, where code can
+  check the quote: the option's documentation, a comment, a test, or
+  the sibling path that does enforce the rule, which is the commonest
+  statement of intent in C. A rule that exists only in an RFC cannot be
+  checked without fetching it, so such a point is recorded with the
+  specification named and stays plausible; it is still reproduced when
+  plausible candidates are. This is the documented-behaviour rule
+  turned around: there a quote shows the trigger is forbidden, here a
+  quote shows the outcome is.
+- **Rules first, for the defects no function gives away.** On the
+  bench, two cookie defects were never raised by any pass, with the
+  logic specialist running on both functions: a parser that drops an
+  attribute behind one whitespace character and not another, and a
+  scope decision that is right except for one kind of domain, look
+  correct until they are read against the cookie specification. A
+  hunter that starts from the function has nothing to read them
+  against, and no amount of pattern text in a prompt supplies it
+  without becoming a description of those bugs. So the ledger starts
+  from the documents: code picks the passages (by requirement language
+  about the words the scanned code is named with, which is the
+  project's own vocabulary and nobody else's), the model lists what
+  each requires with the passage, code keeps only quoted rules and
+  decides which functions each is checked in. The check itself is the
+  one place the model judges, and its instruction is to compare the
+  passage literally with what the code accepts. Specifications are
+  read only where the tree links to them and the operator allowed
+  pages outside the tree; a passage from one is checked against the
+  fetched text, which is what lets it confirm a logic point where
+  before it could only be named.
+- **A rejection is held to the facts it leans on.** The third miss was
+  raised and then rejected: the verifier named the very field the fix
+  later added to the comparison, and argued it was derived from a
+  bitmask that is compared. Another function also sets it, from a
+  build-time default. Requiring a quote did not help, because the
+  quotes were real and the inference was not. The tool cannot judge an
+  inference, but it can see what one rests on: a rejection that names
+  a field the suspicious function never touches is a claim about every
+  function that writes that field, and the facts list them. Each must
+  be quoted from its own source before the rejection is accepted. It
+  costs the verifier a few reads on some rejections and nothing on the
+  rest, and errs toward keeping a point alive, which is the layer's
+  stated bias.
+- **Past fixes are patterns, with code choosing the sites.** Bugstone
+  mines CVE records across ecosystems; a single project's history is
+  smaller and closer, and it is already in the checkout. Projects rarely
+  label a security fix (none of the six curl fixes names a CVE or a
+  defect class in its subject), so commits that name a class are read
+  first and ordinary fixes fill the rest, and the model's first answer
+  is whether the commit fixes a defect at all. The pattern's anchors
+  must be identifiers the facts know, the sites are the functions that
+  use them, chosen and capped by code, and the fixed function is hunted
+  too, because an incomplete fix is the cheapest variant there is.
+  Commits are read in turn from each kind of defect a message can
+  name, because recency alone hands every slot to whatever a project
+  fixes most often: on curl 18 of the first 27 patterns were leaks on
+  error paths, which that project does not treat as vulnerabilities.
+  The
+  alternative, handing a hunter the history as background, would have
+  let the model decide where to look, and it looks where it is pointed.
+
 - **Dedup is code first.** Same function, same family and overlapping
   landmarks merge; a caller's point that restates its callee's merges
   into the callee's.
@@ -206,6 +345,19 @@ specificity varies, so findings must be tested on patched code too.
   deadline. On a large tree generation runs for a day, so each function's
   points are stored as it finishes and verdicts every five verifications;
   a resumed discovery hunts and verifies only what the store lacks.
+  A function whose points dedup merged into a callee's has no point of
+  its own left, so it is marked as hunted when the deduplicated points
+  replace the raw ones; without the mark a later run of the layer took
+  such functions for unhunted (604 of curl's 3,332). For scans stored
+  before the mark existed the audit record is the evidence: a discovery
+  run that succeeded with nothing skipped hunted its whole plan.
+- **A verdict survives dedup.** Run over its own stored output, dedup
+  merged further (the survivor's text had changed, so overlaps had too)
+  and a merged point took its verdict with it: 313 points became 295 on
+  a second pass, 17 of the lost ones verified. Two verified points are
+  two pieces of strong-tier evidence and are never merged; a verified
+  point absorbs an unverified duplicate and keeps its own text, since
+  that is what its verdict was written about.
 - **Verification is ordered by structural priority with a per-function
   spread.** The cap is the binding constraint on a large tree (13,671
   points for 300 verifications on libxml2) and it cuts inside a score
@@ -219,7 +371,15 @@ specificity varies, so findings must be tested on patched code too.
 
 **Lessons from running it.** Over-eager family signals turn discovery
 into a specialist bill: on the first full run two thirds of all calls were
-specialists. The same defect confirmed under seven families, or at eleven
+specialists. The logic family repeated the lesson within its first
+forty functions. Asked to tick the families that apply, the generalist
+ticked logic for 37 of 43 curl protocol handlers, none of which the
+name-and-purpose gate selects, and filed under it whatever was neither
+memory nor arithmetic: a swallowed error, a stalled state machine, a
+stale field, 41 points with a median score of 0.15. A tick therefore
+no longer selects the logic specialist; a logic point the generalist
+scored 0.3 or higher does, and the generalist's description of the
+class now says that an ordinary functional bug is not in it. The same defect confirmed under seven families, or at eleven
 call sites, wants dedup across families and root-cause clustering before
 anything is reproduced. A false positive on a "fixed" tree can be a real
 regression in that fix; the bench records such cases as their own entries.
@@ -267,6 +427,17 @@ sanitizer loses a class, and function-level dedup can merge distinct bugs.
 - **Unexpected signals are promoted**, but only sanitizer signals raised
   by the target, and never a second report of the same function and
   family.
+- **A logic defect is reproduced by asserting its rule.** The outcome
+  model already had the assertion failure, and driver assertions were
+  accepted for a few families when coverage shows the candidate's
+  function ran. For the logic family that is the only matching signal:
+  the driver brings the target to the state through its public API and
+  asserts the quoted rule on what the target observably did, so it
+  fails before a fix and passes after, which is what Layer 5 needs. A
+  sanitizer error met on the way is another defect and is promoted, not
+  matched. What a driver cannot reach without a peer (a TLS handshake,
+  a redirect) stays unreproduced: the container has no network and the
+  screen refuses sockets, on purpose.
 - **The container is disposable, not read-only.** gcov writes its data
   next to the objects; the container has no network, tight limits, and is
   destroyed after the cluster.
@@ -326,7 +497,9 @@ site, never check-circumvention, informed by mined project semantics.
   fix.
 - **A separate root-cause analysis** names the creation and manifestation
   sites as real functions and must justify a fix away from the creation
-  site.
+  site. It can ask which functions write a field the faulting code
+  trusted: Kumushi's better fixes are the ones made at the producer of a
+  bad cursor or length, and the producer is not on the crash stack.
 - **Hard refusals by code, judgement by the model.** Deleted asserts or
   guards, removed error paths, hang caps and out-of-scope files are
   refused by a screen before any model sees the diff; the judge handles
@@ -581,4 +754,23 @@ agent took.
 - **Defects without a sanitizer-visible outcome** (pointer formation
   without a dereference, logic errors) depend on driver assertions and the
   prompts that describe such patterns. The bench keeps a recorded miss to
-  measure improvement.
+  measure improvement, and the six curl defects of 2026 as cases.
+- **Rules outside the tree that the tree does not link to.** A
+  specification is read when a file of the tree gives its address or
+  the operator lists it. One that the code implements and nothing in
+  the tree points at stays unread, and a logic point that rests on it
+  stays plausible.
+- **Recall measured during a scan.** `scripts/selfbench.sh` makes a
+  bench from a project's own fixes, outside the pipeline. Running a few
+  such cases inside a scan, and slipping their known-true points into
+  the verifier's queue unlabelled to see whether it rejects them, would
+  give each scan its own recall and its own check on the verifier.
+- **Variants of the scan's own findings.** A reproduced cluster is a
+  pattern as good as a past fix; hunting its variants needs a discovery
+  pass after reproduction, which the layer order does not have.
+- **Relationships not yet mapped.** Which check guards a sink and which
+  callers reach it unguarded; functions that implement the same
+  interface and should enforce the same rules; the settings a security
+  decision reads against the settings a reuse predicate compares; and
+  more than one build configuration per scan (the wolfSSL defect is in
+  code an OpenSSL build excludes).

@@ -16,13 +16,15 @@ use uuid::Uuid;
 /// Candidates in reproduction order: confirmed by priority, then
 /// plausible (if enabled) by priority. Rejected and unverified are out, as
 /// are candidates promoted by an earlier reproduction run (they carry
-/// their reproducer already) and candidates listed in `done`.
+/// their reproducer already), candidates listed in `done`, and candidates
+/// whose trigger breaks a rule the project's documentation states: a
+/// driver that breaks the rule would only show the documented behaviour.
 pub fn intake(candidates: &[VulnerabilityCandidate], include_plausible: bool) -> Vec<VulnerabilityCandidate> {
     intake_excluding(candidates, include_plausible, &[])
 }
 
 pub fn intake_excluding(candidates: &[VulnerabilityCandidate], include_plausible: bool, done: &[Uuid]) -> Vec<VulnerabilityCandidate> {
-    let fresh = |c: &&VulnerabilityCandidate| !c.sources.iter().any(|s| s == "reproduction") && !done.contains(&c.id);
+    let fresh = |c: &&VulnerabilityCandidate| !c.sources.iter().any(|s| s == "reproduction") && !done.contains(&c.id) && !c.documented_misuse();
     let candidates: Vec<&VulnerabilityCandidate> = candidates.iter().filter(fresh).collect();
     let mut confirmed: Vec<_> = candidates.iter().filter(|c| c.verdict() == Some(Verdict::Confirmed)).map(|c| (*c).clone()).collect();
     confirmed.sort_by(|a, b| b.priority.cmp(&a.priority));
@@ -288,6 +290,11 @@ mod tests {
         let mut promoted = cand("p", CweFamily::Spatial, &[], 200);
         promoted.sources = vec!["reproduction".into()];
         assert_eq!(intake_excluding(&[a.clone(), b.clone(), promoted], true, &[b.id]).len(), 1, "promoted and already-reproduced candidates are not re-entered");
+        let mut misuse = cand("m", CweFamily::Temporal, &[], 300);
+        misuse.verification.as_mut().unwrap().api_misuse_only = true;
+        assert_eq!(intake(&[b.clone(), misuse.clone()], true).len(), 2, "misuse without a documented rule is still reproduced");
+        misuse.verification.as_mut().unwrap().contract = vec![ngnomes_core::domain::ContractQuote { file: "doc/reference.html".into(), quote: "Parent parsers must outlive subparsers.".into() }];
+        assert_eq!(intake(&[b.clone(), misuse], true).iter().map(|c| c.function_name.as_str()).collect::<Vec<_>>(), vec!["b"], "documented behaviour is not reproduced");
     }
 
     #[test]

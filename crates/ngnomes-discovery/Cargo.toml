@@ -16,11 +16,11 @@ ngnomes-agent = { path = "../ngnomes-agent" }
 ngnomes-analysis = { path = "../ngnomes-analysis" }
 ngnomes-context = { path = "../ngnomes-context" }
 ngnomes-orchestrator = { path = "../ngnomes-orchestrator" }
+ngnomes-sandbox = { path = "../ngnomes-sandbox" }
+ngnomes-build = { path = "../ngnomes-build" }
 serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 
-[dev-dependencies]
-ngnomes-sandbox = { path = "../ngnomes-sandbox" }

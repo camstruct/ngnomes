@@ -55,6 +55,7 @@ pub fn extract_all(root: &Path, sources: &[PathBuf]) -> Result<Facts> {
 pub fn extract_files(root: &Path, sources: &[PathBuf]) -> Result<Extracted> {
     let mut facts = Facts::default();
     let mut declarations = Declarations::default();
+    let mut aliases: HashSet<String> = HashSet::new();
     for rel in sources {
         let Some(lang) = lang_for(rel) else { continue };
         let bytes = match std::fs::read(root.join(rel)) {
@@ -64,6 +65,7 @@ pub fn extract_files(root: &Path, sources: &[PathBuf]) -> Result<Extracted> {
                 continue;
             }
         };
+        aliases.extend(static_aliases(&String::from_utf8_lossy(&bytes)));
         let Some(tree) = parse(lang, &bytes) else {
             facts.problems.push((rel.clone(), "parse failed".into()));
             continue;
@@ -72,6 +74,7 @@ pub fn extract_files(root: &Path, sources: &[PathBuf]) -> Result<Extracted> {
         extract_file(rel, lang, &bytes, tree.root_node(), &mut facts, &mut declarations);
         recover_missing(rel, &bytes, &mut facts, &mut declarations);
     }
+    apply_static_aliases(&mut facts.functions, &aliases);
     Ok(Extracted { facts, declarations })
 }
 
@@ -247,7 +250,7 @@ fn function_record(rel: &Path, _lang: Lang, src: &[u8], n: Node, refs_out: &mut 
     let is_static = {
         let mut c = n.walk();
         let kids: Vec<Node> = n.children(&mut c).collect();
-        kids.iter().any(|ch| ch.kind() == "storage_class_specifier" && text(*ch, src) == "static") || static_macro(&signature, &name)
+        kids.iter().any(|ch| ch.kind() == "storage_class_specifier" && text(*ch, src) == "static")
     };
 
     // Parameters and the local type environment.
@@ -455,12 +458,35 @@ fn identifiers_in<'a>(v: Node<'a>, src: &'a [u8]) -> Vec<String> {
     out
 }
 
-/// Projects hide `static` behind macros (`local` in zlib, `LOCAL`,
-/// `STATIC`, `PRIVATE`, `INTERNAL`): treat such a word before the function
-/// name as static.
-pub fn static_macro(signature: &str, name: &str) -> bool {
-    let head = signature.split(name).next().unwrap_or("");
-    head.split_whitespace().any(|w| matches!(w, "local" | "LOCAL" | "STATIC" | "PRIVATE" | "INTERNAL" | "static_inline" | "STATIC_INLINE"))
+/// Names a tree defines as `static` (`#define local static`, `#define
+/// PRIVATE static inline`). Projects hide the keyword behind a word of
+/// their own; which word is theirs to choose, so it is read from their
+/// `#define`s and never guessed.
+pub fn static_aliases(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim_start().strip_prefix('#').map(str::trim_start).and_then(|r| r.strip_prefix("define")) else { continue };
+        let mut words = rest.split_whitespace();
+        let (Some(name), Some(value)) = (words.next(), words.next()) else { continue };
+        if value == "static" && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// A definition written with one of the tree's aliases for `static`
+/// before its name is static.
+pub fn apply_static_aliases(functions: &mut [FunctionRecord], aliases: &HashSet<String>) {
+    if aliases.is_empty() {
+        return;
+    }
+    for f in functions.iter_mut().filter(|f| !f.is_static) {
+        let head = f.signature.split(f.name.as_str()).next().unwrap_or("");
+        if head.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| aliases.contains(w)) {
+            f.is_static = true;
+        }
+    }
 }
 
 /// Is this field expression being assigned to (or ++/--, or compound-assigned)?
@@ -476,4 +502,23 @@ fn is_write_position(x: Node) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_trees_own_word_for_static_is_read_from_its_defines() {
+        let text = "#define local static\n#  define PRIVATE static inline\n#define EXPORT __attribute__((visibility(\"default\")))\n#define STATIC\n#define f(x) static\n#define N 4\n";
+        assert_eq!(static_aliases(text), vec!["local", "PRIVATE"]);
+        let func = |name: &str, signature: &str| FunctionRecord {
+            id: uuid::Uuid::new_v4(), file: PathBuf::from("a.c"), name: name.into(), signature: signature.into(), params: vec![], return_type: String::new(), line_start: 1, line_end: 2, body_hash: String::new(), is_static: false,
+            calls: vec![], entry: None, reachable: false, call_depth: None, compiled: None, excluded: false, touches: vec![],
+        };
+        let mut fns = vec![func("check", "local int check(strm)"), func("api", "int EXPORT api(int x)"), func("helper", "PRIVATE void helper(void)"), func("localize", "int localize(int local_x)"), func("guess", "STATIC int guess(void)")];
+        apply_static_aliases(&mut fns, &static_aliases(text).into_iter().collect());
+        let stat: Vec<&str> = fns.iter().filter(|f| f.is_static).map(|f| f.name.as_str()).collect();
+        assert_eq!(stat, vec!["check", "helper"], "only what the tree defines as static; a conventional-looking word it defines otherwise is not guessed at");
+    }
 }

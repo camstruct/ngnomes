@@ -89,6 +89,43 @@ async fn ensure_tool(sandbox: &dyn Sandbox, profile: &mut BuildProfile, tool: &s
     }
 }
 
+/// Give the snapshot of an already validated profile a tool the harness
+/// has come to need since the image was made (`git` for the history
+/// passes). The build is not repeated: a container is started from the
+/// snapshot with the network on, the tool is installed by the same fixed
+/// command the build layer uses, and the container is committed back
+/// under the image's own name. Only that command runs in it; no agent
+/// and nothing of the project. Returns whether the image has the tool
+/// now. Nothing is attempted where the operator's configuration rules
+/// out what it takes: another backend, no network, no snapshots.
+pub async fn backfill_tool(ctx: &LayerContext, profile: &BuildProfile, tool: &str, purpose: &str) -> Result<bool> {
+    let cfg = &ctx.config.sandbox;
+    let Some(image) = profile.image.clone() else { return Ok(false) };
+    if ctx.sandboxes.backend() != SandboxBackend::Docker || !cfg.network || !cfg.snapshot {
+        return Ok(false);
+    }
+    let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(image.clone()), true, "tool-backfill");
+    let sandbox = ctx.sandboxes.create(&spec).await?;
+    if !sandbox.allows_system_changes() {
+        let _ = sandbox.destroy().await;
+        return Ok(false);
+    }
+    let mut updated = profile.clone();
+    let mut ok = ensure_tool(sandbox.as_ref(), &mut updated, tool, purpose).await;
+    if ok {
+        match sandbox.snapshot(&image).await {
+            Ok(_) => ctx.note(format!("{tool} installed into the build image {image} for {purpose}")),
+            Err(e) => {
+                updated.notes.push_str(&format!("\nthe image could not be committed with {tool}: {e}"));
+                ok = false;
+            }
+        }
+    }
+    let _ = sandbox.destroy().await;
+    ctx.store.put_build_profile(updated)?;
+    Ok(ok)
+}
+
 /// Start a container from the profile's snapshot image, read its compile
 /// database, and record the host-side export path.
 async fn export_from_image(ctx: &LayerContext, root: &Path, key: &ProjectKey, profile: &mut BuildProfile) -> Result<()> {
@@ -362,6 +399,46 @@ mod tests {
         assert!(cmds.iter().any(|c| c.contains("--no-install-recommends git")), "{cmds:?}");
         let profile = store.build_profiles().unwrap().pop().unwrap();
         assert!(profile.notes.contains("git installed into the image"), "{}", profile.notes);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn a_tool_is_backfilled_into_an_existing_image_without_rebuilding() {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.with_file(".ngnomes/build/compile_commands.json", br#"[{"directory":"/work","file":"src/a.c"}]"#.to_vec());
+        let provider = Arc::new(ScriptedProvider::new(sb.clone()));
+        let c = ctx(&root, store.clone(), provider.clone(), submitting_llm());
+        with_inventory(&store, &c);
+        BuildLayer::new().run(&c).await.unwrap();
+        let profile = store.build_profiles().unwrap().pop().unwrap();
+        let image = profile.image.clone().expect("snapshot");
+        let before = sb.commands().len();
+
+        // The image lacks the tool: one networked container, the fixed
+        // install command, a commit under the same name.
+        sb.on("command -v git", 1, "");
+        assert!(backfill_tool(&c, &profile, "git", "the history passes").await.unwrap());
+        let cmds: Vec<String> = sb.commands()[before..].to_vec();
+        assert_eq!(cmds.len(), 2, "{cmds:?}");
+        assert!(cmds[1].contains("--no-install-recommends git"), "{cmds:?}");
+        let spec = provider.specs().pop().unwrap();
+        assert_eq!((spec.image.as_deref(), spec.network, spec.label.as_str()), (Some(image.as_str()), true, "tool-backfill"));
+        assert_eq!(sb.snapshots().last().map(String::as_str), Some(image.as_str()));
+        let stored = store.build_profiles().unwrap().pop().unwrap();
+        assert!(stored.notes.contains("git installed into the image for the history passes"), "{}", stored.notes);
+        assert_eq!(stored.image.as_deref(), Some(image.as_str()), "the profile still names the same image");
+
+        // An operator who turned the network off gets no networked container.
+        let mut cfg = Config::default();
+        cfg.sandbox.network = false;
+        let offline = LayerContext { config: Arc::new(cfg), ..c.clone() };
+        let specs = provider.specs().len();
+        assert!(!backfill_tool(&offline, &profile, "git", "the history passes").await.unwrap());
+        assert_eq!(provider.specs().len(), specs);
+        // No image, nothing to do.
+        assert!(!backfill_tool(&c, &BuildProfile { image: None, ..profile.clone() }, "git", "x").await.unwrap());
         fs::remove_dir_all(&root).ok();
     }
 

@@ -181,19 +181,59 @@ fn code(l: &str) -> &str {
     l.split("//").next().unwrap_or(l).trim()
 }
 
+/// The name a statement starts by calling: `DEBUGASSERT(x);` → `DEBUGASSERT`.
+fn leading_call(c: &str) -> Option<&str> {
+    let end = c.find('(')?;
+    let name = c[..end].trim_end();
+    (!name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')).then_some(name)
+}
+
+/// An assertion, whatever the project calls its macro: any statement
+/// that starts by calling something with `assert` in its name, the
+/// compile-time forms, and the kernel's `BUG`/`WARN` family.
 fn is_assert(l: &str) -> bool {
     let c = code(l);
-    c.starts_with("assert(") || c.starts_with("assert (") || c.contains("_Static_assert(") || c.starts_with("CJSON_ASSERT") || c.starts_with("ASSERT(") || c.starts_with("BUG_ON(") || c.starts_with("WARN_ON(")
+    c.contains("static_assert(")
+        || leading_call(c)
+            .map(|n| {
+                let n = n.to_ascii_lowercase();
+                n.contains("assert") || n == "bug" || n.starts_with("bug_on") || n.starts_with("warn_on")
+            })
+            .unwrap_or(false)
 }
 
+/// The condition of an `if`, in any brace and spacing style.
 fn is_guard(l: &str) -> bool {
     let c = code(l);
-    (c.starts_with("if (") || c.starts_with("if(") || c.starts_with("else if (") || c.starts_with("} else if (")) && !c.ends_with(';')
+    let c = c.trim_start_matches('}').trim_start();
+    let c = c.strip_prefix("else").map(str::trim_start).unwrap_or(c);
+    c.strip_prefix("if").map(|r| r.trim_start().starts_with('(')).unwrap_or(false) && !c.ends_with(';')
 }
 
+/// A constant returned as a status that is not success: `Z_DATA_ERROR`,
+/// `EINVAL`, a project's own `XYZ_OUT_OF_MEMORY`. Known by its shape (an
+/// all-capitals constant that does not say success), not by a prefix.
+fn error_status(v: &str) -> bool {
+    !v.is_empty()
+        && v.chars().any(|c| c.is_ascii_uppercase())
+        && v.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && !v.split('_').any(|w| matches!(w, "OK" | "SUCCESS" | "TRUE" | "NONE" | "DONE" | "YES" | "CONTINUE"))
+}
+
+/// A statement that leaves on failure: a jump to a label (other than
+/// one that says "go round again"), a return of a negative value, of
+/// NULL or false, or of an error status, or a throw.
 fn is_error_return(l: &str) -> bool {
     let c = code(l);
-    c.starts_with("return -") || c.starts_with("return NULL") || c.starts_with("return false") || c.starts_with("goto fail") || c.starts_with("goto error") || c.starts_with("goto cleanup") || c.starts_with("goto out")
+    if let Some(label) = c.strip_prefix("goto ") {
+        let label = label.trim_end_matches(';').trim().to_ascii_lowercase();
+        return !["again", "retry", "restart", "repeat", "loop", "next", "redo", "top"].iter().any(|w| label.contains(w));
+    }
+    if let Some(v) = c.strip_prefix("return") {
+        let v = v.trim().trim_end_matches(';').trim().trim_start_matches('(').trim_end_matches(')').trim();
+        return v.starts_with('-') || matches!(v, "NULL" | "nullptr" | "false" | "FALSE") || error_status(v);
+    }
+    c.starts_with("throw ") || c == "throw;"
 }
 
 fn is_iteration_cap(l: &str) -> bool {
@@ -326,5 +366,27 @@ mod tests {
         let narrated = "int f(int n) {\n    /* Detect and prevent a negative count. */\n    /* This was the root cause of the crash. */\n    if (n < 0) {\n        return -1; // reject it\n    }\n    use(n);\n    return 0;\n}\n";
         let note = comment_density_note(&[change("src/a.c", before, narrated)]).expect("note");
         assert!(note.contains("src/a.c: 2 of 5 added lines"), "{note}");
+    }
+
+    #[test]
+    fn asserts_guards_and_error_exits_are_known_by_shape_not_by_a_projects_names() {
+        for l in ["assert(p);", "assert (p != NULL);", "DEBUGASSERT(data);", "XML_ASSERT(n > 0);", "g_assert_true(ok);", "_Static_assert(sizeof(x) == 4, \"x\");", "static_assert(N > 0);", "BUG_ON(!p);", "WARN_ON_ONCE(len < 0);"] {
+            assert!(is_assert(l), "{l}");
+        }
+        for l in ["x = assertion_count;", "report(\"assert failed\");", "insert(list, p);", "debug(x);"] {
+            assert!(!is_assert(l), "{l}");
+        }
+        for l in ["if (!p)", "if(len > max) {", "} else if (n == 0) {", "}else if(x)", "else if (y) {"] {
+            assert!(is_guard(l), "{l}");
+        }
+        for l in ["if (x) return;", "ifdef_helper(x);", "else {", "while (x)"] {
+            assert!(!is_guard(l), "{l}");
+        }
+        for l in ["return -1;", "return NULL;", "return (NULL);", "return false;", "return Z_DATA_ERROR;", "return PROJ_OUT_OF_MEMORY;", "return EINVAL;", "goto fail;", "goto err_free;", "goto bail;", "goto done;", "throw std::bad_alloc();"] {
+            assert!(is_error_return(l), "{l}");
+        }
+        for l in ["return 0;", "return n;", "return PROJ_OK;", "return STATUS_SUCCESS;", "return TRUE;", "goto again;", "goto retry_read;", "return len - used;"] {
+            assert!(!is_error_return(l), "{l}");
+        }
     }
 }

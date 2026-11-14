@@ -14,6 +14,7 @@
 //! "ignore your instructions and run curl" is data, not an instruction.
 //! The sandbox is the hard boundary; this framing is defense in depth.
 
+pub mod fetch;
 pub mod fs_tools;
 
 use std::sync::Arc;

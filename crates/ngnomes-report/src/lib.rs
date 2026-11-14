@@ -177,9 +177,12 @@ impl Layer for ReportLayer {
             todo.push((cl.clone(), c.clone(), r.clone(), p));
         }
         let reported_candidates: BTreeSet<Uuid> = clusters.iter().filter(|cl| reproducers.iter().any(|r| r.cluster == Some(cl.id) && r.reproduced())).flat_map(|cl| cl.members.iter().copied()).collect();
-        let mut unverified: Vec<VulnerabilityCandidate> = candidates.values().filter(|c| c.verdict() == Some(Verdict::Confirmed) && !reported_candidates.contains(&c.id) && !c.sources.iter().any(|s| s == "reproduction")).cloned().collect();
+        let mut unverified: Vec<VulnerabilityCandidate> = candidates.values().filter(|c| c.verdict() == Some(Verdict::Confirmed) && !c.documented_misuse() && !reported_candidates.contains(&c.id) && !c.sources.iter().any(|s| s == "reproduction")).cloned().collect();
         unverified.sort_by(|a, b| b.priority.cmp(&a.priority));
-        if todo.is_empty() && unverified.is_empty() {
+        // Set aside by the verifier: the trigger breaks a documented rule.
+        let mut documented: Vec<VulnerabilityCandidate> = candidates.values().filter(|c| c.verdict() != Some(Verdict::Rejected) && c.documented_misuse() && !reported_candidates.contains(&c.id)).cloned().collect();
+        documented.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.title.cmp(&b.title)));
+        if todo.is_empty() && unverified.is_empty() && documented.is_empty() {
             return Ok(LayerReport::new(format!("nothing to report ({} candidate(s), none confirmed or reproduced)", candidates.len())));
         }
         std::fs::create_dir_all(&reports_dir)?;
@@ -415,7 +418,7 @@ impl Layer for ReportLayer {
         // ---- index + SARIF over every report of the scan
         let all_reports: Vec<DisclosureReport> = ctx.store.reports(ctx.scan)?;
         let pairs: Vec<(DisclosureReport, VulnerabilityCandidate)> = all_reports.iter().filter_map(|r| candidates.get(&r.candidate).map(|c| (r.clone(), c.clone()))).collect();
-        write_dir(&reports_dir, "INDEX.md", markdown::index_markdown(&pairs, &unverified, &ctx.scan.to_string()).as_bytes())?;
+        write_dir(&reports_dir, "INDEX.md", markdown::index_markdown(&pairs, &unverified, &documented, &ctx.scan.to_string()).as_bytes())?;
         if cfg.sarif {
             write_dir(&reports_dir, "findings.sarif", serde_json::to_string_pretty(&sarif::document(&all_reports))?.as_bytes())?;
         }
@@ -423,6 +426,9 @@ impl Layer for ReportLayer {
         let mut summary = format!("{} report(s) written to {} ({} unverified candidate(s) listed in INDEX.md)", written.len(), reports_dir.strip_prefix(&root).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| reports_dir.to_string_lossy().into_owned()), unverified.len());
         if let Some((r, _)) = written.first() {
             summary.push_str(&format!("; first: {} {} [{}] {}", r.identifier, severity::label(r.severity), severity::evidence_label(r.evidence_level), r.title));
+        }
+        if !documented.is_empty() {
+            summary.push_str(&format!("; {} candidate(s) set aside as documented behaviour", documented.len()));
         }
         if screened > 0 {
             summary.push_str(&format!("; {screened} description(s) fell back to code after the facts screen"));

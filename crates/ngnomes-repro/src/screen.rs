@@ -122,13 +122,54 @@ fn in_comment_or_string(prefix: &str) -> bool {
     line.contains("//") || line.matches('"').count() % 2 == 1
 }
 
+/// An allocator the reproducer defines and hands to the target: a
+/// function returning `void *` that takes a size by value, and whose
+/// name is used somewhere without being called (passed to whatever
+/// function or structure the project takes its allocator through). Which
+/// function that is differs per project and is not listed here; the
+/// shape of what is handed over does not.
+fn handed_allocator(src: &str) -> Option<String> {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    for (at, _) in src.match_indices("void") {
+        let rest = src[at + 4..].trim_start();
+        let Some(rest) = rest.strip_prefix('*') else { continue };
+        let rest = rest.trim_start();
+        let name: String = rest.chars().take_while(|c| ident(*c)).collect();
+        if name.is_empty() || matches!(name.as_str(), "malloc" | "calloc" | "realloc") {
+            continue;
+        }
+        let after = rest[name.len()..].trim_start();
+        let Some(params) = after.strip_prefix('(').and_then(|p| p.split_once(')')) else { continue };
+        // A definition, with a size passed by value.
+        if !params.1.trim_start().starts_with('{') {
+            continue;
+        }
+        let by_value = params.0.split(',').any(|p| p.contains("size_t") && !p.contains('*'));
+        if !by_value {
+            continue;
+        }
+        // Used by name without a call: handed over, not just called.
+        let handed = src.match_indices(name.as_str()).any(|(i, _)| {
+            let before = src[..i].chars().next_back().map(|c| !ident(c)).unwrap_or(true);
+            let tail = &src[i + name.len()..];
+            let whole = tail.chars().next().map(|c| !ident(c)).unwrap_or(true);
+            before && whole && !tail.trim_start().starts_with('(')
+        });
+        if handed {
+            return Some(name);
+        }
+    }
+    None
+}
+
 /// Markers of allocation-failure injection in reproducer sources (an
-/// allocator hook or interposition, an address-space limit) and in the
+/// allocator hook, interposition or one the reproducer supplies, an
+/// address-space limit) and in the
 /// build or run commands (symbol wrapping, preloading). Returns the first
 /// marker found; a reproducer that needs one demonstrates a defect on an
 /// out-of-memory path, which the severity computation steps down.
 pub fn allocation_failure_injection<'a>(sources: impl IntoIterator<Item = &'a str>, build: &str, run: &str) -> Option<String> {
-    const SOURCE_MARKERS: &[&str] = &["xmlMemSetup", "xmlGcMemSetup", "__malloc_hook", "mallopt(", "RLIMIT_AS", "RLIMIT_DATA", "setrlimit(", "ENOMEM"];
+    const SOURCE_MARKERS: &[&str] = &["__malloc_hook", "__realloc_hook", "mallopt(", "RLIMIT_AS", "RLIMIT_DATA", "setrlimit(", "ENOMEM"];
     const DEFINITIONS: &[&str] = &["void *malloc(", "void* malloc(", "void *calloc(", "void* calloc(", "void *realloc(", "void* realloc("];
     for src in sources {
         for m in SOURCE_MARKERS {
@@ -138,6 +179,9 @@ pub fn allocation_failure_injection<'a>(sources: impl IntoIterator<Item = &'a st
         }
         if DEFINITIONS.iter().any(|d| src.contains(d)) {
             return Some("allocator interposition".into());
+        }
+        if let Some(name) = handed_allocator(src) {
+            return Some(format!("allocator `{name}` supplied by the reproducer"));
         }
     }
     if build.contains("--wrap=malloc") || build.contains("--wrap=calloc") || build.contains("--wrap=realloc") {
@@ -155,7 +199,14 @@ mod tests {
 
     #[test]
     fn allocation_failure_injection_is_found_in_sources_and_commands() {
-        assert_eq!(allocation_failure_injection(["int main(void){ xmlMemSetup(f, m, r, s); }"], "", "").as_deref(), Some("xmlMemSetup"));
+        // Whatever the project's hook is called, the reproducer has to hand it an allocator of its own.
+        let hooked = "static int n;\nstatic void *failing(size_t size) { return n++ > 3 ? NULL : malloc(size); }\nint main(void){ lib_set_allocator(free, failing, realloc); }";
+        assert_eq!(allocation_failure_injection([hooked], "", "").as_deref(), Some("allocator `failing` supplied by the reproducer"));
+        let in_struct = "static void* my_alloc(void *opaque, size_t items, size_t size) { (void)opaque; return calloc(items, size); }\nint main(void){ struct stream s = {0}; s.alloc = my_alloc; }";
+        assert_eq!(allocation_failure_injection([in_struct], "", "").as_deref(), Some("allocator `my_alloc` supplied by the reproducer"));
+        // A helper that is only called, or that takes a size by pointer, is no allocator handed over.
+        let helper = "static void *copy(const void *p, size_t n) { void *q = malloc(n); memcpy(q, p, n); return q; }\nstatic void *slurp(const char *path, size_t *len) { return 0; }\nint main(void){ size_t l; free(copy(\"a\", 1)); free(slurp(\"f\", &l)); }";
+        assert_eq!(allocation_failure_injection([helper], "cc r.c -o r", "./r"), None);
         assert_eq!(allocation_failure_injection(["static int n; void *malloc(size_t s) { return n++ > 3 ? NULL : __libc_malloc(s); }"], "", "").as_deref(), Some("allocator interposition"));
         assert_eq!(allocation_failure_injection(["struct rlimit l = {1<<20,1<<20}; setrlimit(RLIMIT_AS, &l);"], "", "").as_deref(), Some("RLIMIT_AS"));
         assert_eq!(allocation_failure_injection(["int main(void){return 0;}"], "cc r.c -Wl,--wrap=malloc", "").as_deref(), Some("--wrap=malloc"));

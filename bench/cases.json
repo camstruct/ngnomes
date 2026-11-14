@@ -1,5 +1,5 @@
 {
-  "_comment": "Known fixed vulnerabilities for the specificity bench. `fix` is the commit that fixed it; the vulnerable version is its parent. `function` is where the defect lives; `family` the expected CWE family. Detection = a candidate in that function with that family and a verdict other than rejected on the vulnerable version; a false positive = the same on the fixed version. Optional `vulnerable` names the vulnerable commit explicitly (default: parent of `fix`).",
+  "_comment": "Known fixed vulnerabilities for the specificity bench. `fix` is the commit that fixed it; the vulnerable version is its parent. `function` is where the defect lives; `family` the expected CWE family; either may list alternatives separated by commas. Detection = a candidate in that function with that family and a verdict other than rejected on the vulnerable version; a false positive = the same on the fixed version. Optional `vulnerable` and `fixed` name those commits explicitly (defaults: the parent of `fix`, and `fix`); cases that share a commit and a file share one scan. Optional `match` is a case-insensitive regular expression the candidate's title, landmarks or description must also match: a function that takes many decisions needs it, or any point in it would count. No case carries an operator hint: a hint that names the function to look at is knowledge the operator of a scanned project would not have.",
   "cases": [
     {
       "id": "zlib-cve-2022-37434",
@@ -10,7 +10,7 @@
       "function": "inflate",
       "family": "spatial",
       "note": "CVE-2022-37434: heap OOB read/write via gzip header extra field in inflate() when inflateGetHeader() is used. `fix` is the follow-up commit that also repairs the NULL-deref regression introduced by the first fix (eff308a), so the fixed tree is truly clean.",
-      "hint": "entry: inflate, inflateGetHeader",
+      "hint": "",
       "vulnerable": "eff308af425b67093bab25f80f1ae950166bece1^"
     },
     {
@@ -22,7 +22,7 @@
       "function": "inflate",
       "family": "pointer",
       "note": "The first CVE-2022-37434 fix (eff308a) computed len = state->head->extra_len - state->length before checking state->head for NULL: a regression repaired by this commit. nGnomes found it unprompted on 2026-10-31.",
-      "hint": "entry: inflate, inflateGetHeader"
+      "hint": ""
     },
     {
       "id": "zlib-cve-2018-25032",
@@ -33,7 +33,7 @@
       "function": "deflate_stored",
       "family": "spatial",
       "note": "CVE-2018-25032: deflate memory corruption with Z_FIXED and many distant matches (pending buffer overrun)",
-      "hint": "entry: deflate, deflateInit2_"
+      "hint": ""
     },
     {
       "id": "cjson-setvaluestring-overlap",
@@ -45,7 +45,7 @@
       "function": "cJSON_SetValuestring",
       "family": "spatial",
       "note": "cJSON #881: strcpy of an overlapping/longer string into the existing valuestring (heap overflow)",
-      "hint": "entry: cJSON_SetValuestring"
+      "hint": ""
     },
     {
       "id": "cjson-detach-null",
@@ -56,7 +56,7 @@
       "function": "cJSON_DetachItemViaPointer",
       "family": "pointer",
       "note": "NULL dereference of item->prev in cJSON_DetachItemViaPointer",
-      "hint": "entry: cJSON_DetachItemViaPointer"
+      "hint": ""
     },
     {
       "id": "cjson-merge-patch-uaf",
@@ -67,7 +67,7 @@
       "function": "merge_patch",
       "family": "temporal",
       "note": "heap use-after-free in merge_patch when the patch is a subtree of the target",
-      "hint": "entry: cJSONUtils_MergePatch"
+      "hint": ""
     },
     {
       "id": "libpng-cve-2019-7317",
@@ -78,7 +78,7 @@
       "function": "png_image_free",
       "family": "temporal",
       "note": "CVE-2019-7317: use-after-free in png_image_free via png_safe_execute",
-      "hint": "entry: png_image_free, png_image_finish_read"
+      "hint": ""
     },
     {
       "id": "zlib-cve-2016-9841",
@@ -89,7 +89,7 @@
       "function": "inflate_fast",
       "family": "pointer",
       "note": "CVE-2016-9841: pointer arithmetic past the buffer (pre-decrement) in inflate_fast; undefined behaviour the compiler may exploit",
-      "hint": "entry: inflate, inflate_fast"
+      "hint": ""
     },
     {
       "id": "zlib-cve-2016-9842",
@@ -100,7 +100,7 @@
       "function": "inflateMark",
       "family": "integer",
       "note": "CVE-2016-9842: left shift of a negative value in inflateMark (undefined behaviour)",
-      "hint": "entry: inflateMark"
+      "hint": ""
     },
     {
       "id": "zlib-cve-2016-9843",
@@ -111,7 +111,7 @@
       "function": "crc32_big",
       "family": "pointer",
       "note": "CVE-2016-9843: pointer pre-decrement before the buffer start in the big-endian CRC loop",
-      "hint": "entry: crc32, crc32_big"
+      "hint": ""
     },
     {
       "id": "curl-cve-2023-38545",
@@ -122,7 +122,81 @@
       "function": "do_SOCKS5",
       "family": "spatial",
       "note": "CVE-2023-38545: SOCKS5 heap buffer overflow when a long hostname is passed to the proxy after a slow-handshake fallback to local resolve",
-      "hint": "entry: Curl_SOCKS5, do_SOCKS5"
+      "hint": ""
+    },
+    {
+      "id": "curl-cve-2026-80229",
+      "project": "curl",
+      "repo": "https://github.com/curl/curl",
+      "fix": "7ea37abc6ac0120ba5f6d94be8d196f7cf1506bb",
+      "file": "lib/vtls/openssl.c",
+      "function": "Curl_ossl_ctx_init",
+      "family": "temporal",
+      "match": "libctx|provider",
+      "note": "CVE-2026-80229: with an OpenSSL 3 provider the library context hangs off the easy handle and is freed with it while a pooled connection still uses it (use-after-free). The fix forbids connection reuse where the context is handed to OpenSSL. Low.",
+      "hint": ""
+    },
+    {
+      "id": "curl-cve-2026-80230",
+      "project": "curl",
+      "repo": "https://github.com/curl/curl",
+      "fix": "5267ed859d545534d0c21675a2b70af5a3b6e3ef",
+      "file": "lib/vtls/openssl.c",
+      "function": "Curl_ossl_check_peer_cert",
+      "family": "logic",
+      "match": "pin",
+      "note": "CVE-2026-80230: with verifypeer and verifyhost off, a server that presents no certificate is accepted before the pinned public key is checked, so CURLOPT_PINNEDPUBLICKEY is not enforced. Logic, no memory error. Low.",
+      "hint": ""
+    },
+    {
+      "id": "curl-cve-2026-80231",
+      "project": "curl",
+      "repo": "https://github.com/curl/curl",
+      "fix": "7be1e70cb6bcd83e130ecfe8cb91b6a7dcdeff42",
+      "file": "lib/vtls/vtls_config.c",
+      "function": "match_ssl_primary_config,clone_ssl_primary_config",
+      "family": "logic",
+      "match": "native",
+      "note": "CVE-2026-80231: the native-CA-store setting was not part of the primary TLS config that connection reuse compares, so a connection made under one trust setting was reused under another. Logic. Low.",
+      "hint": ""
+    },
+    {
+      "id": "curl-cve-2026-80255",
+      "project": "curl",
+      "repo": "https://github.com/curl/curl",
+      "fix": "4f6aa41a0145e930e766775dbe860883d350aa0a",
+      "file": "lib/cookie.c",
+      "function": "parse_cookie_header",
+      "family": "logic",
+      "match": "\\btabs?\\b|\\\\t|htab|0x09",
+      "note": "CVE-2026-80255: a tab instead of a space before the `Secure` attribute made the cookie parser drop the attribute, so the cookie was stored without its secure flag. Logic. Low. `fixed` is the later cookie fix, so this case and CVE-2026-82209 share both trees.",
+      "hint": "",
+      "fixed": "95c1e8915dce64606bd753fd47fc0bd236e31cd6"
+    },
+    {
+      "id": "curl-cve-2026-82208",
+      "project": "curl",
+      "repo": "https://github.com/curl/curl",
+      "fix": "ed0338befd1d865a8ea1fbaa90013a096dedd07a",
+      "file": "lib/vtls/wolfssl.c",
+      "function": "Curl_wssl_setup_x509_store,wssl_populate_x509_store",
+      "family": "logic",
+      "match": "cache|callback|x509_store_setup|twice|again",
+      "note": "CVE-2026-82208: with wolfSSL and CA caching, the flag that keeps the store from being set up twice was not set on a cache hit, so the cached store was reinstalled after an SSL_CTX callback had replaced the trust store. Logic; not in an OpenSSL build of the tree. Low.",
+      "hint": ""
+    },
+    {
+      "id": "curl-cve-2026-82209",
+      "project": "curl",
+      "repo": "https://github.com/curl/curl",
+      "fix": "95c1e8915dce64606bd753fd47fc0bd236e31cd6",
+      "file": "lib/cookie.c",
+      "function": "is_public_suffix,Curl_cookie_add",
+      "family": "logic",
+      "match": "public suffix|psl|tailmatch|host-only",
+      "note": "CVE-2026-82209: a cookie whose Domain attribute equals an origin that is itself a public suffix was stored with wildcard scope instead of host-only. Logic. Low. `vulnerable` is the parent of the earlier cookie fix, where both cookie defects are present.",
+      "hint": "",
+      "vulnerable": "4f6aa41a0145e930e766775dbe860883d350aa0a^"
     }
   ]
 }

@@ -316,7 +316,7 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
     // it counts only when coverage proves the candidate's function ran and
     // the candidate is not a memory-safety prediction.
     if outcome::driver_raised(sig) {
-        let logic_family = matches!(c.family, CweFamily::Input | CweFamily::Integer | CweFamily::Arithmetic | CweFamily::Resource);
+        let logic_family = matches!(c.family, CweFamily::Input | CweFamily::Integer | CweFamily::Arithmetic | CweFamily::Resource | CweFamily::Logic);
         let logic_signal = matches!(c.expected_signal, ExpectedSignal::Assertion | ExpectedSignal::Ubsan | ExpectedSignal::Unknown);
         if obs.outcome != ReproOutcome::AssertionFailure || !(logic_family || logic_signal) {
             return (false, format!("the signal was raised by the reproducer's own code ({}), not by the target: a driver-side check cannot demonstrate a {} defect; make the target itself fail under the sanitizer", sig.frames.first().map(String::as_str).unwrap_or("?"), c.family.as_str()));
@@ -655,6 +655,17 @@ mod tests {
         let reached = ReachabilitySignals { known: true, file_reached: true, function_reached: true, ..Default::default() };
         let (ok, why) = judge(&t, &obs, &reached);
         assert!(ok && why.contains("driver assertion"), "{why}");
+        // A logic candidate is reproduced by the rule asserted in the
+        // driver, with coverage; a sanitizer error on the way is another
+        // defect, not this one.
+        let mut l = (*target()).clone();
+        l.candidate.family = CweFamily::Logic;
+        l.candidate.expected_signal = ExpectedSignal::Assertion;
+        assert!(!judge(&l, &obs, &ReachabilitySignals::default()).0);
+        assert!(judge(&l, &obs, &reached).0);
+        let overflow = ngnomes_core::domain::CrashSignature { tool: "asan".into(), kind: "heap-buffer-overflow".into(), frames: vec!["inflate inflate.c:10".into()], headline: String::new() };
+        let (ok, why) = judge(&l, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(overflow), report: String::new() }, &reached);
+        assert!(!ok && why.contains("different signal class"), "{why}");
         // Memory-safety prediction: a driver assert never counts.
         let mut m = (*target()).clone();
         m.candidate.family = CweFamily::Spatial;

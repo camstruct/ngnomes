@@ -451,6 +451,10 @@ pub struct ContextConfig {
     pub clang: bool,
     /// Wall-clock cap for the clang pass.
     pub clang_timeout_secs: u64,
+    /// Work out which functions allocate and release memory in this
+    /// project (and in the libraries it calls) instead of relying on a
+    /// fixed list of names.
+    pub roles: bool,
 }
 
 impl Default for ContextConfig {
@@ -467,6 +471,7 @@ impl Default for ContextConfig {
             skip_excluded: true,
             clang: true,
             clang_timeout_secs: 600,
+            roles: true,
         }
     }
 }
@@ -499,6 +504,30 @@ pub struct DiscoveryConfig {
     pub max_functions: usize,
     /// Few-shot examples per family taken from the corpus/lab.
     pub corpus_examples: usize,
+    /// Hunt logic defects (a security decision that does not hold) with
+    /// their own specialist, confirmed only against a quoted rule.
+    pub logic: bool,
+    /// Turn the project's past security fixes into patterns and look for
+    /// each where it was not fixed. Needs git history and the build image.
+    pub history: bool,
+    /// Fixing commits read for patterns, newest first.
+    pub history_max_fixes: usize,
+    /// Functions hunted per pattern.
+    pub history_max_sites: usize,
+    /// Show each function who writes the fields it reads.
+    pub field_flows: bool,
+    /// Collect what the project's documents (and, with
+    /// `guidelines.fetch_external`, the specifications they link to)
+    /// say the code does, and check the functions each rule governs.
+    pub rules: bool,
+    /// Documents read for rules, most relevant to the scanned code first.
+    pub rules_max_documents: usize,
+    /// Passages of those documents sent to the model.
+    pub rules_max_chunks: usize,
+    /// Functions checked against the rules that govern them.
+    pub rules_max_checks: usize,
+    /// Specifications to read beyond the ones the tree links to.
+    pub rule_urls: Vec<String>,
 }
 
 impl Default for DiscoveryConfig {
@@ -511,6 +540,16 @@ impl Default for DiscoveryConfig {
             verifier_max_steps: 16,
             max_functions: 2000,
             corpus_examples: 3,
+            logic: true,
+            history: true,
+            history_max_fixes: 40,
+            history_max_sites: 12,
+            field_flows: true,
+            rules: true,
+            rules_max_documents: 30,
+            rules_max_chunks: 40,
+            rules_max_checks: 120,
+            rule_urls: Vec::new(),
         }
     }
 }

@@ -25,8 +25,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use ngnomes_core::domain::{
-    now, AnalysisUnit, Artifact, BuildProfile, CallEdge, DefectCluster, DisclosureReport, FunctionRecord,
-    FunctionUnit, Patch, ProjectKey, ProjectSemantics, RelationshipEdge, Reproducer, ScanId, ScanRun, ProjectGuidelines, TestConventions,
+    now, AnalysisUnit, ApiRole, Artifact, BuildProfile, CallEdge, DefectCluster, DisclosureReport, FixPattern, FunctionRecord,
+    FunctionUnit, Patch, ProjectKey, ProjectRule, ProjectSemantics, RelationshipEdge, Reproducer, ScanId, ScanRun, ProjectGuidelines, TestConventions,
     SharedObject, SourceInventory, Subsystem, TypeRecord, VulnerabilityCandidate,
 };
 use ngnomes_core::error::Result;
@@ -74,6 +74,17 @@ pub trait Store: Send + Sync {
     fn cached_function_unit(&self, body_hash: &str) -> Result<Option<FunctionUnit>>;
     fn cache_function_unit(&self, unit: &FunctionUnit) -> Result<()>;
 
+    /// The memory roles of the project's functions and of the library
+    /// functions it calls; replaced as a whole.
+    fn put_api_roles(&self, scan: ScanId, roles: Vec<ApiRole>) -> Result<()>;
+    fn api_roles(&self, scan: ScanId) -> Result<Vec<ApiRole>>;
+    /// What the project's documents and linked specifications require of
+    /// the code; replaced as a whole.
+    fn put_project_rules(&self, scan: ScanId, rules: Vec<ProjectRule>) -> Result<()>;
+    fn project_rules(&self, scan: ScanId) -> Result<Vec<ProjectRule>>;
+    /// Patterns of the project's past fixes; replaced as a whole.
+    fn put_fix_patterns(&self, scan: ScanId, patterns: Vec<FixPattern>) -> Result<()>;
+    fn fix_patterns(&self, scan: ScanId) -> Result<Vec<FixPattern>>;
     fn put_edge(&self, scan: ScanId, edge: RelationshipEdge) -> Result<()>;
     fn edges(&self, scan: ScanId) -> Result<Vec<RelationshipEdge>>;
 
@@ -169,6 +180,9 @@ struct ScanData {
     function_units: Vec<FunctionUnit>,
     units: Vec<AnalysisUnit>,
     edges: Vec<RelationshipEdge>,
+    api_roles: Vec<ApiRole>,
+    fix_patterns: Vec<FixPattern>,
+    project_rules: Vec<ProjectRule>,
     candidates: Vec<VulnerabilityCandidate>,
     clusters: Vec<DefectCluster>,
     reproducers: Vec<Reproducer>,
@@ -235,6 +249,7 @@ impl Store for MemoryStore {
             s.units.clear();
             s.function_units.clear();
             s.edges.clear();
+            s.api_roles.clear();
         }
         Ok(())
     }
@@ -303,6 +318,27 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    fn put_api_roles(&self, scan: ScanId, roles: Vec<ApiRole>) -> Result<()> {
+        self.scans.lock().unwrap().entry(scan).or_default().api_roles = roles;
+        Ok(())
+    }
+    fn api_roles(&self, scan: ScanId) -> Result<Vec<ApiRole>> {
+        Ok(self.scans.lock().unwrap().get(&scan).map(|s| s.api_roles.clone()).unwrap_or_default())
+    }
+    fn put_fix_patterns(&self, scan: ScanId, patterns: Vec<FixPattern>) -> Result<()> {
+        self.scans.lock().unwrap().entry(scan).or_default().fix_patterns = patterns;
+        Ok(())
+    }
+    fn put_project_rules(&self, scan: ScanId, rules: Vec<ProjectRule>) -> Result<()> {
+        self.scans.lock().unwrap().entry(scan).or_default().project_rules = rules;
+        Ok(())
+    }
+    fn project_rules(&self, scan: ScanId) -> Result<Vec<ProjectRule>> {
+        Ok(self.scans.lock().unwrap().get(&scan).map(|s| s.project_rules.clone()).unwrap_or_default())
+    }
+    fn fix_patterns(&self, scan: ScanId) -> Result<Vec<FixPattern>> {
+        Ok(self.scans.lock().unwrap().get(&scan).map(|s| s.fix_patterns.clone()).unwrap_or_default())
+    }
     fn put_edge(&self, scan: ScanId, edge: RelationshipEdge) -> Result<()> {
         self.scans.lock().unwrap().entry(scan).or_default().edges.push(edge);
         Ok(())

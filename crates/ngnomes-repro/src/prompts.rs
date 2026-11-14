@@ -11,10 +11,34 @@ Workflow: read the candidate, look at the function source and the path from an e
 run_reproducer tells you by code whether the observed signal matches what the candidate predicts (class and location); only then can submit_reproducer be accepted. A crash elsewhere, or a different sanitizer error, is not a reproduction of THIS candidate — keep going, but note it. \
 Reachability feedback is hierarchical: file never executed → you are not reaching the code at all (initialisation, wrong API, not linked); function not executed → wrong call, flags or state; landmark lines not executed → the state constraints are not met; lines executed but no signal → the values/boundary are wrong. \
 Rules that the tools enforce: the target's code is used AS BUILT — never copy, patch, wrap with -include/-imacros, or redefine its types/macros; frames inside .ngnomes-repro/ are the driver and never count as the predicted place, whatever you name your functions; an assert() in your own driver only counts for logic-class candidates and only when coverage shows the target function executed — memory-safety candidates must make the target itself fault under the sanitizer. \
+The reproducer is a caller of the project's API and must be one its documentation allows: keep to the documented call order, object lifetimes and argument ranges (check the public headers and the reference documentation when a sequence is unusual). A signal that only appears when the driver breaks a documented rule shows the documented behaviour, not the defect; if the candidate cannot be triggered otherwise, say so and stop. \
 Do not use system(), exec*, fork, sockets, dlopen or network tools; they are refused. Keep the reproducer small and self-explanatory. Never claim success in text; the tools decide.";
 
 #[allow(clippy::too_many_arguments)]
 pub fn task(c: &VulnerabilityCandidate, function_source: &str, path: &[String], variant: &str, flags: &str, build_note: &str, test_hint: &str, members: usize, prior: &str) -> String {
+    let mut task = task_text(c, function_source, path, variant, flags, build_note, test_hint, members, prior);
+    if c.family == ngnomes_core::domain::CweFamily::Logic {
+        task.push_str(&logic_note(c));
+    }
+    task
+}
+
+/// What reproducing a logic defect means: no sanitizer fires, so the
+/// driver states the rule as an assertion on what the target did.
+pub fn logic_note(c: &VulnerabilityCandidate) -> String {
+    let mut note = String::from("\n\nThis is a LOGIC defect: the target corrupts nothing and no sanitizer will report it. Reproduce it with a driver that brings the target, through its public API as built, to the state described and then assert()s the rule below on what the target observably did (a return code, a stored attribute read back through the API, a flag, the bytes it produced). The assertion must state the rule, so it FAILS on this build and would pass once the defect is fixed; print the observed and the expected value before asserting. An assertion on anything the driver itself computed proves nothing, and coverage must show the candidate's function executing.\n");
+    let v = c.verification.as_ref();
+    for q in v.map(|v| v.rule.as_slice()).unwrap_or_default() {
+        note.push_str(&format!("Rule ({}): {}\n", q.file, q.quote.split_whitespace().collect::<Vec<_>>().join(" ")));
+    }
+    if let Some(ext) = v.map(|v| v.external_rule.trim()).filter(|e| !e.is_empty()) {
+        note.push_str(&format!("Rule named by the verifier, outside the tree and unchecked: {ext}\n"));
+    }
+    note
+}
+
+#[allow(clippy::too_many_arguments)]
+fn task_text(c: &VulnerabilityCandidate, function_source: &str, path: &[String], variant: &str, flags: &str, build_note: &str, test_hint: &str, members: usize, prior: &str) -> String {
     let v = c.verification.as_ref();
     format!(
         "Candidate to reproduce{}:\ntitle: {}\nfunction: {} in {} (lines {}-{})\nfamily: {} {}\nexpected signal: {}\nlandmarks: {}\ndescription: {}\ntrigger scaffold: {}\ntrigger conditions: {}\nverifier evidence: {}\nverifier reasoning: {}\nstatic path from entry: {}\n\nFunction source:\n```c\n{}\n```\n\nBuild: the container holds the project built as the `{}` variant (flags `{}`). Put your files under .ngnomes-repro/ (write_reproducer). For a C driver, include the project's headers from the tree (e.g. -I. -Isrc) and link the built library or objects you find with list_dir/grep; $NGNOMES_CFLAGS/$NGNOMES_LDFLAGS carry the sanitizer, coverage and shim flags — always use them. {}\n{}{}\nStart with test_examples and path_to_entry, then write and run.",
@@ -67,3 +91,21 @@ pub fn prior_context(iteration: u32, files: &[(String, String)], runs_summary: &
 }
 
 pub const CLUSTER_SYSTEM: &str = "You group verified vulnerability candidates by ROOT CAUSE. Two candidates share a root cause when fixing one defect (one missing check, one wrong invariant, one object corruption) removes both — typically the same callee reached from different call sites, or the same object invariant violated by different writers. Different defects in the same function are NOT one cluster. Answer with ONE JSON object: {\"clusters\":[{\"members\":[\"<id>\",\"<id>\"],\"rationale\":\"one sentence\"}]}. Only list clusters with two or more members; everything else is a singleton.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ngnomes_core::domain::*;
+
+    #[test]
+    fn a_logic_task_carries_the_rule_to_assert() {
+        let v = Verification { verdict: Some(Verdict::Confirmed), rule: vec![ContractQuote { file: "docs/pin.md".into(), quote: "aborts the connection\n  if the key does not match".into() }], external_rule: "RFC 7469 section 2.6".into(), ..Default::default() };
+        let mut c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "t".into(), cwe: None, family: CweFamily::Logic, severity: Severity::Low, primary_location: CodeLocation { file: "lib/tls.c".into(), line_start: 1, line_end: 2 }, function: None, function_name: "check_peer".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Assertion, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(v), priority: 1, created_at: 0 };
+        let t = task(&c, "int check_peer(void);", &[], "address+undefined", "-fsanitize=address", "", "", 1, "");
+        assert!(t.contains("This is a LOGIC defect"), "{t}");
+        assert!(t.contains("Rule (docs/pin.md): aborts the connection if the key does not match\n"), "{t}");
+        assert!(t.contains("outside the tree and unchecked: RFC 7469 section 2.6"), "{t}");
+        c.family = CweFamily::Spatial;
+        assert!(!task(&c, "", &[], "address+undefined", "", "", "", 1, "").contains("LOGIC"));
+    }
+}

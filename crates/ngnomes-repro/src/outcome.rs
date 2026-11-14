@@ -401,7 +401,10 @@ pub fn family_matches(family: CweFamily, obs: &Observed) -> bool {
         CweFamily::Concurrency => sig.tool == "tsan" || k == "hang" || k.contains("race") || k.contains("deadlock") || k.contains("lock"),
         CweFamily::Input => true,
         CweFamily::Resource => matches!(k, "leak" | "hang" | "SEGV" | "null-pointer"),
-        CweFamily::Arithmetic => matches!(k, "division-by-zero" | "SIGFPE" | "FPE" | "allocation-size-too-big" | "calloc-overflow" | "heap-buffer-overflow" | "signed-integer-overflow" | "unsigned-integer-overflow"),
+        CweFamily::Arithmetic => matches!(k, "division-by-zero" | "SIGFPE" | "FPE" | "allocation-size-too-big" | "calloc-overflow" | "heap-buffer-overflow" | "signed-integer-overflow" | "unsigned-integer-overflow"),        // A decision that does not hold corrupts nothing: only a failed
+        // check of the rule shows it. A memory error on the way is
+        // another defect.
+        CweFamily::Logic => obs.outcome == ReproOutcome::AssertionFailure,
     }
 }
 

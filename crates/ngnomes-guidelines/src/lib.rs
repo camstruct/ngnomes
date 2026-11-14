@@ -10,7 +10,10 @@
 //! a planted violation, or the submission is refused. Cached by tree hash
 //! and by the content of the files the record names.
 
-pub mod fetch;
+/// The page fetcher lives with the other agent tools; this is its old path.
+pub mod fetch {
+    pub use ngnomes_agent::fetch::*;
+}
 pub mod lint;
 
 use std::collections::BTreeMap;
@@ -376,7 +379,7 @@ pub fn rules_text(g: &ProjectGuidelines, topics: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fetch::tests::Scripted;
+    use crate::fetch::Scripted;
     use ngnomes_core::scope::{ScanKind, ScanScope};
     use ngnomes_llm::{ChatRequest, ChatResponse, LlmProvider, Role, ToolCall};
     use ngnomes_sandbox::{ScriptedProvider, ScriptedSandbox};

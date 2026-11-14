@@ -46,8 +46,15 @@ impl Corpus {
     }
 }
 
+/// Where a project's confirmed points are kept. Examples calibrate the
+/// hunters of the project they were confirmed in and of no other: a data
+/// directory that several projects share keeps one corpus per project.
 fn corpus_dir(ctx: &LayerContext) -> std::path::PathBuf {
-    ctx.config.data_dir_for(&ctx.scope.root).join("cache").join("corpus")
+    let dir = ctx.config.data_dir_for(&ctx.scope.root).join("cache").join("corpus");
+    match (&ctx.config.data_dir, ctx.scope.root.file_name()) {
+        (Some(_), Some(project)) => dir.join(project),
+        _ => dir,
+    }
 }
 
 pub fn load(ctx: &LayerContext) -> Result<std::sync::Arc<Corpus>> {

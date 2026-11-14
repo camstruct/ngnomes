@@ -1,6 +1,6 @@
 //! # ngnomes-context — Layer 2, project relationship composition
 //!
-//! Six passes, all store-mediated (see `docs/design.md`, "Layer 2 design
+//! Seven passes, all store-mediated (see `docs/design.md`, "Layer 2 design
 //! note"):
 //!
 //! 1. **Facts** (no model): tree-sitter functions, types, call graph, entry
@@ -15,8 +15,12 @@
 //!    functions and subsystem cores.
 //! 5. **Object lifespans** (strong tier): narratives for the highest-priority
 //!    shared objects.
-//! 6. **Edges**: structural edges from facts, semantic edges from the units'
-//!    stated assumptions about callees.
+//! 6. **API roles** (cheap tier, cached by body hash): which functions
+//!    allocate and which release memory in this project; proposed by the
+//!    model, kept only where the facts agree. Library names by name.
+//! 7. **Edges**: structural edges from facts (calls, object touches, who
+//!    writes the fields another function reads), semantic edges from the
+//!    units' stated assumptions about callees.
 //!
 //! Without a model (or once the first call fails with a provider error) the
 //! layer still completes with facts only and says so.
@@ -26,6 +30,7 @@ pub mod edges;
 pub mod facts;
 pub mod objects;
 pub mod prompts;
+pub mod roles;
 pub mod sources;
 pub mod subsystems;
 pub mod units;
@@ -147,7 +152,17 @@ impl Layer for ContextLayer {
             model_off = Some(reason);
         }
 
-        // ---- 6. edges
+        // ---- 6. api roles (by name without a model)
+        if ctx.config.context.roles {
+            let r = roles::run(ctx, &facts, &sources, &in_scope, model_off.is_none()).await?;
+            tasks += r.calls;
+            summary.push_str(&format!("; {}", r.summary()));
+            if let Some(reason) = r.model_off {
+                model_off = Some(reason);
+            }
+        }
+
+        // ---- 7. edges
         let e = edges::run(ctx, &facts, &unit_ids)?;
         summary.push_str(&format!("; edges: {} static, {} semantic", e.static_edges, e.semantic_edges));
 

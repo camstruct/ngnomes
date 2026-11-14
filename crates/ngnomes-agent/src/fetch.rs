@@ -1,4 +1,5 @@
-//! Guideline pages outside the tree. Opt-in (`guidelines.fetch_external`)
+//! Pages outside the tree: a project's guideline pages, and the
+//! specifications its files point at. Opt-in (`guidelines.fetch_external`)
 //! and narrow: `https` only, public hosts only, and only pages the
 //! project itself points at — a URL written in a file of the tree, a link
 //! on a page already read (same host), or one the operator listed. The
@@ -12,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ngnomes_agent::fs_tools::confine;
-use ngnomes_agent::{Tool, ToolResult};
+use crate::fs_tools::confine;
+use crate::{Tool, ToolResult};
 use ngnomes_core::error::Result;
 use ngnomes_llm::ToolSpec;
 use reqwest::Url;
@@ -331,29 +332,29 @@ impl Tool for FetchUrl {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
+/// Test double: serves scripted pages and records what was asked for.
+#[derive(Default)]
+pub struct Scripted {
+    pub pages: BTreeMap<String, (String, String)>,
+    pub asked: Mutex<Vec<String>>,
+}
+impl Scripted {
+    pub fn with(mut self, url: &str, content_type: &str, body: &str) -> Self {
+        self.pages.insert(url.into(), (content_type.into(), body.into()));
+        self
+    }
+}
+#[async_trait]
+impl Fetcher for Scripted {
+    async fn fetch(&self, url: &Url) -> std::result::Result<Page, String> {
+        self.asked.lock().unwrap().push(url.to_string());
+        self.pages.get(url.as_str()).map(|(ct, body)| page_of(url, ct, body)).ok_or_else(|| format!("{url}: HTTP 404"))
+    }
+}
 
-    /// Serves scripted pages and records what was asked for.
-    #[derive(Default)]
-    pub struct Scripted {
-        pub pages: BTreeMap<String, (String, String)>,
-        pub asked: Mutex<Vec<String>>,
-    }
-    impl Scripted {
-        pub fn with(mut self, url: &str, content_type: &str, body: &str) -> Self {
-            self.pages.insert(url.into(), (content_type.into(), body.into()));
-            self
-        }
-    }
-    #[async_trait]
-    impl Fetcher for Scripted {
-        async fn fetch(&self, url: &Url) -> std::result::Result<Page, String> {
-            self.asked.lock().unwrap().push(url.to_string());
-            self.pages.get(url.as_str()).map(|(ct, body)| page_of(url, ct, body)).ok_or_else(|| format!("{url}: HTTP 404"))
-        }
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[test]
     fn only_public_https_hosts_parse() {

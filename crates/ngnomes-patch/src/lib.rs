@@ -150,7 +150,14 @@ impl Layer for PatchLayer {
         // ---- semantics, once (container from the plain image for git history)
         let sem_image = profile.image.clone();
         let sem_spec = SandboxSpec::new(ctx.scope.root.clone(), sem_image, false, "semantics");
-        let sem_sandbox = ctx.sandboxes.create(&sem_spec).await?;
+        let mut sem_sandbox = ctx.sandboxes.create(&sem_spec).await?;
+        // An image made before git went into build images has no history
+        // to show the semantics agent: install it once, by code.
+        let no_git = sem_sandbox.exec("test -e .git && ! command -v git >/dev/null 2>&1 && echo no-git", &ngnomes_sandbox::ExecOptions::timeout(30)).await.map(|o| o.stdout.contains("no-git")).unwrap_or(false);
+        if no_git && ngnomes_build::layer::backfill_tool(ctx, &profile, "git", "the patch layer's history tool").await? {
+            let _ = sem_sandbox.destroy().await;
+            sem_sandbox = ctx.sandboxes.create(&sem_spec).await?;
+        }
         let sem = semantics::ensure(ctx, &inventory, &sem_sandbox).await;
         let _ = sem_sandbox.destroy().await;
         let (semantics, cached) = sem?;

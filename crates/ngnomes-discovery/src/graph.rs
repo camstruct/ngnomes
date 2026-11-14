@@ -3,7 +3,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use ngnomes_analysis::Facts;
-use ngnomes_core::domain::{AnalysisUnit, CallEdge, FunctionRecord, FunctionUnit, RiskLevel, SharedObject, Subsystem, TypeRecord};
+use ngnomes_analysis::flows::FieldFlows;
+use ngnomes_core::domain::{AnalysisUnit, ApiRole, CallEdge, FunctionRecord, FunctionUnit, RiskLevel, RoleKind, SharedObject, Subsystem, TypeRecord};
 use ngnomes_core::error::Result;
 use ngnomes_orchestrator::LayerContext;
 use uuid::Uuid;
@@ -29,6 +30,11 @@ pub struct Graph {
     /// specialist runs and 73 of 300 verifications, confirming only API
     /// misuse; without threads the family is re-entrancy at most.
     pub threaded: bool,
+    /// Memory roles by function name: the project's own allocators and
+    /// deallocators and the library ones it calls.
+    pub roles: HashMap<String, Vec<ApiRole>>,
+    /// Who writes and who reads each struct field.
+    pub flows: FieldFlows,
 }
 
 /// One `#define`, with its continuation lines.
@@ -112,6 +118,11 @@ impl Graph {
                 || f.calls.iter().any(|c| c.starts_with("pthread_") || c.starts_with("thrd_") || c.starts_with("mtx_") || c.starts_with("atomic_") || c.starts_with("__sync_") || c.starts_with("__atomic_") || c == "CreateThread" || c == "_beginthreadex")
         });
         let briefings = ctx.store.units(ctx.scan)?.into_iter().map(|u| (u.location.file.clone(), u)).collect();
+        let flows = FieldFlows::build(&functions);
+        let mut roles: HashMap<String, Vec<ApiRole>> = HashMap::new();
+        for r in ctx.store.api_roles(ctx.scan)? {
+            roles.entry(r.name.clone()).or_default().push(r);
+        }
         Ok(Self {
             functions,
             by_id,
@@ -126,7 +137,26 @@ impl Graph {
             types: ctx.store.types(ctx.scan)?,
             macros,
             threaded,
+            roles,
+            flows,
         })
+    }
+
+    pub fn set_roles(&mut self, roles: Vec<ApiRole>) {
+        self.roles.clear();
+        for r in roles {
+            self.roles.entry(r.name.clone()).or_default().push(r);
+        }
+    }
+
+    /// Whether `name` releases memory (the object or what it owns).
+    pub fn releases(&self, name: &str) -> bool {
+        self.roles.get(name).map(|rs| rs.iter().any(|r| matches!(r.kind, RoleKind::Deallocator | RoleKind::Clears))).unwrap_or(false)
+    }
+
+    /// The roles of the functions `f` calls, one line each, in call order.
+    pub fn callee_roles(&self, f: &FunctionRecord) -> Vec<String> {
+        f.calls.iter().filter_map(|c| self.roles.get(c)).flatten().map(ApiRole::describe).collect()
     }
 
     pub fn get(&self, id: Uuid) -> Option<&FunctionRecord> {

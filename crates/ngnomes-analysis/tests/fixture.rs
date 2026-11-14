@@ -100,6 +100,7 @@ int use_ring() { ng::Ring r; return r.push(1); }
         ("include/old.h", r#"
 #define OF(args) args
 ZEXTERN int ZEXPORT old_api OF((int x));
+#define local static
 "#),
         ("src/old.c", r#"
 #include "old.h"
@@ -219,7 +220,7 @@ fn extracts_functions_types_calls_entries_reachability_and_touches() {
     assert!(old.calls.contains(&"old_helper".to_string()) && old.calls.contains(&"pkt_parse".to_string()), "{:?}", old.calls);
     assert!(f("old_helper").reachable);
     let ft = f("fixedtables");
-    assert!(ft.is_static, "recovered `local` definition is static");
+    assert!(ft.is_static, "the tree defines `local` as static, so a recovered `local` definition is static");
     assert!(ft.line_start > f("old_helper").line_end);
     // (Whether tree-sitter or the fallback scanner produced these records is
     // version-dependent; `fallback::tests` covers the scanner on the zlib

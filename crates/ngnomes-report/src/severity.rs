@@ -37,8 +37,13 @@ pub fn base(sig: Option<&CrashSignature>, outcome: &ReproOutcome) -> Severity {
 
 /// Adjust for reachability and confidence: attacker-reachable raises one
 /// step (capped at High: Critical needs human judgement), API-misuse-only
-/// lowers one step, a flaky reproduction lowers one step.
+/// lowers one step, a flaky reproduction lowers one step. A trigger that
+/// breaks a rule quoted from the project's documentation is informational
+/// whatever the signal: the library works as documented.
 pub fn compute(c: &VulnerabilityCandidate, r: Option<&Reproducer>) -> Severity {
+    if c.documented_misuse() {
+        return Severity::Info;
+    }
     let mut s = match r {
         Some(r) => base(r.signature.as_ref(), &r.outcome),
         None => Severity::Low,
@@ -127,6 +132,9 @@ mod tests {
         assert_eq!(compute(&cand(false, false), Some(&r)), Severity::High);
         assert_eq!(compute(&cand(true, false), Some(&r)), Severity::High, "capped at High");
         assert_eq!(compute(&cand(false, true), Some(&r)), Severity::Medium);
+        let mut documented = cand(false, true);
+        documented.verification.as_mut().unwrap().contract = vec![ngnomes_core::domain::ContractQuote { file: "doc/reference.html".into(), quote: "Parent parsers must outlive subparsers.".into() }];
+        assert_eq!(compute(&documented, Some(&r)), Severity::Info, "documented behaviour is informational whatever the signal");
         r.allocation_failure_injected = Some("xmlMemSetup".into());
         assert_eq!(compute(&cand(false, false), Some(&r)), Severity::Medium, "an injected allocation failure steps down");
         r.allocation_failure_injected = None;

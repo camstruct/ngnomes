@@ -28,6 +28,12 @@ pub struct PointJson {
     pub trigger_scaffold: String,
     #[serde(deserialize_with = "ngnomes_context::sources::flex_list")]
     pub trigger_conditions: Vec<String>,
+    /// History hunter only: the short hash of the fix this point repeats.
+    #[serde(deserialize_with = "ngnomes_context::sources::flex_string")]
+    pub pattern: String,
+    /// Rule check only: the id of the rule this point departs from.
+    #[serde(deserialize_with = "ngnomes_context::sources::flex_string")]
+    pub rule: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -96,7 +102,8 @@ pub fn candidate(p: PointJson, f: &FunctionRecord, source: &str, family_hint: Op
         function_name: f.name.clone(),
         landmarks: p.landmarks,
         description: p.description,
-        expected_signal: ExpectedSignal::parse(&p.expected_signal),
+        // A logic defect has one signal: the rule, asserted.
+        expected_signal: if family == CweFamily::Logic { ExpectedSignal::Assertion } else { ExpectedSignal::parse(&p.expected_signal) },
         trigger_scaffold: p.trigger_scaffold,
         trigger_conditions: p.trigger_conditions,
         supporting_units: vec![],
@@ -134,6 +141,10 @@ fn overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f32 {
 /// survives and keeps its family; sources and conditions union.
 /// `callers` lets a point reported at a direct caller merge into the same
 /// defect reported at the callee ("negation in the callee inflateReset2").
+/// A point that carries a verdict is never merged away and never
+/// rewritten, so a later run of the layer over stored points keeps every
+/// verdict: two verified points stay two, and a verified point absorbs an
+/// unverified duplicate.
 pub fn dedup(points: Vec<VulnerabilityCandidate>) -> Vec<VulnerabilityCandidate> {
     dedup_with(points, &HashMap::new())
 }
@@ -151,14 +162,37 @@ pub fn dedup_with(points: Vec<VulnerabilityCandidate>, callers: &HashMap<Uuid, V
             let ov = overlap(&keys[*i], &key);
             let same_fn = q.function == p.function;
             let same_family = q.family == p.family;
-            (same_fn && same_family && (ov >= 0.5 || q.cwe.is_some() && q.cwe == p.cwe && ov >= 0.25))
-                || (same_fn && !same_family && ov >= 0.6)
-                || (!same_fn && is_caller(q.function, p.function) && ov >= 0.6)
+            // Two verdicts are two pieces of evidence: neither is merged away.
+            !(q.verification.is_some() && p.verification.is_some())
+                && ((same_fn && same_family && (ov >= 0.5 || q.cwe.is_some() && q.cwe == p.cwe && ov >= 0.25))
+                    || (same_fn && !same_family && ov >= 0.6)
+                    || (!same_fn && is_caller(q.function, p.function) && ov >= 0.6))
         });
         match dup {
             Some((i, _)) => {
                 let q = &mut out[i];
-                if p.score > q.score {
+                if p.verification.is_some() {
+                    // The verified point is the record its verdict was
+                    // written about: it survives whole and takes over the
+                    // other's sources and conditions.
+                    let mut kept = p.clone();
+                    for s in std::mem::take(&mut q.sources) {
+                        if !kept.sources.contains(&s) {
+                            kept.sources.push(s);
+                        }
+                    }
+                    for c in std::mem::take(&mut q.trigger_conditions) {
+                        if !kept.trigger_conditions.contains(&c) {
+                            kept.trigger_conditions.push(c);
+                        }
+                    }
+                    *q = kept;
+                    keys[i].extend(key);
+                    continue;
+                }
+                // A verified survivor keeps its text and place, whatever
+                // the newcomer scored.
+                if q.verification.is_none() && p.score > q.score {
                     q.score = p.score;
                     q.title = p.title.clone();
                     q.description = p.description.clone();
@@ -275,5 +309,39 @@ mod tests {
         assert_eq!(merged[0].family, CweFamily::Integer);
         assert_eq!(merged[0].score, 0.5);
         assert_eq!(merged[0].sources.len(), 2, "generalist + specialist:pointer, deduped");
+    }
+
+    #[test]
+    fn a_verdict_is_never_merged_away() {
+        use ngnomes_core::domain::{Verdict, Verification};
+        let f = func("parse");
+        let mk = |title: &str, score: f32, source: &str, verdict: Option<Verdict>| {
+            let mut c = candidate(point(title, "the memcpy into p->buf after the length check", "spatial", "CWE-787", score), &f, source, None, None).unwrap();
+            c.verification = verdict.map(|v| Verification { verdict: Some(v), reasoning: format!("about: {title}"), ..Default::default() });
+            c
+        };
+        let confirmed = mk("memcpy overflow into p->buf", 0.4, "generalist", Some(Verdict::Confirmed));
+        let rejected = mk("heap overflow in memcpy to p->buf", 0.9, "specialist:spatial", Some(Verdict::Rejected));
+        let fresh = mk("overflow of p->buf in the memcpy", 0.95, "history:abc", None);
+
+        // Stored verdicts first, a new duplicate after: both verdicts stay,
+        // the newcomer is absorbed and rewrites nothing.
+        let merged = dedup(vec![confirmed.clone(), rejected.clone(), fresh.clone()]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].title, confirmed.title);
+        assert_eq!(merged[0].score, 0.4);
+        assert_eq!(merged[0].verdict(), Some(Verdict::Confirmed));
+        assert_eq!(merged[0].sources, vec!["generalist", "history:abc"]);
+        assert_eq!(merged[1].verdict(), Some(Verdict::Rejected));
+        // The other order: the verified point takes the place of the
+        // unverified one it duplicates.
+        let merged = dedup(vec![fresh, confirmed.clone()]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].id, merged[0].verdict()), (confirmed.id, Some(Verdict::Confirmed)));
+        assert_eq!(merged[0].sources, vec!["generalist", "history:abc"]);
+        // Running it again changes nothing.
+        let once = dedup(vec![confirmed.clone(), rejected.clone()]);
+        let twice = dedup(once.clone());
+        assert_eq!(once.iter().map(|c| c.id).collect::<Vec<_>>(), twice.iter().map(|c| c.id).collect::<Vec<_>>());
     }
 }

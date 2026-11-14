@@ -420,6 +420,115 @@ pub struct SharedObject {
     pub narrative: Option<ObjectNarrative>,
 }
 
+/// What a function does with the memory it is handed or hands out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleKind {
+    /// Returns an object the caller owns.
+    Allocator,
+    /// Releases the object its argument points to: the pointer dangles.
+    Deallocator,
+    /// Releases what its argument owns; the argument itself stays valid.
+    Clears,
+}
+
+/// Where an API role came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleSource {
+    /// A name the facts hold no definition for (a library function or a
+    /// macro), by the name alone: `X509_free`, `curlx_free`.
+    Name,
+    /// Proposed by the model for a function of the tree and checked
+    /// against the facts: the parameter exists and the call graph reaches
+    /// an allocator or deallocator.
+    Model,
+}
+
+/// The memory role of one function of the project's API or of a library
+/// it calls: the project's own `malloc` and `free`, which no fixed list
+/// of names knows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiRole {
+    pub name: String,
+    /// The function's record; `None` for a function outside the tree.
+    #[serde(default)]
+    pub function: Option<Uuid>,
+    pub kind: RoleKind,
+    /// The parameter released (deallocator, clears), by name.
+    #[serde(default)]
+    pub param: Option<String>,
+    /// An allocator that can return NULL.
+    #[serde(default)]
+    pub may_return_null: bool,
+    pub source: RoleSource,
+    #[serde(default)]
+    pub note: String,
+}
+
+impl ApiRole {
+    /// One line for a prompt: `freecookie(co): releases co; the pointer dangles`.
+    pub fn describe(&self) -> String {
+        let arg = self.param.as_deref().unwrap_or("its argument");
+        let what = match self.kind {
+            RoleKind::Allocator if self.may_return_null => "returns an object the caller owns; can return NULL".to_string(),
+            RoleKind::Allocator => "returns an object the caller owns".to_string(),
+            RoleKind::Deallocator => format!("releases {arg}; the pointer dangles afterwards"),
+            RoleKind::Clears => format!("releases what {arg} owns; {arg} itself stays valid"),
+        };
+        match self.source {
+            RoleSource::Name => format!("{}: {what} (by its name)", self.name),
+            RoleSource::Model => format!("{}: {what}", self.name),
+        }
+    }
+}
+
+/// A defect this project fixed before, generalised from the fixing commit
+/// so the same mistake can be looked for where it was not fixed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FixPattern {
+    /// The fixing commit (full hash) and its subject.
+    pub commit: String,
+    pub subject: String,
+    pub family: Option<CweFamily>,
+    pub cwe: String,
+    /// What the code did wrong before the fix, in terms that apply to
+    /// other code of the project.
+    pub flaw: String,
+    /// What the fix does about it.
+    pub fix: String,
+    /// Functions, macros and fields whose other uses can carry the same
+    /// flaw; each one exists in the facts.
+    pub anchors: Vec<String>,
+    /// Functions the commit changed (from the diff's hunk headers).
+    pub fixed_functions: Vec<String>,
+    /// The diff, capped, for the hunter.
+    pub diff: String,
+    pub model: String,
+}
+
+/// Something the project, or a specification it points at, says its code
+/// does: a passage quoted from a document, with what it requires. The
+/// quote was found in its source by code. Rules are what a defect with
+/// no sanitizer-visible outcome is measured against.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectRule {
+    /// Stable short id (hash of source and quote).
+    pub id: String,
+    /// A path relative to the project root, or the URL a page was fetched from.
+    pub source: String,
+    /// The document is outside the tree (a specification the tree links to).
+    pub external: bool,
+    /// The passage, verbatim.
+    pub quote: String,
+    /// What it requires of the code, in one sentence.
+    pub rule: String,
+    /// Terms the rule is about, for finding the code it governs.
+    pub subjects: Vec<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Layer 2 — model-written context
 // ---------------------------------------------------------------------------
@@ -595,6 +704,12 @@ pub enum CweFamily {
     Resource,
     /// Divide by zero, wrong buffer-size calculation (CWE-369/131).
     Arithmetic,
+    /// A security decision that does not hold: a check skipped on some
+    /// path, a reuse or cache key that leaves out what the decision
+    /// depends on, an attribute parsed two ways, a stated rule not
+    /// enforced (CWE-295/287/863/488/436/573). No memory error: the
+    /// reproducer asserts the rule.
+    Logic,
 }
 
 impl CweFamily {
@@ -607,6 +722,7 @@ impl CweFamily {
         CweFamily::Input,
         CweFamily::Resource,
         CweFamily::Arithmetic,
+        CweFamily::Logic,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -619,6 +735,7 @@ impl CweFamily {
             CweFamily::Input => "input",
             CweFamily::Resource => "resource",
             CweFamily::Arithmetic => "arithmetic",
+            CweFamily::Logic => "logic",
         }
     }
 
@@ -639,6 +756,7 @@ impl CweFamily {
             134 | 78 | 22 | 77 | 88 | 73 => CweFamily::Input,
             401 | 772 | 252 | 404 | 775 | 391 | 703 => CweFamily::Resource,
             369 | 131 | 128 | 682 => CweFamily::Arithmetic,
+            295 | 287 | 284 | 285 | 290 | 294 | 297 | 299 | 306 | 345 | 346 | 347 | 358 | 372 | 436 | 444 | 488 | 573 | 597 | 613 | 639 | 693 | 697 | 841 | 862 | 863 | 200 | 201 => CweFamily::Logic,
             _ => return None,
         })
     }
@@ -654,6 +772,7 @@ impl CweFamily {
             CweFamily::Input => "CWE-134 format string, CWE-78 command injection, CWE-22 path traversal",
             CweFamily::Resource => "CWE-401/772 resource leaks, CWE-252 unchecked return values, improper error handling",
             CweFamily::Arithmetic => "CWE-369 divide by zero, CWE-131 incorrect calculation of buffer size",
+            CweFamily::Logic => "CWE-295/287 a certificate, key or credential check that some path skips, CWE-863/693 a policy enforced on one path and not another, CWE-488 state reused across a boundary its reuse key ignores, CWE-436 an attribute parsed two ways, CWE-573 a rule the project or its protocol states and the code does not enforce",
         }
     }
 }
@@ -720,8 +839,35 @@ pub struct Verification {
     /// Only reachable by calling the API outside its documented contract
     /// (e.g. passing INT_MIN where the docs say 8..15). Real, but low value.
     pub api_misuse_only: bool,
+    /// What the project's documentation says about the call sequence the
+    /// trigger needs; every passage was found in its file by code.
+    pub contract: Vec<ContractQuote>,
+    /// For a logic defect: the rule that does not hold, as the project
+    /// states it (documentation, a header, a comment, the code that
+    /// enforces it elsewhere); every passage was found in its file by code.
+    pub rule: Vec<ContractQuote>,
+    /// A specification outside the tree the verifier named for the rule
+    /// (an RFC section). Nothing checked it: such a point is never
+    /// `confirmed` on it alone.
+    pub external_rule: String,
     pub model: String,
     pub agent_steps: u32,
+}
+
+/// A passage of the project's documentation, verbatim, with its file.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContractQuote {
+    pub file: String,
+    pub quote: String,
+}
+
+impl Verification {
+    /// The trigger breaks a rule the project's documentation states: the
+    /// behaviour is documented, so it is neither reproduced nor reported.
+    pub fn documented_misuse(&self) -> bool {
+        self.api_misuse_only && !self.contract.is_empty()
+    }
 }
 
 /// Layer 3 output: a suspicious point / candidate defect, before any
@@ -781,6 +927,10 @@ fn signal_default() -> ExpectedSignal {
 impl VulnerabilityCandidate {
     pub fn verdict(&self) -> Option<Verdict> {
         self.verification.as_ref().and_then(|v| v.verdict)
+    }
+    /// See [`Verification::documented_misuse`].
+    pub fn documented_misuse(&self) -> bool {
+        self.verification.as_ref().map(|v| v.documented_misuse()).unwrap_or(false)
     }
 }
 

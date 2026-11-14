@@ -212,7 +212,8 @@ pub fn scan_definitions(src: &str) -> Vec<ScannedDef> {
         }
         let Some(end) = match_brace(b, k) else { pos = line_end + 1; continue };
         let signature = text[pos..close + 1].split_whitespace().collect::<Vec<_>>().join(" ");
-        let is_static = head.split_whitespace().any(|w| w == "static" || w == "local" || w == "LOCAL");
+        // A project's own word for `static` is applied later, from its `#define`s.
+        let is_static = head.split_whitespace().any(|w| w == "static");
         let params_text = &text[abs_paren + 1..close];
         let params: Vec<String> = params_text.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty() && p != "void").collect();
         let _ = saw_semicolon_decl;
@@ -247,9 +248,13 @@ pub fn scan_prototypes(src: &str) -> Vec<String> {
         }
         let Some(paren) = s.find('(') else { continue };
         let head = s[..paren].trim_end();
-        // `name OF((` — the macro name precedes the paren; take the identifier before it.
+        // `name WRAP((args))`: a macro that wraps the parameter list for
+        // pre-ANSI compilers, whatever the project calls it. It is known
+        // by its shape (a macro-style word followed by a doubled
+        // parenthesis); the identifier before it is the function.
         let mut words: Vec<&str> = head.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
-        if words.first().map(|w| *w == "OF" || *w == "_Z_OF" || *w == "__P" || *w == "PROTO").unwrap_or(false) {
+        let doubled = s[paren + 1..].trim_start().starts_with('(');
+        if doubled && words.len() > 1 && words.first().map(|w| !w.chars().any(|c| c.is_ascii_lowercase())).unwrap_or(false) {
             words.remove(0);
         }
         let Some(name) = words.first() else { continue };
@@ -303,7 +308,7 @@ int ZEXPORT inflateEnd(z_streamp strm) { return check(strm); }
         assert_eq!(inflate.line_end, 19);
         assert!(inflate.body.contains("zmemcpy"));
         assert_eq!(callees(&inflate.body), vec!["check", "zmemcpy", "helper"], "ALL-CAPS macros are not callees");
-        assert!(defs.iter().find(|d| d.name == "check").unwrap().is_static, "`local` counts as static");
+        assert!(!defs.iter().find(|d| d.name == "check").unwrap().is_static, "the scanner knows `static`; a project's alias for it comes from its #defines");
         assert!(defs.iter().find(|d| d.name == "helper").unwrap().is_static);
     }
 
@@ -320,6 +325,9 @@ int not_a_proto = foo(1);
 typedef int (*cb)(int);
 "#;
         assert_eq!(scan_prototypes(header), vec!["inflate", "inflateGetHeader", "zlibVersion"]);
+        // The wrapper is known by its shape, not by a project's name for it.
+        let other = "extern int tk_open _ANSI_ARGS_((const char *path));\nvoid *my_alloc MYPROTO((unsigned n));\nint plain(int (*cb)(int));\nint lower wrap((int x));\n";
+        assert_eq!(scan_prototypes(other), vec!["tk_open", "my_alloc", "plain", "wrap"]);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use ngnomes_core::config::Tier;
 use ngnomes_core::domain::{RootCause, SourceInventory, VulnerabilityCandidate};
 use ngnomes_core::error::Result;
 use ngnomes_discovery::graph::Graph;
-use ngnomes_discovery::verify::{Annotation, Callees, Callers, FunctionSource, ObjectLifespan, PathToEntry};
+use ngnomes_discovery::verify::{Annotation, Callees, Callers, FieldFlow, FunctionSource, ObjectLifespan, PathToEntry};
 use ngnomes_llm::ToolSpec;
 use ngnomes_orchestrator::LayerContext;
 use ngnomes_repro::ledger::LedgeredLlm;
@@ -101,6 +101,9 @@ pub async fn analyse(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<Sourc
         Arc::new(FunctionSource(Arc::clone(graph), Arc::clone(sources))),
         Arc::new(Annotation(Arc::clone(graph))),
         Arc::new(ObjectLifespan(Arc::clone(graph))),
+        // The value the faulting code trusted was written somewhere:
+        // that producer is the candidate creation site.
+        Arc::new(FieldFlow(Arc::clone(graph))),
         Arc::new(ReproEvidence(repro_summary.to_string())),
         Arc::new(Submit { graph: Arc::clone(graph) }),
     ];
