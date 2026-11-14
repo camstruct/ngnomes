@@ -52,9 +52,14 @@ const MAX_DOCUMENT_BYTES: u64 = 400_000;
 const MAX_FILES_WALKED: usize = 20_000;
 const RULES_PER_CHUNK: usize = 8;
 const MIN_QUOTE_CHARS: usize = 20;
-/// Functions one rule is checked in, and rules one function is checked against.
-const SITES_PER_RULE: usize = 3;
-const RULES_PER_FUNCTION: usize = 6;
+/// Rules one function is checked against, in one call.
+const RULES_PER_FUNCTION: usize = 18;
+/// Characters of a rule's passage shown in a check.
+const MAX_PASSAGE_SHOWN: usize = 700;
+/// Whole passages shown with a function's rules, and the words a
+/// passage must share with the function to be one of them.
+const PASSAGES_PER_FUNCTION: usize = 2;
+const MIN_SHARED_WITH_PASSAGE: usize = 3;
 
 /// Words that mark a sentence as a requirement, in documentation and in
 /// specifications alike.
@@ -67,6 +72,13 @@ pub struct Ledger {
     pub rules: Vec<ProjectRule>,
     /// Function id → indices into `rules` it is checked against.
     pub sites: HashMap<Uuid, Vec<usize>>,
+    /// The passages the rules were read from, verbatim.
+    pub passages: Vec<Passage>,
+    /// Function id → indices into `passages` shown with its rules.
+    pub passage_sites: HashMap<Uuid, Vec<usize>>,
+    /// Rules a check quoted straight from a passage; they join the
+    /// scan's ledger when generation ends.
+    pub quoted: std::sync::Mutex<Vec<ProjectRule>>,
     pub note: String,
     pub calls: u32,
 }
@@ -76,15 +88,46 @@ impl Ledger {
         Self { note: note.into(), ..Default::default() }
     }
 
-    /// The rules `function` is checked against, rendered for the prompt.
+    /// The rules `function` is checked against and the passages nearest
+    /// to it, rendered for the prompt.
     pub fn brief(&self, function: Uuid) -> Option<String> {
-        let idx = self.sites.get(&function)?;
-        let mut out = String::from("=== rules this code is held to (each quoted from the project's documents or from a specification they link to) ===\n");
-        for &i in idx {
-            let r = &self.rules[i];
-            out.push_str(&format!("\n--- rule {} ({}{})\nrequires: {}\npassage: \"{}\"\n", r.id, r.source, if r.external { ", outside the tree" } else { "" }, r.rule, squeeze(&r.quote)));
+        let rules = self.sites.get(&function).map(Vec::as_slice).unwrap_or_default();
+        let passages = self.passage_sites.get(&function).map(Vec::as_slice).unwrap_or_default();
+        if rules.is_empty() && passages.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        if !rules.is_empty() {
+            out.push_str("=== rules this code is held to (each quoted from the project's documents or from a specification they link to) ===\n");
+            for &i in rules {
+                let r = &self.rules[i];
+                out.push_str(&format!("\n--- rule {} ({}{})\nrequires: {}\npassage: \"{}\"\n", r.id, r.source, if r.external { ", outside the tree" } else { "" }, r.rule, ngnomes_context::sources::cap(&squeeze(&r.quote), MAX_PASSAGE_SHOWN)));
+            }
+        }
+        // A rule is one sentence distilled from a passage; what the
+        // distillation left out is still in the passage.
+        for &i in passages {
+            let p = &self.passages[i];
+            out.push_str(&format!("\n=== passage of {}{}, verbatim ===\n{}\n", p.source, if p.external { " (outside the tree)" } else { "" }, p.text.trim()));
         }
         Some(out)
+    }
+
+    /// A point that quotes one of `function`'s passages: the quote, if
+    /// it is in the passage, becomes a rule of the ledger.
+    pub fn quote(&self, function: Uuid, quote: &str, requires: &str) -> Option<ProjectRule> {
+        let quote = squeeze(quote);
+        if quote.chars().count() < MIN_QUOTE_CHARS {
+            return None;
+        }
+        let p = self.passage_sites.get(&function)?.iter().map(|&i| &self.passages[i]).find(|p| squeeze(&p.text).contains(&quote))?;
+        let id = ngnomes_context::sources::sha256_hex(format!("{}\n{quote}", p.source).as_bytes())[..10].to_string();
+        let rule = ProjectRule { id, source: p.source.clone(), external: p.external, quote, rule: ngnomes_context::sources::cap(requires.trim(), 400), subjects: vec![] };
+        let mut quoted = self.quoted.lock().unwrap();
+        if !quoted.iter().any(|r| r.id == rule.id) {
+            quoted.push(rule.clone());
+        }
+        Some(rule)
     }
 
     pub fn rule(&self, id: &str) -> Option<&ProjectRule> {
@@ -136,12 +179,33 @@ fn normative(text_lower: &str) -> usize {
     NORMATIVE.iter().map(|w| text_lower.matches(w).count()).sum()
 }
 
+/// What each of the code's words is worth for telling documents apart:
+/// a word most documents use says nothing about which of them is about
+/// this code, a word few use says a lot (inverse document frequency,
+/// over the tree's own documents).
+pub type Weights = std::collections::BTreeMap<String, usize>;
+
+pub fn weigh<'a>(terms: &BTreeSet<String>, documents: impl IntoIterator<Item = &'a str>) -> Weights {
+    let mut df: HashMap<&String, usize> = HashMap::new();
+    let mut n = 0usize;
+    for text in documents {
+        n += 1;
+        let present: BTreeSet<String> = words(text).into_iter().collect();
+        for t in terms.iter().filter(|t| present.contains(*t)) {
+            *df.entry(t).or_insert(0) += 1;
+        }
+    }
+    terms.iter().map(|t| (t.clone(), 10 + (100.0 * ((n as f64 + 1.0) / (*df.get(t).unwrap_or(&0) as f64 + 1.0)).ln()) as usize)).collect()
+}
+
 /// How much a passage says, in the language of requirements, about what
-/// the code is about.
-pub fn relevance(text: &str, terms: &BTreeSet<String>) -> usize {
+/// the code is about: the weight of the code's words it uses, times how
+/// densely it states requirements.
+pub fn relevance(text: &str, weights: &Weights) -> usize {
     let lower = text.to_ascii_lowercase();
-    let about: BTreeSet<String> = words(&lower).into_iter().filter(|w| terms.contains(w)).collect();
-    about.len() * normative(&lower)
+    let about: BTreeSet<String> = words(&lower).into_iter().filter(|w| weights.contains_key(w)).collect();
+    let weight: usize = about.iter().map(|w| weights[w]).sum();
+    weight * (normative(&lower) * 10_000 / lower.len().max(500))
 }
 
 /// A document cut into passages at blank lines.
@@ -174,7 +238,7 @@ pub fn chunks(text: &str) -> Vec<String> {
 
 /// The `n` passages of a document that matter most to the scanned code,
 /// in document order.
-pub fn best_chunks(text: &str, terms: &BTreeSet<String>, n: usize) -> Vec<String> {
+pub fn best_chunks(text: &str, terms: &Weights, n: usize) -> Vec<String> {
     let all = chunks(text);
     let mut ranked: Vec<(usize, usize)> = all.iter().enumerate().map(|(i, c)| (relevance(c, terms), i)).filter(|(score, _)| *score > 0).collect();
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -183,8 +247,9 @@ pub fn best_chunks(text: &str, terms: &BTreeSet<String>, n: usize) -> Vec<String
     keep.into_iter().map(|i| all[i].clone()).collect()
 }
 
-/// Documentation files of the tree, relative paths.
-pub fn documents(root: &Path) -> Vec<PathBuf> {
+/// Documentation files of the tree, relative paths. A build file is not
+/// documentation, whatever its extension.
+pub fn documents(root: &Path, build_files: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     let mut walked = 0usize;
@@ -208,8 +273,10 @@ pub fn documents(root: &Path) -> Vec<PathBuf> {
                 let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
                 let small = e.metadata().map(|m| m.len() <= MAX_DOCUMENT_BYTES).unwrap_or(false);
                 if small && DOCUMENT_EXTENSIONS.contains(&ext.as_str()) {
-                    if let Ok(rel) = path.strip_prefix(root) {
-                        out.push(rel.to_path_buf());
+                    if let Ok(rel) = path.strip_prefix(root).map(Path::to_path_buf) {
+                        if !build_files.contains(&rel) {
+                            out.push(rel);
+                        }
                     }
                 }
             }
@@ -271,67 +338,102 @@ pub fn accept(source: &str, external: bool, passage: &str, answer: &[RuleJson]) 
         .collect()
 }
 
-/// Which hunted functions each rule is checked in: the functions named
-/// for what the rule is about, or, where none is, those whose text
-/// mentions the most of it. A rule about nothing the code mentions is
-/// placed nowhere.
+/// Which hunted functions each rule is checked in. A rule and a
+/// function are matched on the words they share: the rule's sentence,
+/// passage and subjects against the function's name and text, each word
+/// weighted by how few rules use it (a word in every rule matches every
+/// function and tells nothing), a word in the function's name counting
+/// double. A function sharing fewer than three words with a rule, and
+/// none in its name, is not about it. Each function keeps the rules it
+/// shares most with; the functions with the strongest match are checked
+/// first, within the budget.
 pub fn plan(rules: &[ProjectRule], graph: &Graph, sources: &SourceCache, hunted: &[Uuid], max_checks: usize) -> HashMap<Uuid, Vec<usize>> {
-    let functions: Vec<(&FunctionRecord, BTreeSet<String>, BTreeSet<String>)> = hunted
-        .iter()
-        .filter_map(|id| graph.get(*id))
-        .map(|f| {
-            let name: BTreeSet<String> = words(&f.name).into_iter().collect();
-            let body: BTreeSet<String> = words(&sources.function(f)).into_iter().collect();
-            (f, name, body)
-        })
-        .collect();
-    let mut by_function: HashMap<Uuid, Vec<(usize, usize)>> = HashMap::new();
-    for (i, r) in rules.iter().enumerate() {
-        if r.subjects.is_empty() {
-            continue;
-        }
-        // A function named for what the rule is about is where the rule
-        // lives; its callers mention the same words only by calling it.
-        // Bodies decide only when no function is so named, and one word
-        // in passing is not what a function is about.
-        let named = functions.iter().any(|(_, name, _)| r.subjects.iter().any(|s| name.contains(s)));
-        let mut scored: Vec<(usize, u32, &FunctionRecord)> = functions
-            .iter()
-            .filter_map(|(f, name, body)| {
-                let in_name = r.subjects.iter().filter(|s| name.contains(*s)).count();
-                let in_body = r.subjects.iter().filter(|s| body.contains(*s)).count();
-                let site = if named { in_name > 0 } else { in_body >= 2 };
-                site.then_some((in_name * 2 + in_body, f.call_depth.unwrap_or(u32::MAX), *f))
-            })
-            .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.name.cmp(&b.2.name)));
-        for (score, _, f) in scored.into_iter().take(SITES_PER_RULE) {
-            by_function.entry(f.id).or_default().push((score, i));
+    let of_rule: Vec<BTreeSet<String>> = rules.iter().map(|r| words(&format!("{} {} {}", r.rule, r.quote, r.subjects.join(" "))).into_iter().filter(|w| !common(w)).collect()).collect();
+    let mut df: HashMap<&String, usize> = HashMap::new();
+    for ws in &of_rule {
+        for w in ws {
+            *df.entry(w).or_insert(0) += 1;
         }
     }
-    // The functions with the strongest claim first, within the budget.
-    let mut order: Vec<(usize, Uuid)> = by_function.iter().map(|(id, rs)| (rs.iter().map(|(s, _)| *s).max().unwrap_or(0), *id)).collect();
-    order.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    order
-        .into_iter()
-        .take(max_checks)
-        .map(|(_, id)| {
-            let mut rs = by_function.remove(&id).unwrap_or_default();
-            rs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-            (id, rs.into_iter().take(RULES_PER_FUNCTION).map(|(_, i)| i).collect())
-        })
-        .collect()
+    let weight = |w: &String| 10 + (100.0 * ((rules.len() as f64 + 1.0) / (*df.get(w).unwrap_or(&0) as f64 + 1.0)).ln()) as usize;
+    let mut placed: Vec<(usize, Uuid, Vec<usize>)> = Vec::new();
+    for f in hunted.iter().filter_map(|id| graph.get(*id)) {
+        let name: BTreeSet<String> = words(&f.name).into_iter().filter(|w| !common(w)).collect();
+        let body: BTreeSet<String> = words(&sources.function(f)).into_iter().filter(|w| !common(w)).collect();
+        let mut scored: Vec<(usize, usize)> = of_rule
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ws)| {
+                let in_name: Vec<&String> = ws.iter().filter(|w| name.contains(*w)).collect();
+                let shared = ws.iter().filter(|w| name.contains(*w) || body.contains(*w)).count();
+                if in_name.is_empty() && shared < 3 {
+                    return None;
+                }
+                let score: usize = ws.iter().filter(|w| name.contains(*w) || body.contains(*w)).map(weight).sum::<usize>() + in_name.iter().map(|w| weight(w)).sum::<usize>();
+                Some((score, i))
+            })
+            .collect();
+        if scored.is_empty() {
+            continue;
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        scored.truncate(RULES_PER_FUNCTION);
+        placed.push((scored[0].0, f.id, scored.into_iter().map(|(_, i)| i).collect()));
+    }
+    placed.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    placed.into_iter().take(max_checks).map(|(_, id, rs)| (id, rs)).collect()
 }
 
 fn cache_path(ctx: &LayerContext, key: &str) -> PathBuf {
     ctx.config.data_dir_for(&ctx.scope.root).join("cache").join("rules").join(format!("{key}.json"))
 }
 
-/// One passage to read: where it is from and its text.
-struct Passage {
-    source: String,
-    external: bool,
-    text: String,
+/// One passage of a document: where it is from and its text.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Passage {
+    pub source: String,
+    pub external: bool,
+    pub text: String,
+}
+
+/// Artifact kind under which a scan keeps the passages its rules were
+/// read from, so a resumed scan shows the same ones.
+const PASSAGE_ARTIFACT: &str = "rule-passage";
+
+/// The passages nearest to each function, by the words they share with
+/// its name and text (weighted by how few passages use each word). A
+/// specification says "whitespace" where the code tests two characters:
+/// a rule distilled from the passage may share no word with the code
+/// that implements it, while the passage around it does.
+pub fn plan_passages(passages: &[Passage], graph: &Graph, sources: &SourceCache, functions: &[Uuid]) -> HashMap<Uuid, Vec<(usize, usize)>> {
+    let of_passage: Vec<BTreeSet<String>> = passages.iter().map(|p| words(&p.text).into_iter().filter(|w| !common(w)).collect()).collect();
+    let mut df: HashMap<&String, usize> = HashMap::new();
+    for ws in &of_passage {
+        for w in ws {
+            *df.entry(w).or_insert(0) += 1;
+        }
+    }
+    let weight = |w: &String| 10 + (100.0 * ((passages.len() as f64 + 1.0) / (*df.get(w).unwrap_or(&0) as f64 + 1.0)).ln()) as usize;
+    let mut out = HashMap::new();
+    for f in functions.iter().filter_map(|id| graph.get(*id)) {
+        let name: BTreeSet<String> = words(&f.name).into_iter().filter(|w| !common(w)).collect();
+        let body: BTreeSet<String> = words(&sources.function(f)).into_iter().filter(|w| !common(w)).collect();
+        let mut scored: Vec<(usize, usize)> = of_passage
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ws)| {
+                let shared: Vec<&String> = ws.iter().filter(|w| name.contains(*w) || body.contains(*w)).collect();
+                (shared.len() >= MIN_SHARED_WITH_PASSAGE).then(|| (shared.iter().map(|w| weight(w)).sum::<usize>() + ws.iter().filter(|w| name.contains(*w)).map(weight).sum::<usize>(), i))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        scored.truncate(PASSAGES_PER_FUNCTION);
+        if !scored.is_empty() {
+            out.insert(f.id, scored);
+        }
+    }
+    out
 }
 
 /// Collect the rules: documents of the tree, then the specifications
@@ -345,10 +447,12 @@ pub async fn collect(ctx: &LayerContext, graph: &Graph, hunted: &[Uuid], fetcher
     }
 
     // Documents of the tree, the ones that say most about this code first.
-    let mut docs: Vec<(usize, PathBuf, String)> = documents(&root)
+    let build_files: BTreeSet<PathBuf> = ctx.store.inventory(ctx.scan)?.map(|i| i.build_files.into_iter().collect()).unwrap_or_default();
+    let texts: Vec<(PathBuf, String)> = documents(&root, &build_files).into_iter().filter_map(|rel| std::fs::read_to_string(root.join(&rel)).ok().map(|t| (rel, t))).collect();
+    let terms = weigh(&terms, texts.iter().map(|(_, t)| t.as_str()));
+    let mut docs: Vec<(usize, PathBuf, String)> = texts
         .into_iter()
-        .filter_map(|rel| {
-            let text = std::fs::read_to_string(root.join(&rel)).ok()?;
+        .filter_map(|(rel, text)| {
             let score = relevance(&text, &terms);
             (score > 0).then_some((score, rel, text))
         })
@@ -405,6 +509,10 @@ pub async fn collect(ctx: &LayerContext, graph: &Graph, hunted: &[Uuid], fetcher
     let mut ranked: Vec<(usize, Passage)> = passages.into_iter().map(|p| (relevance(&p.text, &terms), p)).collect();
     ranked.sort_by(|a, b| b.0.cmp(&a.0));
     ranked.truncate(cfg.rules_max_chunks);
+    let kept: Vec<Passage> = ranked.iter().map(|(_, p)| p.clone()).collect();
+    for p in &kept {
+        let _ = ctx.store.put_artifact(ctx.scan, PASSAGE_ARTIFACT, "discovery/rules", &serde_json::to_vec(p)?);
+    }
 
     let pool = ctx.pool("rules");
     let ctx2 = ctx.clone();
@@ -431,7 +539,7 @@ pub async fn collect(ctx: &LayerContext, graph: &Graph, hunted: &[Uuid], fetcher
             }
         })
         .await;
-    let mut out = Ledger::default();
+    let mut out = Ledger { passages: kept, ..Default::default() };
     let mut seen = BTreeSet::new();
     let mut model_off = None;
     for r in results {
@@ -472,7 +580,15 @@ pub async fn prepare(ctx: &LayerContext, graph: &Graph, sources: &SourceCache, h
     }
     let stored = ctx.store.project_rules(ctx.scan)?;
     let mut ledger = if !stored.is_empty() {
-        Ledger { note: format!("rules: {} stored rule(s)", stored.len()), rules: stored, ..Default::default() }
+        let mut passages = Vec::new();
+        for a in ctx.store.artifacts(ctx.scan)?.iter().filter(|a| a.kind == PASSAGE_ARTIFACT) {
+            if let Some(p) = ctx.store.artifact_bytes(ctx.scan, &a.id)?.and_then(|b| serde_json::from_slice::<Passage>(&b).ok()) {
+                if !passages.contains(&p) {
+                    passages.push(p);
+                }
+            }
+        }
+        Ledger { note: format!("rules: {} stored rule(s)", stored.len()), rules: stored, passages, ..Default::default() }
     } else {
         let collected = collect(ctx, graph, hunted, fetcher).await?;
         if !collected.rules.is_empty() {
@@ -481,9 +597,22 @@ pub async fn prepare(ctx: &LayerContext, graph: &Graph, sources: &SourceCache, h
         collected
     };
     ledger.sites = plan(&ledger.rules, graph, sources, hunted, cfg.rules_max_checks);
+    // Passages go to the functions that have rules, then, within what is
+    // left of the budget, to the functions a passage is nearest to though
+    // no distilled rule reached them.
+    let near = plan_passages(&ledger.passages, graph, sources, hunted);
+    let mut passage_only: Vec<(usize, Uuid)> = near.iter().filter(|(id, _)| !ledger.sites.contains_key(*id)).map(|(id, ps)| (ps[0].0, *id)).collect();
+    passage_only.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let room = cfg.rules_max_checks.saturating_sub(ledger.sites.len());
+    let allowed: BTreeSet<Uuid> = ledger.sites.keys().copied().chain(passage_only.into_iter().take(room).map(|(_, id)| id)).collect();
+    ledger.passage_sites = near.into_iter().filter(|(id, _)| allowed.contains(id)).map(|(id, ps)| (id, ps.into_iter().map(|(_, i)| i).collect())).collect();
     if !ledger.rules.is_empty() {
         let placed: BTreeSet<usize> = ledger.sites.values().flatten().copied().collect();
         ledger.note.push_str(&format!(", {} placed in {} function(s), {} about nothing the hunted code mentions", placed.len(), ledger.sites.len(), ledger.rules.len() - placed.len()));
+        let checked: BTreeSet<&Uuid> = ledger.sites.keys().chain(ledger.passage_sites.keys()).collect();
+        if checked.len() > ledger.sites.len() {
+            ledger.note.push_str(&format!(", {} more function(s) checked against a passage", checked.len() - ledger.sites.len()));
+        }
     }
     Ok(ledger)
 }
@@ -501,10 +630,14 @@ mod tests {
 
     #[test]
     fn passages_are_ranked_by_what_they_require_of_this_code() {
-        let terms: BTreeSet<String> = ["session", "resume", "ticket"].into_iter().map(String::from).collect();
         let history = "The library was first released long ago. It has many users.";
         let about = "A session ticket is stored after the handshake. Tickets have a lifetime.";
         let rule = "A session MUST NOT be resumed with a ticket that has expired; the client must reject it.";
+        let everywhere = "The library must be initialised. The library must be built with a compiler.";
+        let code: BTreeSet<String> = ["session", "resume", "ticket", "library"].into_iter().map(String::from).collect();
+        let terms = weigh(&code, [history, about, rule, everywhere, "the library", "a library", "this library"]);
+        assert!(terms["library"] < terms["ticket"], "a word every document uses tells them apart least: {terms:?}");
+        assert!(relevance(rule, &terms) > relevance(everywhere, &terms), "requirements about what this code is specifically about come first");
         assert_eq!(relevance(history, &terms), 0);
         assert_eq!(relevance(about, &terms), 0, "about the code, but requires nothing");
         assert!(relevance(rule, &terms) > 0);

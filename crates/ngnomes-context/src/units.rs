@@ -48,11 +48,13 @@ struct UnitJson {
 /// the targeted files (all files for a full scan).
 pub fn select<'a>(facts: &'a Facts, subsystems: &[Subsystem], cfg: &ngnomes_core::config::ContextConfig, in_scope: &BTreeSet<std::path::PathBuf>) -> Vec<&'a FunctionRecord> {
     let core: BTreeSet<&str> = subsystems.iter().flat_map(|s| s.core_functions.iter().chain(s.entry_functions.iter()).map(String::as_str)).collect();
-    let scoped = facts.functions.iter().filter(|f| in_scope.contains(&f.file) && !(cfg.skip_excluded && f.excluded));
+    let named = |f: &&FunctionRecord| cfg.only_functions.is_empty() || cfg.only_functions.iter().any(|n| n == &f.name);
+    let scoped = facts.functions.iter().filter(|f| in_scope.contains(&f.file) && !(cfg.skip_excluded && f.excluded)).filter(named);
     let mut chosen: Vec<&FunctionRecord> = match cfg.annotate {
         Annotate::None => return vec![],
         Annotate::All => scoped.collect(),
-        Annotate::Reachable => scoped.filter(|f| f.reachable || core.contains(f.name.as_str())).collect(),
+        // A function asked for by name is annotated whether or not the graph reaches it.
+        Annotate::Reachable => scoped.filter(|f| f.reachable || core.contains(f.name.as_str()) || !cfg.only_functions.is_empty()).collect(),
     };
     // Entry points first, then shallow, then compiled, then core, then by name.
     chosen.sort_by_key(|f| {
@@ -154,6 +156,8 @@ pub fn context_for(ctx: &LayerContext, facts: &Facts, sources: &SourceCache, f: 
 
 pub struct UnitsOutcome {
     pub units: Vec<Uuid>,
+    /// The functions that were selected for annotation.
+    pub functions: Vec<Uuid>,
     pub selected: usize,
     pub cached: usize,
     pub calls: u32,
@@ -174,7 +178,7 @@ pub async fn run(ctx: &LayerContext, facts: &Arc<Facts>, subsystems: &[Subsystem
     let (ctx2, facts2, sources2) = (ctx.clone(), Arc::clone(facts), Arc::clone(sources));
 
     let results = pool
-        .run_all(selected, move |id| {
+        .run_all(selected.clone(), move |id| {
             let (ctx, facts, sources, briefings) = (ctx2.clone(), Arc::clone(&facts2), Arc::clone(&sources2), Arc::clone(&briefings));
             async move {
                 let f = facts.functions.iter().find(|f| f.id == id).expect("selected id exists");
@@ -183,7 +187,7 @@ pub async fn run(ctx: &LayerContext, facts: &Arc<Facts>, subsystems: &[Subsystem
         })
         .await;
 
-    let mut out = UnitsOutcome { units: vec![], selected: n, cached: 0, calls: 0, model_off: None };
+    let mut out = UnitsOutcome { units: vec![], functions: selected, selected: n, cached: 0, calls: 0, model_off: None };
     for r in results {
         match r? {
             UnitResult::Cached(u) => {

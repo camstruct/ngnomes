@@ -66,12 +66,18 @@ pub struct ObjectsOutcome {
     pub model_off: Option<String>,
 }
 
-pub async fn run(ctx: &LayerContext, facts: &Arc<Facts>, sources: &Arc<SourceCache>, model_on: bool) -> Result<ObjectsOutcome> {
+/// Store every object; narrate, by priority, those an annotated function
+/// touches (`annotated`). A narrative is read by the hunters of the
+/// functions that touch its object, so one for an object no annotated
+/// function touches would be paid for and never read: on a targeted scan
+/// that was most of them.
+pub async fn run(ctx: &LayerContext, facts: &Arc<Facts>, sources: &Arc<SourceCache>, model_on: bool, annotated: &std::collections::BTreeSet<uuid::Uuid>) -> Result<ObjectsOutcome> {
     let mut out = ObjectsOutcome { stored: 0, narrated: 0, calls: 0, model_off: None };
     let mut budget = ctx.config.context.max_objects_narrated;
     for o in &facts.objects {
         let mut obj = o.clone();
-        if model_on && out.model_off.is_none() && budget > 0 && obj.touched_by.len() >= 2 {
+        let read = obj.touched_by.iter().any(|t| annotated.contains(&t.function));
+        if model_on && out.model_off.is_none() && budget > 0 && obj.touched_by.len() >= 2 && read {
             let req = ChatRequest::new(vec![ChatMessage::system(OBJECT_SYSTEM), ChatMessage::user(prompt(facts, sources, &obj))]).expect_json();
             match ctx.complete_tier(Tier::Strong, req).await {
                 Ok(resp) => {

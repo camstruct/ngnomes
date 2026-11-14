@@ -982,7 +982,9 @@ pub struct ReachabilitySignals {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CrashSignature {
-    /// "asan", "ubsan", "tsan", "msan", "lsan", "signal", "assertion", "timeout".
+    /// "asan", "ubsan", "tsan", "msan", "lsan", "signal", "assertion",
+    /// "timeout", "watchpoint" and "breakpoint" (a state observed under
+    /// the debugger), "peer" (bytes the harness's loopback peer received).
     pub tool: String,
     /// e.g. "heap-buffer-overflow", "signed-integer-overflow", "SEGV", "data-race".
     pub kind: String,
@@ -998,6 +1000,138 @@ impl CrashSignature {
         let frames: Vec<&str> = self.frames.iter().take(2).map(|s| s.as_str()).collect();
         format!("{}|{}|{}", self.tool, self.kind, frames.join("|"))
     }
+}
+
+/// A program state the reproducer agent predicts for a defect that no
+/// sanitizer reports. The prediction only names what to watch; whether
+/// the state was reached, and whether reaching it is a defect, is decided
+/// by code from a debugger's record of the run and the static facts. A
+/// prediction states that an invariant of the language is violated,
+/// never what could be done with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StatePrediction {
+    /// While `at` runs, a write lands next to `object`, outside its
+    /// bounds: past a struct member into its neighbour, or past a block
+    /// the project's own allocator handed out. Such a write stays inside
+    /// memory the process owns, so AddressSanitizer does not see it.
+    WriteOutsideObject {
+        at: String,
+        object: WatchedObject,
+        #[serde(default)]
+        side: WatchSide,
+    },
+    /// Bytes that reached the target as data (the run's canary) arrive
+    /// as the format of a `printf`-family call (CWE-134).
+    InputAsFormat,
+    /// A credential the application gave the target for the peer it
+    /// named arrives, as a credential, at a peer it never named: the
+    /// target took the second address from what the first peer sent
+    /// (CWE-522). Needs a `PeerScript` with a second listener.
+    CredentialAtUnnamedPeer,
+}
+
+impl StatePrediction {
+    /// The signature kind a held prediction is recorded under.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            StatePrediction::WriteOutsideObject { .. } => "write-outside-object",
+            StatePrediction::InputAsFormat => "input-as-format",
+            StatePrediction::CredentialAtUnnamedPeer => "credential-at-unnamed-peer",
+        }
+    }
+    /// Is the state decided against a control run?
+    pub fn needs_control(&self) -> bool {
+        matches!(self, StatePrediction::WriteOutsideObject { .. })
+    }
+}
+
+/// What the harness's loopback peer says to the target. A reproducer
+/// opens no sockets and its container has no network; where a defect
+/// only shows when the target talks to someone, the harness starts a
+/// fixed program on loopback addresses that sends these bytes and
+/// records what it receives. Data only: the peer interprets nothing.
+/// In the text, `{{peer}}` and `{{other}}` stand for the listeners'
+/// `host:port` and `{{canary}}` for the run's canary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerScript {
+    /// The listener whose address the reproducer is given.
+    pub named: PeerListener,
+    /// A second listener on another loopback host. Its address is drawn
+    /// per run and given to nobody: the target can only learn it from
+    /// what the named listener sends.
+    pub other: Option<PeerListener>,
+}
+
+/// One listener's side of the conversation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerListener {
+    /// Sent when a connection is accepted (a server that speaks first).
+    pub greeting: String,
+    /// One per message received, in order, on whichever connection.
+    pub replies: Vec<PeerReply>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerReply {
+    pub send: String,
+    /// Close the connection after sending.
+    pub close: bool,
+}
+
+/// The object whose bounds a predicted write leaves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "in", rename_all = "snake_case")]
+pub enum WatchedObject {
+    /// A struct member, as an expression in the scope of the watched
+    /// function (`ctx->name`); its bounds come from the debug information.
+    Field { expr: String },
+    /// A block returned by `allocator` while the watched function runs;
+    /// its size is the product of the named parameters of the allocator.
+    Block { allocator: String, size: Vec<String> },
+}
+
+/// Which edge of the object the write crosses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchSide {
+    #[default]
+    After,
+    Before,
+}
+
+/// What became of a prediction on one run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationStatus {
+    /// The predicted state was observed on the triggering run and not on
+    /// the control run.
+    Held,
+    /// Both runs were observed and the prediction did not hold.
+    #[default]
+    NotHeld,
+    /// The run could not be observed (no debugger, the program died
+    /// first, the object could not be located): nothing is known.
+    Unobserved,
+}
+
+/// A state prediction and what the observer made of it. The triggering
+/// run is the record's own run command; `control_run` is the same
+/// program on a benign input, which must reach the same watch and leave
+/// the object's surroundings alone (empty for a prediction that is not
+/// decided against a control).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Observation {
+    pub prediction: StatePrediction,
+    pub control_run: String,
+    #[serde(default)]
+    pub status: ObservationStatus,
+    /// One line: what was seen, or why nothing could be.
+    #[serde(default)]
+    pub detail: String,
 }
 
 /// One execution of a reproducer, decided by code from the captured output.
@@ -1019,6 +1153,11 @@ pub struct RunRecord {
     /// Artifact ids (build log, run log, sanitizer report, coverage).
     pub artifacts: Vec<String>,
     pub duration_ms: u64,
+    /// The state prediction this run was observed for, when the defect
+    /// is one no sanitizer reports.
+    pub observation: Option<Observation>,
+    /// The loopback peer the run talked to, if any.
+    pub peer: Option<PeerScript>,
 }
 
 /// Layer 4 output: a minimal reproducer used for triage and patch verification.
@@ -1045,6 +1184,14 @@ pub struct Reproducer {
     /// The final run produced the predicted signal in the predicted place.
     #[serde(default)]
     pub expected_matched: bool,
+    /// The state prediction of the matched run, when the reproduction
+    /// rests on an observed state instead of a sanitizer report; a
+    /// replay must observe it again.
+    #[serde(default)]
+    pub observation: Option<Observation>,
+    /// The loopback peer of the matched run; a replay starts it again.
+    #[serde(default)]
+    pub peer: Option<PeerScript>,
     /// The signal did not repeat on the confirmation run.
     #[serde(default)]
     pub flaky: bool,
@@ -1083,6 +1230,8 @@ impl Reproducer {
             sanitizer: String::new(),
             signature: None,
             expected_matched: false,
+            observation: None,
+            peer: None,
             flaky: false,
             non_viable: false,
             allocation_failure_injected: None,

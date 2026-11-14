@@ -301,6 +301,7 @@ skip_excluded = true            # leave out definitions the build's configuratio
 clang = true                    # run clang in the build image (if installed there) to complete the call graph
 clang_timeout_secs = 600
 roles = true                    # work out the project's own allocators and release functions (cheap tier, checked against the facts)
+only_functions = []             # annotate and hunt only functions with these names (within the scan's scope); for a cheap look at a few
 
 [discovery]
 specialists = true              # CWE-family prompts where signals flag a family
@@ -333,6 +334,8 @@ compile_timeout_secs = 600
 repeat_runs = 3                 # executions for temporal/resource families when nothing shows
 tsan_repeat_runs = 20
 coverage = true                 # --coverage in the sanitizer build; gcov reachability after runs
+observe = true                  # look for predicted states where no sanitizer fires: a write inside a struct or a pool block,
+                                # input used as a format (gdb), a credential sent to a host the application never named (loopback peer)
 sanitizer_build_timeout_secs = 1200
 sanitizer_max_agent_steps = 30  # repair agent when the derived sanitizer build fails
 memory = "1g"                   # reproduction container limits
@@ -538,7 +541,7 @@ NGNOMES_PROVIDER=claude-code scripts/trials.sh                              # La
 
 ```sh
 scripts/selfbench.sh ~/src/someproject -n 12                                # cases from that project's own recent fixes
-NGNOMES_PROVIDER=claude-code scripts/bench.sh --file bench/self-someproject.json --max-verified 30
+NGNOMES_PROVIDER=claude-code scripts/bench.sh --file bench/self-someproject.json --functions --max-verified 4
 ```
 
 The second pair makes a bench out of any checkout: `selfbench.sh`

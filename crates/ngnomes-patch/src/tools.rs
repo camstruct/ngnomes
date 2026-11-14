@@ -31,8 +31,15 @@ pub struct ReproInfo {
     pub run: String,
     pub target: Arc<Target>,
     /// The sanitizer's report of the matched run (both access stacks of
-    /// a race), empty when none was stored.
+    /// a race), or the observer's record of the state; empty when none
+    /// was stored.
     pub report: String,
+    /// The state the reproduction rests on, when no sanitizer reports
+    /// the defect: every replay observes it again.
+    pub observe: Option<ngnomes_repro::observe::Plan>,
+    /// The loopback peer the reproduction talked to; started again
+    /// around every replay.
+    pub peer: Option<ngnomes_core::domain::PeerScript>,
 }
 
 /// Everything a cluster's patch work needs.
@@ -211,8 +218,10 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
     let mut res = ReproResults { mitigated: true, no_new_signal: true, landmarks_still_reached: None, ..Default::default() };
     let changed = changed_functions(diff, &job.functions);
     for (i, r) in job.reproducers.iter().enumerate() {
-        let (record, obs, text) = execute_run(sandbox, &r.target, &job.settings, evidence, iteration, &r.build, &r.run, None).await?;
+        let (record, obs, text) = execute_run(sandbox, &r.target, &job.settings, evidence, iteration, &r.build, &r.run, None, r.observe.as_ref(), r.peer.as_ref()).await?;
         let still = record.matched_expected;
+        // A state that could not be observed says nothing: it is not silence.
+        let unobserved = record.observation.as_ref().map(|o| o.status == ngnomes_core::domain::ObservationStatus::Unobserved).unwrap_or(false);
         let mut new_signal = !still && obs.as_ref().map(|o| o.signature.is_some() && o.outcome != ngnomes_core::domain::ReproOutcome::NotReproduced).unwrap_or(false);
         // A signal the target raised in a function the patch did not touch
         // (and not the defect's own) is a further defect along the path,
@@ -233,14 +242,14 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
         }
         // No executions = the build failed; 126/127 = the binary is not
         // there or not runnable. Neither is "silent".
-        let build_failed = record.executions == 0 || matches!(record.exit_code, Some(126) | Some(127));
+        let build_failed = record.executions == 0 || matches!(record.exit_code, Some(126) | Some(127)) || unobserved;
         let reach = &record.reachability;
         let landmarks = if reach.known { Some(reach.function_reached && (reach.lines_expected.is_empty() || !reach.lines_reached.is_empty())) } else { None };
         res.report.push_str(&format!(
             "reproducer {} ({}): {}{}{}{}\n",
             i + 1,
             r.target.candidate.title,
-            if build_failed { format!("COULD NOT RUN (exit {:?}) — the reproducer did not build or its binary is missing on this tree; the output below says why (a signature it calls may have changed)", record.exit_code) } else if still { "STILL FIRES".to_string() } else if new_signal { format!("silent on the predicted signal but shows a NEW signal: {}", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else if let Some(func) = &elsewhere { format!("silent on the predicted signal; a further signal in {func}(), which the patch does not touch, is recorded as a new candidate and does not count against this patch ({})", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else { "silent".to_string() },
+            if unobserved { "COULD NOT OBSERVE — this defect shows only as a state watched under the debugger, and the watch could not be made on this tree; the output below says why".to_string() } else if build_failed { format!("COULD NOT RUN (exit {:?}) — the reproducer did not build or its binary is missing on this tree; the output below says why (a signature it calls may have changed)", record.exit_code) } else if still { "STILL FIRES".to_string() } else if new_signal { format!("silent on the predicted signal but shows a NEW signal: {}", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else if let Some(func) = &elsewhere { format!("silent on the predicted signal; a further signal in {func}(), which the patch does not touch, is recorded as a new candidate and does not count against this patch ({})", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else { "silent".to_string() },
             match landmarks { Some(true) => "; landmark lines still execute", Some(false) => "; WARNING: the landmark lines no longer execute — the path was made unreachable, not fixed", None => "; coverage unknown" },
             if build_failed { String::new() } else { format!(" (exit {:?})", record.exit_code) },
             ""
@@ -743,10 +752,10 @@ mod tests {
         let base = job(None);
         let mut j = (*base).clone();
         let cand = j.candidate.clone();
-        let target = Arc::new(Target { candidate: cand.clone(), file: "src/a.c".into(), function: "f".into(), range: (1, 2), landmark_lines: vec![], scope_functions: vec!["f".into()], variant: Variant::AddressUndefined });
+        let target = Arc::new(Target { candidate: cand.clone(), file: "src/a.c".into(), function: "f".into(), range: (1, 2), landmark_lines: vec![], scope_functions: vec!["f".into()], variant: Variant::AddressUndefined, facts: Default::default() });
         let mut repro = Reproducer::new(cand.id);
         repro.outcome = ReproOutcome::SanitizerError;
-        j.reproducers = vec![ReproInfo { repro, files: vec![], report: String::new(), build: String::new(), run: "./.ngnomes-repro/repro".into(), target }];
+        j.reproducers = vec![ReproInfo { repro, files: vec![], report: String::new(), build: String::new(), run: "./.ngnomes-repro/repro".into(), target, observe: None, peer: None }];
         j.profile = BuildProfile::empty(ProjectKey { name: "p".into(), content_hash: "h".into() });
         let store: Arc<dyn Store> = Arc::new(ngnomes_store::MemoryStore::new());
         let ev = Evidence { store, scan: Uuid::new_v4(), created_by: "t".into() };
@@ -755,6 +764,53 @@ mod tests {
         assert!(res.report.contains("COULD NOT RUN"), "{}", res.report);
         // Why it could not run is part of the answer.
         assert!(res.report.contains("repro: not found") && res.unbuilt.len() == 1, "{}", res.report);
+    }
+
+    /// A reproduction that rests on a state watched under the debugger is
+    /// replayed by watching again: the state still there is "still fires",
+    /// the state gone is silence, and a replay that could not be watched
+    /// is neither.
+    #[tokio::test]
+    async fn an_observed_state_is_replayed_by_observing_it_again() {
+        use ngnomes_core::domain::{ProjectKey, ReproOutcome, StatePrediction, WatchSide, WatchedObject};
+        let run = "./.ngnomes-repro/repro 65";
+        let plan = ngnomes_repro::observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "f".into(), object: WatchedObject::Field { expr: "p->buf".into() }, side: WatchSide::After }, control_run: "./.ngnomes-repro/repro 3".into() };
+        let arm = json!({"address": 4096, "size": 64, "expr": "p->buf", "base": 4096, "type": "pkt", "type_size": 68, "members": [{"name": "buf", "offset": 0, "size": 64}, {"name": "len", "offset": 64, "size": 4}]});
+        let record = |hits: Value| format!("\nNGNOMES-OBSERVATION\n{}\nNGNOMES-GDB-LOG\n", json!({"armed": 1, "at_hits": 1, "arm": arm, "end": {"exit": 0}, "hits": hits}));
+        let overrun = json!([{"address": 4160, "length": 8, "changed": [0], "arm": arm, "frames": [{"function": "memcpy", "file": "", "line": 0}, {"function": "f", "file": "/work/src/a.c", "line": 2}]}]);
+        let with = |trigger: String| {
+            let base = job(None);
+            let mut j = (*base).clone();
+            let cand = j.candidate.clone();
+            let target = Arc::new(Target { candidate: cand.clone(), file: "src/a.c".into(), function: "f".into(), range: (1, 2), landmark_lines: vec![], scope_functions: vec!["f".into()], variant: Variant::AddressUndefined, facts: Default::default() });
+            let mut repro = Reproducer::new(cand.id);
+            repro.outcome = ReproOutcome::AssertionFailure;
+            j.reproducers = vec![ReproInfo { repro, files: vec![], report: String::new(), build: String::new(), run: run.into(), target, observe: Some(plan.clone()), peer: None }];
+            j.profile = BuildProfile::empty(ProjectKey { name: "p".into(), content_hash: "h".into() });
+            let sb = ScriptedSandbox::new();
+            sb.on_stdout("observe/trigger.json gdb", trigger);
+            sb.on_stdout("observe/control.json gdb", record(json!([])));
+            (sb, j)
+        };
+        let store: Arc<dyn Store> = Arc::new(ngnomes_store::MemoryStore::new());
+        let ev = Evidence { store, scan: Uuid::new_v4(), created_by: "t".into() };
+
+        let (sb, j) = with(record(overrun));
+        let res = run_reproducers(&sb, &j, &ev, 0, "").await.unwrap();
+        assert!(!res.mitigated && res.report.contains("STILL FIRES"), "{}", res.report);
+        assert!(res.report.contains("f() at src/a.c:2 changed 1 byte(s) past the end of `p->buf`"), "the agent is shown what was seen: {}", res.report);
+
+        // After the fix the copy stops at the member's end.
+        let (sb, j) = with(record(json!([])));
+        let res = run_reproducers(&sb, &j, &ev, 0, "").await.unwrap();
+        assert!(res.mitigated && res.no_new_signal && res.report.contains("): silent"), "{}", res.report);
+        assert!(!sb.commands().iter().any(|c| c.contains("control.json gdb")), "no control run is needed to see that the write is gone");
+
+        // No debugger in the container: nothing is known, so nothing is claimed.
+        let (sb, j) = with("\nNGNOMES-OBSERVATION\n\nNGNOMES-GDB-LOG\nsh: 1: gdb: not found\n".into());
+        let res = run_reproducers(&sb, &j, &ev, 0, "").await.unwrap();
+        assert!(!res.mitigated && res.report.contains("COULD NOT OBSERVE") && res.report.contains("gdb is not available in this image"), "{}", res.report);
+        assert_eq!(res.unbuilt.len(), 1);
     }
 
     #[tokio::test]

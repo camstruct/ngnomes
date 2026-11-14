@@ -3,8 +3,11 @@
 //! builds, executes (repeating for stateful families), parses the outcome,
 //! collects coverage and decides by code whether the predicted signal was
 //! observed in the predicted place; `submit_reproducer` is accepted only
-//! after such a run. `test_examples` shows how the project's own tests and
-//! harnesses call an API (entry information only; nothing is fuzzed).
+//! after such a run. `observe_reproducer` is the same run for a defect no
+//! sanitizer reports: the agent predicts a state, and `observe` watches
+//! for it under the debugger and decides. `test_examples` shows how the
+//! project's own tests and harnesses call an API (entry information only;
+//! nothing is fuzzed).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -12,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use ngnomes_agent::{Tool, ToolResult};
 use ngnomes_context::sources::SourceCache;
-use ngnomes_core::domain::{CweFamily, EntryKind, ReproOutcome, RunRecord, ScanId, VulnerabilityCandidate};
+use ngnomes_core::domain::{CweFamily, EntryKind, ObservationStatus, PeerListener, PeerReply, PeerScript, ReproOutcome, RunRecord, ScanId, StatePrediction, VulnerabilityCandidate, WatchSide, WatchedObject};
 use ngnomes_core::error::Result;
 use ngnomes_discovery::graph::Graph;
 use ngnomes_llm::ToolSpec;
@@ -20,8 +23,8 @@ use ngnomes_sandbox::{ExecOptions, Sandbox};
 use ngnomes_store::Store;
 use serde_json::{json, Value};
 
-use crate::coverage;
 use crate::outcome::{self, Observed};
+use crate::{coverage, observe, peer};
 use crate::sanitize::Variant;
 use crate::screen;
 
@@ -40,6 +43,8 @@ pub struct Target {
     /// signature frame in any of these counts as "the predicted place".
     pub scope_functions: Vec<String>,
     pub variant: Variant,
+    /// The static facts an observed state is decided against.
+    pub facts: Arc<observe::Facts>,
 }
 
 /// Limits and environment for runs.
@@ -168,6 +173,9 @@ impl Tool for WriteReproducer {
         if let Some(bad) = screen::screen(&path, content) {
             return Ok(ToolResult::error(format!("refused: reproducers may not use {bad}; a minimal reproducer only calls the project's code")));
         }
+        if let Some(private) = peer_private(content) {
+            return Ok(ToolResult::error(format!("refused: `{private}` is the harness's own; the reproducer is given $NGNOMES_PEER and may read $NGNOMES_PEER_RECORD")));
+        }
         if let Some(src) = self.copies_project_source(&path, content) {
             return Ok(ToolResult::error(format!("refused: {path} is a copy of the project's {src}; reproducers call the project's code as built and never copy or modify it")));
         }
@@ -196,9 +204,13 @@ pub struct RunReproducer {
 
 /// One build+run cycle, shared by the tool and the layer's confirmation
 /// re-run. Returns the record, the observation and the text the model sees.
+/// With `observation`, a run that raised no signal is observed for the
+/// predicted state, and the state decides. With `script`, the harness's
+/// loopback peer is up around every execution and what it received is
+/// part of the answer.
 #[allow(clippy::too_many_arguments)]
-pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunSettings, evidence: &Evidence, iteration: u32, build: &str, run: &str, repeat: Option<u32>) -> Result<(RunRecord, Option<Observed>, String)> {
-    let mut record = RunRecord { iteration, build_command: build.to_string(), run_command: run.to_string(), ..Default::default() };
+pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunSettings, evidence: &Evidence, iteration: u32, build: &str, run: &str, repeat: Option<u32>, observation: Option<&observe::Plan>, script: Option<&PeerScript>) -> Result<(RunRecord, Option<Observed>, String)> {
+    let mut record = RunRecord { iteration, build_command: build.to_string(), run_command: run.to_string(), peer: script.cloned(), ..Default::default() };
     let mut report = String::new();
     if !build.trim().is_empty() {
         let out = sandbox.exec(build, &ExecOptions::timeout(settings.compile_timeout_secs).with_env(settings.env.clone())).await?;
@@ -221,13 +233,28 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     let max = if target.variant == Variant::Thread { settings.tsan_repeat_runs } else { settings.repeat_runs.max(1) };
     let n = repeat.unwrap_or(auto).clamp(1, max.max(1));
     let markers: Vec<&str> = vec![sandbox.workdir(), REPRO_DIR];
+    // This run's canary and, with a peer, its addresses: drawn now, so
+    // nothing written before the run can hold them.
+    let session = peer::Session::draw(script);
+    let mut env = settings.env.clone();
+    env.extend(session.env(script.is_some()));
+    if let Some(script) = script {
+        if let Err(why) = peer::prepare(sandbox, script, &session).await? {
+            report.push_str(&format!("PEER FAILED\n{why}\n"));
+            return Ok((record, None, report));
+        }
+    }
+    let command = match script {
+        Some(_) => peer::wrap(run, settings.run_timeout_secs + 5),
+        None => run.to_string(),
+    };
     let mut observed: Option<Observed> = None;
     let mut last_out = None;
     for _ in 0..n {
         if settings.coverage {
             let _ = sandbox.exec(&coverage::reset_command(), &ExecOptions::timeout(120)).await;
         }
-        let out = sandbox.exec(run, &ExecOptions::timeout(settings.run_timeout_secs).with_env(settings.env.clone())).await?;
+        let out = sandbox.exec(&command, &ExecOptions::timeout(settings.run_timeout_secs).with_env(env.clone())).await?;
         record.executions += 1;
         record.duration_ms += out.duration_ms;
         record.exit_code = out.exit_code;
@@ -239,7 +266,7 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
             break;
         }
     }
-    let obs = observed.unwrap_or(Observed { outcome: ReproOutcome::NotReproduced, signature: None, report: String::new() });
+    let mut obs = observed.unwrap_or(Observed { outcome: ReproOutcome::NotReproduced, signature: None, report: String::new() });
     if let Some(out) = &last_out {
         if let Some(id) = evidence.put("run-log", out.describe().as_bytes()) {
             record.artifacts.push(id);
@@ -250,6 +277,17 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
             }
         }
     }
+    // What the peer saw of the last execution.
+    let heard = match script {
+        Some(_) => {
+            let heard = peer::record(sandbox).await?;
+            if let Some(id) = evidence.put("peer-record", heard.describe().as_bytes()) {
+                record.artifacts.push(id);
+            }
+            Some(heard)
+        }
+        None => None,
+    };
     // Coverage after the last execution.
     if settings.coverage {
         let dump = sandbox.exec(&coverage::dump_command(&target.file), &ExecOptions::timeout(300)).await?;
@@ -271,9 +309,44 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
             }
         }
     }
+    let (mut matched, mut why) = judge(target, &obs, &record.reachability);
+    // A defect no sanitizer reports: the run is repeated under the
+    // debugger, and the predicted state decides. A run that raised a
+    // signal is not observed; the signal is what it showed.
+    if let Some(plan) = observation.filter(|_| !matched) {
+        let at_peer = plan.prediction == StatePrediction::CredentialAtUnnamedPeer;
+        let decision = if obs.outcome != ReproOutcome::NotReproduced {
+            observe::Decision { status: ObservationStatus::Unobserved, why: format!("the run raised a signal before any state could be observed ({why})"), signature: None, report: String::new() }
+        } else if at_peer {
+            match &heard {
+                Some(heard) => observe::decide_credential(target, heard, &session.canary, &record.reachability),
+                None => observe::Decision { status: ObservationStatus::Unobserved, why: "there was no peer to receive anything".into(), signature: None, report: String::new() },
+            }
+        } else {
+            observe::run(sandbox, target, settings, &observe::Around { env: &env, peer: script.is_some(), canary: &session.canary }, plan, run).await?
+        };
+        record.observation = Some(observe::observation(plan, &decision));
+        if decision.held() {
+            if let Some(id) = evidence.put("observation", decision.report.as_bytes()) {
+                record.artifacts.push(id);
+            }
+            obs = Observed { outcome: ReproOutcome::AssertionFailure, signature: decision.signature.clone(), report: decision.report.clone() };
+            if !at_peer {
+                // The debugger's stack placed the state in the function.
+                record.reachability.function_reached = true;
+                record.reachability.file_reached = true;
+                record.reachability.known = true;
+            }
+            matched = true;
+        }
+        why = match decision.status {
+            ObservationStatus::Held => decision.why,
+            ObservationStatus::NotHeld => format!("no sanitizer signal, and the predicted state was not observed: {}", decision.why),
+            ObservationStatus::Unobserved => format!("COULD NOT OBSERVE the predicted state: {}", decision.why),
+        };
+    }
     record.outcome = obs.outcome.clone();
     record.signature = obs.signature.clone();
-    let (matched, why) = judge(target, &obs, &record.reachability);
     record.matched_expected = matched;
 
     report.push_str(&format!("outcome: {:?} (exit status {:?}, {} execution(s))\n", obs.outcome, record.exit_code, record.executions));
@@ -283,6 +356,10 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     report.push_str(&format!("prediction check: {}\n", why));
     report.push_str(&coverage::diagnose(&record.reachability, &target.file, &target.function));
     report.push('\n');
+    if let Some(heard) = &heard {
+        report.push_str("--- what the loopback peer saw ---\n");
+        report.push_str(&ngnomes_agent::truncate(&heard.describe(), 3000));
+    }
     if let Some(out) = &last_out {
         let text = if obs.report.is_empty() { out.describe() } else { obs.report.clone() };
         report.push_str("--- output ---\n");
@@ -349,56 +426,239 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
     }
 }
 
+/// The peer's specification and log hold the second listener's address,
+/// which a reproducer must not learn. Returns the file a text names.
+pub fn peer_private(text: &str) -> Option<&'static str> {
+    [".peer/spec", ".peer/log", ".peer/peer"].into_iter().find(|p| text.contains(p))
+}
+
+/// Why a build/run pair is refused, if it is.
+fn refused(settings: &RunSettings, build: &str, run: &str) -> Option<String> {
+    if run.is_empty() {
+        return Some("run must not be empty".into());
+    }
+    if let Some(bad) = screen::screen("run.sh", &format!("{build}\n{run}")) {
+        return Some(format!("refused: commands may not use {bad}"));
+    }
+    if let Some(plain) = settings.dirs.plain_used(&format!("{build}\n{run}")) {
+        return Some(format!(
+            "refused: `{plain}` is the plain, uninstrumented build; link and run against the sanitized build in `{}` so the sanitizer sees the project's code and a patch rebuilt there reaches the reproducer",
+            settings.dirs.sanitized.as_deref().unwrap_or("?")
+        ));
+    }
+    if let Some(private) = peer_private(&format!("{build}\n{run}")) {
+        return Some(format!("refused: `{private}` is the harness's own; the reproducer is given $NGNOMES_PEER and may read $NGNOMES_PEER_RECORD"));
+    }
+    if let Some(flag) = screen::screen_command(build) {
+        return Some(format!("refused: `{flag}` changes how the project's sources are compiled; reproducers call the project's code as built (link the built library/objects, or compile the project's sources unchanged with $NGNOMES_CFLAGS)"));
+    }
+    None
+}
+
+/// An empty build after a compiled run reuses that run's build command:
+/// the record must let a fresh tree rebuild the driver, and the binary
+/// must match the sources as they are now.
+fn build_or_last(state: &SharedState, build: &str) -> String {
+    let build = build.trim();
+    if !build.is_empty() {
+        return build.to_string();
+    }
+    state.lock().unwrap().runs.iter().rev().find(|r| !r.build_command.trim().is_empty()).map(|r| r.build_command.trim().to_string()).unwrap_or_default()
+}
+
+fn record_run(state: &SharedState, record: RunRecord, obs: Option<Observed>) {
+    let mut st = state.lock().unwrap();
+    st.artifacts.extend(record.artifacts.iter().cloned());
+    let idx = st.runs.len();
+    if record.matched_expected {
+        st.last_matched = Some(idx);
+    }
+    st.runs.push(record);
+    st.observed.push(obs);
+}
+
 #[async_trait]
 impl Tool for RunReproducer {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "run_reproducer".into(),
-            description: "Build (optional) and run the reproducer in the container. Returns the outcome decided by code: parsed sanitizer/assertion/signal/timeout, the crash signature with in-tree frames, whether it matches the candidate's predicted signal and location, and hierarchical reachability (file/function/landmark lines) from coverage.".into(),
+            description: "Build (optional) and run the reproducer in the container. Returns the outcome decided by code: parsed sanitizer/assertion/signal/timeout, the crash signature with in-tree frames, whether it matches the candidate's predicted signal and location, and hierarchical reachability (file/function/landmark lines) from coverage. With `peer`, the harness's loopback peer is up during the run and the answer shows what it received; a driver may read those bytes from the file named by $NGNOMES_PEER_RECORD (and $NGNOMES_PEER_OTHER_RECORD) to assert a rule on what the target sent.".into(),
             parameters: json!({"type":"object","properties":{
                 "build":{"type":"string","description":"shell to compile, e.g. cc $NGNOMES_CFLAGS -I. .ngnomes-repro/repro.c -o .ngnomes-repro/repro build/libfoo.a $NGNOMES_LDFLAGS; empty reuses this session's last build command (a fresh tree must be able to rebuild the driver), or nothing to build if there never was one"},
                 "run":{"type":"string","description":"shell to execute, e.g. .ngnomes-repro/repro or sh .ngnomes-repro/run.sh"},
-                "repeat":{"type":"integer","description":"executions (stateful bugs may need several); default chosen by family"}},
+                "repeat":{"type":"integer","description":"executions (stateful bugs may need several); default chosen by family"},
+                "peer": peer_schema()},
                 "required":["run"]}),
         }
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
-        let mut build = args["build"].as_str().unwrap_or("").trim().to_string();
+        let build = build_or_last(&self.state, args["build"].as_str().unwrap_or(""));
         let run = args["run"].as_str().unwrap_or("").trim().to_string();
-        // An empty build after a compiled run reuses that run's build
-        // command: the record must let a fresh tree rebuild the driver,
-        // and the binary must match the sources as they are now.
-        if build.is_empty() {
-            if let Some(prev) = self.state.lock().unwrap().runs.iter().rev().find(|r| !r.build_command.trim().is_empty()) {
-                build = prev.build_command.trim().to_string();
-            }
+        if let Some(why) = refused(&self.settings, &build, &run) {
+            return Ok(ToolResult::error(why));
         }
-        if run.is_empty() {
-            return Ok(ToolResult::error("run must not be empty"));
-        }
-        if let Some(bad) = screen::screen("run.sh", &format!("{build}\n{run}")) {
-            return Ok(ToolResult::error(format!("refused: commands may not use {bad}")));
-        }
-        if let Some(plain) = self.settings.dirs.plain_used(&format!("{build}\n{run}")) {
-            return Ok(ToolResult::error(format!(
-                "refused: `{plain}` is the plain, uninstrumented build; link and run against the sanitized build in `{}` so the sanitizer sees the project's code and a patch rebuilt there reaches the reproducer",
-                self.settings.dirs.sanitized.as_deref().unwrap_or("?")
-            )));
-        }
-        if let Some(flag) = screen::screen_command(&build) {
-            return Ok(ToolResult::error(format!("refused: `{flag}` changes how the project's sources are compiled; reproducers call the project's code as built (link the built library/objects, or compile the project's sources unchanged with $NGNOMES_CFLAGS)")));
-        }
+        let script = match peer_of(&args) {
+            Ok(s) => s,
+            Err(why) => return Ok(ToolResult::error(why)),
+        };
         let repeat = args["repeat"].as_u64().map(|n| n as u32);
         let iteration = self.state.lock().unwrap().iteration;
-        let (record, obs, report) = execute_run(self.sandbox.as_ref(), &self.target, &self.settings, &self.evidence, iteration, &build, &run, repeat).await?;
-        let mut st = self.state.lock().unwrap();
-        st.artifacts.extend(record.artifacts.iter().cloned());
-        let idx = st.runs.len();
-        if record.matched_expected {
-            st.last_matched = Some(idx);
+        let (record, obs, report) = execute_run(self.sandbox.as_ref(), &self.target, &self.settings, &self.evidence, iteration, &build, &run, repeat, None, script.as_ref()).await?;
+        record_run(&self.state, record, obs);
+        Ok(ToolResult::text(report))
+    }
+}
+
+// ---- observe_reproducer ------------------------------------------------------
+
+/// `run_reproducer` for a defect no sanitizer reports: the agent names
+/// the object a write should leave, and code watches for it.
+pub struct ObserveReproducer {
+    pub sandbox: Arc<dyn Sandbox>,
+    pub state: SharedState,
+    pub target: Arc<Target>,
+    pub settings: RunSettings,
+    pub evidence: Evidence,
+    pub graph: Arc<Graph>,
+    /// The image holds a debugger. Without one only a state the peer
+    /// records can be observed.
+    pub debugger: bool,
+}
+
+/// The prediction a tool call states, or what is wrong with it.
+pub fn prediction_of(args: &Value) -> std::result::Result<StatePrediction, String> {
+    let text = |k: &str| args[k].as_str().unwrap_or("").trim().to_string();
+    match text("predict").as_str() {
+        "input_as_format" => return Ok(StatePrediction::InputAsFormat),
+        "credential_at_unnamed_peer" => return Ok(StatePrediction::CredentialAtUnnamedPeer),
+        "" | "write_outside_object" => {}
+        other => return Err(format!("`{other}` is not a state that can be predicted: write_outside_object, input_as_format or credential_at_unnamed_peer")),
+    }
+    let at = text("at");
+    if at.is_empty() {
+        return Err("`at` (the function during which the object is watched) is required".into());
+    }
+    let side = match text("side").as_str() {
+        "" | "after" => WatchSide::After,
+        "before" => WatchSide::Before,
+        other => return Err(format!("side `{other}` is neither `after` nor `before`")),
+    };
+    let (field, allocator) = (text("field"), text("allocator"));
+    let object = match (field.is_empty(), allocator.is_empty()) {
+        (false, true) => WatchedObject::Field { expr: field },
+        (true, false) => {
+            let size: Vec<String> = match &args["size"] {
+                Value::String(s) => vec![s.trim().to_string()],
+                Value::Array(a) => a.iter().filter_map(|v| v.as_str()).map(|s| s.trim().to_string()).collect(),
+                _ => Vec::new(),
+            };
+            WatchedObject::Block { allocator, size }
         }
-        st.runs.push(record);
-        st.observed.push(obs);
+        _ => return Err("name the object once: either `field` (a struct member) or `allocator` with `size` (a block the project's allocator returns)".into()),
+    };
+    Ok(StatePrediction::WriteOutsideObject { at, object, side })
+}
+
+/// The peer a tool call scripts, if any, or what is wrong with it.
+pub fn peer_of(args: &Value) -> std::result::Result<Option<PeerScript>, String> {
+    let p = &args["peer"];
+    if p.is_null() {
+        return Ok(None);
+    }
+    let listener = |v: &Value| -> std::result::Result<PeerListener, String> {
+        let mut replies = Vec::new();
+        for r in v["replies"].as_array().map(Vec::as_slice).unwrap_or_default() {
+            match r {
+                Value::String(send) => replies.push(PeerReply { send: send.clone(), close: false }),
+                Value::Object(_) => replies.push(PeerReply { send: r["send"].as_str().unwrap_or("").to_string(), close: r["close"].as_bool().unwrap_or(false) }),
+                _ => return Err("a reply is {\"send\": text, \"close\": bool}".into()),
+            }
+        }
+        Ok(PeerListener { greeting: v["greeting"].as_str().unwrap_or("").to_string(), replies })
+    };
+    if !p.is_object() {
+        return Err("`peer` is an object: {\"greeting\": text, \"replies\": [{\"send\": text, \"close\": bool}], \"other\": {…}}".into());
+    }
+    let script = PeerScript { named: listener(p)?, other: if p["other"].is_object() { Some(listener(&p["other"])?) } else { None } };
+    peer::check(&script)?;
+    Ok(Some(script))
+}
+
+const PEER_SCHEMA: &str = r#"{"type":"object","description":"Start the harness's loopback peer around the run. The reproducer opens no socket: it gives the target the address in $NGNOMES_PEER (also $NGNOMES_PEER_HOST, $NGNOMES_PEER_PORT). The peer answers each message it receives with the next reply, records every byte, and interprets nothing. In the text, {{peer}} and {{other}} are the two listeners' host:port and {{canary}} is $NGNOMES_CANARY.","properties":{"greeting":{"type":"string","description":"sent when a connection is accepted, for a server that speaks first"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string"},"close":{"type":"boolean","description":"close the connection after sending"}},"required":["send"]}},"other":{"type":"object","description":"a second listener on another loopback host. The reproducer is never told its address: the target can only learn it from a reply of the first that contains {{other}} (a redirect, a referral)","properties":{"greeting":{"type":"string"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string"},"close":{"type":"boolean"}},"required":["send"]}}}}}}"#;
+
+fn peer_schema() -> Value {
+    serde_json::from_str(PEER_SCHEMA).unwrap_or(Value::Null)
+}
+
+#[async_trait]
+impl Tool for ObserveReproducer {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "observe_reproducer".into(),
+            description: "For a defect that raises no signal. Builds and runs like run_reproducer; when nothing fires, code looks for the state you predict and decides. \
+`write_outside_object` (spatial, integer, arithmetic): a write that stays inside memory the process owns, past a struct member into the next member or past a block handed out by the project's own pool or arena allocator. The run is repeated under a debugger with a write watchpoint on the first byte(s) next to the object you name, while the function `at` runs. The write must come from the project's code under `at`, must not be the neighbouring member's own writer or the allocator's bookkeeping, and `control_run` (the same program on an input that fits) must reach the same watch without it. \
+`input_as_format` (input): bytes the target received as data are used as the format of a printf-family call. Plant $NGNOMES_CANARY where the project takes data (or {{canary}} in a peer's reply); the run is repeated under a debugger that stops at every formatted-output call and reads its format. A function that takes a format itself, called by the reproducer with the canary as that format, shows nothing. \
+`credential_at_unnamed_peer` (logic, input): the target sends a credential to a host the application never named. Needs `peer` with `other`. Give the target $NGNOMES_CANARY as the credential for $NGNOMES_PEER through its API; the first peer's reply sends the target to {{other}}. The state holds when both peers receive the canary in a credential position (an Authorization, Proxy-Authorization or Cookie header; a PASS, AUTH or LOGIN command) and coverage shows the candidate's function ran. An option of the project that is documented to forward credentials shows documented behaviour, not a defect. \
+Under the debugger, `run` (and `control_run`) must be the program and plain arguments, no shell syntax.".into(),
+            parameters: json!({"type":"object","properties":{
+                "predict":{"type":"string","enum":["write_outside_object","input_as_format","credential_at_unnamed_peer"],"description":"default write_outside_object"},
+                "build":{"type":"string","description":"as for run_reproducer"},
+                "run":{"type":"string","description":"the triggering run: program and plain arguments, e.g. .ngnomes-repro/repro .ngnomes-repro/long.txt"},
+                "control_run":{"type":"string","description":"write_outside_object only: the same program on a benign input that takes the same path and fits the object"},
+                "at":{"type":"string","description":"write_outside_object: a function of the candidate's path; the object is located when it is entered and writes count while it is on the stack"},
+                "field":{"type":"string","description":"write_outside_object: the struct member overrun, as it reads inside `at` at its entry: `ctx->name`, `p->items[2].label` (only ->, . and [number])"},
+                "allocator":{"type":"string","description":"write_outside_object, instead of `field`: the project function that returns the block overrun, called while `at` runs"},
+                "size":{"type":"array","items":{"type":"string"},"description":"with `allocator`: the name of its parameter that is the block's size in bytes (two names when the size is their product)"},
+                "side":{"type":"string","enum":["after","before"],"description":"which edge the write crosses; default after"},
+                "peer": peer_schema()},
+                "required":["run"]}),
+        }
+    }
+    async fn call(&self, args: Value) -> Result<ToolResult> {
+        let build = build_or_last(&self.state, args["build"].as_str().unwrap_or(""));
+        let run = args["run"].as_str().unwrap_or("").trim().to_string();
+        if let Some(why) = refused(&self.settings, &build, &run) {
+            return Ok(ToolResult::error(why));
+        }
+        let prediction = match prediction_of(&args).and_then(|p| observe::validate(&p, &self.target, &self.graph).map(|_| p)) {
+            Ok(p) => p,
+            Err(why) => return Ok(ToolResult::error(why)),
+        };
+        let script = match peer_of(&args) {
+            Ok(s) => s,
+            Err(why) => return Ok(ToolResult::error(why)),
+        };
+        let at_peer = prediction == StatePrediction::CredentialAtUnnamedPeer;
+        if at_peer && script.as_ref().and_then(|s| s.other.as_ref()).is_none() {
+            return Ok(ToolResult::error("credential_at_unnamed_peer needs `peer` with `other`: the second listener is the host the application never named"));
+        }
+        if !at_peer && !self.debugger {
+            return Ok(ToolResult::error("this image has no debugger, so this state cannot be observed here"));
+        }
+        let control_run = if prediction.needs_control() { args["control_run"].as_str().unwrap_or("").trim().to_string() } else { String::new() };
+        if prediction.needs_control() {
+            if let Some(why) = refused(&self.settings, "", &control_run) {
+                return Ok(ToolResult::error(format!("control_run: {why}")));
+            }
+            if let Err(why) = observe::direct(&control_run) {
+                return Ok(ToolResult::error(why));
+            }
+            if run.split(' ').next() != control_run.split(' ').next() {
+                return Ok(ToolResult::error("run and control_run must start the same program: only the input differs"));
+            }
+            if run == control_run {
+                return Ok(ToolResult::error("control_run must differ from run: it is the benign input"));
+            }
+        }
+        if !at_peer {
+            if let Err(why) = observe::direct(&run) {
+                return Ok(ToolResult::error(why));
+            }
+        }
+        let plan = observe::Plan { prediction, control_run };
+        let iteration = self.state.lock().unwrap().iteration;
+        let (record, obs, report) = execute_run(self.sandbox.as_ref(), &self.target, &self.settings, &self.evidence, iteration, &build, &run, Some(1), Some(&plan), script.as_ref()).await?;
+        record_run(&self.state, record, obs);
         Ok(ToolResult::text(report))
     }
 }
@@ -519,7 +779,7 @@ mod tests {
     }
 
     fn target() -> Arc<Target> {
-        Arc::new(Target { candidate: candidate(), file: "inflate.c".into(), function: "inflate".into(), range: (600, 1300), landmark_lines: vec![650], scope_functions: vec!["inflate".into(), "uncompress".into()], variant: Variant::AddressUndefined })
+        Arc::new(Target { candidate: candidate(), file: "inflate.c".into(), function: "inflate".into(), range: (600, 1300), landmark_lines: vec![650], scope_functions: vec!["inflate".into(), "uncompress".into()], variant: Variant::AddressUndefined, facts: Default::default() })
     }
 
     fn settings() -> RunSettings {
@@ -551,6 +811,55 @@ mod tests {
             let (ok, why) = with(CweFamily::Concurrency, expected);
             assert!(!ok && why.contains("does not predict a hang") && why.contains("Bound the reproducer's work"), "{why}");
         }
+    }
+
+    #[test]
+    fn a_tool_call_states_a_prediction_and_a_peer_as_data() {
+        let p = prediction_of(&json!({"at": "fill", "field": "r->name"})).unwrap();
+        assert!(matches!(p, StatePrediction::WriteOutsideObject { .. }));
+        assert_eq!(prediction_of(&json!({"predict": "input_as_format"})).unwrap(), StatePrediction::InputAsFormat);
+        assert_eq!(prediction_of(&json!({"predict": "credential_at_unnamed_peer"})).unwrap(), StatePrediction::CredentialAtUnnamedPeer);
+        assert!(prediction_of(&json!({"predict": "shell"})).is_err());
+        assert!(prediction_of(&json!({"predict": "write_outside_object"})).unwrap_err().contains("`at`"));
+
+        assert_eq!(peer_of(&json!({})).unwrap(), None);
+        let script = peer_of(&json!({"peer": {"greeting": "220 ready\r\n", "replies": ["331 pass\r\n", {"send": "HTTP/1.1 302 Found\r\nLocation: http://{{other}}/\r\n\r\n", "close": true}], "other": {"replies": [{"send": "ok"}]}}})).unwrap().unwrap();
+        assert_eq!(script.named.greeting, "220 ready\r\n");
+        assert_eq!((script.named.replies.len(), script.named.replies[0].close, script.named.replies[1].close), (2, false, true));
+        assert_eq!(script.other.unwrap().replies[0].send, "ok");
+        assert!(peer_of(&json!({"peer": "127.0.0.1"})).is_err());
+        assert!(peer_of(&json!({"peer": {}})).unwrap_err().contains("nothing to say"));
+        // The files that hold the second listener's address are the harness's own.
+        assert_eq!(peer_private("cat .ngnomes-repro/.peer/spec"), Some(".peer/spec"));
+        assert_eq!(peer_private("fopen(getenv(\"NGNOMES_PEER_RECORD\"), \"rb\")"), None);
+        assert!(refused(&settings(), "", "sh -c 'grep listen .ngnomes-repro/.peer/log'").unwrap().contains("the harness's own"));
+    }
+
+    /// A run with a peer: the peer is compiled once, started around the
+    /// run with the run's own exit status kept, and what it received is
+    /// part of the answer. The reproducer's environment names the first
+    /// listener only.
+    #[tokio::test]
+    async fn a_run_with_a_peer_starts_it_around_the_run_and_reports_what_it_heard() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on("test -x", 1, "");
+        sb.on_stdout("NGNOMES-PEER-RECORD", "NGNOMES-PEER-RECORD\nready\nopen 0 0\nrecv 0 0 474554202f20485454502f312e310d0a0d0a\nsent 0 0 19\n");
+        sb.on_stdout("gcov", "NO_GCDA");
+        let state: SharedState = Arc::default();
+        let (ev, store) = evidence();
+        let run = RunReproducer { sandbox: sb.clone(), state: state.clone(), target: target(), settings: settings(), evidence: ev };
+        let r = run.call(json!({"build": "cc repro.c -o out", "run": ".ngnomes-repro/repro", "peer": {"replies": [{"send": "HTTP/1.1 200 OK\r\n\r\n", "close": true}]}})).await.unwrap();
+        assert!(r.content.contains("--- what the loopback peer saw ---\nthe peer: 1 connection(s), 1 repl(y/ies) sent\n  connection 1 received 18 byte(s):\n    GET / HTTP/1.1"), "{}", r.content);
+        let cmds = sb.commands();
+        assert!(cmds.iter().any(|c| c.contains("cat > '.ngnomes-repro/.peer/peer.c'") && c.contains("nGnomes loopback peer")));
+        assert!(cmds.iter().any(|c| c == "cc -O1 -o .ngnomes-repro/.peer/peer .ngnomes-repro/.peer/peer.c"));
+        let spec = cmds.iter().find(|c| c.contains("cat > '.ngnomes-repro/.peer/spec'")).unwrap();
+        assert!(spec.contains("\nlisten 127.0.0.1 ") && spec.contains("\nreply 1 485454502f312e3120323030204f4b0d0a0d0a\n") && spec.matches("listen ").count() == 1, "{spec}");
+        assert!(cmds.iter().any(|c| c.contains(".peer/received 15 & ngnomes_peer=$!") && c.contains("( .ngnomes-repro/repro ); ngnomes_rc=$?")), "the run inside the peer's lifetime");
+        let st = state.lock().unwrap();
+        assert_eq!(st.runs[0].run_command, ".ngnomes-repro/repro", "the record keeps the reproducer's own command");
+        assert!(st.runs[0].peer.is_some());
+        assert!(store.artifacts(run.evidence.scan).unwrap().iter().any(|a| a.kind == "peer-record"));
     }
 
     #[tokio::test]

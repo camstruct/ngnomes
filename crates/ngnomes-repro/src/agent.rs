@@ -22,7 +22,7 @@ use ngnomes_sandbox::{ExecOptions, ResourceLimits, Sandbox, SandboxSpec};
 use crate::ledger::{is_budget, LedgeredLlm};
 use crate::outcome::Observed;
 use crate::sanitize::Variant;
-use crate::tools::{execute_run, Evidence, ReproState, RunReproducer, RunSettings, SharedState, SubmitReproducer, Target, TestExamples, WriteReproducer, REPRO_DIR};
+use crate::tools::{execute_run, Evidence, ObserveReproducer, ReproState, RunReproducer, RunSettings, SharedState, SubmitReproducer, Target, TestExamples, WriteReproducer, REPRO_DIR};
 use crate::{coverage, prompts};
 
 /// Source of the coverage shim linked into C reproducers: flushes gcov
@@ -72,7 +72,7 @@ pub fn target_for(graph: &Graph, sources: &SourceCache, c: &VulnerabilityCandida
             scope_functions.push(tok.to_string());
         }
     }
-    Target { candidate: c.clone(), file, function: c.function_name.clone(), range, landmark_lines, scope_functions, variant }
+    Target { candidate: c.clone(), file, function: c.function_name.clone(), range, landmark_lines, scope_functions, variant, facts: Arc::new(crate::observe::Facts::of(graph)) }
 }
 
 fn runs_summary(state: &ReproState) -> String {
@@ -150,21 +150,23 @@ impl Short for VulnerabilityCandidate {
 
 /// Reproduce one cluster. Never fails the layer for a model/budget error:
 /// the note says what happened and the record carries what was observed.
+/// `observe` says the image holds a debugger, so a state no sanitizer
+/// reports can be watched for.
 #[allow(clippy::too_many_arguments)]
-pub async fn reproduce(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, image: &str, variant: Variant, coverage_available: bool, dirs: &crate::sanitize::BuildDirs) -> Result<ClusterResult> {
+pub async fn reproduce(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, image: &str, variant: Variant, coverage_available: bool, dirs: &crate::sanitize::BuildDirs, observe: bool) -> Result<ClusterResult> {
     let cfg = ctx.config.reproduction.clone();
     let coverage_on = cfg.coverage && coverage_available;
     let label = format!("repro-{}", rep.function_name.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect::<String>());
     let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(image.to_string()), false, label).with_limits(limits(ctx));
     let ctx = &ctx.tagged(None, Some(cluster.id));
     let sandbox = ctx.sandboxes.create(&spec).await?;
-    let result = run_in(ctx, &sandbox, graph, sources, inventory, cluster, rep, variant, coverage_on, &cfg, dirs).await;
+    let result = run_in(ctx, &sandbox, graph, sources, inventory, cluster, rep, variant, coverage_on, &cfg, dirs, observe).await;
     let _ = sandbox.destroy().await;
     result
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, variant: Variant, coverage_on: bool, cfg: &ngnomes_core::config::ReproductionConfig, dirs: &crate::sanitize::BuildDirs) -> Result<ClusterResult> {
+async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, variant: Variant, coverage_on: bool, cfg: &ngnomes_core::config::ReproductionConfig, dirs: &crate::sanitize::BuildDirs, observe: bool) -> Result<ClusterResult> {
     let flags = variant.flags(coverage_on);
     // Prepare the reproducer dir and the coverage shim.
     let prep = ExecOptions::timeout(120);
@@ -191,7 +193,13 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     let evidence = Evidence { store: Arc::clone(&ctx.store), scan: ctx.scan, created_by: format!("{}/reproduction/{}", ctx.scan, rep.id) };
     let state: SharedState = Arc::new(Mutex::new(ReproState::default()));
     let root = ctx.scope.root.clone();
-    let tools: Vec<Arc<dyn Tool>> = vec![
+    // Offered where it can decide anything: a state this family's
+    // defects show as, in the address build, and a debugger in the image
+    // unless the state is one the peer records.
+    let kinds = crate::observe::kinds(rep.family);
+    let cfg_observe = ctx.config.reproduction.observe;
+    let observable = cfg_observe && variant == Variant::AddressUndefined && kinds.iter().any(|k| observe || *k == "credential-at-unnamed-peer");
+    let mut tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(ListDir { root: root.clone() }),
         Arc::new(ReadFile { root: root.clone() }),
         Arc::new(Grep { root: root.clone(), inventory: Arc::clone(inventory) }),
@@ -204,6 +212,9 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         Arc::new(RunReproducer { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), target: Arc::clone(&target), settings: settings.clone(), evidence: evidence.clone() }),
         Arc::new(SubmitReproducer { state: Arc::clone(&state) }),
     ];
+    if observable {
+        tools.push(Arc::new(ObserveReproducer { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), target: Arc::clone(&target), settings: settings.clone(), evidence: evidence.clone(), graph: Arc::clone(graph), debugger: observe }));
+    }
     let llm = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Main, cfg.max_tokens_per_cluster));
     let llm_dyn: Arc<dyn ngnomes_llm::LlmProvider> = llm.clone();
     // After a safeguard refusal the next iteration runs on the strong tier:
@@ -239,7 +250,11 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
             let diag = st.last_run().map(|r| coverage::diagnose(&r.reachability, &target.file, &target.function)).unwrap_or_default();
             prompts::prior_context(i, &st.files, &runs_summary(&st), &diag)
         };
-        let task = prompts::task(rep, &function_source, &path, variant.name(), &flags, &build_note, &test_hint, cluster.members.len(), &prior);
+        let mut task = prompts::task(rep, &function_source, &path, variant.name(), &flags, &build_note, &test_hint, cluster.members.len(), &prior);
+        task.push_str(prompts::PEER_NOTE);
+        if observable {
+            task.push_str(&prompts::observe_note(&kinds, observe));
+        }
         let provider = if flagged > 0 { Arc::clone(&llm_strong) } else { Arc::clone(&llm_dyn) };
         let agent = AgentLoop::new(provider, tools.clone(), AgentConfig { max_steps: steps, ..AgentConfig::default() }.nudged(2).labelled(format!("reproduce: {} (iteration {}{})", rep.function_name, i + 1, if flagged > 0 { ", strong tier" } else { "" })).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
         iterations = i + 1;
@@ -306,6 +321,19 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         reproducer.signature = r.signature.clone();
         reproducer.reachability = r.reachability.clone();
         reproducer.build_and_run = format!("Build: {}\nRun:   {}\nExecutions: {}", if r.build_command.is_empty() { "(nothing to build)".to_string() } else { r.build_command.clone() }, r.run_command, r.executions.max(1));
+        if matched_idx.is_some() {
+            if r.peer.is_some() {
+                reproducer.build_and_run.push_str("\nPeer: the harness's loopback peer is up during the run (address in $NGNOMES_PEER)");
+                reproducer.peer = r.peer.clone();
+            }
+            if let Some(o) = &r.observation {
+                if o.prediction.needs_control() {
+                    reproducer.build_and_run.push_str(&format!("\nControl: {}", o.control_run));
+                }
+                reproducer.build_and_run.push_str(&format!("\nObserved state: {}", crate::observe::describe(&o.prediction)));
+                reproducer.observation = Some(o.clone());
+            }
+        }
         if matched_idx.is_some() && !submitted {
             note.push_str("matched by evidence although the agent did not submit; ");
         }
@@ -313,8 +341,11 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
 
     // Confirmation re-run: the signal must repeat.
     if let Some(idx) = matched_idx {
-        let run_cmd = state.lock().unwrap().runs[idx].run_command.clone();
-        let (record, _obs, _report) = execute_run(sandbox.as_ref(), &target, &settings, &evidence, iterations, "", &run_cmd, None).await?;
+        let (run_cmd, plan, script) = {
+            let st = state.lock().unwrap();
+            (st.runs[idx].run_command.clone(), st.runs[idx].observation.as_ref().map(crate::observe::Plan::of), st.runs[idx].peer.clone())
+        };
+        let (record, _obs, _report) = execute_run(sandbox.as_ref(), &target, &settings, &evidence, iterations, "", &run_cmd, None, plan.as_ref(), script.as_ref()).await?;
         let repeated = record.matched_expected;
         let mut st = state.lock().unwrap();
         st.runs.push(record);

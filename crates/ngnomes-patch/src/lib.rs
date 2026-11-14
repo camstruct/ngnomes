@@ -69,7 +69,7 @@ fn sanitizer_report(ctx: &LayerContext, kinds: &HashMap<String, String>, r: &Rep
         .rev()
         .filter(|run| run.matched_expected)
         .flat_map(|run| run.artifacts.iter())
-        .find(|id| kinds.get(*id).map(|k| k == "sanitizer-report").unwrap_or(false))
+        .find(|id| kinds.get(*id).map(|k| k == "sanitizer-report" || k == "observation").unwrap_or(false))
         .and_then(|id| ctx.store.artifact_bytes(ctx.scan, id).ok().flatten())
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default()
@@ -254,7 +254,8 @@ impl Layer for PatchLayer {
                 let Some((build, run)) = commands(&r) else { continue };
                 let cand = candidates.get(&r.candidate).cloned().unwrap_or_else(|| rep.clone());
                 let target = Arc::new(ngnomes_repro::agent::target_for(&graph, &sources, &cand, variant));
-                infos.push(ReproInfo { files: reproducer_files(ctx, &kinds, &r), report: sanitizer_report(ctx, &kinds, &r), repro: r, build, run, target });
+                let observe = r.observation.as_ref().map(ngnomes_repro::observe::Plan::of);
+                infos.push(ReproInfo { files: reproducer_files(ctx, &kinds, &r), report: sanitizer_report(ctx, &kinds, &r), peer: r.peer.clone(), repro: r, build, run, target, observe });
             }
             let hang = rep.expected_signal == ExpectedSignal::Hang || rep.family == CweFamily::Concurrency;
             let prior = repair.get(&cl.id).cloned();

@@ -67,6 +67,26 @@ fn task_text(c: &VulnerabilityCandidate, function_source: &str, path: &[String],
     )
 }
 
+/// Added to every task: the peer, for a defect that needs the target to
+/// talk to someone.
+pub const PEER_NOTE: &str = "\n\nThe container has no network and a reproducer opens no socket. If the defect only shows when the target talks to a server (it parses a reply, follows a redirect, sends something it should not), pass `peer` to run_reproducer: the harness starts its own loopback peer for the run, which answers each message with the next reply you script and records every byte it receives. Give the target the address in $NGNOMES_PEER through its API; the tool's answer shows what the peer received, and a driver may read those bytes from the file $NGNOMES_PEER_RECORD after the exchange to assert a rule on what was sent. The peer speaks plain TCP only (no TLS).\n";
+
+/// Added to the task where a state can be observed: when no signal
+/// fires although the defect happens. `kinds` are the states this
+/// candidate's family shows as; `debugger` says the image has one.
+pub fn observe_note(kinds: &[&str], debugger: bool) -> String {
+    let mut note = String::from("\n\nIf the lines execute with the triggering values and nothing fires, use observe_reproducer instead of run_reproducer: you predict a state, and code decides from what a debugger or the loopback peer recorded whether it happened and whether it is a violation. Try run_reproducer first: a defect that raises a signal is reproduced by that signal.\n");
+    for kind in kinds {
+        match *kind {
+            "write-outside-object" if debugger => note.push_str("- write_outside_object: AddressSanitizer guards the edges of whole allocations only. A write past one struct member into the next member of the same object, or past a block that the project's own pool or arena allocator carved out of a larger allocation, stays inside memory the process owns and is not reported. Name the function during which to watch (`at`) and the object (`field`, the member as it reads at the entry of `at`; or `allocator` and `size`, the project function that returns the block and its size parameter), and give a `control_run`, the same program on an input that takes the same path and fits. Write the driver so that it takes its input from its arguments, and make the overrunning bytes differ from what is there (not zero onto zero).\n"),
+            "input-as-format" if debugger => note.push_str("- input_as_format: data used as a format corrupts nothing until it holds a conversion. Pass the value of $NGNOMES_CANARY to the project where it takes data (a name, a field of an input file, or `{{canary}}` in a peer's reply) and make the target print or log it; the canary is plain letters and digits, so the run is harmless. Do not call a function that takes a format itself with the canary as its format: that is its documented use.\n"),
+            "credential-at-unnamed-peer" => note.push_str("- credential_at_unnamed_peer: script `peer` with `other`. Set $NGNOMES_CANARY as the credential (password, token, cookie) for $NGNOMES_PEER through the project's API, as an application would, and let the first peer's reply send the target to `{{other}}` (a redirect, a referral). You are never told the second peer's address. Leave alone any option of the project that is documented to forward credentials to other hosts: with it the behaviour is the documented one.\n"),
+            _ => {}
+        }
+    }
+    note
+}
+
 pub fn signal_text(s: ExpectedSignal) -> &'static str {
     match s {
         ExpectedSignal::Asan => "AddressSanitizer error (overflow / use-after-free / double-free …)",

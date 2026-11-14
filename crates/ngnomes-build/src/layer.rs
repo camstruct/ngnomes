@@ -99,8 +99,15 @@ async fn ensure_tool(sandbox: &dyn Sandbox, profile: &mut BuildProfile, tool: &s
 /// now. Nothing is attempted where the operator's configuration rules
 /// out what it takes: another backend, no network, no snapshots.
 pub async fn backfill_tool(ctx: &LayerContext, profile: &BuildProfile, tool: &str, purpose: &str) -> Result<bool> {
-    let cfg = &ctx.config.sandbox;
     let Some(image) = profile.image.clone() else { return Ok(false) };
+    backfill_image(ctx, profile, &image, tool, purpose).await
+}
+
+/// `backfill_tool` for any image made from the profile's snapshot: a
+/// sanitizer variant's image needs the debugger the state observer runs.
+pub async fn backfill_image(ctx: &LayerContext, profile: &BuildProfile, image: &str, tool: &str, purpose: &str) -> Result<bool> {
+    let cfg = &ctx.config.sandbox;
+    let image = image.to_string();
     if ctx.sandboxes.backend() != SandboxBackend::Docker || !cfg.network || !cfg.snapshot {
         return Ok(false);
     }

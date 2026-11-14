@@ -157,6 +157,18 @@ impl Layer for DiscoveryLayer {
         if !history.patterns.is_empty() || gen.history_calls > 0 {
             summary.push_str(&format!("; {}, {} variant hunt(s)", history.note, gen.history_calls));
         }
+        // Rules the checks quoted straight from a passage join the
+        // ledger, so the verifier can hold a point to them.
+        let quoted = std::mem::take(&mut *ledger.quoted.lock().unwrap());
+        if !quoted.is_empty() {
+            let mut all = ctx.store.project_rules(ctx.scan)?;
+            for r in quoted {
+                if !all.iter().any(|x| x.id == r.id) {
+                    all.push(r);
+                }
+            }
+            ctx.store.put_project_rules(ctx.scan, all)?;
+        }
         if !ledger.rules.is_empty() || gen.rule_calls > 0 {
             summary.push_str(&format!("; {}, {} rule check(s)", ledger.note, gen.rule_calls));
         }

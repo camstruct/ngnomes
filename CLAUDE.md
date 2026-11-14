@@ -23,9 +23,18 @@ code; keep them that way:
    triage signals (crash, sanitizer error, assertion failure, hang, not
    reproduced). Do not add "shell", "privilege", or capability variants. Do not
    add features that maximize exploit capability or chain findings toward a
-   target outcome.
+   target outcome. `domain::StatePrediction` likewise names only violated
+   invariants (a write outside an object, data used as a format, a
+   credential at a host the application never named), never what one
+   could be used for, and the observer script only watches: it changes
+   no memory or register of the target and calls none of its functions.
 2. **Sandboxed execution.** Everything an agent runs goes through
    `Sandbox::exec`; reproduction and patch containers have no network.
+   A reproducer opens no socket. The one network program in a
+   reproduction container is the harness's own loopback peer
+   (`ngnomes_repro::peer`): fixed text, started by code, fed the
+   agent's replies as data only. Do not let a model write or alter it,
+   and do not give a reproducer the second listener's address.
 3. **Root-cause patches only.** No check-circumvention patches (see Layer 5):
    `ngnomes_patch::screen` refuses deleted asserts/guards/error paths, hang
    caps, altered existing tests and build-file changes beyond registering a
@@ -100,7 +109,9 @@ If a request would cross these lines, stop and raise it rather than implementing
   (strong narratives), `roles` (API roles: allocator / deallocator /
   clears; undefined names by name, tree functions proposed by the cheap
   tier and kept only where the facts agree, cached by body hash; run by
-  Layer 3 too when a stored context has none), `edges` (incl.
+  Layer 3 too when a stored context has none; `context.only_functions`
+  narrows annotation, and so hunting, to named functions; object
+  narratives only for objects an annotated function touches), `edges` (incl.
   `field_flow` producer → consumer). `prompts.rs` holds all prompt text.
 - `crates/ngnomes-discovery` — Layer 3: `graph` (store → indexed graph),
   `signals` (CWE families from static cues + Layer 2 trust; temporal from
@@ -121,15 +132,19 @@ If a request would cross these lines, stop and raise it rather than implementing
   code's own words, plus linked specifications through
   `ngnomes_agent::fetch` when `guidelines.fetch_external`; main tier
   extracts rules, each with a quote that must be in its passage; `plan`
-  places them by code; one rule check per governed function, points
-  marked `rule:<id>`), `points` (parse, dedup; a
+  and `plan_passages` match rules and whole passages to functions by
+  rarity-weighted shared words; one rule check per governed function
+  with its rules and nearest passages, a point standing on a rule id or
+  on a sentence quoted from a shown passage; points marked
+  `rule:<id>`), `points` (parse, dedup; a
   point with a verdict is never merged away or rewritten; a logic point
   always expects an assertion), `verify` (strong-tier agent with fs + facts tools incl.
   `field_flow`; `submit_verdict`
   refuses unquoted rejections/confirmations and contract passages that
   are not in their file; a rejection that names a struct field the
   function never touches must quote every writer of it
-  (`outside_fields`, `writers_checked[]`); a `logic` point is confirmed
+  (`outside_fields`, `writers_checked[]`); `selection` keeps a fifth of
+  the cap for each grounded lens (`rule:`, `history:`); a `logic` point is confirmed
   only with `rule[]` quoted from a tree file or taken from the scan's
   ledger, by the tool and again by `logic_verdict`; grep covers the whole tree so the documentation
   is found; `api_misuse_only` with a quoted rule is documented behaviour:
@@ -146,7 +161,29 @@ If a request would cross these lines, stop and raise it rather than implementing
   files, where the project's own name is not a denied word), `tools` (`write_reproducer`, `run_reproducer`,
   `submit_reproducer` accepted only after a matched run, `test_examples`;
   a logic candidate matches only on an assertion, the driver's with
-  coverage or the target's own, and its task carries the quoted rule),
+  coverage or the target's own, and its task carries the quoted rule;
+  `observe_reproducer` for a defect that raises no signal; both run
+  tools take a `peer` script),
+  `peer` (the harness's loopback peer: `peer.c` is fixed text compiled
+  in the container and started around a run; it sends the scripted
+  replies as data, records what it receives and interprets nothing;
+  `Session::draw` draws the canary and, per run, the second listener's
+  address, which no reproducer is told; `credentials` finds a token in
+  the carriers the protocols define),
+  `observe` (state observation: the agent predicts a `StatePrediction`
+  and never writes a debugger command; `observer.py` is the fixed gdb
+  script, a hardware write watchpoint at an object's edge or
+  breakpoints on the C library's formatted-output functions; `decide`
+  holds a write only when it is outside the object by the facts, in
+  the candidate's place, and absent from the control run;
+  `decide_format` holds data used as a format unless the reproducer
+  called a function that takes one; `decide_credential` holds a
+  credential that reached both listeners as a credential, with
+  coverage of the candidate's function; `kinds` says which states a
+  family shows as; `Unobserved` is never silence; recorded as
+  `AssertionFailure` with a `watchpoint`, `breakpoint` or `peer`
+  signature; `ensure_debugger` installs gdb into the variant image by
+  code; `by_hand` renders the files and commands for an advisory),
   `agent` (per-cluster container + iterations with growing step caps and
   carried context; `header` never lets a recorded command end its own
   comment, `repair_header` mends stored files), `lib` (layer; promotes unexpected signals to candidates).
@@ -232,8 +269,12 @@ If a request would cross these lines, stop and raise it rather than implementing
 - `scripts/selfbench.sh REPO` — writes bench cases from any checkout's
   own recent fixes (same commit-listing rules as the history pass, read
   from `cargo run -p ngnomes-discovery --example fix_kinds`; no model);
-  run them with `bench.sh --file`. Prefer it to hand-picked cases when
-  judging a change.
+  run them with `bench.sh --file --functions`, and grade the result
+  against the fixes with `cargo run -p ngnomes-discovery --example
+  grade` (a model names the points that describe the flaw the diff
+  removes; bench-only). Prefer it to hand-picked cases when judging a
+  change, and never read "a point survived in the function" as a
+  detection.
 - `bench/cases.json` + `scripts/bench.sh` — specificity bench on known CVEs
   (vulnerable vs fixed commit, targeted, `--no-build`; a case may list
   alternative functions/families and a `match` pattern; `--baseline`
@@ -258,7 +299,9 @@ If a request would cross these lines, stop and raise it rather than implementing
   tools must go through `tools::confine` (root-confined, secrets denied).
   Outcomes that matter (validated, reproduced, mitigated) are decided by code
   from execution evidence, never by the model asserting them (Layer 4:
-  `outcome::parse` + `tools::judge`; `submit_reproducer` refuses otherwise).
+  `outcome::parse` + `tools::judge`; `submit_reproducer` refuses otherwise;
+  an observed state by `observe::decide` from the debugger's record and
+  the facts, where the model only says where to look).
 - Reproduction containers start from the sanitized snapshot with
   `network: false` and `ResourceLimits`; reproducer sources go through
   `screen::screen` before they are compiled. Keep both.

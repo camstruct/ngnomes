@@ -44,7 +44,15 @@ not only promised in prose.
   the pipeline can represent an attacker capability.
 - Reproducer sources are screened before they are compiled: process
   spawning, sockets and dynamic loading are refused. Reproduction
-  containers have no network.
+  containers have no network. Where a target must talk to someone, the
+  other end is the harness's own loopback peer inside the container: a
+  fixed program that sends bytes the agent supplied as data and records
+  what it receives.
+- A predicted state names a violated invariant (a write outside an
+  object, data used as a format, a credential at a host the application
+  never named), never what could be done with it. The debugger script
+  only watches: it changes no memory or register of the target and
+  calls none of its functions.
 - Patches that delete an assert or guard, remove an error path, or cap a
   loop in a hang cluster are refused by code before any model reviews them.
 - Report prose that claims a capability the evidence does not show
@@ -411,7 +419,9 @@ flowchart LR
    re-annotates only what changed.
 5. **Object lifespans.** A first-class record per struct type with every
    touching function from the facts, plus a strong-tier narrative for the
-   most-touched objects: ownership, invariants, off-path mutators,
+   most-touched objects that an annotated function touches (a narrative
+   is read by the hunters of the functions that touch its object, so on
+   a targeted scan the rest would be written and never read): ownership, invariants, off-path mutators,
    race-prone field sets. This is what lets Layer 3 ask "who else mutates
    this?" for state and race bugs.
 6. **API roles.** Which functions allocate and which release memory in
@@ -464,11 +474,14 @@ flowchart TD
   *suspicious points*: control-flow landmarks (never line numbers), the
   CWE family, the triage signal expected (ASan, UBSan, TSan, assertion,
   hang), a score, and the trigger scaffold and conditions as hypotheses.
-- Every hunter is told two things about the function beyond its code:
+- Every hunter is told three things about the function beyond its code:
   the **memory roles** of the functions it calls (Layer 2's API roles,
   so a call to the project's own release function reads as a release),
-  and, for the fields it reads, **which other functions write them**
-  (the field flows; sizing fields first, at most eight).
+  for the fields it reads, **which other functions write them**
+  (the field flows; sizing fields first, at most eight), and **what its
+  callers assume it guarantees**: each caller was annotated alone and
+  wrote down what it relies on, and whether the function really does
+  that can only be judged from the function's side.
 - **Specialists** run only for families flagged by static signals or the
   generalist, so the nine family prompts are not paid for every function.
   Each prompt states how defects of its family come about and where
@@ -554,14 +567,20 @@ flowchart TD
   `discovery.max_points_verified`: candidates above the score threshold
   are ranked by the structural priority (score, subsystem risk, proximity
   to an entry point), a few per function first so one noisy function
-  cannot fill the cap, then the rest.
+  cannot fill the cap, then the rest. A fifth of the cap is kept for the
+  best points of each grounded lens (points raised against a quoted
+  rule, and variants of the project's own fixes): they rest on
+  something outside the model, and the scores their lenses give are not
+  on the specialists' scale, so in one ranking they would wait behind
+  thousands of points that merely scored themselves higher.
 - The **rule ledger** hunts from the other end. Every other hunter
   starts from a function and asks what could go wrong in it; that does
   not find code that looks right and does what its project, or the
   specification the project implements, says it must not. Code chooses
-  the documents: the tree's documentation, ranked by how much
-  requirement language (must, never, only, reject …) each holds about
-  the words the hunted functions are named with, and, when
+  the documents: the tree's documentation (build files excluded),
+  ranked by how densely each states requirements (must, never, only,
+  reject …) about the words the hunted functions are named with, a
+  word counting for less the more of the tree's documents use it, and, when
   `guidelines.fetch_external` allows pages outside the tree, the
   specifications those documents and the hunted sources link to (an
   address with a numbered `rfc` in it, or `discovery.rule_urls`),
@@ -569,16 +588,24 @@ flowchart TD
   as artifacts. The main tier reads the most relevant passages and
   lists what each requires, every rule with the verbatim passage that
   states it and the terms it is about; a rule whose quote is not in
-  its passage is dropped. Code then places each rule: in the hunted
-  functions named for what it is about, or, where none is so named, in
-  those whose text mentions the most of it, a few functions per rule
-  and a few rules per function, up to `discovery.rules_max_checks`. A
-  rule about nothing the code mentions is counted and placed nowhere.
-  Each such function gets one **rule check**: the model compares the
-  passage, literally, with what the code accepts, and reports a point
-  only with the lines that depart from it. The point is marked
-  `rule:<id>`, carries the passage in its description, is a logic
-  point, and goes to the verifier like any other. Nothing in the pass
+  its passage is dropped. Code then places each rule by the words it
+  shares with a function (the rule's sentence and passage against the
+  function's name and text, a word counting for less the more rules
+  use it, a word of the name counting double): each function keeps the
+  eighteen rules it shares most with, and the functions with the
+  strongest match are checked first, up to
+  `discovery.rules_max_checks`. A rule about nothing the code mentions
+  is counted and placed nowhere. Each such function gets one **rule
+  check**: its rules, and the two whole passages nearest to it by the
+  same measure, since a rule is one sentence distilled from a passage
+  and a specification often says in other words what the code does
+  (the passage around a rule can be near a function the rule shares no
+  word with). The model compares the passages, literally, with what
+  the code accepts, and reports a point only with the lines that depart
+  from them: against a listed rule, or against a sentence it copies
+  from a passage, which code finds there and adds to the ledger. The
+  point is marked `rule:<id>`, carries the passage in its description,
+  is a logic point, and goes to the verifier like any other. Nothing in the pass
   knows a project or a protocol; `discovery.rules = false` turns it off.
 - A **logic point is confirmed against a rule**, since no sanitizer will
   speak for it. The verifier quotes where the project states what should
@@ -619,7 +646,18 @@ flowchart TD
   expects no family; beside plain detection the bench reports how many
   detections name an identifier the fix changed. The cases are
   unreviewed, so the figures mean something across many cases and
-  nothing for one.
+  nothing for one. `bench.sh --functions` narrows each scan to the
+  function a case names (`context.only_functions`): it asks whether the
+  defect is found given the function, not whether the function is found
+  in its file, and costs about a fifth, which is what lets a bench have
+  dozens of cases. Whether a scan found *the* defect of a generated
+  case is decided by a grader (`cargo run -p ngnomes-discovery
+  --example grade`): a model is shown the fix's diff and the points
+  that survived in the fixed function and names the ones that describe
+  the flaw the diff removes. "Some point survived in that function" is
+  true of nearly every function, fixed or not, and measures nothing.
+  The grader is an instrument of the bench; nothing it says reaches a
+  scan.
 
 ### Layer 4 · Minimal reproduction
 
@@ -640,6 +678,12 @@ flowchart TD
     RUN --> COV[gcov → file / function / landmark-line reachability]
     PARSE & COV --> JUDGE{predicted class and family,<br/>frame in the predicted place?}
     JUDGE -- no --> AGENT
+    RUN -. "with peer" .-> PEER["harness's loopback peer<br/>canned replies · records what it receives"]
+    AGENT -- observe_reproducer --> OBS["no signal: the predicted state<br/>gdb watchpoint or breakpoints · the peer's record"]
+    PEER -.-> OBS
+    OBS --> FACTS{a violation by the facts<br/>and the class's own definition?}
+    FACTS -- no --> AGENT
+    FACTS -- yes, repeats --> SUB
     JUDGE -- yes, repeats --> SUB[submit_reproducer accepted]
     PARSE -- other signal --> PROMO[promoted to a new candidate]
     SUB --> ART[(artifacts: source, logs, report, coverage, transcript)]
@@ -691,6 +735,100 @@ flowchart TD
   API and asserts that rule on what the target observably did, and a
   sanitizer error met on the way is a different defect, promoted like
   any unexpected signal. A match must repeat once or is marked flaky.
+- **The loopback peer.** A reproducer opens no socket and its container
+  has no network, so a defect that shows only when the target talks to
+  a server (a reply it parses, a redirect it follows, something it
+  sends) is given a peer owned by the harness. `run_reproducer` and
+  `observe_reproducer` take a `peer` script: a greeting and a list of
+  replies, as text. Code compiles a fixed C program in the container
+  and starts it around each execution on a loopback address, which the
+  reproducer finds in `$NGNOMES_PEER` and hands to the target through
+  its API. The peer answers each message it receives with the next
+  reply, writes every byte it receives to a log, and interprets
+  nothing; it speaks plain TCP. The tool's answer shows what it
+  received, and a driver may read the same bytes from
+  `$NGNOMES_PEER_RECORD` to assert a quoted rule on what the target
+  sent, which is how a logic candidate that needs a peer is reproduced.
+  A script may have a second listener, on another loopback host. Its
+  address is drawn for each run and given to nobody, and the files that
+  hold it are refused to reproducers, so the target can learn it only
+  from a reply of the first listener that contains `{{other}}`. Every
+  run also has a canary in `$NGNOMES_CANARY` (`{{canary}}` in a reply),
+  a token drawn for that run which the reproducer plants and code looks
+  for.
+- **Observed states.** Some defects raise no signal. For those the
+  agent has `observe_reproducer`: `run_reproducer` with a prediction of
+  a state, which code looks for when the plain run is silent and judges
+  by the defect class's own definition. The agent writes no debugger
+  command and never says whether the state is wrong. Three states can
+  be predicted, each for the families whose defects show that way.
+
+  *Input used as a format* (input family). Data in a format position
+  corrupts nothing until it holds a conversion. The reproducer passes
+  the canary where the project takes data; code runs it under gdb with
+  breakpoints on the C library's formatted-output functions, fortified
+  variants included, and reads the format each is called with. The
+  state holds when a format carries the canary, the call was made by
+  the project with a frame in the candidate's function, its file or on
+  its path, and the function the reproducer itself called does not
+  take a format by its declaration (variadic, a `va_list`, a format
+  attribute): handing a format to such a function is its documented
+  use.
+
+  *A credential at a host the application never named* (logic and
+  input families). The reproducer sets the canary as the credential
+  for the peer it was given, and the first listener's reply sends the
+  target to the second. The state holds when the canary arrives in a
+  credential position at both: an `Authorization`,
+  `Proxy-Authorization` or `Cookie` header, or a `PASS`, `AUTH` or
+  `LOGIN` command, plain or base64. Arriving so at the first listener
+  shows it was set as a credential for that host; the second listener
+  was named only by a remote reply. Coverage must show the candidate's
+  function executing, since bytes on a wire carry no stack.
+
+  *A write outside an object* (spatial, integer and arithmetic
+  families). AddressSanitizer guards the edges of whole
+  allocations, so a write that leaves one object and lands in another
+  part of the same allocation raises nothing: past a struct member into
+  the next member, or past a block that the project's own pool or arena
+  allocator carved out of a larger one. The prediction names the
+  function during which to
+  watch, and the object, named either as a member expression in that
+  function's scope (`ctx->name`; only `->`, `.` and a numeric index are
+  accepted) or as the project function that returns the block together
+  with its size parameter. When
+  the plain run raises no signal, code runs the reproducer under gdb
+  with a fixed script that sets a hardware write watchpoint on the
+  first bytes next to the object's edge and records every write that
+  changes them, with its call stack; the bounds come from the debug
+  information or from the size the allocator was asked for. Code then
+  decides from the record and the static facts:
+  - the write happens while the named function is on the stack, made
+    by the project's code and not by the driver, with a frame in the
+    candidate's function, its file or on its path;
+  - for a member, the changed bytes belong to another member, to
+    padding or to memory past the struct, and the code that wrote them
+    has no business there: the function that stored them never assigns
+    that member, no call on the stack names that member on its line,
+    and the object was not passed whole to a library call on that line
+    (`memset(p, 0, sizeof *p)`);
+  - for a block, no frame above the watched function is the allocator
+    itself, a C library memory function, or a function with a memory
+    role that does not call the allocator: those are the allocator
+    writing its own headers and free lists;
+  - a control run, the same program on an input that fits, reaches the
+    same watch and shows no such write.
+
+  A prediction that holds is recorded as an assertion failure with a
+  `watchpoint`, `breakpoint` or `peer` signature (the frames are the
+  observed stack, where there is one), and like any match it must
+  repeat. A run that could not be observed (no
+  debugger, the object optimised out, no hardware watchpoint) is
+  recorded as unobserved, which is neither a match nor silence. The
+  debugger is installed into the variant image by code when it is
+  missing; a state the peer records needs none. The watch covers the
+  bytes at the edge, so it sees a contiguous overrun; a write far past
+  the edge, or one that stores the value already there, is not seen.
 - **Reachability feedback.** Coverage is collected on every run, with a
   shim that flushes counters on sanitizer death. A library writes one
   counter file per object, so the candidate file's own are converted
@@ -810,7 +948,12 @@ flowchart TD
   tree, so no patch for the cluster could be accepted; the record says
   why and no iteration is spent. During the work `run_reproducers`
   answers with the build output when a driver stops compiling and with
-  the sanitizer's current report when the signal still fires.
+  the sanitizer's current report when the signal still fires. A
+  reproduction that rests on an observed state is replayed by observing
+  again, with the peer started again where the reproduction had one:
+  the state still seen means the defect still fires, the state gone
+  means silence, and a replay that could not be observed counts as a
+  reproducer that could not run, never as silence.
 - **The patch agent** may edit inventory sources, add to the project's
   test files and create test files where the conventions put them. It
   is given the suites, their files, the way a test is added and the
@@ -1157,15 +1300,31 @@ one operator; the `Store` trait is the seam). CodeQL and Semgrep adapters
 - No fuzzer means concrete triggering *values* must come from reasoning
   and bounded enumeration. Defects that need precise timing or
   multi-process state are the hardest class.
-- Defects with no sanitizer-visible outcome (out-of-bounds pointer
+- A write that stays inside memory the process owns is reproduced by
+  an observed state only when it is contiguous with the object's edge
+  and changes the bytes there. Where one function both overruns a
+  member with its own store and assigns the neighbouring member, the
+  facts cannot tell the two writes apart and nothing is reported.
+  Uninitialised reads have no oracle: there is no MemorySanitizer
+  variant.
+- Other defects with no sanitizer-visible outcome (out-of-bounds pointer
   formation without a dereference, logic errors) are reproducible
   only through driver assertions, which the judge accepts only for
   logic-class candidates with coverage. The assertion is written by the
   agent; that it states the quoted rule is checked by the patch that
   must turn it green and by the person who reads the advisory, not by
-  code. A logic defect that needs a network peer to show (a handshake,
-  a redirect) is not reproduced: reproduction containers have no
-  network.
+  code. The loopback peer speaks plain TCP: a defect that needs a TLS
+  handshake to show is not reproduced.
+- A credential at an unnamed host is decided on the wire. Code cannot
+  see whether the reproducer switched on an option of the project that
+  is documented to forward credentials; the agent is told to leave such
+  options alone, and the verifier and the reader of the advisory are
+  the check. Only the credential carriers named above are recognised,
+  so a credential in another position is missed.
+- Other semantic classes (path traversal, command injection, line
+  injection) have no code-decided state: what makes them wrong depends
+  on what the caller was promised, so they are reproduced only as logic
+  candidates against a quoted rule.
 - The fix history needs a build image; the bench skips the build and so
   runs without it.
 - Field flows cover direct accesses through a typed variable only.

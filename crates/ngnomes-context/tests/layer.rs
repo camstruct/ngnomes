@@ -170,6 +170,23 @@ async fn full_layer_with_a_model_then_cached_rescan() {
 }
 
 #[tokio::test]
+async fn a_scan_can_be_narrowed_to_named_functions() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = scripted_model();
+    let mut cfg = Config::default();
+    cfg.context.only_functions = vec!["lonely".into(), "no_such_function".into()];
+    let c = ctx(&root, store.clone(), llm.clone(), cfg);
+    let report = ContextLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("facts: 6 functions"), "the facts still cover the tree: {}", report.summary);
+    assert!(report.summary.contains("function units: 1 of 1 selected"), "{}", report.summary);
+    assert_eq!(store.function_units(c.scan).unwrap().iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), vec!["lonely"]);
+    // `lonely` touches no struct, so no object narrative would ever be read: none is written.
+    assert!(report.summary.contains("objects: 1 stored, 0 narrated"), "{}", report.summary);
+    fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
 async fn without_a_model_the_layer_still_delivers_facts() {
     let root = fixture();
     let store = Arc::new(MemoryStore::new());

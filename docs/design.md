@@ -303,6 +303,26 @@ specificity varies, so findings must be tested on patched code too.
   pages outside the tree; a passage from one is checked against the
   fetched text, which is what lets it confirm a logic point where
   before it could only be named.
+- **The check reads the passage, not only the rule.** The first live
+  run of the ledger collected the right rule for one of the missed
+  cookie defects and placed it in the right function, and the check
+  still said nothing; for the other, the rule was collected and placed
+  nowhere, because the specification's word for what the parser must
+  strip appears nowhere in the code that strips it. A rule is one
+  sentence distilled from a passage, by a model that did not know which
+  detail would matter. So rules are matched to functions on all the
+  words of rule and passage, weighted by rarity, instead of on a few
+  subject terms, and the check is given the nearest passages whole and
+  may stand a point on a sentence it copies from one. On the second
+  run the public-suffix defect was raised, from its rule, on the
+  vulnerable tree.
+- **Grounded lenses have seats at verification.** That point scored
+  0.3 and was not among the six verified. A rule check, a variant hunt
+  and a family specialist each score on their own scale, and the
+  verifier's queue is one ranking. With thousands of specialist points
+  above the threshold, the few hundred a full scan can verify would
+  rarely include one from the lenses that have evidence behind them.
+  A fifth of the cap is theirs.
 - **A rejection is held to the facts it leans on.** The third miss was
   raised and then rejected: the verifier named the very field the fix
   later added to the comparison, and argued it was derived from a
@@ -435,9 +455,71 @@ sanitizer loses a class, and function-level dedup can merge distinct bugs.
   asserts the quoted rule on what the target observably did, so it
   fails before a fix and passes after, which is what Layer 5 needs. A
   sanitizer error met on the way is another defect and is promoted, not
-  matched. What a driver cannot reach without a peer (a TLS handshake,
-  a redirect) stays unreproduced: the container has no network and the
-  screen refuses sockets, on purpose.
+  matched. Where the rule is about what the target sends, the driver
+  asserts it on the loopback peer's record of the exchange.
+- **The other end of a connection belongs to the harness.** The
+  container has no network and the screen refuses sockets in a
+  reproducer, and both stay. That used to leave everything a client
+  library does after `connect` unreproduced, which for a transfer
+  library is most of its security history: replies it parses,
+  redirects it follows, credentials it sends. Letting the agent write a
+  server would have reopened what the screen closes, a model-written
+  network program. The peer is the opposite: one fixed program that
+  knows no protocol, sends bytes it is given as data and writes down
+  what arrives. The model scripts a conversation; it programs nothing.
+  Idle time, not parsing, delimits a message, so the same peer serves
+  HTTP, FTP or SMTP without knowing any of them. TLS is out of reach,
+  deliberately: a handshake cannot be canned.
+- **A semantic defect is code-decided only where its class defines the
+  violation on its own.** Two sinks qualified. Data in a format
+  position is wrong by the definition of the class, whatever the
+  project meant, provided the application did not hand it to a function
+  declared to take a format; a breakpoint shows the first and the
+  declaration shows the second. A credential delivered to a host that
+  only a remote reply named is wrong for the same reason, and the
+  construction makes "never named" a fact, not a claim: the second
+  listener's address is drawn per run and kept from the reproducer, so
+  the target can have it from nowhere else, and the credential must
+  arrive as a credential at both ends, in the positions the protocols
+  define. A canary in a URL or a body proves nothing, because sending
+  those on is often correct. Line injection and path traversal did not
+  qualify: whether a line break or a `..` is wrong depends on what the
+  caller was promised, which is a rule, so they stay with the logic
+  family and its quoted rules, now with a peer to observe through.
+- **A state the sanitizer cannot see is predicted by the model and
+  decided by code.** AddressSanitizer puts its redzones around whole
+  allocations. A copy that runs from one struct member into the next,
+  or past a block cut from a pool, never touches one, and projects that
+  pool their memory (the XML parsers scanned so far all do) hide most of
+  their heap behind that. The alternatives were to teach the sanitized
+  build about each project's allocator, which needs project knowledge
+  in the build and still leaves struct members unguarded, or to let the
+  model assert in the driver what the memory should look like, which
+  makes the model the judge of its own claim. Instead the model only
+  says where to look: a function and an object. Whether a write left
+  the object is a matter of the language, not of opinion, and code can
+  decide it from three things it does not get from the model: the
+  object's bounds (debug information, or the size the allocator was
+  asked for), a debugger's record of who wrote next to them, and the
+  static facts about which code is entitled to write there. The control
+  run is what makes a match mean something: the same program on an
+  input that fits must reach the same watch and leave the neighbour
+  alone, so a write the code makes on every input is never a finding.
+  The patch then has to make the write disappear while the watched
+  function still runs, which is the same before-and-after test every
+  other reproduction gets. No new outcome was needed: the model already
+  had "an assertion or invariant check failed".
+  The predicate is deliberately narrow. Measured in the reproduction
+  image: UBSan's bounds check already reports an index past a fixed
+  array member, and a fortified C library aborts a `strcpy` over one,
+  so those reproduce by their signal. What remains silent, and what
+  the watchpoint is for, is a `memcpy` or `memset` sized past a member,
+  a pointer walked past it, and anything inside a pool block.
+  Attribution prefers a miss to a false report: a store by a function
+  that also assigns the neighbouring member is taken for that
+  assignment, because the line a debugger reports after a store is not
+  reliable enough to separate the two, while a call site's line is
+  exact and is used as such.
 - **The container is disposable, not read-only.** gcov writes its data
   next to the objects; the container has no network, tight limits, and is
   destroyed after the cluster.

@@ -1,0 +1,387 @@
+//! The harness's loopback peer.
+//!
+//! Reproduction containers have no network and a reproducer may open no
+//! socket (`screen`). A defect that shows only when the target talks to
+//! someone (a reply it parses, a redirect it follows, a credential it
+//! sends) is given a peer owned by the harness instead: `peer.c`, fixed
+//! text compiled in the container and started on loopback addresses for
+//! the length of one run. It sends the canned bytes of a `PeerScript`
+//! and records what it receives. The model supplies those bytes as data
+//! and nothing else; the reproducer is given the first listener's
+//! address in its environment and still opens no socket itself.
+//!
+//! A second listener sits on another loopback host at an address drawn
+//! per run and given to nobody. The target can only learn it from what
+//! the first listener sends, which is what lets code say that a
+//! credential arriving there went to a party the application never named.
+
+use std::collections::BTreeMap;
+
+use ngnomes_core::domain::{PeerListener, PeerScript};
+use ngnomes_core::error::Result;
+use ngnomes_sandbox::{ExecOptions, Sandbox};
+
+use crate::tools::{write_command, REPRO_DIR};
+
+/// The peer program. Fixed text.
+pub const SOURCE: &str = include_str!("peer.c");
+
+const RECORD_MARK: &str = "NGNOMES-PEER-RECORD";
+
+pub fn dir() -> String {
+    format!("{REPRO_DIR}/.peer")
+}
+
+/// The addresses and the canary of one run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    /// `host:port` of the listener the reproducer is told about.
+    pub named: String,
+    /// `host:port` of the second listener, when the script has one.
+    pub other: Option<String>,
+    /// A token unique to the run. The reproducer plants it (as input, as
+    /// a credential); code looks for where it arrives.
+    pub canary: String,
+}
+
+impl Session {
+    /// Fresh addresses and a fresh canary. The second listener's host and
+    /// port come from random bytes, so nothing written before the run can
+    /// name it.
+    pub fn draw(script: Option<&PeerScript>) -> Session {
+        let r = uuid::Uuid::new_v4();
+        let b = r.as_bytes();
+        let port = |hi: u8, lo: u8| 20000 + (u16::from_be_bytes([hi, lo]) % 40000);
+        let octet = |x: u8| 1 + (x % 250);
+        Session {
+            named: format!("127.0.0.1:{}", port(b[0], b[1])),
+            other: script.and_then(|s| s.other.as_ref()).map(|_| format!("127.{}.{}.{}:{}", octet(b[2]), octet(b[3]), 2 + (b[4] % 250), port(b[5], b[6]))),
+            canary: format!("ngn{}", &uuid::Uuid::new_v4().simple().to_string()[..24]),
+        }
+    }
+
+    /// Fixed addresses, for commands a reader repeats by hand.
+    pub fn fixed(script: Option<&PeerScript>) -> Session {
+        Session { named: "127.0.0.1:18080".into(), other: script.and_then(|s| s.other.as_ref()).map(|_| "127.0.0.2:18081".into()), canary: "ngn0123456789abcdef01234567".into() }
+    }
+
+    fn fill(&self, text: &str) -> String {
+        text.replace("{{peer}}", &self.named).replace("{{other}}", self.other.as_deref().unwrap_or("")).replace("{{canary}}", &self.canary)
+    }
+
+    /// What the reproducer finds in its environment. The second
+    /// listener's address is not in it.
+    pub fn env(&self, with_peer: bool) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        env.insert("NGNOMES_CANARY".to_string(), self.canary.clone());
+        if with_peer {
+            let (host, port) = self.named.split_once(':').unwrap_or((&self.named, ""));
+            env.insert("NGNOMES_PEER".into(), self.named.clone());
+            env.insert("NGNOMES_PEER_HOST".into(), host.to_string());
+            env.insert("NGNOMES_PEER_PORT".into(), port.to_string());
+            env.insert("NGNOMES_PEER_RECORD".into(), format!("{}/received-0.bin", dir()));
+            env.insert("NGNOMES_PEER_OTHER_RECORD".into(), format!("{}/received-1.bin", dir()));
+        }
+        env
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    let t = text.trim().as_bytes();
+    t.chunks(2).filter_map(|c| std::str::from_utf8(c).ok().and_then(|s| u8::from_str_radix(s, 16).ok())).collect()
+}
+
+/// The peer's specification file: addresses, and every reply as hex with
+/// the placeholders filled in.
+pub fn spec(script: &PeerScript, session: &Session) -> String {
+    let mut out = String::new();
+    let mut listener = |addr: &str, l: &PeerListener| {
+        let (host, port) = addr.split_once(':').unwrap_or((addr, "0"));
+        out.push_str(&format!("listen {host} {port}\n"));
+        if !l.greeting.is_empty() {
+            out.push_str(&format!("greet {}\n", hex(session.fill(&l.greeting).as_bytes())));
+        }
+        for r in &l.replies {
+            out.push_str(&format!("reply {} {}\n", u8::from(r.close), hex(session.fill(&r.send).as_bytes())));
+        }
+    };
+    listener(&session.named, &script.named);
+    if let (Some(addr), Some(l)) = (&session.other, &script.other) {
+        listener(addr, l);
+    }
+    out
+}
+
+/// Limits a script must keep; the peer holds no more.
+pub fn check(script: &PeerScript) -> std::result::Result<(), String> {
+    for l in std::iter::once(&script.named).chain(script.other.iter()) {
+        if l.replies.len() > 32 {
+            return Err("a listener answers at most 32 messages".into());
+        }
+        if l.replies.iter().any(|r| r.send.len() > 60_000) || l.greeting.len() > 60_000 {
+            return Err("a reply is at most 60000 bytes".into());
+        }
+    }
+    if script.named.replies.is_empty() && script.named.greeting.is_empty() && script.other.is_none() {
+        return Err("the peer has nothing to say: give `replies` (and `greeting` for a server that speaks first)".into());
+    }
+    Ok(())
+}
+
+/// Compile the peer once per container and write this run's specification.
+pub async fn prepare(sandbox: &dyn Sandbox, script: &PeerScript, session: &Session) -> Result<std::result::Result<(), String>> {
+    let d = dir();
+    let opts = ExecOptions::timeout(120);
+    if !sandbox.exec(&format!("test -x {d}/peer"), &opts).await?.success() {
+        sandbox.exec(&write_command(&format!("{d}/peer.c"), SOURCE), &opts).await?;
+        let out = sandbox.exec(&format!("cc -O1 -o {d}/peer {d}/peer.c"), &opts).await?;
+        if !out.success() {
+            return Ok(Err(format!("the loopback peer could not be compiled: {}", ngnomes_agent::truncate(&out.describe(), 600))));
+        }
+    }
+    sandbox.exec(&write_command(&format!("{d}/spec"), &spec(script, session)), &opts).await?;
+    Ok(Ok(()))
+}
+
+/// `run` with the peer up around it: started, awaited, stopped; the
+/// run's own exit status is kept.
+pub fn wrap(run: &str, seconds: u64) -> String {
+    let d = dir();
+    format!(
+        ": > {d}/log; {d}/peer {d}/spec {d}/log {d}/received {seconds} & ngnomes_peer=$!; ngnomes_n=0; while ! grep -q '^ready\\|^error' {d}/log 2>/dev/null && [ $ngnomes_n -lt 50 ]; do sleep 0.1; ngnomes_n=$((ngnomes_n+1)); done; ( {run} ); ngnomes_rc=$?; sleep 0.3; kill $ngnomes_peer 2>/dev/null; wait $ngnomes_peer 2>/dev/null; exit $ngnomes_rc",
+        run = run.trim()
+    )
+}
+
+/// What the peer saw during one run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Record {
+    pub ready: bool,
+    pub error: Option<String>,
+    /// `(listener, connection, bytes)`, one per connection, in order of
+    /// first contact.
+    pub connections: Vec<(usize, u64, Vec<u8>)>,
+    /// Replies sent, per listener.
+    pub sent: [usize; 2],
+}
+
+impl Record {
+    pub fn opened(&self, listener: usize) -> usize {
+        self.connections.iter().filter(|(l, _, _)| *l == listener).count()
+    }
+    pub fn received(&self, listener: usize) -> impl Iterator<Item = &Vec<u8>> {
+        self.connections.iter().filter(move |(l, _, _)| *l == listener).map(|(_, _, b)| b)
+    }
+    /// For the agent and the evidence: who received what, printable.
+    pub fn describe(&self) -> String {
+        if let Some(e) = &self.error {
+            return format!("the peer did not start: {e}\n");
+        }
+        if !self.ready {
+            return "the peer did not start\n".into();
+        }
+        let mut s = String::new();
+        for (name, l) in [("the peer", 0usize), ("the second peer", 1)] {
+            if l == 1 && self.opened(1) == 0 && self.sent[1] == 0 {
+                continue;
+            }
+            s.push_str(&format!("{name}: {} connection(s), {} repl(y/ies) sent\n", self.opened(l), self.sent[l]));
+            for (n, bytes) in self.received(l).enumerate() {
+                let text: String = String::from_utf8_lossy(&bytes[..bytes.len().min(700)]).chars().map(|c| if c == '\n' || c == '\t' || !c.is_control() { c } else { '.' }).collect();
+                s.push_str(&format!("  connection {} received {} byte(s):\n{}\n", n + 1, bytes.len(), text.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n")));
+            }
+        }
+        s
+    }
+}
+
+/// Parse the peer's log.
+pub fn parse_log(text: &str) -> Record {
+    let mut rec = Record::default();
+    for line in text.lines() {
+        let mut w = line.split_whitespace();
+        match w.next() {
+            Some("ready") => rec.ready = true,
+            Some("error") => rec.error = Some(w.collect::<Vec<_>>().join(" ")),
+            Some(kind @ ("open" | "recv" | "sent")) => {
+                let (Some(l), Some(c)) = (w.next().and_then(|x| x.parse::<usize>().ok()), w.next().and_then(|x| x.parse::<u64>().ok())) else { continue };
+                match kind {
+                    "open" => rec.connections.push((l, c, Vec::new())),
+                    "recv" => {
+                        if let Some((_, _, bytes)) = rec.connections.iter_mut().find(|(cl, cc, _)| *cl == l && *cc == c) {
+                            bytes.extend(unhex(w.next().unwrap_or("")));
+                        }
+                    }
+                    _ => {
+                        if l < 2 {
+                            rec.sent[l] += 1;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    rec
+}
+
+/// Read the log of the run that just ended. Long messages are cut: what
+/// is judged (the head of a request, a command line) comes first.
+pub async fn record(sandbox: &dyn Sandbox) -> Result<Record> {
+    let out = sandbox.exec(&format!("echo {RECORD_MARK}; cut -c1-6000 {}/log 2>/dev/null | head -n 80", dir()), &ExecOptions::timeout(30)).await?;
+    Ok(parse_log(out.stdout.split_once(RECORD_MARK).map(|(_, r)| r).unwrap_or("")))
+}
+
+// ---- credentials -----------------------------------------------------------
+
+fn base64_decode(run: &[u8]) -> Vec<u8> {
+    let val = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for v in run.iter().filter_map(|c| val(*c)) {
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Does this line carry the token, as it is or inside a base64 run?
+pub fn carries(line: &[u8], token: &str) -> bool {
+    if contains(line, token.as_bytes()) {
+        return true;
+    }
+    line.split(|c| !(c.is_ascii_alphanumeric() || matches!(*c, b'+' | b'/' | b'=' | b'-' | b'_'))).filter(|run| run.len() >= 16).any(|run| contains(&base64_decode(run), token.as_bytes()))
+}
+
+/// Is this line one that carries a credential, by the protocols' own
+/// definitions: an HTTP `Authorization`, `Proxy-Authorization` or
+/// `Cookie` header, or a `PASS`, `AUTH`, `AUTHENTICATE` or `LOGIN`
+/// command (after an optional tag), as in FTP, POP3, SMTP and IMAP?
+pub fn credential_carrier(line: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(line).to_ascii_lowercase();
+    let text = text.trim_start();
+    if ["authorization:", "proxy-authorization:", "cookie:"].iter().any(|h| text.starts_with(h)) {
+        return true;
+    }
+    let mut words = text.split_whitespace();
+    let command = |w: Option<&str>| matches!(w, Some("pass" | "auth" | "authenticate" | "login"));
+    let first = words.next();
+    command(first) || command(words.next())
+}
+
+/// The lines of one connection's bytes that carry `token` in a
+/// credential position: a carrier line, or the line after an `AUTH`
+/// command (the answer to its challenge).
+pub fn credentials(bytes: &[u8], token: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut after_auth = false;
+    for line in bytes.split(|c| *c == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let carrier = credential_carrier(line);
+        if (carrier || after_auth) && carries(line, token) {
+            out.push(String::from_utf8_lossy(&line[..line.len().min(160)]).into_owned());
+        }
+        let lower = String::from_utf8_lossy(line).to_ascii_lowercase();
+        after_auth = carrier && lower.split_whitespace().take(2).any(|w| w == "auth" || w == "authenticate") || (after_auth && !carrier && !line.is_empty() && line.iter().all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'+' | b'/' | b'=')));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ngnomes_core::domain::PeerReply;
+
+    fn script() -> PeerScript {
+        PeerScript {
+            named: PeerListener { greeting: String::new(), replies: vec![PeerReply { send: "HTTP/1.1 302 Found\r\nLocation: http://{{other}}/next\r\nContent-Length: 0\r\n\r\n".into(), close: true }] },
+            other: Some(PeerListener { greeting: String::new(), replies: vec![PeerReply { send: "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into(), close: true }] }),
+        }
+    }
+
+    #[test]
+    fn a_session_names_one_peer_and_hides_the_other() {
+        let a = Session::draw(Some(&script()));
+        let b = Session::draw(Some(&script()));
+        assert!(a.named.starts_with("127.0.0.1:"));
+        let other = a.other.clone().unwrap();
+        assert!(other.starts_with("127.") && !other.starts_with("127.0.0.1:"), "another loopback host: {other}");
+        assert_ne!(a.other, b.other, "drawn per run");
+        assert_ne!(a.canary, b.canary);
+        let env = a.env(true);
+        assert_eq!(env["NGNOMES_PEER"], a.named);
+        assert!(!env.values().any(|v| v.contains(&other) || v.contains(other.split(':').next().unwrap())), "the reproducer is never told the second address");
+        assert!(Session::draw(None).other.is_none());
+        assert_eq!(Session::draw(None).env(false).keys().collect::<Vec<_>>(), vec!["NGNOMES_CANARY"]);
+    }
+
+    #[test]
+    fn the_specification_is_addresses_and_hex() {
+        let s = Session::fixed(Some(&script()));
+        let text = spec(&script(), &s);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "listen 127.0.0.1 18080");
+        assert!(lines[1].starts_with("reply 1 485454502f312e3120333032"), "{}", lines[1]);
+        assert!(String::from_utf8(unhex(lines[1].rsplit(' ').next().unwrap())).unwrap().contains("Location: http://127.0.0.2:18081/next\r\n"), "the placeholder is filled in");
+        assert_eq!(lines[2], "listen 127.0.0.2 18081");
+        assert!(check(&script()).is_ok());
+        assert!(check(&PeerScript::default()).is_err());
+    }
+
+    #[test]
+    fn the_run_keeps_its_exit_status_inside_the_wrapper() {
+        let w = wrap(".ngnomes-repro/repro a", 65);
+        assert!(w.starts_with(": > .ngnomes-repro/.peer/log; .ngnomes-repro/.peer/peer .ngnomes-repro/.peer/spec .ngnomes-repro/.peer/log .ngnomes-repro/.peer/received 65 &"), "{w}");
+        assert!(w.contains("( .ngnomes-repro/repro a ); ngnomes_rc=$?") && w.ends_with("exit $ngnomes_rc"), "{w}");
+    }
+
+    #[test]
+    fn the_log_is_parsed_per_connection() {
+        let log = format!("ready\nopen 0 0\nrecv 0 0 {}\nrecv 0 0 {}\nsent 0 0 99\nclose 0 0\nopen 1 1\nrecv 1 1 {}\nsent 1 1 40\n", hex(b"GET /start HTTP/1.1\r\n"), hex(b"Host: x\r\n\r\n"), hex(b"GET /next HTTP/1.1\r\n\r\n"));
+        let r = parse_log(&log);
+        assert!(r.ready && r.error.is_none());
+        assert_eq!((r.opened(0), r.opened(1), r.sent), (1, 1, [1, 1]));
+        assert_eq!(r.received(0).next().unwrap(), b"GET /start HTTP/1.1\r\nHost: x\r\n\r\n");
+        let d = r.describe();
+        assert!(d.contains("the peer: 1 connection(s), 1 repl(y/ies) sent") && d.contains("    GET /next HTTP/1.1"), "{d}");
+        assert_eq!(parse_log("error Address already in use\n").describe(), "the peer did not start: Address already in use\n");
+    }
+
+    #[test]
+    fn a_credential_is_found_in_the_positions_the_protocols_define() {
+        let token = "ngn0123456789abcdef01234567";
+        // base64("alice:ngn0123456789abcdef01234567")
+        let basic = "YWxpY2U6bmduMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3";
+        let http = format!("GET /next HTTP/1.1\r\nHost: 127.0.0.2:1\r\nAuthorization: Basic {basic}\r\nAccept: */*\r\n\r\n");
+        assert_eq!(credentials(http.as_bytes(), token), vec![format!("Authorization: Basic {basic}")]);
+        assert_eq!(credentials(format!("GET / HTTP/1.1\r\nCookie: sid={token}\r\n\r\n").as_bytes(), token).len(), 1);
+        assert_eq!(credentials(format!("USER alice\r\nPASS {token}\r\n").as_bytes(), token), vec![format!("PASS {token}")]);
+        assert_eq!(credentials(format!("a1 LOGIN alice {token}\r\n").as_bytes(), token).len(), 1, "a tagged command");
+        assert_eq!(credentials(format!("EHLO x\r\nAUTH PLAIN\r\n{basic}\r\n").as_bytes(), token).len(), 1, "the answer to the challenge");
+        // The token elsewhere is not a credential: a URL, a referrer, a body.
+        for other in [format!("GET /?q={token} HTTP/1.1\r\nReferer: http://x/?q={token}\r\n\r\n"), format!("POST / HTTP/1.1\r\nContent-Length: 30\r\n\r\n{token}"), format!("RCPT TO:<{token}@x>\r\n")] {
+            assert!(credentials(other.as_bytes(), token).is_empty(), "{other}");
+        }
+        assert!(credentials(http.as_bytes(), "ngnffffffffffffffffffffffff").is_empty());
+    }
+}

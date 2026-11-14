@@ -114,6 +114,15 @@ fn function_prompt(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::
             }
         }
     }
+    // What the callers count on. Each caller was annotated alone and
+    // wrote down what it takes this function to guarantee; whether the
+    // function does is a question only this side can answer.
+    if let Some(assumed) = graph.assumed.get(&f.name) {
+        p.push_str("what callers assume this function guarantees (each stated by a caller that relies on it; check whether the code below really does):\n");
+        for (caller, assumption) in assumed.iter().take(MAX_ASSUMPTION_LINES) {
+            p.push_str(&format!("  {caller}: {}\n", ngnomes_context::sources::cap(assumption, 300)));
+        }
+    }
     // Who produced the state this function trusts.
     if ctx.config.discovery.field_flows {
         let flows = graph.flows.consumed_by(f, MAX_FLOW_LINES);
@@ -146,6 +155,7 @@ pub const LOGIC_POINT_SCORE: f32 = 0.3;
 /// Lines of callee roles and of field producers in one function prompt.
 const MAX_ROLE_LINES: usize = 16;
 const MAX_FLOW_LINES: usize = 8;
+const MAX_ASSUMPTION_LINES: usize = 8;
 
 /// Whether provider failures mean the model is gone rather than that a
 /// few calls failed: nothing succeeded at all, or more than a tenth of
@@ -290,8 +300,13 @@ async fn hunt_one(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::F
         let parsed: PointsJson = resp.json().unwrap_or_default();
         let of_function: Vec<&ngnomes_core::domain::ProjectRule> = lenses.ledger.sites.get(&f.id).into_iter().flatten().map(|&i| &lenses.ledger.rules[i]).collect();
         for mut p in parsed.points {
-            // A point without one of this function's rules has nothing to stand on.
-            let Some(rule) = of_function.iter().find(|r| r.id == p.rule.trim()).or(if of_function.len() == 1 { of_function.first() } else { None }) else { continue };
+            // A point stands on one of this function's rules, or on a
+            // sentence it quotes from one of the passages it was shown
+            // (which code finds there); otherwise on nothing.
+            let listed = of_function.iter().find(|r| r.id == p.rule.trim()).map(|r| (*r).clone());
+            let quoted = if listed.is_none() { lenses.ledger.quote(f.id, &p.passage_quote, &p.title) } else { None };
+            let only = if of_function.len() == 1 && p.passage_quote.trim().is_empty() { of_function.first().map(|r| (*r).clone()) } else { None };
+            let Some(rule) = listed.or(quoted).or(only) else { continue };
             p.description = format!("{}\nRule ({}): \"{}\"", p.description.trim(), rule.source, rule.quote);
             let hint = if CweFamily::parse(&p.family).is_none() { Some(CweFamily::Logic) } else { None };
             points.extend(candidate(p, f, &format!("rule:{}", rule.id), hint, subsystem.clone()));

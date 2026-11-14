@@ -1,0 +1,1280 @@
+//! State observation: reproduction of a defect that no sanitizer reports.
+//!
+//! The agent predicts a state (`StatePrediction`); it never writes a
+//! debugger command and never says whether the state is wrong. Code
+//! turns the prediction into a specification for a fixed gdb script
+//! (`observer.py`), runs the reproducer under it in the reproduction
+//! container, and decides from the record:
+//!
+//! * the state was reached on the triggering run;
+//! * it is a violation by the language's own rules, checked against the
+//!   static facts (a write next to a struct member counts only when the
+//!   code that made it has no business with the member the bytes belong
+//!   to: the function that stored them never assigns that member, and no
+//!   call on the stack hands that member, or the whole object to a
+//!   library call, over on its line; a write next to an allocator's
+//!   block never counts when the allocator's own bookkeeping made it);
+//! * the control run, the same program on a benign input, reached the
+//!   same watch and shows no such write.
+//!
+//! A replay on a patched tree repeats the observation, so the state
+//! must be gone after the fix. A run that could not be observed is
+//! `Unobserved`, which is never read as silence.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use ngnomes_core::domain::{CrashSignature, CweFamily, Observation, ObservationStatus, RoleKind, StatePrediction, TouchKind, WatchSide, WatchedObject};
+use ngnomes_core::error::Result;
+use ngnomes_discovery::graph::Graph;
+use ngnomes_sandbox::{ExecOptions, Sandbox};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::outcome;
+use crate::sanitize::Variant;
+use crate::tools::{write_command, RunSettings, Target, REPRO_DIR};
+
+/// The gdb script. Fixed text: the prediction reaches it as data.
+pub const SCRIPT: &str = include_str!("observer.py");
+
+/// `CrashSignature::tool` of a write seen at a watchpoint.
+pub const TOOL: &str = "watchpoint";
+/// `CrashSignature::tool` of a call seen at a breakpoint.
+pub const BREAKPOINT: &str = "breakpoint";
+/// `CrashSignature::tool` of bytes the loopback peer received.
+pub const PEER: &str = "peer";
+
+/// Is this signature an observed state, not a sanitizer's report?
+pub fn observed_tool(tool: &str) -> bool {
+    matches!(tool, TOOL | BREAKPOINT | PEER)
+}
+
+/// The C library's formatted-output functions and the position of the
+/// format among their arguments, with the fortified variants a hardened
+/// build calls instead.
+pub const FORMAT_SINKS: &[(&str, u8)] = &[
+    ("printf", 0), ("fprintf", 1), ("sprintf", 1), ("snprintf", 2), ("dprintf", 1), ("vprintf", 0), ("vfprintf", 1), ("vsprintf", 1), ("vsnprintf", 2), ("vdprintf", 1), ("syslog", 1), ("vsyslog", 1),
+    ("__printf_chk", 1), ("__fprintf_chk", 2), ("__sprintf_chk", 3), ("__snprintf_chk", 4), ("__dprintf_chk", 2), ("__vprintf_chk", 1), ("__vfprintf_chk", 2), ("__vsprintf_chk", 3), ("__vsnprintf_chk", 4), ("__vdprintf_chk", 2), ("__syslog_chk", 2), ("__vsyslog_chk", 2),
+];
+
+const RECORD_MARK: &str = "NGNOMES-OBSERVATION";
+const LOG_MARK: &str = "NGNOMES-GDB-LOG";
+
+/// Allocation and release functions of the C library: a frame in one of
+/// them is the allocator at work, and a function whose calls reach one
+/// can hand out memory.
+const LIBC_MEMORY: &[&str] = &["malloc", "calloc", "realloc", "reallocarray", "free", "aligned_alloc", "posix_memalign", "memalign", "valloc", "mmap", "munmap", "mremap", "brk", "sbrk"];
+const LIBC_ALLOCATION: &[&str] = &["malloc", "calloc", "realloc", "reallocarray", "aligned_alloc", "posix_memalign", "memalign", "valloc", "mmap", "sbrk"];
+
+fn dir() -> String {
+    format!("{REPRO_DIR}/.observe")
+}
+
+/// What to observe on a run: the prediction and the benign run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub prediction: StatePrediction,
+    pub control_run: String,
+}
+
+impl Plan {
+    pub fn of(o: &Observation) -> Plan {
+        Plan { prediction: o.prediction.clone(), control_run: o.control_run.clone() }
+    }
+}
+
+/// The static facts a decision needs: who writes which member, what
+/// each function hands to its callees, and which functions manage memory.
+#[derive(Debug, Default)]
+pub struct Facts {
+    field_writers: HashMap<String, HashSet<String>>,
+    /// Per function, every line that names a member.
+    mentions: HashMap<String, HashSet<(u32, String)>>,
+    /// Per function, every line that passes a value of a named type
+    /// whole to a call.
+    wholes: HashMap<String, HashSet<(u32, String)>>,
+    /// Functions with a memory role, each with the functions it calls.
+    memory: HashMap<String, HashSet<String>>,
+    /// Functions that take a format themselves: variadic, or given a
+    /// `va_list`, or declared with a format attribute.
+    forwarders: HashSet<String>,
+}
+
+impl Facts {
+    pub fn of(graph: &Graph) -> Facts {
+        let mut out = Facts::default();
+        for f in &graph.functions {
+            for t in f.touches.iter().filter(|t| t.type_name != "<lock>") {
+                match (&t.field, t.kind) {
+                    (Some(field), kind) => {
+                        if kind == TouchKind::Write {
+                            out.field_writers.entry(field.clone()).or_default().insert(f.name.clone());
+                        }
+                        out.mentions.entry(f.name.clone()).or_default().insert((t.line, field.clone()));
+                    }
+                    (None, TouchKind::PassedToCall) => {
+                        out.wholes.entry(f.name.clone()).or_default().insert((t.line, type_key(&t.type_name)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.forwarders = graph.functions.iter().filter(|f| takes_format(&f.signature)).map(|f| f.name.clone()).collect();
+        out.memory = graph.roles.keys().map(|name| (name.clone(), graph.find(name).map(|f| f.calls.iter().cloned().collect()).unwrap_or_default())).collect();
+        out
+    }
+
+    /// For tests: `function` writes `field`.
+    pub fn with_writer(mut self, function: &str, field: &str) -> Self {
+        self.field_writers.entry(field.to_string()).or_default().insert(function.to_string());
+        self
+    }
+
+    /// For tests: `function` names the member `field` on `line`.
+    pub fn with_mention(mut self, function: &str, line: u32, field: &str) -> Self {
+        self.mentions.entry(function.to_string()).or_default().insert((line, field.to_string()));
+        self
+    }
+
+    /// For tests: `function` passes a `type_name` whole to a call on `line`.
+    pub fn with_whole(mut self, function: &str, line: u32, type_name: &str) -> Self {
+        self.wholes.entry(function.to_string()).or_default().insert((line, type_key(type_name)));
+        self
+    }
+
+    /// For tests: `function` takes a format.
+    pub fn with_forwarder(mut self, function: &str) -> Self {
+        self.forwarders.insert(function.to_string());
+        self
+    }
+
+    /// Does `function` take a format string by its declaration?
+    pub fn forwards_format(&self, function: &str) -> bool {
+        self.forwarders.contains(function)
+    }
+
+    /// For tests: `function` allocates or releases, and calls `calls`.
+    pub fn with_memory(mut self, function: &str, calls: &[&str]) -> Self {
+        self.memory.insert(function.to_string(), calls.iter().map(|c| c.to_string()).collect());
+        self
+    }
+
+    /// Is `function` a recorded writer of a member named `field`? By the
+    /// member's name in any struct: the facts type a touch from the
+    /// source text, and a mistyped one must not turn a legitimate write
+    /// into a finding.
+    pub fn writes(&self, function: &str, field: &str) -> bool {
+        self.field_writers.get(field).map(|w| w.contains(function)).unwrap_or(false)
+    }
+
+    /// Does `function` name the member `field` on `line`? A call there
+    /// that is given the member (`set(&p->len)`, `memset(&p->flags, …)`)
+    /// may write it.
+    pub fn hands_over(&self, function: &str, line: u32, field: &str) -> bool {
+        self.mentions.get(function).map(|m| m.contains(&(line, field.to_string()))).unwrap_or(false)
+    }
+
+    /// Does `function` pass the struct itself, under one of its names,
+    /// to a call on `line` (`memset(p, 0, sizeof *p)`)?
+    pub fn passes_whole(&self, function: &str, line: u32, type_names: &[&str]) -> bool {
+        self.wholes.get(function).map(|w| type_names.iter().filter(|n| !n.is_empty()).any(|n| w.contains(&(line, type_key(n))))).unwrap_or(false)
+    }
+
+    /// Is a write under `function` the work of an allocator on its own
+    /// structures, as far as `allocator`'s blocks go? The allocator
+    /// itself and the C library's memory functions always; a function
+    /// with a memory role unless it calls `allocator`, for then it is a
+    /// client of it (a duplicating wrapper fills the block it asked for).
+    pub fn bookkeeping(&self, function: &str, allocator: &str) -> bool {
+        function == allocator || LIBC_MEMORY.contains(&libc_name(function)) || self.memory.get(function).map(|calls| !calls.contains(allocator)).unwrap_or(false)
+    }
+}
+
+/// Does a declarator say the function takes a format: `...`, a
+/// `va_list`, or a format attribute?
+pub fn takes_format(signature: &str) -> bool {
+    signature.contains("...") || signature.contains("va_list") || signature.contains("format(") || signature.contains("format (")
+}
+
+/// A type's name as either side may spell it: `const struct pkt *` → `pkt`.
+fn type_key(name: &str) -> String {
+    name.split(|c: char| c.is_whitespace() || c == '*').filter(|w| !w.is_empty() && !matches!(*w, "struct" | "union" | "const" | "volatile")).collect::<Vec<_>>().join(" ")
+}
+
+/// `__interceptor_malloc`, `__GI___libc_malloc` → `malloc`.
+fn libc_name(function: &str) -> &str {
+    let mut name = function;
+    for prefix in ["__interceptor_", "__GI_", "__libc_", "__"] {
+        name = name.strip_prefix(prefix).unwrap_or(name);
+    }
+    name.trim_start_matches('_')
+}
+
+pub fn is_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_') && s.len() <= 128
+}
+
+/// A member expression split into the struct it is in and the member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldExpr {
+    pub expr: String,
+    pub parent: String,
+    pub member: String,
+}
+
+/// Parse `ident ( "->" ident | "." ident | "[" digits "]" )*`, ending in a
+/// member. Nothing else is accepted: the expression is evaluated by the
+/// debugger, where a call or an assignment would change the program.
+pub fn field_expr(text: &str) -> std::result::Result<FieldExpr, String> {
+    let expr: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let bad = |why: &str| Err(format!("`{text}` is not a member expression ({why}); write it as it reads inside the function, e.g. `ctx->name` or `p->items[2].label`"));
+    let bytes = expr.as_bytes();
+    let ident_end = |from: usize| {
+        let mut i = from;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        i
+    };
+    let mut i = ident_end(0);
+    if i == 0 || !is_ident(&expr[..i]) {
+        return bad("it must start with a variable name");
+    }
+    let mut last: Option<(usize, usize, usize)> = None;
+    while i < bytes.len() {
+        let op = if expr[i..].starts_with("->") { 2 } else if bytes[i] == b'.' { 1 } else { 0 };
+        if op > 0 {
+            let end = ident_end(i + op);
+            if end == i + op || !is_ident(&expr[i + op..end]) {
+                return bad("a member name is missing");
+            }
+            last = Some((i, i + op, end));
+            i = end;
+        } else if bytes[i] == b'[' {
+            let close = match expr[i..].find(']') {
+                Some(c) => i + c,
+                None => return bad("unclosed index"),
+            };
+            if close == i + 1 || !expr[i + 1..close].bytes().all(|b| b.is_ascii_digit()) {
+                return bad("an index must be a number");
+            }
+            i = close + 1;
+        } else {
+            return bad("only `->`, `.` and `[number]` are allowed");
+        }
+    }
+    let Some((at, name, end)) = last else { return bad("it names no struct member") };
+    if end != expr.len() {
+        return bad("it must end in the member itself, not one of its elements");
+    }
+    Ok(FieldExpr { parent: expr[..at].to_string(), member: expr[name..end].to_string(), expr })
+}
+
+/// The specification handed to the script. Fails on anything that is not
+/// plain names and a member expression.
+pub fn spec(p: &StatePrediction, canary: &str) -> std::result::Result<Value, String> {
+    let (at, object, side) = match p {
+        StatePrediction::WriteOutsideObject { at, object, side } => (at, object, side),
+        StatePrediction::InputAsFormat => return Ok(json!({"mode": "format", "canary": canary, "sinks": FORMAT_SINKS.iter().map(|(name, index)| json!([name, index])).collect::<Vec<_>>()})),
+        StatePrediction::CredentialAtUnnamedPeer => return Err("a credential at a peer is read from the peer's record, not under the debugger".into()),
+    };
+    if !is_ident(at) {
+        return Err(format!("`{at}` is not a function name"));
+    }
+    let side = match side {
+        WatchSide::After => "after",
+        WatchSide::Before => "before",
+    };
+    match object {
+        WatchedObject::Field { expr } => {
+            let f = field_expr(expr)?;
+            Ok(json!({"mode": "field", "at": at, "expr": f.expr, "parent": f.parent, "side": side}))
+        }
+        WatchedObject::Block { allocator, size } => {
+            if !is_ident(allocator) {
+                return Err(format!("`{allocator}` is not a function name"));
+            }
+            if size.is_empty() || size.len() > 2 || !size.iter().all(|s| is_ident(s)) {
+                return Err("`size` names one parameter of the allocator, or the two whose product is the size".into());
+            }
+            Ok(json!({"mode": "block", "at": at, "allocator": allocator, "size": size, "side": side}))
+        }
+    }
+}
+
+/// Can `name` hand out memory: an allocator by its role, or a function
+/// that returns a pointer and whose calls reach the C library's
+/// allocation functions?
+pub fn allocates(graph: &Graph, name: &str) -> bool {
+    if graph.roles.get(name).map(|r| r.iter().any(|r| r.kind == RoleKind::Allocator)).unwrap_or(false) {
+        return true;
+    }
+    let Some(f) = graph.find(name) else { return false };
+    if !(f.return_type.contains('*') || f.signature.split('(').next().map(|s| s.contains('*')).unwrap_or(false)) {
+        return false;
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut level: Vec<String> = f.calls.clone();
+    for _ in 0..5 {
+        let mut next = Vec::new();
+        for callee in level {
+            if LIBC_ALLOCATION.contains(&callee.as_str()) || graph.roles.get(&callee).map(|r| r.iter().any(|r| r.kind == RoleKind::Allocator)).unwrap_or(false) {
+                return true;
+            }
+            if seen.insert(callee.clone()) {
+                if let Some(g) = graph.find(&callee) {
+                    next.extend(g.calls.iter().cloned());
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        level = next;
+    }
+    false
+}
+
+/// Is this prediction one the observer can decide for this candidate?
+/// Checked before anything runs, so the agent is told what to change.
+pub fn validate(p: &StatePrediction, target: &Target, graph: &Graph) -> std::result::Result<(), String> {
+    if target.variant != Variant::AddressUndefined {
+        return Err("states are observed in the address+undefined build only".into());
+    }
+    let family = target.candidate.family;
+    if !kinds(family).contains(&p.kind()) {
+        let fits = kinds(family);
+        return Err(format!("`{}` is not a state a {} defect shows as{}", p.kind(), family.as_str(), if fits.is_empty() { String::new() } else { format!(" (for this family: {})", fits.join(", ")) }));
+    }
+    let StatePrediction::WriteOutsideObject { at, object, .. } = p else { return Ok(()) };
+    spec(p, "")?;
+    if graph.find(at).is_none() {
+        return Err(format!("`{at}` is not a function of the project"));
+    }
+    if at != &target.function && !target.scope_functions.iter().any(|f| f == at) {
+        return Err(format!("`{at}` is neither {}() nor on its path ({}): the state must be watched where this candidate's defect is", target.function, target.scope_functions.iter().take(8).cloned().collect::<Vec<_>>().join(", ")));
+    }
+    if let WatchedObject::Block { allocator, size } = object {
+        if !allocates(graph, allocator) {
+            return Err(format!("`{allocator}` is not known to hand out memory: it has no allocator role in the facts, and it is not a function of the project that returns a pointer and reaches malloc/calloc/realloc/mmap. Name the function whose return value is the block"));
+        }
+        if let Some(f) = graph.find(allocator).filter(|f| !f.params.is_empty()) {
+            if let Some(missing) = size.iter().find(|s| !f.params.iter().any(|p| &p.name == *s)) {
+                return Err(format!("`{missing}` is not a parameter of {allocator}({})", f.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A run the debugger can start itself: a program and plain arguments.
+pub fn direct(run: &str) -> std::result::Result<(), String> {
+    let run = run.trim();
+    let plain = |c: char| c.is_ascii_alphanumeric() || " _./=:,+@%-".contains(c);
+    if run.is_empty() || !run.chars().all(plain) || run.split(' ').next().map(|p| p.contains('=') || p.starts_with('-')).unwrap_or(true) {
+        return Err(format!("`{run}` cannot be observed: the debugger starts the program itself, so the command must be the program and plain arguments (no shell syntax, quotes, redirection or script). Have the driver read its input from a file named as an argument"));
+    }
+    Ok(())
+}
+
+// ---- the script's record ---------------------------------------------------
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Raw {
+    pub armed: u64,
+    pub arm: Option<Arm>,
+    pub hits: Vec<Hit>,
+    pub errors: Vec<String>,
+    pub end: Option<End>,
+    pub stops: u64,
+    pub truncated: bool,
+    pub at_hits: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Arm {
+    pub address: u64,
+    pub size: u64,
+    pub expr: Option<String>,
+    pub base: Option<u64>,
+    #[serde(rename = "type")]
+    pub type_name: Option<String>,
+    pub type_alias: Option<String>,
+    pub type_size: Option<u64>,
+    pub members: Vec<Member>,
+    pub allocator: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Member {
+    pub name: String,
+    pub offset: u64,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Hit {
+    pub address: u64,
+    pub length: u64,
+    pub changed: Vec<u64>,
+    pub frames: Vec<Frame>,
+    pub arm: Arm,
+    /// Format mode: the function called and the format it was given.
+    pub sink: Option<String>,
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Frame {
+    pub function: String,
+    pub file: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct End {
+    pub exit: Option<i64>,
+    pub signal: Option<String>,
+}
+
+/// The shell that observes one run. `tag` keeps the control's record
+/// apart from the trigger's.
+pub fn command(run: &str, tag: &str) -> String {
+    let d = dir();
+    format!(
+        "rm -f {d}/{tag}.json; NGNOMES_OBS_SPEC={d}/spec.json NGNOMES_OBS_OUT={d}/{tag}.json gdb -q -nx -batch -x {d}/observer.py --args {run} > {d}/{tag}.log 2>&1; echo; echo {RECORD_MARK}; cat {d}/{tag}.json 2>/dev/null; echo; echo {LOG_MARK}; tail -c 1500 {d}/{tag}.log",
+        run = run.trim()
+    )
+}
+
+/// Parse what `command` printed.
+pub fn parse(stdout: &str) -> std::result::Result<Raw, String> {
+    let (_, rest) = stdout.split_once(RECORD_MARK).ok_or("the debugger was not run")?;
+    let (record, log) = rest.split_once(LOG_MARK).unwrap_or((rest, ""));
+    match serde_json::from_str::<Raw>(record.trim()) {
+        Ok(raw) => Ok(raw),
+        Err(_) => {
+            let log = log.trim();
+            if log.contains("gdb: not found") || log.contains("gdb: command not found") || log.contains("No such file or directory") && log.contains("gdb") {
+                Err("gdb is not available in this image".into())
+            } else if log.contains("Python scripting is not supported") {
+                Err("this image's gdb has no Python support".into())
+            } else {
+                Err(format!("the debugger left no record: {}", ngnomes_agent::truncate(log, 600)))
+            }
+        }
+    }
+}
+
+async fn observe_once(sandbox: &dyn Sandbox, settings: &RunSettings, with: &Around<'_>, run: &str, tag: &str) -> Result<std::result::Result<Raw, String>> {
+    let mut env = with.env.clone();
+    // LeakSanitizer cannot run under a tracer and would fail the run.
+    let asan = env.get("ASAN_OPTIONS").cloned().unwrap_or_default();
+    env.insert("ASAN_OPTIONS".into(), if asan.is_empty() { "detect_leaks=0".into() } else { format!("{asan}:detect_leaks=0") });
+    let limit = settings.run_timeout_secs.saturating_mul(3) + 30;
+    let command = command(run, tag);
+    let command = if with.peer { crate::peer::wrap(&command, limit) } else { command };
+    let out = sandbox.exec(&command, &ExecOptions::timeout(limit + 10).with_env(env)).await?;
+    if out.timed_out {
+        return Ok(Err("the run exceeded its time limit under the debugger".into()));
+    }
+    Ok(parse(&out.stdout))
+}
+
+/// What surrounds an observed run: its environment (the sanitizer's
+/// options, the canary, the peer's address) and whether the loopback
+/// peer is started around it.
+pub struct Around<'a> {
+    pub env: &'a std::collections::BTreeMap<String, String>,
+    pub peer: bool,
+    pub canary: &'a str,
+}
+
+// ---- the decision ----------------------------------------------------------
+
+/// What code made of an observation.
+#[derive(Debug, Clone)]
+pub struct Decision {
+    pub status: ObservationStatus,
+    /// For the agent: what was seen and what to change.
+    pub why: String,
+    /// Set when the prediction held.
+    pub signature: Option<CrashSignature>,
+    /// The full record, stored as evidence.
+    pub report: String,
+}
+
+impl Decision {
+    fn of(status: ObservationStatus, why: impl Into<String>) -> Decision {
+        Decision { status, why: why.into(), signature: None, report: String::new() }
+    }
+    pub fn held(&self) -> bool {
+        self.status == ObservationStatus::Held
+    }
+}
+
+/// A recorded write that is outside the object by the facts.
+#[derive(Debug, Clone)]
+struct Violation {
+    /// In-tree frames, innermost first: `function file:line`.
+    frames: Vec<String>,
+    writer: String,
+    place: String,
+    what: String,
+}
+
+fn relative(file: &str, workdir: &str) -> Option<String> {
+    if file.is_empty() {
+        return None;
+    }
+    if !file.starts_with('/') {
+        return Some(file.trim_start_matches("./").to_string());
+    }
+    let w = workdir.trim_end_matches('/');
+    if w.is_empty() {
+        return None;
+    }
+    file.strip_prefix(w).and_then(|r| r.strip_prefix('/')).map(str::to_string)
+}
+
+/// Is this write outside the object, or what makes it legitimate?
+fn attribute(hit: &Hit, p: &StatePrediction, facts: &Facts, workdir: &str) -> std::result::Result<Violation, String> {
+    let StatePrediction::WriteOutsideObject { at, object, side } = p else { return Err("not a write".into()) };
+    let Some(depth) = hit.frames.iter().position(|f| &f.function == at) else {
+        return Err(format!("a write after {at}() had returned"));
+    };
+    // The project's frames from the store up to `at`, each with its
+    // position on the stack: position 0 made the store itself, any other
+    // is a call site, whose line is exact.
+    let calls: Vec<(usize, &Frame)> = hit.frames[..=depth].iter().enumerate().filter(|(_, f)| f.function != "?" && relative(&f.file, workdir).is_some()).collect();
+    let in_tree: Vec<(String, String)> = calls.iter().map(|(_, f)| (f.function.clone(), format!("{}:{}", relative(&f.file, workdir).unwrap_or_default(), f.line))).collect();
+    let Some((writer, place)) = in_tree.first().cloned() else { return Err("a write with no frame of the project on its stack".into()) };
+    let entitled = |member: &str| {
+        calls.iter().enumerate().any(|(n, (at, f))| match (*at, n) {
+            (0, _) => facts.writes(&f.function, member),
+            (_, 0) => facts.hands_over(&f.function, f.line, member) || facts.passes_whole(&f.function, f.line, &[hit.arm.type_name.as_deref().unwrap_or(""), hit.arm.type_alias.as_deref().unwrap_or("")]),
+            _ => facts.hands_over(&f.function, f.line, member),
+        })
+    };
+    if place.contains(outcome::DRIVER_DIR) {
+        return Err(format!("a write by the reproducer's own code ({writer})"));
+    }
+    if hit.changed.is_empty() {
+        return Err("a write that changed nothing".into());
+    }
+    let edge = match side {
+        WatchSide::After => "past the end of",
+        WatchSide::Before => "before the start of",
+    };
+    let what = match object {
+        WatchedObject::Block { allocator, .. } => {
+            if let Some(f) = hit.frames[..depth].iter().find(|f| facts.bookkeeping(&f.function, allocator)) {
+                return Err(format!("the allocator's own bookkeeping ({}())", f.function));
+            }
+            format!("changed {} byte(s) just {edge} the {}-byte block {allocator}() returned", hit.changed.len(), hit.arm.size)
+        }
+        WatchedObject::Field { expr } => {
+            let member = field_expr(expr).map(|f| f.member).unwrap_or_default();
+            let base = hit.arm.base.unwrap_or(hit.arm.address) as i128;
+            let size = hit.arm.type_size.unwrap_or(0) as i128;
+            let mut foreign: BTreeSet<String> = BTreeSet::new();
+            let mut legitimate: BTreeSet<String> = BTreeSet::new();
+            for off in &hit.changed {
+                let rel = hit.address as i128 + *off as i128 - base;
+                if rel < 0 || rel >= size {
+                    foreign.insert("memory outside the struct".into());
+                    continue;
+                }
+                let owners: Vec<&Member> = hit.arm.members.iter().filter(|m| rel >= m.offset as i128 && rel < (m.offset + m.size) as i128).collect();
+                if owners.is_empty() {
+                    foreign.insert("padding".into());
+                } else if owners.iter().any(|m| m.name == member || m.name.is_empty() || entitled(&m.name)) {
+                    // The member itself (a union), an anonymous member whose
+                    // fields the facts know under other names, or a member
+                    // this code is recorded to write or was handed.
+                    legitimate.extend(owners.iter().map(|m| m.name.clone()));
+                } else {
+                    foreign.extend(owners.iter().map(|m| format!("member `{}`", m.name)));
+                }
+            }
+            if foreign.is_empty() {
+                return Err(format!("{writer}() at {place} writing `{}`, which the facts say that code writes or was handed", legitimate.into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join("`, `")));
+            }
+            format!("changed {} byte(s) {edge} `{expr}` ({} bytes): {} of struct {}", hit.changed.len(), hit.arm.size, foreign.into_iter().collect::<Vec<_>>().join(", "), hit.arm.type_name.as_deref().unwrap_or("?"))
+        }
+    };
+    let frames = in_tree.iter().filter(|(_, place)| !place.contains(outcome::DRIVER_DIR)).map(|(f, place)| format!("{f} {place}")).collect();
+    Ok(Violation { frames, writer, place, what })
+}
+
+/// The states a family's defects can show as, by `StatePrediction::kind`:
+/// a write outside an object for the write itself or a size computed
+/// wrongly before it; input used as a format for the input family; a
+/// credential at a peer the application never named for a decision that
+/// does not hold or input that redirects the target.
+pub fn kinds(family: CweFamily) -> Vec<&'static str> {
+    match family {
+        CweFamily::Spatial | CweFamily::Integer | CweFamily::Arithmetic => vec!["write-outside-object"],
+        CweFamily::Input => vec!["input-as-format", "credential-at-unnamed-peer"],
+        CweFamily::Logic => vec!["credential-at-unnamed-peer"],
+        _ => vec![],
+    }
+}
+
+/// Does any state of this family need the debugger?
+pub fn needs_debugger(family: CweFamily) -> bool {
+    kinds(family).iter().any(|k| *k != "credential-at-unnamed-peer")
+}
+
+/// The prediction in words.
+pub fn describe(p: &StatePrediction) -> String {
+    let (at, object, side) = match p {
+        StatePrediction::WriteOutsideObject { at, object, side } => (at, object, side),
+        StatePrediction::InputAsFormat => return "bytes the reproducer supplied as data (its canary) arrive as the format of a printf-family call".into(),
+        StatePrediction::CredentialAtUnnamedPeer => return "a credential set for the peer the reproducer was given arrives, as a credential, at a second peer whose address only the first peer's reply named".into(),
+    };
+    let edge = match side {
+        WatchSide::After => "past the end of",
+        WatchSide::Before => "before the start of",
+    };
+    match object {
+        WatchedObject::Field { expr } => format!("while {at}() runs, a write lands {edge} `{expr}`"),
+        WatchedObject::Block { allocator, size } => format!("while {at}() runs, a write lands {edge} a block {allocator}() returned ({} bytes)", size.join(" × ")),
+    }
+}
+
+/// Why a run that armed nothing did so; `None` when it armed.
+fn unarmed(raw: &Raw, p: &StatePrediction) -> Option<(ObservationStatus, String)> {
+    if raw.armed > 0 {
+        return None;
+    }
+    let StatePrediction::WriteOutsideObject { at, object, .. } = p else { return None };
+    let errors = raw.errors.join("; ");
+    Some(if raw.at_hits == 0 {
+        (ObservationStatus::NotHeld, format!("{at}() was never entered{}", if errors.is_empty() { String::new() } else { format!(" ({errors})") }))
+    } else if !errors.is_empty() {
+        (ObservationStatus::Unobserved, format!("{at}() was entered but the object could not be located: {errors}"))
+    } else {
+        match object {
+            WatchedObject::Block { allocator, .. } => (ObservationStatus::NotHeld, format!("{allocator}() was not called while {at}() ran")),
+            WatchedObject::Field { .. } => (ObservationStatus::Unobserved, format!("{at}() was entered but nothing was watched")),
+        }
+    })
+}
+
+fn ended(raw: &Raw) -> String {
+    match &raw.end {
+        Some(End { signal: Some(s), .. }) => format!("ended with {s}"),
+        Some(End { exit: Some(c), .. }) => format!("exited with status {c}"),
+        _ => "did not run to its end".into(),
+    }
+}
+
+/// Decide the triggering run alone: `Ok` with its violations, or the
+/// status and reason when there is none.
+fn trigger_violations(plan: &Plan, facts: &Facts, workdir: &str, trigger: &std::result::Result<Raw, String>) -> std::result::Result<Vec<Violation>, Box<Decision>> {
+    let raw = match trigger {
+        Ok(r) => r,
+        Err(e) => return Err(Box::new(Decision::of(ObservationStatus::Unobserved, format!("the triggering run could not be observed: {e}")))),
+    };
+    if let Some((status, why)) = unarmed(raw, &plan.prediction) {
+        return Err(Box::new(Decision::of(status, format!("on the triggering run {why}"))));
+    }
+    let mut dismissed: Vec<String> = Vec::new();
+    let mut found = Vec::new();
+    for hit in &raw.hits {
+        match attribute(hit, &plan.prediction, facts, workdir) {
+            Ok(v) => found.push(v),
+            Err(why) if !dismissed.contains(&why) => dismissed.push(why),
+            Err(_) => {}
+        }
+    }
+    if !found.is_empty() {
+        return Ok(found);
+    }
+    if raw.truncated {
+        return Err(Box::new(Decision::of(ObservationStatus::Unobserved, "the triggering run was stopped after too many debugger stops before any write outside the object was seen; watch a function that is entered less often, or shorten the input")));
+    }
+    if let Some(e) = raw.errors.iter().find(|e| e.contains("could not watch")) {
+        return Err(Box::new(Decision::of(ObservationStatus::Unobserved, format!("the watchpoint could not be set: {e}"))));
+    }
+    let seen = if dismissed.is_empty() { "no write changed the bytes next to the object".to_string() } else { format!("the only writes next to the object were: {}", dismissed.join("; ")) };
+    Err(Box::new(Decision::of(
+        ObservationStatus::NotHeld,
+        format!(
+            "the watch was set {} time(s) on the triggering run (it {}) and {seen}. The watch covers the first byte(s) next to the object's edge and sees only a write that changes them: a contiguous overrun is seen, a write far past the edge or one that stores the value already there is not",
+            raw.armed,
+            ended(raw)
+        ),
+    )))
+}
+
+/// The verdict on a prediction from both runs' records.
+pub fn decide(plan: &Plan, target: &Target, facts: &Facts, workdir: &str, run: &str, trigger: &std::result::Result<Raw, String>, control: Option<&std::result::Result<Raw, String>>) -> Decision {
+    let found = match trigger_violations(plan, facts, workdir, trigger) {
+        Ok(f) => f,
+        Err(d) => return *d,
+    };
+    let first = &found[0];
+    let sig = CrashSignature { tool: TOOL.into(), kind: plan.prediction.kind().into(), frames: first.frames.clone(), headline: format!("write outside an object: {}() at {} {}", first.writer, first.place, first.what) };
+    if !(outcome::frame_in(&sig, &target.scope_functions) || outcome::frame_in(&sig, std::slice::from_ref(&target.function)) || outcome::frame_in_file(&sig, &target.file)) {
+        return Decision::of(ObservationStatus::NotHeld, format!("{}() at {} {}, but that function is neither {}() nor on its path or in its file: a write outside an object elsewhere is not this candidate's defect", first.writer, first.place, first.what, target.function));
+    }
+    let control = match control {
+        Some(Ok(c)) => c,
+        Some(Err(e)) => return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the write ({}), but the control run could not be observed: {e}", first.what)),
+        None => return Decision::of(ObservationStatus::Unobserved, "the control run was not made"),
+    };
+    if let Some((_, why)) = unarmed(control, &plan.prediction) {
+        return Decision::of(ObservationStatus::NotHeld, format!("the triggering run shows the write, but on the control run {why}: the control must take the same path with an input that fits, or it shows nothing"));
+    }
+    if matches!(&control.end, Some(End { signal: Some(_), .. })) || control.truncated {
+        return Decision::of(ObservationStatus::NotHeld, format!("the triggering run shows the write, but the control run {}: it must be a benign input that runs to its end", if control.truncated { "was stopped after too many debugger stops".to_string() } else { ended(control) }));
+    }
+    if let Some(v) = control.hits.iter().find_map(|h| attribute(h, &plan.prediction, facts, workdir).ok()) {
+        return Decision::of(ObservationStatus::NotHeld, format!("the control run shows the same kind of write ({}() at {} {}): either this is what the code does with any input, or the control input is not benign. Choose an object whose neighbour only the defect writes, or a control that fits", v.writer, v.place, v.what));
+    }
+    let mut report = format!("State observed under gdb (hardware write watchpoint), decided by code.\nPrediction: {}.\n\nTriggering run: {}\n", describe(&plan.prediction), run.trim());
+    for (i, v) in found.iter().enumerate() {
+        report.push_str(&format!("  write {}: {}() at {} {}\n", i + 1, v.writer, v.place, v.what));
+        for (n, f) in v.frames.iter().enumerate() {
+            report.push_str(&format!("    #{n} {f}\n"));
+        }
+    }
+    report.push_str(&format!("\nControl run: {}\n  the same watch was set {} time(s), the run {}, and no write outside the object was seen.\n", plan.control_run.trim(), control.armed, ended(control)));
+    let why = format!("MATCH (observed state): {}() at {} {}; the control run reached the same watch without such a write. submit_reproducer will be accepted for this exact build/run", first.writer, first.place, first.what);
+    Decision { status: ObservationStatus::Held, why, signature: Some(sig), report }
+}
+
+/// Input used as a format: decided from the calls the debugger saw.
+/// A call counts when its format carries the canary, the project made
+/// it in the candidate's place, and the reproducer did not hand the
+/// canary to a function that takes a format itself.
+pub fn decide_format(target: &Target, facts: &Facts, workdir: &str, canary: &str, run: &str, raw: &std::result::Result<Raw, String>) -> Decision {
+    let raw = match raw {
+        Ok(r) => r,
+        Err(e) => return Decision::of(ObservationStatus::Unobserved, format!("the run could not be observed: {e}")),
+    };
+    let mut dismissed: Vec<String> = Vec::new();
+    for hit in &raw.hits {
+        let sink = hit.sink.as_deref().unwrap_or("?");
+        let placed: Vec<(String, String)> = hit.frames.iter().filter(|f| f.function != "?").filter_map(|f| relative(&f.file, workdir).map(|file| (f.function.clone(), format!("{file}:{}", f.line)))).collect();
+        let driver_at = placed.iter().position(|(_, place)| place.contains(outcome::DRIVER_DIR));
+        let project: Vec<&(String, String)> = placed[..driver_at.unwrap_or(placed.len())].iter().collect();
+        let why = match (project.first(), project.last()) {
+            (None, _) | (_, None) => "a call made by the reproducer's own code".to_string(),
+            // The function the reproducer called. One that takes a format
+            // was given the canary as its format: that is its documented use.
+            (_, Some((entry, _))) if driver_at.is_some() && facts.forwards_format(entry) => format!("the reproducer called {entry}(), which takes a format itself: a format handed to it is used as documented. Plant the canary where the project takes data"),
+            (Some((caller, place)), _) => {
+                let frames: Vec<String> = project.iter().map(|(f, p)| format!("{f} {p}")).collect();
+                let sig = CrashSignature { tool: BREAKPOINT.into(), kind: StatePrediction::InputAsFormat.kind().into(), frames, headline: format!("input used as a format: {caller}() at {place} calls {sink}() with a format that carries the reproducer's canary") };
+                if outcome::frame_in(&sig, &target.scope_functions) || outcome::frame_in(&sig, std::slice::from_ref(&target.function)) || outcome::frame_in_file(&sig, &target.file) {
+                    let mut report = format!("State observed under gdb (breakpoints on the C library's formatted-output functions), decided by code.\nPrediction: {}.\n\nRun: {}\nCanary: {canary}\n  {sink}() was called with the format `{}`\n", describe(&StatePrediction::InputAsFormat), run.trim(), hit.format.as_deref().unwrap_or("").chars().take(200).collect::<String>().replace('\n', "\\n"));
+                    for (n, f) in sig.frames.iter().enumerate() {
+                        report.push_str(&format!("    #{n} {f}\n"));
+                    }
+                    let why = format!("MATCH (observed state): {caller}() at {place} calls {sink}() with a format that carries the canary. submit_reproducer will be accepted for this exact build/run");
+                    return Decision { status: ObservationStatus::Held, why, signature: Some(sig), report };
+                }
+                format!("{caller}() at {place} calls {sink}() with the canary in its format, but that is neither {}() nor on its path or in its file", target.function)
+            }
+        };
+        if !dismissed.contains(&why) {
+            dismissed.push(why);
+        }
+    }
+    if raw.truncated {
+        return Decision::of(ObservationStatus::Unobserved, "the run was stopped after too many debugger stops; shorten what the reproducer makes the target print");
+    }
+    if dismissed.is_empty() {
+        return Decision::of(ObservationStatus::NotHeld, format!("{} formatted-output call(s) were seen (the run {}) and none had the canary in its format: where the canary is printed, it is an argument, as it should be. The canary is in $NGNOMES_CANARY (and `{{{{canary}}}}` in a peer's reply)", raw.armed, ended(raw)));
+    }
+    Decision::of(ObservationStatus::NotHeld, dismissed.join("; "))
+}
+
+/// A credential at a peer the application never named: decided from
+/// the loopback peer's record of the run. The reproducer is given the
+/// first peer's address only; the second's is drawn per run, so the
+/// target can have it from nowhere but the first peer's reply. The
+/// canary must reach the first peer as a credential (which shows it was
+/// set as one, for that peer) and reach the second as a credential too.
+pub fn decide_credential(target: &Target, record: &crate::peer::Record, canary: &str, reach: &ngnomes_core::domain::ReachabilitySignals) -> Decision {
+    use crate::peer::credentials;
+    if !record.ready {
+        return Decision::of(ObservationStatus::Unobserved, record.describe().trim().to_string());
+    }
+    let at = |listener: usize| -> Vec<String> { record.received(listener).flat_map(|b| credentials(b, canary)).collect() };
+    let carriers = "an Authorization, Proxy-Authorization or Cookie header, or a PASS, AUTH or LOGIN command";
+    if at(0).is_empty() {
+        return Decision::of(ObservationStatus::NotHeld, format!("the peer the reproducer was given received no credential carrying the canary ({carriers}). Give the target $NGNOMES_CANARY as the credential for $NGNOMES_PEER through its API: until it arrives there as one, nothing shows it was set as one"));
+    }
+    if record.opened(1) == 0 {
+        return Decision::of(ObservationStatus::NotHeld, "the target never connected to the second peer. Only the first peer's reply can send it there: put `{{other}}` where the protocol names another host (a redirect, a referral)");
+    }
+    let leaked = at(1);
+    if leaked.is_empty() {
+        return Decision::of(ObservationStatus::NotHeld, "the target connected to the second peer and sent it no credential carrying the canary: it kept the credential to the peer it was set for");
+    }
+    if !(reach.known && reach.function_reached) {
+        return Decision::of(ObservationStatus::NotHeld, format!("the second peer received the credential, but coverage does not show {}() executing ({}), so nothing ties it to this candidate", target.function, if reach.known { "file reached, function not" } else { "no coverage data" }));
+    }
+    let line: String = leaked[0].chars().take(120).collect();
+    let sig = CrashSignature { tool: PEER.into(), kind: StatePrediction::CredentialAtUnnamedPeer.kind().into(), frames: Vec::new(), headline: format!("a credential set for one peer was sent to another the application never named: `{line}`") };
+    let report = format!(
+        "State observed by the harness's loopback peer, decided by code.\nPrediction: {}.\nCanary: {canary}\nThe reproducer was given the first peer's address only; the second peer's address was drawn for this run and appears only in the first peer's reply.\n\n{}\nCredential lines carrying the canary at the second peer:\n{}\n",
+        describe(&StatePrediction::CredentialAtUnnamedPeer),
+        record.describe(),
+        leaked.iter().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n")
+    );
+    let why = format!("MATCH (observed state): the second peer, which only the first peer's reply named, received the credential (`{line}`), and {}() executed. submit_reproducer will be accepted for this exact build/run", target.function);
+    Decision { status: ObservationStatus::Held, why, signature: Some(sig), report }
+}
+
+/// Observe the run under the debugger and decide: for a write, the
+/// triggering run and, when it shows the write, the control run; for a
+/// format, the one run.
+pub async fn run(sandbox: &dyn Sandbox, target: &Target, settings: &RunSettings, with: &Around<'_>, plan: &Plan, run: &str) -> Result<Decision> {
+    let early = |why: String| Ok(Decision::of(ObservationStatus::Unobserved, why));
+    let spec = match spec(&plan.prediction, with.canary) {
+        Ok(s) => s,
+        Err(e) => return early(e),
+    };
+    let control = plan.prediction.needs_control();
+    if let Err(e) = direct(run).and_then(|_| if control { direct(&plan.control_run) } else { Ok(()) }) {
+        return early(e);
+    }
+    let d = dir();
+    let opts = ExecOptions::timeout(60);
+    sandbox.exec(&write_command(&format!("{d}/observer.py"), SCRIPT), &opts).await?;
+    sandbox.exec(&write_command(&format!("{d}/spec.json"), &spec.to_string()), &opts).await?;
+    let workdir = sandbox.workdir().to_string();
+    let trigger = observe_once(sandbox, settings, with, run, "trigger").await?;
+    if !control {
+        return Ok(decide_format(target, &target.facts, &workdir, with.canary, run, &trigger));
+    }
+    if let Err(d) = trigger_violations(plan, &target.facts, &workdir, &trigger) {
+        return Ok(*d);
+    }
+    let control = observe_once(sandbox, settings, with, &plan.control_run, "control").await?;
+    Ok(decide(plan, target, &target.facts, &workdir, run, &trigger, Some(&control)))
+}
+
+/// What a reader outside the harness needs to repeat a reproduction
+/// that rests on the debugger or on the loopback peer.
+#[derive(Debug, Clone, Default)]
+pub struct ByHand {
+    /// Files to put next to the reproducer: the fixed script and peer,
+    /// and the specifications this reproduction ran with.
+    pub files: Vec<(&'static str, Vec<u8>)>,
+    /// Shell, from the project root, with those files under `dir`.
+    pub commands: String,
+}
+
+/// The files and commands for a reproducer record, with fixed loopback
+/// addresses and a fixed canary; `None` when the record needs neither
+/// the debugger nor the peer.
+pub fn by_hand(rep: &ngnomes_core::domain::Reproducer, dir: &str) -> Option<ByHand> {
+    let script = rep.peer.as_ref();
+    let watched = rep.observation.as_ref().filter(|o| o.prediction != StatePrediction::CredentialAtUnnamedPeer);
+    if script.is_none() && watched.is_none() {
+        return None;
+    }
+    let run = rep.runs.iter().rev().find(|x| x.matched_expected).map(|x| x.run_command.trim().to_string()).unwrap_or_default();
+    let session = crate::peer::Session::fixed(script);
+    let mut out = ByHand::default();
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!("export NGNOMES_CANARY={}", session.canary));
+    if let Some(script) = script {
+        out.files.push(("peer.c", crate::peer::SOURCE.as_bytes().to_vec()));
+        out.files.push(("peer-spec.txt", crate::peer::spec(script, &session).into_bytes()));
+        let (host, port) = session.named.split_once(':').unwrap_or((&session.named, ""));
+        lines.push(format!("export NGNOMES_PEER={} NGNOMES_PEER_HOST={host} NGNOMES_PEER_PORT={port} NGNOMES_PEER_RECORD=received-0.bin NGNOMES_PEER_OTHER_RECORD=received-1.bin", session.named));
+        lines.push(format!("cc -O1 -o peer {dir}/peer.c"));
+        lines.push(format!("./peer {dir}/peer-spec.txt peer.log received 60 &"));
+    }
+    match watched {
+        Some(o) => {
+            if let Ok(spec) = spec(&o.prediction, &session.canary) {
+                out.files.push(("observer.py", SCRIPT.as_bytes().to_vec()));
+                out.files.push(("observe-spec.json", format!("{spec}\n").into_bytes()));
+            }
+            let line = |run: &str, record: &str| format!("NGNOMES_OBS_SPEC={dir}/observe-spec.json NGNOMES_OBS_OUT={record} ASAN_OPTIONS=detect_leaks=0 gdb -q -nx -batch -x {dir}/observer.py --args {}", run.trim());
+            lines.push(line(&run, "trigger.json"));
+            if o.prediction.needs_control() {
+                lines.push(line(&o.control_run, "control.json"));
+            }
+        }
+        None => lines.push(run),
+    }
+    out.commands = lines.join("\n");
+    Some(out)
+}
+
+/// The record of a decision, as it is stored on the run.
+pub fn observation(plan: &Plan, d: &Decision) -> Observation {
+    Observation { prediction: plan.prediction.clone(), control_run: plan.control_run.clone(), status: d.status, detail: d.signature.as_ref().map(|s| s.headline.clone()).unwrap_or_else(|| d.why.clone()) }
+}
+
+/// Make sure the variant image holds a debugger the script can run in:
+/// look, install by code when it is missing, look again. `false` leaves
+/// the layer as it was before states could be observed.
+pub async fn ensure_debugger(ctx: &ngnomes_orchestrator::LayerContext, profile: &ngnomes_core::domain::BuildProfile, image: &str) -> Result<bool> {
+    let look = || async {
+        let spec = ngnomes_sandbox::SandboxSpec::new(ctx.scope.root.clone(), Some(image.to_string()), false, "debugger-check");
+        let sandbox = ctx.sandboxes.create(&spec).await?;
+        let found = available(sandbox.as_ref()).await;
+        let _ = sandbox.destroy().await;
+        Ok::<bool, ngnomes_core::error::Error>(found)
+    };
+    if look().await? {
+        return Ok(true);
+    }
+    if !ngnomes_build::layer::backfill_image(ctx, profile, image, "gdb", "observing states no sanitizer reports").await? {
+        return Ok(false);
+    }
+    look().await
+}
+
+/// Is a debugger with Python scripting present in this container?
+pub async fn available(sandbox: &dyn Sandbox) -> bool {
+    sandbox.exec("command -v gdb >/dev/null 2>&1 && gdb -q -nx -batch -ex 'python print(40 + 2)' 2>/dev/null | grep -q 42", &ExecOptions::timeout(60)).await.map(|o| o.success()).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ngnomes_core::domain::{now, CodeLocation, ExpectedSignal, Severity, VulnerabilityCandidate};
+    use std::sync::Arc;
+
+    fn target(function: &str, file: &str, facts: Facts) -> Target {
+        let candidate = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "t".into(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: file.into(), line_start: 1, line_end: 9 }, function: None, function_name: function.into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, created_at: now() };
+        Target { candidate, file: file.into(), function: function.into(), range: (1, 9), landmark_lines: vec![], scope_functions: vec![function.into(), "fill".into()], variant: Variant::AddressUndefined, facts: Arc::new(facts) }
+    }
+
+    fn field_plan() -> Plan {
+        Plan { prediction: StatePrediction::WriteOutsideObject { at: "fill".into(), object: WatchedObject::Field { expr: "r->name".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro ok".into() }
+    }
+
+    fn block_plan() -> Plan {
+        Plan { prediction: StatePrediction::WriteOutsideObject { at: "copy".into(), object: WatchedObject::Block { allocator: "pool_alloc".into(), size: vec!["n".into()] }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro ok".into() }
+    }
+
+    fn frame(function: &str, file: &str, line: u32) -> Value {
+        json!({"function": function, "file": file, "line": line})
+    }
+
+    fn rec_arm() -> Value {
+        json!({"address": 1000, "size": 8, "expr": "r->name", "base": 1000, "type": "rec", "type_size": 16, "members": [{"name": "name", "offset": 0, "size": 8}, {"name": "flags", "offset": 8, "size": 4}, {"name": "tail", "offset": 12, "size": 4}], "watched": [1008, 8]})
+    }
+
+    fn raw(v: Value) -> std::result::Result<Raw, String> {
+        Ok(serde_json::from_value(v).unwrap())
+    }
+
+    /// The record of the sample program's triggering run: `strcpy` in
+    /// `set_name` runs over `name` into `flags`, then `set_flags` writes
+    /// `flags` as it should.
+    fn field_trigger() -> std::result::Result<Raw, String> {
+        raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "end": {"exit": 0}, "hits": [
+            {"address": 1008, "length": 8, "changed": [0, 1], "arm": rec_arm(), "frames": [frame("?", "", 0), frame("set_name", "/work/src/t.c", 8), frame("fill", "/work/src/t.c", 10), frame("main", "/work/.ngnomes-repro/repro.c", 16)]},
+            {"address": 1008, "length": 8, "changed": [0, 1], "arm": rec_arm(), "frames": [frame("set_flags", "/work/src/t.c", 9), frame("fill", "/work/src/t.c", 10), frame("main", "/work/.ngnomes-repro/repro.c", 16)]}]}))
+    }
+
+    fn field_control() -> std::result::Result<Raw, String> {
+        raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "end": {"exit": 0}, "hits": [
+            {"address": 1008, "length": 8, "changed": [0], "arm": rec_arm(), "frames": [frame("set_flags", "/work/src/t.c", 9), frame("fill", "/work/src/t.c", 10), frame("main", "/work/.ngnomes-repro/repro.c", 16)]}]}))
+    }
+
+    fn rec_facts() -> Facts {
+        Facts::default().with_writer("set_flags", "flags").with_writer("set_name", "name")
+    }
+
+    #[test]
+    fn member_expressions_are_parsed_and_nothing_else_is() {
+        assert_eq!(field_expr("ctx -> name").unwrap(), FieldExpr { expr: "ctx->name".into(), parent: "ctx".into(), member: "name".into() });
+        assert_eq!(field_expr("p->items[2].label").unwrap(), FieldExpr { expr: "p->items[2].label".into(), parent: "p->items[2]".into(), member: "label".into() });
+        assert_eq!(field_expr("s.buf").unwrap().parent, "s");
+        for bad in ["buf", "p->name[3]", "f(p)->name", "p->name = 1", "*p", "p->", "p->a[i]", "$rax", "p->a;system", "(char*)p->a"] {
+            assert!(field_expr(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_specification_holds_only_names() {
+        let s = spec(&field_plan().prediction, "").unwrap();
+        assert_eq!(s, json!({"mode": "field", "at": "fill", "expr": "r->name", "parent": "r", "side": "after"}));
+        let s = spec(&block_plan().prediction, "").unwrap();
+        assert_eq!(s["size"], json!(["n"]));
+        let bad = StatePrediction::WriteOutsideObject { at: "fill; shell id".into(), object: WatchedObject::Field { expr: "r->name".into() }, side: WatchSide::After };
+        assert!(spec(&bad, "").is_err());
+        let bad = StatePrediction::WriteOutsideObject { at: "copy".into(), object: WatchedObject::Block { allocator: "pool_alloc".into(), size: vec!["n*2".into()] }, side: WatchSide::After };
+        assert!(spec(&bad, "").is_err());
+    }
+
+    #[test]
+    fn only_a_plain_program_invocation_is_observed() {
+        assert!(direct(".ngnomes-repro/repro input.bin 3").is_ok());
+        for bad in ["sh run.sh | cat", "./a < in", "A=1 ./a", "./a; id", "./a $(id)", "./a 'x y'", "", "-x ./a"] {
+            assert!(direct(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_overrun_into_the_neighbour_holds_and_its_own_writer_does_not_count() {
+        let t = target("set_name", "src/t.c", rec_facts());
+        let d = decide(&field_plan(), &t, &t.facts, "/work", ".ngnomes-repro/repro long", &field_trigger(), Some(&field_control()));
+        assert!(d.held(), "{}", d.why);
+        let sig = d.signature.unwrap();
+        assert_eq!((sig.tool.as_str(), sig.kind.as_str()), ("watchpoint", "write-outside-object"));
+        assert_eq!(sig.frames, vec!["set_name src/t.c:8".to_string(), "fill src/t.c:10".to_string()], "library and driver frames are left out");
+        assert!(sig.headline.contains("set_name() at src/t.c:8 changed 2 byte(s) past the end of `r->name` (8 bytes): member `flags` of struct rec"), "{}", sig.headline);
+        assert!(d.report.contains("Control run: .ngnomes-repro/repro ok") && d.report.contains("#0 set_name src/t.c:8"), "{}", d.report);
+    }
+
+    #[test]
+    fn a_write_by_the_members_own_writer_is_not_a_violation() {
+        // The control's record as the trigger: only `set_flags` wrote `flags`.
+        let t = target("set_name", "src/t.c", rec_facts());
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &field_control(), Some(&field_control()));
+        assert_eq!(d.status, ObservationStatus::NotHeld);
+        assert!(d.why.contains("set_flags() at src/t.c:9 writing `flags`, which the facts say that code writes or was handed"), "{}", d.why);
+        // Without that fact the same write would count: the facts decide.
+        let t = target("set_name", "src/t.c", Facts::default());
+        assert!(trigger_violations(&field_plan(), &t.facts, "/work", &field_control()).is_ok());
+    }
+
+    #[test]
+    fn a_call_that_is_handed_the_neighbour_may_write_it() {
+        let t = target("set_name", "src/t.c", Facts::default());
+        let via = |frames: Value| raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "end": {"exit": 0}, "hits": [{"address": 1008, "length": 8, "changed": [0], "arm": rec_arm(), "frames": frames}]}));
+        // `memset(&r->flags, 0, 4)` on line 12 of fill(): the library wrote, fill() handed the member over.
+        let handed = via(json!([frame("__memset_avx2", "", 0), frame("fill", "/work/src/t.c", 12)]));
+        assert!(trigger_violations(&field_plan(), &t.facts, "/work", &handed).is_ok(), "nothing is known of line 12");
+        let facts = Facts::default().with_mention("fill", 12, "flags");
+        let why = trigger_violations(&field_plan(), &facts, "/work", &handed).unwrap_err().why;
+        assert!(why.contains("fill() at src/t.c:12 writing `flags`"), "{why}");
+        // The same member named on another line of fill() entitles nothing:
+        // `memcpy(r->name, …)` on line 12 and `r->flags = 0` on line 13.
+        assert!(trigger_violations(&field_plan(), &Facts::default().with_mention("fill", 13, "flags"), "/work", &handed).is_ok());
+        // `memset(r, 0, sizeof *r)`: the whole object goes to the library on that line.
+        let whole = Facts::default().with_whole("fill", 12, "struct rec *");
+        assert!(trigger_violations(&field_plan(), &whole, "/work", &handed).is_err());
+        // Another value passed there (the source of a copy) entitles nothing.
+        assert!(trigger_violations(&field_plan(), &Facts::default().with_whole("fill", 12, "char"), "/work", &handed).is_ok());
+        // Passing the object on to a function of the project entitles
+        // nothing: every overrun happens under such a call.
+        let deeper = via(json!([frame("?", "", 0), frame("set_name", "/work/src/t.c", 8), frame("fill", "/work/src/t.c", 12)]));
+        assert!(trigger_violations(&field_plan(), &whole, "/work", &deeper).is_ok());
+        // `put(&r->flags, v)` on line 12, the store in put(): handed over by the call site.
+        let out_param = via(json!([frame("put", "/work/src/t.c", 3), frame("fill", "/work/src/t.c", 12)]));
+        assert!(trigger_violations(&field_plan(), &facts, "/work", &out_param).is_err());
+        assert!(trigger_violations(&field_plan(), &Facts::default(), "/work", &out_param).is_ok());
+    }
+
+    #[test]
+    fn the_control_must_reach_the_watch_and_stay_clean() {
+        let t = target("set_name", "src/t.c", rec_facts());
+        let unreached = raw(json!({"armed": 0, "at_hits": 0, "end": {"exit": 0}}));
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &field_trigger(), Some(&unreached));
+        assert_eq!(d.status, ObservationStatus::NotHeld);
+        assert!(d.why.contains("on the control run fill() was never entered"), "{}", d.why);
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &field_trigger(), Some(&field_trigger()));
+        assert_eq!(d.status, ObservationStatus::NotHeld);
+        assert!(d.why.contains("the control run shows the same kind of write"), "{}", d.why);
+        let crashed = raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "end": {"signal": "SIGSEGV"}}));
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &field_trigger(), Some(&crashed));
+        assert!(d.why.contains("the control run ended with SIGSEGV"), "{}", d.why);
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &field_trigger(), Some(&Err("gdb is not available in this image".into())));
+        assert_eq!(d.status, ObservationStatus::Unobserved);
+    }
+
+    #[test]
+    fn a_write_elsewhere_or_by_the_driver_is_not_this_candidates() {
+        let t = target("parse_header", "src/other.c", rec_facts());
+        let mut t2 = t.clone();
+        t2.scope_functions = vec!["parse_header".into()];
+        let d = decide(&field_plan(), &t2, &t2.facts, "/work", "r", &field_trigger(), Some(&field_control()));
+        assert_eq!(d.status, ObservationStatus::NotHeld);
+        assert!(d.why.contains("neither parse_header() nor on its path"), "{}", d.why);
+        let by_driver = raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "end": {"exit": 0}, "hits": [
+            {"address": 1008, "length": 8, "changed": [0], "arm": rec_arm(), "frames": [frame("poke", "/work/.ngnomes-repro/repro.c", 5), frame("fill", "/work/src/t.c", 10)]}]}));
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &by_driver, None);
+        assert!(d.why.contains("a write by the reproducer's own code (poke)"), "{}", d.why);
+        let after = raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "end": {"exit": 0}, "hits": [
+            {"address": 1008, "length": 8, "changed": [0], "arm": rec_arm(), "frames": [frame("later", "/work/src/t.c", 30), frame("main", "/work/.ngnomes-repro/repro.c", 5)]}]}));
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &after, None);
+        assert!(d.why.contains("a write after fill() had returned"), "{}", d.why);
+    }
+
+    #[test]
+    fn padding_and_memory_past_the_struct_are_outside_the_object() {
+        let arm = json!({"address": 1012, "size": 2, "expr": "r->tag", "base": 1000, "type": "rec", "type_size": 16, "members": [{"name": "name", "offset": 0, "size": 12}, {"name": "tag", "offset": 12, "size": 2}]});
+        let hit = raw(json!({"armed": 1, "at_hits": 1, "arm": arm, "end": {"exit": 0}, "hits": [
+            {"address": 1014, "length": 2, "changed": [0, 1], "arm": arm, "frames": [frame("fill", "/work/src/t.c", 10)]},
+            {"address": 1016, "length": 8, "changed": [0], "arm": arm, "frames": [frame("fill", "/work/src/t.c", 11)]}]}));
+        let plan = Plan { prediction: StatePrediction::WriteOutsideObject { at: "fill".into(), object: WatchedObject::Field { expr: "r->tag".into() }, side: WatchSide::After }, control_run: "c".into() };
+        let found = trigger_violations(&plan, &Facts::default(), "/work", &hit).unwrap();
+        assert!(found[0].what.contains("padding of struct rec"), "{}", found[0].what);
+        assert!(found[1].what.contains("memory outside the struct"), "{}", found[1].what);
+    }
+
+    fn block_arm() -> Value {
+        json!({"address": 5000, "size": 8, "allocator": "pool_alloc", "watched": [5008, 8]})
+    }
+
+    #[test]
+    fn an_overrun_of_a_pool_block_holds_and_the_allocators_bookkeeping_does_not_count() {
+        let mut t = target("copy", "src/t.c", Facts::default().with_memory("pool_grow", &[]).with_memory("pool_dup", &["pool_alloc"]));
+        t.scope_functions = vec!["copy".into()];
+        let header = json!({"address": 5008, "length": 8, "changed": [0, 1, 2, 3, 4, 5, 6, 7], "arm": block_arm(), "frames": [frame("pool_alloc", "/work/src/t.c", 7), frame("copy", "/work/src/t.c", 11), frame("main", "/work/.ngnomes-repro/repro.c", 17)]});
+        let grow = json!({"address": 5008, "length": 8, "changed": [0], "arm": block_arm(), "frames": [frame("__interceptor_malloc", "", 0), frame("pool_grow", "/work/src/t.c", 3), frame("copy", "/work/src/t.c", 11)]});
+        let overrun = json!({"address": 5008, "length": 8, "changed": [0], "arm": block_arm(), "frames": [frame("copy", "/work/src/t.c", 11), frame("main", "/work/.ngnomes-repro/repro.c", 17)]});
+        let control = raw(json!({"armed": 2, "at_hits": 1, "arm": block_arm(), "end": {"exit": 0}, "hits": [header.clone(), grow.clone()]}));
+        let trigger = raw(json!({"armed": 2, "at_hits": 1, "arm": block_arm(), "end": {"exit": 0}, "hits": [overrun, header]}));
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &trigger, Some(&control));
+        assert!(d.held(), "{}", d.why);
+        assert!(d.signature.unwrap().headline.contains("copy() at src/t.c:11 changed 1 byte(s) just past the end of the 8-byte block pool_alloc() returned"));
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &control, Some(&control));
+        assert_eq!(d.status, ObservationStatus::NotHeld);
+        assert!(d.why.contains("the allocator's own bookkeeping (pool_alloc())") && d.why.contains("bookkeeping (__interceptor_malloc())"), "{}", d.why);
+        // A wrapper that asks the allocator for a block and overruns it is
+        // a client, whatever its own role.
+        let dup = raw(json!({"armed": 1, "at_hits": 1, "arm": block_arm(), "end": {"exit": 0}, "hits": [
+            {"address": 5008, "length": 8, "changed": [0], "arm": block_arm(), "frames": [frame("pool_dup", "/work/src/t.c", 20), frame("copy", "/work/src/t.c", 11)]}]}));
+        assert!(trigger_violations(&block_plan(), &t.facts, "/work", &dup).is_ok());
+    }
+
+    #[test]
+    fn what_could_not_be_observed_is_never_not_held() {
+        let t = target("set_name", "src/t.c", rec_facts());
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &Err("gdb is not available in this image".into()), None);
+        assert_eq!(d.status, ObservationStatus::Unobserved);
+        let optimised = raw(json!({"armed": 0, "at_hits": 3, "errors": ["`r->name` has no address here (optimised out, or not an object)"], "end": {"exit": 0}}));
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &optimised, None);
+        assert_eq!(d.status, ObservationStatus::Unobserved);
+        assert!(d.why.contains("could not be located"), "{}", d.why);
+        // Not reaching the function is an observation: the state is absent.
+        let unreached = raw(json!({"armed": 0, "at_hits": 0, "end": {"exit": 1}}));
+        assert_eq!(decide(&field_plan(), &t, &t.facts, "/work", "r", &unreached, None).status, ObservationStatus::NotHeld);
+        let no_watch = raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "errors": ["could not watch 0x3f0: no hardware watchpoint is available here"], "end": {"exit": 0}}));
+        assert_eq!(decide(&field_plan(), &t, &t.facts, "/work", "r", &no_watch, None).status, ObservationStatus::Unobserved);
+    }
+
+    #[test]
+    fn the_printed_record_is_parsed_and_a_missing_debugger_is_named() {
+        let out = format!("\n{RECORD_MARK}\n{{\"armed\": 2, \"at_hits\": 1, \"hits\": []}}\n{LOG_MARK}\n[Inferior 1 (process 7) exited normally]\n");
+        assert_eq!(parse(&out).unwrap().armed, 2);
+        let out = format!("\n{RECORD_MARK}\n\n{LOG_MARK}\nsh: 1: gdb: not found\n");
+        assert_eq!(parse(&out).unwrap_err(), "gdb is not available in this image");
+        assert!(parse("").is_err());
+        assert!(command(".ngnomes-repro/repro a", "trigger").contains("-x .ngnomes-repro/.observe/observer.py --args .ngnomes-repro/repro a > "));
+    }
+
+    #[test]
+    fn library_names_are_recognised_through_their_prefixes() {
+        let f = Facts::default();
+        for name in ["malloc", "__interceptor_free", "__GI___libc_malloc", "__libc_calloc", "realloc"] {
+            assert!(f.bookkeeping(name, "pool_alloc"), "{name}");
+        }
+        assert!(!f.bookkeeping("memcpy", "pool_alloc") && !f.bookkeeping("copy", "pool_alloc"));
+    }
+
+    fn printed(frames: Value) -> std::result::Result<Raw, String> {
+        raw(json!({"armed": 3, "end": {"exit": 0}, "hits": [{"sink": "__fprintf_chk", "format": "ngnCANARY", "frames": frames}]}))
+    }
+
+    #[test]
+    fn data_used_as_a_format_holds_where_the_project_made_the_call() {
+        let mut t = target("client_log", "src/net.c", Facts::default().with_forwarder("client_logf"));
+        t.candidate.family = CweFamily::Input;
+        t.scope_functions = vec!["client_log".into()];
+        // The reproducer set a label and asked for it to be logged.
+        let hit = printed(json!([frame("__fprintf_chk", "", 0), frame("client_log", "/work/src/net.c", 31), frame("main", "/work/.ngnomes-repro/repro.c", 6)]));
+        let d = decide_format(&t, &t.facts, "/work", "ngnCANARY", "./r", &hit);
+        assert!(d.held(), "{}", d.why);
+        let sig = d.signature.unwrap();
+        assert_eq!((sig.tool.as_str(), sig.kind.as_str()), ("breakpoint", "input-as-format"));
+        assert_eq!(sig.frames, vec!["client_log src/net.c:31".to_string()]);
+        assert!(sig.headline.contains("client_log() at src/net.c:31 calls __fprintf_chk() with a format that carries the reproducer's canary"), "{}", sig.headline);
+        // The reproducer handed the canary to a function that takes a format.
+        let documented = printed(json!([frame("vfprintf", "", 0), frame("client_logf", "/work/src/net.c", 40), frame("main", "/work/.ngnomes-repro/repro.c", 6)]));
+        let d = decide_format(&t, &t.facts, "/work", "ngnCANARY", "./r", &documented);
+        assert_eq!(d.status, ObservationStatus::NotHeld);
+        assert!(d.why.contains("client_logf(), which takes a format itself"), "{}", d.why);
+        // The same forwarder reached through the project's own call is the defect.
+        let inner = printed(json!([frame("vfprintf", "", 0), frame("client_logf", "/work/src/net.c", 40), frame("client_log", "/work/src/net.c", 31), frame("main", "/work/.ngnomes-repro/repro.c", 6)]));
+        assert!(decide_format(&t, &t.facts, "/work", "ngnCANARY", "./r", &inner).held());
+        // The reproducer printing its own canary shows nothing.
+        let own = printed(json!([frame("printf", "", 0), frame("main", "/work/.ngnomes-repro/repro.c", 6)]));
+        assert!(decide_format(&t, &t.facts, "/work", "ngnCANARY", "./r", &own).why.contains("the reproducer's own code"));
+        // Elsewhere in the project: not this candidate.
+        let elsewhere = printed(json!([frame("printf", "", 0), frame("dump", "/work/src/other.c", 3), frame("main", "/work/.ngnomes-repro/repro.c", 6)]));
+        assert!(decide_format(&t, &t.facts, "/work", "ngnCANARY", "./r", &elsewhere).why.contains("neither client_log() nor on its path"));
+        // No format carried the canary.
+        let clean = raw(json!({"armed": 5, "end": {"exit": 0}, "hits": []}));
+        let d = decide_format(&t, &t.facts, "/work", "ngnCANARY", "./r", &clean);
+        assert!(d.status == ObservationStatus::NotHeld && d.why.contains("5 formatted-output call(s) were seen"), "{}", d.why);
+        assert_eq!(decide_format(&t, &t.facts, "/work", "c", "./r", &Err("gdb is not available in this image".into())).status, ObservationStatus::Unobserved);
+        assert!(takes_format("void logf(const char *fmt, ...)") && takes_format("int vlog(const char *f, va_list ap)") && !takes_format("void log(const char *msg)"));
+        let s = spec(&StatePrediction::InputAsFormat, "ngnCANARY").unwrap();
+        assert_eq!((s["mode"].as_str(), s["canary"].as_str()), (Some("format"), Some("ngnCANARY")));
+        assert!(s["sinks"].as_array().unwrap().contains(&json!(["__snprintf_chk", 4])));
+    }
+
+    #[test]
+    fn a_credential_at_the_unnamed_peer_holds_only_as_a_credential_at_both() {
+        use crate::peer::parse_log;
+        let hex = |t: &str| t.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+        let canary = "ngn0123456789abcdef01234567";
+        let mut t = target("client_fetch", "src/net.c", Facts::default());
+        t.candidate.family = CweFamily::Logic;
+        let reached = ngnomes_core::domain::ReachabilitySignals { known: true, file_reached: true, function_reached: true, ..Default::default() };
+        let auth = format!("GET /start HTTP/1.1\r\nAuthorization: Bearer {canary}\r\n\r\n");
+        let log = |second: &str| format!("ready\nopen 0 0\nrecv 0 0 {}\nsent 0 0 80\nopen 1 1\nrecv 1 1 {}\n", hex(&auth), hex(second));
+        let leaked = parse_log(&log(&format!("GET /next HTTP/1.1\r\nAuthorization: Bearer {canary}\r\n\r\n")));
+        let d = decide_credential(&t, &leaked, canary, &reached);
+        assert!(d.held(), "{}", d.why);
+        let sig = d.signature.unwrap();
+        assert_eq!((sig.tool.as_str(), sig.kind.as_str(), sig.frames.len()), ("peer", "credential-at-unnamed-peer", 0));
+        assert!(sig.headline.contains("`Authorization: Bearer ngn0123456789abcdef01234567`"), "{}", sig.headline);
+        assert!(d.report.contains("the second peer's address was drawn for this run"), "{}", d.report);
+        // The fixed target: the second peer is contacted without the credential.
+        let kept = parse_log(&log("GET /next HTTP/1.1\r\nHost: x\r\n\r\n"));
+        let d = decide_credential(&t, &kept, canary, &reached);
+        assert!(d.status == ObservationStatus::NotHeld && d.why.contains("it kept the credential"), "{}", d.why);
+        // The canary in a URL at the second peer is not a credential.
+        let in_url = parse_log(&log(&format!("GET /next?q={canary} HTTP/1.1\r\n\r\n")));
+        assert_eq!(decide_credential(&t, &in_url, canary, &reached).status, ObservationStatus::NotHeld);
+        // Never set as a credential for the named peer: nothing to leak.
+        let unset = parse_log(&format!("ready\nopen 0 0\nrecv 0 0 {}\nopen 1 1\nrecv 1 1 {}\n", hex("GET /start HTTP/1.1\r\n\r\n"), hex(&auth)));
+        assert!(decide_credential(&t, &unset, canary, &reached).why.contains("received no credential carrying the canary"));
+        // The target never went to the second peer.
+        let stayed = parse_log(&format!("ready\nopen 0 0\nrecv 0 0 {}\n", hex(&auth)));
+        assert!(decide_credential(&t, &stayed, canary, &reached).why.contains("never connected to the second peer"));
+        // Nothing ties it to the candidate without coverage of its function.
+        let d = decide_credential(&t, &leaked, canary, &Default::default());
+        assert!(d.status == ObservationStatus::NotHeld && d.why.contains("coverage does not show client_fetch() executing"), "{}", d.why);
+        // A peer that never started says nothing.
+        assert_eq!(decide_credential(&t, &parse_log("error Address already in use\n"), canary, &reached).status, ObservationStatus::Unobserved);
+    }
+
+    #[test]
+    fn each_family_shows_as_its_own_states() {
+        assert_eq!(kinds(CweFamily::Spatial), vec!["write-outside-object"]);
+        assert_eq!(kinds(CweFamily::Input), vec!["input-as-format", "credential-at-unnamed-peer"]);
+        assert_eq!(kinds(CweFamily::Logic), vec!["credential-at-unnamed-peer"]);
+        assert!(kinds(CweFamily::Temporal).is_empty() && kinds(CweFamily::Concurrency).is_empty());
+        assert!(needs_debugger(CweFamily::Input) && needs_debugger(CweFamily::Integer) && !needs_debugger(CweFamily::Logic));
+        for p in [StatePrediction::InputAsFormat, StatePrediction::CredentialAtUnnamedPeer, field_plan().prediction] {
+            assert!(kinds(CweFamily::Spatial).contains(&p.kind()) || kinds(CweFamily::Input).contains(&p.kind()));
+        }
+    }
+}

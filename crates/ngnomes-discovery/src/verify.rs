@@ -261,7 +261,7 @@ pub fn outside_fields(graph: &Graph, function: Option<uuid::Uuid>, text: &str) -
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| w.len() >= MIN_FIELD_NAME) {
-        if own.contains(word) || !seen.insert(word) {
+        if own.contains(word) || !seen.insert(word) || !names_a_field(text, word) {
             continue;
         }
         for (type_name, ids) in graph.flows.written_fields_named(word) {
@@ -278,6 +278,17 @@ pub fn outside_fields(graph: &Graph, function: Option<uuid::Uuid>, text: &str) -
         }
     }
     out
+}
+
+/// Whether `word`, as the text uses it, is an identifier and not prose.
+/// Structs have fields called `state`, `config` and `destination`, and
+/// so does English: on the first live runs nearly every rejection was
+/// asked about a field it had only happened to spell. A word counts when
+/// it is shaped like an identifier (an underscore, a digit, a capital
+/// inside it) or is written as a member (`p->state`, `cfg.state`).
+fn names_a_field(text: &str, word: &str) -> bool {
+    let shaped = word.contains('_') || word.chars().any(|c| c.is_ascii_digit()) || word.chars().skip(1).any(|c| c.is_ascii_uppercase());
+    shaped || text.contains(&format!("->{word}")) || text.match_indices(&format!(".{word}")).any(|(i, _)| text[..i].chars().next_back().map(|c| c.is_ascii_alphanumeric() || c == '_' || c == ')' || c == ']').unwrap_or(false))
 }
 
 /// What a rejection that leans on outside fields still owes: for each
@@ -465,6 +476,14 @@ const PER_FUNCTION_FIRST: usize = 3;
 /// takes more than a few slots until every function has had its turn.
 /// Points that already carry a verdict are not selected; the caller
 /// lowers the cap by their number.
+///
+/// Each grounded lens has seats of its own. A point raised against a
+/// quoted rule, or as a variant of one of the project's own fixes,
+/// rests on something outside the model that raised it, and the score
+/// its lens gave it was not set on the same scale as a specialist's: in
+/// one ranking, a few hundred such points would wait behind thousands
+/// that merely scored themselves higher. A fifth of the cap goes to the
+/// best points of each such lens first.
 pub fn selection(points: &[VulnerabilityCandidate], min_score: f32, cap: usize) -> Vec<usize> {
     let mut ranked: Vec<usize> = (0..points.len()).filter(|&i| points[i].score >= min_score && points[i].verification.is_none()).collect();
     ranked.sort_by(|&a, &b| {
@@ -483,9 +502,23 @@ pub fn selection(points: &[VulnerabilityCandidate], min_score: f32, cap: usize) 
         }
     }
     first.extend(rest);
-    first.truncate(cap);
-    first
+    let seats = cap / GROUNDED_SHARE;
+    let mut order: Vec<usize> = Vec::new();
+    for lens in GROUNDED_LENSES {
+        let of_lens: Vec<usize> = first.iter().copied().filter(|&i| points[i].sources.iter().any(|s| s.starts_with(lens)) && !order.contains(&i)).take(seats).collect();
+        order.extend(of_lens);
+    }
+    let seated: std::collections::HashSet<usize> = order.iter().copied().collect();
+    order.extend(first.into_iter().filter(|i| !seated.contains(i)));
+    order.truncate(cap);
+    order
 }
+
+/// Source prefixes of the lenses whose points rest on evidence outside
+/// the model: a quoted rule, a fixing commit.
+const GROUNDED_LENSES: &[&str] = &["rule:", "history:"];
+/// One seat in this many is kept for each grounded lens.
+const GROUNDED_SHARE: usize = 5;
 
 pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, points: &mut [VulnerabilityCandidate]) -> Result<VerifyOutcome> {
     let cfg = &ctx.config.discovery;
@@ -791,6 +824,25 @@ mod tests {
         // Other families are not asked for a rule.
         assert!(SubmitVerdict::new(root.clone(), CweFamily::Spatial).call(logic(json!([]), "confirmed")).await.unwrap().finish.is_some());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn grounded_lenses_have_seats_of_their_own() {
+        let mut points: Vec<VulnerabilityCandidate> = (0..20).map(|i| point(&format!("f{i}"), 0.9, 100 - i as u32)).collect();
+        let mut ruled = point("r", 0.3, 5);
+        ruled.sources = vec!["rule:abc".into()];
+        let mut variant = point("h", 0.3, 4);
+        variant.sources = vec!["specialist:spatial".into(), "history:def".into()];
+        let mut ruled2 = point("r2", 0.3, 3);
+        ruled2.sources = vec!["rule:xyz".into()];
+        points.extend([ruled, variant, ruled2]);
+        // Ten seats: two for each grounded lens, taken by its best points, the rest by rank.
+        let order = selection(&points, 0.15, 10);
+        assert_eq!(order, vec![20, 22, 21, 0, 1, 2, 3, 4, 5, 6]);
+        // Too few seats to share: plain rank.
+        assert_eq!(selection(&points, 0.15, 4), vec![0, 1, 2, 3]);
+        // Nothing grounded: nothing changes.
+        assert_eq!(selection(&points[..20], 0.15, 5), vec![0, 1, 2, 3, 4]);
     }
 
     #[test]

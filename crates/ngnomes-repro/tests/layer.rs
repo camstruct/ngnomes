@@ -374,3 +374,353 @@ async fn resume_counts_stored_cluster_members_as_done() {
     assert_eq!(llm.count("MINIMAL REPRODUCERS"), 0);
     fs::remove_dir_all(&root).ok();
 }
+
+const LONG: &str = "./.ngnomes-repro/repro 65";
+const SHORT: &str = "./.ngnomes-repro/repro 3";
+
+/// The reproducer agent of a defect the sanitizer cannot see: the run is
+/// clean, so it names the member the copy runs over and a control run.
+struct ObservingMock {
+    inner: Arc<RoutingMock>,
+    field: &'static str,
+}
+#[async_trait]
+impl LlmProvider for ObservingMock {
+    fn name(&self) -> &str {
+        "observing"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        if !req.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS")) {
+            return self.inner.complete(req).await;
+        }
+        self.inner.requests.lock().unwrap().push(req.clone());
+        let tool_msgs: Vec<&str> = req.messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.as_str()).collect();
+        let call = |name: &str, arguments: serde_json::Value| ChatResponse::calls(vec![ToolCall { id: name.into(), name: name.into(), arguments }]);
+        let mut resp = match tool_msgs.len() {
+            0 => call("write_reproducer", json!({"path": "repro.c", "content": "#include <stdlib.h>\n#include \"pkt.h\"\nint main(int c, char **v){ unsigned char d[80]; for (int i = 0; i < 80; i++) d[i] = 0x41; pkt_t *p = pkt_new(); return pkt_parse(p, d, atoi(v[1])); }"})),
+            1 => call("run_reproducer", json!({"build": BUILD, "run": LONG})),
+            _ if tool_msgs.last().unwrap().contains("MATCH") => call("submit_reproducer", json!({"build": BUILD, "run": LONG, "summary": "65 bytes into the 64-byte member; the last lands in len"})),
+            _ => call("observe_reproducer", json!({"build": "", "run": LONG, "control_run": SHORT, "at": "pkt_parse", "field": self.field})),
+        };
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+/// What the observer script records for the fixture: `buf` is the first
+/// member of `struct pkt`, `len` the next; the copy on line 9 writes one
+/// byte of `len`, and the assignment on line 10 writes `len` as it should.
+fn observed(overrun: bool) -> String {
+    let arm = json!({"address": 4096, "size": 64, "expr": "p->buf", "base": 4096, "type": "pkt", "type_alias": "pkt_t", "type_size": 68, "members": [{"name": "buf", "offset": 0, "size": 64}, {"name": "len", "offset": 64, "size": 4}], "watched": [4160, 8]});
+    let mut hits = vec![json!({"address": 4160, "length": 8, "changed": [0], "arm": arm, "frames": [{"function": "pkt_parse", "file": "/work/src/pkt.c", "line": 10}, {"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}]})];
+    if overrun {
+        hits.insert(0, json!({"address": 4160, "length": 8, "changed": [0], "arm": arm, "frames": [{"function": "__memcpy_avx_unaligned_erms", "file": "", "line": 0}, {"function": "pkt_parse", "file": "/work/src/pkt.c", "line": 9}, {"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}]}));
+    }
+    format!("\nNGNOMES-OBSERVATION\n{}\nNGNOMES-GDB-LOG\n[Inferior 1 (process 9) exited normally]\n", json!({"armed": 1, "at_hits": 1, "arm": arm, "end": {"exit": 0}, "hits": hits}))
+}
+
+fn silent() -> Arc<ScriptedSandbox> {
+    let sb = Arc::new(ScriptedSandbox::new());
+    sb.on_stdout("nm -A", "OBJECTS=3\nSAN=9\nGCNO=3\nGCOV=yes\n");
+    sb.on_stdout("observe/trigger.json gdb", observed(true));
+    sb.on_stdout("observe/control.json gdb", observed(false));
+    sb.on_stdout("gcov", "DUMPED");
+    sb.with_file(ngnomes_repro::coverage::DUMP_PATH, GCOV);
+    sb
+}
+
+/// An overrun that stays inside the object: no sanitizer fires, the
+/// state is observed under the debugger and decided against the facts.
+#[tokio::test]
+async fn a_write_inside_the_object_is_reproduced_by_an_observed_state() {
+    use ngnomes_core::domain::{ObservationStatus, StatePrediction, WatchedObject};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = Arc::new(ObservingMock { inner: RoutingMock::new(), field: "p->buf" });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = silent();
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    let (a, _b) = seed(&root, &store, c.scan, &cfg);
+
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    let s = &report.summary;
+    let said: Vec<String> = llm.inner.requests.lock().unwrap().iter().flat_map(|r| r.messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.clone()).collect::<Vec<_>>()).collect();
+    assert!(s.contains("reproduced 1 of 1 cluster(s)") && !s.contains("flaky"), "{s}\n{:#?}", said.last());
+    assert!(s.contains("(watchpoint write-outside-object)"), "{s}");
+
+    let repros = store.reproducers(c.scan).unwrap();
+    let r = repros.iter().find(|r| r.candidate == a).unwrap();
+    assert_eq!(r.outcome, ReproOutcome::AssertionFailure, "an invariant check failed; no new kind of outcome");
+    assert!(r.reproduced() && !r.flaky, "{}", r.notes);
+    let sig = r.signature.as_ref().unwrap();
+    assert_eq!(sig.frames, vec!["pkt_parse src/pkt.c:9".to_string()]);
+    assert!(sig.headline.contains("pkt_parse() at src/pkt.c:9 changed 1 byte(s) past the end of `p->buf` (64 bytes): member `len` of struct pkt"), "{}", sig.headline);
+    let o = r.observation.as_ref().expect("the reproduction rests on the observation");
+    assert_eq!(o.status, ObservationStatus::Held);
+    assert_eq!(o.control_run, SHORT);
+    assert!(matches!(&o.prediction, StatePrediction::WriteOutsideObject { at, object: WatchedObject::Field { expr }, .. } if at == "pkt_parse" && expr == "p->buf"));
+    assert!(r.build_and_run.contains(&format!("Control: {SHORT}")) && r.build_and_run.contains("Observed state: while pkt_parse() runs, a write lands past the end of `p->buf`"), "{}", r.build_and_run);
+
+    // The plain run first, then both runs under the debugger; the
+    // confirmation observes again. The script is fixed text and the
+    // prediction reaches it as data.
+    let cmds = sb.commands();
+    let gdb: Vec<&String> = cmds.iter().filter(|c| c.contains("observer.py --args ./")).collect();
+    assert_eq!(gdb.len(), 4, "trigger and control, twice");
+    assert!(gdb[0].contains(&format!("--args {LONG} >")) && gdb[1].contains(&format!("--args {SHORT} >")), "{} / {}", gdb[0], gdb[1]);
+    let spec = cmds.iter().find(|c| c.contains("cat > '.ngnomes-repro/.observe/spec.json'")).unwrap();
+    assert!(spec.contains(r#""at":"pkt_parse""#) && spec.contains(r#""expr":"p->buf""#) && spec.contains(r#""parent":"p""#), "{spec}");
+    assert!(cmds.iter().any(|c| c.contains("cat > '.ngnomes-repro/.observe/observer.py'") && c.contains("hardware write\n# watchpoint")));
+    let kinds: std::collections::BTreeSet<String> = store.artifacts(c.scan).unwrap().into_iter().map(|a| a.kind).collect();
+    assert!(kinds.contains("observation"), "{kinds:?}");
+    // The agent was told of the tool, and the header says what was watched.
+    assert!(llm.inner.requests.lock().unwrap().iter().any(|r| r.messages.iter().any(|m| m.content.contains("use observe_reproducer instead of run_reproducer"))));
+    let arts = store.artifacts(c.scan).unwrap();
+    let src = arts.iter().find(|a| a.kind == "reproducer-source").unwrap();
+    let text = String::from_utf8(store.artifact_bytes(c.scan, &src.id).unwrap().unwrap()).unwrap();
+    assert!(text.contains(" * Observed state: while pkt_parse() runs") && text.contains(" * Observed: write outside an object: pkt_parse() at src/pkt.c:9"), "{text}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The prediction decides nothing: a member the function assigns
+/// itself, a function off the candidate's path and a shell command are
+/// each refused or dismissed by code.
+#[tokio::test]
+async fn a_prediction_the_facts_do_not_bear_out_reproduces_nothing() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = Arc::new(ObservingMock { inner: RoutingMock::new(), field: "p->nosuch.x[1]" });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.reproduction.max_iterations = 1;
+    cfg.reproduction.step_schedule = vec![4];
+    let sb = silent();
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    let (a, _b) = seed(&root, &store, c.scan, &cfg);
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("reproduced 0 of 1 cluster(s)"), "{}", report.summary);
+    let r = store.reproducers(c.scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(!r.reproduced() && r.observation.is_none());
+    let said: Vec<String> = llm.inner.requests.lock().unwrap().iter().flat_map(|r| r.messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.clone()).collect::<Vec<_>>()).collect();
+    assert!(said.iter().any(|m| m.contains("it must end in the member itself")), "{said:?}");
+    assert!(!sb.commands().iter().any(|c| c.contains(" --args ")), "a refused prediction runs nothing");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// Live: the fixture's own defect in a real container, under a real
+/// sanitizer and a real debugger. `pkt_parse` copies 65 bytes into the
+/// 64-byte member `buf`; the last byte lands in `len`, inside the
+/// allocation, and AddressSanitizer says nothing. Runs only when a Docker
+/// daemon is reachable and `NGNOMES_LIVE_IMAGE` names an image with a C
+/// compiler and gdb (any sanitizer variant image the harness has built).
+#[tokio::test]
+async fn live_an_overrun_inside_the_object_is_seen_under_the_debugger() {
+    use ngnomes_core::domain::{ObservationStatus, StatePrediction, WatchSide, WatchedObject};
+    use ngnomes_repro::observe::Plan;
+    use ngnomes_repro::sanitize::{BuildDirs, Variant};
+    use ngnomes_repro::tools::{execute_run, write_command, Evidence, RunSettings};
+    use ngnomes_sandbox::{DockerProvider, ExecOptions, SandboxProvider, SandboxSpec};
+    let Ok(image) = std::env::var("NGNOMES_LIVE_IMAGE") else {
+        eprintln!("skipping live observer test: NGNOMES_LIVE_IMAGE is not set");
+        return;
+    };
+    if DockerProvider::check_available().await.is_err() {
+        eprintln!("skipping live observer test: daemon not reachable");
+        return;
+    }
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let c = ctx(&root, store.clone(), RoutingMock::new(), cfg.clone(), Arc::new(ScriptedSandbox::new()));
+    let (a, _b) = seed(&root, &store, c.scan, &cfg);
+    let cand = store.candidates(c.scan).unwrap().into_iter().find(|x| x.id == a).unwrap();
+    let graph = ngnomes_discovery::graph::Graph::load(&c).unwrap();
+    let sources = ngnomes_context::sources::SourceCache::new(root.clone());
+    let target = ngnomes_repro::agent::target_for(&graph, &sources, &cand, Variant::AddressUndefined);
+
+    let provider = DockerProvider::new(cfg.sandbox.clone());
+    let sb = provider.create(&SandboxSpec::new(root.clone(), Some(image), false, "observe-live")).await.unwrap();
+    assert!(ngnomes_repro::observe::available(sb.as_ref()).await, "the image needs gdb with Python scripting");
+    let driver = "#include <stdlib.h>\n#include \"pkt.h\"\nint main(int c, char **v) {\n    unsigned char d[80];\n    for (int i = 0; i < 80; i++) d[i] = 0x41;\n    pkt_t *p = pkt_new();\n    int r = pkt_parse(p, d, (unsigned)atoi(v[1]));\n    free(p);\n    return r;\n}\n";
+    assert!(sb.exec(&write_command(".ngnomes-repro/repro.c", driver), &ExecOptions::timeout(30)).await.unwrap().success());
+    let flags = Variant::AddressUndefined.flags(false);
+    let mut env = Variant::AddressUndefined.runtime_env();
+    env.insert("NGNOMES_CFLAGS".into(), flags.clone());
+    env.insert("NGNOMES_LDFLAGS".into(), flags);
+    let settings = RunSettings { compile_timeout_secs: 120, run_timeout_secs: 30, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env, dirs: BuildDirs::default() };
+    let evidence = Evidence { store: store.clone(), scan: c.scan, created_by: "live".into() };
+    let plan = Plan { prediction: StatePrediction::WriteOutsideObject { at: "pkt_parse".into(), object: WatchedObject::Field { expr: "p->buf".into() }, side: WatchSide::After }, control_run: SHORT.into() };
+    assert!(ngnomes_repro::observe::validate(&plan.prediction, &target, &graph).is_ok());
+
+    // The sanitizer alone: silent.
+    let (plain, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, BUILD, LONG, Some(1), None, None).await.unwrap();
+    assert!(!plain.matched_expected && plain.outcome == ReproOutcome::NotReproduced, "{text}");
+    // Observed: the copy on line 9 changes `len`; the assignment after it is its own.
+    let (record, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, "", LONG, Some(1), Some(&plan), None).await.unwrap();
+    assert!(record.matched_expected, "{text}");
+    let sig = record.signature.as_ref().unwrap();
+    assert_eq!(sig.frames.first().map(String::as_str), Some("pkt_parse src/pkt.c:9"), "{text}");
+    assert!(sig.headline.contains("past the end of `p->buf` (64 bytes): member `len` of struct pkt"), "{}", sig.headline);
+    assert_eq!(record.observation.as_ref().unwrap().status, ObservationStatus::Held);
+    // The input that fits, as the trigger: the watch is reached and nothing is outside the object.
+    let fits = Plan { control_run: LONG.into(), ..plan.clone() };
+    let (record, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, "", SHORT, Some(1), Some(&fits), None).await.unwrap();
+    assert!(!record.matched_expected, "{text}");
+    assert_eq!(record.observation.as_ref().unwrap().status, ObservationStatus::NotHeld, "{text}");
+    // The debugger names the line after a store, which is why a store is
+    // attributed by its function and only a call site by its line.
+    assert!(text.contains("pkt_parse() at src/pkt.c:1") && text.contains("writing `len`, which the facts say that code writes or was handed"), "{text}");
+    sb.destroy().await.unwrap();
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A small client library for the live tests of the loopback peer: it
+/// sends a bearer token with every request and follows a redirect to
+/// whatever host the reply names, token included; and it logs a label
+/// the application set by passing it as a format.
+const NET_C: &str = r#"#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include "net.h"
+void client_init(struct client *c, const char *hostport, const char *token) {
+    memset(c, 0, sizeof *c);
+    sscanf(hostport, "%63[^:]:%d", c->host, &c->port);
+    snprintf(c->token, sizeof c->token, "%s", token);
+}
+void client_set_label(struct client *c, const char *label) {
+    snprintf(c->label, sizeof c->label, "%s", label);
+}
+void client_log(struct client *c) {
+    fprintf(stderr, "client: ");
+    fprintf(stderr, c->label);
+    fprintf(stderr, "\n");
+}
+static int request(struct client *c, const char *host, int port, const char *path, char *reply, size_t cap) {
+    struct sockaddr_in a;
+    char req[512];
+    size_t got = 0;
+    ssize_t r;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons((unsigned short)port);
+    if (fd < 0 || inet_pton(AF_INET, host, &a.sin_addr) != 1 || connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: %s:%d\r\nAuthorization: Bearer %s\r\n\r\n", path, host, port, c->token);
+    send(fd, req, strlen(req), 0);
+    while (got + 1 < cap && (r = recv(fd, reply + got, cap - 1 - got, 0)) > 0) got += (size_t)r;
+    reply[got] = 0;
+    close(fd);
+    return 0;
+}
+int client_fetch(struct client *c, const char *path) {
+    char reply[2048], host[64], next[256];
+    const char *loc;
+    int port;
+    if (request(c, c->host, c->port, path, reply, sizeof reply) != 0) return 1;
+    loc = strstr(reply, "Location: http://");
+    if (loc && sscanf(loc, "Location: http://%63[^:]:%d%255s", host, &port, next) == 3)
+        return request(c, host, port, next, reply, sizeof reply) != 0;
+    return 0;
+}
+"#;
+const NET_H: &str = "struct client { char host[64]; int port; char token[128]; char label[64]; };\nvoid client_init(struct client *c, const char *hostport, const char *token);\nvoid client_set_label(struct client *c, const char *label);\nvoid client_log(struct client *c);\nint client_fetch(struct client *c, const char *path);\n";
+
+/// Live: the loopback peer and the two states decided without a signal.
+/// Runs only when a Docker daemon is reachable and `NGNOMES_LIVE_IMAGE`
+/// names an image with a C compiler, gcov and gdb.
+#[tokio::test]
+async fn live_a_credential_sent_to_an_unnamed_host_and_data_used_as_a_format_are_observed() {
+    use ngnomes_core::domain::{ObservationStatus, PeerListener, PeerReply, PeerScript, StatePrediction};
+    use ngnomes_repro::observe::Plan;
+    use ngnomes_repro::sanitize::{BuildDirs, Variant};
+    use ngnomes_repro::tools::{execute_run, write_command, Evidence, RunSettings};
+    use ngnomes_sandbox::{DockerProvider, ExecOptions, SandboxProvider, SandboxSpec};
+    let Ok(image) = std::env::var("NGNOMES_LIVE_IMAGE") else {
+        eprintln!("skipping live peer test: NGNOMES_LIVE_IMAGE is not set");
+        return;
+    };
+    if DockerProvider::check_available().await.is_err() {
+        eprintln!("skipping live peer test: daemon not reachable");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("ngnomes-net-{}", Uuid::new_v4()));
+    for (p, body) in [("include/net.h", NET_H), ("src/net.c", NET_C), ("Makefile", "all:\n\tcc -Iinclude -c src/net.c\n")] {
+        let full = root.join(p);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, body).unwrap();
+    }
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let c = ctx(&root, store.clone(), RoutingMock::new(), cfg.clone(), Arc::new(ScriptedSandbox::new()));
+    let inv = inventory::resolve(&scope(&root)).unwrap();
+    store.put_inventory(c.scan, inv.clone()).unwrap();
+    let facts = extract(&root, &inv, &FactsOptions::default()).unwrap();
+    for f in &facts.functions {
+        store.put_function(c.scan, f.clone()).unwrap();
+    }
+    for e in &facts.call_edges {
+        store.put_call_edge(c.scan, e.clone()).unwrap();
+    }
+    let fetch = candidate("client_fetch", "the token follows a redirect to another host", CweFamily::Logic, ExpectedSignal::Assertion, &["client_fetch"], 90, &store, c.scan);
+    let log = candidate("client_log", "the label is used as a format", CweFamily::Input, ExpectedSignal::Unknown, &["client_log"], 80, &store, c.scan);
+    let graph = ngnomes_discovery::graph::Graph::load(&c).unwrap();
+    let sources = ngnomes_context::sources::SourceCache::new(root.clone());
+
+    let provider = DockerProvider::new(cfg.sandbox.clone());
+    let sb = provider.create(&SandboxSpec::new(root.clone(), Some(image), false, "peer-live")).await.unwrap();
+    let flags = Variant::AddressUndefined.flags(true);
+    let mut env = Variant::AddressUndefined.runtime_env();
+    env.insert("NGNOMES_CFLAGS".into(), flags.clone());
+    env.insert("NGNOMES_LDFLAGS".into(), flags);
+    let settings = RunSettings { compile_timeout_secs: 120, run_timeout_secs: 30, repeat_runs: 1, tsan_repeat_runs: 1, coverage: true, env, dirs: BuildDirs::default() };
+    let evidence = Evidence { store: store.clone(), scan: c.scan, created_by: "live".into() };
+    let build = "cc $NGNOMES_CFLAGS -Iinclude .ngnomes-repro/repro.c src/net.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let run = ".ngnomes-repro/repro";
+
+    // ---- a credential at a host the application never named
+    let target = ngnomes_repro::agent::target_for(&graph, &sources, &fetch, Variant::AddressUndefined);
+    let driver = "#include <stdlib.h>\n#include \"net.h\"\nint main(void) {\n    struct client c;\n    client_init(&c, getenv(\"NGNOMES_PEER\"), getenv(\"NGNOMES_CANARY\"));\n    return client_fetch(&c, \"/start\");\n}\n";
+    assert!(sb.exec(&write_command(".ngnomes-repro/repro.c", driver), &ExecOptions::timeout(30)).await.unwrap().success());
+    let reply = |send: &str| PeerReply { send: send.into(), close: true };
+    let redirect = PeerScript { named: PeerListener { greeting: String::new(), replies: vec![reply("HTTP/1.1 302 Found\r\nLocation: http://{{other}}/next\r\nContent-Length: 0\r\n\r\n")] }, other: Some(PeerListener { greeting: String::new(), replies: vec![reply("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")] }) };
+    let plan = Plan { prediction: StatePrediction::CredentialAtUnnamedPeer, control_run: String::new() };
+    assert!(ngnomes_repro::observe::validate(&plan.prediction, &target, &graph).is_ok());
+    let (record, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, build, run, Some(1), Some(&plan), Some(&redirect)).await.unwrap();
+    assert!(record.matched_expected, "{text}");
+    let sig = record.signature.as_ref().unwrap();
+    assert_eq!((sig.tool.as_str(), sig.kind.as_str()), ("peer", "credential-at-unnamed-peer"), "{text}");
+    assert!(sig.headline.contains("`Authorization: Bearer ngn"), "{}", sig.headline);
+    assert!(text.contains("the second peer: 1 connection(s)") && text.contains("GET /next HTTP/1.1"), "{text}");
+    // The same client told to stay: the reply names no other host.
+    let stays = PeerScript { named: PeerListener { greeting: String::new(), replies: vec![reply("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")] }, other: Some(PeerListener::default()) };
+    let (record, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, "", run, Some(1), Some(&plan), Some(&stays)).await.unwrap();
+    assert!(!record.matched_expected && record.observation.as_ref().unwrap().status == ObservationStatus::NotHeld, "{text}");
+    assert!(text.contains("never connected to the second peer"), "{text}");
+
+    // ---- data used as a format
+    let target = ngnomes_repro::agent::target_for(&graph, &sources, &log, Variant::AddressUndefined);
+    let driver = "#include <stdlib.h>\n#include \"net.h\"\nint main(void) {\n    struct client c;\n    client_init(&c, \"127.0.0.1:1\", \"t\");\n    client_set_label(&c, getenv(\"NGNOMES_CANARY\"));\n    client_log(&c);\n    return 0;\n}\n";
+    assert!(sb.exec(&write_command(".ngnomes-repro/repro.c", driver), &ExecOptions::timeout(30)).await.unwrap().success());
+    let plan = Plan { prediction: StatePrediction::InputAsFormat, control_run: String::new() };
+    assert!(ngnomes_repro::observe::validate(&plan.prediction, &target, &graph).is_ok());
+    let (plain, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, build, run, Some(1), None, None).await.unwrap();
+    assert!(!plain.matched_expected && plain.outcome == ReproOutcome::NotReproduced, "the sanitizers say nothing: {text}");
+    let (record, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, "", run, Some(1), Some(&plan), None).await.unwrap();
+    assert!(record.matched_expected, "{text}");
+    let sig = record.signature.as_ref().unwrap();
+    assert_eq!((sig.tool.as_str(), sig.kind.as_str()), ("breakpoint", "input-as-format"), "{text}");
+    assert!(sig.frames[0].starts_with("client_log src/net.c:"), "{:?}", sig.frames);
+    sb.destroy().await.unwrap();
+    fs::remove_dir_all(&root).ok();
+}

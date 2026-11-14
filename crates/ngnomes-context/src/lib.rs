@@ -134,6 +134,7 @@ impl Layer for ContextLayer {
         let in_scope: std::collections::BTreeSet<std::path::PathBuf> =
             inventory.sources.iter().filter(|p| !ctx.config.context.skips(p)).cloned().collect();
         let mut unit_ids = Vec::new();
+        let mut annotated = std::collections::BTreeSet::new();
         if model_off.is_none() {
             let u = units::run(ctx, &facts, &subsystems, &sources, &in_scope).await?;
             tasks += u.calls;
@@ -141,11 +142,12 @@ impl Layer for ContextLayer {
             if let Some(reason) = u.model_off {
                 model_off = Some(reason);
             }
+            annotated = u.functions.iter().copied().collect();
             unit_ids = u.units;
         }
 
         // ---- 5. object narratives (objects are stored here, with or without)
-        let o = objects::run(ctx, &facts, &sources, model_off.is_none()).await?;
+        let o = objects::run(ctx, &facts, &sources, model_off.is_none(), &annotated).await?;
         tasks += o.calls;
         summary.push_str(&format!("; objects: {} stored, {} narrated", o.stored, o.narrated));
         if let Some(reason) = o.model_off {

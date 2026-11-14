@@ -34,6 +34,10 @@ pub struct PointJson {
     /// Rule check only: the id of the rule this point departs from.
     #[serde(deserialize_with = "ngnomes_context::sources::flex_string")]
     pub rule: String,
+    /// Rule check only: the sentence of a shown passage the point departs
+    /// from, verbatim, when no listed rule states it.
+    #[serde(deserialize_with = "ngnomes_context::sources::flex_string")]
+    pub passage_quote: String,
 }
 
 #[derive(Debug, Default, Deserialize)]

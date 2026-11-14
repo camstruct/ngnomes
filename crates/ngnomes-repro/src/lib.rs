@@ -21,7 +21,9 @@ pub mod agent;
 pub mod cluster;
 pub mod coverage;
 pub mod ledger;
+pub mod observe;
 pub mod outcome;
+pub mod peer;
 pub mod portable;
 pub mod prompts;
 pub mod sanitize;
@@ -206,16 +208,28 @@ impl Layer for ReproductionLayer {
         }
         summary.push_str(&format!("; variants: {}", variant_notes.join(" | ")));
 
+        // ---- a debugger in the address image, for states no sanitizer reports
+        let mut observe_ready = false;
+        if cfg.observe && todo.iter().any(|cl| observe::needs_debugger(by_id[&cl.representative].family)) {
+            if let Some((img, _)) = images.get(&Variant::AddressUndefined) {
+                match observe::ensure_debugger(ctx, &profile, img).await {
+                    Ok(true) => observe_ready = true,
+                    Ok(false) => ctx.note("no debugger with Python scripting in the address+undefined image and none could be installed: writes that stay inside an object or a pool block, and input used as a format, will not be observed"),
+                    Err(e) => ctx.note(format!("the debugger check failed ({e}): states will not be observed")),
+                }
+            }
+        }
+
         // ---- reproduce, one container per cluster, bounded parallelism
         let pool = ctx.pool("clusters");
-        let jobs: Vec<(ngnomes_core::domain::DefectCluster, VulnerabilityCandidate, String, Variant, bool, sanitize::BuildDirs)> = todo
+        let jobs: Vec<(ngnomes_core::domain::DefectCluster, VulnerabilityCandidate, String, Variant, bool, sanitize::BuildDirs, bool)> = todo
             .iter()
             .filter_map(|cl| {
                 let rep = by_id[&cl.representative];
                 let v = Variant::for_family(rep.family);
                 images.get(&v).map(|(img, cov)| {
                     let dirs = sanitize::BuildDirs::of(&profile, &sanitize::plan(&profile, v, *cov));
-                    ((*cl).clone(), rep.clone(), img.clone(), v, *cov, dirs)
+                    ((*cl).clone(), rep.clone(), img.clone(), v, *cov, dirs, observe_ready)
                 })
             })
             .collect();
@@ -223,13 +237,13 @@ impl Layer for ReproductionLayer {
         let n_jobs = jobs.len();
         let (ctx2, graph2, sources2, inv2) = (ctx.clone(), Arc::clone(&graph), Arc::clone(&sources), Arc::clone(&inventory));
         let results = pool
-            .run_all(jobs, move |(cl, rep, img, v, cov, dirs)| {
+            .run_all(jobs, move |(cl, rep, img, v, cov, dirs, observe)| {
                 let (ctx, graph, sources, inv) = (ctx2.clone(), Arc::clone(&graph2), Arc::clone(&sources2), Arc::clone(&inv2));
                 async move {
                     if ctx.past(0.95) {
                         return Ok(None);
                     }
-                    let res = agent::reproduce(&ctx, &graph, &sources, &inv, &cl, &rep, &img, v, cov, &dirs).await?;
+                    let res = agent::reproduce(&ctx, &graph, &sources, &inv, &cl, &rep, &img, v, cov, &dirs, observe).await?;
                     // Stored as soon as the cluster is decided, so a cancelled
                     // layer keeps every finished cluster and `watch` sees it.
                     let repro = &res.reproducer;

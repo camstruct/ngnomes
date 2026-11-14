@@ -90,7 +90,22 @@ pub fn report_markdown(f: &Facts) -> String {
                 if !g.frames.is_empty() {
                     s.push_str(&format!(" — frames: {}", g.frames.iter().take(4).map(|x| format!("`{x}`")).collect::<Vec<_>>().join(" ← ")));
                 }
-                s.push_str(". Sanitizer report in `evidence/`.\n\n");
+                match g.tool.as_str() {
+                    ngnomes_repro::observe::TOOL => s.push_str(". No sanitizer reports this write: it stays inside memory the process owns, where AddressSanitizer keeps no guard. It was observed with a hardware write watchpoint under gdb, on the bytes next to the object, and the control run (the same program on an input that fits) reaches the same watch without it. The record is in `evidence/observation.txt`.\n\n"),
+                    ngnomes_repro::observe::BREAKPOINT => s.push_str(". Nothing is corrupted until such a format holds a conversion, so no sanitizer reports it. It was observed under gdb with breakpoints on the C library's formatted-output functions: the format handed to one of them carries a canary that the reproducer supplied as data. The record is in `evidence/observation.txt`.\n\n"),
+                    ngnomes_repro::observe::PEER => s.push_str(". No memory is corrupted, so no sanitizer reports it. It was observed by a loopback peer run next to the reproducer: the reproducer is given the address of one listener and sets a canary as the credential for it; a second listener on another loopback host, whose address appears only in the first listener's reply, receives that credential. The record is in `evidence/observation.txt`.\n\n"),
+                    _ => s.push_str(". Sanitizer report in `evidence/`.\n\n"),
+                }
+            }
+            if let Some(by_hand) = ngnomes_repro::observe::by_hand(rep, "reproducer") {
+                let mut needs = Vec::new();
+                if by_hand.files.iter().any(|(n, _)| *n == "peer.c") {
+                    needs.push("`reproducer/peer.c` is the loopback peer: it answers with the bytes in `reproducer/peer-spec.txt`, records what it receives in `peer.log` (hex) and `received-N.bin`, and interprets nothing");
+                }
+                if by_hand.files.iter().any(|(n, _)| *n == "observer.py") {
+                    needs.push("`reproducer/observer.py` runs in gdb (with Python scripting), only sets the watchpoint or breakpoints named in `reproducer/observe-spec.json` and writes what it saw to `trigger.json`");
+                }
+                s.push_str(&format!("To repeat it by hand: {}.\n\n```\n{}\n```\n\n", needs.join("; "), by_hand.commands));
             }
             if rep.reachability.known {
                 s.push_str(&format!("Coverage of the reproduced run: file executed, `{}` executed, landmark lines {:?} of {:?}.\n\n", r.function, rep.reachability.lines_reached, rep.reachability.lines_expected));
@@ -212,6 +227,40 @@ mod tests {
         report.description = "The pin is skipped.".into();
         let md = super::report_markdown(&super::Facts { report: &report, candidate: &c, reproducer: None, patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[] });
         assert!(md.contains("The pin is skipped.\n\nThe rule this behaviour breaks, as the project states it:\n\n> libcurl aborts the connection if the key does not match.\n>\n> — `docs/opts/PINNEDPUBLICKEY.md`\n\n## Severity"), "{md}");
+    }
+
+    #[test]
+    fn an_observed_state_is_reported_with_the_way_to_watch_it_again() {
+        use ngnomes_core::domain::*;
+        let c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "Copy runs over buf into len".into(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: "src/pkt.c".into(), line_start: 7, line_end: 12 }, function: None, function_name: "pkt_parse".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, created_at: 0 };
+        let observation = Observation { prediction: StatePrediction::WriteOutsideObject { at: "pkt_parse".into(), object: WatchedObject::Field { expr: "p->buf".into() }, side: WatchSide::After }, control_run: "./.ngnomes-repro/repro 3".into(), status: ObservationStatus::Held, detail: String::new() };
+        let mut rep = Reproducer::new(c.id);
+        rep.outcome = ReproOutcome::AssertionFailure;
+        rep.expected_matched = true;
+        rep.sanitizer = "address+undefined".into();
+        rep.signature = Some(CrashSignature { tool: "watchpoint".into(), kind: "write-outside-object".into(), frames: vec!["pkt_parse src/pkt.c:9".into()], headline: "write outside an object: pkt_parse() at src/pkt.c:9 changed 1 byte(s) past the end of `p->buf` (64 bytes): member `len` of struct pkt".into() });
+        rep.runs = vec![RunRecord { run_command: "./.ngnomes-repro/repro 65".into(), matched_expected: true, observation: Some(observation.clone()), ..Default::default() }];
+        rep.observation = Some(observation);
+        rep.build_and_run = "Build: cc repro.c\nRun:   ./.ngnomes-repro/repro 65\nControl: ./.ngnomes-repro/repro 3".into();
+        let report = DisclosureReport::new(c.id, true);
+        let md = super::report_markdown(&super::Facts { report: &report, candidate: &c, reproducer: Some(&rep), patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[] });
+        assert!(md.contains("reproduced (watchpoint write-outside-object)"), "{md}");
+        assert!(md.contains("No sanitizer reports this write") && md.contains("`evidence/observation.txt`") && !md.contains("Sanitizer report in `evidence/`"), "{md}");
+        assert!(md.contains("NGNOMES_OBS_SPEC=reproducer/observe-spec.json NGNOMES_OBS_OUT=trigger.json ASAN_OPTIONS=detect_leaks=0 gdb -q -nx -batch -x reproducer/observer.py --args ./.ngnomes-repro/repro 65\n"), "{md}");
+        assert!(md.contains("NGNOMES_OBS_OUT=control.json ASAN_OPTIONS=detect_leaks=0 gdb -q -nx -batch -x reproducer/observer.py --args ./.ngnomes-repro/repro 3\n"), "{md}");
+        assert!(!md.contains("peer.c"), "{md}");
+
+        // A credential seen at the second listener of the loopback peer:
+        // the advisory ships the peer and says how to start it.
+        let script = PeerScript { named: PeerListener { greeting: String::new(), replies: vec![PeerReply { send: "HTTP/1.1 302 Found\r\nLocation: http://{{other}}/next\r\n\r\n".into(), close: true }] }, other: Some(PeerListener::default()) };
+        rep.signature = Some(CrashSignature { tool: "peer".into(), kind: "credential-at-unnamed-peer".into(), frames: vec![], headline: "a credential set for one peer was sent to another the application never named: `Authorization: Bearer ngn…`".into() });
+        rep.observation = Some(Observation { prediction: StatePrediction::CredentialAtUnnamedPeer, control_run: String::new(), status: ObservationStatus::Held, detail: String::new() });
+        rep.runs[0].run_command = "./.ngnomes-repro/repro".into();
+        rep.peer = Some(script);
+        let md = super::report_markdown(&super::Facts { report: &report, candidate: &c, reproducer: Some(&rep), patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[] });
+        assert!(md.contains("observed by a loopback peer run next to the reproducer") && md.contains("`reproducer/peer.c` is the loopback peer"), "{md}");
+        assert!(md.contains("export NGNOMES_PEER=127.0.0.1:18080 NGNOMES_PEER_HOST=127.0.0.1 NGNOMES_PEER_PORT=18080 ") && md.contains("cc -O1 -o peer reproducer/peer.c\n./peer reproducer/peer-spec.txt peer.log received 60 &\n./.ngnomes-repro/repro\n"), "{md}");
+        assert!(!md.contains("observer.py"), "nothing is watched under the debugger: {md}");
     }
 
     #[test]

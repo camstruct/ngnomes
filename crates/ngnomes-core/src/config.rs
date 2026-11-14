@@ -455,6 +455,10 @@ pub struct ContextConfig {
     /// project (and in the libraries it calls) instead of relying on a
     /// fixed list of names.
     pub roles: bool,
+    /// Annotate, and so hunt, only the functions with these names (within
+    /// the scan's scope). The facts still cover the whole tree. For
+    /// looking at a few functions cheaply; empty = no restriction.
+    pub only_functions: Vec<String>,
 }
 
 impl Default for ContextConfig {
@@ -472,6 +476,7 @@ impl Default for ContextConfig {
             clang: true,
             clang_timeout_secs: 600,
             roles: true,
+            only_functions: Vec::new(),
         }
     }
 }
@@ -583,6 +588,10 @@ pub struct ReproductionConfig {
     pub tsan_repeat_runs: u32,
     /// Build with `--coverage` and collect gcov reachability after runs.
     pub coverage: bool,
+    /// Watch for predicted states under a debugger where no sanitizer
+    /// reports the defect (a write past a struct member or a pool
+    /// block). Needs gdb in the variant image; it is installed by code.
+    pub observe: bool,
     /// Timeout for the sanitizer variant build.
     pub sanitizer_build_timeout_secs: u64,
     /// Steps the variant-repair agent may spend when the sanitizer build fails.
@@ -609,6 +618,7 @@ impl Default for ReproductionConfig {
             repeat_runs: 3,
             tsan_repeat_runs: 20,
             coverage: true,
+            observe: true,
             sanitizer_build_timeout_secs: 20 * 60,
             sanitizer_max_agent_steps: 30,
             memory: "1g".into(),

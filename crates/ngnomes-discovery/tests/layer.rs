@@ -65,7 +65,7 @@ fn seed(root: &Path, store: &MemoryStore, scan: Uuid) {
                     ownership: vec![],
                     side_effects: vec![],
                     error_paths: vec![],
-                    assumes_of_callees: vec![],
+                    assumes_of_callees: if f.name == "main" { vec![ngnomes_core::domain::CalleeAssumption { callee: "pkt_parse(p, d, n)".into(), assumption: "rejects a length the buffer cannot hold".into() }] } else { vec![] },
                     risk_notes: vec![],
                     context_functions: vec![],
                     model: "m".into(),
@@ -461,6 +461,10 @@ async fn hunters_are_told_the_memory_roles_and_hunt_variants_of_past_fixes() {
     assert!(main_prompt.contains("memory roles of the functions called here:\n  pkt_new: returns an object the caller owns; can return NULL\n"), "{main_prompt}");
     let new_prompt = user_of("vulnerability hunter screening", "pkt_new");
     assert!(new_prompt.contains("  malloc: returns an object the caller owns; can return NULL (by its name)"), "{new_prompt}");
+    // The callee is told what its caller counts on.
+    let parse_prompt = user_of("vulnerability hunter screening", "pkt_parse");
+    assert!(parse_prompt.contains("what callers assume this function guarantees") && parse_prompt.contains("  main: rejects a length the buffer cannot hold\n"), "{parse_prompt}");
+    assert!(!main_prompt.contains("what callers assume"), "nobody assumes anything of main");
     // The variant hunter saw the pattern and the function.
     let variant_prompt = user_of("variant analysis", "pkt_parse");
     assert!(variant_prompt.contains("--- pattern abc1230000 (spatial)") && variant_prompt.contains("what was wrong: inclusive bound"), "{variant_prompt}");
@@ -624,8 +628,8 @@ async fn a_scan_whose_discovery_ran_to_the_end_is_not_hunted_again() {
 fn session_fixture() -> PathBuf {
     let root = std::env::temp_dir().join(format!("ngnomes-sess-{}", Uuid::new_v4()));
     let files: &[(&str, &str)] = &[
-        ("include/sess.h", "struct sess { int opts; int strict; int age; };\nint sess_match(const struct sess *a, const struct sess *b);\nvoid sess_set_opts(struct sess *s, int o);\nvoid sess_default(struct sess *s);\nint ticket_resume(struct sess *s, int now);\n"),
-        ("src/sess.c", "#include \"sess.h\"\nint sess_match(const struct sess *a, const struct sess *b) { return a->opts == b->opts; }\nvoid sess_set_opts(struct sess *s, int o) { s->opts = o; s->strict = o & 1; }\nvoid sess_default(struct sess *s) { s->strict = 1; }\nint ticket_resume(struct sess *s, int now) { if (s->age > 0) return 1; return now; }\n"),
+        ("include/sess.h", "struct sess { int opts; int strict_mode; int age; int state; };\nint sess_match(const struct sess *a, const struct sess *b);\nvoid sess_set_opts(struct sess *s, int o);\nvoid sess_default(struct sess *s);\nint ticket_resume(struct sess *s, int now);\n"),
+        ("src/sess.c", "#include \"sess.h\"\nint sess_match(const struct sess *a, const struct sess *b) { return a->opts == b->opts; }\nvoid sess_set_opts(struct sess *s, int o) { s->opts = o; s->strict_mode = o & 1; }\nvoid sess_default(struct sess *s) { s->strict_mode = 1; s->state = 0; }\nint ticket_resume(struct sess *s, int now) { int lifetime = 10; if (s->age > 0) return 1; return now + lifetime; }\n"),
         ("src/main.c", "#include \"sess.h\"\nint main(void) { struct sess a = {0}, b = {0}; sess_set_opts(&a, 2); sess_default(&b); return sess_match(&a, &b) + ticket_resume(&a, 3); }\n"),
         ("docs/sessions.md", "# Sessions\n\nA ticket MUST NOT be used to resume a session after it has expired; the resume call must reject it.\n\nThe protocol is specified in https://specs.example.org/rfc9999 .\n"),
         ("docs/history.md", "# History\n\nThe library was first released long ago.\n"),
@@ -661,16 +665,16 @@ impl LlmProvider for DerivedFieldMock {
         let mut resp = if system.contains("VERIFIER") {
             let owed = req.messages.last().map(|m| m.role == Role::Tool && m.content.contains("not yet accounted for")).unwrap_or(false);
             let mut verdict = json!({"verdict": "rejected", "evidence": ["return a->opts == b->opts;"], "confidence": 0.9, "attacker_reachable": false, "api_misuse_only": false,
-                "reasoning": "strict is always derived from opts in sess_set_opts, and opts is compared, so two matching sessions agree on strict"});
+                "reasoning": "strict_mode is always derived from opts in sess_set_opts, and opts is compared, so two matching sessions agree on strict_mode"});
             if owed && self.complies {
-                verdict["writers_checked"] = json!([{"function": "sess_set_opts", "quote": "s->strict = o & 1;"}, {"function": "sess_default", "quote": "s->strict = 1;"}]);
+                verdict["writers_checked"] = json!([{"function": "sess_set_opts", "quote": "s->strict_mode = o & 1;"}, {"function": "sess_default", "quote": "s->strict_mode = 1;"}]);
             } else if owed {
                 verdict["verdict"] = json!("plausible");
-                verdict["reasoning"] = json!("sess_default sets strict without touching opts, so equal opts do not make strict equal");
+                verdict["reasoning"] = json!("sess_default sets the flag without touching opts, so equal opts do not make it equal");
             }
             ChatResponse::calls(vec![ToolCall { id: "c".into(), name: "submit_verdict".into(), arguments: verdict }])
         } else if system.contains("vulnerability hunter screening") && user.contains("Function: sess_match") {
-            ChatResponse::text(json!({"families": [], "points": [{"title": "match ignores the strict flag", "family": "pointer", "landmarks": "the comparison", "description": "strict is not compared", "expected_signal": "crash", "severity": "medium", "score": 0.6}]}).to_string())
+            ChatResponse::text(json!({"families": [], "points": [{"title": "match ignores the strict flag", "family": "pointer", "landmarks": "the comparison", "description": "the flag is not compared", "expected_signal": "crash", "severity": "medium", "score": 0.6}]}).to_string())
         } else {
             ChatResponse::text(json!({"families": [], "points": [], "roles": [], "rules": []}).to_string())
         };
@@ -693,18 +697,21 @@ async fn a_rejection_that_leans_on_a_field_must_account_for_its_writers() {
         cfg.discovery.rules = false;
         let c = ctx(&root, store.clone(), llm.clone(), cfg);
 
-        // By the facts: `strict` is not touched by sess_match and has two writers; `opts` is its own.
+        // By the facts: `strict_mode` is not touched by sess_match and has two writers; `opts` is its own.
         let graph = Graph::load(&c).unwrap();
         let m = graph.find("sess_match").unwrap().id;
-        let outside = outside_fields(&graph, Some(m), "strict is derived from opts, which is compared");
-        assert_eq!(outside.iter().map(|o| (o.type_name.as_str(), o.field.as_str(), o.writers.clone())).collect::<Vec<_>>(), vec![("sess", "strict", vec!["sess_default".to_string(), "sess_set_opts".to_string()])]);
+        let outside = outside_fields(&graph, Some(m), "strict_mode is derived from opts, which is compared");
+        assert_eq!(outside.iter().map(|o| (o.type_name.as_str(), o.field.as_str(), o.writers.clone())).collect::<Vec<_>>(), vec![("sess", "strict_mode", vec!["sess_default".to_string(), "sess_set_opts".to_string()])]);
+        // A field called `state` is not meant by a sentence that uses the word; it is when written as a member.
+        assert!(outside_fields(&graph, Some(m), "the state of the session plays no part in the comparison").is_empty());
+        assert_eq!(outside_fields(&graph, Some(m), "s->state is always zero here").iter().map(|o| o.field.as_str()).collect::<Vec<_>>(), vec!["state"]);
         assert!(outside_fields(&graph, Some(m), "the two opts values are compared directly").is_empty());
 
         DiscoveryLayer::new().run(&c).await.unwrap();
         let cands = store.candidates(c.scan).unwrap();
         let p = cands.iter().find(|p| p.function_name == "sess_match").unwrap();
         let refused: Vec<String> = llm.requests.lock().unwrap().iter().flat_map(|r| r.messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.clone()).collect::<Vec<_>>()).filter(|t| t.contains("not yet accounted for")).collect();
-        assert!(refused.iter().any(|t| t.contains("`sess.strict` is written by sess_default, sess_set_opts")), "{refused:?}");
+        assert!(refused.iter().any(|t| t.contains("`sess.strict_mode` is written by sess_default, sess_set_opts")), "{refused:?}");
         if complies {
             assert_eq!(p.verdict(), Some(Verdict::Rejected), "every writer quoted from its own source: the rejection stands");
         } else {
@@ -746,7 +753,11 @@ impl LlmProvider for RuleMock {
         } else if system.contains("against rules it is held to") {
             // The id of the rule that came from the specification.
             let id = user.split("--- rule ").filter(|part| part.contains("rfc9999")).filter_map(|part| part.split_whitespace().next()).next().unwrap_or("").to_string();
-            ChatResponse::text(json!({"points": [{"rule": id, "title": "a ticket past its lifetime still resumes", "family": "", "landmarks": "the age test", "description": "any positive age is accepted", "expected_signal": "asan", "severity": "medium", "score": 0.7}]}).to_string())
+            ChatResponse::text(json!({"points": [
+                {"rule": id, "title": "a ticket past its lifetime still resumes", "family": "", "landmarks": "the age test", "description": "any positive age is accepted", "expected_signal": "asan", "severity": "medium", "score": 0.7},
+                {"rule": "", "passage_quote": "the session is then not resumed", "title": "refusal never reported to the caller", "family": "", "landmarks": "both return statements", "description": "no return value says the session was refused", "expected_signal": "assertion", "severity": "low", "score": 0.3},
+                {"rule": "", "passage_quote": "a sentence that is in no passage shown at all", "title": "made up", "family": "", "landmarks": "nowhere", "description": "x", "expected_signal": "assertion", "severity": "low", "score": 0.9}
+            ]}).to_string())
         } else {
             ChatResponse::text(json!({"families": [], "points": [], "roles": []}).to_string())
         };
@@ -777,14 +788,26 @@ async fn rules_are_collected_placed_checked_and_confirmed_against_the_ledger() {
 
     // The ledger: one rule from the tree, one from the specification, the invented quote dropped.
     let rules = store.project_rules(c.scan).unwrap();
-    let mut by_source: Vec<(&str, bool)> = rules.iter().map(|r| (r.source.as_str(), r.external)).collect();
+    let mut by_source: Vec<(&str, bool)> = rules.iter().filter(|r| !r.subjects.is_empty()).map(|r| (r.source.as_str(), r.external)).collect();
     by_source.sort();
     assert_eq!(by_source, vec![("docs/sessions.md", false), ("https://specs.example.org/rfc9999", true)]);
+
+    // A point may also stand on a sentence it quotes from a passage it
+    // was shown: the sentence is found there by code and joins the ledger.
+    // A quote that is in no passage leaves its point with nothing to stand on.
+    let quoted: Vec<&ngnomes_core::domain::ProjectRule> = rules.iter().filter(|r| r.quote == "the session is then not resumed").collect();
+    assert_eq!(quoted.len(), 1, "{rules:?}");
+    assert!(quoted[0].external && quoted[0].source == "https://specs.example.org/rfc9999");
+    assert_eq!(rules.len(), 3);
+    let cands_all = store.candidates(c.scan).unwrap();
+    assert!(cands_all.iter().any(|p| p.sources.contains(&format!("rule:{}", quoted[0].id)) && p.title == "refusal never reported to the caller"));
+    assert!(!cands_all.iter().any(|p| p.title == "made up"));
 
     // The check ran on the function the rules are about, and only there.
     let checks: Vec<String> = llm.requests.lock().unwrap().iter().filter(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains("against rules it is held to"))).map(|r| r.messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.clone()).collect::<Vec<_>>().join("\n")).collect();
     assert_eq!(checks.len(), 1);
     assert!(checks[0].contains("Function: ticket_resume") && checks[0].contains("passage: \"A ticket MUST NOT be used to resume a session after it has expired\""), "{}", checks[0]);
+    assert!(checks[0].contains("=== passage of https://specs.example.org/rfc9999 (outside the tree), verbatim ===") && checks[0].contains("5.1 Resumption"), "{}", checks[0]);
 
     // The point carries its rule, is a logic point whatever the model wrote, and is confirmed against the ledger.
     let cands = store.candidates(c.scan).unwrap();

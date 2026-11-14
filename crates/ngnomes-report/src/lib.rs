@@ -111,7 +111,10 @@ fn record_text(c: &VulnerabilityCandidate, r: Option<&Reproducer>, p: Option<&Pa
 fn wrong_signal_words(r: Option<&Reproducer>) -> Vec<&'static str> {
     let kind = r.and_then(|r| r.signature.as_ref()).map(|g| g.kind.clone()).unwrap_or_default();
     let all = [("heap-use-after-free", "use-after-free"), ("heap-buffer-overflow", "buffer overflow"), ("double-free", "double free"), ("signed-integer-overflow", "signed integer overflow"), ("data-race", "data race"), ("leak", "memory leak")];
-    all.iter().filter(|(k, _)| *k != kind.as_str() && !(kind.contains("overflow") && k.contains("overflow") && !k.contains("integer"))).map(|(_, w)| *w).collect()
+    // A write outside an object seen under the debugger is an overflow
+    // too, in memory the sanitizer does not guard.
+    let overflow = kind.contains("overflow") || kind == "write-outside-object";
+    all.iter().filter(|(k, _)| *k != kind.as_str() && !(overflow && k.contains("overflow") && !k.contains("integer"))).map(|(_, w)| *w).collect()
 }
 
 fn write_dir(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
@@ -359,7 +362,27 @@ impl Layer for ReportLayer {
                             copied.push(id.clone());
                         }
                     }
+                    Some("peer-record") => {
+                        if let Some(b) = ctx.store.artifact_bytes(ctx.scan, id)? {
+                            write_dir(&dir.join("evidence"), "peer-record.txt", &portable_text(&b))?;
+                            copied.push(id.clone());
+                        }
+                    }
+                    Some("observation") => {
+                        if let Some(b) = ctx.store.artifact_bytes(ctx.scan, id)? {
+                            write_dir(&dir.join("evidence"), "observation.txt", &portable_text(&b))?;
+                            copied.push(id.clone());
+                        }
+                    }
                     _ => {}
+                }
+            }
+            // A reproduction that rests on the debugger or on the loopback
+            // peer: the fixed script and peer, and the specifications it
+            // ran with, so it can be repeated by hand.
+            if let Some(by_hand) = ngnomes_repro::observe::by_hand(&r, "reproducer") {
+                for (name, bytes) in &by_hand.files {
+                    write_dir(&dir.join("reproducer"), name, bytes)?;
                 }
             }
             if let Some(p) = &p {

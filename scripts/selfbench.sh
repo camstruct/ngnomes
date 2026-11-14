@@ -79,7 +79,9 @@ def hunk_function(header):
     if "(" not in rest:
         return None
     m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", rest.split("(")[0])
-    return m.group(1) if m else None
+    # A word without a lower-case letter before the parenthesis is a
+    # macro that stamps the name out, not the function's name.
+    return m.group(1) if m and re.search(r"[a-z]", m.group(1)) else None
 
 def product(path):
     parts = [p.lower() for p in path.split("/")]
@@ -116,6 +118,9 @@ for sha, kind, subject in order:
             cur["changed"] += 1; cur["lines"].append(code_only(line[1:]))
     total = sum(f["changed"] for f in files.values())
     if total == 0 or total > rules["max_changed_lines"]:
+        continue
+    # A commit that changes only comments fixes no defect.
+    if not any(l.strip() for f in files.values() for l in f["lines"]):
         continue
     candidates = [(f["changed"], path) for path, f in files.items() if product(path) and f["functions"]]
     if not candidates:

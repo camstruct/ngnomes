@@ -28,6 +28,18 @@ pub fn base(sig: Option<&CrashSignature>, outcome: &ReproOutcome) -> Severity {
             _ => Severity::Low,
         },
         "lsan" => Severity::Low,
+        // A write outside an object seen under the debugger: the same
+        // defect as the overflows above, in memory the sanitizer does
+        // not guard.
+        "watchpoint" => match k {
+            "write-outside-object" => Severity::High,
+            _ => Severity::Low,
+        },
+        // Data used as a format, seen at the call: the defect is shown,
+        // not what a conversion in that format would do.
+        "breakpoint" => Severity::Medium,
+        // A credential received by a host the application never named.
+        "peer" => Severity::Medium,
         "assertion" => Severity::Low,
         "timeout" => Severity::Medium,
         "signal" => Severity::Medium,
@@ -141,6 +153,13 @@ mod tests {
         r.flaky = true;
         assert_eq!(compute(&cand(false, true), Some(&r)), Severity::Low);
         r.flaky = false;
+        r.signature = Some(CrashSignature { tool: "watchpoint".into(), kind: "write-outside-object".into(), ..Default::default() });
+        r.outcome = ReproOutcome::AssertionFailure;
+        assert_eq!(base(r.signature.as_ref(), &r.outcome), Severity::High, "an overrun inside an object is an overrun");
+        for (tool, kind) in [("breakpoint", "input-as-format"), ("peer", "credential-at-unnamed-peer")] {
+            r.signature = Some(CrashSignature { tool: tool.into(), kind: kind.into(), ..Default::default() });
+            assert_eq!(base(r.signature.as_ref(), &r.outcome), Severity::Medium, "{kind}");
+        }
         r.signature = Some(CrashSignature { tool: "assertion".into(), kind: "assertion".into(), ..Default::default() });
         r.outcome = ReproOutcome::AssertionFailure;
         assert_eq!(compute(&cand(true, false), Some(&r)), Severity::Medium);

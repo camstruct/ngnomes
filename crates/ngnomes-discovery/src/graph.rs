@@ -35,6 +35,9 @@ pub struct Graph {
     pub roles: HashMap<String, Vec<ApiRole>>,
     /// Who writes and who reads each struct field.
     pub flows: FieldFlows,
+    /// What callers say they assume of a function, by its name:
+    /// `(caller, assumption)`, from Layer 2's annotations of the callers.
+    pub assumed: HashMap<String, Vec<(String, String)>>,
 }
 
 /// One `#define`, with its continuation lines.
@@ -112,7 +115,20 @@ impl Graph {
                 callees.entry(e.from).or_default().push(to);
             }
         }
-        let units = ctx.store.function_units(ctx.scan)?.into_iter().map(|u| (u.function, u)).collect();
+        let units: HashMap<Uuid, FunctionUnit> = ctx.store.function_units(ctx.scan)?.into_iter().map(|u| (u.function, u)).collect();
+        let mut assumed: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for u in units.values() {
+            for a in &u.assumes_of_callees {
+                let callee = a.callee.split('(').next().unwrap_or(&a.callee).trim();
+                if !callee.is_empty() && callee != u.name && !a.assumption.trim().is_empty() {
+                    assumed.entry(callee.to_string()).or_default().push((u.name.clone(), a.assumption.trim().to_string()));
+                }
+            }
+        }
+        for list in assumed.values_mut() {
+            list.sort();
+            list.dedup();
+        }
         let threaded = functions.iter().any(|f| {
             f.touches.iter().any(|t| matches!(t.kind, ngnomes_core::domain::TouchKind::Lock | ngnomes_core::domain::TouchKind::Unlock))
                 || f.calls.iter().any(|c| c.starts_with("pthread_") || c.starts_with("thrd_") || c.starts_with("mtx_") || c.starts_with("atomic_") || c.starts_with("__sync_") || c.starts_with("__atomic_") || c == "CreateThread" || c == "_beginthreadex")
@@ -139,6 +155,7 @@ impl Graph {
             threaded,
             roles,
             flows,
+            assumed,
         })
     }
 

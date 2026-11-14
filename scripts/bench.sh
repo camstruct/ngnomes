@@ -9,19 +9,26 @@
 #
 # Usage:  NGNOMES_PROVIDER=claude-code scripts/bench.sh [--ensemble N] [--cases id,id] [--baseline]
 #                                                       [--max-verified N] [--versions vulnerable,fixed]
-#                                                       [--file cases.json] [workdir]
+#                                                       [--file cases.json] [--functions] [--grade] [workdir]
 #         --baseline switches off the logic specialist, the fix-history
 #         hunt, API roles and field flows, to measure what they add.
 #         --max-verified caps the strong-tier verifications of each scan;
 #         --versions runs one side only. Cases that name the same commit
 #         and file share one scan. --file reads the cases from another
 #         file, such as one written by scripts/selfbench.sh from a
-#         project's own history.
+#         project's own history. --functions hunts only the function(s)
+#         each case names instead of their whole file: it asks "given the
+#         function, is the defect found", costs a fraction, and so lets
+#         a bench have enough cases to mean something. --grade has a
+#         model compare each scan's surviving points with the diff of the
+#         case's fix and say which describe the defect it removes: the
+#         only honest detection figure for a generated case, where "a
+#         point survived in the function" is true of nearly any function.
 # Needs:  git, the provider's key/login. No Docker: the build layer is skipped.
 # Output: <workdir>/results/<run>.jsonl and a summary table.
 set -eu
 
-ENSEMBLE=1; CASES=""; BASELINE=""; MAXV=""; VERSIONS="vulnerable fixed"; CASES_FILE=""; WORK="${XDG_CACHE_HOME:-$HOME/.cache}/ngnomes-bench"
+ENSEMBLE=1; CASES=""; BASELINE=""; MAXV=""; VERSIONS="vulnerable fixed"; CASES_FILE=""; FUNCS=""; GRADE=""; WORK="${XDG_CACHE_HOME:-$HOME/.cache}/ngnomes-bench"
 while [ $# -gt 0 ]; do
   case "$1" in
     --ensemble) ENSEMBLE="$2"; shift 2 ;;
@@ -30,6 +37,8 @@ while [ $# -gt 0 ]; do
     --max-verified) MAXV="$2"; shift 2 ;;
     --versions) VERSIONS="$(echo "$2" | tr ',' ' ')"; shift 2 ;;
     --file) CASES_FILE="$2"; shift 2 ;;
+    --functions) FUNCS=1; shift ;;
+    --grade) GRADE=1; shift ;;
     *) WORK="$1"; shift ;;
   esac
 done
@@ -45,6 +54,11 @@ else
   cargo build -q --release --manifest-path "$ROOT/Cargo.toml" -p ngnomes-cli
   BIN="$ROOT/target/release/ngnomes"
 fi
+GRADER=""
+if [ -n "$GRADE" ]; then
+  cargo build -q --manifest-path "$ROOT/Cargo.toml" -p ngnomes-discovery --example grade
+  GRADER="$ROOT/target/debug/examples/grade"
+fi
 RUN="$(date +%Y%m%d-%H%M%S)-e$ENSEMBLE${BASELINE:+-baseline}"
 OUT="$WORK/results/$RUN.jsonl"
 CFG="$WORK/bench-e$ENSEMBLE${BASELINE:+-baseline}.toml"
@@ -53,13 +67,19 @@ CFG="$WORK/bench-e$ENSEMBLE${BASELINE:+-baseline}.toml"
 # data_dir is a top-level key: it must come before any [table].
 # No corpus examples: points confirmed on one tree (or in one mode) must
 # not be handed to the hunters of the next as few-shot hints.
-printf 'data_dir = "%s/data"\n[llm]\nprovider = "%s"\n[build]\nenabled = false\n[discovery]\nensemble = %s\ncorpus_examples = 0\n' "$WORK" "$PROVIDER" "$ENSEMBLE" > "$CFG"
-if [ -n "$MAXV" ]; then
-  printf 'max_points_verified = %s\n' "$MAXV" >> "$CFG"
-fi
-if [ -n "$BASELINE" ]; then
-  printf 'logic = false\nhistory = false\nfield_flows = false\n[context]\nroles = false\n' >> "$CFG"
-fi
+# $1 = the case's functions, comma-separated, when the run is narrowed to them.
+write_cfg() {
+  {
+    printf 'data_dir = "%s/data"\n[llm]\nprovider = "%s"\n[build]\nenabled = false\n' "$WORK" "$PROVIDER"
+    printf '[discovery]\nensemble = %s\ncorpus_examples = 0\n' "$ENSEMBLE"
+    [ -z "$MAXV" ] || printf 'max_points_verified = %s\n' "$MAXV"
+    [ -z "$BASELINE" ] || printf 'logic = false\nhistory = false\nfield_flows = false\nrules = false\n'
+    printf '[context]\n'
+    [ -z "$BASELINE" ] || printf 'roles = false\n'
+    [ -z "$1" ] || printf 'only_functions = [%s]\n' "$(printf '%s' "$1" | sed 's/[^,][^,]*/"&"/g')"
+  } > "$CFG"
+}
+write_cfg ""
 
 python3 -I - "$CASES_FILE" "$CASES" <<'PY' > "$WORK/cases.tsv"
 import json, sys
@@ -86,19 +106,21 @@ while IFS='|' read -r id project repo fix fix_grep file function family hint vul
     sha=$(git -C "$src" rev-parse "$commit")
     log="$WORK/results/$RUN-$id-$version.log"
     # Two cases in one file at one commit are one scan.
-    scan_dir=$(grep -F "$sha|$file|" "$SCANS" | head -1 | cut -d'|' -f3)
+    scope="$file${FUNCS:+#$function}"
+    scan_dir=$(grep -F "$sha|$scope|" "$SCANS" | head -1 | cut -d'|' -f3)
     if [ -z "$scan_dir" ]; then
     tree="$WORK/trees/$id-$version"
     rm -rf "$tree"; git -C "$src" worktree prune >/dev/null 2>&1 || true
     git -C "$src" worktree add -q --detach "$tree" "$commit"
+    [ -z "$FUNCS" ] || write_cfg "$function"
     "$BIN" "$tree" --operator bench \
       --provider "$PROVIDER" --config "$CFG" --targeted "$file" --hint "$hint" >"$log" 2>&1 || true
     scan_dir=$(ls -t "$WORK"/data/scans/*/run.json 2>/dev/null | head -1 | xargs -r dirname)
-    echo "$sha|$file|$scan_dir" >> "$SCANS"
+    echo "$sha|$scope|$scan_dir" >> "$SCANS"
     fi
-    python3 -I - "$scan_dir" "$id" "$version" "$CASES_FILE" "$ENSEMBLE" "$log" <<'PY' >> "$OUT"
-import json, os, re, sys, glob
-scan_dir, cid, version, cases, ensemble, log = sys.argv[1:7]
+    python3 -I - "$scan_dir" "$id" "$version" "$CASES_FILE" "$ENSEMBLE" "$log" "$GRADER" "$src" "$fix" "$PROVIDER" "$WORK/results/$RUN-$id.diff" <<'PY' >> "$OUT"
+import json, os, re, subprocess, sys, glob
+scan_dir, cid, version, cases, ensemble, log, grader, src, fix, provider, diff_file = sys.argv[1:12]
 scan_dir = scan_dir or None
 case = next(c for c in json.load(open(cases))["cases"] if c["id"] == cid)
 functions = [f.strip() for f in case["function"].split(",")]
@@ -134,6 +156,16 @@ rec = {"case": cid, "version": version, "ensemble": int(ensemble), "detected": b
        "scan": os.path.basename(scan_dir) if scan_dir else None,
        "tokens": run.get("tokens", {}).get("prompt_tokens", 0) + run.get("tokens", {}).get("completion_tokens", 0),
        "status": run.get("status")}
+# Graded against the fix: which surviving points describe the flaw its diff removes.
+if grader and scan_dir:
+    diff = subprocess.run(["git", "-C", src, "show", "--format=%s%n%n%b", "-U8", fix, "--", "*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hpp"], capture_output=True).stdout.decode("utf-8", "replace")
+    open(diff_file, "w").write(diff)
+    out = subprocess.run([grader, os.path.join(scan_dir, "candidates.jsonl"), case["function"], diff_file, provider], capture_output=True, text=True)
+    try:
+        g = json.loads(out.stdout.strip().splitlines()[-1])
+        rec.update({"graded": g.get("graded"), "is_defect_fix": g.get("is_defect_fix"), "found": bool(g.get("matches")), "found_titles": g.get("matches"), "grade_why": g.get("why")})
+    except Exception:
+        rec["grade_error"] = (out.stderr or out.stdout)[-300:]
 print(json.dumps(rec))
 PY
     tail -1 "$OUT" | python3 -I -c 'import json,sys; r=json.loads(sys.stdin.read()); print("%-28s %-9s %-12s %-12s %s" % (r["case"], r["version"], "YES" if r["detected"] else "no", r["verdict"] or "-", (r["title"] or "")[:60]))'
@@ -145,6 +177,13 @@ python3 -I - "$OUT" <<'PY'
 import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1])]
 v = [r for r in rows if r["version"] == "vulnerable"]; f = [r for r in rows if r["version"] == "fixed"]
+if any("found" in r for r in rows):
+    # A case whose commit the grader does not take for a defect fix says nothing either way.
+    fixes = [r for r in rows if "found" in r and r.get("is_defect_fix") is not False]
+    not_fixes = {r["case"] for r in rows if r.get("is_defect_fix") is False}
+    gv = [r for r in fixes if r["version"] == "vulnerable" and r["case"] not in not_fixes]; gf = [r for r in fixes if r["version"] == "fixed" and r["case"] not in not_fixes]
+    print("graded against the fix: the defect found on %d/%d vulnerable tree(s), still reported on %d/%d fixed tree(s); %d case(s) set aside as not a defect fix" % (
+        sum(r["found"] for r in gv), len(gv), sum(r["found"] for r in gf), len(gf), len(not_fixes)))
 if any(r.get("strict_detected") is not None for r in rows):
     sv = [r for r in v if r.get("strict_detected") is not None]; sf = [r for r in f if r.get("strict_detected") is not None]
     print("naming what the fix changed: %d/%d on vulnerable, %d/%d on fixed" % (sum(bool(r["strict_detected"]) for r in sv), len(sv), sum(bool(r["strict_detected"]) for r in sf), len(sf)))
