@@ -39,6 +39,14 @@ __attribute__((constructor)) static void ngnomes_shim_init(void) {\n\
     signal(SIGABRT, ngnomes_on_signal); signal(SIGSEGV, ngnomes_on_signal); signal(SIGFPE, ngnomes_on_signal); signal(SIGBUS, ngnomes_on_signal); signal(SIGILL, ngnomes_on_signal);\n\
 }\n";
 
+/// Linked with the shim. Its reference to `__gcov_dump` is weak, and a
+/// weak reference alone pulls nothing out of the compiler's coverage
+/// archive: without this the shim's handlers find no dump function and a
+/// reproducer that dies on an assertion writes no coverage at all. With
+/// it the dump covers the executable and every instrumented shared
+/// library it loaded. A toolchain without the symbol links unchanged.
+pub const SHIM_LINK: &str = "-Wl,-u,__gcov_dump";
+
 pub struct ClusterResult {
     pub reproducer: Reproducer,
     /// Runs that showed a signal other than the predicted one.
@@ -176,7 +184,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         sandbox.exec(&crate::tools::write_command(&format!("{REPRO_DIR}/ngnomes_shim.c"), SHIM_SOURCE), &prep).await?;
         let shim = sandbox.exec(&format!("cc {flags} -c {REPRO_DIR}/ngnomes_shim.c -o {REPRO_DIR}/ngnomes_shim.o"), &prep).await?;
         if shim.success() {
-            ldflags.push_str(&format!(" {REPRO_DIR}/ngnomes_shim.o"));
+            ldflags.push_str(&format!(" {REPRO_DIR}/ngnomes_shim.o {SHIM_LINK}"));
         }
     }
     let mut env: BTreeMap<String, String> = variant.runtime_env();
@@ -184,12 +192,21 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     env.insert("NGNOMES_LDFLAGS".into(), ldflags);
 
     let target = Arc::new(target_for(graph, sources, rep, variant));
-    let settings = RunSettings { compile_timeout_secs: cfg.compile_timeout_secs, run_timeout_secs: cfg.run_timeout_secs, repeat_runs: cfg.repeat_runs, tsan_repeat_runs: cfg.tsan_repeat_runs, coverage: coverage_on, env, dirs: dirs.clone() };
-    let build_note = match (&dirs.sanitized, &dirs.plain) {
+    let settings = RunSettings { compile_timeout_secs: cfg.compile_timeout_secs, run_timeout_secs: cfg.run_timeout_secs, repeat_runs: cfg.repeat_runs, tsan_repeat_runs: cfg.tsan_repeat_runs, coverage: coverage_on, env, dirs: dirs.clone(), project: ctx.scope.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() };
+    let mut build_note = match (&dirs.sanitized, &dirs.plain) {
         (Some(san), Some(plain)) if san != plain => format!("The sanitized build is in `{san}`: include and link from there. `{plain}` is the plain, uninstrumented build and is refused."),
         (Some(san), _) => format!("The sanitized build is in `{san}`: include and link from there."),
         _ => String::new(),
     };
+    // The build exists in the container only, where the agent's file
+    // tools do not look: say what was built, so no step is spent finding it.
+    if let Some(san) = dirs.sanitized.as_deref().filter(|d| !d.contains('\'')) {
+        let listed = sandbox.exec(&format!("find '{san}' -maxdepth 5 \\( -type f -o -type l \\) \\( -name '*.a' -o -name '*.so' \\) 2>/dev/null | sort | head -n 24"), &prep).await?;
+        let libraries: Vec<&str> = listed.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if !libraries.is_empty() {
+            build_note.push_str(&format!(" It is in the container, not in the tree your file tools read. Libraries built there: {}.", libraries.join(", ")));
+        }
+    }
     let evidence = Evidence { store: Arc::clone(&ctx.store), scan: ctx.scan, created_by: format!("{}/reproduction/{}", ctx.scan, rep.id) };
     let state: SharedState = Arc::new(Mutex::new(ReproState::default()));
     let root = ctx.scope.root.clone();

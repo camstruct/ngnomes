@@ -61,6 +61,9 @@ pub struct RunSettings {
     /// plain one is refused, since its library is not instrumented and a
     /// patch rebuilt into the sanitized tree would never reach it.
     pub dirs: crate::sanitize::BuildDirs,
+    /// The scanned project's name: its own binary is not the network
+    /// tool of the same name.
+    pub project: String,
 }
 
 #[derive(Debug, Default)]
@@ -437,7 +440,7 @@ fn refused(settings: &RunSettings, build: &str, run: &str) -> Option<String> {
     if run.is_empty() {
         return Some("run must not be empty".into());
     }
-    if let Some(bad) = screen::screen("run.sh", &format!("{build}\n{run}")) {
+    if let Some(bad) = screen::screen_run(&format!("{build}\n{run}"), &settings.project) {
         return Some(format!("refused: commands may not use {bad}"));
     }
     if let Some(plain) = settings.dirs.plain_used(&format!("{build}\n{run}")) {
@@ -530,9 +533,23 @@ pub fn prediction_of(args: &Value) -> std::result::Result<StatePrediction, Strin
     let text = |k: &str| args[k].as_str().unwrap_or("").trim().to_string();
     match text("predict").as_str() {
         "input_as_format" => return Ok(StatePrediction::InputAsFormat),
+        "access_after_release" => {
+            let names = |k: &str| -> Vec<String> {
+                match &args[k] {
+                    Value::String(s) => vec![s.trim().to_string()],
+                    Value::Array(a) => a.iter().filter_map(|v| v.as_str()).map(|s| s.trim().to_string()).collect(),
+                    _ => Vec::new(),
+                }
+            };
+            let (at, release, object, allocator) = (text("at"), text("release"), text("object"), text("allocator"));
+            if at.is_empty() || release.is_empty() || object.is_empty() || allocator.is_empty() {
+                return Err("access_after_release needs `at` (the function that uses the stale pointer), `release` (the project function that releases the block), `object` (the pointer it is given, as it reads at its entry) and `allocator` (the project function that hands released blocks out again)".into());
+            }
+            return Ok(StatePrediction::AccessAfterRelease { at, release, object, allocator, size: names("size") });
+        }
         "credential_at_unnamed_peer" => return Ok(StatePrediction::CredentialAtUnnamedPeer),
         "" | "write_outside_object" => {}
-        other => return Err(format!("`{other}` is not a state that can be predicted: write_outside_object, input_as_format or credential_at_unnamed_peer")),
+        other => return Err(format!("`{other}` is not a state that can be predicted: write_outside_object, access_after_release, input_as_format or credential_at_unnamed_peer")),
     }
     let at = text("at");
     if at.is_empty() {
@@ -569,22 +586,23 @@ pub fn peer_of(args: &Value) -> std::result::Result<Option<PeerScript>, String> 
         let mut replies = Vec::new();
         for r in v["replies"].as_array().map(Vec::as_slice).unwrap_or_default() {
             match r {
-                Value::String(send) => replies.push(PeerReply { send: send.clone(), close: false }),
-                Value::Object(_) => replies.push(PeerReply { send: r["send"].as_str().unwrap_or("").to_string(), close: r["close"].as_bool().unwrap_or(false) }),
-                _ => return Err("a reply is {\"send\": text, \"close\": bool}".into()),
+                Value::String(send) => replies.push(PeerReply { send: send.clone(), ..Default::default() }),
+                Value::Object(_) => replies.push(PeerReply { send: r["send"].as_str().unwrap_or("").to_string(), hex: r["hex"].as_str().unwrap_or("").trim().to_string(), close: r["close"].as_bool().unwrap_or(false) }),
+                _ => return Err("a reply is {\"send\": text, \"hex\": bytes, \"close\": bool}".into()),
             }
         }
-        Ok(PeerListener { greeting: v["greeting"].as_str().unwrap_or("").to_string(), replies })
+        Ok(PeerListener { greeting: v["greeting"].as_str().unwrap_or("").to_string(), greeting_hex: v["greeting_hex"].as_str().unwrap_or("").trim().to_string(), replies })
     };
     if !p.is_object() {
         return Err("`peer` is an object: {\"greeting\": text, \"replies\": [{\"send\": text, \"close\": bool}], \"other\": {…}}".into());
     }
-    let script = PeerScript { named: listener(p)?, other: if p["other"].is_object() { Some(listener(&p["other"])?) } else { None } };
+    let section = |name: &str| if p[name].is_object() { listener(&p[name]).map(Some) } else { Ok(None) };
+    let script = PeerScript { named: listener(p)?, other: section("other")?, dial: section("dial")? };
     peer::check(&script)?;
     Ok(Some(script))
 }
 
-const PEER_SCHEMA: &str = r#"{"type":"object","description":"Start the harness's loopback peer around the run. The reproducer opens no socket: it gives the target the address in $NGNOMES_PEER (also $NGNOMES_PEER_HOST, $NGNOMES_PEER_PORT). The peer answers each message it receives with the next reply, records every byte, and interprets nothing. In the text, {{peer}} and {{other}} are the two listeners' host:port and {{canary}} is $NGNOMES_CANARY.","properties":{"greeting":{"type":"string","description":"sent when a connection is accepted, for a server that speaks first"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string"},"close":{"type":"boolean","description":"close the connection after sending"}},"required":["send"]}},"other":{"type":"object","description":"a second listener on another loopback host. The reproducer is never told its address: the target can only learn it from a reply of the first that contains {{other}} (a redirect, a referral)","properties":{"greeting":{"type":"string"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string"},"close":{"type":"boolean"}},"required":["send"]}}}}}}"#;
+const PEER_SCHEMA: &str = r#"{"type":"object","description":"Start the harness's loopback peer around the run. The reproducer opens no socket: it gives the target the address in $NGNOMES_PEER (also $NGNOMES_PEER_HOST, $NGNOMES_PEER_PORT). The peer answers each message it receives with the next reply, records every byte, and interprets nothing. In the text, {{peer}} and {{other}} are the two listeners' host:port and {{canary}} is $NGNOMES_CANARY.","properties":{"greeting":{"type":"string","description":"sent when a connection is accepted, for a server that speaks first"},"greeting_hex":{"type":"string","description":"greeting bytes as hex, for a protocol that is not text"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string","description":"text to send"},"hex":{"type":"string","description":"bytes to send, as hex (after `send` if both are given): use it for a binary protocol, where a byte above 0x7f cannot be written as text"},"close":{"type":"boolean","description":"close the connection after sending"}}}},"other":{"type":"object","description":"a second listener on another loopback host. The reproducer is never told its address: the target can only learn it from a reply of the first that contains {{other}} (a redirect, a referral)","properties":{"greeting":{"type":"string"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string"},"hex":{"type":"string"},"close":{"type":"boolean"}}}}}},"dial":{"type":"object","description":"for a target that is itself a server: the peer connects to it. Make the target listen on $NGNOMES_TARGET_PORT (127.0.0.1; also $NGNOMES_TARGET as host:port) and return when the connection ends; the peer keeps trying until the target answers, sends `greeting` on connecting when the client speaks first, and then one reply per message the target sends","properties":{"greeting":{"type":"string"},"greeting_hex":{"type":"string"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string"},"hex":{"type":"string"},"close":{"type":"boolean"}}}}}}}}"#;
 
 fn peer_schema() -> Value {
     serde_json::from_str(PEER_SCHEMA).unwrap_or(Value::Null)
@@ -597,18 +615,21 @@ impl Tool for ObserveReproducer {
             name: "observe_reproducer".into(),
             description: "For a defect that raises no signal. Builds and runs like run_reproducer; when nothing fires, code looks for the state you predict and decides. \
 `write_outside_object` (spatial, integer, arithmetic): a write that stays inside memory the process owns, past a struct member into the next member or past a block handed out by the project's own pool or arena allocator. The run is repeated under a debugger with a write watchpoint on the first byte(s) next to the object you name, while the function `at` runs. The write must come from the project's code under `at`, must not be the neighbouring member's own writer or the allocator's bookkeeping, and `control_run` (the same program on an input that fits) must reach the same watch without it. \
+`access_after_release` (temporal, pointer): a block that a pool or arena of the project keeps is used after the project's own release function gave it back. The memory stays allocated, so AddressSanitizer says nothing. Name `release` (the releasing function), `object` (the pointer it is given, or an array member of what it is given, as it reads at its entry: `n`, `pool->start`, `n->name`), `allocator` (the project function that hands such blocks out again, which ends the watch) and `at` (the function that uses the stale pointer); give a `control_run`. The first eight bytes of what `object` points to are watched for reads and writes after `release` returns; the release function's and the allocator's own accesses do not count, nor does an access by the reproducer. A release function that hands its memory to free() is refused: that use AddressSanitizer reports. \
 `input_as_format` (input): bytes the target received as data are used as the format of a printf-family call. Plant $NGNOMES_CANARY where the project takes data (or {{canary}} in a peer's reply); the run is repeated under a debugger that stops at every formatted-output call and reads its format. A function that takes a format itself, called by the reproducer with the canary as that format, shows nothing. \
 `credential_at_unnamed_peer` (logic, input): the target sends a credential to a host the application never named. Needs `peer` with `other`. Give the target $NGNOMES_CANARY as the credential for $NGNOMES_PEER through its API; the first peer's reply sends the target to {{other}}. The state holds when both peers receive the canary in a credential position (an Authorization, Proxy-Authorization or Cookie header; a PASS, AUTH or LOGIN command) and coverage shows the candidate's function ran. An option of the project that is documented to forward credentials shows documented behaviour, not a defect. \
 Under the debugger, `run` (and `control_run`) must be the program and plain arguments, no shell syntax.".into(),
             parameters: json!({"type":"object","properties":{
-                "predict":{"type":"string","enum":["write_outside_object","input_as_format","credential_at_unnamed_peer"],"description":"default write_outside_object"},
+                "predict":{"type":"string","enum":["write_outside_object","access_after_release","input_as_format","credential_at_unnamed_peer"],"description":"default write_outside_object"},
                 "build":{"type":"string","description":"as for run_reproducer"},
                 "run":{"type":"string","description":"the triggering run: program and plain arguments, e.g. .ngnomes-repro/repro .ngnomes-repro/long.txt"},
-                "control_run":{"type":"string","description":"write_outside_object only: the same program on a benign input that takes the same path and fits the object"},
-                "at":{"type":"string","description":"write_outside_object: a function of the candidate's path; the object is located when it is entered and writes count while it is on the stack"},
+                "control_run":{"type":"string","description":"write_outside_object and access_after_release: the same program on a benign input that takes the same path without the defect"},
+                "at":{"type":"string","description":"a function of the candidate's path. write_outside_object: the object is located when it is entered and writes count while it is on the stack. access_after_release: accesses count while it is on the stack"},
+                "release":{"type":"string","description":"access_after_release: the project function that releases the block"},
+                "object":{"type":"string","description":"access_after_release: the pointer released, as it reads at the entry of `release` (`n`, `pool->start`), or an array member of it (`n->name`)"},
                 "field":{"type":"string","description":"write_outside_object: the struct member overrun, as it reads inside `at` at its entry: `ctx->name`, `p->items[2].label` (only ->, . and [number])"},
-                "allocator":{"type":"string","description":"write_outside_object, instead of `field`: the project function that returns the block overrun, called while `at` runs"},
-                "size":{"type":"array","items":{"type":"string"},"description":"with `allocator`: the name of its parameter that is the block's size in bytes (two names when the size is their product)"},
+                "allocator":{"type":"string","description":"write_outside_object, instead of `field`: the project function that returns the block overrun, called while `at` runs. access_after_release: the project function that hands released blocks out again"},
+                "size":{"type":"array","items":{"type":"string"},"description":"with `allocator`: the name of its parameter that is the block's size in bytes (two names when the size is their product); optional for access_after_release"},
                 "side":{"type":"string","enum":["after","before"],"description":"which edge the write crosses; default after"},
                 "peer": peer_schema()},
                 "required":["run"]}),
@@ -774,6 +795,7 @@ mod tests {
             subsystem: None,
             verification: None,
             priority: 90,
+            triage: None,
             created_at: now(),
         }
     }
@@ -783,7 +805,7 @@ mod tests {
     }
 
     fn settings() -> RunSettings {
-        RunSettings { compile_timeout_secs: 60, run_timeout_secs: 10, repeat_runs: 3, tsan_repeat_runs: 5, coverage: true, env: BTreeMap::new(), dirs: crate::sanitize::BuildDirs { sanitized: Some(".ngnomes/build-asan".into()), plain: Some(".ngnomes/build".into()) } }
+        RunSettings { compile_timeout_secs: 60, run_timeout_secs: 10, repeat_runs: 3, tsan_repeat_runs: 5, coverage: true, env: BTreeMap::new(), dirs: crate::sanitize::BuildDirs { sanitized: Some(".ngnomes/build-asan".into()), plain: Some(".ngnomes/build".into()) }, project: "zlib".into() }
     }
 
     fn evidence() -> (Evidence, Arc<MemoryStore>) {
@@ -820,6 +842,9 @@ mod tests {
         assert_eq!(prediction_of(&json!({"predict": "input_as_format"})).unwrap(), StatePrediction::InputAsFormat);
         assert_eq!(prediction_of(&json!({"predict": "credential_at_unnamed_peer"})).unwrap(), StatePrediction::CredentialAtUnnamedPeer);
         assert!(prediction_of(&json!({"predict": "shell"})).is_err());
+        let p = prediction_of(&json!({"predict": "access_after_release", "at": "use", "release": "node_release", "object": "n->name", "allocator": "node_new"})).unwrap();
+        assert!(matches!(&p, StatePrediction::AccessAfterRelease { release, size, .. } if release == "node_release" && size.is_empty()));
+        assert!(prediction_of(&json!({"predict": "access_after_release", "at": "use"})).unwrap_err().contains("`release`"));
         assert!(prediction_of(&json!({"predict": "write_outside_object"})).unwrap_err().contains("`at`"));
 
         assert_eq!(peer_of(&json!({})).unwrap(), None);

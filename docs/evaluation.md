@@ -233,9 +233,123 @@ have been verified at the default threshold of 0.3, at a price of about
 points competed for 300 runs and nothing below 0.4 was verified. On a
 tree that size the cap, not the threshold, is the lever.
 
+### Where the points go
+
+Read from the stored records of the three full scans (no new run):
+
+| | libexpat | libxml2 | curl |
+|---|---|---|---|
+| Points after dedup | 1,367 | 13,698 | 13,432 |
+| Verified | 300 | 299 | 300 |
+| Confirmed or plausible | 33 | 170 | 73 |
+| Functions with a point | 322 | 2,419 | 2,607 |
+| Functions with a verified point | 154 (48%) | 254 (11%) | 252 (10%) |
+| Discovery tokens: generation / verification | | 400 M / 37 M | 311 M / 28 M |
+
+On the two large trees nine functions in ten that drew a point never
+had one looked at, and generation took eleven tokens for every one
+spent verifying. A verification cost about 95 k tokens on curl and
+124 k on libxml2. Of the 254 libxml2 functions that did get a
+verification, 148 held a real point.
+
+The cut fell inside bands that still pay. On curl the 0.4 band
+confirmed 16% and 125 of its 297 points went unverified; the 0.3 band
+confirmed 9% on the 11 of 928 points it was given. Applying each
+band's measured rate to its unverified points gives about 106 real
+points left behind on curl, against 73 found. On libxml2 the 0.5 band
+confirmed 47% with 94 points unverified, and the 628 points of the 0.4
+band got one verification between them. These are estimates from
+rates measured on the verified part of each band, and several points
+may describe one defect.
+
+Seats were not spent where they paid. On curl the resource family
+confirmed 29 of 62 verified points and held 2,332; the pointer family
+confirmed 8 of 74 and the spatial family 3 of 27. On libxml2 the
+pointer family confirmed 49 of 73. The yield of a family is a property
+of the tree, and nothing moved seats towards it during a scan.
+
+The four defects the self-made bench missed, read from their scans:
+one was raised and rejected (the verifier showed that neither caller
+can reach it; upstream hardened it anyway), two were raised at scores
+of 0.10 and 0.30 and never verified under that bench's cap of four,
+and one was never raised. Three of four were lost after generation.
+
 Specialists were 83% of libxml2's generation calls. In single-threaded
 libexpat the concurrency family took 73 verifications and confirmed
 only API misuse; it now runs only where a tree uses threads.
+
+### Triage against verdicts the curl scan already had
+
+Forty functions of the stored curl scan whose points had verdicts,
+half of them holding a real point. The verdicts were hidden and the
+triage pass run over every stored point of those functions: 294 points
+in 42 calls and 875 k tokens, about 21 k a call. Forty-nine of the
+points had a verdict to compare with.
+
+| | Verifier found real (20) | Verifier rejected (29) |
+|---|---|---|
+| Refuted by triage, with a line of the code shown | 0 | 4 |
+| Mean triage estimate | 0.37 | 0.18 |
+| Mean generator score | 0.52 | 0.44 |
+
+A real point was ranked above a rejected one in 84% of the pairs by
+the triage ranking and in 78% by the generators' scores. With seats
+for a third of the 49 points, the triage ranking reaches 15 of the 20
+real ones and the generators' scores 11.
+
+Three cautions. The sample is small and comes from points that had
+already been chosen for verification, which are the ones the
+generators scored highest; the 245 points without a verdict, 71 of
+them refuted, say nothing either way. Triage estimates run lower than
+generator scores, which is why a point meets the verification
+threshold by the higher of the two. And the yield-driven rounds and
+the weighting of seats by stratum have unit tests only: no scan has
+run with them.
+
+### The curl scan's points, triaged and verified until they stopped paying
+
+Run on a copy of the stored curl scan's records: nothing was hunted
+again, the 13,432 points it had raised were triaged and verification
+went on in rounds from the 300 verdicts it already had. (A first
+resume deduplicated the stored points a second time and folded them
+into 12,514; a resume no longer does that.)
+
+| | Original run | Added by this run |
+|---|---|---|
+| Verifications | 300 | 260 |
+| Confirmed / plausible / rejected | 57 / 16 / 227 | 34 / 25 / 201 |
+| Share found real | 24% | 23% |
+| Functions with a verified point | 252 of 2,607 | 417 of 2,603 in all |
+| Tokens | 28 M verification | 38 M triage, 44 M verification |
+
+- **Triage** took 2,443 calls: 8,784 points triaged, 2,050 refuted with
+  a quoted line, 243 rated above their generator's score.
+- **Verification ended on the yield floor**, when 8% of the last 40
+  verdicts had found a defect, with 5,376 eligible points still
+  unverified (1,150 of them refuted by triage).
+- **The triage estimate predicted the verdicts** where the generators'
+  scores had not: points it rated 0.4 and above were found real in 20
+  of 47 cases, those at 0.3 in 35 of 172, those at 0.2 in 4 of 36. By
+  generator score the same verdicts read 17 of 54 at 0.4 and above, 22
+  of 129 at 0.3 and 19 of 73 between 0.15 and 0.3.
+- **What was found is mostly minor.** The 59 new real points are in 54
+  functions; the verifier rated 35 low, 20 informational, one medium,
+  and three reachable only by API misuse. By family: resource 33 of 90
+  verified, integer 5 of 24, temporal 6 of 23, pointer 6 of 45,
+  concurrency 5 of 40, input 2 of 20, spatial 2 of 16.
+- **The first hour ran with an unbounded stratum weight** and gave all
+  of its 40 verifications to the resource family (16 real). The rest
+  ran with finds weighed by severity, the weight bounded and a family
+  held to a third of a round; its first round took six pointer, six
+  concurrency, five input and one spatial point.
+
+Read together: doubling the verifications held the share of real
+points where it was, so the old cap had been cutting in the middle of
+what pays; and on this tree what lay beyond it was low-severity. The
+family share that keeps the other families in view also pulls the
+recent yield down, so the floor ended the run while resource points
+were still confirming at better than one in three. None of the new
+points has been reproduced.
 
 ## Layer measurements
 
@@ -294,6 +408,31 @@ must be listed in (12 calls, 134 k). Both projects' suites pass on the
 unpatched tree in each sanitizer build. No patch has yet been produced
 under these records.
 
+### Logic points on curl, through the loopback peer
+
+The three logic points the verifier had confirmed on curl master with
+rules quoted from the tree were static verdicts: each needs the target
+to talk to a server. Run on a copy of the scan with the peer available:
+
+| Point | Peer's script | Driver's assertion that failed |
+|---|---|---|
+| `mqtt_doing`: a zero-length PINGRESP in the CONNACK state skips CONNACK verification | bytes `d0 00`, then a PUBLISH packet, as hex | no PUBLISH payload may be delivered without a CONNACK |
+| `mqtt_doing`: the CONNACK state never checks the packet type | the same kind of reply | the transfer must end with `CURLE_WEIRD_SERVER_REPLY` |
+| `smtp_do`: with a custom request, recipient data reaches the command line without the CR/LF check | an SMTP greeting and `250` replies, as text | one recipient yields at most one command line at the peer |
+
+All three reproduced and repeated on the confirmation run. They are
+findings on that commit, reproduced and not yet patched or reported.
+
+The first run took 71 model calls and 2.7 M tokens and three to four
+iterations per cluster, and the transcripts showed why: commands that
+named the project's own library were refused, assertions that fired
+were turned down for want of coverage, and agents searched the
+checkout for a build that exists only in the container (see the Layer
+4 lessons in the design document). With those three corrected, on
+clean copies, the two MQTT points reproduced in the first and second
+iteration and the SMTP point in the first, in 5 model calls and 135 k
+tokens.
+
 ### Observability overhead
 
 Event emission accounted for 5 ms of a 181-second reproduction run.
@@ -301,6 +440,10 @@ Full model input and output for its 26 calls took 129 KiB compressed.
 
 ## Not yet measured
 
+- A fresh scan under the yield floor, triage and the weighted seats
+  from its first verdict, on a tree other than curl; and the same
+  settings on a vulnerable-tree bench, to see what they do to detection.
+- Reproduction of the points the longer verification added.
 - The self-made bench with the new lenses off, to tell what they add.
 - The reserved verification seats for rule and fix-history points.
 - The fix-history pass on any scan (the bench skips the build it

@@ -97,6 +97,7 @@ fn seed(root: &Path, store: &MemoryStore, scan: Uuid, cfg: &Config) -> (Uuid, Uu
         subsystem: None,
         verification: Some(Verification { verdict: Some(Verdict::Confirmed), evidence: vec!["return n <= 65".into()], reachability_path: vec!["main", "pkt_parse"].into_iter().map(String::from).collect(), reasoning: "off by one".into(), confidence: 0.9, attacker_reachable: true, ..Default::default() }),
         priority: 90,
+        triage: None,
         created_at: now(),
     };
     store.put_candidate(scan, cand.clone()).unwrap();

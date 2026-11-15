@@ -47,6 +47,7 @@ Run it only on code you are permitted to test; nGnomes does not check.
 | `--no-build` | Skip the build layer: analysis only, so nothing can be reproduced or patched |
 | `--resume <scan-id>` | Continue a scan from this data directory. Layers that succeeded are skipped; an interrupted discovery hunts and verifies only what it had not stored (remove `candidates.jsonl` for a fresh one) |
 | `--only <layer>` | With `--resume`: run exactly these layers (repeatable): `inventory`, `build`, `context`, `discovery`, `reproduction`, `patch`, `report` |
+| `--until <layer>` | Stop after this layer; the later ones are not run |
 | `--tui` | Run the scan inside the terminal UI |
 | `--setup` | Open the setup form first (subtrees, subsystem, hints, provider, model), then run under the UI |
 | `--verbose`, `-v` | Stream every agent step, tool call, command, model call and finding as text |
@@ -307,7 +308,12 @@ only_functions = []             # annotate and hunt only functions with these na
 specialists = true              # CWE-family prompts where signals flag a family
 ensemble = 1                    # 2 = run the generalist twice (opt-in; measure with scripts/bench.sh)
 min_score_to_verify = 0.3
-max_points_verified = 60        # strong-tier verifications per scan
+max_points_verified = 60        # ceiling on strong-tier verifications per scan; set it high to let the two below decide
+verify_token_budget = 0         # tokens verification may spend (0 = no budget of its own)
+verify_min_yield = 0.08         # stop when fewer than this share of the last verify_yield_window verdicts found a defect
+verify_yield_window = 40
+triage = true                   # one main-tier call per function re-ranks its points before any verifier runs
+triage_min_score = 0.1          # generator score below which a point is not triaged
 verifier_max_steps = 16
 max_functions = 2000
 corpus_examples = 3
@@ -543,6 +549,13 @@ NGNOMES_PROVIDER=claude-code scripts/trials.sh                              # La
 scripts/selfbench.sh ~/src/someproject -n 12                                # cases from that project's own recent fixes
 NGNOMES_PROVIDER=claude-code scripts/bench.sh --file bench/self-someproject.json --functions --max-verified 4
 ```
+
+`scripts/reprobench.sh` takes the same case files and the same
+`--cases`, `--file` and `--grade` options through reproduction: each
+tree is built, hunted in the case's function and reproduced, and the
+summary says on how many vulnerable trees the defect reproduced, by
+which signal, and that nothing reproduced on the fixed trees. It needs
+Docker and builds every tree twice, so run a few cases at a time.
 
 The second pair makes a bench out of any checkout: `selfbench.sh`
 picks recent small fixing commits the way the fix-history pass does

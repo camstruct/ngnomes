@@ -39,6 +39,8 @@ pub struct Session {
     pub named: String,
     /// `host:port` of the second listener, when the script has one.
     pub other: Option<String>,
+    /// `host:port` the target is to listen on, when the peer dials it.
+    pub target: Option<String>,
     /// A token unique to the run. The reproducer plants it (as input, as
     /// a credential); code looks for where it arrives.
     pub canary: String,
@@ -56,17 +58,18 @@ impl Session {
         Session {
             named: format!("127.0.0.1:{}", port(b[0], b[1])),
             other: script.and_then(|s| s.other.as_ref()).map(|_| format!("127.{}.{}.{}:{}", octet(b[2]), octet(b[3]), 2 + (b[4] % 250), port(b[5], b[6]))),
+            target: script.and_then(|s| s.dial.as_ref()).map(|_| format!("127.0.0.1:{}", port(b[7], b[8]))),
             canary: format!("ngn{}", &uuid::Uuid::new_v4().simple().to_string()[..24]),
         }
     }
 
     /// Fixed addresses, for commands a reader repeats by hand.
     pub fn fixed(script: Option<&PeerScript>) -> Session {
-        Session { named: "127.0.0.1:18080".into(), other: script.and_then(|s| s.other.as_ref()).map(|_| "127.0.0.2:18081".into()), canary: "ngn0123456789abcdef01234567".into() }
+        Session { named: "127.0.0.1:18080".into(), other: script.and_then(|s| s.other.as_ref()).map(|_| "127.0.0.2:18081".into()), target: script.and_then(|s| s.dial.as_ref()).map(|_| "127.0.0.1:18082".into()), canary: "ngn0123456789abcdef01234567".into() }
     }
 
     fn fill(&self, text: &str) -> String {
-        text.replace("{{peer}}", &self.named).replace("{{other}}", self.other.as_deref().unwrap_or("")).replace("{{canary}}", &self.canary)
+        text.replace("{{peer}}", &self.named).replace("{{other}}", self.other.as_deref().unwrap_or("")).replace("{{target}}", self.target.as_deref().unwrap_or("")).replace("{{canary}}", &self.canary)
     }
 
     /// What the reproducer finds in its environment. The second
@@ -81,6 +84,10 @@ impl Session {
             env.insert("NGNOMES_PEER_PORT".into(), port.to_string());
             env.insert("NGNOMES_PEER_RECORD".into(), format!("{}/received-0.bin", dir()));
             env.insert("NGNOMES_PEER_OTHER_RECORD".into(), format!("{}/received-1.bin", dir()));
+            if let Some(target) = &self.target {
+                env.insert("NGNOMES_TARGET".into(), target.clone());
+                env.insert("NGNOMES_TARGET_PORT".into(), target.rsplit(':').next().unwrap_or("").to_string());
+            }
         }
         env
     }
@@ -99,34 +106,45 @@ fn unhex(text: &str) -> Vec<u8> {
 /// the placeholders filled in.
 pub fn spec(script: &PeerScript, session: &Session) -> String {
     let mut out = String::new();
-    let mut listener = |addr: &str, l: &PeerListener| {
+    let listener = |out: &mut String, verb: &str, addr: &str, l: &PeerListener| {
         let (host, port) = addr.split_once(':').unwrap_or((addr, "0"));
-        out.push_str(&format!("listen {host} {port}\n"));
-        if !l.greeting.is_empty() {
-            out.push_str(&format!("greet {}\n", hex(session.fill(&l.greeting).as_bytes())));
+        out.push_str(&format!("{verb} {host} {port}\n"));
+        if !l.greeting.is_empty() || !l.greeting_hex.is_empty() {
+            out.push_str(&format!("greet {}{}\n", hex(session.fill(&l.greeting).as_bytes()), hex(&unhex(&l.greeting_hex))));
         }
         for r in &l.replies {
-            out.push_str(&format!("reply {} {}\n", u8::from(r.close), hex(session.fill(&r.send).as_bytes())));
+            out.push_str(&format!("reply {} {}{}\n", u8::from(r.close), hex(session.fill(&r.send).as_bytes()), hex(&unhex(&r.hex))));
         }
     };
-    listener(&session.named, &script.named);
-    if let (Some(addr), Some(l)) = (&session.other, &script.other) {
-        listener(addr, l);
+    // Listener indices are fixed: 0 the named peer, 1 the second, 2 the
+    // connection the peer makes to a listening target. A script without
+    // a second listener still fills index 1, silent and unreachable.
+    listener(&mut out, "listen", &session.named, &script.named);
+    match (&session.other, &script.other) {
+        (Some(addr), Some(l)) => listener(&mut out, "listen", addr, l),
+        _ if script.dial.is_some() => out.push_str("none\n"),
+        _ => {}
+    }
+    if let (Some(addr), Some(l)) = (&session.target, &script.dial) {
+        listener(&mut out, "dial", addr, l);
     }
     out
 }
 
 /// Limits a script must keep; the peer holds no more.
 pub fn check(script: &PeerScript) -> std::result::Result<(), String> {
-    for l in std::iter::once(&script.named).chain(script.other.iter()) {
+    for l in std::iter::once(&script.named).chain(script.other.iter()).chain(script.dial.iter()) {
         if l.replies.len() > 32 {
             return Err("a listener answers at most 32 messages".into());
         }
-        if l.replies.iter().any(|r| r.send.len() > 60_000) || l.greeting.len() > 60_000 {
+        if l.replies.iter().any(|r| r.send.len() + r.hex.len() / 2 > 60_000) || l.greeting.len() + l.greeting_hex.len() / 2 > 60_000 {
             return Err("a reply is at most 60000 bytes".into());
         }
+        if let Some(bad) = l.replies.iter().map(|r| &r.hex).chain(std::iter::once(&l.greeting_hex)).find(|h| h.len() % 2 != 0 || !h.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err(format!("`{}` is not hex: two hex digits per byte, nothing else", bad.chars().take(40).collect::<String>()));
+        }
     }
-    if script.named.replies.is_empty() && script.named.greeting.is_empty() && script.other.is_none() {
+    if script.named.replies.is_empty() && script.named.greeting.is_empty() && script.named.greeting_hex.is_empty() && script.other.is_none() && script.dial.is_none() {
         return Err("the peer has nothing to say: give `replies` (and `greeting` for a server that speaks first)".into());
     }
     Ok(())
@@ -165,8 +183,8 @@ pub struct Record {
     /// `(listener, connection, bytes)`, one per connection, in order of
     /// first contact.
     pub connections: Vec<(usize, u64, Vec<u8>)>,
-    /// Replies sent, per listener.
-    pub sent: [usize; 2],
+    /// Replies sent, per listener (2 = the connection to a listening target).
+    pub sent: [usize; 3],
 }
 
 impl Record {
@@ -185,14 +203,21 @@ impl Record {
             return "the peer did not start\n".into();
         }
         let mut s = String::new();
-        for (name, l) in [("the peer", 0usize), ("the second peer", 1)] {
-            if l == 1 && self.opened(1) == 0 && self.sent[1] == 0 {
+        for (name, l) in [("the peer", 0usize), ("the second peer", 1), ("the peer's connection to the target", 2)] {
+            if l >= 1 && self.opened(l) == 0 && self.sent[l] == 0 {
+                continue;
+            }
+            if l == 0 && self.opened(0) == 0 && self.opened(2) > 0 {
                 continue;
             }
             s.push_str(&format!("{name}: {} connection(s), {} repl(y/ies) sent\n", self.opened(l), self.sent[l]));
             for (n, bytes) in self.received(l).enumerate() {
                 let text: String = String::from_utf8_lossy(&bytes[..bytes.len().min(700)]).chars().map(|c| if c == '\n' || c == '\t' || !c.is_control() { c } else { '.' }).collect();
                 s.push_str(&format!("  connection {} received {} byte(s):\n{}\n", n + 1, bytes.len(), text.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n")));
+                // A protocol that is not text is read from its bytes.
+                if bytes.iter().any(|b| !(b.is_ascii_graphic() || matches!(*b, b' ' | b'\r' | b'\n' | b'\t'))) {
+                    s.push_str(&format!("    hex: {}\n", hex(&bytes[..bytes.len().min(160)])));
+                }
             }
         }
         s
@@ -217,7 +242,7 @@ pub fn parse_log(text: &str) -> Record {
                         }
                     }
                     _ => {
-                        if l < 2 {
+                        if l < 3 {
                             rec.sent[l] += 1;
                         }
                     }
@@ -314,8 +339,9 @@ mod tests {
 
     fn script() -> PeerScript {
         PeerScript {
-            named: PeerListener { greeting: String::new(), replies: vec![PeerReply { send: "HTTP/1.1 302 Found\r\nLocation: http://{{other}}/next\r\nContent-Length: 0\r\n\r\n".into(), close: true }] },
-            other: Some(PeerListener { greeting: String::new(), replies: vec![PeerReply { send: "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into(), close: true }] }),
+            named: PeerListener { replies: vec![PeerReply { send: "HTTP/1.1 302 Found\r\nLocation: http://{{other}}/next\r\nContent-Length: 0\r\n\r\n".into(), close: true, ..Default::default() }], ..Default::default() },
+            other: Some(PeerListener { replies: vec![PeerReply { send: "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into(), close: true, ..Default::default() }], ..Default::default() }),
+            dial: None,
         }
     }
 
@@ -346,6 +372,22 @@ mod tests {
         assert_eq!(lines[2], "listen 127.0.0.2 18081");
         assert!(check(&script()).is_ok());
         assert!(check(&PeerScript::default()).is_err());
+        // A target that listens: the peer dials the address the reproducer
+        // is given for it, and speaks first when it has a greeting.
+        let dialling = PeerScript { dial: Some(PeerListener { greeting: "PING {{target}}\r\n".into(), replies: vec![PeerReply { send: "QUIT\r\n".into(), close: true, ..Default::default() }], ..Default::default() }), ..Default::default() };
+        let text = spec(&dialling, &Session::fixed(Some(&dialling)));
+        assert!(text.starts_with("listen 127.0.0.1 18080\nnone\ndial 127.0.0.1 18082\ngreet 50494e47203132372e302e302e313a3138303832"), "{text}");
+        assert!(check(&dialling).is_ok());
+        let env = Session::fixed(Some(&dialling)).env(true);
+        assert_eq!((env["NGNOMES_TARGET"].as_str(), env["NGNOMES_TARGET_PORT"].as_str()), ("127.0.0.1:18082", "18082"));
+        let heard = parse_log("ready\nopen 2 0\nrecv 2 0 2b504f4e470d0a\nsent 2 0 6\n");
+        assert!(heard.describe().starts_with("the peer's connection to the target: 1 connection(s), 1 repl(y/ies) sent\n"), "{}", heard.describe());
+        // A protocol that is not text: bytes as hex, after any text.
+        let binary = PeerScript { named: PeerListener { greeting_hex: "ff00".into(), replies: vec![PeerReply { send: "A".into(), hex: "d000".into(), close: false }], ..Default::default() }, ..Default::default() };
+        assert_eq!(spec(&binary, &s), "listen 127.0.0.1 18080\ngreet ff00\nreply 0 41d000\n");
+        let odd = PeerScript { named: PeerListener { replies: vec![PeerReply { hex: "d0 00".into(), ..Default::default() }], ..Default::default() }, ..Default::default() };
+        assert!(check(&odd).unwrap_err().contains("is not hex"));
+        assert!(parse_log("ready\nopen 0 0\nrecv 0 0 101000044d515454\n").describe().contains("    hex: 101000044d515454\n"));
     }
 
     #[test]
@@ -360,7 +402,7 @@ mod tests {
         let log = format!("ready\nopen 0 0\nrecv 0 0 {}\nrecv 0 0 {}\nsent 0 0 99\nclose 0 0\nopen 1 1\nrecv 1 1 {}\nsent 1 1 40\n", hex(b"GET /start HTTP/1.1\r\n"), hex(b"Host: x\r\n\r\n"), hex(b"GET /next HTTP/1.1\r\n\r\n"));
         let r = parse_log(&log);
         assert!(r.ready && r.error.is_none());
-        assert_eq!((r.opened(0), r.opened(1), r.sent), (1, 1, [1, 1]));
+        assert_eq!((r.opened(0), r.opened(1), r.sent), (1, 1, [1, 1, 0]));
         assert_eq!(r.received(0).next().unwrap(), b"GET /start HTTP/1.1\r\nHost: x\r\n\r\n");
         let d = r.describe();
         assert!(d.contains("the peer: 1 connection(s), 1 repl(y/ies) sent") && d.contains("    GET /next HTTP/1.1"), "{d}");

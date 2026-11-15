@@ -118,8 +118,9 @@ pub fn promote(functions: &[ngnomes_core::domain::FunctionRecord], from: &Vulner
         score: 1.0,
         sources: vec!["reproduction".into()],
         subsystem: None,
-        verification: Some(Verification { verdict: Some(Verdict::Confirmed), evidence: vec![sig.headline.clone()], reachability_path: vec![], corrected: false, reasoning: "observed during execution of a reproducer (not a static verdict); attacker reachability unassessed".into(), confidence: 0.9, attacker_reachable: false, api_misuse_only: false, contract: vec![], rule: vec![], external_rule: String::new(), model: "execution".into(), agent_steps: 0 }),
+        verification: Some(Verification { verdict: Some(Verdict::Confirmed), evidence: vec![sig.headline.clone()], reachability_path: vec![], corrected: false, reasoning: "observed during execution of a reproducer (not a static verdict); attacker reachability unassessed".into(), confidence: 0.9, attacker_reachable: false, api_misuse_only: false, contract: vec![], rule: vec![], external_rule: String::new(), observable: String::new(), model: "execution".into(), agent_steps: 0 }),
         priority: from.priority / 2,
+        triage: None,
         created_at: now(),
     })
 }

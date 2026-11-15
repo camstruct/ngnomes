@@ -50,6 +50,9 @@ pub fn schedule(graph: &Graph, cfg: &DiscoveryConfig, in_scope: &BTreeSet<std::p
 }
 
 pub struct Generated {
+    /// How many of `points` came from the store, already deduplicated by
+    /// the run that raised them.
+    pub stored: usize,
     pub points: Vec<VulnerabilityCandidate>,
     /// Functions whose points were already in the store from an earlier,
     /// interrupted run of this scan and were not hunted again.
@@ -77,7 +80,7 @@ enum FnResult {
 
 /// The per-function prompt body: Layer 2's self-contained context plus
 /// the unit annotation and corpus examples.
-fn function_prompt(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::Facts, sources: &SourceCache, f: &ngnomes_core::domain::FunctionRecord, corpus: &Corpus, family: Option<CweFamily>) -> String {
+pub(crate) fn function_prompt(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::Facts, sources: &SourceCache, f: &ngnomes_core::domain::FunctionRecord, corpus: &Corpus, family: Option<CweFamily>) -> String {
     let briefing = graph.briefings.get(&f.file).map(|b| b.summary.as_str());
     let (context, _) = ngnomes_context::units::context_for(ctx, facts, sources, f, briefing);
     let mut p = String::new();
@@ -368,7 +371,7 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
             async move { hunt_one(&ctx, &graph, &facts, &sources, id, &corpus, &lenses).await }
         })
         .await;
-    let mut out = Generated { points: stored, resumed, generalist_calls: 0, specialist_calls: 0, specialist_families: String::new(), history_calls: 0, rule_calls: 0, model_off: None, skipped_for_time: 0, model_errors: 0 };
+    let mut out = Generated { stored: stored.len(), points: stored, resumed, generalist_calls: 0, specialist_calls: 0, specialist_families: String::new(), history_calls: 0, rule_calls: 0, model_off: None, skipped_for_time: 0, model_errors: 0 };
     let mut fam_counts: BTreeMap<CweFamily, u32> = BTreeMap::new();
     let mut hunted_ok = 0usize;
     let mut first_error = None;

@@ -6,7 +6,9 @@ use crate::graph::Graph;
 
 pub fn assign(points: &mut [VulnerabilityCandidate], graph: &Graph) {
     for p in points.iter_mut() {
-        let base = (p.score.clamp(0.0, 1.0) * 100.0).max(1.0);
+        // The triage pass's estimate where there is one; a point it
+        // refuted waits behind everything it did not.
+        let base = (p.rank_score().clamp(0.0, 1.0) * 100.0).max(1.0) * if p.refuted() && p.verification.is_none() { 0.1 } else { 1.0 };
         let sev = match p.severity {
             Severity::Critical => 1.5,
             Severity::High => 1.3,

@@ -114,6 +114,11 @@ fn wrong_signal_words(r: Option<&Reproducer>) -> Vec<&'static str> {
     // A write outside an object seen under the debugger is an overflow
     // too, in memory the sanitizer does not guard.
     let overflow = kind.contains("overflow") || kind == "write-outside-object";
+    if kind == "access-after-release" {
+        // A use after the project's own release is a use after free in
+        // ordinary words.
+        return all.iter().filter(|(k, _)| *k != "heap-use-after-free").map(|(_, w)| *w).collect();
+    }
     all.iter().filter(|(k, _)| *k != kind.as_str() && !(overflow && k.contains("overflow") && !k.contains("integer"))).map(|(_, w)| *w).collect()
 }
 

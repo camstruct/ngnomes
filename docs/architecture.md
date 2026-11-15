@@ -462,7 +462,8 @@ flowchart TD
     H[fix history<br/>git log in a network-less container<br/>→ patterns, anchors checked against the facts] --> VH[variant hunt<br/>main tier, functions that use what a fix touched]
     S --> VH
     G & SP & VH --> D[dedup<br/>function + family + overlapping landmarks,<br/>caller → callee]
-    D --> V[adversarial verifier<br/>strong tier, read-only tools]
+    D --> T[triage<br/>one main-tier call per function, all its points:<br/>refute with a quoted line, or estimate]
+    T --> V[adversarial verifier<br/>strong tier, read-only tools<br/>rounds, until the verdicts stop paying]
     V --> C[confirmed]
     V --> P[plausible]
     V --> R[rejected<br/>must quote the guard]
@@ -563,16 +564,55 @@ flowchart TD
   reminder to search. A point whose trigger breaks a quoted rule
   (`api_misuse_only` with a passage) is **documented behaviour**: it is
   not reproduced, not patched and not reported, and `INDEX.md` lists it
-  with the rule. Which points it sees is bounded by
-  `discovery.max_points_verified`: candidates above the score threshold
-  are ranked by the structural priority (score, subsystem risk, proximity
-  to an entry point), a few per function first so one noisy function
-  cannot fill the cap, then the rest. A fifth of the cap is kept for the
-  best points of each grounded lens (points raised against a quoted
-  rule, and variants of the project's own fixes): they rest on
-  something outside the model, and the scores their lenses give are not
-  on the specialists' scale, so in one ranking they would wait behind
-  thousands of points that merely scored themselves higher.
+  with the rule.
+- **Triage** comes before any verifier run. A verification costs about
+  as much as hunting a whole function, so on a large tree a few hundred
+  of them are all that thousands of points get; and the score that
+  ranks the points was given by each generator alone, on its own scale.
+  One main-tier call per function shows the function as the hunters
+  saw it, the source of up to four of its callers and every point
+  raised against it. For each point the model either quotes the line
+  that rules it out or lets it stand with an estimate of how likely a
+  verifier is to find it real. Code accepts a refutation only when the
+  quoted line is in the source that was shown; one that quotes anything
+  else changes nothing. Triage issues no verdict: a standing point is
+  ranked by its estimate from then on (`rank_score`), a refuted one
+  goes to the back of the queue, and the generator's score stays on the
+  record. A point meets the verification threshold by the higher of
+  the two scores, so triage can bring a point its generator undersold
+  into reach and takes none out. Results are stored on the points, so
+  a resumed run does not repeat them. `discovery.triage = false`
+  switches the pass off.
+- **Which points the verifier sees** is decided in rounds. Each round
+  takes the best points still unverified: ranked by the structural
+  priority (rank score, subsystem risk, proximity to an entry point)
+  multiplied by a weight for what the point's stratum has been worth
+  so far, a few per function first so one noisy function cannot fill a
+  round, then the rest. A stratum is a CWE family and a lens (a grounded lens, the
+  generalist and a specialist together, or either alone). The share of
+  real defects in a family is a property of the tree being scanned, so
+  it is learned from the verdicts as they come in: a confirmation
+  counts one, a plausible verdict half, a rejection nothing, a run that
+  reached no verdict is left out, and each find is weighed by the
+  severity the verifier gave it and lowered when only API misuse
+  reaches it. A stratum with few verdicts is taken to be worth what
+  the scan as a whole is, plus an allowance that shrinks as its
+  verdicts arrive, so one early rejection does not starve it. The
+  weight is bounded (0.67 to 1.5): it tilts the ranking and cannot
+  take it over. And no CWE family takes more than a third of a round
+  while points of another family wait, so the family that confirms
+  most often cannot keep the rest of the tree from being looked at. A
+  fifth of each round is kept for the best points of each grounded
+  lens (points raised against a quoted rule, and variants of the
+  project's own fixes): they rest on something outside the model, and
+  the scores their lenses give are not on the specialists' scale.
+  Rounds go on until something says stop: the ceiling
+  `discovery.max_points_verified`, the token budget
+  `discovery.verify_token_budget`, the layer's time, an empty queue, or
+  the yield floor: when fewer than `discovery.verify_min_yield` of the
+  last `discovery.verify_yield_window` verdicts found a defect, the
+  queue has run into points that do not pay. The layer's summary says
+  which, and a note lists the finds of every stratum.
 - The **rule ledger** hunts from the other end. Every other hunter
   starts from a function and asks what could go wrong in it; that does
   not find code that looks right and does what its project, or the
@@ -619,7 +659,14 @@ flowchart TD
   ledger, where code checked it against the fetched document; a
   hardening the project never promised is rejected. The rule travels with the candidate into reproduction and
   into the advisory, which prints it under the description as the
-  project wrote it.
+  project wrote it. One kind of logic point needs no rule: a
+  credential sent to a host the application never named is a state
+  that reproduction decides by code. The verifier marks such a point
+  `observable` with the state's name (checked against the states the
+  family's defects show as); it is still recorded `plausible`, and
+  reproduction takes it right after the confirmed points whether or
+  not plausible points are enabled. The mark is offered for every
+  state Layer 4 can observe.
 - Layer 3 is **static**: it never runs the target. Its trigger
   conditions are hypotheses that Layer 4 tests in the sandbox. The one
   command it issues is `git`, read-only, for the fix history.
@@ -638,6 +685,14 @@ flowchart TD
   match; `--baseline` runs with the logic specialist, fix history, API
   roles and field flows off, to measure what they add. No case carries
   an operator hint.
+- A **reproduction bench** (`scripts/reprobench.sh`) takes the same case
+  files through build, context, discovery and reproduction
+  (`--until reproduction`) and reads the store: whether a point in the
+  case's function was verified, whether a reproducer matched for it,
+  and by which signal (a sanitizer, a driver assertion, a state seen
+  under the debugger or by the loopback peer). The fixed tree is the
+  control. It is the only measurement of Layer 4's oracles on defects
+  nobody picked; every tree is built twice, so it is slow.
 - A **self-made bench** (`scripts/selfbench.sh REPO`) writes cases
   nobody picked: recent small fixing commits of any checkout, chosen by
   the fix-history pass's own rules (the script reads them from the
@@ -689,6 +744,10 @@ flowchart TD
     SUB --> ART[(artifacts: source, logs, report, coverage, transcript)]
 ```
 
+- **Intake.** Confirmed candidates come first, by priority; then
+  plausible ones the verifier marked as decidable by an observed
+  state; then, where enabled, the other plausible ones. Documented
+  behaviour is left out.
 - **Clustering.** Call-site variants of one defect are grouped before any
   container starts. The cheap tier proposes clusters; code accepts a merge
   only when the members share a function on their paths or a mutated
@@ -702,7 +761,9 @@ flowchart TD
 - **Two reproducer forms.** A C driver linked against the built library,
   or an input file plus a script that feeds a built binary. A driver may
   enumerate an explicit, bounded set of inputs; there is no mutation
-  engine. The agent is told where the sanitized build lives, and a
+  engine. The agent is told where the sanitized build lives and which
+  libraries it holds (the build exists in the container, where the
+  agent's file tools do not look), and a
   command that links or runs the plain, uninstrumented build is refused:
   the sanitizer would not see the project's code, and a patch rebuilt
   into the sanitized tree would never reach the driver.
@@ -745,7 +806,8 @@ flowchart TD
   reproducer finds in `$NGNOMES_PEER` and hands to the target through
   its API. The peer answers each message it receives with the next
   reply, writes every byte it receives to a log, and interprets
-  nothing; it speaks plain TCP. The tool's answer shows what it
+  nothing; it speaks plain TCP. A reply is text, bytes given as hex
+  (a binary protocol), or both. The tool's answer shows what it
   received, and a driver may read the same bytes from
   `$NGNOMES_PEER_RECORD` to assert a quoted rule on what the target
   sent, which is how a logic candidate that needs a peer is reproduced.
@@ -755,12 +817,16 @@ flowchart TD
   from a reply of the first listener that contains `{{other}}`. Every
   run also has a canary in `$NGNOMES_CANARY` (`{{canary}}` in a reply),
   a token drawn for that run which the reproducer plants and code looks
-  for.
+  for. For a target that is itself a server the script has a `dial`
+  part: the reproducer makes the target listen on
+  `$NGNOMES_TARGET_PORT`, and the peer connects to it, retrying until
+  it answers, sends its greeting when the client speaks first, and then
+  one reply per message the target sends.
 - **Observed states.** Some defects raise no signal. For those the
   agent has `observe_reproducer`: `run_reproducer` with a prediction of
   a state, which code looks for when the plain run is silent and judges
   by the defect class's own definition. The agent writes no debugger
-  command and never says whether the state is wrong. Three states can
+  command and never says whether the state is wrong. Four states can
   be predicted, each for the families whose defects show that way.
 
   *Input used as a format* (input family). Data in a format position
@@ -785,6 +851,28 @@ flowchart TD
   shows it was set as a credential for that host; the second listener
   was named only by a remote reply. Coverage must show the candidate's
   function executing, since bytes on a wire carry no stack.
+
+  *An access after the project's own release* (temporal and pointer
+  families). AddressSanitizer reports a use after `free()`. A project
+  that keeps its memory in a pool or arena gives a block back to a
+  function of its own; the memory stays allocated and a stale pointer
+  into it reads and writes without a report. The prediction names the
+  release function, the pointer it is given (as it reads at its entry,
+  or an array member of the released object), the project function
+  that hands such blocks out again, and the function that uses the
+  stale pointer. The release function must have a releasing role in
+  the facts and must not reach `free()`: a block that can go back to
+  the C library is AddressSanitizer's to watch, and a function that
+  only sometimes frees has not ended the object's life by returning.
+  Code sets a hardware watchpoint for reads and writes on the first
+  eight bytes of the block when the release function returns, on the
+  four most recent releases, and lifts it when the allocator returns
+  that block again. An access counts when the named function is on the
+  stack, the project's code made it, and neither the release function
+  nor the allocator's bookkeeping is on the stack: free lists live in
+  released blocks. An access by the reproducer's own code shows a
+  caller that kept a pointer past the release, not a defect. The
+  control run must release a block the same way and leave it alone.
 
   *A write outside an object* (spatial, integer and arithmetic
   families). AddressSanitizer guards the edges of whole
@@ -830,7 +918,12 @@ flowchart TD
   bytes at the edge, so it sees a contiguous overrun; a write far past
   the edge, or one that stores the value already there, is not seen.
 - **Reachability feedback.** Coverage is collected on every run, with a
-  shim that flushes counters on sanitizer death. A library writes one
+  shim that flushes counters on sanitizer death, on `abort()` and on
+  fatal signals. The link flags force the compiler's dump function into
+  the reproducer, since the shim's weak reference alone would leave it
+  out and a driver that dies on its assertion would write no coverage;
+  the dump then covers every instrumented shared library the process
+  loaded. A library writes one
   counter file per object, so the candidate file's own are converted
   first and a bounded number of others after them; when none covers the
   file, it is reported as not executed only if the dump can tell (every
@@ -1315,6 +1408,10 @@ one operator; the `Store` trait is the seam). CodeQL and Semgrep adapters
   must turn it green and by the person who reads the advisory, not by
   code. The loopback peer speaks plain TCP: a defect that needs a TLS
   handshake to show is not reproduced.
+- An access after the project's own release is seen only in the first
+  eight bytes of what the prediction points at, and only for a release
+  function that never reaches `free()`. A double release into a pool,
+  and an out-of-bounds read inside a pool or a struct, have no oracle.
 - A credential at an unnamed host is decided on the wire. Code cannot
   see whether the reproducer switched on an option of the project that
   is documented to forward credentials; the agent is told to leave such

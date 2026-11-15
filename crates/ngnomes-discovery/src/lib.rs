@@ -35,6 +35,7 @@ pub mod priority;
 pub mod rules;
 pub mod prompts;
 pub mod signals;
+pub mod triage;
 pub mod verify;
 
 use std::sync::Arc;
@@ -185,7 +186,11 @@ impl Layer for DiscoveryLayer {
 
         // ---- 4. dedup (within function, across families, caller→callee)
         let hunted_with_points: std::collections::BTreeSet<uuid::Uuid> = gen.points.iter().filter_map(|p| p.function).collect();
-        let mut points = points::dedup_with(gen.points, &graph.callers);
+        // Stored points were deduplicated by the run that raised them.
+        // With nothing new beside them there is nothing to merge, and a
+        // second pass over its own output would fold away points that
+        // the first one kept apart.
+        let mut points = if gen.points.len() == gen.stored { gen.points } else { points::dedup_with(gen.points, &graph.callers) };
         summary.push_str(&format!("; deduped: {}", points.len()));
         // A function whose points all merged into a callee's has none of
         // its own left: without a marker a resumed run would hunt it again.
@@ -194,6 +199,29 @@ impl Layer for DiscoveryLayer {
         priority::assign(&mut points, &graph);
         ctx.store.replace_candidates(ctx.scan, points.clone())?;
 
+        // ---- 4b. triage: each function's points together, on its code,
+        // before any verifier run; what it finds re-ranks the queue.
+        let mut triage_calls = 0u32;
+        let t_before_triage = ctx.tokens_used().total();
+        if model_off.is_none() && ctx.config.discovery.triage && ctx.config.discovery.max_points_verified > 0 {
+            let t = triage::run(ctx, &graph, &sources, &mut points).await?;
+            triage_calls = t.calls;
+            if t.calls > 0 || t.model_errors > 0 {
+                summary.push_str(&format!("; triage: {} point(s) in {} function(s), {} call(s): {} refuted by a quoted line, {} rated above their generator's score", t.triaged, t.functions, t.calls, t.refuted, t.raised));
+                if t.skipped_for_time > 0 {
+                    summary.push_str(&format!(" ({} call(s) skipped for time)", t.skipped_for_time));
+                }
+                if t.model_errors > 0 {
+                    summary.push_str(&format!(" ({} failed on the model, left as scored)", t.model_errors));
+                }
+                priority::assign(&mut points, &graph);
+                ctx.store.replace_candidates(ctx.scan, points.clone())?;
+            }
+            model_off = t.model_off;
+        }
+
+        let t_tri = ctx.tokens_used().total() - t_before_triage;
+
         // ---- 5. verify
         let mut verified = 0usize;
         let (mut confirmed, mut plausible, mut rejected) = (0usize, 0usize, 0usize);
@@ -201,7 +229,7 @@ impl Layer for DiscoveryLayer {
             let t1 = ctx.tokens_used();
             let v = verify::run(ctx, &graph, &sources, &mut points).await?;
             let t_ver = ctx.tokens_used().total() - t1.total();
-            summary.push_str(&format!("; tokens: generation {}k, verification {}k", t_gen / 1000, t_ver / 1000));
+            summary.push_str(&format!("; tokens: generation {}k, triage {}k, verification {}k", t_gen / 1000, t_tri / 1000, t_ver / 1000));
             verified = v.verified;
             model_off = v.model_off;
             for p in &points {
@@ -222,6 +250,9 @@ impl Layer for DiscoveryLayer {
             if v.model_errors > 0 {
                 summary.push_str(&format!(" ({} failed on the model, left unverified)", v.model_errors));
             }
+            if !v.stopped.is_empty() {
+                summary.push_str(&format!("; verification ended because {}", v.stopped));
+            }
         }
 
         // ---- 6. priority + store + corpus
@@ -238,6 +269,6 @@ impl Layer for DiscoveryLayer {
         if let Some(reason) = model_off {
             summary.push_str(&format!("; MODEL PASSES STOPPED: {reason}"));
         }
-        Ok(LayerReport::new(summary).with_tasks((gen.generalist_calls + gen.specialist_calls + gen.history_calls + history.calls + gen.rule_calls + ledger.calls + verified as u32).max(1)))
+        Ok(LayerReport::new(summary).with_tasks((gen.generalist_calls + gen.specialist_calls + gen.history_calls + history.calls + gen.rule_calls + ledger.calls + triage_calls + verified as u32).max(1)))
     }
 }
