@@ -521,6 +521,7 @@ mod tests {
             subsystem: None,
             verification: None,
             priority: 90,
+            triage: None,
             created_at: now(),
         }
     }

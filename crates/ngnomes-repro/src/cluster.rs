@@ -14,7 +14,9 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 /// Candidates in reproduction order: confirmed by priority, then
-/// plausible (if enabled) by priority. Rejected and unverified are out, as
+/// plausible points the verifier marked as decidable by an observed
+/// state (always: reproduction settles them by code), then the other
+/// plausible ones (if enabled) by priority. Rejected and unverified are out, as
 /// are candidates promoted by an earlier reproduction run (they carry
 /// their reproducer already), candidates listed in `done`, and candidates
 /// whose trigger breaks a rule the project's documentation states: a
@@ -28,8 +30,9 @@ pub fn intake_excluding(candidates: &[VulnerabilityCandidate], include_plausible
     let candidates: Vec<&VulnerabilityCandidate> = candidates.iter().filter(fresh).collect();
     let mut confirmed: Vec<_> = candidates.iter().filter(|c| c.verdict() == Some(Verdict::Confirmed)).map(|c| (*c).clone()).collect();
     confirmed.sort_by(|a, b| b.priority.cmp(&a.priority));
-    let mut plausible: Vec<_> = if include_plausible { candidates.iter().filter(|c| c.verdict() == Some(Verdict::Plausible)).map(|c| (*c).clone()).collect() } else { vec![] };
-    plausible.sort_by(|a, b| b.priority.cmp(&a.priority));
+    let observable = |c: &VulnerabilityCandidate| c.verification.as_ref().map(|v| !v.observable.is_empty()).unwrap_or(false);
+    let mut plausible: Vec<_> = candidates.iter().filter(|c| c.verdict() == Some(Verdict::Plausible) && (include_plausible || observable(c))).map(|c| (*c).clone()).collect();
+    plausible.sort_by(|a, b| observable(b).cmp(&observable(a)).then(b.priority.cmp(&a.priority)));
     confirmed.into_iter().chain(plausible).collect()
 }
 
@@ -263,6 +266,7 @@ mod tests {
             subsystem: None,
             verification: Some(Verification { verdict: Some(Verdict::Confirmed), reachability_path: path.iter().map(|s| s.to_string()).collect(), ..Default::default() }),
             priority,
+            triage: None,
             created_at: now(),
         }
     }
@@ -287,6 +291,14 @@ mod tests {
         let out = intake(&[a.clone(), b.clone(), r], true);
         assert_eq!(out.iter().map(|c| c.function_name.as_str()).collect::<Vec<_>>(), vec!["b", "a"]);
         assert_eq!(intake(&[a.clone(), b.clone()], false).len(), 1);
+        // A plausible point that reproduction can decide by an observed
+        // state is taken even where plausible points are not, and first
+        // among them: code settles it.
+        let mut o = cand("o", CweFamily::Logic, &[], 5);
+        o.verification.as_mut().unwrap().verdict = Some(Verdict::Plausible);
+        o.verification.as_mut().unwrap().observable = "credential-at-unnamed-peer".into();
+        assert_eq!(intake(&[a.clone(), b.clone(), o.clone()], false).iter().map(|c| c.function_name.as_str()).collect::<Vec<_>>(), vec!["b", "o"]);
+        assert_eq!(intake(&[a.clone(), b.clone(), o], true).iter().map(|c| c.function_name.as_str()).collect::<Vec<_>>(), vec!["b", "o", "a"]);
         let mut promoted = cand("p", CweFamily::Spatial, &[], 200);
         promoted.sources = vec!["reproduction".into()];
         assert_eq!(intake_excluding(&[a.clone(), b.clone(), promoted], true, &[b.id]).len(), 1, "promoted and already-reproduced candidates are not re-entered");

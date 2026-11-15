@@ -138,15 +138,28 @@ If a request would cross these lines, stop and raise it rather than implementing
   on a sentence quoted from a shown passage; points marked
   `rule:<id>`), `points` (parse, dedup; a
   point with a verdict is never merged away or rewritten; a logic point
-  always expects an assertion), `verify` (strong-tier agent with fs + facts tools incl.
+  always expects an assertion), `triage` (one main-tier call per
+  function over all its points before any verifier: a refutation counts
+  only with a line code finds in the source shown, a standing point
+  gets an estimate; no verdict is issued, `rank_score` orders the queue
+  and a refuted point is verified last, never dropped; measure it with
+  `cargo run -p ngnomes-discovery --example triage_eval -- DIR SCAN_ID
+  [PROVIDER] [N] [CONFIG]`), `verify` (strong-tier agent with fs + facts tools incl.
   `field_flow`; `submit_verdict`
   refuses unquoted rejections/confirmations and contract passages that
   are not in their file; a rejection that names a struct field the
   function never touches must quote every writer of it
-  (`outside_fields`, `writers_checked[]`); `selection` keeps a fifth of
-  the cap for each grounded lens (`rule:`, `history:`); a `logic` point is confirmed
+  (`outside_fields`, `writers_checked[]`); `run` verifies in rounds until the ceiling,
+  the token budget or the yield floor says stop (`yield_low`), ranking
+  each round by priority times what the point's family-and-lens stratum
+  has yielded so far (`Yields`); `selection` keeps a fifth of
+  each round for each grounded lens (`rule:`, `history:`); a `logic` point is confirmed
   only with `rule[]` quoted from a tree file or taken from the scan's
-  ledger, by the tool and again by `logic_verdict`; grep covers the whole tree so the documentation
+  ledger, by the tool and again by `logic_verdict`; a point with no
+  rule whose defect shows as a state Layer 4 decides by code
+  (`CweFamily::observable_states`) is marked `Verification::observable`,
+  stays `plausible`, and is reproduced right after the confirmed ones;
+  grep covers the whole tree so the documentation
   is found; `api_misuse_only` with a quoted rule is documented behaviour:
   never reproduced or reported, listed in `INDEX.md`), `priority`, `corpus`.
 - `crates/ngnomes-repro` — Layer 4: `cluster` (intake order, model-proposed /
@@ -157,7 +170,10 @@ If a request would cross these lines, stop and raise it rather than implementing
   predicted-class/family/place checks; `race_accesses`: a data race is
   placed by its two accesses, not by a caller they share), `coverage` (gcov JSON → hierarchical
   `ReachabilitySignals`, landmark→line mapping, diagnostics), `screen`
-  (reproducer source deny-list; `screen_test` for a patch's new test
+  (reproducer source deny-list; `screen_run` for build and run commands:
+  a denied tool is refused where it is the command word, never as a
+  substring of a path, and the project's own name is not a denied tool;
+  `screen_test` for a patch's new test
   files, where the project's own name is not a denied word), `tools` (`write_reproducer`, `run_reproducer`,
   `submit_reproducer` accepted only after a matched run, `test_examples`;
   a logic candidate matches only on an assertion, the driver's with
@@ -168,14 +184,19 @@ If a request would cross these lines, stop and raise it rather than implementing
   in the container and started around a run; it sends the scripted
   replies as data, records what it receives and interprets nothing;
   `Session::draw` draws the canary and, per run, the second listener's
-  address, which no reproducer is told; `credentials` finds a token in
+  address, which no reproducer is told; replies are text or hex; a
+  `dial` part makes the peer the client of a target that listens; `credentials` finds a token in
   the carriers the protocols define),
   `observe` (state observation: the agent predicts a `StatePrediction`
   and never writes a debugger command; `observer.py` is the fixed gdb
   script, a hardware write watchpoint at an object's edge or
-  breakpoints on the C library's formatted-output functions; `decide`
+  breakpoints on the C library's formatted-output functions, or an
+  access watchpoint on a block the project's own release function was
+  given, lifted when its allocator returns the block again; `decide`
   holds a write only when it is outside the object by the facts, in
-  the candidate's place, and absent from the control run;
+  the candidate's place, and absent from the control run, and an
+  access after release only for a release function with a releasing
+  role that never reaches `free()`;
   `decide_format` holds data used as a format unless the reproducer
   called a function that takes one; `decide_credential` holds a
   credential that reached both listeners as a credential, with
@@ -185,7 +206,9 @@ If a request would cross these lines, stop and raise it rather than implementing
   signature; `ensure_debugger` installs gdb into the variant image by
   code; `by_hand` renders the files and commands for an advisory),
   `agent` (per-cluster container + iterations with growing step caps and
-  carried context; `header` never lets a recorded command end its own
+  carried context; `SHIM_LINK` forces the coverage dump into every
+  reproducer link, without which a driver that dies on its assertion
+  writes no coverage; `header` never lets a recorded command end its own
   comment, `repair_header` mends stored files), `lib` (layer; promotes unexpected signals to candidates).
   Debug a cache miss with `cargo run -p ngnomes-build --example key -- DIR`.
 - `crates/ngnomes-guidelines` — once per tree, before patches and reports:
@@ -266,6 +289,11 @@ If a request would cross these lines, stop and raise it rather than implementing
   restricts to named layers; `--tui` runs under the UI; `inspect`/`watch
   <scan-id>` open the UI on a stored scan (nothing is scanned); `--setup`
   opens the setup form before a `--tui` scan.
+- `scripts/reprobench.sh` — the same case files through build, context,
+  discovery and reproduction (`--until reproduction`): was a point in
+  the case's function verified, did a reproducer match, by which
+  signal; the fixed tree is the control. Needs Docker and builds every
+  tree twice. The only measurement of Layer 4's oracles.
 - `scripts/selfbench.sh REPO` — writes bench cases from any checkout's
   own recent fixes (same commit-listing rules as the history pass, read
   from `cargo run -p ngnomes-discovery --example fix_kinds`; no model);
@@ -334,9 +362,11 @@ If a request would cross these lines, stop and raise it rather than implementing
 - Layer 3 never runs the target. Its one command is read-only `git` for
   the fix history, through `Sandbox::exec` like everything else.
 - A defect with no sanitizer-visible outcome is real only against a rule
-  quoted from the tree and checked by code (`Verification::rule`); keep
-  the logic family on that footing rather than on the model's opinion of
-  what the code should do.
+  quoted from the tree and checked by code (`Verification::rule`), or
+  as a state the defect class defines and Layer 4 observes by code
+  (`StatePrediction`); keep the logic family on that footing rather
+  than on the model's opinion of what the code should do. A point that
+  is only `observable` is never `confirmed` before it is observed.
 - Facts the model is not allowed to invent (call graph, entry points, touches)
   come from `ngnomes-analysis`; model output that contradicts them is recorded
   as a discrepancy, never merged. Header declarations travel on

@@ -276,6 +276,16 @@ pub fn field_expr(text: &str) -> std::result::Result<FieldExpr, String> {
 pub fn spec(p: &StatePrediction, canary: &str) -> std::result::Result<Value, String> {
     let (at, object, side) = match p {
         StatePrediction::WriteOutsideObject { at, object, side } => (at, object, side),
+        StatePrediction::AccessAfterRelease { at, release, object, allocator, size } => {
+            if let Some(bad) = [at, release, allocator].into_iter().chain(size.iter()).find(|n| !is_ident(n)) {
+                return Err(format!("`{bad}` is not a name"));
+            }
+            if size.len() > 2 {
+                return Err("`size` names one parameter of the allocator, or the two whose product is the size".into());
+            }
+            let object = if is_ident(object.trim()) { object.trim().to_string() } else { field_expr(object)?.expr };
+            return Ok(json!({"mode": "released", "at": at, "release": release, "object": object, "allocator": allocator, "size": size}));
+        }
         StatePrediction::InputAsFormat => return Ok(json!({"mode": "format", "canary": canary, "sinks": FORMAT_SINKS.iter().map(|(name, index)| json!([name, index])).collect::<Vec<_>>()})),
         StatePrediction::CredentialAtUnnamedPeer => return Err("a credential at a peer is read from the peer's record, not under the debugger".into()),
     };
@@ -336,6 +346,31 @@ pub fn allocates(graph: &Graph, name: &str) -> bool {
     false
 }
 
+/// Do the calls of `name` reach one of `targets` within a few levels?
+pub fn reaches(graph: &Graph, name: &str, targets: &[&str]) -> bool {
+    let Some(f) = graph.find(name) else { return false };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut level: Vec<String> = f.calls.clone();
+    for _ in 0..5 {
+        let mut next = Vec::new();
+        for callee in level {
+            if targets.contains(&callee.as_str()) {
+                return true;
+            }
+            if seen.insert(callee.clone()) {
+                if let Some(g) = graph.find(&callee) {
+                    next.extend(g.calls.iter().cloned());
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        level = next;
+    }
+    false
+}
+
 /// Is this prediction one the observer can decide for this candidate?
 /// Checked before anything runs, so the agent is told what to change.
 pub fn validate(p: &StatePrediction, target: &Target, graph: &Graph) -> std::result::Result<(), String> {
@@ -347,14 +382,36 @@ pub fn validate(p: &StatePrediction, target: &Target, graph: &Graph) -> std::res
         let fits = kinds(family);
         return Err(format!("`{}` is not a state a {} defect shows as{}", p.kind(), family.as_str(), if fits.is_empty() { String::new() } else { format!(" (for this family: {})", fits.join(", ")) }));
     }
+    let placed = |at: &String| -> std::result::Result<(), String> {
+        if graph.find(at).is_none() {
+            return Err(format!("`{at}` is not a function of the project"));
+        }
+        if at != &target.function && !target.scope_functions.iter().any(|f| f == at) {
+            return Err(format!("`{at}` is neither {}() nor on its path ({}): the state must be watched where this candidate's defect is", target.function, target.scope_functions.iter().take(8).cloned().collect::<Vec<_>>().join(", ")));
+        }
+        Ok(())
+    };
+    if let StatePrediction::AccessAfterRelease { at, release, allocator, .. } = p {
+        spec(p, "")?;
+        placed(at)?;
+        let releases = graph.roles.get(release).map(|r| r.iter().any(|r| matches!(r.kind, RoleKind::Deallocator | RoleKind::Clears))).unwrap_or(false);
+        if graph.find(release).is_none() || !releases {
+            return Err(format!("`{release}` is not a function of the project that the facts give a releasing role: name the function after whose return the block is no longer the caller's"));
+        }
+        // A block that goes back to the C library is AddressSanitizer's to
+        // watch, and a function that only sometimes frees (a reference
+        // count) has not ended the object's life by returning.
+        if reaches(graph, release, &["free", "munmap", "realloc"]) {
+            return Err(format!("{release}() can hand its block to free(): AddressSanitizer reports a use after that, so reproduce it with run_reproducer. This state is for memory a pool or arena of the project keeps"));
+        }
+        if !allocates(graph, allocator) {
+            return Err(format!("`{allocator}` is not known to hand out memory; name the project function that gives released blocks out again"));
+        }
+        return Ok(());
+    }
     let StatePrediction::WriteOutsideObject { at, object, .. } = p else { return Ok(()) };
     spec(p, "")?;
-    if graph.find(at).is_none() {
-        return Err(format!("`{at}` is not a function of the project"));
-    }
-    if at != &target.function && !target.scope_functions.iter().any(|f| f == at) {
-        return Err(format!("`{at}` is neither {}() nor on its path ({}): the state must be watched where this candidate's defect is", target.function, target.scope_functions.iter().take(8).cloned().collect::<Vec<_>>().join(", ")));
-    }
+    placed(at)?;
     if let WatchedObject::Block { allocator, size } = object {
         if !allocates(graph, allocator) {
             return Err(format!("`{allocator}` is not known to hand out memory: it has no allocator role in the facts, and it is not a function of the project that returns a pointer and reaches malloc/calloc/realloc/mmap. Name the function whose return value is the block"));
@@ -546,7 +603,24 @@ fn relative(file: &str, workdir: &str) -> Option<String> {
 
 /// Is this write outside the object, or what makes it legitimate?
 fn attribute(hit: &Hit, p: &StatePrediction, facts: &Facts, workdir: &str) -> std::result::Result<Violation, String> {
-    let StatePrediction::WriteOutsideObject { at, object, side } = p else { return Err("not a write".into()) };
+    if let StatePrediction::AccessAfterRelease { at, release, object, allocator, .. } = p {
+        let Some(depth) = hit.frames.iter().position(|f| &f.function == at) else {
+            return Err(format!("an access outside {at}()"));
+        };
+        let in_tree: Vec<(String, String)> = hit.frames[..=depth].iter().filter(|f| f.function != "?").filter_map(|f| relative(&f.file, workdir).map(|file| (f.function.clone(), format!("{file}:{}", f.line)))).collect();
+        let Some((writer, place)) = in_tree.first().cloned() else { return Err("an access with no frame of the project on its stack".into()) };
+        if place.contains(outcome::DRIVER_DIR) {
+            return Err(format!("an access by the reproducer's own code ({writer}): a caller that keeps a pointer past the release breaks the API, the target does not"));
+        }
+        // The release function and the allocator work on released blocks
+        // by design: their free lists live there.
+        if let Some(f) = hit.frames[..=depth].iter().find(|f| &f.function == release || facts.bookkeeping(&f.function, allocator)) {
+            return Err(format!("the allocator's own bookkeeping ({}())", f.function));
+        }
+        let frames = in_tree.iter().filter(|(_, place)| !place.contains(outcome::DRIVER_DIR)).map(|(f, place)| format!("{f} {place}")).collect();
+        return Ok(Violation { frames, writer, place, what: format!("accessed the block `{object}` pointed to after {release}() released it and before {allocator}() handed it out again") });
+    }
+    let StatePrediction::WriteOutsideObject { at, object, side } = p else { return Err("not a watched state".into()) };
     let Some(depth) = hit.frames.iter().position(|f| &f.function == at) else {
         return Err(format!("a write after {at}() had returned"));
     };
@@ -614,18 +688,9 @@ fn attribute(hit: &Hit, p: &StatePrediction, facts: &Facts, workdir: &str) -> st
     Ok(Violation { frames, writer, place, what })
 }
 
-/// The states a family's defects can show as, by `StatePrediction::kind`:
-/// a write outside an object for the write itself or a size computed
-/// wrongly before it; input used as a format for the input family; a
-/// credential at a peer the application never named for a decision that
-/// does not hold or input that redirects the target.
+/// The states a family's defects can show as (`CweFamily::observable_states`).
 pub fn kinds(family: CweFamily) -> Vec<&'static str> {
-    match family {
-        CweFamily::Spatial | CweFamily::Integer | CweFamily::Arithmetic => vec!["write-outside-object"],
-        CweFamily::Input => vec!["input-as-format", "credential-at-unnamed-peer"],
-        CweFamily::Logic => vec!["credential-at-unnamed-peer"],
-        _ => vec![],
-    }
+    family.observable_states().to_vec()
 }
 
 /// Does any state of this family need the debugger?
@@ -637,6 +702,7 @@ pub fn needs_debugger(family: CweFamily) -> bool {
 pub fn describe(p: &StatePrediction) -> String {
     let (at, object, side) = match p {
         StatePrediction::WriteOutsideObject { at, object, side } => (at, object, side),
+        StatePrediction::AccessAfterRelease { at, release, object, allocator, .. } => return format!("while {at}() runs, the block `{object}` pointed to when {release}() was called is read or written before {allocator}() hands it out again"),
         StatePrediction::InputAsFormat => return "bytes the reproducer supplied as data (its canary) arrive as the format of a printf-family call".into(),
         StatePrediction::CredentialAtUnnamedPeer => return "a credential set for the peer the reproducer was given arrives, as a credential, at a second peer whose address only the first peer's reply named".into(),
     };
@@ -655,8 +721,15 @@ fn unarmed(raw: &Raw, p: &StatePrediction) -> Option<(ObservationStatus, String)
     if raw.armed > 0 {
         return None;
     }
-    let StatePrediction::WriteOutsideObject { at, object, .. } = p else { return None };
     let errors = raw.errors.join("; ");
+    if let StatePrediction::AccessAfterRelease { release, .. } = p {
+        return Some(if raw.at_hits == 0 {
+            (ObservationStatus::NotHeld, format!("{release}() was never called{}", if errors.is_empty() { String::new() } else { format!(" ({errors})") }))
+        } else {
+            (ObservationStatus::Unobserved, format!("{release}() was called but the block could not be located: {}", if errors.is_empty() { "it was given a null pointer" } else { errors.as_str() }))
+        });
+    }
+    let StatePrediction::WriteOutsideObject { at, object, .. } = p else { return None };
     Some(if raw.at_hits == 0 {
         (ObservationStatus::NotHeld, format!("{at}() was never entered{}", if errors.is_empty() { String::new() } else { format!(" ({errors})") }))
     } else if !errors.is_empty() {
@@ -705,15 +778,19 @@ fn trigger_violations(plan: &Plan, facts: &Facts, workdir: &str, trigger: &std::
     if let Some(e) = raw.errors.iter().find(|e| e.contains("could not watch")) {
         return Err(Box::new(Decision::of(ObservationStatus::Unobserved, format!("the watchpoint could not be set: {e}"))));
     }
-    let seen = if dismissed.is_empty() { "no write changed the bytes next to the object".to_string() } else { format!("the only writes next to the object were: {}", dismissed.join("; ")) };
-    Err(Box::new(Decision::of(
-        ObservationStatus::NotHeld,
-        format!(
-            "the watch was set {} time(s) on the triggering run (it {}) and {seen}. The watch covers the first byte(s) next to the object's edge and sees only a write that changes them: a contiguous overrun is seen, a write far past the edge or one that stores the value already there is not",
-            raw.armed,
-            ended(raw)
-        ),
-    )))
+    let released = matches!(plan.prediction, StatePrediction::AccessAfterRelease { .. });
+    let seen = match (released, dismissed.is_empty()) {
+        (false, true) => "no write changed the bytes next to the object".to_string(),
+        (false, false) => format!("the only writes next to the object were: {}", dismissed.join("; ")),
+        (true, true) => "nothing touched the watched bytes of a released block".to_string(),
+        (true, false) => format!("the only accesses to a released block were: {}", dismissed.join("; ")),
+    };
+    let covers = if released {
+        "The watch covers the first eight bytes of what `object` points to, on the four most recent releases: name the member the stale code touches (an array member is watched from its start), and release little else in between"
+    } else {
+        "The watch covers the first byte(s) next to the object's edge and sees only a write that changes them: a contiguous overrun is seen, a write far past the edge or one that stores the value already there is not"
+    };
+    Err(Box::new(Decision::of(ObservationStatus::NotHeld, format!("the watch was set {} time(s) on the triggering run (it {}) and {seen}. {covers}", raw.armed, ended(raw)))))
 }
 
 /// The verdict on a prediction from both runs' records.
@@ -723,33 +800,35 @@ pub fn decide(plan: &Plan, target: &Target, facts: &Facts, workdir: &str, run: &
         Err(d) => return *d,
     };
     let first = &found[0];
-    let sig = CrashSignature { tool: TOOL.into(), kind: plan.prediction.kind().into(), frames: first.frames.clone(), headline: format!("write outside an object: {}() at {} {}", first.writer, first.place, first.what) };
+    let released = matches!(plan.prediction, StatePrediction::AccessAfterRelease { .. });
+    let label = if released { "access after release" } else { "write outside an object" };
+    let sig = CrashSignature { tool: TOOL.into(), kind: plan.prediction.kind().into(), frames: first.frames.clone(), headline: format!("{label}: {}() at {} {}", first.writer, first.place, first.what) };
     if !(outcome::frame_in(&sig, &target.scope_functions) || outcome::frame_in(&sig, std::slice::from_ref(&target.function)) || outcome::frame_in_file(&sig, &target.file)) {
-        return Decision::of(ObservationStatus::NotHeld, format!("{}() at {} {}, but that function is neither {}() nor on its path or in its file: a write outside an object elsewhere is not this candidate's defect", first.writer, first.place, first.what, target.function));
+        return Decision::of(ObservationStatus::NotHeld, format!("{}() at {} {}, but that function is neither {}() nor on its path or in its file: a {label} elsewhere is not this candidate's defect", first.writer, first.place, first.what, target.function));
     }
     let control = match control {
         Some(Ok(c)) => c,
-        Some(Err(e)) => return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the write ({}), but the control run could not be observed: {e}", first.what)),
+        Some(Err(e)) => return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label} ({}), but the control run could not be observed: {e}", first.what)),
         None => return Decision::of(ObservationStatus::Unobserved, "the control run was not made"),
     };
     if let Some((_, why)) = unarmed(control, &plan.prediction) {
-        return Decision::of(ObservationStatus::NotHeld, format!("the triggering run shows the write, but on the control run {why}: the control must take the same path with an input that fits, or it shows nothing"));
+        return Decision::of(ObservationStatus::NotHeld, format!("the triggering run shows the {label}, but on the control run {why}: the control must take the same path with an input that fits, or it shows nothing"));
     }
     if matches!(&control.end, Some(End { signal: Some(_), .. })) || control.truncated {
-        return Decision::of(ObservationStatus::NotHeld, format!("the triggering run shows the write, but the control run {}: it must be a benign input that runs to its end", if control.truncated { "was stopped after too many debugger stops".to_string() } else { ended(control) }));
+        return Decision::of(ObservationStatus::NotHeld, format!("the triggering run shows the {label}, but the control run {}: it must be a benign input that runs to its end", if control.truncated { "was stopped after too many debugger stops".to_string() } else { ended(control) }));
     }
     if let Some(v) = control.hits.iter().find_map(|h| attribute(h, &plan.prediction, facts, workdir).ok()) {
-        return Decision::of(ObservationStatus::NotHeld, format!("the control run shows the same kind of write ({}() at {} {}): either this is what the code does with any input, or the control input is not benign. Choose an object whose neighbour only the defect writes, or a control that fits", v.writer, v.place, v.what));
+        return Decision::of(ObservationStatus::NotHeld, format!("the control run shows the same kind of {} ({}() at {} {}): either this is what the code does with any input, or the control input is not benign. Choose an object whose neighbour only the defect writes, or a control that fits", if released { "access" } else { "write" }, v.writer, v.place, v.what));
     }
-    let mut report = format!("State observed under gdb (hardware write watchpoint), decided by code.\nPrediction: {}.\n\nTriggering run: {}\n", describe(&plan.prediction), run.trim());
+    let mut report = format!("State observed under gdb (hardware watchpoint), decided by code.\nPrediction: {}.\n\nTriggering run: {}\n", describe(&plan.prediction), run.trim());
     for (i, v) in found.iter().enumerate() {
-        report.push_str(&format!("  write {}: {}() at {} {}\n", i + 1, v.writer, v.place, v.what));
+        report.push_str(&format!("  {} {}: {}() at {} {}\n", if released { "access" } else { "write" }, i + 1, v.writer, v.place, v.what));
         for (n, f) in v.frames.iter().enumerate() {
             report.push_str(&format!("    #{n} {f}\n"));
         }
     }
-    report.push_str(&format!("\nControl run: {}\n  the same watch was set {} time(s), the run {}, and no write outside the object was seen.\n", plan.control_run.trim(), control.armed, ended(control)));
-    let why = format!("MATCH (observed state): {}() at {} {}; the control run reached the same watch without such a write. submit_reproducer will be accepted for this exact build/run", first.writer, first.place, first.what);
+    report.push_str(&format!("\nControl run: {}\n  the same watch was set {} time(s), the run {}, and no such {} was seen.\n", plan.control_run.trim(), control.armed, ended(control), if released { "access" } else { "write" }));
+    let why = format!("MATCH (observed state): {}() at {} {}; the control run reached the same watch without it. submit_reproducer will be accepted for this exact build/run", first.writer, first.place, first.what);
     Decision { status: ObservationStatus::Held, why, signature: Some(sig), report }
 }
 
@@ -955,7 +1034,7 @@ mod tests {
     use std::sync::Arc;
 
     fn target(function: &str, file: &str, facts: Facts) -> Target {
-        let candidate = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "t".into(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: file.into(), line_start: 1, line_end: 9 }, function: None, function_name: function.into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, created_at: now() };
+        let candidate = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "t".into(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: file.into(), line_start: 1, line_end: 9 }, function: None, function_name: function.into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, triage: None, created_at: now() };
         Target { candidate, file: file.into(), function: function.into(), range: (1, 9), landmark_lines: vec![], scope_functions: vec![function.into(), "fill".into()], variant: Variant::AddressUndefined, facts: Arc::new(facts) }
     }
 
@@ -1271,10 +1350,52 @@ mod tests {
         assert_eq!(kinds(CweFamily::Spatial), vec!["write-outside-object"]);
         assert_eq!(kinds(CweFamily::Input), vec!["input-as-format", "credential-at-unnamed-peer"]);
         assert_eq!(kinds(CweFamily::Logic), vec!["credential-at-unnamed-peer"]);
-        assert!(kinds(CweFamily::Temporal).is_empty() && kinds(CweFamily::Concurrency).is_empty());
-        assert!(needs_debugger(CweFamily::Input) && needs_debugger(CweFamily::Integer) && !needs_debugger(CweFamily::Logic));
+        assert_eq!(kinds(CweFamily::Pointer), vec!["access-after-release"]);
+        assert!(kinds(CweFamily::Resource).is_empty() && kinds(CweFamily::Concurrency).is_empty());
+        assert!(needs_debugger(CweFamily::Input) && needs_debugger(CweFamily::Integer) && needs_debugger(CweFamily::Temporal) && !needs_debugger(CweFamily::Logic));
         for p in [StatePrediction::InputAsFormat, StatePrediction::CredentialAtUnnamedPeer, field_plan().prediction] {
             assert!(kinds(CweFamily::Spatial).contains(&p.kind()) || kinds(CweFamily::Input).contains(&p.kind()));
         }
+    }
+
+    fn release_plan() -> Plan {
+        Plan { prediction: StatePrediction::AccessAfterRelease { at: "list_cursor_len".into(), release: "node_release".into(), object: "n".into(), allocator: "node_new".into(), size: vec![] }, control_run: "./r".into() }
+    }
+
+    #[test]
+    fn a_use_after_the_projects_own_release_holds_and_its_allocator_does_not_count() {
+        let mut t = target("list_cursor_len", "src/u.c", Facts::default());
+        t.candidate.family = CweFamily::Temporal;
+        t.scope_functions = vec!["list_cursor_len".into()];
+        let arm = json!({"address": 9000, "size": 0, "release": "node_release", "expr": "n", "watched": [9000, 8]});
+        let hit = |frames: Value| json!({"address": 9000, "length": 8, "changed": [], "arm": arm, "frames": frames});
+        let stale = hit(json!([frame("list_cursor_len", "/work/src/u.c", 10), frame("main", "/work/.ngnomes-repro/repro.c", 14)]));
+        let reuse = hit(json!([frame("node_new", "/work/src/u.c", 6), frame("main", "/work/.ngnomes-repro/repro.c", 15)]));
+        let relink = hit(json!([frame("node_release", "/work/src/u.c", 7), frame("list_drop_head", "/work/src/u.c", 9), frame("list_cursor_len", "/work/src/u.c", 10)]));
+        let trigger = raw(json!({"armed": 1, "at_hits": 1, "arm": arm, "end": {"exit": 0}, "hits": [stale, reuse.clone(), relink.clone()]}));
+        let control = raw(json!({"armed": 1, "at_hits": 1, "arm": arm, "end": {"exit": 0}, "hits": [reuse, relink]}));
+        let d = decide(&release_plan(), &t, &t.facts, "/work", "./r x", &trigger, Some(&control));
+        assert!(d.held(), "{}", d.why);
+        let sig = d.signature.unwrap();
+        assert_eq!((sig.tool.as_str(), sig.kind.as_str()), ("watchpoint", "access-after-release"));
+        assert!(sig.headline.contains("access after release: list_cursor_len() at src/u.c:10 accessed the block `n` pointed to after node_release() released it and before node_new() handed it out again"), "{}", sig.headline);
+        // The control as the trigger: only the allocator and the release function touched it.
+        let d = decide(&release_plan(), &t, &t.facts, "/work", "./r", &control, Some(&control));
+        assert_eq!(d.status, ObservationStatus::NotHeld);
+        assert!(d.why.contains("an access outside list_cursor_len()") && d.why.contains("the allocator's own bookkeeping (node_release())") && d.why.contains("name the member the stale code touches"), "{}", d.why);
+        // A reproducer that keeps the pointer itself breaks the API; the target did nothing.
+        let by_driver = raw(json!({"armed": 1, "at_hits": 1, "arm": arm, "end": {"exit": 0}, "hits": [hit(json!([frame("peek", "/work/.ngnomes-repro/repro.c", 4), frame("list_cursor_len", "/work/src/u.c", 10)]))]}));
+        assert!(decide(&release_plan(), &t, &t.facts, "/work", "./r", &by_driver, None).why.contains("a caller that keeps a pointer past the release breaks the API"));
+        // The release function never ran: the state is absent, not unknown.
+        let unreleased = raw(json!({"armed": 0, "at_hits": 0, "end": {"exit": 0}}));
+        let d = decide(&release_plan(), &t, &t.facts, "/work", "./r", &unreleased, None);
+        assert!(d.status == ObservationStatus::NotHeld && d.why.contains("node_release() was never called"), "{}", d.why);
+        let s = spec(&release_plan().prediction, "").unwrap();
+        assert_eq!(s, json!({"mode": "released", "at": "list_cursor_len", "release": "node_release", "object": "n", "allocator": "node_new", "size": []}));
+        let member = StatePrediction::AccessAfterRelease { at: "f".into(), release: "r".into(), object: "pool -> start".into(), allocator: "a".into(), size: vec![] };
+        assert_eq!(spec(&member, "").unwrap()["object"], json!("pool->start"));
+        let bad = StatePrediction::AccessAfterRelease { at: "f".into(), release: "r".into(), object: "*(char **)p".into(), allocator: "a".into(), size: vec![] };
+        assert!(spec(&bad, "").is_err());
+        assert_eq!(kinds(CweFamily::Temporal), vec!["access-after-release"]);
     }
 }

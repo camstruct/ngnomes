@@ -831,3 +831,95 @@ async fn rules_are_collected_placed_checked_and_confirmed_against_the_ledger() {
     assert!(fetcher2.asked.lock().unwrap().is_empty());
     fs::remove_dir_all(&root).ok();
 }
+
+/// Answers the triage pass with a fixed text and leaves every other call
+/// to the routing mock.
+struct TriagingMock {
+    inner: Arc<RoutingMock>,
+    answer: String,
+}
+#[async_trait]
+impl LlmProvider for TriagingMock {
+    fn name(&self) -> &str {
+        "triaging"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        if !req.messages.iter().any(|m| m.role == Role::System && m.content.contains("You triage suspicious points")) {
+            return self.inner.complete(req).await;
+        }
+        self.inner.requests.lock().unwrap().push(req);
+        let mut resp = ChatResponse::text(self.answer.clone());
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+/// One call per function shows the function, its callers and all its
+/// points. A refutation counts with a line of that code and moves the
+/// point to the back of the queue without a verdict; a point that stands
+/// is ranked by the triage pass's estimate, which can bring one the
+/// generator undersold within reach of the verifier.
+#[tokio::test]
+async fn triage_reranks_a_functions_points_before_any_verifier_runs() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    // Point 1 is the overflow (score 0.7), point 2 the NULL dereference (0.35).
+    let answer = json!({"points": [
+        {"n": 1, "stands": false, "likelihood": 0.05, "quote": "if (!ok(n)) return -1;", "reason": "the length is checked before the copy"},
+        {"n": 2, "stands": true, "likelihood": 0.8, "reason": "nothing checks p"}]});
+    let llm = Arc::new(TriagingMock { inner: RoutingMock::new(), answer: answer.to_string() });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.discovery.max_points_verified = 1;
+    cfg.discovery.min_score_to_verify = 0.5;
+    let c = ctx(&root, store.clone(), llm.clone(), cfg);
+    let report = DiscoveryLayer::new().run(&c).await.unwrap();
+    let s = &report.summary;
+    assert!(s.contains("triage: 2 point(s) in 1 function(s), 1 call(s): 1 refuted by a quoted line, 1 rated above their generator's score"), "{s}");
+    assert!(s.contains("verification ended because the ceiling of 1 verification(s) was reached"), "{s}");
+    assert_eq!(llm.inner.count("You triage suspicious points"), 1, "one call for the one function with points");
+    let shown = llm.inner.requests.lock().unwrap().iter().find(|r| r.messages.iter().any(|m| m.content.contains("You triage suspicious points"))).unwrap().messages.last().unwrap().content.clone();
+    assert!(shown.contains("=== functions that call it ===") && shown.contains("// main (src/main.c:"), "the callers' source is shown: {shown}");
+    assert!(shown.contains("=== points raised against this function ===\n1. [spatial; raised by generalist, specialist:spatial; generator score 0.70]") && shown.contains("\n2. [pointer; raised by generalist; generator score 0.35] NULL deref of p"), "{shown}");
+
+    let cands = store.candidates(c.scan).unwrap();
+    let overflow = cands.iter().find(|p| p.family == CweFamily::Spatial).unwrap();
+    let null = cands.iter().find(|p| p.family == CweFamily::Pointer).unwrap();
+    // The refuted point keeps its place in the store, without a verdict.
+    let t = overflow.triage.as_ref().unwrap();
+    assert!(!t.stands && t.quote == "if (!ok(n)) return -1;" && overflow.verification.is_none(), "{t:?}");
+    assert!(overflow.refuted() && overflow.score == 0.7, "the generator's score is kept beside the triage");
+    // The point the generator scored under the threshold was lifted and took the one seat.
+    assert_eq!(null.triage.as_ref().map(|t| (t.stands, t.likelihood)), Some((true, 0.8)));
+    assert_eq!(null.verdict(), Some(Verdict::Rejected), "the verifier, not the triage pass, issued the verdict");
+
+    // A refutation that quotes nothing from the code shown changes nothing.
+    let store = Arc::new(MemoryStore::new());
+    let answer = json!({"points": [{"n": 1, "stands": false, "likelihood": 0.0, "quote": "every caller validates the length first", "reason": "callers check"}]});
+    let llm = Arc::new(TriagingMock { inner: RoutingMock::new(), answer: answer.to_string() });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.discovery.max_points_verified = 1;
+    let c = ctx(&root, store.clone(), llm, cfg);
+    let report = DiscoveryLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("0 refuted by a quoted line"), "{}", report.summary);
+    let cands = store.candidates(c.scan).unwrap();
+    let overflow = cands.iter().find(|p| p.family == CweFamily::Spatial).unwrap();
+    assert!(!overflow.refuted() && overflow.rank_score() == 0.7 && overflow.verdict() == Some(Verdict::Confirmed));
+
+    // Switched off: no call, and the points are ranked as their generators scored them.
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.discovery.triage = false;
+    let c = ctx(&root, store.clone(), llm.clone(), cfg);
+    let report = DiscoveryLayer::new().run(&c).await.unwrap();
+    assert!(!report.summary.contains("triage:") && llm.count("You triage suspicious points") == 0, "{}", report.summary);
+    assert!(store.candidates(c.scan).unwrap().iter().all(|p| p.triage.is_none()));
+    fs::remove_dir_all(&root).ok();
+}

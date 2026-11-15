@@ -72,6 +72,8 @@ configuration:
   --only LAYER             with --resume, run exactly these layers (repeatable):
                            inventory, build, context, discovery, reproduction,
                            patch, report
+  --until LAYER            stop after this layer: the later ones are not run
+                           (a bench that measures reproduction needs no patch)
   --setup                  open the setup form first (subtrees, subsystem, hints,
                            provider, model), then run the scan under the UI
   --tui                    run the scan inside the terminal UI (live views of
@@ -97,6 +99,10 @@ publish (after a scan; see [publish] in the configuration):
   --force                  with --push, overwrite branches that exist on the fork
   -h, --help               show this help";
 
+
+/// The pipeline's layers, in order.
+const LAYER_ORDER: [&str; 7] = ["inventory", "build", "context", "discovery", "reproduction", "patch", "report"];
+
 #[derive(Debug, Default)]
 struct Args {
     dir: Option<PathBuf>,
@@ -112,6 +118,7 @@ struct Args {
     no_build: bool,
     resume: Option<uuid::Uuid>,
     only: Vec<String>,
+    until: Option<String>,
     print_config: bool,
     verbose: bool,
     events: bool,
@@ -156,6 +163,13 @@ fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, String> {
             "--events" => args.events = true,
             "--no-build" => args.no_build = true,
             "--only" => args.only.push(value("--only")?),
+            "--until" => {
+                let v = value("--until")?;
+                if !LAYER_ORDER.contains(&v.as_str()) {
+                    return Err(format!("--until takes a layer: {}", LAYER_ORDER.join(", ")));
+                }
+                args.until = Some(v);
+            }
             "--resume" => {
                 let v = value("--resume")?;
                 args.resume = Some(v.parse().map_err(|_| format!("--resume: not a scan id: {v}"))?);
@@ -546,15 +560,28 @@ fn main() -> ExitCode {
     let raw = args.events;
     let token_cap = config.pipeline.max_tokens_per_scan;
     let config_for_editor = config.clone();
-    let orchestrator = Orchestrator::new(config, Arc::clone(&store), llm, sandboxes).with_event_sink(Arc::new(sink))
-        .with_layer(InventoryLayer)
-        .with_layer(BuildLayer::new())
-        .with_layer(ContextLayer::new())
-        .with_layer(DiscoveryLayer::new())
-        .with_layer(ReproductionLayer::new())
-        .with_layer(PatchLayer::new())
-        .with_layer(ReportLayer::new())
-        .with_observer(describe);
+    // `--until` ends the pipeline after the named layer.
+    let last = args.until.as_deref().and_then(|u| LAYER_ORDER.iter().position(|l| *l == u)).unwrap_or(LAYER_ORDER.len() - 1);
+    let mut orchestrator = Orchestrator::new(config, Arc::clone(&store), llm, sandboxes).with_event_sink(Arc::new(sink)).with_layer(InventoryLayer);
+    if last >= 1 {
+        orchestrator = orchestrator.with_layer(BuildLayer::new());
+    }
+    if last >= 2 {
+        orchestrator = orchestrator.with_layer(ContextLayer::new());
+    }
+    if last >= 3 {
+        orchestrator = orchestrator.with_layer(DiscoveryLayer::new());
+    }
+    if last >= 4 {
+        orchestrator = orchestrator.with_layer(ReproductionLayer::new());
+    }
+    if last >= 5 {
+        orchestrator = orchestrator.with_layer(PatchLayer::new());
+    }
+    if last >= 6 {
+        orchestrator = orchestrator.with_layer(ReportLayer::new());
+    }
+    let orchestrator = orchestrator.with_observer(describe);
 
     let mut pipeline = PipelineContext::new(scope);
     if !hints.is_empty() {
@@ -706,6 +733,9 @@ mod tests {
         assert!(parse("watch nope").is_err());
         assert_eq!(a.resume.map(|u| u.to_string()).as_deref(), Some("4e35240f-d9f6-4810-bab1-fdaa330f3b26"));
         assert_eq!(a.only, vec!["reproduction"]);
+        assert_eq!(a.until, None);
+        assert_eq!(parse("/src/foo --until reproduction").unwrap().until.as_deref(), Some("reproduction"));
+        assert!(parse("/src/foo --until verify").is_err());
         assert_eq!(a.sandbox, Some(SandboxBackend::Host));
         assert_eq!(a.provider, Some(Provider::Anthropic));
         assert_eq!(a.api_key_file, Some(PathBuf::from("/k")));

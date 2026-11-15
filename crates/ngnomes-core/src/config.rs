@@ -501,8 +501,24 @@ pub struct DiscoveryConfig {
     pub ensemble: u32,
     /// Generator score below which a point is not sent to the verifier.
     pub min_score_to_verify: f32,
-    /// Upper bound on strong-tier verifications per scan.
+    /// Ceiling on strong-tier verifications per scan (0 = verify
+    /// nothing). Set it high to let the token budget and the yield
+    /// floor below decide where verification ends.
     pub max_points_verified: usize,
+    /// Tokens verification may spend per scan (prompt plus completion);
+    /// 0 = no budget of its own.
+    pub verify_token_budget: u64,
+    /// Verification stops when fewer than this share of its most recent
+    /// verdicts (`verify_yield_window` of them) found a real defect: the
+    /// ranking has run into points that do not pay. 0 = never stop on yield.
+    pub verify_min_yield: f32,
+    pub verify_yield_window: usize,
+    /// Before verification, look at each function's points together in
+    /// one main-tier call: refute what the code shown rules out (with a
+    /// quote that code checks) and re-rank the rest.
+    pub triage: bool,
+    /// Generator score below which a point is not even triaged.
+    pub triage_min_score: f32,
     /// Tool-calling steps the verifier may spend per point.
     pub verifier_max_steps: u32,
     /// Upper bound on functions hunted per scan (core pool first).
@@ -542,6 +558,11 @@ impl Default for DiscoveryConfig {
             ensemble: 1,
             min_score_to_verify: 0.3,
             max_points_verified: 60,
+            verify_token_budget: 0,
+            verify_min_yield: 0.08,
+            verify_yield_window: 40,
+            triage: true,
+            triage_min_score: 0.1,
             verifier_max_steps: 16,
             max_functions: 2000,
             corpus_examples: 3,

@@ -323,6 +323,44 @@ specificity varies, so findings must be tested on patched code too.
   above the threshold, the few hundred a full scan can verify would
   rarely include one from the lenses that have evidence behind them.
   A fifth of the cap is theirs.
+- **Verification ends when it stops paying, not at a count.** Read
+  from the stored scans: on curl and libxml2 a fixed cap of 300 left
+  nine in ten functions that drew a point without a single
+  verification, and it cut inside score bands that still confirmed a
+  sixth to a half of what they were given, while generation had taken
+  eleven tokens for every one spent verifying. A count cannot know
+  where the queue stops paying; the verdicts can. So the ceiling is
+  now only a ceiling, a token budget bounds the spend, and the run
+  ends when a window of recent verdicts falls under a yield floor.
+- **Seats follow the strata that pay.** On curl the resource family
+  confirmed 29 of 62 verified points and the pointer family 8 of 74;
+  on libxml2 the pointer family confirmed 49 of 73. No prior could
+  have said which, and a fixed ranking spent the same share on both.
+  The yield of each family-and-lens stratum is estimated as verdicts
+  arrive, pulled towards the scan's overall yield while they are few,
+  and multiplies the priority of the points still waiting. It is a
+  weight, not a gate: every stratum keeps being tried. The first run
+  with it showed what an unbounded weight does: seeded with curl's
+  earlier verdicts, three rounds in a row went to the resource family
+  alone and confirmed leaks and lost error codes, real and nearly all
+  of low severity. A count of finds rewards the family that is easiest
+  to confirm. So a find now counts by the severity the verifier gave
+  it, the weight is held between 0.67 and 1.5, and a family takes at
+  most a third of a round while others wait.
+- **A cheap pass re-ranks before the expensive one.** A guard that
+  stands in the function or in a caller is the reason in most
+  rejections, and that is a question one call can answer for all of a
+  function's points at once, for about a fifth of what one agentic
+  verification costs. Two things keep it from costing findings. A
+  refutation needs a line that code finds in the source shown, so
+  "callers guarantee it" with nothing to quote changes nothing. And
+  the pass only orders the queue: it gives no verdict, a refuted point
+  is verified last instead of never, and no point leaves the queue on
+  its estimate. Measured on forty curl functions whose points already
+  had verdicts, it refuted none of the twenty real points and four of
+  the twenty-nine rejected ones, and with seats for a third of the
+  points its ranking would have reached fifteen of the real ones where
+  the generators' scores reached eleven.
 - **A rejection is held to the facts it leans on.** The third miss was
   raised and then rejected: the verifier named the very field the fix
   later added to the comparison, and argued it was derived from a
@@ -558,6 +596,24 @@ function of the candidate's file stood three frames up one of the
 stacks. Both threads had merely come through it. No fix to the
 predicted defect could silence that report, and five patch iterations
 proved it. A race is now placed by its accesses, not by their callers.
+Two more were found when the loopback peer was first used on curl, and
+neither had to do with the peer. The command screen refused any command
+that contained a denied tool's name as a substring, so on a project
+named after such a tool every path to its own library was refused: 502
+tool calls in the stored curl scan, and agents that learned to write
+`libcur?.so`. A tool is now refused where it is run, as the command
+word of a command, and the project's own name is not a denied tool.
+And the coverage shim never flushed anything on an assertion: its
+reference to the compiler's dump function was weak, and a weak
+reference pulls nothing out of an archive, so the handler found no
+function to call. Thirty-four of curl's sixty-one driver assertions
+had fired without coverage and were refused for it, until an agent
+thought of calling the dump itself. The link flags now force the
+function in. Both cost whole iterations on every logic candidate, the
+family that can only be reproduced by a driver assertion. The same run
+showed agents spending steps looking for the library to link: the
+sanitized build is in the container, and the file tools read the
+checkout. The task now lists the libraries that build holds.
 
 ## Layer 5 · Patch
 

@@ -32,7 +32,7 @@ pub fn base(sig: Option<&CrashSignature>, outcome: &ReproOutcome) -> Severity {
         // defect as the overflows above, in memory the sanitizer does
         // not guard.
         "watchpoint" => match k {
-            "write-outside-object" => Severity::High,
+            "write-outside-object" | "access-after-release" => Severity::High,
             _ => Severity::Low,
         },
         // Data used as a format, seen at the call: the defect is shown,
@@ -132,7 +132,7 @@ mod tests {
     use uuid::Uuid;
 
     fn cand(reachable: bool, misuse: bool) -> VulnerabilityCandidate {
-        VulnerabilityCandidate { id: Uuid::new_v4(), title: String::new(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: PathBuf::from("a.c"), line_start: 1, line_end: 1 }, function: None, function_name: "f".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(Verification { attacker_reachable: reachable, api_misuse_only: misuse, ..Default::default() }), priority: 1, created_at: now() }
+        VulnerabilityCandidate { id: Uuid::new_v4(), title: String::new(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: PathBuf::from("a.c"), line_start: 1, line_end: 1 }, function: None, function_name: "f".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(Verification { attacker_reachable: reachable, api_misuse_only: misuse, ..Default::default() }), priority: 1, triage: None, created_at: now() }
     }
 
     #[test]

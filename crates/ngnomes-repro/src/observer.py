@@ -7,7 +7,10 @@
 # or a block handed out by one of the project's allocation functions) and the
 # function during which it is watched. The script puts a hardware write
 # watchpoint on the bytes next to that object and records every write that
-# changes them, with the call stack. In its other mode the specification
+# changes them, with the call stack. For a block that one of the project's
+# functions releases, the watchpoint is set on the block when that function
+# returns, records every read or write of it, and is lifted when the
+# project's allocator hands the block out again. In its last mode the specification
 # lists formatted-output functions of the C library; the script stops at
 # each call and records those whose format string carries the run's canary.
 # It reports what happened and nothing else: whether a recorded event is a
@@ -25,7 +28,7 @@ OUT = os.environ["NGNOMES_OBS_OUT"]
 MAX_STOPS = int(SPEC.get("max_stops", 20000))
 MAX_HITS = 8
 MAX_FRAMES = 48
-SLOTS = 4 if SPEC["mode"] == "block" else 1
+SLOTS = 4 if SPEC["mode"] in ("block", "released") else 1
 FATAL = {"SIGSEGV", "SIGABRT", "SIGBUS", "SIGFPE", "SIGILL", "SIGSYS"}
 
 res = {"armed": 0, "arm": None, "hits": [], "errors": [], "end": None, "stops": 0, "truncated": False, "at_hits": 0}
@@ -95,8 +98,9 @@ def drop(watch):
 
 
 def arm(info):
-    edge = info["address"] if SPEC["side"] == "before" else info["address"] + info["size"]
-    start, n = span(edge, SPEC["side"])
+    side = SPEC.get("side", "after")
+    edge = info["address"] if side == "before" else info["address"] + info["size"]
+    start, n = span(edge, side)
     info["watched"] = [start, n]
     res["armed"] += 1
     res["arm"] = info
@@ -107,8 +111,10 @@ def arm(info):
     while len(watches) >= SLOTS:
         drop(watches[0])
     try:
-        bp = gdb.Breakpoint("*(unsigned char (*)[%d]) %d" % (n, start), gdb.BP_WATCHPOINT, gdb.WP_WRITE)
-        if bp.type != gdb.BP_HARDWARE_WATCHPOINT:
+        # A released block is watched for reads as well as writes.
+        access = gdb.WP_ACCESS if SPEC["mode"] == "released" else gdb.WP_WRITE
+        bp = gdb.Breakpoint("*(unsigned char (*)[%d]) %d" % (n, start), gdb.BP_WATCHPOINT, access)
+        if bp.type not in (gdb.BP_HARDWARE_WATCHPOINT, gdb.BP_ACCESS_WATCHPOINT):
             bp.delete()
             raise gdb.error("no hardware watchpoint is available here")
         watches.append({"bp": bp, "start": start, "n": n, "snap": read(start, n), "arm": info})
@@ -219,14 +225,58 @@ def at_block():
 def on_alloc():
     frame = gdb.newest_frame()
     size = 1
-    for name in SPEC["size"]:
+    for name in SPEC.get("size", []):
         size *= parameter(frame, name)
     Returned(frame, size)
 
 
 def on_return(bp):
-    if bp.pointer:
-        arm({"address": bp.pointer, "size": bp.size, "allocator": SPEC["allocator"]})
+    if not bp.pointer:
+        return
+    if SPEC["mode"] == "released":
+        # The allocator hands a watched block out again: it has a new owner.
+        for watch in list(watches):
+            if bp.pointer <= watch["start"] < bp.pointer + max(bp.size, 1):
+                drop(watch)
+        if not watches:
+            alloc_bp.enabled = False
+        return
+    arm({"address": bp.pointer, "size": bp.size, "allocator": SPEC["allocator"]})
+
+
+class Released(gdb.FinishBreakpoint):
+    """The release function returns: the block it was given is watched."""
+
+    def __init__(self, frame, pointer):
+        super().__init__(frame, internal=True)
+        self.block = pointer
+
+    def stop(self):
+        return True
+
+    def out_of_scope(self):
+        pass
+
+
+def on_release():
+    value = gdb.parse_and_eval(SPEC["object"])
+    if value.is_optimized_out:
+        raise gdb.error("`%s` is optimised out at the entry of %s" % (SPEC["object"], SPEC["release"]))
+    kind = value.type.strip_typedefs().code
+    if kind == gdb.TYPE_CODE_ARRAY and value.address is not None:
+        # An array member of the released object: the array itself.
+        value = value.address
+    elif kind != gdb.TYPE_CODE_PTR:
+        raise gdb.error("`%s` is neither a pointer nor an array" % SPEC["object"])
+    pointer = int(value.cast(gdb.lookup_type("unsigned long")))
+    if pointer:
+        Released(gdb.newest_frame(), pointer)
+
+
+def on_released(bp):
+    # size 0: the watch starts at the block's first byte.
+    arm({"address": bp.block, "size": 0, "release": SPEC["release"], "expr": SPEC["object"]})
+    alloc_bp.enabled = True
 
 
 def on_hit(watch):
@@ -301,9 +351,12 @@ def main():
     if SPEC["mode"] == "format":
         for name, index in SPEC["sinks"]:
             sinks[gdb.Breakpoint(name).number] = (name, index)
-    else:
+    elif SPEC["mode"] != "released":
         at_bp = gdb.Breakpoint(SPEC["at"])
-    if SPEC["mode"] == "block":
+    release_bp = None
+    if SPEC["mode"] == "released":
+        release_bp = gdb.Breakpoint(SPEC["release"])
+    if SPEC["mode"] in ("block", "released"):
         alloc_bp = gdb.Breakpoint(SPEC["allocator"])
         alloc_bp.enabled = False
     if not step("run"):
@@ -325,11 +378,16 @@ def main():
                 try:
                     if isinstance(bp, Returned):
                         on_return(bp)
+                    elif isinstance(bp, Released):
+                        on_released(bp)
                     elif not bp.is_valid():
                         continue
                     elif bp.number in sinks:
                         on_sink(*sinks[bp.number])
-                    elif bp.number == at_bp.number:
+                    elif release_bp is not None and bp.number == release_bp.number:
+                        res["at_hits"] += 1
+                        on_release()
+                    elif at_bp is not None and bp.number == at_bp.number:
                         res["at_hits"] += 1
                         at_field() if SPEC["mode"] == "field" else at_block()
                     elif alloc_bp is not None and bp.number == alloc_bp.number:

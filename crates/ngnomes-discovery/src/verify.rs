@@ -1,5 +1,6 @@
 //! The adversarial verifier: a strong-tier agent with read-only tools.
 
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -174,6 +175,8 @@ struct VerdictJson {
     rule: Vec<ContractQuote>,
     #[serde(deserialize_with = "ngnomes_context::sources::flex_string")]
     external_rule: String,
+    #[serde(deserialize_with = "ngnomes_context::sources::flex_string")]
+    observable: String,
 }
 
 /// A contract quote shorter than this says nothing about a rule.
@@ -361,6 +364,7 @@ impl Tool for SubmitVerdict {
                 "writers_checked":{"type":"array","description":"for a rejection whose argument involves a struct field the suspicious function does not touch: every function that writes that field, each with the line where it does, copied verbatim",
                     "items":{"type":"object","properties":{"function":{"type":"string"},"quote":{"type":"string","description":"the line of that function that writes the field, verbatim"}},"required":["function","quote"]}},
                 "external_rule":{"type":"string","description":"for a logic point whose rule is stated only outside the tree: the specification and section (e.g. RFC 6265 section 5.2.5)"},
+                "observable":{"type":"string","enum":["write-outside-object","access-after-release","input-as-format","credential-at-unnamed-peer"],"description":"set when the defect, if real, shows as one of the states the reproduction stage decides by code without a sanitizer: a write past a struct member or a pool block; a use of a block after the project's own pool took it back; input used as the format of a printf-family call; a credential sent to a host the application never named (the target took the address from a peer's reply). Leave it out otherwise"},
                 "reasoning":{"type":"string"}},
                 "required":["verdict","reasoning","confidence","attacker_reachable","api_misuse_only"]}),
         }
@@ -402,9 +406,17 @@ impl Tool for SubmitVerdict {
                 }
             }
         }
-        // No sanitizer speaks for a logic defect: the rule does.
-        if self.family == CweFamily::Logic && v == "confirmed" && rule.is_empty() {
-            return Ok(ToolResult::error("a logic point is confirmed against a rule the project states. Quote in rule[], with its file, the passage that says what should happen: the option's or function's documentation, a header or source comment, a test, or the code that enforces the same rule on a sibling path (grep covers the whole tree). If the rule is stated only in an outside specification, name it in external_rule and submit `plausible`; if the project never promised the behaviour, submit `rejected` with the quotes that show it."));
+        // A state reproduction decides by code must be one this family's
+        // defects show as.
+        let observable = args["observable"].as_str().unwrap_or("").trim();
+        if !observable.is_empty() && !self.family.observable_states().contains(&observable) {
+            return Ok(ToolResult::error(format!("`{observable}` is not a state a {} defect shows as{}; leave `observable` out", self.family.as_str(), if self.family.observable_states().is_empty() { String::new() } else { format!(" (for this family: {})", self.family.observable_states().join(", ")) })));
+        }
+        // No sanitizer speaks for a logic defect: the rule does, or a
+        // state the class defines, which reproduction must then observe.
+        // Without a rule the point is recorded plausible either way.
+        if self.family == CweFamily::Logic && v == "confirmed" && rule.is_empty() && observable.is_empty() {
+            return Ok(ToolResult::error("a logic point is confirmed against a rule the project states. Quote in rule[], with its file, the passage that says what should happen: the option's or function's documentation, a header or source comment, a test, or the code that enforces the same rule on a sibling path (grep covers the whole tree). If the rule is stated only in an outside specification, name it in external_rule and submit `plausible`; if the project never promised the behaviour, submit `rejected` with the quotes that show it. One kind of logic defect needs no rule: the target sends a credential to a host the application never named, having taken the address from a peer's reply. For that, set observable to `credential-at-unnamed-peer`: the point is recorded plausible and the reproduction stage decides it by code."));
         }
         // A trigger the application chooses is a defect only if the
         // documentation allows the application to choose it.
@@ -426,6 +438,9 @@ pub struct VerifyOutcome {
     pub model_off: Option<String>,
     /// Points not verified because the time budget ran low.
     pub skipped_for_time: usize,
+    /// Why verification ended.
+    pub stopped: String,
+    pub rounds: usize,
 }
 
 /// Verdicts are written to the store every this many completions, so an
@@ -454,7 +469,7 @@ fn point_prompt(graph: &Graph, p: &VulnerabilityCandidate) -> String {
         p.trigger_scaffold,
         p.trigger_conditions.join("; "),
         if p.family == CweFamily::Logic {
-            "\nThis is a logic point: it stands or falls with a rule. Find where the project states the behaviour (grep the documentation and comments for the option, attribute or function involved), quote it in rule[], and show the path that does not enforce it.\n"
+            "\nThis is a logic point: it stands or falls with a rule. Find where the project states the behaviour (grep the documentation and comments for the option, attribute or function involved), quote it in rule[], and show the path that does not enforce it. If the point is that the target sends a credential to a host the application never named (it follows an address a peer's reply gave it), no rule is needed: say so with `observable`, and the reproduction stage will decide it by what a second peer receives.\n"
         } else if p.sources.iter().any(|s| s.starts_with("history")) {
             "\nThis point was raised as a variant of a defect the project fixed elsewhere; check whether this function really repeats the mistake or already has the check the fix added.\n"
         } else {
@@ -466,6 +481,16 @@ fn point_prompt(graph: &Graph, p: &VulnerabilityCandidate) -> String {
 /// Points per function taken in the first pass of the selection; the
 /// remaining slots go to the rest in priority order.
 const PER_FUNCTION_FIRST: usize = 3;
+
+/// May this point still be verified? The threshold is met by the
+/// generator's score or by the triage pass's estimate, whichever is
+/// higher: triage can bring a point the generator undersold into reach
+/// and decides the order, but it takes no point out of reach. Its
+/// estimates run lower than generator scores, and a refuted point is
+/// ranked last, not ruled out.
+pub fn eligible(p: &VulnerabilityCandidate, min_score: f32) -> bool {
+    p.verification.is_none() && p.score.max(p.rank_score()) >= min_score
+}
 
 /// Which points get a verifier run, as indices into `points`, in order.
 /// Candidates at or above the score threshold are ranked by the
@@ -485,9 +510,21 @@ const PER_FUNCTION_FIRST: usize = 3;
 /// that merely scored themselves higher. A fifth of the cap goes to the
 /// best points of each such lens first.
 pub fn selection(points: &[VulnerabilityCandidate], min_score: f32, cap: usize) -> Vec<usize> {
-    let mut ranked: Vec<usize> = (0..points.len()).filter(|&i| points[i].score >= min_score && points[i].verification.is_none()).collect();
+    selection_weighted(points, min_score, cap, &|_| 1.0, &HashSet::new(), cap)
+}
+
+/// `selection` with each point's priority multiplied by `weight`, which
+/// is how the yield of a point's stratum so far moves seats towards the
+/// strata that pay; `tried` are points a verifier run already failed on.
+/// No CWE family takes more than `family_seats` of the seats while
+/// points of another family wait: a weight tilts the ranking, and a
+/// family that confirms often (leaks, on most trees) would otherwise
+/// take every round and leave the rest of the tree unlooked at.
+pub fn selection_weighted(points: &[VulnerabilityCandidate], min_score: f32, cap: usize, weight: &dyn Fn(&VulnerabilityCandidate) -> f64, tried: &HashSet<usize>, family_seats: usize) -> Vec<usize> {
+    let key = |i: usize| f64::from(points[i].priority) * weight(&points[i]);
+    let mut ranked: Vec<usize> = (0..points.len()).filter(|&i| eligible(&points[i], min_score) && !tried.contains(&i)).collect();
     ranked.sort_by(|&a, &b| {
-        points[b].priority.cmp(&points[a].priority).then_with(|| points[b].score.partial_cmp(&points[a].score).unwrap_or(std::cmp::Ordering::Equal))
+        key(b).partial_cmp(&key(a)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| points[b].rank_score().partial_cmp(&points[a].rank_score()).unwrap_or(std::cmp::Ordering::Equal))
     });
     let mut per_function: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     let mut first = Vec::new();
@@ -510,9 +547,26 @@ pub fn selection(points: &[VulnerabilityCandidate], min_score: f32, cap: usize) 
     }
     let seated: std::collections::HashSet<usize> = order.iter().copied().collect();
     order.extend(first.into_iter().filter(|i| !seated.contains(i)));
-    order.truncate(cap);
-    order
+    // The family share: points past a family's seats step back behind
+    // the other families' points, in their order.
+    let mut per_family: BTreeMap<CweFamily, usize> = BTreeMap::new();
+    let (mut taken, mut waiting) = (Vec::new(), Vec::new());
+    for i in order {
+        let n = per_family.entry(points[i].family).or_insert(0);
+        if *n < family_seats.max(1) {
+            *n += 1;
+            taken.push(i);
+        } else {
+            waiting.push(i);
+        }
+    }
+    taken.extend(waiting);
+    taken.truncate(cap);
+    taken
 }
+
+/// The share of a round one family may take while others wait.
+const FAMILY_SHARE: usize = 3;
 
 /// Source prefixes of the lenses whose points rest on evidence outside
 /// the model: a quoted rule, a fixing commit.
@@ -520,12 +574,159 @@ const GROUNDED_LENSES: &[&str] = &["rule:", "history:"];
 /// One seat in this many is kept for each grounded lens.
 const GROUNDED_SHARE: usize = 5;
 
+/// Who raised a point, as far as its yield goes: a lens that rests on
+/// evidence outside the model, the generalist and a specialist both,
+/// or one of them alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Lens {
+    Grounded,
+    Both,
+    Generalist,
+    Specialist,
+}
+
+pub fn lens(p: &VulnerabilityCandidate) -> Lens {
+    let has = |prefix: &str| p.sources.iter().any(|s| s.starts_with(prefix));
+    if GROUNDED_LENSES.iter().any(|l| has(l)) {
+        Lens::Grounded
+    } else {
+        match (has("generalist") || has("ensemble"), has("specialist")) {
+            (true, true) => Lens::Both,
+            (true, false) => Lens::Generalist,
+            _ => Lens::Specialist,
+        }
+    }
+}
+
+/// What a verdict is worth as a find: a confirmation one, a plausible
+/// verdict half, a rejection nothing. A run that ended without a
+/// verdict says nothing about the point and is not counted.
+pub fn credit(v: &Verification) -> Option<f32> {
+    match v.verdict? {
+        Verdict::Confirmed => Some(1.0),
+        Verdict::Rejected => Some(0.0),
+        Verdict::Plausible if v.evidence.is_empty() && v.reasoning.starts_with("verifier ") => None,
+        Verdict::Plausible => Some(0.5),
+    }
+}
+
+/// What a verdict is worth to the scan: its credit as a find, weighed
+/// by the severity the verifier gave the defect and lowered for one
+/// that only API misuse reaches. Counting finds alone sends every seat
+/// to the family that confirms most often, which on a mature library
+/// is leaks and lost error codes; a seat is better spent where a find,
+/// when there is one, matters more.
+pub fn value(p: &VulnerabilityCandidate) -> Option<f32> {
+    let v = p.verification.as_ref()?;
+    let severity = match p.severity {
+        ngnomes_core::domain::Severity::Critical => 1.5,
+        ngnomes_core::domain::Severity::High => 1.3,
+        ngnomes_core::domain::Severity::Medium => 1.0,
+        ngnomes_core::domain::Severity::Low => 0.5,
+        ngnomes_core::domain::Severity::Info => 0.25,
+    };
+    Some(credit(v)? * severity * if v.api_misuse_only { 0.4 } else { 1.0 })
+}
+
+/// What verification has been worth so far, by stratum (CWE family and
+/// lens). The share of real defects among a family's points is a
+/// property of the tree being scanned: on one, half the resource points
+/// hold and a tenth of the pointer ones; on another the reverse. It
+/// cannot be known beforehand, so it is learned while verifying, and
+/// the seats still to be given lean towards it.
+#[derive(Debug, Default, Clone)]
+pub struct Yields {
+    /// Per stratum: value found, finds, verdicts.
+    strata: BTreeMap<(CweFamily, Lens), (f32, f32, u32)>,
+    real: f32,
+    n: u32,
+}
+
+/// Before anything is known a stratum is taken to pay like the scan as
+/// a whole, and the scan like this.
+const PRIOR_YIELD: f64 = 0.3;
+/// How many verdicts' worth of weight that assumption carries.
+const PRIOR_WEIGHT: f64 = 4.0;
+/// A stratum with few verdicts gets the benefit of the doubt, so one
+/// early rejection does not starve it.
+const EXPLORE: f64 = 0.15;
+/// How far a stratum's record may move a point in the ranking, either
+/// way. The record is a few dozen verdicts at best, and the ranking it
+/// tilts already carries what is known of the point itself.
+const MIN_WEIGHT: f64 = 0.67;
+const MAX_WEIGHT: f64 = 1.5;
+
+impl Yields {
+    /// From the verdicts the points already carry (a resumed run).
+    pub fn of(points: &[VulnerabilityCandidate]) -> Yields {
+        let mut y = Yields::default();
+        for p in points {
+            y.record(p);
+        }
+        y
+    }
+
+    pub fn record(&mut self, p: &VulnerabilityCandidate) {
+        let (Some(worth), Some(found)) = (value(p), p.verification.as_ref().and_then(credit)) else { return };
+        let s = self.strata.entry((p.family, lens(p))).or_insert((0.0, 0.0, 0));
+        s.0 += worth;
+        s.1 += found;
+        s.2 += 1;
+        self.real += worth;
+        self.n += 1;
+    }
+
+    /// The scan's value per verdict so far, drawn towards the prior while verdicts are few.
+    pub fn overall(&self) -> f64 {
+        (f64::from(self.real) + PRIOR_YIELD * PRIOR_WEIGHT) / (f64::from(self.n) + PRIOR_WEIGHT)
+    }
+
+    /// The yield expected of a point's stratum: what it has shown, drawn
+    /// towards the scan's overall yield while its verdicts are few, plus
+    /// an allowance that shrinks as they come in.
+    pub fn expected(&self, p: &VulnerabilityCandidate) -> f64 {
+        let (real, _, n) = self.strata.get(&(p.family, lens(p))).copied().unwrap_or((0.0, 0.0, 0));
+        (f64::from(real) + self.overall() * PRIOR_WEIGHT) / (f64::from(n) + PRIOR_WEIGHT) + EXPLORE / (f64::from(n) + 1.0).sqrt()
+    }
+
+    /// The factor a point's priority is multiplied by: its stratum's
+    /// expected value against the scan's, within bounds.
+    pub fn weight(&self, p: &VulnerabilityCandidate) -> f64 {
+        (self.expected(p) / (self.overall() + EXPLORE)).clamp(MIN_WEIGHT, MAX_WEIGHT)
+    }
+
+    /// One line for the layer's notes: every stratum with its finds.
+    pub fn describe(&self) -> String {
+        let mut rows: Vec<_> = self.strata.iter().collect();
+        rows.sort_by(|a, b| (b.1 .1 / b.1 .2.max(1) as f32).partial_cmp(&(a.1 .1 / a.1 .2.max(1) as f32)).unwrap_or(std::cmp::Ordering::Equal));
+        rows.iter().map(|((family, lens), (_, found, n))| format!("{}/{:?} {:.1} of {}", family.as_str(), lens, found, n).to_lowercase()).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// Has the ranking run into points that do not pay: with the window
+/// full, did less than `min` of its verdicts find a defect?
+pub fn yield_low(window: &VecDeque<f32>, size: usize, min: f32) -> Option<f32> {
+    if min <= 0.0 || size == 0 || window.len() < size {
+        return None;
+    }
+    let y = window.iter().sum::<f32>() / window.len() as f32;
+    (y < min).then_some(y)
+}
+
+/// Verify in rounds. Each round takes the best points still unverified,
+/// ranked by priority times the yield their stratum has shown so far,
+/// and the rounds go on until something says stop: the ceiling on
+/// verifications, the token budget, the layer's time, the model, an
+/// empty queue, or a window of recent verdicts in which too few found a
+/// defect. On a large tree a fixed number of verifications cuts inside
+/// score bands where a third of the points are real; the yield says
+/// when the queue has stopped paying, and the count cannot.
 pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, points: &mut [VulnerabilityCandidate]) -> Result<VerifyOutcome> {
     let cfg = &ctx.config.discovery;
     let resumed = points.iter().filter(|p| p.verification.is_some()).count();
-    let order = selection(points, cfg.min_score_to_verify, cfg.max_points_verified.saturating_sub(resumed));
+    let ceiling = cfg.max_points_verified.saturating_sub(resumed);
     if resumed > 0 {
-        ctx.note(format!("resuming: {} verdict(s) already stored, {} point(s) to verify", resumed, order.len()));
+        ctx.note(format!("resuming: {} verdict(s) already stored, {} point(s) still eligible", resumed, points.iter().filter(|p| eligible(p, cfg.min_score_to_verify)).count()));
     }
 
     let root = ctx.scope.root.clone();
@@ -547,74 +748,123 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
     let tools = Arc::new(tools);
     let max_steps = cfg.verifier_max_steps;
 
-    let mut out = VerifyOutcome { verified: 0, resumed, model_errors: 0, model_off: None, skipped_for_time: 0 };
-    let skipped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let skipped2 = Arc::clone(&skipped);
-    let ctx_for_deadline = ctx.clone();
-    // Verify in parallel; verdicts land in a shared copy that is
-    // checkpointed to the store and copied back at the end.
-    let pool = ctx.pool("verification");
+    let mut out = VerifyOutcome { verified: 0, resumed, model_errors: 0, model_off: None, skipped_for_time: 0, stopped: String::new(), rounds: 0 };
     let base = VerdictFacts { graph: Arc::clone(graph), sources: Arc::clone(sources), function: None, rules: Arc::new(ctx.store.project_rules(ctx.scan)?) };
-    let jobs: Vec<(usize, String, String, CweFamily, VerdictFacts)> = order
-        .iter()
-        .map(|&i| (i, point_prompt(graph, &points[i]), format!("verify: {} / {}", points[i].function_name, points[i].family.as_str()), points[i].family, VerdictFacts { function: points[i].function, ..base.clone() }))
-        .collect();
-    let (llm2, tools2) = (Arc::clone(&llm), Arc::clone(&tools));
-    let shared: Arc<Mutex<Checkpoint>> = Arc::new(Mutex::new(Checkpoint { points: points.to_vec(), verified: 0, model_errors: 0, model_off: None, error: None }));
-    let shared2 = Arc::clone(&shared);
     let model = ctx.config.llm.model_for(Tier::Strong);
-    let _ = pool
-        .run_all(jobs, move |(i, prompt, label, family, facts)| {
-            let (llm, tools, shared, skipped, ctx, model, root) = (Arc::clone(&llm2), Arc::clone(&tools2), Arc::clone(&shared2), Arc::clone(&skipped2), ctx_for_deadline.clone(), model.clone(), root.clone());
-            async move {
-                if ctx.past(VERIFICATION_DEADLINE) {
-                    skipped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    return Ok(());
-                }
-                // A run that ends without a verdict leaves the point
-                // unassessed on its way to reproduction: it gets one more.
-                let mut r = attempt(&llm, &tools, &root, family, &facts, max_steps, &label, &ctx, &prompt).await;
-                if matches!(&r, Ok(run) if !matches!(run.outcome, AgentOutcome::Finished(_))) && !ctx.past(VERIFICATION_DEADLINE) {
-                    r = attempt(&llm, &tools, &root, family, &facts, max_steps, &label, &ctx, &prompt).await;
-                }
-                let mut cp = shared.lock().unwrap();
-                match r {
-                    Ok(run) => {
-                        apply(&mut cp.points[i], run, model);
-                        cp.verified += 1;
-                        if cp.verified % CHECKPOINT_EVERY == 0 {
-                            if let Err(e) = ctx.store.replace_candidates(ctx.scan, cp.points.clone()) {
-                                ctx.note(format!("verification checkpoint not written: {e}"));
-                            }
-                        }
-                    }
-                    Err(e) => match crate::model_gate(&e) {
-                        Some(m) => {
-                            cp.model_errors += 1;
-                            if cp.model_off.is_none() {
-                                cp.model_off = Some(m);
-                            }
-                        }
-                        None => {
-                            if cp.error.is_none() {
-                                cp.error = Some(e);
-                            }
-                        }
-                    },
-                }
-                Ok::<(), ngnomes_core::error::Error>(())
+    // Verdicts land in a shared copy that is checkpointed to the store
+    // and copied back after every round.
+    let shared: Arc<Mutex<Checkpoint>> = Arc::new(Mutex::new(Checkpoint { points: points.to_vec(), verified: 0, model_errors: 0, model_off: None, error: None, skipped: 0 }));
+    let mut yields = Yields::of(points);
+    let mut window: VecDeque<f32> = VecDeque::new();
+    let mut tried: HashSet<usize> = HashSet::new();
+    let round_size = (ctx.config.pipeline.max_parallel_agents * 3).clamp(6, 30);
+    let spent_before = ctx.tokens_used().total();
+    loop {
+        let done = out.verified;
+        if done >= ceiling {
+            if cfg.max_points_verified > 0 {
+                out.stopped = format!("the ceiling of {} verification(s) was reached", cfg.max_points_verified);
             }
-        })
-        .await;
-
-    out.skipped_for_time = skipped.load(std::sync::atomic::Ordering::SeqCst);
-    let cp = std::mem::replace(&mut *shared.lock().unwrap(), Checkpoint { points: vec![], verified: 0, model_errors: 0, model_off: None, error: None });
-    points.clone_from_slice(&cp.points);
-    out.verified = cp.verified;
-    out.model_errors = cp.model_errors;
-    out.model_off = if crate::generate::model_stopped(cp.verified, cp.model_errors) { cp.model_off } else { None };
-    if let Some(e) = cp.error {
-        return Err(e);
+            break;
+        }
+        let spent = ctx.tokens_used().total().saturating_sub(spent_before);
+        if cfg.verify_token_budget > 0 && spent >= cfg.verify_token_budget {
+            out.stopped = format!("the verification budget of {}k tokens was spent", cfg.verify_token_budget / 1000);
+            break;
+        }
+        if ctx.past(VERIFICATION_DEADLINE) {
+            out.stopped = "the layer's time ran low".into();
+            break;
+        }
+        if let Some(y) = yield_low(&window, cfg.verify_yield_window, cfg.verify_min_yield) {
+            out.stopped = format!("the last {} verdicts found a defect in {:.0}% of the points, under the floor of {:.0}%", window.len(), y * 100.0, cfg.verify_min_yield * 100.0);
+            break;
+        }
+        let seats = round_size.min(ceiling - done);
+        let order = selection_weighted(points, cfg.min_score_to_verify, seats, &|p| yields.weight(p), &tried, seats.div_ceil(FAMILY_SHARE));
+        if order.is_empty() {
+            out.stopped = "every eligible point was verified".into();
+            break;
+        }
+        out.rounds += 1;
+        tried.extend(order.iter().copied());
+        let jobs: Vec<(usize, String, String, CweFamily, VerdictFacts)> = order
+            .iter()
+            .map(|&i| (i, point_prompt(graph, &points[i]), format!("verify: {} / {}", points[i].function_name, points[i].family.as_str()), points[i].family, VerdictFacts { function: points[i].function, ..base.clone() }))
+            .collect();
+        let (llm2, tools2, shared2, ctx2, model2, root2) = (Arc::clone(&llm), Arc::clone(&tools), Arc::clone(&shared), ctx.clone(), model.clone(), root.clone());
+        let pool = ctx.pool("verification");
+        let _ = pool
+            .run_all(jobs, move |(i, prompt, label, family, facts)| {
+                let (llm, tools, shared, ctx, model, root) = (Arc::clone(&llm2), Arc::clone(&tools2), Arc::clone(&shared2), ctx2.clone(), model2.clone(), root2.clone());
+                async move {
+                    if ctx.past(VERIFICATION_DEADLINE) {
+                        shared.lock().unwrap().skipped += 1;
+                        return Ok(());
+                    }
+                    // A run that ends without a verdict leaves the point
+                    // unassessed on its way to reproduction: it gets one more.
+                    let mut r = attempt(&llm, &tools, &root, family, &facts, max_steps, &label, &ctx, &prompt).await;
+                    if matches!(&r, Ok(run) if !matches!(run.outcome, AgentOutcome::Finished(_))) && !ctx.past(VERIFICATION_DEADLINE) {
+                        r = attempt(&llm, &tools, &root, family, &facts, max_steps, &label, &ctx, &prompt).await;
+                    }
+                    let mut cp = shared.lock().unwrap();
+                    match r {
+                        Ok(run) => {
+                            apply(&mut cp.points[i], run, model);
+                            cp.verified += 1;
+                            if cp.verified % CHECKPOINT_EVERY == 0 {
+                                if let Err(e) = ctx.store.replace_candidates(ctx.scan, cp.points.clone()) {
+                                    ctx.note(format!("verification checkpoint not written: {e}"));
+                                }
+                            }
+                        }
+                        Err(e) => match crate::model_gate(&e) {
+                            Some(m) => {
+                                cp.model_errors += 1;
+                                if cp.model_off.is_none() {
+                                    cp.model_off = Some(m);
+                                }
+                            }
+                            None => {
+                                if cp.error.is_none() {
+                                    cp.error = Some(e);
+                                }
+                            }
+                        },
+                    }
+                    Ok::<(), ngnomes_core::error::Error>(())
+                }
+            })
+            .await;
+        // What the round found moves the seats of the next.
+        let mut cp = shared.lock().unwrap();
+        for &i in &order {
+            if points[i].verification.is_none() {
+                if let Some(c) = cp.points[i].verification.as_ref().and_then(credit) {
+                    window.push_back(c);
+                    while window.len() > cfg.verify_yield_window.max(1) {
+                        window.pop_front();
+                    }
+                }
+                yields.record(&cp.points[i]);
+            }
+        }
+        points.clone_from_slice(&cp.points);
+        out.verified = cp.verified;
+        out.model_errors = cp.model_errors;
+        out.skipped_for_time = cp.skipped;
+        if let Some(e) = cp.error.take() {
+            return Err(e);
+        }
+        if crate::generate::model_stopped(cp.verified, cp.model_errors) {
+            out.model_off = cp.model_off.clone();
+            out.stopped = "the model stopped answering".into();
+            break;
+        }
+    }
+    if out.verified > 0 {
+        ctx.note(format!("verification: {} round(s); stopped because {}; finds by family and lens: {}", out.rounds, out.stopped, yields.describe()));
     }
     Ok(out)
 }
@@ -634,6 +884,7 @@ struct Checkpoint {
     model_errors: usize,
     model_off: Option<String>,
     error: Option<ngnomes_core::error::Error>,
+    skipped: usize,
 }
 
 /// Record the verifier's outcome on the point.
@@ -671,6 +922,7 @@ fn apply(p: &mut VulnerabilityCandidate, run: ngnomes_agent::AgentRun, model: St
                 contract: j.contract,
                 rule: j.rule,
                 external_rule: ngnomes_context::sources::cap(j.external_rule.trim(), 300),
+                observable: if p.family.observable_states().contains(&j.observable.trim()) && verdict != Verdict::Rejected { j.observable.trim().to_string() } else { String::new() },
                 model,
                 agent_steps: run.steps,
             }
@@ -706,6 +958,7 @@ mod tests {
             subsystem: None,
             verification: None,
             priority,
+            triage: None,
             created_at: 0,
         }
     }
@@ -799,6 +1052,17 @@ mod tests {
             let refused = tool.call(logic(json!([]), "confirmed")).await.unwrap();
             assert!(refused.finish.is_none() && refused.content.contains("rule[]"), "{}", refused.content);
         }
+        // No rule, but a state the reproduction stage decides by code:
+        // accepted, and recorded plausible until it is observed.
+        let mut by_state = logic(json!([]), "confirmed");
+        by_state["observable"] = json!("credential-at-unnamed-peer");
+        let accepted = tool.call(by_state.clone()).await.unwrap();
+        assert!(accepted.finish.is_some(), "{}", accepted.content);
+        assert_eq!(logic_verdict(CweFamily::Logic, Verdict::Confirmed, &[]), Verdict::Plausible);
+        // Not a state this family's defects show as.
+        by_state["observable"] = json!("write-outside-object");
+        let refused = tool.call(by_state).await.unwrap();
+        assert!(refused.finish.is_none() && refused.content.contains("is not a state a logic defect shows as"), "{}", refused.content);
         // A rule that is not in its file is no rule.
         let refused = tool.call(logic(json!([{"file": "doc/reference.html", "quote": "Children may be freed in any order."}]), "confirmed")).await.unwrap();
         assert!(refused.finish.is_none() && refused.content.contains("rule 1: the quote does not occur"), "{}", refused.content);
@@ -843,6 +1107,96 @@ mod tests {
         assert_eq!(selection(&points, 0.15, 4), vec![0, 1, 2, 3]);
         // Nothing grounded: nothing changes.
         assert_eq!(selection(&points[..20], 0.15, 5), vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn seats_follow_the_strata_that_pay() {
+        use ngnomes_core::domain::Triage;
+        let mk = |name: &str, family: CweFamily, priority: u32, sources: &[&str]| {
+            let mut p = point(name, 0.5, priority);
+            p.family = family;
+            p.function_name = name.into();
+            p.sources = sources.iter().map(|s| s.to_string()).collect();
+            p
+        };
+        let verdict = |p: &mut VulnerabilityCandidate, v: Verdict| p.verification = Some(Verification { verdict: Some(v), evidence: vec!["q".into()], ..Default::default() });
+        // Eight verdicts so far: resource points held, pointer points did not.
+        let mut points: Vec<VulnerabilityCandidate> = Vec::new();
+        for i in 0..4 {
+            let mut r = mk(&format!("r{i}"), CweFamily::Resource, 50, &["generalist", "specialist:resource"]);
+            verdict(&mut r, Verdict::Confirmed);
+            let mut p = mk(&format!("p{i}"), CweFamily::Pointer, 50, &["generalist", "specialist:pointer"]);
+            verdict(&mut p, Verdict::Rejected);
+            points.extend([r, p]);
+        }
+        // Waiting: a pointer point ranked a little above a resource point.
+        points.push(mk("pointer_next", CweFamily::Pointer, 60, &["generalist", "specialist:pointer"]));
+        points.push(mk("resource_next", CweFamily::Resource, 50, &["generalist", "specialist:resource"]));
+        points.push(mk("spatial_next", CweFamily::Spatial, 50, &["specialist:spatial"]));
+        let y = Yields::of(&points);
+        assert!(y.expected(&points[9]) > 0.7 && y.expected(&points[8]) < 0.3, "{} {}", y.expected(&points[9]), y.expected(&points[8]));
+        // The record tilts the ranking within bounds, however lopsided it is.
+        assert!(y.weight(&points[9]) > 1.2 && y.weight(&points[9]) <= 1.5, "{}", y.weight(&points[9]));
+        assert_eq!(y.weight(&points[8]), 0.67, "eight verdicts cannot push a family further down than this");
+        // A stratum nothing is known of is taken to pay like the scan.
+        assert!((y.weight(&points[10]) - 1.0).abs() < 1e-9);
+        let name = |order: Vec<usize>| order.into_iter().map(|i| points[i].function_name.clone()).collect::<Vec<_>>();
+        assert_eq!(name(selection(&points, 0.3, 3)), vec!["pointer_next", "resource_next", "spatial_next"], "by priority alone");
+        assert_eq!(name(selection_weighted(&points, 0.3, 3, &|p| y.weight(p), &HashSet::new(), 3)), vec!["resource_next", "spatial_next", "pointer_next"], "by priority and what each stratum has shown");
+        // A point a run already failed on is not offered again.
+        assert_eq!(name(selection_weighted(&points, 0.3, 3, &|p| y.weight(p), &HashSet::from([9]), 3)), vec!["spatial_next", "pointer_next"]);
+        // The family that pays best does not take the whole round: with
+        // one seat a family, the others' best points come before its second.
+        let mut crowd = points.clone();
+        for i in 0..4 {
+            crowd.push(mk(&format!("resource_more{i}"), CweFamily::Resource, 90, &["generalist", "specialist:resource"]));
+        }
+        let crowd_name = |order: Vec<usize>| order.into_iter().map(|i| crowd[i].function_name.clone()).collect::<Vec<_>>();
+        assert_eq!(crowd_name(selection_weighted(&crowd, 0.3, 4, &|p| y.weight(p), &HashSet::new(), 4))[..3], ["resource_more0", "resource_more1", "resource_more2"], "unbounded, resource fills it");
+        assert_eq!(crowd_name(selection_weighted(&crowd, 0.3, 4, &|p| y.weight(p), &HashSet::new(), 1)), vec!["resource_more0", "spatial_next", "pointer_next", "resource_more1"]);
+        // A find is worth what its severity says: a low-severity leak half
+        // a medium defect, one that only misuse reaches less again.
+        let mut leak = mk("leak", CweFamily::Resource, 1, &["generalist"]);
+        leak.severity = ngnomes_core::domain::Severity::Low;
+        verdict(&mut leak, Verdict::Confirmed);
+        assert_eq!(value(&leak), Some(0.5));
+        leak.verification.as_mut().unwrap().api_misuse_only = true;
+        assert_eq!(value(&leak), Some(0.2));
+        leak.severity = ngnomes_core::domain::Severity::High;
+        leak.verification.as_mut().unwrap().api_misuse_only = false;
+        assert_eq!(value(&leak), Some(1.3));
+        assert!(y.describe().starts_with("resource/both 4.0 of 4, pointer/both 0.0 of 4"), "{}", y.describe());
+        assert_eq!((lens(&points[10]), lens(&mk("x", CweFamily::Logic, 1, &["rule:ab12"])), lens(&mk("x", CweFamily::Logic, 1, &["generalist"]))), (Lens::Specialist, Lens::Grounded, Lens::Generalist));
+
+        // A verdict's worth, and a run that reached none.
+        let v = |verdict, reasoning: &str, evidence: Vec<String>| Verification { verdict: Some(verdict), reasoning: reasoning.into(), evidence, ..Default::default() };
+        assert_eq!(credit(&v(Verdict::Confirmed, "", vec![])), Some(1.0));
+        assert_eq!(credit(&v(Verdict::Plausible, "the rule is only in an RFC", vec!["q".into()])), Some(0.5));
+        assert_eq!(credit(&v(Verdict::Plausible, "verifier exhausted its step budget without a verdict", vec![])), None);
+        assert_eq!(credit(&v(Verdict::Rejected, "", vec![])), Some(0.0));
+
+        // The triage pass moves a point in or out of reach.
+        let mut low = mk("low", CweFamily::Spatial, 10, &["generalist"]);
+        low.score = 0.2;
+        assert!(!eligible(&low, 0.3));
+        low.triage = Some(Triage { stands: true, likelihood: 0.6, ..Default::default() });
+        assert!(eligible(&low, 0.3), "undersold by its generator, lifted by triage");
+        let mut refuted = mk("refuted", CweFamily::Spatial, 10, &["generalist"]);
+        refuted.triage = Some(Triage { stands: false, likelihood: 0.0, quote: "if (n > cap) return;".into(), ..Default::default() });
+        assert!(eligible(&refuted, 0.3), "a refuted point is ranked last, not ruled out");
+        // A low estimate reorders; it does not take a point out of reach.
+        let mut cooled = mk("cooled", CweFamily::Spatial, 10, &["generalist"]);
+        cooled.triage = Some(Triage { stands: true, likelihood: 0.1, ..Default::default() });
+        assert!(eligible(&cooled, 0.3) && cooled.rank_score() == 0.1);
+    }
+
+    #[test]
+    fn verification_stops_when_the_recent_verdicts_stop_paying() {
+        let w = |v: &[f32]| v.iter().copied().collect::<VecDeque<f32>>();
+        assert_eq!(yield_low(&w(&[1.0, 0.0, 0.0]), 4, 0.5), None, "the window is not full yet");
+        assert_eq!(yield_low(&w(&[1.0, 0.0, 0.0, 0.0]), 4, 0.5), Some(0.25));
+        assert_eq!(yield_low(&w(&[1.0, 0.5, 0.5, 0.0]), 4, 0.5), None, "half of them paid");
+        assert_eq!(yield_low(&w(&[0.0, 0.0, 0.0, 0.0]), 4, 0.0), None, "no floor set");
     }
 
     #[test]

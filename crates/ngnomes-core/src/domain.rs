@@ -713,6 +713,23 @@ pub enum CweFamily {
 }
 
 impl CweFamily {
+    /// The states a family's defects can show as when no signal is
+    /// raised, by `StatePrediction::kind`: a write outside an object
+    /// for the write itself or a size computed wrongly before it; an
+    /// access after the project's own release for a dangling pointer;
+    /// input used as a format for the input family; a credential at a
+    /// peer the application never named for a decision that does not
+    /// hold or input that redirects the target.
+    pub fn observable_states(self) -> &'static [&'static str] {
+        match self {
+            CweFamily::Spatial | CweFamily::Integer | CweFamily::Arithmetic => &["write-outside-object"],
+            CweFamily::Temporal | CweFamily::Pointer => &["access-after-release"],
+            CweFamily::Input => &["input-as-format", "credential-at-unnamed-peer"],
+            CweFamily::Logic => &["credential-at-unnamed-peer"],
+            _ => &[],
+        }
+    }
+
     pub const ALL: &'static [CweFamily] = &[
         CweFamily::Spatial,
         CweFamily::Temporal,
@@ -850,6 +867,12 @@ pub struct Verification {
     /// (an RFC section). Nothing checked it: such a point is never
     /// `confirmed` on it alone.
     pub external_rule: String,
+    /// The state by which reproduction can decide this defect by code,
+    /// as `StatePrediction::kind` names it; empty when there is none. A
+    /// logic point with no rule to quote stays `plausible`, and this
+    /// puts it ahead of the other plausible points for reproduction.
+    #[serde(default)]
+    pub observable: String,
     pub model: String,
     pub agent_steps: u32,
 }
@@ -868,6 +891,25 @@ impl Verification {
     pub fn documented_misuse(&self) -> bool {
         self.api_misuse_only && !self.contract.is_empty()
     }
+}
+
+/// A cheap second look at a point, taken with the function's code and
+/// all the points raised against it in view, before any verifier runs.
+/// It issues no verdict: it re-ranks. A point it refutes is not
+/// rejected, only looked at last.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Triage {
+    /// No line of the code shown rules the point out.
+    pub stands: bool,
+    /// The estimate, 0 to 1, that a verifier would find the point real.
+    /// Unlike the generator's score it was set against the other points
+    /// of the same function.
+    pub likelihood: f32,
+    /// For a refuted point: the line that rules it out, which code
+    /// found in the source the triage pass was shown.
+    pub quote: String,
+    pub reason: String,
 }
 
 /// Layer 3 output: a suspicious point / candidate defect, before any
@@ -912,6 +954,9 @@ pub struct VulnerabilityCandidate {
     pub subsystem: Option<String>,
     #[serde(default)]
     pub verification: Option<Verification>,
+    /// What the triage pass made of the point, when it has seen it.
+    #[serde(default)]
+    pub triage: Option<Triage>,
     /// FuzzingBrain-style triage priority (higher = look first).
     pub priority: u32,
     pub created_at: UnixSeconds,
@@ -925,6 +970,20 @@ fn signal_default() -> ExpectedSignal {
 }
 
 impl VulnerabilityCandidate {
+    /// The score a point is ranked by for verification: the triage
+    /// pass's estimate where it has one, the generator's own otherwise.
+    /// A refuted point keeps the lower of the two.
+    pub fn rank_score(&self) -> f32 {
+        match &self.triage {
+            Some(t) if t.stands => t.likelihood,
+            Some(t) => t.likelihood.min(self.score),
+            None => self.score,
+        }
+    }
+    /// The triage pass quoted a line that rules the point out.
+    pub fn refuted(&self) -> bool {
+        self.triage.as_ref().map(|t| !t.stands).unwrap_or(false)
+    }
     pub fn verdict(&self) -> Option<Verdict> {
         self.verification.as_ref().and_then(|v| v.verdict)
     }
@@ -1021,6 +1080,21 @@ pub enum StatePrediction {
         #[serde(default)]
         side: WatchSide,
     },
+    /// While `at` runs, the block `object` pointed to when `release`
+    /// was called is read or written, before `allocator` has handed it
+    /// out again. Memory a project's own pool keeps stays allocated, so
+    /// AddressSanitizer does not see the use after the release.
+    AccessAfterRelease {
+        at: String,
+        release: String,
+        /// A pointer, or an array member, as it reads at the entry of
+        /// `release`: `n`, `pool->start`, `n->name`.
+        object: String,
+        allocator: String,
+        /// The allocator's size parameter(s), when it has them.
+        #[serde(default)]
+        size: Vec<String>,
+    },
     /// Bytes that reached the target as data (the run's canary) arrive
     /// as the format of a `printf`-family call (CWE-134).
     InputAsFormat,
@@ -1036,13 +1110,14 @@ impl StatePrediction {
     pub fn kind(&self) -> &'static str {
         match self {
             StatePrediction::WriteOutsideObject { .. } => "write-outside-object",
+            StatePrediction::AccessAfterRelease { .. } => "access-after-release",
             StatePrediction::InputAsFormat => "input-as-format",
             StatePrediction::CredentialAtUnnamedPeer => "credential-at-unnamed-peer",
         }
     }
     /// Is the state decided against a control run?
     pub fn needs_control(&self) -> bool {
-        matches!(self, StatePrediction::WriteOutsideObject { .. })
+        matches!(self, StatePrediction::WriteOutsideObject { .. } | StatePrediction::AccessAfterRelease { .. })
     }
 }
 
@@ -1062,6 +1137,11 @@ pub struct PeerScript {
     /// per run and given to nobody: the target can only learn it from
     /// what the named listener sends.
     pub other: Option<PeerListener>,
+    /// For a target that is itself a server: the peer connects to it,
+    /// at an address the reproducer is given to make the target listen
+    /// on. `greeting` is sent on connecting, each reply after a message
+    /// from the target.
+    pub dial: Option<PeerListener>,
 }
 
 /// One listener's side of the conversation.
@@ -1070,6 +1150,9 @@ pub struct PeerScript {
 pub struct PeerListener {
     /// Sent when a connection is accepted (a server that speaks first).
     pub greeting: String,
+    /// More greeting bytes, as hex, after the text: for a protocol that
+    /// is not text.
+    pub greeting_hex: String,
     /// One per message received, in order, on whichever connection.
     pub replies: Vec<PeerReply>,
 }
@@ -1078,6 +1161,9 @@ pub struct PeerListener {
 #[serde(default)]
 pub struct PeerReply {
     pub send: String,
+    /// More bytes, as hex, sent after the text: for a protocol that is
+    /// not text (a JSON string cannot carry a byte above 0x7f).
+    pub hex: String,
     /// Close the connection after sending.
     pub close: bool,
 }

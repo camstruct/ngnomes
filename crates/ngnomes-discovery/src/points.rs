@@ -116,6 +116,7 @@ pub fn candidate(p: PointJson, f: &FunctionRecord, source: &str, family_hint: Op
         subsystem,
         verification: None,
         priority: 0,
+        triage: None,
         created_at: now(),
     })
 }

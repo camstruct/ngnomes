@@ -583,7 +583,7 @@ impl Tool for ValidatePatch {
             return Ok(ToolResult::error("nothing to validate: no edits yet"));
         }
         if let Some(c) = &cmd {
-            if let Some(bad) = ngnomes_repro::screen::screen("run.sh", c) {
+            if let Some(bad) = ngnomes_repro::screen::screen_run(c, &self.job.settings.project) {
                 return Ok(ToolResult::error(format!("refused: the regression command may not use {bad}")));
             }
         }
@@ -649,8 +649,8 @@ pub fn run_settings(ctx: &ngnomes_orchestrator::LayerContext, variant: Variant, 
     let flags = variant.flags(coverage);
     let mut env: BTreeMap<String, String> = variant.runtime_env();
     env.insert("NGNOMES_CFLAGS".into(), flags.clone());
-    env.insert("NGNOMES_LDFLAGS".into(), format!("{flags} {REPRO_DIR}/ngnomes_shim.o"));
-    RunSettings { compile_timeout_secs: r.compile_timeout_secs, run_timeout_secs: r.run_timeout_secs, repeat_runs: r.repeat_runs, tsan_repeat_runs: r.tsan_repeat_runs, coverage, env, dirs }
+    env.insert("NGNOMES_LDFLAGS".into(), format!("{flags} {REPRO_DIR}/ngnomes_shim.o {}", ngnomes_repro::agent::SHIM_LINK));
+    RunSettings { compile_timeout_secs: r.compile_timeout_secs, run_timeout_secs: r.run_timeout_secs, repeat_runs: r.repeat_runs, tsan_repeat_runs: r.tsan_repeat_runs, coverage, env, dirs, project: ctx.scope.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
 }
 
 /// Evidence sink for a cluster.
@@ -683,7 +683,7 @@ mod tests {
             id: Uuid::new_v4(), title: "t".into(), cwe: None, family: ngnomes_core::domain::CweFamily::Spatial, severity: Severity::High,
             primary_location: CodeLocation { file: PathBuf::from("src/a.c"), line_start: 1, line_end: 2 }, function: None, function_name: "f".into(),
             landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![],
-            supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, created_at: now(),
+            supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, triage: None, created_at: now(),
         };
         // With a test directory: conventions known, and a suite that
         // passes on the unpatched tree, so the suite decides.
@@ -699,7 +699,7 @@ mod tests {
             candidate: cand, functions: Arc::new(vec![]), reproducers: vec![], variant: Variant::AddressUndefined, image: "img".into(), plan: Plan::default(),
             profile: BuildProfile::empty(ngnomes_core::domain::ProjectKey { name: "p".into(), content_hash: "h".into() }),
             inventory: Arc::new(SourceInventory { sources: vec![PathBuf::from("src/a.c")], ..Default::default() }),
-            semantics: ProjectSemantics::default(), require_tests: tests.known(), tests, paths, suite, guidelines: Default::default(), lint: Default::default(), lint_timeout_secs: 10, taken: Default::default(), prior: None, defect_files: vec!["src/a.c".into()], hang: false, settings: RunSettings { compile_timeout_secs: 1, run_timeout_secs: 1, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env: BTreeMap::new(), dirs: Default::default() },
+            semantics: ProjectSemantics::default(), require_tests: tests.known(), tests, paths, suite, guidelines: Default::default(), lint: Default::default(), lint_timeout_secs: 10, taken: Default::default(), prior: None, defect_files: vec!["src/a.c".into()], hang: false, settings: RunSettings { compile_timeout_secs: 1, run_timeout_secs: 1, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env: BTreeMap::new(), dirs: Default::default(), project: String::new() },
             build_timeout_secs: 10, test_timeout_secs: 10,
         })
     }

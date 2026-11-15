@@ -15,6 +15,10 @@
  *   greet HEX           bytes sent as soon as a connection is accepted
  *   reply CLOSE HEX     the next answer of this listener; CLOSE 1 closes
  *                       the connection after sending it
+ *   none                an empty slot, so the indices below keep their meaning
+ *   dial IP PORT        instead of listening, connect to a target that
+ *                       listens there (tried until it answers); `greet`
+ *                       is sent on connecting, the replies as above
  * A message is whatever arrived on a connection before it fell silent for
  * a moment. Each message is answered with the listener's next reply, on
  * whichever connection it came in; when the replies run out the peer only
@@ -42,7 +46,7 @@
 #define IDLE_MS 120
 
 struct blob { unsigned char *data; size_t len; int close; };
-struct listener { int fd; struct blob greet; struct blob replies[MAX_REPLIES]; int n_replies, next; FILE *record; };
+struct listener { int fd; struct blob greet; struct blob replies[MAX_REPLIES]; int n_replies, next; FILE *record; int dial, dialled; long tried; struct sockaddr_in to; };
 struct conn { int fd, listener, id, pending; long last; };
 
 static struct listener listeners[MAX_LISTENERS];
@@ -125,6 +129,20 @@ static int load(const char *path) {
             if (bind(fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(fd, 16) != 0) return -1;
             memset(&listeners[n_listeners], 0, sizeof listeners[0]);
             listeners[n_listeners++].fd = fd;
+        } else if (strcmp(line, "none") == 0) {
+            if (n_listeners == MAX_LISTENERS) return -1;
+            memset(&listeners[n_listeners], 0, sizeof listeners[0]);
+            listeners[n_listeners++].fd = -1;
+        } else if (sscanf(line, "dial %63s %d", ip, &port) == 2) {
+            struct listener *l;
+            if (n_listeners == MAX_LISTENERS) return -1;
+            l = &listeners[n_listeners++];
+            memset(l, 0, sizeof *l);
+            l->fd = -1;
+            l->dial = 1;
+            l->to.sin_family = AF_INET;
+            l->to.sin_port = htons((unsigned short)port);
+            if (inet_pton(AF_INET, ip, &l->to.sin_addr) != 1) return -1;
         } else if (n_listeners && strncmp(line, "greet ", 6) == 0) {
             listeners[n_listeners - 1].greet = unhex(line + 6);
         } else if (n_listeners && sscanf(line, "reply %d", &flag) == 1) {
@@ -172,9 +190,19 @@ int main(int argc, char **argv) {
         for (i = 0; i < MAX_CONNS; i++) { fds[n].fd = conns[i].fd; fds[n].events = POLLIN; fds[n++].revents = 0; }
         if (poll(fds, (nfds_t)n, 20) < 0 && errno != EINTR) break;
         for (i = 0; i < n_listeners; i++) {
-            if (!(fds[i].revents & POLLIN)) continue;
-            k = accept(listeners[i].fd, NULL, NULL);
-            if (k < 0) continue;
+            if (listeners[i].dial) {
+                /* The target may not be up yet: try again every 100 ms. */
+                if (listeners[i].dialled || now_ms() - listeners[i].tried < 100) continue;
+                listeners[i].tried = now_ms();
+                k = socket(AF_INET, SOCK_STREAM, 0);
+                if (k < 0) continue;
+                if (connect(k, (struct sockaddr *)&listeners[i].to, sizeof listeners[i].to) != 0) { close(k); continue; }
+                listeners[i].dialled = 1;
+            } else {
+                if (listeners[i].fd < 0 || !(fds[i].revents & POLLIN)) continue;
+                k = accept(listeners[i].fd, NULL, NULL);
+                if (k < 0) continue;
+            }
             {
                 int slot;
                 for (slot = 0; slot < MAX_CONNS && conns[slot].fd >= 0; slot++) {}

@@ -63,6 +63,7 @@ fn candidate(name: &str, title: &str, family: CweFamily, signal: ExpectedSignal,
         subsystem: None,
         verification: Some(Verification { verdict: Some(Verdict::Confirmed), evidence: vec!["return n <= 65".into()], reachability_path: path.iter().map(|s| s.to_string()).collect(), reasoning: "off by one".into(), confidence: 0.9, attacker_reachable: true, ..Default::default() }),
         priority,
+        triage: None,
         created_at: now(),
     }
 }
@@ -552,7 +553,7 @@ async fn live_an_overrun_inside_the_object_is_seen_under_the_debugger() {
     let mut env = Variant::AddressUndefined.runtime_env();
     env.insert("NGNOMES_CFLAGS".into(), flags.clone());
     env.insert("NGNOMES_LDFLAGS".into(), flags);
-    let settings = RunSettings { compile_timeout_secs: 120, run_timeout_secs: 30, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env, dirs: BuildDirs::default() };
+    let settings = RunSettings { compile_timeout_secs: 120, run_timeout_secs: 30, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env, dirs: BuildDirs::default(), project: String::new() };
     let evidence = Evidence { store: store.clone(), scan: c.scan, created_by: "live".into() };
     let plan = Plan { prediction: StatePrediction::WriteOutsideObject { at: "pkt_parse".into(), object: WatchedObject::Field { expr: "p->buf".into() }, side: WatchSide::After }, control_run: SHORT.into() };
     assert!(ngnomes_repro::observe::validate(&plan.prediction, &target, &graph).is_ok());
@@ -683,7 +684,7 @@ async fn live_a_credential_sent_to_an_unnamed_host_and_data_used_as_a_format_are
     let mut env = Variant::AddressUndefined.runtime_env();
     env.insert("NGNOMES_CFLAGS".into(), flags.clone());
     env.insert("NGNOMES_LDFLAGS".into(), flags);
-    let settings = RunSettings { compile_timeout_secs: 120, run_timeout_secs: 30, repeat_runs: 1, tsan_repeat_runs: 1, coverage: true, env, dirs: BuildDirs::default() };
+    let settings = RunSettings { compile_timeout_secs: 120, run_timeout_secs: 30, repeat_runs: 1, tsan_repeat_runs: 1, coverage: true, env, dirs: BuildDirs::default(), project: String::new() };
     let evidence = Evidence { store: store.clone(), scan: c.scan, created_by: "live".into() };
     let build = "cc $NGNOMES_CFLAGS -Iinclude .ngnomes-repro/repro.c src/net.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
     let run = ".ngnomes-repro/repro";
@@ -692,8 +693,8 @@ async fn live_a_credential_sent_to_an_unnamed_host_and_data_used_as_a_format_are
     let target = ngnomes_repro::agent::target_for(&graph, &sources, &fetch, Variant::AddressUndefined);
     let driver = "#include <stdlib.h>\n#include \"net.h\"\nint main(void) {\n    struct client c;\n    client_init(&c, getenv(\"NGNOMES_PEER\"), getenv(\"NGNOMES_CANARY\"));\n    return client_fetch(&c, \"/start\");\n}\n";
     assert!(sb.exec(&write_command(".ngnomes-repro/repro.c", driver), &ExecOptions::timeout(30)).await.unwrap().success());
-    let reply = |send: &str| PeerReply { send: send.into(), close: true };
-    let redirect = PeerScript { named: PeerListener { greeting: String::new(), replies: vec![reply("HTTP/1.1 302 Found\r\nLocation: http://{{other}}/next\r\nContent-Length: 0\r\n\r\n")] }, other: Some(PeerListener { greeting: String::new(), replies: vec![reply("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")] }) };
+    let reply = |send: &str| PeerReply { send: send.into(), close: true, ..Default::default() };
+    let redirect = PeerScript { named: PeerListener { replies: vec![reply("HTTP/1.1 302 Found\r\nLocation: http://{{other}}/next\r\nContent-Length: 0\r\n\r\n")], ..Default::default() }, other: Some(PeerListener { replies: vec![reply("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")], ..Default::default() }), dial: None };
     let plan = Plan { prediction: StatePrediction::CredentialAtUnnamedPeer, control_run: String::new() };
     assert!(ngnomes_repro::observe::validate(&plan.prediction, &target, &graph).is_ok());
     let (record, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, build, run, Some(1), Some(&plan), Some(&redirect)).await.unwrap();
@@ -703,7 +704,7 @@ async fn live_a_credential_sent_to_an_unnamed_host_and_data_used_as_a_format_are
     assert!(sig.headline.contains("`Authorization: Bearer ngn"), "{}", sig.headline);
     assert!(text.contains("the second peer: 1 connection(s)") && text.contains("GET /next HTTP/1.1"), "{text}");
     // The same client told to stay: the reply names no other host.
-    let stays = PeerScript { named: PeerListener { greeting: String::new(), replies: vec![reply("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")] }, other: Some(PeerListener::default()) };
+    let stays = PeerScript { named: PeerListener { replies: vec![reply("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")], ..Default::default() }, other: Some(PeerListener::default()), dial: None };
     let (record, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, "", run, Some(1), Some(&plan), Some(&stays)).await.unwrap();
     assert!(!record.matched_expected && record.observation.as_ref().unwrap().status == ObservationStatus::NotHeld, "{text}");
     assert!(text.contains("never connected to the second peer"), "{text}");
@@ -721,6 +722,118 @@ async fn live_a_credential_sent_to_an_unnamed_host_and_data_used_as_a_format_are
     let sig = record.signature.as_ref().unwrap();
     assert_eq!((sig.tool.as_str(), sig.kind.as_str()), ("breakpoint", "input-as-format"), "{text}");
     assert!(sig.frames[0].starts_with("client_log src/net.c:"), "{:?}", sig.frames);
+    sb.destroy().await.unwrap();
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A node pool for the live test of a use after the project's own
+/// release: `list_drop_head` gives the head back to the pool, and
+/// `list_cursor_len` still reads it when the cursor was left on it.
+const POOL_C: &str = r#"#include <stdio.h>
+#include <string.h>
+#include "pool.h"
+static struct node *freelist;
+static char arena[4096];
+static size_t used;
+struct node *node_new(const char *name) {
+    struct node *n;
+    if (freelist) {
+        n = freelist;
+        freelist = n->next;
+    } else {
+        n = (struct node *)(arena + used);
+        used += sizeof *n;
+    }
+    n->next = 0;
+    snprintf(n->name, sizeof n->name, "%s", name);
+    return n;
+}
+void node_release(struct node *n) {
+    n->next = freelist;
+    freelist = n;
+}
+void list_drop_head(struct list *l) {
+    struct node *h = l->head;
+    l->head = h->next;
+    node_release(h);
+}
+size_t list_cursor_len(struct list *l) {
+    return strlen(l->cursor->name) + (l->cursor->next != 0);
+}
+"#;
+const POOL_H: &str = "#include <stddef.h>\nstruct node { struct node *next; char name[24]; };\nstruct list { struct node *head; struct node *cursor; };\nstruct node *node_new(const char *name);\nvoid node_release(struct node *n);\nvoid list_drop_head(struct list *l);\nsize_t list_cursor_len(struct list *l);\n";
+
+/// Live: a block given back to the project's own pool and then read.
+/// The memory never goes to `free()`, so AddressSanitizer is silent.
+#[tokio::test]
+async fn live_a_use_after_the_projects_own_release_is_seen_under_the_debugger() {
+    use ngnomes_core::domain::{ApiRole, ObservationStatus, RoleKind, RoleSource, StatePrediction};
+    use ngnomes_repro::observe::Plan;
+    use ngnomes_repro::sanitize::{BuildDirs, Variant};
+    use ngnomes_repro::tools::{execute_run, write_command, Evidence, RunSettings};
+    use ngnomes_sandbox::{DockerProvider, ExecOptions, SandboxProvider, SandboxSpec};
+    let Ok(image) = std::env::var("NGNOMES_LIVE_IMAGE") else {
+        eprintln!("skipping live pool test: NGNOMES_LIVE_IMAGE is not set");
+        return;
+    };
+    if DockerProvider::check_available().await.is_err() {
+        eprintln!("skipping live pool test: daemon not reachable");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("ngnomes-pool-{}", Uuid::new_v4()));
+    for (p, body) in [("include/pool.h", POOL_H), ("src/pool.c", POOL_C), ("Makefile", "all:\n\tcc -Iinclude -c src/pool.c\n")] {
+        let full = root.join(p);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, body).unwrap();
+    }
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let c = ctx(&root, store.clone(), RoutingMock::new(), cfg.clone(), Arc::new(ScriptedSandbox::new()));
+    let inv = inventory::resolve(&scope(&root)).unwrap();
+    store.put_inventory(c.scan, inv.clone()).unwrap();
+    let facts = extract(&root, &inv, &FactsOptions::default()).unwrap();
+    for f in &facts.functions {
+        store.put_function(c.scan, f.clone()).unwrap();
+    }
+    for e in &facts.call_edges {
+        store.put_call_edge(c.scan, e.clone()).unwrap();
+    }
+    let role = |name: &str, kind: RoleKind| ApiRole { name: name.into(), function: facts.functions.iter().find(|f| f.name == name).map(|f| f.id), kind, param: Some("n".into()), may_return_null: false, source: RoleSource::Model, note: String::new() };
+    store.put_api_roles(c.scan, vec![role("node_new", RoleKind::Allocator), role("node_release", RoleKind::Deallocator)]).unwrap();
+    let cand = candidate("list_cursor_len", "the cursor is read after its node went back to the pool", CweFamily::Temporal, ExpectedSignal::Asan, &["list_cursor_len"], 90, &store, c.scan);
+    let graph = ngnomes_discovery::graph::Graph::load(&c).unwrap();
+    let sources = ngnomes_context::sources::SourceCache::new(root.clone());
+    let target = ngnomes_repro::agent::target_for(&graph, &sources, &cand, Variant::AddressUndefined);
+
+    let provider = DockerProvider::new(cfg.sandbox.clone());
+    let sb = provider.create(&SandboxSpec::new(root.clone(), Some(image), false, "pool-live")).await.unwrap();
+    // The cursor stays on the head (argument given) or moves to the next node (none).
+    let driver = "#include <stdio.h>\n#include \"pool.h\"\nint main(int argc, char **argv) {\n    struct list l;\n    struct node *a = node_new(\"alpha\"), *b = node_new(\"beta\");\n    (void)argv;\n    a->next = b;\n    l.head = a;\n    l.cursor = argc > 1 ? a : b;\n    list_drop_head(&l);\n    printf(\"%zu\\n\", list_cursor_len(&l));\n    return 0;\n}\n";
+    assert!(sb.exec(&write_command(".ngnomes-repro/repro.c", driver), &ExecOptions::timeout(30)).await.unwrap().success());
+    let flags = Variant::AddressUndefined.flags(false);
+    let mut env = Variant::AddressUndefined.runtime_env();
+    env.insert("NGNOMES_CFLAGS".into(), flags.clone());
+    env.insert("NGNOMES_LDFLAGS".into(), flags);
+    let settings = RunSettings { compile_timeout_secs: 120, run_timeout_secs: 30, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env, dirs: BuildDirs::default(), project: String::new() };
+    let evidence = Evidence { store: store.clone(), scan: c.scan, created_by: "live".into() };
+    let build = "cc $NGNOMES_CFLAGS -Iinclude .ngnomes-repro/repro.c src/pool.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (stale, fits) = (".ngnomes-repro/repro stale", ".ngnomes-repro/repro");
+    let plan = Plan { prediction: StatePrediction::AccessAfterRelease { at: "list_cursor_len".into(), release: "node_release".into(), object: "n".into(), allocator: "node_new".into(), size: vec![] }, control_run: fits.into() };
+    if let Err(why) = ngnomes_repro::observe::validate(&plan.prediction, &target, &graph) {
+        panic!("{why}");
+    }
+    // The pool keeps the memory, so the sanitizers see nothing wrong.
+    let (plain, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, build, stale, Some(1), None, None).await.unwrap();
+    assert!(!plain.matched_expected && plain.outcome == ReproOutcome::NotReproduced, "the sanitizers say nothing: {text}");
+    let (record, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, "", stale, Some(1), Some(&plan), None).await.unwrap();
+    assert!(record.matched_expected, "{text}");
+    let sig = record.signature.as_ref().unwrap();
+    assert_eq!(sig.kind, "access-after-release", "{text}");
+    assert!(sig.frames[0].starts_with("list_cursor_len src/pool.c:"), "{:?}", sig.frames);
+    // The cursor on a live node: the same release, and nothing touches the block but the pool.
+    let swapped = Plan { control_run: stale.into(), ..plan.clone() };
+    let (record, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, "", fits, Some(1), Some(&swapped), None).await.unwrap();
+    assert!(!record.matched_expected && record.observation.as_ref().unwrap().status == ObservationStatus::NotHeld, "{text}");
     sb.destroy().await.unwrap();
     fs::remove_dir_all(&root).ok();
 }
