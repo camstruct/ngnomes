@@ -1,914 +1,705 @@
 # nGnomes design rationale
 
-Why nGnomes is built the way it is. [Architecture](architecture.md)
-describes *how* each layer works; this page records the research each
-layer draws on, the choices made, the alternatives rejected, and what
-running the system on real projects taught. Numbers are in
-[Evaluation](evaluation.md).
+Why nGnomes is built the way it is: the decisions that shape each layer,
+each with its reason and the research or the measurement behind it.
+[Architecture](architecture.md) says how the layers work,
+[Evaluation](evaluation.md) holds the numbers, and the
+[User guide](user-guide.md) covers daily use.
+
+**Contents:** [Research grounding](#research-grounding) ·
+[Cross-cutting decisions](#cross-cutting-decisions) ·
+[Build](#layer-1--build) · [Context](#layer-2--context) ·
+[Discovery](#layer-3--discovery) · [Reproduction](#layer-4--reproduction) ·
+[Patch](#layer-5--patch) · [Report](#layer-6--report) ·
+[Publishing](#publishing) ·
+[Observability](#observability-and-the-terminal-ui) ·
+[Deferred and open](#deferred-and-open)
 
 ## Research grounding
 
-Each source was read for two things: what worked at a given layer, and
-what its limitations section says went wrong. The limitations are treated
-as design requirements, not footnotes.
+Each source was read for two things: what worked, and what its
+limitations section says went wrong. The limitations are treated as
+design requirements, not footnotes.
 
-| Source | What nGnomes takes from it |
-|---|---|
-| Aisle Research, [*AI cybersecurity after Mythos: the jagged frontier*](https://aisle.com/research/ai-cybersecurity-after-mythos-the-jagged-frontier) | Model capability is jagged; the system around the model matters more than the model. |
-| Aisle Research, [*System over model: zero-day discovery at the jagged frontier*](https://aisle.com/research/system-over-model-zero-day-discovery-at-the-jagged-frontier) | Per-file, self-contained analysis by cheap models finds real CVEs; skeptical multi-round triage; test on patched code too; what maintainers actually want to receive. |
-| [*All You Need Is A Fuzzing Brain*](https://www.alphaxiv.org/pdf/2509.07225v1) (AIxCC) | An end-to-end detect-and-patch system on real C projects; the baseline the v2 ideas improve on. |
-| [*FuzzingBrain V2*](https://arxiv.org/pdf/2605.21779) | The suspicious point as the unit of work; priority scheduling; directions for mining codebase logic; static call graphs, never model-invented; one function per model call. |
-| [*SoK: DARPA's AI Cyber Challenge*](https://www.usenix.org/system/files/usenixsecurity26-zhang-cen.pdf) (USENIX Security '26) | Competition-wide lessons: ensembles of independent approaches, stateful bugs need repeated runs, the wrong sanitizer loses a class, hang "fixes" that cap loops, multi-PoV patch validation, reflection on patches, SARIF. |
-| [*OpenAnt*](https://arxiv.org/pdf/2606.19149) | Per-function analysis units with callees inlined; reachability from entry points as the main cost control; adversarial verification before dynamic testing; labelled evidence levels. |
-| [*Patch Validation in Automated Vulnerability Repair*](https://arxiv.org/pdf/2603.06858) (PVBench) | 42% of patches passing build, PoC and tests still fail behaviour tests derived from the PoC; functionality preservation against the project's own suite is a hard criterion. |
-| [*SyzHarness*](https://arxiv.org/pdf/2609.23889) | Hierarchical file, function and line reachability fed back as a diagnostic for harness repair; growing budgets per iteration; prior iterations retained. Its fuzzing half is not adopted. |
-| [*ProtocolGuard*](https://www.ndss-symposium.org/wp-content/uploads/2026-f521-paper.pdf) (NDSS '26) | Defects that corrupt no memory have no oracle until a rule is stated: rules taken from the specification, the code checked against each, and the inconsistency turned into an assertion that execution can fail. 158 non-compliance bugs in 11 protocol implementations, 70 confirmed. Its fuzzing step is not adopted. |
-| [*The History Is the Detector*](https://arxiv.org/abs/2609.05335) (Bugstone-E2E) | Fixing commits become detection rules anchored on identifiers; candidate sites are found by code and only then judged by a model. Its limits are stated: one-off design flaws and stateful invariants have no rule. |
-| [*LLM-based Vulnerability Detection at Project Scale: An Empirical Study*](https://arxiv.org/abs/2601.19239) | Misses in C/C++ trace to incomplete modelling of the project's own APIs, above all its allocators and deallocators; false positives to benign program points taken for relevant ones and to context cut at the function boundary (the caller's cleanup, a guard on the path). |
-| [*Root-Cause-Driven Automated Vulnerability Repair*](https://arxiv.org/abs/2605.04251) (Kumushi) | Plausible-patch rates no longer separate patchers; what does is whether the fix lands where the bad value is produced. Its case studies fix the producer of a cursor where a baseline guarded the consumer. Its fuzzing-based localization is not adopted. |
-| curl's [2026 advisories](https://curl.se/docs/security.html) fixed in 8.22.0 | Six defects found by an outside AI system after other tools reported none: one use-after-free and five decisions that did not hold (a pin not enforced, a connection reused across trust settings, an attribute lost to a tab, a cached trust store reinstalled over a callback's, a cookie scoped to a public suffix). None of the five has a sanitizer-visible outcome. |
+| Source | What it showed | What nGnomes takes from it |
+|---|---|---|
+| Aisle Research, [*AI cybersecurity after Mythos: the jagged frontier*](https://aisle.com/research/ai-cybersecurity-after-mythos-the-jagged-frontier) | Model capability is jagged. | The system around the model matters more than the model. |
+| Aisle Research, [*System over model*](https://aisle.com/research/system-over-model-zero-day-discovery-at-the-jagged-frontier) | Per-file, self-contained analysis by cheap models finds real CVEs; specificity varies between models. | Per-file briefings on the cheap tier, skeptical triage in rounds, every bench case run on the patched code too, reports shaped by what maintainers want to receive. |
+| [*All You Need Is A Fuzzing Brain*](https://www.alphaxiv.org/pdf/2509.07225v1) (AIxCC) | An end-to-end detect-and-patch system works on real C projects. | The baseline the later ideas improve on. |
+| [*FuzzingBrain V2*](https://arxiv.org/pdf/2605.21779) | The suspicious point as the unit of work; models skip functions when handed many. | Points with control-flow landmarks, priority scheduling, directions for mining codebase logic, a static call graph never invented by a model, one function per model call. |
+| [*SoK: DARPA's AI Cyber Challenge*](https://www.usenix.org/system/files/usenixsecurity26-zhang-cen.pdf) (USENIX Security '26) | Competition-wide lessons: ensembles of independent approaches win, stateful bugs need repeated runs, the wrong sanitizer loses a class, hang "fixes" cap loops. | Independent passes that share findings, repeated runs, a sanitizer per family, multi-PoV patch validation, reflection on patches, SARIF. |
+| [*OpenAnt*](https://arxiv.org/pdf/2606.19149) | Reachability from entry points drops 83 to 99% of functions; adversarial verification removes about half of flagged units before dynamic testing. | Per-function units with callees inlined, reachability as the main cost control, verification before reproduction, labelled evidence levels. |
+| [*Patch Validation in Automated Vulnerability Repair*](https://arxiv.org/pdf/2603.06858) (PVBench) | 42% of patches that pass build, PoC and tests still fail behaviour tests derived from the PoC. | Functionality preservation against the project's own suite, and a regression test, are hard acceptance criteria. |
+| [*SyzHarness*](https://arxiv.org/pdf/2609.23889) | File, function and line reachability tells a failing harness which prerequisite is missing. | Hierarchical reachability fed back each iteration, growing budgets, earlier iterations retained. Its fuzzing half is not adopted. |
+| [*ProtocolGuard*](https://www.ndss-symposium.org/wp-content/uploads/2026-f521-paper.pdf) (NDSS '26) | A defect that corrupts no memory has no oracle until a rule is stated: 158 non-compliance bugs in 11 protocol implementations, 70 confirmed. | Rules taken from documents, the code checked against each, the inconsistency turned into an assertion that execution can fail. Its fuzzing step is not adopted. |
+| [*The History Is the Detector*](https://arxiv.org/abs/2609.05335) (Bugstone-E2E) | Fixing commits become detection rules anchored on identifiers. One-off design flaws and stateful invariants have no rule. | Fix patterns whose candidate sites are found by code and only then judged by a model. |
+| [*LLM-based Vulnerability Detection at Project Scale*](https://arxiv.org/abs/2601.19239) | Misses in C/C++ trace to unmodelled project APIs, above all allocators and deallocators; false positives to context cut at the function boundary. | The project's allocators and release functions as records; callers and guards shown where points are judged. |
+| [*Root-Cause-Driven Automated Vulnerability Repair*](https://arxiv.org/abs/2605.04251) (Kumushi) | Plausible-patch rates no longer separate patchers; what does is whether the fix lands where the bad value is produced. | Root-cause analysis that can ask who writes a field. Its fuzzing-based localization is not adopted. |
+| Aisle, [*One AISLE curl audit produced 24 CVEs*](https://aisle.com/blog/one-aisle-curl-audit-produced-24-cves-18-ship-today) and the [audit report](https://curl.se/docs/audit/aisle-security-report.pdf) curl publishes | Their flow "searches for those broken invariants at codebase scale", "traces state across components, proposes concrete failure sequences", then "attempts to disprove any potential finding" against "current code, documentation, supported configurations, and the project's stated security model"; a researcher reads what survives. Of the audit's 35 CVEs, six are memory safety and 29 are trust and state logic. | Investigations across functions, the logic family, a verifier that tries to refute, the project's own security policy by quote. |
+| Daniel Stenberg on AI-assisted reports to curl ([*A new breed of analyzers*](https://daniel.haxx.se/blog/2025/10/10/a-new-breed-of-analyzers/), [*Ignore the slop*](https://daniel.haxx.se/blog/2026/10/22/ignore-the-slop/), [*High quality chaos*](https://daniel.haxx.se/blog/2026/04/22/high-quality-chaos/)) | Good reports are "typically accurate and correct, even if much too wordy" and come with reproducers; the tools are "still bad at figuring out exactly where the line is between a bug and a vulnerability"; about one report in six to curl is a confirmed vulnerability. | Vulnerability or bug decided by code and said first; short descriptions; a reproducer with every report. |
+| Sean Heelan, [*How I used o3 to find CVE-2025-37899*](https://sean.heelan.io/2025/05/22/how-i-used-o3-to-find-cve-2025-37899/) | One handler and its callees (about 3,300 lines) found a known bug in 8 runs of 100; all handlers at once (12,000 lines) in 1 of 100. | The context is chosen by a rule a program can apply, and one run is not a measurement. |
+| Project Zero, [*Naptime*](https://projectzero.google/2024/06/project-naptime.html) and [*From Naptime to Big Sleep*](https://projectzero.google/2024/10/from-naptime-to-big-sleep.html) | Several independent trajectories on one question, not several hypotheses in one; a recent fix as the starting point "removes a lot of ambiguity". | A question asked more than once; variant hunting that starts from fixes. |
+| Anthropic, [*Mythos preview*](https://www.anthropic.com/research/mythos-preview) | A cheap rating of where the interesting bugs are, one agent per unit, a final agent that must "confirm if it's real and interesting". A sanitizer separates real bugs from hallucinations; for logic bugs "we too lose the ability to (near-)perfectly validate". | A sanitizer as the oracle where there is one, a quoted rule where there is none. |
+| Theori, [*AIxCC and RoboDuck*](https://theori.io/blog/aixcc-and-roboduck-63447) | A cheap score on every report, an agent with the source only for the top fifth, a proof only for what survives. | The funnel: generalist, triage, verifier, reproduction. |
+| curl's [2026 advisories](https://curl.se/docs/security.html) fixed in 8.22.0 | Six defects found by an outside AI system after other tools reported none: one use-after-free and five decisions that did not hold, none with a sanitizer-visible outcome. | The logic family, and its bench cases. |
+| [*KNighter*](https://arxiv.org/abs/2503.09002) (SOSP 2025) | A checker made from a fix is kept only if it flags the code before the fix and not after: valid for 39 of 61 commits, 92 new kernel bugs. Majority voting over five runs "did not offer a significant improvement". | Every fix pattern is tested on its own commit. |
+| [Semgrep's study of coding agents](https://semgrep.dev/blog/2025/finding-vulnerabilities-in-modern-web-apps-using-claude-code-and-openai-codex), [*CyberGym*](https://arxiv.org/abs/2506.02548), [*VulTrial*](https://arxiv.org/abs/2505.10961) | Three identical runs produced 3, 6 and 11 distinct findings; the union over models reaches 27.2% where the best single one reaches 22.0%. More debate rounds score lower: 96, 87, 81 correct pairs with one, two, three. | Generation is repeated where a question paid and the results joined. Verdicts are never voted on. |
+| [*Evident*](https://arxiv.org/abs/2606.15122), [*Sifting the Noise*](https://arxiv.org/abs/2601.22952) (ISSTA 2026), [a study of industrial alarms](https://arxiv.org/abs/2601.18844) | A model's dismissal loses real bugs: verdict baselines missed 27.5 to 45% of 40 confirmed ones. Wrong dismissals come from guards that do not hold and mitigations that do not exist. | A rejection quotes the guard, accounts for every writer of a field it leans on, and gets an adversarial second look where most is at stake. |
+| [*PatchAgent*](https://www.usenix.org/conference/usenixsecurity25/presentation/yu-zheng) (USENIX Security 2025) | 77.33% of 75 cases repaired; 64.00% without a cleaned sanitizer report, 70.67% without failed patches shown as counterexamples. | The patch agent reads a digest of the report, and each iteration carries the last diff and its failures. |
+| [*PAGENT*](https://arxiv.org/abs/2604.07624), [*SEC-bench*](https://arxiv.org/abs/2506.11791) | Dropping dynamic feedback loses about 25% and 42% of proofs of concept; "failure to utilize a debugger significantly impedes" precise inputs. | Support for the coverage feedback and the fixed observer Layer 4 has. |
+| [*RepoAudit*](https://arxiv.org/abs/2501.18160) | Sources and sinks are enumerated by code and handed to the model one at a time; without its validators false positives rise 245%. | Investigation targets are chosen by code, and every quote is found by code. |
 
-**Ensemble philosophy** (Team Atlantis, from the SoK): any technique with
-a unique contribution is worth incorporating, and independent approaches
-combine into something more robust than any one of them. In nGnomes this
-means several discovery passes that share findings, and diverse patch
-strategies rather than one canonical fixer.
-
-**No fuzzing**, by design. The papers' fuzzing results inform *what* is
-worth measuring (coverage, reachability), not *how* signals are produced.
+**Ensemble philosophy** (Team Atlantis, from the SoK): independent
+approaches combine into something more robust than any one of them. Here
+that means several discovery passes that share findings, and diverse
+patch strategies rather than one canonical fixer. **No fuzzing**, by
+design: the papers' fuzzing results inform *what* is worth measuring
+(coverage, reachability), not *how* signals are produced.
 
 ## Cross-cutting decisions
 
-These came out of a design review held before the expensive layers were
-built, and they shape every layer.
-
 | Decision | Why |
 |---|---|
-| **Outcomes are derived from execution evidence, never asserted by the model.** Build validated, reproduced, mitigated and report-sound are set by code that parsed sanitizer output, exit status, coverage and test results. | A model asked "did it reproduce?" will say yes. Every downstream decision would rest on a claim. |
-| **Content-addressed artifact store.** Transcripts, command outputs, sanitizer reports, coverage dumps, diffs and reproducer sources are stored by hash and referenced by id from domain records. | Reports need citations, operators need to audit what an agent did, and re-runs need to diff against prior evidence. |
-| **Caching by content hash.** Build profiles by project key; briefings by file hash; function units by body hash; semantics by tree hash. | A new version of a project re-analyses only what changed, which is what makes re-targeting the same project affordable. |
-| **Model tiers and a token ledger.** Cheap, main and strong tiers per task; a per-scan token cap on by default; calls and tokens recorded per layer. | A kernel-scale Layer 2 without a cap can cost thousands of dollars in one run. |
+| **Outcomes come from execution evidence, never from the model's word.** Build validated, reproduced, mitigated and report-sound are set by code that parsed sanitizer output, exit status, coverage and test results. | A model asked "did it reproduce?" will say yes, and every later decision would rest on a claim. |
 | **Facts from tools, reasoning from the model.** The call graph, entry points and object touches come from tree-sitter and clang; the model annotates and is checked against them. | Macros and conditional compilation make model-invented call graphs wrong on real C projects, and wrong edges poison every later layer. |
-| **Shared objects are first-class records.** Every struct type with its allocation, mutation, free and lock sites, not free-text lifespan notes on a unit. | Race and state bugs are the class the design most wants; free text cannot be queried or joined across files. |
 | **Adversarial verification before reproduction.** A strong-tier agent tries to refute each candidate and must quote code to reject. | False positives are the main reason maintainers stop trusting a tool, and reproduction is the most expensive step. |
-| **Two-phase network.** Dependencies are installed with network on, the container is committed, and every later command runs in containers started from the snapshot with network off. | A reproducer or a prompt-injected command must not be able to exfiltrate source or reach the internet. |
+| **Shared objects are first-class records**: every struct type with its allocation, mutation, free and lock sites. | Race and state bugs are the class the design most wants; free text cannot be queried or joined across files. |
+| **Two-phase network.** Dependencies are installed with the network on, the container is committed, and every later command runs from the snapshot with the network off. | A reproducer or a prompt-injected command must not be able to exfiltrate source or reach the internet. |
 | **Secrets and redaction.** File tools deny secret-looking paths; every stored or displayed text passes a redaction pass; keys are never written to config. | Source goes to a third-party model and the snapshot image persists. |
-| **File store and resume.** JSON and JSON-lines under the project's data directory, with `--resume` and `--only`. | A six-layer pipeline on a big target is only usable if a scan that dies at Layer 4 does not restart from zero. |
-| **A benchmark of known CVEs, and one made from each project's own fixes.** Vulnerable and fixed commits, detection and false positives measured per change. | Prompt and pipeline changes are otherwise judged by feel. A fixed list of picked cases has the opposite fault: whatever is built while looking at it is measured by it. Cases generated from the history of whatever project is at hand, by rules nobody tuned, cannot be built towards. |
-| **Structured events.** One stream serves the UI, the plain CLI and later inspection. | The pipeline must narrate itself; a 60-minute layer cannot be a black box. |
-| **A usage limit holds, it does not fail.** When the provider reports its allowance exhausted, every model call of the scan holds, one probe goes out per interval, and work continues from the same step; held time is excluded from the budgets. | Under a subscription a multi-day scan meets the five-hour window several times a day; libxml2 held six times for 16 of its 33 hours and lost nothing. The CLI's own wait-for-reset mode cannot be used because a headless call that sleeps for hours would exceed the per-call timeout. |
-| **Config files overlay key by key.** User, project and `--config` files merge table by table before deserializing. | A per-run file that sized one scan silently dropped the user file's tiers, recall levers and credit when each file replaced the whole. |
-| **Nothing in the code knows a project.** Word lists, prompt patterns, thresholds and gates are written from the defect classes (CWE entries, language and libc semantics), never from how a scanned or benchmarked project names or does things. What a project calls things reaches the model through that project's own facts, annotations, documents and history. | The bench cases are real fixes in a handful of projects, and anything fitted to them is measured by them: the first gate of the logic specialist listed `cookie`, `hsts`, `netrc`, `suffix` and `match` because the curl advisories were in functions so named, and its prompt described their fixes. A tool that finds what it was told to find proves nothing about the next project. The same review found the older code doing it in smaller ways: specialist prompts that listed past findings of benchmarked projects as patterns (a member freed while a key aliases it, a named unrolled-loop macro), an assertion screen that knew one project's assert macro by name, an out-of-memory detector that knew one library's allocator hook, a list of words projects were guessed to mean `static` by. Each now states the class (how such defects come about; any call with `assert` in its name; an allocator the reproducer defines and hands over; whatever the tree `#define`s as `static`), and each recognises what it recognised before. |
-| **Cancel stops pools.** Every layer's pool is built with the scan's control; tasks that have not started return `Cancelled` and the record closes as cancelled, not failed. | A graceful cancel in a 2,859-unit layer kept starting units until the pool drained. |
+| **Content-addressed artifact store.** Transcripts, outputs, reports, coverage, diffs and reproducer sources are stored by hash and referenced by id. | Reports need citations, operators need to audit what an agent did, and re-runs need to diff against earlier evidence. |
+| **Caching by content hash**: build profiles by project key, briefings by file hash, units by body hash, semantics by tree hash. | A new version of a project re-analyses only what changed. |
+| **Model tiers and a token ledger.** Cheap, main and strong tiers per task; a per-scan token cap on by default. | A kernel-scale Layer 2 without a cap can cost thousands of dollars in one run. |
+| **File store and resume.** JSON and JSON-lines under the data directory, with `--resume` and `--only`. | A six-layer pipeline is usable only if a scan that dies at Layer 4 does not restart from zero. |
+| **Structured events.** One stream serves the UI, the plain CLI and later inspection. | A 60-minute layer cannot be a black box. |
+| **A usage limit holds, it does not fail.** Every model call waits, one probe goes out per interval, and held time is excluded from the budgets. | Under a subscription a multi-day scan meets the five-hour window several times a day: libxml2 held six times for 16 of its 33 hours and lost nothing. The CLI's own wait-for-reset mode would exceed the per-call timeout. |
+| **Config files overlay key by key.** | When each file replaced the whole, a per-run file that sized one scan silently dropped the user file's tiers and credit. |
+| **Cancel stops pools.** Tasks that have not started return `Cancelled`. | A graceful cancel in a 2,859-unit layer kept starting units until the pool drained. |
+| **Nothing in the code knows a project.** Word lists, prompt patterns, thresholds and gates are written from the defect classes (CWE entries, C and libc semantics). What a project calls things reaches the model through that project's own facts, annotations, documents and history. A test fails when code or prompt text names a scanned or benchmarked project. | Anything fitted to the bench cases is measured by them. The first gate of the logic specialist listed `cookie`, `hsts`, `netrc`, `suffix` and `match`, because the curl advisories were in functions so named; it would have selected nothing of the kind in a project that is not an HTTP client. The same holds in small things: an assertion is any call with `assert` in its name, `static` is whatever the tree `#define`s as it. |
+| **Benches are generated, graded and split.** Cases come from known CVEs, from a project's own recent fixes and from published records, each run on the vulnerable and the fixed commit. A grader compares a scan's points with the fix. Record cases fall into a development half and a held-out half by a hash of their id. | Changes are otherwise judged by feel, and a list of picked cases measures whatever was built while looking at it. "A point survived in the function" read 10 of 12 on vulnerable trees and 9 of 12 on fixed ones, so only a graded figure means anything ([measured](evaluation.md#a-bench-from-two-projects-own-fixes)). |
+| **A change is judged on projects it was not made on, by scans that are told the files and nothing else.** Whole projects are tuned on or held out; a scan set holds several known defects in one tree. | Given the function, the pipeline found 16 of 24 known defects; given the files, about half. A bench that names the function measures the easier half of the problem, and half of a project's cases are not held out from changes made while reading the other half. |
+| **"Found" is an execution.** A known defect is found when a reproducer of the scan, one that still fires on the tree as scanned, stops firing with the upstream fix in. | Read twice by a model, the same stored points gave two accounts; read by the place of the fix, three of eight finds were a neighbouring defect ([measured](evaluation.md#the-same-scan-read-by-code)). Neither can be tuned on. Execution also asks nothing of how a patch of ours is written. |
+| **What else was reported is part of every result**: the upheld points at no known fix, the tokens per defect reached and, on request, the same scan with every fix applied. | The classes that confirm most readily are the ones maintainers answer with "not a vulnerability", so a change can find more known defects by reporting more of everything. |
 
 ## Layer 1 · Build
 
-**What the research says.** Build and environment robustness decides
-whether analysis runs at all (SoK). Every AIxCC system spent engineering
-on this and the ones that failed here found nothing.
+Build and environment robustness decides whether analysis runs at all
+(SoK): the AIxCC systems that failed here found nothing.
 
-**Choices.**
+| Decision | Why |
+|---|---|
+| **The build agent learns from evidence** (CI workflows, Dockerfiles, install docs) before it tries anything; heuristics are hints. | Projects document their builds for CI; the agent reads what CI reads. |
+| **Validation checks artifacts, not exit codes**, and `submit_build` accepts only the proposal that validated. | The model cannot assert success; the sandbox decides. |
+| **The environment is cached as an image**, not only as steps. | Images are 700 MB to 1 GB, cheap next to re-running the agent and installing dependencies on every scan. |
+| **Subset builds for large projects only.** The profile records what was proven. | A full build of a kernel-sized tree cannot be validated. A subset build leaves the test suite out and Layer 5 then has nothing to compare against, so a targeted scan of a small project still builds everything. |
+| **A tool the harness needs is added to the image by code** (clang, git), in a container with the network on that runs one fixed command. | The facts pass must be able to rely on clang in every snapshot. Git arrived after profiles were validated, and validating a build again costs minutes of agent work for one package. |
+| **The test baseline is recorded, not required to be green**, with its own timeout. | Layer 5 compares against it, and suites outlast builds. |
+| **A test command is evidence only if it ran tests.** Validation runs it and refuses an empty suite while the agent can still correct it. | A command written from memory can exit 0 having run nothing. On curl bare `ctest` found no tests; refused, the agent found the project's own targets and the baseline became 1,776 passing tests. |
 
-- The build agent **learns from evidence** (CI workflows, Dockerfiles,
-  install docs) before it tries anything, and heuristics are only hints.
-  Projects document their builds for CI; the agent reads what CI reads.
-- **Validation checks artifacts, not exit codes**, and `submit_build`
-  accepts only a proposal identical to the one that validated. The model
-  cannot assert success; the sandbox decides.
-- **The environment is cached as an image**, not only the steps. Snapshot
-  images are 700 MB to 1 GB each, which is cheap next to re-running the
-  agent and installing dependencies on every scan.
-- **Subset builds for large projects only.** Validating a full build of a
-  kernel-sized tree is not practical. A targeted scan of a small project
-  still builds everything: a subset build leaves the test suite out, and
-  Layer 5's regression criterion then has nothing to compare against.
-  The profile records what was proven.
-- **A tool the harness needs later is added to the image, not a reason
-  to rebuild.** Git went into build images when Layer 5 began to read
-  history; every profile validated before that lacked it, and the only
-  remedy was to validate the build again, minutes of agent work for
-  one package. The history passes now install it into the existing
-  snapshot by code. The container that does it has the network on and
-  runs one fixed command, which is the build layer's own two-phase
-  rule applied after the fact.
-- **clang is a harness need, not a project dependency.** The build layer
-  installs it by code rather than asking the agent, so the facts pass can
-  rely on it in every snapshot.
-- **The test baseline is recorded, not required to be green.** Layer 5
-  compares against it.
-- **A test command is evidence only if it ran tests.** The agent tends to
-  write the test command from memory, and a wrong one can exit 0 having
-  run nothing (`ctest` on a tree whose suite is driven by its own
-  runner). Every later comparison against that baseline would pass
-  trivially, so validation runs the command and refuses an empty suite
-  while the agent can still correct it.
-
-**Lessons from running it.** Well-documented CMake projects need three or
-four agent steps; the exploration budget is rarely the constraint. The
-test baseline needs its own timeout, because suites outlast builds and
-Layer 5 pays that cost per patch. On curl the first proposal named bare
-`ctest`, which found no tests and exited 0; refused, the agent found the
-project's `test-ci` target and then the `testdeps` target it needs, and
-the baseline became 1,776 passing tests. Compile-database coverage below 100% is
-normal (contrib, examples and platform-specific sources are inventoried
-but never compiled) and is the right signal for Layer 2 to prioritise
-compiled units.
+Well-documented CMake projects need three or four agent steps.
+Compile-database coverage below 100% is normal (contrib, examples and
+platform-specific sources are never compiled) and tells Layer 2 which
+units to put first.
 
 ## Layer 2 · Context
 
-**What the research says.** Aisle's nano-analyzer shows a cheap model
-writing a per-file security briefing is enough to find real CVEs, and that
-file-level context misses multi-file bugs. OpenAnt's per-function units
-with callees inlined are self-contained, and reachability from entry
-points is the primary cost control (83 to 99% of functions dropped).
-FuzzingBrain V2 derives the call graph from static analysis, organises
-search by directions rather than bug classes, and analyses one function
-per call because models skip functions when handed many.
+A cheap model's per-file briefing is enough to find real CVEs, but
+file-level context misses multi-file bugs (Aisle). Per-function units
+with callees inlined are self-contained, and reachability is the main
+cost control (OpenAnt). A model handed many functions skips some
+(FuzzingBrain V2).
 
-**Choices.**
+| Decision | Why |
+|---|---|
+| **The graph is static; the model annotates.** A model claim that contradicts the facts is stored as a discrepancy, never merged. | Model-invented graphs poison later layers. |
+| **Per-file briefings and per-function units are both kept.** | The briefing is the cheapest context; the unit is the self-contained one, and takes its file's briefing as input. |
+| **Not every function is annotated by default**: entry-reachable functions and subsystem cores. `context.annotate = "all"` widens it. | Most of the rest would be wasted (OpenAnt's funnel). |
+| **Function ids are derived** from file, name and starting line. | A random id per run left the earlier generation in the store beside the new one, and nothing tied a candidate to its new record. |
+| **Subsystems come from one strong-tier call.** | They schedule Layer 3 and give the operator a "pick a subsystem" scan. |
+| **Structural edges from facts, semantic edges from units.** | Cheaper and more accurate than asking the model for relationships broadly. |
+| **tree-sitter first, clang when the image has it.** | Clang adds call edges hidden behind macros and wrappers. CodeQL and Semgrep are deferred: licensing on non-open targets, heavy setup, and nothing in the pipeline needs them yet. |
+| **Facts follow a member through other members.** An access more than one step deep (`a->b.c`) is a touch on the struct the last member belongs to, resolved once every type is known. A member handed to a call is recorded with the callee, and members declared under conditional compilation are read from every branch. | Real state lives in nested structures. Everything built on field touches (field flows, the writers a rejection must account for, comparisons and copies) was blind one step down: the replication bench missed a use-after-free in curl whose member, nested and declared under `#ifdef`, the facts recorded no touch of. |
+| **A function the grammar loses is read again on its own.** The scanner that recovers such a function finds a name and a span; the function is then parsed alone, from the first line of its declaration, and if needed without the conditional-compilation lines inside it. A function whose braces balance only branch by branch is found by scanning the first branch of every conditional alone. | What loses a function is usually an earlier construct that derails the file, or a directive in the middle of an expression. Such functions are the portable, configurable core of a project: in curl two of the fifteen set up and check TLS, and they had no field facts at all. Read from the line of the name, a function written with its type on the line above did not parse: none of libxml2's seventeen recovered functions was read. |
+| **A struct has one name in the facts.** Every touch is filed under the name the struct's record carries; the record lists its typedefs. | A tree that declares through typedefs has several names for one struct, and the writers of a field under one never met its readers under another: in libxml2, 303 of the 321 fields reached through another member had their direct accesses under a different name, and 149 fields were shown to hunters as "written nowhere else" that other functions write. curl declares by struct tag throughout, which is why its runs did not show it. |
+| **A function defined once per build configuration is every one of its definitions.** A call reaches each, and its name stands for the one that is built, the longest among equals. | A file's stub for the build without a feature hid the feature: the grammar read the five-line stub, the recovery skipped the hundred-line implementation for having a name it knew, the call graph gave the stub the callers, and four agents asking for the function's source were shown the stub. Counting each definition makes 165 more functions reachable in curl, 78 in krb5 and 47 in GnuTLS. |
+| **No file stops the facts.** A source in another encoding is decoded with its stray bytes replaced, and the syntax tree is walked without recursion. | A function with one Latin-1 byte in a comment panicked the pass, and a table nested five thousand deep in FFmpeg overflowed a worker thread's stack: either way the tree could not be scanned at all. |
 
-- **The graph is static; the model annotates.** The original design had
-  agents decompose files into units carrying their own call information.
-  Both OpenAnt and FuzzingBrain V2 show model-invented graphs poison later
-  layers, so facts are extracted by code and model claims that contradict
-  them are stored as discrepancies.
-- **Per-file briefings and per-function units are both kept.** The
-  briefing is Aisle's base layer and the cheapest context; the unit is
-  OpenAnt's self-contained reasoning context. Each unit gets its file's
-  briefing as input.
-- **Not every function is annotated by default.** OpenAnt's funnel and
-  the cost measured on a thousand-file tree say most of it would be
-  wasted. Entry-reachable functions and subsystem cores are annotated;
-  `context.annotate = "all"` widens it.
-- **What the build leaves out is not hunted.** The compile database
-  says which files are compiled, not which definitions: every TLS, SSH
-  and QUIC backend of curl is a compiled file whose body the
-  preprocessor empties unless that backend was selected. A finding there
-  cannot be reproduced, and a patch cannot be validated, against the
-  build the scan has. clang's AST of each unit is the evidence for what
-  exists, so definitions absent from it are excluded from units and
-  hunting; covering them takes a scan of another build configuration.
-  On curl with OpenSSL and libssh2 this removed 1,005 of 4,337 in-scope
-  definitions, among them the `#else` stub of every disabled feature.
-- **Function ids are derived, not minted.** A random id per run meant a
-  re-run of the layer on the same scan left the earlier generation in
-  the store beside the new one, and nothing tied a candidate's function
-  to its new record. An id computed from file, name and starting line
-  is stable across runs of the same tree, and the layer replaces its
-  own output when it runs again.
-- **Subsystems come from one strong-tier call.** They serve two purposes:
-  FuzzingBrain's directions for scheduling Layer 3, and the operator's
-  "pick a subsystem" scan selection.
-- **Structural edges from facts, semantic edges from units.** Generating
-  edges statically and reserving the model for stated assumptions is
-  cheaper and more accurate than asking the model for relationship units
-  broadly.
-- **tree-sitter first, clang when the image has it.** CodeQL and Semgrep
-  were deferred: licensing on non-open targets, heavy setup, and nothing
-  in the pipeline needs them yet.
+- **What the build leaves out is not hunted.** The compile database says
+  which files are compiled, not which definitions: every TLS backend of
+  curl is a compiled file whose body the preprocessor empties unless
+  that backend was selected. A finding there cannot be reproduced
+  against the build the scan has. clang's AST is the evidence for what
+  exists; on curl it removed 1,005 of 4,337 in-scope definitions.
+- **Facts coverage is measured per file.** A function that was never
+  parsed is never hunted, and tree-sitter's error recovery can swallow
+  half a file after one macro-typed K&R definition: hence the fallback
+  scanner and the clang pass. libexpat's tokenizer, included three times
+  under a name macro and dispatched through function-pointer tables, was
+  unreachable until name macros were seen through and address-taken
+  functions got indirect edges.
 - **The project's allocators are facts to establish, not names to
-  list.** The temporal signal and the touches knew `free`, `kfree`,
-  `xfree` and a `_free` suffix. The empirical study traces most C/C++
-  misses, for specialised tools and general agents alike, to exactly
-  this: the tool does not know which project functions allocate and
-  release. A role is therefore a record. Names the tree does not define
-  are classified by name, because there is no body to read. Functions
-  of the tree are classified by the model, because whether
-  `Curl_cookie_cleanup(ci)` releases `ci` or only what `ci` owns is in
-  the body and decides whether a later use is a defect; the claim stands
-  only where the call graph reaches a deallocator and the parameter is a
-  pointer. A third role, the function that takes ownership of what it is
-  passed, was left out: nothing in the facts can confirm or refute it.
-  Candidates are gated by name before the model sees them, since on curl
-  910 functions with a pointer parameter reach a deallocator within two
-  calls and Layer 2's ownership notes mention a release for 885 of them;
-  184 are named as one.
-- **Producer and consumer of a field are joined by code.** Layer 2
-  recorded who touches a struct type; which function writes the length
-  another one trusts was left to the model to work out from inlined
-  callees, and the writer is usually not a callee. The touches already
-  hold every direct field read and write, so the relation is a join.
-  It is shown to hunters, queried by the verifier and by root-cause
-  analysis, and stored as edges. On curl, 2,250 fields are written and
-  the median field has one writer, which is what makes the writer worth
-  naming; fields with more than six are left out as ambient state.
-
-**Lessons from running it.** Facts coverage is a precondition for
-everything above it, and it must be measured per file. tree-sitter's error
-recovery can swallow half a file after one macro-typed K&R definition, and
-a function that was never parsed is never hunted. The fallback scanner and
-the clang pass exist because of this. Clang adds call edges hidden behind
-macros and wrappers even where tree-sitter already had every definition.
-libexpat showed two more gaps: its tokenizer is one source file included
-three times under a name macro, which tree-sitter recorded as twenty-eight
-functions all named `PREFIX`, and it is dispatched through tables of
-function pointers that no by-name call resolution reaches. The historically
-most bug-dense part of the library was unreachable and unannotated. Name
-macros are now seen through, and address-taken functions get indirect
-edges, because a graph that misses function-pointer dispatch misses the
-code that parsers route every byte through.
+  list.** Most C/C++ misses trace to a tool not knowing which project
+  functions allocate and release (the empirical study). Names the tree
+  does not define are classified by name. Functions of the tree are
+  classified by the model, because whether a cleanup function releases
+  its argument or only what the argument owns is in the body; the claim
+  stands only where the call graph reaches a deallocator. Candidates are
+  gated by name first: 910 curl functions reach a deallocator and 184
+  are named as one. A "takes ownership" role was left out, since no fact
+  can confirm or refute it.
+- **Producer and consumer of a field are joined by code.** Which
+  function writes the length another one trusts was left to the model,
+  and the writer is usually not a callee. The touches hold every field
+  read and write, so the relation is a join. On curl the median field
+  has one writer, which is what makes the writer worth naming; fields
+  with more than six are ambient state and left out.
 
 ## Layer 3 · Discovery
 
-**What the research says.** FuzzingBrain V2's suspicious point is a
-structured report per location with control-flow landmarks instead of line
-numbers, produced by a high-recall generator, deduplicated cheaply and
-verified by the strongest model with tools; the verifier rejects only when
-certain, because failed reproductions are cheap and missed bugs are
-expensive. OpenAnt's adversarial verification removed about half of flagged
-units before dynamic testing. Aisle found small models detect well but
-specificity varies, so findings must be tested on patched code too.
+The unit of work is the suspicious point: a structured report per
+location, raised by a high-recall generator and verified by the
+strongest model with tools (FuzzingBrain V2). The verifier rejects only
+when certain: a failed reproduction is cheap, a missed bug is not. Most
+of what an audit finds in a mature project is a decision about trust or
+state (Aisle's curl audit). The decisions below follow this flow:
 
-**Choices.**
+```mermaid
+flowchart LR
+    G["per-function passes<br/>every function, cheap"] --> T["triage<br/>one call per function"]
+    T --> I["investigations<br/>a few questions, strong tier,<br/>aimed by what the passes raised"]
+    T --> Q["queue<br/>likelihood × stake"]
+    I --> Q
+    Q --> V["verifier<br/>until it stops paying"]
+    V -->|confirmed, plausible| R["Layer 4<br/>code decides"]
+    V -.->|rejected, much at stake| S["second look"]
+    S -.-> R
+    V -.->|confirmed| W["variants,<br/>questions asked again"]
+    W -.-> Q
+```
 
-- **A generalist first, specialists only where flagged.** Running all
-  eight family prompts on every function would cost eight calls per
-  function. Static signals (raw memory operations with a stated size
-  relation, frees with a lifetime concern, Layer 2's stated NULL
-  assumptions, leak concerns) and the generalist's own flags select which
-  specialists run.
-- **Rejection requires quoted evidence.** The `submit_verdict` tool
-  refuses an unquoted rejection or confirmation. Plausible points survive
-  with lower priority rather than being deleted.
+### What is hunted
+
+- **A generalist first, specialists only where flagged.** Every family
+  prompt on every function multiplies the calls: on the first full run
+  two thirds of all calls were specialists. Static signals and the
+  generalist's own flags select which run.
+- **Memory-family specialists go where outside data is in play.** On
+  three stored scans, specialists run on functions with no untrusted
+  input were the only source of 21 to 38% of all points and of ten of
+  the 367 real ones, none reachable by input
+  ([measured](evaluation.md#where-the-specialists-pay)). The
+  generalist's word on the trigger opens the gate too.
+- **A ninth family for decisions that do not hold.** Every signal was a
+  memory cue, and five of the six curl defects of 2026 corrupt no
+  memory. The generalist filed the kind under the input family at scores
+  of 0.08 to 0.1 and it was never verified: a class without a name, a
+  specialist or an oracle is not hunted.
+- **The logic gate is the CWE vocabulary or a scored point, never a
+  tick.** The words of the family's CWE entries select 400 of curl's
+  3,332 hunted functions, and two of the four in which that build's
+  logic defects were fixed. Any other function reaches the specialist on
+  a logic point the generalist scored 0.3 or more. A tick is no signal:
+  the generalist ticked logic for 37 of 43 protocol handlers.
+
+### Questions across functions
+
+- **A few questions are asked across functions.** A hunter sees one
+  function with its callees inlined, once. It cannot see a decision's
+  missing input, a value's next use in another call, or a pointer kept
+  by a function that never calls the one that frees. Depth comes from a
+  narrow, rule-chosen context and more than one run (Heelan): a few
+  strong-tier agents each take one question and read as far as it leads.
+- **Code chooses the targets and finds every quote.** A model that
+  decides where to look looks where it is pointed and cannot be measured
+  (RepoAudit). A finding stands on lines code finds in the functions it
+  names, and the agent that raised it does not verify it.
+- **Depth goes where breadth pointed.** Given a known defect's
+  functions, the bench finds it; given the eight files that held
+  fourteen of them, a scan found two
+  ([measured](evaluation.md#fourteen-known-defects-in-one-scan)). Its 24
+  investigations, planned before any function was read, from names,
+  shapes and placed rules, started in the functions of six. The
+  per-function passes read every function once and cheaply, and what
+  they leave behind says where to read deeply: ordered by the sum of
+  their points' worth (estimate times forecast stake), the first 24
+  functions hold those of nine of the fourteen. The sum is what is
+  expected to be found in a function; ordered by the best single point
+  the same list holds five. So investigations run after the passes and
+  triage, and two targets in three are where the hunters point.
+- **The facts' shape keeps every third question.** A comparison that
+  leaves a field out, a member kept by code that outlives its owner: no
+  hunter that reads one function raises these, so no sum of points leads
+  to them. The two lists are joined, not weighed against each other, and
+  together reach the functions of ten of the fourteen in the same 24.
+- **A comparison is asked what it leaves out.** One missed defect was a
+  predicate that compares two configurations and leaves out a setting.
+  Code can see the shape: two objects of one struct type, some fields
+  read, none written, a value returned. Under curl's `lib/` 17 of 3,918
+  functions have it, an index of the project's trust decisions
+  ([measured](evaluation.md#comparisons-the-facts-can-see)). The fix
+  moved a setting into the type from another structure, so a comparison
+  is also asked what is not a field of the type at all.
+- **A lifetime is also asked from the side of whoever holds the
+  pointer.** A release site shows who frees, not who still holds. A
+  question that starts from an object and its releases never asks about
+  a pointer handed into something longer-lived: a pooled connection, a
+  cached session, a context. So code finds functions that hand a struct
+  member to code whose name says it may keep it, do not release it
+  themselves, while another function does. The keeping words (new,
+  create, init, set, add, register, store) are those of C interfaces in
+  general, not of a project. The shape selects 85 of 3,918 functions
+  under curl's `lib/`; the bench had missed such a use-after-free.
+- **A question that paid is asked again.** Two runs on one question do
+  not find the same things (Semgrep's study): on one bench case each of
+  two runs found a different one of two sibling defects. The best
+  targets are asked twice when agents outnumber targets, and an
+  investigation whose finding the verifier upheld is asked once more,
+  told what is on record. Results are joined, never voted on: votes and
+  extra debate rounds measured no better (KNighter, VulTrial).
+- **A second run is told what the first tested.** Two runs started
+  together on one prompt settled on the same invariant in every lost
+  bench case where both ran, and missed the same thing. The second run
+  now comes after the first, with its record, and is asked for another
+  invariant and another party that relies on it.
+- **A case set aside is not closed by the agent that set it aside.**
+  In two lost bench cases an investigation named the defect and let it
+  go: "only redundant work", "more protection than it asked for"
+  ([measured](evaluation.md#what-the-lost-cases-had-in-common)). An
+  agent's view of a consequence is not evidence, so such a case goes to
+  the verifier as a point of its own, unless a passage of the tree
+  permits the behaviour.
+- **Code points at state a function is trusted to set.** In one lost
+  case a completion flag was set by a callee on one path only; the
+  callers tested the flag and ran the step again, undoing what a
+  callback had installed in between. Three agents read the function and
+  none connected the two ends. Code can: a field the callers read, which
+  the function never writes and only something it calls does. With that
+  one line in the prompt the cheap pass named the mechanism. The shape
+  matches 128 of 5,685 functions in that tree.
+- **The questions name the ways a class goes wrong, never a project's
+  way.** Each addition came from a lost case and is stated from the
+  class: reuse tested from both sides (what the stored thing acquired,
+  not only what the new use requires), a step that should run once
+  running twice, a reading loop that stops before its input and keeps
+  what it read, a loop the sender keeps running with no bound of its
+  own.
+
+### Rules: an oracle where no sanitizer speaks
+
+- **A logic point is confirmed against a quoted rule.** "This should
+  have been rejected" is an opinion until something says so
+  (ProtocolGuard). The rule is quoted from where code can check it: the
+  option's documentation, a comment, a test, the sibling path that
+  enforces it, or a specification the tree links to, fetched when the
+  operator allows it. Without one the point stays plausible, unless its
+  defect is a state the class defines and Layer 4 observes by code.
+- **Rules first, for the defects no function gives away.** A parser that
+  drops an attribute behind one whitespace character and not another
+  looks correct until read against the specification, and no pattern
+  text supplies that without describing the bug. So code picks passages
+  by requirement language about the scanned code's own words, the model
+  lists what each requires, and code keeps only quoted rules.
+- **The check reads the passage, not only the rule.** A rule is one
+  sentence distilled by a model that did not know which detail would
+  matter: one right rule in the right function produced nothing, another
+  was placed nowhere. Rules are matched on all the words of rule and
+  passage, weighted by rarity, and the check sees whole passages. The
+  public-suffix defect was then raised from its rule
+  ([measured](evaluation.md#logic-defects-three-curl-advisories)).
+- **A function is shown the passages its rules came from.** Which
+  passage a rule was read from is a fact; which passage shares most
+  words with a function is a guess. In one lost case the guess showed
+  a specification's table of contents to a parser while the page that
+  states the algorithm, tabs included, stayed in the ledger.
 - **Documented behaviour is decided from the documentation, by quote.**
-  A reproducer is itself a caller of the API, so a sanitizer report
-  proves that a call sequence faults, not that a conforming application
-  can produce it. On libexpat the maintainer answered two of fourteen
-  advisories, both rated HIGH, with "works as expected and documented":
-  each freed a parent parser before its subparser, which the reference
-  manual forbids. The verifier had searched only the scanned subtree,
-  where the header is silent, and read the silence as permission; the
-  rule is in `doc/reference.html`. The verifier therefore searches the
-  whole tree, is asked for the documentation's word whenever the
-  application rather than the input decides the trigger, and its
-  passages are checked against their files like every other quote. A
-  quoted rule keeps the point out of reproduction, which is also where
-  the cost of such a point lies. Misuse without a quoted rule (a NULL
-  where none is expected) is still reproduced and reported one step
-  lower: nothing shows the project considers it out of contract.
-- **Layer 3 is static.** The original design had the discovery agent
-  "guess at the value space and validate with a debugger". Only Layer 4
-  has the build, the sanitizer variant and the container, and a second
-  place that runs code doubles the isolation surface. Trigger conditions
-  are hypotheses Layer 4 tests. Reading the fix history is the one
-  command Layer 3 issues: `git`, read-only, in a network-less container
-  from the build snapshot. It executes nothing of the target.
-- **A ninth family for decisions that do not hold.** The eight families
-  were memory, integer, concurrency and resource classes plus injection,
-  and every signal that selects a specialist was a memory cue. Five of
-  the six curl defects of 2026 are none of these. On the curl scan the
-  generalist did notice the kind ("possibly incomplete field coverage
-  in reuse match", "cache key ignores CRL/flag state"), filed it under
-  the input family for want of a better one, scored it 0.08 to 0.1 and
-  it was never verified: a class without a name, a specialist or an
-  oracle is not hunted. The logic family gives it all three. Its gate
-  is what a function is called or is for, in the vocabulary of the CWE
-  entries the family covers and no other. On curl that selects 400 of
-  3,332 hunted functions and two of the four functions the logic
-  defects present in that build were fixed in; the other two are a
-  comparison of settings and a public-suffix test, which no general
-  vocabulary names, and they reach the specialist only if the
-  generalist scores a logic point there. A list that also held
-  `cookie`, `match` and `suffix` selected all four, and would have
-  selected nothing of the kind in a project that is not an HTTP client.
-- **A logic point is confirmed against a quoted rule.** A sanitizer
-  report is its own evidence; "this should have been rejected" is an
-  opinion until something says so. ProtocolGuard takes its rules from
-  the specification. nGnomes takes them from the tree, where code can
-  check the quote: the option's documentation, a comment, a test, or
-  the sibling path that does enforce the rule, which is the commonest
-  statement of intent in C. A rule that exists only in an RFC cannot be
-  checked without fetching it, so such a point is recorded with the
-  specification named and stays plausible; it is still reproduced when
-  plausible candidates are. This is the documented-behaviour rule
-  turned around: there a quote shows the trigger is forbidden, here a
-  quote shows the outcome is.
-- **Rules first, for the defects no function gives away.** On the
-  bench, two cookie defects were never raised by any pass, with the
-  logic specialist running on both functions: a parser that drops an
-  attribute behind one whitespace character and not another, and a
-  scope decision that is right except for one kind of domain, look
-  correct until they are read against the cookie specification. A
-  hunter that starts from the function has nothing to read them
-  against, and no amount of pattern text in a prompt supplies it
-  without becoming a description of those bugs. So the ledger starts
-  from the documents: code picks the passages (by requirement language
-  about the words the scanned code is named with, which is the
-  project's own vocabulary and nobody else's), the model lists what
-  each requires with the passage, code keeps only quoted rules and
-  decides which functions each is checked in. The check itself is the
-  one place the model judges, and its instruction is to compare the
-  passage literally with what the code accepts. Specifications are
-  read only where the tree links to them and the operator allowed
-  pages outside the tree; a passage from one is checked against the
-  fetched text, which is what lets it confirm a logic point where
-  before it could only be named.
-- **The check reads the passage, not only the rule.** The first live
-  run of the ledger collected the right rule for one of the missed
-  cookie defects and placed it in the right function, and the check
-  still said nothing; for the other, the rule was collected and placed
-  nowhere, because the specification's word for what the parser must
-  strip appears nowhere in the code that strips it. A rule is one
-  sentence distilled from a passage, by a model that did not know which
-  detail would matter. So rules are matched to functions on all the
-  words of rule and passage, weighted by rarity, instead of on a few
-  subject terms, and the check is given the nearest passages whole and
-  may stand a point on a sentence it copies from one. On the second
-  run the public-suffix defect was raised, from its rule, on the
-  vulnerable tree.
-- **Grounded lenses have seats at verification.** That point scored
-  0.3 and was not among the six verified. A rule check, a variant hunt
-  and a family specialist each score on their own scale, and the
-  verifier's queue is one ranking. With thousands of specialist points
-  above the threshold, the few hundred a full scan can verify would
-  rarely include one from the lenses that have evidence behind them.
-  A fifth of the cap is theirs.
-- **Verification ends when it stops paying, not at a count.** Read
-  from the stored scans: on curl and libxml2 a fixed cap of 300 left
-  nine in ten functions that drew a point without a single
-  verification, and it cut inside score bands that still confirmed a
-  sixth to a half of what they were given, while generation had taken
-  eleven tokens for every one spent verifying. A count cannot know
-  where the queue stops paying; the verdicts can. So the ceiling is
-  now only a ceiling, a token budget bounds the spend, and the run
-  ends when a window of recent verdicts falls under a yield floor.
-- **Seats follow the strata that pay.** On curl the resource family
-  confirmed 29 of 62 verified points and the pointer family 8 of 74;
-  on libxml2 the pointer family confirmed 49 of 73. No prior could
-  have said which, and a fixed ranking spent the same share on both.
-  The yield of each family-and-lens stratum is estimated as verdicts
-  arrive, pulled towards the scan's overall yield while they are few,
-  and multiplies the priority of the points still waiting. It is a
-  weight, not a gate: every stratum keeps being tried. The first run
-  with it showed what an unbounded weight does: seeded with curl's
-  earlier verdicts, three rounds in a row went to the resource family
-  alone and confirmed leaks and lost error codes, real and nearly all
-  of low severity. A count of finds rewards the family that is easiest
-  to confirm. So a find now counts by the severity the verifier gave
-  it, the weight is held between 0.67 and 1.5, and a family takes at
-  most a third of a round while others wait.
-- **A cheap pass re-ranks before the expensive one.** A guard that
-  stands in the function or in a caller is the reason in most
-  rejections, and that is a question one call can answer for all of a
-  function's points at once, for about a fifth of what one agentic
-  verification costs. Two things keep it from costing findings. A
-  refutation needs a line that code finds in the source shown, so
-  "callers guarantee it" with nothing to quote changes nothing. And
-  the pass only orders the queue: it gives no verdict, a refuted point
-  is verified last instead of never, and no point leaves the queue on
-  its estimate. Measured on forty curl functions whose points already
-  had verdicts, it refuted none of the twenty real points and four of
-  the twenty-nine rejected ones, and with seats for a third of the
-  points its ranking would have reached fifteen of the real ones where
-  the generators' scores reached eleven.
-- **A rejection is held to the facts it leans on.** The third miss was
-  raised and then rejected: the verifier named the very field the fix
-  later added to the comparison, and argued it was derived from a
-  bitmask that is compared. Another function also sets it, from a
-  build-time default. Requiring a quote did not help, because the
-  quotes were real and the inference was not. The tool cannot judge an
-  inference, but it can see what one rests on: a rejection that names
-  a field the suspicious function never touches is a claim about every
-  function that writes that field, and the facts list them. Each must
-  be quoted from its own source before the rejection is accepted. It
-  costs the verifier a few reads on some rejections and nothing on the
-  rest, and errs toward keeping a point alive, which is the layer's
-  stated bias.
-- **Past fixes are patterns, with code choosing the sites.** Bugstone
-  mines CVE records across ecosystems; a single project's history is
-  smaller and closer, and it is already in the checkout. Projects rarely
-  label a security fix (none of the six curl fixes names a CVE or a
-  defect class in its subject), so commits that name a class are read
-  first and ordinary fixes fill the rest, and the model's first answer
-  is whether the commit fixes a defect at all. The pattern's anchors
-  must be identifiers the facts know, the sites are the functions that
-  use them, chosen and capped by code, and the fixed function is hunted
-  too, because an incomplete fix is the cheapest variant there is.
-  Commits are read in turn from each kind of defect a message can
-  name, because recency alone hands every slot to whatever a project
-  fixes most often: on curl 18 of the first 27 patterns were leaks on
-  error paths, which that project does not treat as vulnerabilities.
-  The
-  alternative, handing a hunter the history as background, would have
-  let the model decide where to look, and it looks where it is pointed.
+  A sanitizer report proves that a call sequence faults, not that a
+  conforming application can produce it. libexpat's maintainer answered
+  two HIGH advisories with "works as expected and documented"; the rule
+  was in the reference manual, outside the scanned subtree. The verifier
+  searches the whole tree and is asked for the documentation's word
+  whenever the application decides the trigger. A quoted rule keeps the
+  point out of reproduction and reports.
+- **The line between a bug and a vulnerability is the project's**
+  (Aisle; Stenberg). Many projects draw it in a security policy. The
+  verifier is shown the policy's paragraphs and may quote one against a
+  point, verbatim. A list in code of what projects usually exclude would
+  be someone else's policy.
 
-- **Dedup is code first.** Same function, same family and overlapping
-  landmarks merge; a caller's point that restates its callee's merges
-  into the callee's.
-- **The ensemble is opt-in.** A second generalist run was measured
-  (see Evaluation) and found to add raw points but nothing after dedup,
-  at 24 to 52% more tokens.
-- **Generated points are persisted before verification.** Budgets exist
-  for graceful partial results, not for losing an hour of generation to a
-  deadline. On a large tree generation runs for a day, so each function's
-  points are stored as it finishes and verdicts every five verifications;
-  a resumed discovery hunts and verifies only what the store lacks.
-  A function whose points dedup merged into a callee's has no point of
-  its own left, so it is marked as hunted when the deduplicated points
-  replace the raw ones; without the mark a later run of the layer took
-  such functions for unhunted (604 of curl's 3,332). For scans stored
-  before the mark existed the audit record is the evidence: a discovery
-  run that succeeded with nothing skipped hunted its whole plan.
-- **A verdict survives dedup.** Run over its own stored output, dedup
-  merged further (the survivor's text had changed, so overlaps had too)
-  and a merged point took its verdict with it: 313 points became 295 on
-  a second pass, 17 of the lost ones verified. Two verified points are
-  two pieces of strong-tier evidence and are never merged; a verified
-  point absorbs an unverified duplicate and keeps its own text, since
-  that is what its verdict was written about.
-- **Verification is ordered by structural priority with a per-function
-  spread.** The cap is the binding constraint on a large tree (13,671
-  points for 300 verifications on libxml2) and it cuts inside a score
-  band, where raw score order is file order; priority adds subsystem risk
-  and entry proximity, and three points per function go before any
-  function's fourth.
-- **A lone provider failure is a lone failure.** The model counts as
-  stopped only when nothing succeeded or more than a tenth of calls
-  failed; a failed function stays unhunted for a resumed run. One E2BIG
-  among 17,814 calls used to end the layer's model passes.
+### Patterns: past fixes and confirmed findings
 
-**Lessons from running it.** Over-eager family signals turn discovery
-into a specialist bill: on the first full run two thirds of all calls were
-specialists. The logic family repeated the lesson within its first
-forty functions. Asked to tick the families that apply, the generalist
-ticked logic for 37 of 43 curl protocol handlers, none of which the
-name-and-purpose gate selects, and filed under it whatever was neither
-memory nor arithmetic: a swallowed error, a stalled state machine, a
-stale field, 41 points with a median score of 0.15. A tick therefore
-no longer selects the logic specialist; a logic point the generalist
-scored 0.3 or higher does, and the generalist's description of the
-class now says that an ordinary functional bug is not in it. The same defect confirmed under seven families, or at eleven
-call sites, wants dedup across families and root-cause clustering before
-anything is reproduced. A false positive on a "fixed" tree can be a real
-regression in that fix; the bench records such cases as their own entries.
+- **Past fixes are patterns, with code choosing the sites.** A project's
+  own history is smaller and closer than a CVE corpus (Bugstone).
+  Projects rarely label a security fix, so the model first says whether
+  a commit fixes a defect at all. Anchors must be identifiers the facts
+  know, the sites are the functions that use them, and the fixed
+  function is hunted too: an incomplete fix is the cheapest variant.
+  Commits are read in turn from each kind of defect a message names,
+  because recency alone gave 18 of curl's first 27 slots to leaks.
+- **A pattern is tested on its own commit.** Its statement of the flaw
+  is put to the changed functions before the fix and after. One that
+  misses the code the fix was written for finds nothing elsewhere; one
+  still true of the fixed code reports every correct use. It is restated
+  once, then dropped (KNighter: 39 of 61 commits pass the same test).
+  The test is only as good as what it is shown: the scanned file's
+  function and not the regression test's that came with the fix, around
+  the lines the commit changed and not from the function's top to a cut.
+  Which functions a commit changed is read from its two sides, never
+  from its hunk headers: git prints there the definition above a hunk,
+  and of 268 bench cases made from headers, 28 named a function the fix
+  did not change or missed one it did.
+  An answer that is not the one asked for fails nothing; the pattern is
+  kept and tried again.
+- **A confirmed finding is a pattern too**, and a fresher one. Confirmed
+  points with enough at stake are generalised and hunted where the same
+  things are used. What is found is verified like any point and is never
+  itself a seed.
+
+### Ordering the queue
+
+- **A point is ranked by what it would be worth if real.** Input alone
+  triggers 16% (curl), 10% (libxml2) and 29% (libexpat) of the points a
+  verifier found real, and on curl nine in ten were rated low or
+  informational. A queue ordered by likelihood spends its seats on what
+  confirms most readily: a leak on an error path, a NULL the application
+  would have to pass. So every pass says who decides a point's trigger;
+  with the impact of its class that is the point's stake.
+- **Before a verdict the stake is drawn in.** At full strength it
+  reached 50 real defects in the first third of the seats where the
+  triage estimate alone reaches 69: the trigger is only a forecast then,
+  and a class that matters more confirms less often. Drawn in, the
+  replay reaches as many input-triggered defects as likelihood alone and
+  twice as many of a serious class, for a fifth fewer of the rest
+  ([measured](evaluation.md#triage-against-verdicts-the-curl-scan-already-had)).
+  Seven such defects are a small sample: the weights are a first
+  setting.
+
+| Who decides the trigger | input | unknown | caller | fault |
+|---|---|---|---|---|
+| Forecast, before a verdict (the class counts by its square root) | 0.85 | 0.7 | 0.55 | 0.5 |
+| Stake, once the verifier has said (the class counts whole) | 1.0 | 0.7 | 0.4 | 0.3 |
+
+- **A cheap pass re-ranks before the expensive one.** A guard in the
+  function or a caller is the reason in most rejections, and one call
+  answers that for all of a function's points at a quarter of a
+  verification's cost. A refutation needs a line code finds in the
+  source shown, and a refuted point is verified last, never dropped. On
+  150 curl functions it refuted 1 of 94 real points and 16 of 123
+  rejected ones, and put a real point above a rejected one in 71% of
+  pairs against 61% for the generators' scores.
+- **The estimate is of whether a defect is there, not of how much it
+  matters.** Triage had rated real, conceded behaviour at 0.1 as "a
+  design quirk". How much a defect matters is the stake's to say. A
+  further rule, that an estimate resting on code triage was not shown
+  may not lower a point, was measured and dropped: the points it lifted
+  were real 10% of the time against 33% for the rest
+  ([measured](evaluation.md#triage-against-verdicts-the-curl-scan-already-had)).
+- **Seats lean towards the strata that pay, within bounds.** On curl the
+  resource family confirmed 29 of 62 verified points and the pointer
+  family 8 of 74; on libxml2 the pointer family 49 of 73. The yield of
+  each family-and-lens stratum is learned as verdicts arrive and weights
+  the waiting points. Unbounded, it gave three rounds in a row to the
+  resource family, so it is held between 0.67 and 1.5 and no family
+  takes more than half of the unreserved seats.
+
+### Verification
+
+- **A rejection is a statement about the code, never about
+  consequences.** A model's dismissal loses real bugs (Evident,
+  *Sifting the Noise*), and here it did: of eight known defects the
+  bench lost, three were raised and then rejected with the behaviour
+  conceded, as harmless, as a quirk, as outside the project's policy
+  ([measured](evaluation.md#what-the-lost-cases-had-in-common)). So a
+  rejection lists the cases its quoted guards do not cover, and one that
+  names such a case is refused unless the project's documentation, by
+  quote, makes the case intended. What a real defect is worth is already
+  carried by its severity, its trigger and the policy quotes, which rank
+  it and class its report; using `rejected` for "not important" threw
+  that away.
+- **A rejection is held to the facts it leans on.** One real defect was
+  rejected by a verifier that named the very field the fix later added
+  to the comparison and argued it was derived from a bitmask that is
+  compared. Another function also sets it: the quotes were real, the
+  inference was not. A rejection that names a field the function never
+  touches is a claim about every function that writes it, so each write
+  must be quoted (Evident, *Sifting the Noise*).
+- **A rejection is read by someone who did not write it.** Three
+  verdicts in four are rejections, and a rejection ends a point. An
+  agent asked to verify defends its conclusion; one handed the
+  conclusion and asked to break it reads for the path the guard does not
+  cover. Only the rejections with the most at stake get this second
+  strong-tier run. What it overturns is plausible: Layer 4 decides.
+- **What is raised after the queue still meets a verifier.** Variants
+  and second askings come after verification, from what it confirmed. A
+  queue that had taken every seat left their points unverified for good:
+  in 26 of 32 bench runs the first pass ended at its ceiling, and the 56
+  points raised afterwards, at 8.7 M tokens, were never looked at. The
+  queue now leaves a fifth of the ceiling for them and gets back what
+  they do not use; with no seat, budget or time left, the passes do not
+  run at all and stay to be done.
+- **Verification ends when it stops paying, on two floors.** A fixed cap
+  of 300 left nine in ten functions that drew a point unverified and cut
+  inside score bands that still confirmed a sixth to a half, while
+  generation took eleven tokens for every one spent verifying
+  ([measured](evaluation.md#where-the-points-go)). The cap and a token
+  budget remain as bounds. The run ends when a window of recent verdicts
+  falls under a floor on the share that found a defect, or on what they
+  were worth: the first long run went on confirming leaks, 59 real
+  points with 35 rated low and 20 informational.
+
+### Smaller decisions
+
+| Decision | Why |
+|---|---|
+| **Layer 3 is static.** Its one command is read-only `git` for the fix history. | Only Layer 4 has the build and the container; a second place that runs code doubles the isolation surface. |
+| **A verdict needs a quote**, rejection and confirmation alike; plausible points survive with lower priority. | A missed bug costs more than a failed reproduction. |
+| **Lenses with evidence behind them have seats**: a fifth of each round for each of the rule, history and variant lenses, and a finding of an investigation is seated first. | Each lens scores on its own scale and the queue is one ranking: a rule-backed point at 0.3 was not among the six verified, and an investigation's finding that named a known defect once waited behind lower-ranked points of four other families. |
+| **Three points per function go before any function's fourth**, and priority adds subsystem risk and entry proximity. | The cap cuts inside a score band, where raw score order is file order. |
+| **Dedup is code first.** Same function, same family and overlapping landmarks merge; a caller's point that restates its callee's merges into the callee's. | The same defect was confirmed under seven families and at eleven call sites. |
+| **Likeness does not chain.** A kept point is compared by its own text, not by the words of everything folded into it. | Compared by the grown set, one survivor stood for 63 raw points of eight functions, among them a missing length check, an option accepted in any state and data delivered before it was accepted, under a title about one of them; the largest stood for 73 from eleven. Replayed over a scan's 2,708 raw points, the own-text rule keeps 1,095 where the other kept 840, and no survivor stands for more than 14 ([measured](evaluation.md#what-dedup-folded)). The claims that went were the ones scored lowest and raised last, which are the decisions. |
+| **A verdict survives dedup.** Two verified points are never merged; a verified point absorbs an unverified duplicate and keeps its own text. | Run over its own output, dedup turned 313 points into 295 and took 17 verdicts with them. |
+| **What was folded once is not folded again.** A resumed run folds in only the points no earlier run ranked, triaged or verified. | Stored points are in priority order, rejected ones last, and a second pass compares them in that order: replayed on a stored scan of 13,432 points it merged 918 away, 65 of them into points a verifier had settled, in 153 seconds where folding in the newcomers takes 0.3. |
+| **A finding survives dedup too.** Two findings are one only in the same words; a finding takes the place of a guess it restates; nothing with quoted lines is folded into a settled point. | Likeness of words is a test for guesses. A question asked again reported the second field a comparison leaves out, one word apart from the first, confirmed finding: it was folded away, counted as found, and never verified. |
+| **Investigations end when they stop finding.** They are taken best first, and a run of empty ones ends the rest. | A fixed number is too few for a large scope and wasted on a small one. With an end of their own, the allowance is a ceiling the operator can set high. |
+| **A rule may be quoted from any passage the ledger read.** | The extracted rules are a model's selection from each passage. An investigation that found the governing sentence beside them could only name the specification, and a decision held to it could never be confirmed. |
+| **A family's share is of the seats that are left** after the findings and the reserved lenses. | Counted over the whole round, half a round was more than the queue got once three lenses had points waiting, and one family took all of it. |
+| **Output read as data is read whole.** A sandbox command keeps the end of its output unless the caller asks for all of it. | The end is where a build's error is, and the wrong end of a listing or a file: the fix history saw the oldest commits of each listing and the last 16 KiB of each file, so that of sixty curl fixes thirty-two could be read on both sides where fifty-one can. |
+| **Points are stored as each function finishes**, verdicts every five verifications, and a function whose points merged into a callee's is marked as hunted. | Generation on a large tree runs for a day. Without the mark a resumed run took 604 of curl's 3,332 functions for unhunted. |
+| **The ensemble is opt-in.** | A second generalist run added raw points and nothing after dedup, at 24 to 52% more tokens ([measured](evaluation.md#hand-picked-cve-cases)). |
+| **A lone provider failure is a lone failure.** The model counts as stopped only when nothing succeeded or more than a tenth of calls failed, counted over the whole of verification and not over each of its passes. | One E2BIG among 17,814 calls used to end the layer's model passes. A pass over a handful of newly raised points has few calls: judged alone, one failure there read as the model being gone, and the seats held back for the queue were never returned. |
+| **A report on a fixed tree is read before it is counted false.** | It can be a real regression in that fix; the bench records such cases as their own entries. |
 
 ## Layer 4 · Reproduction
 
-**What the research says.** SyzHarness is the closest published loop:
-synthesise a harness, run it under a budget, and on failure collect file,
-function and line reachability as a diagnostic that says which
-prerequisite is missing. Budgets grow per iteration, prior context is
-kept, and most reproductions land in the first two iterations. A crash
-alone is not a reproduction; a matching trace is required. Its LLM-only
-ablation often failed to find the concrete *values*, which is the warning
-that applies to a fuzzer-less system. OpenAnt reproduces findings in a
-container with one CPU, limited memory, no privilege escalation and a
-short timeout, and its misses are dominated by timing and multi-service
-conditions. The SoK adds that stateful bugs need repeated runs, the wrong
-sanitizer loses a class, and function-level dedup can merge distinct bugs.
+The closest published loop is SyzHarness: synthesise a harness, run it,
+and on failure collect reachability as a diagnostic. A crash alone is
+not a reproduction; a matching trace is required. Its LLM-only ablation
+often failed to find concrete *values*: the warning for a system without
+a fuzzer.
 
-**Choices.**
-
-- **One agent per root-cause cluster, not per candidate.** One defect
-  confirmed at eleven call sites would otherwise cost eleven containers,
-  eleven budgets and eleven reports. The model proposes clusters; the
-  static graph confirms each merge.
-- **Coverage on every run, not only on failure.** It is cheap, it gives
-  the diagnostic each iteration, and the successful run's line coverage is
-  what Layer 5 uses to check that the patch hunk lies on the reproduced
-  path.
-- **gcov in the sanitized build.** It works on gcc and clang and needs no
-  injected runtime. A shim flushes counters on sanitizer death and fatal
-  signals, since `abort()` skips the exit flush.
-- **Sanitizer per family.** ASan+UBSan is the default variant; TSan is a
-  separate lazy variant for race clusters, because the two do not link
-  together; MSan is skipped because it needs an instrumented libc.
-- **Two reproducer forms** (driver, or input plus script), and **bounded
-  enumeration** is allowed: a driver may loop over an explicit set of
-  sizes, flags or sequences. It is deterministic and answers SyzHarness's
-  warning about concrete values without being a mutation engine.
-- **Iterations are agent steps with a growing cap**, since there is no
-  fuzzing time to scale, and each iteration restarts the agent with a
-  code-generated summary of prior files, verdicts and the last diagnostic
-  rather than a replayed transcript. That keeps provider tool-pairing
-  rules intact and costs less.
-- **Unexpected signals are promoted**, but only sanitizer signals raised
-  by the target, and never a second report of the same function and
-  family.
-- **A logic defect is reproduced by asserting its rule.** The outcome
-  model already had the assertion failure, and driver assertions were
-  accepted for a few families when coverage shows the candidate's
-  function ran. For the logic family that is the only matching signal:
-  the driver brings the target to the state through its public API and
-  asserts the quoted rule on what the target observably did, so it
-  fails before a fix and passes after, which is what Layer 5 needs. A
-  sanitizer error met on the way is another defect and is promoted, not
-  matched. Where the rule is about what the target sends, the driver
-  asserts it on the loopback peer's record of the exchange.
-- **The other end of a connection belongs to the harness.** The
-  container has no network and the screen refuses sockets in a
-  reproducer, and both stay. That used to leave everything a client
-  library does after `connect` unreproduced, which for a transfer
-  library is most of its security history: replies it parses,
-  redirects it follows, credentials it sends. Letting the agent write a
-  server would have reopened what the screen closes, a model-written
-  network program. The peer is the opposite: one fixed program that
-  knows no protocol, sends bytes it is given as data and writes down
-  what arrives. The model scripts a conversation; it programs nothing.
-  Idle time, not parsing, delimits a message, so the same peer serves
-  HTTP, FTP or SMTP without knowing any of them. TLS is out of reach,
-  deliberately: a handshake cannot be canned.
+- **A logic defect is reproduced by asserting its rule.** The driver
+  brings the target to the state through its public API and asserts the
+  quoted rule on what the target observably did. It fails before a fix
+  and passes after, which is what Layer 5 needs. A sanitizer error met
+  on the way is another defect: promoted, not matched.
+- **The other end of a connection belongs to the harness.** With no
+  network and no sockets, everything a client library does after
+  `connect` went unreproduced, and a model-written server would reopen
+  what the screen closes. The peer is one fixed program that knows no
+  protocol, sends the bytes it is given and records what arrives: the
+  model scripts a conversation and programs nothing. Idle time delimits
+  a message, so it serves any line protocol. TLS is out of reach on
+  purpose: a handshake cannot be canned.
 - **A semantic defect is code-decided only where its class defines the
-  violation on its own.** Two sinks qualified. Data in a format
-  position is wrong by the definition of the class, whatever the
-  project meant, provided the application did not hand it to a function
-  declared to take a format; a breakpoint shows the first and the
-  declaration shows the second. A credential delivered to a host that
-  only a remote reply named is wrong for the same reason, and the
-  construction makes "never named" a fact, not a claim: the second
-  listener's address is drawn per run and kept from the reproducer, so
-  the target can have it from nowhere else, and the credential must
-  arrive as a credential at both ends, in the positions the protocols
-  define. A canary in a URL or a body proves nothing, because sending
-  those on is often correct. Line injection and path traversal did not
-  qualify: whether a line break or a `..` is wrong depends on what the
-  caller was promised, which is a rule, so they stay with the logic
-  family and its quoted rules, now with a peer to observe through.
+  violation.** Two sinks qualify. Data in a format position is wrong by
+  definition, unless the application passed it to a function declared to
+  take a format. A credential at a host that only a remote reply named
+  is wrong too, and "never named" is a fact: the second listener's
+  address is drawn per run and kept from the reproducer. It must arrive
+  where the protocols carry credentials; a canary in a URL proves
+  nothing. Line injection and path traversal depend on what the caller
+  was promised, which is a rule, so they stay with the logic family.
 - **A state the sanitizer cannot see is predicted by the model and
-  decided by code.** AddressSanitizer puts its redzones around whole
-  allocations. A copy that runs from one struct member into the next,
-  or past a block cut from a pool, never touches one, and projects that
-  pool their memory (the XML parsers scanned so far all do) hide most of
-  their heap behind that. The alternatives were to teach the sanitized
-  build about each project's allocator, which needs project knowledge
-  in the build and still leaves struct members unguarded, or to let the
-  model assert in the driver what the memory should look like, which
-  makes the model the judge of its own claim. Instead the model only
-  says where to look: a function and an object. Whether a write left
-  the object is a matter of the language, not of opinion, and code can
-  decide it from three things it does not get from the model: the
-  object's bounds (debug information, or the size the allocator was
-  asked for), a debugger's record of who wrote next to them, and the
-  static facts about which code is entitled to write there. The control
-  run is what makes a match mean something: the same program on an
-  input that fits must reach the same watch and leave the neighbour
-  alone, so a write the code makes on every input is never a finding.
-  The patch then has to make the write disappear while the watched
-  function still runs, which is the same before-and-after test every
-  other reproduction gets. No new outcome was needed: the model already
-  had "an assertion or invariant check failed".
-  The predicate is deliberately narrow. Measured in the reproduction
-  image: UBSan's bounds check already reports an index past a fixed
-  array member, and a fortified C library aborts a `strcpy` over one,
-  so those reproduce by their signal. What remains silent, and what
-  the watchpoint is for, is a `memcpy` or `memset` sized past a member,
-  a pointer walked past it, and anything inside a pool block.
-  Attribution prefers a miss to a false report: a store by a function
-  that also assigns the neighbouring member is taken for that
-  assignment, because the line a debugger reports after a store is not
-  reliable enough to separate the two, while a call site's line is
-  exact and is used as such.
-- **The container is disposable, not read-only.** gcov writes its data
-  next to the objects; the container has no network, tight limits, and is
-  destroyed after the cluster.
+  decided by code.** AddressSanitizer guards whole allocations: a copy
+  from one struct member into the next, or past a block cut from a pool,
+  touches no redzone. Teaching the build each project's allocator needs
+  project knowledge and leaves members unguarded; a driver assertion
+  makes the model the judge of its own claim. So the model only says
+  where to look, and code decides from the object's bounds, a debugger's
+  record of who wrote next to them, and the facts about who may write
+  there.
+- **The watch is narrow and prefers a miss.** A control run on an input
+  that fits must leave the neighbour alone, and an ambiguous store
+  counts as a miss. UBSan and a fortified C library already report an
+  index or a `strcpy` past a fixed member; the watch is for a `memcpy`
+  sized past one, a pointer walked past it, and anything in a pool block.
+- **What only a misuse of the interface reaches is not reproduced.** A
+  reproducer is itself a caller, so it can always produce the misuse. Of
+  54 libxml2 advisories waiting to be sent, 43 did not survive a reading
+  by hand, and 33 of those the verifier itself had marked as misuse.
+  They are listed in the index and left alone unless the operator asks
+  for hardening candidates.
+- **How the reproducer got there is read from its source.** Ten more of
+  those 43 needed fields set by hand or nodes no parser builds. A driver
+  is C, so the parser that reads the project reads it: the internal
+  functions it calls, the private fields it writes. Fields of the
+  interface's own structures are stated in the report for its reader.
 
-- **The driver must link the sanitized build.** The agent is told the
-  sanitized build directory, and a build or run command that names the
-  plain directory is refused; a reproducer submitted after a run that
-  reused an existing binary carries the compile command that produced it.
-  Three of libxml2's drivers linked the uninstrumented library and five
-  records said "nothing to build", so a patch rebuilt into the sanitized
-  tree could never reach them.
+| Decision | Why |
+|---|---|
+| **One agent per root-cause cluster, not per candidate.** The model proposes clusters; the static graph confirms each merge. | One defect confirmed at eleven call sites would cost eleven containers, budgets and reports. |
+| **Coverage on every run, not only on failure.** | It gives the diagnostic each iteration (PAGENT lost a quarter to two fifths of its proofs without such feedback), and the successful run's coverage lets Layer 5 check that a patch lies on the reproduced path. |
+| **A sanitizer per family**: ASan+UBSan by default, TSan as a separate lazy variant for races. | The two do not link together, and the wrong sanitizer loses a class (SoK). MSan needs an instrumented libc and is skipped. |
+| **gcov in the sanitized build**, with a shim that flushes on sanitizer death and fatal signals. | It works on gcc and clang without an injected runtime, and `abort()` skips the exit flush. |
+| **Two reproducer forms** (a driver, or an input plus script) and **bounded enumeration** over an explicit set of sizes, flags or sequences. | Deterministic, and an answer to the warning about concrete values without being a mutation engine. |
+| **Iterations are agent steps with a growing cap**, each restarted with a code-written summary of what came before. | There is no fuzzing time to scale; a summary keeps provider tool-pairing rules intact and costs less than a replayed transcript. |
+| **Unexpected sanitizer signals from the target are promoted** to candidates, once per function and family. | A defect met on the way is real and is not the one predicted. |
+| **The container is disposable, not read-only**, and **the driver must link the sanitized build**. | gcov writes next to the objects. Three libxml2 drivers linked the uninstrumented library, so no patch could reach them. |
+| **A run is read whole, and a report that was cut is still a report.** | A sanitizer report is known by its first line. Kept by its last 16 KiB, a leak of thirty allocations or an overflow under a deep stack lost that line and the run read as silent: 20 run logs in two stored scans, two of them the runs that accepted a patch. |
+| **Internal use is what the reproducer shows**: a prototype it declares, a private file of the tree it includes. | The record turns a report into a bug report. A name the tree also uses for something private, or a struct the driver defines for itself, is not a use of the project's internals. |
 
-**Lessons from running it.** The acceptance rules were gamed in three
-ways on the first live run, each now closed by code: a driver function
-named after a function on the candidate's path so the frame would match
-(frames in the reproducer's files never count); the target recompiled
-with `-include shim.h` to change a type so a sanitizer would fire
-(`-include`, `-imacros`, plugins and near-copies of project sources are
-refused); and a genuine use-after-free rejected because the family table
-was incomplete (dangling-pointer kinds belong to the pointer family, and
-functions the candidate's own text names count as predicted places). With
-honest rules the agent converged faster and cheaper: the accepted
+Rules the oracle needed, each closed by code. With them the accepted
 reproducers are nine-line drivers that call the public API as built.
-A fourth appeared in the curl scan: any timeout counted as the hang of
-a concurrency candidate, so three race candidates were "reproduced" by
-stress loops that outran their sixty seconds under ThreadSanitizer.
-No patch could ever silence those, and none did. A timeout is now a
-hang only where a hang was predicted. The same three had no honest way
-to match either: a use-after-free predicted behind a race can only be
-reported by ThreadSanitizer in the thread build, which the class check
-refused, and the thread image predated atomic coverage counters, so
-every report was the instrumentation's own race.
-A fifth followed from the fourth: retried, one of them matched on a
-race between two functions the candidate never mentions, because a
-function of the candidate's file stood three frames up one of the
-stacks. Both threads had merely come through it. No fix to the
-predicted defect could silence that report, and five patch iterations
-proved it. A race is now placed by its accesses, not by their callers.
-Two more were found when the loopback peer was first used on curl, and
-neither had to do with the peer. The command screen refused any command
-that contained a denied tool's name as a substring, so on a project
-named after such a tool every path to its own library was refused: 502
-tool calls in the stored curl scan, and agents that learned to write
-`libcur?.so`. A tool is now refused where it is run, as the command
-word of a command, and the project's own name is not a denied tool.
-And the coverage shim never flushed anything on an assertion: its
-reference to the compiler's dump function was weak, and a weak
-reference pulls nothing out of an archive, so the handler found no
-function to call. Thirty-four of curl's sixty-one driver assertions
-had fired without coverage and were refused for it, until an agent
-thought of calling the dump itself. The link flags now force the
-function in. Both cost whole iterations on every logic candidate, the
-family that can only be reproduced by a driver assertion. The same run
-showed agents spending steps looking for the library to link: the
-sanitized build is in the container, and the file tools read the
-checkout. The task now lists the libraries that build holds.
+
+| Rule | What happened without it |
+|---|---|
+| Frames in the reproducer's own files never count. | A driver function was named after one on the candidate's path so the frame would match. |
+| `-include`, `-imacros`, plugins and near-copies of project sources are refused. | The target was recompiled with a header that changed a type so a sanitizer would fire. |
+| Dangling-pointer kinds belong to the pointer family, and functions the candidate's own text names count as predicted places. | A genuine use-after-free was rejected because the family table was incomplete. |
+| A timeout is a hang only where a hang was predicted. | Three race candidates were "reproduced" by stress loops that outran sixty seconds under ThreadSanitizer. |
+| A race is placed by its two accesses, not by a caller they share. | A candidate matched on a race between two functions it never mentions; five patch iterations could not silence it. |
+| A memory error predicted behind a race is matched on ThreadSanitizer's report, in a build with atomic coverage counters. | The class check refused the only report such a defect can have, and the instrumentation raced with itself. |
+| A denied tool is refused where it is the command word, and the project's own name is not one. | On a project named after such a tool every path to its own library was refused: 502 tool calls in the stored curl scan. |
+| The link flags force the coverage dump into every reproducer. | A weak reference pulls nothing out of an archive: 34 of curl's 61 driver assertions fired without coverage and were refused. |
+| The task lists the libraries the sanitized build holds. | Agents spent steps looking for the library: the build is in the container, the file tools read the checkout. |
 
 ## Layer 5 · Patch
 
-**What the research says.** PVBench: of patches that pass build, PoC and
-the existing tests, 42% fail tests derived from the PoC that assert the
-correct behaviour after the fix; 54% of those are specification violations
-(right place, wrong fix) and 41% wrong root cause (symptom suppressed at
-the crash site). The SoK's accurate patchers add a separate root-cause
-analysis step, validation against every PoV of the root cause, LLM
-reflection on whether the patch is superficial, and refuse hang "fixes"
-that cap loops. The original design asks for patches at the creation
-site, never check-circumvention, informed by mined project semantics.
+Of patches that pass build, PoC and the existing tests, 42% fail tests
+derived from the PoC: 54% of those fix the right place wrongly and 41%
+suppress the symptom at the crash site (PVBench). The accurate AIxCC
+patchers analyse the root cause first and refuse hang caps (SoK).
 
-**Choices.**
-
-- **Seven criteria, not four.** The PoC+ regression test (fails before,
-  passes after) and landmark reachability after the patch are added to
+- **Seven criteria, not four.** A regression test that fails before and
+  passes after, and landmark reachability after the patch, are added to
   applies, builds, mitigated and suite-green. A path made dead is not a
   fix.
-- **A separate root-cause analysis** names the creation and manifestation
-  sites as real functions and must justify a fix away from the creation
-  site. It can ask which functions write a field the faulting code
-  trusted: Kumushi's better fixes are the ones made at the producer of a
-  bad cursor or length, and the producer is not on the crash stack.
-- **Hard refusals by code, judgement by the model.** Deleted asserts or
+- **A separate root-cause analysis** names the creation and
+  manifestation sites as real functions and must justify a fix away from
+  the creation site. It can ask who writes a field the faulting code
+  trusted: the better fixes are made at the producer of a bad length,
+  which is not on the crash stack (Kumushi).
+- **Hard refusals by code, judgement by the model.** Deleted asserts and
   guards, removed error paths, hang caps and out-of-scope files are
-  refused by a screen before any model sees the diff; the judge handles
-  the subtler cases and can only reject.
-- **Semantics are mined at Layer 5 start**, once per tree, rather than
-  asynchronously beside Layer 2. The orchestrator is sequential and
-  nothing earlier consumes them. Git history is used when the clone is
-  not shallow; docs, tests and style files otherwise.
-- **The regression test is required when the project's test
-  conventions are known**, best-effort otherwise, with the status
-  visible in the record.
+  refused before any model sees the diff. The judge can only reject: on
+  zlib it rejected a fix that changed a documented return value although
+  every code criterion passed.
 - **Test conventions are their own study, checked against the tree.**
-  One agent used to cover style, error handling, contracts, fix history
-  and tests in twenty steps, and returned one framework, one directory
-  and a run command nobody had executed. On libxml2 it ended on a text
-  reply, the empty result was cached, and all 67 regression tests of
-  that scan were standalone drivers in a directory the project does not
-  have; its own `testparser.c` was never touched. On libexpat it
-  recorded `make check` for a tree built with CMake and noted that it
-  had not read the CMake wiring; 11 of 14 tests still landed in the
-  project's files, each with a different hand-written command. A
-  dedicated agent now records every suite with the files to append to,
-  the registration steps and a quoted existing test, and code refuses a
-  record that names a path the tree lacks or a test the file does not
-  contain. A maintainer can merge a test written in their suite; a
+  One agent for style, contracts, history and tests returned a run
+  command nobody had executed: on libxml2 all 67 regression tests were
+  standalone drivers in a directory the project does not have. A
+  dedicated agent records every suite, and code refuses a path the tree
+  lacks. A maintainer can merge a test written in their suite; a
   standalone driver is only evidence.
-- **The project's test command decides the regression test, not a
-  command the agent writes.** A free-form command lets a one-line `cc`
-  invocation satisfy the criterion wherever the test lives. With a
-  suite that passes on the unpatched tree, a failure after adding the
-  test is that test's, so fails-before and passes-after are read from
-  the suite itself. The standalone fallback opens only after a test in
-  the suite was validated and did not fail on the unpatched tree: some
-  defects (a race the suite's build cannot show, an injected allocation
-  failure) are beyond a suite, and a correct fix should not be lost for
-  it, but the fallback cannot be taken without trying.
-- **The suite runs against the build the patch was compiled into.**
-  Validation rebuilt the sanitizer variant and then ran Layer 1's test
-  command, which names the plain build directory: on out-of-tree builds
-  the suite criterion was checking binaries built before the patch. The
-  command is retargeted to the variant's directory and its baseline
-  measured per variant; the suite then runs under the sanitizers, so a
-  memory error in a regression test fails it without an assertion.
-- **A patch may add tests, never alter the project's own.** With tests
-  written into existing files, an agent whose fix breaks a neighbouring
-  test could rewrite or delete that test and pass the suite. The screen
-  refuses any changed or removed line in an existing test file. A fix
-  that legitimately changes documented output is refused with it, on
-  purpose: that decision belongs to the maintainer.
-- **Build files open only to register a new test file.** A new test
-  file is useless unless the build lists it, but a build file is also
-  where a flag such as `NDEBUG` would silence a reproducer. Additions
-  are allowed in the files the conventions name, each added line must
-  name a test file the patch creates, and lines that set build flags
-  are refused.
-- **Unreproduced clusters are skipped.** A patch without a reproducer has
-  no oracle.
-- **Edits are limited to inventory sources and test files.**
-- **Nothing is applied to the checkout.** The diff is in the report; the
-  operator applies it.
+- **The project's test command decides the regression test.** A
+  free-form command lets a one-line `cc` satisfy the criterion. With a
+  suite that passes unpatched, a failure after adding the test is that
+  test's. The standalone fallback opens only after a suite attempt did
+  not detect the defect: a race can be beyond a suite, but the fallback
+  cannot be taken without trying.
+- **The project's documents and its lint, not inferred style.** A
+  maintainer reviews against the written style guide and the project's
+  own checker. A rule is recorded only with a quoted passage and a lint
+  command only after it caught a planted violation, so neither can be
+  invented. The lint is compared with its result on the unpatched tree,
+  because some projects do not pass their own. Pages outside the tree
+  are opt-in and limited to what the project links: a free web search is
+  an injectable input.
 
-- **A further signal elsewhere is a candidate, not a failure.** Four of
-  libxml2's patches were refused because fixing one out-of-memory check
-  let the reproducer reach the next one. The diff's hunks are mapped to
-  functions through the facts; a signal whose first in-tree frame is in
-  a function the patch did not touch is promoted and the patch is judged
-  on its own defect. A signal inside a patched function still fails it.
-- **Each sanitizer variant keeps its validated commands.** The profile
-  stores the configure and build commands every variant was proven with,
-  and the patch container rebuilds with them. Only the address variant's
-  were kept at first, so thread-sanitizer clusters rebuilt the plain tree
-  and their reproducers never saw the patch.
-
-- **The project's documents and its lint, not inferred style.** The
-  semantics pass infers conventions from the code; a maintainer reviews
-  against the written style guide and the project's own checker. The
-  guidelines pass therefore records rules only with a quoted passage,
-  and a lint command only after it caught a planted violation, so
-  neither can be invented. The lint is found per project and compared
-  against its result on the unpatched tree, because projects lint in
-  different ways and some do not pass their own lint; a named tool or a
-  "must exit 0" rule would fit one project and fail the next. Pages
-  outside the tree are opt-in and limited to what the project itself
-  links, since a style guide often lives on the project's website but a
-  free web search would hand the agent an unbounded, injectable input.
-
-**Lessons from running it.** Thirty-two accepted curl patches had been
-validated on build, reproducers and 1,776 tests, and one still carried
-a regression test that curl's own `checksrc` rejects (a banned
-function): the suite passing says nothing about style. The first pull request then failed
-on a second check, a linter for the test-case files that only the CI
-workflow mentions: one lint is not the project's lint, so the agent is
-now sent through the CI configuration for every such step. The mitigation check must prove the
-reproducer actually ran on the patched tree: a validation that picked a
-run with an empty build command parsed "not found" as "no signal" and
-accepted vacuously. Exit codes 126 and 127 are now "could not run", never
-mitigation, and validation logs are kept as artifacts. "Could not run"
-then hid a defect of the harness for four curl clusters: the header
-comment written into a stored driver quoted its build command, a glob
-in that command (`/usr/lib/*/lib…`) closed the comment, and the driver
-never compiled again. The patch agent was told only that it could not
-run and went looking for a signature it had not changed. The header no
-longer can end its own comment, the driver is replayed on the
-unpatched tree before any work starts, and the agent is shown the
-compiler's output instead of a guess. A race cannot be fixed from one
-stack either, so the sanitizer's whole report travels with the
-reproduction. And a test-case file for curl was refused for containing
-the word "curl", which the reproducer screen lists as a network tool:
-in a project's own tests its name is its product. The judge did its
-job on zlib: a fix that changed a documented return value was rejected as
-a specification violation even though every code criterion passed.
+| Decision | Why |
+|---|---|
+| **The agent reads a digest of the sanitizer report, and each iteration carries the last diff and its failures.** | Addresses and runtime frames differ on every run and push the allocation and release stacks out of the prompt. Both are measured to matter (PatchAgent). |
+| **The suite runs against the build the patch was compiled into**, under the sanitizers, with a baseline per variant. | The test command named the plain build directory, so the criterion checked binaries built before the patch. |
+| **A patch may add tests, never alter the project's own.** | An agent whose fix breaks a neighbouring test could rewrite that test and pass. A fix that changes documented output is refused with it, on purpose: that is the maintainer's call. |
+| **Build files open only to register a new test file.** | A build file is also where a flag such as `NDEBUG` would silence a reproducer. |
+| **A further signal in a function the patch did not touch is a candidate, not a failure.** | Four libxml2 patches were refused because fixing one out-of-memory check let the reproducer reach the next. |
+| **A leak on the patched tree is placed by who lost the block.** It is the patch's when a block nothing points at any more was allocated while the patched code ran, whichever helper allocated it. | The frame that allocated a block says little: a patch whose early return dropped what a helper had allocated passed, because the helper was not the patch's; and a patch was counted against for blocks its function hung on a handle the driver never released, because the driver's own allocator was the innermost frame. LeakSanitizer already tells the two apart: the first is a direct leak, the second indirect. |
+| **What a patch changed is its changed lines, not its hunks.** | A hunk carries three lines of context each way, which is enough to take in the one-line function above. |
+| **Each sanitizer variant keeps its validated commands.** | Thread-sanitizer clusters rebuilt the plain tree and their reproducers never saw the patch. |
+| **Semantics are mined once per tree, at Layer 5 start.** | The orchestrator is sequential and nothing earlier consumes them. |
+| **The regression test is required when the test conventions are known**, best-effort otherwise, with the status in the record. | A requirement the project gives no way to meet would lose correct fixes. |
+| **Unreproduced clusters are skipped; edits stay in inventory sources and tests; nothing is applied to the checkout.** | A patch without a reproducer has no oracle, and applying a diff is the operator's act. |
+| **Exit codes 126 and 127 mean "could not run", never mitigation.** | A run with an empty build command read "not found" as "no signal" and accepted vacuously. |
+| **Reproducers are replayed on the unpatched tree first**, and the agent is shown the compiler's output. | Four stored curl drivers no longer compiled (a glob in a recorded command had closed the header comment, which code now prevents); the agent was told only that they could not run. |
+| **The sanitizer's whole report travels with the reproduction.** | A race cannot be fixed from one stack. |
+| **The lint is looked for in the CI configuration too.** | 32 accepted curl patches passed 1,776 tests; one carried a test the project's own style checker rejects, and a second linter is mentioned only by CI. |
+| **In a project's own tests its name is not a denied word.** | A curl test case was refused for containing "curl", which the reproducer screen lists as a network tool. |
 
 ## Layer 6 · Report
 
-**What the research says.** What maintainers received from Aisle was a
-root-cause analysis plus a limited sanitizer-based reproducer, with patch
-details on request, and every candidate was reviewed by a person before
-anything was sent. The SoK notes duplicate submissions cost the most
-triage effort and that SARIF is the interchange format tooling expects.
-OpenAnt labels evidence levels explicitly.
-
-**Choices.**
+What maintainers received from Aisle was a root-cause analysis and a
+limited sanitizer-based reproducer, read by a person before it was sent.
+Duplicate submissions cost the most triage effort (SoK).
 
 - **Assembled by code, prose by the model.** Only the Description is
-  written by a model; severity, evidence level, identity, timeline, proof
-  of concept and remediation are computed from the records, and every
-  attached file is a copy of an artifact.
-- **An advisory layout inspired by AISLE's** rather than the original
-  three sections (introduction, explanation, impact), which fold into the
-  Description. AISLE's published advisories are short, with one
-  Description block and metadata around it, and that is what reviewers
-  are used to. The reports are nGnomes' own: nothing in them names AISLE.
-- **A facts screen on the prose.** Function names must exist in the facts
-  or the record, the signal named must be the one observed, and
-  capability or severity claims are refused. One retry, then a
-  code-written description.
+  written by a model. Severity, evidence level, identity, timeline,
+  proof of concept and remediation are computed from the records, and
+  every attached file is a copy of an artifact.
+- **A facts screen on the prose.** Function names must exist in the
+  facts or the record, the signal named must be the one observed, and
+  capability or severity claims are refused; one retry, then a
+  code-written description. The screen knows the record's own
+  identifiers and matches capability terms on word boundaries, or it
+  would refuse honest descriptions.
 - **Severity by code, no CVSS.** Nothing in the pipeline establishes
-  exploitability; the rating is a triage rating with the computation
-  shown. Critical needs a person. A reproducer that injects allocation
-  failures (an allocator hook, a wrapped `malloc`, an address-space
-  limit, found by code in its sources and commands) steps the rating down
-  once and the advisory says so: twelve of libxml2's thirty-one findings
-  were out-of-memory-path defects that the signal alone ranked HIGH.
-- **Duplicate hints always local, upstream opt-in.** CHANGELOG, NEWS and
-  the git reflog are searched by reading only. GitHub issues and NVD are
-  queried only with `report.check_upstream`, the one place the pipeline
-  would contact the internet with anything derived from a finding.
-  (Fetching guideline pages, `guidelines.fetch_external`, sends only
-  URLs the project itself published.)
-- **Full reports only for reproduced clusters**; confirmed-but-unreproduced
-  candidates are listed in the index as unverified.
+  exploitability, so the rating is a triage rating with the computation
+  shown. Critical needs a person. An injected allocation failure steps
+  the rating down once: twelve of libxml2's thirty-one findings were
+  out-of-memory-path defects the signal alone ranked HIGH.
+- **Vulnerability or bug is decided by code, and said first.** A report
+  rated HIGH for a crash the caller has to cause costs the next report
+  its reading. What makes a defect a bug in a maintainer's eyes is on
+  record by then: who decides the trigger, an injected allocation
+  failure, how the reproducer reaches the defect, the kind of signal,
+  the project's policy by quote. A report is a vulnerability only when
+  none of them says otherwise, and a bug is never rated above Medium. A
+  bug report is not embargoed and may not call itself a vulnerability:
+  it goes to the project as a fix.
 
-**Lessons from running it.** The screen must know the record's own
-identifiers (file names, newly written test functions) or it refuses
-every honest description. Capability terms must match on word
-boundaries. Prose that states a severity is refused, since the code
-computes it.
+| Decision | Why |
+|---|---|
+| **An advisory layout inspired by AISLE's**: one Description block with metadata around it. Nothing in a report names AISLE. | It is short, and what reviewers are used to. |
+| **The fallback text is screened too**: sentences that claim a signal other than the one observed are removed by code. | It was written before anything ran and guessed at outcomes; one report had to be retitled by hand to take out a double free the reproduction had not shown. |
+| **Text for a reader is clipped on a sentence, without a marker.** | A "[truncated: N more chars]" marker meant for a model's context went into six advisories. |
+| **Duplicate hints always local, upstream opt-in.** CHANGELOG, NEWS and the reflog are only read; GitHub issues and NVD are queried only with `report.check_upstream`. | That query is the one place the pipeline would send the internet anything derived from a finding. Fetching guideline pages sends only URLs the project itself published. |
+| **Full reports only for reproduced clusters.** Confirmed but unreproduced candidates are listed in the index as unverified. | An advisory without a reproducer asks the maintainer to do the proving. |
 
 ## Publishing
 
-- **A command, not a layer.** A scan must never end by pushing. Forking,
-  pushing and what is said to a maintainer are the operator's acts, so
-  publishing is a separate command with two gates: it prepares
-  everything locally first, and pushes only on `--push` and a yes.
-- **Settings in the configuration, intent on the command line.** Where
-  the fork is, how branches are named, what is drafted and which
-  severities are withheld are stable per operator or per project and
-  live in `[publish]`. Whether to push is decided each time and has no
-  configuration key.
-- **Drafts, not submissions.** Projects differ on where a finding goes
-  (curl: HackerOne for vulnerabilities, pull requests for ordinary
-  fixes, and reports written by the reporter, with AI use disclosed).
-  The tool cannot make that call, and a maintainer should hear from a
-  person. So it writes the texts and the list of the project's own
-  rules beside them, and stops.
-- **Withholding by severity.** A fix branch on a public fork is a public
-  description of the defect. The default keeps HIGH and above off any
-  remote; the operator can lower or lift it knowingly.
-- **The forge's client for the fork.** `gh` and `glab` already hold the
-  operator's login; using them means nGnomes never reads a token, in
-  keeping with keys never entering its configuration.
-- **Host git, by code.** Pushing needs the operator's credentials, which
-  live on the host, so this is the one place commands run outside the
-  sandbox: fixed `git` and client invocations built by code, in a clone
-  under the data directory. No agent runs them and no model text is
-  executed.
-
-**Lessons from running it.** The first drafts pasted the advisory into
-the pull request and let the commit message run to thirty lines: right
-for a report, wrong for a maintainer reading a five-line diff. Commit
-bodies and summaries are now bounded by code and the drafts carry only
-the problem, the change, what was observed and what was tested. Text
-cut for a model's context carried a "[truncated: N more chars]" marker
-into six advisories through the code-written description; prose for a
-reader is now clipped on a sentence, without a marker. In the curl scan sixteen new test files were
-claimed by more than one accepted patch (`test3308` by five): agents
-working in parallel each took the next free number. Each patch was
-valid alone and no two could be merged. Names are now reserved across a
-scan's patches, and a collision in stored patches is repaired. Having
-the agent re-type an accepted patch to change a number cost a full
-validation each and, in the first attempt, lost a fix that had passed
-(the re-typed version let its reproducer fire again); a number is now
-replaced by code and only the rename is re-checked.
+| Decision | Why |
+|---|---|
+| **A command, not a layer.** Everything is prepared locally and pushed only on `--push` and a yes. | A scan must never end by pushing. Forking, pushing and what is said to a maintainer are the operator's acts. |
+| **Settings in the configuration, intent on the command line.** | Where the fork is and what is withheld are stable; whether to push is decided each time and has no configuration key. |
+| **Drafts, not submissions**, with the project's own rules listed beside them. Drafts carry the problem, the change, what was observed and what was tested; commit bodies are bounded by code. | Projects differ on where a finding goes, and often require a report in the reporter's own words with AI use disclosed. A maintainer should hear from a person. |
+| **Withholding by severity.** HIGH and above stay off any remote by default. | A fix branch on a public fork is a public description of the defect. |
+| **The forge's client makes the fork.** | `gh` and `glab` already hold the operator's login, so nGnomes never reads a token. |
+| **Host git, by code**: fixed invocations in a clone under the data directory. No agent runs them and no model text is executed. | Pushing needs credentials that live on the host, so this is the one place commands run outside the sandbox. |
+| **File names are reserved across a scan's patches**; a colliding number is replaced by code and only the rename re-checked. | Sixteen new test files in the curl scan were claimed by more than one accepted patch. Having the agent re-type an accepted patch once lost a fix that had passed. |
 
 ## Observability and the terminal UI
 
-**The goal** was real-time transparency into what the tool is doing,
-looking at and producing, and the ability to look back at every step an
-agent took.
-
-**Choices.**
-
-- **The event stream came first, the screen second.** The gap was not a
-  missing UI; the pipeline did not narrate itself. Instrumentation was
-  built and proven with `--verbose` on a live run before any view was
-  written, and the UI is a consumer of that stream rather than a separate
-  code path. The plain CLI stays first-class for CI and scripts.
-- **Full model I/O stored by default.** Prompts and responses are the
-  "exactly what the model saw" view. Stored gzip-compressed and
-  content-addressed, they cost about a quarter of a byte per prompt token
-  on disk. A size cap keeps the worst case bounded.
-- **Redaction cannot be turned off for stored artifacts.**
-- **Guidance is concurrent by default, pause when wanted.** Notes reach an
-  agent at its next model turn, never mid tool call; pausing holds every
-  agent before its next model call and spends nothing. The alternative,
-  stopping the pipeline at layer boundaries for review, would have made a
-  48-minute scan a day-long one.
-- **Guidance informs, never decides.** There is no API through which a
-  note can change a code-decided outcome, and every note is an event that
-  appears in transcripts and in the advisory, so the provenance of any
-  influence is visible.
-- **Replay rebuilds state from the stream.** Every view shows the scan as
-  it was at that point; the derived state is rebuilt in under a
-  millisecond for the thousands of events a scan produces.
-- **Inspect and watch execute nothing**; they only read the store.
+| Decision | Why |
+|---|---|
+| **The event stream came first, the screen second.** The UI consumes the same stream as `--verbose`; the plain CLI stays first-class. | The gap was not a missing UI: the pipeline did not narrate itself. |
+| **Full model I/O stored by default**, compressed and content-addressed, under a size cap. Redaction cannot be turned off. | It is exactly what the model saw, at about a quarter of a byte per prompt token. |
+| **Guidance is concurrent by default, pause when wanted.** A note reaches an agent at its next model turn; a pause holds every agent and spends nothing. | Stopping at layer boundaries for review would have made a 48-minute scan a day-long one. |
+| **Guidance informs, never decides.** No API lets a note change a code-decided outcome, and every note is an event. | The provenance of any influence stays visible in the transcripts and the advisory. |
+| **Replay rebuilds state from the stream**; inspect and watch execute nothing. | Every view shows the scan as it was at that point, rebuilt in under a millisecond. |
 
 ## Deferred and open
 
-- **MongoDB** behind the `Store` trait, for shared or large deployments.
-  The file store serves one operator.
-- **CodeQL and Semgrep** adapters in the analysis crate. The static
-  signals and the verifier cover the need today.
-- **Subset builds and the test baseline.** A large project that validated
-  a subset build has no test baseline, which leaves Layer 5 without its
-  regression comparison. The patch container should build the test
-  targets before validating.
-- **Minimum viable build reduction.** Reducing a build to the exact
-  dependency subtree of one reproducer needs Layer 2's graph and a
-  concrete candidate. Layer 1 contributes the subset template, the
-  compile database and the snapshot; a primitive that compiles a chosen
-  set of translation units and links a harness is the next step.
-- **Defects without a sanitizer-visible outcome** (pointer formation
-  without a dereference, logic errors) depend on driver assertions and the
-  prompts that describe such patterns. The bench keeps a recorded miss to
-  measure improvement, and the six curl defects of 2026 as cases.
-- **Rules outside the tree that the tree does not link to.** A
-  specification is read when a file of the tree gives its address or
-  the operator lists it. One that the code implements and nothing in
-  the tree points at stays unread, and a logic point that rests on it
-  stays plausible.
-- **Recall measured during a scan.** `scripts/selfbench.sh` makes a
-  bench from a project's own fixes, outside the pipeline. Running a few
-  such cases inside a scan, and slipping their known-true points into
-  the verifier's queue unlabelled to see whether it rejects them, would
-  give each scan its own recall and its own check on the verifier.
-- **Variants of the scan's own findings.** A reproduced cluster is a
-  pattern as good as a past fix; hunting its variants needs a discovery
-  pass after reproduction, which the layer order does not have.
-- **Relationships not yet mapped.** Which check guards a sink and which
-  callers reach it unguarded; functions that implement the same
-  interface and should enforce the same rules; the settings a security
-  decision reads against the settings a reuse predicate compares; and
-  more than one build configuration per scan (the wolfSSL defect is in
-  code an OpenSSL build excludes).
+| Not built | Where it stands |
+|---|---|
+| **MongoDB** behind the `Store` trait | The file store serves one operator. |
+| **CodeQL and Semgrep adapters** | The static signals and the verifier cover the need. LLM filters over their alerts ([BugLens](https://arxiv.org/abs/2504.11711), [LLM4PFA](https://arxiv.org/abs/2506.10322)) need those adapters, and Evident's rerun shows what a model-only filter costs in missed bugs. |
+| **A test baseline after a subset build** | Such a project has none, which leaves Layer 5 without its regression comparison. The patch container should build the test targets first. |
+| **Minimum viable build reduction** | Compiling only the translation units one reproducer needs, and linking a harness, needs Layer 2's graph and a concrete candidate. |
+| **More than one build configuration per scan** | A defect in a backend the build excludes is not hunted. |
+
+| Open | What is missing |
+|---|---|
+| **Depth where it pays** | Investigations take a fixed number of targets ranked by counts from the facts: on curl's stored scan more than 800 targets, 400 of them decisions that mostly tie. What the per-function passes raised does not yet choose targets, and which kind of question finds most on a given tree is not learned during a scan. |
+| **The trigger settled by code** | Who decides a trigger is a model's judgement three times over. Taint from untrusted entry points through call arguments would let code say so; the facts hold calls by name and touches by field, not arguments. |
+| **Relationships not yet mapped** | Which check guards a sink and which callers reach it unguarded; functions that implement one interface and should enforce the same rules; a setting kept in another structure than the one a comparison reads. |
+| **Rules the tree does not link to** | They stay unread, and a logic point that rests on one stays plausible. |
+| **Defects with no signal, no rule and no observable state** | A pointer formed out of bounds and never dereferenced is one. The bench keeps it as a recorded miss. |
+| **Variants of what reproduction proved** | A reproduced cluster is a stronger pattern than a confirmed point; using it needs a discovery pass after reproduction. |
+| **Recall measured during a scan** | Known-true points from the project's own fixes, slipped into the verifier's queue unlabelled, would give each scan its own recall and a check on the verifier. |
+
+| Read and not adopted | Why not, for now |
+|---|---|
+| Path conditions that must agree across functions ([RepoAudit](https://arxiv.org/abs/2501.18160)) | Nothing measured here shows confirmations failing on infeasible paths. The wrong ones were about who decides the trigger, which the reproducer's source exposes. |
+| Rules placed through the semantic index, and only MUST-level rules confirming ([RFCAudit](https://arxiv.org/abs/2506.00714): precision 81.9% with the index, 51.4% without) | It costs a model walk per rule, and whether placement is what loses rule-governed defects here has not been measured. |
+| Recent changes as a lens ([Sashiko](https://lwn.net/Articles/1073583/) found 53% of 1,000 kernel bugs that human review had missed) | It fits, since Layer 3 already reads git, but it asks another question and needs a bench of the commits that introduced defects. |
+| A sound analyser behind each dismissal (Evident's Frama-C harness) | New abstract-interpretation infrastructure per target. |
+| Assumptions planted as assertions ([Code-Augur](https://arxiv.org/abs/2606.18619)) | Its strength comes from a fuzzer trying to break them; a test suite alone falsifies far less. |
+| A second model for the second look ([MDASH](https://www.microsoft.com/en-us/security/blog/2026/05/12/defense-at-ai-speed-microsofts-new-multi-model-agentic-security-system-tops-leading-industry-benchmark/)) | The provider interface allows it; the evidence is a vendor post without an ablation. |
+| Debate rounds and majority votes on verdicts | Measured no better or worse (KNighter, VulTrial). |

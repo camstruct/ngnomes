@@ -46,15 +46,32 @@ and replay.
 
 ## What it does
 
-- **Builds the target in a sandbox** — an agent learns the build from the tree, CI files and docs, proves it by building, and snapshots the container for reuse.
-- **Understands the code** — tree-sitter and clang facts (call graph, entry points, reachability, shared objects) plus model-written briefings that are checked against those facts.
-- **Hunts for defects** — a high-recall generalist, CWE-family specialists gated by static signals, and an adversarial verifier that must quote the code to confirm or reject.
-- **Reproduces them** — one container per root cause, sanitizer + coverage builds, outcomes parsed from the sanitizer output, and file/function/line reachability fed back until the predicted signal fires in the predicted place.
-- **Fixes the root cause** — a patch agent validated on fresh containers: applies, builds, every reproducer silent with the path still executed, no test regression, a regression test that fails before and passes after, no deleted checks, and an independent review for symptom suppression.
-- **Writes the advisory** — advisory-layout reports with the reproducer, patch, test and evidence files; prose by the model, facts and severity by code; an index and SARIF for tooling.
-- **Shows its work** — every model call, tool call, command and finding is an event; the TUI renders them live, lets you post guidance to a running agent, pause, skip a cluster, cancel, and replay a finished scan.
+```mermaid
+flowchart LR
+    B[build] --> C[context] --> D[discovery] --> R[reproduction] --> P[patch] --> T[report]
+```
 
-Run end to end on cJSON and zlib, with the build layer also exercised on libpng and curl. Numbers are in [docs/evaluation.md](docs/evaluation.md).
+| Step | What happens | What decides |
+|---|---|---|
+| **Build** | An agent learns the build from the tree, CI files and docs, proves it by building in a container, and snapshots the container | the build ran and produced objects |
+| **Context** | tree-sitter and clang facts (call graph, entry points, field touches, shared objects), then model-written briefings and annotations | the facts; a model claim that contradicts them is recorded, never merged |
+| **Discovery** | A cheap generalist on every function, specialists where outside data is in play, and a few investigations that follow one question across functions. A verifier confirms or rejects each point with quoted code, most at stake first | every quote is found in the code by code; a rejection must be about the code, not about consequences |
+| **Reproduction** | One network-less container per root cause, sanitizer and coverage builds, an agent that writes a driver or an input | the predicted signal fired in the predicted place, repeated |
+| **Patch** | Root-cause analysis, an edit in a container, a regression test in the project's own suite | seven acceptance criteria on fresh containers, then an independent review |
+| **Report** | An advisory per finding with reproducer, patch, test and evidence; an index; SARIF | vulnerability or bug, severity and evidence level are computed, never written by a model |
+
+Every model call, tool call, command and finding is an event. The
+terminal UI shows them live, lets you post guidance to a running agent,
+pause, skip a cluster, cancel, and replay a finished scan.
+
+**How well it works** is measured, not claimed, in
+[docs/evaluation.md](docs/evaluation.md). In short: full scans of
+libexpat, libxml2 and curl ended in reproduced findings with validated
+patches. Against defects another audit had published in curl and
+OpenSSL, it found 16 of 24 when given the function and about half when
+given only the files, at fifteen to twenty other reports per known
+defect. Changes are now judged on 87 known defects in seven projects
+the tool was never tuned on; none of those has been scanned yet.
 
 ## Quick start
 
@@ -122,22 +139,20 @@ Scripted runs have the same channel: append `target: note` lines to
 
 ## How it works
 
-```
-inventory → build → context → discovery → reproduction → patch → report
-```
+Each layer reads from and writes to a store under `.ngnomes/`, so a scan
+can be resumed, inspected while it runs, or re-run one layer at a time.
+Three rules hold everywhere:
 
-| Layer | Output | Decided by code |
-|---|---|---|
-| 1 Build | a validated build profile and a snapshot image | the build ran and produced objects |
-| 2 Context | facts, briefings, subsystems, function units, object lifespans | facts the model may not contradict |
-| 3 Discovery | prioritised candidates with quoted-evidence verdicts | verdicts require quotes |
-| 4 Reproduction | a reproducer per root cause, sanitizer report, coverage | predicted signal in the predicted place, repeated |
-| 5 Patch | a root-cause diff and a regression test | seven acceptance criteria on a fresh tree |
-| 6 Report | an advisory directory, index, SARIF | severity, evidence level, duplicates |
+- **Code decides, the model proposes.** Built, reproduced, mitigated,
+  vulnerability or bug: each is decided by code from execution evidence
+  or from quotes found in the tree.
+- **Everything runs in a sandbox.** Reproduction and patch containers
+  have no network.
+- **Nothing in the code knows a project.** Word lists and prompts come
+  from the defect classes; a test fails if a project's name gets in.
 
-Every layer reads from and writes to a store under `.ngnomes/`, so a scan
-can be resumed, inspected mid-flight, or re-run one layer at a time. How
-each layer works, with diagrams, is in [docs/architecture.md](docs/architecture.md).
+How each layer works, with diagrams, is in
+[docs/architecture.md](docs/architecture.md).
 
 ## Configuration
 
@@ -163,19 +178,28 @@ default and writes the project file. Details: [docs/user-guide.md](docs/user-gui
 
 ## Research grounding
 
-The design follows what has been shown to work: Aisle's *system over
-model* (per-file analysis, verification, and the evidence maintainers
-actually want), FuzzingBrain's direction-based search, OpenAnt's
-adversarial verification before dynamic testing, SyzHarness's hierarchical
-reachability feedback for harness repair, PVBench's finding that 42% of
-patches passing basic checks are still wrong, and the AIxCC post-mortem's
-lessons on reproduction, deduplication and patch validation. Later
-work added three things: defects that corrupt no memory are found
-against a quoted rule and reproduced by asserting it (ProtocolGuard),
-a project's past fixes are patterns to look for again (Bugstone), and
-a hunter must be told which functions are the project's own `malloc`
-and `free` (an empirical study of project-scale detection). What each
-layer takes from which paper, and why, is in [docs/design.md](docs/design.md).
+The design follows what has been shown to work, and treats each
+source's limitations section as a requirement:
+
+- **System over model** (Aisle): per-file analysis, verification, and
+  the evidence maintainers want to receive. Most of what such an audit
+  finds in a mature project is a decision about trust or state, not
+  memory corruption.
+- **Adversarial verification before dynamic testing** (OpenAnt), and a
+  model's dismissal must rest on something code can check (Evident).
+- **Reachability feedback for harness repair** (SyzHarness), with a
+  sanitizer as the oracle; a quoted rule where no sanitizer speaks
+  (ProtocolGuard).
+- **A project's past fixes are patterns to look for again** (Bugstone),
+  each tested on its own commit (KNighter).
+- **42% of patches that pass basic checks are still wrong** (PVBench),
+  so a regression test in the project's own suite is an acceptance
+  criterion.
+- **A narrow context asked more than once finds what a wide one misses**
+  (Heelan, Naptime); results are joined, never voted on.
+
+What each layer takes from which source, and what was read and not
+adopted, is in [docs/design.md](docs/design.md).
 
 ## Status
 
@@ -191,7 +215,7 @@ limitations are listed at the end of [docs/architecture.md](docs/architecture.md
 |---|---|
 | [Architecture](docs/architecture.md) | How does it work? Every layer, with diagrams |
 | [Design rationale](docs/design.md) | Why is it built this way, and what does the research say? |
-| [Evaluation](docs/evaluation.md) | What happened when it ran on real projects? |
+| [Evaluation](docs/evaluation.md) | What happened when it ran on real projects, and on defects others published? |
 | [User guide](docs/user-guide.md) | Every flag, setting, key and output file |
 
 ## Contributing
@@ -199,8 +223,13 @@ limitations are listed at the end of [docs/architecture.md](docs/architecture.md
 ```sh
 cargo test                                  # the live Docker test skips without a daemon
 cargo clippy --workspace --all-targets
-NGNOMES_PROVIDER=claude-code scripts/bench.sh --cases zlib-cve-2022-37434   # specificity bench on known CVEs
+NGNOMES_PROVIDER=claude-code scripts/bench.sh --cases zlib-cve-2022-37434   # one known CVE, vulnerable and fixed tree
 ```
+
+Judge a change to discovery on a bench, not by feel: `scripts/selfbench.sh`
+and `scripts/cvebench.sh` write cases nobody picked, and
+`bench.sh --grade` says where each known defect was lost. See
+[Benchmarks](docs/user-guide.md#benchmarks-and-debugging).
 
 Read [CLAUDE.md](CLAUDE.md) first: it holds the scope invariants that must
 not be crossed (triage signals only, sandboxed execution, root-cause

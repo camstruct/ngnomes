@@ -1,9 +1,7 @@
 # nGnomes architecture
 
-How nGnomes works: the scope it enforces, the principles every layer
-follows, the execution model, and each of the six pipeline layers in turn.
-
-This is one of four documents:
+How nGnomes works: what it will and will not do, the rules every layer follows,
+how a scan executes, and each pipeline layer in turn.
 
 | Document | Question it answers |
 |---|---|
@@ -13,1241 +11,982 @@ This is one of four documents:
 | [Evaluation](evaluation.md) | What happened when it ran on real projects? |
 | [User guide](user-guide.md) | Every flag, setting, key and output file. |
 
+**Contents:** [Scope and non-goals](#scope-and-non-goals) · [Principles](#principles) ·
+[Glossary](#glossary) · [System overview](#system-overview) ·
+[Execution model](#execution-model) · The pipeline: [Inventory](#inventory),
+[1 Build](#layer-1--build), [2 Context](#layer-2--context),
+[3 Discovery](#layer-3--discovery), [4 Reproduction](#layer-4--reproduction),
+[5 Patch](#layer-5--patch), [6 Report](#layer-6--report) · [Publishing](#publishing) ·
+[Terminal UI](#terminal-ui) · [Vulnerability classes](#cc-vulnerability-classes) ·
+[Repository structure](#repository-structure) · [Data directory](#data-directory) ·
+[Testing](#testing) · [Status and limitations](#status-and-limitations)
+
 ## Scope and non-goals
 
-nGnomes is a **reproduce-and-remediate** tool, not an exploitation
-framework. The boundary is enforced in the type system and the runtime,
-not only promised in prose.
+nGnomes is a **reproduce-and-remediate** tool, not an exploitation framework. It
+shows that a defect is real with the least that proves it, fixes the root cause,
+and stops there. The boundary is enforced in the type system and at run time, not
+only promised in prose.
 
-**In scope**
+| In scope | Not in scope |
+|---|---|
+| Context about a codebase: briefings, function units, subsystems, object lifespans | Exploit development |
+| **Minimal reproduction**: a crash, a sanitizer report, a failed assertion or a hang; just enough to show the defect and that a patch removes it | Capability maximisation ("obtain a shell", "escalate privileges") |
+| Root-cause patches validated against the reproducer **and** the project's own test suite | Chaining findings toward an outcome |
+| Coordinated-disclosure advisories with the evidence attached | Permission checks: running it on code you may not test is on you |
 
-- Deep, model-written context about a codebase: per-file briefings,
-  per-function units, subsystems, object lifespans, relationship edges.
-- **Minimal reproduction** for triage and patch verification: just enough
-  to show a defect is real and that a patch removes it. A reproduction is
-  a crash, a sanitizer report, a failed assertion or a hang.
-- Root-cause patches validated against the reproducer **and** the
-  project's own test suite.
-- Coordinated-disclosure advisories with the evidence attached.
+How the boundary is enforced:
 
-**Explicit non-goals**
-
-- No exploit development, no capability maximisation ("obtain a shell",
-  "escalate privileges"), no chaining of findings toward an outcome.
-- No permission checks. nGnomes runs on the tree in front of it; running
-  it on code you are not permitted to test is on you.
-
-**How the boundary is enforced**
-
-- `ReproOutcome` has only triage variants: crash, sanitizer error,
-  assertion failure, hang, not reproduced. There is no data shape in which
-  the pipeline can represent an attacker capability.
-- Reproducer sources are screened before they are compiled: process
-  spawning, sockets and dynamic loading are refused. Reproduction
-  containers have no network. Where a target must talk to someone, the
-  other end is the harness's own loopback peer inside the container: a
-  fixed program that sends bytes the agent supplied as data and records
-  what it receives.
-- A predicted state names a violated invariant (a write outside an
-  object, data used as a format, a credential at a host the application
-  never named), never what could be done with it. The debugger script
-  only watches: it changes no memory or register of the target and
-  calls none of its functions.
-- Patches that delete an assert or guard, remove an error path, or cap a
-  loop in a hang cluster are refused by code before any model reviews them.
-- Report prose that claims a capability the evidence does not show
-  (code execution, shell, privilege) is refused by a facts screen.
-- Operator guidance can inform an agent; there is no API through which a
-  note can mark something reproduced, validated or confirmed.
-
-## Why nGnomes
-
-Automated vulnerability work splits into two failure modes: discovery
-tools that drown maintainers in unreproducible findings, and repair tools
-that patch symptoms at usage sites while ignoring project semantics.
-nGnomes targets both. It only reports defects it has **minimally
-reproduced**, and it generates patches that fix the **root cause** while
-respecting the project's style, tests and documented intent.
-
-nGnomes itself finds nothing and writes no reproducers. It is a harness a
-security researcher or maintainer runs with **their own models, their own
-keys, against code they are allowed to test**. The value is in the system:
-the layering, the context it builds, and the verification it demands.
+| What cannot happen | Why not |
+|---|---|
+| A finding recorded as an attacker capability | `ReproOutcome` has only triage variants: crash, sanitizer error, assertion failure, hang, not reproduced |
+| A reproducer that spawns a process, opens a socket or loads code | Reproducer sources are screened before they are compiled, and reproduction containers have no network |
+| A target that talks to the outside | Where a target must talk to someone, the other end is the harness's own loopback peer inside the container: a fixed program that sends bytes the agent supplied as data and records what it receives |
+| A prediction of what a defect could be used for | A predicted state names a violated invariant (a write outside an object, data used as a format, a credential at a host the application never named). The debugger script only watches: it changes no memory or register of the target and calls none of its functions |
+| A ranking by usefulness to an attacker | Work is ordered by who decides the trigger and by the worst technical impact the CWE entry of the class lists. That is a statement about the class; a report states only what was observed |
+| A patch that hides the symptom | A patch that deletes an assert or a guard, removes an error path, or caps a loop in a hang cluster is refused by code before any model reviews it |
+| A report that claims more than the evidence | Prose that claims a capability the evidence does not show (code execution, shell, privilege) is refused by a facts screen |
+| Guidance that decides an outcome | Operator guidance informs an agent. No API lets a note mark something reproduced, validated or confirmed |
 
 ## Principles
 
-Every layer follows the same rules. They are listed once here and
-referenced below.
+nGnomes is a harness. A researcher or maintainer runs it with their own models and
+keys, against code they are allowed to test. It reports only defects it has
+reproduced and patches only root causes. Every layer follows the same rules; the
+reasons are in [Design rationale](design.md).
 
-1. **Code decides outcomes.** Whether a build validated, a defect
-   reproduced, a patch mitigated it, or a report is sound is decided by
-   code reading execution evidence: sanitizer output, exit status,
-   coverage, test results. A model can propose, never assert.
-2. **Facts from tools, reasoning from the model.** The call graph, entry
-   points and object touches come from static analysis. Model output that
-   contradicts them is stored as a discrepancy, never merged.
-3. **The store is the bus.** Layers read what earlier layers persisted and
-   write their own results. Nothing is passed hand to hand, so a scan can
-   be inspected mid-flight, resumed, or re-run one layer at a time.
-4. **Sandbox everything.** Every command an agent runs executes inside a
-   container holding a copy of the project. The operator's checkout is
-   never modified.
-5. **Tool results are untrusted data.** File contents, build output and
-   comments come from the target. The agent loop frames every tool result
-   as untrusted and the system prompts say so.
-6. **Progressive narrowing.** Many suspects early, few reproduced and
-   patched defects at the end. Rigour increases as candidates advance.
-7. **Everything is an event.** Every model call, agent step, tool call,
-   sandbox command, artifact and finding is recorded as it happens, with
-   the full prompt, response and output stored as artifacts.
-8. **No fuzzing.** nGnomes is driven by agents and static analysis. It
-   borrows what fuzzing research says is worth measuring (coverage,
-   reachability) but runs no fuzzer.
+1. **Code decides outcomes.** Whether a build validated, a defect reproduced, a
+   patch mitigated it, or a report is sound is decided by code reading execution
+   evidence. A model proposes and never asserts.
+2. **Facts come from tools.** The call graph, entry points and object touches come
+   from static analysis. Model output that contradicts them is stored as a
+   discrepancy, never merged.
+3. **Claims rest on quotes that code checks.** A finding, a rejection, an
+   overturned verdict and a rule each quote the lines they rest on, and code finds
+   every quote where it is said to be.
+4. **The store is the bus.** Layers read what earlier layers stored and write their
+   own results, so a scan can be inspected mid-flight, resumed, or re-run one layer
+   at a time.
+5. **Everything runs in a sandbox.** Every command an agent runs executes in a
+   container holding a copy of the project. The checkout is never modified.
+6. **Tool results are untrusted data.** File contents, build output and comments
+   come from the target, and the agent loop frames them so.
+7. **Work is ordered by stake**: what a point would be worth if it is real, not
+   only how likely it is.
+8. **Nothing is fitted to a project.** Word lists, gates, prompts and thresholds
+   come from the defect classes (CWE entries, C and libc semantics). A project's own
+   vocabulary reaches the model through that project's facts, documents and history.
+9. **Everything is an event.** Every model call, agent step, tool call, sandbox
+   command, artifact and finding is recorded as it happens.
+10. **No fuzzing.** Agents and static analysis drive the work. Coverage and
+    reachability are measured; no fuzzer runs.
+
+## Glossary
+
+Each term is used with one meaning throughout.
+
+| Term | Meaning |
+|---|---|
+| Facts | What static analysis found: functions, types, call edges, entry points, reachability, field touches |
+| Unit | The model's annotation of one function: its purpose, its inputs and their trust, what it assumes |
+| Point | A suspicious place a discovery pass raised: a function, landmarks in it, a CWE family, the signal expected |
+| Lens | The pass that raised a point, recorded as its source: `generalist`, `specialist:<family>`, `rule:<id>`, `history:<commit>`, `hunt:<kind>`, `variant:<id>` |
+| Candidate | A point as the later layers see it, with its verdict and priority (`candidates.jsonl`) |
+| Verdict | The verifier's conclusion on a point: `confirmed`, `plausible` or `rejected`, each resting on quoted code |
+| Trigger | Who decides that a defect is reached: `input`, `caller`, `fault` or `unknown` |
+| Impact | The worst technical impact the CWE entry of a point's class lists: memory, boundary, read, stop, hygiene |
+| Stake | What a point is worth if it is real: trigger times impact |
+| Rule | A requirement quoted from the project's documents or from a specification they link to. A scan's rules are its *rule ledger* |
+| Investigation | A strong-tier agent that takes one question no single function answers |
+| Cluster | Candidates that share a root cause. One is reproduced for all |
+| Reproducer | A C driver, or an input plus a script, that makes the defect show |
+| Signal | What a reproduction shows: a sanitizer report, an assertion failure, a crash or a hang |
+| Observed state | A violated invariant that raises no signal, seen under the debugger or by the loopback peer and judged by code |
+| Report class | Vulnerability or bug, decided by code from the records |
+| Evidence level | How far a finding got: statically confirmed, reproduced, or reproduced with a validated patch |
 
 ## System overview
 
 ```mermaid
 flowchart TD
     OP([Operator]) --> CLI["ngnomes CLI / terminal UI"]
-    CLI --> INV[Inventory<br/>sources, build files, evidence files]
-    INV --> L1[1 · Build<br/>validated profile + snapshot image]
-    L1 --> L2[2 · Context<br/>facts, briefings, subsystems, units, objects]
-    L2 --> L3[3 · Discovery<br/>suspicious points, verified with quoted evidence]
-    L3 --> L4[4 · Reproduction<br/>one reproducer per root cause]
-    L4 --> L5[5 · Patch<br/>root-cause diff + regression test]
-    L5 --> L6[6 · Report<br/>advisory directory, index, SARIF]
-
+    CLI --> INV["Inventory<br/>sources, build files, evidence files"]
+    INV --> L1["1 · Build<br/>validated profile + snapshot image"]
+    L1 --> L2["2 · Context<br/>facts, briefings, subsystems, units, objects"]
+    L2 --> L3["3 · Discovery<br/>points, verified with quoted evidence"]
+    L3 --> L4["4 · Reproduction<br/>one reproducer per root cause"]
+    L4 --> L5["5 · Patch<br/>root-cause diff + regression test"]
+    L5 --> L6["6 · Report<br/>advisory directory, index, SARIF"]
     STORE[("Store<br/>.ngnomes/")]
-    INV & L1 & L2 & L3 & L4 & L5 & L6 -. read / write .-> STORE
-    EVENTS[["Event stream"]]
-    L1 & L2 & L3 & L4 & L5 & L6 -. emit .-> EVENTS
+    INV & L1 & L2 & L3 & L4 & L5 & L6 -. "read / write" .-> STORE
+    L1 & L2 & L3 & L4 & L5 & L6 -. emit .-> EVENTS[["Event stream"]]
     EVENTS --> TUI["TUI · --verbose · events.jsonl"]
 ```
 
-Each layer narrows the problem and raises the bar:
+Each layer narrows the problem and raises the bar: many suspects early, few
+reproduced and patched defects at the end.
 
-| Layer | Consumes | Produces | What code decides |
+| Layer | Reads | Writes | What code decides |
 |---|---|---|---|
 | 1 Build | the tree | a validated build profile and a snapshot image | the build ran and produced objects |
-| 2 Context | the snapshot, the tree | facts, briefings, subsystems, function units, object lifespans, edges | the facts; model claims are checked against them |
-| 3 Discovery | units and facts | prioritised candidates with verdicts | a rejection or confirmation must quote code |
-| 4 Reproduction | candidates, the snapshot | a reproducer per root-cause cluster, with signal, coverage and artifacts | the predicted signal fired in the predicted place, twice |
+| 2 Context | the snapshot, the tree | facts, briefings, subsystems, units, object lifespans, edges | the facts; model claims are checked against them |
+| 3 Discovery | units and facts | prioritised candidates with verdicts | every finding and verdict stands on quotes found in the code |
+| 4 Reproduction | candidates, the snapshot | a reproducer per cluster, with signal, coverage and artifacts | the predicted signal fired in the predicted place, and repeated |
 | 5 Patch | reproducers, facts | a root-cause diff and a regression test | seven acceptance criteria on fresh containers |
-| 6 Report | everything above | an advisory directory per finding, an index, SARIF | severity, evidence level, duplicate hints, prose screen |
+| 6 Report | everything above | an advisory directory per finding, an index, SARIF | vulnerability or bug, severity, evidence level, the prose screen |
 
 ## Execution model
 
 ### Orchestrator and layers
 
-```mermaid
-sequenceDiagram
-    participant CLI as ngnomes
-    participant O as Orchestrator
-    participant S as Store
-    participant L as Layer
-    CLI->>CLI: resolve config (defaults → user → project → --config → flags)
-    CLI->>O: run(scope, hints)
-    O->>S: ScanRun{Running}
-    loop each layer in order, under its time budget
-        O->>L: run(LayerContext)
-        L->>S: read inputs, write outputs, append events
-        L-->>O: LayerReport
-        O->>S: StageRecord (outcome, summary, tokens)
-    end
-    O-->>CLI: ScanRun{Completed | Failed | Cancelled}
-```
+The CLI resolves the configuration (defaults, user file, project file, `--config`,
+flags) and hands the scope to the orchestrator. The orchestrator runs the layers in
+order, each under its time budget, and writes the audit record at the start and
+after every layer, so a crash leaves an accurate record.
 
-- **Layer contract.** A layer implements `Layer::run(&LayerContext)`. It
-  reads from the store, fans out work through a bounded `AgentPool`
-  (`pipeline.max_parallel_agents`), writes results back, and returns a
-  summary. One agent task failing never cancels its siblings; results
-  come back index-aligned so the layer decides what a partial result means.
-- **Budgets.** Each layer has a time budget. Long parallel passes stop
-  *starting* new work past a fraction of it and report what they skipped,
-  and they persist intermediate results before expensive phases, so a
-  killed scan keeps what it had.
-- **Model tiers and the token ledger.** Every model call names a tier,
-  cheap, main or strong, mapped to a model per provider. Calls go through
-  one ledger that records calls, tokens and cache reads per layer in the
-  audit record. `pipeline.max_tokens_per_scan` and the per-cluster caps
-  count fresh tokens only: prompt tokens the provider served from its
-  cache are reported but not charged against them, since an agent's
-  context is re-read on every step.
-- **Audit record.** `ScanRun` (scope, operator, status, a `StageRecord`
-  per layer) is written at the start and after every layer, so a crash
-  mid-scan leaves an accurate record.
-- **Usage limits.** A provider that reports its allowance exhausted (a
-  subscription's rolling window, a 429) does not fail the layer: every
-  call to that model holds, one probe goes out per interval, and work
-  continues from the same step once a call succeeds. Holds are per
-  model, since the limits are: a weekly cap on the strong model leaves
-  the cheap and main tiers working. Held time is
-  excluded from the layer budgets. Only after a configured maximum wait
-  is it treated as a provider failure.
-- **Resume.** `--resume <scan-id>` continues a scan from its data
-  directory: layers that succeeded are skipped. `--only <layer>` re-runs
-  specific layers on the stored inputs. A context layer that runs again
-  replaces the facts and context it stored before, with the same
-  function ids, so later layers' records still resolve. Layers checkpoint inside
-  themselves as well: briefings and units are cached by content hash,
-  discovery stores each function's points as it finishes and its
-  verdicts every few verifications and hunts or verifies only what is
-  missing, and reproduction and patching skip clusters that already
-  have a record.
+| Mechanism | How it works |
+|---|---|
+| Layer contract | A layer implements `Layer::run(&LayerContext)`: it reads from the store, fans out work through a bounded `AgentPool` (`pipeline.max_parallel_agents`), writes results back, and returns a summary. Tasks start in the order they are given, so a pass that ranks its work starts the best first whatever the number of workers. One failing task never cancels its siblings |
+| Budgets | A long parallel pass stops *starting* new work past a fraction of its layer's time budget and reports what it skipped |
+| Model tiers | Every model call names a tier, mapped to a model per provider: *cheap* for bulk work, *main* for agents and per-function passes, *strong* for planning and verification |
+| Token ledger | One ledger records calls, tokens and cache reads per layer. `pipeline.max_tokens_per_scan` and the per-cluster caps count fresh tokens only: tokens served from the provider's cache are reported and not charged |
+| Audit record | `ScanRun`: scope, operator, status, and a `StageRecord` (outcome, summary, tokens) per layer |
+| Usage limits | A provider that reports its allowance exhausted does not fail the layer. Every call to that model holds, one probe goes out per interval, and work continues from the same step once a call succeeds. Holds are per model; held time is excluded from the budgets. Only after a configured maximum wait is it a provider failure |
+| Resume | `--resume <scan-id>` skips the layers that succeeded; `--only <layer>` re-runs named layers on the stored inputs. A context layer that runs again replaces what it stored, with the same function ids, so later records still resolve |
+| Checkpoints | Layers also resume inside themselves: briefings and units are cached by content hash, discovery stores each function's points as it finishes and its verdicts every five, reproduction and patching skip clusters that already have a record |
 
 ### Events and artifacts
 
-```mermaid
-flowchart LR
-    subgraph sources [Instrumentation]
-        MC[model calls]
-        AL[agent loop<br/>steps, tool calls]
-        SB[sandbox<br/>every command]
-        ST[store<br/>findings]
-    end
-    sources --> E[Emitter<br/>scan · layer · agent · cluster tags]
-    E --> J[(events.jsonl)]
-    E --> B[broadcast channel]
-    B --> TUI[terminal UI]
-    B --> V[--verbose / --events]
-    MC & AL & SB -. full text, redacted, gzip .-> A[(artifact store)]
-    J -. artifact ids .-> A
-```
-
-Every event carries the scan, layer, agent and cluster it belongs to and a
-sequence number. Full prompts and responses, long tool results and command
-outputs are stored as content-addressed, gzip-compressed artifacts with
-secret-looking strings redacted, and referenced from the events by id.
-That one stream serves the live UI, the plain `--verbose` output, and
-`ngnomes inspect` afterwards.
+Model calls, agent steps, tool calls, sandbox commands and findings all emit
+events. Each carries its scan, layer, agent and cluster and a sequence number, is
+appended to `events.jsonl`, and is broadcast to the terminal UI and to `--verbose` /
+`--events`. Full prompts and responses, long tool results and command outputs are
+stored as content-addressed, gzip-compressed artifacts with secret-looking strings
+redacted; events refer to them by id.
 
 ### Sandbox
 
 ```mermaid
 flowchart LR
-    BASE[ubuntu:24.04] --> BC[build container<br/>network on, copy of the tree]
-    BC -- validated --> IMG[(snapshot image<br/>ngnomes/name:hash)]
-    IMG --> SC[sanitizer + coverage build<br/>network off]
-    SC -- evidence checked --> SIMG[(sanitized image)]
-    SIMG --> R1[reproduction container<br/>cluster 1 · network off · 1 CPU · 1 GB]
-    SIMG --> R2[reproduction container<br/>cluster n]
-    SIMG --> P[patch container<br/>network off]
-    SIMG --> V[validation containers<br/>fresh per criterion]
+    BASE["base image"] --> BC["build container<br/>network on, copy of the tree"]
+    BC -- validated --> IMG[("snapshot image<br/>ngnomes/name:hash")]
+    IMG --> SC["sanitizer + coverage build<br/>network off"]
+    SC -- "evidence checked" --> SIMG[("sanitized image")]
+    SIMG --> R["reproduction containers<br/>one per cluster · network off"]
+    SIMG --> P["patch container<br/>network off"]
+    SIMG --> V["validation containers<br/>fresh per check"]
 ```
 
-Everything an agent executes goes through `Sandbox::exec`. The Docker
-backend runs every command under an in-container `timeout`, with memory,
-CPU and pid limits, `no-new-privileges`, and network only in the build
-container where dependencies are installed. After a validated build the
-container is committed to an image tagged by project key and removed. A
-guard removes containers even on panic, and every resource carries the
-label `ngnomes=1`. A command longer than 64 KiB, such as a heredoc that
-writes a whole source file, is fed to the shell on stdin, since Linux
-caps a single argument at 128 KiB; the host backend does the same. One
-cluster's failure in the reproduction or patch pool is recorded as a note
-and does not fail the layer.
+Everything an agent executes goes through `Sandbox::exec`.
 
-The host backend (`--sandbox host`) is an explicit opt-in for development
-on trusted trees. It runs commands in the real checkout with no isolation
-and refuses package installation and other system changes.
+| Backend | Behaviour |
+|---|---|
+| Docker (default) | Every command runs under an in-container `timeout`, with memory, CPU and pid limits and `no-new-privileges`. Only the build container has network, to install dependencies. A validated build container is committed to an image tagged by project key and removed. A guard removes containers even on panic, and every resource carries the label `ngnomes=1` |
+| Host (`--sandbox host`) | An explicit opt-in for development on trusted trees. It runs commands in the real checkout with no isolation and refuses package installation and other system changes |
+
+A command's output is kept by its end, 16 KiB of each stream: that is where a
+build's error is. A caller that reads the output as data (a listing of commits, a
+file, a debugger's record) asks for it whole, and bounds it in the command itself.
+
+One cluster's failure in the reproduction or patch pool is recorded as a note and
+does not fail the layer.
 
 ### Agent loop
 
-One agent loop serves every layer. It sends a model a set of tools,
-dispatches each requested call, frames each result as
-`<tool_result trust="untrusted-data">`, and stops when a *finishing* tool
-returns a value, when the model answers in plain text, or when the step
-budget is exhausted. Finishing tools are where code enforces outcomes:
-`submit_build`, `submit_reproducer` and `submit_patch` each refuse unless
-an identical proposal was validated by execution just before. File tools
-are confined to the project root and deny secret-looking paths. Every
-agent is labelled and observed, so its steps appear in the event stream,
-and it is steered, so operator guidance and pause reach it at its next
-model turn.
+One agent loop serves every layer. It sends the model a set of tools, dispatches
+each requested call, and frames each result as
+`<tool_result trust="untrusted-data">`. It stops when a *finishing* tool returns a
+value, when the model answers in plain text, or when the step budget is exhausted.
+An agent that must end through a finishing tool is reminded when it answers in text.
+
+Finishing tools are where code enforces outcomes: `submit_build`,
+`submit_reproducer` and `submit_patch` each refuse unless an identical proposal was
+validated by execution just before. File tools are confined to the project root and
+deny secret-looking paths. Every agent is labelled and observed, so its steps
+appear in the event stream, and steered, so operator guidance and pause reach it at
+its next model turn.
 
 ## The pipeline
 
 ### Inventory
 
-The scan scope is resolved once into the C/C++ sources and build files
-later layers consume. Hidden entries and anything in `.gitignore` are
-skipped, except CI workflows, Dockerfiles and build documentation, which
-are collected as *evidence files* for the build agent. A targeted scan
-takes its sources from the selected subtrees and its build files and
-evidence from the whole tree, so the build profile and its cache key are
-the same whichever part of a project is scanned. Targeted paths must
-resolve inside the project root.
+The scan scope is resolved once into the C/C++ sources and build files the later
+layers consume. Hidden entries and anything in `.gitignore` are skipped, except CI
+workflows, Dockerfiles and build documentation, which are collected as *evidence
+files* for the build agent.
 
-### Layer 1 · Build-environment synthesis
+A targeted scan takes its sources from the selected subtrees and its build files
+and evidence from the whole tree, so the build profile and its cache key are the
+same whichever part of a project is scanned.
 
-Before anything else, nGnomes must build the target so reproducers and
-patches can be tested.
+### Layer 1 · Build
 
-```mermaid
-flowchart TD
-    INV[inventory] --> KEY[project key<br/>name + hash of build files + generated configs + environment]
-    KEY --> C{validated profile cached<br/>and its image present?}
-    C -- yes --> REUSE[reuse: nothing runs]
-    C -- no --> SB[build container<br/>copy of the tree, network on]
-    SB --> AG[build agent]
-    AG -- list_dir · read_file · grep --> HOST[(checkout, read-only)]
-    AG -- run · validate_build --> SB
-    AG -- "submit_build<br/>(only an identical validated proposal)" --> PROF[build profile]
-    PROF --> SNAP[docker commit → snapshot image]
-    SNAP --> STORE[(store)]
-    AG -. no model .-> HEUR[heuristic steps, once]
-```
+**Purpose.** Build the target in a container, prove the build by what it produced,
+and keep the environment so reproducers and patches can be tested in it.
 
-- **The agent learns the build from evidence.** It reads build files, CI
-  workflows, Dockerfiles and INSTALL/README docs first, runs trial
-  commands in the sandbox, installs dependencies there, and submits a
-  structured profile: setup, configure and build commands, a subset-build
-  template, the test command, a sanitizer variant, the compile database
-  path, environment and notes. Build-system heuristics (CMake, Meson,
-  Autotools, Make, Ninja, Bazel, SCons, Kbuild) appear in the prompt as
-  unverified hints and serve as the model-free fallback.
-- **Validation is evidence, not an exit code.** `validate_build` runs the
-  steps and then checks what was produced: object files newer than a
-  marker, executables, debug info in a sampled object, and the compile
-  database's coverage of in-scope sources. A fresh environment that
-  compiled nothing does not validate, unless an earlier attempt of the
-  same run already compiled the tree.
-- **Large scans validate a subset build.** Above
-  `build.subset_threshold_files` the agent must prove a `build_subset`
-  template on a small target, inside the operator's paths when the scan
-  is targeted. A small project is built in full even when the scan is
-  targeted, so its test suite exists for Layer 5. The profile records
-  what was proven.
-- **clang goes into the image.** When the clang facts pass is enabled,
-  the layer installs `clang` into the validated container before the
-  snapshot, so Layer 2 can run it with the network off.
-- **git goes into the image when the tree is a checkout.** Layer 5's
-  project-semantics pass reads the project's earlier bug fixes with git
-  inside the sandbox, so the layer installs `git` the same way; without
-  it the history tool says the image lacks git, not that the tree has no
-  history.
-  A profile validated before this was so is not rebuilt for it: the
-  history passes of Layers 3 and 5 start one container from its
-  snapshot with the network on, run the same fixed install command and
-  commit the container under the image's own name. No agent runs there
-  and nothing of the project is executed. It is skipped when the
-  configuration turns the network or snapshots off.
-- **The test command is run before it is accepted.** After a full build
-  validates, `validate_build` runs the proposed test command once on the
-  unpatched tree. A runner that reports an empty suite, whatever it
-  exits with, fails the validation, so the agent looks up how the
-  maintainers run the tests; a suite that runs and fails validates, with
-  its output shown in case the command is at fault.
-- **The test baseline is recorded.** That run is the baseline; profiles
-  that did not go through it (subset builds, the model-free fallback)
-  run the command once after submission. A red suite is recorded, not
-  fatal; Layer 5 compares against the baseline rather than assuming
-  green. A runner that finds no tests records no baseline at all.
-- **The environment is cached, not only the steps.** The validated
-  container becomes an image tagged by project key. The key covers the
-  build files, generated configs and the environment fingerprint, so a
-  changed base image never reuses a stale profile. When build files
-  change, the previous version's profile warm-starts the agent.
-
-### Layer 2 · Project relationship composition
-
-Layer 2 builds the context every later layer reasons over. Facts come
-from static analysis; the model annotates on top and is checked against
-them.
-
-```mermaid
-flowchart LR
-    SRC[sources] --> TS[tree-sitter + fallback scanner]
-    CDB[compile database] --> CL[clang AST dump<br/>in the build image]
-    TS & CL --> F[Facts<br/>functions · types · call edges · entry points<br/>reachability · object touches]
-    F --> BR[file briefings<br/>cheap tier, per file]
-    F --> SUB[subsystems<br/>strong tier, once]
-    F & BR --> FU[function units<br/>main tier, reachable first]
-    F --> OBJ[shared objects<br/>+ strong-tier lifespan narratives]
-    F --> RO[API roles<br/>cheap tier proposes, facts decide]
-    F & FU --> ED[edges<br/>structural from facts, semantic from units]
-```
-
-1. **Facts, no model.** tree-sitter parses every in-scope file into
-   function definitions, types, name-resolved call edges, entry points
-   (public-header API, `main`, fuzz harnesses read for entry information
-   only, test programs, operator `entry:` hints), reachability and depth
-   from entry points, compile-database membership, and every field read,
-   write, allocation, free and lock per struct type. A macro-tolerant
-   fallback scanner recovers what the grammar gives up on: K&R
-   definitions, decorated prototypes, files where error recovery swallowed
-   everything after a bad macro. What a project hides behind words of
-   its own is read from the project, not guessed: a word is `static`
-   when the tree has a `#define` that says so, and a macro that wraps a
-   parameter list for pre-ANSI compilers is known by its shape (a
-   macro-style word before a doubled parenthesis), whatever it is called. When the build image has `clang`, each
-   compiled file is also parsed with `clang -fsyntax-only -ast-dump=json`
-   using the compile database's own flags, and the definitions and calls
-   hidden behind macros and conditional compilation are merged in. A
-   function stamped out under a name macro (`PREFIX(scanLt)`, included
-   once per encoding) is one record, matched to each of clang's expanded
-   names by its starting line. A definition that clang did not find in
-   a unit it parsed cleanly is marked *excluded*: the text is there but
-   the build's configuration removes it (the other arm of an `#ifdef`, a
-   TLS backend that was not selected, another platform's code). Only a
-   complete clang pass makes that call, and only for files compiled as
-   units, never for headers or sources included into others. A function
-   id is derived from the file, name and starting line, so the facts
-   pass yields the same ids each time it runs on a tree. Functions whose
-   address is taken, directly
-   or through a file-scope table of pointers, get *indirect* call edges
-   from whoever references them or the table, so dispatch through
-   function pointers keeps them reachable.
-2. **File briefings** (cheap tier, fully parallel). One call per file:
-   what it does, where untrusted input enters, fixed-size buffers,
-   nullable parameters, conventions. The file's own facts are the input;
-   claims the facts contradict are stored as discrepancies. Cached by file
-   hash.
-3. **Subsystems** (strong tier, once). Directions in the FuzzingBrain
-   sense: name, entry and core functions, paths, risk level and reason.
-   They drive Layer 3's scheduling and the TUI's subsystem picker.
-4. **Function units** (main tier, one function per call). The function,
-   its briefing, the types it touches and its callees inlined to a budget.
-   By default only entry-reachable functions and subsystem cores are
-   annotated; `context.annotate = "all"` widens it. Files under
-   `context.skip_prefixes` (tests, examples, bindings) are neither
-   briefed, annotated nor hunted in any scan, though the facts and the
-   graph still cover them so reachability through them is kept. Excluded
-   definitions are left out as well (`context.skip_excluded`, on by
-   default): nothing found in them could be reproduced or patched
-   against this build. Cached by body hash, so a new version
-   re-annotates only what changed.
-5. **Object lifespans.** A first-class record per struct type with every
-   touching function from the facts, plus a strong-tier narrative for the
-   most-touched objects that an annotated function touches (a narrative
-   is read by the hunters of the functions that touch its object, so on
-   a targeted scan the rest would be written and never read): ownership, invariants, off-path mutators,
-   race-prone field sets. This is what lets Layer 3 ask "who else mutates
-   this?" for state and race bugs.
-6. **API roles.** Which functions allocate and which release memory in
-   this project and in the libraries it calls: `curlx_free`, `xmlFree`
-   and `X509_free` are a project's `free`, and no fixed list of names
-   knows them. A name the facts hold no definition for (a library
-   function or a macro) gets its role from the name alone. A function of
-   the tree is a candidate when it is named as a release and its calls
-   reach one, or returns a pointer and its calls reach an allocation;
-   the cheap tier classifies candidates a few per call as *allocator*
-   (returns an owned object, may return NULL), *deallocator* (releases
-   the object a parameter points to) or *clears* (releases what a
-   parameter owns; the parameter stays valid). A claim is kept only
-   where the facts agree: the parameter exists and is a pointer, the
-   return type is a pointer, the calls reach an allocator or
-   deallocator. Refused claims are counted. Cached by body hash;
-   `context.roles = false` turns the pass off. A scan whose context
-   layer ran before roles existed gets them at the start of Layer 3.
-7. **Edges.** Structural edges (call, mutates, allocates, frees, reads)
-   from facts; semantic edges (assumes) from each unit's stated
-   assumptions about its callees. A *field flow* edge runs from each
-   function that writes a struct field to the functions that read it,
-   the producer and the consumers of a length, a cursor or a flag; a
-   field more than six functions write is ambient state and gets none.
-   Only direct accesses through a typed variable (`p->len`) are in the
-   facts, so a write through an alias or a nested member is not seen.
-   Every edge records whether it came from code or model.
-
-Without a model the layer still delivers the facts and says so.
-
-### Layer 3 · Candidate discovery
+**Reads** the inventory and its evidence files. **Writes** a build profile (setup,
+configure and build commands, a subset-build template, the test command, a
+sanitizer variant, the compile database path), a snapshot image, a test baseline.
 
 ```mermaid
 flowchart TD
-    S[schedule<br/>core pool first: subsystem entry and core functions,<br/>touchers of top objects, high-risk subsystems] --> G[generalist<br/>cheap tier, high recall, whole CWE checklist]
-    S --> SIG[static signals<br/>memcpy · release roles · strtol · locks · division ·<br/>functions that take a security decision]
-    G & SIG --> SP[specialists<br/>main tier, one prompt per flagged CWE family,<br/>written as causes of the class]
-    H[fix history<br/>git log in a network-less container<br/>→ patterns, anchors checked against the facts] --> VH[variant hunt<br/>main tier, functions that use what a fix touched]
-    S --> VH
-    G & SP & VH --> D[dedup<br/>function + family + overlapping landmarks,<br/>caller → callee]
-    D --> T[triage<br/>one main-tier call per function, all its points:<br/>refute with a quoted line, or estimate]
-    T --> V[adversarial verifier<br/>strong tier, read-only tools<br/>rounds, until the verdicts stop paying]
-    V --> C[confirmed]
-    V --> P[plausible]
-    V --> R[rejected<br/>must quote the guard]
-    C & P --> PR[priority<br/>score × severity × verdict × subsystem risk × entry proximity]
-    C --> CORP[(corpus: few-shot examples)]
+    INV[inventory] --> KEY["project key<br/>name + build-file hash + generated configs + environment"]
+    KEY --> C{"validated profile cached<br/>and its image present?"}
+    C -- yes --> REUSE["reuse: nothing runs"]
+    C -- no --> SB["build container<br/>copy of the tree, network on"]
+    SB --> AG["build agent<br/>reads evidence, runs trial commands"]
+    AG -- validate_build --> EV{"objects, executables, debug info,<br/>compile database, tests ran?"}
+    EV -- no --> AG
+    EV -- yes --> SUB["submit_build<br/>the identical proposal only"]
+    SUB --> SNAP["clang and git installed by code<br/>docker commit → snapshot image"]
 ```
 
-- The **generalist** screens each function at high recall and emits
-  *suspicious points*: control-flow landmarks (never line numbers), the
-  CWE family, the triage signal expected (ASan, UBSan, TSan, assertion,
-  hang), a score, and the trigger scaffold and conditions as hypotheses.
-- Every hunter is told three things about the function beyond its code:
-  the **memory roles** of the functions it calls (Layer 2's API roles,
-  so a call to the project's own release function reads as a release),
-  for the fields it reads, **which other functions write them**
-  (the field flows; sizing fields first, at most eight), and **what its
-  callers assume it guarantees**: each caller was annotated alone and
-  wrote down what it relies on, and whether the function really does
-  that can only be judged from the function's side.
-- **Specialists** run only for families flagged by static signals or the
-  generalist, so the nine family prompts are not paid for every function.
-  Each prompt states how defects of its family come about and where
-  they hide, as causes, and says that the list is not a checklist; none
-  describes a particular past bug. Points confirmed earlier in the same
-  project are shown as calibration of detail and score, labelled as
-  such, and never cross from one project to another, even in a data
-  directory several projects share.
-  The temporal family is flagged by a call to any function with a
-  release role, not only by libc's names.
-  The input family is also flagged wherever Layer 2 marked a parameter
-  untrusted, since a parser validates bytes without calling the functions
-  the static cues look for. The concurrency family runs only in trees that
-  use threads or locks, or for functions whose annotation mentions
-  re-entrancy; elsewhere its points keep half their score.
-- The **logic** family covers security decisions that do not hold while
-  no memory is corrupted: a check one path skips, a reuse or cache key
-  that leaves out what the decision depends on, an attribute parsed two
-  ways, a stated rule not enforced. Its gate is not a memory cue but
-  what the function is: its name or what Layer 2 says it is for, read
-  against the vocabulary of the CWE entries the family covers (verify,
-  authenticate, authorize, certificate, credential, signature, trust,
-  policy, permission, privilege, session, pin). No word is in that list
-  because a project names its functions with it; a project's own
-  vocabulary reaches the specialist through Layer 2's statement of
-  purpose or through the generalist. The
-  generalist ticking the family does not select the specialist, since
-  it ticks it for any functional oddity; a logic point the generalist
-  itself scored 0.3 or higher does. A logic
-  point always expects an assertion, and its description names the rule.
-  `discovery.logic = false` removes the class from every prompt.
-- **Fix history** turns the project's own past fixes into things to look
-  for. Git runs in a container started from the build snapshot with no
-  network, never on the host. Commits are listed by the kind of defect
-  their message names (security, memory, concurrency, found by a
-  sanitizer or fuzzer, leak, and the unlabelled fix), within the last
-  5,000 commits, and read in turn from each kind, newest first, up to
-  `discovery.history_max_fixes`, so the kind a project fixes most often
-  cannot take every slot. A commit that changes more than 120 lines or
-  touches nothing in scope is skipped. An image built before git went
-  into build images gets it installed once, by code (below). The main tier reads each
-  commit and either says it is no defect fix or generalises it: what was
-  wrong, what the fix did, and the identifiers (functions, macros,
-  fields) whose other uses could repeat the mistake. Code keeps only
-  identifiers the facts know and drops a pattern left with nothing to
-  hang on. For each pattern the functions the commit fixed are hunted
-  first (was the fix complete?), then the functions that call or touch
-  an anchor, nearest the fix first, up to `discovery.history_max_sites`;
-  an anchor more than forty hunted functions use is a generic helper and
-  selects nothing. Each selected function gets one **variant hunt**
-  with the patterns and their diffs; what it reports is a suspicious
-  point like any other, marked `history:<commit>`. A commit is read
-  once (cached by hash). Without a build image, in a shallow clone or
-  with `discovery.history = false` the pass says so and is skipped.
-- The **verifier** has file reads, grep over the whole tree (a targeted
-  scan's inventory leaves out the documentation), callers, callees, path
-  to entry, function source, Layer 2 units, object lifespans and the
-  writers and readers of a struct field; the callee list carries each
-  callee's memory role. It must
-  trace a path from an entry point and check every guard. It may correct
-  a description. It may reject only by quoting the code that prevents the
-  defect; an unquoted rejection is refused by the tool. A rejection
-  whose text names a struct field the suspicious function never touches
-  ("that flag is always derived from the options, which are compared")
-  is an argument about other code: the tool finds the functions that
-  write the field in the facts and refuses the rejection until each
-  one's write is quoted from that function's own source. Fields with
-  many writers are ambient state and are not asked about. Plausible points
-  are kept with lower priority. A run that ends without a verdict is
-  repeated once.
-- The verifier separates **who decides the trigger**. Input data alone
-  makes a point attacker-reachable. A trigger the calling application
-  decides (its call order, the lifetime of what it owns, what its
-  callbacks do, a build option) sends the verifier to the project's
-  documentation: it quotes what the documentation says about the call
-  sequence, each passage with its file, and `submit_verdict` refuses a
-  passage that is not in that file. A submission for an
-  application-decided trigger with no passage is answered once with a
-  reminder to search. A point whose trigger breaks a quoted rule
-  (`api_misuse_only` with a passage) is **documented behaviour**: it is
-  not reproduced, not patched and not reported, and `INDEX.md` lists it
-  with the rule.
-- **Triage** comes before any verifier run. A verification costs about
-  as much as hunting a whole function, so on a large tree a few hundred
-  of them are all that thousands of points get; and the score that
-  ranks the points was given by each generator alone, on its own scale.
-  One main-tier call per function shows the function as the hunters
-  saw it, the source of up to four of its callers and every point
-  raised against it. For each point the model either quotes the line
-  that rules it out or lets it stand with an estimate of how likely a
-  verifier is to find it real. Code accepts a refutation only when the
-  quoted line is in the source that was shown; one that quotes anything
-  else changes nothing. Triage issues no verdict: a standing point is
-  ranked by its estimate from then on (`rank_score`), a refuted one
-  goes to the back of the queue, and the generator's score stays on the
-  record. A point meets the verification threshold by the higher of
-  the two scores, so triage can bring a point its generator undersold
-  into reach and takes none out. Results are stored on the points, so
-  a resumed run does not repeat them. `discovery.triage = false`
-  switches the pass off.
-- **Which points the verifier sees** is decided in rounds. Each round
-  takes the best points still unverified: ranked by the structural
-  priority (rank score, subsystem risk, proximity to an entry point)
-  multiplied by a weight for what the point's stratum has been worth
-  so far, a few per function first so one noisy function cannot fill a
-  round, then the rest. A stratum is a CWE family and a lens (a grounded lens, the
-  generalist and a specialist together, or either alone). The share of
-  real defects in a family is a property of the tree being scanned, so
-  it is learned from the verdicts as they come in: a confirmation
-  counts one, a plausible verdict half, a rejection nothing, a run that
-  reached no verdict is left out, and each find is weighed by the
-  severity the verifier gave it and lowered when only API misuse
-  reaches it. A stratum with few verdicts is taken to be worth what
-  the scan as a whole is, plus an allowance that shrinks as its
-  verdicts arrive, so one early rejection does not starve it. The
-  weight is bounded (0.67 to 1.5): it tilts the ranking and cannot
-  take it over. And no CWE family takes more than a third of a round
-  while points of another family wait, so the family that confirms
-  most often cannot keep the rest of the tree from being looked at. A
-  fifth of each round is kept for the best points of each grounded
-  lens (points raised against a quoted rule, and variants of the
-  project's own fixes): they rest on something outside the model, and
-  the scores their lenses give are not on the specialists' scale.
-  Rounds go on until something says stop: the ceiling
-  `discovery.max_points_verified`, the token budget
-  `discovery.verify_token_budget`, the layer's time, an empty queue, or
-  the yield floor: when fewer than `discovery.verify_min_yield` of the
-  last `discovery.verify_yield_window` verdicts found a defect, the
-  queue has run into points that do not pay. The layer's summary says
-  which, and a note lists the finds of every stratum.
-- The **rule ledger** hunts from the other end. Every other hunter
-  starts from a function and asks what could go wrong in it; that does
-  not find code that looks right and does what its project, or the
-  specification the project implements, says it must not. Code chooses
-  the documents: the tree's documentation (build files excluded),
-  ranked by how densely each states requirements (must, never, only,
-  reject …) about the words the hunted functions are named with, a
-  word counting for less the more of the tree's documents use it, and, when
-  `guidelines.fetch_external` allows pages outside the tree, the
-  specifications those documents and the hunted sources link to (an
-  address with a numbered `rfc` in it, or `discovery.rule_urls`),
-  fetched by the same allow-listed fetcher as guideline pages and kept
-  as artifacts. The main tier reads the most relevant passages and
-  lists what each requires, every rule with the verbatim passage that
-  states it and the terms it is about; a rule whose quote is not in
-  its passage is dropped. Code then places each rule by the words it
-  shares with a function (the rule's sentence and passage against the
-  function's name and text, a word counting for less the more rules
-  use it, a word of the name counting double): each function keeps the
-  eighteen rules it shares most with, and the functions with the
-  strongest match are checked first, up to
-  `discovery.rules_max_checks`. A rule about nothing the code mentions
-  is counted and placed nowhere. Each such function gets one **rule
-  check**: its rules, and the two whole passages nearest to it by the
-  same measure, since a rule is one sentence distilled from a passage
-  and a specification often says in other words what the code does
-  (the passage around a rule can be near a function the rule shares no
-  word with). The model compares the passages, literally, with what
-  the code accepts, and reports a point only with the lines that depart
-  from them: against a listed rule, or against a sentence it copies
-  from a passage, which code finds there and adds to the ledger. The
-  point is marked `rule:<id>`, carries the passage in its description,
-  is a logic point, and goes to the verifier like any other. Nothing in the pass
-  knows a project or a protocol; `discovery.rules = false` turns it off.
-- A **logic point is confirmed against a rule**, since no sanitizer will
-  speak for it. The verifier quotes where the project states what should
-  happen (the option's documentation, a header or source comment, a
-  test, or the code that enforces the same rule on a sibling path), each
-  passage with its file, and `submit_verdict` checks the passage against
-  the file as it does for contract quotes. Without one the point cannot
-  be `confirmed`, by the tool and again by code when the verdict is
-  recorded: a rule found only in an outside specification is named and
-  the point stays `plausible`, unless the passage is in the scan's rule
-  ledger, where code checked it against the fetched document; a
-  hardening the project never promised is rejected. The rule travels with the candidate into reproduction and
-  into the advisory, which prints it under the description as the
-  project wrote it. One kind of logic point needs no rule: a
-  credential sent to a host the application never named is a state
-  that reproduction decides by code. The verifier marks such a point
-  `observable` with the state's name (checked against the states the
-  family's defects show as); it is still recorded `plausible`, and
-  reproduction takes it right after the confirmed points whether or
-  not plausible points are enabled. The mark is offered for every
-  state Layer 4 can observe.
-- Layer 3 is **static**: it never runs the target. Its trigger
-  conditions are hypotheses that Layer 4 tests in the sandbox. The one
-  command it issues is `git`, read-only, for the fix history.
-- **Dedup and resume.** A point that carries a verdict is never merged
-  away or rewritten: two verified points stay two, and a verified point
-  absorbs an unverified duplicate, so the layer can run again over its
-  own stored points without losing a verdict. A function whose points
-  all merged into another's is marked as hunted. A scan whose audit
-  record shows a discovery run that succeeded with nothing skipped has
-  hunted its whole plan; functions it left without points or marks are
-  marked rather than hunted again.
-- A **specificity bench** (`scripts/bench.sh`, `bench/cases.json`) runs
-  known CVEs on the vulnerable and the fixed commit and reports detection,
-  false positives on fixed code, rank and tokens. A case may name
-  alternative functions and families and a pattern the point must
-  match; `--baseline` runs with the logic specialist, fix history, API
-  roles and field flows off, to measure what they add. No case carries
-  an operator hint.
-- A **reproduction bench** (`scripts/reprobench.sh`) takes the same case
-  files through build, context, discovery and reproduction
-  (`--until reproduction`) and reads the store: whether a point in the
-  case's function was verified, whether a reproducer matched for it,
-  and by which signal (a sanitizer, a driver assertion, a state seen
-  under the debugger or by the loopback peer). The fixed tree is the
-  control. It is the only measurement of Layer 4's oracles on defects
-  nobody picked; every tree is built twice, so it is slow.
-- A **self-made bench** (`scripts/selfbench.sh REPO`) writes cases
-  nobody picked: recent small fixing commits of any checkout, chosen by
-  the fix-history pass's own rules (the script reads them from the
-  code), one of each kind of defect in turn. The commit before a fix
-  is a tree with a known defect in a known function. Such a case
-  expects no family; beside plain detection the bench reports how many
-  detections name an identifier the fix changed. The cases are
-  unreviewed, so the figures mean something across many cases and
-  nothing for one. `bench.sh --functions` narrows each scan to the
-  function a case names (`context.only_functions`): it asks whether the
-  defect is found given the function, not whether the function is found
-  in its file, and costs about a fifth, which is what lets a bench have
-  dozens of cases. Whether a scan found *the* defect of a generated
-  case is decided by a grader (`cargo run -p ngnomes-discovery
-  --example grade`): a model is shown the fix's diff and the points
-  that survived in the fixed function and names the ones that describe
-  the flaw the diff removes. "Some point survived in that function" is
-  true of nearly every function, fixed or not, and measures nothing.
-  The grader is an instrument of the bench; nothing it says reaches a
-  scan.
+1. **Key and cache.** The project key covers the build files, the generated configs
+   and the environment fingerprint, so a changed base image never reuses a stale
+   profile. When only build files changed, the old profile warm-starts the agent.
+2. **The agent learns the build from evidence.** It reads build files, CI
+   workflows, Dockerfiles and INSTALL/README docs, runs trial commands, installs
+   dependencies in the sandbox, and submits a structured profile. Build-system
+   heuristics (CMake, Meson, Autotools, Make, Ninja, Bazel, SCons, Kbuild) are
+   unverified hints in the prompt and the model-free fallback.
+3. **Large scans validate a subset build.** Above `build.subset_threshold_files`
+   the agent proves a `build_subset` template on a small target, inside the
+   operator's paths when the scan is targeted. A small project is built in full even
+   when the scan is targeted, so its tests exist for Layer 5.
+4. **The test command is run before it is accepted**, once, on the unpatched tree.
+   That run is the baseline. A red suite is recorded, not fatal: Layer 5 compares
+   against the baseline. A profile that skipped the run (a subset build, the
+   model-free fallback) runs the command once after submission.
+5. **Tools go into the image.** Before the snapshot, code installs `clang` when the
+   clang facts pass is enabled and `git` when the tree is a checkout, so later
+   layers can run both with the network off. An older image gets git by one fixed
+   install command in a container from the snapshot, unless the configuration turns
+   the network or snapshots off; no agent runs there and nothing of the project is
+   executed.
 
-### Layer 4 · Minimal reproduction
+**Decided by code**
 
-One agent per root cause, in a disposable container, judged by code.
+- `submit_build` accepts only a proposal identical to one `validate_build` just
+  validated.
+- Validation is evidence, not an exit code: object files newer than a marker,
+  executables, debug info in a sampled object, and the compile database's coverage
+  of in-scope sources. A fresh environment that compiled nothing does not validate,
+  unless an earlier attempt of the same run already compiled the tree.
+- A test runner that reports an empty suite fails the validation, whatever it exits
+  with, and records no baseline. A suite that runs and fails validates.
+
+**Settings that matter:** `build.subset_threshold_files`, `build.max_attempts`,
+`build.reuse_cached`, `sandbox.image`. The full list is in the
+[user guide](user-guide.md#configuration).
+
+### Layer 2 · Context
+
+**Purpose.** Build the context every later layer reasons over. Facts come from
+static analysis; the model annotates on top and is checked against them.
+
+**Reads** the sources, the compile database and the snapshot image. **Writes** what
+the table lists.
+
+| Pass | Tier | Produces | Cached by |
+|---|---|---|---|
+| Facts | no model | functions, types, call edges, entry points, reachability and depth, and per struct type every field read, write, allocation, free, lock and hand-off to a call | |
+| File briefings | cheap, one call per file | what the file does, where untrusted input enters, fixed-size buffers, nullable parameters, conventions | file hash |
+| Subsystems | strong, once | name, entry and core functions, paths, risk level; they drive Layer 3's schedule and the UI's subsystem picker | |
+| Function units | main, one function per call | purpose, inputs and their trust, assumptions about callees. The call shows the function, its briefing, its types and its callees inlined to a budget | body hash |
+| Object lifespans | strong | per struct type, every function that touches it; for the most-touched, a narrative of ownership, invariants, off-path mutators and race-prone fields | |
+| API roles | cheap proposes, facts decide | which functions allocate (*allocator*), release (*deallocator*) or release what a parameter owns (*clears*) | body hash |
+| Edges | from facts and units | call, mutates, allocates, frees, reads; `assumes` from the units; *field flow* from each writer of a struct field to its readers | |
+
+**How the facts are made**
+
+| Source or rule | What it does |
+|---|---|
+| tree-sitter | Parses every in-scope file. Entry points are the public-header API, `main`, fuzz harnesses (read for entry information only), test programs and operator `entry:` hints. A header template (`x.h.in`) is a header, and a prototype written behind an export macro (`MACRO(type) name(args)`) is a prototype |
+| Fallback scanner | Recovers what the grammar gives up on: K&R definitions, decorated prototypes, files derailed by a macro. It finds a name and a span. The function is then parsed again on its own, from the first line of its declaration (a return type often stands on the line above the name), and if that fails, without the conditional-compilation lines inside it (both branches, then the first), so that it has typed parameters and field touches like any other. A function whose alternatives each open a block (`#if A` / `if (x) {` / `#else` / `if (y) {` / `#endif`) has braces that balance only branch by branch: it is found by scanning the file once more with the first branch of every conditional alone |
+| The project's own words | Read from the project, not guessed. A word is `static` when the tree has a `#define` that says so. A macro that wraps a parameter list for pre-ANSI compilers is known by its shape. Struct members declared inside conditional-compilation blocks are read from every branch |
+| clang | When the build image has it, parses each compiled file under the compile database's own flags. Definitions and calls hidden behind macros and conditional compilation are merged in. A function stamped out under a name macro (`PREFIX(scanLt)`) is one record |
+| Excluded definitions | A definition clang did not find in a unit it parsed cleanly is marked *excluded*: the text is there and the build's configuration removes it. Only a complete clang pass makes that call |
+| A definition per build configuration | A file may define a function once per branch of a conditional: the implementation, and a stub for the build without it. Each is a function of the tree, also where the grammar reads only one of them, and a call to the name reaches each, so the implementation and what only it calls stay reachable. A name stands for the definition that is built and, among those, the longest; the tool that shows a function's source shows every definition its file has |
+| Member chains | A member access more than one step deep (`a->b.c`) is a touch on the struct the last member belongs to. The chain is resolved once every file's types are known, and dropped where it runs through a type the tree does not define |
+| Members handed on | A member passed to a call (`f(p->buf)`, `free(a->b.c)`) is recorded as handed to, or freed by, that callee. It is the member that is released, not the object: such a line is no release site of the struct, and its function is not one of those that manage it |
+| One name per struct | Code declares objects of one struct under several names (`struct _doc`, `doc_t`, a pointer typedef `docPtr`). Every touch is filed under the name the struct's own record carries, and the record lists the others, so the writers of a field under one name meet its readers under another, and a later layer can resolve a type as a declaration writes it. A struct that has only a typedef's name (`typedef struct { … } name_t;`) has its record under that name |
+| Any source | A file in another encoding is read with each stray byte replaced, and a tree nested thousands of levels deep (a generated table, an expression of thousands of terms) is walked without recursion: neither stops the pass |
+| Indirect edges | A function whose address is taken, directly or through a file-scope table of pointers, gets indirect call edges, so dispatch through function pointers keeps it reachable |
+| Stable ids | A function id is derived from the file, the name and the starting line, so the pass yields the same ids each time it runs on a tree |
+
+**What is annotated.** By default only entry-reachable functions and subsystem
+cores get a unit (`context.annotate = "all"` widens it), and a narrative is written
+only for objects an annotated function touches. Files under `context.skip_prefixes`
+and excluded definitions are neither briefed, annotated nor hunted; the graph still
+covers them, so reachability through them is kept. `context.only_functions` narrows
+annotation, and so hunting, to named functions.
+
+**API roles.** A project's own `free` is in no fixed list of names. A name with no
+definition in the facts (a library function or a macro) gets its role from the name
+alone. A function of the tree is a candidate when it is named as a release and its
+calls reach one, or returns a pointer and its calls reach an allocation. A scan
+whose context predates roles gets them at the start of Layer 3.
+
+**Decided by code**
+
+- The facts. Without a model the layer still delivers them and says so.
+- A briefing claim the facts contradict is stored as a discrepancy.
+- A role claim is kept only where the facts agree: the parameter exists and is a
+  pointer, the return type is a pointer, the calls reach an allocator or a
+  deallocator.
+- A field more than six functions write is ambient state and gets no field flow.
+  Field flows cover accesses through a typed variable (`p->len`, `a->b.c`); a write
+  through an alias is not seen.
+
+**Settings that matter:** `context.annotate`, `context.skip_prefixes`,
+`context.only_functions`, `context.clang`, `context.roles`.
+
+### Layer 3 · Discovery
+
+**Purpose.** Raise suspicious points and establish, with quoted code, which are
+real, taking first the ones with the most at stake. The layer is static: it never
+runs the target, and its trigger conditions are hypotheses that Layer 4 tests.
+
+**Reads** facts, units, object lifespans and roles; the tree's documents; the git
+history, read-only, in a network-less container. **Writes** `candidates.jsonl`
+(every point with its verdict and priority), the fix patterns and the rule ledger.
 
 ```mermaid
 flowchart TD
-    IN[candidates<br/>confirmed first, then plausible<br/>documented behaviour left out] --> CL[root-cause clustering<br/>cheap tier proposes · static graph confirms]
-    CL --> SAN{sanitizer + coverage image<br/>for this project?}
-    SAN -- no --> SB["build ASan+UBSan (or TSan) with --coverage<br/>from the snapshot · evidence: sanitizer symbols + .gcno"]
-    SB --> SIMG[(sanitized image)]
-    SAN -- yes --> SIMG
-    SIMG --> CONT[fresh container per cluster<br/>network off · 1 CPU · 1 GB · 60 s per run]
-    CONT --> AGENT[reproducer agent<br/>iterations with a growing step cap]
-    AGENT -- write_reproducer --> SCREEN[source screen<br/>no system/exec/fork/sockets/dlopen,<br/>no recompiling the target]
-    AGENT -- run_reproducer --> RUN[compile + execute]
-    RUN --> PARSE[outcome parser<br/>sanitizer · assertion · signal · timeout]
-    RUN --> COV[gcov → file / function / landmark-line reachability]
-    PARSE & COV --> JUDGE{predicted class and family,<br/>frame in the predicted place?}
-    JUDGE -- no --> AGENT
-    RUN -. "with peer" .-> PEER["harness's loopback peer<br/>canned replies · records what it receives"]
-    AGENT -- observe_reproducer --> OBS["no signal: the predicted state<br/>gdb watchpoint or breakpoints · the peer's record"]
-    PEER -.-> OBS
-    OBS --> FACTS{a violation by the facts<br/>and the class's own definition?}
+    S[schedule] --> PREP["what hunters are told<br/>API roles · fix patterns · rule ledger"]
+    PREP --> GEN["per-function passes<br/>generalist · specialists · rule checks · variant hunts"]
+    GEN --> DD[dedup]
+    DD --> TR["triage<br/>refute with a quoted line, or estimate;<br/>say who decides the trigger"]
+    TR --> INV["investigations<br/>strong tier, one question across functions,<br/>where the passes point and where the facts' shape does"]
+    INV -- "findings: triaged,<br/>seated first" --> VER["verification in rounds<br/>likelihood × stake, until it stops paying"]
+    VER -- confirmed --> VAR["variants of confirmed points<br/>investigations asked again"]
+    VAR -- "new points: triage,<br/>the seats kept for them" --> VER
+    VER -- "rejected, much at stake" --> SL["second look<br/>asked to break the argument"]
+    SL -- overturned --> PL[plausible]
+    VER --> PRI["priority<br/>candidates.jsonl"]
+    PL --> PRI
+```
+
+Each step has a section below, except three:
+
+- **Schedule.** The core pool goes first (subsystem entry and core functions,
+  touchers of the top shared objects, high-risk subsystems, entry points), then the
+  rest by call depth, up to `discovery.max_functions`.
+- **Dedup.** Two points are one defect when they sit in the same function, or in a
+  function and its direct caller, and their titles and landmarks overlap. A kept
+  point is compared by the words of its own text, never by those of the points it
+  has absorbed: likeness does not chain. That is a
+  rule for guesses. A finding of an investigation carries the lines it rests on, and
+  likeness of words says little about it: one question that reports two fields a
+  comparison leaves out has reported two defects whose titles differ in a word. Two
+  findings are one only when they say the same thing in the same words, and a
+  finding that restates a hunter's guess takes the guess's place whole.
+- **Priority.** Points are ordered by likelihood × stake × verdict × subsystem risk
+  × entry proximity: the order of `candidates.jsonl` and of Layer 4's intake.
+  Confirmed points join the project's corpus as calibration examples for later
+  scans of the same project, never of another.
+
+#### Trigger, impact and stake
+
+Every point carries **who decides its trigger**. The pass that raises a point says
+who, triage says it again with the callers in view, and the verifier's finding
+replaces both.
+
+| Trigger | Who decides that the defect is reached | Factor after a verdict | Forecast before |
+|---|---|---|---|
+| `input` | Data from outside alone: the bytes of a file, what a peer sends, an argument an ordinary application passes through from its user, while the application uses the interface as documented | 1.0 | 0.85 |
+| `unknown` | Nobody has said | 0.7 | 0.7 |
+| `caller` | The calling application: a call order, an argument no data forces, an option, a callback, a lifetime it gets wrong | 0.4 | 0.55 |
+| `fault` | The environment: an allocation or a system call has to fail | 0.3 | 0.5 |
+
+The **impact** of a point is that of its class: the worst technical impact its CWE
+entry lists.
+
+| Impact | A defect of the class, at worst | Factor |
+|---|---|---|
+| memory | writes, frees or interprets memory out of turn | 1.0 |
+| boundary | breaks a boundary the program draws: a check, a scope, an identity, or which command, path or peer the input may choose | 1.0 |
+| read | reads memory out of turn | 0.8 |
+| stop | stops or stalls the process | 0.55 |
+| hygiene | loses a resource or an error | 0.25 |
+
+The **stake** is the trigger factor times the impact factor, halved for a misuse of
+the interface and halved for a defect the project's policy excludes. A point is
+ranked by how likely it is to be real times its stake. Before a verdict the stake is
+a forecast and is applied as one: the trigger factor is drawn halfway to that of
+`unknown`, the impact factor to its square root. After a verdict it is applied
+whole. It is a statement about the class, never about what a defect could be used
+for, and no report repeats it.
+
+#### Fix history
+
+A project repeats its mistakes, so its own past fixes are things to look for.
+
+| Step | What happens |
+|---|---|
+| Read | Git runs in a network-less container from the build snapshot, never on the host. Commits are read in turn from each kind of defect a message names (security, memory, concurrency, found by a sanitizer or fuzzer, leak, the unlabelled fix), newest first, within the last 5,000, up to `discovery.history_max_fixes`. Listings, diffs and files are read whole. A commit that changes more than 120 lines or touches nothing in scope is skipped. The functions a commit changed are those whose lines hold a changed line, once both sides of each file are parsed: a hunk header names the definition above the hunk, which is the previous function whenever a change begins at a function's first lines. A commit is read once and cached by hash; one whose files could not be read is not cached |
+| Generalise | The main tier either says the commit is no defect fix or states the pattern: what was wrong, what the fix did, and the identifiers (functions, macros, fields) whose other uses could repeat the mistake |
+| Test the pattern on its own commit | With `discovery.history_test`, the statement of the flaw is put to the functions the commit changed, as they were before it and as they are after. It must be true of the code before the fix and false of the code after. The functions of the scanned files are shown, not those of a test the fix came with, and a long function is shown around what the commit changed. A statement that fails is restated once with that result; one that fails again is dropped. A commit whose functions cannot be read on both sides is not tested and its pattern is kept; so is one whose test got no usable answer, and the next scan tries it again |
+| Choose sites | The functions the commit fixed come first (was the fix complete?), then the functions that call or touch an anchor, nearest the fix first, up to `discovery.history_max_sites`. An anchor more than forty hunted functions use is a generic helper and selects nothing |
+
+Without a build image, in a shallow clone, or with `discovery.history = false`, the
+pass says so and is skipped.
+
+#### Rule ledger
+
+Every other lens starts from a function and asks what could go wrong in it. The
+ledger starts from what the project, or the specification it implements, says the
+code must do.
+
+| Step | What happens |
+|---|---|
+| Code chooses the documents | The tree's documentation, ranked by how densely each document states requirements (must, never, only, reject …) about the words the hunted functions are named with. With `guidelines.fetch_external`, also the specifications those documents and the hunted sources link to (an address with a numbered `rfc` in it, or `discovery.rule_urls`), fetched by the allow-listed fetcher |
+| The main tier extracts rules | From the most relevant passages, each rule with the verbatim passage that states it |
+| Code places each rule | By the words it and its passage share with a function's name and text, rare words counting for more. A rule about nothing the code mentions is placed nowhere |
+| Rule checks | The functions with the strongest match get one check each, up to `discovery.rules_max_checks`: their rules and two whole passages. The passages a function's own rules were read from come first, the one that gave it most rules ahead; a passage that only shares words with the function fills what is left. The model compares the passages literally with what the code accepts and reports a point only with the lines that depart from them |
+
+A rule-check point is a logic point marked `rule:<id>` and carries the passage.
+`discovery.rules = false` turns the ledger off.
+
+#### Investigations
+
+A security decision is right or wrong against everything it should depend on, most
+of which is set somewhere else. Data from outside does its damage several calls
+after it entered. An object is released in one function and still referred to from
+another, or kept by code it was handed to. Up to `discovery.hunts` strong-tier
+agents each take one such question,
+with the verifier's read-only tools and a `rules` tool that searches the ledger, for
+up to `discovery.hunt_max_steps` steps.
+
+Investigations are few, and each reads far more than a hunter does, so where they
+look decides what a scan can find. They run after the per-function passes and
+triage, and code aims them from two lists that take turns, two targets of the first
+for each one of the second:
+
+| List | What is on it |
+|---|---|
+| Where the hunters point | The hunted functions, by what is expected to be found in them: the sum, over the points the per-function passes left there, of each point's estimate times its stake as forecast. Several passes that each saw something in one function say more than the best single guess. A refuted or rejected point counts for nothing, and neither does an investigation's own finding. Each function is asked the question that fits the kind of defect most of that sum lies in: `decision` for decisions that may not hold, `holding` for lifetimes where the function has the shape, `surface` for the rest where it takes outside data |
+| What the facts' shape suggests | The targets of the table below, the five kinds in turn and the best of each first, whatever the hunters said. These are the questions a hunter that reads one function cannot raise |
+
+A question is put to a function once: a target on both lists keeps its earlier
+place. The task of an investigation that starts in a function lists what the
+hunters raised there, as guesses to settle with the code they could not see and to
+look past, and apart from them what a verifier has already upheld there, which is
+not to be reported again. The targets are taken best first, and the investigations end when
+`discovery.hunt_dry_limit` of them in a row report nothing: `discovery.hunts` is a
+ceiling, not a quota.
+
+| Kind | Target by shape, chosen by code | The question |
+|---|---|---|
+
+| `decision` | A function that takes or feeds a security decision (the gate of the logic specialist), or one the ledger holds to a rule. Its rules and passages go with the question | Does the decision hold on every path, and for everything that should bear on it? Something it does not consult, a path that passes it by, a value read in two forms, an error that fails open, an earlier conclusion relied on after a setting changed |
+| `completeness` | A function that takes two objects of one struct type and reads some of its fields (a comparison), or writes the fields it reads (a copy). Code lists the fields it deals with and the ones it never touches | May two objects that differ only in a field left out be treated as the same? Does the decision depend on something that is not a field of the type at all? |
+| `surface` | A function where data from outside enters: an entry point, a caller of the C library's input functions, or the first function on its path whose unit marks an input untrusted. Ranked by how much code below takes the data on | Follow the bytes to every place they size, bound, index or select something, and test each check against the extremes |
+| `lifecycle` | A shared object with a release site and several functions that touch it, where the scanned code allocates, releases or writes it. Ranked by the share of the object's users that create or release it: a context every function is passed cannot be followed | Can a pointer outlive the object, or can it be released twice or used half-built? |
+| `holding` | A function that hands a struct member to code whose name says it may keep it (new, create, init, set, add, register, store …), does not release the member itself, while another function does. Ranked by how many such members there are and how few places release each | Can what is handed on outlive the release? Who keeps the bare pointer, and can the keeper live longer than the owner, or the member be replaced while something still refers to the old value? |
+
+With fewer targets than investigations, the best ones are asked a second time. The
+second run comes after the first and is told what the first examined and reported,
+and asked for a different invariant: two runs on one prompt at once settle on the
+same one.
+
+A finding is a point marked `hunt:<kind>`, with its lines and its rule in the
+description. It is deduplicated, triaged, and verified by an agent that did not
+raise it, whatever anyone scored it.
+
+An investigation may also meet a case in which a check is skipped or a step runs
+twice and judge it harmless. That judgement closes nothing. The case goes in
+`set_aside[]` with the line it rests on, and becomes a point marked `aside:<kind>`
+for the verifier, unless a passage of the tree, found there by code, says the
+behaviour is intended.
+
+A finished investigation is not run again by a resumed scan, whether it submitted
+findings or ended without, and a point one raised does not stand in for hunting its
+function. `discovery.hunts` is an allowance for the scan, not for the run: a resumed
+scan plans from the points it has by then and starts only as many investigations as
+the earlier runs left.
+
+#### Per-function passes
+
+| Pass | Tier | Runs on | Marks its points |
+|---|---|---|---|
+| Generalist | cheap | every scheduled function, the whole CWE checklist, at high recall | `generalist` |
+| Specialist | main | a function and a family that static signals or the generalist flagged | `specialist:<family>` |
+| Rule check | main | functions the ledger governs | `rule:<id>` |
+| Variant hunt | main | functions a fix pattern selects, with the patterns and their diffs | `history:<commit>` |
+
+A point names control-flow landmarks (never line numbers), the CWE family, the
+signal expected (ASan, UBSan, TSan, assertion, hang), a score, who decides the
+trigger, and the trigger scaffold and conditions as hypotheses.
+
+Every hunter is told, beyond the function's code, what the facts show around it:
+
+| Shown | Why |
+|---|---|
+| The memory roles of the functions it calls | A wrapper around `free` is a release, whatever the project calls it |
+| For the fields it reads, which other functions write them | The writer decides whether the value can be trusted |
+| For the fields it writes, which other functions read them | Each reader counts on the value on every path that leaves the function |
+| State its callers test before calling it, which it sets only through a function it calls | A path that does not reach the write leaves the flag as it was, and the callers run the step again |
+| The members it hands on that another function releases | Whatever keeps the pointer must not outlive the release |
+| What its callers assume it guarantees | Each caller was annotated alone; only this side can say whether the assumption holds |
+
+Where the specialists run:
+
+| Family | Runs when |
+|---|---|
+| Every family but logic | Only where data from outside is in play: Layer 2 marked an input of the function untrusted, or the generalist has just raised a point there that input alone triggers (`discovery.specialists_everywhere = true` lifts the condition) |
+| Temporal | Flagged also by a call to any function with a release role, not only libc's names |
+| Input | Flagged also wherever Layer 2 marked a parameter untrusted |
+| Concurrency | Only in trees that use threads or locks, or for functions whose unit mentions re-entrancy. Elsewhere its points keep half their score |
+| Logic | The function takes or feeds a security decision: its name, or what Layer 2 says it is for, read against the vocabulary of the CWE entries the family covers (verify, authenticate, authorize, certificate, credential, signature, trust, policy, permission, privilege, session, pin); or the generalist scored a logic point there 0.3 or higher. `discovery.logic = false` removes the class from every prompt |
+
+Each specialist prompt states how defects of its family come about, as causes; none
+describes a particular past bug. `discovery.ensemble = 2` runs the generalist twice
+and keeps the union.
+
+#### Triage
+
+One main-tier call per function shows the function as the hunters saw it, the
+source of up to four of its callers, and every point raised against it. For each
+point the model either quotes the line that rules it out, or lets it stand with an
+estimate of how likely it is that what the point describes really happens. The
+estimate is of whether the defect is there, not of how much it matters: that is
+ranked separately, by the stake. A line that prevents the defect in only some of
+the cases a point covers refutes nothing. The model also says who decides the
+trigger.
+
+Triage issues no verdict. A standing point is ranked by its estimate from then on,
+a refuted one goes to the back of the queue, and the generator's score stays on the
+record. A point meets the verification threshold by the higher of the two scores, so
+triage can bring a point its generator undersold into reach and takes none out.
+
+#### Verification
+
+The verifier is a strong-tier agent with read-only tools: file reads, grep over the
+whole tree (so the documentation is found), callers, callees with their memory
+roles, path to entry, function source, units, object lifespans, and the writers and
+readers of a struct field. It must trace a path from an entry point and check every
+guard. It may correct a description. A run that ends without a verdict is repeated
+once.
+
+| Verdict | What it takes | What follows |
+|---|---|---|
+| `confirmed` | The reachability path and the quoted missing or wrong guard. A logic point also needs its rule | Reproduced first |
+| `plausible` | Not refuted, but something could not be established statically | Kept with lower priority; reproduced after the confirmed points |
+| `rejected` | Quotes of the code that prevents what the point describes, and `remaining_cases[]`: every case those quotes do not cover (empty when there is none) | Ends the point, unless a second look overturns it |
+
+`rejected` is a statement about the code, never about consequences. A defect that
+does happen in some case, and that the verifier judges harmless, unlikely or a
+design choice, is confirmed or plausible; the judgement goes into the severity, the
+trigger and the policy quotes, which rank the point and class its report. Only the
+project's own documentation, quoted, makes a remaining case intended behaviour.
+
+A verdict also settles:
+
+| Question | How |
+|---|---|
+| Who decides the trigger | Input data alone makes a point attacker-reachable. A trigger the calling application decides sends the verifier to the project's documentation: it quotes what the documentation says about the call sequence, each passage with its file, and is reminded once when it submits none. The verdict also records `fault_only` and the `configuration` a trigger needs when it is not the default |
+| Documented behaviour or misuse | A point whose trigger breaks a quoted rule is documented behaviour: not reproduced, patched or reported, and listed in `INDEX.md` with the rule. A misuse of the interface with no rule found against it is not reproduced either unless `reproduction.include_misuse` asks, and is listed apart |
+| The project's own security policy | Code finds the policy documents by what they are called (a file whose name says security, vulnerability, disclosure or threat) and shows the paragraphs that classify with every point. When one says a defect of the point's kind is not treated as a vulnerability, the verifier quotes it in `policy[]`. The point is still real and still fixed; it ranks behind the others and is reported as a bug, with the passage |
+| A logic point | No sanitizer speaks for it, so it is confirmed only against a rule: where the project states what should happen (the option's documentation, a header or source comment, a test, the code that enforces the same rule on a sibling path), quoted with its file, or a rule of the ledger. A rule found only in an outside specification is named and the point stays `plausible`, and so does a point for which the tree states no rule either way. Where the documentation says the behaviour is the intended one, the verifier quotes it and rejects |
+| An observable state | A point with no rule whose defect shows as a state Layer 4 decides by code (for example a credential sent to a host the application never named) is marked `observable` with the state's name. It is recorded `plausible`, and reproduction takes it right after the confirmed points |
+
+**Which points the verifier sees** is decided in rounds:
+
+| Rule | How |
+|---|---|
+| Order | Each round takes the best points still unverified, by priority times a weight for how often the point's stratum (a CWE family and a lens) has held so far: a confirmation counts one, a plausible verdict half, a rejection nothing. A stratum with few verdicts is taken to hold as often as the scan as a whole. The weight is bounded (0.67 to 1.5). Three points per function go first, so one noisy function cannot fill a round |
+| Seats | Every finding of an investigation is seated first. A fifth of each round is kept for each other grounded lens (`rule:`, `history:`, `variant:`, `aside:`): those points rest on something outside the model that raised them, or, for a case set aside, were argued against by the agent that raised them. Of the seats that are then left, no CWE family takes more than half while points of another family wait |
+| Stop | The ceiling `discovery.max_points_verified`, the token budget `discovery.verify_token_budget`, the layer's time, an empty queue, or one of two floors over the last `discovery.verify_yield_window` verdicts: fewer than `verify_min_yield` of them found a defect, or their worth averaged under `verify_min_worth`. A verdict's worth is its credit as a find times the stake the verifier established |
+
+#### Variants and second askings
+
+A mistake is seldom made once, and a question that found one thing wrong has seldom
+found everything. After verification, up to `discovery.variants` of each:
+
+| Pass | What happens |
+|---|---|
+| Variants | A confirmed point with enough at stake is generalised in one main-tier call: what is wrong, in terms that apply to other code, and the identifiers it hangs on. Code keeps the identifiers the facts know and picks the sites as for a past fix: the function the defect is in, then the users of its anchors. Each site gets one variant hunt, and its points are marked `variant:<id>`. A variant is never itself a seed, nor is a misuse of the interface or a point the policy excludes |
+| Second askings | An investigation with a finding the verifier upheld (confirmed or left plausible), with enough at stake, is asked once more. It is told what is on record in the functions it reported in, upheld or rejected, and asked for what the first answer did not cover |
+
+The new points are folded into the stored ones and triaged. So that they meet a
+verifier, the queue leaves a fifth of the ceiling's seats for them. They are then
+verified in a pass of their own, bound by the ceiling, the token budget and the
+layer's time but not by the floors on yield, which describe the tail of the queue;
+and the seats they leave unused go back to the queue, which continues where it
+stopped. When nothing they raise could be verified (the ceiling is reached, the
+budget is spent, time is low), neither pass runs and nothing is marked as done, so
+a resumed scan with room runs them.
+
+#### Second look
+
+A rejection ends a point, and requiring quotes does not make one right: every quote
+can be real and the inference from them wrong. Up to `discovery.challenges` rejected
+points are chosen by what they would be worth if the rejection were wrong, points of
+a grounded lens first among equals.
+
+Each goes, with the rejection's argument and quotes, to a second strong-tier agent
+that did not write it. It is asked not to verify the point again but to break the
+argument: another path past the guard, another writer of a field said to be always
+valid, a bound that fails at an extreme, a passage that does not say what it was
+quoted for. It may uphold the rejection, saying what it examined, or overturn it. A
+rejection is looked at once, and its argument stays on the record.
+
+#### Decided by code
+
+| What | The rule |
+|---|---|
+| Fix patterns | A pattern keeps only identifiers the facts know and is dropped when none is left. Code picks where it is hunted |
+| Rules | A rule whose quote is not in its passage is dropped. A sentence a rule check copies from a passage must be found there before it joins the ledger |
+| Findings | `submit_findings` finds every evidence quote in the function it names, or refuses the finding. A finding about a decision must quote its rule (a passage of a tree file or of the ledger) or name the outside specification. A sentence quoted from a passage the ledger was read from, a fetched specification included, is found there by code and joins the ledger as a rule, so the verifier can hold the point to it. At most six findings; after two refusals the sound ones are taken and the rest dropped |
+| Triage | A refutation counts only when the quoted line is in the source that was shown |
+| Verdicts | `submit_verdict` refuses a rejection or a confirmation without quotes, and a contract, rule or policy passage that is not in the file it names. A policy quote must come from a policy document |
+| Rejections | A rejection must list its remaining cases. One that names a case the quoted code does not cover is refused unless a passage of the project's documentation, found in its file, makes the case intended |
+| Cases set aside | A case an investigation sets aside stands on a line found in the function it names, and is dropped as a point only when a passage found in the tree permits it |
+| Rejections that lean on other code | A rejection whose text names a struct field the function never touches is refused until the write of every function that writes the field is quoted from that function's own source. Fields with many writers are ambient state and are not asked about |
+| Logic verdicts | A logic point without a rule cannot be `confirmed`: the tool refuses it, and code checks again when the verdict is recorded. An `observable` mark must name a state the point's family shows as |
+| Overturns | `submit_challenge` overturns a rejection only with lines found in the functions it names. An overturned point becomes `plausible`, never `confirmed` |
+| Merging | A point that carries a verdict is never merged away or rewritten: two verified points stay two, and a verified point absorbs an unverified duplicate. The same holds for a finding of an investigation, and neither a finding nor a variant of a confirmed defect is folded into a point a verifier has settled: it may be what that verdict missed. The layer can run again over its own stored points without losing a verdict or a finding: a resumed run folds only the points no earlier run ranked, triaged or verified, and what was folded once is not compared with itself again |
+| Verdict arguments | `submit_verdict` reads its arguments once, and what it checked is what is recorded: a verdict that cannot be read is refused with the reason, never accepted and stored as something else |
+
+**Settings that matter:** `discovery.hunts`, `hunt_dry_limit` and `hunt_max_steps` (investigations);
+`max_points_verified`, `verify_min_yield`, `verify_min_worth` and
+`verify_token_budget` (when verification stops); `variants`; `challenges`; the
+switches `logic`, `rules`, `history`, `history_test` and `triage`; and
+`guidelines.fetch_external` with `discovery.rule_urls` (specifications outside the
+tree).
+
+### Layer 4 · Reproduction
+
+**Purpose.** Show that a candidate is real: one agent per root cause, in a
+disposable container, judged by code. A reproduction is the predicted signal in the
+predicted place, or a predicted state, and it must repeat.
+
+**Reads** candidates, the snapshot image and the facts. **Writes** clusters,
+reproducers (sources, commands, outcome, crash signature, coverage, approach), the
+sanitized image, and candidates promoted from unexpected signals.
+
+```mermaid
+flowchart TD
+    IN["intake<br/>confirmed, then observable, then plausible"] --> CL["clustering by root cause"]
+    CL --> SIMG[("sanitized image<br/>ASan+UBSan or TSan, with coverage")]
+    SIMG --> AGENT["reproducer agent<br/>fresh container per cluster, network off"]
+    AGENT -- write_reproducer --> SCREEN["source screen"]
+    AGENT -- run_reproducer --> RUN["compile + execute"]
+    RUN --> PARSE["outcome parser<br/>sanitizer · assertion · signal · timeout"]
+    RUN --> COV["coverage<br/>file, function, landmark lines reached"]
+    PARSE & COV --> JUDGE{"predicted class and family,<br/>frame in the predicted place?"}
+    JUDGE -- "no: feedback" --> AGENT
+    AGENT -- observe_reproducer --> OBS["predicted state<br/>gdb watch or the peer's record"]
+    OBS --> FACTS{"a violation by the facts<br/>and the class's definition?"}
     FACTS -- no --> AGENT
-    FACTS -- yes, repeats --> SUB
-    JUDGE -- yes, repeats --> SUB[submit_reproducer accepted]
-    PARSE -- other signal --> PROMO[promoted to a new candidate]
-    SUB --> ART[(artifacts: source, logs, report, coverage, transcript)]
+    JUDGE -- "yes, repeats" --> SUB["submit_reproducer accepted"]
+    FACTS -- "yes, repeats" --> SUB
+    PARSE -- "another signal" --> PROMO["promoted to a new candidate"]
+    SUB --> APP["approach read from the reproducer's source"]
 ```
 
-- **Intake.** Confirmed candidates come first, by priority; then
-  plausible ones the verifier marked as decidable by an observed
-  state; then, where enabled, the other plausible ones. Documented
-  behaviour is left out.
-- **Clustering.** Call-site variants of one defect are grouped before any
-  container starts. The cheap tier proposes clusters; code accepts a merge
-  only when the members share a function on their paths or a mutated
-  object. One reproduction per cluster, the representative being the
-  member the others pass through.
-- **The sanitized variant is validated by evidence.** Objects must
-  reference the sanitizer runtime and carry coverage notes. A short repair
-  agent runs when the derived commands fail. The image is recorded on the
-  build profile for reuse. TSan is a separate variant built only when a
-  race cluster is queued.
-- **Two reproducer forms.** A C driver linked against the built library,
-  or an input file plus a script that feeds a built binary. A driver may
-  enumerate an explicit, bounded set of inputs; there is no mutation
-  engine. The agent is told where the sanitized build lives and which
-  libraries it holds (the build exists in the container, where the
-  agent's file tools do not look), and a
-  command that links or runs the plain, uninstrumented build is refused:
-  the sanitizer would not see the project's code, and a patch rebuilt
-  into the sanitized tree would never reach the driver.
-- **Code decides.** The sanitizer, assertion, signal and timeout output is
-  parsed into an outcome and a crash signature (tool, kind, in-tree
-  frames). The signal must be the class and family the candidate
-  predicted, with a frame in its function or on its path. ASan and UBSan
-  share a build and count as one class, so an out-of-bounds index that
-  UBSan reports first still answers an ASan prediction; the family check
-  decides whether the kind is this defect's. A leak report counts only
-  for a resource-family candidate. A data race is placed by its two
-  accesses: the innermost project frames of either access stack must be
-  in the candidate's function, its file or on its path. A frame of that
-  file further up is a caller the racing threads share, and the race
-  below it may belong to any other code; such a report is kept as a side
-  observation. A race on a coverage counter is the
-  instrumentation's own and is ignored. A concurrency candidate is
-  reproduced in the ThreadSanitizer build, so a memory error it
-  predicts behind a race is answered by ThreadSanitizer's report. A run
-  that exceeds its time limit is a hang only for a candidate that
-  predicts one: a stress loop that is slow under a sanitizer has shown
-  nothing, and the agent is told to bound it. A sanitizer image is
-  reused only while it was built with the flags its variant asks for;
-  otherwise it is rebuilt. Frames inside
-  the reproducer's own files never count as the predicted place; a
-  driver-raised assertion counts only for logic-class candidates and only
-  when coverage shows the candidate's function executed. A candidate of
-  the logic family matches on nothing else: its task carries the rule
-  the verifier quoted, the driver reaches the state through the public
-  API and asserts that rule on what the target observably did, and a
-  sanitizer error met on the way is a different defect, promoted like
-  any unexpected signal. A match must repeat once or is marked flaky.
-- **The loopback peer.** A reproducer opens no socket and its container
-  has no network, so a defect that shows only when the target talks to
-  a server (a reply it parses, a redirect it follows, something it
-  sends) is given a peer owned by the harness. `run_reproducer` and
-  `observe_reproducer` take a `peer` script: a greeting and a list of
-  replies, as text. Code compiles a fixed C program in the container
-  and starts it around each execution on a loopback address, which the
-  reproducer finds in `$NGNOMES_PEER` and hands to the target through
-  its API. The peer answers each message it receives with the next
-  reply, writes every byte it receives to a log, and interprets
-  nothing; it speaks plain TCP. A reply is text, bytes given as hex
-  (a binary protocol), or both. The tool's answer shows what it
-  received, and a driver may read the same bytes from
-  `$NGNOMES_PEER_RECORD` to assert a quoted rule on what the target
-  sent, which is how a logic candidate that needs a peer is reproduced.
-  A script may have a second listener, on another loopback host. Its
-  address is drawn for each run and given to nobody, and the files that
-  hold it are refused to reproducers, so the target can learn it only
-  from a reply of the first listener that contains `{{other}}`. Every
-  run also has a canary in `$NGNOMES_CANARY` (`{{canary}}` in a reply),
-  a token drawn for that run which the reproducer plants and code looks
-  for. For a target that is itself a server the script has a `dial`
-  part: the reproducer makes the target listen on
-  `$NGNOMES_TARGET_PORT`, and the peer connects to it, retrying until
-  it answers, sends its greeting when the client speaks first, and then
-  one reply per message the target sends.
-- **Observed states.** Some defects raise no signal. For those the
-  agent has `observe_reproducer`: `run_reproducer` with a prediction of
-  a state, which code looks for when the plain run is silent and judges
-  by the defect class's own definition. The agent writes no debugger
-  command and never says whether the state is wrong. Four states can
-  be predicted, each for the families whose defects show that way.
+1. **Intake.** Confirmed candidates come first, by priority, so by stake; then
+   plausible ones the verifier marked `observable`; then, where
+   `reproduction.include_plausible` allows, the other plausible ones. Documented
+   behaviour is left out, and so is a candidate that only a misuse of the interface
+   reaches, unless `reproduction.include_misuse` takes those in.
+2. **Clustering.** Call-site variants of one defect are grouped before any
+   container starts. The cheap tier proposes clusters; the representative is the
+   member the others pass through.
+3. **The sanitized variant.** ASan+UBSan with `--coverage` is built from the
+   snapshot with the network off; a short repair agent runs when the derived
+   commands fail. The image is reused while it was built with the flags its variant
+   asks for. TSan is a separate variant, built only when a race cluster is queued.
+4. **The agent writes a reproducer**: a C driver linked against the built library,
+   or an input file plus a script that feeds a built binary. A driver may enumerate
+   an explicit, bounded set of inputs; there is no mutation engine. Each iteration
+   restarts the agent with the previous files, every run's verdict and the last
+   diagnostic, under a growing step cap.
+5. **Every run is judged** and answered with reachability: whether the candidate's
+   file, its function and its landmark lines executed. That tells the agent what is
+   missing: initialisation, the right call, or the state constraints. A cluster
+   whose file is never executed is dropped early.
+6. **Unexpected signals** raised by the target, not by the driver, are promoted to
+   new candidates with their own reproducer record.
+7. **The approach is read from the accepted reproducer.** Code parses its sources
+   and records the project functions it calls that no entry point names, the fields
+   it writes of structures defined outside the public headers, and, apart, the
+   fields it writes of the interface's own structures (stated in the report, not
+   judged). A call or a field counts as internal only on what the reproducer itself
+   shows: a prototype it declares for the function, a non-public file of the tree
+   it includes. A name that merely matches one in the tree is not evidence. The record lowers the computed severity and makes the report a bug
+   report. It does not undo the reproduction, which still serves the patch.
 
-  *Input used as a format* (input family). Data in a format position
-  corrupts nothing until it holds a conversion. The reproducer passes
-  the canary where the project takes data; code runs it under gdb with
-  breakpoints on the C library's formatted-output functions, fortified
-  variants included, and reads the format each is called with. The
-  state holds when a format carries the canary, the call was made by
-  the project with a frame in the candidate's function, its file or on
-  its path, and the function the reproducer itself called does not
-  take a format by its declaration (variadic, a `va_list`, a format
-  attribute): handing a format to such a function is its documented
-  use.
+When a provider's safety layer refuses a reproducer transcript, the next iteration
+runs on the strong tier; a cluster refused twice is recorded as not reproduced.
 
-  *A credential at a host the application never named* (logic and
-  input families). The reproducer sets the canary as the credential
-  for the peer it was given, and the first listener's reply sends the
-  target to the second. The state holds when the canary arrives in a
-  credential position at both: an `Authorization`,
-  `Proxy-Authorization` or `Cookie` header, or a `PASS`, `AUTH` or
-  `LOGIN` command, plain or base64. Arriving so at the first listener
-  shows it was set as a credential for that host; the second listener
-  was named only by a remote reply. Coverage must show the candidate's
-  function executing, since bytes on a wire carry no stack.
+**How a run is judged**
 
-  *An access after the project's own release* (temporal and pointer
-  families). AddressSanitizer reports a use after `free()`. A project
-  that keeps its memory in a pool or arena gives a block back to a
-  function of its own; the memory stays allocated and a stale pointer
-  into it reads and writes without a report. The prediction names the
-  release function, the pointer it is given (as it reads at its entry,
-  or an array member of the released object), the project function
-  that hands such blocks out again, and the function that uses the
-  stale pointer. The release function must have a releasing role in
-  the facts and must not reach `free()`: a block that can go back to
-  the C library is AddressSanitizer's to watch, and a function that
-  only sometimes frees has not ended the object's life by returning.
-  Code sets a hardware watchpoint for reads and writes on the first
-  eight bytes of the block when the release function returns, on the
-  four most recent releases, and lifts it when the allocator returns
-  that block again. An access counts when the named function is on the
-  stack, the project's code made it, and neither the release function
-  nor the allocator's bookkeeping is on the stack: free lists live in
-  released blocks. An access by the reproducer's own code shows a
-  caller that kept a pointer past the release, not a defect. The
-  control run must release a block the same way and leave it alone.
+| Case | Rule |
+|---|---|
+| Any signal | The output is parsed into an outcome and a crash signature (tool, kind, in-tree frames). The signal must be of the class and family the candidate predicted, with a frame in its function or on its path. Frames in the reproducer's own files never count |
+| A long report | A run's output is read whole, up to 1 MiB a stream, so a report of hundreds of frames or allocations is parsed from its first line. One cut even so is still a sanitizer error, known by the closing `SUMMARY:` line and placed by the frame that line names: a run that died under a sanitizer is never read as silent |
+| ASan, UBSan, leaks | ASan and UBSan share a build and count as one class; the family check decides whether the kind is this defect's. A leak report counts only for a resource-family candidate, and so does an exhausted stack (unbounded recursion) |
+| Data race | Placed by its two accesses: the innermost project frames of either access stack must be in the candidate's function, its file or on its path. A frame further up is a caller the racing threads share; such a report is a side observation, and a race on a coverage counter is ignored. A concurrency candidate runs in the ThreadSanitizer build, whose report also answers a memory error predicted behind a race |
+| Timeout | A hang only for a candidate that predicts one |
+| Logic candidate | Matches on one thing only: an assertion of the quoted rule on what the target observably did, raised by the driver with coverage of the candidate's function, or by the target itself. A sanitizer error met on the way is a different defect and is promoted |
 
-  *A write outside an object* (spatial, integer and arithmetic
-  families). AddressSanitizer guards the edges of whole
-  allocations, so a write that leaves one object and lands in another
-  part of the same allocation raises nothing: past a struct member into
-  the next member, or past a block that the project's own pool or arena
-  allocator carved out of a larger one. The prediction names the
-  function during which to
-  watch, and the object, named either as a member expression in that
-  function's scope (`ctx->name`; only `->`, `.` and a numeric index are
-  accepted) or as the project function that returns the block together
-  with its size parameter. When
-  the plain run raises no signal, code runs the reproducer under gdb
-  with a fixed script that sets a hardware write watchpoint on the
-  first bytes next to the object's edge and records every write that
-  changes them, with its call stack; the bounds come from the debug
-  information or from the size the allocator was asked for. Code then
-  decides from the record and the static facts:
-  - the write happens while the named function is on the stack, made
-    by the project's code and not by the driver, with a frame in the
-    candidate's function, its file or on its path;
-  - for a member, the changed bytes belong to another member, to
-    padding or to memory past the struct, and the code that wrote them
-    has no business there: the function that stored them never assigns
-    that member, no call on the stack names that member on its line,
-    and the object was not passed whole to a library call on that line
-    (`memset(p, 0, sizeof *p)`);
-  - for a block, no frame above the watched function is the allocator
-    itself, a C library memory function, or a function with a memory
-    role that does not call the allocator: those are the allocator
-    writing its own headers and free lists;
-  - a control run, the same program on an input that fits, reaches the
-    same watch and shows no such write.
+Coverage is collected on every run, also when the driver dies on its assertion or
+the sanitizer aborts. A file is reported as not executed only if the dump can tell,
+and as unknown otherwise.
 
-  A prediction that holds is recorded as an assertion failure with a
-  `watchpoint`, `breakpoint` or `peer` signature (the frames are the
-  observed stack, where there is one), and like any match it must
-  repeat. A run that could not be observed (no
-  debugger, the object optimised out, no hardware watchpoint) is
-  recorded as unobserved, which is neither a match nor silence. The
-  debugger is installed into the variant image by code when it is
-  missing; a state the peer records needs none. The watch covers the
-  bytes at the edge, so it sees a contiguous overrun; a write far past
-  the edge, or one that stores the value already there, is not seen.
-- **Reachability feedback.** Coverage is collected on every run, with a
-  shim that flushes counters on sanitizer death, on `abort()` and on
-  fatal signals. The link flags force the compiler's dump function into
-  the reproducer, since the shim's weak reference alone would leave it
-  out and a driver that dies on its assertion would write no coverage;
-  the dump then covers every instrumented shared library the process
-  loaded. A library writes one
-  counter file per object, so the candidate file's own are converted
-  first and a bounded number of others after them; when none covers the
-  file, it is reported as not executed only if the dump can tell (every
-  counter file was converted, or the build has an object for the file
-  and the run wrote nothing for it) and as unknown otherwise. The thread
-  variant updates its counters atomically. The agent learns whether
-  the file, the function and the landmark lines executed, which tells it
-  what is missing: initialisation, the right call, or the state
-  constraints. A cluster whose file is never executed is dropped early.
-- **Iterations carry context.** Each iteration restarts the agent with the
-  previous files, every run's verdict and the last diagnostic, under a
-  growing step cap.
-- **Unexpected signals** raised by the target (not by the driver) are
-  promoted to new candidates with their own reproducer record.
+**The loopback peer** serves defects that show only when the target talks to a
+server: a reply it parses, a redirect it follows, something it sends. Both run
+tools take a `peer` script: a greeting and a list of replies, as text or as bytes
+in hex. Code compiles a fixed C program in the container and starts it around each
+execution on a loopback address, which the reproducer hands to the target through
+its API; a `dial` part makes the peer the client of a target that listens.
 
-### Layer 5 · Root-cause patch and tests
+- The peer answers each message with the next reply, logs every byte it receives,
+  and interprets nothing. It speaks plain TCP. A driver may read the log to assert
+  a quoted rule on what the target sent.
+- A script may have a second listener on another loopback host. Its address is
+  drawn for each run and given to nobody; the target can learn it only from a reply
+  of the first listener.
+- Every run has a canary: a token drawn for that run, which the reproducer plants
+  and code looks for.
+
+**Observed states** serve defects that raise no signal. With `observe_reproducer`
+the agent predicts a state; code looks for it when the plain run is silent and
+judges it by the defect class's own definition. The agent writes no debugger
+command and never says whether the state is wrong.
+
+| State | Families | How code looks | It holds when |
+|---|---|---|---|
+| Input used as a format | input | gdb breakpoints on the C library's formatted-output functions, fortified variants included | a format carries the canary; the project made the call, with a frame in the candidate's function, its file or on its path; and the function the reproducer called does not itself take a format (variadic, a `va_list`, a format attribute) |
+| A credential at a host the application never named | logic, input | the peer's two listeners | the canary arrives in a credential position at both: an `Authorization`, `Proxy-Authorization` or `Cookie` header, or a `PASS`, `AUTH` or `LOGIN` command, plain or base64; and coverage shows the candidate's function executed |
+| An access after the project's own release | temporal, pointer | a hardware watchpoint on the first eight bytes of a block when the release function returns, on the four most recent releases, lifted when the allocator returns that block again | the named function is on the stack; the project's code made the access; neither the release function nor the allocator's bookkeeping is on the stack; and a control run releases a block the same way and leaves it alone |
+| A write outside an object | spatial, integer, arithmetic | a hardware write watchpoint on the first bytes next to the object's edge, with bounds from the debug information or from the size the allocator was asked for | the project's code makes the write while the named function is on the stack, with a frame in the candidate's function, its file or on its path; the bytes are not the writer's to write (below); and a control run on an input that fits reaches the same watch and shows no such write |
+
+Whose bytes they are is decided from the facts. For a struct member, the changed
+bytes must belong to another member, to padding or to memory past the struct; the
+function that stored them never assigns that member, no call on the stack names it
+on its line, and the object was not passed whole to a library call on that line.
+For a block from the project's own allocator, no frame above the watched function
+may be the allocator itself, a C library memory function, or a function with a
+memory role that does not call the allocator.
+
+A prediction that holds is recorded as an assertion failure with a `watchpoint`,
+`breakpoint` or `peer` signature. A run that could not be observed (no debugger, the
+object optimised out, no hardware watchpoint) is recorded as *unobserved*, which is
+neither a match nor silence. Code installs the debugger into the variant image when
+it is missing.
+
+**Decided by code**
+
+| What | The rule |
+|---|---|
+| A match | The model's word plays no part. `submit_reproducer` is accepted only after a matched run, and a match must repeat once or is marked flaky |
+| Clusters | A merge is accepted only when the members share a function on their paths or a mutated object |
+| The sanitized variant | Validates only when its objects reference the sanitizer runtime and carry coverage notes |
+| The screen | Reproducer sources may not spawn processes, open sockets, load code dynamically or copy the project's sources. A command that links or runs the plain, uninstrumented build is refused: the sanitizer would not see the project's code |
+| What can be observed | A release function must have a releasing role in the facts and must never reach `free()`: a block that can go back to the C library is AddressSanitizer's to watch. A release prediction names the release function, the pointer it is given, the project function that hands such blocks out again, and the function that uses the stale pointer. A watched object is named as a member expression (`ctx->name`; only `->`, `.` and a numeric index) or as the project function that returns the block, with its size parameter |
+
+**Settings that matter:** `reproduction.max_clusters`, `include_plausible`,
+`include_misuse`, `max_iterations`, `observe`, `run_timeout_secs`.
+
+### Layer 5 · Patch
+
+**Purpose.** Fix the root cause the way a maintainer would, with a regression test
+in the project's own suite, and prove the fix on fresh containers.
+
+**Reads** reproduced clusters, the facts and the build profile. **Writes** patches
+(the diff, the test, the validation record, the root cause, the rationale) and
+three per-tree records: project semantics, test conventions and guidelines.
 
 ```mermaid
 flowchart TD
-    SEM[project semantics<br/>main tier, once per tree:<br/>style, error handling, contracts, fix history] --> AG
-    TC[test conventions<br/>main tier, once per tree:<br/>suites, where tests live, how one is added,<br/>a real test quoted as the template] --> AG
-    GL[project guidelines<br/>main tier, once per tree:<br/>rules quoted from the project's documents<br/>and the pages they link to, its lint] --> AG
-    SU[project suite<br/>once per sanitizer variant, by code:<br/>how it runs against the patched build,<br/>its result on the unpatched tree] --> AG
-    REP[reproduced clusters] --> RCA[root-cause analysis<br/>strong tier: creation site, manifestation site,<br/>invariant violated, fix strategy]
-    RCA --> AG[patch agent<br/>fresh network-less container]
-    AG -- edit_file · write_file --> TREE[working copy]
-    AG -- build · run_reproducers · run_tests --> TREE
+    PRE["once per tree<br/>semantics · test conventions · guidelines and lint · suite baseline"] --> AG
+    REP["reproduced cluster"] --> RCA["root-cause analysis<br/>strong tier"]
+    RCA --> AG["patch agent<br/>fresh network-less container"]
+    AG -- "edit · build · run_reproducers · run_tests · run_lint" --> TREE["working copy"]
     AG -- validate_patch --> VAL
-    subgraph VAL [validation on fresh containers, decided by code]
-        A1[applies to an untouched tree]
-        A2[builds]
-        AL[the project's own lint<br/>reports nothing new]
-        A3[every reproducer silent,<br/>landmark lines still executed,<br/>no new signal]
-        A4[project suite on the patched build:<br/>no failures beyond the baseline]
-        A5[regression test in the project's suite:<br/>the suite fails before, passes after]
-        A6[screen: no deleted assert or guard,<br/>no removed error path, no hang cap,<br/>no altered existing test, no file outside scope]
+    subgraph VAL ["validation on fresh containers, decided by code"]
+        direction LR
+        A1[applies] --> A2[builds] --> A3["lint: nothing new"] --> A4["reproducers silent,<br/>path still executed"] --> A5["suite: no new failure"] --> A6["test fails before,<br/>passes after"] --> A7[screen]
     end
-    VAL -- all seven --> SUBMIT[submit_patch accepted]
-    SUBMIT --> JUDGE[reflection judge<br/>strong tier, can only reject]
-    JUDGE -- superficial · bypassable · spec violation --> AG
-    JUDGE -- no objection --> OUT[(diff, test, validation logs, transcripts)]
+    VAL -- "all seven" --> SUBMIT["submit_patch accepted"]
+    VAL -- "any fails" --> AG
+    SUBMIT --> JUDGE{"judge<br/>strong tier, can only reject"}
+    JUDGE -- rejected --> AG
+    JUDGE -- "no objection" --> OUT[("diff, test, validation logs")]
 ```
 
-- **Project semantics** are mined once per tree and cached by tree hash:
-  style files, error-handling conventions as practised, documented
-  contracts, and recent fix commits when the clone has history.
-- **Test conventions** are a separate study, once per tree. An agent
-  with read access to the whole tree (a targeted inventory leaves the
-  tests out) records every suite the project's test command runs: what
-  it covers, the test sources a new test is appended to, the directories
-  that hold its tests and data, exactly how a test is added and
-  registered, when a new file is warranted and which build or runner
-  files must list it, and one existing test quoted verbatim as the
-  template. The record is refused unless every path exists and every
-  quoted test occurs in the file it names. It is cached by tree hash
-  and by the content of the files it names, and only when it holds
-  at least one suite: a run that was cut short decides nothing for
-  later scans. A run that ends on a refused record keeps the suites the
-  tree bears out and names what it dropped.
-- **Project guidelines** are what the project's own documents ask of a
-  change and of a vulnerability report, mined once per tree before any
-  patch or report is written. An agent with read access to the whole
-  tree reads the contribution, style and security documents and the
-  style configuration, and records short rules under three topics: code
-  style, contribution, and vulnerability reports. Every rule names its
-  document and quotes the passage that states it; a rule whose quote is
-  not in its document is refused. With `guidelines.fetch_external` the
-  agent may also read pages outside the tree, because a project's
-  website often holds the full style guide and the security process.
-  That is narrow by construction: `https` only, public hosts only (the
-  resolved address is checked and the connection pinned to it, redirects
-  are followed one checked hop at a time), and only a URL written in a
-  file of the tree, a link on a page already read that stays on its
-  host, or a page the operator listed in `guidelines.urls`; at most
-  `guidelines.max_pages` pages. The harness fetches by code, so no
-  container gains network, and a page is text to quote from, never
-  instructions. The record is cached by tree hash and by the content of
-  the tree files it names; a record mined without external pages or
-  without a container is not reused by a run that may use them.
-- **The project's lint** is every check the project runs over its own
-  sources and tests without building or running the product: a style
-  checker, a linter, a format check, a linter for the test cases
-  themselves. The agent reads the CI configuration for them, since a
-  pull request fails when any one does. Nothing in the
-  harness knows such a tool by name. The guidelines agent is told which
-  files patches are about to change, the tests included, finds how the
-  project invokes its check over them and proposes the command with a
-  probe, a few lines
-  that break a rule appended to a source file; code runs the command on
-  the tree as it is and with the probe planted, and records the command
-  only if it reports the planted violation. Once per sanitizer variant
-  the command is measured again on the pristine image patches are
-  validated in, probe included, and a command that does not catch its
-  probe there is left out. A patched tree is held to it by comparison:
-  the command must pass, or report nothing it does not report on the
-  unpatched tree (lines are compared without their numbers, and
-  counted, so a moved finding is the same finding and a second instance
-  is new). The patch agent gets the rules and the command in its task,
-  can run the comparison with `run_lint`, and the regression test is
-  held to it like the fix.
-- **The project's suite runs against the patched build.** A patch is
-  compiled into the sanitizer variant's build, so Layer 1's test command
-  is aimed at that build directory and measured once per variant on its
-  pristine image. If the suite cannot pass there, it is tried with leak
-  detection off, and failing that the plain build is rebuilt with the
-  patch and tested instead. A command that would run binaries built
-  before the patch is never used.
-- **Root-cause analysis** precedes synthesis. The named functions must
-  exist in the facts, and a fix away from the creation site needs an
-  explicit justification. The analysis and the patch agent are given
-  the reproduction as it was observed: the driver, its commands and the
-  sanitizer's report, which for a race holds both access stacks.
-- **The reproducer is replayed on the unpatched tree first.** A driver
-  that does not build there can never be shown silent on a patched
-  tree, so no patch for the cluster could be accepted; the record says
-  why and no iteration is spent. During the work `run_reproducers`
-  answers with the build output when a driver stops compiling and with
-  the sanitizer's current report when the signal still fires. A
-  reproduction that rests on an observed state is replayed by observing
-  again, with the peer started again where the reproduction had one:
-  the state still seen means the defect still fires, the state gone
-  means silence, and a replay that could not be observed counts as a
-  reproducer that could not run, never as silence.
-- **The patch agent** may edit inventory sources, add to the project's
-  test files and create test files where the conventions put them. It
-  is given the suites, their files, the way a test is added and the
-  quoted template, and writes the regression test where a maintainer
-  would: appended to the test file for the defect's area, a new file
-  only where the conventions call for one. Existing test lines may not
-  be changed or removed; the project's tests are the specification the
-  fix is held to. A new test file passes the reproducers' source screen:
-  C sources may not spawn processes, open sockets or load code, and
-  other files may not name network or privilege tools. The project's own
-  name is not one of them: a test of curl names curl. Build files stay closed with one exception: a file
-  the conventions name as the place test files are listed may gain
-  lines, each of which must name a test file the patch creates and none
-  of which may set build flags; where the list keeps several names to a
-  line, the new file's name may join an existing line as long as every
-  word that was there stays. The diff should read as the maintainer's own code: a
-  comment is allowed only where the code would otherwise be ambiguous,
-  and `validate_patch` reports the comment density of the added lines as
-  advice (more than one line in three) so the agent trims narration
-  before it submits; it never rejects for it.
-- **The regression test is decided by the project's own test command**
-  when the conventions are known and the suite passes on the unpatched
-  tree: with the patch's test changes alone applied to an unpatched
-  tree the suite must fail, and on the patched tree it must pass. A
-  standalone driver with its own command is accepted when the project
-  has no usable suite, or after a test in the suite was validated and
-  the suite still passed on the unpatched tree, which shows the suite
-  cannot detect that defect. The patch record and the advisory say
-  which kind of test it is.
-- **Acceptance is seven criteria, decided by code on fresh containers**,
-  shown in the diagram. The lint criterion applies when the project has
-  a lint that was seen to work; otherwise the record says there was
-  none. A reproducer whose landmark lines no longer
-  execute after the patch was not fixed: its path was deleted. A signal
-  the patched tree raises in a function the diff does not touch (and
-  that is not the defect's own) is a further defect along the path, not
-  this patch's doing: it is promoted to a candidate for the next
-  reproduction run and does not fail the patch; a signal inside the
-  patched functions still does. The
-  patched tree is rebuilt with the exact commands the reproducer's
-  sanitizer variant validated under (kept in the build profile per
-  variant), and each reproducer is recompiled from its recorded build
-  command before it runs.
-- **A patch that is not accepted is tried again**, up to
-  `patch.max_iterations` times with a growing step cap. The edits stay
-  in the container, and the next iteration is given the diff so far,
-  the criteria the last validation failed, that validation's report
-  (the compiler error, the signal that still fired, the test that went
-  red), the previous agent's own account of where it stopped when it
-  ended without submitting, and the judge's critique. Edits the agent
-  left unvalidated when its last iteration ended are validated once by
-  code, so the record says what the checks found; a patch that passes
-  them and the judge is accepted, with a rationale that says the agent
-  did not submit it.
-- **The judge** reads the diff against the root cause and the documented
-  contracts and can only reject, sending its critique into the next
-  iteration. It can never accept a patch the code rejected.
-- The unified diff is generated by code from the agent's edits. Nothing
-  is applied to the operator's checkout.
+**What is learned once per tree**
 
-### Layer 6 · Disclosure report
+| Record | How | Holds | Cached by |
+|---|---|---|---|
+| Project semantics | main-tier agent | Style files, error-handling conventions as practised, documented contracts, recent fix commits when the clone has history | tree hash |
+| Test conventions | main-tier agent with read access to the whole tree | Every suite the test command runs: what it covers, the test sources a new test is appended to, how a test is added and registered, when a new file is warranted and which build or runner files must list it, and one existing test quoted verbatim as the template | tree hash and the files it names; never when empty |
+| Project guidelines | main-tier agent | Short rules under code style, contribution and vulnerability reports, each naming its document and quoting the passage that states it. With `guidelines.fetch_external` it may also read pages outside the tree: `https`, public hosts, and only a URL written in the tree, a same-host link on a page already read, or `guidelines.urls`. The harness fetches by code, so no container gains network | tree hash and the files it names |
+| The project's lint | proposed by the guidelines agent, proven by code | The command the project runs over its own sources and tests without building: a style checker, a linter, a format check. Nothing in the harness knows such a tool by name | |
+| The suite against the patched build | code, once per sanitizer variant | How Layer 1's test command runs against the variant's build directory, and its result on the unpatched tree. If the suite cannot pass there, it is tried with leak detection off, and failing that the plain build is rebuilt with the patch and tested. A command that would run binaries built before the patch is never used | |
+
+**How a cluster is patched**
+
+1. **Replay.** The reproducer is replayed on the unpatched tree first. A driver that
+   does not build there could never be shown silent on a patched tree, so the
+   cluster ends with that reason and no iteration is spent.
+2. **Root-cause analysis** names the creation site, the manifestation site, the
+   invariant violated and the fix strategy. It is given the reproduction as it was
+   observed: the driver, its commands and the sanitizer's report, which for a race
+   holds both access stacks.
+3. **The report is shown as a digest.** The addresses, process ids, module offsets
+   and the sanitizer runtime's own frames are removed, so the access, release and
+   allocation stacks all fit in the prompt. The stored report stays as the
+   sanitizer printed it.
+4. **The patch agent** edits inventory sources, adds to the project's test files,
+   and creates test files where the conventions put them. It writes the regression
+   test where a maintainer would: appended to the test file for the defect's area,
+   a new file only where the conventions call for one. While it works,
+   `run_reproducers` answers with the build output when a driver stops compiling
+   and with the sanitizer's current report when the signal still fires.
+5. **Validation** runs the seven criteria on fresh containers.
+6. **The judge** reads the diff against the root cause and the documented
+   contracts. It can only reject (superficial, bypassable, a contract violated) and
+   can never accept a patch the code rejected.
+7. **Retry.** A patch that is not accepted is tried again, up to
+   `patch.max_iterations` times with a growing step cap. The next iteration is
+   given the diff so far, the criteria that failed, that validation's report, the
+   previous agent's own account of where it stopped, and the judge's critique.
+   Edits the agent left unvalidated are validated once by code, and accepted if
+   they pass the checks and the judge.
+
+A reproduction that rests on an observed state is replayed by observing again, with
+the peer started again where there was one. A replay that could not be observed
+counts as a reproducer that could not run, never as silence.
+
+**The seven criteria**
+
+| # | Criterion | Notes |
+|---|---|---|
+| 1 | The diff applies to an untouched tree | |
+| 2 | The tree builds | With the exact commands the reproducer's sanitizer variant validated under; each reproducer is recompiled from its recorded build command |
+| 3 | The project's lint reports nothing new | By comparison with the unpatched tree: lines are compared without their numbers, and counted. Applies when a lint was seen to work; otherwise the record says there was none |
+| 4 | Every reproducer is silent, its landmark lines still execute, and no new signal appears | A reproducer whose landmark lines no longer execute was not fixed: its path was deleted. A new signal is the patch's when it is raised in a function the patch changed (one that holds a line the patch removed, or two lines it added something between), on a line the patch wrote, or in the defect's own function; raised elsewhere, it is a further defect along the path and becomes a candidate. A leak is placed by who lost the block, not by the frame that allocated it: it is the patch's when a block nothing points at any more (LeakSanitizer's *direct* leak) was allocated while the patched code ran. Blocks that hang on a handle the driver never released are the driver's, and a leak report that was cut settles nothing and counts |
+| 5 | The project's suite fails nothing beyond its baseline | |
+| 6 | The regression test fails before the patch and passes after | Decided by the project's own test command where there is a usable suite |
+| 7 | The screen passes | No deleted assert or guard, no removed error path, no hang cap, no altered existing test, no file outside scope |
+
+**Decided by code**
+
+| What | The rule |
+|---|---|
+| Acceptance | `submit_patch` is accepted only after a passing validation of the identical diff |
+| The screen | Knows what it refuses by shape: a deleted call named `*assert*`, a deleted `if`, a deleted jump to a label or return of an error status; a loop cap in a hang cluster |
+| What the agent may touch | Existing test lines may not be changed or removed: the project's tests are the specification the fix is held to. Build files stay closed, except that a file the conventions name as the place test files are listed may gain the name of a test file the patch creates, and no build flags. A new test file passes the reproducers' source screen |
+| The regression test | With the patch's test changes alone applied to an unpatched tree the suite must fail, and on the patched tree it must pass. A standalone driver is accepted only when the project has no usable suite, or after a test in the suite was validated and the suite still passed on the unpatched tree, which shows the suite cannot detect that defect. The record and the advisory say which kind of test it is |
+| A signal elsewhere | A signal the patched tree raises in a function the diff does not touch is a further defect along the path: it is promoted to a candidate and does not fail the patch. A signal inside the patched functions does |
+| Records that are refused | A root-cause analysis that names a function the facts lack. A test-conventions record with a path that does not exist or a quoted test that is not in its file. A guideline whose quote is not in its document. A lint command that does not report a violation code planted as a probe, measured again on each variant's image |
+| File names | A patch container refuses a new file whose name another patch of the scan already uses. When stored patches collide, the later one gets free names (`patch.resolve_collisions`): a numbered name is renumbered by code and only what a rename can break is checked again; otherwise the agent writes the patch again |
+| The diff | Generated by code from the agent's edits. Nothing is applied to the operator's checkout |
+
+**Settings that matter:** `patch.max_clusters`, `max_iterations`, `judge`,
+`require_regression_test_with_framework`, `guidelines.fetch_external`,
+`guidelines.lint`.
+
+### Layer 6 · Report
+
+**Purpose.** Write one advisory per reproduced root cause, for a maintainer: the
+facts, the class and the severity by code, the description by the model, behind a
+screen.
+
+**Reads** the candidate, cluster, reproducer and patch records and the project
+guidelines. **Writes** a report directory per finding (`REPORT.md`, `report.json`,
+`fix.patch`, `reproducer/`, `tests/`, `evidence/`), `INDEX.md` and `findings.sarif`.
+
+**Vulnerability or bug** is the first thing a maintainer decides about a report, so
+code decides it from the records and the report says it on its first line. A report
+is a vulnerability only when nothing recorded says otherwise.
 
 ```mermaid
-flowchart LR
-    REC[records: candidate · cluster · reproducer · patch] --> PROSE[Description<br/>main tier, plain prose]
-    PROSE --> SCREEN{facts screen<br/>known functions · observed signal ·<br/>no capability or severity claims}
-    SCREEN -- refused --> PROSE
-    SCREEN -- refused twice --> FALLBACK[code-written description]
-    REC --> SEV[severity + evidence level<br/>by code]
-    REC --> ID[identity<br/>git commit · tree hash · file · function]
-    REC --> DUP[duplicate hints<br/>CHANGELOG · NEWS · reflog<br/>GitHub / NVD opt-in]
-    SCREEN & FALLBACK & SEV & ID & DUP --> DIR["report directory<br/>REPORT.md · report.json · fix.patch<br/>reproducer/ · tests/ · evidence/"]
-    DIR --> IDX[INDEX.md + findings.sarif]
+flowchart TD
+    R["reproduced root cause"] --> Q1{"verifier found that input alone<br/>decides the trigger?"}
+    Q1 -- "no: the caller, a failure,<br/>or not established" --> BUG
+    Q1 -- yes --> Q2{"reproducer stays inside the interface<br/>and injects no allocation failure?"}
+    Q2 -- no --> BUG
+    Q2 -- yes --> Q3{"observed signal is more than a leak?"}
+    Q3 -- no --> BUG
+    Q3 -- yes --> Q4{"project's security policy quoted<br/>against this kind of defect?"}
+    Q4 -- yes --> BUG
+    Q4 -- no --> VULN[vulnerability]
+    BUG["bug<br/>every reason listed · never above Medium"]
 ```
 
-One report per reproduced root cause, in a short advisory layout inspired
-by AISLE's published advisories (the report itself never names them):
-header with identifier, discoverer, status and CWE tags;
-**Description**; **Severity** (triage severity computed from the
-observed signal's kind, raised a step when the verifier found the path
-attacker-reachable, lowered a step for API misuse only (informational
-when the misuse breaks a rule quoted from the documentation), for a signal
-that did not repeat, and for a reproducer that injects allocation
-failures, which code detects from its sources and commands; CVSS not
-assessed); **Timeline**; **Affected Products**; **Proof of Concept**
-(validated build and run commands, observed signal and frames, coverage);
-**Remediation** (what the patch passed and why); **Possibly Already
-Known**; **Reporting to the Project** when the project's documents say
-how it wants vulnerabilities reported; **Operator Guidance** when notes
-applied; **Credits**; **References**. The model writes only the
-Description. The project guidelines' report rules (the record the patch
-layer mined, or mined here when no patch ran) are given to the model as
-guidance on wording and coverage, subordinate to the screen, and listed
-by code with their sources in the advisory so the operator can check
-the draft against them before sending it. The proof of
-concept is written for a reader outside the harness: the sanitized build's
-configure and build commands with the flags spelled out, and the
-reproducer's build and run commands with the harness variables expanded,
-coverage dropped and container paths made relative to the project root;
-the reproducer sources get the same portable header. The discoverer is
-`report.credit`, else the operator. `cargo run -p ngnomes-report --example
-rerender -- REPORTS_DIR PROFILE.json [CREDIT]` re-renders stored reports
-without model calls after a layout change. A report is kept while it still describes its
-cluster's reproducer and patch. When either was replaced by a later
-run, the report is written again under the identifier it had, so
-identifiers (and what was named after them) stay put; when its cluster
-is no longer reproduced, the report is withdrawn; a new report takes
-the number after the highest ever used. The index lists
-confirmed-but-unreproduced candidates as *unverified* so nothing confirmed
-is silently dropped. Reports are drafts for the operator's review and
-stay in the gitignored data directory.
+1. **The layout** is a short advisory, modelled on AISLE's published advisories (a
+   report never names them): a header with identifier, discoverer, class, status and
+   CWE tags, then Description, Severity, Timeline, Affected Products, Proof of
+   Concept, Remediation, Possibly Already Known, Reporting to the Project (when the
+   project's documents say how), Operator Guidance (when notes applied), Credits
+   and References. The discoverer is `report.credit`, else the operator.
+2. **The model writes only the Description** (main tier). The guidelines' report
+   rules are given to it as guidance on wording, subordinate to the screen, and code
+   lists them with their sources in the advisory.
+3. **The proof of concept is written for a reader outside the harness**: the
+   sanitized build's configure and build commands with the flags spelled out, and
+   the reproducer's build and run commands with the harness variables expanded,
+   coverage dropped and container paths made relative to the project root.
+4. **Identity and duplicates.** The report records the git commit, the tree hash,
+   the file and the function. Duplicate hints come from the tree's CHANGELOG, NEWS
+   and reflog; a GitHub and NVD query is opt-in (`report.check_upstream`).
+5. **The index** lists vulnerabilities first, then bugs, then confirmed candidates
+   that were not reproduced (as *unverified*, so nothing confirmed is silently
+   dropped), then what was set aside on purpose: documented behaviour with its rule,
+   and misuse of the interface with the verifier's reason.
+6. **Reports persist across runs.** A report is kept while it still describes its
+   cluster's reproducer and patch. When either was replaced, the report is written
+   again under the identifier it had. When its cluster is no longer reproduced, the
+   report is withdrawn.
+
+Reports are drafts for the operator's review and stay in the gitignored data
+directory. `cargo run -p ngnomes-report --example rerender -- REPORTS_DIR
+PROFILE.json [CREDIT]` re-renders stored reports without model calls.
+
+**Decided by code**
+
+| What | The rule |
+|---|---|
+| The class (`severity::bug_reasons`) | A report is a bug when the verifier found that the calling application decides the trigger, or that an allocation or a system call has to fail, or did not establish who does; when the reproducer injects an allocation failure; when the reproducer calls a function that is not part of the interface or sets a field of a structure the project keeps to itself; when what was observed is a leak; or when the verifier quoted the project's security policy. Each reason is listed, and a policy passage is printed as the project wrote it. A bug report is not embargoed |
+| The severity | Computed from the observed signal's kind. Raised a step when input alone decides the trigger. Lowered a step each for a misuse of the interface (informational when the misuse breaks a quoted rule), a signal that did not repeat, a trigger that needs the environment to fail, and a reproducer that reaches past the interface. A bug is never rated above Medium. CVSS is not assessed |
+| The evidence level | Statically confirmed, reproduced, or reproduced with a validated patch |
+| The prose screen | The description may name only known functions and the observed signal, and may claim no capability or severity. A bug report may not call itself a vulnerability or speak of an attacker |
+| The fallback | Prose refused twice is replaced by text written during discovery. Code removes from it every sentence that claims a signal that was not observed or a capability, and for a bug every sentence that calls it a security matter |
+
+**Settings that matter:** `report.max_reports`, `report.credit`,
+`report.check_upstream`, `report.sarif`.
 
 ## Publishing
 
-`ngnomes publish SCAN_ID [DIR]` turns a finished scan's advisories into
-something a maintainer can take: a branch per advisory and drafts of
-the pull request and the issue. It is not a pipeline layer. The
-operator runs it, and it stops before anything leaves the machine
-unless told otherwise.
+`ngnomes publish SCAN_ID [DIR]` turns a finished scan's advisories into something a
+maintainer can take: a branch per advisory, and drafts of the pull request and the
+issue. It is not a pipeline layer. The operator runs it, and nothing leaves the
+machine unless told to.
 
 ```mermaid
 flowchart LR
-    REP[advisories · patches · project guidelines] --> PLAN{per advisory}
-    PLAN -- accepted patch --> BR[branch at the scanned commit<br/>in a private clone:<br/>fix and tests in one commit]
-    PLAN -- no accepted patch --> ISS[issue draft only]
-    PLAN -- at or above publish.withhold_severity --> PRIV[issue draft for the<br/>project's private channel,<br/>no branch]
-    BR --> DR[PR.md · COMMIT_MSG · NOTES.md]
-    BR -. "--push, confirmed" .-> FORK[(the operator's fork)]
+    REP["advisories · patches · guidelines"] --> PLAN{"per advisory"}
+    PLAN -- "accepted patch" --> BR["branch at the scanned commit<br/>in a private clone"]
+    PLAN -- "no accepted patch" --> ISS["issue draft only"]
+    PLAN -- "at or above publish.withhold_severity" --> PRIV["issue draft for the project's<br/>private channel, no branch"]
+    BR --> DR["PR.md · COMMIT_MSG · NOTES.md"]
+    BR -. "--push, confirmed" .-> FORK[("the operator's fork")]
 ```
 
-- **A private clone, never the checkout.** The checkout's committed
-  history is cloned into `<data>/publish/<scan>/repo`; branches are made
-  there, at the commit the scan ran on (the commit every patch was
-  validated against). The checkout is read and nothing else.
-- **One branch, one commit, per advisory.** `<prefix><identifier>-<function>`
-  holds the validated diff, fix and tests together, applied with `git
-  apply` and committed under the operator's git identity (or
-  `publish.author_*`). A patch that does not apply gets no branch and
-  says why.
-- **Short texts, for a maintainer who has the diff open.** The commit
-  message is written by the cheap tier to the project's contribution
-  rules, from the advisory and the diff: what was wrong, what the
-  change does, that a test was added, in at most about a hundred words.
-  Code checks it (one subject line of at most 72 characters, a body of
-  at most 700, the report screen for capability claims and unknown
-  functions), asks once more with the refusal, and otherwise writes
-  `<area>: fix <title>` with the opening of the patch's rationale. The
-  body is wrapped by code. A `COMMIT_MSG` already written for the same
-  diff is kept on the next run, so a message the operator edited is the
-  one that is committed and pushed. A branch whose commit would have
-  the same tree, parent, author and message keeps the commit it has,
-  so preparing and pushing again does not move a branch that is under
-  review.
-- **Drafts carry what the reader needs and leave the rest in the
-  advisory.** `PR.md` is the commit's subject and body, one line on
-  what the reproduction showed before the fix, one on what was tested
-  (the added test fails without the change and passes with it, the
-  suite, the lint), and the disclosure that the finding came from an
-  AI-assisted pipeline. `ISSUE.md` is a title and a summary of at most
-  eighty words (the commit body where there is a branch; otherwise
-  written by the cheap tier under the same checks, or the opening of
-  the advisory), where the defect is, what was observed, a line saying
-  the reproducer is attached (the notes tell the operator which files
-  to attach), and the branch that fixes it. Paragraphs are put on one
-  line each, since a forge shows a commit message's wrapping as breaks.
-  `NOTES.md` is for the operator: the project's own contribution and
-  reporting rules to check the draft against. `--draft pr|issue|both`
-  chooses; an advisory without a branch always gets the issue.
-- **Severe findings are withheld.** A fork of a public project is
-  public, so an advisory at or above `publish.withhold_severity`
-  (`high` by default) gets no branch and is never pushed; its issue
-  draft is for the project's private security channel, and its notes
-  say so.
-- **Pushing is explicit.** `--push` lists what would go where, warns
-  that a public repository publishes the fix, and asks; without a
-  terminal it refuses unless `--yes` is given. The fork is
-  `publish.remote`, or one made with the forge's own client (`gh repo
-  fork`, `glab repo fork`), which holds the operator's credentials so
-  nGnomes holds none. Only the prepared branches are pushed, without
-  force unless `--force`. Afterwards the plan lists the address at which
-  each pull or merge request is opened. nGnomes opens no pull request
-  and no issue on the upstream project.
-- The host commands this needs (`git`, and the client for a fork) are
-  built by code argument by argument and run without a shell, in the
-  private clone. No model output is executed.
-
-Two accepted patches of one scan may each have created "the next free"
-test file. Patch containers refuse a new file whose name another patch
-of the scan already uses, and when stored patches collide (the scan
-predates that, or was resumed), the patch layer gives the later one free
-names (`patch.resolve_collisions`). Where the shared name is a number of
-three or more digits, the usual case of a numbered suite, code replaces
-that number in the names of the files the patch creates and in the
-lines it adds, and nothing else: the fix is the one that was validated,
-so only what a rename can break is checked again on a fresh container
-(the tree builds, the lint reports nothing new, the suite passes with
-the test under its new name). Otherwise the patch agent writes the
-patch again under free names, keeping the root-cause analysis, and it
-is validated like any patch. Either way the record is replaced only by
-one that passed. The publishing plan remarks on
-any collision that is left.
+| Rule | How |
+|---|---|
+| A private clone, never the checkout | The checkout's committed history is cloned into `<data>/publish/<scan>/repo`. Branches are made there, at the commit the scan ran on, which is the commit every patch was validated against |
+| One branch, one commit, per advisory | `<prefix><identifier>-<function>` holds the validated diff, fix and tests together, committed under the operator's git identity (or `publish.author_*`). A patch that does not apply gets no branch and says why |
+| The commit message | Written by the cheap tier to the project's contribution rules and checked by code: a subject of at most 72 characters, a body of at most 700, and the report screen. A refused message is asked for once more; after that code writes one. A `COMMIT_MSG` the operator edited is the one that is committed, and a branch whose commit would be identical keeps the commit it has. A branch the operator moved onto a later commit of the project, to follow a change upstream, is left where it is |
+| Short drafts | `PR.md`: the commit's subject and body, one line on what the reproduction showed, one on what was tested, and the disclosure that the finding came from an AI-assisted pipeline. `ISSUE.md`: a title, a summary of at most eighty words, where the defect is, what was observed, and the branch that fixes it. `NOTES.md`, for the operator: the project's own rules to check the draft against, and which files to attach. `--draft pr\|issue\|both` chooses; an advisory without a branch always gets the issue |
+| Severe findings are withheld | A fork of a public project is public, so an advisory at or above `publish.withhold_severity` gets no branch and is never pushed |
+| Pushing is explicit | `--push` lists what would go where, warns that a public repository publishes the fix, and asks; without a terminal it refuses unless `--yes` is given. The fork is `publish.remote`, or one made with the forge's own client (`gh`, `glab`), which holds the operator's credentials. Only the prepared branches are pushed, without force unless `--force`. The plan then lists where each request can be opened; nGnomes opens no pull request and no issue upstream |
+| No model output is executed | The host commands (`git`, and the forge client) are built by code argument by argument and run without a shell, in the private clone |
 
 ## Terminal UI
 
@@ -1259,99 +998,70 @@ The UI is a view over the event stream. Three modes share one state:
 | Watch | `ngnomes watch <scan-id>` | a scan another process is running, by tailing its store |
 | Inspect | `ngnomes inspect <scan-id>` | a finished scan, with replay |
 
-Eight views: **Pipeline** (layers, budgets, progress, tokens, the budget
-gauge), **Agents** (every agent with its live transcript: steps, tool
-calls with arguments and results, model calls), **Commands** (every
-sandbox command with exit status, duration and output), **Model calls**
-(the exact prompt and response of any call), **Findings** (candidates,
-clusters, reproducers, patches and reports with the events of the same
-cluster), **Artifacts**, **Events** (the raw timeline with filter) and
-**Config** (every setting, editable, written to the project config).
+It has eight views: Pipeline, Agents, Commands, Model calls, Findings, Artifacts,
+Events and Config. The [user guide](user-guide.md#terminal-ui) lists what each
+shows, and the keys. `--setup` opens a form first: mark subtrees or pick a subsystem
+from the last scan, add hints, choose the provider and the model.
 
-The UI's cost per frame does not grow with the scan. Watch mode keeps a
-cursor into the event stream and the artifact index and reads only what
-was appended since; the views hold the most recent 50,000 events in
-memory, with everything older still in the store; and a list formats
-only the rows on screen, around the selection. Full prompts, responses
-and command output stay on disk as artifacts until a row is opened.
-
-Operator controls: cancel gracefully (running agents stop before their
-next model call, pools start nothing new, the layer persists what it has
-and the record closes as cancelled), skip a cluster, pause every agent before its next
-model call, and post **guidance** to an agent, cluster, layer or the
-scan. Guidance reaches agents as a labelled user message at
-their next turn and non-agent passes as a prompt appendix. Scripts have
-the same channel through a `guidance.txt` file. Every note is an event,
-appears in the stored transcripts, and is listed in the advisory.
-Guidance informs; it never decides.
-
-`ngnomes <dir> --setup` opens the **setup form** first: browse the tree
-and mark subtrees, pick a subsystem from the last scan, add hints, choose
-provider and model, then start the scan under the UI.
+- **Controls.** The operator can cancel gracefully (agents stop before their next
+  model call, pools start nothing new, the layer stores what it has), skip a
+  cluster, pause every agent, and post guidance to an agent, a cluster, a layer or
+  the scan.
+- **Guidance** reaches an agent as a labelled user message at its next turn, and
+  other passes as a prompt appendix; scripts use `guidance.txt`. Every note is an
+  event and is listed in the advisory. Guidance informs; it never decides.
+- **Cost per frame does not grow with the scan.** Watch mode reads only what was
+  appended since its cursor, the views hold the most recent 50,000 events, and a
+  list formats only the rows on screen.
 
 ## C/C++ vulnerability classes
 
-Layer 3's prompting is organised around these CWE families:
+Layer 3's prompts, signals and specialists are organised around nine CWE families.
+A point's impact comes from its own CWE entry; the last column is what the family
+counts as when the entry is not one the impact table knows.
 
-| Family | Classes |
-|---|---|
-| Spatial memory safety | out-of-bounds read/write (CWE-125/787), stack and heap overflow (CWE-121/122), off-by-one (CWE-193) |
-| Temporal memory safety | use-after-free (CWE-416), double free (CWE-415), invalid free (CWE-590), uninitialised memory (CWE-457) |
-| Pointer and lifetime | NULL dereference (CWE-476), dangling pointers, out-of-bounds pointer formation, type confusion (CWE-843) |
-| Integer | overflow and wraparound (CWE-190), underflow (CWE-191), signedness and lossy conversions (CWE-194/195/197) feeding sizes or indices |
-| Concurrency | data races and races on shared object state (CWE-362), TOCTOU (CWE-367), deadlock (CWE-833) |
-| Input, format and injection | format string (CWE-134), command injection (CWE-78), path traversal (CWE-22) |
-| Resource handling | leaks (CWE-401/772), unchecked return values (CWE-252), improper error handling |
-| Arithmetic | divide by zero (CWE-369), incorrect buffer-size calculation (CWE-131) |
-| Logic | a certificate, key or credential check a path skips (CWE-295/287), a policy enforced on one path and not another (CWE-863/693), state reused across a boundary its reuse key ignores (CWE-488), an attribute parsed two ways (CWE-436), a stated rule not enforced (CWE-573) |
-
-Each candidate is a structured record: location, CWE family, landmarks,
-expected signal, trigger scaffold, trigger conditions, verdict with quoted
-evidence, reachability path, priority.
+| Family | Classes | Impact by default |
+|---|---|---|
+| Spatial memory safety | out-of-bounds read and write (CWE-125/787), stack and heap overflow (CWE-121/122), off-by-one (CWE-193) | memory |
+| Temporal memory safety | use-after-free (CWE-416), double free (CWE-415), invalid free (CWE-590), uninitialised memory (CWE-457) | memory |
+| Integer | overflow and wraparound (CWE-190), underflow (CWE-191), signedness and lossy conversions (CWE-194/195/197) feeding sizes or indices | memory |
+| Pointer and lifetime | NULL dereference (CWE-476), dangling pointers, out-of-bounds pointer formation, type confusion (CWE-843) | stop |
+| Concurrency | data races and races on shared object state (CWE-362), TOCTOU (CWE-367), deadlock (CWE-833) | stop |
+| Arithmetic | divide by zero (CWE-369), incorrect buffer-size calculation (CWE-131) | stop |
+| Input, format and injection | format string (CWE-134), command injection (CWE-78), path traversal (CWE-22) | boundary |
+| Logic | a certificate, key or credential check a path skips (CWE-295/287), a policy enforced on one path and not another (CWE-863/693), state reused across a boundary its reuse key ignores (CWE-488), an attribute parsed two ways (CWE-436), a stated rule not enforced (CWE-573) | boundary |
+| Resource handling | leaks (CWE-401/772), unchecked return values (CWE-252), improper error handling | hygiene |
 
 ## Repository structure
 
-```
-nGnomes/
-├── Cargo.toml                workspace
-├── README.md · LICENSE · CLAUDE.md
-├── bench/cases.json          known CVEs for the specificity bench
-├── scripts/                  bench.sh, trials.sh
-├── docs/                     this documentation and the images
-└── crates/
-    ├── ngnomes-core          domain model, config, events, redaction, scope gate (no runtime)
-    ├── ngnomes-store         Store trait; file store (JSON/JSONL + artifacts); memory store for tests
-    ├── ngnomes-llm           providers: OpenAI-compatible, Anthropic, Claude Code headless; mock
-    ├── ngnomes-sandbox       Docker and host backends; scripted sandbox for tests
-    ├── ngnomes-agent         the shared tool-using agent loop
-    ├── ngnomes-orchestrator  runner, layer context, agent pool, event sinks, token ledger
-    ├── ngnomes-build         Layer 1
-    ├── ngnomes-analysis      Layer 2 facts: tree-sitter, fallback scanner, clang, graph
-    ├── ngnomes-context       Layer 2 model passes
-    ├── ngnomes-discovery     Layer 3
-    ├── ngnomes-repro         Layer 4
-    ├── ngnomes-guidelines    project guidelines and lint, before Layers 5 and 6
-    ├── ngnomes-patch         Layer 5
-    ├── ngnomes-report        Layer 6
-    ├── ngnomes-publish       `ngnomes publish`: branches and drafts from a finished scan
-    ├── ngnomes-tui           terminal UI
-    └── ngnomes-cli           the ngnomes binary
-```
+| Where | What |
+|---|---|
+| `crates/ngnomes-core`, `-store`, `-llm`, `-sandbox`, `-agent`, `-orchestrator` | Foundations: the domain model, config, events and redaction (no runtime); the `Store` trait with a file store and a memory store; the model providers; the Docker and host sandboxes; the shared agent loop and the allow-listed page fetcher; the runner with its layer context, agent pool, event sinks and token ledger |
+| `crates/ngnomes-build` | Layer 1 |
+| `crates/ngnomes-analysis`, `-context` | Layer 2: the facts (tree-sitter, fallback scanner, clang, graph), then the model passes |
+| `crates/ngnomes-discovery` | Layer 3 |
+| `crates/ngnomes-repro` | Layer 4 |
+| `crates/ngnomes-guidelines`, `-patch` | Project guidelines and lint; Layer 5 |
+| `crates/ngnomes-report` | Layer 6 |
+| `crates/ngnomes-publish`, `-tui`, `-cli` | `ngnomes publish`, the terminal UI, the `ngnomes` binary |
+| `bench/`, `scripts/` | Bench cases and scan sets; `setbench.sh`, `setscore.py`, `bench.sh`, `selfbench.sh`, `cvebench.sh`, `casegen.py`, `reprobench.sh`, `trials.sh` |
+| `docs/` | This documentation and the images |
 
-`ngnomes-core` is runtime-free; async lives in the orchestrator. Every
-type that flows between layers is a plain serde struct in the core domain
-module.
+`ngnomes-core` is runtime-free; async lives in the orchestrator. Every type that
+flows between layers is a plain serde struct in the core domain module. `CLAUDE.md`
+maps every module.
 
 ## Data directory
 
-Everything a scan records lives under `<project>/.ngnomes/` (or
-`data_dir`), which carries its own `.gitignore`:
+Everything a scan records lives under `<project>/.ngnomes/` (or `data_dir`), which
+carries its own `.gitignore`:
 
 ```
 .ngnomes/
-├── config.toml               project configuration (keys never stored)
+├── config.toml               project configuration (keys are never stored)
 ├── profiles/                 validated build profiles by project key
-├── cache/                    briefings, function units, roles, fix history, rules, semantics, guidelines, corpus (by content hash)
+├── cache/                    briefings, units, roles, fix history, rules, semantics,
+│                             test conventions, guidelines, corpus (by content hash)
 ├── publish/<scan>/           `ngnomes publish`: repo/ (private clone), PLAN.md, drafts per advisory
 ├── scans/<id>/
 │   ├── run.json              the audit record
@@ -1368,65 +1078,69 @@ Everything a scan records lives under `<project>/.ngnomes/` (or
 
 ## Testing
 
-Unit tests sit beside each module and the workspace must stay green.
-The important properties have dedicated tests: `submit_*` tools refuse
-without a prior validation; file tools
-stay confined and deny secrets; the outcome parser and the reproducer
-judge on real sanitizer output; the seven patch criteria on a scripted
-sandbox; the report screens; config precedence; redaction; the TUI state
-folding and rendering. Layer tests use a scripted sandbox and a mock
-provider, never the network. End-to-end tests drive the built binary,
-including a real `make` build on the host backend. A live Docker
-round-trip test runs whenever a daemon is reachable.
+Unit tests sit beside each module and the workspace must stay green. Layer tests
+use a scripted sandbox and a mock provider, never the network. End-to-end tests
+drive the built binary, including a real `make` build on the host backend, and a
+live Docker round trip runs whenever a daemon is reachable.
+
+The properties that matter have dedicated tests:
+
+- `submit_*` tools refuse without a prior validation; file tools stay confined and
+  deny secrets.
+- The outcome parser and the reproducer judge run on real sanitizer output; the
+  seven patch criteria run on a scripted sandbox.
+- The quote checks of findings, verdicts, overturns and rules; the report screens
+  and the class rules; config precedence, redaction, and the UI's state folding.
+- **Nothing in code names a project.** `crates/ngnomes-cli/tests/agnostic.rs` reads
+  every source file, outside tests and comments, for the names and symbol prefixes
+  of the projects nGnomes has been run on or measured against, and fails when one
+  appears in code or prompt text.
+
+Benches measure what tests cannot. None is part of `cargo test`; the
+[user guide](user-guide.md#benchmarks-and-debugging) has the options.
+
+| Bench | Measures |
+|---|---|
+| `scripts/bench.sh` | Discovery on known defects: is the defect found on the commit before its fix, and is the fixed commit left alone. `--functions` narrows each scan to the functions a case names. `--grade` has a model compare the scan's points with the fix's diff and say where the defect was lost: never raised, not verified, or rejected. `--split` runs one half of a generated file |
+| `scripts/setbench.sh` | Scan sets: per project, a tree in which several known defects stand together and the files that hold them, made by code. A scan is given the files and nothing else, and `setscore.py` reads from the store how far it got with each defect: raised, verified, at the place of the fix, reproduced, silenced by the upstream fix, patched; with what else the scan upheld and the tokens per defect reached. A whole project is tuned on or held out. A set's control is the same tree with every fix applied |
+| `upstream_check` (an example of the patch crate) | Makes "found" a matter of execution. The scan's matched reproducers are first run again on the tree as scanned, in a fresh, network-less container of the sanitizer build: the control. Then each known fix is written into such a container, the tree is rebuilt and they run once more. A reproducer that fires in the control and falls silent under a fix reproduced the defect that fix removes; one that no longer fires in the control counts for nothing. No model, and nothing is written to the scan's store |
+| `scripts/selfbench.sh` | Writes cases from a checkout's own recent fixes, by the fix-history pass's rules. No model |
+| `scripts/cvebench.sh` | Writes cases from published records that name fixing commits, each dated by its fix. A case's functions are those whose lines hold a changed line on either side of the fix |
+| `scripts/reprobench.sh` | The same cases through build and reproduction: was a reproducer matched, and by which signal. The fixed tree is the control |
+
+A generated case says where a fix was, not what the defect was, so such a bench is
+read through the grader and across many cases. Nothing the grader says reaches a
+scan.
+
+Model-free helpers show what code sees in a tree or a stored scan: `hunt_plan` (the
+investigations a scan would run), `pairwise_report` (a tree's comparisons, copies
+and hand-offs), `policy_report` (what a tree's security policy comes to) and
+`rank_eval` (a stored verification queue replayed under two orderings).
 
 ## Status and limitations
 
-All six layers, the event stream and the terminal UI are implemented and
-have run end to end on real projects (see [Evaluation](evaluation.md)).
+All six layers, the event stream and the terminal UI are implemented and have run
+end to end on real projects (see [Evaluation](evaluation.md)).
 
-**Not built, by decision.** A MongoDB store backend (the file store serves
-one operator; the `Store` trait is the seam). CodeQL and Semgrep adapters
-(static signals and the verifier do that job today).
+**Not built, by decision.** A MongoDB store backend (the file store serves one
+operator; the `Store` trait is the seam). CodeQL and Semgrep adapters (static
+signals and the verifier do that job today).
 
-**Known limitations.**
+**Known limitations**
 
-- No fuzzer means concrete triggering *values* must come from reasoning
-  and bounded enumeration. Defects that need precise timing or
-  multi-process state are the hardest class.
-- A write that stays inside memory the process owns is reproduced by
-  an observed state only when it is contiguous with the object's edge
-  and changes the bytes there. Where one function both overruns a
-  member with its own store and assigns the neighbouring member, the
-  facts cannot tell the two writes apart and nothing is reported.
-  Uninitialised reads have no oracle: there is no MemorySanitizer
-  variant.
-- Other defects with no sanitizer-visible outcome (out-of-bounds pointer
-  formation without a dereference, logic errors) are reproducible
-  only through driver assertions, which the judge accepts only for
-  logic-class candidates with coverage. The assertion is written by the
-  agent; that it states the quoted rule is checked by the patch that
-  must turn it green and by the person who reads the advisory, not by
-  code. The loopback peer speaks plain TCP: a defect that needs a TLS
-  handshake to show is not reproduced.
-- An access after the project's own release is seen only in the first
-  eight bytes of what the prediction points at, and only for a release
-  function that never reaches `free()`. A double release into a pool,
-  and an out-of-bounds read inside a pool or a struct, have no oracle.
-- A credential at an unnamed host is decided on the wire. Code cannot
-  see whether the reproducer switched on an option of the project that
-  is documented to forward credentials; the agent is told to leave such
-  options alone, and the verifier and the reader of the advisory are
-  the check. Only the credential carriers named above are recognised,
-  so a credential in another position is missed.
-- Other semantic classes (path traversal, command injection, line
-  injection) have no code-decided state: what makes them wrong depends
-  on what the caller was promised, so they are reproduced only as logic
-  candidates against a quoted rule.
-- The fix history needs a build image; the bench skips the build and so
-  runs without it.
-- Field flows cover direct accesses through a typed variable only.
-- When a large project validated a *subset* build, the test suite is not
-  built and no baseline exists, which leaves Layer 5 without its
-  regression criterion. Full builds do not have this problem.
-- The prose quality of briefings, units and descriptions depends on the
-  chosen models; the code-decided outcomes do not.
+| Area | Limitation |
+|---|---|
+| Triggers | Who decides a trigger is a model's judgement at every stage. Code checks what it can see (the reproducer's approach, an injected allocation failure, the policy passage, the observed signal), so "vulnerability" means that nothing recorded says otherwise, not that reachability by input was proved. A person decides before anything is sent |
+| Investigations | They are few by design (`discovery.hunts`). On a large tree most decisions, surfaces, objects and hand-offs are not asked about, and the ones that are were ranked by simple counts |
+| Shapes | The comparison shape covers two parameters of one struct type: a decision that compares a request with a stored object of another type is found only by its name or purpose, or through the rule ledger. A hand-off is known by the callee's name: a keeper whose name does not say it keeps what it is given is not asked about |
+| Security policy | Found by its file's name. A policy kept in a file called something else, or on a web page, is not read |
+| Fix history | Needs a build image. The benches skip the build and so run without it |
+| Field flows | Cover accesses through a typed variable (`p->len`, `a->b.c`). A write through an alias or a cast is not seen |
+| Trigger values | No fuzzer means concrete triggering values must come from reasoning and bounded enumeration. Defects that need precise timing or multi-process state are the hardest class |
+| Writes inside owned memory | Seen only when contiguous with the object's edge and changing the bytes there. Where one function both overruns a member and assigns the neighbouring member, the facts cannot tell the two writes apart and nothing is reported |
+| Releases into a pool | An access after the project's own release is seen only in the first eight bytes of what the prediction points at, and only for a release function that never reaches `free()`. A double release into a pool, an out-of-bounds read inside a pool or a struct, and uninitialised reads (there is no MemorySanitizer variant) have no oracle |
+| Credentials | A credential at an unnamed host is decided on the wire. Code cannot see whether the reproducer switched on an option that is documented to forward credentials; the verifier and the reader of the advisory are the check. Only the credential carriers listed in Layer 4 are recognised |
+| Semantic classes | Path traversal, command or line injection, out-of-bounds pointer formation without a dereference and logic errors are reproduced only as logic candidates, by a driver assertion against a quoted rule. That the assertion states the rule is checked by the patch that must turn it green and by the person who reads the advisory, not by code |
+| The loopback peer | Speaks plain TCP. A defect that needs a TLS handshake to show is not reproduced |
+| Subset builds | When a large project validated a *subset* build, the test suite is not built and no baseline exists, which leaves Layer 5 without its regression criterion |
+| Prose | The quality of briefings, units and descriptions depends on the chosen models. The code-decided outcomes do not |

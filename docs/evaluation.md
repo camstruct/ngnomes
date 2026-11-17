@@ -3,26 +3,380 @@
 What happened when nGnomes ran on real projects. All runs used
 `--provider claude-code` (a local Claude Code login) on one workstation
 with Docker, between late October and mid November 2026. Token counts
-are prompt plus completion.
+are prompt plus completion; most prompt tokens are served from the
+provider's cache.
+
+- [Summary](#summary)
+- [Replicating published findings](#replicating-published-findings)
+- [End-to-end scans](#end-to-end-scans)
+- [Discovery benchmarks](#discovery-benchmarks)
+- [Ordering the verification queue](#ordering-the-verification-queue)
+- [Layer measurements](#layer-measurements)
+- [Not yet measured](#not-yet-measured)
 
 ## Summary
 
-- **End to end it works for defects a sanitizer can witness.** Full
-  scans of libexpat, libxml2 and curl each ended in reproduced findings
-  with validated root-cause patches. libexpat's maintainer accepted
-  two of four advisories and declined two as documented behaviour; a
-  curl fix was merged upstream.
-- **On defects nobody picked, it finds about six in ten.** A bench made
-  from libxml2's and libexpat's own recent fixes: 6 of 10 defects found
-  on the vulnerable tree, none still reported on the fixed tree.
-- **It is weak on logic defects.** Of three curl defects that corrupt
-  no memory, none was detected on a whole-file scan and at most one of
-  three on any later run.
-- **Verification is the scarce resource.** On a large tree thousands of
-  points compete for a few hundred verifier runs, and the cut falls
-  among points that are mostly real.
-- **Cost.** A full scan of a 175 k-line library took 617 M tokens and 51
-  hours, most of them waiting for the provider's usage window.
+| Question | Answer | Where |
+|---|---|---|
+| Given the function, does it find a defect someone else published? | 16 of 24 on the development half (OpenSSL 7 of 7, curl 9 of 17) before the losses were studied | [Replication](#replicating-published-findings) |
+| Where are known defects lost? | Five of the eight losses were dismissals: some pass had the behaviour in front of it and let it go as harmless, intended or unlikely | [What the lost cases had in common](#what-the-lost-cases-had-in-common) |
+| Given only the files, does a scan find them? | Half: 7 of 14 in one scan of eight curl files by a model's reading, 8 of 13 by the place of the fix, the two agreeing on 5 | [Fourteen known defects in one scan](#fourteen-known-defects-in-one-scan) |
+| How is a change judged? | On scan sets of projects it was not tuned on (87 known defects in seven projects, none scanned yet), where "found" means a reproducer that the upstream fix silences | [Two measurements](#two-measurements) |
+| Does it work end to end? | Yes, for defects a sanitizer can witness: full scans of libexpat, libxml2 and curl ended in reproduced findings with validated patches | [End-to-end scans](#end-to-end-scans) |
+| Is what it confirms a vulnerability? | Mostly not: input alone triggers 10 to 29% of the points a verifier finds real | [Where the points go](#where-the-points-go) |
+| What limits a large scan? | Verifier runs. Thousands of points compete for a few hundred, so the order of the queue decides what is found | [Ordering the verification queue](#ordering-the-verification-queue) |
+| What does it cost? | A function-scoped scan 2.6 M tokens; a full scan of a 175 k-line library 617 M tokens and 51 hours, most of them waiting for the provider's usage window | below |
+
+## Replicating published findings
+
+The question: if another audit found a defect, does nGnomes find it too?
+The cases are that audit's findings, not ours, so nobody here chose them.
+
+### The records
+
+379 published records of C/C++ defects credited to one AI-assisted audit
+programme (AISLE's), across 57 projects, each tied to the commit that
+fixed it. FFmpeg has 143, curl 34, SSSD 24, OpenSSL 23, Wireshark 18,
+FreeBSD 13, krb5 11, GnuTLS 9, glibc 8, libXi 7; 47 other projects have
+one to five each. 348 of the records name the finder in a primary source
+(the project's advisory, the CVE record or the fixing commit).
+
+`scripts/cvebench.sh` turned the records of nine projects (the ones with
+the most, the operating-system tree left out) into the 269 bench cases
+of `bench/known.json`, with no model involved. Eight records make no
+case: their fix removes the file, or changes no function of a product
+source. A case names the functions that hold a line its fix changed and
+carries the day of the fix: 227 of the 269 were fixed after June 2026,
+later than anything the models used here were trained on. OpenSSL is
+the exception, with 21 of its 22 fixed before.
+
+### Two measurements
+
+| | Given the function | Given the files |
+|---|---|---|
+| Script | `bench.sh --functions` | `setbench.sh` |
+| The scan is told | the functions the fix changed | some files of a tree in which several known defects stand together |
+| It answers | does the pipeline see the defect when it looks there | does a scan find the defect, having to choose where to look |
+| Cost | 2.6 M tokens a case | 50 to 90 M tokens for a dozen cases |
+| Used for | a quick diagnostic of one class | **judging a change** |
+
+The rest of this section reports both. Three rules keep the second one
+honest:
+
+- **A project is tuned on or held out, whole.** Everything measured so
+  far was measured on curl and OpenSSL, and changes were made with their
+  misses in view. The other seven projects have been counted (what the
+  facts select) but not scanned. A change is kept when a held-out
+  project's set does not get worse.
+- **"Found" is decided by execution.** A model that reads a point and a
+  fix agrees with itself only most of the time, and the place of a fix
+  cannot tell two defects in the same lines apart (both are measured
+  [below](#the-same-scan-read-by-code)). So where a scan reaches
+  reproduction, the upstream fix is put into the tree in the sandbox and
+  the scan's reproducers are run again: a reproducer that fires on the
+  tree as scanned and falls silent under the fix reproduced the defect
+  that fix removes. No patch of ours has to resemble the upstream one.
+- **What else was reported is counted.** Each scoreboard gives the
+  upheld points at no known fix and the tokens per defect reached, and a
+  set can be scanned again with every fix applied.
+
+`setbench.sh --generate` made 13 scan sets from the cases, by code: per
+project, the tree before one case's fix at which the most cases' fixes
+still apply, and the files those cases name, up to twelve files and 320
+KiB a set.
+
+| Project | Half | Sets | Known defects in them | Files | Mostly |
+|---|---|---|---|---|---|
+| curl | dev | 2 | 12 + 6 | 8 + 5 | decisions about trust and state |
+| OpenSSL | dev | 2 | 11 + 6 | 9 + 6 | bounds, absent fields |
+| FFmpeg | held-out | 2 | 17 + 14 | 12 + 12 | resources, bounds |
+| SSSD | held-out | 2 | 15 + 7 | 12 + 7 | bounds, absent fields |
+| krb5 | held-out | 1 | 11 | 10 | resources |
+| libXi | held-out | 1 | 7 | 4 | bounds |
+| GnuTLS | held-out | 1 | 6 | 6 | bounds, encodings |
+| Wireshark | held-out | 1 | 6 | 6 | bounds |
+| glibc | held-out | 1 | 4 | 4 | bounds, lifetimes |
+
+122 defects in all, 87 of them in held-out projects, of which 79 were
+fixed after June 2026. The held-out sets are mostly memory safety; the
+tuning so far was mostly on decisions. No held-out set has been scanned
+yet.
+
+One finder's records should not define the target either. For three
+held-out projects, `bench/sets-history.json` holds sets made from the
+records together with the project's own recent fixing commits
+(`selfbench.sh`): libXi 18 defects in five files (7 from the records, 11
+from its history), krb5 16 (11 and 5), GnuTLS 14 (5 and 9).
+
+### Given the function: the protocol
+
+Each case is scanned on the commit before its fix, narrowed to the
+functions the fix touched (up to twelve, over up to three files), with
+four investigations, six verifications and two second looks. Cheap and
+main tier: Sonnet; strong tier: Opus. The build is skipped, so the fix
+history takes no part. A hash of the case id puts each case in a
+**development** half or a **held-out** half.
+
+The rounds below ran on the first version of the cases, whose functions
+were read from the fixes' hunk headers. Git prints there the definition
+above a hunk, so 28 of those 268 cases named a function the fix did not
+change or missed one it did; the cases now take their functions from the
+two sides of the fix.
+
+A grader (a model shown the fix's diff and the published description)
+says which of the scan's points describe the defect, and where a defect
+that was not found was lost:
+
+| Stage | Meaning |
+|---|---|
+| found | a point that describes the defect was confirmed or left plausible |
+| rejected | such a point was raised and the verifier rejected it |
+| not verified | such a point was raised and never reached a verifier |
+| never raised | no point describes it |
+
+This measures "given the functions, is the defect found". A full scan
+also has to pick the functions.
+
+### Development half: curl and OpenSSL
+
+All 24 development cases of the two projects, 61 M tokens (2.6 M a
+case, eight to ten minutes each).
+
+| Project | Cases | Found | Never raised | Rejected | Not verified |
+|---|---|---|---|---|---|
+| OpenSSL | 7 | 7 | 0 | 0 | 0 |
+| curl | 17 | 9 | 3 | 3 | 2 |
+
+- **OpenSSL's seven** are a stack overflow in CMS parsing, a double
+  free in OCSP checking, four dereferences of absent fields, and a
+  digest computed over silently truncated input. All were confirmed.
+- **curl's seventeen** are mostly decisions about trust and state. The
+  nine found include a certificate check skipped under QUIC, a cached
+  trust store reused across settings, a `.netrc` password used for the
+  wrong login, a TLS setting that leaks into a process-wide library
+  option, and three lifetime defects.
+- **Pointed at the function, both kinds of pass see the defect.** In
+  14 of the 16 finds an investigation and a per-function pass each
+  raised it; two came from per-function passes alone, none from an
+  investigation alone.
+
+### What the lost cases had in common
+
+Each lost case was read from its scan's records (the prompts shown, the
+transcripts, the verdicts) and described as a class, never as a case.
+
+| What was lost | Stage | Why | What was changed |
+|---|---|---|---|
+| A pointer to something a short-lived object owns, built into a pooled object that outlives it | never raised | The function had no facts: the grammar had given up on it, and the member sat one step down (`a->b.c`), declared under a conditional. No question looked at a lifetime from the side of whoever holds the pointer | Facts follow members through members and conditionals, and a function the grammar loses is read again on its own. A fifth investigation kind, `holding` |
+| A tab ends an attribute name, the reading loop stops, the rest of the header is dropped and the record is kept | never raised | The ledger held the specification's sentence about tabs. Passages were matched to functions by shared words, so the hunters were shown the table of contents and not the algorithm | A function is shown the passages its own rules were read from. The questions ask how a parse can stop before its input does, and what is kept |
+| A completion flag left unset on one path: a setup step runs again and undoes what a callback installed | never raised | An investigation saw it and called it "only redundant work" without reading the caller | A case an investigation sets aside becomes a point for the verifier. The decision question asks about a step that runs twice. Prompts list the fields a function writes that others read |
+| A pooled connection carries a client certificate to a transfer that asked for no TLS | rejected | Two investigations, triage and the verifier each named the case and set it aside: "more protection than it asked for" | A rejection is a statement about the code, never about consequences (below). The decision question tests reuse from both sides |
+| A line too long, written by a server's cookie, aborts the next load of the cookie file | rejected | The verifier agreed it happens, called the file trusted and the effect a quirk | The same rule. Data the program stored from outside is outside data when read back |
+| A peer keeps a read loop running past the transfer's time limit | rejected | The point named a wrong mechanism, and nothing asked what ends a loop the sender keeps feeding | The surface question and the resource class ask it: a bound is something no input avoids |
+| Host-key options skipped after a redirect to another scheme | not verified | Raised correctly, rated 0.12 by triage on a guess about callers it was not shown, behind six seats | Nothing kept: a rule against such guesses measured worse ([below](#triage-against-verdicts-the-curl-scan-already-had)) |
+| Unbounded recursion over nested parts | not verified | Barely raised: one low-scored point about something else | The resource class names recursion and loops without a bound |
+
+**The common thread is dismissal.** In five of the eight, some pass had
+the behaviour in front of it and let it go: an investigation called it
+redundant work, two investigations and a verifier called it more
+protection than was asked for, a verifier called it a quirk, another
+closed with the project's policy, and triage guessed that callers it
+could not see made it safe. The verifier may no longer do that: `rejected` says the
+code prevents what the point describes, a rejection lists the cases
+its quoted guards do not cover, and one that names such a case is
+refused unless the project's own documentation, by quote, makes the
+case intended. What a defect is worth is carried by its severity,
+trigger and policy quotes, which rank it and class its report.
+
+### The lost cases, run again
+
+Each of the eight was scanned once more, under the same protocol, with
+the changes of the table above in place, and the flag case a second time
+after one further change (32 M tokens in all).
+
+| What was lost | Development round | Run again |
+|---|---|---|
+| A pointer kept by a pooled object that outlives its owner | never raised | **found**, confirmed: the `holding` investigation reported that the pooled connection's TLS context keeps a library context the easy handle frees |
+| A tab ends an attribute name and the rest of the header is dropped | never raised | **found**, confirmed |
+| A pooled connection carries a client certificate to a transfer that asked for no TLS | rejected | **found**, left plausible: no rule in the tree says either way |
+| A line too long aborts the next load of the cookie file | rejected | **found**, confirmed |
+| A peer keeps a read loop running past the time limit | rejected | **found**, confirmed: "no iteration or byte bound" |
+| A completion flag left unset on one path | never raised | raised with the right mechanism once the prompt named the flag its callers test; rated 0.2 by triage and not reached in six verifications |
+| Host-key options skipped after a redirect | not verified | not verified again |
+| Unbounded recursion over nested parts | not verified | never raised |
+
+Five of the eight are found. The three that are not were each lost
+before a verifier saw them: what limits them is what gets raised and
+what gets a seat, not what a verifier concludes.
+
+### Fourteen known defects in one scan
+
+The bench above names a defect's functions. A scan is not told where to
+look, so one scan was given the eight source files that held fourteen of
+the curl records at one commit (201 functions). It ran twice over the
+same stored points: first as scans then ran, with 24 investigations
+planned from the facts' shape and a ceiling of 80 verifications (55 M
+tokens); then continued, with 24 more investigations aimed by the points
+and the ceiling at 200 (30 M more).
+
+| Stage | First run | Continued |
+|---|---|---|
+| found | 2 | **7** |
+| raised, and still waiting when verification ended | 6 | 2 |
+| never raised | 6 | 5 |
+
+- **The first run was short of seats and looked in the wrong places.**
+  It raised 847 points and verified 80, of which 35 were real:
+  verification ended at its ceiling while 44% of its verdicts still
+  found a defect. Its 24 investigations, planned before any function had
+  been read, started in the functions of six of the fourteen. Nothing
+  was rejected.
+- **Every new find came from an investigation.** Of the five, three were
+  reported by an investigation that began in a function the hunters had
+  raised most in, one by the question that follows outside data through
+  a read loop, and one was a case an investigation had set aside as
+  harmless, which the verifier then upheld. Two of the five had never
+  been raised by any per-function pass.
+- **The queue was still paying when it was cut again.** Of the 120 new
+  verdicts 96 found a defect (65 confirmed, 31 plausible), most of them
+  rated low or informational; the last 40 still found one 62% of the
+  time, with 348 eligible points waiting.
+- **Two of the seven still missed were raised and never met a
+  verifier**: a line limit that differs between the code that writes a
+  file and the code that reads it, and the load that one refused line
+  aborts. Five passes raised them; an older triage text rated them 0.12
+  to 0.15 for a consequence that looked minor, and the queue was cut
+  above them.
+- **Five were never raised.** A second trust setting left out of the
+  comparison that the investigation of the first was asked about twice;
+  a public-suffix boundary; a check of direction in a state machine;
+  reuse after a redirect. One has its defect in a file the scan was not
+  given.
+
+The grader is a model, and it was first given too little: its input was
+cut to sixty points, and in a scan of many files those were the
+investigations' findings from all of them, with none of the points of
+the function asked about. Three cases read as raised after the first run
+therefore read as never raised after the second. It now grades every
+point, in batches, the function's own first; the figures above are from
+that reading.
+
+#### The same scan read by code
+
+The set generator, given that tree and those files, finds thirteen of
+the fourteen there: one fix applies only after other changes to its
+file, so code cannot say its defect is in this tree. `setscore.py` then
+reads the stored scan without a model. A defect is **at the fix** when
+an upheld point quotes code within three lines of a line its fix
+changes.
+
+| Reading | Found, of 13 |
+|---|---|
+| The grader (a model, shown each fix's diff and every point) | 6 |
+| At the fix (code, by place) | 8 |
+| Both | 5 |
+
+- **Place overcounts where defects are neighbours.** Three of the eight
+  rest on a point about another fault in the same lines: an option
+  packet accepted at any time, beside the missing check of direction; a
+  tab that ends a header's attributes, beside the public-suffix check;
+  one missing field of a comparison, counted for the fix of each of the
+  two fields it lacks.
+- **Place undercounts where the evidence is quoted elsewhere.** One
+  defect the grader found is upheld on lines of its function that the
+  fix does not touch.
+- **Where a defect was lost can be read by code.** For the four that
+  neither reading finds, code says three had points in their function
+  that never met a verifier and one had an upheld point there about
+  something else. The grader, once it was shown those points, says two
+  of the three describe the defect and were never verified.
+
+Neither reading is a measurement to tune on, which is why a scan set is
+meant to run through reproduction. The scan upheld 131 points, 116 of
+them at no known fix: by either reading it cost 10 to 14 M tokens and
+fifteen to twenty other reports for each known defect it reached.
+
+**Where to look can be read from the points.** The same scan's points,
+as they stood before any investigation or verdict, replayed without a
+model (`hunt_plan`): how many of the fourteen have one of their
+functions among the first N places investigations would start.
+
+| Order of the targets | First 12 | First 24 | First 36 | First 48 |
+|---|---|---|---|---|
+| The facts' shape alone, kinds in turn (what the scan ran) | 5 | 6 | 7 | 7 |
+| Functions by their best point | 4 | 5 | 9 | 9 |
+| Functions by their length | 2 | 6 | 10 | 12 |
+| Functions by the sum of their points' worth | 7 | 9 | 11 | 11 |
+| Two by that sum, then one by shape, in turn (what a scan runs now) | 8 | 10 | 11 | 12 |
+
+A point's worth is its triage estimate times its stake as forecast. The
+sum over a function's points is what is expected to be found there, and
+it orders functions far better than the best single point does: several
+passes that each saw something say more than one confident guess. The
+shape list reaches functions no sum points to, so the two are joined.
+
+Fourteen defects in one tree of one project is a small sample, and the
+replay counts where an investigation would start, not what it would
+find.
+
+### What the shapes select
+
+The comparisons, copies and hand-offs that investigations start from,
+counted on each project's tree without a model (`pairwise_report`):
+
+| Tree | Functions | Comparisons | Copies | Hand-offs (`holding`) |
+|---|---|---|---|---|
+| curl `lib/` | 3,921 | 17 | 6 | 85 |
+| OpenSSL | 23,442 | 76 | 37 | 695 |
+| FFmpeg | 32,857 | 202 | 97 | 258 |
+| krb5 | 8,742 | 19 | 11 | 202 |
+| SSSD | 9,584 | 23 | 6 | 154 |
+| GnuTLS | 7,473 | 2 | 1 | 112 |
+| glibc | 19,594 | 39 | 18 | 18 |
+| Wireshark | 150,437 | 49 | 19 | 2,628 |
+| libXi | 141 | 0 | 0 | 0 |
+
+The facts pass runs on every tree, on the 2 MiB stack a worker thread
+has. It did not at first: a scan of FFmpeg stopped in this pass on a
+table nested five thousand levels deep, until the tree walk kept its own
+list of nodes. Wireshark's 150 thousand functions take six minutes.
+
+**A function defined once per build configuration.** Files that define
+a function twice, the implementation under one branch of a conditional
+and a stub under the other, are common: curl has 120 such names, GnuTLS
+155, krb5 106, SSSD 47. A call used to reach one definition, often the
+stub, and where the grammar read only the stub the implementation was
+not in the facts at all. With every definition counted and reached:
+
+| Tree | Functions reachable from an entry point, before | After |
+|---|---|---|
+| curl (tuned on) | 4,281 | 4,446 |
+| krb5 | 6,577 | 6,655 |
+| GnuTLS | 4,833 | 4,880 |
+| SSSD | 8,302 | 8,309 |
+| libXi | 141 | 141 |
+
+**A full scan can ask few of the questions.** On the stored full scan
+of curl the shapes alone make 808 investigation targets (400 decisions,
+282 surfaces, 105 lifecycles, 21 comparisons) for a default of twelve
+investigations, and most of the functions the curl fixes touched were no
+target or a decision target several hundred places down. The
+function-scoped figures above say what the pipeline finds when it
+looks; [where it looks](#fourteen-known-defects-in-one-scan) is a
+question of its own.
+
+### Cautions
+
+- The grader is a model. It was given the published description, and a
+  reply it could not parse once read as "not a defect fix"; the grader
+  now refuses such a reply, and the case was graded again.
+- The model may have read about the older records: 21 of OpenSSL's 22
+  cases were fixed before July 2026, so its seven of seven is the
+  figure here that says least. Of curl's 33, 24 were fixed after.
+- Losses that look like chance are not always chance: two parallel runs
+  of one investigation settled on the same invariant in every case
+  where both ran. A second run now comes after the first and is told
+  what the first tested.
 
 ## End-to-end scans
 
@@ -37,205 +391,134 @@ are prompt plus completion.
 | Advisories | 3 | 14 | 67 | 41 |
 
 The libxml2 figures cover both of its passes; the curl figures are at
-the scan's first completion, before individual clusters were retried.
+the scan's first completion. All four scans predate the logic family,
+investigations and triage.
 
-### zlib
+**zlib.** Every layer in 48 minutes. Reproduced: a sentinel collision in
+`inflateMark` and two NULL dereferences. Two patches were rejected for
+the right reasons: one changed a documented return value, the other
+left the reproducer firing.
 
-A targeted scan of the inflate sources through every layer, in 48
-minutes. Reproduced: a sentinel collision in `inflateMark` (driver
-assertion) and two NULL dereferences under ASan. Two patches were
-rejected for the right reasons: one changed a documented return value
-and the judge called it a specification violation; the other left the
-cluster's reproducer firing. Most confirmed findings need API misuse to
-reach, and the reports say so.
+**libexpat** (commit f1368246, recall-maximising settings).
 
-### libexpat
+- Found: four heap use-after-free clusters under ASan and nine logic
+  defects by driver assertion.
+- The maintainer accepted two of the first four advisories as valid
+  defects without an attack vector and declined two as documented
+  behaviour. Both declined advisories had been rated HIGH. Discovery
+  now reads the whole tree's documentation and sets documented
+  behaviour aside before reproduction.
+- The provider's safeguards refused the reproducer prompts of three
+  clusters. They stay in the index with the verifier's evidence.
+- Eight of eleven accepted patches put their test into expat's own
+  test files.
 
-A scan of `expat/lib` at commit f1368246 under the recall-maximising
-settings (three generalist passes, verifier cap 300, score threshold
-0.15).
+**libxml2** (commit 2034036d, two passes).
 
-- **Found.** Four heap use-after-free clusters under ASan (a child
-  parser freed after its root, event pointers left dangling after an
-  error return, a reset with live child parsers, a handler that clears
-  itself inside a callback) and nine logic defects by driver assertion
-  (a surrogate-split guard that inspects the wrong end, a hash salt
-  that can be zeroed with its flag left set, `isPublicId` accepting
-  non-ASCII bytes, and others).
-- **What the maintainer said.** Of the first four advisories reviewed,
-  two were accepted as valid defects without an attack vector and fixed
-  independently; two were declined as documented behaviour (the
-  reference manual says parent parsers must outlive subparsers). Both
-  declined advisories had been rated HIGH. Discovery now reads the
-  whole tree's documentation and sets documented behaviour aside before
-  reproduction.
-- **Not reproduced.** The provider's own safeguards refused the
-  reproducer prompts of three clusters, including the two
-  highest-priority findings. They stay in the index with the
-  verifier's evidence.
-- **Regression tests.** Eight of the eleven accepted patches put their
-  test into expat's own test files; three wrote a standalone driver.
-
-### libxml2
-
-A full scan at commit 2034036d, tests and bindings excluded from
-hunting, in two passes (the second resumed with a higher cluster cap).
-
-- **Found.** Ninety-four reproduced records. In the first pass: 15 heap
-  use-after-free, 9 heap buffer overflow, 7 NULL dereference, plus
-  overflows, bad frees, a data race and a hang. Input-triggered
-  findings with validated patches include a type-confused `xmlHashScan`
-  call that reads the stack, an unclamped length passed to
-  `xmlStrndup`, and a dangling `doc->intSubset` after a DTD is
-  replaced.
-- **Out-of-memory paths.** Thirteen findings reproduce only when the
-  reproducer injects an allocation failure. They are reported one
-  severity step lower and labelled.
-- **Patches not accepted (18).** Nine still fired their reproducer, six
-  raised a further signal in the patched function, two made the path
-  unreachable instead of fixing it, one was rejected by the judge.
-- **A caveat on the 49 accepted patches.** None put its regression test
-  into libxml2's own suites, and the suite criterion ran against a
-  build that did not contain the patch. They were checked against
-  their reproducers and their own drivers only. The patch layer has
+- Found: 94 reproduced records, among them 15 heap use-after-free, 9
+  heap buffer overflows and 7 NULL dereferences. Thirteen reproduce
+  only with an injected allocation failure and are reported one
+  severity step lower.
+- Of 13 reports sent, one was declined as a call that was never
+  supported, three were withdrawn as caller misuse, nine stayed open.
+  The other 54 were read by hand first and 11 were kept: the verifier
+  itself had marked 33 as reachable only by misuse, and ten needed
+  structure fields set by hand or contrived buffers. Reproduction now
+  leaves the first kind out, reads the reproducer's source for the
+  second, and a report says whether it is a vulnerability or a bug.
+- The 49 accepted patches were checked against their reproducers and
+  their own drivers only: none put its test into libxml2's suites, and
+  the suite ran against a build without the patch. The patch layer has
   since been corrected; these patches have not been validated again.
-- **Pace.** 36 of the 51 hours were spent holding for the provider's
-  five-hour usage window. Under a subscription the windows, not the
-  token budgets, set the pace.
+- 36 of the 51 hours were spent holding for the provider's five-hour
+  usage window.
 
-### curl
-
-A full scan of master after 8.23.0 with an OpenSSL build (1,005 of
-4,337 in-scope definitions belong to other backends and were excluded).
-Forty-one root causes were reproduced and 34 have accepted patches
-with regression tests. Of the pull requests
-the operator has opened from them so far, one was merged and one turned
+**curl** (master after 8.23.0, OpenSSL build). 41 root causes
+reproduced, 34 with accepted patches and regression tests. Of the pull
+requests the operator has opened so far, one was merged and one turned
 out to be fixed on master already.
 
 ## Discovery benchmarks
 
 A bench case is a known fix: the commit before it is the vulnerable
-tree, the fix is the fixed tree. A scan is targeted at the defect's
-file with the build skipped.
+tree, the fix is the fixed tree.
 
 ### A bench from two projects' own fixes
 
 `scripts/selfbench.sh` writes cases from a project's recent fixing
-commits, with no one choosing them. These are the first six it wrote
-for libxml2 and for libexpat. Each scan was narrowed to the function
-the fix changed, with four verifications. A grader (a model shown the
-fix's diff and the scan's surviving points) decided whether a point
-describes the flaw the diff removes.
+commits. The first six it wrote for libxml2 and for libexpat, each scan
+narrowed to the function the fix changed, four verifications, graded.
 
 | Project | Commits that fix a defect | Found on the vulnerable tree | Still reported on the fixed tree | Tokens (12 scans) |
 |---|---|---|---|---|
 | libxml2 | 6 of 6 | 4 | 0 | 12.8 M |
 | libexpat | 4 of 6 | 2 | 0 | 22.8 M |
 
-- **Found:** a wrong context pointer passed to a schema callback, a
-  leaked SAX handler, UTF-8 lead bytes from `0xF8` accepted as
-  four-byte sequences, a parser context passed where callbacks expect
-  user data, hash-table entries created with the wrong size, a binding
-  leaked on a failed overflow check.
-- **Missed:** an unchecked `strcat` and a cache race (in both, a
-  different defect of the same kind was reported in the same function),
-  a handler reset to NULL by a callback, an integer truncation.
-- **Set aside:** two libexpat commits are hardening, which the grader
-  recognised as not changing faulty behaviour.
+- Found: a wrong context pointer passed to a callback, a leaked
+  handler, UTF-8 lead bytes from `0xF8` accepted as four-byte
+  sequences, hash entries created with the wrong size, and two more.
+- Missed: an unchecked `strcat` and a cache race (a different defect of
+  the same kind was reported in each function), a handler reset by a
+  callback, an integer truncation. Three of the four were lost after
+  generation: one rejected, two never verified.
+- Two libexpat commits are hardening; the grader set them aside.
 
-Two cautions. Counting "some point survived in the function" would
-have read 10 of 12 on the vulnerable trees and 9 of 12 on the fixed
-ones, so only the graded figure means anything. And this run asks
-whether a defect is found given its function, not whether the function
-is found in its file.
+Counting "some point survived in the function" would have read 10 of 12
+on the vulnerable trees and 9 of 12 on the fixed ones. Only the graded
+figure means anything.
 
 ### Hand-picked CVE cases
 
 | Case | Result |
 |---|---|
 | zlib CVE-2022-37434 (heap overflow in `inflate`) | detected and confirmed, ranked 1 of 252; 4.7 M tokens |
-| the first upstream fix of that CVE | a confirmed NULL-dereference regression that fix introduced, later repaired upstream; now its own case |
+| the first upstream fix of that CVE | a confirmed NULL-dereference regression that fix introduced; now its own case |
 | zlib CVE-2016-9843 (out-of-bounds pointer formation) | missed on both trees; no sanitizer reports this defect |
 
-These were run with operator hints that named entry functions. The
-cases no longer carry hints and have not been run again without them.
-
-A second generalist pass (`ensemble = 2`) on the first case added 36%
-more raw points, the same number after dedup, no change in detection or
-rank, and 24% more tokens. It stays opt-in.
+These ran with operator hints that named entry functions. The cases no
+longer carry hints and have not been run again. A second generalist
+pass (`ensemble = 2`) on the first case added 36% more raw points, the
+same number after dedup, and 24% more tokens. It stays opt-in.
 
 ### Logic defects: three curl advisories
 
-Six curl advisories were fixed in 8.22.0: one use-after-free and five
-security decisions that did not hold. Three of the five are bench
-cases here: a connection reused across trust-store settings, a
-`Secure` attribute lost to a tab, and a cookie scoped to a public
-suffix.
+Three decisions that did not hold, used as bench cases while the logic
+family was built: a connection reused across trust-store settings, a
+`Secure` attribute lost to a tab, a cookie scoped to a public suffix.
 
 | Run | Reuse across settings | `Secure` lost to a tab | Public-suffix cookie | Fixed trees |
 |---|---|---|---|---|
 | whole file, new lenses off | missed | missed | missed | not run |
-| whole file, new lenses on | raised, then rejected by the verifier | never raised | never raised | clean |
-| one function, first rule ledger | nothing survived | **found** | not raised | clean |
-| one function, revised rule ledger | not run | not raised | raised, not verified | clean |
+| whole file, new lenses on | raised, then rejected | never raised | never raised | clean |
+| one function, rule ledger | nothing survived | found once in three runs | raised, not verified | clean |
+| one function, four investigations | a sibling **found**; in a later run the defect itself **found** | not raised | **found** | clean for both finds |
 
-- **The reuse defect was argued away.** The verifier named the very
-  setting the fix later added to the comparison, and rejected the point
-  because the setting is derived from a bitmask that is compared. It is
-  also set by a build-time default.
-- **The tab defect is within reach but not reliable.** The logic
-  specialist described it in one run of three.
-- **The public-suffix defect needs the specification.** Nothing in the
-  function looks wrong. Once the rule ledger read the cookie
-  specification the tree links to, the rule check raised the defect by
-  name on the vulnerable tree. It scored 0.3 and was not among the six
-  points verified.
-- **Cost of the new lenses on a whole-file scan:** 2% more tokens on a
-  small file, 10% more on a 39-function file.
+- **Reuse.** One run of the decision question found that the flag for
+  automatic client certificates sits outside the compared structure;
+  another found the same of the native CA store, which is the
+  advisory. Both are real, and upstream has fixed both. Two runs of one
+  question do not find the same things.
+- **Public suffix.** Nothing in the function looks wrong. The decision
+  question raised it with the passage of the cookie specification from
+  the ledger and the tree's own cookie document. It was verified only
+  once reserved seats stopped counting against a family's share.
+- **A verdict that did not hold still.** A finding that two cookie
+  prefixes are matched case-sensitively was rejected once (and the
+  second look upheld that) and left plausible twice. Where a rule is
+  disputed, a verdict is not stable from run to run.
 
-The stored full-tree curl scan, which ran after all six fixes, has no
-verified point in any of the fixed functions. Five unverified points
-there are of the advisories' kind; all had been filed under the input
-family at scores of 0.03 to 0.2.
+**A rule that misfired.** Early function-scoped figures were taken with
+a rule that asked a rejection to account for every writer of a struct
+field it named, where any word that is also a field name counted: 826
+of 855 such mentions were ordinary prose. The rule now needs an
+identifier-shaped word or a member access. Graded detections were not
+affected; two cases run again cost 1.5 M tokens instead of 2.8 M.
 
-### A defect in the verifier's rejection rule
-
-Every self-bench and function-scoped figure above was taken with a
-rule that misfired: a rejection that named a struct field the function
-never touches had to account for that field's writers, and any word
-that is also a field name counted as naming it. Of 855 such mentions in
-forty scans, 826 were ordinary prose (`parser`, `buffer`, `input`).
-The rule now requires an identifier-shaped word or a member access.
-
-The graded detections are not affected. The scans did leave more
-points `plausible` than they should have and cost more: two libxml2
-cases run again found both defects, left nothing standing in either
-fixed function, and took 1.5 M tokens where the same four scans had
-taken 2.8 M.
-
-## How score predicts a real finding
-
-Share of verified points that were confirmed or plausible, by the score
-the generator gave them:
-
-| Generator score | libexpat | libxml2 |
-|---|---|---|
-| 0.2 | 7.5% | not verified |
-| 0.3 | 18% | not verified |
-| 0.5 | 36% | 40% |
-| 0.6 | | 54% |
-| 0.7 | | 73% |
-| 0.8 | | 93% |
-
-On libexpat, 15 of the 33 surviving points scored 0.2 and would not
-have been verified at the default threshold of 0.3, at a price of about
-190 rejected verifications. On libxml2 the cap bound everything: 13,671
-points competed for 300 runs and nothing below 0.4 was verified. On a
-tree that size the cap, not the threshold, is the lever.
+## Ordering the verification queue
 
 ### Where the points go
 
-Read from the stored records of the three full scans (no new run):
+Read from the stored records of the three full scans:
 
 | | libexpat | libxml2 | curl |
 |---|---|---|---|
@@ -244,119 +527,211 @@ Read from the stored records of the three full scans (no new run):
 | Confirmed or plausible | 33 | 170 | 73 |
 | Functions with a point | 322 | 2,419 | 2,607 |
 | Functions with a verified point | 154 (48%) | 254 (11%) | 252 (10%) |
+| Real points that input alone triggers | 29% | 10% | 16% |
 | Discovery tokens: generation / verification | | 400 M / 37 M | 311 M / 28 M |
 
-On the two large trees nine functions in ten that drew a point never
-had one looked at, and generation took eleven tokens for every one
-spent verifying. A verification cost about 95 k tokens on curl and
-124 k on libxml2. Of the 254 libxml2 functions that did get a
-verification, 148 held a real point.
-
-The cut fell inside bands that still pay. On curl the 0.4 band
-confirmed 16% and 125 of its 297 points went unverified; the 0.3 band
-confirmed 9% on the 11 of 928 points it was given. Applying each
-band's measured rate to its unverified points gives about 106 real
-points left behind on curl, against 73 found. On libxml2 the 0.5 band
-confirmed 47% with 94 points unverified, and the 628 points of the 0.4
-band got one verification between them. These are estimates from
-rates measured on the verified part of each band, and several points
-may describe one defect.
-
-Seats were not spent where they paid. On curl the resource family
-confirmed 29 of 62 verified points and held 2,332; the pointer family
-confirmed 8 of 74 and the spatial family 3 of 27. On libxml2 the
-pointer family confirmed 49 of 73. The yield of a family is a property
-of the tree, and nothing moved seats towards it during a scan.
-
-The four defects the self-made bench missed, read from their scans:
-one was raised and rejected (the verifier showed that neither caller
-can reach it; upstream hardened it anyway), two were raised at scores
-of 0.10 and 0.30 and never verified under that bench's cap of four,
-and one was never raised. Three of four were lost after generation.
-
-Specialists were 83% of libxml2's generation calls. In single-threaded
-libexpat the concurrency family took 73 verifications and confirmed
-only API misuse; it now runs only where a tree uses threads.
+- On the two large trees nine functions in ten that drew a point never
+  had one looked at, and generation took eleven tokens for every one
+  spent verifying.
+- The cut fell inside bands that still pay. On curl, applying each score
+  band's measured rate to its unverified points gives about 106 real
+  points left behind, against 73 found.
+- Seats were not spent where they paid: on curl the resource family
+  confirmed 29 of 62 verified points, the spatial family 3 of 27.
+- By generator score the share found real rose from 7.5% at 0.2
+  (libexpat) to 93% at 0.8 (libxml2). On a large tree the cap, not the
+  threshold, is the lever.
 
 ### Triage against verdicts the curl scan already had
 
-Forty functions of the stored curl scan whose points had verdicts,
-half of them holding a real point. The verdicts were hidden and the
-triage pass run over every stored point of those functions: 294 points
-in 42 calls and 875 k tokens, about 21 k a call. Forty-nine of the
-points had a verdict to compare with.
+The verdicts of the stored curl scan were hidden and the triage pass run
+over every stored point of 150 sampled functions (about 24 k tokens a
+call). Each judged point stands for as many points of the scan as its
+kind was sampled down by.
 
-| | Verifier found real (20) | Verifier rejected (29) |
+| | Verifier found real | Verifier rejected |
 |---|---|---|
-| Refuted by triage, with a line of the code shown | 0 | 4 |
-| Mean triage estimate | 0.37 | 0.18 |
-| Mean generator score | 0.52 | 0.44 |
+| Refuted by triage, with a line of the code shown | 1 of 94 | 16 of 123 |
+| Mean triage estimate | 0.34 | 0.22 |
+| Mean generator score | 0.43 | 0.38 |
 
-A real point was ranked above a rejected one in 84% of the pairs by
-the triage ranking and in 78% by the generators' scores. With seats
-for a third of the 49 points, the triage ranking reaches 15 of the 20
-real ones and the generators' scores 11.
+A real point ranked above a rejected one in 71% of the pairs by the
+triage ranking, in 61% by the generators' scores.
 
-Three cautions. The sample is small and comes from points that had
-already been chosen for verification, which are the ones the
-generators scored highest; the 245 points without a verdict, 71 of
-them refuted, say nothing either way. Triage estimates run lower than
-generator scores, which is why a point meets the verification
-threshold by the higher of the two. And the yield-driven rounds and
-the weighting of seats by stratum have unit tests only: no scan has
-run with them.
+**Who decides the trigger.** For points the verifier found real:
 
-### The curl scan's points, triaged and verified until they stopped paying
+| The triage pass said | Real points | Input-triggered, per the verifier |
+|---|---|---|
+| input | 23 | 51% |
+| caller | 58 | 10% |
+| fault | 42 | 2% |
 
-Run on a copy of the stored curl scan's records: nothing was hunted
-again, the 13,432 points it had raised were triaged and verification
-went on in rounds from the 300 verdicts it already had. (A first
-resume deduplicated the stored points a second time and folded them
-into 12,514; a resume no longer does that.)
+**The queue replayed** (559 points: 127 real, 22 input-triggered, 7 of
+those of a memory, boundary or read class). Each cell is real / input-
+triggered / of those, a serious class / worth.
+
+| Seats | Generator score | Triage estimate | Triage estimate × stake |
+|---|---|---|---|
+| 56 (10%) | 26 / 5 / 2 / 5.7 | 21 / 6 / 1 / 5.7 | 21 / 8 / 2 / 7.8 |
+| 112 (20%) | 37 / 7 / 3 / 9.1 | 41 / 11 / 2 / 10.7 | 39 / 13 / 4 / 13.9 |
+| 184 (33%) | 58 / 8 / 4 / 13.3 | 69 / 17 / 3 / 17.2 | 55 / 17 / 6 / 17.5 |
+| 279 (50%) | 79 / 11 / 5 / 17.4 | 92 / 20 / 6 / 22.1 | 74 / 17 / 6 / 20.9 |
+
+The stake is the one the queue applies before a verdict: the trigger
+factor drawn halfway to that of an unknown trigger, the class factor to
+its square root. **At full strength it measured worse** (50 / 15 / 6 /
+16.9 at a third of the seats), which is why it is drawn in.
+
+**The estimate is of whether a defect is there, not of how much it
+matters.** With the triage prompt saying so, run again on 150 functions
+of the scan's first 299 verdicts: a real point ranked above a rejected
+one in 80% of the pairs (generators' scores 70%); at a third of the
+seats the estimate reached 55 real points where the scores reached 33.
+Points rated 0.5 and above were real 68% of the time, those below 0.15
+4%.
+
+**A rule that was tried and not kept.** Triage was asked whether each
+estimate rested on code it was shown or on a guess about code it was
+not, and a guess was not allowed to lower a point below its generator's
+score. The 62 points the rule lifted were real 10% of the time, against
+33% for the rest; among low estimates, guessed ones were real as often
+as grounded ones (8% and 7%). The rule cost real finds at every seat
+count and was removed.
+
+Cautions: seven input-triggered points of a serious class is a small
+number to tune against; the points had been chosen for verification by
+the generators' scores; the stored verdicts were issued before a
+rejection had to be about the code.
+
+### The stored scans replayed with the class alone
+
+The three full scans predate the trigger, so only the class half of the
+stake can be replayed on them (`rank_eval`, no model). Cells as above.
+
+| | Seats | By likelihood | By likelihood × stake |
+|---|---|---|---|
+| curl (558 points, 130 real) | 111 (20%) | 41 / 7 / 3 / 10.1 | 32 / 7 / 5 / 11.5 |
+| | 184 (33%) | 66 / 11 / 5 / 15.9 | 45 / 9 / 6 / 13.8 |
+| libxml2 (299 points, 170 real) | 59 (20%) | 51 / 5 / 1 / 10.3 | 39 / 5 / 4 / 12.9 |
+| | 98 (33%) | 73 / 10 / 3 / 16.4 | 61 / 8 / 7 / 20.6 |
+| libexpat (298 points, 31 real) | 59 (20%) | 9 / 4 / 2 / 3.7 | 10 / 6 / 4 / 5.7 |
+| | 98 (33%) | 16 / 8 / 5 / 7.4 | 16 / 8 / 6 / 8.0 |
+
+The stake brings the input-triggered defects of a serious class forward
+and finds a fifth to a third fewer real points in all: the ones it
+passes over are leaks, unchecked results and crashes the application
+has to cause.
+
+### Where the specialists pay
+
+On the three scans, specialists that ran on functions with no untrusted
+input were the only source of 4,724 of curl's 12,514 points, 3,408 of
+libxml2's 13,698 and 283 of libexpat's 1,367. Of the 367 points a
+verifier found real, ten came from there alone: none reachable by
+input, five reachable only by misuse. Every specialist but the logic
+one now runs only where outside data is in play. In single-threaded
+libexpat the concurrency family took 73 verifications and confirmed
+only misuse; it now runs only where a tree uses threads.
+
+### Comparisons the facts can see
+
+Functions that take two objects of one struct type, read at least two
+of its fields, write none and answer with a value. On curl the list is
+headed by the function that decides whether two TLS configurations are
+the same, followed by the ones that compare two sets of credentials,
+two origins and two destinations. Each is handed to an investigation
+with the fields it leaves out; the counts per tree are in
+[What the shapes select](#what-the-shapes-select).
+
+### Verification until it stops paying
+
+On a copy of the stored curl scan, the 13,432 points were triaged and
+verification went on in rounds from the 300 verdicts it already had.
 
 | | Original run | Added by this run |
 |---|---|---|
 | Verifications | 300 | 260 |
 | Confirmed / plausible / rejected | 57 / 16 / 227 | 34 / 25 / 201 |
 | Share found real | 24% | 23% |
-| Functions with a verified point | 252 of 2,607 | 417 of 2,603 in all |
+| Functions with a verified point | 252 | 417 in all |
 | Tokens | 28 M verification | 38 M triage, 44 M verification |
 
-- **Triage** took 2,443 calls: 8,784 points triaged, 2,050 refuted with
-  a quoted line, 243 rated above their generator's score.
-- **Verification ended on the yield floor**, when 8% of the last 40
-  verdicts had found a defect, with 5,376 eligible points still
-  unverified (1,150 of them refuted by triage).
-- **The triage estimate predicted the verdicts** where the generators'
-  scores had not: points it rated 0.4 and above were found real in 20
-  of 47 cases, those at 0.3 in 35 of 172, those at 0.2 in 4 of 36. By
-  generator score the same verdicts read 17 of 54 at 0.4 and above, 22
-  of 129 at 0.3 and 19 of 73 between 0.15 and 0.3.
-- **What was found is mostly minor.** The 59 new real points are in 54
-  functions; the verifier rated 35 low, 20 informational, one medium,
-  and three reachable only by API misuse. By family: resource 33 of 90
-  verified, integer 5 of 24, temporal 6 of 23, pointer 6 of 45,
-  concurrency 5 of 40, input 2 of 20, spatial 2 of 16.
-- **The first hour ran with an unbounded stratum weight** and gave all
-  of its 40 verifications to the resource family (16 real). The rest
-  ran with finds weighed by severity, the weight bounded and a family
-  held to a third of a round; its first round took six pointer, six
-  concurrency, five input and one spatial point.
+- Verification ended on the yield floor, with 5,376 eligible points
+  still unverified.
+- The triage estimate predicted the verdicts where the scores had not:
+  points it rated 0.4 and above were real in 20 of 47 cases, those at
+  0.2 in 4 of 36.
+- What was found is mostly minor: of 59 new real points the verifier
+  rated 35 low and 20 informational.
 
-Read together: doubling the verifications held the share of real
-points where it was, so the old cap had been cutting in the middle of
-what pays; and on this tree what lay beyond it was low-severity. The
-family share that keeps the other families in view also pulls the
-recent yield down, so the floor ended the run while resource points
-were still confirming at better than one in three. None of the new
-points has been reproduced.
+Doubling the verifications held the share of real points where it was,
+so the old cap had been cutting in the middle of what pays; and on this
+tree what lay beyond it was low-severity.
+
+### What dedup folded
+
+A scan stores its points after they are folded. What was raised before
+that is still in the answers the scan kept, so `dedup_replay` reads them
+back and folds them again, without a model: once comparing a kept point
+by the words of everything it absorbed, as scans ran until now, and once
+by its own text, as they run now.
+
+| Scan | Raw points | Kept: all it absorbed | Kept: own text | Largest survivors stand for (raw points; functions they came from) |
+|---|---|---|---|---|
+| curl, eight files (tuned on) | 2,708 in 201 functions | 840 | 1,095 | 73, 63, 32, 26 (from 11, 8, 4, 2) → 14, 14, 13, 13 (from 1, 1, 2, 2) |
+| libXi, five files (held out) | 1,111 in 56 functions | 189 | 314 | 91, 89, 44, 38 (from 3, 5, 3, 4) → 20, 19, 18, 16 (from 1, 2, 2, 1) |
+
+- **Likeness chained.** Each point a survivor absorbed added its words
+  to what the next was compared with, so a point unlike the first was
+  folded in for resembling the tenth. One survivor in curl's TFTP
+  receive path, titled for data being written before a later check,
+  stood for 63 raw points of eight functions: a block number read with
+  no length check, an option packet accepted in any state, a peer
+  address pinned from the first datagram, an error string logged
+  unfiltered.
+- **A known defect went that way.** A point saying that received data is
+  delivered whatever state the transfer is in, which is one hunk of a
+  published fix, was raised by the decision specialist and folded into
+  that survivor. No stored point carried its text, and triage and the
+  verifier never read it.
+- **It is worse where defects cluster.** In libXi one survivor stood for
+  91 raw points in a function for which two out-of-bounds reads were
+  published and more were fixed since: whatever the scan raised there,
+  one verdict was all it could get.
+- **By its own text, a survivor stands for restatements.** The TFTP
+  function keeps 17 points, the seven ways the address pinning was
+  described among them as one.
+
+The cost is a longer queue: 30% more points on curl and 66% more on
+libXi, for the same verifier seats.
+
+### The check that decides "found", checked
+
+`upstream_check` was run on the stored full scan of curl before it was
+used on anything else: 41 root-cause clusters with a matched reproducer,
+no model, 25 minutes.
+
+| Step | Result |
+|---|---|
+| The reproducers run again on the tree as scanned (the control) | 38 fire, 2 are silent (a hang that leans on timing, a data race), 1 could not be run |
+| Three of the scan's own accepted patches, each put in as if it were an upstream fix | each silences the reproducer of its own cluster, with the defect's lines still run, and no other: 37 keep firing |
+
+So the check tells one defect's fix from another's on real builds, and
+the control matters: two reproducers in forty-one no longer fire when
+nothing has changed, and without it they would count for every fix.
+
+The same replay answered a question a review had left open. Two of those
+patches had been accepted on runs whose output was cut at 16 KiB, with a
+leak report in the part that was lost. Read whole, both runs are leaks
+of what hangs on a handle the driver never released, placed past the
+driver's own allocator in code the patch does not touch: both patches
+stand. The first rule tried for it would have refused one of them, which
+is how the rule for leaks came to ask who lost the block and not where
+it was allocated.
 
 ## Layer measurements
 
-### Build synthesis
-
-`scripts/trials.sh` runs the build layer alone from a bare
-`ubuntu:24.04` image.
+**Build synthesis** (`scripts/trials.sh`, from a bare `ubuntu:24.04`):
 
 | Project | Files | Attempts | Agent steps | Compile-db coverage | Tests | Wall |
 |---|---|---|---|---|---|---|
@@ -365,90 +740,49 @@ points has been reproduced.
 | libpng | 102 | 1 | 3 | 32% | pass | 254 s |
 | curl | 1063 | 1 | 4 | 45% | 1753 of 1753 | 595 s |
 
-All four validated at the first attempt as CMake debug builds with a
-compile database; the agent found and installed the dependencies.
-Snapshots are 700 MB to 950 MB each.
+**Context.** cJSON (447 functions): 224 calls, 2.1 M tokens, 16
+minutes; a function unit costs about 9.5 k prompt tokens. libxml2: 17.6
+M tokens and 2.4 hours for 2,859 units. The clang pass on cJSON added
+309 call edges that macros had hidden.
 
-### Context
+**Facts.** In curl 15 functions were ones the grammar gives up on,
+among them two that set up and check TLS; they had spans and callee
+names and no field touches. Read again on their own they have facts.
 
-On cJSON (447 functions, 158 reachable): 224 model calls, 2.1 M tokens,
-16 minutes at four-way parallelism. Function units dominate at about
-9.5 k prompt tokens each, so a tree with 2,000 reachable functions
-costs around 20 M tokens. On libxml2 the layer took 17.6 M tokens and
-2.4 hours for 2,859 units.
+**Reproduction, patching and reports on cJSON.** Three clusters
+reproduced within two iterations (0.43 M tokens), three patches
+accepted at the first attempt with a regression test in the project's
+framework (1.05 M), one byte-for-byte the upstream fix; three
+advisories for 28 k.
 
-The clang pass on cJSON parsed 27 of 27 compiled files in 19 seconds
-and added 309 call edges that macros and wrappers had hidden. On
-libexpat the graph holds 1,097 indirect edges, because the tokenizer
-is dispatched through function-pointer tables.
+**Test conventions.** For libxml2 the agent recorded eight suites and
+where a C test is appended and registered (35 calls); for libexpat one
+suite and the three files a new test file must be listed in (12 calls).
 
-### Reproduction, patching and reports on cJSON
+**Logic points through the loopback peer.** Three logic points
+confirmed on curl by quoted rules (two in MQTT state handling, one in
+SMTP command construction) were reproduced by a driver assertion with
+the peer sending scripted replies: 5 model calls and 135 k tokens once
+three obstacles in the reproduction tools were removed.
 
-Three root-cause clusters taken through Layers 4 to 6.
-
-| Cluster | Reproduced by | Patch |
-|---|---|---|
-| stale tail pointer after a list sort | ASan heap-use-after-free at the predicted frame | the sort restores the tail where the list is reordered |
-| JSON Pointer unescape error | driver assertion, all landmark lines executed | byte-for-byte the upstream fix |
-| `size_t` wrap in array-index decoding | driver assertion on an index of 2^64 | an exact bound in the accumulation loop |
-
-All three reproduced within two iterations (0.43 M tokens), all three
-patches were accepted at the first attempt with a regression test in
-the project's test framework (1.05 M tokens), and the three advisories
-cost 28 k tokens.
-
-### Test conventions
-
-Mined on the stored libxml2 and libexpat trees. For libxml2 the agent
-recorded eight suites and told a patch agent where a C test is appended
-and registered, quoting an existing test as the template (35 calls,
-1.23 M prompt tokens, nearly all cache reads). For libexpat it recorded
-the one suite, its six test files and the three files a new test file
-must be listed in (12 calls, 134 k). Both projects' suites pass on the
-unpatched tree in each sanitizer build. No patch has yet been produced
-under these records.
-
-### Logic points on curl, through the loopback peer
-
-The three logic points the verifier had confirmed on curl master with
-rules quoted from the tree were static verdicts: each needs the target
-to talk to a server. Run on a copy of the scan with the peer available:
-
-| Point | Peer's script | Driver's assertion that failed |
-|---|---|---|
-| `mqtt_doing`: a zero-length PINGRESP in the CONNACK state skips CONNACK verification | bytes `d0 00`, then a PUBLISH packet, as hex | no PUBLISH payload may be delivered without a CONNACK |
-| `mqtt_doing`: the CONNACK state never checks the packet type | the same kind of reply | the transfer must end with `CURLE_WEIRD_SERVER_REPLY` |
-| `smtp_do`: with a custom request, recipient data reaches the command line without the CR/LF check | an SMTP greeting and `250` replies, as text | one recipient yields at most one command line at the peer |
-
-All three reproduced and repeated on the confirmation run. They are
-findings on that commit, reproduced and not yet patched or reported.
-
-The first run took 71 model calls and 2.7 M tokens and three to four
-iterations per cluster, and the transcripts showed why: commands that
-named the project's own library were refused, assertions that fired
-were turned down for want of coverage, and agents searched the
-checkout for a build that exists only in the container (see the Layer
-4 lessons in the design document). With those three corrected, on
-clean copies, the two MQTT points reproduced in the first and second
-iteration and the SMTP point in the first, in 5 model calls and 135 k
-tokens.
-
-### Observability overhead
-
-Event emission accounted for 5 ms of a 181-second reproduction run.
-Full model input and output for its 26 calls took 129 KiB compressed.
+**Observability.** Event emission took 5 ms of a 181-second run; full
+model input and output for its 26 calls took 129 KiB compressed.
 
 ## Not yet measured
 
-- A fresh scan under the yield floor, triage and the weighted seats
-  from its first verdict, on a tree other than curl; and the same
-  settings on a vulnerable-tree bench, to see what they do to detection.
-- Reproduction of the points the longer verification added.
-- The self-made bench with the new lenses off, to tell what they add.
-- The reserved verification seats for rule and fix-history points.
-- The fix-history pass on any scan (the bench skips the build it
-  needs), beyond one dry run on curl that produced 27 patterns from 40
-  commits.
-- The hand-picked cases without hints and with the generalised
-  specialist prompts.
+- Any held-out scan set: 87 known defects in seven projects that no
+  change was made with in view.
+- A scan set run through reproduction and patching: which known defects
+  a reproducer of the scan stops reproducing under the upstream fix, and
+  whether the patches written for them hold.
+- A control: a set scanned again with every fix applied.
+- The held-out half of the function-given bench on the current build.
+- A full scan with investigations, the stake in the queue's order, the
+  second look and the floors on yield and worth.
+- The second look's overturn rate, and how often an overturned point
+  then reproduces.
+- The fix-history pass and the test of patterns on their own commits on
+  any scan (the bench skips the build they need).
+- The trigger forecast on a tree other than curl.
+- The class a report is given by code against a maintainer's reading.
 - The libxml2 patches under the corrected suite rules.
