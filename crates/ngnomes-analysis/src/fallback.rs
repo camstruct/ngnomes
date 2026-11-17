@@ -258,7 +258,17 @@ pub fn scan_prototypes(src: &str) -> Vec<String> {
             words.remove(0);
         }
         let Some(name) = words.first() else { continue };
-        if KEYWORDS.contains(name) || name.chars().all(|c| c.is_ascii_uppercase() || c == '_') || name.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(true) {
+        // A macro where the name should be: the prototype is written
+        // through it, and the name is found by the shape of what follows.
+        let name = if !doubled && crate::parse::is_macro_like(name) {
+            match through_macro(s, paren) {
+                Some(inner) => inner,
+                None => continue,
+            }
+        } else {
+            name
+        };
+        if KEYWORDS.contains(&name) || name.chars().all(|c| c.is_ascii_uppercase() || c == '_') || name.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(true) {
             continue;
         }
         if seen.insert(name.to_string()) {
@@ -266,6 +276,50 @@ pub fn scan_prototypes(src: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The function a prototype written through a macro declares, by its
+/// shape, whatever a project calls the macro. `open` is the macro's
+/// opening parenthesis. Two shapes:
+///
+/// - `MACRO(type) name(params)`: the macro wraps the return type (an
+///   export or calling-convention marker), and the declaration goes on
+///   after its closing parenthesis;
+/// - `MACRO(…, name, (params), …)`: the macro takes the name and the
+///   parameter list as arguments, the list in parentheses of its own.
+fn through_macro(s: &str, open: usize) -> Option<&str> {
+    let ident = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !w.chars().next().unwrap().is_ascii_digit() && !crate::parse::is_macro_like(w) && !KEYWORDS.contains(&w);
+    // The macro's own group, and where its arguments are split.
+    let (mut depth, mut close, mut commas) = (0usize, None, vec![open]);
+    for (i, c) in s[open..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            ',' if depth == 1 => commas.push(open + i),
+            _ => {}
+        }
+    }
+    let close = close?;
+    // What follows the group: `name(`, with nothing but a type's words and stars before the name.
+    let rest = &s[close + 1..];
+    if let Some(next) = rest.find('(') {
+        let before = rest[..next].trim();
+        if before.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '*' || c.is_whitespace()) {
+            if let Some(name) = before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).find(|w| !w.is_empty()).filter(|w| ident(w)) {
+                return Some(name);
+            }
+        }
+    }
+    // Among the macro's arguments: a name directly before a parenthesised list.
+    commas.push(close);
+    let args: Vec<&str> = commas.windows(2).map(|w| s[w[0] + 1..w[1]].trim()).collect();
+    args.windows(2).find(|w| w[1].starts_with('(') && ident(w[0])).map(|w| w[0])
 }
 
 #[cfg(test)]
@@ -328,6 +382,9 @@ typedef int (*cb)(int);
         // The wrapper is known by its shape, not by a project's name for it.
         let other = "extern int tk_open _ANSI_ARGS_((const char *path));\nvoid *my_alloc MYPROTO((unsigned n));\nint plain(int (*cb)(int));\nint lower wrap((int x));\n";
         assert_eq!(scan_prototypes(other), vec!["tk_open", "my_alloc", "plain", "wrap"]);
+        // A prototype written through an export macro: the macro wraps the return type, or takes the name and the parameter list.
+        let exported = "XAPI(void)\nx_free(x_parser p);\nXAPI(const char *) x_name(void);\nLIB_EXPORT(1, unsigned, lib_version, (void));\nLIB_EXPORT_A(2, void, lib_read, (lib_ptr p, int n), LIB_ALLOCATED);\nSTACK_OF(X) *plain_stack(void);\nDECLARE_THINGS(a, b);\nCHECK(x > 1);\n";
+        assert_eq!(scan_prototypes(exported), vec!["x_free", "x_name", "lib_version", "lib_read", "plain_stack"]);
     }
 
     #[test]

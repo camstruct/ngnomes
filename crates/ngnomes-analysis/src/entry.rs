@@ -20,7 +20,7 @@ fn in_fuzz_dir(p: &Path) -> bool {
 
 /// Headers that look public: under `include/`, or at the top level, or in a
 /// directory whose name contains "include" or "public".
-fn looks_public_header(p: &Path) -> bool {
+pub fn looks_public_header(p: &Path) -> bool {
     let comps: Vec<String> = p.components().map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase()).collect();
     if comps.len() == 1 {
         return true;

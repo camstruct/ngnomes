@@ -130,6 +130,45 @@ impl Ledger {
         Some(rule)
     }
 
+    /// The same for an investigation, which is not shown a fixed set of
+    /// passages but searches the ledger: a quote found in any passage
+    /// read from `source` becomes a rule. Without this, a sentence of a
+    /// specification that no extracted rule happens to cover could only
+    /// be named, never quoted, and a decision held to it never confirmed.
+    pub fn quote_from(&self, source: &str, quote: &str, requires: &str) -> Option<ProjectRule> {
+        let quote = squeeze(quote);
+        if quote.chars().count() < MIN_QUOTE_CHARS {
+            return None;
+        }
+        let source = source.trim().trim_end_matches('/');
+        let p = self.passages.iter().find(|p| p.source.trim_end_matches('/') == source && squeeze(&p.text).contains(&quote))?;
+        let id = ngnomes_context::sources::sha256_hex(format!("{}\n{quote}", p.source).as_bytes())[..10].to_string();
+        let rule = ProjectRule { id, source: p.source.clone(), external: p.external, quote, rule: ngnomes_context::sources::cap(requires.trim(), 400), subjects: vec![] };
+        let mut quoted = self.quoted.lock().unwrap();
+        if !quoted.iter().any(|r| r.id == rule.id) {
+            quoted.push(rule.clone());
+        }
+        Some(rule)
+    }
+
+    /// Put the rules quoted so far into the scan's stored ledger, where
+    /// the verifier reads them. Called as soon as what quoted them is
+    /// stored, not when a phase ends: a phase that is cancelled or killed
+    /// would otherwise keep its findings and lose the rules they stand on.
+    pub fn join_quoted(&self, ctx: &LayerContext) -> Result<()> {
+        let quoted = std::mem::take(&mut *self.quoted.lock().unwrap());
+        if quoted.is_empty() {
+            return Ok(());
+        }
+        let mut all = ctx.store.project_rules(ctx.scan)?;
+        for r in quoted {
+            if !all.iter().any(|x| x.id == r.id) {
+                all.push(r);
+            }
+        }
+        ctx.store.put_project_rules(ctx.scan, all)
+    }
+
     pub fn rule(&self, id: &str) -> Option<&ProjectRule> {
         let id = id.trim();
         self.rules.iter().find(|r| !id.is_empty() && r.id == id)
@@ -436,6 +475,40 @@ pub fn plan_passages(passages: &[Passage], graph: &Graph, sources: &SourceCache,
     out
 }
 
+/// The passages each function's own rules were read from, the one that
+/// gave it most rules first. A rule is one sentence distilled from a
+/// passage, and its quote was found there by code, so where a rule came
+/// from is a fact. The words a function shares with a passage are a
+/// guess: a document's table of contents shares more words with a
+/// parser than the page that states its algorithm.
+pub fn passages_of_rules(rules: &[ProjectRule], passages: &[Passage], sites: &HashMap<Uuid, Vec<usize>>) -> HashMap<Uuid, Vec<usize>> {
+    let texts: Vec<String> = passages.iter().map(|p| squeeze(&p.text)).collect();
+    let home: Vec<Option<usize>> = rules
+        .iter()
+        .map(|r| {
+            let quote = squeeze(&r.quote);
+            (0..passages.len()).find(|&i| passages[i].source == r.source && texts[i].contains(&quote))
+        })
+        .collect();
+    let mut out = HashMap::new();
+    for (function, placed) in sites {
+        // Passage → (rules it gave this function, place of the first of them).
+        let mut given: Vec<(usize, usize, usize)> = Vec::new();
+        for (at, &r) in placed.iter().enumerate() {
+            let Some(i) = home.get(r).copied().flatten() else { continue };
+            match given.iter_mut().find(|g| g.0 == i) {
+                Some(g) => g.1 += 1,
+                None => given.push((i, 1, at)),
+            }
+        }
+        given.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
+        if !given.is_empty() {
+            out.insert(*function, given.into_iter().map(|g| g.0).collect());
+        }
+    }
+    out
+}
+
 /// Collect the rules: documents of the tree, then the specifications
 /// they link to when fetching is allowed.
 pub async fn collect(ctx: &LayerContext, graph: &Graph, hunted: &[Uuid], fetcher: &Arc<dyn Fetcher>) -> Result<Ledger> {
@@ -605,7 +678,21 @@ pub async fn prepare(ctx: &LayerContext, graph: &Graph, sources: &SourceCache, h
     passage_only.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let room = cfg.rules_max_checks.saturating_sub(ledger.sites.len());
     let allowed: BTreeSet<Uuid> = ledger.sites.keys().copied().chain(passage_only.into_iter().take(room).map(|(_, id)| id)).collect();
-    ledger.passage_sites = near.into_iter().filter(|(id, _)| allowed.contains(id)).map(|(id, ps)| (id, ps.into_iter().map(|(_, i)| i).collect())).collect();
+    // A function is shown the passages its rules came from before the
+    // ones that only share words with it.
+    let from_rules = passages_of_rules(&ledger.rules, &ledger.passages, &ledger.sites);
+    let mut near: HashMap<Uuid, Vec<usize>> = near.into_iter().filter(|(id, _)| allowed.contains(id)).map(|(id, ps)| (id, ps.into_iter().map(|(_, i)| i).collect())).collect();
+    for (id, own) in from_rules {
+        let mut shown = own;
+        for i in near.remove(&id).unwrap_or_default() {
+            if !shown.contains(&i) {
+                shown.push(i);
+            }
+        }
+        shown.truncate(PASSAGES_PER_FUNCTION);
+        near.insert(id, shown);
+    }
+    ledger.passage_sites = near;
     if !ledger.rules.is_empty() {
         let placed: BTreeSet<usize> = ledger.sites.values().flatten().copied().collect();
         ledger.note.push_str(&format!(", {} placed in {} function(s), {} about nothing the hunted code mentions", placed.len(), ledger.sites.len(), ledger.rules.len() - placed.len()));
@@ -668,5 +755,23 @@ mod tests {
         assert_eq!(rules[0].quote, "A session MUST NOT be resumed with a ticket that has expired.");
         assert_eq!(rules[0].id.len(), 10);
         assert_eq!(accept("docs/sessions.md", false, passage, &answer)[0].id, rules[0].id, "the id is the rule's, not the run's");
+    }
+    #[test]
+    fn a_function_is_shown_the_passages_its_rules_came_from() {
+        let passage = |source: &str, text: &str| Passage { source: source.into(), external: false, text: text.into() };
+        let rule = |source: &str, quote: &str| ProjectRule { id: quote[..6].to_string(), source: source.into(), external: false, quote: quote.into(), rule: String::new(), subjects: vec![] };
+        let passages = vec![
+            passage("spec.txt", "1. Introduction\n5.5.1 The Expires Attribute\n5.5.5 The Secure Attribute"),
+            passage("spec.txt", "Consume the characters up to the first separator.\nRemove any leading or trailing\n   whitespace from the attribute name. Ignore an attribute with no name."),
+            passage("faq.md", "A cookie is a name and a value."),
+        ];
+        let rules = vec![rule("spec.txt", "Remove any leading or trailing whitespace from the attribute name."), rule("faq.md", "A cookie is a name and a value."), rule("spec.txt", "Ignore an attribute with no name."), rule("gone.md", "a quote whose passage is not kept")];
+        let f = Uuid::new_v4();
+        let sites: HashMap<Uuid, Vec<usize>> = [(f, vec![1, 0, 2, 3])].into();
+        // The page that stated two of its rules, across a line break, comes
+        // before the one that stated its best-placed rule; the table of
+        // contents, which stated none, is not among them.
+        assert_eq!(passages_of_rules(&rules, &passages, &sites).get(&f), Some(&vec![1, 2]));
+        assert!(passages_of_rules(&rules, &passages, &HashMap::new()).is_empty());
     }
 }

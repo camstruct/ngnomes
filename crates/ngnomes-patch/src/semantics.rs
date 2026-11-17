@@ -62,7 +62,7 @@ impl Tool for GitHistory {
             if sha.is_empty() {
                 continue;
             }
-            let show = self.sandbox.exec(&format!("{GIT} show --stat -p --format='%h %s%n%b' {sha} -- '*.c' '*.h' '*.cc' '*.cpp' 2>/dev/null | head -120"), &ExecOptions::timeout(60)).await?;
+            let show = self.sandbox.exec(&format!("{GIT} show --stat -p --format='%h %s%n%b' {sha} -- '*.c' '*.h' '*.cc' '*.cpp' 2>/dev/null | head -120"), &ExecOptions::timeout(60).capturing(64 * 1024)).await?;
             out.push_str(&format!("=== {l}\n{}\n", ngnomes_agent::truncate(&show.stdout, 3000)));
         }
         Ok(ToolResult::text(if out.is_empty() { "no matching commits".into() } else { out }))

@@ -1,7 +1,9 @@
 //! Debugging aid: `cargo run -p ngnomes-analysis --example facts_report -- DIR [FILE]`
 //! runs the model-free facts pass over a tree (the inventory resolved as a
 //! full scan) and prints the totals, the per-file counts, and for FILE the
-//! functions with their reachability and callers.
+//! functions with their reachability and callers. With `--twice` in place
+//! of FILE it lists the names a file defines more than once (a definition
+//! per build configuration), each with its lines.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -32,6 +34,18 @@ fn main() {
         facts.tables.len(),
         facts.types.len()
     );
+    let mut twice: BTreeMap<(&Path, &str), Vec<(u32, u32)>> = BTreeMap::new();
+    for f in &facts.functions {
+        twice.entry((f.file.as_path(), f.name.as_str())).or_default().push((f.line_start, f.line_end));
+    }
+    twice.retain(|_, spans| spans.len() > 1);
+    println!("{} name(s) defined more than once in a file, {} definition(s) in all", twice.len(), twice.values().map(Vec::len).sum::<usize>());
+    if focus.as_deref() == Some(Path::new("--twice")) {
+        for ((file, name), spans) in &twice {
+            println!("  {} {}: {}", file.display(), name, spans.iter().map(|(a, b)| format!("{a}-{b}")).collect::<Vec<_>>().join(", "));
+        }
+        return;
+    }
     let mut per_file: BTreeMap<&Path, (usize, usize, usize)> = BTreeMap::new();
     for f in &facts.functions {
         let e = per_file.entry(f.file.as_path()).or_default();

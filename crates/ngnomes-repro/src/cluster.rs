@@ -19,14 +19,17 @@ use uuid::Uuid;
 /// plausible ones (if enabled) by priority. Rejected and unverified are out, as
 /// are candidates promoted by an earlier reproduction run (they carry
 /// their reproducer already), candidates listed in `done`, and candidates
-/// whose trigger breaks a rule the project's documentation states: a
-/// driver that breaks the rule would only show the documented behaviour.
+/// only a misuse of the interface reaches: a driver that misuses the
+/// interface shows a crash no conforming application has. With a rule
+/// quoted from the documentation that is documented behaviour and never
+/// reproduced; without one it is reproduced only when `include_misuse`
+/// asks for it.
 pub fn intake(candidates: &[VulnerabilityCandidate], include_plausible: bool) -> Vec<VulnerabilityCandidate> {
-    intake_excluding(candidates, include_plausible, &[])
+    intake_excluding(candidates, include_plausible, false, &[])
 }
 
-pub fn intake_excluding(candidates: &[VulnerabilityCandidate], include_plausible: bool, done: &[Uuid]) -> Vec<VulnerabilityCandidate> {
-    let fresh = |c: &&VulnerabilityCandidate| !c.sources.iter().any(|s| s == "reproduction") && !done.contains(&c.id) && !c.documented_misuse();
+pub fn intake_excluding(candidates: &[VulnerabilityCandidate], include_plausible: bool, include_misuse: bool, done: &[Uuid]) -> Vec<VulnerabilityCandidate> {
+    let fresh = |c: &&VulnerabilityCandidate| !c.sources.iter().any(|s| s == "reproduction") && !done.contains(&c.id) && !c.documented_misuse() && (include_misuse || !c.misuse_only());
     let candidates: Vec<&VulnerabilityCandidate> = candidates.iter().filter(fresh).collect();
     let mut confirmed: Vec<_> = candidates.iter().filter(|c| c.verdict() == Some(Verdict::Confirmed)).map(|c| (*c).clone()).collect();
     confirmed.sort_by(|a, b| b.priority.cmp(&a.priority));
@@ -266,7 +269,7 @@ mod tests {
             subsystem: None,
             verification: Some(Verification { verdict: Some(Verdict::Confirmed), reachability_path: path.iter().map(|s| s.to_string()).collect(), ..Default::default() }),
             priority,
-            triage: None,
+            triage: None, trigger: Default::default(),
             created_at: now(),
         }
     }
@@ -301,10 +304,11 @@ mod tests {
         assert_eq!(intake(&[a.clone(), b.clone(), o], true).iter().map(|c| c.function_name.as_str()).collect::<Vec<_>>(), vec!["b", "o", "a"]);
         let mut promoted = cand("p", CweFamily::Spatial, &[], 200);
         promoted.sources = vec!["reproduction".into()];
-        assert_eq!(intake_excluding(&[a.clone(), b.clone(), promoted], true, &[b.id]).len(), 1, "promoted and already-reproduced candidates are not re-entered");
+        assert_eq!(intake_excluding(&[a.clone(), b.clone(), promoted], true, false, &[b.id]).len(), 1, "promoted and already-reproduced candidates are not re-entered");
         let mut misuse = cand("m", CweFamily::Temporal, &[], 300);
         misuse.verification.as_mut().unwrap().api_misuse_only = true;
-        assert_eq!(intake(&[b.clone(), misuse.clone()], true).len(), 2, "misuse without a documented rule is still reproduced");
+        assert_eq!(intake(&[b.clone(), misuse.clone()], true).iter().map(|c| c.function_name.as_str()).collect::<Vec<_>>(), vec!["b"], "what only a misuse of the interface reaches is not reproduced");
+        assert_eq!(intake_excluding(&[b.clone(), misuse.clone()], true, true, &[]).len(), 2, "unless the operator asks for it");
         misuse.verification.as_mut().unwrap().contract = vec![ngnomes_core::domain::ContractQuote { file: "doc/reference.html".into(), quote: "Parent parsers must outlive subparsers.".into() }];
         assert_eq!(intake(&[b.clone(), misuse], true).iter().map(|c| c.function_name.as_str()).collect::<Vec<_>>(), vec!["b"], "documented behaviour is not reproduced");
     }

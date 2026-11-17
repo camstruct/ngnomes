@@ -538,7 +538,9 @@ async fn observe_once(sandbox: &dyn Sandbox, settings: &RunSettings, with: &Arou
     let limit = settings.run_timeout_secs.saturating_mul(3) + 30;
     let command = command(run, tag);
     let command = if with.peer { crate::peer::wrap(&command, limit) } else { command };
-    let out = sandbox.exec(&command, &ExecOptions::timeout(limit + 10).with_env(env)).await?;
+    // The observer's record is read out of this output: a target that
+    // prints a great deal must not push its first lines out of it.
+    let out = sandbox.exec(&command, &ExecOptions::timeout(limit + 10).with_env(env).capturing(1 << 20)).await?;
     if out.timed_out {
         return Ok(Err("the run exceeded its time limit under the debugger".into()));
     }
@@ -1034,7 +1036,7 @@ mod tests {
     use std::sync::Arc;
 
     fn target(function: &str, file: &str, facts: Facts) -> Target {
-        let candidate = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "t".into(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: file.into(), line_start: 1, line_end: 9 }, function: None, function_name: function.into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, triage: None, created_at: now() };
+        let candidate = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "t".into(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: file.into(), line_start: 1, line_end: 9 }, function: None, function_name: function.into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, triage: None, trigger: Default::default(), created_at: now() };
         Target { candidate, file: file.into(), function: function.into(), range: (1, 9), landmark_lines: vec![], scope_functions: vec![function.into(), "fill".into()], variant: Variant::AddressUndefined, facts: Arc::new(facts) }
     }
 

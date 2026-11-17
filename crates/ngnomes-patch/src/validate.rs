@@ -35,14 +35,14 @@ fn limits(ctx: &LayerContext) -> ResourceLimits {
     ResourceLimits { memory: c.memory.clone(), cpus: c.cpus, pids_limit: c.pids_limit }
 }
 
-async fn fresh(ctx: &LayerContext, job: &ClusterJob, label: &str) -> Result<std::sync::Arc<dyn Sandbox>> {
+pub(crate) async fn fresh(ctx: &LayerContext, job: &ClusterJob, label: &str) -> Result<std::sync::Arc<dyn Sandbox>> {
     let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(job.image.clone()), false, format!("patch-{label}")).with_limits(limits(ctx));
     ctx.sandboxes.create(&spec).await
 }
 
 /// Write changes into a container; `applies` fails when a file's pristine
 /// content differs from what the agent edited (the tree drifted).
-async fn apply(sandbox: &dyn Sandbox, changes: &[FileChange], log: &mut String) -> Result<bool> {
+pub(crate) async fn apply(sandbox: &dyn Sandbox, changes: &[FileChange], log: &mut String) -> Result<bool> {
     let mut ok = true;
     for c in changes {
         if let Some(before) = &c.before {

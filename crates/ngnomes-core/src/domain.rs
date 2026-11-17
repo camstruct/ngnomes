@@ -303,6 +303,10 @@ pub struct ObjectTouch {
     pub field: Option<String>,
     pub kind: TouchKind,
     pub line: u32,
+    /// For `Free` and `PassedToCall`: the function the object or the
+    /// member is handed to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callee: Option<String>,
 }
 
 /// A function definition as parsed from source.
@@ -360,6 +364,12 @@ pub struct TypeRecord {
     pub fields: Vec<Param>,
     pub line_start: u32,
     pub line_end: u32,
+    /// The other names code declares objects of this type by: its
+    /// typedefs, and typedefs of a pointer to it. Every touch is filed
+    /// under `name`; a type as a declaration writes it is resolved
+    /// through these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 /// A resolved (or unresolved) call relationship.
@@ -771,7 +781,7 @@ impl CweFamily {
             190 | 191 | 194 | 195 | 196 | 197 | 681 => CweFamily::Integer,
             362 | 367 | 366 | 833 | 764 | 667 => CweFamily::Concurrency,
             134 | 78 | 22 | 77 | 88 | 73 => CweFamily::Input,
-            401 | 772 | 252 | 404 | 775 | 391 | 703 => CweFamily::Resource,
+            401 | 772 | 252 | 404 | 775 | 391 | 703 | 400 | 606 | 674 | 770 | 834 | 835 => CweFamily::Resource,
             369 | 131 | 128 | 682 => CweFamily::Arithmetic,
             295 | 287 | 284 | 285 | 290 | 294 | 297 | 299 | 306 | 345 | 346 | 347 | 358 | 372 | 436 | 444 | 488 | 573 | 597 | 613 | 639 | 693 | 697 | 841 | 862 | 863 | 200 | 201 => CweFamily::Logic,
             _ => return None,
@@ -787,7 +797,7 @@ impl CweFamily {
             CweFamily::Integer => "CWE-190 overflow/wraparound, CWE-191 underflow, CWE-194/195/197 signedness and lossy conversions feeding allocations or indices",
             CweFamily::Concurrency => "CWE-362 races on shared object state, CWE-367 TOCTOU, CWE-833 deadlock",
             CweFamily::Input => "CWE-134 format string, CWE-78 command injection, CWE-22 path traversal",
-            CweFamily::Resource => "CWE-401/772 resource leaks, CWE-252 unchecked return values, improper error handling",
+            CweFamily::Resource => "CWE-401/772 resource leaks, CWE-252 unchecked return values, improper error handling, CWE-835/834/674 a loop or recursion that outside data can keep running with no bound of its own, CWE-400/770 work or allocation without limit",
             CweFamily::Arithmetic => "CWE-369 divide by zero, CWE-131 incorrect calculation of buffer size",
             CweFamily::Logic => "CWE-295/287 a certificate, key or credential check that some path skips, CWE-863/693 a policy enforced on one path and not another, CWE-488 state reused across a boundary its reuse key ignores, CWE-436 an attribute parsed two ways, CWE-573 a rule the project or its protocol states and the code does not enforce",
         }
@@ -819,6 +829,109 @@ impl ExpectedSignal {
             "crash" | "segv" | "sigsegv" | "abort" => ExpectedSignal::Crash,
             "hang" | "timeout" | "deadlock" => ExpectedSignal::Hang,
             _ => ExpectedSignal::Unknown,
+        }
+    }
+}
+
+/// Who decides whether a defect is reached. It is the first thing a
+/// maintainer asks of a report: a fault that data from outside can
+/// cause is a vulnerability, one that needs the calling application to
+/// do something is at most a bug in an interface, and one that needs
+/// the machine to fail is a robustness note.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trigger {
+    /// Data from outside alone: the contents of a file, the bytes a
+    /// peer sends, an argument an ordinary application passes through
+    /// from its user.
+    Input,
+    /// The calling application: the order of its calls, the lifetime of
+    /// what it owns, an option it sets, what its callbacks do.
+    Caller,
+    /// A failure of the environment: an allocation or a system call
+    /// that fails.
+    Fault,
+    /// Nobody has said.
+    #[default]
+    Unknown,
+}
+
+impl Trigger {
+    pub fn parse(s: &str) -> Trigger {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "input" | "data" | "attacker" | "untrusted" => Trigger::Input,
+            "caller" | "application" | "api" | "misuse" => Trigger::Caller,
+            "fault" | "failure" | "oom" | "environment" => Trigger::Fault,
+            _ => Trigger::Unknown,
+        }
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Trigger::Input => "input",
+            Trigger::Caller => "caller",
+            Trigger::Fault => "fault",
+            Trigger::Unknown => "unknown",
+        }
+    }
+}
+
+/// What a defect of a class does when it happens, as the worst
+/// technical impact its CWE entry lists. It says nothing about a
+/// particular defect and nothing about what one could be used for: it
+/// orders the work, so that a possible write outside a buffer is looked
+/// at before a possible leak. A report states only what was observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Impact {
+    /// Memory written, freed or interpreted out of turn.
+    Memory,
+    /// A boundary the program draws does not hold: a check, a scope, an
+    /// identity, or which command, path or peer the input may choose.
+    Boundary,
+    /// Memory read out of turn.
+    Read,
+    /// The process stops or stalls.
+    Stop,
+    /// A resource or an error is lost.
+    Hygiene,
+}
+
+impl Impact {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Impact::Memory => "memory",
+            Impact::Boundary => "boundary",
+            Impact::Read => "read",
+            Impact::Stop => "stop",
+            Impact::Hygiene => "hygiene",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Impact> {
+        [Impact::Memory, Impact::Boundary, Impact::Read, Impact::Stop, Impact::Hygiene].into_iter().find(|i| i.as_str() == s.trim())
+    }
+
+    /// The impact of a CWE entry, from its "Common Consequences".
+    pub fn for_cwe(cwe: &str) -> Option<Impact> {
+        let n: u32 = cwe.trim().trim_start_matches("CWE-").trim_start_matches("cwe-").parse().ok()?;
+        Some(match n {
+            119 | 120 | 121 | 122 | 123 | 124 | 129 | 131 | 134 | 170 | 190 | 191 | 193 | 194 | 195 | 196 | 197 | 415 | 416 | 590 | 680 | 681 | 761 | 762 | 763 | 786 | 787 | 788 | 805 | 806 | 822 | 823 | 824 | 825 | 843 => Impact::Memory,
+            22 | 23 | 36 | 59 | 73 | 74 | 77 | 78 | 88 | 91 | 93 | 94 | 113 | 200 | 201 | 203 | 208 | 209 | 284 | 285 | 287 | 288 | 290 | 294 | 295 | 297 | 299 | 300 | 306 | 311 | 312 | 319 | 345 | 346 | 347 | 350 | 352 | 358 | 367 | 372 | 384 | 425 | 436 | 441 | 444 | 488 | 522 | 523 | 573 | 597 | 601 | 610 | 611 | 613 | 639 | 640 | 668 | 669 | 693 | 697 | 706 | 732 | 841 | 862 | 863 | 918 | 1023 => Impact::Boundary,
+            125 | 126 | 127 | 226 | 244 | 457 | 908 | 909 => Impact::Read,
+            20 | 248 | 362 | 366 | 369 | 400 | 476 | 617 | 662 | 667 | 674 | 764 | 770 | 776 | 789 | 833 | 834 | 835 => Impact::Stop,
+            252 | 253 | 390 | 391 | 392 | 394 | 396 | 397 | 401 | 404 | 459 | 544 | 703 | 754 | 755 | 772 | 775 => Impact::Hygiene,
+            _ => return None,
+        })
+    }
+
+    /// The impact of a family whose point names no CWE entry this
+    /// table knows.
+    pub fn for_family(family: CweFamily) -> Impact {
+        match family {
+            CweFamily::Spatial | CweFamily::Temporal | CweFamily::Integer => Impact::Memory,
+            CweFamily::Input | CweFamily::Logic => Impact::Boundary,
+            CweFamily::Pointer | CweFamily::Concurrency | CweFamily::Arithmetic => Impact::Stop,
+            CweFamily::Resource => Impact::Hygiene,
         }
     }
 }
@@ -873,8 +986,50 @@ pub struct Verification {
     /// puts it ahead of the other plausible points for reproduction.
     #[serde(default)]
     pub observable: String,
+    /// The defect is reached only when the environment fails: an
+    /// allocation or a system call that returns an error.
+    #[serde(default)]
+    pub fault_only: bool,
+    /// What the project's own security policy says about a defect of
+    /// this kind, when it says it is not treated as a vulnerability:
+    /// passages of the policy document, each found there by code.
+    #[serde(default)]
+    pub policy: Vec<ContractQuote>,
+    /// The build option or runtime setting the trigger needs, when it
+    /// is not the default; empty for the default configuration.
+    #[serde(default)]
+    pub configuration: String,
+    /// For a rejection that stands on the project's documentation: the
+    /// cases in which the code does not prevent what the point
+    /// describes, and the documentation says that is intended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remaining_cases: Vec<String>,
+    /// The second look a rejection was given, when it was given one.
+    #[serde(default)]
+    pub challenge: Option<Challenge>,
     pub model: String,
     pub agent_steps: u32,
+}
+
+/// A second, independent look at a rejection. A rejection is the one
+/// verdict that ends a point, and the usual way one goes wrong is that
+/// every quote is real and the inference from them is not. The
+/// challenger is given the argument and asked to break it; where it
+/// shows, with lines code finds in the functions it names, a path on
+/// which the quoted guard does not hold, the point is `plausible` again.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Challenge {
+    /// The rejection did not survive.
+    pub overturned: bool,
+    /// What the challenger found, or which alternatives it examined.
+    pub reasoning: String,
+    /// The lines the counter-argument rests on, each found in the
+    /// function it names.
+    pub evidence: Vec<String>,
+    /// The verdict's own reasoning, kept when the rejection is overturned.
+    pub rejected_because: String,
+    pub model: String,
 }
 
 /// A passage of the project's documentation, verbatim, with its file.
@@ -890,6 +1045,32 @@ impl Verification {
     /// behaviour is documented, so it is neither reproduced nor reported.
     pub fn documented_misuse(&self) -> bool {
         self.api_misuse_only && !self.contract.is_empty()
+    }
+
+    /// The project's own security policy says a defect of this kind is
+    /// not a vulnerability: it is a bug, and is reported as one.
+    pub fn out_of_policy(&self) -> bool {
+        !self.policy.is_empty() && self.verdict != Some(Verdict::Rejected)
+    }
+
+    /// The verifier ran out of steps or answered in prose: the record
+    /// holds a placeholder verdict and says nothing about the point.
+    pub fn unassessed(&self) -> bool {
+        self.evidence.is_empty() && self.reasoning.starts_with("verifier ")
+    }
+
+    /// Who decides the trigger, as the verifier found it. A rejection
+    /// and an unassessed point say nothing.
+    pub fn trigger(&self) -> Trigger {
+        if self.verdict.is_none() || self.verdict == Some(Verdict::Rejected) || self.unassessed() {
+            Trigger::Unknown
+        } else if self.fault_only {
+            Trigger::Fault
+        } else if self.attacker_reachable && !self.api_misuse_only {
+            Trigger::Input
+        } else {
+            Trigger::Caller
+        }
     }
 }
 
@@ -910,6 +1091,8 @@ pub struct Triage {
     /// found in the source the triage pass was shown.
     pub quote: String,
     pub reason: String,
+    /// Who decides the trigger, judged with the callers in view.
+    pub trigger: Trigger,
 }
 
 /// Layer 3 output: a suspicious point / candidate defect, before any
@@ -957,6 +1140,9 @@ pub struct VulnerabilityCandidate {
     /// What the triage pass made of the point, when it has seen it.
     #[serde(default)]
     pub triage: Option<Triage>,
+    /// Who decides the trigger, as the pass that raised the point saw it.
+    #[serde(default)]
+    pub trigger: Trigger,
     /// FuzzingBrain-style triage priority (higher = look first).
     pub priority: u32,
     pub created_at: UnixSeconds,
@@ -990,6 +1176,33 @@ impl VulnerabilityCandidate {
     /// See [`Verification::documented_misuse`].
     pub fn documented_misuse(&self) -> bool {
         self.verification.as_ref().map(|v| v.documented_misuse()).unwrap_or(false)
+    }
+    /// Who decides the trigger, by the best word there is: the
+    /// verifier's, then the triage pass's, then the generator's.
+    pub fn decided_by(&self) -> Trigger {
+        let known = |t: Trigger| (t != Trigger::Unknown).then_some(t);
+        // A candidate a reproduction ran into carries a verdict nobody
+        // reached by reading: the signal was seen, and who can cause it
+        // was never asked.
+        let promoted = !self.sources.is_empty() && self.sources.iter().all(|s| s == "reproduction");
+        self.verification.as_ref().filter(|_| !promoted).and_then(|v| known(v.trigger())).or_else(|| self.triage.as_ref().and_then(|t| known(t.trigger))).unwrap_or(self.trigger)
+    }
+    /// The impact of the point's class: of its CWE entry, or of its
+    /// family when the entry is not one the table knows.
+    pub fn impact(&self) -> Impact {
+        self.cwe.as_ref().and_then(|c| Impact::for_cwe(&c.0)).unwrap_or_else(|| Impact::for_family(self.family))
+    }
+    /// See [`Verification::out_of_policy`].
+    pub fn out_of_policy(&self) -> bool {
+        self.verification.as_ref().map(|v| v.out_of_policy()).unwrap_or(false)
+    }
+    /// The point is real as far as the verifier went, only the calling
+    /// application can trigger it, and the application must break the
+    /// interface to do so. With a quoted rule that is documented
+    /// behaviour; without one it is still not something an outsider
+    /// reaches.
+    pub fn misuse_only(&self) -> bool {
+        self.verification.as_ref().map(|v| v.api_misuse_only && v.verdict != Some(Verdict::Rejected)).unwrap_or(false)
     }
 }
 
@@ -1246,6 +1459,33 @@ pub struct RunRecord {
     pub peer: Option<PeerScript>,
 }
 
+/// How a reproducer gets at the defect, read from its sources by code.
+/// A sanitizer report proves that a sequence of calls faults, not that
+/// an application using the interface can produce the sequence: a
+/// driver that calls a function the project keeps to itself, or sets a
+/// field of one of its private structures, has built a state by hand.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReproApproach {
+    /// Functions of the project the reproducer calls that are not part
+    /// of its interface: no entry point has that name.
+    pub internal_calls: Vec<String>,
+    /// Fields the reproducer writes of structures the project defines
+    /// outside its public headers, as `type.field`.
+    pub internal_writes: Vec<String>,
+    /// Fields it writes of structures the interface itself defines.
+    /// Some interfaces are used that way and some forbid it, so this is
+    /// stated in the report and not judged.
+    pub interface_writes: Vec<String>,
+}
+
+impl ReproApproach {
+    /// The reproducer drives the project through its interface only.
+    pub fn through_interface(&self) -> bool {
+        self.internal_calls.is_empty() && self.internal_writes.is_empty()
+    }
+}
+
 /// Layer 4 output: a minimal reproducer used for triage and patch verification.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Reproducer {
@@ -1289,6 +1529,10 @@ pub struct Reproducer {
     /// by code and lowers the computed severity one step.
     #[serde(default)]
     pub allocation_failure_injected: Option<String>,
+    /// How the reproducer reaches the defect; `None` on a record
+    /// written before this was read from the sources.
+    #[serde(default)]
+    pub approach: Option<ReproApproach>,
     #[serde(default)]
     pub runs: Vec<RunRecord>,
     /// Reproducer files inside the sandbox work dir, relative paths.
@@ -1321,6 +1565,7 @@ impl Reproducer {
             flaky: false,
             non_viable: false,
             allocation_failure_injected: None,
+            approach: None,
             runs: Vec::new(),
             files: Vec::new(),
             artifacts: Vec::new(),
@@ -1765,6 +2010,22 @@ pub enum EvidenceLevel {
     ReproducedPatchValidated,
 }
 
+/// What a report is. Where the line runs is the first thing its reader
+/// decides, so the report says on which side the evidence puts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportClass {
+    /// Data from outside reaches the defect through the project's
+    /// interface, and nothing the pipeline recorded says otherwise.
+    Vulnerability,
+    /// A real, reproduced defect that was not shown to be reachable
+    /// that way: the application has to cause it, the environment has
+    /// to fail, the reproducer reaches past the interface, only a
+    /// resource is lost, or the project's own security policy says a
+    /// defect of this kind is no vulnerability.
+    Bug,
+}
+
 /// A possible prior report or fix found by the duplicate check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DuplicateHint {
@@ -1804,6 +2065,13 @@ pub struct DisclosureReport {
     pub cwes: Vec<String>,
     #[serde(default = "severity_default")]
     pub severity: Severity,
+    /// Vulnerability or bug, decided by code from the records; `None`
+    /// on a report written before reports were classed.
+    #[serde(default)]
+    pub class: Option<ReportClass>,
+    /// Why it is a bug and not a vulnerability; empty for a vulnerability.
+    #[serde(default)]
+    pub class_reasons: Vec<String>,
     #[serde(default = "evidence_default")]
     pub evidence_level: EvidenceLevel,
     /// Project name, commit/tree identity, file, function.
@@ -1857,6 +2125,8 @@ impl DisclosureReport {
             impact: String::new(),
             cwes: Vec::new(),
             severity: Severity::Medium,
+            class: None,
+            class_reasons: Vec::new(),
             evidence_level: EvidenceLevel::StaticallyConfirmed,
             project: String::new(),
             commit: None,

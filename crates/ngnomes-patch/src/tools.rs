@@ -193,17 +193,90 @@ pub fn changed_ranges(diff: &str) -> Vec<(String, u32, u32)> {
     out
 }
 
-/// Names of the functions whose bodies a diff's hunks overlap.
+/// The lines a unified diff changes, per file: the lines it removes and
+/// the lines its additions are put after, both numbered in the file
+/// before the diff, and the lines it adds, numbered in the file after.
+/// Context lines are not changes: with three of them around every hunk,
+/// a hunk's span takes in the neighbours of the function it changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangedLines {
+    pub file: String,
+    pub removed: Vec<u32>,
+    pub added_after: Vec<u32>,
+    pub added: Vec<u32>,
+}
+
+pub fn changed_lines(diff: &str) -> Vec<ChangedLines> {
+    let mut out: Vec<ChangedLines> = Vec::new();
+    let (mut old_no, mut new_no, mut old_left, mut new_left) = (0u32, 0u32, 0u32, 0u32);
+    let mut old_path = String::new();
+    for line in diff.lines() {
+        let first = line.as_bytes().first().copied();
+        if (old_left > 0 || new_left > 0) && matches!(first, None | Some(b' ' | b'-' | b'+' | b'\\')) {
+            let file = out.last_mut();
+            match first {
+                Some(b'-') => {
+                    if let Some(f) = file {
+                        f.removed.push(old_no);
+                    }
+                    (old_no, old_left) = (old_no + 1, old_left.saturating_sub(1));
+                }
+                Some(b'+') => {
+                    if let Some(f) = file {
+                        f.added.push(new_no);
+                        let after = old_no.saturating_sub(1);
+                        if f.added_after.last() != Some(&after) {
+                            f.added_after.push(after);
+                        }
+                    }
+                    (new_no, new_left) = (new_no + 1, new_left.saturating_sub(1));
+                }
+                Some(b'\\') => {}
+                _ => {
+                    (old_no, old_left) = (old_no + 1, old_left.saturating_sub(1));
+                    (new_no, new_left) = (new_no + 1, new_left.saturating_sub(1));
+                }
+            }
+            continue;
+        }
+        (old_left, new_left) = (0, 0);
+        if let Some(p) = line.strip_prefix("--- ") {
+            old_path = p.trim().trim_start_matches("a/").to_string();
+        } else if let Some(p) = line.strip_prefix("+++ ") {
+            // A file the diff deletes is named by its side before.
+            let p = p.trim();
+            out.push(ChangedLines { file: if p == "/dev/null" { old_path.clone() } else { p.trim_start_matches("b/").to_string() }, ..Default::default() });
+        } else if let Some((a, b, c, d)) = ngnomes_discovery::history::hunk_counters(line) {
+            (old_no, old_left, new_no, new_left) = (a, b, c, d);
+        }
+    }
+    out
+}
+
+fn same_file(a: &str, b: &str) -> bool {
+    a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"))
+}
+
+/// Names of the functions a diff changes: those that hold a line it
+/// removes, or two lines it adds something between.
 pub fn changed_functions(diff: &str, functions: &[ngnomes_core::domain::FunctionRecord]) -> std::collections::BTreeSet<String> {
-    let ranges = changed_ranges(diff);
+    let files = changed_lines(diff);
     functions
         .iter()
         .filter(|f| {
             let path = f.file.to_string_lossy();
-            ranges.iter().any(|(p, a, b)| (path == *p || path.ends_with(&format!("/{p}")) || p.ends_with(&format!("/{path}"))) && f.line_start <= *b && f.line_end >= *a)
+            files.iter().filter(|c| same_file(&path, &c.file)).any(|c| c.removed.iter().any(|n| f.line_start <= *n && *n <= f.line_end) || c.added_after.iter().any(|a| f.line_start <= *a && *a < f.line_end))
         })
         .map(|f| f.name.clone())
         .collect()
+}
+
+/// Whether a frame of a run on the patched tree is the patch's own
+/// code: its function is one the patch changed, or its line is one the
+/// patch wrote (a helper the patch adds is in no list of functions).
+fn in_patch(frame: &str, changed: &std::collections::BTreeSet<String>, lines: &[ChangedLines]) -> bool {
+    let Some((name, file, line)) = ngnomes_repro::outcome::frame_place(frame) else { return false };
+    changed.contains(name) || lines.iter().any(|c| same_file(file, &c.file) && c.added.contains(&line))
 }
 
 /// The function of a signal's first in-tree frame.
@@ -217,6 +290,7 @@ pub fn signal_function(sig: &ngnomes_core::domain::CrashSignature) -> Option<Str
 pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, iteration: u32, diff: &str) -> Result<ReproResults> {
     let mut res = ReproResults { mitigated: true, no_new_signal: true, landmarks_still_reached: None, ..Default::default() };
     let changed = changed_functions(diff, &job.functions);
+    let lines = changed_lines(diff);
     for (i, r) in job.reproducers.iter().enumerate() {
         let (record, obs, text) = execute_run(sandbox, &r.target, &job.settings, evidence, iteration, &r.build, &r.run, None, r.observe.as_ref(), r.peer.as_ref()).await?;
         let still = record.matched_expected;
@@ -230,8 +304,24 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
         if new_signal {
             if let Some(o) = obs.as_ref() {
                 if let Some(sig) = o.signature.as_ref() {
-                    if let Some(func) = signal_function(sig) {
-                        if !ngnomes_repro::outcome::driver_raised(sig) && func != job.candidate.function_name && !changed.contains(&func) {
+                    if sig.tool == "lsan" {
+                        // A leak is placed by who lost the block, not by
+                        // the frame that allocated it: it is this patch's
+                        // when a block nothing points at any more was
+                        // allocated under a function the patch changed
+                        // (or the defect's own). What hangs on a handle
+                        // the driver never released is the driver's. A
+                        // report that cannot be read settles nothing and
+                        // stays a new signal.
+                        let own = |frame: &str| in_patch(frame, &changed, &lines) || ngnomes_repro::outcome::frame_place(frame).is_some_and(|(name, _, _)| name == job.candidate.function_name);
+                        if ngnomes_repro::outcome::leak_through(&o.report, &own) == Some(false) {
+                            new_signal = false;
+                            elsewhere = Some(ngnomes_repro::outcome::leak_site(&o.report).unwrap_or_else(|| "the driver".into()));
+                            res.further.push((record.clone(), o.clone()));
+                        }
+                    } else if let Some(func) = signal_function(sig) {
+                        let frame = sig.frames.iter().find(|f| !f.starts_with("? ") && !ngnomes_repro::outcome::is_driver_frame(f));
+                        if !ngnomes_repro::outcome::driver_raised(sig) && func != job.candidate.function_name && !frame.is_some_and(|f| in_patch(f, &changed, &lines)) {
                             new_signal = false;
                             elsewhere = Some(func);
                             res.further.push((record.clone(), o.clone()));
@@ -240,6 +330,9 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
                 }
             }
         }
+        // Whether validation will make a candidate of the further signal:
+        // the report must not promise a record that is never written.
+        let recorded = elsewhere.is_some() && obs.as_ref().is_some_and(|o| ngnomes_repro::promote(&job.functions, &job.candidate, &record, o).is_some());
         // No executions = the build failed; 126/127 = the binary is not
         // there or not runnable. Neither is "silent".
         let build_failed = record.executions == 0 || matches!(record.exit_code, Some(126) | Some(127)) || unobserved;
@@ -249,7 +342,7 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
             "reproducer {} ({}): {}{}{}{}\n",
             i + 1,
             r.target.candidate.title,
-            if unobserved { "COULD NOT OBSERVE — this defect shows only as a state watched under the debugger, and the watch could not be made on this tree; the output below says why".to_string() } else if build_failed { format!("COULD NOT RUN (exit {:?}) — the reproducer did not build or its binary is missing on this tree; the output below says why (a signature it calls may have changed)", record.exit_code) } else if still { "STILL FIRES".to_string() } else if new_signal { format!("silent on the predicted signal but shows a NEW signal: {}", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else if let Some(func) = &elsewhere { format!("silent on the predicted signal; a further signal in {func}(), which the patch does not touch, is recorded as a new candidate and does not count against this patch ({})", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else { "silent".to_string() },
+            if unobserved { "COULD NOT OBSERVE — this defect shows only as a state watched under the debugger, and the watch could not be made on this tree; the output below says why".to_string() } else if build_failed { format!("COULD NOT RUN (exit {:?}) — the reproducer did not build or its binary is missing on this tree; the output below says why (a signature it calls may have changed)", record.exit_code) } else if still { "STILL FIRES".to_string() } else if new_signal { format!("silent on the predicted signal but shows a NEW signal: {}", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else if let Some(func) = &elsewhere { format!("silent on the predicted signal; a further signal in {func}(), which the patch does not touch, {} and does not count against this patch ({})", if recorded { "is recorded as a new candidate" } else { "is of a kind that is not recorded (a leak or the driver's own check)" }, obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else { "silent".to_string() },
             match landmarks { Some(true) => "; landmark lines still execute", Some(false) => "; WARNING: the landmark lines no longer execute — the path was made unreachable, not fixed", None => "; coverage unknown" },
             if build_failed { String::new() } else { format!(" (exit {:?})", record.exit_code) },
             ""
@@ -262,7 +355,7 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
             res.unbuilt.push(tail);
         } else if still || new_signal {
             if let Some(o) = obs.as_ref().filter(|o| !o.report.is_empty()) {
-                res.report.push_str(&format!("{}\n", indent(&ngnomes_agent::truncate(&o.report, 3500))));
+                res.report.push_str(&format!("{}\n", indent(&ngnomes_agent::truncate(&ngnomes_repro::outcome::digest(&o.report), 3500))));
             }
         }
         if still || build_failed {
@@ -664,12 +757,24 @@ mod tests {
 
     #[test]
     fn hunks_map_to_the_functions_they_overlap() {
-        let diff = "--- a/src/a.c\n+++ b/src/a.c\n@@ -10,3 +10,4 @@\n x\n+y\n z\n--- /dev/null\n+++ b/tests/t.c\n@@ -0,0 +1,5 @@\n+int main(void){return 0;}\n";
-        assert_eq!(changed_ranges(diff), vec![("src/a.c".to_string(), 10, 13), ("tests/t.c".to_string(), 1, 5)]);
+        let diff = "--- a/src/a.c\n+++ b/src/a.c\n@@ -10,2 +10,3 @@\n x\n+y\n z\n--- /dev/null\n+++ b/tests/t.c\n@@ -0,0 +1,1 @@\n+int main(void){return 0;}\n";
+        assert_eq!(changed_ranges(diff), vec![("src/a.c".to_string(), 10, 12), ("tests/t.c".to_string(), 1, 1)]);
         let f = |name: &str, file: &str, a: u32, b: u32| ngnomes_core::domain::FunctionRecord { id: Uuid::new_v4(), name: name.into(), file: PathBuf::from(file), signature: String::new(), params: vec![], return_type: String::new(), line_start: a, line_end: b, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![] };
         let fns = vec![f("before", "src/a.c", 1, 9), f("hit", "src/a.c", 5, 11), f("after", "src/a.c", 20, 30), f("other", "src/b.c", 10, 12)];
         let changed = changed_functions(diff, &fns);
         assert_eq!(changed.into_iter().collect::<Vec<_>>(), vec!["hit".to_string()]);
+        // A hunk's context is not a change: the line is added between
+        // lines 10 and 11, and a function that ends on line 10 or begins
+        // on line 11 is a neighbour.
+        assert_eq!(changed_lines(diff)[0], ChangedLines { file: "src/a.c".into(), removed: vec![], added_after: vec![10], added: vec![11] });
+        let neighbours = vec![f("ends_before", "src/a.c", 5, 10), f("begins_after", "src/a.c", 11, 12), f("holds_it", "src/a.c", 9, 12)];
+        assert_eq!(changed_functions(diff, &neighbours).into_iter().collect::<Vec<_>>(), vec!["holds_it".to_string()]);
+        let removal = "--- a/src/a.c\n+++ b/src/a.c\n@@ -9,4 +9,3 @@\n x\n-y\n z\n w\n";
+        assert_eq!(changed_lines(removal)[0], ChangedLines { file: "src/a.c".into(), removed: vec![10], added_after: vec![], added: vec![] });
+        assert_eq!(changed_functions(removal, &neighbours).into_iter().collect::<Vec<_>>(), vec!["ends_before".to_string(), "holds_it".to_string()]);
+        // A frame on a line the patch wrote is the patch's, whatever function the facts know there.
+        let set: std::collections::BTreeSet<String> = Default::default();
+        assert!(in_patch("new_helper src/a.c:11", &set, &changed_lines(diff)) && !in_patch("old src/a.c:12", &set, &changed_lines(diff)));
         let sig = ngnomes_core::domain::CrashSignature { tool: "asan".into(), kind: "heap-use-after-free".into(), frames: vec!["? ??:0".into(), "xmlFree memory.c:12".into(), "xmlFreeNode tree.c:3".into()], ..Default::default() };
         assert_eq!(signal_function(&sig).as_deref(), Some("xmlFree"));
     }
@@ -683,7 +788,7 @@ mod tests {
             id: Uuid::new_v4(), title: "t".into(), cwe: None, family: ngnomes_core::domain::CweFamily::Spatial, severity: Severity::High,
             primary_location: CodeLocation { file: PathBuf::from("src/a.c"), line_start: 1, line_end: 2 }, function: None, function_name: "f".into(),
             landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![],
-            supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, triage: None, created_at: now(),
+            supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, triage: None, trigger: Default::default(), created_at: now(),
         };
         // With a test directory: conventions known, and a suite that
         // passes on the unpatched tree, so the suite decides.

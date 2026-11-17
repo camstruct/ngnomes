@@ -41,7 +41,9 @@ pub fn parse(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
             return Observed { outcome: ReproOutcome::AssertionFailure, signature: Some(sig), report };
         }
         let report = excerpt(&text, &sig.headline);
-        return Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig), report };
+        // A deadly signal the runtime reported is a crash with a stack, not a sanitizer's finding.
+        let outcome = if sig.tool == "signal" { ReproOutcome::Crash } else { ReproOutcome::SanitizerError };
+        return Observed { outcome, signature: Some(sig), report };
     }
     if let Some(line) = assertion {
         let sig = CrashSignature { tool: "assertion".into(), kind: "assertion".into(), frames: assertion_frame(line).into_iter().collect(), headline: line.trim().to_string() };
@@ -118,12 +120,17 @@ fn signal_from_exit(code: Option<i32>, text: &str) -> Option<CrashSignature> {
 
 fn parse_sanitizer(text: &str, tree_markers: &[&str]) -> Option<CrashSignature> {
     let lines: Vec<&str> = text.lines().collect();
+    let mut headline_seen = false;
     for (i, raw) in lines.iter().enumerate() {
         let l = raw.trim();
         let (tool, kind) = if let Some(rest) = after(l, "ERROR: AddressSanitizer:") {
             ("asan", asan_kind(rest))
         } else if after(l, "ERROR: LeakSanitizer:").is_some() {
             ("lsan", "leak".to_string())
+        } else if let Some(rest) = after(l, "ERROR: ThreadSanitizer:") {
+            // A deadly signal in a ThreadSanitizer build (`SEGV on unknown
+            // address`): a fault like any other, one stack, no race.
+            ("signal", asan_kind(rest))
         } else if let Some(rest) = after(l, "WARNING: ThreadSanitizer:") {
             ("tsan", tsan_kind(rest))
         } else if let Some(rest) = after(l, "WARNING: MemorySanitizer:") {
@@ -137,6 +144,7 @@ fn parse_sanitizer(text: &str, tree_markers: &[&str]) -> Option<CrashSignature> 
         } else {
             continue;
         };
+        headline_seen = true;
         // A race on a gcov counter is the coverage instrumentation racing
         // with itself, not the project: look for the next report.
         if tool == "tsan" && on_coverage_counter(&lines[i..]) {
@@ -149,6 +157,58 @@ fn parse_sanitizer(text: &str, tree_markers: &[&str]) -> Option<CrashSignature> 
                 frames.insert(0, loc);
             }
         }
+        return Some(CrashSignature { tool: tool.into(), kind, frames, headline: l.to_string() });
+    }
+    // Only for a stream the sandbox cut: output a command filtered itself
+    // (`| grep SUMMARY`) is what its author chose to show.
+    if headline_seen || !lines.iter().any(|l| cut_marker(l)) {
+        return None;
+    }
+    summary_signature(&lines, tree_markers)
+}
+
+/// The line `ngnomes_sandbox::tail` puts where it dropped the start of a stream.
+fn cut_marker(l: &str) -> bool {
+    l.strip_prefix("…[").and_then(|r| r.strip_suffix(" bytes truncated]")).map(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).unwrap_or(false)
+}
+
+/// A report whose first line was not kept (the stream was longer than
+/// what the sandbox keeps): the closing line every sanitizer prints still
+/// says what happened and, for all but a leak, where. Only the place that
+/// line names is taken: the frames still in view at the end of a cut
+/// report are the release and allocation histories or later leak records,
+/// which say nothing of the fault's place.
+fn summary_signature(lines: &[&str], tree_markers: &[&str]) -> Option<CrashSignature> {
+    if lines.iter().any(|l| l.trim().starts_with("Location is global '__gcov")) {
+        return None;
+    }
+    for raw in lines.iter().rev() {
+        let l = raw.trim();
+        let Some(rest) = l.strip_prefix("SUMMARY: ") else { continue };
+        let Some((name, rest)) = rest.split_once(": ") else { continue };
+        let rest = rest.trim();
+        // `<what> <file>:<line>[:<col>] in <function>`, or `<what> (<module>+0x…) …`.
+        let located = |w: &str| w.rsplit_once(':').map(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).unwrap_or(false);
+        let what: Vec<&str> = rest.split_whitespace().take_while(|w| !located(w) && !w.starts_with("(/") && !w.starts_with('/')).collect();
+        let what = what.join(" ");
+        let leak = rest.contains("leaked in") && rest.contains("allocation(s)");
+        let (tool, kind) = match name {
+            "AddressSanitizer" | "LeakSanitizer" if leak => ("lsan", "leak".to_string()),
+            "AddressSanitizer" => ("asan", asan_kind(&what)),
+            "HWAddressSanitizer" => ("asan", "hwasan".to_string()),
+            "ThreadSanitizer" => ("tsan", tsan_kind(&what)),
+            "MemorySanitizer" => ("msan", first_words(&what, 1)),
+            "UndefinedBehaviorSanitizer" => ("ubsan", "runtime-error".to_string()),
+            _ => continue,
+        };
+        let frames = match rest.rsplit_once(" in ") {
+            Some((before, function)) => {
+                let loc = before.split_whitespace().last().unwrap_or("");
+                let function = function.split_whitespace().next().unwrap_or("");
+                frame(&format!("#0 0x0 in {function} {loc}"), tree_markers).into_iter().collect()
+            }
+            None => Vec::new(),
+        };
         return Some(CrashSignature { tool: tool.into(), kind, frames, headline: l.to_string() });
     }
     None
@@ -354,6 +414,66 @@ fn excerpt(text: &str, headline: &str) -> String {
     s
 }
 
+/// A sanitizer report as a reader needs it: what happened, and the
+/// stacks by function and source line. The addresses, the program
+/// counters, the module offsets and build ids, the process id on every
+/// line and the sanitizer runtime's own frames are different on every
+/// run and say nothing about the defect; left in, they push the
+/// allocation and release stacks out of what a prompt has room for.
+/// The stored report is kept as the sanitizer printed it; this is for
+/// showing it to a model.
+pub fn digest(report: &str) -> String {
+    let hex = |w: &str| w.strip_prefix("0x").map(|d| d.len() >= 4 && d.chars().all(|c| c.is_ascii_hexdigit())).unwrap_or(false);
+    let mut out: Vec<String> = Vec::new();
+    for raw in report.lines() {
+        let mut l = raw.trim_end();
+        // `==1234==ERROR: …`
+        if let Some(rest) = l.strip_prefix("==") {
+            if let Some((pid, rest)) = rest.split_once("==") {
+                if !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()) {
+                    l = rest;
+                }
+            }
+        }
+        let t = l.trim_start();
+        if is_frame_line(t) {
+            let indent = &l[..l.len() - t.len()];
+            let (number, rest) = t.split_once(' ').unwrap_or((t, ""));
+            let rest = rest.trim();
+            let rest = match rest.split_once(" in ") {
+                Some((addr, r)) if hex(addr.trim()) => r,
+                _ => rest,
+            };
+            // `func loc (module+0x…) (BuildId: …)`, or `func (module+0x…)` when unsymbolised.
+            let body = rest.split(" (").next().unwrap_or(rest).trim();
+            if body.contains("sanitizer_common") || body.contains("asan_interceptors") || body.contains("/libsanitizer/") || body.is_empty() || body == "<null>" {
+                continue;
+            }
+            let mut words = body.splitn(2, ' ');
+            let (func, loc) = (words.next().unwrap_or(""), words.next().unwrap_or("").trim());
+            out.push(if loc.is_empty() { format!("{indent}{number} {func}") } else { format!("{indent}{number} {func} {}", strip_workdir(loc)) });
+            continue;
+        }
+        // `… on address 0x… at pc 0x… bp 0x… sp 0x…`, `0x… is located …`,
+        // `… region [0x…,0x…)`: the relation stays, the numbers go.
+        let l = l.split(" at pc 0x").next().unwrap_or(l);
+        let mut words: Vec<&str> = Vec::new();
+        for w in l.split(' ') {
+            let bare = w.trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | ',' | ':'));
+            if hex(bare) || (bare.contains(",0x") && bare.split(',').all(hex)) {
+                continue;
+            }
+            words.push(w);
+        }
+        let l = words.join(" ").replace(" on address", "").replace(" of address", "");
+        if l.trim().is_empty() && out.last().map(|p| p.trim().is_empty()).unwrap_or(true) {
+            continue;
+        }
+        out.push(l);
+    }
+    out.join("\n")
+}
+
 // ---- expected-signal matching ---------------------------------------------
 
 /// Does the observed signal belong to the class the candidate predicted?
@@ -400,7 +520,7 @@ pub fn family_matches(family: CweFamily, obs: &Observed) -> bool {
         CweFamily::Integer => matches!(k, "signed-integer-overflow" | "unsigned-integer-overflow" | "shift" | "implicit-conversion" | "negation-overflow" | "allocation-size-too-big" | "calloc-overflow" | "requested-allocation-size" | "pointer-overflow" | "index-out-of-bounds" | "heap-buffer-overflow"),
         CweFamily::Concurrency => sig.tool == "tsan" || k == "hang" || k.contains("race") || k.contains("deadlock") || k.contains("lock"),
         CweFamily::Input => true,
-        CweFamily::Resource => matches!(k, "leak" | "hang" | "SEGV" | "null-pointer"),
+        CweFamily::Resource => matches!(k, "leak" | "hang" | "SEGV" | "null-pointer" | "stack-overflow"),
         CweFamily::Arithmetic => matches!(k, "division-by-zero" | "SIGFPE" | "FPE" | "allocation-size-too-big" | "calloc-overflow" | "heap-buffer-overflow" | "signed-integer-overflow" | "unsigned-integer-overflow"),        // A decision that does not hold corrupts nothing: only a failed
         // check of the rule shows it. A memory error on the way is
         // another defect.
@@ -457,6 +577,77 @@ pub fn race_accesses(report: &str) -> Vec<Vec<String>> {
         }
     }
     stacks
+}
+
+/// One record of a leak report: the stack a leaked block was allocated
+/// from, innermost frame first, as `function file:line`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeakRecord {
+    /// LeakSanitizer's own distinction. A *direct* leak is a block
+    /// nothing points at any more; an *indirect* one is still pointed at,
+    /// but only by another leaked block, and is freed with its owner.
+    pub direct: bool,
+    pub frames: Vec<String>,
+}
+
+/// The records of a LeakSanitizer report. Frames the report could not
+/// give a source line for (the allocator in the runtime, a library
+/// without symbols) are left out; the driver's are kept, since a driver
+/// that installs its own allocator is the innermost frame of every
+/// block the target allocates.
+pub fn leak_records(report: &str) -> Vec<LeakRecord> {
+    let mut records: Vec<LeakRecord> = Vec::new();
+    let mut open = false;
+    for raw in report.lines() {
+        let l = raw.trim();
+        if l.starts_with("Direct leak of") || l.starts_with("Indirect leak of") {
+            records.push(LeakRecord { direct: l.starts_with("Direct"), frames: Vec::new() });
+            open = true;
+        } else if open && is_frame_line(l) {
+            if let (Some(f), Some(r)) = (frame(l, &[]), records.last_mut()) {
+                r.frames.push(f);
+            }
+        } else if l.is_empty() || l.starts_with("SUMMARY:") {
+            open = false;
+        }
+    }
+    records
+}
+
+/// Whether a leak seen on a changed tree is the change's to answer for:
+/// a block nothing points at any more (a direct leak) that was allocated
+/// while the changed code was running, `changed` saying of a frame
+/// (`function file:line`) whether it is that code. Where a block was
+/// allocated is not who lost it: a driver that never releases the handle
+/// it was given leaks every block the target hung on that handle, and
+/// those are indirect; the handle itself was allocated on the driver's
+/// own call. `None` when the report holds no record that can be read, or
+/// was cut (the records that are gone may be the ones that matter): that
+/// settles nothing.
+pub fn leak_through(report: &str, changed: &dyn Fn(&str) -> bool) -> Option<bool> {
+    let records = leak_records(report);
+    if records.iter().all(|r| r.frames.is_empty()) || report.lines().any(cut_marker) {
+        return None;
+    }
+    Some(records.iter().filter(|r| r.direct).any(|r| r.frames.iter().any(|f| !is_driver_frame(f) && changed(f))))
+}
+
+/// The function, file and line of a frame as signatures hold it
+/// (`inflate lib/inflate.c:1234`).
+pub fn frame_place(frame: &str) -> Option<(&str, &str, u32)> {
+    let mut parts = frame.split_whitespace();
+    let (name, loc) = (parts.next()?, parts.next()?);
+    let mut fields = loc.split(':');
+    let (file, line) = (fields.next()?, fields.next()?.parse().ok()?);
+    Some((name, file, line))
+}
+
+/// Where a leak report's first block was allocated: the innermost frame
+/// that is not the driver's, of the first direct leak if there is one.
+pub fn leak_site(report: &str) -> Option<String> {
+    let records = leak_records(report);
+    let first = records.iter().find(|r| r.direct).or(records.first())?;
+    first.frames.iter().find(|f| !is_driver_frame(f)).map(|f| f.split_whitespace().next().unwrap_or("?").to_string())
 }
 
 fn names(frame: &str, functions: &[String]) -> bool {
@@ -552,6 +743,17 @@ allocated by thread T0 here:\n\
     #0 0x1 in malloc /src/libsanitizer/asan/asan_malloc_linux.cpp:69\n\
     #1 0x2 in inflateInit2_ /work/inflate.c:200\n\
 SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflate\n";
+
+    /// A fault in a ThreadSanitizer build is reported by that runtime
+    /// as a deadly signal: a crash with its stack, and no race.
+    #[test]
+    fn a_deadly_signal_under_threadsanitizer_is_a_crash_not_a_race() {
+        let report = "ThreadSanitizer:DEADLYSIGNAL\n==7==ERROR: ThreadSanitizer: SEGV on unknown address 0x000000000008 (pc 0x55 bp 0x7f sp 0x7f T7)\n==7==The signal is caused by a READ memory access.\n    #0 0x55 in node_name /work/src/tree.c:41:12\n    #1 0x56 in main /work/.ngnomes-repro/repro.c:9:3\n\nSUMMARY: ThreadSanitizer: SEGV /work/src/tree.c:41:12 in node_name\n";
+        let o = parse(&out(Some(66), report, false), &["/work/", "src/tree.c"]);
+        let sig = o.signature.unwrap();
+        assert_eq!((o.outcome, sig.tool.as_str(), sig.kind.as_str()), (ReproOutcome::Crash, "signal", "SEGV"));
+        assert_eq!(sig.frames.first().map(String::as_str), Some("node_name src/tree.c:41"), "{:?}", sig.frames);
+    }
 
     #[test]
     fn asan_report_is_parsed_with_in_tree_frames_only() {
@@ -670,5 +872,51 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert!(family_matches(CweFamily::Temporal, &u));
         assert!(!family_matches(CweFamily::Spatial, &u));
         assert_eq!(signal_for(u.signature.as_ref().unwrap(), &u.outcome), ExpectedSignal::Asan);
+    }
+    #[test]
+    fn a_report_is_digested_to_what_happened_and_where() {
+        let report = "==4242==ERROR: AddressSanitizer: heap-use-after-free on address 0x503000000048 at pc 0x7f002920296f bp 0x7ffe58b77270 sp 0x7ffe58b76a18\nREAD of size 4 at 0x503000000048 thread T0\n    #0 0x7f002920296e in wcslen ../../../../src/libsanitizer/sanitizer_common/sanitizer_common_interceptors.inc:7253\n    #1 0x55d1f3a0b2c4 in xcslen /work/lib/xmlparse.c:7423:10\n    #2 0x55d1f3a0c111 in main /work/.ngnomes-repro/repro.c:20:3\n    #3 0x7f0028e29d8f in __libc_start_call_main (/lib/x86_64-linux-gnu/libc.so.6+0x29d8f) (BuildId: a43bfc8428df6623cd498c9c0caeb91aec9be4f9)\n\n0x503000000048 is located 8 bytes inside of 24-byte region [0x503000000040,0x503000000058)\nfreed by thread T0 here:\n    #0 0x7f00292b4537 in free ../../../../src/libsanitizer/asan/asan_malloc_linux.cpp:52\n    #1 0x55d1f3a0a001 in XML_SetEncoding /work/lib/xmlparse.c:1300:5\n\npreviously allocated by thread T0 here:\n    #0 0x7f00292b4887 in malloc ../../../../src/libsanitizer/asan/asan_malloc_linux.cpp:69\n    #1 0x55d1f3a09f00 in copyString /work/lib/xmlparse.c:7400:12\n\nSUMMARY: AddressSanitizer: heap-use-after-free /work/lib/xmlparse.c:7423:10 in xcslen";
+        let d = digest(report);
+        assert_eq!(
+            d,
+            "ERROR: AddressSanitizer: heap-use-after-free\nREAD of size 4 at thread T0\n    #1 xcslen lib/xmlparse.c:7423:10\n    #2 main .ngnomes-repro/repro.c:20:3\n    #3 __libc_start_call_main\n\nis located 8 bytes inside of 24-byte region\nfreed by thread T0 here:\n    #1 XML_SetEncoding lib/xmlparse.c:1300:5\n\npreviously allocated by thread T0 here:\n    #1 copyString lib/xmlparse.c:7400:12\n\nSUMMARY: AddressSanitizer: heap-use-after-free /work/lib/xmlparse.c:7423:10 in xcslen"
+        );
+        assert!(d.len() * 2 < report.len());
+        // ThreadSanitizer's frames carry no address; UBSan's line stands as it is.
+        let tsan = "WARNING: ThreadSanitizer: data race (pid=492)\n  Write of size 8 at 0x7b0400000800 by thread T2:\n    #0 set_it /work/lib/a.c:12 (liba.so+0x1234) (BuildId: abc)\n";
+        assert_eq!(digest(tsan), "WARNING: ThreadSanitizer: data race (pid=492)\n  Write of size 8 at by thread T2:\n    #0 set_it lib/a.c:12");
+        let ubsan = "/work/hash.c:296:14: runtime error: member access within misaligned address 0x55aa57410172 for type 'struct xmlHashEntry', which requires 8 byte alignment";
+        assert_eq!(digest(ubsan), "/work/hash.c:296:14: runtime error: member access within misaligned address for type 'struct xmlHashEntry', which requires 8 byte alignment");
+    }
+
+    /// A leak is the change's when a block nothing points at any more was
+    /// allocated under a function it changed. A driver that installs its
+    /// own allocator is the innermost frame of every block, and one that
+    /// never releases its handle leaks all the target hung on it: those
+    /// blocks are indirect, and the handle was allocated on the driver's
+    /// own call.
+    #[test]
+    fn a_leak_is_placed_by_who_lost_the_block() {
+        let through = |report: &str, names: &[&str]| leak_through(report, &|f: &str| frame_place(f).is_some_and(|(name, _, _)| names.contains(&name)));
+        // The driver never released the handle: everything under the changed function hangs on it.
+        let drivers = "==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 1024 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in calloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x401 in my_calloc /work/.ngnomes-repro/repro.c:57\n    #2 0x402 in handle_new /work/lib/handle.c:40\n    #3 0x403 in main /work/.ngnomes-repro/repro.c:80\n\nIndirect leak of 7288 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in calloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x401 in my_calloc /work/.ngnomes-repro/repro.c:57\n    #2 0x404 in table_add /work/lib/hash.c:344\n    #3 0x405 in entry_add /work/lib/ev.c:101\n    #4 0x406 in assess /work/lib/ev.c:539\n    #5 0x407 in main /work/.ngnomes-repro/repro.c:91\n\nSUMMARY: AddressSanitizer: 8312 byte(s) leaked in 2 allocation(s).\n";
+        let records = leak_records(drivers);
+        assert_eq!(records.iter().map(|r| (r.direct, r.frames.len())).collect::<Vec<_>>(), vec![(true, 3), (false, 5)], "the runtime's own frame is left out");
+        assert_eq!(records[1].frames[1], "table_add lib/hash.c:344");
+        assert_eq!(through(drivers, &["assess"]), Some(false), "an indirect leak under the changed function is its owner's");
+        assert_eq!(leak_site(drivers).as_deref(), Some("handle_new"), "placed past the driver's allocator");
+        // The changed function returns early and drops what a helper allocated for it.
+        let patched = "==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 64 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x404 in session_alloc /work/lib/session.c:12\n    #2 0x406 in assess /work/lib/ev.c:520\n    #3 0x407 in main /work/.ngnomes-repro/repro.c:91\n\nSUMMARY: AddressSanitizer: 64 byte(s) leaked in 1 allocation(s).\n";
+        assert_eq!(through(patched, &["assess"]), Some(true), "the allocating frame is a helper; the block was lost by the changed function");
+        assert_eq!(through(patched, &["other"]), Some(false));
+        assert_eq!(frame_place("assess lib/ev.c:520"), Some(("assess", "lib/ev.c", 520)));
+        assert_eq!(leak_site(patched).as_deref(), Some("session_alloc"));
+        // A driver function that shares a name with a changed one is not that function.
+        let named = "==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 8 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x401 in assess /work/.ngnomes-repro/repro.c:12\n    #2 0x407 in main /work/.ngnomes-repro/repro.c:91\n";
+        assert_eq!(through(named, &["assess"]), Some(false));
+        // Nor does a report whose start was cut: the records that are gone may be the ones that matter.
+        assert_eq!(through(&format!("…[2000000 bytes truncated]\n{}", drivers.split_once("\n\n").unwrap().1), &["assess"]), None);
+        // A report with no stack to read settles nothing.
+        assert_eq!(through("SUMMARY: AddressSanitizer: 64 byte(s) leaked in 1 allocation(s).\n", &["assess"]), None);
     }
 }

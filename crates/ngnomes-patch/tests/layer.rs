@@ -97,7 +97,7 @@ fn seed(root: &Path, store: &MemoryStore, scan: Uuid, cfg: &Config) -> (Uuid, Uu
         subsystem: None,
         verification: Some(Verification { verdict: Some(Verdict::Confirmed), evidence: vec!["return n <= 65".into()], reachability_path: vec!["main", "pkt_parse"].into_iter().map(String::from).collect(), reasoning: "off by one".into(), confidence: 0.9, attacker_reachable: true, ..Default::default() }),
         priority: 90,
-        triage: None,
+        triage: None, trigger: Default::default(),
         created_at: now(),
     };
     store.put_candidate(scan, cand.clone()).unwrap();
@@ -657,4 +657,117 @@ async fn skips_without_reproduced_clusters() {
     let report = PatchLayer::new().run(&c).await.unwrap();
     assert!(report.summary.starts_with("nothing to patch (0 cluster(s)"), "{}", report.summary);
     fs::remove_dir_all(&root).ok();
+}
+
+/// A bench decides "the scan reproduced the defect that commit fixed" by
+/// code: the reproducers are run on the tree as scanned (the control),
+/// then the upstream fix goes into a fresh container, the tree is rebuilt
+/// and they run again. Silent with the defect's lines still run is that
+/// defect; still firing is another; and a reproducer that does not fire
+/// in the control counts for nothing.
+#[tokio::test]
+async fn an_upstream_fix_is_put_against_the_scans_reproducers() {
+    use ngnomes_patch::diff::FileChange;
+    use ngnomes_patch::upstream::{check, replays, verdict, State};
+    const REPORT: &str = "==7==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000050 at pc 0x000000401234 bp 0x7ffc00000000 sp 0x7ffc00000000\nWRITE of size 65 at 0x602000000050 thread T0\n    #0 0x401234 in memcpy (/work/.ngnomes-repro/repro+0x401234)\n    #1 0x401300 in pkt_parse /work/src/pkt.c:9\n    #2 0x401400 in main /work/.ngnomes-repro/repro.c:3\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow /work/src/pkt.c:9 in pkt_parse\n";
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), sb.clone());
+    let (_, cluster) = seed(&root, &store, c.scan, &cfg);
+    let before = (store.artifacts(c.scan).unwrap().len(), store.reproducers(c.scan).unwrap().len());
+    let jobs = replays(&c).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!((jobs[0].cluster.id, jobs[0].reproducers.len(), jobs[0].image.as_str()), (cluster, 1, "ngnomes/pkt-address-undefined:abc"));
+    let id = jobs[0].reproducers[0].repro.id;
+
+    // The reproducer's four runs, in turn: the control, a change elsewhere
+    // (it fires in both), the fix, and a second control (silent in both).
+    sb.on_sequence(RUN, vec![(1, REPORT), (1, REPORT), (0, ""), (0, "")]);
+    // The control: nothing changed, and the reproducer fires as it did in the scan.
+    let control = check(&c, &jobs, &[]).await.unwrap();
+    assert!(control.applies && control.compiles, "{}", control.report);
+    assert_eq!(control.runs.iter().map(|r| (r.reproducer, r.state)).collect::<Vec<_>>(), vec![(id, State::Fires)]);
+
+    // A change elsewhere: the same report comes back, so this is not the defect that change is about.
+    let other = vec![FileChange { path: "src/main.c".into(), before: None, after: "#include \"pkt.h\"\nint main(void) { return 0; }\n".into() }];
+    let v = verdict(&control, &check(&c, &jobs, &other).await.unwrap());
+    assert_eq!((v.silenced.len(), v.still.clone()), (0, vec![id]));
+
+    // The fix that mends the check: the reproducer builds, runs and says nothing.
+    let fix = vec![FileChange { path: "src/pkt.c".into(), before: Some(PKT_C.into()), after: PKT_C.replace("n <= 65", "n <= 64") }];
+    let fixed = check(&c, &jobs, &fix).await.unwrap();
+    assert!(fixed.applies && fixed.compiles, "{}", fixed.report);
+    assert_eq!((fixed.runs[0].state, fixed.runs[0].landmarks_reached), (State::Silent, Some(true)));
+    let v = verdict(&control, &fixed);
+    assert_eq!((v.silenced.clone(), v.silent_unreached.len(), v.still.len()), (vec![id], 0, 0));
+    let ran = sb.commands();
+    assert!(ran.iter().any(|x| x.contains("src/pkt.c") && x.contains("n <= 64")), "the fix is written into the container");
+    assert!(ran.iter().any(|x| x.contains("make")), "the tree is rebuilt with the fix in");
+    assert!(ran.iter().any(|x| x.contains(RUN)), "the reproducer is run again");
+
+    // A reproducer that is silent on the tree as scanned is silenced by nothing.
+    let quiet = check(&c, &jobs, &[]).await.unwrap();
+    assert_eq!(quiet.runs[0].state, State::Silent);
+    let v = verdict(&quiet, &fixed);
+    assert!(v.silenced.is_empty() && v.still.is_empty(), "{v:?}");
+
+    // A fix that does not build says nothing about any reproducer.
+    sb.on("make", 2, "pkt.c:5: error: expected ';'");
+    let broken = check(&c, &jobs, &fix).await.unwrap();
+    assert!(!broken.compiles && broken.runs[0].state == State::CouldNotRun, "{}", broken.report);
+    let v = verdict(&control, &broken);
+    assert_eq!((v.silenced.len(), v.could_not_run.clone()), (0, vec![id]));
+
+    // No model was asked, and the scan's store is as it was.
+    assert_eq!(c.tokens_used().calls, 0);
+    assert_eq!((store.artifacts(c.scan).unwrap().len(), store.reproducers(c.scan).unwrap().len()), before);
+}
+
+/// A leak seen on the patched tree counts against the patch when the
+/// patch lost the block: a direct leak allocated under a function it
+/// changed, whichever helper did the allocating. What a driver leaks by
+/// never releasing its handle does not, however deep under the patched
+/// code those blocks were allocated.
+#[tokio::test]
+async fn a_leak_on_the_patched_tree_counts_when_the_patch_lost_the_block() {
+    use ngnomes_patch::diff::{patch_text, FileChange};
+    use ngnomes_patch::tools::run_reproducers;
+    use ngnomes_patch::upstream::replays;
+    use ngnomes_repro::tools::Evidence;
+    const HEAD: &str = "==9==ERROR: LeakSanitizer: detected memory leaks\n\n";
+    const HANDLE: &str = "Direct leak of 72 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x401 in pkt_new /work/src/pkt.c:6\n    #2 0x407 in main /work/.ngnomes-repro/repro.c:3\n\n";
+    const HUNG_ON_IT: &str = "Indirect leak of 16 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x402 in grow /work/src/pkt.c:20\n    #2 0x403 in pkt_parse /work/src/pkt.c:9\n    #3 0x407 in main /work/.ngnomes-repro/repro.c:3\n\n";
+    const DROPPED: &str = "Direct leak of 16 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x402 in grow /work/src/pkt.c:20\n    #2 0x403 in pkt_parse /work/src/pkt.c:9\n    #3 0x407 in main /work/.ngnomes-repro/repro.c:3\n\n";
+    const SUMMARY: &str = "SUMMARY: AddressSanitizer: 88 byte(s) leaked in 2 allocation(s).\n";
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let job = replays(&c).await.unwrap().remove(0);
+    let evidence = Evidence { store: Arc::new(MemoryStore::new()), scan: c.scan, created_by: "test".into() };
+    // The patch changes pkt_parse, the defect's own function.
+    let diff = patch_text(&[FileChange { path: "src/pkt.c".into(), before: Some(PKT_C.into()), after: PKT_C.replace("    memcpy(p->buf, d, n);", "    if (n > 64) return -1;\n    memcpy(p->buf, d, n);") }]);
+    let (driver_only, hung, dropped) = (format!("{HEAD}{HANDLE}{SUMMARY}"), format!("{HEAD}{HANDLE}{HUNG_ON_IT}{SUMMARY}"), format!("{HEAD}{HANDLE}{DROPPED}{SUMMARY}"));
+    // A report longer than what a run keeps: its first lines are gone.
+    let cut = format!("…[2000000 bytes truncated]\n{HUNG_ON_IT}{SUMMARY}");
+    sb.on_sequence(RUN, vec![(23, driver_only.as_str()), (23, hung.as_str()), (23, dropped.as_str()), (23, cut.as_str())]);
+
+    // The driver never released the handle it was given.
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await.unwrap();
+    assert!(rr.mitigated && rr.no_new_signal, "{}", rr.report);
+    assert!(rr.report.contains("a further signal in pkt_new()") && rr.report.contains("is of a kind that is not recorded"), "{}", rr.report);
+    // Blocks allocated under the patched function hang on that handle: still the driver's.
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await.unwrap();
+    assert!(rr.mitigated && rr.no_new_signal, "{}", rr.report);
+    // A block allocated by a helper under the patched function and pointed at by nothing: the patch's.
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await.unwrap();
+    assert!(rr.mitigated && !rr.no_new_signal, "{}", rr.report);
+    assert!(rr.report.contains("shows a NEW signal: lsan leak"), "{}", rr.report);
+    // A leak report that was cut is not waved through on the records left in view.
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await.unwrap();
+    assert!(!rr.no_new_signal, "{}", rr.report);
 }

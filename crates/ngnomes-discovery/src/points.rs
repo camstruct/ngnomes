@@ -28,6 +28,9 @@ pub struct PointJson {
     pub trigger_scaffold: String,
     #[serde(deserialize_with = "ngnomes_context::sources::flex_list")]
     pub trigger_conditions: Vec<String>,
+    /// Who decides the trigger: `input`, `caller` or `fault`.
+    #[serde(deserialize_with = "ngnomes_context::sources::flex_string")]
+    pub trigger: String,
     /// History hunter only: the short hash of the fix this point repeats.
     #[serde(deserialize_with = "ngnomes_context::sources::flex_string")]
     pub pattern: String,
@@ -117,6 +120,7 @@ pub fn candidate(p: PointJson, f: &FunctionRecord, source: &str, family_hint: Op
         verification: None,
         priority: 0,
         triage: None,
+        trigger: ngnomes_core::domain::Trigger::parse(&p.trigger),
         created_at: now(),
     })
 }
@@ -150,13 +154,94 @@ fn overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f32 {
 /// rewritten, so a later run of the layer over stored points keeps every
 /// verdict: two verified points stay two, and a verified point absorbs an
 /// unverified duplicate.
+///
+/// Neither is a point an investigation raised (`investigated`). Its text
+/// carries the lines it rests on, found by code in the functions it
+/// names, and likeness of words says little about it: a question that
+/// reports two fields one comparison leaves out has reported two
+/// defects whose titles differ in a word. Two such points are one only
+/// when they say the same thing in the same words; one that restates
+/// what a hunter guessed takes the guess's place whole; and neither it
+/// nor a variant of a confirmed defect is folded into a point a
+/// verifier has settled, since it may be what that verdict missed. A
+/// variant is not such a guess either: it and a finding stay two.
 pub fn dedup(points: Vec<VulnerabilityCandidate>) -> Vec<VulnerabilityCandidate> {
     dedup_with(points, &HashMap::new())
 }
 
 pub fn dedup_with(points: Vec<VulnerabilityCandidate>, callers: &HashMap<Uuid, Vec<Uuid>>) -> Vec<VulnerabilityCandidate> {
-    let mut out: Vec<VulnerabilityCandidate> = Vec::new();
-    let mut keys: Vec<BTreeSet<String>> = Vec::new();
+    fold(Vec::new(), points, callers, false)
+}
+
+/// The rule as it was before a kept point was compared by its own words
+/// alone: every point it absorbed added its words to what the next one
+/// was compared with. Kept for replays (`dedup_replay`), which show on
+/// a stored scan what the two rules make of the same raw points; nothing
+/// in a scan calls it.
+pub fn dedup_grown(points: Vec<VulnerabilityCandidate>, callers: &HashMap<Uuid, Vec<Uuid>>) -> Vec<VulnerabilityCandidate> {
+    fold(Vec::new(), points, callers, true)
+}
+
+/// Fold `new` points into `kept` ones that were deduplicated before:
+/// a new point that restates a kept one merges into it, and the kept
+/// points are not compared with each other again. A second pass over
+/// its own output merges further, because the survivors' text has
+/// changed and their overlaps with it.
+pub fn absorb(kept: Vec<VulnerabilityCandidate>, new: Vec<VulnerabilityCandidate>, callers: &HashMap<Uuid, Vec<Uuid>>) -> Vec<VulnerabilityCandidate> {
+    fold(kept, new, callers, false)
+}
+
+/// A point an investigation raised: a finding, or a case it set aside.
+pub fn investigated(p: &VulnerabilityCandidate) -> bool {
+    p.sources.iter().any(|s| s.starts_with("hunt:") || s.starts_with("aside:"))
+}
+
+/// May `p`, which reads like `q`, be folded into it?
+fn folds(p: &VulnerabilityCandidate, q: &VulnerabilityCandidate) -> bool {
+    // Two verdicts are two pieces of evidence: neither is merged away.
+    if p.verification.is_some() && q.verification.is_some() {
+        return false;
+    }
+    // A variant of a confirmed defect is another field, setting or path of
+    // the same shape, in words much like its seed's and like what a second
+    // asking of the seed's investigation reports. It is one only with a
+    // guess nobody has verified: never with a point a verifier has settled
+    // and never with what an investigation found, whichever came first.
+    let variant = |x: &VulnerabilityCandidate| x.verification.is_none() && !investigated(x) && x.sources.iter().any(|s| s.starts_with("variant:"));
+    let apart = |x: &VulnerabilityCandidate| x.verification.is_some() || investigated(x);
+    if (variant(p) && apart(q)) || (variant(q) && apart(p)) {
+        return false;
+    }
+    match (investigated(p), investigated(q)) {
+        (true, true) => p.function == q.function && p.title == q.title && p.description == q.description,
+        // What an investigation found is not folded into a settled point, nor a settled point into it.
+        (true, false) => q.verification.is_none(),
+        (false, true) => p.verification.is_none(),
+        (false, false) => true,
+    }
+}
+
+/// The fold behind `dedup` and `absorb`. A kept point is compared by the
+/// words of its own text, the text it has now. With `grown` it is
+/// compared by those of every point it has absorbed as well, which is
+/// how the rule once ran: likeness then chains (a point like the second
+/// is folded into the first, one like the third into the first again),
+/// and one survivor ends up standing for dozens of claims about
+/// different lines that nobody reads any more. The claims that go that
+/// way are the ones their own pass scored lowest and raised last: the
+/// decisions.
+fn fold(kept: Vec<VulnerabilityCandidate>, points: Vec<VulnerabilityCandidate>, callers: &HashMap<Uuid, Vec<Uuid>>, grown: bool) -> Vec<VulnerabilityCandidate> {
+    let mut keys: Vec<BTreeSet<String>> = kept.iter().map(|p| tokens(&format!("{} {}", p.title, p.landmarks))).collect();
+    // What a kept point is compared by once it has taken a newcomer in:
+    // the newcomer's words when the newcomer's text became its own.
+    let merged = |mine: &mut BTreeSet<String>, theirs: BTreeSet<String>, text_taken: bool| {
+        if grown {
+            mine.extend(theirs);
+        } else if text_taken {
+            *mine = theirs;
+        }
+    };
+    let mut out: Vec<VulnerabilityCandidate> = kept;
     let is_caller = |a: Option<Uuid>, b: Option<Uuid>| match (a, b) {
         (Some(a), Some(b)) => callers.get(&b).map(|cs| cs.contains(&a)).unwrap_or(false) || callers.get(&a).map(|cs| cs.contains(&b)).unwrap_or(false),
         _ => false,
@@ -167,8 +252,7 @@ pub fn dedup_with(points: Vec<VulnerabilityCandidate>, callers: &HashMap<Uuid, V
             let ov = overlap(&keys[*i], &key);
             let same_fn = q.function == p.function;
             let same_family = q.family == p.family;
-            // Two verdicts are two pieces of evidence: neither is merged away.
-            !(q.verification.is_some() && p.verification.is_some())
+            folds(&p, q)
                 && ((same_fn && same_family && (ov >= 0.5 || q.cwe.is_some() && q.cwe == p.cwe && ov >= 0.25))
                     || (same_fn && !same_family && ov >= 0.6)
                     || (!same_fn && is_caller(q.function, p.function) && ov >= 0.6))
@@ -176,10 +260,11 @@ pub fn dedup_with(points: Vec<VulnerabilityCandidate>, callers: &HashMap<Uuid, V
         match dup {
             Some((i, _)) => {
                 let q = &mut out[i];
-                if p.verification.is_some() {
+                if p.verification.is_some() || (investigated(&p) && !investigated(q)) {
                     // The verified point is the record its verdict was
-                    // written about: it survives whole and takes over the
-                    // other's sources and conditions.
+                    // written about, and a finding the record of the
+                    // lines it quotes: either survives whole and takes
+                    // over the other's sources and conditions.
                     let mut kept = p.clone();
                     for s in std::mem::take(&mut q.sources) {
                         if !kept.sources.contains(&s) {
@@ -192,12 +277,19 @@ pub fn dedup_with(points: Vec<VulnerabilityCandidate>, callers: &HashMap<Uuid, V
                         }
                     }
                     *q = kept;
-                    keys[i].extend(key);
+                    merged(&mut keys[i], key, true);
                     continue;
                 }
                 // A verified survivor keeps its text and place, whatever
-                // the newcomer scored.
-                if q.verification.is_none() && p.score > q.score {
+                // the newcomer scored, and so does a finding.
+                let settled = q.verification.is_some() || investigated(q);
+                // Input alone reaching a defect is the stronger claim:
+                // whichever pass made it, the merged point carries it.
+                if !settled && trigger_rank(p.trigger) > trigger_rank(q.trigger) {
+                    q.trigger = p.trigger;
+                }
+                let text_taken = !settled && p.score > q.score;
+                if text_taken {
                     q.score = p.score;
                     q.title = p.title.clone();
                     q.description = p.description.clone();
@@ -223,7 +315,7 @@ pub fn dedup_with(points: Vec<VulnerabilityCandidate>, callers: &HashMap<Uuid, V
                         q.trigger_conditions.push(c);
                     }
                 }
-                keys[i].extend(key);
+                merged(&mut keys[i], key, text_taken);
             }
             None => {
                 out.push(p);
@@ -232,6 +324,17 @@ pub fn dedup_with(points: Vec<VulnerabilityCandidate>, callers: &HashMap<Uuid, V
         }
     }
     out
+}
+
+/// Which word on the trigger a merged point keeps: the one that claims
+/// most, since the verifier settles it either way.
+fn trigger_rank(t: ngnomes_core::domain::Trigger) -> u8 {
+    match t {
+        ngnomes_core::domain::Trigger::Input => 3,
+        ngnomes_core::domain::Trigger::Caller => 2,
+        ngnomes_core::domain::Trigger::Fault => 1,
+        ngnomes_core::domain::Trigger::Unknown => 0,
+    }
 }
 
 #[cfg(test)]
@@ -299,6 +402,49 @@ mod tests {
         assert!(candidate(PointJson::default(), &f, "x", None, None).is_none());
     }
 
+    /// A name stands for the definition that is built, and among those
+    /// the longest: a file's stub for the build without a feature is not
+    /// the function, and neither is a definition the build leaves out.
+    #[test]
+    fn a_name_stands_for_its_built_and_longest_definition() {
+        let at = |name: &str, file: &str, from: u32, to: u32, excluded: bool| FunctionRecord { id: Uuid::new_v4(), file: file.into(), line_start: from, line_end: to, excluded, ..func(name) };
+        let graph = crate::graph::Graph::of(vec![at("auth", "a.c", 100, 104, false), at("auth", "a.c", 10, 90, false), at("auth", "b.c", 1, 200, true), at("other", "a.c", 1, 5, false)], vec![]);
+        assert_eq!(graph.find("auth").map(|f| (f.file.to_string_lossy().into_owned(), f.line_start)), Some(("a.c".to_string(), 10)));
+        assert_eq!(graph.named("auth").iter().map(|f| f.line_start).collect::<Vec<_>>(), vec![10, 100, 1]);
+        assert!(graph.find("absent").is_none() && graph.named("absent").is_empty());
+    }
+
+    /// Likeness must not chain. A kept point compared by the words of
+    /// everything it absorbed takes in a claim about other lines that
+    /// merely resembles one of those; compared by its own text it keeps
+    /// what restates it and nothing else.
+    #[test]
+    fn a_kept_point_is_compared_by_its_own_words() {
+        let f = func("receive");
+        let mk = |title: &str, landmarks: &str, score: f32| candidate(point(title, landmarks, "spatial", "", score), &f, "generalist", None, None).unwrap();
+        // The first claim, a restatement of it that also speaks of the
+        // option packet, and a different claim about the option packet.
+        let first = mk("payload written before block number is accepted", "the client write of the payload ahead of the block number test", 0.6);
+        let restated = mk("payload written before block number test, option packet length unchecked", "the client write of the payload, then the option packet parse", 0.5);
+        let other = mk("option packet length passed unchecked into option parse", "the option packet parse taking a length nobody bounds", 0.4);
+        let raw = vec![first.clone(), restated.clone(), other.clone()];
+        let once = dedup_grown(raw.clone(), &HashMap::new());
+        assert_eq!(once.len(), 1, "as the rule once ran, the third claim goes the way of the second: {:?}", once.iter().map(|m| &m.title).collect::<Vec<_>>());
+        let now = dedup(raw);
+        assert_eq!(now.iter().map(|m| m.title.as_str()).collect::<Vec<_>>(), vec![first.title.as_str(), other.title.as_str()]);
+        assert_eq!(now[0].sources.len(), 1);
+        // A newcomer that scores higher gives the survivor its text, and
+        // with it the words the next one is compared by.
+        let stronger = mk("option packet length passed unchecked into option parse, blocksize reset", "the option packet parse taking a length nobody bounds", 0.9);
+        let reset = mk("blocksize reset by a late option packet shrinks the buffer bound", "the blocksize reset after the option packet parse", 0.3);
+        let now = dedup(vec![other.clone(), stronger.clone(), reset.clone()]);
+        assert_eq!(now.len(), 1, "{:?}", now.iter().map(|m| &m.title).collect::<Vec<_>>());
+        assert_eq!(now[0].title, stronger.title);
+        // Stored points are compared the same way when new ones are folded in.
+        let later = absorb(vec![first.clone()], vec![other.clone()], &HashMap::new());
+        assert_eq!(later.len(), 2);
+    }
+
     #[test]
     fn merges_the_same_defect_across_families_and_into_the_callee() {
         let callee = func("inflateReset2");
@@ -314,6 +460,103 @@ mod tests {
         assert_eq!(merged[0].family, CweFamily::Integer);
         assert_eq!(merged[0].score, 0.5);
         assert_eq!(merged[0].sources.len(), 2, "generalist + specialist:pointer, deduped");
+    }
+
+    /// What an investigation found is kept whole: its text carries the
+    /// lines it rests on, and words alike do not make two findings one.
+    #[test]
+    fn a_finding_is_never_merged_away_or_rewritten() {
+        use ngnomes_core::domain::{Verdict, Verification};
+        let f = func("cfg_same");
+        let mk = |title: &str, description: &str, score: f32, source: &str, verdict: Option<Verdict>| {
+            let mut c = candidate(point(title, "the return statement that compares the two", "logic", "CWE-1023", score), &f, source, None, None).unwrap();
+            c.description = description.into();
+            c.verification = verdict.map(|v| Verification { verdict: Some(v), ..Default::default() });
+            c
+        };
+        let ca = mk("two configurations that differ in ca_set are the same", "ca_set is never read\nEvidence (cfg_same): return a->port == b->port;", 0.7, "hunt:completeness", None);
+        let depth = mk("two configurations that differ in depth are the same", "depth is never read\nEvidence (cfg_same): return a->port == b->port;", 0.6, "hunt:completeness", None);
+        let mut upheld = ca.clone();
+        upheld.verification = Some(Verification { verdict: Some(Verdict::Confirmed), ..Default::default() });
+        let ids = |v: &[VulnerabilityCandidate]| v.iter().map(|c| c.id).collect::<Vec<_>>();
+
+        // One question reports two fields, a word apart: two defects, in one submission or in a second asking.
+        assert_eq!(ids(&dedup(vec![ca.clone(), depth.clone()])), vec![ca.id, depth.id]);
+        assert_eq!(ids(&absorb(vec![upheld.clone()], vec![depth.clone()], &HashMap::new())), vec![upheld.id, depth.id]);
+        // The same finding in the same words is one.
+        let mut repeat = depth.clone();
+        repeat.id = Uuid::new_v4();
+        assert_eq!(ids(&dedup(vec![depth.clone(), repeat])), vec![depth.id]);
+
+        // A hunter's restatement that scored itself higher adds its mark and rewrites nothing.
+        let guess = mk("configurations that differ in depth are treated as the same", "a guess from the function alone", 0.9, "generalist", None);
+        let merged = absorb(vec![depth.clone()], vec![guess.clone()], &HashMap::new());
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].id, merged[0].score, merged[0].description.as_str(), merged[0].title.as_str()), (depth.id, 0.6, depth.description.as_str(), depth.title.as_str()));
+        assert_eq!(merged[0].sources, vec!["hunt:completeness", "generalist"]);
+        // The other order, which is the layer's: the finding takes the guess's place whole.
+        let merged = absorb(vec![guess.clone()], vec![depth.clone()], &HashMap::new());
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].id, merged[0].description.as_str()), (depth.id, depth.description.as_str()));
+        assert_eq!(merged[0].sources, vec!["hunt:completeness", "generalist"]);
+
+        // A point a verifier has settled is not where a finding ends, whichever came first.
+        let mut settled = guess.clone();
+        settled.verification = Some(Verification { verdict: Some(Verdict::Rejected), ..Default::default() });
+        assert_eq!(absorb(vec![settled.clone()], vec![depth.clone()], &HashMap::new()).len(), 2);
+        assert_eq!(dedup(vec![depth.clone(), settled.clone()]).len(), 2);
+        // Nor a variant of a confirmed defect: another field of the same comparison reads like its seed.
+        let sibling = mk("configurations that differ in verify_depth are treated as the same", "the same shape as the seed", 0.5, "variant:abc", None);
+        let mut seed = guess.clone();
+        seed.verification = Some(Verification { verdict: Some(Verdict::Confirmed), ..Default::default() });
+        assert_eq!(absorb(vec![seed], vec![sibling.clone()], &HashMap::new()).len(), 2);
+        // Beside a guess nobody has verified, a variant is the same suspicion once more.
+        assert_eq!(absorb(vec![guess], vec![sibling], &HashMap::new()).len(), 1);
+    }
+
+    /// A variant is kept apart from every point a verifier has settled,
+    /// whoever raised it and whichever came first.
+    #[test]
+    fn a_variant_is_never_folded_into_a_settled_point() {
+        use ngnomes_core::domain::{Verdict, Verification};
+        let f = func("cfg_same");
+        let mk = |title: &str, source: &str, verdict: Option<Verdict>| {
+            let mut c = candidate(point(title, "the return statement that compares the two", "logic", "CWE-1023", 0.6), &f, source, None, None).unwrap();
+            c.verification = verdict.map(|v| Verification { verdict: Some(v), ..Default::default() });
+            c
+        };
+        let sibling = mk("two configurations that differ in depth are the same", "variant:abc", None);
+        for source in ["generalist", "rule:r1", "history:h1", "hunt:completeness", "aside:completeness"] {
+            for verdict in [Verdict::Confirmed, Verdict::Plausible, Verdict::Rejected] {
+                let seed = mk("two configurations that differ in ca_set are the same", source, Some(verdict));
+                // The layer's order: the settled point is kept, the variant arrives.
+                let out = absorb(vec![seed.clone()], vec![sibling.clone()], &HashMap::new());
+                assert_eq!(out.iter().map(|c| c.id).collect::<Vec<_>>(), vec![seed.id, sibling.id], "{source} {verdict:?}");
+                assert_eq!(out[0].sources, seed.sources, "a settled point takes no mark from a variant");
+                // A resumed run's order: stored points are compared again, in the order of the store.
+                assert_eq!(dedup(vec![sibling.clone(), seed.clone()]).len(), 2, "{source} {verdict:?}, variant first");
+            }
+        }
+        // A guess nobody has verified: the same suspicion once more, in either order.
+        let guess = mk("configurations that differ in depth are treated as the same", "generalist", None);
+        assert_eq!(absorb(vec![guess.clone()], vec![sibling.clone()], &HashMap::new()).len(), 1);
+        assert_eq!(absorb(vec![sibling], vec![guess], &HashMap::new()).len(), 1);
+    }
+
+    /// Nor into a finding no verifier has read yet, and no such finding
+    /// takes its place: the second asking of the seed's investigation
+    /// reports in the same pass, in words much like the seed's too.
+    #[test]
+    fn a_variant_and_a_fresh_finding_are_two() {
+        let f = func("cfg_same");
+        let mk = |title: &str, source: &str| candidate(point(title, "the return statement that compares the two", "logic", "CWE-1023", 0.6), &f, source, None, None).unwrap();
+        let sibling = mk("two configurations that differ in depth are the same", "variant:abc");
+        for source in ["hunt:completeness", "aside:completeness"] {
+            let fresh = mk("two configurations that differ in pin are the same", source);
+            let out = absorb(vec![sibling.clone()], vec![fresh.clone()], &HashMap::new());
+            assert_eq!(out.iter().map(|c| c.id).collect::<Vec<_>>(), vec![sibling.id, fresh.id], "{source}: the finding arrives after the variant, as in the layer");
+            assert_eq!(absorb(vec![fresh], vec![sibling.clone()], &HashMap::new()).len(), 2, "{source}: the variant arrives after the finding");
+        }
     }
 
     #[test]

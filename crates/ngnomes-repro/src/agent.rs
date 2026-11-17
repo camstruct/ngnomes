@@ -380,6 +380,15 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     if reproducer.expected_matched {
         let (b, r) = st.runs.iter().rev().find(|r| r.matched_expected).map(|r| (r.build_command.clone(), r.run_command.clone())).unwrap_or_default();
         reproducer.allocation_failure_injected = crate::screen::allocation_failure_injection(st.files.iter().map(|(_, c)| c.as_str()), &b, &r);
+        // How the reproducer got there: through the interface, or by
+        // calling and setting what the project keeps to itself.
+        let root = ctx.scope.root.clone();
+        let approach = crate::approach::of(graph, &inventory.sources, &|p| std::fs::read_to_string(root.join(p)).ok(), st.files.iter().map(|(p, c)| (p.as_str(), c.as_str())));
+        let said = crate::approach::describe(&approach);
+        if !said.is_empty() {
+            note.push_str(&format!("{said} "));
+        }
+        reproducer.approach = Some(approach);
     }
     for (p, content) in &st.files {
         let shell = !(p.ends_with(".c") || p.ends_with(".cc") || p.ends_with(".cpp") || p.ends_with(".cxx") || p.ends_with(".h"));

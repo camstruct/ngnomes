@@ -23,9 +23,6 @@ use crate::layer::{Layer, LayerContext, LayerReport};
 
 pub const NAME: &str = "inventory";
 
-const SOURCE_EXTENSIONS: &[&str] =
-    &["c", "cc", "cpp", "cxx", "c++", "h", "hh", "hpp", "hxx", "h++", "inl", "ipp", "tcc"];
-
 const BUILD_FILE_NAMES: &[&str] = &[
     "CMakeLists.txt",
     "Makefile",
@@ -101,10 +98,7 @@ fn hidden_allowed(name: &str) -> bool {
 }
 
 fn is_source(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| SOURCE_EXTENSIONS.iter().any(|s| s.eq_ignore_ascii_case(e)))
-        .unwrap_or(false)
+    ngnomes_core::scope::source_extension(path).is_some()
 }
 
 fn is_build_file(path: &Path) -> bool {

@@ -116,7 +116,8 @@ pub fn compile_db_coverage(bytes: &[u8], workdir: &str, inventory: &SourceInvent
 }
 
 fn is_header(p: &Path) -> bool {
-    matches!(p.extension().and_then(|e| e.to_str()), Some("h" | "hh" | "hpp" | "hxx" | "h++" | "inl" | "ipp" | "tcc"))
+    // A header template is no more a compiled unit than the header it becomes.
+    ngnomes_core::scope::is_header(p) || matches!(p.extension().and_then(|e| e.to_str()), Some("ipp" | "tcc"))
 }
 
 /// Collapse `./` and `a/../` segments without touching the filesystem.

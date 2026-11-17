@@ -176,6 +176,16 @@ fn commit(runner: &dyn Runner, repo: &Path, cfg: &PublishConfig, base: &str, bra
     let content = |rev: &str| git(runner, repo, &["log", "-1", "--format=%T%n%P%n%an%n%ae%n%B", rev], None).ok();
     let earlier = git(runner, repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}^{{commit}}")], None).ok().map(|s| s.trim().to_string());
     let earlier = earlier.and_then(|sha| content(&sha).map(|c| (sha, c)));
+    // A branch the operator moved onto a later commit of the project (to
+    // follow a change upstream) is theirs: the stored patch is against the
+    // scanned commit and would undo the move.
+    if let Some((sha, _)) = &earlier {
+        let parent = format!("{sha}^");
+        let on_base = git(runner, repo, &["rev-parse", "--verify", "--quiet", &parent], None).map(|p| p.trim() == base).unwrap_or(true);
+        if !on_base && git(runner, repo, &["merge-base", "--is-ancestor", base, &parent], None).is_ok() {
+            return Ok(sha.clone());
+        }
+    }
     git(runner, repo, &["checkout", "--quiet", "--force", "-B", branch, base], None)?;
     let applied = git(runner, repo, &["apply", "--index", "--whitespace=nowarn", "-"], Some(diff));
     if let Err(e) = applied {

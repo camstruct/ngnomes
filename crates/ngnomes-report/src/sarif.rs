@@ -1,5 +1,5 @@
-//! SARIF 2.1.0 export: one result per report, Layer 3 location, evidence
-//! level and severity in properties.
+//! SARIF 2.1.0 export: one result per report, Layer 3 location, class,
+//! evidence level and severity in properties.
 
 use ngnomes_core::domain::DisclosureReport;
 use serde_json::{json, Value};
@@ -13,7 +13,7 @@ pub fn document(reports: &[DisclosureReport]) -> Value {
                 "level": match crate::severity::label(r.severity) { "HIGH" | "CRITICAL" => "error", "MEDIUM" => "warning", _ => "note" },
                 "message": { "text": format!("{} [{}]", r.title, crate::severity::evidence_label(r.evidence_level)) },
                 "locations": [{ "physicalLocation": { "artifactLocation": { "uri": r.file }, "region": { "startLine": 1 } }, "logicalLocations": [{ "name": r.function, "kind": "function" }] }],
-                "properties": { "identifier": r.identifier, "severity": crate::severity::label(r.severity), "evidence_level": format!("{:?}", r.evidence_level), "reproducer": r.reproducer.map(|u| u.to_string()), "patch": r.patch.map(|u| u.to_string()), "directory": r.directory, "coordinated_disclosure": r.coordinated_disclosure }
+                "properties": { "identifier": r.identifier, "class": r.class.map(crate::severity::class_label), "severity": crate::severity::label(r.severity), "evidence_level": format!("{:?}", r.evidence_level), "reproducer": r.reproducer.map(|u| u.to_string()), "patch": r.patch.map(|u| u.to_string()), "directory": r.directory, "coordinated_disclosure": r.coordinated_disclosure }
             })
         })
         .collect();

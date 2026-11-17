@@ -521,7 +521,7 @@ mod tests {
             subsystem: None,
             verification: None,
             priority: 90,
-            triage: None,
+            triage: None, trigger: Default::default(),
             created_at: now(),
         }
     }

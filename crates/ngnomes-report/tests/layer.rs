@@ -37,7 +37,7 @@ fn function(name: &str, line: u32) -> FunctionRecord {
 }
 
 fn candidate(name: &str, title: &str, priority: u32) -> VulnerabilityCandidate {
-    VulnerabilityCandidate { id: Uuid::new_v4(), title: title.into(), cwe: Some(ngnomes_core::domain::Cwe("CWE-787".into())), family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: PathBuf::from("src/pkt.c"), line_start: 2, line_end: 3 }, function: None, function_name: name.into(), landmarks: "the memcpy after ok()".into(), description: "ok() admits 65 bytes for a 64-byte buffer".into(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 0.9, sources: vec!["generalist".into()], subsystem: None, verification: Some(Verification { verdict: Some(Verdict::Confirmed), evidence: vec!["return n <= 65".into()], reachability_path: vec!["main".into(), "pkt_parse".into()], reasoning: "off by one".into(), confidence: 0.9, attacker_reachable: true, ..Default::default() }), priority, triage: None, created_at: now() }
+    VulnerabilityCandidate { id: Uuid::new_v4(), title: title.into(), cwe: Some(ngnomes_core::domain::Cwe("CWE-787".into())), family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: PathBuf::from("src/pkt.c"), line_start: 2, line_end: 3 }, function: None, function_name: name.into(), landmarks: "the memcpy after ok()".into(), description: "ok() admits 65 bytes for a 64-byte buffer".into(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 0.9, sources: vec!["generalist".into()], subsystem: None, verification: Some(Verification { verdict: Some(Verdict::Confirmed), evidence: vec!["return n <= 65".into()], reachability_path: vec!["main".into(), "pkt_parse".into()], reasoning: "off by one".into(), confidence: 0.9, attacker_reachable: true, ..Default::default() }), priority, triage: None, trigger: Default::default(), created_at: now() }
 }
 
 /// Facts, a reproduced cluster with a validated patch, and one unverified candidate.
@@ -144,6 +144,7 @@ async fn writes_report_directory_index_and_sarif_with_screened_prose() {
     assert_eq!(r.cluster, Some(cluster));
     assert!(r.identifier.starts_with("NGNOMES-") && r.identifier.ends_with("-1"));
     assert_eq!(r.severity, Severity::High);
+    assert_eq!(r.class, Some(ngnomes_core::domain::ReportClass::Vulnerability), "input reaches it, the reproducer keeps to the interface, nothing says otherwise");
     assert_eq!(r.evidence_level, EvidenceLevel::ReproducedPatchValidated);
     assert_eq!(r.commit.as_deref(), Some("abcdef0123456789abcdef0123456789abcdef01"));
     assert_eq!(r.cwes, vec!["CWE-787"]);
@@ -194,6 +195,84 @@ async fn writes_report_directory_index_and_sarif_with_screened_prose() {
     assert_eq!((reps[0].identifier.as_str(), reps[0].patch), (r.identifier.as_str(), Some(newer.id)));
     assert!(fs::read_to_string(dir.join("fix.patch")).unwrap().contains("n < 65"));
     assert!(ReportLayer::new().run(&c).await.unwrap().summary.starts_with("0 report(s) written"));
+    fs::remove_dir_all(&root).ok();
+    fs::remove_dir_all(&data).ok();
+}
+
+/// Calls the defect a vulnerability first; says what happens on the redraft.
+struct BugProseMock {
+    requests: Mutex<Vec<ChatRequest>>,
+}
+#[async_trait]
+impl LlmProvider for BugProseMock {
+    fn name(&self) -> &str {
+        "bug-prose"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        self.requests.lock().unwrap().push(req.clone());
+        let user = req.messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.clone()).collect::<String>();
+        let text = if !user.contains("refused by the facts screen") {
+            json!({"title": "Heap overflow vulnerability in pkt_parse", "description": "pkt_parse() copies 65 bytes into a 64-byte buffer. An attacker who controls the length can corrupt the heap."})
+        } else {
+            json!({"title": "pkt_parse copies one byte past its buffer", "description": "pkt_parse() in src/pkt.c copies up to 65 bytes into a 64-byte buffer when the calling application passes a length of 65, because ok() admits it. AddressSanitizer reports a heap-buffer-overflow. The patch tightens ok() to n <= 64."})
+        };
+        let mut resp = ChatResponse::text(text.to_string());
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 50, cached_tokens: 0 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+/// Where the line runs between a bug and a vulnerability is read off
+/// the records. The verifier found that the calling application decides
+/// the trigger: the report is a bug report, says why, is not rated
+/// High, is not embargoed, and may not call itself a vulnerability. A
+/// candidate only a misuse of the interface reaches is listed apart.
+#[tokio::test]
+async fn a_defect_the_application_has_to_cause_is_reported_as_a_bug() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = Arc::new(BugProseMock { requests: Mutex::new(vec![]) });
+    let mut cfg = Config::default();
+    let data = std::env::temp_dir().join(format!("ngnomes-report-data-{}", Uuid::new_v4()));
+    cfg.data_dir = Some(data.clone());
+    let c = ctx(&root, store.clone(), llm.clone(), cfg);
+    let (cand, _) = seed(&store, c.scan);
+    let mut all = store.candidates(c.scan).unwrap();
+    for p in all.iter_mut() {
+        let v = p.verification.as_mut().unwrap();
+        v.attacker_reachable = false;
+        v.api_misuse_only = p.id != cand;
+    }
+    store.replace_candidates(c.scan, all).unwrap();
+    // Guidelines already mined, so the only model calls are the prose.
+    store.put_guidelines(c.scan, ngnomes_core::domain::ProjectGuidelines { rules: vec![ngnomes_core::domain::GuidelineRule { topic: "code_style".into(), rule: "Indent with two spaces.".into(), source: "docs/STYLE.md".into(), quote: String::new() }], ..Default::default() }).unwrap();
+
+    let report = ReportLayer::new().run(&c).await.unwrap();
+    let s = &report.summary;
+    assert!(s.contains(": 0 vulnerabilities, 1 bug(s) (0 unverified candidate(s) listed in INDEX.md)") && s.contains("1 candidate(s) set aside as reachable only by misusing the interface"), "{s}");
+    let r = &store.reports(c.scan).unwrap()[0];
+    assert_eq!((r.class, r.severity), (Some(ngnomes_core::domain::ReportClass::Bug), Severity::Medium), "a heap overflow the application has to cause is a bug, and a bug is not rated High");
+    assert!(r.class_reasons.iter().any(|w| w.contains("the calling application decides the trigger")), "{:?}", r.class_reasons);
+    // The first draft called it a vulnerability and spoke of an attacker: refused, redrafted.
+    assert_eq!(llm.requests.lock().unwrap().len(), 2);
+    assert!(r.screen_notes.iter().any(|n| n.contains("classes this as a bug")), "{:?}", r.screen_notes);
+    assert_eq!(r.title, "pkt_parse copies one byte past its buffer");
+    let asked = llm.requests.lock().unwrap()[0].messages.iter().map(|m| m.content.clone()).collect::<String>();
+    assert!(asked.contains("trigger decided by: the calling application") && asked.contains("class: BUG, not a vulnerability, because the calling application decides the trigger"), "{asked}");
+    // The stored reproducer was written before the approach was recorded: it is read from its source now.
+    let dir = data.join(&r.directory);
+    let rj: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+    assert_eq!(rj["reproducer"]["approach"]["internal_calls"], json!([]));
+    let md = fs::read_to_string(dir.join("REPORT.md")).unwrap();
+    assert!(md.contains("**Class** bug · **Status** DRAFT — a bug report") && !md.contains("embargoed"), "{md}");
+    assert!(md.contains("**MEDIUM**") && md.contains("Trigger decided by: the calling application.") && md.contains("Classed as a bug, not as a vulnerability:\n\n- the calling application decides the trigger"), "{md}");
+    let index = fs::read_to_string(data.join("reports").join(c.scan.to_string()).join("INDEX.md")).unwrap();
+    assert!(index.contains("1 report(s): 0 vulnerabilities, 1 bug(s)") && index.contains("## Bugs") && !index.contains("## Vulnerabilities"), "{index}");
+    assert!(index.contains("## Misuse of the interface (not reproduced, not reported)") && index.contains("| ok() accepts 65 |") && !index.contains("## Unverified candidates"), "{index}");
     fs::remove_dir_all(&root).ok();
     fs::remove_dir_all(&data).ok();
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use ngnomes_context::sources::SourceCache;
 use ngnomes_core::config::{DiscoveryConfig, Tier};
-use ngnomes_core::domain::{CweFamily, RiskLevel, VulnerabilityCandidate};
+use ngnomes_core::domain::{CweFamily, RiskLevel, Trigger, Trust, VulnerabilityCandidate};
 use ngnomes_core::error::Result;
 use ngnomes_llm::{ChatMessage, ChatRequest};
 use ngnomes_orchestrator::LayerContext;
@@ -50,9 +50,7 @@ pub fn schedule(graph: &Graph, cfg: &DiscoveryConfig, in_scope: &BTreeSet<std::p
 }
 
 pub struct Generated {
-    /// How many of `points` came from the store, already deduplicated by
-    /// the run that raised them.
-    pub stored: usize,
+    /// The stored points of this scan, then the ones raised now.
     pub points: Vec<VulnerabilityCandidate>,
     /// Functions whose points were already in the store from an earlier,
     /// interrupted run of this scan and were not hunted again.
@@ -136,6 +134,36 @@ pub(crate) fn function_prompt(ctx: &LayerContext, graph: &Graph, facts: &ngnomes
             }
         }
     }
+    // And who counts on the state this function leaves behind.
+    if ctx.config.discovery.field_flows {
+        let made = graph.flows.produced_by(f, MAX_FLOW_LINES);
+        if !made.is_empty() {
+            p.push_str("fields written here and read elsewhere (each reader counts on the value on every path that leaves this function, the ones that do not write it included):\n");
+            for m in &made {
+                p.push_str(&format!("  {}.{} → {}{}\n", m.type_name, m.field, m.readers.iter().take(5).cloned().collect::<Vec<_>>().join(", "), if m.sole_writer { " (written nowhere else)" } else { "" }));
+            }
+        }
+    }
+    // A step its callers guard with a flag it sets only further down.
+    if ctx.config.discovery.field_flows {
+        let guarded = graph.set_below(f, MAX_GUARD_LINES);
+        if !guarded.is_empty() {
+            p.push_str("state the callers test before calling this function, which it sets only through a function it calls (does every path through this function reach that write, and what do the callers do when it does not?):\n");
+            for g in &guarded {
+                p.push_str(&format!("  {}.{}: tested by {}; written only in {}\n", g.type_name, g.field, g.tested_by.iter().take(4).cloned().collect::<Vec<_>>().join(", "), g.written_in.join(", ")));
+            }
+        }
+    }
+    // What this function hands on that someone else will release.
+    if ctx.config.discovery.field_flows {
+        let held = graph.held_by(f, MAX_HELD_LINES);
+        if !held.is_empty() {
+            p.push_str("members handed on here that another function releases (whatever keeps the pointer must not outlive that release):\n");
+            for h in &held {
+                p.push_str(&format!("  {}.{} → {}; released in {}\n", h.type_name, h.field, h.handed_to.join(", "), h.released_in.iter().take(4).cloned().collect::<Vec<_>>().join(", ")));
+            }
+        }
+    }
     for o in graph.objects.iter().filter(|o| o.touched_by.iter().any(|t| t.function == f.id)).take(2) {
         if let Some(n) = &o.narrative {
             p.push_str(&format!("\nshared object {}: ownership: {}; invariants: {}; race-prone: {}\n", o.type_name, n.ownership, n.invariants.join("; "), n.race_prone_fields.join("; ")));
@@ -158,6 +186,10 @@ pub const LOGIC_POINT_SCORE: f32 = 0.3;
 /// Lines of callee roles and of field producers in one function prompt.
 const MAX_ROLE_LINES: usize = 16;
 const MAX_FLOW_LINES: usize = 8;
+/// Fields a function's callers test and it sets only further down, shown per function.
+const MAX_GUARD_LINES: usize = 3;
+/// Members handed on while another function releases them, shown per function.
+const MAX_HELD_LINES: usize = 6;
 const MAX_ASSUMPTION_LINES: usize = 8;
 
 /// Whether provider failures mean the model is gone rather than that a
@@ -251,6 +283,18 @@ async fn hunt_one(ctx: &LayerContext, graph: &Graph, facts: &ngnomes_analysis::F
         points.extend(parsed.points.into_iter().filter_map(|p| candidate(p, f, &tag, None, subsystem.clone())));
     }
 
+    // A memory-family specialist goes where data from outside is in
+    // play: Layer 2 marked an input of this function untrusted, or the
+    // generalist just raised a point here that input alone triggers.
+    // Elsewhere a specialist restates what the generalist said: on three
+    // stored scans the specialists outside such functions were the only
+    // source of a fifth to two fifths of all points and of ten of the
+    // 367 a verifier found real, none of them reachable by input.
+    let outside = graph.units.get(&f.id).map(|u| u.inputs.iter().any(|i| i.trust == Trust::Untrusted)).unwrap_or(false) || points.iter().any(|p| p.trigger == Trigger::Input);
+    if !ctx.config.discovery.specialists_everywhere && !outside {
+        families.retain(|fam| *fam == CweFamily::Logic);
+    }
+
     // Specialists for flagged families.
     if ctx.config.discovery.specialists {
         for fam in families.iter().copied() {
@@ -342,7 +386,11 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
     // Points stored by an interrupted run of this scan: their functions
     // are not hunted again (a fresh run needs `candidates.jsonl` removed).
     let stored = ctx.store.candidates(ctx.scan)?;
-    let mut hunted: BTreeSet<Uuid> = stored.iter().filter_map(|p| p.function).collect();
+    // A point an investigation or a variant hunt raised, or one a
+    // reproduction ran into, says nothing about whether its function
+    // was hunted.
+    let elsewhere = |p: &&VulnerabilityCandidate| !p.sources.is_empty() && p.sources.iter().all(|s| s.starts_with("hunt:") || s.starts_with("aside:") || s.starts_with("variant:") || s == "reproduction");
+    let mut hunted: BTreeSet<Uuid> = stored.iter().filter(|p| !elsewhere(p)).filter_map(|p| p.function).collect();
     hunted.extend(marked_hunted(ctx)?);
     let mut to_hunt: Vec<Uuid> = plan.functions.iter().copied().filter(|id| !hunted.contains(id)).collect();
     // A scan whose discovery already ran to the end hunted all of these:
@@ -371,7 +419,7 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
             async move { hunt_one(&ctx, &graph, &facts, &sources, id, &corpus, &lenses).await }
         })
         .await;
-    let mut out = Generated { stored: stored.len(), points: stored, resumed, generalist_calls: 0, specialist_calls: 0, specialist_families: String::new(), history_calls: 0, rule_calls: 0, model_off: None, skipped_for_time: 0, model_errors: 0 };
+    let mut out = Generated { points: stored, resumed, generalist_calls: 0, specialist_calls: 0, specialist_families: String::new(), history_calls: 0, rule_calls: 0, model_off: None, skipped_for_time: 0, model_errors: 0 };
     let mut fam_counts: BTreeMap<CweFamily, u32> = BTreeMap::new();
     let mut hunted_ok = 0usize;
     let mut first_error = None;
