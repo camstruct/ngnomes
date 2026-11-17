@@ -1,0 +1,725 @@
+#!/usr/bin/env python3
+"""Bench cases written by code from fixing commits.
+
+Two ways in, one way a case is made:
+
+  casegen.py self REPO N OUT RULES_JSON
+      recent small fixing commits of a checkout, one of each kind of
+      defect a commit message can name in turn (scripts/selfbench.sh)
+
+  casegen.py known RECORDS.json OUT SRC_DIR RULES_JSON
+      commits that published records name as the fix of a known defect
+      (scripts/cvebench.sh): each record gives a repository and one or
+      more fixing commits
+
+  casegen.py sets CASES.json OUT SRC_DIR OPTIONS_JSON
+      scan sets from a case file (scripts/setbench.sh --generate): per
+      project, a commit at which several of its cases' defects are in
+      the tree together, and the files that hold them. A scan of such a
+      set is told the files and nothing else
+
+  casegen.py control SETS.json SET_ID SRC_DIR TREE_DIR
+      applies every fix of a set to a checkout of its commit: the tree a
+      scan should find none of the set's defects in
+
+  casegen.py fixed SETS.json SET_ID SRC_DIR OUT.json
+      each fix of a set as file contents, before and after, for the
+      check that runs a scan's reproducers with the fix in
+
+A case says where a defect was, not what it was: `file` is the product
+source the fix changed most, `function` the functions that hold a line
+the fix changed and that exist before it, `strict` a pattern of the
+identifiers the fix changed that are rare in that file. Nobody picks the
+cases and nobody reviews them, so a result is read across many cases and
+graded against each fix's diff, never case by case. Nothing here knows
+any project.
+
+Which function holds a changed line is decided the way the fix-history
+pass decides it: both sides of the file are parsed and a line belongs to
+the function whose lines hold it. The words after `--` on the command
+line start the program that answers that question (the `fix_functions`
+example of ngnomes-discovery). A hunk header is no substitute: git
+prints there the definition above the hunk, which is the previous
+function whenever a change begins at a function's first lines.
+"""
+import hashlib, json, os, re, subprocess, sys
+
+SOURCES = ["*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hpp"]
+KEYWORDS = set("""auto break case char const continue default do double else enum extern float for goto if inline int long
+register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while bool true false
+NULL nullptr size_t ssize_t uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t""".split())
+# Directories whose sources are not the product: by what they are, in any project.
+# How many functions a case from a record may name, over up to three files.
+MAX_SPREAD = 12
+NOT_PRODUCT = {"test", "tests", "testing", "example", "examples", "doc", "docs", "fuzz", "fuzzing", "bench", "benchmark", "benchmarks", "contrib", "tools", "scripts"}
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", repo, *args], capture_output=True).stdout.decode("utf-8", "replace")
+
+
+def hunk_function(header):
+    rest = header.split("@@", 2)[2] if header.count("@@") >= 2 else ""
+    if "(" not in rest:
+        return None
+    before = rest.split("(")[0]
+    m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", before)
+    if not m:
+        return None
+    # A word in capitals with nothing before it is a macro that stamps
+    # the name out; with a type before it, it is a function whose name
+    # is written in capitals.
+    if re.search(r"[a-z]", m.group(1)) or re.search(r"[A-Za-z_]", before[: m.start()]):
+        return m.group(1)
+    return None
+
+
+def product(path):
+    parts = [p.lower() for p in path.split("/")]
+    base = parts[-1]
+    a_test = base.startswith(("test", "tst-", "tst_")) or "_test" in base or "test_" in base or "fuzz" in base
+    return path.endswith((".c", ".cc", ".cpp", ".cxx")) and not a_test and not (set(parts[:-1]) & NOT_PRODUCT)
+
+
+def code_only(line):
+    """A changed line without its comments and string contents: the pattern is about code."""
+    s = line.strip()
+    if s.startswith(("//", "/*", "*")):
+        return ""
+    s = re.sub(r'"(?:[^"\\]|\\.)*"', '""', s)
+    return s.split("//")[0].split("/*")[0]
+
+
+HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+class Functions:
+    """The program that says which functions hold the changed lines of a
+    file: started once, asked once per changed file."""
+
+    def __init__(self, command):
+        self.command, self.child = command, None
+
+    def of(self, path, old, new, removed, added):
+        """(placed, [{"name", "lines", "before", "after"}, …]), most changed first."""
+        if self.child is None:
+            self.child = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+        self.child.stdin.write(json.dumps({"file": path, "old": old, "new": new, "removed": removed, "added": added}) + "\n")
+        self.child.stdin.flush()
+        line = self.child.stdout.readline()
+        if not line:
+            sys.exit("the program that places changed lines in functions ended: %s" % " ".join(self.command))
+        answer = json.loads(line)
+        return answer.get("placed", False), answer.get("functions", [])
+
+    def family(self, cwe):
+        """The family the harness files a CWE id under, or None."""
+        if self.child is None:
+            self.of("x.c", "", "", [], [])
+        self.child.stdin.write(json.dumps({"cwe": cwe}) + "\n")
+        self.child.stdin.flush()
+        return json.loads(self.child.stdout.readline() or "{}").get("family")
+
+
+def diff_lines(text):
+    """Per file of a unified diff: the lines it removes, numbered in the
+    file before, the lines it adds, numbered in the file after, their
+    text, and what the hunk headers name. A line is a line of a hunk
+    while the counts of its header are not used up, so a removed line
+    that begins with `-- ` is a removed line. A file the diff deletes is
+    marked `deleted`."""
+    files, cur, old = {}, None, ""
+    old_no = new_no = old_left = new_left = 0
+    for line in text.split("\n"):
+        first = line[:1]
+        if (old_left or new_left) and first in ("", " ", "-", "+", "\\"):
+            if first == "-":
+                if cur is not None:
+                    cur["removed"].append(old_no)
+                    cur["lines"].append(line[1:])
+                old_no, old_left = old_no + 1, max(old_left - 1, 0)
+            elif first == "+":
+                if cur is not None:
+                    cur["added"].append(new_no)
+                    cur["lines"].append(line[1:])
+                new_no, new_left = new_no + 1, max(new_left - 1, 0)
+            elif first != "\\":
+                old_no, old_left, new_no, new_left = old_no + 1, max(old_left - 1, 0), new_no + 1, max(new_left - 1, 0)
+            continue
+        old_left = new_left = 0
+        if line.startswith("diff --git "):
+            cur = None
+        elif line.startswith("--- "):
+            old = line[4:].strip()
+        elif line.startswith("+++ b/"):
+            cur = files.setdefault(line[6:].strip(), {"removed": [], "added": [], "lines": [], "headers": [], "deleted": False})
+        elif line.startswith("+++ "):
+            # `+++ /dev/null`: the file is gone after the commit.
+            cur = files.setdefault(old[2:], {"removed": [], "added": [], "lines": [], "headers": [], "deleted": True}) if old.startswith("a/") else None
+        elif line.startswith("@@"):
+            m = HUNK.match(line)
+            if m:
+                old_no, new_no = int(m.group(1)), int(m.group(3))
+                old_left = int(m.group(2)) if m.group(2) is not None else 1
+                new_left = int(m.group(4)) if m.group(4) is not None else 1
+            fn = hunk_function(line)
+            if cur is not None and fn and fn not in cur["headers"]:
+                cur["headers"].append(fn)
+    return files
+
+
+def placed_functions(functions, path, old, new, f):
+    """The functions of a file that hold a line the diff changed and that
+    exist on the side before it, most changed first, each with its lines
+    on that side. A function the change adds is not where a defect was.
+    Where the lines cannot be placed, the hunk headers' names stand."""
+    placed, found = functions.of(path, old, new, f["removed"], f["added"])
+    if not placed:
+        return [{"name": name, "lines": 0, "before": None, "after": None} for name in f["headers"]]
+    return [fn for fn in found if fn.get("before")]
+
+
+def changed(repo, sha, functions):
+    """Per changed source file of a commit: lines changed, the functions
+    that hold them, the changed code. A file the commit deletes is
+    marked `deleted` and names no function."""
+    files = diff_lines(git(repo, "show", "--format=", "-U0", sha, "--", *SOURCES))
+    for path, f in files.items():
+        f["changed"] = len(f["removed"]) + len(f["added"])
+        f["functions"] = []
+        if f["deleted"]:
+            f["lines"] = []
+            continue
+        f["lines"] = [code_only(l) for l in f["lines"]]
+        if product(path):
+            old, new = git(repo, "show", "%s^:%s" % (sha, path)), git(repo, "show", "%s:%s" % (sha, path))
+            f["functions"] = [fn["name"] for fn in placed_functions(functions, path, old, new, f)]
+    return files
+
+
+def rare_identifiers(repo, sha, path, lines, functions):
+    """Identifiers the fix changed that are rare in the file it changed."""
+    before = git(repo, "show", "%s^:%s" % (sha, path)).splitlines()
+    idents = []
+    for ident in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", "\n".join(lines)):
+        if ident in KEYWORDS or ident in idents or ident in functions:
+            continue
+        word = re.compile(r"\b%s\b" % re.escape(ident))
+        if sum(1 for l in before if word.search(l)) <= 3:
+            idents.append(ident)
+    return idents
+
+
+def case_from(repo, sha, functions, max_changed=None, spread=False):
+    """The case a fixing commit makes, or the reason it makes none.
+
+    A case from a project's recent history names the one file the fix
+    changed most. A fix named by a record may mend the defect in one
+    file and follow the change through others, and the file with the
+    most changed lines need not be where the defect was: with `spread`
+    the case names up to three product files and the functions the fix
+    touched in each."""
+    if len(git(repo, "rev-list", "--parents", "-n", "1", sha).split()) != 2:
+        return None, "not a commit with one parent"
+    files = changed(repo, sha, functions)
+    gone = {path: f for path, f in files.items() if f["deleted"]}
+    files = {path: f for path, f in files.items() if not f["deleted"]}
+    total = sum(f["changed"] for f in files.values())
+    if total == 0:
+        return None, "removes %s" % ", ".join(sorted(gone)) if gone else "changes no source"
+    if max_changed is not None and total > max_changed:
+        return None, "changes %d lines" % total
+    # A commit that changes only comments fixes no defect.
+    if not any(l.strip() for f in files.values() for l in f["lines"]):
+        return None, "changes comments only"
+    candidates = sorted(((f["changed"], path) for path, f in files.items() if product(path) and f["functions"]), reverse=True)
+    if not candidates:
+        return None, "changes no function of a product source"
+    # A fix that takes the faulty code out of the tree leaves no function
+    # to point at: what it changes elsewhere is the removal followed
+    # through, not where the defect was.
+    removed = [path for path, f in gone.items() if product(path) and f["changed"] > candidates[0][0]]
+    if removed:
+        return None, "removes %s" % ", ".join(sorted(removed))
+    paths = [path for _, path in candidates[: 3 if spread else 1]]
+    named, idents = [], []
+    if spread:
+        # Taken from each file in turn: one file with many touched
+        # functions does not crowd out the rest. Which hunk mends the
+        # defect and which follows the change through is not something
+        # code can tell, so the bound is wide.
+        per = [list(files[path]["functions"]) for path in paths]
+        while any(per) and len(named) < MAX_SPREAD:
+            for q in per:
+                if q and len(named) < MAX_SPREAD:
+                    fn = q.pop(0)
+                    if fn not in named:
+                        named.append(fn)
+    else:
+        for fn in files[paths[0]]["functions"]:
+            if fn not in named:
+                named.append(fn)
+        named = named[:3]
+    for path in paths:
+        for ident in rare_identifiers(repo, sha, path, files[path]["lines"], named):
+            if ident not in idents:
+                idents.append(ident)
+    # The day of the fix: a result can be read apart for the defects a
+    # model cannot have met in what it was trained on.
+    case = {"fix": sha, "fixed_on": git(repo, "log", "-n", "1", "--format=%cs", sha).strip(), "file": ",".join(paths), "function": ",".join(named), "family": "any"}
+    if idents:
+        case["strict"] = r"\b(%s)\b" % "|".join(re.escape(i) for i in idents[:8])
+    return case, ""
+
+
+def write(out, comment, cases):
+    with open(out, "w") as fh:
+        json.dump({"_comment": comment, "cases": cases}, fh, indent=2)
+        fh.write("\n")
+
+
+def self_cases(repo, n, out, rules, functions):
+    count = int(git(repo, "rev-list", "--count", "HEAD").strip() or 0)
+    window = rules["window"]
+    # Bounded by the date of the commit that many back: HEAD~N follows first
+    # parents only and does not exist in a history made of merges.
+    edge = git(repo, "log", "-n", "1", "--skip=%d" % window, "--format=%cI", "HEAD").strip() if count > window else ""
+    span = ["--since=" + edge, "HEAD"] if edge else ["HEAD"]
+    lists = []
+    for k in rules["kinds"]:
+        log = git(repo, "log", "--no-merges", "-n", str(rules["listed"]), "-i", "-E", "--grep=" + k["grep"], "--format=%H%x09%s", *span, "--", *SOURCES)
+        lists.append([(l.split("\t")[0], k["kind"], l.split("\t", 1)[1]) for l in log.splitlines() if "\t" in l])
+    # One of each kind in turn, a commit read once.
+    seen, order = set(), []
+    while any(lists):
+        for q in lists:
+            while q:
+                c = q.pop(0)
+                if c[0] not in seen:
+                    seen.add(c[0])
+                    order.append(c)
+                    break
+    project = os.path.basename(repo)
+    cases = []
+    for sha, kind, subject in order:
+        if len(cases) >= n:
+            break
+        case, _ = case_from(repo, sha, functions, rules["max_changed_lines"])
+        if case is None:
+            continue
+        cases.append({"id": "%s-self-%s" % (project, sha[:8]), "project": project, "repo": repo, **case, "kind": kind, "note": subject})
+    write(out, ("Generated by scripts/selfbench.sh from the history of %s: recent small fixing commits, one of each kind of defect a "
+                "message can name in turn. Unreviewed: read the result across the cases, not case by case. `family` is `any`; `strict` "
+                "names identifiers the fix changed.") % project, cases)
+    kinds = {}
+    for c in cases:
+        kinds[c["kind"]] = kinds.get(c["kind"], 0) + 1
+    print("%d case(s) from %d listed commit(s) of %s -> %s" % (len(cases), len(order), project, out))
+    print("by kind: " + ", ".join("%s %d" % kv for kv in sorted(kinds.items())))
+    print("with a strict pattern: %d" % sum(1 for c in cases if "strict" in c))
+
+
+def split_of(ident):
+    """Which half a case falls in, by a hash of its identifier: nobody
+    chooses what a change is tuned on and what it is checked against."""
+    return "dev" if int(hashlib.sha256(ident.encode()).hexdigest(), 16) % 2 == 0 else "held-out"
+
+
+def known_cases(records, out, src_dir, rules, functions):
+    data = json.load(open(records))
+    recs = data["cases"] if isinstance(data, dict) else data
+    cases, skipped = [], []
+    for r in recs:
+        ident, project, url = r.get("cve") or r.get("id"), r["project"], r["repo"]
+        commits = [c for c in r.get("fix_commits", []) if re.fullmatch(r"[0-9a-f]{7,40}", c or "")]
+        if not ident or not commits:
+            skipped.append((ident, "no fixing commit in the record"))
+            continue
+        repo = os.path.join(src_dir, project)
+        if not os.path.isdir(os.path.join(repo, ".git")):
+            os.makedirs(src_dir, exist_ok=True)
+            if subprocess.run(["git", "clone", "-q", url, repo]).returncode != 0:
+                skipped.append((ident, "clone of %s failed" % url))
+                continue
+        present = [c for c in commits if git(repo, "cat-file", "-t", c).strip() == "commit"]
+        if not present:
+            # A fix on a branch the clone has not seen: ask for it once.
+            subprocess.run(["git", "-C", repo, "fetch", "-q", "origin"] + commits, capture_output=True)
+            present = [c for c in commits if git(repo, "cat-file", "-t", c).strip() == "commit"]
+        if not present:
+            skipped.append((ident, "fixing commit not in %s" % url))
+            continue
+        # Oldest first: the tree before the first fix holds the defect,
+        # the tree at the last one does not.
+        present.sort(key=lambda c: int(git(repo, "log", "-n", "1", "--format=%ct", c).strip() or 0))
+        full = [git(repo, "rev-parse", c).strip() for c in present]
+        case, why = None, ""
+        for sha in full:
+            case, why = case_from(repo, sha, functions, spread=True)
+            if case:
+                break
+        if case is None:
+            skipped.append((ident, why))
+            continue
+        name = "%s-%s" % (project.lower(), ident.lower())
+        entry = {"id": name, "project": project, "repo": url, **case, "cve": ident, "split": split_of(name),
+                 "note": (r.get("summary") or "").strip()[:400]}
+        if len(full) > 1:
+            entry["vulnerable"] = full[0] + "^"
+            entry["fixed"] = full[-1]
+            entry["fixes"] = full
+        for k in ("cwe", "severity"):
+            if r.get(k):
+                entry[k] = r[k]
+        cases.append(entry)
+    write(out, ("Generated by scripts/cvebench.sh from published records of fixed defects: each case is the commit a record names "
+                "as the fix. `function` names the functions that hold a line the fix changed, `family` is `any`, `strict` names "
+                "identifiers the fix changed, `split` is decided by a hash of the id. Unreviewed: grade a run against the fixes (bench.sh --grade) and "
+                "read it across the cases."), cases)
+    by = {}
+    for c in cases:
+        by.setdefault(c["project"], [0, 0])[0 if c["split"] == "dev" else 1] += 1
+    print("%d case(s) from %d record(s) -> %s" % (len(cases), len(recs), out))
+    for p, (d, h) in sorted(by.items()):
+        print("  %s: %d dev, %d held-out" % (p, d, h))
+    for ident, why in skipped:
+        print("  no case for %s: %s" % (ident, why))
+
+
+def shipped(path):
+    """A source or header of the product: what a fix must change for the
+    defect to be gone from a build."""
+    parts = [p.lower() for p in path.split("/")]
+    base = parts[-1]
+    a_test = base.startswith(("test", "tst-", "tst_")) or "_test" in base or "test_" in base or "fuzz" in base
+    return path.endswith((".c", ".cc", ".cpp", ".cxx", ".h", ".hpp")) and not a_test and not (set(parts[:-1]) & NOT_PRODUCT)
+
+
+def git_ok(repo, *args, env=None, data=None):
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, env=env, input=data)
+    return r.returncode == 0, r.stdout
+
+
+class Tree:
+    """A tree in an index file of its own: a fix is applied to it and the
+    result read back, with no checkout."""
+
+    def __init__(self, repo, rev, path):
+        self.repo, self.path = repo, path
+        self.env = dict(os.environ, GIT_INDEX_FILE=path)
+        self.ok, _ = git_ok(repo, "read-tree", rev, env=self.env)
+
+    def copy(self, path):
+        import shutil
+        shutil.copyfile(self.path, path)
+        t = Tree.__new__(Tree)
+        t.repo, t.path, t.env, t.ok = self.repo, path, dict(os.environ, GIT_INDEX_FILE=path), True
+        return t
+
+    def apply(self, patch):
+        """Apply a fix to the tree: as written, or, where the lines around
+        its change have moved on since, merged with what the tree has
+        there (the fix's own before and after against the tree's file).
+        A merge that conflicts is no application: the code the fix mends
+        is not in this tree in the shape the fix expects."""
+        if git_ok(self.repo, "apply", "--cached", "-", env=self.env, data=patch)[0]:
+            return True
+        import shutil
+        shutil.copyfile(self.path, self.path + ".try")
+        merged = git_ok(self.repo, "apply", "--cached", "--3way", "-", env=self.env, data=patch)[0]
+        if merged and not git_ok(self.repo, "ls-files", "--unmerged", env=self.env)[1].strip():
+            return True
+        shutil.copyfile(self.path + ".try", self.path)
+        return False
+
+    def apply_all(self, patches):
+        """Every commit of a fix, or none of them."""
+        import shutil
+        shutil.copyfile(self.path, self.path + ".all")
+        if all(self.apply(p) for p in patches):
+            return True
+        shutil.copyfile(self.path + ".all", self.path)
+        return False
+
+    def written(self):
+        """The tree as an object, to compare another tree with."""
+        return git_ok(self.repo, "write-tree", env=self.env)[1].decode().strip()
+
+    def text(self, path):
+        return git_ok(self.repo, "show", ":" + path, env=self.env)[1].decode("utf-8", "replace")
+
+    def diff(self, before, paths):
+        return git_ok(self.repo, "diff", "--cached", "--no-renames", "-U0", before, "--", *paths, env=self.env)[1].decode("utf-8", "replace")
+
+
+def fix_patches(repo, case):
+    """What each fixing commit of a case changes in the product's sources
+    and headers, oldest first. Tests and documentation are left out: they
+    say nothing on whether the defect is in a tree."""
+    patches = []
+    for sha in case.get("fixes") or [case["fix"]]:
+        names = [n for n in git(repo, "show", "--format=", "--name-only", "--no-renames", sha).split("\n") if n and shipped(n)]
+        if names:
+            patches.append(git_ok(repo, "show", "--format=", "--no-renames", sha, "--", *names)[1])
+    return patches
+
+
+def live_at(repo, commit, cases, patches, tmp):
+    """The cases whose defect is in the tree of a commit, as far as code
+    can tell: the fix is not in the commit's history and it applies to
+    the tree. A fix that applies only once an earlier one is in (two
+    fixes in the same lines) is `stacked` on the tree the earlier ones
+    leave. Returns [(case, before)], oldest fix first, where `before` is
+    the tree the fix was applied to: the commit, or a tree object."""
+    tree = Tree(repo, commit, os.path.join(tmp, "tree"))
+    if not tree.ok:
+        return []
+    stack = tree.copy(os.path.join(tmp, "stack"))
+    out = []
+    when = {c["id"]: int(git(repo, "log", "-n", "1", "--format=%ct", (c.get("fixes") or [c["fix"]])[0]).strip() or 0) for c in cases}
+    for c in sorted(cases, key=lambda c: (when[c["id"]], c["id"])):
+        fixes = c.get("fixes") or [c["fix"]]
+        # In the tree already, or not a change to the product's code: the defect is not known to be here.
+        if not patches[c["id"]] or any(git_ok(repo, "merge-base", "--is-ancestor", f, commit)[0] for f in fixes):
+            continue
+        if tree.copy(os.path.join(tmp, "alone")).apply_all(patches[c["id"]]):
+            out.append((c, commit))
+            stack.apply_all(patches[c["id"]])
+        else:
+            before = stack.written()
+            if stack.apply_all(patches[c["id"]]):
+                out.append((c, before))
+    return out
+
+
+def to_base(n, hunks):
+    """A line of a tree that earlier fixes were applied to, numbered in
+    the tree before them. A line those fixes wrote is the place they
+    wrote it at."""
+    shift = 0
+    for a, b, c, d in hunks:
+        if n < (c if d else c + 1):
+            break
+        if d and n <= c + d - 1:
+            return a if b else a + 1
+        shift += d - b
+    return n - shift
+
+
+def places(functions, repo, commit, before, patches, case, scanned, tmp):
+    """Where a case's fix lands in the tree of `commit`: per function that
+    holds a changed line and exists before the fix, its file, its lines
+    and the lines the fix changes there. A removed or rewritten line is
+    itself; added lines are the two lines they are put between. For a
+    stacked fix the lines are read in the tree it applies to and carried
+    back to the commit's."""
+    out = []
+    paths = [p for p in case["file"].split(",") if p and p in scanned]
+    fixed = Tree(repo, before, os.path.join(tmp, "place"))
+    if not paths or not fixed.ok or not fixed.apply_all(patches):
+        return out
+    for path, f in diff_lines(fixed.diff(before, paths)).items():
+        if f["deleted"] or not product(path):
+            continue
+        old, new = git(repo, "show", "%s:%s" % (before, path)), fixed.text(path)
+        touched = set(f["removed"])
+        # A hunk that only adds: `-a,0` is the line it follows.
+        for m in re.finditer(r"^@@ -(\d+),0 \+", fixed.diff(before, [path]), re.M):
+            touched.update((int(m.group(1)), int(m.group(1)) + 1))
+        base = git(repo, "show", "%s:%s" % (commit, path))
+        hunks = [(int(m.group(1)), int(m.group(2)) if m.group(2) is not None else 1, int(m.group(3)), int(m.group(4)) if m.group(4) is not None else 1)
+                 for m in (HUNK.match(l) for l in git(repo, "diff", "--no-renames", "-U0", commit, before, "--", path).split("\n")) if m] if before != commit else []
+        for fn in placed_functions(functions, path, old, new, f):
+            if not fn.get("before"):
+                continue
+            lo, hi = fn["before"]
+            lines = sorted({to_base(n, hunks) for n in touched if lo <= n <= hi})
+            if hunks:
+                # The function's own lines in the commit's tree: asked for by a line of it.
+                _, there = functions.of(path, base, base, [to_base(lo, hunks), to_base(hi, hunks)] + lines, [])
+                at = next((t["before"] for t in there if t["name"] == fn["name"] and t.get("before")), None)
+                if at is None:
+                    continue
+                lo, hi = at
+            out.append({"file": path, "function": fn["name"], "lines": [lo, hi], "changed": [n for n in lines if lo <= n <= hi]})
+    return out
+
+
+def choose(live, sizes, max_files, max_kib):
+    """The cases of one scan set: taken one at a time, the case that needs
+    the fewest files not yet in the set first (then the earliest fix),
+    while the set stays within its bounds. Cases that share files come
+    out together, which is what makes a set worth one scan."""
+    files, chosen, left = [], [], list(live)
+    while left:
+        def new_files(c):
+            return [p for p in c["file"].split(",") if p not in files]
+        left.sort(key=lambda c: (len(new_files(c)), c.get("fixed_on", ""), c["id"]))
+        c = left.pop(0)
+        more = new_files(c)
+        kib = sum(sizes.get(p, 0) for p in files + more) / 1024.0
+        if len(files) + len(more) > max_files or kib > max_kib:
+            continue
+        files += more
+        chosen.append(c)
+    return files, chosen
+
+
+def scan_sets(cases_file, out, src_dir, options, functions):
+    import shutil, tempfile
+    cases = json.load(open(cases_file))["cases"]
+    dev = set(options.get("dev") or [])
+    max_files, max_kib = int(options.get("max_files", 12)), float(options.get("max_kib", 320))
+    min_cases, per_project = int(options.get("min_cases", 4)), int(options.get("per_project", 1))
+    only = set(options.get("projects") or [])
+    projects = {}
+    for c in cases:
+        if not only or c["project"] in only:
+            projects.setdefault(c["project"], []).append(c)
+    sets, tmp = [], tempfile.mkdtemp(prefix="ngnomes-sets-")
+    for project, mine in sorted(projects.items()):
+        repo = os.path.join(src_dir, project)
+        if not os.path.isdir(os.path.join(repo, ".git")):
+            print("  %s: no clone under %s (scripts/cvebench.sh makes one)" % (project, src_dir))
+            continue
+        patches = {c["id"]: fix_patches(repo, c) for c in mine}
+        # `at`: a tree and files somebody chose, to score a scan that was
+        # made before the sets were: {"project": {"commit": sha, "files": […]}}.
+        given = (options.get("at") or {}).get(project)
+        # The trees a set may be scanned at: the one before each case's fix.
+        commits = {}
+        for rev in ([given["commit"]] if given else [c.get("vulnerable") or c["fix"] + "^" for c in mine]):
+            sha = git(repo, "rev-parse", rev).strip()
+            if sha:
+                commits.setdefault(sha, int(git(repo, "log", "-n", "1", "--format=%ct", sha).strip() or 0))
+        live = {sha: live_at(repo, sha, mine, patches, tmp) for sha in commits}
+
+        def size(sha, path):
+            return int(git(repo, "cat-file", "-s", "%s:%s" % (sha, path)).strip() or 0)
+
+        remaining = {c["id"] for c in mine}
+        for _ in range(1 if given else per_project):
+            best = None
+            for sha, here in live.items():
+                left = [c for c, _ in here if c["id"] in remaining]
+                if given:
+                    # The cases with a file among those that were scanned.
+                    files = list(given["files"])
+                    chosen = [c for c in left if set(c["file"].split(",")) & set(files)]
+                    sizes = {p: size(sha, p) for p in files}
+                else:
+                    sizes = {p: size(sha, p) for p in sorted({p for c in left for p in c["file"].split(",") if p})}
+                    files, chosen = choose(left, sizes, max_files, max_kib)
+                # The most cases; between equals the later tree. Nothing here knows how a scan fared.
+                key = (len(chosen), commits[sha], sha)
+                if best is None or key > best[0]:
+                    best = (key, sha, files, chosen, sizes)
+            if best is None or (best[0][0] < min_cases and not given):
+                break
+            _, sha, files, chosen, sizes = best
+            before = {c["id"]: b for c, b in live[sha]}
+            entries = []
+            for c in chosen:
+                entry = {"id": c["id"], "fixes": c.get("fixes") or [c["fix"]], "fixed_on": c.get("fixed_on", ""),
+                         "places": places(functions, repo, sha, before[c["id"]], patches[c["id"]], c, files, tmp)}
+                if before[c["id"]] != sha:
+                    entry["stacked"] = True
+                if c.get("cwe"):
+                    entry["family"] = functions.family(c["cwe"])
+                for k in ("cve", "cwe", "severity", "note"):
+                    if c.get(k):
+                        entry[k] = c[k]
+                entries.append(entry)
+            sets.append({"id": "%s-%s" % (project.lower(), sha[:10]), "project": project, "repo": mine[0]["repo"], "commit": sha,
+                         "committed_on": git(repo, "log", "-n", "1", "--format=%cs", sha).strip(),
+                         "split": "dev" if project in dev else "held-out", "files": files,
+                         "kib": round(sum(sizes.get(p, 0) for p in files) / 1024.0), "cases": entries})
+            remaining -= {c["id"] for c in chosen}
+    shutil.rmtree(tmp, ignore_errors=True)
+    comment = ("Generated by scripts/setbench.sh --generate from %s: per project, the tree before one case's fix at which the most "
+               "cases' fixes still apply, and the files those cases name. A scan of a set is given the files and nothing else. "
+               "`places` says where each fix lands in that tree (function, its lines, the lines the fix changes), by code; a "
+               "`stacked` fix applies only on top of an earlier one of the set. `split` is by project: the projects the tool was "
+               "tuned on are `dev`, every other is `held-out`.") % os.path.basename(cases_file)
+    with open(out, "w") as fh:
+        json.dump({"_comment": comment, "dev": sorted(dev), "sets": sets}, fh, indent=1)
+        fh.write("\n")
+    print("%d scan set(s) from %d case(s) -> %s" % (len(sets), len(cases), out))
+    for st in sets:
+        placed = sum(1 for c in st["cases"] if c["places"])
+        print("  %-28s %-8s %s  %2d case(s), %d with a function to point at, %2d file(s), %d KiB" % (st["id"], st["split"], st["committed_on"], len(st["cases"]), placed, len(st["files"]), st["kib"]))
+
+
+def fixed_files(sets_file, set_id, src_dir, out):
+    """Each fix of a scan set as file contents, for the check that runs a
+    scan's reproducers with the fix in (`upstream_check`): per case, the
+    product files the fix changes, as they are in the set's tree and as
+    they are with the fix applied. A fix that applies only on top of
+    earlier ones of the set carries what those change as `base`."""
+    import shutil, tempfile
+    st = next(s for s in json.load(open(sets_file))["sets"] if s["id"] == set_id)
+    repo, commit = os.path.join(src_dir, st["project"]), st["commit"]
+    tmp = tempfile.mkdtemp(prefix="ngnomes-fixed-")
+    tree = Tree(repo, commit, os.path.join(tmp, "tree"))
+    stack = tree.copy(os.path.join(tmp, "stack"))
+
+    def changes(after):
+        out = []
+        for path in git_ok(repo, "diff", "--cached", "--no-renames", "--name-only", commit, env=after.env)[1].decode("utf-8", "replace").split("\n"):
+            if path:
+                had, before = git_ok(repo, "show", "%s:%s" % (commit, path))
+                out.append({"path": path, "before": before.decode("utf-8", "replace") if had else None, "after": after.text(path)})
+        return out
+
+    when = {c["id"]: int(git(repo, "log", "-n", "1", "--format=%ct", c["fixes"][0]).strip() or 0) for c in st["cases"]}
+    records = []
+    for c in sorted(st["cases"], key=lambda c: (when[c["id"]], c["id"])):
+        patches = fix_patches(repo, {"fix": c["fixes"][0], "fixes": c["fixes"]})
+        alone = tree.copy(os.path.join(tmp, "alone"))
+        rec = {"case": c["id"], "changes": [], "base": []}
+        if patches and alone.apply_all(patches):
+            rec["changes"] = changes(alone)
+            stack.apply_all(patches)
+        elif patches:
+            base = changes(stack)
+            if stack.apply_all(patches):
+                rec["base"], rec["changes"] = base, changes(stack)
+        records.append(rec)
+    shutil.rmtree(tmp, ignore_errors=True)
+    json.dump(records, open(out, "w"))
+    print("%d fix(es) of %s -> %s (%d not applicable to the set's tree)" % (len(records), set_id, out, sum(1 for r in records if not r["changes"])))
+
+
+def control_tree(sets_file, set_id, src_dir, tree_dir):
+    """The control of a scan set, in a checkout of the set's commit at
+    `tree_dir`: every fix of the set applied to the working files, oldest
+    first. Prints the cases whose fix is in and those whose is not."""
+    st = next(s for s in json.load(open(sets_file))["sets"] if s["id"] == set_id)
+    repo = os.path.join(src_dir, st["project"])
+    fixed, left = [], []
+    for c in sorted(st["cases"], key=lambda c: (c.get("fixed_on", ""), c["id"])):
+        ok = True
+        for patch in fix_patches(repo, {"fix": c["fixes"][0], "fixes": c["fixes"]}):
+            ok = ok and (git_ok(tree_dir, "apply", "-", data=patch)[0] or git_ok(tree_dir, "apply", "--3way", "-", data=patch)[0])
+        (fixed if ok else left).append(c["id"])
+    print(json.dumps({"fixed": fixed, "not_fixed": left}))
+
+
+if __name__ == "__main__":
+    argv = sys.argv[1:]
+    helper = argv[argv.index("--") + 1:] if "--" in argv else []
+    argv = argv[: argv.index("--")] if "--" in argv else argv
+    mode = argv[0] if argv else ""
+    if mode == "self" and len(argv) == 5 and helper:
+        self_cases(argv[1], int(argv[2]), argv[3], json.loads(argv[4]), Functions(helper))
+    elif mode == "known" and len(argv) == 5 and helper:
+        known_cases(argv[1], argv[2], argv[3], json.loads(argv[4]), Functions(helper))
+    elif mode == "sets" and len(argv) == 5 and helper:
+        scan_sets(argv[1], argv[2], argv[3], json.loads(argv[4]), Functions(helper))
+    elif mode == "control" and len(argv) == 5:
+        control_tree(argv[1], argv[2], argv[3], argv[4])
+    elif mode == "fixed" and len(argv) == 5:
+        fixed_files(argv[1], argv[2], argv[3], argv[4])
+    else:
+        sys.exit("usage: casegen.py self REPO N OUT RULES_JSON -- FIX_FUNCTIONS… | casegen.py known RECORDS.json OUT SRC_DIR RULES_JSON -- FIX_FUNCTIONS…"
+                 " | casegen.py sets CASES.json OUT SRC_DIR OPTIONS_JSON -- FIX_FUNCTIONS… | casegen.py control SETS.json SET_ID SRC_DIR TREE_DIR | casegen.py fixed SETS.json SET_ID SRC_DIR OUT.json")

@@ -161,6 +161,18 @@
       "hint": ""
     },
     {
+      "id": "curl-auto-client-cert-reuse",
+      "project": "curl",
+      "repo": "https://github.com/curl/curl",
+      "fix": "00271cfcb95b6481a1f91ce0a0dad5d64d2e89a9",
+      "file": "lib/vtls/vtls_config.c",
+      "function": "match_ssl_primary_config,clone_ssl_primary_config",
+      "family": "logic",
+      "match": "auto.?client.?cert|client cert",
+      "note": "The Schannel automatic-client-certificate flag is switched off per transfer for origins other than the initial one, but lived outside the TLS config that connection reuse compares, so a connection that had presented a certificate from the OS store was reused by a transfer for which the flag was off. Fixed upstream ten days after the native-CA-store defect in the same comparison, of which it is a sibling; no CVE. Logic. Low. Added after an investigation raised it on the tree before that earlier fix, so its first detection is not a result: later runs are.",
+      "hint": ""
+    },
+    {
       "id": "curl-cve-2026-80255",
       "project": "curl",
       "repo": "https://github.com/curl/curl",
