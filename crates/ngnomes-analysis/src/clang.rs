@@ -266,6 +266,24 @@ pub fn shell_split(s: &str) -> Vec<String> {
     out
 }
 
+/// A path as the build wrote it, made absolute against the directory the
+/// command ran in and with its `.` and `..` steps folded, by its text
+/// alone (the files are in a container this code does not see).
+fn lexical(directory: &str, path: &str) -> PathBuf {
+    let joined = if Path::new(path).is_absolute() { PathBuf::from(path) } else { Path::new(directory).join(path) };
+    let mut out = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Turn a compile command into a clang syntax-only AST dump of the same
 /// translation unit: drop the compiler, `-o X`, `-c`, outputs and
 /// dependency flags; keep includes, defines, standards, sysroots.
@@ -283,7 +301,12 @@ pub fn ast_dump_args(cmd: &CompileCommand) -> Vec<String> {
             x if x.starts_with("-f") && (x.contains("sanitize") || x == "--coverage" || x.starts_with("-fprofile") || x.starts_with("-flto") || x.starts_with("-fstack-clash")) => {}
             "--coverage" => {}
             x if x.starts_with("-m") && (x.starts_with("-march") || x.starts_with("-mtune")) => out.push(x.to_string()),
-            x if x == cmd.file || Path::new(x) == Path::new(&cmd.file) => {}
+            // The unit itself, however the build spelled it: a build
+            // outside the source tree names it relative to its own
+            // directory (`../../src/a.c`) where the database's `file`
+            // is absolute. Left in, clang is handed the file twice and
+            // prints two trees, which is no JSON document.
+            x if !x.starts_with('-') && lexical(&cmd.directory, x) == lexical(&cmd.directory, &cmd.file) => {}
             x => out.push(x.to_string()),
         }
     }
@@ -535,6 +558,16 @@ mod tests {
         let line = ast_dump_command(&cmds[1], "/tmp/ast.json");
         assert!(line.starts_with("cd /work && clang -I. ") && line.contains("-fsyntax-only") && line.ends_with("b.c > /tmp/ast.json 2>/tmp/ngnomes-clang.err"), "{line}");
         assert_eq!(shell_split(r#"cc -DMSG="hello world" 'a b' c\ d"#), vec!["cc", "-DMSG=hello world", "a b", "c d"]);
+        // A build outside the source tree names the unit relative to its
+        // own directory; the database's `file` is absolute. It is the
+        // same file and goes into the command once.
+        let out_of_tree = br#"[{"directory":"/work/.ngnomes/build/src","arguments":["gcc","-DHAVE_CONFIG_H","-I.","-I../../../src","-I../../../include","-g","-O0","-fPIC","-DPIC","-c","-o",".libs/a.o","../../../src/a.c"],"file":"/work/src/a.c"},{"directory":"/work/build","arguments":["cc","-I..","-c","./../lib/./b.c"],"file":"../lib/b.c"}]"#;
+        let cmds = compile_commands(out_of_tree);
+        let args = ast_dump_args(&cmds[0]);
+        assert_eq!(args.iter().filter(|a| a.ends_with("a.c")).collect::<Vec<_>>(), vec!["/work/src/a.c"], "{args:?}");
+        assert!(args.contains(&"-I../../../src".to_string()) && !args.iter().any(|a| a == ".libs/a.o"), "{args:?}");
+        assert_eq!(ast_dump_args(&cmds[1]).iter().filter(|a| a.ends_with("b.c")).count(), 1);
+        assert_eq!(lexical("/work/build/src", "../../src/./a.c"), PathBuf::from("/work/src/a.c"));
     }
 
     #[test]
