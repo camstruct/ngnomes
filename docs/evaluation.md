@@ -674,12 +674,13 @@ A scan stores its points after they are folded. What was raised before
 that is still in the answers the scan kept, so `dedup_replay` reads them
 back and folds them again, without a model: once comparing a kept point
 by the words of everything it absorbed, as scans ran until now, and once
-by its own text, as they run now.
+as they run now, by its own text and with a decision point never folded
+into a memory or resource point.
 
-| Scan | Raw points | Kept: all it absorbed | Kept: own text | Largest survivors stand for (raw points; functions they came from) |
+| Scan | Raw points | Kept: all it absorbed | Kept: as scans run now | Largest survivors stand for (raw points; functions they came from) |
 |---|---|---|---|---|
-| curl, eight files (tuned on) | 2,708 in 201 functions | 840 | 1,095 | 73, 63, 32, 26 (from 11, 8, 4, 2) → 14, 14, 13, 13 (from 1, 1, 2, 2) |
-| libXi, five files (held out) | 1,111 in 56 functions | 189 | 314 | 91, 89, 44, 38 (from 3, 5, 3, 4) → 20, 19, 18, 16 (from 1, 2, 2, 1) |
+| curl, eight files (tuned on) | 2,708 in 201 functions | 840 | 1,209 | 73, 63, 32, 26 (from 11, 8, 4, 2) → 14, 14, 13, 12 (from 1, 1, 2, 1) |
+| libXi, five files (held out) | 1,111 in 56 functions | 189 | 337 | 91, 89, 44, 38 (from 3, 5, 3, 4) → 19, 19, 17, 15 (from 2, 1, 2, 2) |
 
 - **Likeness chained.** Each point a survivor absorbed added its words
   to what the next was compared with, so a point unlike the first was
@@ -701,8 +702,12 @@ by its own text, as they run now.
 - **By its own text, a survivor stands for restatements.** The TFTP
   function keeps 17 points, the seven ways the address pinning was
   described among them as one.
+- **A decision and a memory fault at one place are two points.** They
+  are settled by different evidence, a rule quoted and asserted or a
+  sanitizer's report, and one verdict cannot answer for both. That
+  keeps 114 more points apart on curl and 23 on libXi.
 
-The cost is a longer queue: 30% more points on curl and 66% more on
+The cost is a longer queue: 44% more points on curl and 78% more on
 libXi, for the same verifier seats.
 
 ### The check that decides "found", checked

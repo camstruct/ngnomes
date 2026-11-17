@@ -202,6 +202,14 @@ fn folds(p: &VulnerabilityCandidate, q: &VulnerabilityCandidate) -> bool {
     if p.verification.is_some() && q.verification.is_some() {
         return false;
     }
+    // A decision that does not hold and a memory or resource fault are
+    // settled by different evidence: the one by a rule quoted and
+    // asserted, the other by a sanitizer's report. The same statement
+    // can be both (a return value that is mishandled, and a check that
+    // therefore never runs), and one verdict cannot answer for the two.
+    if (p.family == CweFamily::Logic) != (q.family == CweFamily::Logic) {
+        return false;
+    }
     // A variant of a confirmed defect is another field, setting or path of
     // the same shape, in words much like its seed's and like what a second
     // asking of the seed's investigation reports. It is one only with a
@@ -443,6 +451,24 @@ mod tests {
         // Stored points are compared the same way when new ones are folded in.
         let later = absorb(vec![first.clone()], vec![other.clone()], &HashMap::new());
         assert_eq!(later.len(), 2);
+    }
+
+    /// The same statement can be a decision that does not hold and a
+    /// memory or resource fault. They are settled by different evidence
+    /// (a rule quoted and asserted, a sanitizer's report), so they stay
+    /// two points however alike their words are; two memory families
+    /// about one statement are still one.
+    #[test]
+    fn a_decision_and_a_memory_fault_at_one_place_are_two_points() {
+        let f = func("receive");
+        let mk = |family: &str, hint: Option<CweFamily>, score: f32| candidate(point("payload delivered before the block number is accepted", "the client write of the payload ahead of the block number test", family, "", score), &f, "generalist", hint, None).unwrap();
+        let (resource, logic, spatial) = (mk("resource", None, 0.4), mk("logic", Some(CweFamily::Logic), 0.2), mk("spatial", None, 0.3));
+        let kept = dedup(vec![resource.clone(), logic.clone(), spatial]);
+        assert_eq!(kept.iter().map(|p| p.family).collect::<Vec<_>>(), vec![CweFamily::Resource, CweFamily::Logic], "the two memory readings fold, the decision does not");
+        assert_eq!(kept[1].expected_signal, ExpectedSignal::Assertion);
+        // In either order, and for a stored point as for a new one.
+        assert_eq!(dedup(vec![logic.clone(), resource.clone()]).len(), 2);
+        assert_eq!(absorb(vec![resource], vec![logic.clone(), logic], &HashMap::new()).len(), 2, "a second decision point in the same words folds into the first");
     }
 
     #[test]

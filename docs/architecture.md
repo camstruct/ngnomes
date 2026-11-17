@@ -375,7 +375,9 @@ Each step has a section below, except three:
 - **Dedup.** Two points are one defect when they sit in the same function, or in a
   function and its direct caller, and their titles and landmarks overlap. A kept
   point is compared by the words of its own text, never by those of the points it
-  has absorbed: likeness does not chain. That is a
+  has absorbed: likeness does not chain. A decision that does not hold and a memory
+  or resource fault at the same place stay two points, since different evidence
+  settles them. That is a
   rule for guesses. A finding of an investigation carries the lines it rests on, and
   likeness of words says little about it: one question that reports two fields a
   comparison leaves out has reported two defects whose titles differ in a word. Two
