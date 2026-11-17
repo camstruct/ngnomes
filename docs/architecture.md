@@ -531,6 +531,11 @@ Every hunter is told, beyond the function's code, what the facts show around it:
 | State its callers test before calling it, which it sets only through a function it calls | A path that does not reach the write leaves the flag as it was, and the callers run the step again |
 | The members it hands on that another function releases | Whatever keeps the pointer must not outlive the release |
 | What its callers assume it guarantees | Each caller was annotated alone; only this side can say whether the assumption holds |
+| The definitions of the constants it uses that hold a number, and of the macros it calls that compute something (`discovery.definitions`) | A length cannot be judged against a name: what a limit is worth is in a header. They are read from the whole tree, also in a scan pointed at a few files |
+
+An agent that asks for a function's source is given the same definitions and
+field flows with it, since agents seldom ask for them: in one scan's 62
+investigations the source tool was called 310 times and the field-flow tool twice.
 
 Where the specialists run:
 

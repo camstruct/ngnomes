@@ -164,6 +164,18 @@ pub(crate) fn function_prompt(ctx: &LayerContext, graph: &Graph, facts: &ngnomes
             }
         }
     }
+    // What the names it tests against are worth. A bound cannot be
+    // judged against a name: whether a length fits a buffer, or a count
+    // an array, is in a definition somewhere else in the tree.
+    if ctx.config.discovery.definitions {
+        let defined = graph.definitions_used(&f.file, &sources.function(f), MAX_DEFINITION_LINES);
+        if !defined.is_empty() {
+            p.push_str("definitions of the constants and macros used here (as the tree has them; where two are shown, the build picks one):\n");
+            for d in &defined {
+                p.push_str(&format!("  {d}\n"));
+            }
+        }
+    }
     for o in graph.objects.iter().filter(|o| o.touched_by.iter().any(|t| t.function == f.id)).take(2) {
         if let Some(n) = &o.narrative {
             p.push_str(&format!("\nshared object {}: ownership: {}; invariants: {}; race-prone: {}\n", o.type_name, n.ownership, n.invariants.join("; "), n.race_prone_fields.join("; ")));
@@ -186,6 +198,8 @@ pub const LOGIC_POINT_SCORE: f32 = 0.3;
 /// Lines of callee roles and of field producers in one function prompt.
 const MAX_ROLE_LINES: usize = 16;
 const MAX_FLOW_LINES: usize = 8;
+/// Definitions of the macros a function uses, shown with it.
+pub(crate) const MAX_DEFINITION_LINES: usize = 12;
 /// Fields a function's callers test and it sets only further down, shown per function.
 const MAX_GUARD_LINES: usize = 3;
 /// Members handed on while another function releases them, shown per function.

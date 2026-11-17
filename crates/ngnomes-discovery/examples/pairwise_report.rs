@@ -11,6 +11,9 @@
 //! the callee's name alone; a scan also knows the project's own release
 //! functions by their role.
 //!
+//! Definitions: how many functions use a macro or constant whose
+//! definition a hunter is shown with them, and how many lines that is.
+//!
 //!   cargo run -p ngnomes-discovery --example pairwise_report -- DIR [PREFIX]
 //!
 //! With PREFIX only functions in files under it are listed (`lib/`).
@@ -64,4 +67,19 @@ fn main() {
             println!("      {}.{} → {}; released in {}", h.type_name, h.field, h.handed_to.join(", "), h.released_in.iter().take(5).cloned().collect::<Vec<_>>().join(", "));
         }
     }
+    // What the names a function tests against are worth.
+    for rel in &inventory.sources {
+        if let Ok(text) = std::fs::read_to_string(root.join(rel)) {
+            for (name, def) in ngnomes_discovery::graph::macro_defs(rel, &text) {
+                graph.macros.entry(name).or_default().push(def);
+            }
+        }
+    }
+    let sources = ngnomes_context::sources::SourceCache::new(root.clone());
+    let shown: Vec<Vec<String>> = listed.iter().map(|f| graph.definitions_used(&f.file, &sources.function(f), 12)).collect();
+    let with: Vec<&Vec<String>> = shown.iter().filter(|d| !d.is_empty()).collect();
+    // A line reads `#define NAME replacement  [file:line]`; a constant holds a number when NAME takes no parameters and the replacement has a digit.
+    let number = |line: &String| line.split_once(' ').and_then(|(_, r)| r.split_once(' ')).is_some_and(|(name, rest)| !name.contains('(') && rest.split("  [").next().unwrap_or("").chars().any(|c| c.is_ascii_digit()));
+    let numeric = with.iter().filter(|d| d.iter().any(number)).count();
+    println!("\n{} of {} function(s) use a macro or constant the tree defines: {} definition line(s) shown in all, {} function(s) with a constant that holds a number, {} at the cap of 12", with.len(), listed.len(), with.iter().map(|d| d.len()).sum::<usize>(), numeric, with.iter().filter(|d| d.len() == 12).count());
 }

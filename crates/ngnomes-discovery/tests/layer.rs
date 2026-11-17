@@ -392,6 +392,32 @@ async fn without_units_or_model_the_layer_explains_itself() {
     fs::remove_dir_all(&root).ok();
 }
 
+/// A limit's value is not in the code that tests against it. A targeted
+/// scan hunts a file or two, and the limit is defined in a header it was
+/// not pointed at: the definitions come from the whole tree, as the
+/// facts do, and are shown with a function's source.
+#[tokio::test]
+async fn a_function_is_shown_what_its_limits_are_worth() {
+    let root = fixture();
+    fs::write(root.join("src/pkt_internal.h"), "struct pkt { unsigned char buf[64]; unsigned len; };\n#define PKT_MAX 64\n#define PKT_ROOM(n) (PKT_MAX - (n))\n#define PKT_LOG(x) note(x)\n").unwrap();
+    fs::write(root.join("src/pkt.c"), "#include <string.h>\n#include <stdlib.h>\n#include \"pkt.h\"\n#include \"pkt_internal.h\"\npkt_t *pkt_new(void) { pkt_t *p = malloc(sizeof *p); p->len = 0; return p; }\nint pkt_parse(pkt_t *p, const unsigned char *d, unsigned n) { if (n > PKT_MAX + 1) return -1; PKT_LOG(n); memcpy(p->buf, d, n); p->len = PKT_ROOM(n); return 0; }\n").unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let mut c = ctx(&root, store.clone(), RoutingMock::new(), Config::default());
+    seed(&root, &store, c.scan);
+    // The scan itself was pointed at one source file.
+    c.scope.kind = ScanKind::Targeted { paths: vec![PathBuf::from("src/pkt.c")], subsystem: None };
+    store.put_inventory(c.scan, inventory::resolve(&c.scope).unwrap()).unwrap();
+    assert!(!store.inventory(c.scan).unwrap().unwrap().sources.contains(&PathBuf::from("src/pkt_internal.h")));
+    let graph = Arc::new(ngnomes_discovery::graph::Graph::load(&c).unwrap());
+    assert_eq!(graph.macros["PKT_MAX"][0].text, "#define PKT_MAX 64", "read from a header outside the scan's files");
+    let sources = Arc::new(ngnomes_context::sources::SourceCache::new(root.clone()));
+    let tool = ngnomes_discovery::verify::FunctionSource(Arc::clone(&graph), sources);
+    let r = ngnomes_agent::Tool::call(&tool, serde_json::json!({"name": "pkt_parse"})).await.unwrap();
+    assert!(r.content.contains("// definitions of the constants and macros used here:\n//   #define PKT_MAX 64  [src/pkt_internal.h:2]\n//   #define PKT_ROOM(n) (PKT_MAX - (n))  [src/pkt_internal.h:3]"), "{}", r.content);
+    assert!(!r.content.contains("PKT_LOG(x) note"), "a macro that only forwards is not a definition a size is judged by: {}", r.content);
+    fs::remove_dir_all(&root).ok();
+}
+
 #[tokio::test]
 async fn facts_tools_answer_a_macro_name_with_its_definition() {
     let root = fixture();

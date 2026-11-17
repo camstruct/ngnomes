@@ -87,7 +87,7 @@ write_cfg() {
     [ -z "$MAXV" ] || printf 'max_points_verified = %s\n' "$MAXV"
     [ -z "$HUNTS" ] || [ -n "$BASELINE" ] || printf 'hunts = %s\n' "$HUNTS"
     [ -z "$CHALLENGES" ] || [ -n "$BASELINE" ] || printf 'challenges = %s\n' "$CHALLENGES"
-    [ -z "$BASELINE" ] || printf 'logic = false\nhistory = false\nfield_flows = false\nrules = false\nhunts = 0\nchallenges = 0\n'
+    [ -z "$BASELINE" ] || printf 'logic = false\nhistory = false\nfield_flows = false\ndefinitions = false\nrules = false\nhunts = 0\nchallenges = 0\n'
     printf '[context]\n'
     [ -z "$BASELINE" ] || printf 'roles = false\n'
     [ -z "$1" ] || printf 'only_functions = [%s]\n' "$(printf '%s' "$1" | sed 's/[^,][^,]*/"&"/g')"

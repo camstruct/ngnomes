@@ -573,6 +573,9 @@ pub struct DiscoveryConfig {
     pub history_test: bool,
     /// Show each function who writes the fields it reads.
     pub field_flows: bool,
+    /// Show each function the definitions of the macros and constants it
+    /// uses: a limit's value is not in the code that tests against it.
+    pub definitions: bool,
     /// Collect what the project's documents (and, with
     /// `guidelines.fetch_external`, the specifications they link to)
     /// say the code does, and check the functions each rule governs.
@@ -615,6 +618,7 @@ impl Default for DiscoveryConfig {
             history_max_sites: 12,
             history_test: true,
             field_flows: true,
+            definitions: true,
             rules: true,
             rules_max_documents: 30,
             rules_max_chunks: 40,

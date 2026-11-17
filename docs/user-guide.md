@@ -330,6 +330,7 @@ history_max_fixes = 40          # fixing commits read, newest first
 history_max_sites = 12          # functions hunted per pattern
 history_test = true             # test each pattern on its own commit; drop one that cannot tell the fixed code from the unfixed
 field_flows = true              # show each function who writes the fields it reads
+definitions = true              # and the definitions of the constants and macros it uses
 triage = true                   # one main-tier call per function re-ranks its points before any verifier runs
 triage_min_score = 0.1          # generator score below which a point is not triaged
 min_score_to_verify = 0.3
@@ -645,7 +646,7 @@ Helpers that call no model, for looking at what the code sees:
 | `cargo run -p ngnomes-build --example key -- DIR [IMAGE]` | the project key a scan would use (why a build cache missed) |
 | `cargo run -p ngnomes-analysis --example parse_report -- FILE` | what the parser sees in one file |
 | `cargo run -p ngnomes-analysis --example facts_report -- DIR [FILE]` | the facts of a tree |
-| `cargo run -p ngnomes-discovery --example pairwise_report -- DIR [PREFIX]` | the comparisons and copies an investigation would be handed |
+| `cargo run -p ngnomes-discovery --example pairwise_report -- DIR [PREFIX]` | the comparisons and copies an investigation would be handed, the hand-offs, and how many functions are shown definitions of the constants they use |
 | `cargo run -p ngnomes-discovery --example hunt_plan -- DIR SCAN_ID [N] [FUNCTIONS] [CONFIG] [--static]` | the investigations a stored scan would run, from the points it holds (`--static`: from the facts' shape alone), and where named functions fall in the plan |
 | `cargo run -p ngnomes-discovery --example policy_report -- DIR` | what the tree's security policy comes to |
 | `cargo run -p ngnomes-discovery --example rank_eval -- DATA_DIR SCAN_ID` | a stored scan's verification queue replayed under two orderings |

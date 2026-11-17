@@ -97,6 +97,79 @@ fn handed_members(functions: &[FunctionRecord]) -> HashMap<(String, String), Vec
     out
 }
 
+/// The text of a macro's replacement without its string and character
+/// literals and its comments: what is left is code.
+fn code_of(replacement: &str) -> String {
+    let mut out = String::with_capacity(replacement.len());
+    let mut chars = replacement.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '\'' => {
+                while let Some(d) = chars.next() {
+                    if d == '\\' {
+                        chars.next();
+                    } else if d == c {
+                        break;
+                    }
+                }
+                out.push(' ');
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                let mut last = ' ';
+                for d in chars.by_ref() {
+                    if last == '*' && d == '/' {
+                        break;
+                    }
+                    last = d;
+                }
+                out.push(' ');
+            }
+            '/' if chars.peek() == Some(&'/') => break,
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether a constant's replacement holds a size: a number written out
+/// (not a digit inside a name or a string) other than 0 and 1, which
+/// make a flag, a truth value or a null and tell a reader nothing a
+/// name does not.
+fn holds_a_size(replacement: &str) -> bool {
+    let code = code_of(replacement);
+    let flag = |t: &str| matches!(t.trim_end_matches(['u', 'U', 'l', 'L']), "0" | "1" | "0x0" | "0x1");
+    code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')).any(|t| t.starts_with(|c: char| c.is_ascii_digit()) && !flag(t))
+}
+
+/// Whether a macro's replacement computes: an arithmetic, bitwise or
+/// comparison operator with an operand on each side. A cast, an address
+/// taken, a member reached and an assignment are not computations, and
+/// neither is the `0` of `do { … } while(0)`.
+fn has_binary_operator(replacement: &str) -> bool {
+    let code = code_of(replacement).replace("->", "  ");
+    let chars: Vec<char> = code.chars().collect();
+    let operand_end = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ')' | ']');
+    let operand_start = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '(');
+    let mut i = 0;
+    while i < chars.len() {
+        let two: String = chars[i..(i + 2).min(chars.len())].iter().collect();
+        let len = if matches!(two.as_str(), "<<" | ">>" | "<=" | ">=" | "==" | "!=" | "&&" | "||") { 2 } else if matches!(chars[i], '+' | '-' | '*' | '/' | '%' | '<' | '>' | '&' | '|' | '^') { 1 } else { 0 };
+        if len > 0 {
+            let before = chars[..i].iter().rev().find(|c| !c.is_whitespace()).copied();
+            let after = chars[i + len..].iter().find(|c| !c.is_whitespace()).copied();
+            // `(type *)(p)`: the star closes a cast. `&&`/`||` join tests and compute nothing by themselves.
+            let cast = chars[i] == '*' && after == Some(')');
+            if !cast && !matches!(two.as_str(), "&&" | "||") && before.is_some_and(operand_end) && after.is_some_and(operand_start) {
+                return true;
+            }
+            i += len;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 /// One `#define`, with its continuation lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MacroDef {
@@ -159,6 +232,73 @@ impl Graph {
         Self { functions, by_id, by_name, call_edges, callers, callees, units: HashMap::new(), briefings: HashMap::new(), objects: Vec::new(), subsystems: Vec::new(), types: Vec::new(), macros: HashMap::new(), threaded: false, roles: HashMap::new(), flows, handed, assumed: HashMap::new(), type_names: Default::default() }
     }
 
+    /// The definitions a piece of source needs to be read with, one line
+    /// each, at most `max`: what a limit is worth and what a macro
+    /// computes are not in the code that uses them, and a size cannot be
+    /// judged against a name. Shown are the constants whose definition
+    /// holds a number (or names one that does), in the order the source
+    /// meets them, then the function-like macros that compute something
+    /// (an arithmetic or bitwise operator, an index, a `sizeof`). Left
+    /// out: a macro that only renames or forwards, one with nothing
+    /// after its name, and a name that is also a function of the tree.
+    /// Where the tree defines a name more than once (a definition per
+    /// build configuration), two are shown.
+    ///
+    /// A word of the source is taken for a macro only where the macro
+    /// can be meant: a function-like one where the word is followed by
+    /// its arguments, and a definition made in a source file only for
+    /// code of that file (a header's reaches whoever includes it, which
+    /// is not looked into).
+    pub fn definitions_used(&self, file: &std::path::Path, source: &str, max: usize) -> Vec<String> {
+        // Whether `word` is somewhere followed by an opening parenthesis.
+        let invoked = |word: &str| {
+            source.match_indices(word).any(|(at, _)| {
+                let before = source[..at].chars().next_back();
+                let after = source[at + word.len()..].trim_start().chars().next();
+                !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') && after == Some('(')
+            })
+        };
+        // `#define NAME[(params)] replacement` on one line: (the line, the replacement, takes parameters).
+        let read = |word: &str, d: &MacroDef| {
+            let line = d.text.replace("\\\n", " ").split_whitespace().collect::<Vec<_>>().join(" ");
+            let after = line.split_once(word).map(|(_, r)| r.to_string()).unwrap_or_default();
+            let function_like = after.starts_with('(');
+            let replacement = if function_like { after.split_once(')').map(|(_, r)| r).unwrap_or("") } else { after.as_str() }.trim().to_string();
+            (line, replacement, function_like)
+        };
+        let numeric = |replacement: &str| holds_a_size(replacement);
+        // A constant defined as another constant is that constant's limit.
+        let names_a_number = |replacement: &str| {
+            let inner = replacement.trim_matches(|c: char| c == '(' || c == ')' || c.is_whitespace());
+            !inner.is_empty() && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && self.macros.get(inner).is_some_and(|defs| defs.iter().any(|d| numeric(&read(inner, d).1)))
+        };
+        let computes = |replacement: &str| replacement.contains("sizeof") || replacement.contains('[') || has_binary_operator(replacement);
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut found: Vec<(u8, usize, String)> = Vec::new();
+        for (at, word) in source.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).enumerate() {
+            if !seen.insert(word) || self.by_name.contains_key(word) {
+                continue;
+            }
+            let Some(defs) = self.macros.get(word) else { continue };
+            let mut texts: Vec<String> = Vec::new();
+            for d in defs {
+                let (line, replacement, function_like) = read(word, d);
+                if (!ngnomes_core::scope::is_header(&d.file) && d.file != file) || (function_like && !invoked(word)) {
+                    continue;
+                }
+                let wanted = if function_like { computes(&replacement) } else { numeric(&replacement) || names_a_number(&replacement) };
+                let line = ngnomes_context::sources::cap(&line, 240);
+                if !wanted || texts.len() == 2 || texts.contains(&line) {
+                    continue;
+                }
+                found.push((u8::from(function_like), at, format!("{line}  [{}:{}]", d.file.display(), d.line)));
+                texts.push(line);
+            }
+        }
+        found.sort_by_key(|(rank, at, _)| (*rank, *at));
+        found.into_iter().take(max).map(|(_, _, text)| text).collect()
+    }
+
     /// The reply for a name that is not a function: the macro definition
     /// when there is one, else the plain miss.
     pub fn not_found(&self, name: &str) -> String {
@@ -174,7 +314,14 @@ impl Graph {
     pub fn load(ctx: &LayerContext) -> Result<Self> {
         let mut macros: HashMap<String, Vec<MacroDef>> = HashMap::new();
         if let Some(inv) = ctx.store.inventory(ctx.scan)? {
-            for rel in &inv.sources {
+            // Of the whole tree, as the facts are: a targeted scan hunts a
+            // few files, and the limits they test against are defined in
+            // headers it was not pointed at.
+            let whole = match &ctx.scope.kind {
+                ngnomes_core::scope::ScanKind::Full => None,
+                _ => ngnomes_orchestrator::inventory::resolve(&ngnomes_core::scope::ScanScope { root: ctx.scope.root.clone(), kind: ngnomes_core::scope::ScanKind::Full, operator: ctx.scope.operator.clone() }).ok(),
+            };
+            for rel in &whole.as_ref().unwrap_or(&inv).sources {
                 if let Ok(text) = std::fs::read_to_string(ctx.scope.root.join(rel)) {
                     for (name, def) in macro_defs(rel, &text) {
                         macros.entry(name).or_default().push(def);
@@ -462,5 +609,45 @@ impl Graph {
             chains: Default::default(),
             name_aliases: Default::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bound is judged against a number, and the number is in a
+    /// definition the function's source does not hold.
+    #[test]
+    fn the_definitions_a_function_uses_are_shown_limits_first() {
+        let header = "#ifndef LIMITS_H\n#define LIMITS_H\n#define MAX_LINE 5000\n#define MAX_NAME (MAX_LINE - \\\n   904)\n#define NEXT(x) (((x) + 1) & 0xffff)\n#define API_EXPORT\n#define LOG_PREFIX \"jar: \"\n#ifdef WIDE\n#define WIDTH 8\n#else\n#define WIDTH 4\n#endif\n#define load(a) load_impl(a)\n#define FIELDS WIDTH\n#define CHECK(x) assert(x)\n#endif\n";
+        let load = FunctionRecord { id: Uuid::new_v4(), file: "jar.c".into(), name: "load".into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: 1, line_end: 8, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![] };
+        let mut graph = Graph::of(vec![load], vec![]);
+        for (name, def) in macro_defs(std::path::Path::new("limits.h"), header) {
+            graph.macros.entry(name).or_default().push(def);
+        }
+        let source = "API_EXPORT int load(struct jar *j)\n{\n  char line[MAX_LINE];\n  unsigned n = NEXT(j->count);\n  if(j->len > MAX_NAME || n > WIDTH)\n    return fail(LOG_PREFIX);\n  CHECK(n < FIELDS);\n  return NEXT(n) + MAX_LINE;\n}\n";
+        let shown = graph.definitions_used(std::path::Path::new("jar.c"), source, 12);
+        assert_eq!(
+            shown,
+            vec![
+                "#define MAX_LINE 5000  [limits.h:3]",
+                "#define MAX_NAME (MAX_LINE - 904)  [limits.h:4]",
+                "#define WIDTH 8  [limits.h:10]",
+                "#define WIDTH 4  [limits.h:12]",
+                "#define FIELDS WIDTH  [limits.h:15]",
+                "#define NEXT(x) (((x) + 1) & 0xffff)  [limits.h:6]",
+            ],
+            "constants in the order the function meets them, then what computes; a definition per configuration is two lines, and a constant named after another is its limit too. Left out: a macro with nothing after its name, a string, one that only forwards, and a name that is a function of the tree"
+        );
+        assert_eq!(graph.definitions_used(std::path::Path::new("jar.c"), source, 2).len(), 2);
+        assert!(graph.definitions_used(std::path::Path::new("jar.c"), "int f(void) { return 0; }", 12).is_empty());
+        // A word is a macro only where the macro can be meant.
+        for (name, def) in macro_defs(std::path::Path::new("aes.c"), "#define s(x, c) x[c]\n#define ROUNDS 14\n#define TRUE (1==1)\n") {
+            graph.macros.entry(name).or_default().push(def);
+        }
+        let other = "int sum(const char *s, int n)\n{\n  return s[0] + n + ROUNDS + TRUE;\n}\n";
+        assert!(graph.definitions_used(std::path::Path::new("jar.c"), other, 12).is_empty(), "a variable named like another file's macro, a constant of another source file, a truth value");
+        assert_eq!(graph.definitions_used(std::path::Path::new("aes.c"), "int r(char *t) { return s(t, 2) + ROUNDS; }", 12), vec!["#define ROUNDS 14  [aes.c:2]", "#define s(x, c) x[c]  [aes.c:1]"]);
     }
 }

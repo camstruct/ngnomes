@@ -356,6 +356,17 @@ not in the facts at all. With every definition counted and reached:
 | SSSD | 8,302 | 8,309 |
 | libXi | 141 | 141 |
 
+**What a limit is worth.** A hunter is shown the definitions of the
+constants a function uses that hold a number and of the macros it calls
+that compute. Counted without a model (`pairwise_report`):
+
+| Tree | Functions | Shown at least one definition | Lines in all |
+|---|---|---|---|
+| curl `lib/` (tuned on) | 3,922 | 1,217 | 2,508 |
+| krb5 `src/lib/` | 4,138 | 1,458 | 3,399 |
+| GnuTLS `lib/` | 4,192 | 2,473 | 6,046 |
+| libXi | 141 | 39 | 42 |
+
 **A full scan can ask few of the questions.** On the stored full scan
 of curl the shapes alone make 808 investigation targets (400 decisions,
 282 surfaces, 105 lifecycles, 21 comparisons) for a default of twelve

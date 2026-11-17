@@ -107,6 +107,9 @@ impl Tool for PathToEntry {
     }
 }
 
+/// Field-flow lines shown with a function's source, each way.
+const SOURCE_FLOW_LINES: usize = 8;
+
 pub struct FunctionSource(pub Arc<Graph>, pub Arc<SourceCache>);
 #[async_trait]
 impl Tool for FunctionSource {
@@ -129,6 +132,21 @@ impl Tool for FunctionSource {
             } else {
                 out.push_str(&format!("\n\n// another function of this name: {}:{}-{}", other.file.display(), other.line_start, other.line_end));
             }
+        }
+        // What the source alone does not say, and an agent seldom asks
+        // for: what the names it tests against are worth, who produced
+        // the state it reads, and who counts on the state it leaves.
+        let defined = self.0.definitions_used(&f.file, &self.1.function(f), crate::generate::MAX_DEFINITION_LINES);
+        if !defined.is_empty() {
+            out.push_str(&format!("\n\n// definitions of the constants and macros used here:\n//   {}", defined.join("\n//   ")));
+        }
+        let read: Vec<String> = self.0.flows.consumed_by(f, SOURCE_FLOW_LINES).iter().map(|fl| format!("{}.{} ← {}", fl.type_name, fl.field, fl.writers.join(", "))).collect();
+        if !read.is_empty() {
+            out.push_str(&format!("\n\n// fields read here and written elsewhere:\n//   {}", read.join("\n//   ")));
+        }
+        let written: Vec<String> = self.0.flows.produced_by(f, SOURCE_FLOW_LINES).iter().map(|m| format!("{}.{} → {}{}", m.type_name, m.field, m.readers.iter().take(5).cloned().collect::<Vec<_>>().join(", "), if m.sole_writer { " (written nowhere else)" } else { "" })).collect();
+        if !written.is_empty() {
+            out.push_str(&format!("\n\n// fields written here and read elsewhere:\n//   {}", written.join("\n//   ")));
         }
         Ok(ToolResult::text(out))
     }
