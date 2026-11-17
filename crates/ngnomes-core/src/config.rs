@@ -496,6 +496,32 @@ impl ContextConfig {
 pub struct DiscoveryConfig {
     /// Run the CWE-family specialist prompts where signals flag a family.
     pub specialists: bool,
+    /// Run a flagged family's specialist on every function. Off, a
+    /// memory-family specialist runs only where data from outside is in
+    /// play: the annotation marks an input untrusted, or the generalist
+    /// raised a point there that input alone triggers. The logic
+    /// specialist keeps its own gate either way.
+    pub specialists_everywhere: bool,
+    /// Investigations per scan: strong-tier agents that each take one
+    /// question no single function answers (a decision and everything it
+    /// should depend on, an input followed from where it enters, an
+    /// object through its whole life) and read across the tree for it.
+    /// 0 = none.
+    pub hunts: usize,
+    /// Tool-calling steps one investigation may spend.
+    pub hunt_max_steps: u32,
+    /// Investigations end when this many in a row reported nothing: the
+    /// places the points and the shapes lead to have stopped paying.
+    /// With it, `hunts` can be set as a ceiling and left to this to
+    /// stop. 0 = run the whole allowance.
+    pub hunt_dry_limit: usize,
+    /// Rejections given a second, independent look: the ones that would
+    /// matter most if the verifier was wrong. 0 = none.
+    pub challenges: usize,
+    /// Confirmed points whose variants are hunted after verification:
+    /// each is generalised and looked for in its own function and in
+    /// the functions that use what it hangs on. 0 = none.
+    pub variants: usize,
     /// Independent generalist runs per function (2 = ensemble, unioned
     /// before dedup). Opt-in; benchmark before relying on it.
     pub ensemble: u32,
@@ -512,6 +538,13 @@ pub struct DiscoveryConfig {
     /// verdicts (`verify_yield_window` of them) found a real defect: the
     /// ranking has run into points that do not pay. 0 = never stop on yield.
     pub verify_min_yield: f32,
+    /// Verification also stops when those verdicts were worth less than
+    /// this on average: defects are still being found, and none of a
+    /// kind that matters. A verdict's worth is 0 for a rejection and,
+    /// for a real defect, its stake: 1 for one that input alone
+    /// triggers and that corrupts memory or breaks a boundary, a tenth
+    /// for a leak the application has to cause. 0 = never stop on worth.
+    pub verify_min_worth: f32,
     pub verify_yield_window: usize,
     /// Before verification, look at each function's points together in
     /// one main-tier call: refute what the code shown rules out (with a
@@ -535,6 +568,9 @@ pub struct DiscoveryConfig {
     pub history_max_fixes: usize,
     /// Functions hunted per pattern.
     pub history_max_sites: usize,
+    /// Test each pattern on the commit it was made from, and drop one
+    /// that cannot tell the code before the fix from the code after it.
+    pub history_test: bool,
     /// Show each function who writes the fields it reads.
     pub field_flows: bool,
     /// Collect what the project's documents (and, with
@@ -555,11 +591,18 @@ impl Default for DiscoveryConfig {
     fn default() -> Self {
         Self {
             specialists: true,
+            specialists_everywhere: false,
+            hunts: 12,
+            hunt_max_steps: 30,
+            hunt_dry_limit: 12,
+            challenges: 10,
+            variants: 6,
             ensemble: 1,
             min_score_to_verify: 0.3,
             max_points_verified: 60,
             verify_token_budget: 0,
             verify_min_yield: 0.08,
+            verify_min_worth: 0.03,
             verify_yield_window: 40,
             triage: true,
             triage_min_score: 0.1,
@@ -570,6 +613,7 @@ impl Default for DiscoveryConfig {
             history: true,
             history_max_fixes: 40,
             history_max_sites: 12,
+            history_test: true,
             field_flows: true,
             rules: true,
             rules_max_documents: 30,
@@ -591,6 +635,15 @@ pub struct ReproductionConfig {
     pub max_clusters: usize,
     /// Reproduce `plausible` candidates after every `confirmed` one.
     pub include_plausible: bool,
+    /// Reproduce candidates the verifier found reachable only by
+    /// misusing the interface. Off by default: a driver that breaks the
+    /// interface shows a crash no application has, and maintainers
+    /// answer such reports with "works as intended".
+    pub include_misuse: bool,
+    /// Reproduce only the candidates in these functions; empty = all of
+    /// them. For a run that asks about particular code (a bench of known
+    /// defects needs no reproducer for what else the scan upheld).
+    pub only_functions: Vec<String>,
     /// Agent episodes per cluster; each gets the matching step cap from
     /// `step_schedule` (SyzHarness: budgets grow across iterations).
     pub max_iterations: u32,
@@ -631,6 +684,8 @@ impl Default for ReproductionConfig {
             model: None,
             max_clusters: 10,
             include_plausible: true,
+            include_misuse: false,
+            only_functions: Vec::new(),
             max_iterations: 5,
             step_schedule: vec![8, 12, 16, 20, 24],
             give_up_after_unreached: 2,

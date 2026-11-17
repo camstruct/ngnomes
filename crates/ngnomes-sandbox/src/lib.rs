@@ -44,11 +44,23 @@ pub struct ExecOptions {
     pub cwd: Option<String>,
     pub timeout: Duration,
     pub env: BTreeMap<String, String>,
+    /// Bytes of each output stream that are kept: the last ones.
+    /// [`CAPTURE_LIMIT`] unless the caller reads the output as data.
+    pub capture: usize,
 }
 
 impl ExecOptions {
     pub fn timeout(secs: u64) -> Self {
-        Self { cwd: None, timeout: Duration::from_secs(secs.max(1)), env: BTreeMap::new() }
+        Self { cwd: None, timeout: Duration::from_secs(secs.max(1)), env: BTreeMap::new(), capture: CAPTURE_LIMIT }
+    }
+    /// Keep up to `bytes` of each stream. A build's output is kept by
+    /// its end, where the error is; a listing, a diff or a file printed
+    /// to be read is wanted whole, and its beginning is the first thing
+    /// the default would drop. Bound the command's own output (`head
+    /// -c`) to what is asked for here.
+    pub fn capturing(mut self, bytes: usize) -> Self {
+        self.capture = bytes.max(CAPTURE_LIMIT);
+        self
     }
     pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
         self.env = env;

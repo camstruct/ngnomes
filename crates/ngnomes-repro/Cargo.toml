@@ -15,6 +15,7 @@ ngnomes-llm = { path = "../ngnomes-llm" }
 ngnomes-agent = { path = "../ngnomes-agent" }
 ngnomes-sandbox = { path = "../ngnomes-sandbox" }
 ngnomes-build = { path = "../ngnomes-build" }
+ngnomes-analysis = { path = "../ngnomes-analysis" }
 ngnomes-context = { path = "../ngnomes-context" }
 ngnomes-discovery = { path = "../ngnomes-discovery" }
 ngnomes-orchestrator = { path = "../ngnomes-orchestrator" }
@@ -25,4 +26,3 @@ tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-ngnomes-analysis = { path = "../ngnomes-analysis" }

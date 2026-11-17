@@ -257,7 +257,8 @@ pub fn parse_log(text: &str) -> Record {
 /// Read the log of the run that just ended. Long messages are cut: what
 /// is judged (the head of a request, a command line) comes first.
 pub async fn record(sandbox: &dyn Sandbox) -> Result<Record> {
-    let out = sandbox.exec(&format!("echo {RECORD_MARK}; cut -c1-6000 {}/log 2>/dev/null | head -n 80", dir()), &ExecOptions::timeout(30)).await?;
+    // Read whole: kept by its end, a long log would lose the mark and the first lines.
+    let out = sandbox.exec(&format!("echo {RECORD_MARK}; cut -c1-6000 {}/log 2>/dev/null | head -n 80", dir()), &ExecOptions::timeout(30).capturing(80 * 6_000 + 1_024)).await?;
     Ok(parse_log(out.stdout.split_once(RECORD_MARK).map(|(_, r)| r).unwrap_or("")))
 }
 

@@ -81,7 +81,7 @@ impl Sandbox for ScriptedSandbox {
     fn fresh(&self) -> bool {
         self.fresh
     }
-    async fn exec(&self, command: &str, _opts: &ExecOptions) -> Result<CommandOutput> {
+    async fn exec(&self, command: &str, opts: &ExecOptions) -> Result<CommandOutput> {
         self.calls.lock().unwrap().push(command.to_string());
         let seq = self.seq_rules.lock().unwrap().iter_mut().find(|(p, q)| command.contains(p.as_str()) && !q.is_empty()).and_then(|(_, q)| q.pop_front());
         let rule = self.rules.lock().unwrap().iter().find(|(p, _, _)| command.contains(p.as_str())).cloned();
@@ -94,6 +94,10 @@ impl Sandbox for ScriptedSandbox {
             .find(|(p, _)| command.contains(p.as_str()))
             .map(|(_, o)| o.clone())
             .unwrap_or_default();
+        // What a real sandbox would hand back: the end of the stream,
+        // as much of it as the caller asked to keep.
+        let stdout = crate::output::tail(stdout.as_bytes(), opts.capture);
+        let stderr = crate::output::tail(stderr.as_bytes(), opts.capture);
         Ok(CommandOutput {
             command: command.to_string(),
             exit_code: Some(code),

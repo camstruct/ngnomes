@@ -105,9 +105,61 @@ pub fn screen(text: &str, known: &BTreeSet<String>, allowed_terms: &str, wrong_s
     ScreenResult { ok: problems.is_empty(), problems }
 }
 
+/// Words that call a defect a security matter. A report classed as a
+/// bug may not use them: the class was decided from the records, and
+/// prose that says "vulnerability" over it contradicts the page it is on.
+pub const VULNERABILITY_WORDS: &[&str] = &["vulnerab", "security issue", "security flaw", "security bug", "security impact", "attacker", "exploit", "malicious"];
+
+/// What the prose of a bug report says that only a vulnerability report may.
+pub fn class_problems(text: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    VULNERABILITY_WORDS.iter().filter(|w| lower.contains(*w)).map(|w| format!("uses `{w}` although the record classes this as a bug, not a vulnerability: describe what goes wrong and who has to trigger it, without calling it a security matter")).collect()
+}
+
+/// `text` without the sentences that claim something the evidence does
+/// not show: a signal that was not observed, a capability. The text a
+/// report falls back on when the model's prose is refused was written
+/// during discovery, before anything ran; what it guessed about the
+/// outcome is not carried into a report that states what was observed.
+pub fn without_unobserved(text: &str, wrong_signal_words: &[&str], extra: &[&str]) -> String {
+    let claims = |sentence: &str| {
+        let lower = sentence.to_ascii_lowercase();
+        wrong_signal_words.iter().chain(extra.iter()).any(|w| lower.contains(&w.to_ascii_lowercase())) || CAPABILITY_TERMS.iter().any(|t| contains_phrase(&lower, t))
+    };
+    let mut out = String::new();
+    let mut sentence = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        sentence.push(c);
+        let ends = matches!(c, '.' | '!' | '?') && chars.peek().map(|n| n.is_whitespace()).unwrap_or(true) || c == '\n';
+        if ends {
+            if !claims(&sentence) {
+                out.push_str(&sentence);
+            }
+            sentence.clear();
+        }
+    }
+    if !claims(&sentence) {
+        out.push_str(&sentence);
+    }
+    out.trim().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fallback_text_loses_the_sentences_that_claim_what_was_not_observed() {
+        let text = "The node is unlinked twice. This is a double free of the name. The second unlink reads the freed node. An attacker gains code execution.";
+        assert_eq!(without_unobserved(text, &["double free"], &[]), "The node is unlinked twice. The second unlink reads the freed node.");
+        assert_eq!(without_unobserved("Reads freed memory", &["double free"], &[]), "Reads freed memory");
+        assert_eq!(without_unobserved("Double free in f", &["double free"], &[]), "");
+        // A bug report does not call itself a vulnerability.
+        assert_eq!(without_unobserved("The copy overruns buf. A malicious server can trigger it. The length is not checked.", &[], VULNERABILITY_WORDS), "The copy overruns buf. The length is not checked.");
+        assert_eq!(class_problems("This vulnerability lets an attacker crash the parser.").len(), 2);
+        assert!(class_problems("The parser dereferences NULL when the caller passes no handler.").is_empty());
+    }
 
     #[test]
     fn screen_flags_capability_claims_unknown_functions_and_wrong_signals() {

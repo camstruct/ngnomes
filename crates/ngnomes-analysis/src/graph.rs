@@ -38,13 +38,22 @@ pub fn resolve_calls(facts: &mut Facts) {
                     .or_else(|| cands.iter().copied().find(|&j| j != i))
                     .or_else(|| cands.first().copied())
             });
-            let to = target.map(|j| facts.functions[j].id);
-            if let Some(t) = to {
-                if !seen_pairs.insert((f.id, t)) {
-                    continue;
+            let Some(j) = target else {
+                edges.push(CallEdge { from: f.id, to: None, callee: c.clone(), sites: counts[c.as_str()], indirect: false });
+                continue;
+            };
+            // A file that defines the callee once per branch of a
+            // conditional (the implementation, and a stub for the build
+            // without it) defines one function: the call reaches
+            // whichever was built, so it reaches each.
+            let file = &facts.functions[j].file;
+            let alternatives = candidates.into_iter().flatten().copied().filter(|&k| k == j || (k != i && facts.functions[k].name == facts.functions[j].name && &facts.functions[k].file == file));
+            for k in alternatives {
+                let t = facts.functions[k].id;
+                if seen_pairs.insert((f.id, t)) {
+                    edges.push(CallEdge { from: f.id, to: Some(t), callee: c.clone(), sites: counts[c.as_str()], indirect: false });
                 }
             }
-            edges.push(CallEdge { from: f.id, to, callee: c.clone(), sites: counts[c.as_str()], indirect: false });
         }
     }
     let (indirect, kept_refs) = indirect_edges(facts, &by_name, &seen_pairs);

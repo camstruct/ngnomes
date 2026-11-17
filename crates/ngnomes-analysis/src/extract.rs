@@ -24,6 +24,161 @@ pub struct Extracted {
     pub declarations: Declarations,
 }
 
+/// A member access more than one step deep: `data->state.ctx` is the
+/// fields `state`, `ctx` from an identifier of type `base`. The touch it
+/// stands for is on the struct the last field belongs to, which only
+/// the tree's type records can say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chain {
+    pub base: String,
+    pub fields: Vec<String>,
+    pub kind: TouchKind,
+    pub line: u32,
+    pub callee: Option<String>,
+}
+
+/// The identifier a member access starts from and the fields it goes
+/// through: `a->b.c[i].d` is `a` and `b`, `c`, `d`.
+fn chain_of<'a>(x: Node<'a>, src: &'a [u8]) -> Option<(&'a str, Vec<String>)> {
+    let mut fields = Vec::new();
+    let mut cur = x;
+    loop {
+        match cur.kind() {
+            "field_expression" => {
+                fields.push(text(cur.child_by_field_name("field")?, src).to_string());
+                cur = cur.child_by_field_name("argument")?;
+            }
+            "subscript_expression" => cur = cur.child_by_field_name("argument")?,
+            "parenthesized_expression" => cur = cur.named_child(0)?,
+            "identifier" => {
+                fields.reverse();
+                return (!fields.is_empty()).then(|| (text(cur, src), fields));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Turn the member chains extraction recorded into touches, now that
+/// the types of the whole tree are known: each step is looked up in the
+/// struct the step before it names. A chain through a type the tree
+/// does not define (a library's struct, a field declared by a macro) is
+/// dropped where it stops being known.
+pub fn resolve_chains(facts: &mut Facts) {
+    if facts.chains.is_empty() {
+        return;
+    }
+    let mut members: HashMap<&str, HashMap<&str, String>> = HashMap::new();
+    for t in &facts.types {
+        let fields = members.entry(t.name.as_str()).or_default();
+        for f in &t.fields {
+            // A member whose type is written in place (`struct { struct
+            // node *head; } q;`) is of no named type: what stands before
+            // the brace is all there is, not the first type inside it.
+            fields.entry(f.name.as_str()).or_insert_with(|| base_type(f.type_text.split('{').next().unwrap_or("")));
+        }
+    }
+    let canonical = |name: &str| -> String {
+        let mut cur = name.to_string();
+        // A typedef names a struct; a few steps at most.
+        for _ in 0..4 {
+            if members.contains_key(cur.as_str()) {
+                break;
+            }
+            match facts.typedef_aliases.get(&cur) {
+                Some(next) if *next != cur => cur = next.clone(),
+                _ => break,
+            }
+        }
+        cur
+    };
+    let mut resolved: HashMap<Uuid, Vec<ObjectTouch>> = HashMap::new();
+    for (id, chains) in &facts.chains {
+        for c in chains {
+            let mut owner = canonical(&c.base);
+            let (last, through) = c.fields.split_last().expect("a chain has fields");
+            let mut known = true;
+            for field in through {
+                match members.get(owner.as_str()).and_then(|fs| fs.get(field.as_str())) {
+                    Some(next) if !next.is_empty() => owner = canonical(next),
+                    _ => {
+                        known = false;
+                        break;
+                    }
+                }
+            }
+            if known && members.get(owner.as_str()).map(|fs| fs.contains_key(last.as_str())).unwrap_or(false) {
+                resolved.entry(*id).or_default().push(ObjectTouch { type_name: owner, field: Some(last.clone()), kind: c.kind, line: c.line, callee: c.callee.clone() });
+            }
+        }
+    }
+    for f in &mut facts.functions {
+        let Some(found) = resolved.remove(&f.id) else { continue };
+        for t in found {
+            if !f.touches.iter().any(|o| o.type_name == t.type_name && o.field == t.field && o.kind == t.kind && o.callee == t.callee) {
+                f.touches.push(t);
+            }
+        }
+    }
+    facts.chains.clear();
+}
+
+/// One name for each struct, in every touch. A direct access is filed
+/// under the type its variable is declared with, which in a tree that
+/// declares through typedefs is one of several names for one struct
+/// (`struct _doc`, `doc_t`, `docPtr`); a member chain is filed under the
+/// struct's own. Left so, the writers of a field under one name never
+/// meet its readers under another. Every touch gets the name the
+/// struct's record carries, and the record lists the names that lead to
+/// it, for whoever has a declaration to resolve.
+pub fn name_types(facts: &mut Facts) {
+    let records: HashSet<String> = facts.types.iter().map(|t| t.name.clone()).collect();
+    let canonical = |name: &str| -> String {
+        let mut cur = name;
+        // A typedef of a typedef of a pointer to a struct: a few steps at most.
+        for _ in 0..8 {
+            if records.contains(cur) {
+                break;
+            }
+            match facts.typedef_aliases.get(cur) {
+                Some(next) if next != cur => cur = next,
+                _ => break,
+            }
+        }
+        cur.to_string()
+    };
+    for f in &mut facts.functions {
+        let mut seen: HashSet<(String, Option<String>, TouchKind, Option<String>)> = HashSet::new();
+        let mut renamed = false;
+        for t in &mut f.touches {
+            if !records.contains(t.type_name.as_str()) {
+                let name = canonical(&t.type_name);
+                if name != t.type_name {
+                    t.type_name = name;
+                    renamed = true;
+                }
+            }
+        }
+        // Two accesses that differed only in the name of the type are one.
+        if renamed {
+            f.touches.retain(|t| seen.insert((t.type_name.clone(), t.field.clone(), t.kind, t.callee.clone())));
+        }
+    }
+    let mut names: HashMap<String, Vec<String>> = HashMap::new();
+    for alias in facts.typedef_aliases.keys() {
+        let name = canonical(alias);
+        if name != *alias && records.contains(name.as_str()) {
+            names.entry(name).or_default().push(alias.clone());
+        }
+    }
+    for t in &mut facts.types {
+        if let Some(mut aliases) = names.get(&t.name).cloned() {
+            aliases.sort();
+            t.aliases = aliases;
+        }
+    }
+}
+
 const ALLOC_NAMES: &[&str] = &["malloc", "calloc", "realloc", "strdup", "strndup", "aligned_alloc", "xmalloc", "xcalloc", "kmalloc", "kzalloc", "kcalloc"];
 const FREE_NAMES: &[&str] = &["free", "kfree", "xfree"];
 
@@ -57,64 +212,283 @@ pub fn extract_files(root: &Path, sources: &[PathBuf]) -> Result<Extracted> {
     let mut declarations = Declarations::default();
     let mut aliases: HashSet<String> = HashSet::new();
     for rel in sources {
-        let Some(lang) = lang_for(rel) else { continue };
-        let bytes = match std::fs::read(root.join(rel)) {
-            Ok(b) => b,
-            Err(e) => {
-                facts.problems.push((rel.clone(), e.to_string()));
-                continue;
-            }
-        };
-        aliases.extend(static_aliases(&String::from_utf8_lossy(&bytes)));
-        let Some(tree) = parse(lang, &bytes) else {
-            facts.problems.push((rel.clone(), "parse failed".into()));
+        if lang_for(rel).is_none() {
             continue;
-        };
-        facts.files_parsed += 1;
-        extract_file(rel, lang, &bytes, tree.root_node(), &mut facts, &mut declarations);
-        recover_missing(rel, &bytes, &mut facts, &mut declarations);
+        }
+        match std::fs::read(root.join(rel)) {
+            Ok(bytes) => extract_bytes(rel, &bytes, &mut facts, &mut declarations, &mut aliases),
+            Err(e) => facts.problems.push((rel.clone(), e.to_string())),
+        }
     }
     apply_static_aliases(&mut facts.functions, &aliases);
     Ok(Extracted { facts, declarations })
 }
 
+/// The raw facts of sources held in memory, by the names given: for
+/// text that is not a file of the tree (a reproducer's driver).
+pub fn extract_texts(sources: &[(PathBuf, Vec<u8>)]) -> Facts {
+    let mut facts = Facts::default();
+    let mut declarations = Declarations::default();
+    let mut aliases: HashSet<String> = HashSet::new();
+    for (rel, bytes) in sources {
+        extract_bytes(rel, bytes, &mut facts, &mut declarations, &mut aliases);
+    }
+    apply_static_aliases(&mut facts.functions, &aliases);
+    facts.declarations = declarations;
+    facts
+}
+
+fn extract_bytes(rel: &Path, bytes: &[u8], facts: &mut Facts, declarations: &mut Declarations, aliases: &mut HashSet<String>) {
+    let Some(lang) = lang_for(rel) else { return };
+    // A source in another encoding (an accented name in a comment of a
+    // file saved as Latin-1) is read with each stray byte replaced.
+    // Line numbers stay as they are, and every node's text is then
+    // text: a node holding such a byte would otherwise read as empty,
+    // and with it the signature and the hash of the function around it.
+    let decoded;
+    let bytes = match std::str::from_utf8(bytes) {
+        Ok(_) => bytes,
+        Err(_) => {
+            decoded = String::from_utf8_lossy(bytes).into_owned().into_bytes();
+            &decoded
+        }
+    };
+    aliases.extend(static_aliases(&String::from_utf8_lossy(bytes)));
+    let Some(tree) = parse(lang, bytes) else {
+        facts.problems.push((rel.to_path_buf(), "parse failed".into()));
+        return;
+    };
+    facts.files_parsed += 1;
+    extract_file(rel, lang, bytes, tree.root_node(), facts, declarations);
+    recover_missing(rel, lang, bytes, facts, declarations);
+}
+
+/// `src` with the conditional-compilation directives inside the given
+/// line ranges blanked (line numbers kept). With `first_branch`, the code
+/// of every `#else` and `#elif` branch goes too, so that alternatives
+/// which each open a block leave one of them.
+fn without_conditionals(src: &str, ranges: &[(u32, u32)], first_branch: bool) -> String {
+    let mut out = String::with_capacity(src.len());
+    // One entry per open conditional: whether a later branch has begun.
+    let mut open: Vec<bool> = Vec::new();
+    let mut continued = false;
+    for (i, line) in src.split_inclusive('\n').enumerate() {
+        let n = i as u32 + 1;
+        let inside = ranges.iter().any(|&(s, e)| n >= s && n <= e);
+        let t = line.trim_start();
+        let directive = t.strip_prefix('#').map(|r| r.trim_start()).and_then(|r| ["ifdef", "ifndef", "if", "elif", "else", "endif"].into_iter().find(|d| r.starts_with(d) && !r[d.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')));
+        let mut blank = false;
+        if inside && continued {
+            blank = true;
+        } else if inside {
+            if let Some(d) = directive {
+                match d {
+                    "if" | "ifdef" | "ifndef" => open.push(false),
+                    "elif" | "else" => {
+                        if let Some(later) = open.last_mut() {
+                            *later = true;
+                        }
+                    }
+                    _ => {
+                        open.pop();
+                    }
+                }
+                blank = true;
+            } else if first_branch && open.iter().any(|later| *later) {
+                blank = true;
+            }
+        } else {
+            open.clear();
+        }
+        continued = blank && inside && line.trim_end().ends_with('\\') && (continued || directive.is_some());
+        if blank {
+            out.extend(line.chars().map(|c| if c == '\n' || c == '\r' { c } else { ' ' }));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// The functions the grammar gave up on, each read again on its own.
+/// What loses a function is usually not in it: an earlier construct
+/// derails the parse of the file and error recovery swallows what
+/// follows. Alone, most such functions parse. Those that still do not
+/// are tried with the conditional compilation inside them taken out (a
+/// directive in the middle of an expression, branches that each open a
+/// block): both branches kept where that parses, otherwise the first.
+/// These are the functions that most need their facts: the portable,
+/// configurable core of a project.
+///
+/// One result per definition, in order. Each is read from the first
+/// line of its declaration, which may be above the line the scanner
+/// found its name on (`static int` on a line of its own), and only its
+/// own lines are parsed: the line numbers are put right afterwards.
+fn reparse(rel: &Path, lang: Lang, src: &str, defs: &[crate::fallback::ScannedDef], chains_out: &mut HashMap<Uuid, Vec<Chain>>, refs_out: &mut HashMap<Uuid, Vec<String>>) -> Vec<Option<FunctionRecord>> {
+    let lines_of: Vec<&str> = src.split_inclusive('\n').collect();
+    // A line above the name that is part of the declaration: not blank,
+    // not a directive, not the end of something else, not a comment's end.
+    let leads_in = |line: &str| {
+        let t = line.trim();
+        !(t.is_empty() || t.starts_with('#') || t.ends_with(';') || t.ends_with('}') || t.ends_with('{') || t.ends_with("*/") || t.starts_with("//"))
+    };
+    defs.iter()
+        .map(|d| {
+            let name_line = (d.line_start as usize).saturating_sub(1);
+            let to = (d.line_end as usize).min(lines_of.len());
+            if name_line >= to {
+                return None;
+            }
+            let mut from = name_line;
+            while from > 0 && name_line - from < MAX_LEAD_IN && leads_in(lines_of[from - 1]) {
+                from -= 1;
+            }
+            let alone: String = lines_of[from..to].concat();
+            let span = [(1, (to - from) as u32)];
+            for reading in 0..3 {
+                let text = match reading {
+                    0 => alone.clone(),
+                    1 => without_conditionals(&alone, &span, false),
+                    _ => without_conditionals(&alone, &span, true),
+                };
+                if reading > 0 && text == alone {
+                    // No conditional in it: there is nothing else to try.
+                    break;
+                }
+                let Some(tree) = parse(lang, text.as_bytes()) else { continue };
+                let (mut refs, mut chains) = (HashMap::new(), HashMap::new());
+                let mut got: Option<FunctionRecord> = None;
+                walk(tree.root_node(), &mut |n| {
+                    if n.kind() != "function_definition" || got.is_some() {
+                        return got.is_none();
+                    }
+                    let (_, le) = lines(n);
+                    if let Some(f) = function_record(rel, lang, text.as_bytes(), n, &mut refs, &mut chains) {
+                        // The whole function, not a piece error recovery cut off.
+                        if f.name == d.name && le as usize + from + 2 >= d.line_end as usize {
+                            got = Some(f);
+                        }
+                    }
+                    false
+                });
+                let Some(mut f) = got else { continue };
+                // Under the id the scanner's span gives the function, on the lines it has in the file.
+                let id = crate::function_id(rel, &d.name, d.line_start);
+                let shift = from as u32;
+                if let Some(mut c) = chains.remove(&f.id) {
+                    c.iter_mut().for_each(|c| c.line += shift);
+                    chains_out.insert(id, c);
+                }
+                if let Some(r) = refs.remove(&f.id) {
+                    refs_out.insert(id, r);
+                }
+                f.id = id;
+                f.line_start += shift;
+                f.line_end += shift;
+                f.touches.iter_mut().for_each(|t| t.line += shift);
+                return Some(f);
+            }
+            None
+        })
+        .collect()
+}
+
+/// Lines above its name a declaration may begin on.
+const MAX_LEAD_IN: usize = 4;
+
 /// Add definitions and prototypes the grammar missed (K&R style, macro
 /// decoration, error recovery swallowing the rest of a file).
-fn recover_missing(rel: &Path, bytes: &[u8], facts: &mut Facts, decls: &mut Declarations) {
+fn recover_missing(rel: &Path, lang: Lang, bytes: &[u8], facts: &mut Facts, decls: &mut Declarations) {
     let src = String::from_utf8_lossy(bytes);
-    let is_header = matches!(rel.extension().and_then(|e| e.to_str()), Some("h" | "hh" | "hpp" | "hxx" | "h++" | "inl"));
+    let is_header = ngnomes_core::scope::is_header(rel);
     if is_header {
         let names = crate::fallback::scan_prototypes(&src);
         if !names.is_empty() {
             decls.by_file.entry(rel.to_path_buf()).or_default().extend(names);
         }
     }
-    let covered: Vec<(u32, u32)> = facts.functions.iter().filter(|f| f.file == rel).map(|f| (f.line_start, f.line_end)).collect();
-    let known: HashSet<String> = facts.functions.iter().filter(|f| f.file == rel).map(|f| f.name.clone()).collect();
-    for d in crate::fallback::scan_definitions(&src) {
-        let overlaps = covered.iter().any(|&(s, e)| d.line_start <= e && d.line_end >= s);
-        if overlaps || known.contains(&d.name) {
-            continue;
+    let mut covered: Vec<(u32, u32)> = facts.functions.iter().filter(|f| f.file == rel).map(|f| (f.line_start, f.line_end)).collect();
+    // A definition is one the grammar missed when no function it found
+    // lies on the same lines. A name the file already has does not rule
+    // it out: a file that defines a function once per branch of a
+    // conditional (the implementation, and a stub for the build without
+    // it) has the name twice, and the grammar often reads only the stub.
+    // Such alternatives have a conditional directive between them; a
+    // macro used again and again down a file (a test per use, a table
+    // per use) does not, and is one name as before.
+    let directives: Vec<u32> = src.lines().enumerate().filter(|(_, l)| l.trim_start().strip_prefix('#').map(|r| r.trim_start()).is_some_and(|r| r.starts_with("if") || r.starts_with("el") || r.starts_with("endif"))).map(|(i, _)| i as u32 + 1).collect();
+    let named: Vec<(String, u32, u32)> = facts.functions.iter().filter(|f| f.file == rel).map(|f| (f.name.clone(), f.line_start, f.line_end)).collect();
+    let alternative = |d: &crate::fallback::ScannedDef| named.iter().filter(|(name, _, _)| name == &d.name).all(|&(_, s, e)| {
+        let (from, to) = if e < d.line_start { (e, d.line_start) } else { (d.line_end, s) };
+        directives.iter().any(|n| from < *n && *n < to)
+    });
+    let unseen = |d: &crate::fallback::ScannedDef, covered: &[(u32, u32)]| !covered.iter().any(|&(s, e)| d.line_start <= e && d.line_end >= s) && alternative(d);
+    let mut missed: Vec<crate::fallback::ScannedDef> = crate::fallback::scan_definitions(&src).into_iter().filter(|d| unseen(d, &covered)).collect();
+    // The scanner matches braces over every branch of a conditional. A
+    // function whose alternatives each open a block (`#if A` / `if(x) {`
+    // / `#else` / `if(y) {` / `#endif`) has one brace too many and no
+    // end it can find: such a function is in no list yet. The text with
+    // the first branch of every conditional alone has it.
+    covered.extend(missed.iter().map(|d| (d.line_start, d.line_end)));
+    let first_branch = without_conditionals(&src, &[(1, u32::MAX)], true);
+    if first_branch != src {
+        let lines_of: Vec<&str> = src.split_inclusive('\n').collect();
+        for mut d in crate::fallback::scan_definitions(&first_branch) {
+            if !unseen(&d, &covered) || missed.iter().any(|m| m.name == d.name) {
+                continue;
+            }
+            // Its body as the file has it: what is hashed and scanned for
+            // calls is the function, with every branch.
+            let (from, to) = ((d.line_start as usize).saturating_sub(1), (d.line_end as usize).min(lines_of.len()));
+            if from >= to {
+                continue;
+            }
+            // From its opening brace: the name in its own signature is no call of it.
+            let whole = lines_of[from..to].concat();
+            d.body = whole.find('{').map(|at| whole[at..].to_string()).unwrap_or(whole);
+            covered.push((d.line_start, d.line_end));
+            missed.push(d);
         }
+    }
+    if missed.is_empty() {
+        return;
+    }
+    let read = reparse(rel, lang, &src, &missed, &mut facts.chains, &mut facts.refs);
+    for (d, again) in missed.into_iter().zip(read) {
         facts.recovered_functions += 1;
+        // The scanner's span, name and body hash stand; what the second
+        // reading adds is what the scanner cannot see: typed parameters
+        // and touches, and calls the token scan missed.
+        let mut calls = crate::fallback::callees(&d.body);
+        let (params, return_type, touches, is_static) = match again {
+            Some(f) => {
+                for c in f.calls {
+                    if !calls.contains(&c) {
+                        calls.push(c);
+                    }
+                }
+                (f.params, f.return_type, f.touches, f.is_static)
+            }
+            None => (d.params.iter().map(|p| Param { name: p.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("").to_string(), type_text: p.clone() }).collect(), String::new(), vec![], false),
+        };
         facts.functions.push(FunctionRecord {
             id: crate::function_id(rel, &d.name, d.line_start),
             file: rel.to_path_buf(),
             name: d.name.clone(),
             signature: d.signature,
-            params: d.params.iter().map(|p| Param { name: p.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("").to_string(), type_text: p.clone() }).collect(),
-            return_type: String::new(),
+            params,
+            return_type,
             line_start: d.line_start,
             line_end: d.line_end,
             body_hash: hash(d.body.as_bytes()),
-            is_static: d.is_static,
-            calls: crate::fallback::callees(&d.body),
+            is_static: d.is_static || is_static,
+            calls,
             entry: None,
             reachable: false,
             call_depth: None,
             compiled: None,
             excluded: false,
-            touches: vec![],
+            touches,
         });
     }
 }
@@ -124,11 +498,11 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 fn extract_file(rel: &Path, lang: Lang, src: &[u8], root: Node, facts: &mut Facts, decls: &mut Declarations) {
-    let is_header = matches!(rel.extension().and_then(|e| e.to_str()), Some("h" | "hh" | "hpp" | "hxx" | "h++" | "inl"));
+    let is_header = ngnomes_core::scope::is_header(rel);
     walk(root, &mut |n| {
         match n.kind() {
             "function_definition" => {
-                if let Some(f) = function_record(rel, lang, src, n, &mut facts.refs) {
+                if let Some(f) = function_record(rel, lang, src, n, &mut facts.refs, &mut facts.chains) {
                     facts.functions.push(f);
                 }
                 false
@@ -178,9 +552,8 @@ fn extract_file(rel: &Path, lang: Lang, src: &[u8], root: Node, facts: &mut Fact
                                     facts.typedef_aliases.insert(alias, text(name, src).to_string());
                                 }
                                 None => {
-                                    // Anonymous: the alias *is* the type's name.
-                                    if let Some(mut t) = type_record(rel, src, ty) {
-                                        t.name = alias.clone();
+                                    // No tag: the alias *is* the type's name.
+                                    if let Some(t) = type_record_as(rel, src, ty, Some(alias.clone())) {
                                         facts.types.push(t);
                                     }
                                 }
@@ -202,8 +575,17 @@ fn extract_file(rel: &Path, lang: Lang, src: &[u8], root: Node, facts: &mut Fact
 }
 
 fn type_record(rel: &Path, src: &[u8], n: Node) -> Option<TypeRecord> {
+    type_record_as(rel, src, n, None)
+}
+
+/// The record of a struct, union, enum or class with a body, under its
+/// own tag or, for one that has none (`typedef struct { … } name_t;`),
+/// under the name its typedef gives it. Much C is written the second
+/// way, and a type without a record has no object, no comparison and no
+/// member chain through it.
+fn type_record_as(rel: &Path, src: &[u8], n: Node, known_as: Option<String>) -> Option<TypeRecord> {
     let body = n.child_by_field_name("body")?;
-    let name = n.child_by_field_name("name").map(|x| text(x, src).to_string())?;
+    let name = n.child_by_field_name("name").map(|x| text(x, src).to_string()).or(known_as)?;
     let kind = match n.kind() {
         "struct_specifier" => TypeKind::Struct,
         "union_specifier" => TypeKind::Union,
@@ -211,19 +593,48 @@ fn type_record(rel: &Path, src: &[u8], n: Node) -> Option<TypeRecord> {
         _ => TypeKind::Class,
     };
     let mut fields = Vec::new();
+    collect_fields(body, src, &mut fields);
+    let (ls, le) = lines(n);
+    Some(TypeRecord { id: Uuid::new_v4(), file: rel.to_path_buf(), name, kind, fields, line_start: ls, line_end: le, aliases: vec![] })
+}
+
+/// The members declared in a struct, union or enum body. A member inside
+/// a conditional-compilation block is a member in some build, so every
+/// branch is read: which build this is, the facts do not say here.
+fn collect_fields(body: Node, src: &[u8], fields: &mut Vec<Param>) {
     let mut cur = body.walk();
     for c in body.named_children(&mut cur) {
         match c.kind() {
             "field_declaration" => {
                 let ty = c.child_by_field_name("type").map(|t| text(t, src).to_string()).unwrap_or_default();
+                // Whether the declaration names a member at all, new or
+                // seen before in another branch of a conditional.
+                let mut declared = false;
                 let mut dc = c.walk();
                 for d in c.named_children(&mut dc) {
                     if d.kind().ends_with("declarator") || d.kind() == "field_identifier" {
                         if let Some(nm) = declarator_name(d, src) {
+                            declared = true;
                             let decl_text = text(d, src);
                             let suffix = decl_text.strip_prefix(&nm).unwrap_or("");
                             let stars = decl_text.chars().take_while(|c| *c == '*').count();
-                            fields.push(Param { name: nm.clone(), type_text: format!("{}{}{}", ty, "*".repeat(stars), suffix).trim().to_string() });
+                            if !fields.iter().any(|f| f.name == nm) {
+                                fields.push(Param { name: nm.clone(), type_text: format!("{}{}{}", ty, "*".repeat(stars), suffix).trim().to_string() });
+                            }
+                        }
+                    }
+                }
+                // A member declared through a macro that takes its name
+                // (`BIT(x);` for `unsigned x:1`): no declarator, and
+                // the macro's one argument is the member.
+                if !declared {
+                    if let Some(m) = c.child_by_field_name("type").filter(|t| t.kind() == "macro_type_specifier") {
+                        let mut mc = m.walk();
+                        let arg = m.named_children(&mut mc).find(|x| x.kind() == "type_descriptor").map(|x| text(x, src).trim().to_string());
+                        if let Some(nm) = arg.filter(|a| !a.is_empty() && a.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') && !a.chars().next().map(|ch| ch.is_ascii_digit()).unwrap_or(true)) {
+                            if !fields.iter().any(|f| f.name == nm) {
+                                fields.push(Param { name: nm, type_text: ty.trim().to_string() });
+                            }
                         }
                     }
                 }
@@ -233,20 +644,20 @@ fn type_record(rel: &Path, src: &[u8], n: Node) -> Option<TypeRecord> {
                     fields.push(Param { name: text(nm, src).to_string(), type_text: "enumerator".into() });
                 }
             }
+            k if k.starts_with("preproc_") => collect_fields(c, src, fields),
             _ => {}
         }
     }
-    let (ls, le) = lines(n);
-    Some(TypeRecord { id: Uuid::new_v4(), file: rel.to_path_buf(), name, kind, fields, line_start: ls, line_end: le })
 }
 
-fn function_record(rel: &Path, _lang: Lang, src: &[u8], n: Node, refs_out: &mut HashMap<Uuid, Vec<String>>) -> Option<FunctionRecord> {
+fn function_record(rel: &Path, _lang: Lang, src: &[u8], n: Node, refs_out: &mut HashMap<Uuid, Vec<String>>, chains_out: &mut HashMap<Uuid, Vec<Chain>>) -> Option<FunctionRecord> {
     let body = n.child_by_field_name("body")?;
     let declarator = n.child_by_field_name("declarator")?;
     let fd = function_declarator(declarator)?;
     let name = declared_name(fd, src)?;
     let return_type = n.child_by_field_name("type").map(|t| text(t, src).to_string()).unwrap_or_default();
-    let signature = text(n, src)[..body.start_byte().saturating_sub(n.start_byte())].split_whitespace().collect::<Vec<_>>().join(" ");
+    let whole = text(n, src);
+    let signature = whole.get(..body.start_byte().saturating_sub(n.start_byte())).unwrap_or(whole).split_whitespace().collect::<Vec<_>>().join(" ");
     let is_static = {
         let mut c = n.walk();
         let kids: Vec<Node> = n.children(&mut c).collect();
@@ -274,13 +685,15 @@ fn function_record(rel: &Path, _lang: Lang, src: &[u8], n: Node, refs_out: &mut 
     walk(body, &mut |d| {
         if d.kind() == "declaration" {
             let ty = d.child_by_field_name("type").map(|t| base_type(text(t, src))).unwrap_or_default();
+            // Every declarator of the declaration, by its field: a plain
+            // `struct foo x;` declares through a bare identifier, which
+            // no node kind ending in `declarator` names.
             let mut c = d.walk();
-            for ch in d.named_children(&mut c) {
-                if ch.kind().ends_with("declarator") {
-                    let target = if ch.kind() == "init_declarator" { ch.child_by_field_name("declarator") } else { Some(ch) };
-                    if let Some(nm) = target.and_then(|t| declarator_name(t, src)) {
-                        env.entry(nm).or_insert_with(|| ty.clone());
-                    }
+            for ch in d.children_by_field_name("declarator", &mut c) {
+                let target = if ch.kind() == "init_declarator" { ch.child_by_field_name("declarator") } else { Some(ch) };
+                let name = target.and_then(|t| if t.kind() == "identifier" { Some(text(t, src).to_string()) } else { declarator_name(t, src) });
+                if let Some(nm) = name {
+                    env.entry(nm).or_insert_with(|| ty.clone());
                 }
             }
         }
@@ -291,15 +704,16 @@ fn function_record(rel: &Path, _lang: Lang, src: &[u8], n: Node, refs_out: &mut 
     let mut calls: Vec<String> = Vec::new();
     let mut seen_calls: HashSet<String> = HashSet::new();
     let mut touches: Vec<ObjectTouch> = Vec::new();
-    let mut touch_seen: HashSet<(String, Option<String>, TouchKind)> = HashSet::new();
+    let mut touch_seen: HashSet<(String, Option<String>, TouchKind, Option<String>)> = HashSet::new();
     let mut push_touch = |touches: &mut Vec<ObjectTouch>, t: ObjectTouch| {
         if t.type_name.is_empty() {
             return;
         }
-        if touch_seen.insert((t.type_name.clone(), t.field.clone(), t.kind)) {
+        if touch_seen.insert((t.type_name.clone(), t.field.clone(), t.kind, t.callee.clone())) {
             touches.push(t);
         }
     };
+    let mut chains: Vec<Chain> = Vec::new();
     let type_of = |ident: &str| -> Option<String> { env.get(ident).cloned().filter(|t| !t.is_empty()) };
 
     let mut refs: Vec<String> = Vec::new();
@@ -328,26 +742,31 @@ fn function_record(rel: &Path, _lang: Lang, src: &[u8], n: Node, refs_out: &mut 
                     calls.push(callee.clone());
                 }
                 let (line, _) = lines(x);
-                // Arguments: struct-typed identifiers passed whole; free/lock by name.
+                // Arguments: struct-typed identifiers passed whole, and
+                // members handed on (`f(p->buf)`, `f(a->b.c)`); free/lock by name.
                 if let Some(args) = x.child_by_field_name("arguments") {
                     let mut c = args.walk();
                     for a in args.named_children(&mut c) {
+                        let a = if a.kind() == "cast_expression" { a.child_by_field_name("value").unwrap_or(a) } else { a };
+                        let handed = if is_free_name(&callee) { TouchKind::Free } else { TouchKind::PassedToCall };
                         if a.kind() == "identifier" {
                             if let Some(t) = type_of(text(a, src)) {
-                                let kind = if is_free_name(&callee) {
-                                    TouchKind::Free
-                                } else if let Some(k) = lock_kind(&callee) {
-                                    k
+                                let kind = if handed == TouchKind::Free { handed } else { lock_kind(&callee).unwrap_or(handed) };
+                                push_touch(&mut touches, ObjectTouch { type_name: t, field: None, kind, line, callee: Some(callee.clone()) });
+                            }
+                        } else if let Some((root, mut fields)) = chain_of(a, src) {
+                            if let Some(t) = type_of(root) {
+                                if fields.len() == 1 {
+                                    push_touch(&mut touches, ObjectTouch { type_name: t, field: fields.pop(), kind: handed, line, callee: Some(callee.clone()) });
                                 } else {
-                                    TouchKind::PassedToCall
-                                };
-                                push_touch(&mut touches, ObjectTouch { type_name: t, field: None, kind, line });
+                                    chains.push(Chain { base: t, fields, kind: handed, line, callee: Some(callee.clone()) });
+                                }
                             }
                         }
                     }
                 }
                 if let Some(k) = lock_kind(&callee) {
-                    push_touch(&mut touches, ObjectTouch { type_name: "<lock>".into(), field: Some(callee.clone()), kind: k, line });
+                    push_touch(&mut touches, ObjectTouch { type_name: "<lock>".into(), field: Some(callee.clone()), kind: k, line, callee: None });
                 }
                 true
             }
@@ -355,11 +774,19 @@ fn function_record(rel: &Path, _lang: Lang, src: &[u8], n: Node, refs_out: &mut 
                 let arg = x.child_by_field_name("argument");
                 let field = x.child_by_field_name("field").map(|f| text(f, src).to_string());
                 if let (Some(arg), Some(field)) = (arg, field) {
+                    let kind = if is_write_position(x) { TouchKind::Write } else { TouchKind::Read };
+                    let (line, _) = lines(x);
                     if arg.kind() == "identifier" {
                         if let Some(t) = type_of(text(arg, src)) {
-                            let kind = if is_write_position(x) { TouchKind::Write } else { TouchKind::Read };
-                            let (line, _) = lines(x);
-                            push_touch(&mut touches, ObjectTouch { type_name: t, field: Some(field), kind, line });
+                            push_touch(&mut touches, ObjectTouch { type_name: t, field: Some(field), kind, line, callee: None });
+                        }
+                    } else if let Some((root, fields)) = chain_of(x, src) {
+                        // `a->b.c`: which struct `c` is a member of is
+                        // settled when the tree's types are all known.
+                        if let Some(t) = type_of(root) {
+                            if fields.len() > 1 && !chains.iter().any(|c| c.base == t && c.fields == fields && c.kind == kind && c.callee.is_none()) {
+                                chains.push(Chain { base: t, fields, kind, line, callee: None });
+                            }
                         }
                     }
                 }
@@ -387,7 +814,7 @@ fn function_record(rel: &Path, _lang: Lang, src: &[u8], n: Node, refs_out: &mut 
                             if let Some(nm) = declarator_name(lhs, src) {
                                 if let Some(t) = type_of(&nm) {
                                     let (line, _) = lines(x);
-                                    push_touch(&mut touches, ObjectTouch { type_name: t, field: None, kind: TouchKind::Alloc, line });
+                                    push_touch(&mut touches, ObjectTouch { type_name: t, field: None, kind: TouchKind::Alloc, line, callee: None });
                                 }
                             }
                         }
@@ -403,6 +830,9 @@ fn function_record(rel: &Path, _lang: Lang, src: &[u8], n: Node, refs_out: &mut 
     let id = crate::function_id(rel, &name, ls);
     if !refs.is_empty() {
         refs_out.insert(id, refs);
+    }
+    if !chains.is_empty() {
+        chains_out.insert(id, chains);
     }
     Some(FunctionRecord {
         id,
@@ -520,5 +950,198 @@ mod tests {
         apply_static_aliases(&mut fns, &static_aliases(text).into_iter().collect());
         let stat: Vec<&str> = fns.iter().filter(|f| f.is_static).map(|f| f.name.as_str()).collect();
         assert_eq!(stat, vec!["check", "helper"], "only what the tree defines as static; a conventional-looking word it defines otherwise is not guessed at");
+    }
+}
+
+#[cfg(test)]
+mod member_tests {
+    use super::*;
+
+    /// A member declared through a macro (`BIT(x);` for `unsigned x:1`)
+    /// is a member: a comparison that leaves it out leaves a field out.
+    #[test]
+    fn a_member_declared_through_a_macro_is_a_field() {
+        let src = b"#define BIT(x) unsigned x:1\nstruct cfg {\n  char *name;\n  BIT(verify);\n  BIT(cache);\n  int n;\n  struct cfg *next, **prev;\n};\n";
+        let tree = parse(Lang::C, src).unwrap();
+        let mut found = None;
+        walk(tree.root_node(), &mut |n| {
+            if n.kind() == "struct_specifier" {
+                // The members' own `struct cfg` are references, without a body.
+                found = type_record(Path::new("a.h"), src, n).or(found.take());
+            }
+            true
+        });
+        let t = found.unwrap();
+        assert_eq!(t.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["name", "verify", "cache", "n", "next", "prev"]);
+        assert_eq!(t.fields[1].type_text, "BIT(verify)");
+        // A member under one name in two branches, the second through a macro that takes a type: one member, and the macro's argument is not another.
+        let facts = extract_texts(&[(PathBuf::from("a.h"), b"struct item {\n#ifdef A\n  struct item *link;\n#else\n  ENTRY(conn) link;\n#endif\n  int n;\n};\n".to_vec())]);
+        let item = facts.types.iter().find(|t| t.name == "item").unwrap();
+        assert_eq!(item.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["link", "n"]);
+        // A chain through a member whose type is written in place stops there: it is not filed under a type named inside the braces.
+        let text = "struct node { int len; };\nstruct list { struct { struct node *head; int len; } q; };\nvoid list_clear(struct list *l) { l->q.len = 0; }\n";
+        let mut facts = extract_texts(&[(PathBuf::from("a.c"), text.as_bytes().to_vec())]);
+        resolve_chains(&mut facts);
+        let f = facts.functions.iter().find(|f| f.name == "list_clear").unwrap();
+        assert!(f.touches.iter().all(|t| t.type_name != "node"), "{:?}", f.touches);
+    }
+    #[test]
+    fn members_reached_through_other_members_are_touched_in_their_own_struct() {
+        let text = "struct ctx { int n; };\nstruct state {\n#ifdef USE_X\n  struct ctx *libctx;\n#else\n  int nothing;\n#endif\n  char *url; int count; };\nstruct conn { struct ctx *held; };\nstruct easy { struct state state; struct conn *conn; struct conn *pool[4]; };\ntypedef struct easy easy_t;\nvoid lib_free(struct ctx *c);\nvoid use(struct ctx *c);\nvoid easy_close(easy_t *data) { lib_free(data->state.libctx); free((void *)data->state.url); data->state.count = 0; }\nvoid conn_setup(struct easy *data, int i) { use(data->state.libctx); data->conn->held = data->state.libctx; data->pool[i]->held = 0; use(data->unknown.thing); }\n";
+        let mut facts = extract_texts(&[(PathBuf::from("a.c"), text.as_bytes().to_vec())]);
+        resolve_chains(&mut facts);
+        let touches = |name: &str| -> Vec<(String, String, TouchKind, Option<String>)> {
+            let f = facts.functions.iter().find(|f| f.name == name).unwrap();
+            let mut v: Vec<_> = f.touches.iter().filter_map(|t| t.field.clone().map(|field| (t.type_name.clone(), field, t.kind, t.callee.clone()))).collect();
+            v.sort_by(|a, b| (&a.0, &a.1, a.2 as u8, &a.3).cmp(&(&b.0, &b.1, b.2 as u8, &b.3)));
+            v
+        };
+        let t = |ty: &str, field: &str, kind: TouchKind, callee: Option<&str>| (ty.to_string(), field.to_string(), kind, callee.map(str::to_string));
+        use TouchKind::{Free, PassedToCall, Read, Write};
+        // Through a typedef of the outer struct, into the embedded one: the
+        // member is released, by the function it is handed to.
+        assert_eq!(touches("easy_close"), vec![t("easy_t", "state", Read, None), t("state", "count", Write, None), t("state", "libctx", Read, None), t("state", "libctx", Free, Some("lib_free")), t("state", "url", Read, None), t("state", "url", Free, Some("free"))]);
+        // Handed on, stored in another object through a pointer member and
+        // through an array of them; a member of nothing the tree defines is dropped.
+        assert_eq!(touches("conn_setup"), vec![t("conn", "held", Write, None), t("easy", "conn", Read, None), t("easy", "pool", Read, None), t("easy", "state", Read, None), t("easy", "unknown", Read, None), t("state", "libctx", Read, None), t("state", "libctx", PassedToCall, Some("use"))]);
+        assert!(facts.chains.is_empty());
+        // A member declared under a conditional is a member, whichever branch it is in.
+        let state = facts.types.iter().find(|t| t.name == "state").unwrap();
+        assert_eq!(state.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["libctx", "nothing", "url", "count"]);
+    }
+    #[test]
+    fn a_conditional_inside_an_expression_does_not_hide_what_is_handed_on() {
+        let text = "struct ctx { int n; };\nstruct state { struct ctx *libctx; char *propq; };\nstruct easy { struct state state; };\nstruct octx { void *ssl_ctx; };\nint init(struct octx *octx, struct easy *data, int m)\n{\n  octx->ssl_ctx =\n#ifdef HAS_PROVIDERS\n    data->state.libctx ?\n    SSL_CTX_new_ex(data->state.libctx, data->state.propq, m):\n#endif\n    SSL_CTX_new(m);\n  return 0;\n}\n";
+        let mut facts = extract_texts(&[(PathBuf::from("a.c"), text.as_bytes().to_vec())]);
+        resolve_chains(&mut facts);
+        let f = facts.functions.iter().find(|f| f.name == "init").unwrap();
+        assert!(f.calls.contains(&"SSL_CTX_new_ex".to_string()) && f.calls.contains(&"SSL_CTX_new".to_string()), "{:?}", f.calls);
+        let handed: Vec<(&str, &str)> = f.touches.iter().filter(|t| t.kind == TouchKind::PassedToCall).filter_map(|t| Some((t.field.as_deref()?, t.callee.as_deref()?))).collect();
+        assert_eq!(handed, vec![("libctx", "SSL_CTX_new_ex"), ("propq", "SSL_CTX_new_ex")], "{:?}", f.touches);
+    }
+    #[test]
+    fn a_function_the_grammar_gives_up_on_is_read_again_without_its_conditionals() {
+        // What the scanner hands over is a name and a span. The lines
+        // before the function are broken on purpose: alone, with its own
+        // branches that each open a block reduced to the first, it parses.
+        let text = "struct ctx { int n; };\nstruct state { struct ctx *libctx; };\nstruct easy { struct state state; int flags; };\nint broken(int m) { if(m) { {{ return 1;\nint init(struct easy *data, int m)\n{\n#ifdef A\n  if(m) {\n#else\n  if(!m) {\n#endif\n    use_new(data->state.libctx);\n    data->flags = 1;\n  }\n  return 0;\n}\n";
+        let def = crate::fallback::ScannedDef { name: "init".into(), line_start: 5, line_end: 16, is_static: false, signature: String::new(), params: vec![], body: String::new() };
+        let (mut chains, mut refs) = (HashMap::new(), HashMap::new());
+        let read = reparse(Path::new("a.c"), Lang::C, text, std::slice::from_ref(&def), &mut chains, &mut refs);
+        let f = read[0].as_ref().expect("the function is read on its own");
+        assert_eq!((f.line_start, f.line_end), (5, 16), "on the lines it has in the file");
+        assert_eq!(f.params.iter().map(|p| (p.name.as_str(), p.type_text.as_str())).collect::<Vec<_>>(), vec![("data", "struct easy *data"), ("m", "int m")]);
+        assert_eq!(f.calls, vec!["use_new"]);
+        assert!(f.touches.iter().any(|t| t.type_name == "easy" && t.field.as_deref() == Some("flags") && t.kind == TouchKind::Write), "{:?}", f.touches);
+        // The member one step down is a chain, filed under the id the scanner's span gives the function.
+        let id = crate::function_id(Path::new("a.c"), "init", 5);
+        assert_eq!(chains.get(&id).map(|c| c.iter().map(|c| (c.fields.join("."), c.kind, c.line, c.callee.clone())).collect::<Vec<_>>()), Some(vec![("state.libctx".to_string(), TouchKind::PassedToCall, 12, Some("use_new".to_string())), ("state.libctx".to_string(), TouchKind::Read, 12, None)]));
+        // A span that holds no function yields nothing.
+        let nothing = crate::fallback::ScannedDef { name: "absent".into(), line_start: 1, line_end: 3, ..def.clone() };
+        assert_eq!(reparse(Path::new("a.c"), Lang::C, text, &[nothing], &mut chains, &mut refs).iter().flatten().count(), 0);
+        // Directives are blanked in place: a continued one whole, an else branch only when asked.
+        let src = "a\n#if X && \\\n   Y\nb\n#else\nc\n#endif\nd\n";
+        assert_eq!(without_conditionals(src, &[(1, 8)], false).lines().map(str::trim).collect::<Vec<_>>(), vec!["a", "", "", "b", "", "c", "", "d"]);
+        assert_eq!(without_conditionals(src, &[(1, 8)], true).lines().map(str::trim).collect::<Vec<_>>(), vec!["a", "", "", "b", "", "", "", "d"]);
+        assert_eq!(without_conditionals(src, &[(8, 8)], true), src, "outside the function nothing is touched");
+    }
+
+    /// The scanner finds a function by the line its name is on; its
+    /// declaration may begin above it. And a function whose alternatives
+    /// each open a block is one the scanner cannot close: it is found in
+    /// the text that keeps the first branch only.
+    #[test]
+    fn a_recovered_function_is_read_from_where_its_declaration_begins() {
+        let text = "struct ctx { int n; int flags; };\nvoid note(void *);\n/* a comment */\nstatic int\nparse_try(struct ctx *c, int terminate) {\n  c->n = terminate;\n  note(parse_try);\n  return 0;\n}\n";
+        // As the scanner reports it: the name's line, and no `static` on it.
+        let def = crate::fallback::ScannedDef { name: "parse_try".into(), line_start: 5, line_end: 9, is_static: false, signature: String::new(), params: vec![], body: String::new() };
+        let (mut chains, mut refs) = (HashMap::new(), HashMap::new());
+        let read = reparse(Path::new("a.c"), Lang::C, text, std::slice::from_ref(&def), &mut chains, &mut refs);
+        let f = read[0].as_ref().expect("read with the line above its name");
+        assert_eq!((f.return_type.as_str(), f.is_static, f.line_start, f.id), ("int", true, 4, crate::function_id(Path::new("a.c"), "parse_try", 5)));
+        assert!(f.touches.iter().any(|t| t.type_name == "ctx" && t.field.as_deref() == Some("n") && t.kind == TouchKind::Write && t.line == 6), "{:?}", f.touches);
+        // What it refers to outside a call is kept, under the same id.
+        assert_eq!(refs.get(&f.id), Some(&vec!["parse_try".to_string()]));
+        // Two definitions of one name (the arms of a conditional) are two readings.
+        let twice = "int pick(int a)\n{\n  return a;\n}\nint pick(int a, int b)\n{\n  return b;\n}\n";
+        let defs = [crate::fallback::ScannedDef { name: "pick".into(), line_start: 1, line_end: 4, ..def.clone() }, crate::fallback::ScannedDef { name: "pick".into(), line_start: 5, line_end: 8, ..def.clone() }];
+        let read = reparse(Path::new("a.c"), Lang::C, twice, &defs, &mut chains, &mut refs);
+        assert_eq!(read.iter().map(|f| f.as_ref().map(|f| (f.line_start, f.params.len()))).collect::<Vec<_>>(), vec![Some((1, 1)), Some((5, 2))]);
+
+        // Through the whole extraction: braces that balance only branch by branch.
+        let text = "struct ctx { int n; int flags; };\nint init(struct ctx *c, int m)\n{\n#ifdef A\n  if(m) {\n#else\n  if(!m) {\n#endif\n    c->flags = 1;\n    setup(c);\n  }\n  return 0;\n}\nint after(struct ctx *c) { return c->n; }\n";
+        let facts = extract_texts(&[(PathBuf::from("a.c"), text.as_bytes().to_vec())]);
+        let names: Vec<(&str, u32, u32)> = facts.functions.iter().map(|f| (f.name.as_str(), f.line_start, f.line_end)).collect();
+        assert!(names.contains(&("init", 2, 13)) && names.contains(&("after", 14, 14)), "{names:?}");
+        let init = facts.functions.iter().find(|f| f.name == "init").unwrap();
+        assert!(init.calls.contains(&"setup".to_string()) && init.touches.iter().any(|t| t.type_name == "ctx" && t.field.as_deref() == Some("flags") && t.kind == TouchKind::Write), "{:?} {:?}", init.calls, init.touches);
+        assert_eq!(init.params.iter().map(|p| p.type_text.as_str()).collect::<Vec<_>>(), vec!["struct ctx *c", "int m"]);
+    }
+
+    /// A file may define a function once per branch of a conditional:
+    /// the implementation, and a stub for the build without it. Both are
+    /// functions of the tree, also when the grammar reads only the stub,
+    /// and a call to the name reaches each: otherwise the implementation
+    /// has no caller and what only it calls is not reachable.
+    #[test]
+    fn a_function_defined_once_per_branch_is_two_functions_and_a_call_reaches_both() {
+        // The implementation's braces balance only branch by branch, so
+        // the grammar gives up on it and reads the stub.
+        let text = "struct ctx { int n; };\nstatic int helper(struct ctx *c) { return c->n; }\n#ifndef NO_FEATURE\nint work(struct ctx *c, int m)\n{\n#ifdef A\n  if(m) {\n#else\n  if(!m) {\n#endif\n    helper(c);\n  }\n  return 0;\n}\n#else\nint work(struct ctx *c, int m)\n{\n  (void)c; (void)m;\n  return 1;\n}\n#endif\nint api(struct ctx *c) { return work(c, 1); }\n";
+        let mut facts = extract_texts(&[(PathBuf::from("a.c"), text.as_bytes().to_vec())]);
+        let works: Vec<(u32, u32, Vec<String>)> = facts.functions.iter().filter(|f| f.name == "work").map(|f| (f.line_start, f.line_end, f.calls.clone())).collect();
+        assert_eq!(works.len(), 2, "{:?}", facts.functions.iter().map(|f| (&f.name, f.line_start, f.line_end)).collect::<Vec<_>>());
+        assert!(works.contains(&(4, 14, vec!["helper".to_string()])) && works.contains(&(16, 20, vec![])), "its own name in its signature is no call: {works:?}");
+        crate::graph::resolve_calls(&mut facts);
+        let id = |name: &str, line: u32| facts.functions.iter().find(|f| f.name == name && f.line_start == line).map(|f| f.id).unwrap();
+        let (api, real, stub, helper) = (id("api", 22), id("work", 4), id("work", 16), id("helper", 2));
+        let edge = |from, to| facts.call_edges.iter().any(|e| e.from == from && e.to == Some(to));
+        assert!(edge(api, stub) && edge(api, real), "the call reaches whichever was built");
+        assert!(edge(real, helper));
+        assert_eq!(facts.call_edges.iter().filter(|e| e.from == api).count(), 2);
+    }
+
+    /// A file in another encoding is read, not skipped and not a panic.
+    #[test]
+    fn a_source_that_is_not_utf8_is_read_with_its_stray_bytes_replaced() {
+        let mut src = b"struct A { int x; };\nint f(struct A *a)\n{\n  puts(\"na".to_vec();
+        src.push(0xef);
+        src.extend_from_slice(b"ve\");\n  return a->x;\n}\nint g(struct A *a)\n{\n  puts(\"caf");
+        src.push(0xe9);
+        src.extend_from_slice(b"\");\n  a->x = 1;\n  return 0;\n}\n");
+        let facts = extract_texts(&[(PathBuf::from("a.c"), src)]);
+        let f = facts.functions.iter().find(|f| f.name == "f").expect("f is read");
+        let g = facts.functions.iter().find(|f| f.name == "g").expect("g is read");
+        assert_eq!((f.signature.as_str(), f.line_start, f.line_end, g.line_start), ("int f(struct A *a)", 2, 6, 7));
+        assert!(f.touches.iter().any(|t| t.type_name == "A" && t.field.as_deref() == Some("x") && t.kind == TouchKind::Read));
+        assert_ne!(f.body_hash, g.body_hash, "each function has its own hash");
+    }
+
+    /// Every touch of a struct carries the struct's own name, whichever
+    /// of its names the variable was declared with, and the struct lists
+    /// the others.
+    #[test]
+    fn a_struct_has_one_name_in_every_touch() {
+        let text = "typedef struct _node { int len; } node_t;\ntypedef node_t *nodePtr;\ntypedef struct { int n; } plain_t;\nstruct list { node_t head; };\nvoid list_set(struct list *l) { l->head.len = 1; }\nvoid node_init(node_t *n) { n->len = 0; }\nint node_get(nodePtr n) { return n->len; }\nint node_both(node_t *a, struct _node *b) { return a->len + b->len; }\nint plain_get(plain_t *p) { return p->n; }\nint other(struct elsewhere *e) { return e->x; }\n";
+        let mut facts = extract_texts(&[(PathBuf::from("a.c"), text.as_bytes().to_vec())]);
+        resolve_chains(&mut facts);
+        name_types(&mut facts);
+        let on_len = |name: &str| -> Vec<(String, TouchKind)> { facts.functions.iter().find(|f| f.name == name).unwrap().touches.iter().filter(|t| t.field.as_deref() == Some("len")).map(|t| (t.type_name.clone(), t.kind)).collect() };
+        use TouchKind::{Read, Write};
+        assert_eq!(on_len("list_set"), vec![("_node".to_string(), Write)]);
+        assert_eq!(on_len("node_init"), vec![("_node".to_string(), Write)]);
+        assert_eq!(on_len("node_get"), vec![("_node".to_string(), Read)]);
+        assert_eq!(on_len("node_both"), vec![("_node".to_string(), Read)], "two names for one struct are one access");
+        let node = facts.types.iter().find(|t| t.name == "_node").unwrap();
+        assert_eq!(node.aliases, vec!["nodePtr", "node_t"]);
+        // A struct with no tag is known by its typedef, and has a record under it; a type the tree does not define keeps the name it was written with.
+        let touched = |name: &str| facts.functions.iter().find(|f| f.name == name).unwrap().touches.iter().map(|t| t.type_name.clone()).collect::<Vec<_>>();
+        assert_eq!((touched("plain_get"), touched("other")), (vec!["plain_t".to_string()], vec!["elsewhere".to_string()]));
+        let plain = facts.types.iter().filter(|t| t.name == "plain_t").collect::<Vec<_>>();
+        assert_eq!(plain.len(), 1, "one record, under the typedef's name");
+        assert_eq!((plain[0].kind, plain[0].fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()), (TypeKind::Struct, vec!["n"]));
+        // The writers of a field meet its readers.
+        let flows = crate::flows::FieldFlows::build(&facts.functions);
+        assert_eq!((flows.writers("_node", "len"), flows.readers("_node", "len")), (vec!["list_set".to_string(), "node_init".to_string()], vec!["node_both".to_string(), "node_get".to_string()]));
     }
 }

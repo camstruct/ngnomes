@@ -2,7 +2,7 @@
 //! by the model. No CVSS: nothing in the pipeline establishes
 //! exploitability beyond the triage signal.
 
-use ngnomes_core::domain::{CrashSignature, EvidenceLevel, Patch, ReproOutcome, Reproducer, Severity, VulnerabilityCandidate};
+use ngnomes_core::domain::{CrashSignature, EvidenceLevel, Patch, ReportClass, ReproOutcome, Reproducer, Severity, Trigger, VulnerabilityCandidate};
 
 /// Base severity of an observed signal kind.
 pub fn base(sig: Option<&CrashSignature>, outcome: &ReproOutcome) -> Severity {
@@ -47,11 +47,71 @@ pub fn base(sig: Option<&CrashSignature>, outcome: &ReproOutcome) -> Severity {
     }
 }
 
-/// Adjust for reachability and confidence: attacker-reachable raises one
-/// step (capped at High: Critical needs human judgement), API-misuse-only
-/// lowers one step, a flaky reproduction lowers one step. A trigger that
-/// breaks a rule quoted from the project's documentation is informational
-/// whatever the signal: the library works as documented.
+/// Why a reproduced defect is a bug and not a vulnerability, from the
+/// records alone; empty when nothing says so. Each reason is something
+/// code can see: what the verifier recorded about the trigger and the
+/// project's policy, what the reproducer's source does, what signal was
+/// observed. A maintainer asks these questions before any other, and a
+/// report that calls a caller's mistake a vulnerability is not read
+/// further.
+pub fn bug_reasons(c: &VulnerabilityCandidate, r: Option<&Reproducer>) -> Vec<String> {
+    let mut why = Vec::new();
+    if c.out_of_policy() {
+        why.push("the project's own security policy does not treat a defect of this kind as a vulnerability".to_string());
+    }
+    let injected = r.and_then(|r| r.allocation_failure_injected.as_deref());
+    match c.decided_by() {
+        Trigger::Input => {}
+        Trigger::Caller if c.misuse_only() => why.push("it is reached only by using the interface in a way it was not meant to be used".into()),
+        Trigger::Caller => why.push("the calling application decides the trigger (its call order, arguments, options or callbacks), not input data".into()),
+        Trigger::Fault => why.push("the trigger needs an allocation or a system call to fail".into()),
+        Trigger::Unknown => why.push("whether input data alone can reach it was not established".into()),
+    }
+    if let Some(marker) = injected {
+        if c.decided_by() != Trigger::Fault {
+            why.push(format!("the reproducer injects an allocation failure (`{marker}`)"));
+        }
+    }
+    if let Some(a) = r.and_then(|r| r.approach.as_ref()).filter(|a| !a.through_interface()) {
+        let mut what = Vec::new();
+        if !a.internal_calls.is_empty() {
+            what.push(format!("calls {}, which {} not part of the project's interface", a.internal_calls.join(", "), if a.internal_calls.len() == 1 { "is" } else { "are" }));
+        }
+        if !a.internal_writes.is_empty() {
+            what.push(format!("sets {} by hand, in a structure the project keeps to itself", a.internal_writes.join(", ")));
+        }
+        why.push(format!("the reproducer {}, so it does not show that an application using the interface gets there", what.join(" and ")));
+    }
+    if r.and_then(|r| r.signature.as_ref()).map(|g| g.tool == "lsan" || g.kind.contains("leak")).unwrap_or(false) {
+        why.push("what was observed is a leak: a resource is lost, no memory is corrupted and no boundary is crossed".into());
+    }
+    why
+}
+
+pub fn classify(c: &VulnerabilityCandidate, r: Option<&Reproducer>) -> ReportClass {
+    if bug_reasons(c, r).is_empty() {
+        ReportClass::Vulnerability
+    } else {
+        ReportClass::Bug
+    }
+}
+
+pub fn class_label(class: ReportClass) -> &'static str {
+    match class {
+        ReportClass::Vulnerability => "vulnerability",
+        ReportClass::Bug => "bug",
+    }
+}
+
+/// Adjust the signal's severity for who decides the trigger and for how
+/// sure the reproduction is. Input that reaches the defect raises it
+/// one step (capped at High: Critical needs human judgement). A misuse
+/// of the interface lowers it one step, as does a flaky reproduction, a
+/// trigger that needs the environment to fail, and a reproducer that
+/// reaches past the interface. A bug is never rated above Medium: High
+/// is kept for what input alone reaches. A trigger that breaks a rule
+/// quoted from the project's documentation is informational whatever
+/// the signal: the library works as documented.
 pub fn compute(c: &VulnerabilityCandidate, r: Option<&Reproducer>) -> Severity {
     if c.documented_misuse() {
         return Severity::Info;
@@ -60,23 +120,29 @@ pub fn compute(c: &VulnerabilityCandidate, r: Option<&Reproducer>) -> Severity {
         Some(r) => base(r.signature.as_ref(), &r.outcome),
         None => Severity::Low,
     };
-    let v = c.verification.as_ref();
-    if v.map(|v| v.attacker_reachable).unwrap_or(false) {
+    let trigger = c.decided_by();
+    if trigger == Trigger::Input {
         s = up(s);
     }
-    if v.map(|v| v.api_misuse_only).unwrap_or(false) {
+    if c.misuse_only() {
         s = down(s);
     }
     if r.map(|r| r.flaky).unwrap_or(false) {
         s = down(s);
     }
-    // A defect that needs an injected allocation failure is on an
-    // out-of-memory path: real, but not a trigger an input controls.
-    if r.map(|r| r.allocation_failure_injected.is_some()).unwrap_or(false) {
+    // A defect that needs an allocation or a system call to fail is on
+    // a failure path: real, but not a trigger an input controls.
+    if trigger == Trigger::Fault || r.map(|r| r.allocation_failure_injected.is_some()).unwrap_or(false) {
+        s = down(s);
+    }
+    if r.and_then(|r| r.approach.as_ref()).map(|a| !a.through_interface()).unwrap_or(false) {
         s = down(s);
     }
     if s == Severity::Critical {
         s = Severity::High;
+    }
+    if classify(c, r) == ReportClass::Bug && s > Severity::Medium {
+        s = Severity::Medium;
     }
     s
 }
@@ -132,7 +198,7 @@ mod tests {
     use uuid::Uuid;
 
     fn cand(reachable: bool, misuse: bool) -> VulnerabilityCandidate {
-        VulnerabilityCandidate { id: Uuid::new_v4(), title: String::new(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: PathBuf::from("a.c"), line_start: 1, line_end: 1 }, function: None, function_name: "f".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(Verification { attacker_reachable: reachable, api_misuse_only: misuse, ..Default::default() }), priority: 1, triage: None, created_at: now() }
+        VulnerabilityCandidate { id: Uuid::new_v4(), title: String::new(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: PathBuf::from("a.c"), line_start: 1, line_end: 1 }, function: None, function_name: "f".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(Verification { verdict: Some(ngnomes_core::domain::Verdict::Confirmed), evidence: vec!["q".into()], attacker_reachable: reachable, api_misuse_only: misuse, ..Default::default() }), priority: 1, triage: None, trigger: Default::default(), created_at: now() }
     }
 
     #[test]
@@ -141,14 +207,14 @@ mod tests {
         r.outcome = ReproOutcome::SanitizerError;
         r.expected_matched = true;
         r.signature = Some(CrashSignature { tool: "asan".into(), kind: "heap-use-after-free".into(), ..Default::default() });
-        assert_eq!(compute(&cand(false, false), Some(&r)), Severity::High);
-        assert_eq!(compute(&cand(true, false), Some(&r)), Severity::High, "capped at High");
+        assert_eq!(compute(&cand(true, false), Some(&r)), Severity::High, "input reaches it: raised, capped at High");
+        assert_eq!(compute(&cand(false, false), Some(&r)), Severity::Medium, "the application decides the trigger: a bug, and a bug is not rated High");
         assert_eq!(compute(&cand(false, true), Some(&r)), Severity::Medium);
         let mut documented = cand(false, true);
         documented.verification.as_mut().unwrap().contract = vec![ngnomes_core::domain::ContractQuote { file: "doc/reference.html".into(), quote: "Parent parsers must outlive subparsers.".into() }];
         assert_eq!(compute(&documented, Some(&r)), Severity::Info, "documented behaviour is informational whatever the signal");
         r.allocation_failure_injected = Some("xmlMemSetup".into());
-        assert_eq!(compute(&cand(false, false), Some(&r)), Severity::Medium, "an injected allocation failure steps down");
+        assert_eq!(compute(&cand(true, false), Some(&r)), Severity::Medium, "an injected allocation failure steps down, and makes it a bug");
         r.allocation_failure_injected = None;
         r.flaky = true;
         assert_eq!(compute(&cand(false, true), Some(&r)), Severity::Low);
@@ -166,5 +232,46 @@ mod tests {
         assert_eq!(compute(&cand(true, false), None), Severity::Medium);
         assert_eq!(evidence_level(Some(&r), None), EvidenceLevel::Reproduced);
         assert_eq!(evidence_level(None, None), EvidenceLevel::StaticallyConfirmed);
+    }
+
+    /// Vulnerability or bug is read off the records: who the verifier
+    /// found decides the trigger, what the project's policy says, what
+    /// the reproducer's source does, what was observed.
+    #[test]
+    fn a_report_is_a_vulnerability_only_when_nothing_in_the_records_says_bug() {
+        use ngnomes_core::domain::{ContractQuote, ReproApproach};
+        let mut r = Reproducer::new(Uuid::new_v4());
+        r.outcome = ReproOutcome::SanitizerError;
+        r.expected_matched = true;
+        r.signature = Some(CrashSignature { tool: "asan".into(), kind: "heap-buffer-overflow".into(), ..Default::default() });
+        r.approach = Some(ReproApproach::default());
+        assert_eq!(classify(&cand(true, false), Some(&r)), ReportClass::Vulnerability);
+        assert!(bug_reasons(&cand(true, false), Some(&r)).is_empty());
+
+        let reasons = |c: &VulnerabilityCandidate, r: &Reproducer| bug_reasons(c, Some(r)).join(" | ");
+        assert!(reasons(&cand(false, false), &r).contains("the calling application decides the trigger"));
+        assert!(reasons(&cand(false, true), &r).contains("using the interface in a way it was not meant to be used"));
+        let mut fault = cand(true, false);
+        fault.verification.as_mut().unwrap().fault_only = true;
+        assert!(reasons(&fault, &r).contains("needs an allocation or a system call to fail"));
+        let mut policy = cand(true, false);
+        policy.verification.as_mut().unwrap().policy = vec![ContractQuote { file: "SECURITY.md".into(), quote: "Crashes in debug builds are bugs.".into() }];
+        assert!(reasons(&policy, &r).contains("the project's own security policy"));
+        let mut unassessed = cand(true, false);
+        unassessed.verification = None;
+        assert!(reasons(&unassessed, &r).contains("was not established"));
+
+        // The reproducer's own source: a function outside the interface, a private structure set by hand.
+        r.approach = Some(ReproApproach { internal_calls: vec!["node_unlink".into()], internal_writes: vec!["node.next".into()], interface_writes: vec!["doc.root".into()] });
+        let said = reasons(&cand(true, false), &r);
+        assert!(said.contains("the reproducer calls node_unlink, which is not part of the project's interface and sets node.next by hand"), "{said}");
+        assert_eq!(compute(&cand(true, false), Some(&r)), Severity::Medium, "raised for input, lowered for the reproducer, capped as a bug");
+        // Setting a field of the interface's own structure is stated, not judged.
+        r.approach = Some(ReproApproach { interface_writes: vec!["doc.root".into()], ..Default::default() });
+        assert_eq!(classify(&cand(true, false), Some(&r)), ReportClass::Vulnerability);
+        // A leak is a leak, whoever triggers it.
+        r.signature = Some(CrashSignature { tool: "lsan".into(), kind: "detected memory leaks".into(), ..Default::default() });
+        assert!(reasons(&cand(true, false), &r).contains("what was observed is a leak"));
+        assert_eq!(compute(&cand(true, false), Some(&r)), Severity::Medium);
     }
 }

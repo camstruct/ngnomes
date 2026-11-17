@@ -24,6 +24,17 @@ pub struct Flow {
     pub writers: Vec<String>,
 }
 
+/// One field a function writes, with the other functions that read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Produced {
+    pub type_name: String,
+    pub field: String,
+    /// No other function writes the field.
+    pub sole_writer: bool,
+    /// Readers other than the writer itself, names in order.
+    pub readers: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct FieldFlows {
     writers: BTreeMap<(String, String), BTreeSet<Uuid>>,
@@ -79,6 +90,11 @@ impl FieldFlows {
         self.writers.iter().filter(|((_, f), _)| f == field).map(|((t, _), ids)| (t.clone(), ids.iter().copied().collect())).collect()
     }
 
+    /// The functions that write a field, by id.
+    pub fn writer_ids(&self, type_name: &str, field: &str) -> Vec<Uuid> {
+        self.writers.get(&key(type_name, field)).map(|ids| ids.iter().copied().collect()).unwrap_or_default()
+    }
+
     pub fn readers(&self, type_name: &str, field: &str) -> Vec<String> {
         self.named(self.readers.get(&key(type_name, field)), None)
     }
@@ -112,6 +128,31 @@ impl FieldFlows {
         flows.sort_by_key(|fl| (!sizing(&fl.field), fl.writers.len(), fl.type_name.clone(), fl.field.clone()));
         flows.truncate(max);
         flows
+    }
+
+    /// The fields `f` writes that other functions read, at most `max`:
+    /// the ones nobody else writes first, then the ones most functions
+    /// read. Each reader relies on the value on every path that leaves
+    /// `f`, including the paths on which `f` does not write it.
+    pub fn produced_by(&self, f: &FunctionRecord, max: usize) -> Vec<Produced> {
+        let mut seen = BTreeSet::new();
+        let mut out: Vec<Produced> = Vec::new();
+        for t in f.touches.iter().filter(|t| t.kind == TouchKind::Write) {
+            let Some(field) = &t.field else { continue };
+            let k = key(&t.type_name, field);
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            let writers = self.writers.get(&k).map(BTreeSet::len).unwrap_or(0);
+            let readers = self.named(self.readers.get(&k), Some(f.id));
+            if readers.is_empty() || writers > MAX_WRITERS {
+                continue;
+            }
+            out.push(Produced { type_name: k.0, field: k.1, sole_writer: writers <= 1, readers });
+        }
+        out.sort_by(|a, b| (!a.sole_writer, std::cmp::Reverse(a.readers.len()), &a.type_name, &a.field).cmp(&(!b.sole_writer, std::cmp::Reverse(b.readers.len()), &b.type_name, &b.field)));
+        out.truncate(max);
+        out
     }
 
     /// Producer → consumer pairs over every field with few writers, at
@@ -157,7 +198,7 @@ mod tests {
             call_depth: None,
             compiled: None,
             excluded: false,
-            touches: touches.iter().map(|(t, f, k)| ObjectTouch { type_name: t.to_string(), field: Some(f.to_string()), kind: *k, line: 1 }).collect(),
+            touches: touches.iter().map(|(t, f, k)| ObjectTouch { type_name: t.to_string(), field: Some(f.to_string()), kind: *k, line: 1, callee: None }).collect(),
         }
     }
 
@@ -181,6 +222,12 @@ mod tests {
         let shown: Vec<(&str, Vec<&str>)> = got.iter().map(|f| (f.field.as_str(), f.writers.iter().map(String::as_str).collect())).collect();
         assert_eq!(shown, vec![("len", vec!["grow"]), ("cur", vec!["grow", "halt"]), ("name", vec!["halt"])], "sizing fields first, the reader itself and unwritten or ambient fields left out");
         assert_eq!(flows.consumed_by(&fns[2], 1).len(), 1);
+        // The other way round: what a function writes that others count on.
+        // The field only it writes comes first; one nobody else reads, or
+        // that everything writes, is left out.
+        let made = flows.produced_by(&fns[0], 8);
+        assert_eq!(made.iter().map(|p| (p.field.as_str(), p.sole_writer, p.readers.join(","))).collect::<Vec<_>>(), vec![("name", true, "next".to_string()), ("cur", false, "next".to_string())]);
+        assert!(flows.produced_by(&fns[3], 8).is_empty(), "an ambient field has no producer");
         let pairs = flows.pairs(20);
         assert!(pairs.iter().any(|(w, r, t, f)| *w == fns[0].id && *r == fns[2].id && t == "parser" && f == "cur"));
         assert!(!pairs.iter().any(|(_, _, _, f)| f == "status"));

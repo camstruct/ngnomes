@@ -18,6 +18,7 @@
 //! the model assert an outcome.
 
 pub mod agent;
+pub mod approach;
 pub mod cluster;
 pub mod coverage;
 pub mod ledger;
@@ -118,9 +119,9 @@ pub fn promote(functions: &[ngnomes_core::domain::FunctionRecord], from: &Vulner
         score: 1.0,
         sources: vec!["reproduction".into()],
         subsystem: None,
-        verification: Some(Verification { verdict: Some(Verdict::Confirmed), evidence: vec![sig.headline.clone()], reachability_path: vec![], corrected: false, reasoning: "observed during execution of a reproducer (not a static verdict); attacker reachability unassessed".into(), confidence: 0.9, attacker_reachable: false, api_misuse_only: false, contract: vec![], rule: vec![], external_rule: String::new(), observable: String::new(), model: "execution".into(), agent_steps: 0 }),
+        verification: Some(Verification { verdict: Some(Verdict::Confirmed), evidence: vec![sig.headline.clone()], reachability_path: vec![], corrected: false, reasoning: "observed during execution of a reproducer (not a static verdict); attacker reachability unassessed".into(), confidence: 0.9, attacker_reachable: false, api_misuse_only: false, contract: vec![], rule: vec![], external_rule: String::new(), observable: String::new(), fault_only: false, policy: vec![], configuration: String::new(), remaining_cases: vec![], challenge: None, model: "execution".into(), agent_steps: 0 }),
         priority: from.priority / 2,
-        triage: None,
+        triage: None, trigger: Default::default(),
         created_at: now(),
     })
 }
@@ -152,9 +153,13 @@ impl Layer for ReproductionLayer {
                 done.extend(extra);
             }
         }
-        let ordered = cluster::intake_excluding(&all, cfg.include_plausible, &done);
+        let mut ordered = cluster::intake_excluding(&all, cfg.include_plausible, cfg.include_misuse, &done);
+        // A run that asks about particular functions reproduces what was upheld there and nothing else.
+        let upheld = ordered.len();
+        ordered.retain(|c| cfg.only_functions.is_empty() || cfg.only_functions.contains(&c.function_name));
         if ordered.is_empty() {
-            return Ok(LayerReport::new(format!("nothing to reproduce ({} candidate(s), none confirmed{})", all.len(), if cfg.include_plausible { " or plausible" } else { "" })));
+            let narrowed = if upheld > 0 { format!("; {upheld} are outside the functions of reproduction.only_functions") } else { String::new() };
+            return Ok(LayerReport::new(format!("nothing to reproduce ({} candidate(s), none confirmed{}{narrowed})", all.len(), if cfg.include_plausible { " or plausible" } else { "" })));
         }
         if !ctx.config.build.enabled {
             return Ok(LayerReport::new(format!("skipped: {} candidate(s) to reproduce but Layer 1 was disabled (build.enabled = false); reproduction needs the validated build", ordered.len())));

@@ -134,6 +134,23 @@ async fn branches_and_drafts_are_prepared_privately_and_pushed_only_on_request()
     prepare(None, &store, scan, &root, &data, &cfg(), &HostRunner, &opts).await.unwrap();
     assert_eq!(head_of(branch), before);
 
+    // A branch moved onto a later commit of the project stays where the operator put it.
+    let g = |args: &[&str]| git(&HostRunner, &p.repo, args, None).unwrap();
+    let id = ["-c", "user.name=T", "-c", "user.email=t@example.org"];
+    g(&["checkout", "--quiet", "--detach", &head]);
+    std::fs::write(p.repo.join("NEWS"), "later\n").unwrap();
+    g(&["add", "NEWS"]);
+    g(&[id[0], id[1], id[2], id[3], "commit", "--quiet", "--no-gpg-sign", "-m", "later upstream"]);
+    g(&[id[0], id[1], id[2], id[3], "cherry-pick", "--no-gpg-sign", branch]);
+    let moved = head_of("HEAD").trim().to_string();
+    g(&["branch", "--force", "ngnomes/abc12345-4-ok", &moved]);
+    g(&["checkout", "--quiet", "--detach", &head]);
+    prepare(None, &store, scan, &root, &data, &cfg(), &HostRunner, &opts).await.unwrap();
+    assert_eq!(head_of("ngnomes/abc12345-4-ok").trim(), moved);
+    assert_eq!(head_of(branch), before, "a branch still on the scanned commit follows the store");
+    g(&["branch", "--force", "ngnomes/abc12345-4-ok", before.trim()]);
+    prepare(None, &store, scan, &root, &data, &cfg(), &HostRunner, &opts).await.unwrap();
+
     // Preparing again is harmless, and a selection narrows it.
     let one = prepare(None, &store, scan, &root, &data, &cfg(), &HostRunner, &Options { draft: Draft::Both, only: vec!["4".into()], no_model: true }).await.unwrap();
     assert_eq!(one.items.len(), 1);

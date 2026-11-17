@@ -51,6 +51,10 @@ pub struct Facts {
     /// File-scope initializers, `(file, variable)` → identifiers in the
     /// value: the dispatch tables address-taken functions live in.
     pub tables: std::collections::HashMap<(PathBuf, String), Vec<String>>,
+    /// Member accesses more than one step deep (`a->b.c`), per function,
+    /// as extraction saw them. Which struct `c` belongs to is known only
+    /// once every file's types are: `finalize` turns each into a touch.
+    pub chains: std::collections::HashMap<uuid::Uuid, Vec<extract::Chain>>,
     /// Other names a definition is known by: what clang calls a function
     /// stamped out under a name macro (`normal_scanLt` → the record for
     /// `PREFIX(scanLt)`).
@@ -121,5 +125,7 @@ pub fn finalize(facts: &mut Facts, inventory: &SourceInventory, opts: &FactsOpti
             }
         }
     }
+    extract::resolve_chains(facts);
+    extract::name_types(facts);
     objects::build_objects(facts);
 }

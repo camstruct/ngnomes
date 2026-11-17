@@ -21,6 +21,7 @@ pub mod semantics;
 pub mod suite;
 pub mod testing;
 pub mod tools;
+pub mod upstream;
 pub mod validate;
 
 use std::collections::HashMap;
@@ -50,7 +51,7 @@ impl PatchLayer {
 
 /// Reproducer files from the artifact store (headers included; they are
 /// comments). Artifacts of kind `reproducer-source` follow `files` order.
-fn reproducer_files(ctx: &LayerContext, kinds: &HashMap<String, String>, r: &Reproducer) -> Vec<(String, String)> {
+pub(crate) fn reproducer_files(ctx: &LayerContext, kinds: &HashMap<String, String>, r: &Reproducer) -> Vec<(String, String)> {
     let sources: Vec<&String> = r.artifacts.iter().filter(|id| kinds.get(*id).map(|k| k == "reproducer-source").unwrap_or(false)).collect();
     r.files
         .iter()
@@ -63,7 +64,7 @@ fn reproducer_files(ctx: &LayerContext, kinds: &HashMap<String, String>, r: &Rep
 
 /// The sanitizer's report of the reproducer's last matched run: for a
 /// race, the two access stacks the fix has to bring under one lock.
-fn sanitizer_report(ctx: &LayerContext, kinds: &HashMap<String, String>, r: &Reproducer) -> String {
+pub(crate) fn sanitizer_report(ctx: &LayerContext, kinds: &HashMap<String, String>, r: &Reproducer) -> String {
     r.runs
         .iter()
         .rev()

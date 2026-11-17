@@ -59,3 +59,48 @@ mod tests {
         assert_eq!(back.operator, "old");
     }
 }
+
+/// Extensions of C and C++ sources.
+pub const SOURCE_EXTENSIONS: &[&str] = &["c", "cc", "cpp", "cxx", "c++", "h", "hh", "hpp", "hxx", "h++", "inl", "ipp", "tcc"];
+/// The ones a header has.
+pub const HEADER_EXTENSIONS: &[&str] = &["h", "hh", "hpp", "hxx", "h++", "inl"];
+
+/// The extension a file is read by as C or C++, lowercased: its own, or,
+/// for a header template the build fills in (`name.h.in`, `name.hin`),
+/// the header's it becomes. A project that generates its main public
+/// header keeps the declarations of its interface, and many of its types,
+/// only in the template. `None` for anything else.
+pub fn source_extension(path: &std::path::Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    let ext = |n: &str| n.rsplit_once('.').map(|(_, e)| e.to_string());
+    let own = ext(&name)?;
+    if own == "hin" {
+        return Some("h".into());
+    }
+    if own == "in" {
+        let inner = ext(name.strip_suffix(".in")?)?;
+        return HEADER_EXTENSIONS.contains(&inner.as_str()).then_some(inner);
+    }
+    SOURCE_EXTENSIONS.contains(&own.as_str()).then_some(own)
+}
+
+/// Whether a file is read as a C or C++ header.
+pub fn is_header(path: &std::path::Path) -> bool {
+    source_extension(path).map(|e| HEADER_EXTENSIONS.contains(&e.as_str())).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn a_header_template_is_read_as_the_header_it_becomes() {
+        let ext = |p: &str| source_extension(Path::new(p));
+        assert_eq!((ext("lib/a.c"), ext("include/A.H"), ext("x.hpp")), (Some("c".into()), Some("h".into()), Some("hpp".into())));
+        assert_eq!((ext("include/openssl/ssl.h.in"), ext("src/include/krb5/krb5.hin"), ext("inc/api.hpp.in")), (Some("h".into()), Some("h".into()), Some("hpp".into())));
+        // A source template, a build file and a plain text are not read as code.
+        assert_eq!((ext("lib/gen.c.in"), ext("Makefile.in"), ext("configure.in"), ext("README"), ext("notes.txt")), (None, None, None, None, None));
+        assert!(is_header(Path::new("include/openssl/ssl.h.in")) && is_header(Path::new("a.inl")) && !is_header(Path::new("a.c")));
+    }
+}

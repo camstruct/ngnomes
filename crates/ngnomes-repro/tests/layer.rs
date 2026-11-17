@@ -63,7 +63,7 @@ fn candidate(name: &str, title: &str, family: CweFamily, signal: ExpectedSignal,
         subsystem: None,
         verification: Some(Verification { verdict: Some(Verdict::Confirmed), evidence: vec!["return n <= 65".into()], reachability_path: path.iter().map(|s| s.to_string()).collect(), reasoning: "off by one".into(), confidence: 0.9, attacker_reachable: true, ..Default::default() }),
         priority,
-        triage: None,
+        triage: None, trigger: Default::default(),
         created_at: now(),
     }
 }
@@ -373,6 +373,24 @@ async fn resume_counts_stored_cluster_members_as_done() {
     let report = ReproductionLayer::new().run(&c).await.unwrap();
     assert!(report.summary.starts_with("nothing to reproduce"), "{}", report.summary);
     assert_eq!(llm.count("MINIMAL REPRODUCERS"), 0);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A run that asks about particular functions reproduces what was upheld
+/// there and spends nothing on the rest.
+#[tokio::test]
+async fn only_the_named_functions_are_reproduced() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.reproduction.only_functions = vec!["no_such_function".into()];
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), scripted(ASAN));
+    seed(&root, &store, c.scan, &cfg);
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.starts_with("nothing to reproduce") && report.summary.contains("are outside the functions of reproduction.only_functions"), "{}", report.summary);
+    assert_eq!(llm.count("MINIMAL REPRODUCERS"), 0);
+    assert!(store.clusters(c.scan).unwrap().is_empty(), "nothing is clustered either");
     fs::remove_dir_all(&root).ok();
 }
 

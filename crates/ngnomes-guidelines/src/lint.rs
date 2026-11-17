@@ -92,7 +92,8 @@ pub fn regression(base: &LintOutcome, now: &LintOutcome) -> Option<Vec<String>> 
 }
 
 pub async fn run(sandbox: &dyn Sandbox, command: &str, timeout_secs: u64, env: &BTreeMap<String, String>) -> Result<LintOutcome> {
-    let out = sandbox.exec(command, &ExecOptions::timeout(timeout_secs).with_env(env.clone())).await?;
+    // The findings are compared line by line with the baseline's: both are read from their first line.
+    let out = sandbox.exec(command, &ExecOptions::timeout(timeout_secs).with_env(env.clone()).capturing(1 << 20)).await?;
     let lines = out.stdout.lines().chain(out.stderr.lines()).map(str::trim_end).filter(|l| !l.trim().is_empty()).take(MAX_LINES).map(String::from).collect();
     Ok(LintOutcome { exit_code: out.exit_code, timed_out: out.timed_out, lines })
 }

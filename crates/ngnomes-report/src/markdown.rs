@@ -1,7 +1,7 @@
 //! Report assembly by code: the advisory layout in Markdown, the scan
 //! index, and the per-report directory contents.
 
-use ngnomes_core::domain::{DisclosureReport, Patch, Reproducer, VulnerabilityCandidate};
+use ngnomes_core::domain::{DisclosureReport, Patch, ReportClass, Reproducer, Trigger, VulnerabilityCandidate};
 
 pub struct Facts<'a> {
     pub report: &'a DisclosureReport,
@@ -42,12 +42,30 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// Who decides the trigger, in a report's words.
+pub fn trigger_words(t: Trigger) -> &'static str {
+    match t {
+        Trigger::Input => "input data alone",
+        Trigger::Caller => "the calling application",
+        Trigger::Fault => "a failure of the environment (an allocation or a system call that fails)",
+        Trigger::Unknown => "not established",
+    }
+}
+
 pub fn report_markdown(f: &Facts) -> String {
     let r = f.report;
     let c = f.candidate;
+    let class = r.class.unwrap_or_else(|| crate::severity::classify(c, f.reproducer));
+    let reasons = if r.class.is_some() { r.class_reasons.clone() } else { crate::severity::bug_reasons(c, f.reproducer) };
     let mut s = String::new();
     s.push_str(&format!("# {} — {}\n\n", r.identifier, r.title));
-    s.push_str(&format!("**Discovered by** {} with nGnomes · **Status** {} · **CWE** {}\n\n", f.operator, if r.coordinated_disclosure { "DRAFT — coordinated disclosure; embargoed until the maintainers respond; do not post publicly" } else { "DRAFT" }, if r.cwes.is_empty() { "unclassified".to_string() } else { r.cwes.join(", ") }));
+    // A bug is not embargoed: it goes to the project like any other fix.
+    let status = match (class, r.coordinated_disclosure) {
+        (ReportClass::Vulnerability, true) => "DRAFT — coordinated disclosure; embargoed until the maintainers respond; do not post publicly",
+        (ReportClass::Bug, _) => "DRAFT — a bug report: goes to the project the way its ordinary fixes do",
+        _ => "DRAFT",
+    };
+    s.push_str(&format!("**Discovered by** {} with nGnomes · **Class** {} · **Status** {} · **CWE** {}\n\n", f.operator, crate::severity::class_label(class), status, if r.cwes.is_empty() { "unclassified".to_string() } else { r.cwes.join(", ") }));
     s.push_str("## Description\n\n");
     s.push_str(r.description.trim());
     s.push_str("\n\n");
@@ -60,7 +78,38 @@ pub fn report_markdown(f: &Facts) -> String {
         }
     }
     s.push_str("## Severity\n\n");
-    s.push_str(&format!("**{}** (triage severity computed from the observed signal, reachability and reproducibility; CVSS: not assessed). Evidence level: {}.{}{}\n\n", crate::severity::label(r.severity), crate::severity::evidence_label(r.evidence_level), c.verification.as_ref().map(|v| format!(" Verifier's opinion: {:?}; attacker-reachable: {}; API misuse only: {}.", c.severity, v.attacker_reachable, v.api_misuse_only)).unwrap_or_default(), f.reproducer.and_then(|rep| rep.allocation_failure_injected.as_deref()).map(|m| format!(" The trigger requires an allocation failure: the reproducer injects one (`{m}`), so the defect lies on an out-of-memory path and the severity is one step lower than the signal alone would give.")).unwrap_or_default()));
+    s.push_str(&format!("**{}** (triage severity computed from the observed signal, who decides the trigger and how the reproducer reaches it; CVSS: not assessed). Evidence level: {}.", crate::severity::label(r.severity), crate::severity::evidence_label(r.evidence_level)));
+    if c.verification.is_some() {
+        s.push_str(&format!(" Trigger decided by: {}. Verifier's own rating: {:?}.", trigger_words(c.decided_by()), c.severity));
+    }
+    if let Some(m) = f.reproducer.and_then(|rep| rep.allocation_failure_injected.as_deref()) {
+        s.push_str(&format!(" The trigger requires an allocation failure: the reproducer injects one (`{m}`), so the defect lies on an out-of-memory path and the severity is one step lower than the signal alone would give."));
+    }
+    s.push_str("\n\n");
+    match class {
+        ReportClass::Vulnerability => s.push_str("Classed as a vulnerability: the verifier found that input data alone reaches the defect, the reproducer drives the project through its interface only, and nothing in the project's security policy was found to exclude it.\n\n"),
+        ReportClass::Bug => {
+            s.push_str("Classed as a bug, not as a vulnerability:\n\n");
+            for why in &reasons {
+                s.push_str(&format!("- {why}\n"));
+            }
+            s.push('\n');
+        }
+    }
+    // The line between a bug and a vulnerability is the project's: its
+    // own words, by code, not a paraphrase.
+    if let Some(v) = c.verification.as_ref().filter(|v| !v.policy.is_empty()) {
+        s.push_str("What the project's security policy says:\n\n");
+        for q in &v.policy {
+            s.push_str(&format!("> {}\n>\n> — `{}`\n\n", q.quote.split_whitespace().collect::<Vec<_>>().join(" "), q.file));
+        }
+    }
+    if let Some(cfg) = c.verification.as_ref().map(|v| v.configuration.trim()).filter(|t| !t.is_empty()) {
+        s.push_str(&format!("Affected configuration: {cfg}.\n\n"));
+    }
+    if let Some(a) = f.reproducer.and_then(|rep| rep.approach.as_ref()).filter(|a| !a.interface_writes.is_empty()) {
+        s.push_str(&format!("The reproducer sets {} directly, in structures the interface itself defines. Whether an application may do that is for the interface's documentation to say; it was not judged here.\n\n", a.interface_writes.iter().map(|w| format!("`{w}`")).collect::<Vec<_>>().join(", ")));
+    }
     s.push_str("## Timeline\n\n");
     s.push_str(&format!("- {} — discovered (static analysis, verified)\n", date(c.created_at)));
     if let Some(rep) = f.reproducer {
@@ -173,23 +222,40 @@ pub fn report_markdown(f: &Facts) -> String {
     s
 }
 
-/// `INDEX.md` for the scan: reports first, then unverified candidates,
-/// then the candidates set aside as documented behaviour.
-pub fn index_markdown(reports: &[(DisclosureReport, VulnerabilityCandidate)], unverified: &[VulnerabilityCandidate], documented: &[VulnerabilityCandidate], scan: &str) -> String {
+/// `INDEX.md` for the scan: vulnerabilities, then bugs, then the
+/// confirmed candidates that were not reproduced, then what was set
+/// aside on purpose (documented behaviour, misuse of the interface).
+pub fn index_markdown(reports: &[(DisclosureReport, VulnerabilityCandidate)], unverified: &[VulnerabilityCandidate], documented: &[VulnerabilityCandidate], misuse: &[VulnerabilityCandidate], scan: &str) -> String {
+    let class_of = |r: &DisclosureReport, c: &VulnerabilityCandidate| r.class.unwrap_or_else(|| crate::severity::classify(c, None));
+    let of = |class: ReportClass| {
+        let mut v: Vec<&(DisclosureReport, VulnerabilityCandidate)> = reports.iter().filter(|(r, c)| class_of(r, c) == class).collect();
+        v.sort_by(|a, b| b.0.severity.cmp(&a.0.severity).then_with(|| a.0.identifier.cmp(&b.0.identifier)));
+        v
+    };
+    let (vulnerabilities, bugs) = (of(ReportClass::Vulnerability), of(ReportClass::Bug));
+    let cell = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").replace('|', "/");
     let mut s = format!("# nGnomes findings — scan {scan}\n\n");
-    s.push_str(&format!("{} report(s); {} confirmed candidate(s) not reproduced (unverified, listed below).\n\n", reports.len(), unverified.len()));
-    if !reports.is_empty() {
+    s.push_str(&format!("{} report(s): {} vulnerabilit{}, {} bug(s); {} confirmed candidate(s) not reproduced (unverified, listed below).\n\n", reports.len(), vulnerabilities.len(), if vulnerabilities.len() == 1 { "y" } else { "ies" }, bugs.len(), unverified.len()));
+    let table = |s: &mut String, rows: &[&(DisclosureReport, VulnerabilityCandidate)]| {
         s.push_str("| Identifier | Severity | Evidence | Title | Location | Directory |\n|---|---|---|---|---|---|\n");
-        for (r, _c) in reports {
+        for (r, _c) in rows {
             s.push_str(&format!("| {} | {} | {} | {} | `{}` `{}` | `{}` |\n", r.identifier, crate::severity::label(r.severity), crate::severity::evidence_label(r.evidence_level), r.title, r.file, r.function, r.directory));
         }
         s.push('\n');
+    };
+    if !vulnerabilities.is_empty() {
+        s.push_str("## Vulnerabilities\n\nInput data alone reaches each of these through the project's interface.\n\n");
+        table(&mut s, &vulnerabilities);
+    }
+    if !bugs.is_empty() {
+        s.push_str("## Bugs\n\nReal and reproduced, and not shown to be reachable by input alone through the interface; each report says why. They go to the project as ordinary fixes.\n\n");
+        table(&mut s, &bugs);
     }
     if !unverified.is_empty() {
         s.push_str("## Unverified candidates (statically confirmed, not reproduced)\n\n");
-        s.push_str("| Priority | Family | Title | Location | Verifier evidence |\n|---|---|---|---|---|\n");
+        s.push_str("| Priority | Family | Trigger | Title | Location | Verifier evidence |\n|---|---|---|---|---|---|\n");
         for c in unverified {
-            s.push_str(&format!("| {} | {} | {} | `{}` `{}` | {} |\n", c.priority, c.family.as_str(), c.title.replace('|', "/"), c.primary_location.file.display(), c.function_name, c.verification.as_ref().map(|v| v.evidence.first().cloned().unwrap_or_default()).unwrap_or_default().replace('|', "/").chars().take(120).collect::<String>()));
+            s.push_str(&format!("| {} | {} | {} | {} | `{}` `{}` | {} |\n", c.priority, c.family.as_str(), c.decided_by().as_str(), c.title.replace('|', "/"), c.primary_location.file.display(), c.function_name, c.verification.as_ref().map(|v| v.evidence.first().cloned().unwrap_or_default()).unwrap_or_default().replace('|', "/").chars().take(120).collect::<String>()));
         }
         s.push('\n');
     }
@@ -197,10 +263,18 @@ pub fn index_markdown(reports: &[(DisclosureReport, VulnerabilityCandidate)], un
         s.push_str("## Documented behaviour (not reproduced, not reported)\n\n");
         s.push_str("The trigger of each needs the application to break a rule the project's documentation states, so the library works as documented. Listed for the record only.\n\n");
         s.push_str("| Title | Location | Documentation |\n|---|---|---|\n");
-        let cell = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").replace('|', "/");
         for c in documented {
             let rule = c.verification.as_ref().and_then(|v| v.contract.first()).map(|q| format!("`{}`: \"{}\"", q.file, cell(&q.quote).chars().take(200).collect::<String>())).unwrap_or_default();
             s.push_str(&format!("| {} | `{}` `{}` | {} |\n", cell(&c.title), c.primary_location.file.display(), c.function_name, rule));
+        }
+        s.push('\n');
+    }
+    if !misuse.is_empty() {
+        s.push_str("## Misuse of the interface (not reproduced, not reported)\n\n");
+        s.push_str("Each is reached only by an application that uses the interface in a way it was not meant to be used. No rule against it was found in the documentation, so it is not documented behaviour, but a reproducer would have to misuse the interface itself and would show a fault no conforming application has. Set `reproduction.include_misuse` to reproduce these as hardening candidates.\n\n");
+        s.push_str("| Title | Location | Verifier's reasoning |\n|---|---|---|\n");
+        for c in misuse {
+            s.push_str(&format!("| {} | `{}` `{}` | {} |\n", cell(&c.title), c.primary_location.file.display(), c.function_name, c.verification.as_ref().map(|v| cell(&v.reasoning).chars().take(200).collect::<String>()).unwrap_or_default()));
         }
     }
     s
@@ -212,18 +286,64 @@ mod tests {
     fn the_index_lists_documented_behaviour_with_its_rule() {
         use ngnomes_core::domain::*;
         let v = Verification { verdict: Some(Verdict::Confirmed), api_misuse_only: true, contract: vec![ContractQuote { file: "doc/reference.html".into(), quote: "Parent parsers\n   must outlive subparsers.".into() }], ..Default::default() };
-        let c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "Child freed after its parent".into(), cwe: None, family: CweFamily::Temporal, severity: Severity::Low, primary_location: CodeLocation { file: "lib/p.c".into(), line_start: 1, line_end: 1 }, function: None, function_name: "parser_free".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(v), priority: 1, triage: None, created_at: 0 };
-        let index = super::index_markdown(&[], &[], &[c], "s");
+        let c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "Child freed after its parent".into(), cwe: None, family: CweFamily::Temporal, severity: Severity::Low, primary_location: CodeLocation { file: "lib/p.c".into(), line_start: 1, line_end: 1 }, function: None, function_name: "parser_free".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(v), priority: 1, triage: None, trigger: Default::default(), created_at: 0 };
+        let index = super::index_markdown(&[], &[], std::slice::from_ref(&c), &[], "s");
         assert!(index.contains("## Documented behaviour (not reproduced, not reported)"), "{index}");
         assert!(index.contains("| Child freed after its parent | `lib/p.c` `parser_free` | `doc/reference.html`: \"Parent parsers must outlive subparsers.\" |"), "{index}");
         assert!(!index.contains("## Unverified candidates"), "{index}");
+        // Misuse with no rule against it in the documentation is listed apart, with the verifier's reason.
+        let mut m = c.clone();
+        m.verification.as_mut().unwrap().contract.clear();
+        m.verification.as_mut().unwrap().reasoning = "only reachable when the\n caller frees the parent first".into();
+        let index = super::index_markdown(&[], &[], &[], &[m], "s");
+        assert!(index.contains("## Misuse of the interface (not reproduced, not reported)") && index.contains("| Child freed after its parent | `lib/p.c` `parser_free` | only reachable when the caller frees the parent first |"), "{index}");
+    }
+
+    /// The first thing a maintainer decides is on the first line: a
+    /// vulnerability or a bug, and for a bug why, in the project's own
+    /// words where its policy says so.
+    #[test]
+    fn a_report_says_whether_it_is_a_vulnerability_or_a_bug_and_why() {
+        use ngnomes_core::domain::*;
+        let v = Verification { verdict: Some(Verdict::Confirmed), evidence: vec!["q".into()], attacker_reachable: true, configuration: "built with debugging on".into(), policy: vec![ContractQuote { file: "SECURITY.md".into(), quote: "A crash that needs a debug build\n is a bug, not a vulnerability.".into() }], ..Default::default() };
+        let c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "Trace buffer overrun".into(), cwe: None, family: CweFamily::Spatial, severity: Severity::Medium, primary_location: CodeLocation { file: "lib/trace.c".into(), line_start: 1, line_end: 1 }, function: None, function_name: "trace_line".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(v), priority: 1, triage: None, trigger: Default::default(), created_at: 0 };
+        let mut rep = Reproducer::new(c.id);
+        rep.outcome = ReproOutcome::SanitizerError;
+        rep.expected_matched = true;
+        rep.signature = Some(CrashSignature { tool: "asan".into(), kind: "stack-buffer-overflow".into(), ..Default::default() });
+        rep.approach = Some(ReproApproach { interface_writes: vec!["trace.level".into()], ..Default::default() });
+        let mut report = DisclosureReport::new(c.id, true);
+        report.severity = crate::severity::compute(&c, Some(&rep));
+        report.class = Some(crate::severity::classify(&c, Some(&rep)));
+        report.class_reasons = crate::severity::bug_reasons(&c, Some(&rep));
+        let facts = |report: &DisclosureReport, c: &VulnerabilityCandidate| super::report_markdown(&super::Facts { report, candidate: c, reproducer: Some(&rep), patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[] });
+        let md = facts(&report, &c);
+        assert!(md.contains("· **Class** bug · **Status** DRAFT — a bug report: goes to the project the way its ordinary fixes do ·"), "{md}");
+        assert!(md.contains("**MEDIUM** (triage severity") && md.contains("Trigger decided by: input data alone."), "{md}");
+        assert!(md.contains("Classed as a bug, not as a vulnerability:\n\n- the project's own security policy does not treat a defect of this kind as a vulnerability\n\nWhat the project's security policy says:\n\n> A crash that needs a debug build is a bug, not a vulnerability.\n>\n> — `SECURITY.md`\n\nAffected configuration: built with debugging on.\n\nThe reproducer sets `trace.level` directly, in structures the interface itself defines."), "{md}");
+
+        // The same defect with no policy against it: a vulnerability, embargoed, rated for input.
+        let mut plain = c.clone();
+        plain.verification.as_mut().unwrap().policy.clear();
+        let mut report2 = DisclosureReport::new(plain.id, true);
+        report2.severity = crate::severity::compute(&plain, Some(&rep));
+        report2.class = Some(crate::severity::classify(&plain, Some(&rep)));
+        let md = facts(&report2, &plain);
+        assert!(md.contains("· **Class** vulnerability · **Status** DRAFT — coordinated disclosure; embargoed") && md.contains("**HIGH**") && md.contains("Classed as a vulnerability: the verifier found that input data alone reaches the defect"), "{md}");
+
+        // The index keeps them apart, vulnerabilities first.
+        report.identifier = "N-1".into();
+        report2.identifier = "N-2".into();
+        let index = super::index_markdown(&[(report, c), (report2, plain)], &[], &[], &[], "s");
+        let (v, b) = (index.find("## Vulnerabilities").unwrap(), index.find("## Bugs").unwrap());
+        assert!(index.contains("2 report(s): 1 vulnerability, 1 bug(s)") && v < b && index[v..b].contains("| N-2 | HIGH |") && index[b..].contains("| N-1 | MEDIUM |"), "{index}");
     }
 
     #[test]
     fn a_logic_advisory_quotes_the_rule_it_rests_on() {
         use ngnomes_core::domain::*;
         let v = Verification { verdict: Some(Verdict::Confirmed), rule: vec![ContractQuote { file: "docs/opts/PINNEDPUBLICKEY.md".into(), quote: "libcurl aborts the connection\n   if the key does not match.".into() }], ..Default::default() };
-        let c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "Pin not enforced without a certificate".into(), cwe: None, family: CweFamily::Logic, severity: Severity::Low, primary_location: CodeLocation { file: "lib/tls.c".into(), line_start: 1, line_end: 1 }, function: None, function_name: "check_peer".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Assertion, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(v), priority: 1, triage: None, created_at: 0 };
+        let c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "Pin not enforced without a certificate".into(), cwe: None, family: CweFamily::Logic, severity: Severity::Low, primary_location: CodeLocation { file: "lib/tls.c".into(), line_start: 1, line_end: 1 }, function: None, function_name: "check_peer".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Assertion, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(v), priority: 1, triage: None, trigger: Default::default(), created_at: 0 };
         let mut report = DisclosureReport::new(c.id, true);
         report.description = "The pin is skipped.".into();
         let md = super::report_markdown(&super::Facts { report: &report, candidate: &c, reproducer: None, patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[] });
@@ -233,7 +353,7 @@ mod tests {
     #[test]
     fn an_observed_state_is_reported_with_the_way_to_watch_it_again() {
         use ngnomes_core::domain::*;
-        let c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "Copy runs over buf into len".into(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: "src/pkt.c".into(), line_start: 7, line_end: 12 }, function: None, function_name: "pkt_parse".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, triage: None, created_at: 0 };
+        let c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "Copy runs over buf into len".into(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: "src/pkt.c".into(), line_start: 7, line_end: 12 }, function: None, function_name: "pkt_parse".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, triage: None, trigger: Default::default(), created_at: 0 };
         let observation = Observation { prediction: StatePrediction::WriteOutsideObject { at: "pkt_parse".into(), object: WatchedObject::Field { expr: "p->buf".into() }, side: WatchSide::After }, control_run: "./.ngnomes-repro/repro 3".into(), status: ObservationStatus::Held, detail: String::new() };
         let mut rep = Reproducer::new(c.id);
         rep.outcome = ReproOutcome::AssertionFailure;

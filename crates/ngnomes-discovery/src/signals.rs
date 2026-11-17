@@ -41,6 +41,17 @@ fn name_words(name: &str) -> Vec<String> {
     spaced.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
 }
 
+/// Words by which a C interface says it keeps what it is given: it
+/// builds an object around the argument, stores it, or registers it for
+/// later. They are the verbs of C interfaces in general, not of a
+/// project. Whole words, so `add` does not answer for `address`.
+const KEEPING_WORDS: &[&str] = &["new", "create", "init", "set", "add", "attach", "register", "store", "push", "insert", "append", "bind", "install", "enqueue", "queue", "cache", "save", "assign", "link", "open", "start", "setup", "setopt", "ctrl"];
+
+/// Whether a function's name says it may keep a pointer it is handed.
+pub fn keeps(name: &str) -> bool {
+    name_words(name).iter().any(|w| KEEPING_WORDS.contains(&w.as_str()))
+}
+
 /// Whether the function takes, or feeds, a security decision: the gate of
 /// the logic specialist. Memory-safety cues say nothing here; what does is
 /// what the function is called and what Layer 2 says it is for.
@@ -164,10 +175,10 @@ mod tests {
         }
         assert!(!fams.contains(&CweFamily::Resource), "no leak signal: {fams:?}");
         assert!(!fams.contains(&CweFamily::Pointer), "no NULL signal: {fams:?}");
-        let quiet = func(&["helper", "malloc", "foo_new"], vec![ObjectTouch { type_name: "foo".into(), field: None, kind: TouchKind::Alloc, line: 1 }]);
+        let quiet = func(&["helper", "malloc", "foo_new"], vec![ObjectTouch { type_name: "foo".into(), field: None, kind: TouchKind::Alloc, line: 1, callee: None }]);
         let fams = families(&quiet, None, "if (p == NULL) return; q = malloc(n); return helper(p->x) + buf[i];", &|_| false);
         assert!(fams.is_empty(), "indexing, allocating and NULL-check text are not signals on their own: {fams:?}");
-        let freed = func(&["free"], vec![ObjectTouch { type_name: "foo".into(), field: None, kind: TouchKind::Free, line: 1 }]);
+        let freed = func(&["free"], vec![ObjectTouch { type_name: "foo".into(), field: None, kind: TouchKind::Free, line: 1, callee: None }]);
         assert!(families(&freed, None, "free(p);", &|_| false).contains(&CweFamily::Temporal));
         // The project's own release function is known by its role, not its name.
         let own = func(&["cookie_drop"], vec![]);

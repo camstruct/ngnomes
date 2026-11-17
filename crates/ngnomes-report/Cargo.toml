@@ -16,6 +16,7 @@ ngnomes-agent = { path = "../ngnomes-agent" }
 ngnomes-context = { path = "../ngnomes-context" }
 ngnomes-orchestrator = { path = "../ngnomes-orchestrator" }
 ngnomes-repro = { path = "../ngnomes-repro" }
+ngnomes-discovery = { path = "../ngnomes-discovery" }
 ngnomes-guidelines = { path = "../ngnomes-guidelines" }
 ngnomes-build = { path = "../ngnomes-build" }
 serde.workspace = true

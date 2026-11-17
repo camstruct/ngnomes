@@ -42,7 +42,7 @@ pub fn repro_summary(job: &ClusterJob) -> String {
             s.push_str(&format!("landmark lines executed: {:?} of {:?}\n", rep.reachability.lines_reached, rep.reachability.lines_expected));
         }
         if !r.report.is_empty() {
-            s.push_str(&format!("sanitizer report of that run:\n{}\n", ngnomes_agent::truncate(&r.report, 5000)));
+            s.push_str(&format!("sanitizer report of that run:\n{}\n", ngnomes_agent::truncate(&ngnomes_repro::outcome::digest(&r.report), 5000)));
         }
         for (p, content) in &r.files {
             s.push_str(&format!("[{p}]\n{}\n", ngnomes_agent::truncate(content, 3000)));

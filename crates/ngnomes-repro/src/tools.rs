@@ -31,6 +31,9 @@ use crate::screen;
 /// Directory (relative to the work dir) holding reproducer files.
 pub const REPRO_DIR: &str = ".ngnomes-repro";
 
+/// Bytes of each stream kept of a reproducer run.
+pub const RUN_CAPTURE: usize = 1 << 20;
+
 /// What the agent is trying to hit.
 #[derive(Debug, Clone)]
 pub struct Target {
@@ -257,7 +260,9 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         if settings.coverage {
             let _ = sandbox.exec(&coverage::reset_command(), &ExecOptions::timeout(120)).await;
         }
-        let out = sandbox.exec(&command, &ExecOptions::timeout(settings.run_timeout_secs).with_env(env.clone())).await?;
+        // The run's output is read as data: a sanitizer's report is known by
+        // its first line, which is the first thing a kept tail would drop.
+        let out = sandbox.exec(&command, &ExecOptions::timeout(settings.run_timeout_secs).with_env(env.clone()).capturing(RUN_CAPTURE)).await?;
         record.executions += 1;
         record.duration_ms += out.duration_ms;
         record.exit_code = out.exit_code;
@@ -795,7 +800,7 @@ mod tests {
             subsystem: None,
             verification: None,
             priority: 90,
-            triage: None,
+            triage: None, trigger: Default::default(),
             created_at: now(),
         }
     }

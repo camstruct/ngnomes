@@ -33,10 +33,10 @@ pub const LABEL: &str = "ngnomes";
 pub const STDIN_COMMAND_BYTES: usize = 64 * 1024;
 
 async fn docker(args: &[String], timeout: Duration) -> Result<CommandOutput> {
-    docker_with_stdin(args, None, timeout).await
+    docker_with_stdin(args, None, timeout, CAPTURE_LIMIT).await
 }
 
-async fn docker_with_stdin(args: &[String], stdin: Option<&[u8]>, timeout: Duration) -> Result<CommandOutput> {
+async fn docker_with_stdin(args: &[String], stdin: Option<&[u8]>, timeout: Duration, capture: usize) -> Result<CommandOutput> {
     let started = Instant::now();
     let mut child = tokio::process::Command::new("docker")
         .args(args)
@@ -63,8 +63,8 @@ async fn docker_with_stdin(args: &[String], stdin: Option<&[u8]>, timeout: Durat
                 exit_code: out.status.code(),
                 timed_out: false,
                 refused: false,
-                stdout: tail(&out.stdout, CAPTURE_LIMIT),
-                stderr: tail(&out.stderr, CAPTURE_LIMIT),
+                stdout: tail(&out.stdout, capture),
+                stderr: tail(&out.stderr, capture),
                 duration_ms: started.elapsed().as_millis() as u64,
             })
         }
@@ -188,7 +188,7 @@ impl Sandbox for DockerSandbox {
         let args = exec_args(&self.name, &self.workdir, command, opts);
         let stdin = (command.len() > STDIN_COMMAND_BYTES).then_some(command.as_bytes());
         // Backstop: the in-container `timeout` should fire first.
-        let mut out = docker_with_stdin(&args, stdin, opts.timeout + Duration::from_secs(30)).await?;
+        let mut out = docker_with_stdin(&args, stdin, opts.timeout + Duration::from_secs(30), opts.capture).await?;
         out.command = command.to_string();
         // GNU timeout exits 124; busybox timeout passes the child's status
         // through (143 = SIGTERM, 137 = SIGKILL). Only call it a timeout when

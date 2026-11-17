@@ -4,10 +4,18 @@
 //!
 //! 1. **Schedule**: core pool (subsystem entry/core functions, touchers of
 //!    the top shared objects, high-risk subsystems) before the general pool.
-//! 2. **Generalist** (cheap tier, high recall): suspicious points per
-//!    function against the README's CWE checklist, sanitizer-aware.
-//! 3. **Specialists** (main tier): CWE-family few-shot prompts, only for
-//!    families flagged by static signals or the generalist.
+//! 2. **Investigations** (strong tier, tool-using agents): a few
+//!    questions no single function answers, about targets code picks
+//!    from the facts: a security decision and what it should depend on,
+//!    a comparison and the fields it leaves out, data from where it
+//!    enters, an object through its life. A finding stands on lines code
+//!    finds in the functions it names.
+//! 3. **Generalist** (cheap tier, high recall): suspicious points per
+//!    function against the README's CWE checklist, sanitizer-aware,
+//!    each with who decides its trigger.
+//! 4. **Specialists** (main tier): CWE-family few-shot prompts, only for
+//!    families flagged by static signals or the generalist, and for the
+//!    memory families only where data from outside is in play.
 //!    The **logic** family (a security decision that does not hold) is
 //!    gated on what a function is called and is for, not on memory cues.
 //!    **History** (main tier) runs beside them: the project's recent
@@ -17,25 +25,37 @@
 //!    The **rule ledger** starts from the other end: what the project's
 //!    documents and the specifications they link to require, each rule
 //!    quoted, checked against the functions it governs.
-//! 4. **Dedup**: same function + family + overlapping landmarks merge.
-//! 5. **Adversarial verification** (strong tier, tool-using agent): trace a
+//! 5. **Dedup**: same function + family + overlapping landmarks merge.
+//! 6. **Triage** (main tier): each function's points together, refuted
+//!    with a quoted line or given an estimate, and who decides the
+//!    trigger.
+//! 7. **Adversarial verification** (strong tier, tool-using agent): trace a
 //!    path from an entry point, check every guard, correct or reject with
-//!    quoted evidence, emit trigger scaffold and conditions.
-//! 6. **Priority**: score × severity × verdict × subsystem risk × entry
+//!    quoted evidence, emit trigger scaffold and conditions; held to the
+//!    project's documentation and to its own security policy by quote.
+//!    Points are taken by likelihood times stake, in rounds, until the
+//!    verdicts stop paying.
+//! 8. **Second look**: the rejections with the most at stake are read
+//!    by an agent that is given the argument and asked to break it.
+//! 9. **Priority**: likelihood × stake × verdict × subsystem risk × entry
 //!    proximity. Rejected points are kept for the audit record at priority 0.
 //!
 //! Dynamic validation of trigger conditions is Layer 4's job.
 
+pub mod challenge;
 pub mod corpus;
 pub mod generate;
 pub mod graph;
 pub mod history;
+pub mod hunt;
 pub mod points;
+pub mod policy;
 pub mod priority;
 pub mod rules;
 pub mod prompts;
 pub mod signals;
 pub mod triage;
+pub mod variants;
 pub mod verify;
 
 use std::sync::Arc;
@@ -160,16 +180,7 @@ impl Layer for DiscoveryLayer {
         }
         // Rules the checks quoted straight from a passage join the
         // ledger, so the verifier can hold a point to them.
-        let quoted = std::mem::take(&mut *ledger.quoted.lock().unwrap());
-        if !quoted.is_empty() {
-            let mut all = ctx.store.project_rules(ctx.scan)?;
-            for r in quoted {
-                if !all.iter().any(|x| x.id == r.id) {
-                    all.push(r);
-                }
-            }
-            ctx.store.put_project_rules(ctx.scan, all)?;
-        }
+        ledger.join_quoted(ctx)?;
         if !ledger.rules.is_empty() || gen.rule_calls > 0 {
             summary.push_str(&format!("; {}, {} rule check(s)", ledger.note, gen.rule_calls));
         }
@@ -186,11 +197,14 @@ impl Layer for DiscoveryLayer {
 
         // ---- 4. dedup (within function, across families, caller→callee)
         let hunted_with_points: std::collections::BTreeSet<uuid::Uuid> = gen.points.iter().filter_map(|p| p.function).collect();
-        // Stored points were deduplicated by the run that raised them.
-        // With nothing new beside them there is nothing to merge, and a
-        // second pass over its own output would fold away points that
-        // the first one kept apart.
-        let mut points = if gen.points.len() == gen.stored { gen.points } else { points::dedup_with(gen.points, &graph.callers) };
+        // What an earlier run folded has been ranked, triaged or verified
+        // since. It is not compared with itself again: a second pass over
+        // its own output would fold away points that the first one kept
+        // apart. What is still raw is folded into it: the points of the
+        // functions hunted now, and what a run that was cut off before
+        // this step had stored, whether or not this run added anything.
+        let (seen, raw): (Vec<_>, Vec<_>) = gen.points.into_iter().partition(|p| p.priority > 0 || p.triage.is_some() || p.verification.is_some());
+        let mut points = if raw.is_empty() { seen } else { points::absorb(seen, raw, &graph.callers) };
         summary.push_str(&format!("; deduped: {}", points.len()));
         // A function whose points all merged into a callee's has none of
         // its own left: without a marker a resumed run would hunt it again.
@@ -220,18 +234,145 @@ impl Layer for DiscoveryLayer {
             model_off = t.model_off;
         }
 
-        let t_tri = ctx.tokens_used().total() - t_before_triage;
+        let mut t_tri = ctx.tokens_used().total() - t_before_triage;
+
+        // ---- 4c. investigations: the questions no single function
+        // answers. They are few, each reads far more than a hunter does,
+        // and what they find is seated first for verification; so they
+        // come after the per-function passes and go where those point.
+        let mut t_hunt = 0;
+        let mut investigations = 0u32;
+        if model_off.is_none() {
+            let before = ctx.tokens_used().total();
+            let hunted = hunt::run(ctx, &graph, &sources, &lenses, &in_scope, &points).await?;
+            t_hunt = ctx.tokens_used().total() - before;
+            investigations = hunted.run.values().sum::<usize>() as u32;
+            if hunted.planned > 0 {
+                summary.push_str(&format!("; {}", hunted.summary()));
+            }
+            model_off = hunted.model_off.clone();
+            if !hunted.fresh.is_empty() {
+                // Their points are folded into the stored ones, which stay as they are.
+                let fresh: Vec<_> = ctx.store.candidates(ctx.scan)?.into_iter().filter(|p| hunted.fresh.contains(&p.id)).collect();
+                points = points::absorb(std::mem::take(&mut points), fresh, &graph.callers);
+                priority::assign(&mut points, &graph);
+                ctx.store.replace_candidates(ctx.scan, points.clone())?;
+                if model_off.is_none() && ctx.config.discovery.triage && ctx.config.discovery.max_points_verified > 0 {
+                    let before = ctx.tokens_used().total();
+                    let t = triage::run(ctx, &graph, &sources, &mut points).await?;
+                    triage_calls += t.calls;
+                    model_off = t.model_off;
+                    priority::assign(&mut points, &graph);
+                    ctx.store.replace_candidates(ctx.scan, points.clone())?;
+                    t_tri += ctx.tokens_used().total() - before;
+                }
+            }
+        }
 
         // ---- 5. verify
         let mut verified = 0usize;
+        let mut challenged = 0u32;
         let (mut confirmed, mut plausible, mut rejected) = (0usize, 0usize, 0usize);
+        let mut variant_calls = 0u32;
+        let mut asked_again = 0u32;
         if model_off.is_none() {
             let t1 = ctx.tokens_used();
-            let v = verify::run(ctx, &graph, &sources, &mut points).await?;
+            // The queue leaves seats for what is raised after it; the
+            // ones that stay unused are handed back below.
+            let cfg = &ctx.config.discovery;
+            let held = verify::held_back(cfg, points.iter().filter(|p| p.verification.is_some()).count());
+            let mut carry = verify::Carry::default();
+            let mut v = verify::run(ctx, &graph, &sources, &mut points, verify::Seats::Queue { held_back: held }, &mut carry).await?;
+            model_off = v.model_off.clone();
+            // What comes next chooses among the points by their priority,
+            // and a priority is worth what it was computed from: with the
+            // verdicts in, who decides each trigger is the verifier's
+            // word and no longer a forecast.
+            priority::assign(&mut points, &graph);
+            // ---- 5a. variants of what was just confirmed: generalised,
+            // hunted in the functions that use the same things, and
+            // their points triaged and verified like any others. Only
+            // when what they raise can still be verified: otherwise
+            // nothing is marked as done, and a resumed scan with room does them.
+            let mut variants_note = String::new();
+            // A stop that a batch after the queue reports rests on a call
+            // or a few, minutes after the queue's pass had its answers: it
+            // ends the batches, and the verifier's next round is what
+            // says whether the model is gone.
+            let mut batch_off: Option<String> = None;
+            // Whether a pass that came after the batches had a call answered.
+            let mut answered = false;
+            let room = cfg.max_points_verified > points.iter().filter(|p| p.verification.is_some()).count() && (cfg.verify_token_budget == 0 || carry.spent < cfg.verify_token_budget) && !ctx.past(verify::VERIFICATION_DEADLINE);
+            if model_off.is_none() && cfg.variants > 0 && room {
+                let var = variants::run(ctx, &graph, &sources, &plan.functions, &points).await?;
+                variant_calls = var.calls;
+                if var.seeds > 0 || var.model_errors > 0 {
+                    variants_note = format!("; variants: {} confirmed defect(s) generalised, {} function(s) hunted for their siblings, {} point(s)", var.seeds, var.sites, var.fresh.len());
+                    if var.model_errors > 0 {
+                        variants_note.push_str(&format!(" ({} call(s) failed on the model)", var.model_errors));
+                    }
+                }
+                batch_off = var.model_off.clone();
+                let mut fresh = var.fresh;
+                // ---- 5a'. the investigations whose question paid, asked
+                // again with what is now known.
+                if batch_off.is_none() {
+                    let more = hunt::again(ctx, &graph, &sources, &lenses, &in_scope, &points).await?;
+                    asked_again = more.run.values().sum::<usize>() as u32;
+                    if asked_again > 0 || more.model_errors > 0 {
+                        variants_note.push_str(&format!("; asked again: {asked_again} investigation(s) whose question had paid, {} finding(s)", more.fresh.len().saturating_sub(more.set_aside)));
+                        for (n, what) in [(more.set_aside, "case(s) set aside and kept for the verifier"), (more.dropped, "finding(s) dropped for a quote not in its function"), (more.unfinished, "ended without submitting"), (more.skipped_for_time, "skipped for time"), (more.model_errors, "failed on the model")] {
+                            if n > 0 {
+                                variants_note.push_str(&format!(", {n} {what}"));
+                            }
+                        }
+                    }
+                    if !more.fresh.is_empty() {
+                        fresh.extend(ctx.store.candidates(ctx.scan)?.into_iter().filter(|p| more.fresh.contains(&p.id)));
+                    }
+                    batch_off = more.model_off;
+                }
+                if !fresh.is_empty() {
+                    // What this pass raised, or left its mark on, and no verifier has seen.
+                    let marks: std::collections::HashMap<uuid::Uuid, usize> = points.iter().map(|p| (p.id, p.sources.len())).collect();
+                    points = points::absorb(std::mem::take(&mut points), fresh, &graph.callers);
+                    priority::assign(&mut points, &graph);
+                    ctx.store.replace_candidates(ctx.scan, points.clone())?;
+                    let raised: std::collections::HashSet<uuid::Uuid> = points.iter().filter(|p| p.verification.is_none() && marks.get(&p.id).map(|n| p.sources.len() > *n).unwrap_or(true)).map(|p| p.id).collect();
+                    if !raised.is_empty() {
+                        if cfg.triage && batch_off.is_none() {
+                            let t = triage::run(ctx, &graph, &sources, &mut points).await?;
+                            triage_calls += t.calls;
+                            if t.model_errors > 0 {
+                                variants_note.push_str(&format!("; {} triage call(s) for what was raised failed on the model, left as scored", t.model_errors));
+                            }
+                            batch_off = t.model_off;
+                            priority::assign(&mut points, &graph);
+                            ctx.store.replace_candidates(ctx.scan, points.clone())?;
+                        }
+                        let again = verify::run(ctx, &graph, &sources, &mut points, verify::Seats::Only(&raised), &mut carry).await?;
+                        model_off = again.model_off.clone();
+                        answered |= again.verified > 0;
+                        v.absorb(again, false);
+                        let unseated = points.iter().filter(|p| raised.contains(&p.id) && p.verification.is_none() && verify::eligible(p, cfg.min_score_to_verify)).count();
+                        if unseated > 0 {
+                            variants_note.push_str(&format!("; {unseated} point(s) raised after verification were left without a verifier"));
+                        }
+                    }
+                }
+            }
+            // The seats that were held and not used go back to the queue,
+            // which continues where it stopped.
+            if v.seats_held && model_off.is_none() {
+                let rest = verify::run(ctx, &graph, &sources, &mut points, verify::Seats::Queue { held_back: 0 }, &mut carry).await?;
+                model_off = rest.model_off.clone();
+                answered |= rest.verified > 0;
+                v.absorb(rest, true);
+            }
             let t_ver = ctx.tokens_used().total() - t1.total();
-            summary.push_str(&format!("; tokens: generation {}k, triage {}k, verification {}k", t_gen / 1000, t_tri / 1000, t_ver / 1000));
+            summary.push_str(&format!("; tokens: generation {}k, triage {}k, investigations {}k, verification {}k", t_gen / 1000, t_tri / 1000, t_hunt / 1000, t_ver / 1000));
+            summary.push_str(&variants_note);
             verified = v.verified;
-            model_off = v.model_off;
             for p in &points {
                 match p.verdict() {
                     Some(Verdict::Confirmed) => confirmed += 1,
@@ -253,6 +394,27 @@ impl Layer for DiscoveryLayer {
             if !v.stopped.is_empty() {
                 summary.push_str(&format!("; verification ended because {}", v.stopped));
             }
+            // ---- 5b. a second look at the rejections that would matter most
+            if model_off.is_none() && ctx.config.discovery.challenges > 0 {
+                let ch = challenge::run(ctx, &graph, &sources, &mut points).await?;
+                if ch.tried > 0 || ch.model_errors > 0 {
+                    summary.push_str(&format!("; second look at {} rejection(s): {} overturned", ch.tried, ch.overturned));
+                    if ch.unfinished > 0 {
+                        summary.push_str(&format!(" ({} ended without a submission)", ch.unfinished));
+                    }
+                    if ch.model_errors > 0 {
+                        summary.push_str(&format!(" ({} failed on the model)", ch.model_errors));
+                    }
+                }
+                challenged = ch.tried as u32;
+                answered |= ch.tried > 0;
+                model_off = ch.model_off;
+            }
+            // A batch that stopped and nothing answered since: that is all
+            // that is known of the model.
+            if model_off.is_none() && !answered {
+                model_off = batch_off;
+            }
         }
 
         // ---- 6. priority + store + corpus
@@ -269,6 +431,6 @@ impl Layer for DiscoveryLayer {
         if let Some(reason) = model_off {
             summary.push_str(&format!("; MODEL PASSES STOPPED: {reason}"));
         }
-        Ok(LayerReport::new(summary).with_tasks((gen.generalist_calls + gen.specialist_calls + gen.history_calls + history.calls + gen.rule_calls + ledger.calls + triage_calls + verified as u32).max(1)))
+        Ok(LayerReport::new(summary).with_tasks((investigations + gen.generalist_calls + gen.specialist_calls + gen.history_calls + history.calls + gen.rule_calls + ledger.calls + triage_calls + variant_calls + asked_again + verified as u32 + challenged).max(1)))
     }
 }

@@ -23,7 +23,7 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use ngnomes_core::config::{PipelineConfig, Tier};
-use ngnomes_core::domain::{DefectCluster, DisclosureReport, Patch, Reproducer, Verdict, VulnerabilityCandidate};
+use ngnomes_core::domain::{DefectCluster, DisclosureReport, Patch, ReportClass, Reproducer, Verdict, VulnerabilityCandidate};
 use ngnomes_core::error::{Error, Result};
 use ngnomes_llm::{ChatMessage, ChatRequest};
 use ngnomes_orchestrator::{Layer, LayerContext, LayerReport};
@@ -85,6 +85,16 @@ fn record_text(c: &VulnerabilityCandidate, r: Option<&Reproducer>, p: Option<&Pa
     let mut s = format!("title: {}\nfile: {}\nfunction: {}\nfamily: {} {}\ndescription: {}\nlandmarks: {}\n", c.title, c.primary_location.file.display(), c.function_name, c.family.as_str(), c.cwe.as_ref().map(|x| x.0.clone()).unwrap_or_default(), c.description, c.landmarks);
     if let Some(v) = &c.verification {
         s.push_str(&format!("verifier evidence: {}\nverifier reasoning: {}\npath from entry: {}\nattacker_reachable: {}\napi_misuse_only: {}\n", v.evidence.join(" | "), v.reasoning, v.reachability_path.join(" → "), v.attacker_reachable, v.api_misuse_only));
+        if !v.configuration.trim().is_empty() {
+            s.push_str(&format!("configuration the trigger needs: {}\n", v.configuration.trim()));
+        }
+    }
+    s.push_str(&format!("trigger decided by: {}\n", markdown::trigger_words(c.decided_by())));
+    let reasons = severity::bug_reasons(c, r);
+    if reasons.is_empty() {
+        s.push_str("class: vulnerability (input data reaches the defect through the project's interface)\n");
+    } else {
+        s.push_str(&format!("class: BUG, not a vulnerability, because {}. Write it as a bug report: do not call it a vulnerability or a security issue and do not speak of an attacker.\n", reasons.join("; ")));
     }
     if members > 1 {
         s.push_str(&format!("confirmed at {members} call sites (one root cause)\n"));
@@ -154,6 +164,8 @@ impl Layer for ReportLayer {
         let mut stored: Vec<DisclosureReport> = ctx.store.reports(ctx.scan)?;
         let functions: BTreeSet<String> = ctx.store.functions(ctx.scan)?.into_iter().map(|f| f.name).collect();
         let inventory = ctx.store.inventory(ctx.scan)?.unwrap_or_default();
+        // The facts, for reading how a stored reproducer reaches its defect.
+        let graph = ngnomes_discovery::graph::Graph::load(ctx)?;
         let root = ctx.scope.root.clone();
         let project = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "project".into());
         let data_dir = ctx.config.data_dir_for(&root);
@@ -185,12 +197,18 @@ impl Layer for ReportLayer {
             todo.push((cl.clone(), c.clone(), r.clone(), p));
         }
         let reported_candidates: BTreeSet<Uuid> = clusters.iter().filter(|cl| reproducers.iter().any(|r| r.cluster == Some(cl.id) && r.reproduced())).flat_map(|cl| cl.members.iter().copied()).collect();
-        let mut unverified: Vec<VulnerabilityCandidate> = candidates.values().filter(|c| c.verdict() == Some(Verdict::Confirmed) && !c.documented_misuse() && !reported_candidates.contains(&c.id) && !c.sources.iter().any(|s| s == "reproduction")).cloned().collect();
+        // What reproduction left out on purpose is listed apart from what it did not get to.
+        let left_out = |c: &VulnerabilityCandidate| c.misuse_only() && !ctx.config.reproduction.include_misuse;
+        let mut unverified: Vec<VulnerabilityCandidate> = candidates.values().filter(|c| c.verdict() == Some(Verdict::Confirmed) && !c.documented_misuse() && !left_out(c) && !reported_candidates.contains(&c.id) && !c.sources.iter().any(|s| s == "reproduction")).cloned().collect();
         unverified.sort_by(|a, b| b.priority.cmp(&a.priority));
+        // Real as far as the verifier went, and reached only by misusing
+        // the interface: not reproduced, not reported.
+        let mut misuse: Vec<VulnerabilityCandidate> = candidates.values().filter(|c| left_out(c) && !c.documented_misuse() && !reported_candidates.contains(&c.id)).cloned().collect();
+        misuse.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.title.cmp(&b.title)));
         // Set aside by the verifier: the trigger breaks a documented rule.
         let mut documented: Vec<VulnerabilityCandidate> = candidates.values().filter(|c| c.verdict() != Some(Verdict::Rejected) && c.documented_misuse() && !reported_candidates.contains(&c.id)).cloned().collect();
         documented.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.title.cmp(&b.title)));
-        if todo.is_empty() && unverified.is_empty() && documented.is_empty() {
+        if todo.is_empty() && unverified.is_empty() && documented.is_empty() && misuse.is_empty() {
             return Ok(LayerReport::new(format!("nothing to report ({} candidate(s), none confirmed or reproduced)", candidates.len())));
         }
         std::fs::create_dir_all(&reports_dir)?;
@@ -250,18 +268,25 @@ impl Layer for ReportLayer {
             if ctx.control.cancelled() {
                 break;
             }
-            if r.allocation_failure_injected.is_none() && r.expected_matched {
-                // Records written before the flag existed: decide it from
-                // the stored sources and commands.
+            if (r.allocation_failure_injected.is_none() || r.approach.is_none()) && r.expected_matched {
+                // Records written before these were read from the
+                // reproducer: decide them from the stored sources and
+                // commands.
                 let meta: HashMap<String, String> = ctx.store.artifacts(ctx.scan)?.into_iter().map(|a| (a.id, a.kind)).collect();
-                let mut texts = Vec::new();
-                for id in r.artifacts.iter().filter(|id| meta.get(*id).map(|k| k == "reproducer-source").unwrap_or(false)) {
+                let mut texts: Vec<(String, String)> = Vec::new();
+                for (path, id) in r.files.iter().zip(r.artifacts.iter().filter(|id| meta.get(*id).map(|k| k == "reproducer-source").unwrap_or(false))) {
                     if let Some(b) = ctx.store.artifact_bytes(ctx.scan, id)? {
-                        texts.push(String::from_utf8_lossy(&b).into_owned());
+                        texts.push((path.clone(), String::from_utf8_lossy(&b).into_owned()));
                     }
                 }
-                let (b, run) = build_and_run_of(&r.build_and_run);
-                r.allocation_failure_injected = ngnomes_repro::screen::allocation_failure_injection(texts.iter().map(String::as_str), &b, &run);
+                if r.allocation_failure_injected.is_none() {
+                    let (b, run) = build_and_run_of(&r.build_and_run);
+                    r.allocation_failure_injected = ngnomes_repro::screen::allocation_failure_injection(texts.iter().map(|(_, t)| t.as_str()), &b, &run);
+                }
+                if r.approach.is_none() && !texts.is_empty() {
+                    let root = ctx.scope.root.clone();
+                    r.approach = Some(ngnomes_repro::approach::of(&graph, &inventory.sources, &|p| std::fs::read_to_string(root.join(p)).ok(), texts.iter().map(|(p, t)| (p.as_str(), t.as_str()))));
+                }
             }
             let mut rep = DisclosureReport::new(c.id, true);
             rep.identifier = kept_ids.get(&cl.id).cloned().unwrap_or_else(|| {
@@ -271,6 +296,9 @@ impl Layer for ReportLayer {
             rep.cluster = Some(cl.id);
             rep.cwes = c.cwe.iter().map(|x| x.0.clone()).collect();
             rep.severity = severity::compute(&c, Some(&r));
+            rep.class = Some(severity::classify(&c, Some(&r)));
+            rep.class_reasons = severity::bug_reasons(&c, Some(&r));
+            let is_bug = rep.class == Some(ReportClass::Bug);
             rep.evidence_level = severity::evidence_level(Some(&r), p.as_ref());
             rep.project = project.clone();
             rep.commit = commit.clone();
@@ -301,7 +329,11 @@ impl Layer for ReportLayer {
                     match ctx.complete_tier(Tier::Main, req).await {
                         Ok(resp) => {
                             let j: ProseJson = resp.json().unwrap_or_default();
-                            let sr = screen::screen(&format!("{}\n{}", j.title, j.description), &known, &allowed, &wrong);
+                            let mut sr = screen::screen(&format!("{}\n{}", j.title, j.description), &known, &allowed, &wrong);
+                            if is_bug {
+                                sr.problems.extend(screen::class_problems(&format!("{}\n{}", j.title, j.description)));
+                                sr.ok = sr.problems.is_empty();
+                            }
                             if sr.ok && !j.description.trim().is_empty() {
                                 prose = Some((j.title, j.description));
                                 break;
@@ -328,9 +360,14 @@ impl Layer for ReportLayer {
                 }
                 None => {
                     screened += usize::from(!rep.screen_notes.is_empty());
-                    rep.title = c.title.clone();
-                    rep.description = fallback_description(&c, Some(&r), p.as_ref());
-                    rep.screen_notes.push("description generated by code (model prose unavailable or refused)".into());
+                    // What discovery wrote before anything ran: kept
+                    // where it describes the code, dropped where it
+                    // claims an outcome that was not observed.
+                    let extra: &[&str] = if is_bug { screen::VULNERABILITY_WORDS } else { &[] };
+                    let title = screen::without_unobserved(&c.title, &wrong, extra);
+                    rep.title = if title.is_empty() { format!("{} in {}", r.signature.as_ref().map(|g| g.kind.replace('-', " ")).unwrap_or_else(|| "Defect".into()), c.function_name) } else { title };
+                    rep.description = screen::without_unobserved(&fallback_description(&c, Some(&r), p.as_ref()), &wrong, extra);
+                    rep.screen_notes.push("description generated by code (model prose unavailable or refused); sentences claiming a signal that was not observed were left out".into());
                 }
             }
             rep.introduction = rep.description.lines().next().unwrap_or("").to_string();
@@ -444,19 +481,37 @@ impl Layer for ReportLayer {
         }
 
         // ---- index + SARIF over every report of the scan
-        let all_reports: Vec<DisclosureReport> = ctx.store.reports(ctx.scan)?;
+        let mut all_reports: Vec<DisclosureReport> = ctx.store.reports(ctx.scan)?;
+        // A report written before reports were classed is classed now,
+        // from the same records, so the index can say which is which.
+        let mut classed = false;
+        for rep in all_reports.iter_mut().filter(|r| r.class.is_none()) {
+            if let Some(c) = candidates.get(&rep.candidate) {
+                let r = reproducers.iter().find(|r| Some(r.id) == rep.reproducer);
+                rep.class = Some(severity::classify(c, r));
+                rep.class_reasons = severity::bug_reasons(c, r);
+                classed = true;
+            }
+        }
+        if classed {
+            ctx.store.replace_reports(ctx.scan, all_reports.clone())?;
+        }
         let pairs: Vec<(DisclosureReport, VulnerabilityCandidate)> = all_reports.iter().filter_map(|r| candidates.get(&r.candidate).map(|c| (r.clone(), c.clone()))).collect();
-        write_dir(&reports_dir, "INDEX.md", markdown::index_markdown(&pairs, &unverified, &documented, &ctx.scan.to_string()).as_bytes())?;
+        write_dir(&reports_dir, "INDEX.md", markdown::index_markdown(&pairs, &unverified, &documented, &misuse, &ctx.scan.to_string()).as_bytes())?;
         if cfg.sarif {
             write_dir(&reports_dir, "findings.sarif", serde_json::to_string_pretty(&sarif::document(&all_reports))?.as_bytes())?;
         }
 
-        let mut summary = format!("{} report(s) written to {} ({} unverified candidate(s) listed in INDEX.md)", written.len(), reports_dir.strip_prefix(&root).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| reports_dir.to_string_lossy().into_owned()), unverified.len());
+        let bugs = written.iter().filter(|(r, _)| r.class == Some(ReportClass::Bug)).count();
+        let mut summary = format!("{} report(s) written to {}: {} vulnerabilit{}, {} bug(s) ({} unverified candidate(s) listed in INDEX.md)", written.len(), reports_dir.strip_prefix(&root).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| reports_dir.to_string_lossy().into_owned()), written.len() - bugs, if written.len() - bugs == 1 { "y" } else { "ies" }, bugs, unverified.len());
         if let Some((r, _)) = written.first() {
             summary.push_str(&format!("; first: {} {} [{}] {}", r.identifier, severity::label(r.severity), severity::evidence_label(r.evidence_level), r.title));
         }
         if !documented.is_empty() {
             summary.push_str(&format!("; {} candidate(s) set aside as documented behaviour", documented.len()));
+        }
+        if !misuse.is_empty() {
+            summary.push_str(&format!("; {} candidate(s) set aside as reachable only by misusing the interface", misuse.len()));
         }
         if screened > 0 {
             summary.push_str(&format!("; {screened} description(s) fell back to code after the facts screen"));

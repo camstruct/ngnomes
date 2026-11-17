@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use ngnomes_context::sources::SourceCache;
 use ngnomes_core::config::Tier;
-use ngnomes_core::domain::{FunctionRecord, Triage, VulnerabilityCandidate};
+use ngnomes_core::domain::{FunctionRecord, Triage, Trigger, VulnerabilityCandidate};
 use ngnomes_core::error::Result;
 use ngnomes_llm::{ChatMessage, ChatRequest};
 use ngnomes_orchestrator::LayerContext;
@@ -76,11 +76,13 @@ struct TriagePoint {
     quote: String,
     #[serde(deserialize_with = "ngnomes_context::sources::flex_string")]
     reason: String,
+    #[serde(deserialize_with = "ngnomes_context::sources::flex_string")]
+    trigger: String,
 }
 
 impl Default for TriagePoint {
     fn default() -> Self {
-        Self { n: 0, stands: true, likelihood: 0.0, quote: String::new(), reason: String::new() }
+        Self { n: 0, stands: true, likelihood: 0.0, quote: String::new(), reason: String::new(), trigger: String::new() }
     }
 }
 
@@ -143,14 +145,17 @@ pub fn read(answer: &str, points: &[&VulnerabilityCandidate], shown: &str) -> Ve
             let t = parsed.points.iter().find(|t| t.n == i + 1)?;
             let likelihood = if t.likelihood.is_finite() { t.likelihood.clamp(0.0, 1.0) } else { p.score };
             let reason = ngnomes_context::sources::cap(t.reason.trim(), 300);
+            // Who decides the trigger is a judgement of its own: it
+            // stands whatever becomes of the refutation.
+            let trigger = Trigger::parse(&t.trigger);
             if t.stands {
-                return Some(Triage { stands: true, likelihood, quote: String::new(), reason });
+                return Some(Triage { stands: true, likelihood, quote: String::new(), reason, trigger });
             }
             let quote = squeeze(&t.quote);
             if quote.chars().count() >= MIN_QUOTE_CHARS && shown.contains(&quote) {
-                Some(Triage { stands: false, likelihood, quote: ngnomes_context::sources::cap(&quote, 300), reason })
+                Some(Triage { stands: false, likelihood, quote: ngnomes_context::sources::cap(&quote, 300), reason, trigger })
             } else {
-                Some(Triage { stands: true, likelihood: p.score, quote: String::new(), reason: "refuted without a line of the code shown; left as the generator scored it".into() })
+                Some(Triage { stands: true, likelihood: p.score, quote: String::new(), reason: "refuted without a line of the code shown; left as the generator scored it".into(), trigger })
             }
         })
         .collect()
@@ -269,7 +274,7 @@ mod tests {
     use ngnomes_core::domain::{now, CodeLocation, CweFamily, ExpectedSignal, Severity, Verdict, Verification};
 
     fn point(title: &str, score: f32) -> VulnerabilityCandidate {
-        VulnerabilityCandidate { id: Uuid::new_v4(), title: title.into(), cwe: None, family: CweFamily::Spatial, severity: Severity::Medium, primary_location: CodeLocation { file: "a.c".into(), line_start: 1, line_end: 9 }, function: Some(Uuid::new_v4()), function_name: "f".into(), landmarks: "the memcpy".into(), description: "n is not checked".into(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score, sources: vec!["generalist".into()], subsystem: None, verification: None, triage: None, priority: 1, created_at: now() }
+        VulnerabilityCandidate { id: Uuid::new_v4(), title: title.into(), cwe: None, family: CweFamily::Spatial, severity: Severity::Medium, primary_location: CodeLocation { file: "a.c".into(), line_start: 1, line_end: 9 }, function: Some(Uuid::new_v4()), function_name: "f".into(), landmarks: "the memcpy".into(), description: "n is not checked".into(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score, sources: vec!["generalist".into()], subsystem: None, verification: None, triage: None, trigger: Default::default(), priority: 1, created_at: now() }
     }
 
     const SHOWN: &str = "int f(struct b *p, const char *d, unsigned n) {\n    if (n > sizeof(p->buf))\n        return -1;\n    memcpy(p->buf, d, n);\n    return 0;\n}\n";

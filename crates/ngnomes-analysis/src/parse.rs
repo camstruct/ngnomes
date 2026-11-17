@@ -10,9 +10,10 @@ pub enum Lang {
     Cpp,
 }
 
-/// Grammar by extension. Headers default to C unless clearly C++.
+/// Grammar by extension. Headers default to C unless clearly C++. A
+/// header template (`name.h.in`) is read as the header it becomes.
 pub fn lang_for(path: &Path) -> Option<Lang> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let ext = ngnomes_core::scope::source_extension(path)?;
     Some(match ext.as_str() {
         "c" | "h" | "inl" => Lang::C,
         "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" | "ipp" | "tcc" => Lang::Cpp,
@@ -30,16 +31,24 @@ pub fn parse(lang: Lang, source: &[u8]) -> Option<Tree> {
     parser.parse(source, None)
 }
 
-/// Depth-first visit of every node under `node` (inclusive). The callback
-/// returns `false` to skip a node's children.
+/// Depth-first visit of every node under `node` (inclusive), parents
+/// before children and children in source order. The callback returns
+/// `false` to skip a node's children.
+///
+/// The nodes still to visit are kept in a list, not on the call stack:
+/// a syntax tree nests as deep as its source does (a sum of thousands
+/// of terms, a table of thousands of initialisers, a ladder of
+/// `else if`), and a thread's stack does not.
 pub fn walk<'a>(node: Node<'a>, f: &mut dyn FnMut(Node<'a>) -> bool) {
-    if !f(node) {
-        return;
-    }
-    let mut cursor = node.walk();
-    let children: Vec<Node<'a>> = node.children(&mut cursor).collect();
-    for c in children {
-        walk(c, f);
+    let mut pending = vec![node];
+    while let Some(n) = pending.pop() {
+        if !f(n) {
+            continue;
+        }
+        let mut cursor = n.walk();
+        let from = pending.len();
+        pending.extend(n.children(&mut cursor));
+        pending[from..].reverse();
     }
 }
 
@@ -161,10 +170,55 @@ mod tests {
         assert_eq!(lang_for(Path::new("a.c")), Some(Lang::C));
         assert_eq!(lang_for(Path::new("a.hpp")), Some(Lang::Cpp));
         assert_eq!(lang_for(Path::new("Makefile")), None);
+        assert_eq!((lang_for(Path::new("include/api.h.in")), lang_for(Path::new("Makefile.in"))), (Some(Lang::C), None));
         assert_eq!(base_type("const struct pkt *"), "pkt");
         assert_eq!(base_type("pkt_t"), "pkt_t");
         assert_eq!(base_type("unsigned char *"), "char");
         assert_eq!(base_type("std::string &"), "std::string");
+    }
+
+    /// A tree nested thousands of levels deep is walked on a small
+    /// stack, in the order a recursive walk would take.
+    #[test]
+    fn a_deeply_nested_tree_is_walked_without_recursion() {
+        let terms = 20_000;
+        let src = format!("int f(void) {{ return {}1; }}\nint g(void) {{ return 2; }}", "1 + ".repeat(terms));
+        let facts = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let tree = parse(Lang::C, src.as_bytes()).unwrap();
+                let (mut numbers, mut order) = (0usize, Vec::new());
+                walk(tree.root_node(), &mut |n| {
+                    match n.kind() {
+                        "number_literal" => numbers += 1,
+                        "function_definition" => order.push(lines(n).0),
+                        _ => {}
+                    }
+                    true
+                });
+                // The whole extraction of such a file, too.
+                let facts = crate::extract::extract_texts(&[(std::path::PathBuf::from("a.c"), src.into_bytes())]);
+                (numbers, order, facts.functions.len())
+            })
+            .unwrap()
+            .join()
+            .expect("no stack overflow");
+        assert_eq!(facts, (terms + 2, vec![1, 2], 2));
+        // Children a callback declines are skipped; their siblings are not.
+        let src = b"int f(void) { return 1; } int g(void) { return 2; }";
+        let tree = parse(Lang::C, src).unwrap();
+        let (mut seen, mut functions) = (Vec::new(), 0);
+        walk(tree.root_node(), &mut |n| {
+            if n.kind() == "number_literal" {
+                seen.push(text(n, src).to_string());
+            }
+            if n.kind() == "function_definition" {
+                functions += 1;
+            }
+            // The first function's body is declined.
+            !(n.kind() == "function_definition" && functions == 1)
+        });
+        assert_eq!((seen, functions), (vec!["2".to_string()], 2));
     }
 
     #[test]

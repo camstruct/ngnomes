@@ -1170,6 +1170,7 @@ dependencies = [
  "ngnomes-build",
  "ngnomes-context",
  "ngnomes-core",
+ "ngnomes-discovery",
  "ngnomes-guidelines",
  "ngnomes-llm",
  "ngnomes-orchestrator",

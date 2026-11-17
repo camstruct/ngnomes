@@ -63,49 +63,68 @@ impl AgentPool {
         Fut: Future<Output = Result<R>> + Send + 'static,
     {
         let work = Arc::new(work);
-        let mut set = JoinSet::new();
-        for (idx, task) in tasks.into_iter().enumerate() {
-            let permits = Arc::clone(&self.permits);
-            let work = Arc::clone(&work);
-            let control = self.control.clone();
-            set.spawn(async move {
-                let _permit = permits.acquire_owned().await.expect("semaphore closed");
-                if control.as_ref().map(|c| c.cancelled()).unwrap_or(false) {
-                    return (idx, Err(Error::Cancelled));
-                }
-                (idx, work(task).await)
-            });
-        }
-
-        let total = set.len();
+        let total = tasks.len();
+        let mut set: JoinSet<(usize, Result<R>)> = JoinSet::new();
         let mut done = 0usize;
-        let mut slots: Vec<Option<Result<R>>> = Vec::new();
-        while let Some(joined) = set.join_next().await {
-            // Work a cancel stopped is not done: progress stays where it was.
-            if !matches!(joined, Ok((_, Err(Error::Cancelled)))) {
-                done += 1;
-                if let Some(p) = &self.progress {
-                    p(done, total);
-                }
-            }
+        let mut slots: Vec<Option<Result<R>>> = (0..total).map(|_| None).collect();
+        // A panic in one agent must not take the layer down. The index of
+        // a panicked task cannot be recovered: its slot stays empty and is
+        // answered with what the panic said.
+        let mut panicked: Option<String> = None;
+        let mut record = |joined: std::result::Result<(usize, Result<R>), tokio::task::JoinError>, slots: &mut Vec<Option<Result<R>>>| {
             match joined {
                 Ok((idx, res)) => {
-                    if slots.len() <= idx {
-                        slots.resize_with(idx + 1, || None);
+                    // Work a cancel stopped is not done: progress stays where it was.
+                    if !matches!(res, Err(Error::Cancelled)) {
+                        done += 1;
+                        if let Some(p) = &self.progress {
+                            p(done, total);
+                        }
                     }
                     slots[idx] = Some(res);
                 }
                 Err(e) => {
-                    // A panic in one agent must not take the layer down.
-                    // We cannot recover the index from a panicked task, so
-                    // record it at the end; the layer sees an error either way.
-                    slots.push(Some(Err(Error::Other(format!("agent task panicked: {e}")))));
+                    done += 1;
+                    if let Some(p) = &self.progress {
+                        p(done, total);
+                    }
+                    panicked = Some(e.to_string());
                 }
             }
+        };
+        for (idx, task) in tasks.into_iter().enumerate() {
+            // A seat is taken here, in the order the tasks were given. Taken
+            // by each task when it is first polled, the order would be the
+            // scheduler's: on a runtime with several workers the last task
+            // given is often among the first to start, and a layer that
+            // hands its work over best first would have the best cut off by
+            // a deadline as readily as the worst.
+            let permit = loop {
+                tokio::select! {
+                    biased;
+                    permit = Arc::clone(&self.permits).acquire_owned() => break permit.expect("semaphore closed"),
+                    Some(joined) = set.join_next() => record(joined, &mut slots),
+                }
+            };
+            if self.control.as_ref().map(|c| c.cancelled()).unwrap_or(false) {
+                slots[idx] = Some(Err(Error::Cancelled));
+                continue;
+            }
+            let work = Arc::clone(&work);
+            set.spawn(async move {
+                let _permit = permit;
+                (idx, work(task).await)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            record(joined, &mut slots);
         }
         slots
             .into_iter()
-            .map(|s| s.unwrap_or_else(|| Err(Error::Other("agent task vanished".into()))))
+            .map(|s| s.unwrap_or_else(|| Err(Error::Other(match &panicked {
+                Some(why) => format!("agent task panicked: {why}"),
+                None => "agent task vanished".into(),
+            }))))
             .collect()
     }
 }
@@ -190,6 +209,49 @@ mod tests {
         }
         assert!(peak.load(Ordering::SeqCst) <= 2);
         assert!(peak.load(Ordering::SeqCst) >= 1);
+    }
+
+    /// Tasks start in the order they were given, whatever the runtime:
+    /// a layer hands its work over best first and counts on a deadline
+    /// cutting off the worst. On several workers, tasks that each took
+    /// their seat when first polled started in the scheduler's order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tasks_start_in_the_order_given_on_several_workers() {
+        for _ in 0..20 {
+            let pool = AgentPool::new(4);
+            let started = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let s2 = Arc::clone(&started);
+            // From a spawned task, as under the terminal UI: there the last task spawned used to be polled first.
+            let out = tokio::spawn(async move {
+                pool.run_all((0..24usize).collect(), move |i| {
+                    let s = Arc::clone(&s2);
+                    async move {
+                        s.lock().unwrap().push(i);
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        Ok(i)
+                    }
+                })
+                .await
+            })
+            .await
+            .unwrap();
+            assert_eq!(out.into_iter().map(|r| r.unwrap()).collect::<Vec<_>>(), (0..24).collect::<Vec<_>>());
+            let started = started.lock().unwrap().clone();
+            // A task may overtake the ones in flight beside it, never one that had no seat yet.
+            for (place, task) in started.iter().enumerate() {
+                assert!(task.abs_diff(place) < 4, "task {task} started in place {place}: {started:?}");
+            }
+        }
+    }
+
+    /// A panic in one task is that task's error, and the others' results stay theirs.
+    #[tokio::test]
+    async fn a_panicked_task_is_an_error_in_its_own_place() {
+        let pool = AgentPool::new(2);
+        let out = pool.run_all(vec![1u32, 2, 3], |n| async move { if n == 2 { panic!("boom") } else { Ok(n) } }).await;
+        assert_eq!(out.len(), 3);
+        assert_eq!((out[0].as_ref().ok(), out[2].as_ref().ok()), (Some(&1), Some(&3)));
+        assert!(matches!(&out[1], Err(Error::Other(m)) if m.contains("panicked")), "{:?}", out[1]);
     }
 
     #[tokio::test]

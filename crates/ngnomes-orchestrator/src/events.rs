@@ -97,7 +97,10 @@ impl Sandbox for TracingSandbox {
             let full = redact(&format!("{}\n{}", out.stdout, out.stderr));
             let mut artifact = None;
             if let Some((store, scan, excerpt)) = &self.store {
-                if full.len() > *excerpt {
+                // Output a caller asked for whole is data it reads (a
+                // listing, a file of the tree): the command is on record,
+                // and its output is not kept a second time.
+                if full.len() > *excerpt && opts.capture <= ngnomes_sandbox::CAPTURE_LIMIT {
                     artifact = store.put_artifact(*scan, "command-output", &format!("{}/sandbox/{}", scan, self.label), full.as_bytes()).ok().map(|a| a.id);
                 }
             }

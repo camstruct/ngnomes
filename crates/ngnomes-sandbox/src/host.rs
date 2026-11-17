@@ -12,7 +12,7 @@ use ngnomes_core::config::SandboxBackend;
 use ngnomes_core::error::{Error, Result};
 
 use crate::guard::system_change;
-use crate::output::{tail, CommandOutput, CAPTURE_LIMIT};
+use crate::output::{tail, CommandOutput};
 use crate::{ExecOptions, Sandbox, SandboxProvider, SandboxSpec};
 
 #[derive(Debug, Clone)]
@@ -94,8 +94,8 @@ impl Sandbox for HostSandbox {
                     exit_code: out.status.code(),
                     timed_out: false,
                     refused: false,
-                    stdout: tail(&out.stdout, CAPTURE_LIMIT),
-                    stderr: tail(&out.stderr, CAPTURE_LIMIT),
+                    stdout: tail(&out.stdout, opts.capture),
+                    stderr: tail(&out.stderr, opts.capture),
                     duration_ms,
                 }
             }
@@ -172,7 +172,7 @@ mod tests {
         assert_eq!(out.stdout.trim(), "42");
 
         let started = Instant::now();
-        let opts = ExecOptions { cwd: None, timeout: Duration::from_millis(300), env: Default::default() };
+        let opts = ExecOptions { timeout: Duration::from_millis(300), ..ExecOptions::timeout(1) };
         let out = sb().exec("sleep 10", &opts).await.unwrap();
         assert!(out.timed_out && !out.success());
         assert!(started.elapsed() < Duration::from_secs(5));
