@@ -376,6 +376,32 @@ async fn resume_counts_stored_cluster_members_as_done() {
     fs::remove_dir_all(&root).ok();
 }
 
+/// A variant built with the sanitizer but without coverage notes is sent
+/// to repair like a failed build: without coverage no run can say what it
+/// reached. When the repair does not bring the flag to the compiler, the
+/// build is kept, and the layer says it has no coverage.
+#[tokio::test]
+async fn a_variant_without_coverage_notes_is_repaired_and_otherwise_kept_with_a_note() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = Arc::new(ScriptedSandbox::new());
+    sb.on_stdout("nm -A", "OBJECTS=3\nSAN=9\nGCNO=0\nGCOV=yes\n");
+    sb.on_stdout("gcov", "DUMPED");
+    sb.with_file(ngnomes_repro::coverage::DUMP_PATH, GCOV);
+    sb.on(RUN, 1, ASAN);
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    let s = &report.summary;
+    assert!(llm.count("You repair a C/C++ build configuration") >= 1, "the build without coverage went to repair: {s}");
+    assert!(s.contains("0 coverage note(s)") && s.contains("WITHOUT COVERAGE: the repair could not bring the coverage flag to the compiler"), "{s}");
+    assert_eq!(sb.snapshots().len(), 1, "the instrumented build is still the variant");
+    fs::remove_dir_all(&root).ok();
+}
+
 /// An attempt the model cut short concluded nothing: a resumed scan makes
 /// it again, and its record takes the old one's place. A record written
 /// before the flag existed is known by its notes.

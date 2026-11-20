@@ -113,10 +113,15 @@ pub fn plan(profile: &BuildProfile, variant: Variant, coverage: bool) -> Plan {
     // A variant that was validated (and possibly repaired by the agent)
     // keeps its exact commands: the thread variant of a CMake tree builds
     // into its own directory, which the plain build would never touch.
+    // Its `CFLAGS=…` arguments are brought up to the flags wanted today
+    // (merging adds only what is missing).
     if let Some(v) = profile.variants.get(variant.name()).filter(|v| !v.build.is_empty() || !v.configure.is_empty()) {
+        let flags = variant.flags(coverage);
         let mut env = profile.plain.env.clone();
         env.extend(v.env.clone());
-        return Plan { configure: v.configure.clone(), build: v.build.clone(), env };
+        let configure = v.configure.iter().map(|c| inject_assignment_flags(c, &flags)).collect();
+        let build = v.build.iter().map(|c| inject_assignment_flags(c, &flags)).collect();
+        return Plan { configure, build, env };
     }
     let base: &BuildVariant = match (variant, &profile.sanitized) {
         (Variant::AddressUndefined, Some(s)) if !s.build.is_empty() || !s.configure.is_empty() => s,
@@ -130,8 +135,74 @@ pub fn plan(profile: &BuildProfile, variant: Variant, coverage: bool) -> Plan {
         let merged = merge_flags(&cur, &flags);
         env.insert(key.into(), merged);
     }
-    let configure = base.configure.iter().map(|c| inject_cmake_flags(c, &flags)).collect();
-    Plan { configure, build: base.build.clone(), env }
+    let configure = base.configure.iter().map(|c| inject_assignment_flags(&inject_cmake_flags(c, &flags), &flags)).collect();
+    let build = base.build.iter().map(|c| inject_assignment_flags(c, &flags)).collect();
+    Plan { configure, build, env }
+}
+
+/// The flag variables a command can set for the compiler and the linker.
+const FLAG_VARIABLES: [&str; 3] = ["CFLAGS", "CXXFLAGS", "LDFLAGS"];
+
+/// One `NAME=value` argument of a command for a flag variable.
+struct Assignment {
+    name: &'static str,
+    /// Where the value is in the command, quotes excluded.
+    start: usize,
+    end: usize,
+    quoted: bool,
+    value: String,
+}
+
+/// The `NAME=value` arguments of a command for the flag variables. Only
+/// an argument that begins a word counts (`EXTRA_CFLAGS=` and
+/// `-DCMAKE_C_FLAGS=` are other variables).
+fn flag_assignments(cmd: &str) -> Vec<Assignment> {
+    let mut out = Vec::new();
+    for name in FLAG_VARIABLES {
+        let key = format!("{name}=");
+        let mut from = 0;
+        while let Some(i) = cmd[from..].find(&key) {
+            let at = from + i;
+            from = at + key.len();
+            let starts_word = cmd[..at].chars().next_back().is_none_or(|c| c.is_whitespace());
+            if !starts_word {
+                continue;
+            }
+            let start = at + key.len();
+            let rest = &cmd[start..];
+            let (quoted, value_start, value_end) = match rest.chars().next() {
+                Some(q @ ('\'' | '"')) => {
+                    let close = rest[1..].find(q).map(|e| start + 1 + e).unwrap_or(cmd.len());
+                    (true, start + 1, close)
+                }
+                _ => (false, start, rest.find(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | ')')).map(|e| start + e).unwrap_or(cmd.len())),
+            };
+            out.push(Assignment { name, start: value_start, end: value_end, quoted, value: cmd[value_start..value_end].to_string() });
+        }
+    }
+    out.sort_by_key(|a| a.start);
+    out
+}
+
+/// Append `flags` inside the `CFLAGS=…`, `CXXFLAGS=…` and `LDFLAGS=…`
+/// arguments of a command (`../configure CFLAGS='-g -O0'`, `make
+/// CFLAGS=-O2`). Such an argument takes the place of the environment's
+/// value, so flags carried only in the environment would never reach the
+/// compiler: an autotools build configured that way had sanitizers and
+/// no coverage. A value that takes the environment's own (`"$CFLAGS"`)
+/// already has them and is left as it is.
+pub fn inject_assignment_flags(cmd: &str, flags: &str) -> String {
+    let mut out = cmd.to_string();
+    // From the last to the first, so earlier positions stay valid.
+    for a in flag_assignments(cmd).into_iter().rev() {
+        if a.value.contains('$') {
+            continue;
+        }
+        let merged = merge_flags(&a.value, flags);
+        let replacement = if !a.quoted && merged.contains(' ') { format!("'{merged}'") } else { merged };
+        out.replace_range(a.start..a.end, &replacement);
+    }
+    out
 }
 
 /// The out-of-tree build directory named by configure/build commands
@@ -343,6 +414,9 @@ struct Validate {
     variant: Variant,
     timeout: u64,
     state: Arc<Mutex<State>>,
+    /// Coverage notes are required: coverage is wanted and the image has
+    /// a gcov to read them with.
+    coverage: bool,
 }
 fn plan_schema() -> Value {
     json!({"type":"object","properties":{
@@ -361,7 +435,8 @@ impl Tool for Validate {
             Ok(p) => p,
             Err(e) => return Ok(ToolResult::error(format!("proposal does not match the schema: {e}"))),
         };
-        let (ok, ev, log) = execute(self.sandbox.as_ref(), &plan, self.variant, self.timeout).await?;
+        let (instrumented, ev, log) = execute(self.sandbox.as_ref(), &plan, self.variant, self.timeout).await?;
+        let ok = instrumented && (!self.coverage || ev.gcno_files > 0);
         let mut st = self.state.lock().unwrap();
         st.attempts += 1;
         st.last_log = log.clone();
@@ -370,7 +445,8 @@ impl Tool for Validate {
             st.evidence = ev.clone();
             Ok(ToolResult::text(format!("VALIDATED: {} object(s), {} sanitizer symbol reference(s), {} coverage note(s), gcov {}. Submit this exact proposal.\n{}", ev.objects, ev.sanitizer_symbols, ev.gcno_files, if ev.gcov_available { "available" } else { "MISSING" }, ngnomes_agent::truncate(&log, 6000))))
         } else {
-            Ok(ToolResult::text(format!("NOT VALIDATED ({} object(s), {} sanitizer symbol reference(s)): either a step failed or nothing was compiled with the sanitizer flags.\n{}", ev.objects, ev.sanitizer_symbols, ngnomes_agent::truncate(&log, 12000))))
+            let why = if instrumented { "the objects carry the sanitizer but no coverage notes (.gcno): the coverage flag did not reach the compiler (an argument such as CFLAGS=… on a configure or make command takes the place of the environment's)" } else { "either a step failed or nothing was compiled with the sanitizer flags" };
+            Ok(ToolResult::text(format!("NOT VALIDATED ({} object(s), {} sanitizer symbol reference(s), {} coverage note(s)): {why}.\n{}", ev.objects, ev.sanitizer_symbols, ev.gcno_files, ngnomes_agent::truncate(&log, 12000))))
         }
     }
 }
@@ -407,7 +483,15 @@ pub fn missing_flags(v: &BuildVariant, wanted: &str) -> Vec<String> {
     if built.is_empty() {
         return Vec::new();
     }
-    wanted.split_whitespace().filter(|w| !built.iter().any(|t| t.contains(w))).map(String::from).collect()
+    // A compiler-flags argument of a command takes the place of the
+    // environment's value: a flag it does not carry did not reach the
+    // compiler, whatever the environment held.
+    let compile_values: Vec<String> = v.configure.iter().chain(v.build.iter()).flat_map(|c| flag_assignments(c)).filter(|a| a.name != "LDFLAGS" && !a.value.contains('$')).map(|a| a.value).collect();
+    wanted
+        .split_whitespace()
+        .filter(|w| !built.iter().any(|t| t.contains(w)) || compile_values.iter().any(|value| !value.split_whitespace().any(|f| f == *w)))
+        .map(String::from)
+        .collect()
 }
 
 /// Bring a recorded variant up to the flags it is missing: appended where
@@ -450,25 +534,31 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
     let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(base), false, format!("{}-{}", profile.key.name, variant.name().replace('+', "-")));
     let sandbox = ctx.sandboxes.create(&spec).await?;
     let first = plan(profile, variant, cfg.coverage);
-    let (mut ok, mut evidence, mut log) = execute(sandbox.as_ref(), &first, variant, cfg.sanitizer_build_timeout_secs).await?;
+    let (instrumented, mut evidence, mut log) = execute(sandbox.as_ref(), &first, variant, cfg.sanitizer_build_timeout_secs).await?;
+    // Coverage is what tells every run what it reached: a build without
+    // its notes is repaired like a failed one, where the image has a gcov.
+    let needs_coverage = cfg.coverage && evidence.gcov_available;
+    let without_coverage = instrumented && needs_coverage && evidence.gcno_files == 0;
+    let mut ok = instrumented && !without_coverage;
     let mut final_plan = first.clone();
     let mut agent_steps = 0;
     if !ok {
         let state: Arc<Mutex<State>> = Arc::default();
         let tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(Run { sandbox: Arc::clone(&sandbox), timeout: cfg.sanitizer_build_timeout_secs }),
-            Arc::new(Validate { sandbox: Arc::clone(&sandbox), variant, timeout: cfg.sanitizer_build_timeout_secs, state: Arc::clone(&state) }),
+            Arc::new(Validate { sandbox: Arc::clone(&sandbox), variant, timeout: cfg.sanitizer_build_timeout_secs, state: Arc::clone(&state), coverage: needs_coverage }),
             Arc::new(Submit { state: Arc::clone(&state) }),
         ];
         let llm: Arc<dyn ngnomes_llm::LlmProvider> = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Main, cfg.max_tokens_per_cluster));
         let agent = AgentLoop::new(llm, tools, AgentConfig { max_steps: cfg.sanitizer_max_agent_steps, ..AgentConfig::default() }.nudged(2).labelled(format!("repair sanitizer build: {}", variant.name())).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
         let task = format!(
-            "Project: {} (build system {}). Container holds the validated plain build (snapshot {}).\nVariant wanted: {} with flags `{}`.\nThe derived proposal failed:\nconfigure: {:?}\nbuild: {:?}\nenv: {:?}\n\nOutput (tail):\n{}\n\nProfile notes: {}\nFix the proposal and validate it.",
+            "Project: {} (build system {}). Container holds the validated plain build (snapshot {}).\nVariant wanted: {} with flags `{}`.\n{}\nconfigure: {:?}\nbuild: {:?}\nenv: {:?}\n\nOutput (tail):\n{}\n\nProfile notes: {}\nFix the proposal and validate it.",
             profile.key.name,
             profile.build_system,
             profile.image.as_deref().unwrap_or("-"),
             variant.name(),
             variant.flags(cfg.coverage),
+            if without_coverage { "The derived proposal built with the sanitizer, but its objects carry no coverage notes (.gcno): the coverage flag did not reach the compiler." } else { "The derived proposal failed:" },
             first.configure,
             first.build,
             first.env,
@@ -489,6 +579,16 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
                 }
             }
             Err(e) => log.push_str(&format!("\nrepair agent unavailable: {e}")),
+        }
+    }
+    // A build with the sanitizer and no coverage still serves: runs say
+    // what they found, not what they reached. The repair may have left
+    // the tree in any state, so the derived build is made again.
+    let mut coverage_lost = false;
+    if !ok && without_coverage {
+        let (again, ev, again_log) = execute(sandbox.as_ref(), &first, variant, cfg.sanitizer_build_timeout_secs).await?;
+        if again {
+            (ok, evidence, log, final_plan, coverage_lost) = (true, ev, again_log, first.clone(), true);
         }
     }
     if !ok {
@@ -515,6 +615,13 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
     }
     ctx.store.put_build_profile(profile.clone())?;
     let note = format!("built {} ({} sanitizer symbol reference(s), {} coverage note(s){})", tag, evidence.sanitizer_symbols, evidence.gcno_files, if agent_steps > 0 { format!(", repaired in {agent_steps} step(s)") } else { String::new() });
+    let note = if coverage_lost {
+        format!("{note}; WITHOUT COVERAGE: the repair could not bring the coverage flag to the compiler, and no run in this variant can say what it reached")
+    } else if cfg.coverage && evidence.gcno_files == 0 {
+        format!("{note}; WITHOUT COVERAGE: the image has no gcov, and no run in this variant can say what it reached")
+    } else {
+        note
+    };
     Ok((Some(image), evidence, note))
 }
 
@@ -535,6 +642,48 @@ mod tests {
         p.plain.build = vec!["make -j4".into()];
         p.plain.env.insert("CFLAGS".into(), "-O0".into());
         p
+    }
+
+    /// `configure CFLAGS='…'` takes the place of the environment's
+    /// CFLAGS: flags carried only in the environment would not reach the
+    /// compiler. They are written into such arguments, and a recorded
+    /// variant whose arguments lack a flag counts as built without it.
+    #[test]
+    fn flags_reach_the_compiler_through_a_flags_argument() {
+        let f = "-fsanitize=address -g --coverage";
+        assert_eq!(inject_assignment_flags("cd b && ../configure CFLAGS='-g -O0' LDFLAGS='-fsanitize=address'", f), "cd b && ../configure CFLAGS='-g -O0 -fsanitize=address --coverage' LDFLAGS='-fsanitize=address -g --coverage'");
+        assert_eq!(inject_assignment_flags("make CFLAGS=-O2 -j8", f), "make CFLAGS='-O2 -fsanitize=address -g --coverage' -j8");
+        assert_eq!(inject_assignment_flags("./configure CFLAGS=\"-O2\" CXXFLAGS=", f), "./configure CFLAGS=\"-O2 -fsanitize=address -g --coverage\" CXXFLAGS='-fsanitize=address -g --coverage'");
+        // A value taken from the environment has the flags already; other variables are other variables.
+        for kept in ["../configure CFLAGS=\"$CFLAGS\" LDFLAGS=\"${LDFLAGS}\"", "make EXTRA_CFLAGS=-O2", "cmake -DCMAKE_C_FLAGS=-O2 -B b", "./configure --prefix=/usr"] {
+            assert_eq!(inject_assignment_flags(kept, f), kept);
+        }
+        assert_eq!(inject_assignment_flags(&inject_assignment_flags("make CFLAGS=-O2", f), f), inject_assignment_flags("make CFLAGS=-O2", f), "merging twice adds nothing");
+
+        // A profile whose declared sanitized build passes its flags as arguments.
+        let mut p = profile();
+        p.sanitized = Some(BuildVariant {
+            configure: vec!["cd .ngnomes/build-san && ../../configure CFLAGS='-g -O0 -fsanitize=address,undefined -fno-omit-frame-pointer' LDFLAGS='-fsanitize=address,undefined'".into()],
+            build: vec!["cd .ngnomes/build-san && make -j8".into()],
+            env: BTreeMap::new(),
+        });
+        let pl = plan(&p, Variant::AddressUndefined, true);
+        assert!(pl.configure[0].contains("CFLAGS='-g -O0 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined -O1 --coverage'"), "{}", pl.configure[0]);
+        assert!(pl.configure[0].contains("LDFLAGS='-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1 --coverage'"), "{}", pl.configure[0]);
+
+        // The variant as such a scan recorded it, before this: the environment
+        // had the coverage flag, the argument did not.
+        let recorded = BuildVariant { configure: vec!["cd .ngnomes/build-san && ../../configure CFLAGS='-g -O0 -fsanitize=address,undefined -fno-omit-frame-pointer' LDFLAGS='-fsanitize=address,undefined'".into()], build: vec!["cd .ngnomes/build-san && make -j8".into()], env: [("CFLAGS".to_string(), Variant::AddressUndefined.flags(true))].into() };
+        let missing = missing_flags(&recorded, &Variant::AddressUndefined.flags(true));
+        assert!(missing.contains(&"--coverage".to_string()) && missing.contains(&"-fno-sanitize-recover=undefined".to_string()), "{missing:?}");
+        // Rebuilt from it, the arguments carry the flags, and nothing is missing any more.
+        p.variants.insert("address+undefined".into(), recorded);
+        let pl = plan(&p, Variant::AddressUndefined, true);
+        let rebuilt = BuildVariant { configure: pl.configure.clone(), build: pl.build.clone(), env: pl.env.clone() };
+        assert!(missing_flags(&rebuilt, &Variant::AddressUndefined.flags(true)).is_empty(), "{:?}", pl.configure);
+        // A variant that takes its flags from the environment is complete when the environment has them.
+        let through_env = BuildVariant { configure: vec!["../configure CFLAGS=\"$CFLAGS\"".into()], build: vec!["make".into()], env: [("CFLAGS".to_string(), Variant::Thread.flags(true))].into() };
+        assert!(missing_flags(&through_env, &Variant::Thread.flags(true)).is_empty());
     }
 
     #[test]

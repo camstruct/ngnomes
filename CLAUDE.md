@@ -301,7 +301,7 @@ bench's case generator). With a model:
 | Module | Holds |
 |---|---|
 | `cluster` | intake order; model-proposed, graph-confirmed root-cause clusters. A candidate only a misuse of the interface reaches is left out unless `reproduction.include_misuse` |
-| `sanitize` | ASan+UBSan or TSan variant with `--coverage`; evidence = sanitizer symbols + `.gcno`; repair agent; snapshot recorded in `BuildProfile::sanitized_images` |
+| `sanitize` | ASan+UBSan or TSan variant with `--coverage`; the flags go into the environment and into the `CFLAGS=…`/`-DCMAKE_C_FLAGS=…` arguments that take its place (`inject_assignment_flags`); evidence = sanitizer symbols + `.gcno`, a build without coverage notes is repaired and otherwise kept with a note; snapshot recorded in `BuildProfile::sanitized_images` |
 | `screen` | reproducer source deny-list. `screen_run` for build and run commands: a denied tool is refused where it is the command word, never as a substring of a path, and the project's own name is not a denied tool. `screen_test` for a patch's new test files, where the project's own name is not a denied word |
 | `tools` | `write_reproducer`, `run_reproducer`, `submit_reproducer` (accepted only after a matched run), `test_examples`, `observe_reproducer` for a defect that raises no signal. A logic candidate matches only on an assertion, the driver's with coverage or the target's own, and its task carries the quoted rule. Both run tools take a `peer` script |
 | `outcome` | sanitizer / assertion / signal / timeout grammar → `ReproOutcome` + `CrashSignature`; predicted class, family and place checks. `race_accesses`: a data race is placed by its two accesses, not by a caller they share. `digest`: a report without addresses and runtime frames, for showing to a model |

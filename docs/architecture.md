@@ -702,9 +702,14 @@ flowchart TD
    container starts. The cheap tier proposes clusters; the representative is the
    member the others pass through.
 3. **The sanitized variant.** ASan+UBSan with `--coverage` is built from the
-   snapshot with the network off; a short repair agent runs when the derived
-   commands fail. The image is reused while it was built with the flags its variant
-   asks for. TSan is a separate variant, built only when a race cluster is queued.
+   snapshot with the network off. The flags go into the environment and into the
+   arguments that would take its place (`configure CFLAGS='…'`, `make CFLAGS=…`,
+   `-DCMAKE_C_FLAGS=…`). A short repair agent runs when the derived commands fail or
+   build without coverage notes; a build that has the sanitizer and still no
+   coverage after the repair is kept, and the layer says so. The image is reused
+   while it was built with the flags its variant asks for, an argument that lacks
+   one counting as built without it. TSan is a separate variant, built only when a
+   race cluster is queued.
 4. **The agent writes a reproducer**: a C driver linked against the built library,
    or an input file plus a script that feeds a built binary. A driver may enumerate
    an explicit, bounded set of inputs; there is no mutation engine. Each iteration
@@ -791,7 +796,7 @@ it is missing.
 |---|---|
 | A match | The model's word plays no part. `submit_reproducer` is accepted only after a matched run, and a match must repeat once or is marked flaky |
 | Clusters | A merge is accepted only when the members share a function on their paths or a mutated object |
-| The sanitized variant | Validates only when its objects reference the sanitizer runtime and carry coverage notes |
+| The sanitized variant | Validates only when its objects reference the sanitizer runtime and, where the image has a gcov, carry coverage notes. Failing the second only, after the repair, it is kept with a note: runs then say what they found, not what they reached |
 | The screen | Reproducer sources may not spawn processes, open sockets, load code dynamically or copy the project's sources. A command that links or runs the plain, uninstrumented build is refused: the sanitizer would not see the project's code |
 | What can be observed | A release function must have a releasing role in the facts and must never reach `free()`: a block that can go back to the C library is AddressSanitizer's to watch. A release prediction names the release function, the pointer it is given, the project function that hands such blocks out again, and the function that uses the stale pointer. A watched object is named as a member expression (`ctx->name`; only `->`, `.` and a numeric index) or as the project function that returns the block, with its size parameter |
 
