@@ -548,6 +548,7 @@ reproducers are nine-line drivers that call the public API as built.
 | `-include`, `-imacros`, plugins and near-copies of project sources are refused. | The target was recompiled with a header that changed a type so a sanitizer would fire. |
 | Dangling-pointer kinds belong to the pointer family, and functions the candidate's own text names count as predicted places. | A genuine use-after-free was rejected because the family table was incomplete. |
 | A timeout is a hang only where a hang was predicted. | Three race candidates were "reproduced" by stress loops that outran sixty seconds under ThreadSanitizer. |
+| A timeout is no hang while the peer had the target's last message unanswered. | In a held-out scan of an X11 client library, 105 runs ended on the time limit, every one of them with a peer whose script had run out while the client waited for its next reply; the agents were told only that time had run out. |
 | A race is placed by its two accesses, not by a caller they share. | A candidate matched on a race between two functions it never mentions; five patch iterations could not silence it. |
 | A memory error predicted behind a race is matched on ThreadSanitizer's report, in a build with atomic coverage counters. | The class check refused the only report such a defect can have, and the instrumentation raced with itself. |
 | A denied tool is refused where it is the command word, and the project's own name is not one. | On a project named after such a tool every path to its own library was refused: 502 tool calls in the stored curl scan. |

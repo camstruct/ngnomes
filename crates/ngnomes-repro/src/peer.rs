@@ -93,7 +93,7 @@ impl Session {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -185,6 +185,10 @@ pub struct Record {
     pub connections: Vec<(usize, u64, Vec<u8>)>,
     /// Replies sent, per listener (2 = the connection to a listening target).
     pub sent: [usize; 3],
+    /// Bytes each listener received after its last reply: what the target
+    /// said that nothing answered, because the script had no reply left
+    /// (or the run ended a moment after).
+    pub unanswered: [Vec<u8>; 3],
 }
 
 impl Record {
@@ -193,6 +197,12 @@ impl Record {
     }
     pub fn received(&self, listener: usize) -> impl Iterator<Item = &Vec<u8>> {
         self.connections.iter().filter(move |(l, _, _)| *l == listener).map(|(_, _, b)| b)
+    }
+    /// The listener that was left with the target's last words unanswered,
+    /// and what they were. A target that waits for an answer the script
+    /// does not have is not hanging: the script is too short.
+    pub fn left_waiting(&self) -> Option<(usize, &[u8])> {
+        (0..3).find(|l| !self.unanswered[*l].is_empty()).map(|l| (l, self.unanswered[l].as_slice()))
     }
     /// For the agent and the evidence: who received what, printable.
     pub fn describe(&self) -> String {
@@ -237,13 +247,18 @@ pub fn parse_log(text: &str) -> Record {
                 match kind {
                     "open" => rec.connections.push((l, c, Vec::new())),
                     "recv" => {
+                        let got = unhex(w.next().unwrap_or(""));
+                        if l < 3 {
+                            rec.unanswered[l].extend(&got);
+                        }
                         if let Some((_, _, bytes)) = rec.connections.iter_mut().find(|(cl, cc, _)| *cl == l && *cc == c) {
-                            bytes.extend(unhex(w.next().unwrap_or("")));
+                            bytes.extend(got);
                         }
                     }
                     _ => {
                         if l < 3 {
                             rec.sent[l] += 1;
+                            rec.unanswered[l].clear();
                         }
                     }
                 }

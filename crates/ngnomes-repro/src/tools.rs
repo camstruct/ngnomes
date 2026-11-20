@@ -318,6 +318,21 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         }
     }
     let (mut matched, mut why) = judge(target, &obs, &record.reachability);
+    // A run that ran out of time while the peer had nothing left to say
+    // was waiting for an answer: the script is too short, and the target
+    // did what any client does when the other side falls silent.
+    if obs.outcome == ReproOutcome::HangTimeout {
+        if let Some((l, said)) = heard.as_ref().and_then(|h| h.left_waiting()) {
+            let who = ["the peer", "the second peer", "the target you dial"][l];
+            matched = false;
+            why = format!(
+                "the run ran out of time WAITING ON THE PEER, not in the target: after {who}'s last reply ({} sent) the target sent {} more byte(s) that no reply answered, and waited. A client that waits for an answer is not hanging. Give the peer a reply for each message the target sends (the bytes are below, in order) until it reaches the code the candidate is about. Unanswered, starting with: {}",
+                heard.as_ref().map(|h| h.sent[l]).unwrap_or(0),
+                said.len(),
+                peer::hex(&said[..said.len().min(96)])
+            );
+        }
+    }
     // A defect no sanitizer reports: the run is repeated under the
     // debugger, and the predicted state decides. A run that raised a
     // signal is not observed; the signal is what it showed.
@@ -869,6 +884,33 @@ mod tests {
     /// run with the run's own exit status kept, and what it received is
     /// part of the answer. The reproducer's environment names the first
     /// listener only.
+    #[tokio::test]
+    async fn a_run_that_waits_on_the_peer_is_not_a_hang() {
+        // A candidate that predicts a hang, and a run that runs out of time.
+        let hang = Arc::new(Target { candidate: VulnerabilityCandidate { expected_signal: ngnomes_core::domain::ExpectedSignal::Hang, family: CweFamily::Resource, ..candidate() }, ..(*target()).clone() });
+        let left_waiting = "NGNOMES-PEER-RECORD\nready\nopen 0 0\nrecv 0 0 6c000b00\nsent 0 0 32\nrecv 0 0 62000500\n";
+        let answered = "NGNOMES-PEER-RECORD\nready\nopen 0 0\nrecv 0 0 6c000b00\nsent 0 0 32\n";
+        for (log, waits) in [(left_waiting, true), (answered, false)] {
+            let sb = Arc::new(ScriptedSandbox::new());
+            sb.on("test -x", 1, "");
+            sb.on_stdout("NGNOMES-PEER-RECORD", log);
+            sb.on_stdout("gcov", "NO_GCDA");
+            sb.on_timeout("( .ngnomes-repro/repro )");
+            let (ev, _) = evidence();
+            let run = RunReproducer { sandbox: sb.clone(), state: Arc::default(), target: Arc::clone(&hang), settings: settings(), evidence: ev };
+            let r = run.call(json!({"build": "cc repro.c -o out", "run": ".ngnomes-repro/repro", "peer": {"replies": [{"hex": "01000b00"}]}})).await.unwrap();
+            if waits {
+                assert!(!r.content.contains("MATCH") && r.content.contains("WAITING ON THE PEER") && r.content.contains("Unanswered, starting with: 62000500"), "{}", r.content);
+            } else {
+                assert!(r.content.contains("MATCH: hang observed as predicted"), "every message answered, the target still did not finish: a hang. {}", r.content);
+            }
+        }
+        // The record keeps what was said after the last reply, per listener.
+        let rec = peer::parse_log("ready\nopen 0 0\nrecv 0 0 aa\nsent 0 0 1\nrecv 0 0 bbcc\nopen 1 0\nrecv 1 0 dd\nsent 1 0 1\n");
+        assert_eq!(rec.left_waiting(), Some((0, &[0xbb, 0xcc][..])));
+        assert_eq!(peer::parse_log("ready\nopen 0 0\nrecv 0 0 aa\nsent 0 0 1\n").left_waiting(), None);
+    }
+
     #[tokio::test]
     async fn a_run_with_a_peer_starts_it_around_the_run_and_reports_what_it_heard() {
         let sb = Arc::new(ScriptedSandbox::new());
