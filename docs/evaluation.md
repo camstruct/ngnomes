@@ -21,7 +21,8 @@ provider's cache.
 | Given the function, does it find a defect someone else published? | 16 of 24 on the development half (OpenSSL 7 of 7, curl 9 of 17) before the losses were studied | [Replication](#replicating-published-findings) |
 | Where are known defects lost? | Five of the eight losses were dismissals: some pass had the behaviour in front of it and let it go as harmless, intended or unlikely | [What the lost cases had in common](#what-the-lost-cases-had-in-common) |
 | Given only the files, does a scan find them? | Half: 7 of 14 in one scan of eight curl files by a model's reading, 8 of 13 by the place of the fix, the two agreeing on 5 | [Fourteen known defects in one scan](#fourteen-known-defects-in-one-scan) |
-| How is a change judged? | On scan sets of projects it was not tuned on (87 known defects in seven projects, none scanned yet), where "found" means a reproducer that the upstream fix silences | [Two measurements](#two-measurements) |
+| And on a project it was never tuned on? | Discovery yes: 15 of 18 at the place of the fix in libXi, 17 by the grader. Reproduction no: one defect found by execution, its losses traced to three defects of the harness, since fixed | [The first held-out set](#the-first-held-out-set-libxi) |
+| How is a change judged? | On scan sets of projects it was not tuned on (87 known defects in seven projects), where "found" means a reproducer that the upstream fix silences | [Two measurements](#two-measurements) |
 | Does it work end to end? | Yes, for defects a sanitizer can witness: full scans of libexpat, libxml2 and curl ended in reproduced findings with validated patches | [End-to-end scans](#end-to-end-scans) |
 | Is what it confirms a vulnerability? | Mostly not: input alone triggers 10 to 29% of the points a verifier finds real | [Where the points go](#where-the-points-go) |
 | What limits a large scan? | Verifier runs. Thousands of points compete for a few hundred, so the order of the queue decides what is found | [Ordering the verification queue](#ordering-the-verification-queue) |
@@ -99,8 +100,8 @@ KiB a set.
 
 122 defects in all, 87 of them in held-out projects, of which 79 were
 fixed after June 2026. The held-out sets are mostly memory safety; the
-tuning so far was mostly on decisions. No held-out set has been scanned
-yet.
+tuning so far was mostly on decisions. The first held-out set scanned is
+[libXi's](#the-first-held-out-set-libxi).
 
 One finder's records should not define the target either. For three
 held-out projects, `bench/sets-history.json` holds sets made from the
@@ -318,6 +319,47 @@ shape list reaches functions no sum points to, so the two are joined.
 Fourteen defects in one tree of one project is a small sample, and the
 replay counts where an investigation would start, not what it would
 find.
+
+### The first held-out set: libXi
+
+The first scan of a project no change had been made with in view: the
+X11 input-extension client library, five files at one commit, 18 known
+defects (seven from the published records, eleven from the project's
+own fixes), the build, discovery, reproduction and patch layers all
+run. 184 M tokens (64 M fresh); the discovery layer took 28 M of them.
+
+| Stage | Defects, of 18 |
+|---|---|
+| A point upheld at the place of the fix (code) | **15** |
+| Found, by the grader's reading of every point | 17 |
+| A reproducer matched for a point at the fix | 4 |
+| **Silenced by its upstream fix (found, by execution)** | **1** |
+| Patched | 0 |
+
+- **Discovery did what it does on the projects it was tuned on, or
+  better.** The other three are in one function, where upheld points
+  sit on other lines than the fixes'. The scan upheld 183 points, 40 of
+  them at no known fix.
+- **Reproduction is where it was lost**: 130 candidates in 59 root-cause
+  clusters, one reproduced. Three causes, none of them about libXi:
+  - *A model's own allowance ran out* with a message the provider did
+    not take for a limit, and 31 clusters each gave up within two
+    minutes. The single patch the layer had to write went the same way.
+  - *The sanitizer build had no coverage.* The build agent passed its
+    flags as `configure CFLAGS='…'`, which overrides the environment that
+    carried `--coverage`; no run knew what it reached.
+  - *105 runs ended on the time limit waiting on the loopback peer*: the
+    client sent one request more than the script answered and waited.
+  Each is now fixed by code; a resumed scan makes the 31 interrupted
+  attempts again.
+- **The one reproducer is the right defect.** An integer overflow in
+  sizing a device's classes, then a heap overflow copying them: the
+  upstream fix of the class-parsing advisory silences it with the
+  defect's lines still run. The four cases whose fixes touch those
+  functions are "reproduced" by place; execution credits one.
+
+Reproduction is the layer to work on next, and it can only be measured
+by running it.
 
 ### What the shapes select
 
@@ -786,8 +828,8 @@ model input and output for its 26 calls took 129 KiB compressed.
 
 ## Not yet measured
 
-- Any held-out scan set: 87 known defects in seven projects that no
-  change was made with in view.
+- The held-out scan sets other than libXi's, and libXi's reproduction
+  again under the fixes it led to.
 - A scan set run through reproduction and patching: which known defects
   a reproducer of the scan stops reproducing under the upstream fix, and
   whether the patches written for them hold.

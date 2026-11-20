@@ -21,8 +21,10 @@ the last of these stages it reached:
                    function) quotes such code: its evidence holds a line
                    of the fixed function that stands within N lines of a
                    changed one
-  reproduced       a reproducer matched for a point at the fix, or for
-                   one of its cluster
+  reproduced       a reproducer matched for a point at the fix (its own
+                   candidate, not another member of its cluster: a cluster
+                   is a claim of one root cause, and the stage below is
+                   what checks it)
   silenced         a reproducer of the scan no longer fires once the
                    upstream fix is in the tree (read from --checked, the
                    record `upstream_check` writes): what it reproduces is
@@ -163,7 +165,7 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
                     break
         ids = {p["id"] for p in at_fix}
         group = ids | {m for c in clusters if ids & set(c.get("members", [])) for m in c.get("members", [])}
-        repro = [r for r in matched if r.get("candidate") in group or (r.get("cluster") and r.get("cluster") in {cluster_of.get(i) for i in ids})]
+        repro = [r for r in matched if r.get("candidate") in ids]
         near_fix = group | {p["id"] for p in there}
         quiet = [r for r in matched if r["id"] in silenced.get(case["id"], []) or (r["id"] in unreached.get(case["id"], []) and r.get("candidate") in near_fix)]
         repro_clusters = {r.get("cluster") for r in (quiet or repro) if r.get("cluster")}

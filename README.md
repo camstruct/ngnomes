@@ -70,8 +70,10 @@ libexpat, libxml2 and curl ended in reproduced findings with validated
 patches. Against defects another audit had published in curl and
 OpenSSL, it found 16 of 24 when given the function and about half when
 given only the files, at fifteen to twenty other reports per known
-defect. Changes are now judged on 87 known defects in seven projects
-the tool was never tuned on; none of those has been scanned yet.
+defect. Changes are judged on 87 known defects in seven projects the
+tool was never tuned on. On the first of them, an X11 client library,
+discovery put a point at 15 of 18 known fixes; reproduction confirmed
+one by execution, which is where the work is now.
 
 ## Quick start
 
