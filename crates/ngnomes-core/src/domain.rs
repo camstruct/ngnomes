@@ -1521,6 +1521,12 @@ pub struct Reproducer {
     /// The signal did not repeat on the confirmation run.
     #[serde(default)]
     pub flaky: bool,
+    /// The attempt was cut short by the model, not ended by the attempt:
+    /// the provider stopped answering (an allowance that outlasted the
+    /// hold, a call that kept failing). Nothing was concluded about the
+    /// candidate, and a resumed scan tries it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
     /// The agent never even reached the candidate's file; stopped early.
     #[serde(default)]
     pub non_viable: bool,
@@ -1563,6 +1569,7 @@ impl Reproducer {
             observation: None,
             peer: None,
             flaky: false,
+            interrupted: false,
             non_viable: false,
             allocation_failure_injected: None,
             approach: None,
@@ -1577,6 +1584,13 @@ impl Reproducer {
     /// Reproduced: the predicted signal was observed in the predicted place.
     pub fn reproduced(&self) -> bool {
         self.expected_matched && self.outcome != ReproOutcome::NotReproduced
+    }
+
+    /// Cut short by the model and not reproduced: the candidate is still
+    /// to be tried. A record written before the flag existed says so in
+    /// its notes.
+    pub fn was_interrupted(&self) -> bool {
+        !self.reproduced() && (self.interrupted || self.notes.contains("model unavailable:"))
     }
 }
 
@@ -1961,10 +1975,22 @@ pub struct Patch {
     pub artifacts: Vec<String>,
     #[serde(default)]
     pub notes: String,
+    /// The model stopped answering before the patch was decided: nothing
+    /// was concluded about the cluster, and a resumed scan patches it
+    /// again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
     pub created_at: UnixSeconds,
 }
 
 impl Patch {
+    /// Cut short by the model and not accepted: the cluster is still to
+    /// be patched. A record written before the flag existed says so in its
+    /// notes.
+    pub fn was_interrupted(&self) -> bool {
+        !self.validation.is_accepted() && (self.interrupted || self.notes.contains("model unavailable:"))
+    }
+
     /// Why the patch was not accepted, for summaries and advisories. A
     /// patch whose last edits were never validated carries an empty
     /// validation record: that is "not checked", which the notes say,
@@ -1993,6 +2019,7 @@ impl Patch {
             iterations: 0,
             artifacts: Vec::new(),
             notes: String::new(),
+            interrupted: false,
             created_at: now(),
         }
     }

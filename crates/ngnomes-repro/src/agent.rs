@@ -326,6 +326,8 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     reproducer.sanitizer = variant.name().into();
     reproducer.iterations = iterations;
     reproducer.non_viable = note.contains("non-viable");
+    // The model stopped answering: nothing was concluded about the candidate.
+    reproducer.interrupted = note.contains("model unavailable:");
     let (matched_idx, chosen_run) = {
         let st = state.lock().unwrap();
         let matched_idx = st.last_matched;

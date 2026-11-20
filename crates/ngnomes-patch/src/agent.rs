@@ -275,6 +275,8 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
     if !accepted && note.is_empty() {
         note.push_str(if patch.diff.is_empty() { "no edits were made; " } else if st.last_validation.is_none() { "edits were never validated; " } else { "validation did not pass; " });
     }
+    // The model stopped answering: nothing was concluded about the cluster.
+    patch.interrupted = !accepted && note.contains("model unavailable:");
     patch.notes = note.trim_end_matches("; ").to_string();
     Ok(ClusterResult { patch, tokens: llm.used(), renamed: None })
 }

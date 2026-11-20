@@ -98,6 +98,20 @@ pub trait Store: Send + Sync {
     fn put_cluster(&self, scan: ScanId, cluster: DefectCluster) -> Result<()>;
     fn clusters(&self, scan: ScanId) -> Result<Vec<DefectCluster>>;
     fn put_reproducer(&self, scan: ScanId, repro: Reproducer) -> Result<()>;
+    /// Store a record in the place of an earlier one for the same
+    /// candidate that the model cut short (`Reproducer::was_interrupted`);
+    /// a plain `put_reproducer` when there is none.
+    fn replace_interrupted_reproducer(&self, scan: ScanId, repro: Reproducer) -> Result<()> {
+        let all = self.reproducers(scan)?;
+        if !all.iter().any(|r| r.candidate == repro.candidate && r.was_interrupted()) {
+            return self.put_reproducer(scan, repro);
+        }
+        let mut kept: Vec<Reproducer> = all.into_iter().filter(|r| !(r.candidate == repro.candidate && r.was_interrupted())).collect();
+        kept.push(repro);
+        self.replace_reproducers(scan, kept)
+    }
+    /// The scan's reproducer records, all of them, as given.
+    fn replace_reproducers(&self, scan: ScanId, all: Vec<Reproducer>) -> Result<()>;
     fn reproducers(&self, scan: ScanId) -> Result<Vec<Reproducer>>;
 
     /// Store evidence bytes content-addressed and record the artifact.
@@ -372,6 +386,10 @@ impl Store for MemoryStore {
     }
     fn reproducers(&self, scan: ScanId) -> Result<Vec<Reproducer>> {
         Ok(self.scans.lock().unwrap().get(&scan).map(|s| s.reproducers.clone()).unwrap_or_default())
+    }
+    fn replace_reproducers(&self, scan: ScanId, all: Vec<Reproducer>) -> Result<()> {
+        self.scans.lock().unwrap().entry(scan).or_default().reproducers = all;
+        Ok(())
     }
     fn append_event(&self, scan: ScanId, event: &ScanEvent) -> Result<()> {
         self.scans.lock().unwrap().entry(scan).or_default().events.push(event.clone());

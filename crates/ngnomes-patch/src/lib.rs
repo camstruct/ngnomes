@@ -106,7 +106,10 @@ impl Layer for PatchLayer {
         let clusters = ctx.store.clusters(ctx.scan)?;
         let candidates: HashMap<Uuid, VulnerabilityCandidate> = ctx.store.candidates(ctx.scan)?.into_iter().map(|c| (c.id, c)).collect();
         let stored = ctx.store.patches(ctx.scan)?;
-        let existing: Vec<Uuid> = stored.iter().filter_map(|p| p.cluster).collect();
+        // A patch the model cut short concluded nothing: its cluster is
+        // patched again, and the new record takes its place.
+        let existing: Vec<Uuid> = stored.iter().filter(|p| !p.was_interrupted()).filter_map(|p| p.cluster).collect();
+        let retried = stored.iter().filter(|p| p.was_interrupted()).count();
         // New files the accepted patches create, by owner. Patches written
         // in parallel each take "the next free" test name; the first keeps
         // it and the later ones are written again under free names.
@@ -336,7 +339,8 @@ impl Layer for PatchLayer {
                         None => {
                             let p = &res.patch;
                             ctx.finding("patch", p.id, format!("{title}: {}", if p.validation.is_accepted() { "accepted".to_string() } else { format!("not accepted ({})", p.why_not_accepted()) }));
-                            ctx.store.put_patch(ctx.scan, p.clone())?;
+                            // In the place of an attempt the model cut short, or beside the others.
+                            ctx.store.replace_patch(ctx.scan, p.clone())?;
                             return Ok(Some(res));
                         }
                     }
@@ -347,6 +351,7 @@ impl Layer for PatchLayer {
             .await;
         let (mut accepted, mut rejected, mut skipped_time, mut failed) = (0usize, 0usize, 0usize, 0usize);
         let (mut renamed, mut still_colliding) = (0usize, 0usize);
+        let mut interrupted = 0usize;
         let n_repairs = jobs_repairs;
         let mut tokens = 0u64;
         let mut first: Option<String> = None;
@@ -378,7 +383,9 @@ impl Layer for PatchLayer {
                 None => {}
             }
             let p = res.patch;
-            if p.validation.is_accepted() {
+            if p.was_interrupted() {
+                interrupted += 1;
+            } else if p.validation.is_accepted() {
                 accepted += 1;
                 if first.is_none() {
                     first = Some(format!("{} ({} file(s){})", candidates.get(&p.candidate).map(|c| c.title.clone()).unwrap_or_default(), p.files_changed.len(), if p.regression_test.is_some() { ", with regression test" } else { "" }));
@@ -388,8 +395,14 @@ impl Layer for PatchLayer {
             }
         }
         summary.push_str(&format!("; accepted {accepted} of {n_jobs} patch(es)"));
+        if retried > 0 {
+            summary.push_str(&format!(" ({retried} the model had cut short were tried again)"));
+        }
         if rejected > 0 {
             summary.push_str(&format!(", {rejected} not accepted"));
+        }
+        if interrupted > 0 {
+            summary.push_str(&format!(", {interrupted} cut short by the model (a resumed scan patches them again)"));
         }
         if n_repairs > 0 {
             summary.push_str(&format!("; {renamed} of {n_repairs} patch(es) sharing a new file name with another written again under free names{}", if still_colliding > 0 { format!(", {still_colliding} kept as they were") } else { String::new() }));

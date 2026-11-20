@@ -376,6 +376,46 @@ async fn resume_counts_stored_cluster_members_as_done() {
     fs::remove_dir_all(&root).ok();
 }
 
+/// An attempt the model cut short concluded nothing: a resumed scan makes
+/// it again, and its record takes the old one's place. A record written
+/// before the flag existed is known by its notes.
+#[tokio::test]
+async fn an_attempt_the_model_cut_short_is_made_again_on_resume() {
+    use ngnomes_core::domain::{DefectCluster, Reproducer};
+    for old_record in [false, true] {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let llm = RoutingMock::new();
+        let mut cfg = Config::default();
+        cfg.pipeline.max_parallel_agents = 1;
+        let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), scripted(ASAN));
+        let (a, b) = seed(&root, &store, c.scan, &cfg);
+        let cluster = DefectCluster { id: Uuid::new_v4(), members: vec![a, b], representative: a, rationale: "same path".into(), shared_callee: None, shared_object: None, created_at: now() };
+        store.put_cluster(c.scan, cluster.clone()).unwrap();
+        let mut cut = Reproducer::new(a);
+        cut.cluster = Some(cluster.id);
+        cut.notes = "model unavailable: claude-code: giving up after 4 attempt(s): You've reached your model limit; ".into();
+        cut.interrupted = !old_record;
+        assert!(cut.was_interrupted());
+        store.put_reproducer(c.scan, cut).unwrap();
+
+        let report = ReproductionLayer::new().run(&c).await.unwrap();
+        let s = &report.summary;
+        assert!(s.contains("reproduced 1 of 1 cluster(s) (1 attempt(s) the model had cut short were made again)"), "{s}");
+        assert_eq!(llm.count("MINIMAL REPRODUCERS"), 3, "write, run, submit");
+        let records: Vec<Reproducer> = store.reproducers(c.scan).unwrap().into_iter().filter(|r| r.candidate == a).collect();
+        assert_eq!(records.len(), 1, "the new record takes the cut one's place");
+        assert!(records[0].reproduced() && !records[0].was_interrupted());
+        fs::remove_dir_all(&root).ok();
+    }
+    // A reproduced record never counts as interrupted, whatever its notes say.
+    let mut done = Reproducer::new(Uuid::new_v4());
+    done.expected_matched = true;
+    done.outcome = ngnomes_core::domain::ReproOutcome::SanitizerError;
+    done.notes = "model unavailable: after the match; ".into();
+    assert!(!done.was_interrupted());
+}
+
 /// A run that asks about particular functions reproduces what was upheld
 /// there and spends nothing on the rest.
 #[tokio::test]

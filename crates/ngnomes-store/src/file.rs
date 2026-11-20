@@ -301,6 +301,20 @@ impl Store for FileStore {
     fn reproducers(&self, scan: ScanId) -> Result<Vec<Reproducer>> {
         self.read_lines(scan, "reproducers.jsonl")
     }
+    fn replace_reproducers(&self, scan: ScanId, all: Vec<Reproducer>) -> Result<()> {
+        let _g = self.write_lock.lock().unwrap();
+        let path = self.scan_dir(scan).join("reproducers.jsonl");
+        let mut text = String::new();
+        for r in &all {
+            text.push_str(&serde_json::to_string(r)?);
+            text.push('\n');
+        }
+        // Written aside and moved over the old file: a crash leaves one or the other whole.
+        let tmp = path.with_extension("jsonl.tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
     fn append_event(&self, scan: ScanId, event: &ScanEvent) -> Result<()> {
         self.append_line(scan, "events.jsonl", event)
     }

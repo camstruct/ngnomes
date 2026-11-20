@@ -142,8 +142,11 @@ impl Layer for ReproductionLayer {
         let cfg = ctx.config.reproduction.clone();
         let all = ctx.store.candidates(ctx.scan)?;
         // Resume-safe: candidates that already have a reproducer record (or
-        // were promoted by one) are not reproduced again.
-        let mut done: Vec<Uuid> = ctx.store.reproducers(ctx.scan)?.into_iter().map(|r| r.candidate).collect();
+        // were promoted by one) are not reproduced again, unless the model
+        // cut the attempt short: that one is still to be made.
+        let stored = ctx.store.reproducers(ctx.scan)?;
+        let retried = stored.iter().filter(|r| r.was_interrupted()).count();
+        let mut done: Vec<Uuid> = stored.into_iter().filter(|r| !r.was_interrupted()).map(|r| r.candidate).collect();
         // A stored cluster whose representative was tried stands for its
         // members too; otherwise a resume re-clusters the members and tries
         // each as a representative of its own.
@@ -254,13 +257,14 @@ impl Layer for ReproductionLayer {
                     // layer keeps every finished cluster and `watch` sees it.
                     let repro = &res.reproducer;
                     ctx.finding("reproducer", repro.id, format!("{}: {}{}", rep.title, if repro.reproduced() { "reproduced" } else if repro.non_viable { "non-viable" } else { "not reproduced" }, repro.signature.as_ref().map(|s| format!(" ({} {})", s.tool, s.kind)).unwrap_or_default()));
-                    ctx.store.put_reproducer(ctx.scan, repro.clone())?;
+                    ctx.store.replace_interrupted_reproducer(ctx.scan, repro.clone())?;
                     Ok(Some((cl, rep, res)))
                 }
             })
             .await;
 
         let (mut reproduced, mut flaky, mut non_viable, mut not_reproduced, mut skipped_time) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut interrupted = 0usize;
         let mut promoted = 0usize;
         let mut seen_signatures: HashSet<String> = HashSet::new();
         let mut top: Option<String> = None;
@@ -294,6 +298,8 @@ impl Layer for ReproductionLayer {
                 }
             } else if repro.non_viable {
                 non_viable += 1;
+            } else if repro.was_interrupted() {
+                interrupted += 1;
             } else {
                 not_reproduced += 1;
             }
@@ -323,6 +329,12 @@ impl Layer for ReproductionLayer {
             }
         }
         summary.push_str(&format!("; reproduced {reproduced} of {n_jobs} cluster(s)"));
+        if retried > 0 {
+            summary.push_str(&format!(" ({retried} attempt(s) the model had cut short were made again)"));
+        }
+        if interrupted > 0 {
+            summary.push_str(&format!(", {interrupted} cut short by the model (a resumed scan tries them again)"));
+        }
         if failed > 0 {
             summary.push_str(&format!(", {failed} failed (see notes)"));
         }

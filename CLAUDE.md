@@ -137,6 +137,11 @@ implementing.
   holds every model call through `Control::hold` and probes until it
   lifts; held time is excluded from budgets. Keep that path, and keep
   the lean CLI flags that drop Claude Code's own context from each call.
+  `is_usage_limit` knows a limit by what the messages share, not by one
+  wording: a model's own allowance names no reset. A reproduction or
+  patch the model cut short is `interrupted` (`was_interrupted`) and a
+  resumed scan makes it again in the old record's place; never count it
+  as an attempt.
 
 ### Code decides, the model proposes
 

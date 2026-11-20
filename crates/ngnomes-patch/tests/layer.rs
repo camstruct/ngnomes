@@ -771,3 +771,37 @@ async fn a_leak_on_the_patched_tree_counts_when_the_patch_lost_the_block() {
     let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await.unwrap();
     assert!(!rr.no_new_signal, "{}", rr.report);
 }
+
+/// A patch the model cut short concluded nothing: a resumed scan patches
+/// the cluster again, and the new record takes the old one's place. A
+/// record written before the flag existed is known by its notes.
+#[tokio::test]
+async fn a_patch_the_model_cut_short_is_made_again_on_resume() {
+    use ngnomes_core::domain::Patch;
+    for old_record in [false, true] {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let llm = RoutingMock::new("root_cause");
+        let mut cfg = Config::default();
+        cfg.pipeline.max_parallel_agents = 1;
+        let sb = scripted();
+        suite_detects(&sb);
+        let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+        let (cand, cluster) = seed(&root, &store, c.scan, &cfg);
+        let mut cut = Patch::new(cand);
+        cut.cluster = Some(cluster);
+        cut.iterations = 1;
+        cut.notes = "model unavailable: claude-code: giving up after 4 attempt(s): You've reached your model limit".into();
+        cut.interrupted = !old_record;
+        assert!(cut.was_interrupted());
+        store.put_patch(c.scan, cut).unwrap();
+
+        let report = PatchLayer::new().run(&c).await.unwrap();
+        let s = &report.summary;
+        assert!(s.contains("accepted 1 of 1 patch(es) (1 the model had cut short were tried again)"), "{s}");
+        let mine: Vec<Patch> = store.patches(c.scan).unwrap().into_iter().filter(|p| p.cluster == Some(cluster)).collect();
+        assert_eq!(mine.len(), 1, "the new record takes the cut one's place");
+        assert!(mine[0].validation.is_accepted() && !mine[0].was_interrupted());
+        fs::remove_dir_all(&root).ok();
+    }
+}

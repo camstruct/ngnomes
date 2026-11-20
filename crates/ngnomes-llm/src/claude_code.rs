@@ -267,12 +267,21 @@ const SYSTEM_PROMPT_ARG_MAX: usize = 32 * 1024;
 /// limit and when it resets; Claude Code's own wait-for-reset mode is not
 /// used because a headless call that sleeps for hours would exceed the
 /// per-call timeout, so the orchestrator holds and probes instead.
+///
+/// The wording changes with the CLI and with the kind of allowance: a
+/// model of its own has one ("You've reached your <model> limit. Switch
+/// to another model, or manage usage credits at …"), which names neither
+/// a reset nor a retry. What every such message has is the allowance
+/// reached or the page that manages it.
 pub fn is_usage_limit(text: &str) -> bool {
     let t = text.to_ascii_lowercase();
     t.contains("usage limit")
         || t.contains("rate limit")
         || t.contains("rate_limit")
         || t.contains("hit your limit")
+        || (t.contains("reached your") && t.contains("limit"))
+        || t.contains("usage credits")
+        || t.contains("/settings/usage")
         || t.contains("(429)")
         || t.contains("429 ")
         || (t.contains("limit") && (t.contains("reset") || t.contains("try again")))
@@ -546,6 +555,9 @@ mod tests {
         assert!(is_usage_limit("Claude AI usage limit reached|1793650000"));
         assert!(is_usage_limit("Request rejected (429) · this may be transient"));
         assert!(is_usage_limit("claude reported an error: rate limited"));
+        // A model's own allowance, as the CLI words it in November 2026: no reset, no retry.
+        assert!(is_usage_limit("claude reported an error: You've reached your Fable limit. Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue."));
+        assert!(is_usage_limit("You have reached your weekly limit"));
         assert!(!is_usage_limit("safeguards flagged this session"));
         assert!(!is_usage_limit("prompt is too long: 250000 tokens > 200000 maximum"));
         assert!(!is_usage_limit("context limit exceeded"));
