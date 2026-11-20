@@ -340,6 +340,12 @@ run. 184 M tokens (64 M fresh); the discovery layer took 28 M of them.
   better.** The other three are in one function, where upheld points
   sit on other lines than the fixes'. The scan upheld 183 points, 40 of
   them at no known fix.
+- **Here the per-function passes carried it**: a pass that reads one
+  function raised a point at 14 of the 15, and one rests on an
+  investigation alone. On the curl set every new find had come from an
+  investigation. The defects differ in kind: a bound that a reply
+  breaks is in one function, a decision that does not hold is spread
+  over several.
 - **Reproduction is where it was lost**: 130 candidates in 59 root-cause
   clusters, one reproduced. Three causes, none of them about libXi:
   - *A model's own allowance ran out* with a message the provider did
