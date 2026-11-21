@@ -14,7 +14,8 @@
 //! in. Code chooses what is asked about, from the facts:
 //!
 //! - **decision**: a function that takes or feeds a security decision
-//!   (`signals::decides`) or that the ledger holds to a rule;
+//!   (`signals::decides`) or that the ledger holds to a rule, and right
+//!   after it each callee its rules name (`at_callees`);
 //! - **completeness**: a function that takes two objects of one struct
 //!   type and deals with some of its fields and not others. For a
 //!   comparison that is CWE-1023 by shape: what it leaves out is listed
@@ -50,7 +51,7 @@ use crate::generate::Lenses;
 use crate::graph::Graph;
 use crate::points::{candidate, PointJson};
 use crate::prompts::{hunt_question, HUNT_SYSTEM};
-use crate::rules::Ledger;
+use crate::rules::{CalleeNaming, Ledger, Readable};
 use crate::signals;
 use crate::verify::{holder, in_function, read_only_tools, rule_problems, squeeze, MIN_QUOTE_CHARS};
 
@@ -90,6 +91,23 @@ pub struct Target {
     pub lead: String,
     /// Higher first, within a kind.
     pub rank: u64,
+    /// Rules of the ledger (indices) the task shows ahead of the
+    /// function's own: those of the caller whose rules name it.
+    pub rules: Vec<usize>,
+    /// Which list the target's place in the plan came from.
+    pub seat: Seat,
+}
+
+/// Where a target's place in the plan came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seat {
+    /// Where the hunters point (`Leads`).
+    Lead,
+    /// What the shape of the facts suggests.
+    Shape,
+    /// A callee that the rules of a decision placed before it name: the
+    /// function of that id is that decision's.
+    Named(Uuid),
 }
 
 /// `s` on one line, at most `max` characters: for a title, which goes
@@ -510,8 +528,8 @@ impl Leads {
 /// What to investigate, at most `max`. With fewer targets than
 /// investigations, the best ones are asked a second time: two runs on
 /// one question do not find the same things.
-pub fn plan(graph: &Graph, ledger: &Ledger, leads: &Leads, in_scope: &BTreeSet<PathBuf>, logic: bool, max: usize) -> Vec<Target> {
-    let mut out = targets(graph, ledger, leads, in_scope, logic);
+pub fn plan(graph: &Graph, sources: Option<&SourceCache>, ledger: &Ledger, leads: &Leads, in_scope: &BTreeSet<PathBuf>, logic: bool, max: usize) -> Vec<Target> {
+    let mut out = targets(graph, sources, ledger, leads, in_scope, logic);
     out.truncate(max);
     let again: Vec<Target> = out.iter().take(max.saturating_sub(out.len())).map(|t| Target { key: format!("{}#2", t.key), label: format!("{} (second run)", t.label), ..t.clone() }).collect();
     out.extend(again);
@@ -531,15 +549,22 @@ pub fn plan(graph: &Graph, ledger: &Ledger, leads: &Leads, in_scope: &BTreeSet<P
 ///
 /// A question is put to a function once: a target on both lists keeps
 /// its earlier place.
-pub fn targets(graph: &Graph, ledger: &Ledger, leads: &Leads, in_scope: &BTreeSet<PathBuf>, logic: bool) -> Vec<Target> {
+///
+/// A decision the ledger holds to rules is often enforced in a function
+/// it calls, which by its name is about what one of those rules is about
+/// (`at_callees`). Such a callee is asked about right after its caller,
+/// with those rules first, and the facts' shape gives up its next seat
+/// for it. The callees its own rules name come after it in the same way.
+/// That needs the callees' bodies; without `sources` no callee is named.
+pub fn targets(graph: &Graph, sources: Option<&SourceCache>, ledger: &Ledger, leads: &Leads, in_scope: &BTreeSet<PathBuf>, logic: bool) -> Vec<Target> {
     let mut by_kind: BTreeMap<Kind, Vec<Target>> = BTreeMap::new();
-    let hunted = |f: &&FunctionRecord| in_scope.contains(&f.file) && !f.excluded && graph.units.contains_key(&f.id) && f.entry != Some(EntryKind::TestProgram);
+    let hunted = |f: &&FunctionRecord| is_hunted(graph, in_scope, f);
     let near = |f: &FunctionRecord| match f.call_depth {
         Some(0) => 2,
         Some(1..=2) => 1,
         _ => 0,
     };
-    let decision = |f: &FunctionRecord, why: &str, rank: u64| Target { kind: Kind::Decision, key: format!("decision:{}", f.id), function: Some(f.id), label: format!("decision: {}", f.name), lead: format!("`{}` ({}): {why}.", f.name, f.file.display()), rank };
+    let decision = |f: &FunctionRecord, why: &str, rank: u64| Target { kind: Kind::Decision, key: format!("decision:{}", f.id), function: Some(f.id), label: format!("decision: {}", f.name), lead: format!("`{}` ({}): {why}.", f.name, f.file.display()), rank, rules: Vec::new(), seat: Seat::Shape };
     let surface = |f: &FunctionRecord, enters: bool, rank: u64| {
         let inputs: Vec<String> = graph.units.get(&f.id).into_iter().flat_map(|u| u.inputs.iter()).filter(|i| i.trust == Trust::Untrusted).map(|i| format!("{} ({})", i.name, cap(&i.note, 160))).collect();
         let reach = reach(graph, f.id);
@@ -557,6 +582,8 @@ pub fn targets(graph: &Graph, ledger: &Ledger, leads: &Leads, in_scope: &BTreeSe
                 reach
             ),
             rank: rank + reach * 10,
+            rules: Vec::new(),
+            seat: Seat::Shape,
         }
     };
     // A member handed to something that may keep it, while another
@@ -577,6 +604,8 @@ pub fn targets(graph: &Graph, ledger: &Ledger, leads: &Leads, in_scope: &BTreeSe
             lead: format!("`{}` ({}) hands {} member(s) to code that may keep them, does not release them itself, and another function does:\n{}", f.name, f.file.display(), kept.len(), lines.join("\n")),
             // The more such members, and the fewer places release each, the better the question.
             rank: rank + kept.len() as u64 * 4 + kept.iter().filter(|h| h.released_in.len() <= 2).count() as u64 * 2,
+            rules: Vec::new(),
+            seat: Seat::Shape,
         })
     };
     for f in graph.functions.iter().filter(hunted) {
@@ -619,6 +648,8 @@ pub fn targets(graph: &Graph, ledger: &Ledger, leads: &Leads, in_scope: &BTreeSe
                     // configurations; a copy ranks behind it, and so does
                     // what hands an object on whole.
                     rank: p.dealt_with.len() as u64 * if p.copies || p.hands_on { 1 } else { 3 } + p.left_out.len().min(8) as u64,
+                    rules: Vec::new(),
+                    seat: Seat::Shape,
                 });
             }
         }
@@ -660,6 +691,8 @@ pub fn targets(graph: &Graph, ledger: &Ledger, leads: &Leads, in_scope: &BTreeSe
             // is the share of the object's users that create or release
             // it, then how many of them the scan covers.
             rank: (managed * 100 / (o.touched_by.len() as u64).max(1)) * 10 + managed.min(9) * 3 + written.min(9) + (ours.iter().filter(|t| takes_outside_data(graph, t.function)).count() as u64).min(9),
+            rules: Vec::new(),
+            seat: Seat::Shape,
         });
     }
     for list in by_kind.values_mut() {
@@ -697,26 +730,165 @@ pub fn targets(graph: &Graph, ledger: &Ledger, leads: &Leads, in_scope: &BTreeSe
         }
     }
     pointed.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.key.cmp(&b.1.key)));
+    let naming = sources.filter(|_| logic && !ledger.rules.is_empty()).map(|s| (s, CalleeNaming::new(&ledger.rules, graph.functions.iter().map(|f| f.name.as_str()))));
     let mut out: Vec<Target> = Vec::new();
     let mut taken: HashSet<String> = HashSet::new();
+    // Seats of the facts' shape that named callees took and the shape's
+    // list has still to give up.
+    let mut owed = 0usize;
+    // A target goes in with the callees its rules name right after it,
+    // and theirs after them. Each takes the next seat of the facts'
+    // shape, so the hunters keep two seats in three; and, like any target
+    // placed before a list reaches it, a named callee one of the lists
+    // holds too is skipped there.
+    let place = |t: Target, out: &mut Vec<Target>, taken: &mut HashSet<String>, owed: &mut usize| {
+        taken.insert(t.key.clone());
+        let mut at = out.len();
+        out.push(t);
+        let Some((sources, naming)) = &naming else { return };
+        while at < out.len() {
+            for c in at_callees(graph, sources, ledger, naming, in_scope, &out[at]) {
+                if taken.insert(c.key.clone()) {
+                    *owed += 1;
+                    out.push(c);
+                }
+            }
+            at += 1;
+        }
+    };
     let (mut pointed, mut shape) = (pointed.into_iter().map(|(_, t)| t), shape.into_iter());
     loop {
         let before = out.len();
         for _ in 0..LEADS_PER_SHAPE {
             if let Some(t) = pointed.by_ref().find(|t| !taken.contains(&t.key)) {
-                taken.insert(t.key.clone());
-                out.push(t);
+                place(Target { seat: Seat::Lead, ..t }, &mut out, &mut taken, &mut owed);
             }
         }
-        if let Some(t) = shape.by_ref().find(|t| !taken.contains(&t.key)) {
-            taken.insert(t.key.clone());
-            out.push(t);
+        // A seat given up is a step too: the loop ends when neither list
+        // has a target to place or a seat to give up.
+        let gave_up = owed > 0;
+        if gave_up {
+            owed -= 1;
+        } else if let Some(t) = shape.by_ref().find(|t| !taken.contains(&t.key)) {
+            place(Target { seat: Seat::Shape, ..t }, &mut out, &mut taken, &mut owed);
         }
-        if out.len() == before {
+        if out.len() == before && !gave_up {
             break;
         }
     }
     out
+}
+
+/// Whether the per-function passes hunt `f`: in scope, in the build, with
+/// a unit, and no test program.
+fn is_hunted(graph: &Graph, in_scope: &BTreeSet<PathBuf>, f: &FunctionRecord) -> bool {
+    in_scope.contains(&f.file) && !f.excluded && graph.units.contains_key(&f.id) && f.entry != Some(EntryKind::TestProgram)
+}
+
+/// A function that rules of one of its callers name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedCallee {
+    pub function: Uuid,
+    /// The rules that name it (indices into the ledger's), in the order
+    /// of the caller's.
+    pub rules: Vec<usize>,
+    /// The words of its name they name it by.
+    pub words: BTreeSet<String>,
+}
+
+/// What an investigation that starts in `f` can read, for naming: `f`,
+/// then every function of the tree it calls, whether or not the scan hunts
+/// it, one definition per name (the one the scan hunts, if it hunts one:
+/// a name with a definition per build configuration is one function
+/// here), each with its text.
+pub fn readable_from<'g>(graph: &'g Graph, sources: &SourceCache, in_scope: &BTreeSet<PathBuf>, f: &'g FunctionRecord) -> Vec<(&'g FunctionRecord, String)> {
+    let called: Vec<Uuid> = graph.callees.get(&f.id).into_iter().flatten().copied().collect();
+    let mut names: Vec<&str> = Vec::new();
+    for c in called.iter().filter_map(|id| graph.get(*id)) {
+        if c.name != f.name && !names.contains(&c.name.as_str()) {
+            names.push(&c.name);
+        }
+    }
+    let chosen = names.into_iter().filter_map(|name| {
+        let defs: Vec<&FunctionRecord> = graph.named(name).into_iter().filter(|d| called.contains(&d.id)).collect();
+        defs.iter().find(|d| is_hunted(graph, in_scope, d)).or(defs.first()).copied()
+    });
+    std::iter::once(f).chain(chosen).map(|d| (d, sources.function(d))).collect()
+}
+
+/// The functions of `readable` (`readable_from`, the first the one that
+/// calls the others) that `rules` name (`rules::CalleeNaming::enforced_in`):
+/// by a word of the callee's name that few of the ledger's rules use, few
+/// of the tree's names carry and no other of them carries, where the
+/// callee's text shares words with the rule. The function they are read
+/// from is never one of them. In the order of the first rule that names
+/// each.
+pub fn named_among(naming: &CalleeNaming, readable: &[(&FunctionRecord, String)], rules: &[usize]) -> Vec<NamedCallee> {
+    let Some(from) = readable.first().map(|(f, _)| f.id) else { return Vec::new() };
+    let list: Vec<Readable> = readable.iter().map(|(d, body)| Readable { id: d.id, name: &d.name, body }).collect();
+    let mut out: Vec<NamedCallee> = Vec::new();
+    for e in naming.enforced_in(rules, &list).into_iter().filter(|e| e.function != from) {
+        match out.iter_mut().find(|c| c.function == e.function) {
+            Some(c) => {
+                if !c.rules.contains(&e.rule) {
+                    c.rules.push(e.rule);
+                }
+                c.words.extend(e.words);
+            }
+            None => out.push(NamedCallee { function: e.function, rules: vec![e.rule], words: e.words.into_iter().collect() }),
+        }
+    }
+    out
+}
+
+/// The callees of `f` that `rules` name: `named_among` what `f` can read.
+pub fn named_callees(graph: &Graph, sources: &SourceCache, naming: &CalleeNaming, in_scope: &BTreeSet<PathBuf>, f: &FunctionRecord, rules: &[usize]) -> Vec<NamedCallee> {
+    named_among(naming, &readable_from(graph, sources, in_scope, f), rules)
+}
+
+/// The decision targets at the callees that the rules a decision's task
+/// shows name (`named_callees`): the rules `t`'s function is held to,
+/// after those that named it if it was itself named so (`Ledger::held_to`).
+/// By its name such a callee is where the rule is enforced. Read under
+/// its caller's question it is one call of many; asked about itself, it
+/// is the decision, with the rules that named it shown first. Only
+/// callees the scan hunts become targets. The key is the callee's own
+/// decision target's, so a function is asked once, wherever its place.
+pub fn at_callees(graph: &Graph, sources: &SourceCache, ledger: &Ledger, naming: &CalleeNaming, in_scope: &BTreeSet<PathBuf>, t: &Target) -> Vec<Target> {
+    if t.kind != Kind::Decision {
+        return Vec::new();
+    }
+    let Some(f) = t.function.and_then(|id| graph.get(id)) else { return Vec::new() };
+    let held = ledger.held_to(f.id, &t.rules);
+    if held.is_empty() {
+        return Vec::new();
+    }
+    named_callees(graph, sources, naming, in_scope, f, &held)
+        .into_iter()
+        .filter_map(|NamedCallee { function, rules, words }| {
+            let c = graph.get(function).filter(|c| is_hunted(graph, in_scope, c))?;
+            let ids: Vec<&str> = rules.iter().filter_map(|&i| ledger.rules.get(i)).map(|r| r.id.as_str()).collect();
+            let words: Vec<String> = words.iter().map(|w| format!("\"{w}\"")).collect();
+            Some(Target {
+                kind: Kind::Decision,
+                key: format!("decision:{}", c.id),
+                function: Some(c.id),
+                label: format!("decision: {}", c.name),
+                lead: format!(
+                    "`{}` ({}): `{}` calls it and is held to rule(s) {}, and by its name this function is where they are enforced: the name carries {}, which few of the project's rules use, few of the tree's function names carry and no other function `{}` calls carries. Those rules are listed first below.",
+                    c.name,
+                    c.file.display(),
+                    f.name,
+                    ids.join(", "),
+                    words.join(", "),
+                    f.name
+                ),
+                rank: t.rank,
+                rules,
+                seat: Seat::Named(f.id),
+            })
+        })
+        .collect()
 }
 
 /// The scan's ledger, searched by the words of a query.
@@ -1117,7 +1289,7 @@ fn task(ctx: &LayerContext, graph: &Graph, sources: &SourceCache, lenses: &Lense
         }
     }
     if matches!(t.kind, Kind::Decision | Kind::Completeness) {
-        if let Some(brief) = lenses.ledger.brief(f.id) {
+        if let Some(brief) = lenses.ledger.brief_with(f.id, &t.rules) {
             p.push_str(&format!("\n{brief}\n"));
         }
     }
@@ -1131,6 +1303,8 @@ pub struct Hunted {
     pub planned: usize,
     /// Run now, by kind.
     pub run: BTreeMap<&'static str, usize>,
+    /// Of those, the decisions asked at a callee its caller's rules name.
+    pub named: usize,
     /// Finished by an earlier run of this scan.
     pub resumed: usize,
     /// Points raised now; they are in the store.
@@ -1155,6 +1329,7 @@ impl Hunted {
         for (kind, n) in more.run {
             *self.run.entry(kind).or_insert(0) += n;
         }
+        self.named += more.named;
         self.fresh.extend(more.fresh);
         self.dropped += more.dropped;
         self.set_aside += more.set_aside;
@@ -1169,7 +1344,8 @@ impl Hunted {
 
     pub fn summary(&self) -> String {
         let n: usize = self.run.values().sum();
-        let mut s = format!("investigations: {n} run ({}), {} finding(s)", self.run.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", "), self.fresh.len().saturating_sub(self.set_aside));
+        let named = if self.named > 0 { format!("; {} of the decisions at a callee its caller's rules name", self.named) } else { String::new() };
+        let mut s = format!("investigations: {n} run ({}{named}), {} finding(s)", self.run.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", "), self.fresh.len().saturating_sub(self.set_aside));
         for (n, what) in [(self.set_aside, "case(s) set aside and kept for the verifier"), (self.resumed, "finished by an earlier run"), (self.dropped, "finding(s) dropped for a quote not in its function"), (self.unfinished, "ended without submitting"), (self.skipped_for_time, "skipped for time"), (self.left_dry, "not started, the ones before them having found nothing"), (self.model_errors, "failed on the model")] {
             if n > 0 {
                 s.push_str(&format!(", {n} {what}"));
@@ -1193,7 +1369,7 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
         return Ok(out);
     }
     let leads = Arc::new(Leads::of(points));
-    let targets = plan(graph, &lenses.ledger, &leads, in_scope, cfg.logic, cfg.hunts);
+    let targets = plan(graph, Some(sources.as_ref()), &lenses.ledger, &leads, in_scope, cfg.logic, cfg.hunts);
     out.planned = targets.len();
     let finished = done(ctx)?;
     let mut pending: Vec<Target> = targets.into_iter().filter(|t| !finished.contains(&t.key)).collect();
@@ -1281,7 +1457,7 @@ pub async fn again(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceC
     // Every target there is, not this run's plan: the plan follows the
     // points, and the questions that paid were picked from an earlier state of them.
     let leads = Arc::new(Leads::of(points));
-    let targets = targets(graph, &lenses.ledger, &leads, in_scope, cfg.logic);
+    let targets = targets(graph, Some(sources.as_ref()), &lenses.ledger, &leads, in_scope, cfg.logic);
     let todo = paid(&targets, &reported, points, cfg.variants);
     if todo.is_empty() {
         return Ok(Hunted::default());
@@ -1409,6 +1585,7 @@ async fn run_targets(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<Sourc
                     Ok(run) => {
                         s.1 += 1;
                         *s.0.run.entry(t.kind.as_str()).or_insert(0) += 1;
+                        s.0.named += usize::from(matches!(t.seat, Seat::Named(_)));
                         let (points, record) = match &run.outcome {
                             AgentOutcome::Finished(v) => {
                                 s.0.dropped += v.get("dropped").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -1547,7 +1724,7 @@ mod tests {
     #[test]
     fn a_question_that_paid_is_asked_again_once_with_what_is_known() {
         use ngnomes_core::domain::Verdict::{Confirmed, Plausible, Rejected};
-        let target = |kind: Kind, name: &str| Target { kind, key: format!("{}:{name}", kind.as_str()), function: None, label: format!("{}: {name}", kind.as_str()), lead: String::new(), rank: 1 };
+        let target = |kind: Kind, name: &str| Target { kind, key: format!("{}:{name}", kind.as_str()), function: None, label: format!("{}: {name}", kind.as_str()), lead: String::new(), rank: 1, rules: Vec::new(), seat: Seat::Shape };
         let targets = vec![target(Kind::Decision, "reuse"), target(Kind::Completeness, "same"), target(Kind::Surface, "parse"), target(Kind::Decision, "quiet")];
         let mut second = target(Kind::Completeness, "same");
         second.key.push_str("#2");
@@ -1718,13 +1895,13 @@ mod tests {
             object("rec", vec![toucher(&entry, vec![TouchKind::Free]), toucher(&inner, vec![TouchKind::Write]), toucher(&helper, vec![TouchKind::Read])]),
         ];
         let in_scope: BTreeSet<PathBuf> = [PathBuf::from("a.c")].into();
-        let targets = plan(&g, &Ledger::default(), &Leads::default(), &in_scope, true, 8);
+        let targets = plan(&g, None, &Ledger::default(), &Leads::default(), &in_scope, true, 8);
         let labels: Vec<&str> = targets.iter().map(|t| t.label.as_str()).filter(|l| !l.ends_with("(second run)")).collect();
         // Data enters at the entry point; the function below it only takes it on.
         assert_eq!(labels, vec!["surface: rec_read", "lifecycle: rec"], "{targets:?}");
         assert!(targets[0].lead.contains("buf (bytes of the file)") && targets[0].lead.contains("1 function(s) within three calls below it"), "{}", targets[0].lead);
         // Outside the scan's scope nothing is asked.
-        assert!(plan(&g, &Ledger::default(), &Leads::default(), &BTreeSet::new(), true, 8).is_empty());
+        assert!(plan(&g, None, &Ledger::default(), &Leads::default(), &BTreeSet::new(), true, 8).is_empty());
     }
 
     /// Investigations go where the per-function passes point, and what
@@ -1771,9 +1948,9 @@ mod tests {
         let labels = |t: &[Target]| t.iter().map(|t| t.label.clone()).collect::<Vec<_>>();
 
         // By the facts alone: where data enters, and the object the scanned code releases.
-        assert_eq!(labels(&targets(&g, &Ledger::default(), &Leads::default(), &in_scope, true)), vec!["surface: rec_read", "lifecycle: rec"]);
+        assert_eq!(labels(&targets(&g, None, &Ledger::default(), &Leads::default(), &in_scope, true)), vec!["surface: rec_read", "lifecycle: rec"]);
         // With what the hunters raised: two of theirs, one of the facts', in turn.
-        let all = targets(&g, &Ledger::default(), &leads, &in_scope, true);
+        let all = targets(&g, None, &Ledger::default(), &leads, &in_scope, true);
         assert_eq!(labels(&all), vec!["decision: rec_count", "surface: rec_field", "surface: rec_read", "decision: rec_name", "lifecycle: rec"], "{all:?}");
         assert!(all[0].lead.contains("hunters that read it alone raised decisions here that may not hold"), "{}", all[0].lead);
         assert!(all[1].lead.contains("Data from outside is handled in `rec_field`") && all[2].lead.contains("Data from outside enters at `rec_read`"), "{} / {}", all[1].lead, all[2].lead);
@@ -1799,16 +1976,16 @@ mod tests {
         assert_eq!((shown.of, shown.guesses.clone()), (2, vec!["[logic, estimate 0.40, trigger: input] never assessed", "[logic, estimate 0.10, trigger: input] logic suspected in rec_name"]));
         assert_eq!(shown.upheld, vec![("[logic, estimate 0.60, trigger: input] confirmed earlier", "confirmed by a verifier"), ("[logic, estimate 0.50, trigger: input] left open earlier", "left plausible by a verifier: the caller's check could not be read")]);
         // The order of the plan is the one the upheld points give: they still count in the sum.
-        assert_eq!(labels(&targets(&g, &Ledger::default(), &resumed, &in_scope, true))[0], "decision: rec_name");
+        assert_eq!(labels(&targets(&g, None, &Ledger::default(), &resumed, &in_scope, true))[0], "decision: rec_name");
         // With the logic class off a suspected decision is no question, and a function that takes no outside data has no other.
-        assert_eq!(labels(&targets(&g, &Ledger::default(), &leads, &in_scope, false)), vec!["surface: rec_field", "surface: rec_read", "lifecycle: rec"]);
+        assert_eq!(labels(&targets(&g, None, &Ledger::default(), &leads, &in_scope, false)), vec!["surface: rec_field", "surface: rec_read", "lifecycle: rec"]);
         // A target on both lists is asked once.
         let mut both = points.clone();
         both.push(point(&entry, CweFamily::Integer, 0.9, "generalist"));
-        let all = targets(&g, &Ledger::default(), &Leads::of(&both), &in_scope, true);
+        let all = targets(&g, None, &Ledger::default(), &Leads::of(&both), &in_scope, true);
         assert_eq!(labels(&all), vec!["surface: rec_read", "decision: rec_count", "lifecycle: rec", "surface: rec_field", "decision: rec_name"], "{all:?}");
         assert!(all[0].lead.contains("enters at"), "the question as the facts put it: {}", all[0].lead);
-        assert_eq!(plan(&g, &Ledger::default(), &leads, &in_scope, true, 2).len(), 2);
+        assert_eq!(plan(&g, None, &Ledger::default(), &leads, &in_scope, true, 2).len(), 2);
     }
 
     #[test]
@@ -1842,7 +2019,7 @@ mod tests {
         g.units.insert(setup.id, unit(&setup));
         g.units.insert(reset.id, unit(&reset));
         let in_scope: BTreeSet<PathBuf> = [PathBuf::from("a.c")].into();
-        let targets: Vec<Target> = plan(&g, &Ledger::default(), &Leads::default(), &in_scope, true, 8).into_iter().filter(|t| !t.key.contains('#')).collect();
+        let targets: Vec<Target> = plan(&g, None, &Ledger::default(), &Leads::default(), &in_scope, true, 8).into_iter().filter(|t| !t.key.contains('#')).collect();
         assert_eq!(targets.iter().map(|t| t.label.as_str()).collect::<Vec<_>>(), vec!["holding: conn_setup"], "{targets:?}");
         // Only what is handed to something that may keep it is asked about: the url goes to a reader.
         let lead = &targets[0].lead;
@@ -1915,6 +2092,116 @@ mod tests {
         assert!(!problems(&root, &g, &sources, &[], &read, &from_spec("A client MAY treat any two configurations as the same.", "https://spec.example/rfc/section-5")).is_empty());
         assert!(!problems(&root, &g, &sources, &[], &read, &from_spec("A client MUST NOT treat two configurations as the same", "https://other.example/")).is_empty());
         assert_eq!(read.quoted.lock().unwrap().len(), 1);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A decision held to rules is followed by the callee one of them
+    /// names, asked once and with that rule first, and that callee by the
+    /// one its own rules name. A callee whose name carries a rule's word
+    /// while its body is about something else is named by nothing.
+    #[test]
+    fn a_callee_the_rules_of_a_decision_name_is_asked_about_right_after_it() {
+        use ngnomes_core::domain::{CallEdge, FunctionUnit, InputNote};
+        let root = std::env::temp_dir().join(format!("ngnomes-named-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = "int cookie_add(struct cookie *co, const char *domain, const char *host)
+{
+    if(is_public_suffix(co, domain, host))
+        return 1;
+    co->expires = expiry_clock();
+    return 0;
+}
+
+static int is_public_suffix(const struct cookie *co, const char *domain, const char *host)
+{
+    char lower[256];
+    trailing_dot_strip(lower, host);
+    /* a domain that is a public suffix is not acceptable for this host */
+    return !psl_acceptable(domain, lower);
+}
+
+static void trailing_dot_strip(char *out, const char *host)
+{
+    size_t n = strlen(host);
+    /* the trailing dot is removed before the names are compared */
+    while(n && host[n - 1] == '.')
+        n--;
+    memcpy(out, host, n);
+    out[n] = 0;
+}
+
+static long expiry_clock(void)
+{
+    return (long)time(NULL);
+}
+
+int cookie_header_read(const char *line)
+{
+    return parse_line(line);
+}
+";
+        std::fs::write(root.join("a.c"), source).unwrap();
+        let mut functions = ngnomes_analysis::extract::extract_texts(&[(PathBuf::from("a.c"), source.as_bytes().to_vec())]).functions;
+        let id = |functions: &[FunctionRecord], name: &str| functions.iter().find(|f| f.name == name).map(|f| f.id).unwrap();
+        let (add, suffix, strip, expiry, header) = (id(&functions, "cookie_add"), id(&functions, "is_public_suffix"), id(&functions, "trailing_dot_strip"), id(&functions, "expiry_clock"), id(&functions, "cookie_header_read"));
+        functions.iter_mut().find(|f| f.id == header).unwrap().entry = Some(EntryKind::PublicApi);
+        let edges: Vec<CallEdge> = functions.iter().flat_map(|f| f.calls.iter().filter_map(|c| Some(CallEdge { from: f.id, to: Some(functions.iter().find(|g| &g.name == c)?.id), callee: c.clone(), sites: 1, indirect: false }))).collect();
+        let mut g = Graph::of(functions, edges);
+        for f in g.functions.clone() {
+            let trust = if f.id == header { Trust::Untrusted } else { Trust::Internal };
+            g.units.insert(f.id, FunctionUnit { id: Uuid::new_v4(), function: f.id, name: f.name.clone(), file: f.file.clone(), body_hash: String::new(), purpose: "handles a cookie".into(), inputs: vec![InputNote { name: "line".into(), trust, note: "a header line".into() }], size_relations: vec![], null_assumptions: vec![], ownership: vec![], side_effects: vec![], error_paths: vec![], assumes_of_callees: vec![], risk_notes: vec![], context_functions: vec![], model: String::new(), created_at: 0 });
+        }
+
+        // Twenty rules: "cookie" is in nearly all of them, "public", "suffix", "expiry", "trailing" and "dot" in one each.
+        let rule = |id: &str, rule: &str, quote: &str| ProjectRule { id: id.into(), source: "docs/COOKIES.md".into(), external: false, quote: quote.into(), rule: rule.into(), subjects: vec![] };
+        let mut rules = vec![
+            rule("r0", "A cookie whose domain is a public suffix is ignored unless the domain is identical to the request host.", "If the domain-attribute is a public suffix and identical to the request-host, let the domain-attribute be the empty string; otherwise ignore the cookie entirely."),
+            rule("r1", "A cookie whose expiry date has passed is removed from the jar.", "When the expiry date of a cookie is in the past, the cookie is removed from the cookie jar."),
+            rule("r2", "A trailing dot is removed from a host name before two names are compared.", "The trailing dot of a fully qualified host name is removed before the names are compared."),
+        ];
+        rules.extend((3..20).map(|i| rule(&format!("r{i}"), &format!("Header {i} of a cookie response is parsed in order."), "A cookie response header is parsed in the order it was sent.")));
+        let ledger = Ledger { rules, sites: HashMap::from([(add, vec![0, 1, 3, 4]), (suffix, vec![2, 5])]), ..Default::default() };
+        let sources = SourceCache::new(root.clone());
+        let in_scope: BTreeSet<PathBuf> = [PathBuf::from("a.c")].into();
+        let labels = |t: &[Target]| t.iter().map(|t| t.label.clone()).collect::<Vec<_>>();
+
+        // Without the bodies, the callee keeps its own place, after what the shape suggests next.
+        let before = targets(&g, None, &ledger, &Leads::default(), &in_scope, true);
+        assert_eq!(labels(&before), vec!["decision: cookie_add", "surface: cookie_header_read", "decision: is_public_suffix"]);
+        // With them, it comes right after its caller, once, and the callee its own rule names after it.
+        let all = targets(&g, Some(&sources), &ledger, &Leads::default(), &in_scope, true);
+        assert_eq!(labels(&all), vec!["decision: cookie_add", "decision: is_public_suffix", "decision: trailing_dot_strip", "surface: cookie_header_read"], "{all:?}");
+        assert_eq!((all[1].seat, all[1].rules.clone(), all[2].seat, all[2].rules.clone()), (Seat::Named(add), vec![0], Seat::Named(suffix), vec![2]));
+        assert!(all[1].lead.contains("`cookie_add` calls it and is held to rule(s) r0") && all[1].lead.contains("\"public\", \"suffix\""), "{}", all[1].lead);
+        // Its task shows the rule that named it first, then its own.
+        let brief = ledger.brief_with(suffix, &all[1].rules).unwrap();
+        let order: Vec<&str> = brief.lines().filter_map(|l| l.strip_prefix("--- rule ")?.split(' ').next()).collect();
+        assert_eq!(order, vec!["r0", "r2", "r5"]);
+        assert_eq!(labels(&plan(&g, Some(&sources), &ledger, &Leads::default(), &in_scope, true, 2)), vec!["decision: cookie_add", "decision: is_public_suffix"]);
+        // The hunters point at `is_public_suffix` too: it still comes right after its caller, once,
+        // and the two named callees take the shape's next two seats while the hunters keep theirs.
+        let point = |id: Uuid, score: f32| {
+            let f = g.get(id).unwrap();
+            let mut p = raised(&f.name, &format!("a decision in {} may not hold", f.name), "x", None, 0);
+            (p.function, p.score, p.sources, p.trigger) = (Some(id), score, vec!["generalist".into()], ngnomes_core::domain::Trigger::Input);
+            p
+        };
+        let leads = Leads::of(&[point(add, 0.6), point(header, 0.4), point(suffix, 0.2), point(expiry, 0.1)]);
+        assert_eq!(labels(&targets(&g, None, &ledger, &leads, &in_scope, true)), vec!["decision: cookie_add", "decision: cookie_header_read", "surface: cookie_header_read", "decision: is_public_suffix", "decision: expiry_clock"]);
+        let pointed = targets(&g, Some(&sources), &ledger, &leads, &in_scope, true);
+        assert_eq!(labels(&pointed), vec!["decision: cookie_add", "decision: is_public_suffix", "decision: trailing_dot_strip", "decision: cookie_header_read", "decision: expiry_clock", "surface: cookie_header_read"], "{pointed:?}");
+        assert_eq!(pointed.iter().map(|t| t.seat).collect::<Vec<_>>(), vec![Seat::Lead, Seat::Named(add), Seat::Named(suffix), Seat::Lead, Seat::Lead, Seat::Shape]);
+
+        // `expiry_clock` carries the word of rule r1 that no other name carries, and its body shares nothing else with it.
+        let naming = CalleeNaming::new(&ledger.rules, g.functions.iter().map(|f| f.name.as_str()));
+        let caller = g.get(add).unwrap();
+        assert_eq!(naming.words(1, "expiry_clock"), vec!["expiry".to_string()]);
+        assert!(named_callees(&g, &sources, &naming, &in_scope, caller, &[1]).is_empty());
+        assert_eq!(named_callees(&g, &sources, &naming, &in_scope, caller, &[0, 1]).into_iter().map(|c| c.function).collect::<Vec<_>>(), vec![suffix]);
+        assert!(all.iter().all(|t| t.function != Some(expiry)));
+        // A callee the scan does not hunt is no target.
+        g.units.remove(&strip);
+        assert_eq!(labels(&targets(&g, Some(&sources), &ledger, &Leads::default(), &in_scope, true)), vec!["decision: cookie_add", "decision: is_public_suffix", "surface: cookie_header_read"]);
         std::fs::remove_dir_all(&root).ok();
     }
 }

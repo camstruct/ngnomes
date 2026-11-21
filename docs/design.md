@@ -283,6 +283,50 @@ flowchart LR
   the function never writes and only something it calls does. With that
   one line in the prompt the cheap pass named the mechanism. The shape
   matches 128 of 5,685 functions in that tree.
+- **A rule is asked about where its name says it is enforced.** A
+  decision's task carries the rules its function is held to, and many
+  are enforced in a callee named after what the rule is about. On the
+  stored scans with a ledger, 55 to 93% of such callees, depending on
+  the tree, were unread when the investigation first submitted. Holding
+  the agent to a read would buy a read: on the one controlled case, a
+  public-suffix check that lets a suffix equal to the host through,
+  investigations at the caller missed the defect in five runs of five,
+  two of which read the callee, while investigations started at the
+  callee with the rule in their task reported it in three of three on
+  the vulnerable tree and nothing on the fixed one. So code puts the
+  question there: the callee is asked about right after its caller, with
+  those rules first. A rule names a callee only by a word that few rules
+  use and few names carry, that no other callee carries, where the
+  callee's text shares three words with the rule: a word most rules use,
+  a library prefix or a common verb names nothing in particular. The
+  callee takes a seat of the facts' shape; the hunters' two in three are
+  what the replays support.
+- **What the named callees cost, replayed.** On 52 stored scans
+  (`hunt_plan`) the rules of a decision name 33 callees in 12 scans; 21
+  are asked within the scan's allowance, 12 of them new to it, and they
+  push 13 shape questions and 2 of the hunters' out of it (in an
+  allowance of four, where the shape's seat that pays for the callee
+  falls past the end). On the eight-file audit scan they take 11 of 48
+  seats, 6 of them new; the public-suffix check is asked 4th instead of
+  185th, and one of the 9 shape questions pushed out is at a known
+  defect's function (from 42nd to 53rd). Of the 6 new ones there, the
+  public-suffix check is the only one at a known defect; the per-case
+  scans, pointed at a fix's file, say little about that rate. The
+  evidence for the gain is one defect with a controlled comparison.
+- **The naming tests were read off one project's words.** Measured on
+  the two held-out ledgers there are, the share of rules and the body
+  test sit on a plateau rather than at a knee: on libXi the rules of a
+  decision name a callee 8 times, and 7 to 8 times from 2.5% to 20% of
+  the rules and from two to four shared words, where on curl every test
+  moves the count (41; 30 to 61 when the share of rules is halved or
+  doubled, 31 to 69 for four or two shared words). The share of the
+  tree's names is the test to watch: it is one name of libXi's 138, 28
+  of curl's 5,681 and 97 of glibc's 19,375, where, with the rules placed
+  on the whole tree, it lets words such as parse (84 names), open (75)
+  and close (59) name callees. The scans so far are targeted, with few
+  decisions held to rules (glibc's one names a callee in another file,
+  by "grouping"), so it has not mattered yet; a scan of a large tree is
+  where it would.
 - **The questions name the ways a class goes wrong, never a project's
   way.** Each addition came from a lost case and is stated from the
   class: reuse tested from both sides (what the stored thing acquired,
