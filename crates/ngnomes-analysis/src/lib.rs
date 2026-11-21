@@ -12,6 +12,7 @@
 //! the compile database from Layer 1 is used to mark which files are really
 //! compiled and why a clang-backed resolver is the planned upgrade.
 
+pub mod arms;
 pub mod flows;
 pub mod clang;
 pub mod entry;
