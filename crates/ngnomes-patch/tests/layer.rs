@@ -713,6 +713,12 @@ async fn an_upstream_fix_is_put_against_the_scans_reproducers() {
     let v = verdict(&quiet, &fixed);
     assert!(v.silenced.is_empty() && v.still.is_empty(), "{v:?}");
 
+    // A reproducer that runs out of time with the fix in never finished: that says nothing of the fix.
+    sb.on_timeout(RUN);
+    let slow = check(&c, &jobs, &fix).await.unwrap();
+    assert_eq!(slow.runs[0].state, State::CouldNotRun, "{}", slow.report);
+    assert_eq!(verdict(&control, &slow).could_not_run, vec![id]);
+
     // A fix that does not build says nothing about any reproducer.
     sb.on("make", 2, "pkt.c:5: error: expected ';'");
     let broken = check(&c, &jobs, &fix).await.unwrap();

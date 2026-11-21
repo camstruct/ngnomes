@@ -18,9 +18,10 @@
 //! Then, for each fix, the tree is rebuilt with it in and the
 //! reproducers are run again (`ngnomes_patch::upstream`). OUT.json lists
 //! per case the reproducers the fix silences with the defect's lines
-//! still run (`silenced`), those it silences with the lines no longer
-//! run (`silent_unreached`), those that still fire (`still`) and those
-//! that could not be run with the fix in. Needs Docker and the scan's
+//! shown to run, read where the fix put them (`silenced`), those it
+//! silences with the lines unreached, unknown or deleted by the fix
+//! (`silent_unreached`), those that still fire (`still`) and those that
+//! could not be run with the fix in (did not build, or ran out of time). Needs Docker and the scan's
 //! images; asks no model and writes nothing to the scan's store.
 
 use std::path::PathBuf;
@@ -88,7 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut v = verdict(&control, &fixed);
         v.silenced.retain(|id| !before.silenced.contains(id) && !before.silent_unreached.contains(id));
         v.silent_unreached.retain(|id| !before.silenced.contains(id) && !before.silent_unreached.contains(id));
-        eprintln!("{}: {} silenced, {} silent with the defect's lines unreached, {} still firing, {} could not be run{}", fix.case, v.silenced.len(), v.silent_unreached.len(), v.still.len(), v.could_not_run.len(), if fixed.compiles { "" } else { " (the build with the fix in failed)" });
+        eprintln!("{}: {} silenced, {} silent with the defect's lines not shown to run, {} still firing, {} could not be run{}", fix.case, v.silenced.len(), v.silent_unreached.len(), v.still.len(), v.could_not_run.len(), if fixed.compiles { "" } else { " (the build with the fix in failed)" });
         records.push(serde_json::json!({
             "case": fix.case, "checked": true, "applies": fixed.applies, "compiles": fixed.compiles,
             "silenced": v.silenced, "silent_unreached": v.silent_unreached, "still": v.still, "could_not_run": v.could_not_run,

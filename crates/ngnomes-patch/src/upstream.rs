@@ -108,8 +108,10 @@ pub enum State {
     Fires,
     /// It built and ran, and the predicted signal did not come.
     Silent,
-    /// It did not build, its binary did not run, or the state it watches
-    /// for could not be observed: that says nothing either way.
+    /// It did not build, its binary did not run, it ran out of time
+    /// without predicting a hang, or the state it watches for could not be
+    /// observed: that says nothing either way. A reproducer that never
+    /// finished is no evidence that the fix removed its defect.
     CouldNotRun,
 }
 
@@ -119,11 +121,13 @@ pub struct Replayed {
     pub reproducer: Uuid,
     pub cluster: Uuid,
     pub state: State,
-    /// The landmark lines of the defect executed (`None`: no coverage).
-    /// A fix that returns before the defect's lines leaves them
-    /// unreached, and so does any other change that closes the path the
-    /// reproducer takes: silence with the lines unreached does not say
-    /// which.
+    /// The landmark lines of the defect executed, read on the tree the
+    /// run was on: with a fix in, the lines are moved through its hunks,
+    /// and a line it rewrote is the lines it wrote in its place. `None`:
+    /// no coverage, or the fix deleted every landmark line. A fix that
+    /// returns before the defect's lines leaves them unreached, and so does
+    /// any other change that closes the path the reproducer takes: silence
+    /// with the lines unreached does not say which.
     pub landmarks_reached: Option<bool>,
 }
 
@@ -143,7 +147,8 @@ pub struct Verdict {
     /// Fire on the scanned tree, silent with the fix in, the defect's
     /// lines still run: they reproduce what the fix removes.
     pub silenced: Vec<Uuid>,
-    /// Silent with the fix in, but the defect's lines no longer run.
+    /// Silent with the fix in, and nothing shows the defect's lines still
+    /// run: they no longer do, or there was no coverage to say.
     pub silent_unreached: Vec<Uuid>,
     /// Fire with the fix in as well: they reproduce something else.
     pub still: Vec<Uuid>,
@@ -154,19 +159,125 @@ pub struct Verdict {
 /// Read a fix against the control. Only a reproducer that fires on the
 /// scanned tree today can be silenced: one that has stopped firing for a
 /// reason of its own (it was flaky, it leaned on timing) would otherwise
-/// count for every fix it is put against.
+/// count for every fix it is put against. Each run is read for itself: a
+/// sanitizer image whose build failed with the fix in leaves its own runs
+/// unable to run, not the other images' runs.
 pub fn verdict(control: &Checked, fixed: &Checked) -> Verdict {
     let mut v = Verdict::default();
     for live in control.runs.iter().filter(|r| r.state == State::Fires) {
         let Some(now) = fixed.runs.iter().find(|r| r.reproducer == live.reproducer) else { continue };
-        match (fixed.applies && fixed.compiles, now.state, now.landmarks_reached) {
-            (false, _, _) | (true, State::CouldNotRun, _) => v.could_not_run.push(live.reproducer),
-            (true, State::Fires, _) => v.still.push(live.reproducer),
-            (true, State::Silent, Some(false)) => v.silent_unreached.push(live.reproducer),
-            (true, State::Silent, _) => v.silenced.push(live.reproducer),
+        match (now.state, now.landmarks_reached) {
+            (State::CouldNotRun, _) => v.could_not_run.push(live.reproducer),
+            (State::Fires, _) => v.still.push(live.reproducer),
+            (State::Silent, Some(true)) => v.silenced.push(live.reproducer),
+            (State::Silent, _) => v.silent_unreached.push(live.reproducer),
         }
     }
     v
+}
+
+/// Where a line of a file before a diff is after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Moved {
+    To(u32),
+    /// The diff rewrote it: the lines it wrote in its place.
+    Replaced(Vec<u32>),
+    /// The diff deleted it outright; the line that follows it is `at`.
+    Gone { at: u32 },
+}
+
+/// Follow a line of `file` through a unified diff.
+fn moved(diff: &str, file: &str, line: u32) -> Moved {
+    let ours = |p: &str| {
+        let p = p.trim();
+        let p = p.strip_prefix("a/").or_else(|| p.strip_prefix("b/")).unwrap_or(p);
+        p == file || p.ends_with(&format!("/{file}")) || file.ends_with(&format!("/{p}"))
+    };
+    let mut delta: i64 = 0;
+    let mut in_file = false;
+    let lines: Vec<&str> = diff.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i];
+        i += 1;
+        if let Some(p) = l.strip_prefix("+++ ") {
+            in_file = ours(p);
+            continue;
+        }
+        let Some((old_start, old_len, new_start, new_len)) = in_file.then(|| ngnomes_discovery::history::hunk_counters(l)).flatten() else { continue };
+        // A hunk that only adds puts its lines after `old_start`.
+        let first = if old_len == 0 { old_start + 1 } else { old_start };
+        if line < first {
+            break;
+        }
+        if line >= first + old_len {
+            delta += i64::from(new_len) - i64::from(old_len);
+            continue;
+        }
+        let (mut o, mut n) = (old_start, new_start);
+        while i < lines.len() && (o < old_start + old_len || lines[i].starts_with('+')) {
+            match lines[i].as_bytes().first() {
+                Some(b'-') => {
+                    let removed = lines[i..].iter().take_while(|x| x.starts_with('-')).count() as u32;
+                    let added = lines[i + removed as usize..].iter().take_while(|x| x.starts_with('+')).count() as u32;
+                    if (o..o + removed).contains(&line) {
+                        return if added > 0 { Moved::Replaced((n..n + added).collect()) } else { Moved::Gone { at: n } };
+                    }
+                    (o, n) = (o + removed, n + added);
+                    i += (removed + added) as usize;
+                    continue;
+                }
+                Some(b'+') => n += 1,
+                Some(b'\\') => {}
+                _ => {
+                    if o == line {
+                        return Moved::To(n);
+                    }
+                    (o, n) = (o + 1, n + 1);
+                }
+            }
+            i += 1;
+        }
+        return Moved::To(n);
+    }
+    Moved::To((i64::from(line) + delta).max(1) as u32)
+}
+
+/// A replay whose targets are read on the tree with the fix in: each
+/// function's range and landmark lines moved through the fix's hunks, and
+/// whether the fix deleted every landmark line (nothing is then known of
+/// them). The patch layer keeps the scanned tree's lines: there a check
+/// inserted just before the faulty line would read as that line no
+/// longer running, and refuse a common correct patch.
+fn moved_job(job: &ClusterJob, diff: &str) -> (ClusterJob, Vec<bool>) {
+    let mut moved_job = job.clone();
+    let mut gone = Vec::new();
+    for r in &mut moved_job.reproducers {
+        let t = &r.target;
+        let start = match moved(diff, &t.file, t.range.0) {
+            Moved::To(n) | Moved::Gone { at: n } => n,
+            Moved::Replaced(v) => v[0],
+        };
+        let end = match moved(diff, &t.file, t.range.1) {
+            Moved::To(n) => n,
+            Moved::Replaced(v) => *v.last().unwrap_or(&start),
+            Moved::Gone { at } => at.saturating_sub(1),
+        };
+        let mut landmarks = Vec::new();
+        for l in &t.landmark_lines {
+            match moved(diff, &t.file, *l) {
+                Moved::To(n) => landmarks.push(n),
+                Moved::Replaced(v) => landmarks.extend(v),
+                Moved::Gone { .. } => {}
+            }
+        }
+        gone.push(!t.landmark_lines.is_empty() && landmarks.is_empty());
+        let mut target = (**t).clone();
+        target.range = (start, end.max(start));
+        target.landmark_lines = landmarks;
+        r.target = Arc::new(target);
+    }
+    (moved_job, gone)
 }
 
 /// Run every replay on the tree with `changes` in; with none, on the
@@ -201,11 +312,15 @@ pub async fn check(ctx: &LayerContext, jobs: &[Arc<ClusterJob>], changes: &[File
                     continue;
                 }
                 prepare(sb.as_ref(), job).await?;
-                let rr = run_reproducers(sb.as_ref(), job, &evidence, 99, &diff).await?;
+                // The defect's lines as they stand with the fix in.
+                let scanned: &ClusterJob = job;
+                let (job, gone) = if changes.is_empty() { (scanned.clone(), vec![false; scanned.reproducers.len()]) } else { moved_job(scanned, &diff) };
+                let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await?;
                 out.report.push_str(&rr.report);
-                for (r, record) in job.reproducers.iter().zip(&rr.records) {
+                for ((r, record), gone) in job.reproducers.iter().zip(&rr.records).zip(gone) {
                     let unobserved = record.observation.as_ref().is_some_and(|o| o.status == ngnomes_core::domain::ObservationStatus::Unobserved);
-                    let state = if record.executions == 0 || matches!(record.exit_code, Some(126) | Some(127)) || unobserved {
+                    let ran_out = record.outcome == ngnomes_core::domain::ReproOutcome::HangTimeout && !record.matched_expected;
+                    let state = if record.executions == 0 || matches!(record.exit_code, Some(126) | Some(127)) || unobserved || ran_out {
                         State::CouldNotRun
                     } else if record.matched_expected {
                         State::Fires
@@ -213,7 +328,7 @@ pub async fn check(ctx: &LayerContext, jobs: &[Arc<ClusterJob>], changes: &[File
                         State::Silent
                     };
                     let reach = &record.reachability;
-                    let landmarks_reached = reach.known.then_some(reach.function_reached && (reach.lines_expected.is_empty() || !reach.lines_reached.is_empty()));
+                    let landmarks_reached = (reach.known && !gone).then_some(reach.function_reached && (reach.lines_expected.is_empty() || !reach.lines_reached.is_empty()));
                     out.runs.push(Replayed { reproducer: r.repro.id, cluster: job.cluster.id, state, landmarks_reached });
                 }
             }
@@ -224,4 +339,40 @@ pub async fn check(ctx: &LayerContext, jobs: &[Arc<ClusterJob>], changes: &[File
         result?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A line of the scanned tree is read on the fixed tree where the fix
+    /// put it: moved by the hunks above it, the lines a rewrite wrote in
+    /// its place, nowhere when the fix deleted it.
+    #[test]
+    fn a_line_is_followed_through_the_fix() {
+        // Line 9 gets a check before it, line 12 is rewritten, line 14 is deleted, line 30 sits below.
+        let diff = "--- a/src/pkt.c\n+++ b/src/pkt.c\n@@ -8,7 +8,8 @@ int pkt_parse(pkt_t *p)\n     if (!ok(n)) return -1;\n+    if (n > 64) return -1;\n     memcpy(p->buf, d, n);\n     p->len = n;\n     x = 1;\n-    y = n;\n+    y = n - 1;\n+    z = n;\n     w = 0;\n-    v = 0;\n@@ -20,0 +22,1 @@\n+    added();\n";
+        assert_eq!(moved(diff, "src/pkt.c", 3), Moved::To(3), "above every hunk");
+        assert_eq!(moved(diff, "src/pkt.c", 8), Moved::To(8));
+        assert_eq!(moved(diff, "src/pkt.c", 9), Moved::To(10), "below the inserted check");
+        assert_eq!(moved(diff, "src/pkt.c", 12), Moved::Replaced(vec![13, 14]));
+        assert_eq!(moved(diff, "src/pkt.c", 13), Moved::To(15));
+        assert_eq!(moved(diff, "src/pkt.c", 14), Moved::Gone { at: 16 });
+        assert_eq!(moved(diff, "src/pkt.c", 20), Moved::To(21), "the line a pure addition follows");
+        assert_eq!(moved(diff, "src/pkt.c", 30), Moved::To(32), "below both hunks");
+        assert_eq!(moved(diff, "src/other.c", 30), Moved::To(30), "another file");
+    }
+
+    /// Each run is read for itself: an image whose build failed leaves
+    /// only its own runs unable to run. A silent run counts as silenced
+    /// only when its landmark lines are shown to run.
+    #[test]
+    fn each_run_is_read_for_itself() {
+        let (a, b, c, d) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let run = |reproducer: Uuid, state: State, landmarks_reached: Option<bool>| Replayed { reproducer, cluster: Uuid::nil(), state, landmarks_reached };
+        let control = Checked { applies: true, compiles: true, runs: [a, b, c, d].iter().map(|id| run(*id, State::Fires, Some(true))).collect(), report: String::new() };
+        let fixed = Checked { applies: true, compiles: false, runs: vec![run(a, State::Silent, Some(true)), run(b, State::CouldNotRun, None), run(c, State::Silent, None), run(d, State::Silent, Some(false))], report: String::new() };
+        let v = verdict(&control, &fixed);
+        assert_eq!((v.silenced, v.could_not_run, v.silent_unreached, v.still), (vec![a], vec![b], vec![c, d], vec![]));
+    }
 }
