@@ -430,34 +430,54 @@ fn recover_missing(rel: &Path, lang: Lang, bytes: &[u8], facts: &mut Facts, decl
     // end it can find: such a function is in no list yet. The text with
     // the first branch of every conditional alone has it.
     covered.extend(missed.iter().map(|d| (d.line_start, d.line_end)));
-    // The definitions found in the first branch alone that do not call
-    // their own name there, by their place in `missed`.
-    let mut not_recursive: HashSet<usize> = HashSet::new();
+    // The text the calls of a definition found in the first branch alone
+    // are read from, by its place in `missed`.
+    let mut calls_from: HashMap<usize, String> = HashMap::new();
     let first_branch = without_conditionals(&src, &[(1, u32::MAX)], true);
     if first_branch != src {
         let lines_of: Vec<&str> = src.split_inclusive('\n').collect();
+        let first_lines: Vec<&str> = first_branch.split_inclusive('\n').collect();
         for mut d in crate::fallback::scan_definitions(&first_branch) {
             if !unseen(&d, &covered) || missed.iter().any(|m| m.name == d.name) {
                 continue;
             }
-            // Its body as the file has it: what is hashed and scanned for
-            // calls is the function, with every branch.
+            // Its body as the file has it: what is hashed is the function,
+            // with every branch.
             let (from, to) = ((d.line_start as usize).saturating_sub(1), (d.line_end as usize).min(lines_of.len()));
             if from >= to {
                 continue;
             }
+            let whole = lines_of[from..to].concat();
+            let code = crate::fallback::blank_noise(&whole);
             // A signature written once per branch (`#ifdef W` / `int f(…) {`
             // / `#else` / `int f(…) {`) leaves the later ones inside the body
-            // as the file has it, where they read as calls of the function's
-            // own name. The first branch alone, which the scanner read, says
-            // whether the function calls itself.
-            if !crate::fallback::callees(&crate::fallback::blank_noise(&d.body)).contains(&d.name) {
-                not_recursive.insert(missed.len());
+            // as the file has it, where they would read as calls of the
+            // function's own name. Its calls are read from its code, every
+            // branch of it, without those lines (code of a later branch that
+            // opens a definition of the name) and without its comments and
+            // literals: a call of the name in any branch stays one, and a
+            // comment that names the function is none.
+            let mut calls_text = String::with_capacity(code.len());
+            for (i, line) in code.split_inclusive('\n').enumerate() {
+                let later = first_lines.get(from + i).is_some_and(|l| l.trim().is_empty()) && !line.trim().is_empty() && !line.trim_start().starts_with('#');
+                if later && crate::fallback::opens_definition_of(line, &d.name) {
+                    calls_text.extend(line.chars().map(|c| if c == '\n' || c == '\r' { c.to_string() } else { " ".repeat(c.len_utf8()) }));
+                } else {
+                    calls_text.push_str(line);
+                }
             }
             // From its opening brace, the first outside a comment or a
             // string: the name in its own signature is no call of it.
-            let whole = lines_of[from..to].concat();
-            d.body = crate::fallback::blank_noise(&whole).find('{').map(|at| whole[at..].to_string()).unwrap_or(whole);
+            match code.find('{') {
+                Some(at) => {
+                    calls_from.insert(missed.len(), calls_text[at..].to_string());
+                    d.body = whole[at..].to_string();
+                }
+                None => {
+                    calls_from.insert(missed.len(), calls_text);
+                    d.body = whole;
+                }
+            }
             covered.push((d.line_start, d.line_end));
             missed.push(d);
         }
@@ -471,10 +491,7 @@ fn recover_missing(rel: &Path, lang: Lang, bytes: &[u8], facts: &mut Facts, decl
         // The scanner's span, name and body hash stand; what the second
         // reading adds is what the scanner cannot see: typed parameters
         // and touches, and calls the token scan missed.
-        let mut calls = crate::fallback::callees(&d.body);
-        if not_recursive.contains(&n) {
-            calls.retain(|c| c != &d.name);
-        }
+        let mut calls = crate::fallback::callees(calls_from.get(&n).unwrap_or(&d.body));
         let (params, return_type, touches, is_static) = match again {
             Some(f) => {
                 for c in f.calls {
@@ -890,15 +907,31 @@ fn in_call_position(id: Node) -> bool {
 /// declares: a prototype inside a body, a signature written once per
 /// branch of a conditional that the grammar reads as a definition inside
 /// the first, or a later function that error recovery took into the body.
-/// Declaring a name takes no function's address. A function declarator
-/// inside a parameter list is left alone: in a body it is a call the
-/// grammar misread (`else if (f(x) == 0) {` behind a conditional, read as
-/// the definition of a function named `if`), and a reference is all the
-/// facts then have of the call.
+/// The name may stand in parentheses of its own (`int (f)(void)`), and the
+/// return type may wrap the function's declarator in others (`char
+/// *f(void)`, `struct s **f(void)`, `int *(f)(void)`). Declaring a name
+/// takes no function's address. A function declarator inside a parameter
+/// list is left alone: in a body it is a call the grammar misread (`else
+/// if (f(x) == 0) {` behind a conditional, read as the definition of a
+/// function named `if`), and a reference is all the facts then have of
+/// the call.
 fn declared_function(id: Node) -> bool {
-    id.parent().is_some_and(|p| {
-        p.kind() == "function_declarator" && p.child_by_field_name("declarator").is_some_and(|d| d.id() == id.id()) && p.parent().is_some_and(|d| matches!(d.kind(), "function_definition" | "declaration"))
-    })
+    let mut name = id;
+    while let Some(p) = name.parent().filter(|p| p.kind() == "parenthesized_declarator") {
+        name = p;
+    }
+    let Some(function) = name.parent().filter(|p| p.kind() == "function_declarator" && p.child_by_field_name("declarator").is_some_and(|d| d.id() == name.id())) else {
+        return false;
+    };
+    let mut inner = function;
+    while let Some(outer) = inner.parent() {
+        match outer.kind() {
+            "pointer_declarator" | "parenthesized_declarator" | "attributed_declarator" | "reference_declarator" if outer.child_by_field_name("declarator").is_none_or(|d| d.id() == inner.id()) => inner = outer,
+            "function_definition" | "declaration" => return true,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Identifiers referenced in an initializer, deduplicated, macro-like
@@ -1173,6 +1206,54 @@ mod member_tests {
         assert!(refs("setup").is_empty() && first.contains(&"cb".to_string()) && !["second", "third", "helper"].iter().any(|n| first.contains(&n.to_string())), "{:?}", facts.refs);
         crate::graph::resolve_calls(&mut facts);
         assert!(facts.call_edges.iter().all(|e| e.to.is_none()), "{:?}", facts.call_edges);
+    }
+
+    /// A name a declaration declares is no reference however its
+    /// declarator is written: behind the pointer of a return type, in
+    /// parentheses of its own, or both. The signature written once per
+    /// branch, the later definitions error recovery takes into a body and
+    /// a prototype inside a body are the same with `char *` returned as
+    /// with `int`. A declarator inside a parameter list stays a reference,
+    /// a pointer around it or not.
+    #[test]
+    fn a_name_declared_through_its_return_type_is_no_reference() {
+        let text = "struct ctx { int n; };\nstatic int helper(struct ctx *c) { return c->n; }\n#ifndef NO_FEATURE\n#ifdef WIDE\nchar *work(struct ctx *c, int m) /* { see note() */ {\n#else\nchar *work(struct ctx *c, long m) {\n#endif\n#ifdef A\n  if(m) {\n#else\n  if(!m) {\n#endif\n    helper(c);\n  }\n  return 0;\n}\n#else\nchar *work(struct ctx *c, int m)\n{\n  (void)c; (void)m;\n  return 0;\n}\n#endif\nint api(struct ctx *c) { return work(c, 1) != 0; }\n";
+        let mut facts = extract_texts(&[(PathBuf::from("a.c"), text.as_bytes().to_vec())]);
+        let real = facts.functions.iter().find(|f| f.name == "work" && f.line_start == 5).map(|f| f.id).expect("the implementation is recovered");
+        let stub = facts.functions.iter().find(|f| f.name == "work" && f.line_start == 19).map(|f| f.id).unwrap();
+        assert!(facts.refs.get(&real).is_none_or(|r| !r.contains(&"work".to_string())), "{:?}", facts.refs.get(&real));
+        crate::graph::resolve_calls(&mut facts);
+        assert!(!facts.call_edges.iter().any(|e| e.from == real && (e.to == Some(stub) || e.to == Some(real))), "{:?}", facts.call_edges.iter().filter(|e| e.from == real).collect::<Vec<_>>());
+
+        let text = "int setup(void)\n{\n  char *later(int);\n  return 0;\n}\nchar *later(int x) { return 0; }\nint first(int x)\n{\n  if (x) {\n    return 1;\n  return 0;\n}\nchar *second(int y) { return 0; }\nstruct s *third(int z) { return 0; }\nint (fourth)(int w) { return w; }\nint *(fifth)(int v) { return 0; }\nchar **sixth(int u);\nint seventh(int t) { int helper(char *cb(int)); return t; }\n";
+        let mut facts = extract_texts(&[(PathBuf::from("c.c"), text.as_bytes().to_vec())]);
+        let refs = |name: &str| facts.refs.get(&id_of(&facts, name)).cloned().unwrap_or_default();
+        let first = refs("first");
+        assert!(refs("setup").is_empty(), "{:?}", refs("setup"));
+        assert!(first.contains(&"cb".to_string()) && !["second", "third", "fourth", "fifth", "sixth", "seventh", "helper"].iter().any(|n| first.contains(&n.to_string())), "{first:?}");
+        crate::graph::resolve_calls(&mut facts);
+        assert!(facts.call_edges.iter().all(|e| e.to.is_none()), "{:?}", facts.call_edges);
+    }
+
+    /// The later signatures of a function written once per branch are no
+    /// call of it, but a call of its own name in a later branch is: the
+    /// build of that branch makes it. A comment that names a function is
+    /// no call of it.
+    #[test]
+    fn a_call_of_its_own_name_in_a_later_branch_is_a_call() {
+        let text = "struct node { struct node *next; };\nstatic int helper(struct node *n) { return n != 0; }\n#ifdef WIDE\nint walk(struct node *n, int d) {\n#else\nint walk(struct node *n, long d) {\n#endif\n#ifdef A\n  if(n->next) {\n    helper(n);\n#else\n  if(n->next && d) {\n    walk(n->next, d - 1);\n#endif\n  }\n  return 0;\n}\n#ifdef WIDE\nint scan(struct node *n, int d) {\n#else\nint scan(struct node *n, long d) {\n#endif\n  /* scan() is not called again here, nor walk() */\n#ifdef A\n  if(n->next) {\n#else\n  if(n->next && d) {\n#endif\n    helper(n);\n  }\n  return 0;\n}\n";
+        let mut facts = extract_texts(&[(PathBuf::from("b.c"), text.as_bytes().to_vec())]);
+        assert!(facts.recovered_functions > 1, "both are functions the scanner recovers");
+        let calls = |name: &str| {
+            let mut calls = facts.functions.iter().find(|f| f.name == name).map(|f| f.calls.clone()).unwrap_or_else(|| panic!("{name}"));
+            calls.sort();
+            calls
+        };
+        assert_eq!((calls("walk"), calls("scan")), (vec!["helper".to_string(), "walk".to_string()], vec!["helper".to_string()]));
+        crate::graph::resolve_calls(&mut facts);
+        let (walk, scan) = (id_of(&facts, "walk"), id_of(&facts, "scan"));
+        assert!(facts.call_edges.iter().any(|e| e.from == walk && e.to == Some(walk)), "{:?}", facts.call_edges);
+        assert!(!facts.call_edges.iter().any(|e| e.from == scan && (e.to == Some(scan) || e.to == Some(walk))), "{:?}", facts.call_edges);
     }
 
     fn id_of(facts: &Facts, name: &str) -> Uuid {

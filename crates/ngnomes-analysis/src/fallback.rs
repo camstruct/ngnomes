@@ -129,6 +129,22 @@ pub fn callees(body: &str) -> Vec<String> {
     out
 }
 
+/// Whether a line, its comments and literals blanked, begins a
+/// declaration of `name` the way `scan_definitions` finds one: a word at
+/// the start of the line that opens no statement, `name` the last word
+/// before the first parenthesis, nothing assigned before it, and no `;`
+/// that ends the line as a statement.
+pub fn opens_definition_of(line: &str, name: &str) -> bool {
+    let line = line.trim_end();
+    let first = line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+    if !line.bytes().next().is_some_and(is_ident_start) || first == "typedef" || KEYWORDS.contains(&first) || line.ends_with(';') {
+        return false;
+    }
+    let Some(paren) = line.find('(') else { return false };
+    let head = &line[..paren];
+    !head.contains('=') && head.trim_end().rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next() == Some(name)
+}
+
 /// Scan for top-level function definitions (ANSI and K&R).
 pub fn scan_definitions(src: &str) -> Vec<ScannedDef> {
     let text = blank_noise(src);
@@ -385,6 +401,18 @@ typedef int (*cb)(int);
         // A prototype written through an export macro: the macro wraps the return type, or takes the name and the parameter list.
         let exported = "XAPI(void)\nx_free(x_parser p);\nXAPI(const char *) x_name(void);\nLIB_EXPORT(1, unsigned, lib_version, (void));\nLIB_EXPORT_A(2, void, lib_read, (lib_ptr p, int n), LIB_ALLOCATED);\nSTACK_OF(X) *plain_stack(void);\nDECLARE_THINGS(a, b);\nCHECK(x > 1);\n";
         assert_eq!(scan_prototypes(exported), vec!["x_free", "x_name", "lib_version", "lib_read", "plain_stack"]);
+    }
+
+    /// The first line of a declaration of a name, as the scanner finds
+    /// one, is told from the lines of a body that use the name.
+    #[test]
+    fn a_line_that_opens_a_definition_is_told_from_a_call() {
+        for line in ["int walk(struct node *n, long d) {", "static char *walk(int d)", "walk(n, d)", "struct s *\twalk (void) {"] {
+            assert!(opens_definition_of(line, "walk"), "{line}");
+        }
+        for line in ["  walk(n->next, d - 1);", "walk(n, d);", "return walk(n, d)", "else walk(x)", "if (walk(n))", "int x = walk(n,", "int walker(int d) {", "typedef int walk(int)"] {
+            assert!(!opens_definition_of(line, "walk"), "{line}");
+        }
     }
 
     #[test]
