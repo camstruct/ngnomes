@@ -234,33 +234,76 @@ pub struct ChangedLines {
 
 pub fn changed_lines(diff: &str) -> Vec<ChangedLines> {
     let mut out: Vec<ChangedLines> = Vec::new();
+    read_hunks(diff, |e| match e {
+        Hunks::File(file) => out.push(ChangedLines { file, ..Default::default() }),
+        Hunks::Hunk => {}
+        Hunks::Line(kind, old, new, text) => {
+            let Some(f) = out.last_mut() else { return };
+            match kind {
+                Body::Removed => {
+                    f.removed.push(old);
+                    f.removed_text.push(text.to_string());
+                }
+                Body::Added => {
+                    f.added.push(new);
+                    f.added_text.push(text.to_string());
+                    let after = old.saturating_sub(1);
+                    if f.added_after.last() != Some(&after) {
+                        f.added_after.push(after);
+                    }
+                }
+                Body::Context => {}
+            }
+        }
+    });
+    out
+}
+
+/// What a line of a hunk is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Body {
+    Context,
+    Removed,
+    Added,
+}
+
+/// What `read_hunks` meets in a unified diff, in order.
+pub(crate) enum Hunks<'a> {
+    /// A file: its path after the diff, or before it for a file the diff
+    /// deletes.
+    File(String),
+    Hunk,
+    /// A line of a hunk, with its number in the file before the diff and
+    /// after it: for an added line the first is the number of the line
+    /// it is put before, for a removed one the second is the number the
+    /// line after it has.
+    Line(Body, u32, u32, &'a str),
+}
+
+/// A unified diff read by its hunks' counters: a hunk's lines are its
+/// lines until both counts are used up, so a removed line that itself
+/// begins with `-- ` or an added one that begins with `++ ` is a line of
+/// the hunk and never a file's header. A side of zero lines starts after
+/// the line its header names.
+pub(crate) fn read_hunks<'a>(diff: &'a str, mut on: impl FnMut(Hunks<'a>)) {
     let (mut old_no, mut new_no, mut old_left, mut new_left) = (0u32, 0u32, 0u32, 0u32);
     let mut old_path = String::new();
     for line in diff.lines() {
         let first = line.as_bytes().first().copied();
         if (old_left > 0 || new_left > 0) && matches!(first, None | Some(b' ' | b'-' | b'+' | b'\\')) {
-            let file = out.last_mut();
+            let text = line.get(1..).unwrap_or("");
             match first {
                 Some(b'-') => {
-                    if let Some(f) = file {
-                        f.removed.push(old_no);
-                        f.removed_text.push(line[1..].to_string());
-                    }
+                    on(Hunks::Line(Body::Removed, old_no, new_no, text));
                     (old_no, old_left) = (old_no + 1, old_left.saturating_sub(1));
                 }
                 Some(b'+') => {
-                    if let Some(f) = file {
-                        f.added.push(new_no);
-                        f.added_text.push(line[1..].to_string());
-                        let after = old_no.saturating_sub(1);
-                        if f.added_after.last() != Some(&after) {
-                            f.added_after.push(after);
-                        }
-                    }
+                    on(Hunks::Line(Body::Added, old_no, new_no, text));
                     (new_no, new_left) = (new_no + 1, new_left.saturating_sub(1));
                 }
                 Some(b'\\') => {}
                 _ => {
+                    on(Hunks::Line(Body::Context, old_no, new_no, text));
                     (old_no, old_left) = (old_no + 1, old_left.saturating_sub(1));
                     (new_no, new_left) = (new_no + 1, new_left.saturating_sub(1));
                 }
@@ -273,57 +316,176 @@ pub fn changed_lines(diff: &str) -> Vec<ChangedLines> {
         } else if let Some(p) = line.strip_prefix("+++ ") {
             // A file the diff deletes is named by its side before.
             let p = p.trim();
-            out.push(ChangedLines { file: if p == "/dev/null" { old_path.clone() } else { p.trim_start_matches("b/").to_string() }, ..Default::default() });
+            on(Hunks::File(if p == "/dev/null" { old_path.clone() } else { p.trim_start_matches("b/").to_string() }));
         } else if let Some((a, b, c, d)) = ngnomes_discovery::history::hunk_counters(line) {
-            (old_no, old_left, new_no, new_left) = (a, b, c, d);
+            (old_no, old_left, new_no, new_left) = (if b == 0 { a + 1 } else { a }, b, if d == 0 { c + 1 } else { c }, d);
+            on(Hunks::Hunk);
         }
     }
+}
+
+/// Each hunk of each file as it reads before the diff and after: every
+/// line with its number and whether the diff changed it.
+struct Sides<'a> {
+    file: String,
+    old: Vec<Vec<(u32, bool, &'a str)>>,
+    new: Vec<Vec<(u32, bool, &'a str)>>,
+}
+
+fn hunk_sides(diff: &str) -> Vec<Sides<'_>> {
+    let mut out: Vec<Sides> = Vec::new();
+    read_hunks(diff, |e| match e {
+        Hunks::File(file) => out.push(Sides { file, old: Vec::new(), new: Vec::new() }),
+        Hunks::Hunk => {
+            if let Some(f) = out.last_mut() {
+                f.old.push(Vec::new());
+                f.new.push(Vec::new());
+            }
+        }
+        Hunks::Line(kind, old, new, text) => {
+            let Some(f) = out.last_mut() else { return };
+            if kind != Body::Added {
+                if let Some(side) = f.old.last_mut() {
+                    side.push((old, kind == Body::Removed, text));
+                }
+            }
+            if kind != Body::Removed {
+                if let Some(side) = f.new.last_mut() {
+                    side.push((new, kind == Body::Added, text));
+                }
+            }
+        }
+    });
     out
 }
 
 /// A release a diff takes away: a call to `free`, `realloc` or a function
-/// with a releasing role on a line it removes, beyond the same call with
-/// the same argument on the lines it adds to the file. A free moved below
-/// the last use takes nothing away.
+/// with a releasing role that starts on a line it removes, beyond the
+/// releases of the same pointer it adds to the file. A free moved below
+/// the last use takes nothing away, and neither does a release rewritten
+/// as another release of the same pointer; a release function replaced by
+/// one that does less (a bare `free` for a function that frees the
+/// members too) still does. Calls are read as the compiler reads them:
+/// whole across their lines, with comments and literals left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TakenRelease {
     pub file: String,
-    /// The removed line, numbered in the file before the diff.
+    /// The line the call starts on, numbered in the file before the diff.
     pub line: u32,
     pub callee: String,
-    /// Its first argument, without spaces.
+    /// Its first argument: the pointer, as `pointer_named` writes it.
     pub argument: String,
 }
 
-/// The C library's own releases; the tree's are named by their roles.
-const LIBC_RELEASES: &[&str] = &["free", "realloc"];
+/// The C library's own releases, by what they do (`reallocarray` is
+/// `realloc` with its size in two arguments); the tree's are named by
+/// their roles.
+fn libc_release(name: &str) -> Option<&'static str> {
+    match name {
+        "free" => Some("free"),
+        "realloc" | "reallocarray" => Some("realloc"),
+        _ => None,
+    }
+}
 
-pub fn releases_taken(diff: &str, releases: &std::collections::BTreeSet<String>) -> Vec<TakenRelease> {
-    let is_release = |name: &str| LIBC_RELEASES.contains(&name) || releases.contains(name);
+pub fn releases_taken(diff: &str, releases: &std::collections::BTreeSet<String>, functions: &[ngnomes_core::domain::FunctionRecord]) -> Vec<TakenRelease> {
+    let is_release = |name: &str| libc_release(name).is_some() || releases.contains(name);
+    let same = |by: &str, callee: &str| by == callee || libc_release(by).is_some() && libc_release(by) == libc_release(callee);
+    // Whether a call to `by` releases at least what one to `callee` did:
+    // any release frees the pointer it is given, which is all the C
+    // library's do; a function of the tree's also frees what the facts
+    // show it calls.
+    let covers = |by: &str, callee: &str| same(by, callee) || libc_release(callee).is_some() || functions.iter().any(|f| f.name == by && f.calls.iter().any(|c| c == callee));
     let mut out = Vec::new();
-    for c in changed_lines(diff) {
-        let mut added: BTreeMap<(String, String), usize> = BTreeMap::new();
-        for t in &c.added_text {
-            for call in release_calls(t, &is_release) {
-                *added.entry(call).or_default() += 1;
-            }
-        }
-        for (n, t) in c.removed.iter().zip(&c.removed_text) {
-            for (callee, argument) in release_calls(t, &is_release) {
-                match added.get_mut(&(callee.clone(), argument.clone())) {
-                    Some(k) if *k > 0 => *k -= 1,
-                    _ => out.push(TakenRelease { file: c.file.clone(), line: *n, callee, argument }),
-                }
+    for file in hunk_sides(diff) {
+        let mut added: Vec<Option<(String, String)>> = file.new.iter().flat_map(|side| changed_calls(side, &is_release)).map(|(_, callee, argument)| Some((callee, argument))).collect();
+        for (line, callee, argument) in file.old.iter().flat_map(|side| changed_calls(side, &is_release)) {
+            let pick = |fits: &dyn Fn(&str) -> bool| added.iter().position(|a| a.as_ref().is_some_and(|(by, arg)| *arg == argument && fits(by)));
+            match pick(&|by| same(by, &callee)).or_else(|| pick(&|by| covers(by, &callee))) {
+                Some(k) => added[k] = None,
+                None => out.push(TakenRelease { file: file.file.clone(), line, callee, argument }),
             }
         }
     }
     out
 }
 
-/// The calls on a line of C to a function `is_release` names: the callee
-/// and its first argument, without spaces.
-fn release_calls(line: &str, is_release: &dyn Fn(&str) -> bool) -> Vec<(String, String)> {
-    let b = line.as_bytes();
+/// The release calls that start on a changed line of one side of a hunk:
+/// the line, the callee and the pointer it is given. The side is read
+/// whole, context included, so a call runs on across its lines and a
+/// comment opened on a line of context covers the lines after it.
+fn changed_calls(side: &[(u32, bool, &str)], is_release: &dyn Fn(&str) -> bool) -> Vec<(u32, String, String)> {
+    let mut text = String::new();
+    let mut starts = Vec::with_capacity(side.len());
+    for (_, _, t) in side {
+        starts.push(text.len());
+        text.push_str(t);
+        text.push('\n');
+    }
+    release_calls(&code_only(&text), is_release)
+        .into_iter()
+        .filter_map(|(at, callee, argument)| {
+            let (line, changed, _) = side[starts.partition_point(|s| *s <= at).saturating_sub(1)];
+            changed.then_some((line, callee, argument))
+        })
+        .collect()
+}
+
+/// C text with its comments and its string and character literals
+/// blanked out, byte for byte and line breaks kept: what a call is read
+/// from. A literal ends with its line.
+fn code_only(text: &str) -> String {
+    #[derive(PartialEq)]
+    enum In {
+        Code,
+        Block,
+        Line,
+        Literal(u8),
+    }
+    let b = text.as_bytes();
+    let mut out = b.to_vec();
+    let mut state = In::Code;
+    let mut i = 0;
+    while i < b.len() {
+        let (c, next) = (b[i], b.get(i + 1).copied());
+        // Two characters read as one: a comment's opening and closing, an escape.
+        let pair = match state {
+            In::Code if c == b'/' && next == Some(b'*') => Some(In::Block),
+            In::Code if c == b'/' && next == Some(b'/') => Some(In::Line),
+            In::Block if c == b'*' && next == Some(b'/') => Some(In::Code),
+            In::Literal(q) if c == b'\\' && next.is_some_and(|n| n != b'\n') => Some(In::Literal(q)),
+            _ => None,
+        };
+        if let Some(after) = pair {
+            out[i] = b' ';
+            out[i + 1] = b' ';
+            (state, i) = (after, i + 2);
+            continue;
+        }
+        let mut blank = state != In::Code;
+        match state {
+            In::Code if c == b'"' || c == b'\'' => (state, blank) = (In::Literal(c), true),
+            In::Literal(q) if c == q => state = In::Code,
+            _ => {}
+        }
+        if c == b'\n' {
+            if matches!(state, In::Line | In::Literal(_)) {
+                state = In::Code;
+            }
+        } else if blank {
+            out[i] = b' ';
+        }
+        i += 1;
+    }
+    // Only ASCII bytes change state, so a character is blanked whole or kept whole.
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// The calls in a text of C to a function `is_release` names: where the
+/// callee's name starts, the callee, and its first argument as
+/// `pointer_named` writes it.
+fn release_calls(code: &str, is_release: &dyn Fn(&str) -> bool) -> Vec<(usize, String, String)> {
+    let b = code.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
     while i < b.len() {
@@ -335,9 +497,9 @@ fn release_calls(line: &str, is_release: &dyn Fn(&str) -> bool) -> Vec<(String, 
         while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
             i += 1;
         }
-        let name = &line[start..i];
+        let name = &code[start..i];
         let mut j = i;
-        while j < b.len() && b[j] == b' ' {
+        while j < b.len() && b[j].is_ascii_whitespace() {
             j += 1;
         }
         if j >= b.len() || b[j] != b'(' || !is_release(name) {
@@ -353,19 +515,89 @@ fn release_calls(line: &str, is_release: &dyn Fn(&str) -> bool) -> Vec<(String, 
             }
             k += 1;
         }
-        out.push((name.to_string(), line[from..k].chars().filter(|c| !c.is_whitespace()).collect()));
+        out.push((start, name.to_string(), pointer_named(&code[from..k])));
     }
     out
+}
+
+/// A pointer as a release names it, written one way: without blanks,
+/// casts or the parentheses around it (`(void *) (it->name)` is
+/// `it->name`).
+fn pointer_named(argument: &str) -> String {
+    let mut s: String = argument.chars().filter(|c| !c.is_whitespace()).collect();
+    while let Some(close) = s.strip_prefix('(').and_then(|_| closing(&s, 0)) {
+        let rest = &s[close + 1..];
+        // A cast: a type in parentheses, then what it applies to.
+        let inner = &s[1..close];
+        let is_type = !inner.is_empty() && !inner.starts_with(|c: char| c.is_ascii_digit() || c == '*') && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '*');
+        s = if rest.is_empty() {
+            // Parentheses around the whole of it.
+            inner.to_string()
+        } else if is_type && rest.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '(' | '*' | '&')) {
+            rest.to_string()
+        } else {
+            break;
+        };
+    }
+    s
+}
+
+/// The index of the bracket that closes the one at `open` in `s`.
+fn closing(s: &str, open: usize) -> Option<usize> {
+    let (o, c) = match s.as_bytes().get(open)? {
+        b'(' => (b'(', b')'),
+        b'[' => (b'[', b']'),
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    for (i, b) in s.bytes().enumerate().skip(open) {
+        if b == o {
+            depth += 1;
+        } else if b == c {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// The member a released pointer is (`it->name`, `c->host.rawalloc`,
+/// `l->items[i].name`, `s.buf[i]`): what follows its last `->` or `.`,
+/// once the indexes at its end are taken off. `None` for a variable.
+fn member_named(pointer: &str) -> Option<&str> {
+    let mut s = pointer;
+    while s.ends_with(']') {
+        let open = (0..s.len()).rev().find(|&i| s.as_bytes()[i] == b'[' && closing(s, i) == Some(s.len() - 1))?;
+        s = &s[..open];
+    }
+    let at = s.rfind("->").map(|i| i + 2).max(s.rfind('.').map(|i| i + 1))?;
+    let member = &s[at..];
+    (!member.is_empty() && member.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(member)
+}
+
+/// Where a reproduction freed a block a second time, when its report is
+/// a double free: the stack of that second free. On the path the
+/// reproducer takes, a release on one of these lines freed nothing that
+/// was not already freed.
+fn second_free(report: &str) -> Vec<String> {
+    if report.is_empty() {
+        return Vec::new();
+    }
+    let out = ngnomes_sandbox::CommandOutput { command: String::new(), exit_code: Some(1), timed_out: false, refused: false, stdout: String::new(), stderr: report.to_string(), duration_ms: 0 };
+    ngnomes_repro::outcome::parse(&out, &[]).signature.filter(|s| s.tool == "asan" && s.kind == "double-free").map(|s| s.frames).unwrap_or_default()
 }
 
 /// Whether a leak on the patched tree is a block a release the patch took
 /// away would have freed: a block nothing points at any more, allocated
 /// by the project's code. Where the facts have the removed call's touch,
 /// the released member ties it closer: the block must have been allocated
-/// under a function that writes that member, or under the function the
-/// call was removed from. What still goes by `leak_through` alone: a
-/// return added before a release that stays, and a last pointer
-/// overwritten.
+/// under a function that writes that member, under the function the call
+/// was removed from, or on a line whose function touches the member
+/// otherwise (its address handed to a helper that sets it). What still
+/// goes by `leak_through` alone: a return added before a release that
+/// stays, and a last pointer overwritten.
 pub fn lost_by_taken(taken: &[TakenRelease], leaks: &ngnomes_repro::outcome::Leaks, functions: &[ngnomes_core::domain::FunctionRecord]) -> bool {
     use ngnomes_core::domain::TouchKind;
     use ngnomes_repro::outcome::{frame_place, is_driver_frame};
@@ -375,8 +607,8 @@ pub fn lost_by_taken(taken: &[TakenRelease], leaks: &ngnomes_repro::outcome::Lea
     }
     taken.iter().any(|t| {
         let holder = functions.iter().find(|f| same_file(&f.file.to_string_lossy(), &t.file) && f.line_start <= t.line && t.line <= f.line_end);
-        // The member the argument names (`it->name`, `(void *)s.buf[i]`), as the facts filed the call.
-        let named = t.argument.rfind("->").map(|i| &t.argument[i + 2..]).or_else(|| t.argument.rfind('.').map(|i| &t.argument[i + 1..])).map(|m| m.split('[').next().unwrap_or(m));
+        // The member the pointer names, as the facts filed the call.
+        let named = member_named(&t.argument);
         let member = holder.and_then(|f| f.touches.iter().find(|x| x.line == t.line && x.callee.as_deref() == Some(t.callee.as_str()) && x.field.is_some() && x.field.as_deref() == named)).map(|x| (x.type_name.as_str(), x.field.as_deref().unwrap_or("")));
         let Some((ty, field)) = member else { return true };
         let writers: std::collections::BTreeSet<&str> = functions
@@ -385,7 +617,8 @@ pub fn lost_by_taken(taken: &[TakenRelease], leaks: &ngnomes_repro::outcome::Lea
             .map(|f| f.name.as_str())
             .chain(holder.map(|f| f.name.as_str()))
             .collect();
-        direct.iter().any(|r| r.frames.iter().any(|f| !is_driver_frame(f) && frame_place(f).is_some_and(|(name, _, _)| writers.contains(name))))
+        let touched_there = |name: &str, file: &str, line: u32| functions.iter().any(|f| f.name == name && same_file(&f.file.to_string_lossy(), file) && f.touches.iter().any(|x| x.line == line && x.type_name == ty && x.field.as_deref() == Some(field)));
+        direct.iter().any(|r| r.frames.iter().any(|f| !is_driver_frame(f) && frame_place(f).is_some_and(|(name, file, line)| writers.contains(name) || touched_there(name, file, line))))
     })
 }
 
@@ -436,8 +669,12 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
     let mut res = ReproResults { mitigated: true, no_new_signal: true, landmarks_still_reached: None, ..Default::default() };
     let changed = changed_functions(diff, &job.functions);
     let lines = changed_lines(diff);
-    let taken = releases_taken(diff, &job.releases);
+    let taken = releases_taken(diff, &job.releases, &job.functions);
     for (i, r) in job.reproducers.iter().enumerate() {
+        // Where this reproduction freed a block a second time, the call
+        // freed nothing on its path: taking it away loses no block there.
+        let again = second_free(&r.report);
+        let taken: Vec<TakenRelease> = taken.iter().filter(|t| !again.iter().filter_map(|f| ngnomes_repro::outcome::frame_place(f)).any(|(_, file, line)| line == t.line && same_file(file, &t.file))).cloned().collect();
         let (record, obs, text) = execute_run(sandbox, &r.target, &job.settings, evidence, iteration, &r.build, &r.run, None, r.observe.as_ref(), r.peer.as_ref()).await?;
         let still = record.matched_expected;
         // A state that could not be observed says nothing: it is not silence.
@@ -958,29 +1195,199 @@ mod tests {
         let releases: std::collections::BTreeSet<String> = ["item_free".to_string()].into();
         // item_finish frees it->name on line 12; the fix of a use after free deletes the call.
         let deleted = "--- a/lib/item.c\n+++ b/lib/item.c\n@@ -11,3 +11,2 @@\n     use(it->name);\n-    free(it->name);\n     it->done = 1;\n";
-        assert_eq!(releases_taken(deleted, &releases), vec![TakenRelease { file: "lib/item.c".into(), line: 12, callee: "free".into(), argument: "it->name".into() }]);
+        assert_eq!(releases_taken(deleted, &releases, &[]), vec![TakenRelease { file: "lib/item.c".into(), line: 12, callee: "free".into(), argument: "it->name".into() }]);
         // Moved below the last use: nothing taken away.
         let moved = "--- a/lib/item.c\n+++ b/lib/item.c\n@@ -10,4 +10,4 @@\n-    free( it->name );\n     use(it->name);\n+    free(it->name);\n     it->done = 1;\n";
-        assert!(releases_taken(moved, &releases).is_empty());
+        assert!(releases_taken(moved, &releases, &[]).is_empty());
         // A releasing function of the tree counts like free(); a call that only names one does not.
         let role = "--- a/lib/item.c\n+++ b/lib/item.c\n@@ -20,2 +20,1 @@\n-    item_free(list[i], 1);\n     n--;\n";
-        assert_eq!(releases_taken(role, &releases)[0].argument, "list[i]");
-        assert!(releases_taken("--- a/lib/item.c\n+++ b/lib/item.c\n@@ -20,2 +20,1 @@\n-    my_free_count++;\n     n--;\n", &releases).is_empty());
+        assert_eq!(releases_taken(role, &releases, &[])[0].argument, "list[i]");
+        assert!(releases_taken("--- a/lib/item.c\n+++ b/lib/item.c\n@@ -20,2 +20,1 @@\n-    my_free_count++;\n     n--;\n", &releases, &[]).is_empty());
 
         let f = |name: &str, a: u32, b: u32, touches: Vec<ObjectTouch>| ngnomes_core::domain::FunctionRecord { id: Uuid::new_v4(), name: name.into(), file: PathBuf::from("lib/item.c"), signature: String::new(), params: vec![], return_type: String::new(), line_start: a, line_end: b, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches };
         let touch = |field: &str, kind: TouchKind, line: u32, callee: Option<&str>| ObjectTouch { type_name: "item".into(), field: Some(field.into()), kind, line, callee: callee.map(String::from) };
         let functions = vec![f("item_set_name", 1, 8, vec![touch("name", TouchKind::Write, 5, None)]), f("item_finish", 10, 14, vec![touch("name", TouchKind::Free, 12, Some("free"))])];
         let report = |under: &str| Leaks::of(&format!("==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 6 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in strdup (/usr/lib/libasan.so.8+0xfd)\n    #1 0x401 in {under}\n    #2 0x407 in main /work/.ngnomes-repro/repro.c:9\n\nSUMMARY: AddressSanitizer: 6 byte(s) leaked in 1 allocation(s).\n"));
-        let taken = releases_taken(deleted, &releases);
+        let taken = releases_taken(deleted, &releases, &[]);
         assert!(lost_by_taken(&taken, &report("item_set_name lib/item.c:5"), &functions), "the block the deleted free released");
         assert!(!lost_by_taken(&taken, &report("handle_new lib/handle.c:40"), &functions), "a block no writer of the member allocated");
         assert!(!lost_by_taken(&[], &report("item_set_name lib/item.c:5"), &functions), "nothing taken away");
         // A release the facts cannot tie to a member answers for any block the project allocated.
         let local = "--- a/lib/item.c\n+++ b/lib/item.c\n@@ -11,3 +11,2 @@\n     use(buf);\n-    free(buf);\n     it->done = 1;\n";
-        assert!(lost_by_taken(&releases_taken(local, &releases), &report("handle_new lib/handle.c:40"), &functions));
+        assert!(lost_by_taken(&releases_taken(local, &releases, &[]), &report("handle_new lib/handle.c:40"), &functions));
         // A block only the driver's own code allocated is the driver's.
         let drivers = Leaks::of("==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 6 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x407 in main /work/.ngnomes-repro/repro.c:9\n\n");
-        assert!(!lost_by_taken(&releases_taken(local, &releases), &drivers, &functions));
+        assert!(!lost_by_taken(&releases_taken(local, &releases, &[]), &drivers, &functions));
+    }
+
+    /// The facts of a small tree, from the analysis itself.
+    fn facts_of(files: &[(&str, &str)]) -> Vec<ngnomes_core::domain::FunctionRecord> {
+        let root = std::env::temp_dir().join(format!("ngnomes-patch-facts-{}", Uuid::new_v4()));
+        for (path, body) in files {
+            let full = root.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, body).unwrap();
+        }
+        let scope = ngnomes_core::scope::ScanScope { root: root.clone(), kind: ngnomes_core::scope::ScanKind::Full, operator: "t".into() };
+        let inventory = ngnomes_orchestrator::inventory::resolve(&scope).unwrap();
+        let functions = ngnomes_analysis::extract(&root, &inventory, &ngnomes_analysis::FactsOptions::default()).unwrap().functions;
+        std::fs::remove_dir_all(&root).ok();
+        functions
+    }
+
+    fn leak(records: &[(bool, &[&str])]) -> ngnomes_repro::outcome::Leaks {
+        let mut text = String::from("==9==ERROR: LeakSanitizer: detected memory leaks\n\n");
+        for (direct, frames) in records {
+            text.push_str(&format!("{} leak of 8 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n", if *direct { "Direct" } else { "Indirect" }));
+            for (n, f) in frames.iter().enumerate() {
+                text.push_str(&format!("    #{} 0x40{n} in {f}\n", n + 1));
+            }
+            text.push_str("    #9 0x4ff in main /work/.ngnomes-repro/repro.c:9\n\n");
+        }
+        text.push_str("SUMMARY: AddressSanitizer: 8 byte(s) leaked in 1 allocation(s).\n");
+        ngnomes_repro::outcome::Leaks::of(&text)
+    }
+
+    /// One hunk of `src/item.c` at line 10: one line of context, these
+    /// removed and added lines, one line of context.
+    fn rewrite(removed: &[&str], added: &[&str]) -> String {
+        let mut d = format!("--- a/src/item.c\n+++ b/src/item.c\n@@ -10,{} +10,{} @@\n ctx;\n", removed.len() + 2, added.len() + 2);
+        for r in removed {
+            d.push_str(&format!("-{r}\n"));
+        }
+        for a in added {
+            d.push_str(&format!("+{a}\n"));
+        }
+        d.push_str(" end;\n");
+        d
+    }
+
+    /// A release rewritten as another release of the same pointer takes
+    /// nothing away, and neither does text that only names one: a
+    /// comment, a string, a call read whole across its lines. A release
+    /// function replaced by a call that does less still does.
+    #[test]
+    fn a_release_rewritten_as_another_of_the_same_pointer_takes_nothing_away() {
+        let releases: std::collections::BTreeSet<String> = ["xfree", "FREE_AND_NULL", "item_free", "item_free_all"].iter().map(|s| s.to_string()).collect();
+        let functions = facts_of(&[("src/item.c", "#include <stdlib.h>\nstruct item { char *name; };\nvoid item_free(struct item *it) { free(it->name); free(it); }\nvoid item_free_all(struct item *it) { item_free(it); }\n")]);
+        let taken = |removed: &[&str], added: &[&str]| releases_taken(&rewrite(removed, added), &releases, &functions).into_iter().map(|t| format!("{}({}) line {}", t.callee, t.argument, t.line)).collect::<Vec<_>>();
+        let none: Vec<String> = vec![];
+        for (what, removed, added) in [
+            ("another release", &["    free(it->name);"][..], &["    xfree(it->name);"][..]),
+            ("a macro with a releasing role", &["    free(it->name);"], &["    FREE_AND_NULL(it->name);"]),
+            ("a cast", &["    free(it->name);"], &["    free((void *) it->name);"]),
+            ("parentheses", &["    free((it->name));"], &["    free(it->name);"]),
+            ("reallocarray", &["    buf = realloc(buf, n * 8);"], &["    buf = reallocarray(buf, n, 8);"]),
+            ("a reworded comment", &["    /* free(buf) is done by the caller */"], &["    /* the caller releases buf */"]),
+            ("a string", &["    log(\"free(%p)\", buf);"], &["    log(\"releasing %p\", buf);"]),
+            ("a call joined from two lines", &["    free(", "        it->name);"], &["    free(it->name);"]),
+            ("a release function that calls the one it replaces", &["    item_free(it);"], &["    item_free_all(it);"]),
+            ("a move", &["    free(it->name);"], &["    use(it);", "    free(it->name);"]),
+        ] {
+            assert_eq!(taken(removed, added), none, "{what}");
+        }
+        // A comment line whose comment opens on a line of context.
+        let inside = "--- a/src/item.c\n+++ b/src/item.c\n@@ -10,3 +10,3 @@\n /*\n- * free(buf) is done by the caller\n+ * the caller releases buf\n  */\n";
+        assert!(releases_taken(inside, &releases, &functions).is_empty());
+        // Taken away: deleted, replaced by a call that is no release, or
+        // by a release that does less than the function it replaces.
+        assert_eq!(taken(&["    free(it->name);"], &[]), vec!["free(it->name) line 11"]);
+        assert_eq!(taken(&["    free(it->name);"], &["    my_reset(it->name);"]), vec!["free(it->name) line 11"]);
+        assert_eq!(taken(&["    item_free(it);"], &["    free(it);"]), vec!["item_free(it) line 11"], "the name it freed is no longer freed");
+        assert_eq!(taken(&["    free(", "        it->name);"], &[]), vec!["free(it->name) line 11"]);
+    }
+
+    #[test]
+    fn calls_are_read_from_code_with_one_name_per_pointer() {
+        // Comments and literals are blanked byte for byte; lines and code stay.
+        let text = "a(); /* free(x) */ b(\"free(%p)\", '(', \"q\\\"(\");\n/*/ free(y)\n*/ free(z); // free(w)\nc('\\'');";
+        let code = code_only(text);
+        assert_eq!((code.len(), code.lines().count()), (text.len(), text.lines().count()));
+        assert_eq!(code.split_whitespace().collect::<Vec<_>>(), vec!["a();", "b(", ",", ",", ");", "free(z);", "c(", ");"]);
+        let calls: Vec<String> = release_calls(&code, &|n| n == "free").into_iter().map(|(_, c, a)| format!("{c}({a})")).collect();
+        assert_eq!(calls, vec!["free(z)"]);
+        for (written, named) in [("it->name", "it->name"), (" (void *) it -> name ", "it->name"), ("((it->name))", "it->name"), ("(char*)(s.buf[i])", "s.buf[i]"), ("(p)->name", "(p)->name"), ("(*pp)->x", "(*pp)->x"), ("(a + b)", "a+b")] {
+            assert_eq!(pointer_named(written), named, "{written}");
+        }
+        for (pointer, member) in [("it->name", Some("name")), ("c->host.rawalloc", Some("rawalloc")), ("l->items[i].name", Some("name")), ("s.buf[i]", Some("buf")), ("a->m[b[1]][j]", Some("m")), ("(*pp)->x", Some("x")), ("a[p->i]", None), ("list[i]", None), ("buf", None)] {
+            assert_eq!(member_named(pointer), member, "{pointer}");
+        }
+    }
+
+    /// The member a release names is what follows its last `->` or `.`,
+    /// and an index at its end is not part of it.
+    #[test]
+    fn a_released_member_is_named_through_dots_and_indexes() {
+        let functions = facts_of(&[
+            ("src/conn.h", "struct hostname { char *rawalloc; };\nstruct conn { struct hostname host; };\nstruct item { char *name; };\nstruct list { struct item *items; };\n"),
+            ("src/conn.c", "#include <stdlib.h>\n#include <string.h>\n#include \"conn.h\"\nvoid host_set(struct hostname *h, const char *s) {\n    h->rawalloc = strdup(s);\n}\nstruct conn *conn_new(void) {\n    struct conn *c = calloc(1, sizeof *c);\n    return c;\n}\nvoid conn_close(struct conn *c) {\n    free(c->host.rawalloc);\n}\nvoid list_clear(struct list *l, int i) {\n    free(l->items[i].name);\n}\n"),
+        ]);
+        let releases = Default::default();
+        // The driver leaked the connection it opened, which conn_new allocated.
+        let drivers = leak(&[(true, &["conn_new /work/src/conn.c:8"])]);
+        let deleted = |line: u32, text: &str| releases_taken(&format!("--- a/src/conn.c\n+++ b/src/conn.c\n@@ -{line},1 +{line},0 @@\n-{text}\n"), &releases, &functions);
+        let host = deleted(12, "    free(c->host.rawalloc);");
+        assert_eq!(host[0].argument, "c->host.rawalloc");
+        assert!(!lost_by_taken(&host, &drivers, &functions), "tied to the writers of hostname.rawalloc");
+        assert!(lost_by_taken(&host, &leak(&[(true, &["host_set /work/src/conn.c:5"])]), &functions), "the block host_set allocated");
+        let item = deleted(15, "    free(l->items[i].name);");
+        assert!(!lost_by_taken(&item, &drivers, &functions), "tied to the writers of item.name");
+    }
+
+    /// A member set through a helper given its address has no writer in
+    /// the facts but the helper's caller touches it there: a free taken
+    /// away answers for the block allocated on that line.
+    #[test]
+    fn a_member_set_through_a_helper_ties_the_release_to_its_caller() {
+        let functions = facts_of(&[
+            ("src/item.h", "typedef struct item { char *name; } item_t;\n"),
+            ("src/item.c", "#include <stdlib.h>\n#include <string.h>\n#include \"item.h\"\nstatic void set_str(char **dst, const char *s) {\n    free(*dst);\n    *dst = strdup(s);\n}\nitem_t *item_new(void) {\n    item_t *it = calloc(1, sizeof *it);\n    return it;\n}\nvoid item_set_name(item_t *it, const char *s) {\n    set_str(&it->name, s);\n}\nvoid item_finish(item_t *it) {\n    free(it->name);\n}\n"),
+        ]);
+        // The "fix" of a use after free deletes the free in item_finish.
+        let taken = releases_taken("--- a/src/item.c\n+++ b/src/item.c\n@@ -15,3 +15,2 @@\n void item_finish(item_t *it) {\n-    free(it->name);\n }\n", &Default::default(), &functions);
+        assert_eq!(taken.len(), 1);
+        assert!(lost_by_taken(&taken, &leak(&[(true, &["set_str /work/src/item.c:6", "item_set_name /work/src/item.c:13"])]), &functions), "the name block it no longer frees");
+        assert!(!lost_by_taken(&taken, &leak(&[(true, &["item_new /work/src/item.c:9"])]), &functions), "the item the driver kept");
+    }
+
+    /// A double free fixed by deleting the second free: on the path the
+    /// reproduction took, that call freed a block already freed, so taking
+    /// it away loses nothing, and the item the driver kept and never
+    /// destroyed, which the fixed tree now runs on to report, is the
+    /// driver's. The same deletion is still answered for where the
+    /// reproduction is not that double free.
+    #[tokio::test]
+    async fn deleting_the_second_free_of_a_double_free_takes_nothing_away() {
+        use ngnomes_core::domain::{CweFamily, ProjectKey, ReproOutcome};
+        const ITEM_C: &str = "#include <stdlib.h>\n#include <string.h>\n#include \"item.h\"\nitem_t *item_new(void) {\n    item_t *it = malloc(sizeof *it);\n    it->name = NULL;\n    return it;\n}\nvoid item_set_name(item_t *it, const char *s) {\n    it->name = strdup(s);\n}\nvoid item_finish(item_t *it) {\n    free(it->name);\n}\nvoid item_destroy(item_t *it) {\n    item_finish(it);\n    free(it->name);\n    free(it);\n}\n";
+        const DOUBLE_FREE: &str = "ERROR: AddressSanitizer: attempting double-free on 0x602000000010 in thread T0:\n    #0 0x7f0d7c15eda1  (/usr/lib/libasan.so.8+0x15eda1) (BuildId: 92e5)\n    #1 0x559fdac79315 in item_destroy /work/src/item.c:17\n    #2 0x559fdac79364 in main /work/.ngnomes-repro/repro.c:9\n\n0x602000000010 is located 0 bytes inside of 4-byte region [0x602000000010,0x602000000014)\nfreed by thread T0 here:\n    #0 0x7f0d7c15eda1  (/usr/lib/libasan.so.8+0x15eda1) (BuildId: 92e5)\n    #1 0x559fdac792c3 in item_finish /work/src/item.c:13\n    #2 0x559fdac792f3 in item_destroy /work/src/item.c:16\n    #3 0x559fdac79364 in main /work/.ngnomes-repro/repro.c:9\n\npreviously allocated by thread T0 here:\n    #0 0x7f0d7c1581ba in strdup (/usr/lib/libasan.so.8+0x1581ba) (BuildId: 92e5)\n    #1 0x559fdac79248 in item_set_name /work/src/item.c:10\n    #2 0x559fdac7935c in main /work/.ngnomes-repro/repro.c:8\n\nSUMMARY: AddressSanitizer: double-free /work/src/item.c:17 in item_destroy\n";
+        // The fixed tree runs to the end: LeakSanitizer reports the item the driver kept.
+        const KEPT: &str = "==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 8 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x401 in item_new /work/src/item.c:5\n    #2 0x407 in main /work/.ngnomes-repro/repro.c:4\n\nIndirect leak of 5 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in strdup (/usr/lib/libasan.so.8+0xfd)\n    #1 0x402 in item_set_name /work/src/item.c:10\n    #2 0x408 in main /work/.ngnomes-repro/repro.c:5\n\nSUMMARY: AddressSanitizer: 13 byte(s) leaked in 2 allocation(s).\n";
+        let functions = facts_of(&[("src/item.h", "typedef struct item { char *name; } item_t;\n"), ("src/item.c", ITEM_C)]);
+        let with = |report: &str| {
+            let mut j = (*job(None)).clone();
+            j.candidate.family = CweFamily::Temporal;
+            j.candidate.function_name = "item_destroy".into();
+            j.functions = Arc::new(functions.clone());
+            let cand = j.candidate.clone();
+            let target = Arc::new(Target { candidate: cand.clone(), file: "src/item.c".into(), function: "item_destroy".into(), range: (15, 19), landmark_lines: vec![], scope_functions: vec!["item_destroy".into()], variant: Variant::AddressUndefined, facts: Default::default() });
+            let mut repro = Reproducer::new(cand.id);
+            repro.outcome = ReproOutcome::SanitizerError;
+            j.reproducers = vec![ReproInfo { repro, files: vec![], report: report.into(), build: String::new(), run: "./.ngnomes-repro/repro".into(), target, observe: None, peer: None }];
+            j.profile = BuildProfile::empty(ProjectKey { name: "p".into(), content_hash: "h".into() });
+            j
+        };
+        let store: Arc<dyn Store> = Arc::new(ngnomes_store::MemoryStore::new());
+        let ev = Evidence { store, scan: Uuid::new_v4(), created_by: "t".into() };
+        let deleted = patch_text(&[FileChange { path: "src/item.c".into(), before: Some(ITEM_C.into()), after: ITEM_C.replace("    item_finish(it);\n    free(it->name);\n", "    item_finish(it);\n") }]);
+        let sb = ScriptedSandbox::new();
+        sb.on("./.ngnomes-repro/repro", 23, KEPT);
+        let res = run_reproducers(&sb, &with(DOUBLE_FREE), &ev, 0, &deleted).await.unwrap();
+        assert!(res.mitigated && res.no_new_signal, "{}", res.report);
+        assert!(res.report.contains("a further signal in item_new()"), "{}", res.report);
+        // Reproduced as something else, the free taken away answers for the block.
+        let res = run_reproducers(&sb, &with(&DOUBLE_FREE.replace("attempting double-free on", "heap-use-after-free on address")), &ev, 0, &deleted).await.unwrap();
+        assert!(!res.no_new_signal, "{}", res.report);
     }
 
     use ngnomes_core::domain::{now, CodeLocation, ExpectedSignal, Severity};
