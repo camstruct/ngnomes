@@ -176,29 +176,85 @@ pub struct MacroDef {
     pub file: std::path::PathBuf,
     pub line: u32,
     pub text: String,
+    /// Made only where the name is not defined yet (`#ifndef NAME`, `#if
+    /// !defined(NAME)`, the `#else` of `#ifdef NAME`): a default, which a
+    /// definition met before it (a header's, the system's, the build's)
+    /// takes the place of.
+    pub default: bool,
+}
+
+/// An open conditional of a file, as far as it says whether a name is
+/// defined: the name it tests, whether its first branch is the one where
+/// the name is not defined, and whether a later branch has begun.
+struct Guard {
+    name: Option<String>,
+    undefined_first: bool,
+    later: bool,
+}
+
+/// The name a conditional directive tests by itself, and whether its
+/// first branch is where that name is not defined: `ifndef X`, `if
+/// !defined(X)` and `if !defined X` are, `ifdef X`, `if defined(X)` and
+/// `if defined X` are not. A condition that tests more is no guard.
+fn guard_of(directive: &str) -> Option<(String, bool)> {
+    let word = |s: &str| (!s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| s.to_string());
+    if let Some(r) = directive.strip_prefix("ifndef").filter(|r| r.starts_with(char::is_whitespace)) {
+        return word(r.trim()).map(|n| (n, true));
+    }
+    if let Some(r) = directive.strip_prefix("ifdef").filter(|r| r.starts_with(char::is_whitespace)) {
+        return word(r.trim()).map(|n| (n, false));
+    }
+    let cond = directive.strip_prefix("if").filter(|r| r.starts_with(|c: char| c.is_whitespace() || c == '!' || c == '('))?.trim();
+    let (negated, cond) = match cond.strip_prefix('!') {
+        Some(r) => (true, r.trim_start()),
+        None => (false, cond),
+    };
+    let inner = cond.strip_prefix("defined")?.trim();
+    let inner = match inner.strip_prefix('(') {
+        Some(r) => r.strip_suffix(')')?.trim(),
+        None => inner,
+    };
+    word(inner).map(|n| (n, negated))
 }
 
 /// Function-like and object-like macro definitions in `text`.
 pub fn macro_defs(file: &std::path::Path, text: &str) -> Vec<(String, MacroDef)> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
+    let mut open: Vec<Guard> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         let l = lines[i].trim_start();
-        let name = l
-            .strip_prefix('#')
-            .map(str::trim_start)
+        let directive = l.strip_prefix('#').map(|r| code_of(r).trim().to_string());
+        let name = directive
+            .as_deref()
             .and_then(|r| r.strip_prefix("define"))
             .filter(|r| r.starts_with(char::is_whitespace))
             .map(str::trim_start)
             .map(|r| r.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("").to_string())
             .filter(|n| !n.is_empty());
+        match directive.as_deref().and_then(|d| d.split(|c: char| !c.is_ascii_alphanumeric()).next()) {
+            Some("if" | "ifdef" | "ifndef") => {
+                let guard = guard_of(directive.as_deref().unwrap_or(""));
+                open.push(Guard { undefined_first: guard.as_ref().is_some_and(|g| g.1), name: guard.map(|g| g.0), later: false });
+            }
+            Some("elif" | "elifdef" | "elifndef" | "else") => {
+                if let Some(g) = open.last_mut() {
+                    g.later = true;
+                }
+            }
+            Some("endif") => {
+                open.pop();
+            }
+            _ => {}
+        }
         if let Some(name) = name {
             let mut end = i;
             while end + 1 < lines.len() && lines[end].trim_end().ends_with('\\') && end - i < 12 {
                 end += 1;
             }
-            out.push((name, MacroDef { file: file.to_path_buf(), line: i as u32 + 1, text: lines[i..=end].join("\n") }));
+            let default = open.iter().any(|g| g.name.as_deref() == Some(name.as_str()) && g.undefined_first != g.later);
+            out.push((name, MacroDef { file: file.to_path_buf(), line: i as u32 + 1, text: lines[i..=end].join("\n"), default }));
             i = end;
         }
         i += 1;
@@ -253,7 +309,11 @@ impl Graph {
     /// headers' are, which reach whoever includes them, and which
     /// headers a file includes is not looked into; where the tree
     /// defines the name more than once (a definition per build
-    /// configuration), two are shown.
+    /// configuration), two are shown. A definition made only where the
+    /// name is not defined yet (`#ifndef NAME`) is a default, and says
+    /// so: a header included before it, or the system's, gives the value
+    /// in force. Where the file's own definitions are all defaults, the
+    /// headers' are shown after them.
     pub fn definitions_used(&self, file: &std::path::Path, source: &str, max: usize) -> Vec<String> {
         // Whether `word` is somewhere followed by an opening parenthesis.
         let invoked = |word: &str| {
@@ -285,9 +345,11 @@ impl Graph {
                 continue;
             }
             let Some(defs) = self.macros.get(word) else { continue };
-            let own = defs.iter().any(|d| d.file == file);
+            let own: Vec<&MacroDef> = defs.iter().filter(|d| d.file == file).collect();
+            let defaults_only = own.iter().all(|d| d.default);
+            let headers = defs.iter().filter(|d| defaults_only && d.file != file && ngnomes_core::scope::is_header(&d.file));
             let mut texts: Vec<String> = Vec::new();
-            for d in defs.iter().filter(|d| if own { d.file == file } else { ngnomes_core::scope::is_header(&d.file) }) {
+            for d in own.iter().copied().chain(headers) {
                 let (line, replacement, function_like) = read(word, d);
                 if function_like && !invoked(word) {
                     continue;
@@ -297,7 +359,7 @@ impl Graph {
                 if !wanted || texts.len() == 2 || texts.contains(&line) {
                     continue;
                 }
-                found.push((u8::from(function_like), at, format!("{line}  [{}:{}]", d.file.display(), d.line)));
+                found.push((u8::from(function_like), at, format!("{line}  [{}:{}{}]", d.file.display(), d.line, if d.default { ", only if not defined before" } else { "" })));
                 texts.push(line);
             }
         }
@@ -576,9 +638,11 @@ impl Graph {
     }
 
     /// The function a point is in: its own record, else the definition
-    /// its name stands for (a point stored before ids were kept).
+    /// of its name in the file the point is filed in, else the one its
+    /// name stands for (a point stored before ids were kept, or with an
+    /// id facts made since no longer have).
     pub fn function_of(&self, p: &VulnerabilityCandidate) -> Option<&FunctionRecord> {
-        p.function.and_then(|id| self.get(id)).or_else(|| self.find(&p.function_name))
+        p.function.and_then(|id| self.get(id)).or_else(|| self.find_in(&p.function_name, p.primary_location.file.to_str()))
     }
 
     /// Function names from an entry point down to `id`, shortest path over
@@ -702,5 +766,64 @@ mod tests {
         );
         // Code of another file that defines none of them is shown the headers' as before.
         assert_eq!(graph.definitions_used(std::path::Path::new("fmt/other.c"), source, 12), vec!["#define MAX_LEVEL 64  [codec/rl.h:1]", "#define MAX_LEVEL 256  [filter/lut.h:1]", "#define FRAC_BITS 23  [codec/rl.h:3]", "#define X(i) XX[i]  [codec/rl.h:2]"]);
+    }
+
+    /// A point whose id the facts do not know (none was kept, or the
+    /// facts were made again since) is in the definition of its name in
+    /// the file it is filed in, not in the one the name stands for; a
+    /// point filed nowhere is in that one.
+    #[test]
+    fn a_point_without_a_known_id_is_in_its_own_files_definition() {
+        let def = |file: &str, lines: (u32, u32)| FunctionRecord { id: Uuid::new_v4(), file: file.into(), name: "cfg_same".into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: lines.0, line_end: lines.1, body_hash: String::new(), is_static: true, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![] };
+        let (own, longer) = (def("src/cfg.c", (1, 5)), def("src/compat.c", (1, 9)));
+        let graph = Graph::of(vec![own.clone(), longer.clone()], vec![]);
+        let point = crate::points::PointJson { title: "two configurations compare equal".into(), family: "logic".into(), score: 0.5, ..Default::default() };
+        let mut c = crate::points::candidate(point, &own, "generalist", None, None).unwrap();
+        let of = |c: &VulnerabilityCandidate| graph.function_of(c).map(|f| f.id);
+        assert_eq!(of(&c), Some(own.id));
+        c.function = None;
+        assert_eq!(of(&c), Some(own.id), "no id");
+        c.function = Some(Uuid::new_v4());
+        assert_eq!(of(&c), Some(own.id), "an id of facts made before");
+        c.primary_location.file = std::path::PathBuf::new();
+        assert_eq!(of(&c), Some(longer.id), "filed nowhere: the definition the name stands for");
+    }
+
+    /// A definition made only where the name is not defined yet is a
+    /// default: a header included before it, or the system, gives the
+    /// value in force. It is shown as a default, and where a file's own
+    /// definitions of a name are all defaults the headers' are shown
+    /// after them.
+    #[test]
+    fn a_files_default_is_shown_as_one_beside_the_headers() {
+        let conn = FunctionRecord { id: Uuid::new_v4(), file: "lib/conn.c".into(), name: "conn_name".into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: 20, line_end: 30, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![] };
+        let mut graph = Graph::of(vec![conn], vec![]);
+        let own = "#include \"config.h\"\n#ifndef NAME_MAX_LEN\n#define NAME_MAX_LEN 64\n#endif\n#if !defined(PATH_LEN)\n/* room for the longest */\n#  define PATH_LEN 4096\n#endif\n#if ! defined HOST_LEN\n#define HOST_LEN 256\n#endif\n#ifdef PORT_MAX\n#define PORT_LIMIT PORT_MAX\n#else\n#define PORT_MAX 65535\n#endif\n#ifndef BUF_LEN\n#define BUF_LEN 512\n#endif\n#undef BUF_LEN\n#define BUF_LEN 128\n";
+        for (file, text) in [("lib/config.h", "#ifndef CONFIG_H\n#define CONFIG_H\n#define NAME_MAX_LEN 1024\n#define PATH_LEN 1024\n#define BUF_LEN 2048\n#ifdef BIG\n#define PORT_MAX 1024\n#endif\n#endif\n"), ("lib/conn.c", own)] {
+            for (name, def) in macro_defs(std::path::Path::new(file), text) {
+                graph.macros.entry(name).or_default().push(def);
+            }
+        }
+        let defaults: Vec<(&str, bool)> = ["NAME_MAX_LEN", "PATH_LEN", "HOST_LEN", "PORT_MAX", "PORT_LIMIT", "BUF_LEN", "CONFIG_H"].iter().flat_map(|n| graph.macros[*n].iter().filter(|d| d.file == std::path::Path::new("lib/conn.c")).map(move |d| (*n, d.default))).collect();
+        assert_eq!(defaults, vec![("NAME_MAX_LEN", true), ("PATH_LEN", true), ("HOST_LEN", true), ("PORT_MAX", true), ("PORT_LIMIT", false), ("BUF_LEN", true), ("BUF_LEN", false)], "a guard of the name itself, in any of its spellings; the other branch of a test that it is defined");
+        assert!(graph.macros["CONFIG_H"][0].default && !graph.macros["NAME_MAX_LEN"][0].default, "a header's own guard says nothing of what it defines");
+        let source = "int conn_name(char *out, const char *in, unsigned n)\n{\n  char path[PATH_LEN];\n  if (n >= NAME_MAX_LEN || n > HOST_LEN || n > PORT_MAX)\n    return -1;\n  memcpy(out, in, n + BUF_LEN);\n  return 0;\n}\n";
+        assert_eq!(
+            graph.definitions_used(std::path::Path::new("lib/conn.c"), source, 12),
+            vec![
+                "# define PATH_LEN 4096  [lib/conn.c:7, only if not defined before]",
+                "#define PATH_LEN 1024  [lib/config.h:4]",
+                "#define NAME_MAX_LEN 64  [lib/conn.c:3, only if not defined before]",
+                "#define NAME_MAX_LEN 1024  [lib/config.h:3]",
+                "#define HOST_LEN 256  [lib/conn.c:10, only if not defined before]",
+                "#define PORT_MAX 65535  [lib/conn.c:15, only if not defined before]",
+                "#define PORT_MAX 1024  [lib/config.h:7]",
+                "#define BUF_LEN 512  [lib/conn.c:18, only if not defined before]",
+                "#define BUF_LEN 128  [lib/conn.c:21]",
+            ],
+            "a default first, then a header's; a name the file also defines outright is the file's alone"
+        );
+        // Another file is shown the header's alone, as before.
+        assert_eq!(graph.definitions_used(std::path::Path::new("lib/other.c"), source, 12), vec!["#define PATH_LEN 1024  [lib/config.h:4]", "#define NAME_MAX_LEN 1024  [lib/config.h:3]", "#define PORT_MAX 1024  [lib/config.h:7]", "#define BUF_LEN 2048  [lib/config.h:5]"]);
     }
 }

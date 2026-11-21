@@ -1,6 +1,7 @@
 //! Call resolution and reachability.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 
 use ngnomes_core::domain::CallEdge;
 use uuid::Uuid;
@@ -67,6 +68,9 @@ fn alternatives<'a>(facts: &'a Facts, candidates: &'a [usize], j: usize, user: O
     candidates.iter().copied().filter(move |&k| k == j || (Some(k) != user && &facts.functions[k].name == name && &facts.functions[k].file == file))
 }
 
+/// A file-scope table: the file that defines it and its name.
+type Table = (PathBuf, String);
+
 /// Edges for address-taken functions: a function named outside a call
 /// position, directly (`cb = handler`) or through a file-scope table
 /// (`static const struct enc e = { scanProlog, scanContent }` referenced
@@ -76,8 +80,7 @@ fn alternatives<'a>(facts: &'a Facts, candidates: &'a [usize], j: usize, user: O
 /// is each of those definitions, as it is for a call. The references
 /// that resolved are kept in `facts.refs`; the rest are dropped.
 fn indirect_edges(facts: &Facts, by_name: &HashMap<&str, Vec<usize>>, seen_pairs: &HashSet<(Uuid, Uuid)>) -> (Vec<CallEdge>, HashMap<Uuid, Vec<String>>) {
-    // Each table's functions, transitively through other tables.
-    let mut tables_by_name: HashMap<&str, Vec<&(std::path::PathBuf, String)>> = HashMap::new();
+    let mut tables_by_name: HashMap<&str, Vec<&Table>> = HashMap::new();
     for key in facts.tables.keys() {
         tables_by_name.entry(key.1.as_str()).or_default().push(key);
     }
@@ -88,34 +91,8 @@ fn indirect_edges(facts: &Facts, by_name: &HashMap<&str, Vec<usize>>, seen_pairs
     for tables in tables_by_name.values_mut() {
         tables.sort();
     }
-    let mut table_funcs: HashMap<&(std::path::PathBuf, String), Vec<usize>> = HashMap::new();
-    for (key, idents) in &facts.tables {
-        let mut out = Vec::new();
-        let mut seen: HashSet<&(std::path::PathBuf, String)> = HashSet::from([key]);
-        let mut queue: Vec<&(std::path::PathBuf, String)> = vec![key];
-        while let Some(k) = queue.pop() {
-            let Some(ids) = facts.tables.get(k) else { continue };
-            for id in ids {
-                if let Some(cands) = by_name.get(id.as_str()) {
-                    // A static definition in the table's file wins.
-                    let j = cands.iter().copied().find(|&j| facts.functions[j].file == k.0).or_else(|| cands.first().copied());
-                    for j in j.into_iter().flat_map(|j| alternatives(facts, cands, j, None)) {
-                        if !out.contains(&j) {
-                            out.push(j);
-                        }
-                    }
-                } else if let Some(ts) = tables_by_name.get(id.as_str()) {
-                    for t in ts {
-                        if seen.insert(t) {
-                            queue.push(t);
-                        }
-                    }
-                }
-            }
-        }
-        let _ = idents;
-        table_funcs.insert(key, out);
-    }
+    // Each table's functions, by the file whose copy of it is used.
+    let mut table_funcs: HashMap<(&Table, &Path), Vec<usize>> = HashMap::new();
 
     let mut edges = Vec::new();
     let mut kept_refs: HashMap<Uuid, Vec<String>> = HashMap::new();
@@ -136,13 +113,13 @@ fn indirect_edges(facts: &Facts, by_name: &HashMap<&str, Vec<usize>>, seen_pairs
                 }
             } else if let Some(ts) = tables_by_name.get(r.as_str()) {
                 let t = ts.iter().find(|t| t.0 == f.file).or_else(|| ts.first());
-                if let Some(t) = t {
-                    if let Some(fs) = table_funcs.get(t) {
-                        for &j in fs {
-                            targets.push((j, facts.functions[j].name.clone()));
-                        }
-                        kept_refs.entry(f.id).or_default().push(r.clone());
+                if let Some(&t) = t {
+                    let unit = copy_in(&t.0, &f.file);
+                    let fs = table_funcs.entry((t, unit)).or_insert_with(|| table_members(facts, by_name, &tables_by_name, t, unit));
+                    for &j in fs.iter() {
+                        targets.push((j, facts.functions[j].name.clone()));
                     }
+                    kept_refs.entry(f.id).or_default().push(r.clone());
                 }
             }
         }
@@ -156,6 +133,51 @@ fn indirect_edges(facts: &Facts, by_name: &HashMap<&str, Vec<usize>>, seen_pairs
         }
     }
     (edges, kept_refs)
+}
+
+/// The file whose copy of a table a use in `user` means. A table a
+/// header defines is a copy in every file that includes the header, each
+/// naming that file's own functions; any other table is its file's.
+fn copy_in<'a>(table: &'a Path, user: &'a Path) -> &'a Path {
+    if ngnomes_core::scope::is_header(table) {
+        user
+    } else {
+        table
+    }
+}
+
+/// The functions a table holds, transitively through the tables it
+/// names, in the copy of it that `unit` has. A member is resolved as a
+/// call is: a definition in the table's own file, then one in the file
+/// whose copy this is, then a definition that is not static, then any.
+/// A static function of another file is not what a table names while
+/// some other definition can be.
+fn table_members<'a>(facts: &'a Facts, by_name: &HashMap<&str, Vec<usize>>, tables_by_name: &HashMap<&str, Vec<&'a Table>>, key: &'a Table, unit: &'a Path) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(&Table, &Path)> = HashSet::from([(key, unit)]);
+    let mut queue: Vec<(&Table, &Path)> = vec![(key, unit)];
+    while let Some((k, at)) = queue.pop() {
+        let Some(ids) = facts.tables.get(k) else { continue };
+        for id in ids {
+            if let Some(cands) = by_name.get(id.as_str()) {
+                let in_file = |file: &Path| cands.iter().copied().find(|&j| facts.functions[j].file == file);
+                let j = in_file(&k.0).or_else(|| in_file(at)).or_else(|| cands.iter().copied().find(|&j| !facts.functions[j].is_static)).or_else(|| cands.first().copied());
+                for j in j.into_iter().flat_map(|j| alternatives(facts, cands, j, None)) {
+                    if !out.contains(&j) {
+                        out.push(j);
+                    }
+                }
+            } else if let Some(ts) = tables_by_name.get(id.as_str()) {
+                for &t in ts {
+                    let next = (t, copy_in(&t.0, at));
+                    if seen.insert(next) {
+                        queue.push(next);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// BFS from entry points over resolved edges.
@@ -282,6 +304,33 @@ mod tests {
         assert_eq!(reaches("api_direct"), both(false), "through a call");
         assert_eq!(reaches("other_api"), vec![(elsewhere, false)]);
         assert!(at("lib/feat.c", "feature_run", 10).reachable, "the implementation is reached from the entry points that only take its address");
+    }
+
+    /// A table's members are resolved as calls are. A table a header
+    /// defines is a copy in each file that includes it, and each copy
+    /// names that file's static function; a table that names a function
+    /// another file defines means the one that is not static, never an
+    /// unrelated file's static function of that name. Through a table
+    /// named by another, the same holds.
+    #[test]
+    fn a_table_names_the_function_its_file_can_see() {
+        let ops_h = "struct ops { int (*open)(void); };\nstatic int foo_open(void);\nstatic const struct ops my_ops = { foo_open };\nstatic const struct ops *all_ops[] = { &my_ops };\n";
+        let a_c = "#include \"ops.h\"\nstatic int foo_open(void) { return 1; }\nconst struct ops *a_ops(void) { return &my_ops; }\n";
+        let b_c = "#include \"ops.h\"\nstatic int foo_open(void) { return 2; }\nconst struct ops *b_ops(void) { return &my_ops; }\nconst struct ops **b_all(void) { return all_ops; }\n";
+        let z_c = "int foo_open(void) { return 3; }\n";
+        let x_c = "struct ops { int (*open)(void); };\nint handler(void);\nstatic const struct ops tbl = { handler };\nconst struct ops *x_ops(void) { return &tbl; }\n";
+        let y_c = "int handler(void) { return 7; }\n";
+        let w_c = "static int handler(void) { return 0; }\nint w_user(void) { return handler(); }\n";
+        let files: Vec<(PathBuf, Vec<u8>)> = [("lib/a.c", a_c), ("lib/b.c", b_c), ("lib/ops.h", ops_h), ("lib/z.c", z_c), ("lib/w.c", w_c), ("lib/x.c", x_c), ("lib/y.c", y_c)].iter().map(|(p, t)| (PathBuf::from(p), t.as_bytes().to_vec())).collect();
+        let mut facts = crate::extract::extract_texts(&files);
+        resolve_calls(&mut facts);
+        let at = |file: &str, name: &str| facts.functions.iter().find(|f| f.file == Path::new(file) && f.name == name).map(|f| f.id).unwrap_or_else(|| panic!("{file}:{name}"));
+        let reaches = |file: &str, name: &str| -> Vec<Uuid> { facts.call_edges.iter().filter(|e| e.from == at(file, name)).filter_map(|e| e.to).collect() };
+        assert_eq!(reaches("lib/a.c", "a_ops"), vec![at("lib/a.c", "foo_open")]);
+        assert_eq!(reaches("lib/b.c", "b_ops"), vec![at("lib/b.c", "foo_open")], "b.c's copy of the header's table names b.c's own function");
+        assert_eq!(reaches("lib/b.c", "b_all"), vec![at("lib/b.c", "foo_open")], "and so does the copy reached through another table of the header");
+        assert_eq!(reaches("lib/x.c", "x_ops"), vec![at("lib/y.c", "handler")], "the function the table's file declares and another file defines");
+        assert_eq!(reaches("lib/w.c", "w_user"), vec![at("lib/w.c", "handler")]);
     }
 
     /// A table that several files define (one per backend), referred to

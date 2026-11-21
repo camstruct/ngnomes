@@ -43,7 +43,7 @@ example of ngnomes-discovery). A hunk header is no substitute: git
 prints there the definition above the hunk, which is the previous
 function whenever a change begins at a function's first lines.
 """
-import hashlib, json, os, re, subprocess, sys
+import functools, hashlib, json, os, re, subprocess, sys
 
 SOURCES = ["*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hpp"]
 KEYWORDS = set("""auto break case char const continue default do double else enum extern float for goto if inline int long
@@ -125,12 +125,14 @@ class Functions:
 def diff_lines(text):
     """Per file of a unified diff: the lines it removes, numbered in the
     file before, the lines it adds, numbered in the file after, their
-    text, the line before each hunk that only adds (`inserted`), and what
-    the hunk headers name. A line is a line of a hunk while the counts of
-    its header are not used up, so a removed line that begins with `-- `
-    is a removed line. A file the diff deletes is marked `deleted`."""
+    text, the line before each hunk that only adds (`inserted`), the hunk
+    headers as (old start, old count, new start, new count) and what they
+    name. A line is a line of a hunk while the counts of its header are
+    not used up, so a removed line that begins with `-- ` is a removed
+    line. A file the diff deletes is marked `deleted`."""
     files, cur, old = {}, None, ""
     old_no = new_no = old_left = new_left = 0
+    fresh = lambda deleted: {"removed": [], "added": [], "inserted": [], "lines": [], "headers": [], "hunks": [], "deleted": deleted}
     for line in text.split("\n"):
         first = line[:1]
         if (old_left or new_left) and first in ("", " ", "-", "+", "\\"):
@@ -153,16 +155,18 @@ def diff_lines(text):
         elif line.startswith("--- "):
             old = line[4:].strip()
         elif line.startswith("+++ b/"):
-            cur = files.setdefault(line[6:].strip(), {"removed": [], "added": [], "inserted": [], "lines": [], "headers": [], "deleted": False})
+            cur = files.setdefault(line[6:].strip(), fresh(False))
         elif line.startswith("+++ "):
             # `+++ /dev/null`: the file is gone after the commit.
-            cur = files.setdefault(old[2:], {"removed": [], "added": [], "inserted": [], "lines": [], "headers": [], "deleted": True}) if old.startswith("a/") else None
+            cur = files.setdefault(old[2:], fresh(True)) if old.startswith("a/") else None
         elif line.startswith("@@"):
             m = HUNK.match(line)
             if m:
                 old_no, new_no = int(m.group(1)), int(m.group(3))
                 old_left = int(m.group(2)) if m.group(2) is not None else 1
                 new_left = int(m.group(4)) if m.group(4) is not None else 1
+                if cur is not None:
+                    cur["hunks"].append((old_no, old_left, new_no, new_left))
                 if old_left == 0 and cur is not None:
                     # A hunk that only adds: `-a,0` is the line it follows.
                     cur["inserted"].append(old_no)
@@ -456,11 +460,17 @@ class Tree:
         return git_ok(self.repo, "diff", "--cached", "--no-renames", "-U0", before, "--", *paths, env=self.env)[1].decode("utf-8", "replace")
 
 
+@functools.lru_cache(maxsize=None)
+def fix_files(repo, sha):
+    """The product's sources and headers one fixing commit changes."""
+    return tuple(n for n in git(repo, "show", "--format=", "--name-only", "--no-renames", sha).split("\n") if n and shipped(n))
+
+
 def fix_patch(repo, sha):
     """What one fixing commit changes in the product's sources and
     headers, or None. Tests and documentation are left out: they say
     nothing on whether the defect is in a tree."""
-    names = [n for n in git(repo, "show", "--format=", "--name-only", "--no-renames", sha).split("\n") if n and shipped(n)]
+    names = fix_files(repo, sha)
     return git_ok(repo, "show", "--format=", "--no-renames", sha, "--", *names)[1] if names else None
 
 
@@ -501,6 +511,23 @@ def mends_only_fixes(repo, commit, before, fixed, paths):
     return True
 
 
+def under(stack, files):
+    """The commits of a stack (oldest first, each with the files it
+    changes) that a fix of `files` may need beneath it: those that change
+    one of the files, and in turn those that change a file one of them
+    changes, since a commit the fix was written on may itself apply only
+    on what it was written on, in a file the fix does not change. Oldest
+    first. The rest of the stack changes other files and is no part of
+    what the fix applies to. None of them need be a case of a set, so a
+    control that puts the fix in on them holds fixes it does not count."""
+    want, kept = set(files), []
+    for sha, changed in reversed(stack):
+        if want & set(changed):
+            kept.append(sha)
+            want |= set(changed)
+    return kept[::-1]
+
+
 def live_at(repo, commit, cases, patches, tmp):
     """The cases whose defect is in the tree of a commit, as far as code
     can tell: the fix is not in the commit's history and it applies to
@@ -508,12 +535,17 @@ def live_at(repo, commit, cases, patches, tmp):
     fixes in the same lines) is `stacked` on the tree the earlier ones
     leave, unless all it touches in the case's files is what those fixes
     wrote: then it mends them, not the commit's code. Returns [(case,
-    before)], oldest fix first, where `before` is the tree the fix was
-    applied to: the commit, or a tree object."""
+    before, on)], oldest fix first, where `before` is the tree the fix
+    was applied to (the commit, or a tree object) and `on` the commits
+    beneath a stacked fix that it may need (`under`): earlier fixes of
+    the project, whether or not they are cases of a set, and fixes that
+    only mend those."""
     tree = Tree(repo, commit, os.path.join(tmp, "tree"))
     if not tree.ok:
         return []
     stack = tree.copy(os.path.join(tmp, "stack"))
+    # The commits in the stack, oldest first, with the files each changes.
+    stacked = []
     out = []
     when = {c["id"]: int(git(repo, "log", "-n", "1", "--format=%ct", (c.get("fixes") or [c["fix"]])[0]).strip() or 0) for c in cases}
     for c in sorted(cases, key=lambda c: (when[c["id"]], c["id"])):
@@ -521,14 +553,18 @@ def live_at(repo, commit, cases, patches, tmp):
         # In the tree already, or not a change to the product's code: the defect is not known to be here.
         if not patches[c["id"]] or any(git_ok(repo, "merge-base", "--is-ancestor", f, commit)[0] for f in fixes):
             continue
+        mine = [(sha, files) for sha, files in ((sha, fix_files(repo, sha)) for sha in fixes) if files]
         if tree.copy(os.path.join(tmp, "alone")).apply_all(patches[c["id"]]):
-            out.append((c, commit))
-            stack.apply_all(patches[c["id"]])
+            out.append((c, commit, []))
+            if stack.apply_all(patches[c["id"]]):
+                stacked += mine
         else:
             before = stack.written()
             # The fix stays in the stack either way: later fixes were written on top of it.
-            if stack.apply_all(patches[c["id"]]) and not mends_only_fixes(repo, commit, before, stack, [p for p in c["file"].split(",") if p and product(p)]):
-                out.append((c, before))
+            if stack.apply_all(patches[c["id"]]):
+                if not mends_only_fixes(repo, commit, before, stack, [p for p in c["file"].split(",") if p and product(p)]):
+                    out.append((c, before, under(stacked, {p for _, files in mine for p in files})))
+                stacked += mine
     return out
 
 
@@ -546,13 +582,49 @@ def to_base(n, hunks):
     return n - shift
 
 
+def hunk_to_base(a, b, hunks):
+    """The old side (start, count) of a hunk of a tree that earlier fixes
+    were applied to, carried back to the tree before them; `hunks` is
+    that tree's diff from it. A line those fixes wrote stands for what
+    they changed there: the lines they replaced, or the place they put
+    lines they only added (a count of 0, as a hunk that only adds has)."""
+    def span(n):
+        # Line n of the tree as half-lines of the tree before it: 2m is
+        # its line m, 2m + 1 the place after that line.
+        shift = 0
+        for a0, b0, c0, d0 in hunks:
+            if n < (c0 if d0 else c0 + 1):
+                break
+            if d0 and n <= c0 + d0 - 1:
+                return (2 * a0, 2 * (a0 + b0 - 1)) if b0 else (2 * a0 + 1, 2 * a0 + 1)
+            shift += d0 - b0
+        return (2 * (n - shift), 2 * (n - shift))
+    if b:
+        spans = [span(n) for n in range(a, a + b)]
+        lo, hi = min(s for s, _ in spans), max(e for _, e in spans)
+    else:
+        # Lines put between a and a + 1: the place between those two, or
+        # what an earlier fix changed where both of them are its own.
+        above, below = span(a) if a else (0, 0), span(a + 1)
+        if above == below:
+            lo, hi = above
+        else:
+            lo = above[1] + 1 - above[1] % 2
+            hi = max(lo, below[0] - 1 + below[0] % 2)
+    if lo == hi and lo % 2:
+        return lo // 2, 0
+    first, last = (lo + 1) // 2, hi // 2
+    return (first, last - first + 1) if first <= last else (lo // 2, 0)
+
+
 def places(functions, repo, commit, before, patches, case, scanned, tmp):
     """Where a case's fix lands in the tree of `commit`: per function that
-    holds a changed line and exists before the fix, its file, its lines
-    and the lines the fix changes there. A removed or rewritten line is
+    holds a changed line and exists before the fix, its file, its lines,
+    the lines the fix changes there and the fix's own hunks there as the
+    old side of each (start, count). A removed or rewritten line is
     itself; added lines are the two lines they are put between. For a
-    stacked fix the lines are read in the tree it applies to and carried
-    back to the commit's."""
+    stacked fix the lines and hunks are read in the tree it applies to
+    and carried back to the commit's."""
     out = []
     paths = [p for p in case["file"].split(",") if p and p in scanned]
     fixed = Tree(repo, before, os.path.join(tmp, "place"))
@@ -570,6 +642,10 @@ def places(functions, repo, commit, before, patches, case, scanned, tmp):
                 continue
             lo, hi = fn["before"]
             lines = sorted({to_base(n, hunks) for n in lines_touched if lo <= n <= hi})
+            # The fix's hunks in the function: lines it removes there, or
+            # lines it puts between two of which one is the function's.
+            own = [(a, b) for a, b, _, _ in f["hunks"] if (a <= hi and a + b - 1 >= lo if b else lo - 1 <= a <= hi)]
+            own = [list(hunk_to_base(a, b, hunks)) if hunks else [a, b] for a, b in own]
             if hunks:
                 # The function's own lines in the commit's tree: asked for by a line of it.
                 _, there = functions.of(path, base, base, [to_base(lo, hunks), to_base(hi, hunks)] + lines, [])
@@ -577,7 +653,7 @@ def places(functions, repo, commit, before, patches, case, scanned, tmp):
                 if at is None:
                     continue
                 lo, hi = at
-            out.append({"file": path, "function": fn["name"], "lines": [lo, hi], "changed": [n for n in lines if lo <= n <= hi]})
+            out.append({"file": path, "function": fn["name"], "lines": [lo, hi], "changed": [n for n in lines if lo <= n <= hi], "hunks": own})
     return out
 
 
@@ -637,7 +713,7 @@ def scan_sets(cases_file, out, src_dir, options, functions):
         for _ in range(1 if given else per_project):
             best = None
             for sha, here in live.items():
-                left = [c for c, _ in here if c["id"] in remaining]
+                left = [c for c, _, _ in here if c["id"] in remaining]
                 if given:
                     # The cases with a file among those that were scanned.
                     files = list(given["files"])
@@ -653,13 +729,15 @@ def scan_sets(cases_file, out, src_dir, options, functions):
             if best is None or (best[0][0] < min_cases and not given):
                 break
             _, sha, files, chosen, sizes = best
-            before = {c["id"]: b for c, b in live[sha]}
+            before = {c["id"]: b for c, b, _ in live[sha]}
+            beneath = {c["id"]: on for c, _, on in live[sha]}
             entries = []
             for c in chosen:
                 entry = {"id": c["id"], "fixes": c.get("fixes") or [c["fix"]], "fixed_on": c.get("fixed_on", ""),
                          "places": places(functions, repo, sha, before[c["id"]], patches[c["id"]], c, files, tmp)}
                 if before[c["id"]] != sha:
                     entry["stacked"] = True
+                    entry["on"] = beneath[c["id"]]
                 if c.get("cwe"):
                     entry["family"] = functions.family(c["cwe"])
                 for k in ("cve", "cwe", "severity", "note"):
@@ -674,9 +752,10 @@ def scan_sets(cases_file, out, src_dir, options, functions):
     shutil.rmtree(tmp, ignore_errors=True)
     comment = ("Generated by scripts/setbench.sh --generate from %s: per project, the tree before one case's fix at which the most "
                "cases' fixes still apply, and the files those cases name. A scan of a set is given the files and nothing else. "
-               "`places` says where each fix lands in that tree (function, its lines, the lines the fix changes), by code; a "
-               "`stacked` fix applies only on top of an earlier one of the set. `split` is by project: the projects the tool was "
-               "tuned on are `dev`, every other is `held-out`.") % os.path.basename(cases_file)
+               "`places` says where each fix lands in that tree (function, its lines, the lines the fix changes, the old side of "
+               "the fix's hunks there), by code; a `stacked` fix applies only on top of earlier fixes of the project, the "
+               "commits `on` lists. `split` is by project: the projects the tool was tuned on are `dev`, every other is "
+               "`held-out`.") % os.path.basename(cases_file)
     with open(out, "w") as fh:
         json.dump({"_comment": comment, "dev": sorted(dev), "sets": sets}, fh, indent=1)
         fh.write("\n")
@@ -691,13 +770,17 @@ def fixed_files(sets_file, set_id, src_dir, out):
     scan's reproducers with the fix in (`upstream_check`): per case, the
     product files the fix changes, as they are in the set's tree and as
     they are with the fix applied. A fix that applies only on top of
-    earlier ones of the set carries what those change as `base`."""
+    earlier ones carries what those change as `base`: the set's earlier
+    fixes, and the commits its case lists beneath it (`on`), each put in
+    once. One that does not apply on top of those is tried on the set's
+    earlier fixes alone, merged with what the tree has."""
     import shutil, tempfile
     st = next(s for s in json.load(open(sets_file))["sets"] if s["id"] == set_id)
     repo, commit = os.path.join(src_dir, st["project"]), st["commit"]
     tmp = tempfile.mkdtemp(prefix="ngnomes-fixed-")
     tree = Tree(repo, commit, os.path.join(tmp, "tree"))
     stack = tree.copy(os.path.join(tmp, "stack"))
+    applied = set()
 
     def changes(after):
         out = []
@@ -715,11 +798,22 @@ def fixed_files(sets_file, set_id, src_dir, out):
         rec = {"case": c["id"], "changes": [], "base": []}
         if patches and alone.apply_all(patches):
             rec["changes"] = changes(alone)
-            stack.apply_all(patches)
-        elif patches:
-            base = changes(stack)
             if stack.apply_all(patches):
-                rec["base"], rec["changes"] = base, changes(stack)
+                applied.update(c["fixes"])
+        elif patches:
+            # The commits beneath it first, those not in yet; none of them
+            # stays if the fix does not apply on top of them, and the fix
+            # is then tried on the stack as it is.
+            kept = stack.copy(os.path.join(tmp, "kept"))
+            beneath = [sha for sha in c.get("on") or [] if sha not in applied]
+            for first in ([beneath, []] if beneath else [[]]):
+                if stack.apply_all([p for p in (fix_patch(repo, sha) for sha in first) if p]):
+                    base = changes(stack)
+                    if stack.apply_all(patches):
+                        rec["base"], rec["changes"] = base, changes(stack)
+                        applied.update(first + c["fixes"])
+                        break
+                    shutil.copyfile(kept.path, stack.path)
         records.append(rec)
     shutil.rmtree(tmp, ignore_errors=True)
     json.dump(records, open(out, "w"))
@@ -731,12 +825,15 @@ def control_tree(sets_file, set_id, src_dir, tree_dir, out):
     `tree_dir` (a worktree of the clone under `src_dir`): the set's fixes
     applied in the order the set was made in, by the first commit's time,
     each as written or merged with what the tree has there, and none of a
-    fix whose merge conflicts. They are applied in an index of their own
-    and the tree they make is then written to the checkout's files, so a
-    fix that does not apply leaves nothing behind. A commit two cases
-    share goes in once, and a case whose commits are all in is fixed.
-    Writes to `out` the cases whose fix is in and those whose fix is not:
-    the scoreboard leaves the second out of the control."""
+    fix whose merge conflicts. A stacked fix goes in on top of the
+    commits its case lists beneath it (`on`), which need not be cases of
+    the set, and where it does not apply so, on the tree as it is, as an
+    unstacked fix does. They are applied in an index of their own and the
+    tree they make is then written to the checkout's files, so a fix that
+    does not apply leaves nothing behind. A commit goes in once, and a
+    case whose commits are all in is fixed. Writes to `out` the cases
+    whose fix is in and those whose fix is not: the scoreboard leaves the
+    second out of the control."""
     import shutil, tempfile
     st = next(s for s in json.load(open(sets_file))["sets"] if s["id"] == set_id)
     repo = os.path.join(src_dir, st["project"])
@@ -746,15 +843,21 @@ def control_tree(sets_file, set_id, src_dir, tree_dir, out):
     stack = Tree(tree_dir, st["commit"], os.path.join(tmp, "control"))
     patch = {}
     for c in st["cases"]:
-        for sha in c["fixes"]:
+        for sha in (c.get("on") or []) + c["fixes"]:
             if sha not in patch:
                 patch[sha] = fix_patch(repo, sha)
     when = {c["id"]: int(git(repo, "log", "-n", "1", "--format=%ct", c["fixes"][0]).strip() or 0) for c in st["cases"]}
     applied, fixed, left = set(), [], []
     for c in sorted(st["cases"], key=lambda c: (when[c["id"]], c["id"])):
-        todo = [sha for sha in c["fixes"] if sha not in applied]
-        if stack.ok and any(patch[sha] for sha in c["fixes"]) and stack.apply_all([patch[sha] for sha in todo if patch[sha]]):
-            applied.update(todo)
+        beneath = [sha for sha in c.get("on") or [] if sha not in applied]
+        own = [sha for sha in c["fixes"] if sha not in applied]
+        # On the commits beneath it, as the fix was written; failing that,
+        # on the tree as it is.
+        put = None
+        if stack.ok and any(patch[sha] for sha in c["fixes"]):
+            put = next((todo for todo in ([beneath + own, own] if beneath else [own]) if stack.apply_all([patch[sha] for sha in todo if patch[sha]])), None)
+        if put is not None:
+            applied.update(put)
             fixed.append(c["id"])
         else:
             left.append(c["id"])

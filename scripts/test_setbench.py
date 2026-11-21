@@ -98,6 +98,16 @@ class Quotes(unittest.TestCase):
         # a line that says little names no place.
         self.assertEqual(setscore.quoted_lines("int total = compute_total(n);\\nstore_value(total, n);\\n}", lines, 1, 8), [3, 6])
 
+    def test_lines_that_read_alike_once_escapes_are_read_are_found_as_written(self):
+        # Three lines a function holds once each as written, and three
+        # times once their escapes are read: each still names its place
+        # when the quote gives it as written.
+        lines = ['    write_text(out_stream, "\\n");', '    write_text(out_stream, "\\t");', '    write_text(out_stream, " ");']
+        self.assertEqual(setscore.quoted_lines('emit: write_text(out_stream, "\\n");', lines, 1, 3), [1])
+        self.assertEqual(setscore.quoted_lines('emit: write_text(out_stream, " ");', lines, 1, 3), [3])
+        # Quoted with its escapes written once more, it could be any of them.
+        self.assertEqual(setscore.quoted_lines('emit: write_text(out_stream, \\"\\\\n\\");', lines, 1, 3), [])
+
 
 class InControl(unittest.TestCase):
     def test_a_place_gets_its_own_fix_s_lines_not_every_fix_s_in_the_function(self):
@@ -105,15 +115,30 @@ class InControl(unittest.TestCase):
         # (old start, old count, new start, new count) of the control's diff:
         # another fix's lines at 15, the case's at 20.
         hunks = [(15, 1, 15, 3), (20, 1, 22, 2)]
-        got = setscore.in_control(place, hunks)
-        self.assertEqual(got["changed"], [22, 23])
-        self.assertEqual(got["lines"], [10, 43])
+        for pl in (place, dict(place, hunks=[[20, 1]])):
+            got = setscore.in_control(pl, hunks)
+            self.assertEqual(got["changed"], [22, 23])
+            self.assertEqual(got["lines"], [10, 43])
 
     def test_a_hunk_git_merged_with_a_neighbour_s_comes_whole(self):
         # The case only inserts between 31 and 32; git shows it merged with
-        # a rewrite of line 30.
+        # a rewrite of line 31, as one hunk.
         place = {"file": "lib/a.c", "function": "f", "lines": [10, 40], "changed": [31, 32]}
-        self.assertEqual(setscore.in_control(place, [(30, 1, 30, 4)])["changed"], [30, 31, 32, 33])
+        for pl in (place, dict(place, hunks=[[31, 0]])):
+            self.assertEqual(setscore.in_control(pl, [(31, 1, 31, 3)])["changed"], [31, 32, 33])
+
+    def test_another_fix_s_hunk_beside_the_case_s_is_not_the_case_s(self):
+        # The case puts two lines after line 31; the hunks are git's (-U0).
+        place = {"file": "lib/a.c", "function": "f", "lines": [10, 40], "changed": [31, 32]}
+        exact = dict(place, hunks=[[31, 0]])
+        # Another fix rewrites line 30, or puts a line after 33.
+        for hunks in ([(30, 1, 30, 1), (31, 0, 32, 2)], [(31, 0, 32, 2), (33, 0, 36, 1)]):
+            self.assertEqual(setscore.in_control(place, hunks)["changed"], [32, 33], hunks)
+            self.assertEqual(setscore.in_control(exact, hunks)["changed"], [32, 33], hunks)
+        # Another fix puts a line after line 30, next to what the case only
+        # bounds: the case's own hunks tell the two apart, its lines do not.
+        hunks = [(30, 0, 31, 1), (31, 0, 33, 2)]
+        self.assertEqual(setscore.in_control(exact, hunks)["changed"], [33, 34])
 
     def test_a_hunk_outside_the_function_is_not_its_place(self):
         # A helper inserted just before the function's first line.
@@ -204,6 +229,14 @@ class Scoreboard(ScanSet):
             rows, _ = self.rows(checked=self.checked([{"case": "in-copy", "silenced": [], "silent_unreached": [], kind: ["r-other"]}]))
             self.assertEqual((rows["in-copy"]["stage"], rows["in-copy"]["silenced"]), ("silenced", 1), kind)
 
+    def test_a_fix_the_check_did_not_run_with_says_nothing_of_what_still_fires(self):
+        # `upstream_check` writes `checked: false` for a fix it could not
+        # put into the tree: none of the reproducers was run with it.
+        rows, _ = self.rows(checked=self.checked([{"case": "in-fill", "checked": False, "silenced": [], "silent_unreached": []},
+                                                  {"case": "in-copy", "checked": True, "silenced": [], "silent_unreached": []}]))
+        self.assertEqual((rows["in-fill"]["reproduced"], rows["in-fill"]["still_fires"]), (1, None))
+        self.assertEqual(rows["in-copy"]["still_fires"], 0)
+
     def test_reproduction_must_cover_the_fixed_functions_and_those_of_the_points_at_a_fix(self):
         st, rows, _ = setscore.score(self.sets, "s", self.scan, self.repo.path)
         self.assertEqual(setscore.to_reproduce(st, rows), ["caller", "copy", "fill"])
@@ -257,22 +290,188 @@ DECODE = """int decode(struct reader *r, unsigned size)
 """
 
 
+def stacked_history(repo):
+    """The tree and DECODE's three fixes, each made on the one before."""
+    base = repo.commit({"lib/x.c": DECODE}, "the tree")
+    bound = DECODE.replace("        return 0;\n", "        return 0;\n    if (size > LIMIT && r->mode != FREEING)\n        return 0;\n", 1)
+    f1 = repo.commit({"lib/x.c": bound}, "Enforce a size limit")
+    parens = bound.replace("size > LIMIT && r->mode", "(size > LIMIT) && r->mode")
+    f2 = repo.commit({"lib/x.c": parens}, "Fix a warning")
+    both = parens.replace("(size > LIMIT)", "(size >= LIMIT)").replace("return read_body(r, size);", "return read_body(r, size) > 0;")
+    f3 = repo.commit({"lib/x.c": both}, "Fix the limit and the result")
+    return base, f1, f2, f3, both
+
+
+class OneFunction:
+    """A stand-in for the program that places changed lines in functions:
+    every line of a file is one function's, `f`."""
+
+    def of(self, path, old, new, removed, added):
+        return True, [{"name": "f", "lines": len(removed) + len(added), "before": [1, old.count("\n")], "after": [1, new.count("\n")]}]
+
+
 class StackedFixes(Scratch):
+    def setUp(self):
+        super().setUp()
+        self.repo = Repo(self.at("src", "p"))
+        self.base, self.f1, self.f2, self.f3, self.fixed = stacked_history(self.repo)
+        self.cases = [{"id": "limit", "fix": self.f1, "file": "lib/x.c"}, {"id": "warning", "fix": self.f2, "file": "lib/x.c"}, {"id": "result", "fix": self.f3, "file": "lib/x.c"}]
+        self.patches = {c["id"]: casegen.fix_patches(self.repo.path, c) for c in self.cases}
+        self.live = casegen.live_at(self.repo.path, self.base, self.cases, self.patches, self.tmp)
+
     def test_a_stacked_fix_that_mends_only_what_an_earlier_fix_wrote_is_not_in_the_tree(self):
-        repo = Repo(self.at("repo"))
-        base = repo.commit({"lib/x.c": DECODE}, "the tree")
-        bound = DECODE.replace("        return 0;\n", "        return 0;\n    if (size > LIMIT && r->mode != FREEING)\n        return 0;\n", 1)
-        f1 = repo.commit({"lib/x.c": bound}, "Enforce a size limit")
-        parens = bound.replace("size > LIMIT && r->mode", "(size > LIMIT) && r->mode")
-        f2 = repo.commit({"lib/x.c": parens}, "Fix a warning")
-        both = parens.replace("(size > LIMIT)", "(size >= LIMIT)").replace("return read_body(r, size);", "return read_body(r, size) > 0;")
-        f3 = repo.commit({"lib/x.c": both}, "Fix the limit and the result")
-        cases = [{"id": "limit", "fix": f1, "file": "lib/x.c"}, {"id": "warning", "fix": f2, "file": "lib/x.c"}, {"id": "result", "fix": f3, "file": "lib/x.c"}]
+        self.assertEqual([c["id"] for c, _, _ in self.live], ["limit", "result"])
+        self.assertEqual(self.live[0][1], self.base)
+        self.assertNotEqual(self.live[1][1], self.base, "the last fix applies only on top of the first")
+        # What it was written on: both earlier fixes, the one that is no case of the tree among them.
+        self.assertEqual([on for _, _, on in self.live], [[], [self.f1, self.f2]])
+
+    def test_a_place_holds_the_old_side_of_its_fix_s_hunks_in_the_set_s_tree(self):
+        got = {c["id"]: casegen.places(OneFunction(), self.repo.path, self.base, before, self.patches[c["id"]], c, ["lib/x.c"], self.tmp) for c, before, _ in self.live}
+        # Two lines put after line 4.
+        self.assertEqual(got["limit"], [{"file": "lib/x.c", "function": "f", "lines": [1, 6], "changed": [4, 5], "hunks": [[4, 0]]}])
+        # A rewrite of a line the first fix put there is the place it was
+        # put at; the rewrite of a line of the tree is that line.
+        self.assertEqual(got["result"], [{"file": "lib/x.c", "function": "f", "lines": [1, 6], "changed": [5], "hunks": [[4, 0], [5, 1]]}])
+
+    def test_the_control_puts_a_stacked_fix_in_on_the_commits_beneath_it(self):
+        # The set as scan_sets writes it: the fix of the warning is no case of it.
+        sets = self.at("sets.json")
+        with open(sets, "w") as fh:
+            json.dump({"sets": [{"id": "s", "project": "p", "commit": self.base, "files": ["lib/x.c"], "cases": [
+                {"id": "limit", "fixes": [self.f1]}, {"id": "result", "fixes": [self.f3], "stacked": True, "on": [self.f1, self.f2]}]}]}, fh)
+        tree, out = self.at("control"), self.at("control.json")
+        self.repo.git("worktree", "add", "-q", "--detach", tree, self.base)
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            casegen.control_tree(sets, "s", self.at("src"), tree, out)
+        self.assertTrue(said.getvalue().startswith("2 of 2 fixes in -> "), said.getvalue())
+        with open(out) as fh:
+            self.assertEqual(json.load(fh)["fixed"], ["limit", "result"])
+        self.assertEqual(open(os.path.join(tree, "lib/x.c")).read(), self.fixed)
+        # The check that runs the reproducers with each fix in has it too, with what is beneath it as its base.
+        fixes = self.at("fixes.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            casegen.fixed_files(sets, "s", self.at("src"), fixes)
+        with open(fixes) as fh:
+            records = {r["case"]: r for r in json.load(fh)}
+        self.assertEqual([(c["path"], c["after"]) for c in records["result"]["changes"]], [("lib/x.c", self.fixed)])
+        self.assertEqual([c["before"] for c in records["result"]["base"]], [DECODE])
+        self.assertNotEqual(records["result"]["base"][0]["after"], DECODE)
+
+
+class Beneath(Scratch):
+    def test_a_commit_of_other_files_is_not_beneath_a_stacked_fix(self):
+        # P bounds the size in x.c and changes y.c; S fixes the bound P
+        # wrote and the result below it; Q, earlier, changes only z.c.
+        repo = Repo(self.at("src", "p"))
+        y, z = "int other(int v)\n{\n    return v + 1;\n}\n", "int third(int w)\n{\n    return w * 2;\n}\n"
+        base = repo.commit({"lib/x.c": DECODE, "lib/y.c": y, "lib/z.c": z}, "the tree")
+        q = repo.commit({"lib/z.c": z.replace("w * 2", "w * 3")}, "Q")
+        x1 = DECODE.replace("        return 0;\n", "        return 0;\n    if (size > LIMIT)\n        return 0;\n", 1)
+        p = repo.commit({"lib/x.c": x1, "lib/y.c": y.replace("v + 1", "v + 2")}, "P")
+        x2 = x1.replace("size > LIMIT", "size >= LIMIT").replace("return read_body(r, size);", "return read_body(r, size) > 0;")
+        s = repo.commit({"lib/x.c": x2}, "S")
+        cases = [{"id": "Q", "fix": q, "file": "lib/z.c"}, {"id": "P", "fix": p, "file": "lib/x.c,lib/y.c"}, {"id": "S", "fix": s, "file": "lib/x.c"}]
         patches = {c["id"]: casegen.fix_patches(repo.path, c) for c in cases}
         live = casegen.live_at(repo.path, base, cases, patches, self.tmp)
-        self.assertEqual([c["id"] for c, _ in live], ["limit", "result"])
-        self.assertEqual(live[0][1], base)
-        self.assertNotEqual(live[1][1], base, "the last fix applies only on top of the first")
+        self.assertEqual([(c["id"], on) for c, _, on in live], [("Q", []), ("P", []), ("S", [p])])
+        # A set that took S alone (its file bound) still has a control with S's fix in.
+        sets = self.at("sets.json")
+        with open(sets, "w") as fh:
+            json.dump({"sets": [{"id": "s", "project": "p", "commit": base, "files": ["lib/x.c"], "cases": [{"id": "S", "fixes": [s], "stacked": True, "on": [p]}]}]}, fh)
+        tree, out = self.at("control"), self.at("control.json")
+        repo.git("worktree", "add", "-q", "--detach", tree, base)
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            casegen.control_tree(sets, "s", self.at("src"), tree, out)
+        self.assertTrue(said.getvalue().startswith("1 of 1 fixes in -> "), said.getvalue())
+        read = lambda name: open(os.path.join(tree, name)).read()
+        self.assertEqual((read("lib/x.c"), read("lib/y.c"), read("lib/z.c")), (x2, y.replace("v + 1", "v + 2"), z))
+
+    def test_what_a_commit_beneath_a_stacked_fix_was_written_on_is_beneath_it_too(self):
+        # S fixes the bound P wrote in x.c. P was written on Q in y.c, a
+        # file S does not change: P goes in only on Q, and S only on P.
+        # (The shape of FFmpeg's fix of CVE-2026-125251, written on
+        # 838c660bb3, which was written on 50e9ef29be in another file.)
+        repo = Repo(self.at("src", "p"))
+        y = "int other(int v)\n{\n    int w = v + 1;\n    return w;\n}\n"
+        base = repo.commit({"lib/x.c": DECODE, "lib/y.c": y}, "the tree")
+        y1 = y.replace("v + 1", "v + 2")
+        q = repo.commit({"lib/y.c": y1}, "Q")
+        x1 = DECODE.replace("        return 0;\n", "        return 0;\n    if (size > LIMIT)\n        return 0;\n", 1)
+        y2 = y1.replace("v + 2", "v + 3")
+        p = repo.commit({"lib/x.c": x1, "lib/y.c": y2}, "P")
+        x2 = x1.replace("size > LIMIT", "size >= LIMIT").replace("return read_body(r, size);", "return read_body(r, size) > 0;")
+        s = repo.commit({"lib/x.c": x2}, "S")
+        cases = [{"id": "Q", "fix": q, "file": "lib/y.c"}, {"id": "P", "fix": p, "file": "lib/x.c,lib/y.c"}, {"id": "S", "fix": s, "file": "lib/x.c"}]
+        patches = {c["id"]: casegen.fix_patches(repo.path, c) for c in cases}
+        live = casegen.live_at(repo.path, base, cases, patches, self.tmp)
+        self.assertEqual([(c["id"], on) for c, _, on in live], [("Q", []), ("P", [q]), ("S", [q, p])])
+        # A set that took S alone. Its control holds Q and P, which no case
+        # of the set names: on P alone S would not go in, and neither would P.
+        sets = self.at("sets.json")
+        with open(sets, "w") as fh:
+            json.dump({"sets": [{"id": "s", "project": "p", "commit": base, "files": ["lib/x.c"], "cases": [
+                {"id": "S", "fixes": [s], "stacked": True, "on": live[-1][2]}]}]}, fh)
+        tree, out = self.at("control"), self.at("control.json")
+        repo.git("worktree", "add", "-q", "--detach", tree, base)
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            casegen.control_tree(sets, "s", self.at("src"), tree, out)
+        self.assertTrue(said.getvalue().startswith("1 of 1 fixes in -> "), said.getvalue())
+        read = lambda name: open(os.path.join(tree, name)).read()
+        self.assertEqual((read("lib/x.c"), read("lib/y.c")), (x2, y2))
+        # The check that runs the reproducers with the fix in puts it on the same commits.
+        fixes = self.at("fixes.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            casegen.fixed_files(sets, "s", self.at("src"), fixes)
+        with open(fixes) as fh:
+            record = json.load(fh)[0]
+        self.assertEqual([(c["path"], c["before"], c["after"]) for c in record["base"]], [("lib/x.c", DECODE, x1), ("lib/y.c", y, y2)])
+        self.assertEqual([(c["path"], c["after"]) for c in record["changes"]], [("lib/x.c", x2), ("lib/y.c", y2)])
+
+    def test_a_stacked_fix_that_does_not_apply_on_what_is_listed_beneath_it_goes_in_as_before(self):
+        # S was written on L, a case of the set; the set lists X beneath it
+        # as well, which S does not apply on top of. S goes in on L alone,
+        # merged as an unstacked fix would be, and X stays out.
+        repo = Repo(self.at("src", "p"))
+        base = repo.commit({"lib/x.c": DECODE}, "the tree")
+        bound = DECODE.replace("        return 0;\n", "        return 0;\n    if (size > LIMIT)\n        return 0;\n", 1)
+        l = repo.commit({"lib/x.c": bound}, "L")
+        fixed = bound.replace("size > LIMIT", "size >= LIMIT").replace("return read_body(r, size);", "return read_body(r, size) > 0;")
+        s = repo.commit({"lib/x.c": fixed}, "S")
+        repo.git("checkout", "-q", "-b", "side", base)
+        x = repo.commit({"lib/x.c": DECODE.replace("return read_body(r, size);", "return read_body(r, size + 1);")}, "X")
+        sets = self.at("sets.json")
+        with open(sets, "w") as fh:
+            json.dump({"sets": [{"id": "s", "project": "p", "commit": base, "files": ["lib/x.c"], "cases": [
+                {"id": "L", "fixes": [l]}, {"id": "S", "fixes": [s], "stacked": True, "on": [x, l]}]}]}, fh)
+        tree, out = self.at("control"), self.at("control.json")
+        repo.git("worktree", "add", "-q", "--detach", tree, base)
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            casegen.control_tree(sets, "s", self.at("src"), tree, out)
+        self.assertTrue(said.getvalue().startswith("2 of 2 fixes in -> "), said.getvalue())
+        self.assertEqual(open(os.path.join(tree, "lib/x.c")).read(), fixed)
+        fixes = self.at("fixes.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            casegen.fixed_files(sets, "s", self.at("src"), fixes)
+        with open(fixes) as fh:
+            records = {r["case"]: r for r in json.load(fh)}
+        self.assertEqual([(c["path"], c["after"]) for c in records["S"]["changes"]], [("lib/x.c", fixed)])
+        self.assertEqual([c["after"] for c in records["S"]["base"]], [bound])
+
+
+class HunksCarriedBack(unittest.TestCase):
+    def test_a_hunk_of_a_stacked_fix_is_carried_back_to_the_set_s_tree(self):
+        # Earlier fixes put two lines after line 4 (5 and 6 above them) and
+        # rewrote line 9 as two (11 and 12).
+        earlier = [(4, 0, 5, 2), (9, 1, 11, 2)]
+        back = casegen.hunk_to_base
+        self.assertEqual(back(5, 1, earlier), (4, 0), "a line an earlier fix put in is where it was put")
+        self.assertEqual(back(5, 0, earlier), (4, 0), "so is a line put between two of them")
+        self.assertEqual(back(6, 0, earlier), (4, 0), "and one put after the last of them")
+        self.assertEqual(back(7, 1, earlier), (5, 1), "a line of the tree is that line")
+        self.assertEqual(back(11, 2, earlier), (9, 1), "lines an earlier fix rewrote are the line it rewrote")
+        self.assertEqual((back(3, 0, earlier), back(13, 0, earlier), back(0, 0, earlier)), ((3, 0), (10, 0), (0, 0)))
+        self.assertEqual(back(6, 2, earlier), (5, 1), "from a line put in into the tree's next: that line, at whose edge it was put")
 
 
 # Three functions; fixes of the first two on the main line, and one of the

@@ -8,7 +8,7 @@ use ngnomes_agent::fs_tools::{Grep, ListDir, ReadFile};
 use ngnomes_agent::{AgentConfig, AgentLoop, AgentOutcome, Tool};
 use ngnomes_context::sources::SourceCache;
 use ngnomes_core::config::Tier;
-use ngnomes_core::domain::{Patch, RootCause};
+use ngnomes_core::domain::{FunctionRecord, Patch, RootCause, VulnerabilityCandidate};
 use ngnomes_core::error::Result;
 use ngnomes_discovery::graph::Graph;
 use ngnomes_discovery::verify::{Callees, Callers, FunctionSource, PathToEntry};
@@ -49,6 +49,18 @@ pub fn repro_summary(job: &ClusterJob) -> String {
         }
     }
     s
+}
+
+/// The function whose source the patch prompt shows: the candidate's
+/// own when the root cause is in its function, else the definition the
+/// root cause's creation site names, the one in the candidate's file
+/// before any other, else the candidate's own.
+fn creation_site<'a>(graph: &'a Graph, candidate: &VulnerabilityCandidate, site: &str) -> Option<&'a FunctionRecord> {
+    let own = graph.function_of(candidate);
+    if site == candidate.function_name {
+        return own;
+    }
+    graph.find_in(site, own.and_then(|f| f.file.to_str())).or(own)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -105,10 +117,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
     let llm_dyn: Arc<dyn ngnomes_llm::LlmProvider> = llm.clone();
     let semantics = format!("{}{}", prompts::semantics_summary(&job.semantics), prompts::guidelines_summary(&job.guidelines, &job.lint));
     let tests = prompts::tests_summary(&job.tests, &job.suite, job.require_tests);
-    // The candidate's own definition when the root cause is in its function.
-    let own = graph.function_of(&job.candidate);
-    let site = if rc.creation_site == job.candidate.function_name { own } else { graph.find(&rc.creation_site).or(own) };
-    let function_source = site.map(|f| ngnomes_context::sources::cap(&sources.function(f), 12_000)).unwrap_or_default();
+    let function_source = creation_site(graph, &job.candidate, &rc.creation_site).map(|f| ngnomes_context::sources::cap(&sources.function(f), 12_000)).unwrap_or_default();
 
     let mut patch = Patch::new(job.candidate.id);
     patch.cluster = Some(job.cluster.id);
@@ -331,4 +340,34 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
     patch.interrupted = !accepted && (note.contains("model unavailable:") || left_unreviewed);
     patch.notes = note.trim_end_matches("; ").to_string();
     Ok(ClusterResult { patch, tokens: llm.used(), renamed: None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn def(file: &str, name: &str, lines: (u32, u32)) -> FunctionRecord {
+        FunctionRecord { id: Uuid::new_v4(), file: file.into(), name: name.into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: lines.0, line_end: lines.1, body_hash: String::new(), is_static: true, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![] }
+    }
+
+    /// A creation site named by a bare function name is the definition in
+    /// the candidate's own file, where the candidate's file has one, not
+    /// the longest definition of the name elsewhere; a name the facts do
+    /// not know is the candidate's own function.
+    #[test]
+    fn a_creation_site_is_read_in_the_candidates_file_first() {
+        let (parse, make_here, make_there) = (def("lib/tls.c", "tls_parse", (40, 90)), def("lib/tls.c", "make_ctx", (10, 20)), def("lib/quic.c", "make_ctx", (5, 80)));
+        let graph = Graph::of(vec![parse.clone(), make_here.clone(), make_there.clone()], vec![]);
+        let candidate = VulnerabilityCandidate {
+            id: Uuid::new_v4(), title: "t".into(), cwe: None, family: ngnomes_core::domain::CweFamily::Temporal, severity: ngnomes_core::domain::Severity::High,
+            primary_location: ngnomes_core::domain::CodeLocation { file: "lib/tls.c".into(), line_start: 40, line_end: 90 }, function: Some(parse.id), function_name: "tls_parse".into(),
+            landmarks: String::new(), description: String::new(), expected_signal: ngnomes_core::domain::ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![],
+            supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, triage: None, trigger: Default::default(), created_at: ngnomes_core::domain::now(),
+        };
+        let site = |name: &str| creation_site(&graph, &candidate, name).map(|f| f.id);
+        assert_eq!(site("make_ctx"), Some(make_here.id), "the candidate's file before the longest definition of the name");
+        assert_eq!(site("tls_parse"), Some(parse.id));
+        assert_eq!(site("nothing_known"), Some(parse.id));
+    }
 }
