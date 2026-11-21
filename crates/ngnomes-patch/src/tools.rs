@@ -578,15 +578,18 @@ fn member_named(pointer: &str) -> Option<&str> {
 }
 
 /// Where a reproduction freed a block a second time, when its report is
-/// a double free: the stack of that second free. On the path the
-/// reproducer takes, a release on one of these lines freed nothing that
-/// was not already freed.
-fn second_free(report: &str) -> Vec<String> {
+/// a double free: the innermost frame of that free's stack that is not
+/// the driver's, the call that made it. On the path the reproducer takes,
+/// that call freed nothing that was not already freed. A caller further
+/// out may free more than that block (the release function that frees
+/// the member, then the object), and the run stopped before it could.
+fn second_free(report: &str) -> Option<String> {
     if report.is_empty() {
-        return Vec::new();
+        return None;
     }
     let out = ngnomes_sandbox::CommandOutput { command: String::new(), exit_code: Some(1), timed_out: false, refused: false, stdout: String::new(), stderr: report.to_string(), duration_ms: 0 };
-    ngnomes_repro::outcome::parse(&out, &[]).signature.filter(|s| s.tool == "asan" && s.kind == "double-free").map(|s| s.frames).unwrap_or_default()
+    let sig = ngnomes_repro::outcome::parse(&out, &[]).signature.filter(|s| s.tool == "asan" && s.kind == "double-free")?;
+    sig.frames.into_iter().find(|f| !ngnomes_repro::outcome::is_driver_frame(f))
 }
 
 /// Whether a leak on the patched tree is a block a release the patch took
@@ -679,10 +682,10 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
     let lines = changed_lines(diff);
     let taken = releases_taken(diff, &job.releases, &job.functions);
     for (i, r) in job.reproducers.iter().enumerate() {
-        // Where this reproduction freed a block a second time, the call
+        // The call where this reproduction freed a block a second time
         // freed nothing on its path: taking it away loses no block there.
         let again = second_free(&r.report);
-        let taken: Vec<TakenRelease> = taken.iter().filter(|t| !again.iter().filter_map(|f| ngnomes_repro::outcome::frame_place(f)).any(|(_, file, line)| line == t.line && same_file(file, &t.file))).cloned().collect();
+        let taken: Vec<TakenRelease> = taken.iter().filter(|t| !again.as_deref().and_then(ngnomes_repro::outcome::frame_place).is_some_and(|(_, file, line)| line == t.line && same_file(file, &t.file))).cloned().collect();
         let (record, obs, text) = execute_run(sandbox, &r.target, &job.settings, evidence, iteration, &r.build, &r.run, None, r.observe.as_ref(), r.peer.as_ref()).await?;
         let still = record.matched_expected;
         // A state that could not be observed says nothing: it is not silence.
@@ -1364,11 +1367,12 @@ mod tests {
     /// it away loses nothing, and the item the driver kept and never
     /// destroyed, which the fixed tree now runs on to report, is the
     /// driver's. The same deletion is still answered for where the
-    /// reproduction is not that double free.
+    /// reproduction is not that double free, and so is a caller further
+    /// out on the stack, which frees more than the block.
     #[tokio::test]
     async fn deleting_the_second_free_of_a_double_free_takes_nothing_away() {
         use ngnomes_core::domain::{CweFamily, ProjectKey, ReproOutcome};
-        const ITEM_C: &str = "#include <stdlib.h>\n#include <string.h>\n#include \"item.h\"\nitem_t *item_new(void) {\n    item_t *it = malloc(sizeof *it);\n    it->name = NULL;\n    return it;\n}\nvoid item_set_name(item_t *it, const char *s) {\n    it->name = strdup(s);\n}\nvoid item_finish(item_t *it) {\n    free(it->name);\n}\nvoid item_destroy(item_t *it) {\n    item_finish(it);\n    free(it->name);\n    free(it);\n}\n";
+        const ITEM_C: &str = "#include <stdlib.h>\n#include <string.h>\n#include \"item.h\"\nitem_t *item_new(void) {\n    item_t *it = malloc(sizeof *it);\n    it->name = NULL;\n    return it;\n}\nvoid item_set_name(item_t *it, const char *s) {\n    it->name = strdup(s);\n}\nvoid item_finish(item_t *it) {\n    free(it->name);\n}\nvoid item_destroy(item_t *it) {\n    item_finish(it);\n    free(it->name);\n    free(it);\n}\nvoid item_release(item_t *it) {\n    item_destroy(it);\n}\n";
         const DOUBLE_FREE: &str = "ERROR: AddressSanitizer: attempting double-free on 0x602000000010 in thread T0:\n    #0 0x7f0d7c15eda1  (/usr/lib/libasan.so.8+0x15eda1) (BuildId: 92e5)\n    #1 0x559fdac79315 in item_destroy /work/src/item.c:17\n    #2 0x559fdac79364 in main /work/.ngnomes-repro/repro.c:9\n\n0x602000000010 is located 0 bytes inside of 4-byte region [0x602000000010,0x602000000014)\nfreed by thread T0 here:\n    #0 0x7f0d7c15eda1  (/usr/lib/libasan.so.8+0x15eda1) (BuildId: 92e5)\n    #1 0x559fdac792c3 in item_finish /work/src/item.c:13\n    #2 0x559fdac792f3 in item_destroy /work/src/item.c:16\n    #3 0x559fdac79364 in main /work/.ngnomes-repro/repro.c:9\n\npreviously allocated by thread T0 here:\n    #0 0x7f0d7c1581ba in strdup (/usr/lib/libasan.so.8+0x1581ba) (BuildId: 92e5)\n    #1 0x559fdac79248 in item_set_name /work/src/item.c:10\n    #2 0x559fdac7935c in main /work/.ngnomes-repro/repro.c:8\n\nSUMMARY: AddressSanitizer: double-free /work/src/item.c:17 in item_destroy\n";
         // The fixed tree runs to the end: LeakSanitizer reports the item the driver kept.
         const KEPT: &str = "==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 8 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x401 in item_new /work/src/item.c:5\n    #2 0x407 in main /work/.ngnomes-repro/repro.c:4\n\nIndirect leak of 5 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in strdup (/usr/lib/libasan.so.8+0xfd)\n    #1 0x402 in item_set_name /work/src/item.c:10\n    #2 0x408 in main /work/.ngnomes-repro/repro.c:5\n\nSUMMARY: AddressSanitizer: 13 byte(s) leaked in 2 allocation(s).\n";
@@ -1378,6 +1382,7 @@ mod tests {
             j.candidate.family = CweFamily::Temporal;
             j.candidate.function_name = "item_destroy".into();
             j.functions = Arc::new(functions.clone());
+            j.releases = Arc::new(["item_destroy".to_string()].into());
             let cand = j.candidate.clone();
             let target = Arc::new(Target { candidate: cand.clone(), file: "src/item.c".into(), function: "item_destroy".into(), range: (15, 19), landmark_lines: vec![], scope_functions: vec!["item_destroy".into()], variant: Variant::AddressUndefined, facts: Default::default() });
             let mut repro = Reproducer::new(cand.id);
@@ -1396,6 +1401,12 @@ mod tests {
         assert!(res.report.contains("a further signal in item_new()"), "{}", res.report);
         // Reproduced as something else, the free taken away answers for the block.
         let res = run_reproducers(&sb, &with(&DOUBLE_FREE.replace("attempting double-free on", "heap-use-after-free on address")), &ev, 0, &deleted).await.unwrap();
+        assert!(!res.no_new_signal, "{}", res.report);
+        // The second free reached through item_release: deleting that call
+        // takes away the free of the item itself, which the run never got to.
+        let through = DOUBLE_FREE.replacen("    #2 0x559fdac79364 in main", "    #2 0x559fdac79400 in item_release /work/src/item.c:21\n    #3 0x559fdac79364 in main", 1);
+        let outer = patch_text(&[FileChange { path: "src/item.c".into(), before: Some(ITEM_C.into()), after: ITEM_C.replace("    item_destroy(it);\n", "") }]);
+        let res = run_reproducers(&sb, &with(&through), &ev, 0, &outer).await.unwrap();
         assert!(!res.no_new_signal, "{}", res.report);
     }
 
