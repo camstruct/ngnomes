@@ -925,6 +925,22 @@ async fn a_misaligned_access_counts_against_a_patch_only_on_a_line_it_wrote() {
     assert!(rr.report.contains("a misaligned access at ? src/pkt.c:10"), "{}", rr.report);
     let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await.unwrap();
     assert!(!rr.no_new_signal, "on the line the patch wrote: {}", rr.report);
+
+    // Every access the run went past is read, wherever it stands and
+    // whichever report ended the run. (Each report ends with the blank
+    // line a sanitizer prints after its stack.)
+    // A further defect in another file, which the patch does not touch.
+    let segv = "==7==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000 (pc 0x401300 bp 0x7ffc sp 0x7ffc T0)\n==7==The signal is caused by a READ memory access.\n    #0 0x401300 in helper /work/src/util.c:4\n    #1 0x401400 in main /work/.ngnomes-repro/repro.c:3\n\nSUMMARY: AddressSanitizer: SEGV /work/src/util.c:4 in helper\n";
+    let old_then_written = format!("{before}\n{written}\n");
+    let written_then_segv = format!("{written}\n{segv}");
+    let old_then_segv = format!("{before}\n{segv}");
+    sb.on_sequence(RUN, vec![(0, old_then_written.as_str()), (1, written_then_segv.as_str()), (1, old_then_segv.as_str())]);
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await.unwrap();
+    assert!(!rr.no_new_signal && rr.report.contains("a misaligned access on a line the patch wrote (src/pkt.c:9)"), "after one it did not write: {}", rr.report);
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await.unwrap();
+    assert!(!rr.no_new_signal && rr.further.is_empty() && rr.report.contains("src/pkt.c:9"), "before another signal that ended the run: {}", rr.report);
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await.unwrap();
+    assert!(rr.no_new_signal && rr.report.contains("a further signal in helper()"), "one it did not write, then a further signal: {}", rr.report);
 }
 
 /// A patch the model cut short concluded nothing: a resumed scan patches
