@@ -339,6 +339,13 @@ const CMAKE_FLAG_KEYS: [&str; 4] = ["-DCMAKE_C_FLAGS=", "-DCMAKE_CXX_FLAGS=", "-
 
 /// The values of a command's `-DCMAKE_C_FLAGS=…` and `-DCMAKE_CXX_FLAGS=…`
 /// arguments, quotes excluded, read the way `inject_cmake_flags` writes them.
+/// Where a bare (unquoted) value ends: at a blank or a shell separator,
+/// so a command that follows on the next line or after `;` is never read
+/// into it.
+fn bare_value_end(rest: &str) -> usize {
+    rest.find(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | ')')).unwrap_or(rest.len())
+}
+
 fn cmake_flag_values(cmd: &str) -> Vec<String> {
     let mut out = Vec::new();
     for key in CMAKE_FLAG_KEYS {
@@ -348,7 +355,7 @@ fn cmake_flag_values(cmd: &str) -> Vec<String> {
             let rest = &cmd[start..];
             let value = match rest.chars().next() {
                 Some(q @ ('"' | '\'')) => &rest[1..rest[1..].find(q).map(|e| e + 1).unwrap_or(rest.len())],
-                _ => &rest[..rest.find(' ').unwrap_or(rest.len())],
+                _ => &rest[..bare_value_end(rest)],
             };
             out.push(value.to_string());
             from = start;
@@ -368,7 +375,7 @@ pub fn inject_cmake_flags(cmd: &str, flags: &str) -> String {
             let rest = &out[start..];
             let (value_end, quoted) = match rest.chars().next() {
                 Some(q @ ('"' | '\'')) => (rest[1..].find(q).map(|e| start + 1 + e).unwrap_or(out.len()), true),
-                _ => (rest.find(' ').map(|e| start + e).unwrap_or(out.len()), false),
+                _ => (start + bare_value_end(rest), false),
             };
             let value = if quoted { &out[start + 1..value_end] } else { &out[start..value_end] };
             let merged = merge_flags(value, flags);
@@ -992,6 +999,12 @@ mod tests {
         d.plain.build = vec!["cmake -S . -B b -DCMAKE_C_FLAGS=-O2 && cmake --build b -j4".into()];
         let pl = plan(&d, Variant::AddressUndefined, true);
         assert_eq!(pl.build, vec![format!("cmake -S . -B b -DCMAKE_C_FLAGS=\"-O2 {wanted}\" && cmake --build b -j4")]);
+        // A bare value ends at a blank or a separator: the next command is never read into it.
+        for (cmd, rest) in [("cmake -S . -B b -DCMAKE_C_FLAGS=-O2\ncmake --build b", "\ncmake --build b"), ("cmake -S . -B b -DCMAKE_C_FLAGS=-O2; cmake --build b", "; cmake --build b"), ("cmake -S . -B b -DCMAKE_C_FLAGS=-O2&& cmake --build b", "&& cmake --build b")] {
+            let injected = inject_cmake_flags(cmd, "-fsanitize=address -g");
+            assert!(injected.ends_with(rest) && injected.contains("-DCMAKE_C_FLAGS=\"-O2 -fsanitize=address -g\""), "{injected:?}");
+            assert_eq!(cmake_flag_values(cmd), vec!["-O2".to_string()], "{cmd:?}");
+        }
     }
 
     /// The flags an image was made for decide whether it is current: an
