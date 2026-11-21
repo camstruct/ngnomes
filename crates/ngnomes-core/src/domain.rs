@@ -1546,6 +1546,13 @@ pub struct Reproducer {
     /// candidate, and a resumed scan tries it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
+    /// The provider's safeguards refused the attempts, and the refusals
+    /// ended the cluster (`ended_by_refusals`): nothing was concluded
+    /// about the candidate. Unlike an interrupted record it stands on a
+    /// resume, since an attempt made again without new access is most
+    /// likely refused again; `reproduction.retry_refused` makes it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
     /// The agent never even reached the candidate's file; stopped early.
     #[serde(default)]
     pub non_viable: bool,
@@ -1589,6 +1596,7 @@ impl Reproducer {
             peer: None,
             flaky: false,
             interrupted: false,
+            refused: false,
             non_viable: false,
             allocation_failure_injected: None,
             approach: None,
@@ -1610,6 +1618,30 @@ impl Reproducer {
     /// its notes.
     pub fn was_interrupted(&self) -> bool {
         !self.reproduced() && (self.interrupted || self.notes.contains("model unavailable:"))
+    }
+
+    /// What the reproduction agent notes, after "iteration N", for each
+    /// iteration the provider's safeguards refused. A record written
+    /// before `refused` existed is read by it.
+    pub const REFUSAL_NOTE: &'static str = "refused by the provider's safeguards";
+
+    /// The refusals at which the reproduction agent ends a cluster.
+    pub const REFUSALS_THAT_END: u32 = 2;
+
+    /// Whether refusals ended an attempt of `iterations` iterations,
+    /// `refusals` of them refused: the agent ends a cluster at its
+    /// second refusal, and a cluster whose every iteration was refused
+    /// (one allowed, say) concluded nothing either.
+    pub fn ended_by_refusals(refusals: u32, iterations: u32) -> bool {
+        refusals >= Self::REFUSALS_THAT_END || (refusals > 0 && refusals >= iterations)
+    }
+
+    /// Ended by the provider's safeguards and not matched: nothing was
+    /// concluded about the candidate. A record written before the flag
+    /// existed is read from its notes, which name each refused iteration.
+    /// A matched record is never refused, whatever its notes say.
+    pub fn was_refused(&self) -> bool {
+        !self.expected_matched && (self.refused || Self::ended_by_refusals(self.notes.matches(Self::REFUSAL_NOTE).count() as u32, self.iterations))
     }
 }
 
@@ -2333,6 +2365,43 @@ mod tests {
         v.circumvention_flags.push("assert removed".into());
         assert!(!v.is_accepted());
         assert!(PatchValidation::default().failures().len() >= 4);
+    }
+
+    /// A reproduction the provider's safeguards ended concluded nothing,
+    /// and is known by its flag or, in a record written before the flag,
+    /// by the notes the agent wrote for each refused iteration.
+    #[test]
+    fn a_reproduction_the_provider_refused_is_known_by_its_flag_or_its_notes() {
+        let refusal = |n: u32| format!("iteration {n} {}", Reproducer::REFUSAL_NOTE);
+        let mut r = Reproducer::new(Uuid::new_v4());
+        assert!(!r.was_refused());
+        r.refused = true;
+        assert!(r.was_refused());
+        let back: Reproducer = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert!(back.refused);
+        assert!(!serde_json::to_string(&Reproducer::new(Uuid::new_v4())).unwrap().contains("\"refused\""), "written only when set");
+        // The agent gives up at the second refusal, whatever came before it.
+        let mut old = Reproducer::new(Uuid::new_v4());
+        old.iterations = 4;
+        old.notes = format!("{}; {}", refusal(3), refusal(4));
+        assert!(old.was_refused());
+        // One refusal among attempts that were answered: they concluded.
+        old.iterations = 6;
+        old.notes = refusal(4);
+        assert!(!old.was_refused());
+        // Unless it was the only iteration there was.
+        old.iterations = 1;
+        old.notes = refusal(1);
+        assert!(old.was_refused());
+        // A matched record is never refused, whatever its notes say.
+        let mut matched = Reproducer::new(Uuid::new_v4());
+        matched.expected_matched = true;
+        matched.outcome = ReproOutcome::SanitizerError;
+        matched.iterations = 4;
+        matched.notes = format!("{}; {}; matched by evidence although the agent did not submit", refusal(2), refusal(3));
+        assert!(!matched.was_refused());
+        matched.refused = true;
+        assert!(!matched.was_refused());
     }
 
     #[test]

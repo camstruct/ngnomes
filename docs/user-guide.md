@@ -352,6 +352,7 @@ max_clusters = 10               # root-cause clusters reproduced per scan, prior
 include_plausible = true        # after every confirmed candidate
 include_misuse = false          # also reproduce what only a misuse of the interface reaches
 only_functions = []             # reproduce only what was upheld in these functions (empty = everything)
+retry_refused = false           # on a resume, make again the clusters the provider's safeguards refused
 max_iterations = 5              # agent episodes per cluster
 step_schedule = [8, 12, 16, 20, 24]   # tool-calling steps per episode
 give_up_after_unreached = 2     # iterations without file-level reachability before giving up
@@ -479,6 +480,27 @@ leaves the others working. Held time does not count against layer
 budgets. Whether your plan permits driving Claude Code from another
 program is governed by Anthropic's terms for that plan.
 
+### When the provider refuses a reproduction
+
+A provider's safeguards may refuse some reproduction transcripts. The
+refused attempt is followed by one on the strong tier, and a second
+refusal ends the cluster. Its record says *refused*: nothing was
+concluded about the candidate, so it is not counted as not reproduced.
+The layer's summary says how many clusters were refused, and `INDEX.md`
+lists them with their last reproducer files. A resumed scan leaves them
+as they are, since with the same access they would most likely be
+refused again, sometimes after a million tokens. Once the access has
+changed, see what would be made again, then make it:
+
+```sh
+cargo run -p ngnomes-repro --example refused -- <data-dir> <scan-id>
+printf '[reproduction]\nretry_refused = true\n' > retry.toml
+ngnomes . --resume <scan-id> --config retry.toml --only reproduction --only patch --only report
+```
+
+Each cluster is made again as it was stored, and its new record takes
+the refused one's place.
+
 ## Output
 
 Everything a scan produces lives under the data directory, by default
@@ -492,7 +514,7 @@ build again.
 | `scans/<id>/*.jsonl` | facts, units, candidates (by priority), clusters, reproducers, patches, reports |
 | `scans/<id>/events.jsonl` | one line per model call, agent step, tool call, command, artifact and finding |
 | `scans/<id>/artifacts/` | content-addressed evidence: prompts, responses, command outputs, reproducer sources, coverage, diffs (gzip where large; secrets redacted) |
-| `reports/<scan>/INDEX.md` | the overview: vulnerabilities, bugs, unverified candidates, and what was set aside on purpose (documented behaviour, misuse of the interface) |
+| `reports/<scan>/INDEX.md` | the overview: vulnerabilities, bugs, unverified candidates, clusters the provider's safeguards refused to reproduce, and what was set aside on purpose (documented behaviour, misuse of the interface) |
 | `reports/<scan>/findings.sarif` | one result per report, for tooling |
 | `reports/<scan>/ngnomes-<scan8>-<n>-<function>/` | `REPORT.md`, `report.json`, `fix.patch`, `reproducer/`, `tests/`, `evidence/` |
 | `profiles/` | validated build profiles with their snapshot image tags |
@@ -627,6 +649,11 @@ The scoreboard gives, per known defect, the last stage the scan reached:
 | reproduced | a reproducer matched for a point at the fix |
 | **silenced** | a reproducer of one of the defect's own points (at the fix, or in a function the fix changes) that still fires on the tree as scanned stops firing when the upstream fix is put into the tree and the tree rebuilt in the sandbox. This is the stage that says "found": the reproduced defect is the one the fix removes |
 | patched | a validated patch exists for the cluster of such a reproducer |
+
+A defect whose point at the fix sits in a cluster the provider's
+safeguards refused to reproduce keeps the stage it reached and is
+marked "refused by the provider"; such defects are counted beside the
+others, and so are the scan's refused clusters.
 
 Below the cases it prints what else the scan upheld (points at no known
 fix) and the tokens and other upheld points per defect reached, so a

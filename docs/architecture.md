@@ -153,7 +153,7 @@ after every layer, so a crash leaves an accurate record.
 | Audit record | `ScanRun`: scope, operator, status, and a `StageRecord` (outcome, summary, tokens) per layer |
 | Usage limits | A provider that reports its allowance exhausted does not fail the layer. Every call to that model holds, one probe goes out per interval, and work continues from the same step once a call succeeds. Holds are per model; held time is excluded from the budgets. A limit is known by what the provider's messages share (an allowance reached, the page that manages it), since a model's own allowance names no reset. Only after a configured maximum wait is it a provider failure, and an attempt it cuts short is recorded as *interrupted*: a reproduction or a patch whose agent the model stopped concluded nothing, and a resumed scan makes it again in the old record's place |
 | Resume | `--resume <scan-id>` skips the layers that succeeded; `--only <layer>` re-runs named layers on the stored inputs. A context layer that runs again replaces what it stored, with the same function ids, so later records still resolve |
-| Checkpoints | Layers also resume inside themselves: briefings and units are cached by content hash, discovery stores each function's points as it finishes and its verdicts every five, reproduction and patching skip clusters that already have a record |
+| Checkpoints | Layers also resume inside themselves: briefings and units are cached by content hash, discovery stores each function's points as it finishes and its verdicts every five, reproduction and patching skip clusters that already have a record. A reproduction the model cut short is made again, and so is one the provider's safeguards refused when `reproduction.retry_refused` asks: as the cluster that was stored, with its representative and members, so the new record takes the old one's place |
 
 ### Events and artifacts
 
@@ -765,7 +765,15 @@ flowchart TD
    report. It does not undo the reproduction, which still serves the patch.
 
 When a provider's safety layer refuses a reproducer transcript, the next iteration
-runs on the strong tier; a cluster refused twice is recorded as not reproduced.
+runs on the strong tier. The second refusal ends the cluster. Its record, like that
+of a cluster whose every iteration was refused, is marked *refused*: nothing was
+concluded about the candidate, so it is not counted as not reproduced. A resumed
+scan keeps it, since made again with the same access it would most likely be
+refused again; `reproduction.retry_refused` makes it again, and the new record
+takes the old one's place. The layer's summary counts the refused clusters and
+says how to make them again, and the index lists them apart. A record written
+before the mark is known by its notes, which name each refused iteration; a
+matched record is never refused.
 
 **How a run is judged**
 
@@ -836,7 +844,7 @@ it is missing.
 | What can be observed | A release function must have a releasing role in the facts and must never reach `free()`: a block that can go back to the C library is AddressSanitizer's to watch. A release prediction names the release function, the pointer it is given, the project function that hands such blocks out again, and the function that uses the stale pointer. A watched object is named as a member expression (`ctx->name`; only `->`, `.` and a numeric index) or as the project function that returns the block, with its size parameter |
 
 **Settings that matter:** `reproduction.max_clusters`, `include_plausible`,
-`include_misuse`, `max_iterations`, `observe`, `run_timeout_secs`.
+`include_misuse`, `max_iterations`, `observe`, `run_timeout_secs`, `retry_refused`.
 
 ### Layer 5 · Patch
 
@@ -994,8 +1002,11 @@ flowchart TD
    and reflog; a GitHub and NVD query is opt-in (`report.check_upstream`).
 5. **The index** lists vulnerabilities first, then bugs, then confirmed candidates
    that were not reproduced (as *unverified*, so nothing confirmed is silently
-   dropped), then what was set aside on purpose: documented behaviour with its rule,
-   and misuse of the interface with the verifier's reason.
+   dropped), then the clusters whose reproduction the provider's safeguards
+   refused, apart from the unverified ones since nothing was concluded about them:
+   each with its candidate's verdict, the size of its cluster and where the store
+   keeps its last reproducer files. Then what was set aside on purpose: documented
+   behaviour with its rule, and misuse of the interface with the verifier's reason.
 6. **Reports persist across runs.** A report is kept while it still describes its
    cluster's reproducer and patch. When either was replaced, the report is written
    again under the identifier it had. When its cluster is no longer reproduced, the
@@ -1176,7 +1187,7 @@ Benches measure what tests cannot. None is part of `cargo test`; the
 | Bench | Measures |
 |---|---|
 | `scripts/bench.sh` | Discovery on known defects: is the defect found on the commit before its fix, and is the fixed commit left alone. `--functions` narrows each scan to the functions a case names. `--grade` has a model compare the scan's points with the fix's diff and say where the defect was lost: never raised, not verified, or rejected. `--split` runs one half of a generated file |
-| `scripts/setbench.sh` | Scan sets: per project, a tree in which several known defects stand together and the files that hold them, made by code. A scan is given the files and nothing else, and `setscore.py` reads from the store how far it got with each defect: raised, verified, at the place of the fix, reproduced, silenced by the upstream fix, patched; with what else the scan upheld and the tokens per defect reached. A reproducer counts only for the defect's own points, those at its fix or in a function the fix changes, so beyond discovery a scan is scored when discovery ends and resumed with reproduction limited to them. A scan that did not complete is not scored. A whole project is tuned on or held out. A set's control is the same tree with the set's fixes applied, each fixing commit once and none whose merge conflicts, a fix written on earlier ones on the commits it was written on, which need not be cases of the set; a case whose fix does not apply there is left out of the control's scoreboard |
+| `scripts/setbench.sh` | Scan sets: per project, a tree in which several known defects stand together and the files that hold them, made by code. A scan is given the files and nothing else, and `setscore.py` reads from the store how far it got with each defect: raised, verified, at the place of the fix, reproduced, silenced by the upstream fix, patched; with what else the scan upheld and the tokens per defect reached. A defect whose point at the fix sits in a cluster the provider's safeguards refused to reproduce is marked so at the stage it reached, and counted. A reproducer counts only for the defect's own points, those at its fix or in a function the fix changes, so beyond discovery a scan is scored when discovery ends and resumed with reproduction limited to them. A scan that did not complete is not scored. A whole project is tuned on or held out. A set's control is the same tree with the set's fixes applied, each fixing commit once and none whose merge conflicts, a fix written on earlier ones on the commits it was written on, which need not be cases of the set; a case whose fix does not apply there is left out of the control's scoreboard |
 | `upstream_check` (an example of the patch crate) | Makes "found" a matter of execution. The scan's matched reproducers are first run again on the tree as scanned, in a fresh, network-less container of the sanitizer build: the control. Then each known fix is written into such a container, the tree is rebuilt and they run once more. A reproducer that fires in the control and falls silent under a fix, with the defect's landmark lines shown to run by the coverage dump, reproduced the defect that fix removes. The lines are read where the fix put them: moved by its hunks, and a line it rewrote is the lines it wrote in its place. Silent with the lines unreached, unknown or deleted by the fix is told apart; a run that does not build, or that runs out of time without predicting a hang, could not run; and one that no longer fires in the control counts for nothing. Each run is read for itself, so an image whose build fails with the fix in leaves only its own runs unable to run. No model, and nothing is written to the scan's store |
 | `scripts/selfbench.sh` | Writes cases from a checkout's own recent fixes, by the fix-history pass's rules. No model |
 | `scripts/cvebench.sh` | Writes cases from published records that name fixing commits, each dated by its fix. A case's functions are those whose lines hold a changed line on either side of the fix |

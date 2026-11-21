@@ -648,6 +648,12 @@ pub struct ReproductionConfig {
     /// them. For a run that asks about particular code (a bench of known
     /// defects needs no reproducer for what else the scan upheld).
     pub only_functions: Vec<String>,
+    /// On a resumed scan, make again the clusters whose reproduction the
+    /// provider's safeguards refused; the new record takes the refused
+    /// one's place. Off by default: without new access to the model the
+    /// attempt is most likely refused again, sometimes after a million
+    /// tokens.
+    pub retry_refused: bool,
     /// Agent episodes per cluster; each gets the matching step cap from
     /// `step_schedule` (SyzHarness: budgets grow across iterations).
     pub max_iterations: u32,
@@ -690,6 +696,7 @@ impl Default for ReproductionConfig {
             include_plausible: true,
             include_misuse: false,
             only_functions: Vec::new(),
+            retry_refused: false,
             max_iterations: 5,
             step_schedule: vec![8, 12, 16, 20, 24],
             give_up_after_unreached: 2,

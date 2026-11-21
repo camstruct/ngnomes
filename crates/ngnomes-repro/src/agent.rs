@@ -3,7 +3,9 @@
 //! growing step cap. Prior-iteration context (the last reproducer files,
 //! every run's verdict, the last diagnostic) is carried into the next
 //! episode so the agent revises instead of restarting. Early termination
-//! when the file is never reached. The result is decided from the runs.
+//! when the file is never reached, and at the provider's second refusal,
+//! which is recorded as such (`Reproducer::refused`). The result is
+//! decided from the runs.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -300,11 +302,11 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
             Err(ngnomes_core::error::Error::Provider(m)) if is_content_flag(&m) => {
                 // The provider's safety layer refused this transcript, not the
                 // task: the next iteration starts a fresh agent whose context is
-                // the carried summary, which usually passes. Two in a row end
-                // the cluster.
+                // the carried summary, which usually passes. The second refusal
+                // ends the cluster.
                 flagged += 1;
-                note.push_str(&format!("iteration {} refused by the provider's safeguards; ", i + 1));
-                if flagged >= 2 {
+                note.push_str(&format!("iteration {} {}; ", i + 1, Reproducer::REFUSAL_NOTE));
+                if flagged >= Reproducer::REFUSALS_THAT_END {
                     break;
                 }
                 continue;
@@ -376,6 +378,12 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         if matched_idx.is_some() && !submitted {
             note.push_str("matched by evidence although the agent did not submit; ");
         }
+    }
+    // The provider's safeguards ended the cluster, not its attempts: the
+    // record says so instead of reading as one that did not reproduce.
+    reproducer.refused = !reproducer.expected_matched && !reproducer.interrupted && Reproducer::ended_by_refusals(flagged, iterations);
+    if reproducer.refused {
+        note.push_str("nothing was concluded about the defect: the provider's safeguards refused the attempt (reproduction.retry_refused makes it again on a resumed scan); ");
     }
 
     // Confirmation re-run: the signal must repeat. The files are those the

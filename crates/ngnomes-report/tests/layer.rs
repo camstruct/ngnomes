@@ -296,6 +296,49 @@ async fn without_a_model_the_description_is_generated_by_code() {
     fs::remove_dir_all(&data).ok();
 }
 
+/// A cluster whose reproduction the provider's safeguards refused is
+/// listed in the index apart from the candidates that did not reproduce,
+/// with its members and where its last reproducer files are kept.
+#[tokio::test]
+async fn a_cluster_the_provider_refused_is_listed_apart_in_the_index() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let mut cfg = Config::default();
+    let data = std::env::temp_dir().join(format!("ngnomes-report-data-{}", Uuid::new_v4()));
+    cfg.data_dir = Some(data.clone());
+    let c = ctx(&root, store.clone(), Arc::new(UnavailableProvider::new("no key")), cfg);
+    store.put_inventory(c.scan, SourceInventory { sources: vec![PathBuf::from("src/pkt.c")], ..Default::default() }).unwrap();
+    for (n, l) in [("ok", 1), ("pkt_parse", 2)] {
+        store.put_function(c.scan, function(n, l)).unwrap();
+    }
+    let rep = candidate("pkt_parse", "memcpy into p->buf overflows by one", 90);
+    let member = candidate("ok", "ok() accepts 65", 40);
+    let untried = candidate("pkt_parse", "length kept past the copy", 10);
+    for x in [&rep, &member, &untried] {
+        store.put_candidate(c.scan, x.clone()).unwrap();
+    }
+    let cl = DefectCluster { id: Uuid::new_v4(), members: vec![rep.id, member.id], representative: rep.id, rationale: String::new(), shared_callee: None, shared_object: None, created_at: now() };
+    store.put_cluster(c.scan, cl.clone()).unwrap();
+    let src = store.put_artifact(c.scan, "reproducer-source", "t", b"/* header */\nint main(void){return 0;}\n").unwrap();
+    let mut r = Reproducer::new(rep.id);
+    r.cluster = Some(cl.id);
+    r.iterations = 2;
+    r.refused = true;
+    r.files = vec![".ngnomes-repro/repro.c".into()];
+    r.artifacts = vec![src.id.clone()];
+    store.put_reproducer(c.scan, r).unwrap();
+
+    let s = ReportLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("(1 unverified candidate(s) listed in INDEX.md); 1 cluster(s) the provider's safeguards refused, nothing concluded, listed apart in INDEX.md"), "{s}");
+    let index = fs::read_to_string(data.join("reports").join(c.scan.to_string()).join("INDEX.md")).unwrap();
+    let (unverified, refused) = (index.find("## Unverified candidates").unwrap(), index.find("## Refused by the provider (nothing concluded)").unwrap());
+    let listed = &index[unverified..refused];
+    assert!(listed.contains("length kept past the copy") && !listed.contains("ok() accepts 65") && !listed.contains("memcpy into p->buf"), "the refused cluster's members are not unverified: {index}");
+    assert!(index[refused..].contains(&format!("| confirmed | memcpy into p->buf overflows by one | `src/pkt.c` `pkt_parse` | 2 | `repro.c` `{}` |", src.path.display())), "{index}");
+    fs::remove_dir_all(&root).ok();
+    fs::remove_dir_all(&data).ok();
+}
+
 #[tokio::test]
 async fn nothing_to_report_without_findings() {
     let root = fixture();

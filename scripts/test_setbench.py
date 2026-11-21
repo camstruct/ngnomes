@@ -237,6 +237,33 @@ class Scoreboard(ScanSet):
         self.assertEqual((rows["in-fill"]["reproduced"], rows["in-fill"]["still_fires"]), (1, None))
         self.assertEqual(rows["in-copy"]["still_fires"], 0)
 
+    def test_a_defect_whose_point_at_the_fix_the_provider_refused_is_marked_and_counted(self):
+        two = "iteration 2 %s; iteration 3 %s" % (setscore.REFUSAL_NOTE, setscore.REFUSAL_NOTE)
+        records = setscore.load(os.path.join(self.scan, "reproducers.jsonl"))
+        # A matched record is never refused, whatever its notes say.
+        records[1]["notes"] = two
+        # `caller-at`, at the fix of `in-copy`, in a cluster the provider
+        # refused to reproduce: a record written before the flag.
+        records.append({"id": "r-caller", "candidate": "caller-at", "cluster": "k-caller", "expected_matched": False, "iterations": 3, "notes": two})
+        jsonl(os.path.join(self.scan, "reproducers.jsonl"), records)
+        jsonl(os.path.join(self.scan, "clusters.jsonl"), setscore.load(os.path.join(self.scan, "clusters.jsonl")) + [{"id": "k-caller", "members": ["caller-at"]}])
+        rows, total = self.rows()
+        self.assertEqual((rows["in-copy"]["stage"], rows["in-copy"]["refused"]), ("at the fix", 1), "the stage it reached, marked")
+        self.assertEqual((rows["in-fill"]["stage"], rows["in-fill"]["refused"]), ("patched", 0))
+        self.assertEqual(total["refused_clusters"], 1)
+        script, out = os.path.join(HERE, "setscore.py"), self.at("refused.json")
+        table = run(sys.executable, "-I", script, self.sets, "s", self.scan, self.repo.path, "--json", out)
+        self.assertIn("at the fix      2   2  refused by the provider; confirmed  copy-at", table)
+        self.assertIn(", patched 1, refused by the provider 1\n", table)
+        self.assertIn("clusters the provider's safeguards refused, nothing concluded: 1", table)
+        self.assertIn(", refused by the provider 1\n", run(sys.executable, "-I", script, "--summary", out))
+        # The flag, and the notes of a record written before it, as the harness reads them.
+        refusal = lambda n: "iteration %d %s" % (n, setscore.REFUSAL_NOTE)
+        self.assertTrue(setscore.was_refused({"refused": True}))
+        self.assertFalse(setscore.was_refused({"refused": True, "expected_matched": True}))
+        self.assertFalse(setscore.was_refused({"iterations": 6, "notes": refusal(4)}), "one refusal among answered attempts")
+        self.assertTrue(setscore.was_refused({"iterations": 1, "notes": refusal(1)}), "every iteration there was")
+
     def test_reproduction_must_cover_the_fixed_functions_and_those_of_the_points_at_a_fix(self):
         st, rows, _ = setscore.score(self.sets, "s", self.scan, self.repo.path)
         self.assertEqual(setscore.to_reproduce(st, rows), ["caller", "copy", "fill"])

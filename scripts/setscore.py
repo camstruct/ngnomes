@@ -47,6 +47,11 @@ With --grade a model also compares the scan's points with each fix's
 diff (the bench's grader); its answer is printed beside the code's and
 decides nothing here.
 
+A defect whose point at the fix sits in a cluster the provider's
+safeguards refused to reproduce stays at the stage it reached, marked
+"refused by the provider": nothing was concluded about it, and the
+count of such defects is printed beside the others.
+
 Beside the cases: what else the scan upheld (points at no known fix),
 and what the scan cost, per defect it reached. A scan that did not
 complete is scored as it stands, and the table says how it ended.
@@ -124,6 +129,25 @@ def near(quoted, changed, window):
 
 def load(path):
     return [json.loads(l) for l in open(path)] if os.path.exists(path) else []
+
+
+# What the reproduction agent notes, after "iteration N", for each
+# iteration the provider's safeguards refused (`Reproducer::REFUSAL_NOTE`).
+REFUSAL_NOTE = "refused by the provider's safeguards"
+
+
+def was_refused(record):
+    """Whether the provider's safeguards ended a reproduction, as
+    `Reproducer::was_refused` reads it: its flag, or for a record written
+    before the flag, the notes of its refused iterations (the agent gives
+    up at the second; one is enough when it was every iteration there
+    was). A matched record never is."""
+    if record.get("expected_matched"):
+        return False
+    if record.get("refused"):
+        return True
+    n = (record.get("notes") or "").count(REFUSAL_NOTE)
+    return n >= 2 or (n > 0 and n >= (record.get("iterations") or 0))
 
 
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -211,7 +235,13 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
             case["places"] = [in_control(pl, hunks.get(pl["file"], [])) for pl in case.get("places") or []]
     points = load(os.path.join(scan_dir, "candidates.jsonl"))
     by_id = {p["id"]: p for p in points}
-    matched = [r for r in load(os.path.join(scan_dir, "reproducers.jsonl")) if r.get("expected_matched") and not r.get("non_viable")]
+    records = load(os.path.join(scan_dir, "reproducers.jsonl"))
+    matched = [r for r in records if r.get("expected_matched") and not r.get("non_viable")]
+    # The points of the clusters the provider's safeguards refused to
+    # reproduce: nothing was concluded about them.
+    refused = [r for r in records if was_refused(r)]
+    refused_clusters = {r.get("cluster") for r in refused if r.get("cluster")}
+    in_refused = {r.get("candidate") for r in refused} | {m for cl in load(os.path.join(scan_dir, "clusters.jsonl")) if cl.get("id") in refused_clusters for m in cl.get("members") or []}
     patches = [p for p in load(os.path.join(scan_dir, "patches.jsonl")) if all((p.get("validation") or {}).get(k) for k in ("applies", "compiles", "repro_mitigated", "tests_pass"))]
     silenced, unreached = {}, {}
     record = json.load(open(checked)) if checked and os.path.exists(checked) else {}
@@ -295,15 +325,17 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
             stage = "rejected"
         attributed |= ids
         best = sorted(at_fix, key=lambda p: (verdict(p) != "confirmed", -p.get("priority", 0)))
+        # Held at the fix by a refusal: no point there reproduced, and one sits in a refused cluster.
+        refusals = sum(1 for p in at_fix if p["id"] in in_refused) if stage == "at the fix" else 0
         rows.append({"set": set_id, "control": bool(control), "case": case["id"], "project": st["project"], "split": st["split"], "cwe": case.get("cwe"), "family": case.get("family"),
-                     "fixed_on": case.get("fixed_on"), "placed": bool(places), "stage": stage, "raised": len(there),
+                     "fixed_on": case.get("fixed_on"), "placed": bool(places), "stage": stage, "refused": refusals, "raised": len(there),
                      "verified": sum(1 for p in there if verdict(p) is not None), "upheld": sum(1 for p in there if verdict(p) in UPHELD),
                      "at_fix": [{"id": p["id"], "verdict": verdict(p), "title": p.get("title", ""), "sources": p.get("sources", []), "function": p.get("function_name")} for p in best],
                      "reproduced": len(repro), "silenced": len(quiet), "still_fires": sum(1 for r in repro if r not in quiet) if case["id"] in ran else None,
                      "patched": len(mine), "patch_overlaps_fix": overlap if mine else None})
     run = json.load(open(os.path.join(scan_dir, "run.json"))) if os.path.exists(os.path.join(scan_dir, "run.json")) else {}
     tok = run.get("tokens") or {}
-    total = {"set": set_id, "control": bool(control), "reproducers": len(matched), "reproducers_firing_again": len([r for r in matched if r["id"] in live]) if record else None, "scan": os.path.basename(scan_dir.rstrip("/")), "points": len(points), "verdicts": sum(1 for p in points if verdict(p)),
+    total = {"set": set_id, "control": bool(control), "reproducers": len(matched), "refused_clusters": len(refused), "reproducers_firing_again": len([r for r in matched if r["id"] in live]) if record else None, "scan": os.path.basename(scan_dir.rstrip("/")), "points": len(points), "verdicts": sum(1 for p in points if verdict(p)),
              "upheld": len(upheld), "confirmed": sum(1 for p in upheld if verdict(p) == "confirmed"), "upheld_at_a_known_fix": len(attributed),
              "tokens": tok.get("prompt_tokens", 0) + tok.get("completion_tokens", 0),
              "fresh_tokens": tok.get("prompt_tokens", 0) - tok.get("cached_tokens", 0) + tok.get("completion_tokens", 0), "status": run.get("status")}
@@ -353,6 +385,8 @@ def table(rows, total, cutoff=None, out=sys.stdout):
     for r in rows:
         best = r["at_fix"][0] if r["at_fix"] else None
         note = ("%s  %s  [%s]" % (best["verdict"], best["title"][:70], ",".join(best["sources"])[:28])) if best else ""
+        if r.get("refused"):
+            note = "refused by the provider; " + note
         w("%-26s %-9s %-10s %-13s %3d %3d  %s%s\n" % (r["case"], (r.get("family") or r.get("cwe") or "-")[:9], r.get("fixed_on") or "-", r["stage"], r["raised"], r["upheld"],
                                                   ("%-13s " % (r.get("graded_stage") or "?")) if graded else "", note))
     summary(rows, [total], cutoff, out)
@@ -374,10 +408,14 @@ def summary(rows, totals, cutoff=None, out=sys.stdout):
     # Each count is of what was observed for it: a patch does not stand in for a check that was not run.
     checked = any(t.get("reproducers_firing_again") is not None for t in totals)
     counts = [("at the fix", sum(1 for r in rows if r["at_fix"])), ("reproduced", sum(1 for r in rows if r["reproduced"] or r["silenced"])),
-              ("silenced by its fix", sum(1 for r in rows if r["silenced"])), ("patched", sum(1 for r in rows if r["patched"]))]
+              ("silenced by its fix", sum(1 for r in rows if r["silenced"])), ("patched", sum(1 for r in rows if r["patched"])),
+              ("refused by the provider", sum(1 for r in rows if r.get("refused")))]
     w("\n%d known defect(s): " % n + ", ".join("%s %s" % (name, c if (checked or name != "silenced by its fix") else "not checked") for name, c in counts) + "\n")
     if checked:
         w("reproducers: %d matched in the scan(s), %d still fire on the tree as scanned\n" % (sum(t.get("reproducers") or 0 for t in totals), sum(t.get("reproducers_firing_again") or 0 for t in totals)))
+    refused = sum(t.get("refused_clusters") or 0 for t in totals)
+    if refused:
+        w("clusters the provider's safeguards refused, nothing concluded: %d (reproduction.retry_refused makes them again)\n" % refused)
     w("where the others stopped: " + ", ".join("%s %d" % (s, sum(1 for r in rows if r["stage"] == s)) for s in STAGES[:4]) + "\n")
     if any("graded_stage" in r for r in rows):
         g = [r for r in rows if "graded_stage" in r]

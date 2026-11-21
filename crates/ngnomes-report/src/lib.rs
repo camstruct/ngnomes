@@ -197,9 +197,22 @@ impl Layer for ReportLayer {
             todo.push((cl.clone(), c.clone(), r.clone(), p));
         }
         let reported_candidates: BTreeSet<Uuid> = clusters.iter().filter(|cl| reproducers.iter().any(|r| r.cluster == Some(cl.id) && r.reproduced())).flat_map(|cl| cl.members.iter().copied()).collect();
+        // Clusters whose reproduction the provider's safeguards ended:
+        // nothing was concluded about them, so they are listed apart, with
+        // their members, and not as candidates that did not reproduce.
+        let refused: Vec<(&Reproducer, &VulnerabilityCandidate, Vec<Uuid>)> = reproducers
+            .iter()
+            .filter(|r| r.was_refused() && !reported_candidates.contains(&r.candidate))
+            .filter_map(|r| {
+                let c = candidates.get(&r.candidate)?;
+                let members = clusters.iter().find(|cl| Some(cl.id) == r.cluster).map(|cl| cl.members.clone()).unwrap_or_else(|| vec![c.id]);
+                Some((r, c, members))
+            })
+            .collect();
+        let in_refused: BTreeSet<Uuid> = refused.iter().flat_map(|(_, c, members)| members.iter().copied().chain([c.id])).collect();
         // What reproduction left out on purpose is listed apart from what it did not get to.
         let left_out = |c: &VulnerabilityCandidate| c.misuse_only() && !ctx.config.reproduction.include_misuse;
-        let mut unverified: Vec<VulnerabilityCandidate> = candidates.values().filter(|c| c.verdict() == Some(Verdict::Confirmed) && !c.documented_misuse() && !left_out(c) && !reported_candidates.contains(&c.id) && !c.sources.iter().any(|s| s == "reproduction")).cloned().collect();
+        let mut unverified: Vec<VulnerabilityCandidate> = candidates.values().filter(|c| c.verdict() == Some(Verdict::Confirmed) && !c.documented_misuse() && !left_out(c) && !reported_candidates.contains(&c.id) && !in_refused.contains(&c.id) && !c.sources.iter().any(|s| s == "reproduction")).cloned().collect();
         unverified.sort_by(|a, b| b.priority.cmp(&a.priority));
         // Real as far as the verifier went, and reached only by misusing
         // the interface: not reproduced, not reported.
@@ -208,7 +221,7 @@ impl Layer for ReportLayer {
         // Set aside by the verifier: the trigger breaks a documented rule.
         let mut documented: Vec<VulnerabilityCandidate> = candidates.values().filter(|c| c.verdict() != Some(Verdict::Rejected) && c.documented_misuse() && !reported_candidates.contains(&c.id)).cloned().collect();
         documented.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.title.cmp(&b.title)));
-        if todo.is_empty() && unverified.is_empty() && documented.is_empty() && misuse.is_empty() {
+        if todo.is_empty() && unverified.is_empty() && documented.is_empty() && misuse.is_empty() && refused.is_empty() {
             return Ok(LayerReport::new(format!("nothing to report ({} candidate(s), none confirmed or reproduced)", candidates.len())));
         }
         std::fs::create_dir_all(&reports_dir)?;
@@ -497,7 +510,18 @@ impl Layer for ReportLayer {
             ctx.store.replace_reports(ctx.scan, all_reports.clone())?;
         }
         let pairs: Vec<(DisclosureReport, VulnerabilityCandidate)> = all_reports.iter().filter_map(|r| candidates.get(&r.candidate).map(|c| (r.clone(), c.clone()))).collect();
-        write_dir(&reports_dir, "INDEX.md", markdown::index_markdown(&pairs, &unverified, &documented, &misuse, &ctx.scan.to_string()).as_bytes())?;
+        // Where the store keeps the last reproducer files of each refused cluster.
+        let stored_at: HashMap<String, (String, String)> = if refused.is_empty() { HashMap::new() } else { ctx.store.artifacts(ctx.scan)?.into_iter().map(|a| (a.id, (a.kind, a.path.to_string_lossy().into_owned()))).collect() };
+        let mut refused_rows: Vec<markdown::Refused> = refused
+            .iter()
+            .map(|(r, c, members)| {
+                let sources = r.artifacts.iter().filter_map(|id| stored_at.get(id).filter(|(kind, _)| kind == "reproducer-source").map(|(_, path)| path.clone()));
+                let files = r.files.iter().zip(sources).map(|(name, path)| (name.rsplit('/').next().unwrap_or(name).to_string(), path)).collect();
+                markdown::Refused { candidate: (*c).clone(), others: members.iter().filter(|m| **m != c.id).count(), files }
+            })
+            .collect();
+        refused_rows.sort_by(|a, b| b.candidate.priority.cmp(&a.candidate.priority).then_with(|| a.candidate.title.cmp(&b.candidate.title)));
+        write_dir(&reports_dir, "INDEX.md", markdown::index_markdown(&pairs, &unverified, &documented, &misuse, &refused_rows, &ctx.scan.to_string()).as_bytes())?;
         if cfg.sarif {
             write_dir(&reports_dir, "findings.sarif", serde_json::to_string_pretty(&sarif::document(&all_reports))?.as_bytes())?;
         }
@@ -506,6 +530,9 @@ impl Layer for ReportLayer {
         let mut summary = format!("{} report(s) written to {}: {} vulnerabilit{}, {} bug(s) ({} unverified candidate(s) listed in INDEX.md)", written.len(), reports_dir.strip_prefix(&root).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| reports_dir.to_string_lossy().into_owned()), written.len() - bugs, if written.len() - bugs == 1 { "y" } else { "ies" }, bugs, unverified.len());
         if let Some((r, _)) = written.first() {
             summary.push_str(&format!("; first: {} {} [{}] {}", r.identifier, severity::label(r.severity), severity::evidence_label(r.evidence_level), r.title));
+        }
+        if !refused_rows.is_empty() {
+            summary.push_str(&format!("; {} cluster(s) the provider's safeguards refused, nothing concluded, listed apart in INDEX.md", refused_rows.len()));
         }
         if !documented.is_empty() {
             summary.push_str(&format!("; {} candidate(s) set aside as documented behaviour", documented.len()));

@@ -99,9 +99,10 @@ pub trait Store: Send + Sync {
     fn clusters(&self, scan: ScanId) -> Result<Vec<DefectCluster>>;
     fn put_reproducer(&self, scan: ScanId, repro: Reproducer) -> Result<()>;
     /// Store a record in the place of an earlier one for the same
-    /// candidate that the model cut short (`takes_the_place_of`); a plain
-    /// `put_reproducer` when there is none. One step: cluster tasks run
-    /// in parallel, and a record another writes meanwhile is kept.
+    /// candidate that concluded nothing, cut short by the model or
+    /// refused by the provider's safeguards (`takes_the_place_of`); a
+    /// plain `put_reproducer` when there is none. One step: cluster tasks
+    /// run in parallel, and a record another writes meanwhile is kept.
     fn replace_interrupted_reproducer(&self, scan: ScanId, repro: Reproducer) -> Result<()>;
     /// The scan's reproducer records, all of them, as given.
     fn replace_reproducers(&self, scan: ScanId, all: Vec<Reproducer>) -> Result<()>;
@@ -169,9 +170,10 @@ pub trait Store: Send + Sync {
 }
 
 /// Whether a new reproducer record takes the place of a stored one: the
-/// same candidate, an attempt the model cut short.
+/// same candidate, an attempt that concluded nothing because the model
+/// cut it short or the provider's safeguards refused it.
 pub fn takes_the_place_of(new: &Reproducer, old: &Reproducer) -> bool {
-    old.candidate == new.candidate && old.was_interrupted()
+    old.candidate == new.candidate && (old.was_interrupted() || old.was_refused())
 }
 
 /// Hex SHA-256, the artifact id.
@@ -577,6 +579,48 @@ mod tests {
         assert!(store.artifact_bytes(s, "nope").unwrap().is_none());
         store.put_cluster(s, DefectCluster { id: Uuid::new_v4(), members: vec![], representative: Uuid::new_v4(), rationale: String::new(), shared_callee: None, shared_object: None, created_at: now() }).unwrap();
         assert_eq!(store.clusters(s).unwrap().len(), 1);
+    }
+
+    /// In every store a record that concluded nothing gives way to the
+    /// next attempt for its candidate: cut short by the model, or refused
+    /// by the provider's safeguards (a record from before the flag known
+    /// by its notes). A record that concluded stays beside the new one.
+    #[test]
+    fn a_record_that_concluded_nothing_gives_way_to_the_next_for_its_candidate() {
+        let dir = std::env::temp_dir().join(format!("ngnomes-store-refused-{}", Uuid::new_v4()));
+        let stores: Vec<Box<dyn Store>> = vec![Box::new(MemoryStore::new()), Box::new(crate::FileStore::open(&dir).unwrap())];
+        let refusal = |n: u32| format!("iteration {n} {}", Reproducer::REFUSAL_NOTE);
+        for store in stores {
+            let scan = Uuid::new_v4();
+            let (flagged, noted, cut, concluded) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            let mut r = Reproducer::new(flagged);
+            r.refused = true;
+            store.put_reproducer(scan, r).unwrap();
+            let mut r = Reproducer::new(noted);
+            r.iterations = 3;
+            r.notes = format!("{}; {}", refusal(2), refusal(3));
+            store.put_reproducer(scan, r).unwrap();
+            let mut r = Reproducer::new(cut);
+            r.interrupted = true;
+            store.put_reproducer(scan, r).unwrap();
+            // Four attempts answered, the fifth refused: not reproduced.
+            let mut r = Reproducer::new(concluded);
+            r.iterations = 5;
+            r.notes = refusal(5);
+            store.put_reproducer(scan, r).unwrap();
+            for candidate in [flagged, noted, cut, concluded] {
+                let mut again = Reproducer::new(candidate);
+                again.notes = "made again".into();
+                store.replace_interrupted_reproducer(scan, again).unwrap();
+            }
+            let records = store.reproducers(scan).unwrap();
+            for candidate in [flagged, noted, cut] {
+                let mine: Vec<&Reproducer> = records.iter().filter(|r| r.candidate == candidate).collect();
+                assert!(mine.len() == 1 && mine[0].notes == "made again", "{mine:?}");
+            }
+            assert_eq!(records.iter().filter(|r| r.candidate == concluded).count(), 2, "a record that concluded stays");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

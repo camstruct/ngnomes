@@ -96,9 +96,14 @@ fn seed(root: &Path, store: &MemoryStore, scan: Uuid, cfg: &Config) -> (Uuid, Uu
 }
 
 fn ctx(root: &Path, store: Arc<MemoryStore>, llm: Arc<dyn LlmProvider>, config: Config, sandbox: Arc<ScriptedSandbox>) -> LayerContext {
+    ctx_in(Uuid::new_v4(), root, store, llm, config, sandbox)
+}
+
+/// A context for a given scan: a resume of it.
+fn ctx_in(scan: Uuid, root: &Path, store: Arc<MemoryStore>, llm: Arc<dyn LlmProvider>, config: Config, sandbox: Arc<ScriptedSandbox>) -> LayerContext {
     let provider = ScriptedProvider::new(sandbox);
     provider.with_image("ngnomes/pkt:abc");
-    LayerContext::new(Uuid::new_v4(), scope(root), Arc::new(config), store, llm, Arc::new(provider))
+    LayerContext::new(scan, scope(root), Arc::new(config), store, llm, Arc::new(provider))
 }
 
 const BUILD: &str = "cc $NGNOMES_CFLAGS -Iinclude -Isrc .ngnomes-repro/repro.c src/pkt.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
@@ -352,7 +357,88 @@ async fn a_safeguard_refusal_costs_one_iteration_not_the_cluster() {
     assert!(r.expected_matched, "{}", r.notes);
     assert_eq!(r.iterations, 2, "the refused iteration counts, the second reproduces");
     assert!(r.notes.contains("iteration 1 refused by the provider's safeguards"), "{}", r.notes);
+    assert!(!r.refused && !r.was_refused(), "a matched record is not refused");
     fs::remove_dir_all(&root).ok();
+}
+
+/// The provider's safeguards refusing every reproduction transcript, on
+/// either tier, as they do for some candidates.
+struct FlagAlways {
+    inner: Arc<RoutingMock>,
+}
+#[async_trait]
+impl LlmProvider for FlagAlways {
+    fn name(&self) -> &str {
+        "flag-always"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        if req.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS")) {
+            self.inner.requests.lock().unwrap().push(req);
+            return Err(ngnomes_core::error::Error::Provider("claude-code: giving up after 4 attempt(s): claude reported an error: API Error: Opus 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup)".into()));
+        }
+        self.inner.complete(req).await
+    }
+}
+
+/// Two refusals end a cluster with nothing concluded, and the record says
+/// so. A resumed scan keeps it, since without new access it would most
+/// likely be refused again; asked to (`retry_refused`), it makes the
+/// stored cluster again as it was, and the new record takes the refused
+/// one's place. A record written before the flag is known by its notes.
+#[tokio::test]
+async fn a_cluster_the_provider_refused_is_kept_as_refused_and_made_again_only_when_asked() {
+    for old_record in [false, true] {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let routing = RoutingMock::new();
+        let mut cfg = Config::default();
+        cfg.pipeline.max_parallel_agents = 1;
+        cfg.reproduction.max_iterations = 3;
+        let sb = scripted(ASAN);
+        let scan = Uuid::new_v4();
+        let refusing: Arc<dyn LlmProvider> = Arc::new(FlagAlways { inner: routing.clone() });
+        let c = ctx_in(scan, &root, store.clone(), refusing, cfg.clone(), sb.clone());
+        let (a, _b) = seed(&root, &store, scan, &cfg);
+
+        let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+        assert!(s.contains(&format!("reproduced 0 of 1 cluster(s), 1 refused by the provider's safeguards, nothing concluded (reproduction.retry_refused = true and --resume {scan} --only reproduction make them again)")), "{s}");
+        assert!(!s.contains("not reproduced"), "a refusal is no attempt that failed: {s}");
+        let r = store.reproducers(scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+        assert!(r.refused && r.was_refused() && !r.was_interrupted() && !r.reproduced(), "{}", r.notes);
+        assert_eq!(r.iterations, 2, "the second refusal ends the cluster");
+        assert!(r.notes.starts_with("iteration 1 refused by the provider's safeguards; iteration 2 refused by the provider's safeguards; nothing was concluded about the defect"), "{}", r.notes);
+        assert_eq!(routing.count("MINIMAL REPRODUCERS"), 2);
+        let clustered = routing.count("ROOT CAUSE");
+        if old_record {
+            // As the agent wrote it before the flag: the refusals alone.
+            let mut all = store.reproducers(scan).unwrap();
+            for r in &mut all {
+                r.refused = false;
+                r.notes = r.notes.split("; nothing was concluded").next().unwrap().to_string();
+            }
+            assert!(all[0].was_refused(), "{}", all[0].notes);
+            store.replace_reproducers(scan, all).unwrap();
+        }
+
+        // Resumed: the refused cluster stands.
+        let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+        assert!(s.starts_with("nothing to reproduce") && s.contains(&format!("; 1 cluster(s) the provider's safeguards refused earlier are kept (reproduction.retry_refused = true and --resume {scan} --only reproduction make them again)")), "{s}");
+        assert_eq!(routing.count("MINIMAL REPRODUCERS"), 2);
+
+        // Asked to, it makes the stored cluster again, with the access it now has.
+        cfg.reproduction.retry_refused = true;
+        let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+        assert!(s.contains("reproduced 1 of 1 cluster(s) (1 the provider's safeguards had refused were made again)") && !s.contains("refused earlier are kept"), "{s}");
+        assert_eq!(routing.count("ROOT CAUSE"), clustered, "the stored cluster is made again as it was, not clustered again");
+        assert_eq!(store.clusters(scan).unwrap().len(), 1);
+        let records: Vec<_> = store.reproducers(scan).unwrap().into_iter().filter(|r| r.candidate == a).collect();
+        assert_eq!(records.len(), 1, "the new record takes the refused one's place");
+        assert!(records[0].reproduced() && !records[0].was_refused() && records[0].cluster == Some(store.clusters(scan).unwrap()[0].id));
+        fs::remove_dir_all(&root).ok();
+    }
 }
 
 /// On resume, a stored cluster whose representative was tried stands for

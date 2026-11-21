@@ -1,7 +1,7 @@
 //! Report assembly by code: the advisory layout in Markdown, the scan
 //! index, and the per-report directory contents.
 
-use ngnomes_core::domain::{DisclosureReport, Patch, ReportClass, Reproducer, Trigger, VulnerabilityCandidate};
+use ngnomes_core::domain::{DisclosureReport, Patch, ReportClass, Reproducer, Trigger, Verdict, VulnerabilityCandidate};
 
 pub struct Facts<'a> {
     pub report: &'a DisclosureReport,
@@ -222,10 +222,21 @@ pub fn report_markdown(f: &Facts) -> String {
     s
 }
 
+/// A cluster whose reproduction the provider's safeguards refused, as the
+/// index lists it: its representative, how many others the cluster holds,
+/// and the last reproducer files, each by its name and where the store
+/// keeps it.
+pub struct Refused {
+    pub candidate: VulnerabilityCandidate,
+    pub others: usize,
+    pub files: Vec<(String, String)>,
+}
+
 /// `INDEX.md` for the scan: vulnerabilities, then bugs, then the
-/// confirmed candidates that were not reproduced, then what was set
-/// aside on purpose (documented behaviour, misuse of the interface).
-pub fn index_markdown(reports: &[(DisclosureReport, VulnerabilityCandidate)], unverified: &[VulnerabilityCandidate], documented: &[VulnerabilityCandidate], misuse: &[VulnerabilityCandidate], scan: &str) -> String {
+/// confirmed candidates that were not reproduced, then the clusters the
+/// provider's safeguards refused to reproduce, then what was set aside on
+/// purpose (documented behaviour, misuse of the interface).
+pub fn index_markdown(reports: &[(DisclosureReport, VulnerabilityCandidate)], unverified: &[VulnerabilityCandidate], documented: &[VulnerabilityCandidate], misuse: &[VulnerabilityCandidate], refused: &[Refused], scan: &str) -> String {
     let class_of = |r: &DisclosureReport, c: &VulnerabilityCandidate| r.class.unwrap_or_else(|| crate::severity::classify(c, None));
     let of = |class: ReportClass| {
         let mut v: Vec<&(DisclosureReport, VulnerabilityCandidate)> = reports.iter().filter(|(r, c)| class_of(r, c) == class).collect();
@@ -235,7 +246,11 @@ pub fn index_markdown(reports: &[(DisclosureReport, VulnerabilityCandidate)], un
     let (vulnerabilities, bugs) = (of(ReportClass::Vulnerability), of(ReportClass::Bug));
     let cell = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").replace('|', "/");
     let mut s = format!("# nGnomes findings — scan {scan}\n\n");
-    s.push_str(&format!("{} report(s): {} vulnerabilit{}, {} bug(s); {} confirmed candidate(s) not reproduced (unverified, listed below).\n\n", reports.len(), vulnerabilities.len(), if vulnerabilities.len() == 1 { "y" } else { "ies" }, bugs.len(), unverified.len()));
+    s.push_str(&format!("{} report(s): {} vulnerabilit{}, {} bug(s); {} confirmed candidate(s) not reproduced (unverified, listed below)", reports.len(), vulnerabilities.len(), if vulnerabilities.len() == 1 { "y" } else { "ies" }, bugs.len(), unverified.len()));
+    if !refused.is_empty() {
+        s.push_str(&format!("; {} cluster(s) whose reproduction the provider's safeguards refused, nothing concluded (listed below)", refused.len()));
+    }
+    s.push_str(".\n\n");
     let table = |s: &mut String, rows: &[&(DisclosureReport, VulnerabilityCandidate)]| {
         s.push_str("| Identifier | Severity | Evidence | Title | Location | Directory |\n|---|---|---|---|---|---|\n");
         for (r, _c) in rows {
@@ -256,6 +271,23 @@ pub fn index_markdown(reports: &[(DisclosureReport, VulnerabilityCandidate)], un
         s.push_str("| Priority | Family | Trigger | Title | Location | Verifier evidence |\n|---|---|---|---|---|---|\n");
         for c in unverified {
             s.push_str(&format!("| {} | {} | {} | {} | `{}` `{}` | {} |\n", c.priority, c.family.as_str(), c.decided_by().as_str(), c.title.replace('|', "/"), c.primary_location.file.display(), c.function_name, c.verification.as_ref().map(|v| v.evidence.first().cloned().unwrap_or_default()).unwrap_or_default().replace('|', "/").chars().take(120).collect::<String>()));
+        }
+        s.push('\n');
+    }
+    if !refused.is_empty() {
+        s.push_str("## Refused by the provider (nothing concluded)\n\n");
+        s.push_str("The provider's safeguards refused the reproduction of each of these clusters, and the refusals ended it: the candidate is neither reproduced nor shown not to reproduce. Set `reproduction.retry_refused = true` and resume the scan with `--only reproduction` to make them again once the model will take them; each new record takes the refused one's place. The files are where the store keeps them, relative to the data directory.\n\n");
+        s.push_str("| Verdict | Title | Location | Candidates | Last reproducer files |\n|---|---|---|---|---|\n");
+        for r in refused {
+            let c = &r.candidate;
+            let verdict = match c.verdict() {
+                Some(Verdict::Confirmed) => "confirmed",
+                Some(Verdict::Plausible) => "plausible",
+                Some(Verdict::Rejected) => "rejected",
+                None => "unverified",
+            };
+            let files = if r.files.is_empty() { "none written".to_string() } else { r.files.iter().map(|(name, path)| format!("`{}` `{}`", cell(name), cell(path))).collect::<Vec<_>>().join(", ") };
+            s.push_str(&format!("| {verdict} | {} | `{}` `{}` | {} | {files} |\n", cell(&c.title), c.primary_location.file.display(), c.function_name, r.others + 1));
         }
         s.push('\n');
     }
@@ -287,7 +319,7 @@ mod tests {
         use ngnomes_core::domain::*;
         let v = Verification { verdict: Some(Verdict::Confirmed), api_misuse_only: true, contract: vec![ContractQuote { file: "doc/reference.html".into(), quote: "Parent parsers\n   must outlive subparsers.".into() }], ..Default::default() };
         let c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "Child freed after its parent".into(), cwe: None, family: CweFamily::Temporal, severity: Severity::Low, primary_location: CodeLocation { file: "lib/p.c".into(), line_start: 1, line_end: 1 }, function: None, function_name: "parser_free".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(v), priority: 1, triage: None, trigger: Default::default(), created_at: 0 };
-        let index = super::index_markdown(&[], &[], std::slice::from_ref(&c), &[], "s");
+        let index = super::index_markdown(&[], &[], std::slice::from_ref(&c), &[], &[], "s");
         assert!(index.contains("## Documented behaviour (not reproduced, not reported)"), "{index}");
         assert!(index.contains("| Child freed after its parent | `lib/p.c` `parser_free` | `doc/reference.html`: \"Parent parsers must outlive subparsers.\" |"), "{index}");
         assert!(!index.contains("## Unverified candidates"), "{index}");
@@ -295,8 +327,27 @@ mod tests {
         let mut m = c.clone();
         m.verification.as_mut().unwrap().contract.clear();
         m.verification.as_mut().unwrap().reasoning = "only reachable when the\n caller frees the parent first".into();
-        let index = super::index_markdown(&[], &[], &[], &[m], "s");
+        let index = super::index_markdown(&[], &[], &[], &[m], &[], "s");
         assert!(index.contains("## Misuse of the interface (not reproduced, not reported)") && index.contains("| Child freed after its parent | `lib/p.c` `parser_free` | only reachable when the caller frees the parent first |"), "{index}");
+    }
+
+    /// A cluster whose reproduction the provider's safeguards refused is
+    /// listed apart, with how to make it again and where its last
+    /// reproducer files are: it is not a candidate that did not reproduce.
+    #[test]
+    fn the_index_lists_refused_clusters_apart_with_their_last_files() {
+        use ngnomes_core::domain::*;
+        let candidate = |title: &str, verdict: Verdict| VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: title.into(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: "lib/ev.c".into(), line_start: 1, line_end: 1 }, function: None, function_name: "wire_to_event".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(Verification { verdict: Some(verdict), ..Default::default() }), priority: 1, triage: None, trigger: Default::default(), created_at: 0 };
+        let rows = [
+            super::Refused { candidate: candidate("Wire count | trusted", Verdict::Confirmed), others: 1, files: vec![("repro.c".into(), "scans/s/artifacts/ab12".into()), ("run.sh".into(), "scans/s/artifacts/cd34".into())] },
+            super::Refused { candidate: candidate("Length read past the event", Verdict::Plausible), others: 0, files: vec![] },
+        ];
+        let index = super::index_markdown(&[], &[], &[], &[], &rows, "s");
+        assert!(index.contains("; 0 confirmed candidate(s) not reproduced (unverified, listed below); 2 cluster(s) whose reproduction the provider's safeguards refused, nothing concluded (listed below).\n"), "{index}");
+        assert!(index.contains("## Refused by the provider (nothing concluded)") && index.contains("Set `reproduction.retry_refused = true` and resume the scan with `--only reproduction`"), "{index}");
+        assert!(index.contains("| confirmed | Wire count / trusted | `lib/ev.c` `wire_to_event` | 2 | `repro.c` `scans/s/artifacts/ab12`, `run.sh` `scans/s/artifacts/cd34` |"), "{index}");
+        assert!(index.contains("| plausible | Length read past the event | `lib/ev.c` `wire_to_event` | 1 | none written |"), "{index}");
+        assert!(!super::index_markdown(&[], &[], &[], &[], &[], "s").contains("Refused by the provider"));
     }
 
     /// The first thing a maintainer decides is on the first line: a
@@ -334,7 +385,7 @@ mod tests {
         // The index keeps them apart, vulnerabilities first.
         report.identifier = "N-1".into();
         report2.identifier = "N-2".into();
-        let index = super::index_markdown(&[(report, c), (report2, plain)], &[], &[], &[], "s");
+        let index = super::index_markdown(&[(report, c), (report2, plain)], &[], &[], &[], &[], "s");
         let (v, b) = (index.find("## Vulnerabilities").unwrap(), index.find("## Bugs").unwrap());
         assert!(index.contains("2 report(s): 1 vulnerability, 1 bug(s)") && v < b && index[v..b].contains("| N-2 | HIGH |") && index[b..].contains("| N-1 | MEDIUM |"), "{index}");
     }
