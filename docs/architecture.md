@@ -880,7 +880,9 @@ flowchart TD
 7. **Retry.** A patch that is not accepted is tried again, up to
    `patch.max_iterations` times with a growing step cap. The next iteration is
    given the diff so far, the criteria that failed, that validation's report, the
-   previous agent's own account of where it stopped, and the judge's critique.
+   previous agent's own account of where it stopped (its last step asks for it:
+   the root cause as it now sees it, what the last check showed, what to change),
+   and the judge's critique.
    Edits the agent left unvalidated are validated once by code, and accepted if
    they pass the checks and the judge.
 

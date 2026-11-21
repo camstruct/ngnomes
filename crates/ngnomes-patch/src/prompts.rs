@@ -163,6 +163,10 @@ pub fn collision_context(prior_diff: &str, colliding: &[String]) -> String {
     )
 }
 
+/// What the last step of an iteration asks for: the next one is given
+/// the diff, the failures, the last validation report and these notes.
+pub const CLOSING: &str = "This is the last step of this iteration. Unless you submit now, reply in text with notes for the next iteration, which starts afresh with your diff, the failures, the last validation report and these notes: the root cause as you now see it, what the last build, run or validation showed, and what to change next.";
+
 pub fn prior_context(iteration: u32, diff: &str, failures: &[String], report: &str, handover: &str, critique: &str) -> String {
     let mut s = format!("\n=== Prior iterations ({iteration} so far) ===\nYour changes so far (unified diff):\n{}\n", if diff.is_empty() { "(none)".to_string() } else { ngnomes_agent::truncate(diff, 8000) });
     if !failures.is_empty() {

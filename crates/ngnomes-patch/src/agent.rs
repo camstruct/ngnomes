@@ -152,7 +152,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
             prompts::prior_context(i, &st.diff(), &failures, &st.validation_log, &handover, &critique)
         };
         let task = prompts::patch_task(&job.candidate, &rc, &semantics, summary, &function_source, &tests, &prior);
-        let agent = AgentLoop::new(Arc::clone(&llm_dyn), tools.clone(), AgentConfig { max_steps: steps, ..AgentConfig::default() }.nudged(2).labelled(format!("patch: {} (iteration {})", job.candidate.function_name, i + 1)).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
+        let agent = AgentLoop::new(Arc::clone(&llm_dyn), tools.clone(), AgentConfig { max_steps: steps, ..AgentConfig::default() }.nudged(2).labelled(format!("patch: {} (iteration {})", job.candidate.function_name, i + 1)).observed(ctx.agent_observer()).steered(ctx.agent_steering()).closing(prompts::CLOSING));
         iterations = i + 1;
         let run = match agent.run(prompts::PATCH_SYSTEM, &task).await {
             Ok(r) => r,
