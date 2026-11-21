@@ -16,7 +16,10 @@
 //!
 //! Appends are one line per record, so Layer 2's volume stays O(1) per
 //! insert. Reads parse the whole file. Writes are serialized by one mutex.
+//! A put of an artifact reads the scan's artifact index once and keeps
+//! what it holds.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -36,7 +39,18 @@ use crate::{sha256_hex, Store};
 
 pub struct FileStore {
     dir: PathBuf,
-    write_lock: Mutex<()>,
+    /// Serialises every write. It also holds what the store has read of
+    /// each scan's artifact index, so that a put does not parse the whole
+    /// index again.
+    write_lock: Mutex<HashMap<ScanId, ArtifactIndex>>,
+}
+
+/// What a store has read of one scan's `artifacts.jsonl`: the id and kind
+/// of each record, and how many bytes of the file they were read from.
+#[derive(Default)]
+struct ArtifactIndex {
+    recorded: HashSet<(String, String)>,
+    read: u64,
 }
 
 impl FileStore {
@@ -53,7 +67,7 @@ impl FileStore {
         if !gi.exists() {
             fs::write(&gi, "# nGnomes data directory: never commit.\n*\n")?;
         }
-        Ok(Self { dir: dir.to_path_buf(), write_lock: Mutex::new(()) })
+        Ok(Self { dir: dir.to_path_buf(), write_lock: Mutex::new(HashMap::new()) })
     }
 
     pub fn dir(&self) -> &Path {
@@ -95,18 +109,19 @@ impl FileStore {
 
     fn append_line<T: Serialize>(&self, scan: ScanId, file: &str, value: &T) -> Result<()> {
         let _g = self.write_lock.lock().unwrap();
-        self.append_locked(scan, file, value)
+        self.append_locked(scan, file, value).map(drop)
     }
 
-    /// `append_line` for a caller that holds the write lock.
-    fn append_locked<T: Serialize>(&self, scan: ScanId, file: &str, value: &T) -> Result<()> {
+    /// `append_line` for a caller that holds the write lock. Returns the
+    /// bytes it wrote.
+    fn append_locked<T: Serialize>(&self, scan: ScanId, file: &str, value: &T) -> Result<u64> {
         let dir = self.scan_dir(scan);
         fs::create_dir_all(&dir)?;
         let mut f = OpenOptions::new().create(true).append(true).open(dir.join(file))?;
         let mut line = serde_json::to_vec(value)?;
         line.push(b'\n');
         f.write_all(&line)?;
-        Ok(())
+        Ok(line.len() as u64)
     }
 
     /// A whole line file written again, for a caller that holds the write
@@ -324,7 +339,7 @@ impl Store for FileStore {
         let _g = self.write_lock.lock().unwrap();
         let all: Vec<Reproducer> = self.read_lines(scan, "reproducers.jsonl")?;
         if !all.iter().any(|r| crate::takes_the_place_of(&repro, r)) {
-            return self.append_locked(scan, "reproducers.jsonl", &repro);
+            return self.append_locked(scan, "reproducers.jsonl", &repro).map(drop);
         }
         let mut kept: Vec<Reproducer> = all.into_iter().filter(|r| !crate::takes_the_place_of(&repro, r)).collect();
         kept.push(repro);
@@ -343,7 +358,7 @@ impl Store for FileStore {
         let artifact = Artifact { id, kind: kind.into(), path: rel, created_by: created_by.into(), bytes: bytes.len() as u64, encoding: encoding.map(String::from), created_at: now() };
         // The bytes, the look for a record and the append are one step
         // under the lock: puts of the same evidence at once record it once.
-        let _g = self.write_lock.lock().unwrap();
+        let mut indexes = self.write_lock.lock().unwrap();
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -352,9 +367,28 @@ impl Store for FileStore {
             fs::write(&tmp, bytes)?;
             fs::rename(&tmp, &full)?;
         }
-        let existing: Vec<Artifact> = self.read_lines(scan, "artifacts.jsonl")?;
-        if !existing.iter().any(|a| a.id == artifact.id && a.kind == artifact.kind) {
-            self.append_locked(scan, "artifacts.jsonl", &artifact)?;
+        // The index is read whole the first time this store puts an
+        // artifact of the scan. After that only lines appended since are
+        // read, which are another store's on the same directory: this
+        // store's own are kept as it writes them.
+        let index = indexes.entry(scan).or_default();
+        let len = fs::metadata(self.scan_dir(scan).join("artifacts.jsonl")).map(|m| m.len()).unwrap_or(0);
+        if len != index.read {
+            if len < index.read {
+                // Replaced under the store: read from its start.
+                *index = ArtifactIndex::default();
+            }
+            let (more, read) = self.read_lines_after::<Artifact>(scan, "artifacts.jsonl", index.read)?;
+            index.recorded.extend(more.into_iter().map(|a| (a.id, a.kind)));
+            index.read = read;
+        }
+        let key = (artifact.id.clone(), artifact.kind.clone());
+        if !index.recorded.contains(&key) {
+            let wrote = self.append_locked(scan, "artifacts.jsonl", &artifact)?;
+            index.recorded.insert(key);
+            if index.read == len {
+                index.read += wrote;
+            }
         }
         Ok(artifact)
     }
@@ -409,7 +443,7 @@ impl Store for FileStore {
         let mut all: Vec<Patch> = self.read_lines(scan, "patches.jsonl")?;
         match all.iter_mut().find(|p| p.cluster == patch.cluster) {
             Some(p) => *p = patch,
-            None => return self.append_locked(scan, "patches.jsonl", &patch),
+            None => return self.append_locked(scan, "patches.jsonl", &patch).map(drop),
         }
         self.write_lines_locked(scan, "patches.jsonl", &all)
     }
@@ -610,6 +644,42 @@ mod tests {
             }
             assert_eq!(store.artifacts(scan).unwrap().len(), 1, "round {round}");
         }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A store reads a scan's artifact index once, and after that only
+    /// what was appended to it since: a put does not parse the whole index
+    /// again. A second store on the same directory sees what the first
+    /// recorded, each sees what the other adds, and nothing is recorded
+    /// twice.
+    #[test]
+    fn the_artifact_index_is_read_once_and_nothing_is_recorded_twice() {
+        let dir = tmp();
+        let scan = Uuid::new_v4();
+        let first = FileStore::open(&dir).unwrap();
+        first.put_artifact(scan, "run-log", "t", b"one").unwrap();
+        first.put_artifact(scan, "run-log", "t", b"two").unwrap();
+        // Opened on the same directory: it reads the index when it first needs it.
+        let second = FileStore::open(&dir).unwrap();
+        second.put_artifact(scan, "run-log", "t", b"one").unwrap();
+        second.put_artifact(scan, "diff", "t", b"one").unwrap();
+        first.put_artifact(scan, "diff", "t", b"one").unwrap();
+        first.put_artifact(scan, "run-log", "t", b"three").unwrap();
+        second.put_artifact(scan, "run-log", "t", b"three").unwrap();
+        let records: Vec<(String, String)> = first.artifacts(scan).unwrap().into_iter().map(|a| (a.kind, a.id)).collect();
+        assert_eq!(records.len(), 4, "{records:?}");
+        assert_eq!(records.iter().collect::<std::collections::BTreeSet<_>>().len(), 4, "no record twice: {records:?}");
+        // What a store read of the index it does not read again: with a
+        // line it read made unreadable, a put goes by what it recorded.
+        let path = dir.join("scans").join(scan.to_string()).join("artifacts.jsonl");
+        let text = fs::read_to_string(&path).unwrap();
+        let end = text.find('\n').unwrap();
+        fs::write(&path, format!("{}{}", "#".repeat(end), &text[end..])).unwrap();
+        first.put_artifact(scan, "run-log", "t", b"four").unwrap();
+        first.put_artifact(scan, "run-log", "t", b"one").unwrap();
+        let now = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("{}{}", &text[..end], &now[end..])).unwrap();
+        assert_eq!(first.artifacts(scan).unwrap().len(), 5);
         fs::remove_dir_all(&dir).ok();
     }
 

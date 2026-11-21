@@ -1114,7 +1114,10 @@ carries its own `.gitignore`:
 Records are appended one line at a time. A record that takes another's place (a
 retried reproduction, a patch made again) is written by reading the file,
 changing it and moving a new file over it, all under the store's one write lock:
-cluster tasks run in parallel, and what one writes in between is never lost.
+cluster tasks run in parallel, and what one writes in between is never lost. An
+artifact is recorded in `artifacts.jsonl` once per kind: the store reads a scan's
+index the first time it stores one of its artifacts and keeps what the index holds,
+reading afterwards only the lines appended since.
 
 ## Testing
 
