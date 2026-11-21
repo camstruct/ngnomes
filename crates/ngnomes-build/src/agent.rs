@@ -88,7 +88,7 @@ impl BuildAgent {
             Arc::new(Grep { root: root.to_path_buf(), inventory: inv.clone() }),
             Arc::new(Run { sandbox: self.sandbox.clone(), timeout_secs: self.cfg.step_timeout_secs }),
             Arc::new(ValidateBuild { sandbox: self.sandbox.clone(), cfg: self.cfg.clone(), state: state.clone(), inventory: inv }),
-            Arc::new(SubmitBuild { state: state.clone() }),
+            Arc::new(SubmitBuild { sandbox: self.sandbox.clone(), cfg: self.cfg.clone(), state: state.clone() }),
         ];
         let agent = AgentLoop::new(
             self.llm.clone(),
@@ -113,6 +113,12 @@ impl BuildAgent {
                 profile.evidence = state.lock().unwrap().evidence.clone();
                 profile.attempts = attempts;
                 profile.agent_steps = run.steps;
+                if state.lock().unwrap().rebuilt {
+                    profile.notes.push_str("\nthe build steps ran again before this profile was submitted: another proposal's steps had run in the build container after it validated");
+                    if profile.compile_commands.is_some() {
+                        profile.notes.push_str(". The compile database is the one validation read, written back after them");
+                    }
+                }
                 let tests = state.lock().unwrap().tests.clone();
                 Ok(BuildResult { profile, attempts, agent_steps: run.steps, tool_calls: run.tool_calls, transcript: run.transcript, tests })
             }
@@ -189,7 +195,7 @@ impl BuildAgent {
                 )));
             }
         }
-        let ev = evidence::collect(self.sandbox.as_ref(), inventory, proposal.compile_commands.as_deref()).await?;
+        let (ev, _) = evidence::collect(self.sandbox.as_ref(), inventory, proposal.compile_commands.as_deref()).await?;
         if ev.objects_built == 0 && ev.binaries.is_empty() && self.sandbox.fresh() {
             return Err(Error::Other(format!(
                 "{label} build exited 0 but produced no object files or executables in a fresh environment, and no model is available to revise it ({provider_msg})"
@@ -392,6 +398,45 @@ mod tests {
         assert!(task.contains("foo is optional"));
         assert!(task.contains(".github/workflows/ci.yml"));
         assert!(task.contains("Heuristic detection (a hint, not verified): cmake"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// With a real shell: one turn validates P1 and then P2, which
+    /// configures the tree with an option (another setting, a compile
+    /// database that lists another file) and fails to build; the next turn
+    /// submits P1. The layer reads the compile database out of this tree and
+    /// snapshots it, so the tree must be P1's again, not what P2 left.
+    #[tokio::test]
+    async fn the_tree_left_after_submission_is_the_submitted_proposals() {
+        const CONFIGURE: &str = r#"EXTRA=0
+for a in "$@"; do [ "$a" = --enable-extra ] && EXTRA=1; done
+echo "EXTRA=$EXTRA" > config.sh
+if [ "$EXTRA" = 1 ]; then
+  printf '[{"directory":"%s","command":"cc -DWITH_EXTRA -c foo.c","file":"foo.c"},{"directory":"%s","command":"cc -DWITH_EXTRA -c extra.c","file":"extra.c"}]\n' "$PWD" "$PWD" > compile_commands.json
+else
+  printf '[{"directory":"%s","command":"cc -c foo.c","file":"foo.c"}]\n' "$PWD" > compile_commands.json
+fi
+"#;
+        const BUILD: &str = ". ./config.sh\ncp foo.c foo.o\nif [ \"$EXTRA\" = 1 ]; then echo 'extra.c: needs a library this tree lacks' >&2; exit 2; fi\n";
+        let (root, inv) = fixture(&[("configure", CONFIGURE), ("build.sh", BUILD), ("foo.c", "int foo(int x) { return x + 1; }\n"), ("extra.c", "int extra(void) { return 1; }\n")]);
+        let p1 = json!({"build_system":"autotools","configure":["sh configure"],"build":["sh build.sh"],"compile_commands":"compile_commands.json","notes":"P1"});
+        let p2 = json!({"build_system":"autotools","configure":["sh configure --enable-extra"],"build":["sh build.sh"],"compile_commands":"compile_commands.json","notes":"P2"});
+        let call = |id: &str, name: &str, args: &serde_json::Value| ngnomes_llm::ToolCall { id: id.into(), name: name.into(), arguments: args.clone() };
+        let llm = Arc::new(MockProvider::new());
+        llm.push_response(ngnomes_llm::ChatResponse::calls(vec![call("c1", "validate_build", &p1), call("c1-1", "validate_build", &p2)]));
+        llm.push_response(ngnomes_llm::ChatResponse::calls(vec![call("c2", "submit_build", &p1)]));
+        let sandbox = Arc::new(ngnomes_sandbox::HostSandbox::new(&root));
+        let res = BuildAgent::new(llm.clone(), sandbox, cfg()).synthesize(&root, &inv, key(), &ScanKind::Full, None, None, None).await.unwrap();
+
+        let results: Vec<String> = llm.requests()[1].messages.iter().filter(|m| m.role == ngnomes_llm::Role::Tool).map(|m| m.content.lines().nth(1).unwrap_or("").to_string()).collect();
+        assert!(results[0].starts_with("VALIDATED") && results[1].starts_with("FAILED"), "{results:?}");
+        assert_eq!(fs::read_to_string(root.join("config.sh")).unwrap(), "EXTRA=0\n", "the configuration is P1's");
+        let db = fs::read_to_string(root.join("compile_commands.json")).unwrap();
+        assert!(!db.contains("extra.c") && !db.contains("WITH_EXTRA"), "the compile database is P1's: {db}");
+        assert_eq!(res.profile.plain.configure, vec!["sh configure".to_string()]);
+        assert_eq!(res.profile.evidence.compile_commands_entries, Some(1));
+        assert_eq!(res.attempts, 2);
+        assert!(res.profile.notes.contains("the build steps ran again before this profile was submitted"), "{}", res.profile.notes);
         fs::remove_dir_all(&root).ok();
     }
 

@@ -4,7 +4,10 @@
 //! against the operator's checkout, confined to the project root and with
 //! secret-looking files denied. Execution (`run`, `validate_build`) goes
 //! through the sandbox. `submit_build` finishes the run and is only accepted
-//! after the identical proposal has been validated.
+//! after the identical proposal has been validated. The layer snapshots the
+//! container the agent leaves, so when another proposal's steps ran there
+//! after that validation, `submit_build` runs the proposal's steps again
+//! first and writes back the compile database validation read.
 
 use std::sync::{Arc, Mutex};
 
@@ -63,6 +66,9 @@ pub struct ValidationState {
     pub validated: Option<Proposal>,
     /// Evidence collected for `validated`.
     pub evidence: BuildEvidence,
+    /// The compile database `validated` declares, as its build left it:
+    /// the bytes `evidence` counted.
+    pub compile_db: Option<Vec<u8>>,
     /// Output of the last validation run, for the layer's error report.
     pub last_outputs: Vec<CommandOutput>,
     pub last_error: Option<String>,
@@ -72,6 +78,14 @@ pub struct ValidationState {
     /// An earlier attempt of this run compiled the tree: a later attempt that
     /// finds everything up to date is not a no-op build.
     pub compiled: bool,
+    /// Another proposal's steps ran in the container after `validated`
+    /// succeeded. The layer exports the compile database from this
+    /// container and snapshots it, so submitting `validated` runs its steps
+    /// again first. A `run` is the agent's own command and does not count:
+    /// most only look, and the agent's commands were always trusted.
+    pub stale: bool,
+    /// The submitted proposal's steps were run again before it was accepted.
+    pub rebuilt: bool,
 }
 
 /// One run of a profile's test command on the unpatched tree.
@@ -137,6 +151,38 @@ fn parse_proposal(args: &Value) -> std::result::Result<Proposal, String> {
     serde_json::from_value(args.clone()).map_err(|e| format!("proposal does not match the schema: {e}"))
 }
 
+/// Mark the tree for the evidence, then run `steps` in order up to the
+/// first that fails. Whether every step succeeded, and their outputs.
+async fn run_steps(sandbox: &dyn Sandbox, steps: &[String], env: &BTreeMap<String, String>, timeout_secs: u64) -> Result<(bool, Vec<CommandOutput>)> {
+    let opts = ExecOptions::timeout(timeout_secs).with_env(env.clone());
+    evidence::mark(sandbox).await?;
+    let mut outputs = Vec::new();
+    for step in steps {
+        let out = sandbox.exec(step, &opts).await?;
+        let ok = out.success();
+        outputs.push(out);
+        if !ok {
+            return Ok((false, outputs));
+        }
+    }
+    Ok((true, outputs))
+}
+
+/// What is wrong with the compile database a proposal declares, as the
+/// build left it.
+fn compile_db_problem(declared: Option<&str>, ev: &BuildEvidence) -> Option<String> {
+    let cc = declared?;
+    match ev.compile_commands_entries {
+        None => Some(format!("compile_commands `{cc}` was declared but does not exist after the build")),
+        Some(0) => Some(format!("compile_commands `{cc}` exists but has no entries")),
+        Some(_) => None,
+    }
+}
+
+fn outputs_report(outputs: &[CommandOutput]) -> String {
+    outputs.iter().map(|o| o.describe()).collect::<Vec<_>>().join("\n")
+}
+
 pub struct ValidateBuild {
     pub sandbox: Arc<dyn Sandbox>,
     pub cfg: BuildConfig,
@@ -177,21 +223,15 @@ impl Tool for ValidateBuild {
                 )));
             }
             st.attempts += 1;
-        }
-
-        let opts = ExecOptions::timeout(self.cfg.step_timeout_secs).with_env(proposal.env.clone());
-        evidence::mark(self.sandbox.as_ref()).await?;
-        let mut outputs = Vec::new();
-        let mut ok = true;
-        for step in &steps {
-            let out = self.sandbox.exec(step, &opts).await?;
-            ok = out.success();
-            outputs.push(out);
-            if !ok {
-                break;
+            // Another proposal's steps change what the validated one built:
+            // until this attempt validates, the container no longer holds it.
+            if st.validated.as_ref().is_some_and(|v| *v != proposal) {
+                st.stale = true;
             }
         }
-        let mut report = outputs.iter().map(|o| o.describe()).collect::<Vec<_>>().join("\n");
+
+        let (ok, outputs) = run_steps(self.sandbox.as_ref(), &steps, &proposal.env, self.cfg.step_timeout_secs).await?;
+        let mut report = outputs_report(&outputs);
         let (attempts, max) = (self.state.lock().unwrap().attempts, self.cfg.max_attempts);
 
         if !ok {
@@ -204,15 +244,8 @@ impl Tool for ValidateBuild {
         }
 
         // Steps exited 0: now check the build actually produced something.
-        let ev = evidence::collect(self.sandbox.as_ref(), &self.inventory, proposal.compile_commands.as_deref()).await?;
-        let mut problems = Vec::new();
-        if let Some(cc) = &proposal.compile_commands {
-            if ev.compile_commands_entries.is_none() {
-                problems.push(format!("compile_commands `{cc}` was declared but does not exist after the build"));
-            } else if ev.compile_commands_entries == Some(0) {
-                problems.push(format!("compile_commands `{cc}` exists but has no entries"));
-            }
-        }
+        let (ev, db) = evidence::collect(self.sandbox.as_ref(), &self.inventory, proposal.compile_commands.as_deref()).await?;
+        let mut problems: Vec<String> = compile_db_problem(proposal.compile_commands.as_deref(), &ev).into_iter().collect();
         let nothing_built = ev.objects_built == 0 && ev.binaries.is_empty();
         let fresh = self.sandbox.fresh() && !self.state.lock().unwrap().compiled;
         if !nothing_built {
@@ -261,8 +294,10 @@ impl Tool for ValidateBuild {
         if problems.is_empty() {
             st.validated = Some(proposal);
             st.evidence = ev;
+            st.compile_db = db;
             st.tests = tests;
             st.last_error = None;
+            st.stale = false;
             Ok(ToolResult::text(format!(
                 "VALIDATED ({attempts} of {max} attempts used). All {} step(s) succeeded and the build produced artifacts. You may now call submit_build with exactly this proposal.\n\n{report}",
                 steps.len()
@@ -278,7 +313,54 @@ impl Tool for ValidateBuild {
 }
 
 pub struct SubmitBuild {
+    pub sandbox: Arc<dyn Sandbox>,
+    pub cfg: BuildConfig,
     pub state: SharedState,
+}
+
+impl SubmitBuild {
+    /// Run the validated proposal's steps again, so the container holds
+    /// what they build rather than what another proposal's steps left. Not
+    /// an attempt: the proposal has validated. The evidence stays as
+    /// validation collected it, and so does the compile database, which is
+    /// written back: a build that records it while it runs (`bear --
+    /// make`) lists only what it compiles again. `None` when they built
+    /// it, what failed otherwise.
+    async fn rebuild(&self, proposal: &Proposal) -> Result<Option<String>> {
+        let steps = match proposal.validation_steps() {
+            Ok(s) => s,
+            Err(e) => return Ok(Some(e)),
+        };
+        let (ok, outputs) = run_steps(self.sandbox.as_ref(), &steps, &proposal.env, self.cfg.step_timeout_secs).await?;
+        let problem = if ok {
+            self.restore_compile_db(proposal).await?
+        } else {
+            let failed = outputs.last().map(|o| o.command.as_str()).unwrap_or_default();
+            Some(format!("`{failed}` failed:\n{}", outputs_report(&outputs)))
+        };
+        let mut st = self.state.lock().unwrap();
+        st.last_outputs = outputs;
+        st.last_error = problem.as_ref().map(|p| format!("the submitted proposal's steps, run again before submitting: {p}"));
+        if problem.is_none() {
+            st.stale = false;
+            st.rebuilt = true;
+        }
+        Ok(problem)
+    }
+
+    /// Write the compile database validation read back where the proposal
+    /// declares it. `None` when it declares none or it was written.
+    async fn restore_compile_db(&self, proposal: &Proposal) -> Result<Option<String>> {
+        let db = self.state.lock().unwrap().compile_db.clone();
+        let (Some(path), Some(bytes)) = (proposal.compile_commands.as_deref(), db) else { return Ok(None) };
+        let out = evidence::restore(self.sandbox.as_ref(), path, &bytes).await?;
+        if out.success() {
+            return Ok(None);
+        }
+        // The command holds the whole database: what it said is enough.
+        let status = if out.refused { "refused".to_string() } else { out.exit_code.map(|c| format!("exit code {c}")).unwrap_or_else(|| "no exit code".into()) };
+        Ok(Some(format!("the compile database it validated with could not be written back to `{path}` ({status}): {}", out.stderr.trim())))
+    }
 }
 
 #[async_trait]
@@ -286,7 +368,7 @@ impl Tool for SubmitBuild {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "submit_build".into(),
-            description: "Finish with the validated build proposal. Must be identical to a proposal that validate_build reported as VALIDATED.".into(),
+            description: "Finish with the validated build proposal. Must be identical to a proposal that validate_build reported as VALIDATED. If validate_build ran another proposal's steps in the build container after this one validated, its steps run again first, counting no attempt, and it is accepted only if they succeed.".into(),
             parameters: proposal_schema(),
         }
     }
@@ -295,23 +377,276 @@ impl Tool for SubmitBuild {
             Ok(p) => p,
             Err(e) => return Ok(ToolResult::error(e)),
         };
-        let st = self.state.lock().unwrap();
-        match &st.validated {
-            Some(v) if *v == proposal => Ok(ToolResult::finish("submitted", serde_json::to_value(&proposal)?)),
-            Some(_) => Ok(ToolResult::error(
-                "submitted proposal differs from the last VALIDATED one; validate this exact proposal first or submit the validated one",
-            )),
-            None => Ok(ToolResult::error("nothing has been validated yet; call validate_build first")),
+        let stale = {
+            let st = self.state.lock().unwrap();
+            match &st.validated {
+                Some(v) if *v == proposal => st.stale,
+                Some(_) => {
+                    return Ok(ToolResult::error(
+                        "submitted proposal differs from the last VALIDATED one; validate this exact proposal first or submit the validated one",
+                    ))
+                }
+                None => return Ok(ToolResult::error("nothing has been validated yet; call validate_build first")),
+            }
+        };
+        if stale {
+            if let Some(why) = self.rebuild(&proposal).await? {
+                return Ok(ToolResult::error(format!(
+                    "another proposal's steps ran in the build container after this one validated, so this one's steps ran again before submitting, and {why}\n\
+                     Fix what failed and submit again: the steps run again, counting no attempt."
+                )));
+            }
+            return Ok(ToolResult::finish("submitted (its steps ran again first: another proposal's steps had run in the container after it validated)", serde_json::to_value(&proposal)?));
         }
+        Ok(ToolResult::finish("submitted", serde_json::to_value(&proposal)?))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ngnomes_sandbox::ScriptedSandbox;
+    use ngnomes_agent::{AgentConfig, AgentLoop, AgentOutcome};
+    use ngnomes_llm::{ChatResponse, MockProvider, ToolCall};
+    use ngnomes_sandbox::{ScriptedSandbox, EVIDENCE_PREFIX};
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+
+    /// validate_build, submit_build and run over one container and one state.
+    fn tools(sb: &Arc<ScriptedSandbox>, cfg: BuildConfig, state: &SharedState) -> (ValidateBuild, SubmitBuild, Run) {
+        let sandbox: Arc<dyn Sandbox> = sb.clone();
+        (
+            ValidateBuild { sandbox: sandbox.clone(), cfg: cfg.clone(), state: state.clone(), inventory: Arc::default() },
+            SubmitBuild { sandbox: sandbox.clone(), cfg: cfg.clone(), state: state.clone() },
+            Run { sandbox, timeout_secs: cfg.step_timeout_secs },
+        )
+    }
+
+    /// One turn validates two proposals and the second fails, after
+    /// configuring the same build directory with another option; the next
+    /// turn submits the first. The layer exports the compile database from
+    /// this container and snapshots it, so the submission runs the first
+    /// proposal's steps again, counting no attempt, and the container's
+    /// last commands are the ones the profile records.
+    #[tokio::test]
+    async fn a_proposal_submitted_after_another_ran_is_built_again_first() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on("cmake --build b2 --target all", 2, "error: SOME_OPTION breaks the build");
+        let state: SharedState = Arc::default();
+        let (validate, submit, run) = tools(&sb, BuildConfig::default(), &state);
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(validate), Arc::new(submit), Arc::new(run)];
+        let p1 = json!({"build_system":"cmake","configure":["cmake -S . -B b2"],"build":["make -C b2"],"notes":"P1"});
+        let p2 = json!({"build_system":"cmake","configure":["cmake -S . -B b2 -DSOME_OPTION=ON"],"build":["cmake --build b2 --target all"],"notes":"P2"});
+        let call = |id: &str, name: &str, args: &Value| ToolCall { id: id.into(), name: name.into(), arguments: args.clone() };
+        let llm = Arc::new(MockProvider::new());
+        llm.push_response(ChatResponse::calls(vec![call("c1", "validate_build", &p1), call("c1-1", "validate_build", &p2)]));
+        llm.push_response(ChatResponse::calls(vec![call("c2", "submit_build", &p1)]));
+        let run = AgentLoop::new(llm, tools, AgentConfig { max_steps: 6, ..AgentConfig::default() }.nudged(2)).run("sys", "task").await.unwrap();
+        assert!(matches!(&run.outcome, AgentOutcome::Finished(v) if v["notes"] == "P1"), "{:?}", run.outcome);
+        assert_eq!(
+            sb.build_commands(),
+            vec!["cmake -S . -B b2", "make -C b2", "cmake -S . -B b2 -DSOME_OPTION=ON", "cmake --build b2 --target all", "cmake -S . -B b2", "make -C b2"],
+            "P1's steps run again after P2's"
+        );
+        let st = state.lock().unwrap();
+        assert_eq!(st.attempts, 2, "running validated steps again is no attempt");
+        assert!(st.rebuilt && !st.stale);
+    }
+
+    /// `run` is the agent's own command, before the validation or after
+    /// it, and so are the validated proposal's own steps when it is
+    /// validated again, even if they fail that time: none of them makes
+    /// the submission build anything again. Only another proposal's steps
+    /// do.
+    #[tokio::test]
+    async fn the_agents_own_commands_build_nothing_again() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on_sequence("apt-get update", vec![(0, ""), (100, "Temporary failure resolving 'archive.ubuntu.com'")]);
+        sb.on("make broken", 2, "no rule");
+        let state: SharedState = Arc::default();
+        let (validate, submit, run) = tools(&sb, BuildConfig::default(), &state);
+        let p = json!({"build_system":"make","setup":["apt-get update"],"configure":[],"build":["make all"]});
+        run.call(json!({"command": "cc --version"})).await.unwrap();
+        assert!(validate.call(p.clone()).await.unwrap().content.starts_with("VALIDATED"));
+        run.call(json!({"command": "ls build"})).await.unwrap();
+        assert!(validate.call(p.clone()).await.unwrap().content.starts_with("FAILED"));
+        let fin = submit.call(p.clone()).await.unwrap();
+        assert_eq!(fin.content, "submitted");
+        assert_eq!(sb.build_commands(), vec!["cc --version", "apt-get update", "make all", "ls build", "apt-get update"]);
+        assert!(!state.lock().unwrap().rebuilt);
+
+        // Another proposal's steps do, even when they failed.
+        let bad = json!({"build_system":"make","configure":[],"build":["make broken"]});
+        assert!(validate.call(bad).await.unwrap().content.starts_with("FAILED"));
+        assert!(state.lock().unwrap().stale);
+        assert!(submit.call(p).await.unwrap().content.contains("ran again first"));
+        assert_eq!(sb.build_commands()[5..], ["make broken", "apt-get update", "make all"]);
+    }
+
+    /// The database a rebuild writes back is the one the last successful
+    /// validation read, and none is written for a proposal that declares
+    /// none.
+    #[tokio::test]
+    async fn a_rebuild_writes_back_the_database_of_the_submitted_proposal_only() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on("make broken", 2, "no rule");
+        sb.with_file("b/compile_commands.json", br#"[{"directory":"/work","file":"a.c"}]"#.to_vec());
+        let state: SharedState = Arc::default();
+        let (validate, submit, _) = tools(&sb, BuildConfig::default(), &state);
+        let with_db = json!({"build_system":"make","configure":[],"build":["make all"],"compile_commands":"b/compile_commands.json"});
+        let without = json!({"build_system":"make","configure":[],"build":["make other"]});
+        let bad = json!({"build_system":"make","configure":[],"build":["make broken"]});
+        let writes = || sb.commands().into_iter().filter(|c| c.contains("> 'b/compile_commands.json'")).collect::<Vec<_>>();
+        assert!(validate.call(with_db.clone()).await.unwrap().content.starts_with("VALIDATED"));
+        assert!(validate.call(bad.clone()).await.unwrap().content.starts_with("FAILED"));
+        assert!(submit.call(with_db).await.unwrap().finish.is_some());
+        let written = writes();
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert!(written[0].starts_with(EVIDENCE_PREFIX) && written[0].contains(&evidence::write_command("b/compile_commands.json", br#"[{"directory":"/work","file":"a.c"}]"#)), "{}", written[0]);
+        assert!(validate.call(without.clone()).await.unwrap().content.starts_with("VALIDATED"));
+        assert!(state.lock().unwrap().compile_db.is_none(), "the database of the proposal that validated last");
+        assert!(validate.call(bad).await.unwrap().content.starts_with("FAILED"));
+        assert!(submit.call(without).await.unwrap().finish.is_some());
+        assert_eq!(writes().len(), 1, "no database written back for a proposal that declares none");
+    }
+
+    /// Steps run again over what a failed attempt left may fail where they
+    /// passed before (a build directory cached with the other options).
+    /// The submission is refused with the step that failed and what it
+    /// said, not a guess at the cause; clearing the directory and
+    /// submitting again runs them again, counting no attempt.
+    #[tokio::test]
+    async fn a_rebuild_that_fails_is_refused_until_the_tree_is_cleared() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on_sequence("cmake -S . -B b", vec![(0, ""), (1, "CMake Error: SOME_OPTION=ON in the cache needs libfoo")]);
+        sb.on("--target extra", 2, "no rule to make target extra");
+        let state: SharedState = Arc::default();
+        let (validate, submit, run) = tools(&sb, BuildConfig::default(), &state);
+        let p1 = json!({"build_system":"cmake","configure":["cmake -S . -B b"],"build":["cmake --build b"]});
+        let p2 = json!({"build_system":"cmake","configure":["cmake -DSOME_OPTION=ON -S . -B b"],"build":["cmake --build b --target extra"]});
+        assert!(validate.call(p1.clone()).await.unwrap().content.starts_with("VALIDATED"));
+        assert!(validate.call(p2).await.unwrap().content.starts_with("FAILED"));
+        let refused = submit.call(p1.clone()).await.unwrap();
+        assert!(refused.finish.is_none(), "{}", refused.content);
+        assert!(refused.content.contains("`cmake -S . -B b` failed") && refused.content.contains("libfoo") && refused.content.contains("submit again"), "{}", refused.content);
+        assert!(!refused.content.contains("earlier attempt"), "what failed is named, not what may have caused it: {}", refused.content);
+        assert!(state.lock().unwrap().last_error.as_deref().unwrap_or("").contains("libfoo"), "the layer's report names it if the agent gives up");
+        run.call(json!({"command": "rm -rf b"})).await.unwrap();
+        let fin = submit.call(p1).await.unwrap();
+        assert!(fin.finish.is_some(), "{}", fin.content);
+        assert_eq!(state.lock().unwrap().attempts, 2);
+    }
+
+    /// A proposal that validated stays submittable once the attempts are
+    /// spent, though a later attempt changed the container: the steps run
+    /// again instead of the validation being cleared, which at the budget
+    /// would leave nothing to submit.
+    #[tokio::test]
+    async fn at_the_attempt_budget_the_validated_proposal_is_still_submitted() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on("make p0", 2, "no rule p0").on("make p2", 2, "p2 breaks");
+        let state: SharedState = Arc::default();
+        let cfg = BuildConfig::default();
+        assert_eq!(cfg.max_attempts, 4);
+        let (validate, submit, _) = tools(&sb, cfg, &state);
+        let prop = |build: &str| json!({"build_system":"make","configure":[],"build":[build]});
+        for (build, outcome) in [("make p0", "FAILED (1"), ("make p0b", "FAILED (2"), ("make p1", "VALIDATED (3"), ("make p2", "FAILED (4")] {
+            let r = validate.call(prop(build)).await.unwrap();
+            assert!(r.content.starts_with(outcome), "{build}: {}", r.content);
+        }
+        assert!(validate.call(prop("make p3")).await.unwrap().content.contains("budget exhausted"));
+        let fin = submit.call(prop("make p1")).await.unwrap();
+        assert!(fin.finish.is_some(), "{}", fin.content);
+        assert_eq!(sb.build_commands().last().map(String::as_str), Some("make p1"));
+    }
+
+    /// A two-source tree whose build records its compile database while it
+    /// runs, as `bear -- make` and `intercept-build make` do: it compiles
+    /// what is out of date and lists only the compilations it saw. What it
+    /// compiled is logged, one source per line.
+    fn intercepting_tree() -> (PathBuf, Arc<SourceInventory>) {
+        const BUILD: &str = r#"entries=
+for s in a.c b.c; do
+  o="${s%.c}.o"
+  if [ ! -e "$o" ] || [ "$s" -nt "$o" ]; then
+    cp "$s" "$o"
+    echo "$s" >> compiled.log
+    entries="$entries${entries:+,}{\"directory\":\"$PWD\",\"command\":\"cc -c $s\",\"file\":\"$s\"}"
+  fi
+done
+printf '[%s]\n' "$entries" > compile_commands.json
+"#;
+        let root = std::env::temp_dir().join(format!("ngnomes-tools-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("build.sh"), BUILD).unwrap();
+        fs::write(root.join("a.c"), "int a(void) { return 1; }\n").unwrap();
+        fs::write(root.join("b.c"), "int b(void) { return 2; }\n").unwrap();
+        let inv = SourceInventory { sources: vec![PathBuf::from("a.c"), PathBuf::from("b.c")], build_files: vec![PathBuf::from("build.sh")], ..Default::default() };
+        (root, Arc::new(inv))
+    }
+
+    /// validate_build, submit_build and run over a real shell in `root`.
+    fn host_tools(root: &Path, inventory: &Arc<SourceInventory>, state: &SharedState) -> (ValidateBuild, SubmitBuild, Run) {
+        let sandbox: Arc<dyn Sandbox> = Arc::new(ngnomes_sandbox::HostSandbox::new(root));
+        let cfg = BuildConfig::default();
+        (
+            ValidateBuild { sandbox: sandbox.clone(), cfg: cfg.clone(), state: state.clone(), inventory: inventory.clone() },
+            SubmitBuild { sandbox: sandbox.clone(), cfg: cfg.clone(), state: state.clone() },
+            Run { sandbox, timeout_secs: cfg.step_timeout_secs },
+        )
+    }
+
+    fn intercepted_proposal() -> Value {
+        json!({"build_system":"make","configure":[],"build":["sh build.sh"],"compile_commands":"compile_commands.json"})
+    }
+
+    /// Run again over an up-to-date tree, a build that records its compile
+    /// database as it runs writes an empty one. A look after the
+    /// validation is the agent's own command and builds nothing again: the
+    /// submission is accepted with the database validation counted.
+    #[tokio::test]
+    async fn a_look_after_the_validation_leaves_an_intercepted_database_alone() {
+        let (root, inv) = intercepting_tree();
+        let state: SharedState = Arc::default();
+        let (validate, submit, run) = host_tools(&root, &inv, &state);
+        let v = validate.call(intercepted_proposal()).await.unwrap();
+        assert!(v.content.starts_with("VALIDATED") && v.content.contains("2 entries, covers 100%"), "{}", v.content);
+        let validated = fs::read(root.join("compile_commands.json")).unwrap();
+        assert!(run.call(json!({"command": "ls"})).await.unwrap().content.contains("compile_commands.json"));
+        let fin = submit.call(intercepted_proposal()).await.unwrap();
+        assert!(fin.finish.is_some(), "{}", fin.content);
+        assert_eq!(fs::read_to_string(root.join("compiled.log")).unwrap(), "a.c\nb.c\n", "nothing was built again");
+        assert_eq!(fs::read(root.join("compile_commands.json")).unwrap(), validated);
+        let st = state.lock().unwrap();
+        assert!(!st.rebuilt);
+        assert_eq!(st.evidence.compile_commands_entries, Some(2));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// Another proposal touched one source and failed. The submitted
+    /// proposal's steps run again and compile that source alone, so the
+    /// database they write lists it alone; the one validation counted is
+    /// written back, and that is the one the layer exports.
+    #[tokio::test]
+    async fn a_rebuild_puts_back_the_compile_database_validation_counted() {
+        let (root, inv) = intercepting_tree();
+        let state: SharedState = Arc::default();
+        let (validate, submit, _) = host_tools(&root, &inv, &state);
+        assert!(validate.call(intercepted_proposal()).await.unwrap().content.starts_with("VALIDATED"));
+        let validated = fs::read(root.join("compile_commands.json")).unwrap();
+        // A time past any build, so the source is out of date whatever the
+        // file system's timestamp resolution.
+        let p2 = json!({"build_system":"make","configure":["touch -t 203001010000 a.c"],"build":["false"]});
+        assert!(validate.call(p2).await.unwrap().content.starts_with("FAILED"));
+        let fin = submit.call(intercepted_proposal()).await.unwrap();
+        assert!(fin.finish.is_some(), "{}", fin.content);
+        assert_eq!(fs::read_to_string(root.join("compiled.log")).unwrap(), "a.c\nb.c\na.c\n", "the rerun compiled the touched source alone");
+        assert_eq!(String::from_utf8(fs::read(root.join("compile_commands.json")).unwrap()).unwrap(), String::from_utf8(validated).unwrap(), "the database validation counted, not the rerun's");
+        assert!(fin.content.contains("ran again"), "{}", fin.content);
+        let st = state.lock().unwrap();
+        assert!(st.rebuilt && !st.stale);
+        assert_eq!((st.evidence.compile_commands_entries, st.evidence.compile_commands_coverage), (Some(2), Some(1.0)));
+        fs::remove_dir_all(&root).ok();
+    }
 
     fn fixture() -> PathBuf {
         let root = std::env::temp_dir().join(format!("ngnomes-tools-{}", uuid::Uuid::new_v4()));
@@ -366,8 +701,7 @@ mod tests {
         sb.on("make broken", 2, "no rule");
         let state: SharedState = Arc::default();
         let cfg = BuildConfig { max_attempts: 2, ..BuildConfig::default() };
-        let validate = ValidateBuild { sandbox: sb.clone(), cfg, state: state.clone(), inventory: Arc::default() };
-        let submit = SubmitBuild { state: state.clone() };
+        let (validate, submit, _) = tools(&sb, cfg, &state);
 
         let good = json!({"build_system":"make","configure":[],"build":["make all"]});
         let bad = json!({"build_system":"make","configure":[],"build":["make broken"]});

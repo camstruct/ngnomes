@@ -464,7 +464,8 @@ ngnomes . --provider claude-code --model opus
 - Claude Code's own tools are switched off. It cannot run commands or
   edit files on your machine; only nGnomes' tools run, in the sandbox.
 - Every turn is a validated structured object, not parsed prose. A turn
-  may call up to eight tools, run in order, as an API turn can.
+  may call up to eight tools, run in order, as an API turn can. Calls
+  past the eighth do not run, and the next turn tells the model which.
 - Conversations resume by session, so each turn sends only the new tool
   results and the rest comes from the prompt cache.
 - `NGNOMES_CLAUDE_BIN` (or `llm.base_url`) points at a specific `claude`
