@@ -145,6 +145,9 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
     }
     // The model stopped answering, or a token budget stopped the agent.
     let mut stopped = false;
+    // A stop that binds the judge too: the model is down, or the scan's
+    // budget is spent. The cluster's own cap binds only this agent.
+    let mut judge_bound = false;
     for i in 0..max_iterations {
         if ctx.skip_requested() {
             note.push_str("skipped by the operator; ");
@@ -175,11 +178,13 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
             Err(e) if is_budget(&e) => {
                 note.push_str(&format!("stopped: {e}; "));
                 stopped = true;
+                judge_bound = !ngnomes_orchestrator::llm::is_task_cap(&e);
                 break;
             }
             Err(ngnomes_core::error::Error::Provider(m)) => {
                 note.push_str(&format!("model unavailable: {m}; "));
                 stopped = true;
+                judge_bound = true;
                 break;
             }
             Err(e) => return Err(e),
@@ -218,12 +223,16 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
         break;
     }
 
-    // After a stop the judge is not asked: asked of the model that just
-    // failed it abstains, which reads as a pass, and asked after a budget
-    // ran out it spends past it. With the judge on, edits the agent left
-    // unsubmitted are then not reviewed at all: the patch is recorded as
-    // cut short, and a resumed scan makes it again.
-    let unreviewable = stopped && cfg.judge;
+    // After a stop that binds the judge too, the judge is not asked: asked
+    // of the model that just failed it abstains, which reads as a pass, and
+    // asked after the scan's budget ran out it spends past it. With the
+    // judge on, edits the agent left unsubmitted are then not reviewed at
+    // all: the patch is recorded as cut short, and a resumed scan makes it
+    // again. The cluster's own cap does not bind the judge, which reviews
+    // what the agent left as it always did: otherwise a cluster that
+    // reaches its cap before submitting would be made again on every
+    // resume, spending the cap each time and never decided.
+    let unreviewable = judge_bound && cfg.judge;
     let mut left_unreviewed = false;
 
     // The agent ran out of steps with edits it never checked. What those

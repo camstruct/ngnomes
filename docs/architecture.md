@@ -909,10 +909,11 @@ flowchart TD
    submitted (the steps ran out right after it, or the agent answered in text)
    goes to the judge as a submission would. With the judge on, the record says so,
    and a patch the judge never reviewed is not accepted. After the model stopped
-   answering or a token budget stopped the agent, nothing is put to the judge:
-   asked of a model that just failed, it abstains, and that reads as a pass. With
-   the judge on, such edits are left unreviewed, the patch is recorded as cut
-   short, and a resumed scan makes it again.
+   answering or the scan's token budget stopped the agent, nothing is put to the
+   judge: asked of a model that just failed, it abstains, and that reads as a pass.
+   With the judge on, such edits are left unreviewed, the patch is recorded as cut
+   short, and a resumed scan makes it again. The cluster's own token cap binds only
+   its agent: the judge reviews what the agent left, as it would a submission.
 
 A reproduction that rests on an observed state is replayed by observing again, with
 the peer started again where there was one. A replay that could not be observed

@@ -571,23 +571,25 @@ async fn a_validation_the_agent_did_not_submit_still_goes_to_the_judge() {
     fs::remove_dir_all(&root).ok();
 }
 
-/// The model stops answering right after the agent's edits validated, or
-/// a token budget stops the agent there, before it could submit them. A
-/// judge asked after the model failed abstains, which reads as a pass, and
-/// one asked after a budget ran out spends past it: the edits are not put
-/// to the judge, and the patch is recorded as cut short, which a resumed
-/// scan makes again.
+/// The model stops answering right after the agent's edits validated,
+/// before it could submit them. A judge asked after the model failed
+/// abstains, which reads as a pass: the edits are not put to the judge,
+/// and the patch is recorded as cut short, which a resumed scan makes
+/// again. The cluster's own token cap stopping the agent there binds the
+/// agent alone: the judge still reviews the edits it left, and they are
+/// accepted on its verdict, so a capped cluster is decided and not made
+/// again on every resume.
 #[tokio::test]
-async fn validated_edits_a_stopped_agent_left_are_made_again_not_judged() {
-    for budget in [false, true] {
+async fn validated_edits_a_stopped_agent_left_are_judged_only_when_the_judge_can_be_asked() {
+    for capped in [false, true] {
         let root = fixture();
         let store = Arc::new(MemoryStore::new());
         // Down from the step that would submit the validated edits.
-        let llm = if budget { RoutingMock::new("root_cause") } else { RoutingMock::down_when(Tests::InSuite, |system, tools| system.contains("ROOT-CAUSE PATCH") && tools.last().is_some_and(|m| m.contains("VALIDATED.") && !m.contains("NOT VALIDATED"))) };
+        let llm = if capped { RoutingMock::new("root_cause") } else { RoutingMock::down_when(Tests::InSuite, |system, tools| system.contains("ROOT-CAUSE PATCH") && tools.last().is_some_and(|m| m.contains("VALIDATED.") && !m.contains("NOT VALIDATED"))) };
         let mut cfg = Config::default();
         cfg.pipeline.max_parallel_agents = 1;
         cfg.patch.max_iterations = 1;
-        if budget {
+        if capped {
             // Seven steps of 120 fresh tokens: the cap is met at the step that would submit.
             cfg.patch.max_tokens_per_cluster = 7 * 120;
         }
@@ -597,11 +599,17 @@ async fn validated_edits_a_stopped_agent_left_are_made_again_not_judged() {
         seed(&root, &store, c.scan, &cfg);
         let report = PatchLayer::new().run(&c).await.unwrap();
         let p = &store.patches(c.scan).unwrap()[0];
-        let why = format!("budget {budget}: {} / {}", report.summary, p.notes);
-        assert_eq!(llm.count("strict reviewer"), 0, "{why}");
-        assert!(p.validation.failures().is_empty() && p.validation.judge.is_none(), "the validation passed and was not reviewed: {why}");
-        assert!(!p.validation.is_accepted() && p.was_interrupted() && p.rationale.is_empty(), "{why} / {}", p.rationale);
-        assert!(report.summary.contains("accepted 0 of 1") && report.summary.contains("1 cut short"), "{why}");
+        let why = format!("capped {capped}: {} / {}", report.summary, p.notes);
+        assert!(p.validation.failures().is_empty(), "the validation passed: {why}");
+        if capped {
+            assert_eq!(llm.count("strict reviewer"), 1, "the judge reviews what a capped agent left: {why}");
+            assert!(p.validation.is_accepted() && !p.was_interrupted(), "{why}");
+            assert!(report.summary.contains("accepted 1 of 1"), "{why}");
+        } else {
+            assert_eq!(llm.count("strict reviewer"), 0, "{why}");
+            assert!(p.validation.judge.is_none() && !p.validation.is_accepted() && p.was_interrupted() && p.rationale.is_empty(), "{why} / {}", p.rationale);
+            assert!(report.summary.contains("accepted 0 of 1") && report.summary.contains("1 cut short"), "{why}");
+        }
         fs::remove_dir_all(&root).ok();
     }
 }

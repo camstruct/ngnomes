@@ -51,3 +51,25 @@ impl LlmProvider for LedgeredLlm {
 pub fn is_budget(e: &Error) -> bool {
     matches!(e, Error::Other(m) if m.contains("token budget exhausted") || m.contains("token cap reached"))
 }
+
+/// True when the error is one task's own cap (`LedgeredLlm`'s), which
+/// binds only that task's agent: a call made outside it, such as a judge's,
+/// can still go through. The scan's budget binds every call.
+pub fn is_task_cap(e: &Error) -> bool {
+    matches!(e, Error::Other(m) if m.contains("token cap reached"))
+}
+
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+
+    #[test]
+    fn a_task_cap_is_told_from_the_scans_budget() {
+        let cap = Error::Other("cluster token cap reached (10 of 5 fresh tokens; cache reads are not counted)".into());
+        let scan = Error::Other("token budget exhausted: 10 of 5 fresh tokens used this scan".into());
+        assert!(is_budget(&cap) && is_budget(&scan));
+        assert!(is_task_cap(&cap) && !is_task_cap(&scan));
+        assert!(!is_task_cap(&Error::Other("anything else".into())));
+    }
+}
