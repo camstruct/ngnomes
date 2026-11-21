@@ -12,12 +12,16 @@ use ngnomes_core::domain::{CrashSignature, CweFamily, ExpectedSignal, ReproOutco
 use ngnomes_sandbox::CommandOutput;
 
 /// What one execution showed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Observed {
     pub outcome: ReproOutcome,
     pub signature: Option<CrashSignature>,
     /// The sanitizer/assertion report, trimmed, for the artifact store.
     pub report: String,
+    /// The leak records of the whole stream, read before it was trimmed:
+    /// LeakSanitizer prints the largest blocks first, so the records that
+    /// say whose a leak is may lie past what `report` keeps.
+    pub leaks: Leaks,
 }
 
 /// Parse one execution. `tree_markers` identify in-tree frames: a source
@@ -27,6 +31,15 @@ pub struct Observed {
 /// the reproducer's directory) matches as a fragment of the path. Frames
 /// from the sanitizer runtime, libc and the reproducer driver are dropped.
 pub fn parse(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
+    let mut observed = parse_signal(out, tree_markers);
+    // Known by its records too: a stream the sandbox cut has lost the headline.
+    if [&out.stderr, &out.stdout].iter().any(|t| t.contains("LeakSanitizer") || t.contains("leak of ")) {
+        observed.leaks = Leaks::of(&format!("{}\n{}", out.stdout, out.stderr));
+    }
+    observed
+}
+
+fn parse_signal(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
     let text = format!("{}\n{}", out.stdout, out.stderr);
     let assertion = text.lines().find(|l| is_assertion(l));
     if let Some(mut sig) = parse_sanitizer(&text, tree_markers) {
@@ -41,30 +54,31 @@ pub fn parse(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
             }
             let sig = CrashSignature { tool: "assertion".into(), kind: "assertion".into(), frames, headline: line.trim().to_string() };
             let report = excerpt(&text, &sig.headline);
-            return Observed { outcome: ReproOutcome::AssertionFailure, signature: Some(sig), report };
+            return Observed { outcome: ReproOutcome::AssertionFailure, signature: Some(sig), report, ..Default::default() };
         }
         let report = excerpt(&text, &sig.headline);
         // A deadly signal the runtime reported is a crash with a stack, not a sanitizer's finding.
         let outcome = if sig.tool == "signal" { ReproOutcome::Crash } else { ReproOutcome::SanitizerError };
-        return Observed { outcome, signature: Some(sig), report };
+        return Observed { outcome, signature: Some(sig), report, ..Default::default() };
     }
     if let Some(line) = assertion {
         let sig = CrashSignature { tool: "assertion".into(), kind: "assertion".into(), frames: assertion_frame(line).into_iter().collect(), headline: line.trim().to_string() };
         let report = excerpt(&text, &sig.headline);
-        return Observed { outcome: ReproOutcome::AssertionFailure, signature: Some(sig), report };
+        return Observed { outcome: ReproOutcome::AssertionFailure, signature: Some(sig), report, ..Default::default() };
     }
     if out.timed_out {
         return Observed {
             outcome: ReproOutcome::HangTimeout,
             signature: Some(CrashSignature { tool: "timeout".into(), kind: "hang".into(), frames: vec![], headline: "execution exceeded its time limit".into() }),
             report: String::new(),
+            ..Default::default()
         };
     }
     if let Some(sig) = signal_from_exit(out.exit_code, &text) {
         let report = excerpt(&text, &sig.headline);
-        return Observed { outcome: ReproOutcome::Crash, signature: Some(sig), report };
+        return Observed { outcome: ReproOutcome::Crash, signature: Some(sig), report, ..Default::default() };
     }
-    Observed { outcome: ReproOutcome::NotReproduced, signature: None, report: String::new() }
+    Observed { outcome: ReproOutcome::NotReproduced, signature: None, report: String::new(), ..Default::default() }
 }
 
 fn is_assertion(l: &str) -> bool {
@@ -442,12 +456,21 @@ fn excerpt(text: &str, headline: &str) -> String {
     let start = text.find(headline).unwrap_or(0);
     let slice = &text[start..];
     let end = slice.find("\nSUMMARY:").map(|i| (i + 200).min(slice.len())).unwrap_or(slice.len().min(6000));
-    let mut s = slice[..end].to_string();
+    let mut s = slice[..char_floor(slice, end)].to_string();
     if s.len() > 6000 {
-        s.truncate(6000);
+        s.truncate(char_floor(&s, 6000));
         s.push_str("\n…");
     }
     s
+}
+
+/// The largest index at most `i` that begins a character of `s`.
+fn char_floor(s: &str, i: usize) -> usize {
+    let mut i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
 }
 
 /// A sanitizer report as a reader needs it: what happened, and the
@@ -626,6 +649,21 @@ pub struct LeakRecord {
     pub frames: Vec<String>,
 }
 
+/// A stream's leak records, and whether the sandbox dropped its start.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Leaks {
+    pub records: Vec<LeakRecord>,
+    /// The stream was longer than a run keeps and its first lines are
+    /// gone: the records that were there may be the ones that matter.
+    pub cut: bool,
+}
+
+impl Leaks {
+    pub fn of(text: &str) -> Leaks {
+        Leaks { records: leak_records(text), cut: text.lines().any(cut_marker) }
+    }
+}
+
 /// The records of a LeakSanitizer report. Frames the report could not
 /// give a source line for (the allocator in the runtime, a library
 /// without symbols) are left out; the driver's are kept, since a driver
@@ -650,22 +688,26 @@ pub fn leak_records(report: &str) -> Vec<LeakRecord> {
     records
 }
 
-/// Whether a leak seen on a changed tree is the change's to answer for:
-/// a block nothing points at any more (a direct leak) that was allocated
-/// while the changed code was running, `changed` saying of a frame
-/// (`function file:line`) whether it is that code. Where a block was
-/// allocated is not who lost it: a driver that never releases the handle
-/// it was given leaks every block the target hung on that handle, and
-/// those are indirect; the handle itself was allocated on the driver's
-/// own call. `None` when the report holds no record that can be read, or
-/// was cut (the records that are gone may be the ones that matter): that
-/// settles nothing.
-pub fn leak_through(report: &str, changed: &dyn Fn(&str) -> bool) -> Option<bool> {
-    let records = leak_records(report);
-    if records.iter().all(|r| r.frames.is_empty()) || report.lines().any(cut_marker) {
+/// Whether a leak seen on a changed tree is the change's to answer for,
+/// `changed` saying of a frame (`function file:line`) whether it is that
+/// code. Where a block was allocated is not who lost it: a driver that
+/// never releases the handle it was given leaks every block the target
+/// hung on that handle, and those are indirect; the handle itself was
+/// allocated on the driver's own call. So a block nothing points at any
+/// more (a direct leak) is the change's when it was allocated while the
+/// changed code was running. When every leaked block is still pointed at
+/// by another (a cycle: a parent and its child, a list), none is direct,
+/// and the leak is the change's only when every block was allocated
+/// under it; a driver's handle that holds such blocks shares no frame
+/// with the change. `None` when no record can be read, or the stream was
+/// cut: that settles nothing.
+pub fn leak_through(leaks: &Leaks, changed: &dyn Fn(&str) -> bool) -> Option<bool> {
+    let read: Vec<&LeakRecord> = leaks.records.iter().filter(|r| !r.frames.is_empty()).collect();
+    if read.is_empty() || leaks.cut {
         return None;
     }
-    Some(records.iter().filter(|r| r.direct).any(|r| r.frames.iter().any(|f| !is_driver_frame(f) && changed(f))))
+    let through = |r: &&LeakRecord| r.frames.iter().any(|f| !is_driver_frame(f) && changed(f));
+    Some(if read.iter().any(|r| r.direct) { read.iter().filter(|r| r.direct).any(through) } else { read.iter().all(through) })
 }
 
 /// The function, file and line of a frame as signatures hold it
@@ -680,8 +722,8 @@ pub fn frame_place(frame: &str) -> Option<(&str, &str, u32)> {
 
 /// Where a leak report's first block was allocated: the innermost frame
 /// that is not the driver's, of the first direct leak if there is one.
-pub fn leak_site(report: &str) -> Option<String> {
-    let records = leak_records(report);
+pub fn leak_site(leaks: &Leaks) -> Option<String> {
+    let records = &leaks.records;
     let first = records.iter().find(|r| r.direct).or(records.first())?;
     first.frames.iter().find(|f| !is_driver_frame(f)).map(|f| f.split_whitespace().next().unwrap_or("?").to_string())
 }
@@ -810,7 +852,7 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert!(!signal_class_matches(ExpectedSignal::Tsan, CweFamily::Spatial, &o));
         // A use-after-free behind a race is hunted in the thread build,
         // where only ThreadSanitizer can report it.
-        let race = Observed { outcome: ReproOutcome::SanitizerError, signature: Some(CrashSignature { tool: "tsan".into(), kind: "data-race".into(), ..Default::default() }), report: String::new() };
+        let race = Observed { outcome: ReproOutcome::SanitizerError, signature: Some(CrashSignature { tool: "tsan".into(), kind: "data-race".into(), ..Default::default() }), report: String::new(), ..Default::default() };
         assert!(signal_class_matches(ExpectedSignal::Asan, CweFamily::Concurrency, &race));
         assert!(!signal_class_matches(ExpectedSignal::Asan, CweFamily::Temporal, &race));
         assert!(family_matches(CweFamily::Spatial, &o));
@@ -873,7 +915,7 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert!(driver_raised(&s));
         let uaf = CrashSignature { tool: "asan".into(), kind: "heap-use-after-free".into(), frames: vec!["suffix_object cJSON.c:2001".into(), "main .ngnomes-repro/repro.c:8".into()], headline: String::new() };
         assert!(!driver_raised(&uaf));
-        assert!(family_matches(CweFamily::Pointer, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(uaf), report: String::new() }), "dangling pointers are in the pointer family");
+        assert!(family_matches(CweFamily::Pointer, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(uaf), report: String::new(), ..Default::default() }), "dangling pointers are in the pointer family");
     }
 
     #[test]
@@ -950,20 +992,20 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
     /// own call.
     #[test]
     fn a_leak_is_placed_by_who_lost_the_block() {
-        let through = |report: &str, names: &[&str]| leak_through(report, &|f: &str| frame_place(f).is_some_and(|(name, _, _)| names.contains(&name)));
+        let through = |report: &str, names: &[&str]| leak_through(&Leaks::of(report), &|f: &str| frame_place(f).is_some_and(|(name, _, _)| names.contains(&name)));
         // The driver never released the handle: everything under the changed function hangs on it.
         let drivers = "==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 1024 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in calloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x401 in my_calloc /work/.ngnomes-repro/repro.c:57\n    #2 0x402 in handle_new /work/lib/handle.c:40\n    #3 0x403 in main /work/.ngnomes-repro/repro.c:80\n\nIndirect leak of 7288 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in calloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x401 in my_calloc /work/.ngnomes-repro/repro.c:57\n    #2 0x404 in table_add /work/lib/hash.c:344\n    #3 0x405 in entry_add /work/lib/ev.c:101\n    #4 0x406 in assess /work/lib/ev.c:539\n    #5 0x407 in main /work/.ngnomes-repro/repro.c:91\n\nSUMMARY: AddressSanitizer: 8312 byte(s) leaked in 2 allocation(s).\n";
         let records = leak_records(drivers);
         assert_eq!(records.iter().map(|r| (r.direct, r.frames.len())).collect::<Vec<_>>(), vec![(true, 3), (false, 5)], "the runtime's own frame is left out");
         assert_eq!(records[1].frames[1], "table_add lib/hash.c:344");
         assert_eq!(through(drivers, &["assess"]), Some(false), "an indirect leak under the changed function is its owner's");
-        assert_eq!(leak_site(drivers).as_deref(), Some("handle_new"), "placed past the driver's allocator");
+        assert_eq!(leak_site(&Leaks::of(drivers)).as_deref(), Some("handle_new"), "placed past the driver's allocator");
         // The changed function returns early and drops what a helper allocated for it.
         let patched = "==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 64 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x404 in session_alloc /work/lib/session.c:12\n    #2 0x406 in assess /work/lib/ev.c:520\n    #3 0x407 in main /work/.ngnomes-repro/repro.c:91\n\nSUMMARY: AddressSanitizer: 64 byte(s) leaked in 1 allocation(s).\n";
         assert_eq!(through(patched, &["assess"]), Some(true), "the allocating frame is a helper; the block was lost by the changed function");
         assert_eq!(through(patched, &["other"]), Some(false));
         assert_eq!(frame_place("assess lib/ev.c:520"), Some(("assess", "lib/ev.c", 520)));
-        assert_eq!(leak_site(patched).as_deref(), Some("session_alloc"));
+        assert_eq!(leak_site(&Leaks::of(patched)).as_deref(), Some("session_alloc"));
         // A driver function that shares a name with a changed one is not that function.
         let named = "==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 8 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x401 in assess /work/.ngnomes-repro/repro.c:12\n    #2 0x407 in main /work/.ngnomes-repro/repro.c:91\n";
         assert_eq!(through(named, &["assess"]), Some(false));
@@ -971,5 +1013,40 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert_eq!(through(&format!("…[2000000 bytes truncated]\n{}", drivers.split_once("\n\n").unwrap().1), &["assess"]), None);
         // A report with no stack to read settles nothing.
         assert_eq!(through("SUMMARY: AddressSanitizer: 64 byte(s) leaked in 1 allocation(s).\n", &["assess"]), None);
+        // A cycle the changed code left behind: no block is direct, every one was allocated under it.
+        let head = "==9==ERROR: LeakSanitizer: detected memory leaks\n\n";
+        let node = |line: u32, under: &str| format!("Indirect leak of 32 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x401 in node_new /work/lib/tree.c:{line}\n    #2 0x402 in {under}\n    #3 0x407 in main /work/.ngnomes-repro/repro.c:9\n\n");
+        let cycle = format!("{head}{}{}", node(4, "tree_build /work/lib/tree.c:19"), node(4, "tree_build /work/lib/tree.c:20"));
+        assert_eq!(through(&cycle, &["tree_build"]), Some(true), "every block of the cycle was allocated under the change");
+        // A handle the driver never closed holds a cycle of its own: one block was allocated on the driver's own call.
+        let held = format!("{head}{}{}", node(4, "doc_new /work/lib/doc.c:7"), node(4, "doc_parse /work/lib/doc.c:30"));
+        assert_eq!(through(&held, &["doc_parse"]), Some(false), "the driver's handle shares no frame with the change");
+    }
+
+    /// The leak records are read from the whole stream, not from the
+    /// excerpt the report keeps: LeakSanitizer prints the largest blocks
+    /// first, and a small block the change lost comes after the driver's.
+    #[test]
+    fn leaks_are_read_past_the_excerpt_and_a_cut_on_a_character_does_not_panic() {
+        let mut big = String::from("==9==ERROR: LeakSanitizer: detected memory leaks\n\n");
+        for i in 0..40 {
+            big.push_str(&format!("Direct leak of {} byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x401 in handle_new /work/lib/handle.c:{i}\n    #2 0x407 in main /work/.ngnomes-repro/repro.c:3\n\n", 4096 - i));
+        }
+        big.push_str("Direct leak of 6 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x401 in node_new /work/lib/tree.c:4\n    #2 0x402 in tree_build /work/lib/tree.c:20\n    #3 0x407 in main /work/.ngnomes-repro/repro.c:9\n\n");
+        big.push_str("SUMMARY: AddressSanitizer: 160000 byte(s) leaked in 41 allocation(s).\n");
+        let out = CommandOutput { command: "./r".into(), exit_code: Some(23), timed_out: false, refused: false, stdout: String::new(), stderr: big.clone(), duration_ms: 1 };
+        let o = parse(&out, &["/work", ".ngnomes-repro"]);
+        assert!(!o.report.contains("tree_build") && o.report.len() < 7000, "the excerpt does not reach the last record");
+        assert_eq!(o.leaks.records.len(), 41);
+        assert_eq!(leak_through(&o.leaks, &|f: &str| f.starts_with("tree_build ")), Some(true));
+        // A stream the sandbox cut settles nothing.
+        let cut = CommandOutput { stderr: format!("…[2000000 bytes truncated]\n{}", &big[big.len() / 2..]), ..out.clone() };
+        assert!(parse(&cut, &["/work"]).leaks.cut);
+        // Cuts fall on characters, wherever the bytes lie.
+        for pad in 0..4 {
+            let text = format!("{}a.c:3: f: Assertion `x' failed.\n{}", "x".repeat(pad), "é".repeat(4000));
+            let o = parse(&CommandOutput { stderr: text, ..out.clone() }, &["/work"]);
+            assert!(o.report.len() <= 6004, "{}", o.report.len());
+        }
     }
 }

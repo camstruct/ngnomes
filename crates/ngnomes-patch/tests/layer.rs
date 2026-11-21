@@ -770,6 +770,28 @@ async fn a_leak_on_the_patched_tree_counts_when_the_patch_lost_the_block() {
     // A leak report that was cut is not waved through on the records left in view.
     let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await.unwrap();
     assert!(!rr.no_new_signal, "{}", rr.report);
+
+    // A cycle the patched function left behind has no direct block: every block was allocated under it.
+    let node = |line: u32| format!("Indirect leak of 32 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x402 in grow /work/src/pkt.c:20\n    #2 0x403 in pkt_parse /work/src/pkt.c:{line}\n    #3 0x407 in main /work/.ngnomes-repro/repro.c:3\n\n");
+    let cycle = format!("{HEAD}{}{}{SUMMARY}", node(9), node(10));
+    // The patch's block comes after the driver's larger ones, past what a report keeps.
+    let mut long = String::from(HEAD);
+    for _ in 0..60 {
+        long.push_str(HANDLE);
+    }
+    long.push_str(DROPPED);
+    long.push_str(SUMMARY);
+    assert!(long.find("grow /work/src/pkt.c").unwrap() > 6000);
+    sb.on_sequence(RUN, vec![(23, cycle.as_str()), (23, long.as_str()), (23, driver_only.as_str())]);
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await.unwrap();
+    assert!(!rr.no_new_signal, "a leaked cycle: {}", rr.report);
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await.unwrap();
+    assert!(!rr.no_new_signal, "a long report: {}", rr.report);
+    // A patch that takes a release away answers for a block the project allocated, the driver's handle included.
+    let freed = PKT_C.replace("    p->len = n;\n", "    p->len = n;\n    free(p->scratch);\n");
+    let taken = patch_text(&[FileChange { path: "src/pkt.c".into(), before: Some(freed.clone()), after: freed.replace("    free(p->scratch);\n", "") }]);
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &taken).await.unwrap();
+    assert!(!rr.no_new_signal, "a release taken away: {}", rr.report);
 }
 
 /// A patch the model cut short concluded nothing: a resumed scan patches

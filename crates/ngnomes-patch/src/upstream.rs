@@ -41,6 +41,8 @@ pub async fn replays(ctx: &LayerContext) -> Result<Vec<Arc<ClusterJob>>> {
     let key = ngnomes_build::project_key(&ctx.scope.root, &inventory, &ngnomes_build::layer::env_fingerprint(&ctx.config.sandbox))?;
     let profile = ctx.store.build_profile(&key)?.filter(|p| p.validated).ok_or_else(|| Error::Other("no validated build profile for this tree".into()))?;
     let graph = Arc::new(ngnomes_discovery::graph::Graph::load(ctx)?);
+    // The scan's releasing functions: a patch that takes one of their calls away answers for the block.
+    let releases: Arc<std::collections::BTreeSet<String>> = Arc::new(ctx.store.api_roles(ctx.scan).unwrap_or_default().into_iter().filter(|r| matches!(r.kind, ngnomes_core::domain::RoleKind::Deallocator | ngnomes_core::domain::RoleKind::Clears)).map(|r| r.name).collect());
     let sources = Arc::new(ngnomes_context::sources::SourceCache::new(ctx.scope.root.clone()));
     let kinds: HashMap<String, String> = ctx.store.artifacts(ctx.scan).ok().unwrap_or_default().into_iter().map(|a| (a.id, a.kind)).collect();
     let coverage = ctx.config.reproduction.coverage;
@@ -71,6 +73,7 @@ pub async fn replays(ctx: &LayerContext) -> Result<Vec<Arc<ClusterJob>>> {
             cluster: cl,
             candidate: rep,
             functions: Arc::new(graph.functions.clone()),
+            releases: Arc::clone(&releases),
             reproducers: infos,
             variant,
             image,

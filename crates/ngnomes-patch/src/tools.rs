@@ -50,6 +50,10 @@ pub struct ClusterJob {
     /// Every function of the tree (file and line range), to map a diff's
     /// hunks and a signal's frame to functions.
     pub functions: Arc<Vec<ngnomes_core::domain::FunctionRecord>>,
+    /// The functions with a releasing role (deallocators and those that
+    /// clear what their argument owns), by name: a patch that takes one of
+    /// their calls away answers for the block it would have freed.
+    pub releases: Arc<std::collections::BTreeSet<String>>,
     pub reproducers: Vec<ReproInfo>,
     pub variant: Variant,
     pub image: String,
@@ -204,6 +208,10 @@ pub struct ChangedLines {
     pub removed: Vec<u32>,
     pub added_after: Vec<u32>,
     pub added: Vec<u32>,
+    /// The text of each removed line, in the order of `removed`.
+    pub removed_text: Vec<String>,
+    /// The text of each added line, in the order of `added`.
+    pub added_text: Vec<String>,
 }
 
 pub fn changed_lines(diff: &str) -> Vec<ChangedLines> {
@@ -218,12 +226,14 @@ pub fn changed_lines(diff: &str) -> Vec<ChangedLines> {
                 Some(b'-') => {
                     if let Some(f) = file {
                         f.removed.push(old_no);
+                        f.removed_text.push(line[1..].to_string());
                     }
                     (old_no, old_left) = (old_no + 1, old_left.saturating_sub(1));
                 }
                 Some(b'+') => {
                     if let Some(f) = file {
                         f.added.push(new_no);
+                        f.added_text.push(line[1..].to_string());
                         let after = old_no.saturating_sub(1);
                         if f.added_after.last() != Some(&after) {
                             f.added_after.push(after);
@@ -251,6 +261,114 @@ pub fn changed_lines(diff: &str) -> Vec<ChangedLines> {
         }
     }
     out
+}
+
+/// A release a diff takes away: a call to `free`, `realloc` or a function
+/// with a releasing role on a line it removes, beyond the same call with
+/// the same argument on the lines it adds to the file. A free moved below
+/// the last use takes nothing away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakenRelease {
+    pub file: String,
+    /// The removed line, numbered in the file before the diff.
+    pub line: u32,
+    pub callee: String,
+    /// Its first argument, without spaces.
+    pub argument: String,
+}
+
+/// The C library's own releases; the tree's are named by their roles.
+const LIBC_RELEASES: &[&str] = &["free", "realloc"];
+
+pub fn releases_taken(diff: &str, releases: &std::collections::BTreeSet<String>) -> Vec<TakenRelease> {
+    let is_release = |name: &str| LIBC_RELEASES.contains(&name) || releases.contains(name);
+    let mut out = Vec::new();
+    for c in changed_lines(diff) {
+        let mut added: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for t in &c.added_text {
+            for call in release_calls(t, &is_release) {
+                *added.entry(call).or_default() += 1;
+            }
+        }
+        for (n, t) in c.removed.iter().zip(&c.removed_text) {
+            for (callee, argument) in release_calls(t, &is_release) {
+                match added.get_mut(&(callee.clone(), argument.clone())) {
+                    Some(k) if *k > 0 => *k -= 1,
+                    _ => out.push(TakenRelease { file: c.file.clone(), line: *n, callee, argument }),
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The calls on a line of C to a function `is_release` names: the callee
+/// and its first argument, without spaces.
+fn release_calls(line: &str, is_release: &dyn Fn(&str) -> bool) -> Vec<(String, String)> {
+    let b = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if !(b[i].is_ascii_alphabetic() || b[i] == b'_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            i += 1;
+        }
+        let name = &line[start..i];
+        let mut j = i;
+        while j < b.len() && b[j] == b' ' {
+            j += 1;
+        }
+        if j >= b.len() || b[j] != b'(' || !is_release(name) {
+            continue;
+        }
+        let (from, mut k, mut depth) = (j + 1, j + 1, 0usize);
+        while k < b.len() {
+            match b[k] {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' | b',' if depth == 0 => break,
+                b')' | b']' => depth -= 1,
+                _ => {}
+            }
+            k += 1;
+        }
+        out.push((name.to_string(), line[from..k].chars().filter(|c| !c.is_whitespace()).collect()));
+    }
+    out
+}
+
+/// Whether a leak on the patched tree is a block a release the patch took
+/// away would have freed: a block nothing points at any more, allocated
+/// by the project's code. Where the facts have the removed call's touch,
+/// the released member ties it closer: the block must have been allocated
+/// under a function that writes that member, or under the function the
+/// call was removed from. What still goes by `leak_through` alone: a
+/// return added before a release that stays, and a last pointer
+/// overwritten.
+pub fn lost_by_taken(taken: &[TakenRelease], leaks: &ngnomes_repro::outcome::Leaks, functions: &[ngnomes_core::domain::FunctionRecord]) -> bool {
+    use ngnomes_core::domain::TouchKind;
+    use ngnomes_repro::outcome::{frame_place, is_driver_frame};
+    let direct: Vec<&ngnomes_repro::outcome::LeakRecord> = leaks.records.iter().filter(|r| r.direct && r.frames.iter().any(|f| !is_driver_frame(f))).collect();
+    if direct.is_empty() {
+        return false;
+    }
+    taken.iter().any(|t| {
+        let holder = functions.iter().find(|f| same_file(&f.file.to_string_lossy(), &t.file) && f.line_start <= t.line && t.line <= f.line_end);
+        // The member the argument names (`it->name`, `(void *)s.buf[i]`), as the facts filed the call.
+        let named = t.argument.rfind("->").map(|i| &t.argument[i + 2..]).or_else(|| t.argument.rfind('.').map(|i| &t.argument[i + 1..])).map(|m| m.split('[').next().unwrap_or(m));
+        let member = holder.and_then(|f| f.touches.iter().find(|x| x.line == t.line && x.callee.as_deref() == Some(t.callee.as_str()) && x.field.is_some() && x.field.as_deref() == named)).map(|x| (x.type_name.as_str(), x.field.as_deref().unwrap_or("")));
+        let Some((ty, field)) = member else { return true };
+        let writers: std::collections::BTreeSet<&str> = functions
+            .iter()
+            .filter(|f| f.touches.iter().any(|x| x.type_name == ty && x.field.as_deref() == Some(field) && matches!(x.kind, TouchKind::Write | TouchKind::Alloc)))
+            .map(|f| f.name.as_str())
+            .chain(holder.map(|f| f.name.as_str()))
+            .collect();
+        direct.iter().any(|r| r.frames.iter().any(|f| !is_driver_frame(f) && frame_place(f).is_some_and(|(name, _, _)| writers.contains(name))))
+    })
 }
 
 fn same_file(a: &str, b: &str) -> bool {
@@ -291,6 +409,7 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
     let mut res = ReproResults { mitigated: true, no_new_signal: true, landmarks_still_reached: None, ..Default::default() };
     let changed = changed_functions(diff, &job.functions);
     let lines = changed_lines(diff);
+    let taken = releases_taken(diff, &job.releases);
     for (i, r) in job.reproducers.iter().enumerate() {
         let (record, obs, text) = execute_run(sandbox, &r.target, &job.settings, evidence, iteration, &r.build, &r.run, None, r.observe.as_ref(), r.peer.as_ref()).await?;
         let still = record.matched_expected;
@@ -309,14 +428,16 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
                         // the frame that allocated it: it is this patch's
                         // when a block nothing points at any more was
                         // allocated under a function the patch changed
-                        // (or the defect's own). What hangs on a handle
-                        // the driver never released is the driver's. A
+                        // (or the defect's own), when a cycle was, or
+                        // when the patch took away a release that would
+                        // have freed it. What hangs on a handle the
+                        // driver never released is the driver's. A
                         // report that cannot be read settles nothing and
                         // stays a new signal.
                         let own = |frame: &str| in_patch(frame, &changed, &lines) || ngnomes_repro::outcome::frame_place(frame).is_some_and(|(name, _, _)| name == job.candidate.function_name);
-                        if ngnomes_repro::outcome::leak_through(&o.report, &own) == Some(false) {
+                        if ngnomes_repro::outcome::leak_through(&o.leaks, &own) == Some(false) && !lost_by_taken(&taken, &o.leaks, &job.functions) {
                             new_signal = false;
-                            elsewhere = Some(ngnomes_repro::outcome::leak_site(&o.report).unwrap_or_else(|| "the driver".into()));
+                            elsewhere = Some(ngnomes_repro::outcome::leak_site(&o.leaks).unwrap_or_else(|| "the driver".into()));
                             res.further.push((record.clone(), o.clone()));
                         }
                     } else if let Some(func) = signal_function(sig) {
@@ -766,11 +887,11 @@ mod tests {
         // A hunk's context is not a change: the line is added between
         // lines 10 and 11, and a function that ends on line 10 or begins
         // on line 11 is a neighbour.
-        assert_eq!(changed_lines(diff)[0], ChangedLines { file: "src/a.c".into(), removed: vec![], added_after: vec![10], added: vec![11] });
+        assert_eq!(changed_lines(diff)[0], ChangedLines { file: "src/a.c".into(), removed: vec![], added_after: vec![10], added: vec![11], removed_text: vec![], added_text: vec!["y".into()] });
         let neighbours = vec![f("ends_before", "src/a.c", 5, 10), f("begins_after", "src/a.c", 11, 12), f("holds_it", "src/a.c", 9, 12)];
         assert_eq!(changed_functions(diff, &neighbours).into_iter().collect::<Vec<_>>(), vec!["holds_it".to_string()]);
         let removal = "--- a/src/a.c\n+++ b/src/a.c\n@@ -9,4 +9,3 @@\n x\n-y\n z\n w\n";
-        assert_eq!(changed_lines(removal)[0], ChangedLines { file: "src/a.c".into(), removed: vec![10], added_after: vec![], added: vec![] });
+        assert_eq!(changed_lines(removal)[0], ChangedLines { file: "src/a.c".into(), removed: vec![10], added_after: vec![], added: vec![], removed_text: vec!["y".into()], added_text: vec![] });
         assert_eq!(changed_functions(removal, &neighbours).into_iter().collect::<Vec<_>>(), vec!["ends_before".to_string(), "holds_it".to_string()]);
         // A frame on a line the patch wrote is the patch's, whatever function the facts know there.
         let set: std::collections::BTreeSet<String> = Default::default();
@@ -778,6 +899,43 @@ mod tests {
         let sig = ngnomes_core::domain::CrashSignature { tool: "asan".into(), kind: "heap-use-after-free".into(), frames: vec!["? ??:0".into(), "xmlFree memory.c:12".into(), "xmlFreeNode tree.c:3".into()], ..Default::default() };
         assert_eq!(signal_function(&sig).as_deref(), Some("xmlFree"));
     }
+    /// A release the patch takes away answers for the block it would have
+    /// freed, wherever that block was allocated; one it moves (a free put
+    /// below the last use) takes nothing away. Where the facts have the
+    /// removed call's touch, the block is tied to the writers of the
+    /// released member, so a block the driver leaks elsewhere is not it.
+    #[test]
+    fn a_release_the_patch_takes_away_answers_for_the_block_it_would_have_freed() {
+        use ngnomes_core::domain::{ObjectTouch, TouchKind};
+        use ngnomes_repro::outcome::Leaks;
+        let releases: std::collections::BTreeSet<String> = ["item_free".to_string()].into();
+        // item_finish frees it->name on line 12; the fix of a use after free deletes the call.
+        let deleted = "--- a/lib/item.c\n+++ b/lib/item.c\n@@ -11,3 +11,2 @@\n     use(it->name);\n-    free(it->name);\n     it->done = 1;\n";
+        assert_eq!(releases_taken(deleted, &releases), vec![TakenRelease { file: "lib/item.c".into(), line: 12, callee: "free".into(), argument: "it->name".into() }]);
+        // Moved below the last use: nothing taken away.
+        let moved = "--- a/lib/item.c\n+++ b/lib/item.c\n@@ -10,4 +10,4 @@\n-    free( it->name );\n     use(it->name);\n+    free(it->name);\n     it->done = 1;\n";
+        assert!(releases_taken(moved, &releases).is_empty());
+        // A releasing function of the tree counts like free(); a call that only names one does not.
+        let role = "--- a/lib/item.c\n+++ b/lib/item.c\n@@ -20,2 +20,1 @@\n-    item_free(list[i], 1);\n     n--;\n";
+        assert_eq!(releases_taken(role, &releases)[0].argument, "list[i]");
+        assert!(releases_taken("--- a/lib/item.c\n+++ b/lib/item.c\n@@ -20,2 +20,1 @@\n-    my_free_count++;\n     n--;\n", &releases).is_empty());
+
+        let f = |name: &str, a: u32, b: u32, touches: Vec<ObjectTouch>| ngnomes_core::domain::FunctionRecord { id: Uuid::new_v4(), name: name.into(), file: PathBuf::from("lib/item.c"), signature: String::new(), params: vec![], return_type: String::new(), line_start: a, line_end: b, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches };
+        let touch = |field: &str, kind: TouchKind, line: u32, callee: Option<&str>| ObjectTouch { type_name: "item".into(), field: Some(field.into()), kind, line, callee: callee.map(String::from) };
+        let functions = vec![f("item_set_name", 1, 8, vec![touch("name", TouchKind::Write, 5, None)]), f("item_finish", 10, 14, vec![touch("name", TouchKind::Free, 12, Some("free"))])];
+        let report = |under: &str| Leaks::of(&format!("==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 6 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in strdup (/usr/lib/libasan.so.8+0xfd)\n    #1 0x401 in {under}\n    #2 0x407 in main /work/.ngnomes-repro/repro.c:9\n\nSUMMARY: AddressSanitizer: 6 byte(s) leaked in 1 allocation(s).\n"));
+        let taken = releases_taken(deleted, &releases);
+        assert!(lost_by_taken(&taken, &report("item_set_name lib/item.c:5"), &functions), "the block the deleted free released");
+        assert!(!lost_by_taken(&taken, &report("handle_new lib/handle.c:40"), &functions), "a block no writer of the member allocated");
+        assert!(!lost_by_taken(&[], &report("item_set_name lib/item.c:5"), &functions), "nothing taken away");
+        // A release the facts cannot tie to a member answers for any block the project allocated.
+        let local = "--- a/lib/item.c\n+++ b/lib/item.c\n@@ -11,3 +11,2 @@\n     use(buf);\n-    free(buf);\n     it->done = 1;\n";
+        assert!(lost_by_taken(&releases_taken(local, &releases), &report("handle_new lib/handle.c:40"), &functions));
+        // A block only the driver's own code allocated is the driver's.
+        let drivers = Leaks::of("==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 6 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x407 in main /work/.ngnomes-repro/repro.c:9\n\n");
+        assert!(!lost_by_taken(&releases_taken(local, &releases), &drivers, &functions));
+    }
+
     use ngnomes_core::domain::{now, CodeLocation, ExpectedSignal, Severity};
     use ngnomes_sandbox::ScriptedSandbox;
     use std::path::PathBuf;
@@ -801,7 +959,7 @@ mod tests {
         let paths = TestPaths::of(&tests);
         Arc::new(ClusterJob {
             cluster: DefectCluster { id: Uuid::new_v4(), members: vec![], representative: cand.id, rationale: String::new(), shared_callee: None, shared_object: None, created_at: now() },
-            candidate: cand, functions: Arc::new(vec![]), reproducers: vec![], variant: Variant::AddressUndefined, image: "img".into(), plan: Plan::default(),
+            candidate: cand, functions: Arc::new(vec![]), releases: Default::default(), reproducers: vec![], variant: Variant::AddressUndefined, image: "img".into(), plan: Plan::default(),
             profile: BuildProfile::empty(ngnomes_core::domain::ProjectKey { name: "p".into(), content_hash: "h".into() }),
             inventory: Arc::new(SourceInventory { sources: vec![PathBuf::from("src/a.c")], ..Default::default() }),
             semantics: ProjectSemantics::default(), require_tests: tests.known(), tests, paths, suite, guidelines: Default::default(), lint: Default::default(), lint_timeout_secs: 10, taken: Default::default(), prior: None, defect_files: vec!["src/a.c".into()], hang: false, settings: RunSettings { compile_timeout_secs: 1, run_timeout_secs: 1, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env: BTreeMap::new(), dirs: Default::default(), project: String::new() },

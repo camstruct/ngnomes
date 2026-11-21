@@ -279,7 +279,7 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
             break;
         }
     }
-    let mut obs = observed.unwrap_or(Observed { outcome: ReproOutcome::NotReproduced, signature: None, report: String::new() });
+    let mut obs = observed.unwrap_or(Observed { outcome: ReproOutcome::NotReproduced, signature: None, report: String::new(), ..Default::default() });
     if let Some(out) = &last_out {
         if let Some(id) = evidence.put("run-log", out.describe().as_bytes()) {
             record.artifacts.push(id);
@@ -358,7 +358,7 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
             if let Some(id) = evidence.put("observation", decision.report.as_bytes()) {
                 record.artifacts.push(id);
             }
-            obs = Observed { outcome: ReproOutcome::AssertionFailure, signature: decision.signature.clone(), report: decision.report.clone() };
+            obs = Observed { outcome: ReproOutcome::AssertionFailure, signature: decision.signature.clone(), report: decision.report.clone(), ..Default::default() };
             if !at_peer {
                 // The debugger's stack placed the state in the function.
                 record.reachability.function_reached = true;
@@ -843,7 +843,7 @@ mod tests {
 
     #[test]
     fn running_out_of_time_is_a_hang_only_where_one_is_predicted() {
-        let timeout = outcome::Observed { outcome: ReproOutcome::HangTimeout, signature: Some(ngnomes_core::domain::CrashSignature { tool: "timeout".into(), kind: "hang".into(), ..Default::default() }), report: String::new() };
+        let timeout = outcome::Observed { outcome: ReproOutcome::HangTimeout, signature: Some(ngnomes_core::domain::CrashSignature { tool: "timeout".into(), kind: "hang".into(), ..Default::default() }), report: String::new(), ..Default::default() };
         let reach = ngnomes_core::domain::ReachabilitySignals::default();
         let with = |family: CweFamily, expected: ExpectedSignal| {
             let mut t = (*target()).clone();
@@ -1035,7 +1035,7 @@ mod tests {
         t.candidate.family = CweFamily::Input;
         t.candidate.expected_signal = ExpectedSignal::Assertion;
         let sig = ngnomes_core::domain::CrashSignature { tool: "assertion".into(), kind: "assertion".into(), frames: vec!["inflate .ngnomes-repro/repro.c:15".into()], headline: String::new() };
-        let obs = Observed { outcome: ReproOutcome::AssertionFailure, signature: Some(sig), report: String::new() };
+        let obs = Observed { outcome: ReproOutcome::AssertionFailure, signature: Some(sig), report: String::new(), ..Default::default() };
         let (ok, why) = judge(&t, &obs, &ReachabilitySignals::default());
         assert!(!ok && why.contains("coverage does not show"), "{why}");
         let reached = ReachabilitySignals { known: true, file_reached: true, function_reached: true, ..Default::default() };
@@ -1050,7 +1050,7 @@ mod tests {
         assert!(!judge(&l, &obs, &ReachabilitySignals::default()).0);
         assert!(judge(&l, &obs, &reached).0);
         let overflow = ngnomes_core::domain::CrashSignature { tool: "asan".into(), kind: "heap-buffer-overflow".into(), frames: vec!["inflate inflate.c:10".into()], headline: String::new() };
-        let (ok, why) = judge(&l, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(overflow), report: String::new() }, &reached);
+        let (ok, why) = judge(&l, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(overflow), report: String::new(), ..Default::default() }, &reached);
         assert!(!ok && why.contains("different signal class"), "{why}");
         // Memory-safety prediction: a driver assert never counts.
         let mut m = (*target()).clone();
@@ -1063,7 +1063,7 @@ mod tests {
         p.candidate.family = CweFamily::Pointer;
         p.scope_functions.push("suffix_object".into());
         let uaf = ngnomes_core::domain::CrashSignature { tool: "asan".into(), kind: "heap-use-after-free".into(), frames: vec!["suffix_object cJSON.c:2001".into(), "main .ngnomes-repro/repro.c:8".into()], headline: String::new() };
-        let (ok, why) = judge(&p, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(uaf), report: String::new() }, &ReachabilitySignals::default());
+        let (ok, why) = judge(&p, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(uaf), report: String::new(), ..Default::default() }, &ReachabilitySignals::default());
         assert!(ok, "{why}");
     }
 
@@ -1077,15 +1077,15 @@ mod tests {
         // not name: inflate() is only the caller they share.
         let report = "WARNING: ThreadSanitizer: data race (pid=1)\n  Read of size 4 at 0x7 by thread T2:\n    #0 match_config /work/url.c:608 (lib.so+0x1)\n    #1 match_conn /work/url.c:969 (lib.so+0x1)\n    #2 inflate /work/inflate.c:700 (lib.so+0x1)\n\n  Previous write of size 4 at 0x7 by thread T1:\n    #0 dns_connect /work/dns.c:321 (lib.so+0x1)\n    #1 conn_connect /work/connect.c:321 (lib.so+0x1)\n\nSUMMARY: ThreadSanitizer: data race /work/url.c:608 in match_config\n";
         let sig = ngnomes_core::domain::CrashSignature { tool: "tsan".into(), kind: "data-race".into(), frames: vec!["match_config url.c:608".into(), "match_conn url.c:969".into(), "inflate inflate.c:700".into()], headline: String::new() };
-        let obs = Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig.clone()), report: report.into() };
+        let obs = Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig.clone()), report: report.into(), ..Default::default() };
         let (ok, why) = judge(&t, &obs, &ngnomes_core::domain::ReachabilitySignals::default());
         assert!(!ok && why.contains("neither racing access (match_config url.c:608 and dns_connect dns.c:321)"), "{why}");
         // The candidate's own access racing is the predicted defect.
         let own = report.replace("#0 dns_connect /work/dns.c:321", "#0 inflate /work/inflate.c:650");
-        let (ok, why) = judge(&t, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig.clone()), report: own }, &ngnomes_core::domain::ReachabilitySignals::default());
+        let (ok, why) = judge(&t, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig.clone()), report: own, ..Default::default() }, &ngnomes_core::domain::ReachabilitySignals::default());
         assert!(ok, "{why}");
         // Without the report text the frames decide, as before.
-        let (ok, why) = judge(&t, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig), report: String::new() }, &ngnomes_core::domain::ReachabilitySignals::default());
+        let (ok, why) = judge(&t, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig), report: String::new(), ..Default::default() }, &ngnomes_core::domain::ReachabilitySignals::default());
         assert!(ok, "{why}");
     }
 

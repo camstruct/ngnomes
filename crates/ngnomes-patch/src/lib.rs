@@ -149,6 +149,8 @@ impl Layer for PatchLayer {
             return Ok(LayerReport::new(format!("skipped: {} cluster(s) to patch but no validated build profile for this tree", todo.len())));
         };
         let graph = Arc::new(ngnomes_discovery::graph::Graph::load(ctx)?);
+        // The scan's releasing functions: a patch that takes one of their calls away answers for the block.
+        let releases: Arc<std::collections::BTreeSet<String>> = Arc::new(ctx.store.api_roles(ctx.scan).unwrap_or_default().into_iter().filter(|r| matches!(r.kind, ngnomes_core::domain::RoleKind::Deallocator | ngnomes_core::domain::RoleKind::Clears)).map(|r| r.name).collect());
         let sources = Arc::new(ngnomes_context::sources::SourceCache::new(ctx.scope.root.clone()));
 
         // ---- semantics, once (container from the plain image for git history)
@@ -269,6 +271,7 @@ impl Layer for PatchLayer {
                 cluster: cl,
                 candidate: rep,
                 functions: Arc::new(graph.functions.clone()),
+                releases: Arc::clone(&releases),
                 reproducers: infos,
                 variant,
                 image,
