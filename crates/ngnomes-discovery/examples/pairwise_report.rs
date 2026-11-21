@@ -22,7 +22,7 @@ use std::path::PathBuf;
 
 use ngnomes_core::scope::{ScanKind, ScanScope};
 use ngnomes_discovery::graph::Graph;
-use ngnomes_discovery::hunt::pairwise;
+use ngnomes_discovery::hunt::{beside, pairwise, MAX_SIBLINGS};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -44,6 +44,9 @@ fn main() {
     found.sort_by_key(|(f, p)| (p.copies, std::cmp::Reverse(p.dealt_with.len()), f.name.clone()));
     let copies = found.iter().filter(|(_, p)| p.copies).count();
     println!("{} function(s), {} comparison(s) and {} cop(ies) of two objects of one struct type", listed.len(), found.len() - copies, copies);
+    graph.flows = ngnomes_analysis::flows::FieldFlows::build(&graph.functions);
+    let mut with_beside = 0usize;
+    let mut sibling_lines = 0usize;
     for (f, p) in &found {
         println!(
             "  {} {} ({}): two `{}`, {} {} field(s), leaves out {}{}",
@@ -56,7 +59,16 @@ fn main() {
             p.left_out.len(),
             if p.left_out.is_empty() { String::new() } else { format!(": {}", p.left_out.iter().take(8).cloned().collect::<Vec<_>>().join(", ")) }
         );
+        // What the completeness investigation is shown beside the type.
+        if let Some(b) = beside(&graph, f, p, MAX_SIBLINGS) {
+            with_beside += 1;
+            sibling_lines += b.siblings.len();
+            for line in b.describe(&p.type_name, p.copies).lines() {
+                println!("      {line}");
+            }
+        }
     }
+    println!("{with_beside} of {} comparison(s) and cop(ies) have a type held by value where a caller reaches it: {sibling_lines} member line(s) beside it in all", found.len());
 
     let mut holding: Vec<_> = listed.iter().map(|f| (f, graph.held_by(f, 8).into_iter().filter(|h| h.handed_to.iter().any(|c| ngnomes_discovery::signals::keeps(c))).collect::<Vec<_>>())).filter(|(_, h)| !h.is_empty()).collect();
     holding.sort_by_key(|(f, h)| (std::cmp::Reverse(h.len()), f.name.clone()));

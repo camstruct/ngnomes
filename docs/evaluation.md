@@ -404,6 +404,15 @@ not in the facts at all. With every definition counted and reached:
 | SSSD | 8,302 | 8,309 |
 | libXi | 141 | 141 |
 
+**What sits beside a compared object.** A comparison or copy whose type
+is held by value in a larger struct, through which a caller reaches it,
+is shown the members beside it there that are read together with the
+type's fields. Counted without a model: curl `lib/` 5 of 20 such
+functions, 34 lines; OpenSSL `ssl/` 2 of 14, 12; krb5 2 of 97, 6;
+GnuTLS 2 of 90, 4; SSSD 2 of 29, 8. For the connection-reuse comparison
+of the curl audit set, the setting whose omission was one of the known
+defects stands first, and the one behind another is in the list.
+
 **What a limit is worth.** A hunter is shown the definitions of the
 constants a function uses that hold a number and of the macros it calls
 that compute. Counted without a model (`pairwise_report`):

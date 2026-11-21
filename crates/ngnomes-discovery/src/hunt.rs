@@ -153,6 +153,144 @@ pub struct Pairwise {
     pub hands_on: bool,
 }
 
+/// A struct the compared type is held in by value, through `member`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    pub type_name: String,
+    pub member: String,
+    /// Callers of the comparing function that reach the type through
+    /// this member.
+    pub callers: Vec<String>,
+}
+
+/// Another member of a holder: kept beside the compared object, not in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sibling {
+    pub holder: String,
+    pub field: String,
+    pub writers: Vec<String>,
+    /// Functions other than its writers that read it and also read fields
+    /// of the compared type: what acts on the two together.
+    pub read_with_key: Vec<String>,
+    /// A writer of it also writes fields of the compared type: it is set
+    /// where the object it stands beside is.
+    pub set_with_key: bool,
+}
+
+/// What sits beside a compared object in the structs that hold it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Beside {
+    pub holders: Vec<Holder>,
+    pub siblings: Vec<Sibling>,
+    /// Siblings that passed the filter and did not fit.
+    pub left: usize,
+}
+
+/// Holders of one type beyond which it is a small value type (a blob, an
+/// address, a time) and the members beside it are whole owning objects.
+const MAX_HOLDERS: usize = 4;
+/// Siblings listed for one comparison.
+pub const MAX_SIBLINGS: usize = 12;
+
+/// The members kept beside a comparison's type in the structs that hold
+/// it by value, where a caller of the comparison reaches the type
+/// through that member: what the decision to treat two such objects as
+/// the same may also depend on, and does not compare. A member is listed
+/// when few functions write it (a setting, not ambient state) and a
+/// function that is none of its writers reads it together with fields of
+/// the compared type: what uses the compared object also consults this,
+/// so the two decide something together. Those read together most often
+/// come first. Nothing is concluded: a reader judges whether a member
+/// changes what is trusted, verified, sent or allowed.
+pub fn beside(graph: &Graph, f: &FunctionRecord, p: &Pairwise, max: usize) -> Option<Beside> {
+    let key = graph.canonical_type(&p.type_name).to_string();
+    // By value: a member whose declared type is the compared type itself, not a pointer to it.
+    let mut held: Vec<(&TypeRecord, &str)> = graph
+        .types
+        .iter()
+        .flat_map(|t| t.fields.iter().filter(|m| !m.type_text.contains('*') && !m.type_text.contains('(') && graph.canonical_type(&base_type(&m.type_text)) == key).map(move |m| (t, m.name.as_str())))
+        .filter(|(t, _)| graph.canonical_type(&t.name) != key)
+        .collect();
+    held.sort_by(|a, b| (a.0.name.as_str(), a.1).cmp(&(b.0.name.as_str(), b.1)));
+    held.dedup_by(|a, b| a.0.name == b.0.name && a.1 == b.1);
+    if held.is_empty() || held.len() > MAX_HOLDERS {
+        return None;
+    }
+    let callers: Vec<&FunctionRecord> = graph.callers.get(&f.id).into_iter().flatten().filter(|c| **c != f.id).filter_map(|c| graph.get(*c)).collect();
+    let mut holders: Vec<Holder> = Vec::new();
+    for (t, member) in held {
+        let holder = graph.canonical_type(&t.name).to_string();
+        let mut through: Vec<String> = callers.iter().filter(|c| c.touches.iter().any(|x| x.field.as_deref() == Some(member) && graph.canonical_type(&x.type_name) == holder)).map(|c| c.name.clone()).collect();
+        through.sort();
+        through.dedup();
+        if !through.is_empty() {
+            holders.push(Holder { type_name: holder, member: member.to_string(), callers: through });
+        }
+    }
+    if holders.is_empty() {
+        return None;
+    }
+    // Functions that deal with the compared type itself, by how.
+    let deals_with_key = |name: &str, kind: TouchKind| graph.by_name.get(name).into_iter().flatten().any(|&i| graph.functions[i].touches.iter().any(|x| x.kind == kind && x.field.is_some() && graph.canonical_type(&x.type_name) == key));
+    // The members through which a holder holds the type are the type, not beside it.
+    let holding: BTreeSet<(String, String)> = holders.iter().map(|h| (h.type_name.clone(), h.member.clone())).collect();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut siblings: Vec<Sibling> = Vec::new();
+    for h in &holders {
+        let Some(record) = graph.types.iter().find(|t| graph.canonical_type(&t.name) == h.type_name && !t.fields.is_empty()) else { continue };
+        for field in &record.fields {
+            let at = (h.type_name.clone(), field.name.clone());
+            if holding.contains(&at) || !seen.insert(at) {
+                continue;
+            }
+            let writers = graph.flows.writers(&h.type_name, &field.name);
+            if writers.is_empty() || writers.len() > ngnomes_analysis::flows::MAX_WRITERS {
+                continue;
+            }
+            let read_with_key: Vec<String> = graph.flows.readers(&h.type_name, &field.name).into_iter().filter(|r| !writers.contains(r) && deals_with_key(r, TouchKind::Read)).collect();
+            if read_with_key.is_empty() {
+                continue;
+            }
+            let set_with_key = writers.iter().any(|w| deals_with_key(w, TouchKind::Write));
+            siblings.push(Sibling { holder: h.type_name.clone(), field: field.name.clone(), writers, read_with_key, set_with_key });
+        }
+    }
+    siblings.sort_by_key(|s| (std::cmp::Reverse(s.read_with_key.len()), !s.set_with_key, s.writers.len(), s.holder.clone(), s.field.clone()));
+    let left = siblings.len().saturating_sub(max);
+    siblings.truncate(max);
+    Some(Beside { holders, siblings, left })
+}
+
+impl Beside {
+    /// The lines an investigation is shown; `copies` when the function
+    /// copies the objects instead of comparing them.
+    pub fn describe(&self, type_name: &str, copies: bool) -> String {
+        let (done, object) = if copies { ("copied", "the copied object") } else { ("compared", "the compared object") };
+        let mut out = String::new();
+        for h in &self.holders {
+            out.push_str(&format!("`{type_name}` is held by value as `{}.{}`, reached that way by {}.\n", h.type_name, h.member, h.callers.join(", ")));
+        }
+        if self.siblings.is_empty() {
+            return out;
+        }
+        out.push_str(&format!("Beside it in those structs, members few functions set that are read together with {object}, none of them {done}:\n"));
+        for s in &self.siblings {
+            out.push_str(&format!(
+                "  {}.{}: written by {}; read with {object} by {}{}\n",
+                s.holder,
+                s.field,
+                s.writers.join(", "),
+                s.read_with_key.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+                if s.set_with_key { format!(" (its writer also sets {object})") } else { String::new() }
+            ));
+        }
+        if self.left > 0 {
+            out.push_str(&format!("  ({} more such member(s) left out)\n", self.left));
+        }
+        out
+    }
+}
+
 /// The struct a function touches through parameters declared as
 /// `written`: the type of that name, or, when the parameters are
 /// declared through a typedef, the shared object whose record lists
@@ -465,7 +603,7 @@ pub fn targets(graph: &Graph, ledger: &Ledger, leads: &Leads, in_scope: &BTreeSe
                     function: Some(f.id),
                     label: format!("completeness: {}", f.name),
                     lead: format!(
-                        "`{}` ({}) takes two `{}` and {does} {} of the type's {} fields: it {verb} them.\nFields it {does}: {}\nFields it never touches: {}{}",
+                        "`{}` ({}) takes two `{}` and {does} {} of the type's {} fields: it {verb} them.\nFields it {does}: {}\nFields it never touches: {}{}{}",
                         f.name,
                         f.file.display(),
                         p.type_name,
@@ -473,7 +611,9 @@ pub fn targets(graph: &Graph, ledger: &Ledger, leads: &Leads, in_scope: &BTreeSe
                         p.dealt_with.len() + p.left_out.len(),
                         p.dealt_with.join(", "),
                         if p.left_out.is_empty() { "none that the facts list".to_string() } else { p.left_out.join(", ") },
-                        if p.hands_on { "\nIt also passes an object of the type whole to another function, which may deal with more of it." } else { "" }
+                        if p.hands_on { "\nIt also passes an object of the type whole to another function, which may deal with more of it." } else { "" },
+                        // What the decision may also depend on and is not a field of the type at all.
+                        beside(graph, f, &p, MAX_SIBLINGS).map(|b| format!("\n{}", b.describe(&p.type_name, p.copies).trim_end())).unwrap_or_default()
                     ),
                     // A comparison of many fields is a comparison of
                     // configurations; a copy ranks behind it, and so does
@@ -1435,6 +1575,66 @@ mod tests {
         assert!(c.copies && c.left_out == vec!["verify".to_string(), "ca_file".into()], "{c:?}");
         let whole = func("cfg_clone", &[("dst", "struct cfg *dst"), ("src", "const struct cfg *src")], &[("cfg", "host", Write), ("cfg", "port", Write), ("cfg", "verify", Write), ("cfg", "ca_file", Write), ("cfg", "host", Read), ("cfg", "port", Read)]);
         assert_eq!(pairwise(&g, &whole), None, "a copy of every field is complete");
+    }
+
+    /// A comparison's type held by value in a larger struct: the members
+    /// beside it there, which few functions set and others act on, are
+    /// listed with their writers and readers. A pointer to the type is no
+    /// holder, a small value type held everywhere is left alone, and a
+    /// holder no caller reaches the type through says nothing.
+    #[test]
+    fn what_sits_beside_a_compared_object_is_listed() {
+        use ngnomes_analysis::flows::FieldFlows;
+        use ngnomes_core::domain::CallEdge;
+        use TouchKind::{Read, Write};
+        let two = [("a", "const struct cfg *a"), ("b", "const struct cfg *b")];
+        let same = func("cfg_same", &two, &[("cfg", "host", Read), ("cfg", "port", Read), ("cfg", "verify", Read)]);
+        let reuse = func("conn_reuse", &[("c", "struct conn *c")], &[("conn", "cfg", Read), ("conn", "id", Read)]);
+        let setup = func("conn_setup", &[("c", "struct conn *c")], &[("conn", "native_store", Write), ("cfg", "host", Write)]);
+        // Reads the member together with the compared object: the two decide something together.
+        let verify = func("tls_verify", &[("c", "struct conn *c")], &[("conn", "native_store", Read), ("conn", "timeout", Read), ("cfg", "verify", Read)]);
+        // Reads a member and nothing of the compared object.
+        let logger = func("conn_log", &[("c", "struct conn *c")], &[("conn", "label", Read)]);
+        let namer = func("conn_name", &[("c", "struct conn *c")], &[("conn", "label", Write)]);
+        let timer = func("conn_timer", &[("c", "struct conn *c")], &[("conn", "timeout", Write)]);
+        let lone = func("conn_mark", &[("c", "struct conn *c")], &[("conn", "unread", Write)]);
+        let mut ambient: Vec<FunctionRecord> = (0..8).map(|i| func(&format!("touch{i}"), &[("c", "struct conn *c")], &[("conn", "id", Write)])).collect();
+        let mut all = vec![same.clone(), reuse.clone(), setup, verify, timer, lone, logger, namer];
+        all.append(&mut ambient);
+        let mut g = Graph::of(all, vec![CallEdge { from: reuse.id, to: Some(same.id), callee: "cfg_same".into(), sites: 1, indirect: false }]);
+        let fields = |names: &[(&str, &str)]| names.iter().map(|(n, t)| Param { name: n.to_string(), type_text: t.to_string() }).collect::<Vec<_>>();
+        g.types.push(TypeRecord { id: Uuid::new_v4(), file: PathBuf::from("a.h"), name: "cfg".into(), kind: TypeKind::Struct, fields: fields(&[("host", "char *"), ("port", "int"), ("verify", "int"), ("ca_file", "char *")]), line_start: 1, line_end: 6, aliases: vec![] });
+        g.types.push(TypeRecord { id: Uuid::new_v4(), file: PathBuf::from("a.h"), name: "conn".into(), kind: TypeKind::Struct, fields: fields(&[("cfg", "struct cfg"), ("native_store", "BIT(native_store)"), ("timeout", "int"), ("unread", "int"), ("id", "int"), ("label", "char *")]), line_start: 7, line_end: 13, aliases: vec![] });
+        // A pointer to the type is no holder.
+        g.types.push(TypeRecord { id: Uuid::new_v4(), file: PathBuf::from("a.h"), name: "opts".into(), kind: TypeKind::Struct, fields: fields(&[("cfg", "struct cfg *"), ("flag", "int")]), line_start: 14, line_end: 16, aliases: vec![] });
+        g.flows = FieldFlows::build(&g.functions);
+
+        let p = pairwise(&g, &same).unwrap();
+        let b = beside(&g, &same, &p, MAX_SIBLINGS).expect("held by value in conn, reached that way by conn_reuse");
+        assert_eq!(b.holders, vec![Holder { type_name: "conn".into(), member: "cfg".into(), callers: vec!["conn_reuse".into()] }]);
+        assert_eq!(b.siblings.iter().map(|s| (s.field.as_str(), s.set_with_key)).collect::<Vec<_>>(), vec![("native_store", true), ("timeout", false)], "left out: a member nobody reads, one everybody writes, and one read only apart from the compared object; the one set where the compared object is comes first");
+        assert_eq!((b.siblings[0].writers.clone(), b.siblings[0].read_with_key.clone()), (vec!["conn_setup".to_string()], vec!["tls_verify".to_string()]));
+        let text = b.describe(&p.type_name, false);
+        assert!(text.contains("`cfg` is held by value as `conn.cfg`, reached that way by conn_reuse.") && text.contains("  conn.native_store: written by conn_setup; read with the compared object by tls_verify (its writer also sets the compared object)"), "{text}");
+        assert!(b.describe(&p.type_name, true).contains("none of them copied"));
+        // Capped, with a count of what was left out.
+        let one = beside(&g, &same, &p, 1).unwrap();
+        assert_eq!((one.siblings.len(), one.left), (1, 1));
+        assert!(one.describe("cfg", false).contains("(1 more such member(s) left out)"));
+
+        // No caller reaches it through the member: nothing to say.
+        let mut alone = Graph::of(g.functions.clone(), vec![]);
+        alone.types = g.types.clone();
+        alone.flows = FieldFlows::build(&alone.functions);
+        assert_eq!(beside(&alone, &same, &p, MAX_SIBLINGS), None);
+        // A value type held in many structs is a small value type: left alone.
+        let mut many = Graph::of(g.functions.clone(), g.call_edges.clone());
+        many.types = g.types.clone();
+        for i in 0..MAX_HOLDERS {
+            many.types.push(TypeRecord { id: Uuid::new_v4(), file: PathBuf::from("b.h"), name: format!("other{i}"), kind: TypeKind::Struct, fields: fields(&[("cfg", "struct cfg"), ("x", "int")]), line_start: 1, line_end: 3, aliases: vec![] });
+        }
+        many.flows = FieldFlows::build(&many.functions);
+        assert_eq!(beside(&many, &same, &p, MAX_SIBLINGS), None);
     }
 
     /// What is asked about is chosen from the facts: where outside data
