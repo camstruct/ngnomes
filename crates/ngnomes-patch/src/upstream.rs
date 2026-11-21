@@ -187,61 +187,40 @@ enum Moved {
     Gone { at: u32 },
 }
 
-/// Follow a line of `file` through a unified diff.
+/// Follow a line of `file` through a unified diff. The diff is read by
+/// its hunks' counters (`tools::read_hunks`), and only the hunks of the
+/// file of that path: both paths are relative to the tree.
 fn moved(diff: &str, file: &str, line: u32) -> Moved {
-    let ours = |p: &str| {
-        let p = p.trim();
-        let p = p.strip_prefix("a/").or_else(|| p.strip_prefix("b/")).unwrap_or(p);
-        p == file || p.ends_with(&format!("/{file}")) || file.ends_with(&format!("/{p}"))
-    };
-    let mut delta: i64 = 0;
-    let mut in_file = false;
-    let lines: Vec<&str> = diff.lines().collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let l = lines[i];
-        i += 1;
-        if let Some(p) = l.strip_prefix("+++ ") {
-            in_file = ours(p);
-            continue;
-        }
-        let Some((old_start, old_len, new_start, new_len)) = in_file.then(|| ngnomes_discovery::history::hunk_counters(l)).flatten() else { continue };
-        // A hunk that only adds puts its lines after `old_start`.
-        let first = if old_len == 0 { old_start + 1 } else { old_start };
-        if line < first {
-            break;
-        }
-        if line >= first + old_len {
-            delta += i64::from(new_len) - i64::from(old_len);
-            continue;
-        }
-        let (mut o, mut n) = (old_start, new_start);
-        while i < lines.len() && (o < old_start + old_len || lines[i].starts_with('+')) {
-            match lines[i].as_bytes().first() {
-                Some(b'-') => {
-                    let removed = lines[i..].iter().take_while(|x| x.starts_with('-')).count() as u32;
-                    let added = lines[i + removed as usize..].iter().take_while(|x| x.starts_with('+')).count() as u32;
-                    if (o..o + removed).contains(&line) {
-                        return if added > 0 { Moved::Replaced((n..n + added).collect()) } else { Moved::Gone { at: n } };
-                    }
-                    (o, n) = (o + removed, n + added);
-                    i += (removed + added) as usize;
-                    continue;
-                }
-                Some(b'+') => n += 1,
-                Some(b'\\') => {}
-                _ => {
-                    if o == line {
-                        return Moved::To(n);
-                    }
-                    (o, n) = (o + 1, n + 1);
-                }
+    use crate::tools::{read_hunks, Body, Hunks};
+    // The file's hunk lines in order: hunk, kind, number before and after.
+    let mut seen: Vec<(usize, Body, u32, u32)> = Vec::new();
+    let (mut ours, mut hunk) = (false, 0usize);
+    read_hunks(diff, |e| match e {
+        Hunks::File(path) => ours = path == file,
+        Hunks::Hunk => hunk += 1,
+        Hunks::Line(kind, old, new, _) if ours => seen.push((hunk, kind, old, new)),
+        Hunks::Line(..) => {}
+    });
+    // The numbers of the next line before and after the diff, once the
+    // hunk lines above `line` are read.
+    let (mut old_next, mut new_next) = (0u32, 0u32);
+    for (k, &(h, kind, old, new)) in seen.iter().enumerate() {
+        match kind {
+            Body::Context if old == line => return Moved::To(new),
+            Body::Removed if old == line => {
+                // A rewrite is a run of removed lines and the lines added right after it.
+                let end = seen[k..].iter().position(|s| s.0 != h || s.1 != Body::Removed).map_or(seen.len(), |p| k + p);
+                let wrote: Vec<u32> = seen[end..].iter().take_while(|s| s.0 == h && s.1 == Body::Added).map(|s| s.3).collect();
+                return if wrote.is_empty() { Moved::Gone { at: new } } else { Moved::Replaced(wrote) };
             }
-            i += 1;
+            // Below `line`; an added line is put before the line its first number names.
+            _ if old > line => break,
+            Body::Context => (old_next, new_next) = (old + 1, new + 1),
+            Body::Removed => (old_next, new_next) = (old + 1, new),
+            Body::Added => (old_next, new_next) = (old, new + 1),
         }
-        return Moved::To(n);
     }
-    Moved::To((i64::from(line) + delta).max(1) as u32)
+    Moved::To((i64::from(line) + i64::from(new_next) - i64::from(old_next)).max(1) as u32)
 }
 
 /// A replay whose targets are read on the tree with the fix in: each
@@ -360,6 +339,33 @@ mod tests {
         assert_eq!(moved(diff, "src/pkt.c", 20), Moved::To(21), "the line a pure addition follows");
         assert_eq!(moved(diff, "src/pkt.c", 30), Moved::To(32), "below both hunks");
         assert_eq!(moved(diff, "src/other.c", 30), Moved::To(30), "another file");
+    }
+
+    /// A diff is read by its hunks' counters and its paths exactly: a
+    /// file of the same name in another directory is another file, a
+    /// hunk that ends in deletions does not run on into the next file's
+    /// headers, and an added line that begins `++ ` is a line.
+    #[test]
+    fn a_line_is_followed_through_its_own_file_only() {
+        use crate::diff::{patch_text, FileChange};
+        let lines = |n: u32, tag: &str| (1..=n).map(|i| format!("{tag} line {i}\n")).collect::<String>();
+        let change = |path: &str, before: String, after: String| FileChange { path: path.into(), before: Some(before), after };
+        // Five lines put at the top of lib/xinclude.c; a check before line 20 of xinclude.c.
+        let (top, lib) = (lines(40, "top"), lines(40, "lib"));
+        let mut changes = vec![change("lib/xinclude.c", lib.clone(), format!("{}{lib}", lines(5, "new"))), change("xinclude.c", top.clone(), top.replacen("top line 20\n", "check;\ntop line 20\n", 1))];
+        for _ in 0..2 {
+            let diff = patch_text(&changes);
+            assert_eq!((moved(&diff, "xinclude.c", 3), moved(&diff, "xinclude.c", 28)), (Moved::To(3), Moved::To(29)), "{diff}");
+            changes.reverse();
+        }
+        // a.c loses its last two lines; b.c follows in the same diff.
+        let b = lines(5, "b");
+        let diff = patch_text(&[change("a.c", lines(12, "a"), lines(10, "a")), change("b.c", b.clone(), b.replacen("b line 3\n", "b line 3x\n", 1))]);
+        assert_eq!((moved(&diff, "a.c", 11), moved(&diff, "a.c", 12)), (Moved::Gone { at: 11 }, Moved::Gone { at: 11 }), "{diff}");
+        // An added line whose text begins `++ `, then another hunk below it.
+        let c = lines(40, "c");
+        let diff = patch_text(&[change("c.c", c.clone(), c.replacen("c line 10\n", "c line 10\n++ counter;\n", 1).replacen("c line 30\n", "c line 30\nextra;\n", 1))]);
+        assert_eq!(moved(&diff, "c.c", 35), Moved::To(37), "{diff}");
     }
 
     /// Each run is read for itself: an image whose build failed leaves
