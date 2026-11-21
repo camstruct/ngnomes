@@ -706,10 +706,12 @@ flowchart TD
    arguments that would take its place (`configure CFLAGS='…'`, `make CFLAGS=…`,
    `-DCMAKE_C_FLAGS=…`). A short repair agent runs when the derived commands fail or
    build without coverage notes; a build that has the sanitizer and still no
-   coverage after the repair is kept, and the layer says so. The image is reused
-   while it was built with the flags its variant asks for, an argument that lacks
-   one counting as built without it. TSan is a separate variant, built only when a
-   race cluster is queued.
+   coverage after the repair is kept, and the layer says so. The build profile
+   records which images carry coverage notes, so a reused image is read the way it
+   was built, and a run in one without them reports what it reached as unknown.
+   The image is reused while it was built with the flags its variant asks for, an
+   argument that lacks one counting as built without it. TSan is a separate
+   variant, built only when a race cluster is queued.
 4. **The agent writes a reproducer**: a C driver linked against the built library,
    or an input file plus a script that feeds a built binary. A driver may enumerate
    an explicit, bounded set of inputs; there is no mutation engine. Each iteration
@@ -718,7 +720,10 @@ flowchart TD
 5. **Every run is judged** and answered with reachability: whether the candidate's
    file, its function and its landmark lines executed. That tells the agent what is
    missing: initialisation, the right call, or the state constraints. A cluster
-   whose file is never executed is dropped early.
+   whose file is never executed is dropped early. Only the project's counters
+   speak for the file: the reproducer's own sources are never taken for it, and a
+   file with no counters of this run counts as not executed only when the build
+   has coverage notes of its own and a gcov could read what the run wrote.
 6. **Unexpected signals** raised by the target, not by the driver, are promoted to
    new candidates with their own reproducer record.
 7. **The approach is read from the accepted reproducer.** Code parses its sources

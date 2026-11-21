@@ -499,6 +499,7 @@ pub fn missing_flags(v: &BuildVariant, wanted: &str) -> Vec<String> {
 /// commands are derived afresh) where they are written into a command.
 pub fn refresh_flags(profile: &mut BuildProfile, name: &str, missing: &[String]) {
     profile.sanitized_images.remove(name);
+    profile.image_coverage.remove(name);
     let Some(v) = profile.variants.get_mut(name) else { return };
     let keys: Vec<String> = ["CFLAGS", "CXXFLAGS", "LDFLAGS"].iter().filter(|k| v.env.get(**k).map(|f| f.contains("-fsanitize")).unwrap_or(false)).map(|k| k.to_string()).collect();
     if keys.is_empty() {
@@ -510,6 +511,12 @@ pub fn refresh_flags(profile: &mut BuildProfile, name: &str, missing: &[String])
             f.push_str(&format!(" {}", missing.join(" ")));
         }
     }
+}
+
+/// Whether a variant's image carries coverage notes, as its build showed;
+/// an image recorded before that was kept is taken to have them.
+pub fn image_has_coverage(profile: &BuildProfile, variant: Variant) -> bool {
+    profile.image_coverage.get(variant.name()).copied().unwrap_or(true)
 }
 
 /// Ensure the variant image exists for this profile: reuse, else build and
@@ -525,7 +532,11 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
         refresh_flags(profile, variant.name(), &missing);
     } else if let Some(img) = profile.sanitized_images.get(variant.name()) {
         if ctx.sandboxes.image_exists(img).await? {
-            return Ok((Some(img.clone()), VariantEvidence { sanitizer_symbols: 1, gcno_files: u32::from(cfg.coverage), gcov_available: cfg.coverage, objects: 0 }, format!("reused {img}")));
+            // What its build showed, where it was recorded; an image recorded
+            // before that was kept is taken to have what was asked for.
+            let covered = cfg.coverage && image_has_coverage(profile, variant);
+            let note = if cfg.coverage && !covered { format!("reused {img}; WITHOUT COVERAGE: no run in this variant can say what it reached") } else { format!("reused {img}") };
+            return Ok((Some(img.clone()), VariantEvidence { sanitizer_symbols: 1, gcno_files: u32::from(covered), gcov_available: covered, objects: 0 }, note));
         }
     }
     let Some(base) = profile.image.clone() else {
@@ -609,6 +620,7 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
     };
     let _ = sandbox.destroy().await;
     profile.sanitized_images.insert(variant.name().into(), image.clone());
+    profile.image_coverage.insert(variant.name().into(), evidence.coverage());
     profile.variants.insert(variant.name().into(), BuildVariant { configure: final_plan.configure.clone(), build: final_plan.build.clone(), env: final_plan.env.clone() });
     if variant == Variant::AddressUndefined && profile.sanitized.as_ref().map(|s| s.build.is_empty() && s.configure.is_empty()).unwrap_or(true) {
         profile.sanitized = Some(BuildVariant { configure: final_plan.configure.clone(), build: final_plan.build.clone(), env: final_plan.env.clone() });

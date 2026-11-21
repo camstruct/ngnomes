@@ -32,8 +32,10 @@ const OTHERS: usize = 40;
 /// `url.gcda`, `libcurl_la-url.gcda`) and [`OTHERS`] more follow, which
 /// is where a header's functions and an amalgamated unit show up. A last
 /// line says whether the dump decides the file's absence: every counter
-/// file was converted, or the build has an object of that name and this
-/// run wrote no counters for it.
+/// file was converted and the build itself has coverage notes, or the
+/// build has a note of that name and this run wrote no counters for it.
+/// The reproducer's own counters (it is built with coverage) say nothing
+/// of the project's, and with no gcov to read them nothing is decided.
 pub fn dump_command(file: &str) -> String {
     let base = file.rsplit('/').next().unwrap_or(file);
     let stem: String = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base).chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+')).collect();
@@ -45,7 +47,8 @@ pub fn dump_command(file: &str) -> String {
          if [ $# -eq 0 ]; then echo NO_GCDA; exit 0; fi; \
          for g in \"$@\"; do d=$(dirname \"$g\"); b=$(basename \"$g\"); \
            (cd \"$d\" && (gcov --json-format --stdout \"$b\" 2>/dev/null || llvm-cov gcov --json-format --stdout \"$b\" 2>/dev/null) | tr -d '\\n'; echo) >> {DUMP_PATH}; done; \
-         if [ $# -ge \"$total\" ] || [ -n \"$(find . -name '*.gcno' -type f {own_notes} 2>/dev/null | head -1)\" ]; then echo '{{\"files\":[],\"decisive\":true}}' >> {DUMP_PATH}; fi; echo DUMPED"
+         if {{ command -v gcov >/dev/null 2>&1 || command -v llvm-cov >/dev/null 2>&1; }} && {{ {{ [ $# -ge \"$total\" ] && [ -n \"$(find . -path ./{repro} -prune -o -name '*.gcno' -type f -print 2>/dev/null | head -1)\" ]; }} || [ -n \"$(find . -path ./{repro} -prune -o -name '*.gcno' -type f {own_notes} -print 2>/dev/null | head -1)\" ]; }}; then echo '{{\"files\":[],\"decisive\":true}}' >> {DUMP_PATH}; fi; echo DUMPED",
+        repro = crate::tools::REPRO_DIR
     )
 }
 
@@ -100,9 +103,14 @@ pub fn reachability(json: &str, file: &str, function: &str, range: (u32, u32), l
     }
     // The same source can sit in several objects (a shared and a static
     // library, a test binary): the one that ran is the one that counts.
-    let covering: Vec<&GcovFile> = docs.iter().flat_map(|d| d.files.iter()).filter(|f| f.file.rsplit('/').next().unwrap_or(&f.file) == base).collect();
+    // The reproducer's own sources are never the candidate's file, whatever
+    // they are called, and a document that does not name the file says
+    // nothing of its lines.
+    let repro = format!("{}/", crate::tools::REPRO_DIR);
+    let own = |f: &GcovFile| f.file.starts_with(&repro) || f.file.starts_with(&format!("./{repro}")) || f.file.contains(&format!("/{repro}"));
+    let covering: Vec<&GcovFile> = docs.iter().flat_map(|d| d.files.iter()).filter(|f| !own(f) && f.file.rsplit('/').next().unwrap_or(&f.file) == base).collect();
     let ran = |f: &&GcovFile| f.lines.iter().any(|l| l.count > 0);
-    let Some(f) = covering.iter().copied().find(ran).or(covering.first().copied()).or_else(|| if docs.len() == 1 { docs[0].files.first() } else { None }) else {
+    let Some(f) = covering.iter().copied().find(ran).or(covering.first().copied()) else {
         // Counters were written and none is this file's: the file did
         // not run when the dump can tell, unknown otherwise.
         return docs.iter().any(|d| d.decisive).then(|| ReachabilitySignals { known: true, lines_expected: landmark_lines.to_vec(), ..Default::default() });
@@ -252,5 +260,59 @@ mod tests {
         let r = ReachabilitySignals { known: true, file_reached: true, function_reached: true, lines_expected: vec![5], lines_reached: vec![5], ..Default::default() };
         assert!(diagnose(&r, "a.c", "f").contains("no signal fired"));
         assert!(dump_command("src/inflate.c").contains("-newer") && dump_command("x").contains(DUMP_PATH) && reset_command().contains("touch"));
+    }
+
+    /// The dump's closing line decides a file's absence only for a build
+    /// that has coverage notes of its own: the reproducer's counters (it is
+    /// always built with coverage) are no evidence about the project's, and
+    /// with no gcov to read counters nothing is decided. Run in the shell,
+    /// with the container's paths moved into a temporary directory and a
+    /// PATH that holds only the tools the dump uses and, when asked, a
+    /// stand-in for gcov.
+    #[test]
+    fn the_dump_decides_nothing_for_a_build_without_coverage_notes() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::path::Path;
+        let dir = std::env::temp_dir().join(format!("ngnomes-dump-{}", uuid::Uuid::new_v4()));
+        let (tree, tools, with_gcov) = (dir.join("tree"), dir.join("tools"), dir.join("gcov"));
+        for d in [&tree.join(crate::tools::REPRO_DIR), &tree.join("src"), &tools, &with_gcov] {
+            fs::create_dir_all(d).unwrap();
+        }
+        for t in ["find", "awk", "wc", "head", "dirname", "basename", "tr"] {
+            let Some(p) = ["/usr/bin", "/bin"].iter().map(|d| Path::new(d).join(t)).find(|p| p.exists()) else { return };
+            symlink(p, tools.join(t)).unwrap();
+        }
+        let gcov = with_gcov.join("gcov");
+        fs::write(&gcov, "#!/bin/sh\necho '{\"files\":[{\"file\":\".ngnomes-repro/pkt.c\",\"functions\":[],\"lines\":[{\"line_number\":9,\"count\":1}]}]}'\n").unwrap();
+        fs::set_permissions(&gcov, fs::Permissions::from_mode(0o755)).unwrap();
+        let (marker, dump) = (dir.join("marker"), dir.join("dump.jsonl"));
+        let cmd = dump_command("src/pkt.c").replace(MARKER, marker.to_str().unwrap()).replace(DUMP_PATH, dump.to_str().unwrap());
+        let run = |gcov: bool| -> String {
+            fs::write(&marker, "").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            // The reproducer's counters, written by the run after the marker.
+            fs::write(tree.join(crate::tools::REPRO_DIR).join("repro.gcno"), "").unwrap();
+            fs::write(tree.join(crate::tools::REPRO_DIR).join("repro.gcda"), "").unwrap();
+            let path = if gcov { format!("{}:{}", with_gcov.display(), tools.display()) } else { tools.display().to_string() };
+            let out = std::process::Command::new("/bin/sh").arg("-c").arg(&cmd).current_dir(&tree).env("PATH", path).output().unwrap();
+            assert!(String::from_utf8_lossy(&out.stdout).contains("DUMPED"), "{out:?}");
+            fs::read_to_string(&dump).unwrap()
+        };
+        // Only the reproducer has notes: nothing is decided.
+        let d = run(true);
+        assert!(!d.contains("decisive"), "{d}");
+        assert!(reachability(&d, "src/pkt.c", "pkt_parse", (1, 20), &[9]).is_none());
+        // The file's own note, and no counters for it from this run: it did not run.
+        fs::write(tree.join("src/pkt.gcno"), "").unwrap();
+        let d = run(true);
+        assert!(reachability(&d, "src/pkt.c", "pkt_parse", (1, 20), &[9]).is_some_and(|r| r.known && !r.file_reached), "{d}");
+        // ... unless no gcov could read what the run wrote.
+        assert!(!run(false).contains("decisive"));
+        // Another unit's note, every counter file converted: decided too.
+        fs::remove_file(tree.join("src/pkt.gcno")).unwrap();
+        fs::write(tree.join("src/other.gcno"), "").unwrap();
+        assert!(run(true).contains("decisive"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

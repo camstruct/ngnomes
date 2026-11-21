@@ -54,6 +54,8 @@ pub async fn replays(ctx: &LayerContext) -> Result<Vec<Arc<ClusterJob>>> {
         }
         let variant = Variant::for_family(rep.family);
         let Some(image) = profile.sanitized_images.get(variant.name()).cloned() else { continue };
+        // An image kept without coverage notes cannot say what a run reached.
+        let coverage = coverage && ngnomes_repro::sanitize::image_has_coverage(&profile, variant);
         let plan = ngnomes_repro::sanitize::plan(&profile, variant, coverage);
         let settings = crate::tools::run_settings(ctx, variant, coverage, ngnomes_repro::sanitize::BuildDirs::of(&profile, &plan));
         let mut infos = Vec::new();

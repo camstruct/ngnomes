@@ -399,6 +399,28 @@ async fn a_variant_without_coverage_notes_is_repaired_and_otherwise_kept_with_a_
     assert!(llm.count("You repair a C/C++ build configuration") >= 1, "the build without coverage went to repair: {s}");
     assert!(s.contains("0 coverage note(s)") && s.contains("WITHOUT COVERAGE: the repair could not bring the coverage flag to the compiler"), "{s}");
     assert_eq!(sb.snapshots().len(), 1, "the instrumented build is still the variant");
+    let variant = ngnomes_repro::sanitize::Variant::AddressUndefined;
+    let profile = store.build_profiles().unwrap().into_iter().find(|p| p.sanitized_images.contains_key(variant.name())).expect("the variant image is recorded");
+    assert_eq!(profile.image_coverage.get(variant.name()), Some(&false), "the profile says the image has no coverage");
+    assert!(!ngnomes_repro::sanitize::image_has_coverage(&profile, variant));
+
+    // The next scan of the tree reuses the image as it is: still without
+    // coverage, so no run is read for what it reached, and no candidate is
+    // given up on as never reaching its file.
+    let repairs = llm.count("You repair a C/C++ build configuration");
+    let dumps = |sb: &ScriptedSandbox| sb.commands().iter().filter(|c| c.contains(ngnomes_repro::coverage::DUMP_PATH) && c.contains("gcov")).count();
+    let dumped = dumps(&sb);
+    let c2 = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    seed(&root, &store, c2.scan, &cfg);
+    store.put_build_profile(profile).unwrap();
+    let report = ReproductionLayer::new().run(&c2).await.unwrap();
+    let s = &report.summary;
+    assert!(s.contains("reused ") && s.contains("WITHOUT COVERAGE: no run in this variant can say what it reached"), "{s}");
+    assert_eq!(llm.count("You repair a C/C++ build configuration"), repairs, "nothing is built again");
+    assert_eq!(dumps(&sb), dumped, "no coverage is dumped from an image without notes");
+    let records = store.reproducers(c2.scan).unwrap();
+    // What a run reached is known only from its report's frames, never "not reached".
+    assert!(!records.is_empty() && records.iter().all(|r| !r.non_viable && r.runs.iter().all(|run| !run.reachability.known || run.reachability.file_reached)), "{records:?}");
     fs::remove_dir_all(&root).ok();
 }
 

@@ -216,6 +216,8 @@ impl Layer for PatchLayer {
                 skipped_no_image += 1;
                 continue;
             };
+            // Coverage as the image has it: one kept without it cannot say a landmark was not reached.
+            let coverage = coverage && ngnomes_repro::sanitize::image_has_coverage(&profile, variant);
             let plan = ngnomes_repro::sanitize::plan(&profile, variant, coverage);
             let settings = tools::run_settings(ctx, variant, coverage, ngnomes_repro::sanitize::BuildDirs::of(&profile, &plan));
             // Measured once per variant on its pristine image.
