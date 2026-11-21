@@ -720,8 +720,11 @@ flowchart TD
 4. **The agent writes a reproducer**: a C driver linked against the built library,
    or an input file plus a script that feeds a built binary. A driver may enumerate
    an explicit, bounded set of inputs; there is no mutation engine. Each iteration
-   restarts the agent with the previous files, every run's verdict and the last
-   diagnostic, under a growing step cap.
+   restarts the agent with the previous files, every run's verdict, the last
+   diagnostic and the last attempt's own account of where it stopped, under a
+   growing step cap. Each attempt is told its budget and that what it only read
+   is not carried; at half of it the agent is reminded to run what it has, and
+   the last step asks for notes for the next attempt.
 5. **Every run is judged** and answered with reachability: whether the candidate's
    file, its function and its landmark lines executed. That tells the agent what is
    missing: initialisation, the right call, or the state constraints. A cluster

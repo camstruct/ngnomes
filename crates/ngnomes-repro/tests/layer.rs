@@ -488,6 +488,61 @@ async fn a_repair_is_held_to_coverage_and_its_fallback_is_built_fresh() {
     fs::remove_dir_all(&root).ok();
 }
 
+/// The first attempt only says what it found; the second is told it.
+struct Handover {
+    inner: Arc<RoutingMock>,
+}
+#[async_trait]
+impl LlmProvider for Handover {
+    fn name(&self) -> &str {
+        "handover"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        let reproducing = req.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS"));
+        let told = req.messages.iter().any(|m| m.role == Role::User && m.content.contains("where the last attempt said it stopped"));
+        if !reproducing || told {
+            return self.inner.complete(req).await;
+        }
+        self.inner.requests.lock().unwrap().push(req.clone());
+        let mut resp = ChatResponse::text("notes: pkt_parse copies n bytes into a 64-byte buffer; 65 should do it; nothing run yet");
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+/// An attempt that only read leaves the next one its own account of what
+/// it learned, and every attempt is told its budget and what carries into
+/// the next: files, verdicts and that account, never what was only read.
+#[tokio::test]
+async fn an_attempt_hands_the_next_what_it_said_when_it_stopped() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let llm = Arc::new(Handover { inner: routing.clone() });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let c = ctx(&root, store.clone(), llm, cfg.clone(), scripted(ASAN));
+    seed(&root, &store, c.scan, &cfg);
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("reproduced 1 of 1 cluster(s)"), "{}", report.summary);
+    let tasks: Vec<String> = routing
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS")))
+        .filter_map(|r| r.messages.iter().find(|m| m.role == Role::User).map(|m| m.content.clone()))
+        .collect();
+    assert!(tasks[0].contains("=== This attempt ===\nIt has 8 steps (attempt 1 of at most 5)"), "{}", tasks[0]);
+    let second = tasks.iter().find(|t| t.contains("attempt 2 of at most 5")).expect("a second attempt");
+    assert!(second.contains("--- where the last attempt said it stopped (its own account, unverified) ---\nnotes: pkt_parse copies n bytes into a 64-byte buffer"), "{second}");
+    fs::remove_dir_all(&root).ok();
+}
+
 /// An attempt the model cut short concluded nothing: a resumed scan makes
 /// it again, and its record takes the old one's place. A record written
 /// before the flag existed is known by its notes.

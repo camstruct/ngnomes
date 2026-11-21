@@ -249,6 +249,9 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     let mut flagged = 0u32;
     let mut submitted = false;
     let mut transcripts: Vec<String> = Vec::new();
+    // What the last attempt said when it stopped: its own account of what it
+    // had learned, carried as such (what it only read is not otherwise).
+    let mut handover = String::new();
     for i in 0..cfg.max_iterations.max(1) {
         if ctx.skip_requested() {
             note.push_str("skipped by the operator; ");
@@ -265,15 +268,26 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         } else {
             let st = state.lock().unwrap();
             let diag = st.last_run().map(|r| coverage::diagnose(&r.reachability, &target.file, &target.function)).unwrap_or_default();
-            prompts::prior_context(i, &st.files, &runs_summary(&st), &diag)
+            prompts::prior_context(i, &st.files, &runs_summary(&st), &diag, &handover)
         };
         let mut task = prompts::task(rep, &function_source, &path, variant.name(), &flags, &build_note, &test_hint, cluster.members.len(), &prior);
         task.push_str(prompts::PEER_NOTE);
         if observable {
             task.push_str(&prompts::observe_note(&kinds, observe));
         }
+        task.push_str(&prompts::budget_note(steps, i + 1, cfg.max_iterations.max(1)));
         let provider = if flagged > 0 { Arc::clone(&llm_strong) } else { Arc::clone(&llm_dyn) };
-        let agent = AgentLoop::new(provider, tools.clone(), AgentConfig { max_steps: steps, ..AgentConfig::default() }.nudged(2).labelled(format!("reproduce: {} (iteration {}{})", rep.function_name, i + 1, if flagged > 0 { ", strong tier" } else { "" })).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
+        let mut agent_cfg = AgentConfig { max_steps: steps, ..AgentConfig::default() }
+            .nudged(2)
+            .labelled(format!("reproduce: {} (iteration {}{})", rep.function_name, i + 1, if flagged > 0 { ", strong tier" } else { "" }))
+            .observed(ctx.agent_observer())
+            .steered(ctx.agent_steering())
+            .closing(prompts::CLOSING);
+        if steps >= 4 {
+            let at = steps / 2 + 1;
+            agent_cfg = agent_cfg.reminded(at, prompts::halfway(at - 1, steps));
+        }
+        let agent = AgentLoop::new(provider, tools.clone(), agent_cfg);
         iterations = i + 1;
         let run = match agent.run(prompts::SYSTEM, &task).await {
             Ok(r) => r,
@@ -300,6 +314,10 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
             Err(e) => return Err(e),
         };
         transcripts.push(serde_json::to_string(&run.transcript).unwrap_or_default());
+        handover = match &run.outcome {
+            AgentOutcome::Answered(text) => text.clone(),
+            _ => String::new(),
+        };
         let (matched, file_reached_any, known_any) = {
             let st = state.lock().unwrap();
             let runs_this: Vec<_> = st.runs.iter().filter(|r| r.iteration == i).collect();

@@ -102,6 +102,14 @@ pub struct AgentConfig {
     /// libexpat 28 of 38 reproducer runs ended in prose, many at step 2 of
     /// 24, and every one cost an iteration.
     pub answer_nudges: u32,
+    /// Notes put to the model before the given step (`[harness] …`): where
+    /// a run of several attempts has a point by which something should
+    /// have been tried.
+    pub reminders: Vec<(u32, String)>,
+    /// What the last step asks for, in place of finishing with the best
+    /// result: a run whose answer is carried somewhere says what it should
+    /// hold.
+    pub closing: Option<String>,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -112,7 +120,7 @@ impl std::fmt::Debug for AgentConfig {
 
 impl Default for AgentConfig {
     fn default() -> Self {
-        Self { max_steps: 40, max_tool_output_chars: 24_000, model: None, temperature: None, label: String::new(), id: uuid::Uuid::new_v4(), observer: None, steering: None, answer_nudges: 0 }
+        Self { max_steps: 40, max_tool_output_chars: 24_000, model: None, temperature: None, label: String::new(), id: uuid::Uuid::new_v4(), observer: None, steering: None, answer_nudges: 0, reminders: Vec::new(), closing: None }
     }
 }
 
@@ -132,6 +140,16 @@ impl AgentConfig {
     }
     pub fn steered(mut self, steering: Option<Arc<dyn Steering>>) -> Self {
         self.steering = steering;
+        self
+    }
+    /// Put `note` to the model before step `step` (counted from 1).
+    pub fn reminded(mut self, step: u32, note: impl Into<String>) -> Self {
+        self.reminders.push((step, note.into()));
+        self
+    }
+    /// Ask the last step for `note` instead of the best result.
+    pub fn closing(mut self, note: impl Into<String>) -> Self {
+        self.closing = Some(note.into());
         self
     }
 }
@@ -216,10 +234,11 @@ impl AgentLoop {
                 }
             }
             steps += 1;
+            for (_, note) in self.cfg.reminders.iter().filter(|(at, _)| *at == steps && steps < self.cfg.max_steps) {
+                messages.push(ChatMessage::user(format!("[harness] {note}")));
+            }
             if steps == self.cfg.max_steps && self.cfg.max_steps > 1 {
-                messages.push(ChatMessage::user(
-                    "This is your final step: finish now with the best result you have.",
-                ));
+                messages.push(ChatMessage::user(self.cfg.closing.clone().unwrap_or_else(|| "This is your final step: finish now with the best result you have.".into())));
             }
             let mut req = ChatRequest::new(messages.clone()).with_tools(specs.clone());
             req.model = self.cfg.model.clone();
@@ -389,6 +408,28 @@ mod tests {
         let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Submit)];
         let run = AgentLoop::new(llm, tools, AgentConfig { max_steps: 6, ..AgentConfig::default() }).run("sys", "task").await.unwrap();
         assert!(matches!(run.outcome, AgentOutcome::Answered(_)));
+    }
+
+    /// A reminder is put before its step, and the last step asks for what
+    /// the caller carries on, here notes for a next attempt.
+    #[tokio::test]
+    async fn a_reminder_comes_before_its_step_and_the_last_step_asks_for_the_closing() {
+        let llm = Arc::new(MockProvider::new());
+        for i in 0..3 {
+            llm.push_tool_call("echo", json!({"text": i.to_string()}));
+        }
+        llm.push("notes: the target wants a setup reply first");
+        let echo = Arc::new(Echo { calls: Mutex::new(vec![]) });
+        let tools: Vec<Arc<dyn Tool>> = vec![echo];
+        let cfg = AgentConfig { max_steps: 4, ..AgentConfig::default() }.reminded(3, "half of the steps are used").closing("Last step: write notes for the next attempt.");
+        let run = AgentLoop::new(llm.clone(), tools, cfg).run("sys", "task").await.unwrap();
+        assert_eq!(run.outcome, AgentOutcome::Answered("notes: the target wants a setup reply first".into()));
+        let reqs = llm.requests();
+        let users = |n: usize| reqs[n].messages.iter().filter(|m| m.role == ngnomes_llm::Role::User).map(|m| m.content.clone()).collect::<Vec<_>>();
+        assert!(!users(1).iter().any(|u| u.contains("half of the steps")), "not before its step");
+        assert!(users(2).last().unwrap() == "[harness] half of the steps are used", "{:?}", users(2));
+        assert_eq!(users(3).last().unwrap(), "Last step: write notes for the next attempt.");
+        assert!(!users(3).iter().any(|u| u.contains("finish now with the best result")));
     }
 
     #[tokio::test]

@@ -102,14 +102,34 @@ pub fn signal_text(s: ExpectedSignal) -> &'static str {
 }
 
 /// Prior-iteration context, so the next iteration edits instead of restarting.
-pub fn prior_context(iteration: u32, files: &[(String, String)], runs_summary: &str, diagnosis: &str) -> String {
+pub fn prior_context(iteration: u32, files: &[(String, String)], runs_summary: &str, diagnosis: &str, handover: &str) -> String {
     let mut s = format!("\n=== Prior iterations ({iteration} so far) ===\n");
     for (path, content) in files {
         s.push_str(&format!("--- {path} (your last version) ---\n{}\n", ngnomes_agent::truncate(content, 6000)));
     }
-    s.push_str(&format!("--- runs ---\n{runs_summary}\n--- last diagnostic ---\n{diagnosis}\nRevise the reproducer (do not start from scratch unless the approach is wrong).\n"));
+    s.push_str(&format!("--- runs ---\n{runs_summary}\n--- last diagnostic ---\n{diagnosis}\n"));
+    if !handover.trim().is_empty() {
+        s.push_str(&format!("--- where the last attempt said it stopped (its own account, unverified) ---\n{}\n", ngnomes_agent::truncate(handover, 3000)));
+    }
+    s.push_str("Revise the reproducer (do not start from scratch unless the approach is wrong).\n");
     s
 }
+
+/// What an attempt is told of its budget and of what the next one is
+/// given: an agent that spends an attempt reading leaves the next nothing.
+pub fn budget_note(steps: u32, attempt: u32, attempts: u32) -> String {
+    format!(
+        "\n=== This attempt ===\nIt has {steps} steps (attempt {attempt} of at most {attempts}). The next attempt starts afresh with your reproducer's files, every run's verdict and coverage, and what you say at the end of this one; what you only read is not carried. Write and run a first reproducer by the middle of the attempt, even an incomplete one: its verdict says what is missing.\n"
+    )
+}
+
+/// Put to the agent when half of an attempt's steps are used.
+pub fn halfway(used: u32, steps: u32) -> String {
+    format!("{used} of this attempt's {steps} steps are used. If no reproducer has run yet, write one and run it now, as it stands: a run's verdict and coverage carry into the next attempt, reading does not.")
+}
+
+/// What the last step of an attempt asks for.
+pub const CLOSING: &str = "This is the last step of this attempt. Unless you submit now, reply in text with notes for the next attempt, which starts afresh with your files, the runs' verdicts and these notes: what the target needs to reach the defect (the setup, the calls, the bytes or messages it expects), what each run showed, and what to write or change next.";
 
 pub const CLUSTER_SYSTEM: &str = "You group verified vulnerability candidates by ROOT CAUSE. Two candidates share a root cause when fixing one defect (one missing check, one wrong invariant, one object corruption) removes both — typically the same callee reached from different call sites, or the same object invariant violated by different writers. Different defects in the same function are NOT one cluster. Answer with ONE JSON object: {\"clusters\":[{\"members\":[\"<id>\",\"<id>\"],\"rationale\":\"one sentence\"}]}. Only list clusters with two or more members; everything else is a singleton.";
 
