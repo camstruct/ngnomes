@@ -220,12 +220,12 @@ impl Record {
         if self.cut {
             return None;
         }
-        self.unanswered.iter().find(|(l, _, said)| !said.is_empty() && self.sent[*l] >= replies(script, *l)).map(|(l, _, said)| (*l, said.as_slice()))
+        self.unanswered.iter().find(|(l, _, said)| !said.is_empty() && self.sent.get(*l).is_some_and(|sent| *sent >= replies(script, *l))).map(|(l, _, said)| (*l, said.as_slice()))
     }
     /// Bytes an open connection received that the peer was still to answer
     /// when the run ended: its script had replies left.
     pub fn reply_due(&self, script: &PeerScript) -> bool {
-        !self.cut && self.unanswered.iter().any(|(l, _, said)| !said.is_empty() && self.sent[*l] < replies(script, *l))
+        !self.cut && self.unanswered.iter().any(|(l, _, said)| !said.is_empty() && self.sent.get(*l).is_some_and(|sent| *sent < replies(script, *l)))
     }
     /// For the agent and the evidence: who received what, printable.
     pub fn describe(&self) -> String {
@@ -257,7 +257,8 @@ impl Record {
     }
 }
 
-/// Parse the peer's log.
+/// Parse the peer's log. A line about a listener the peer does not have
+/// (it has three) is not the peer's, and is passed over.
 pub fn parse_log(text: &str) -> Record {
     let mut rec = Record::default();
     for line in text.lines() {
@@ -266,7 +267,7 @@ pub fn parse_log(text: &str) -> Record {
             Some("ready") => rec.ready = true,
             Some("error") => rec.error = Some(w.collect::<Vec<_>>().join(" ")),
             Some(kind @ ("open" | "recv" | "sent" | "close")) => {
-                let (Some(l), Some(c)) = (w.next().and_then(|x| x.parse::<usize>().ok()), w.next().and_then(|x| x.parse::<u64>().ok())) else { continue };
+                let (Some(l), Some(c)) = (w.next().and_then(|x| x.parse::<usize>().ok()).filter(|l| *l < rec.sent.len()), w.next().and_then(|x| x.parse::<u64>().ok())) else { continue };
                 match kind {
                     "open" => rec.connections.push((l, c, Vec::new())),
                     "recv" => {
@@ -280,9 +281,7 @@ pub fn parse_log(text: &str) -> Record {
                         }
                     }
                     "sent" => {
-                        if l < 3 {
-                            rec.sent[l] += 1;
-                        }
+                        rec.sent[l] += 1;
                         rec.unanswered.retain(|(ul, uc, _)| !(*ul == l && *uc == c));
                     }
                     _ => rec.unanswered.retain(|(ul, uc, _)| !(*ul == l && *uc == c)),
@@ -296,24 +295,37 @@ pub fn parse_log(text: &str) -> Record {
 
 /// Bytes of the peer's log that are read.
 const LOG_BYTES: usize = 2 << 20;
-const END_MARK: &str = "NGNOMES-PEER-LINES";
+const END_MARK: &str = "NGNOMES-PEER-BYTES";
+
+/// The shell that prints the log as it is read and, after it, how many
+/// bytes there were to read.
+fn record_command() -> String {
+    let log = format!("{}/log", dir());
+    format!("echo {RECORD_MARK}; cut -c1-6000 {log} 2>/dev/null | head -c {LOG_BYTES}; echo; echo {END_MARK} $(cut -c1-6000 {log} 2>/dev/null | wc -c)")
+}
+
+/// The record in what `record_command` printed. The log was cut when
+/// there were more bytes to read than were read, wherever the cut fell:
+/// inside its last line too, which then reads as a line of its own.
+fn parse_record(stdout: &str) -> Record {
+    let body = stdout.split_once(RECORD_MARK).map(|(_, r)| r).unwrap_or("");
+    let (body, total) = match body.rsplit_once(END_MARK) {
+        Some((b, n)) => (b, n.trim().parse::<usize>().ok()),
+        None => (body, None),
+    };
+    let mut rec = parse_log(body);
+    rec.cut = total.is_some_and(|n| n > LOG_BYTES);
+    rec
+}
 
 /// Read the log of the run that just ended. Long messages are cut: what
 /// is judged (the head of a request, a command line) comes first. The
 /// log is read whole up to [`LOG_BYTES`], since whether the target was
 /// left waiting is decided by its end; a longer one is marked cut.
 pub async fn record(sandbox: &dyn Sandbox) -> Result<Record> {
-    let log = format!("{}/log", dir());
     // Read whole: kept by its end, a long log would lose the mark and the first lines.
-    let out = sandbox.exec(&format!("echo {RECORD_MARK}; cut -c1-6000 {log} 2>/dev/null | head -c {LOG_BYTES}; echo; echo {END_MARK} $(cat {log} 2>/dev/null | wc -l)"), &ExecOptions::timeout(30).capturing(LOG_BYTES + 4_096)).await?;
-    let body = out.stdout.split_once(RECORD_MARK).map(|(_, r)| r).unwrap_or("");
-    let (body, total) = match body.rsplit_once(END_MARK) {
-        Some((b, n)) => (b, n.trim().parse::<usize>().ok()),
-        None => (body, None),
-    };
-    let mut rec = parse_log(body);
-    rec.cut = total.is_some_and(|n| body.lines().filter(|l| !l.trim().is_empty()).count() < n);
-    Ok(rec)
+    let out = sandbox.exec(&record_command(), &ExecOptions::timeout(30).capturing(LOG_BYTES + 4_096)).await?;
+    Ok(parse_record(&out.stdout))
 }
 
 // ---- credentials -----------------------------------------------------------
@@ -462,6 +474,51 @@ mod tests {
         let d = r.describe();
         assert!(d.contains("the peer: 1 connection(s), 1 repl(y/ies) sent") && d.contains("    GET /next HTTP/1.1"), "{d}");
         assert_eq!(parse_log("error Address already in use\n").describe(), "the peer did not start: Address already in use\n");
+    }
+
+    /// The log is read up to its limit, and one with more to read is cut
+    /// wherever the limit fell: inside the last line too, which then reads
+    /// as a line of its own. Run in the shell on a log in a temporary
+    /// directory, as the container keeps it.
+    #[test]
+    fn a_log_cut_inside_its_last_line_is_cut() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("ngnomes-peerlog-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join(super::dir())).unwrap();
+        // One reply, then messages nothing answered, then the target's close.
+        let mut log = String::from("ready\nopen 0 3\nrecv 0 3 aa\nsent 0 3 1\nopen 0 4\n");
+        let fill = format!("recv 0 3 {}\n", "ab".repeat(2000));
+        while LOG_BYTES - 3 - log.len() >= fill.len() + 12 {
+            log.push_str(&fill);
+        }
+        let rest = LOG_BYTES - 3 - log.len();
+        log.push_str(&format!("recv 0 3 {}\n", "ab".repeat((rest - 10) / 2)));
+        assert_eq!(log.len(), LOG_BYTES - 3, "the limit falls three bytes into the last line");
+        log.push_str("close 0 3\n");
+        fs::write(dir.join(super::dir()).join("log"), &log).unwrap();
+        let out = std::process::Command::new("/bin/sh").arg("-c").arg(record_command()).current_dir(&dir).output().unwrap();
+        let rec = parse_record(&String::from_utf8_lossy(&out.stdout));
+        let one = PeerScript { named: PeerListener { replies: vec![PeerReply::default()], ..Default::default() }, ..Default::default() };
+        assert!(parse_log(&log).left_waiting(&one).is_none(), "the whole log: the target closed the connection");
+        assert!(rec.ready && rec.cut, "read up to the limit, and cut");
+        assert_eq!(rec.left_waiting(&one), None, "a cut log says nothing of its end");
+        // A log within the limit is read whole and not cut.
+        fs::write(dir.join(super::dir()).join("log"), "ready\nopen 0 0\nrecv 0 0 aa\nsent 0 0 1\nrecv 0 0 bb\n").unwrap();
+        let out = std::process::Command::new("/bin/sh").arg("-c").arg(record_command()).current_dir(&dir).output().unwrap();
+        let rec = parse_record(&String::from_utf8_lossy(&out.stdout));
+        assert!(!rec.cut && rec.left_waiting(&one) == Some((0, &[0xbb][..])));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The peer has three listeners: a line about any other is not the
+    /// peer's, and asks nothing of a record.
+    #[test]
+    fn a_listener_the_peer_does_not_have_is_passed_over() {
+        let one = PeerScript { named: PeerListener { replies: vec![PeerReply::default()], ..Default::default() }, ..Default::default() };
+        let rec = parse_log("ready\nopen 3 0\nrecv 3 0 aa\n");
+        assert_eq!((rec.left_waiting(&one), rec.reply_due(&one), rec.opened(3)), (None, false, 0));
+        let odd = Record { unanswered: vec![(7, 0, vec![1])], ..Default::default() };
+        assert_eq!((odd.left_waiting(&one), odd.reply_due(&one)), (None, false));
     }
 
     #[test]

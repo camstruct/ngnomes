@@ -114,20 +114,23 @@ pub struct Plan {
 /// Derive the variant's commands from the profile: the declared sanitized
 /// variant when it exists (ASan/UBSan only), otherwise the plain build with
 /// the flags in `CFLAGS`/`CXXFLAGS`/`LDFLAGS`. Flags are also injected into
-/// explicit `-DCMAKE_C_FLAGS=` arguments, which CMake would otherwise let
-/// shadow the environment.
+/// explicit `-DCMAKE_C_FLAGS=` arguments, in a build command as in a
+/// configure command, which CMake would otherwise let shadow the
+/// environment.
 pub fn plan(profile: &BuildProfile, variant: Variant, coverage: bool) -> Plan {
     // A variant that was validated (and possibly repaired by the agent)
     // keeps its exact commands: the thread variant of a CMake tree builds
     // into its own directory, which the plain build would never touch.
-    // Its `CFLAGS=…` arguments are brought up to the flags wanted today
-    // (merging adds only what is missing).
+    // Its `CFLAGS=…` and `-DCMAKE_C_FLAGS=…` arguments are brought up to
+    // the flags wanted today, as a derived plan's are (merging adds only
+    // what is missing): CMake ignores the environment's flags once such an
+    // argument is given.
     if let Some(v) = profile.variants.get(variant.name()).filter(|v| !v.build.is_empty() || !v.configure.is_empty()) {
         let flags = variant.flags(coverage);
         let mut env = profile.plain.env.clone();
         env.extend(v.env.clone());
-        let configure = v.configure.iter().map(|c| inject_assignment_flags(c, &flags)).collect();
-        let build = v.build.iter().map(|c| inject_assignment_flags(c, &flags)).collect();
+        let configure = v.configure.iter().map(|c| with_flags(c, &flags)).collect();
+        let build = v.build.iter().map(|c| with_flags(c, &flags)).collect();
         return Plan { configure, build, env };
     }
     let base: &BuildVariant = match (variant, &profile.sanitized) {
@@ -142,9 +145,18 @@ pub fn plan(profile: &BuildProfile, variant: Variant, coverage: bool) -> Plan {
         let merged = merge_flags(&cur, &flags);
         env.insert(key.into(), merged);
     }
-    let configure = base.configure.iter().map(|c| inject_assignment_flags(&inject_cmake_flags(c, &flags), &flags)).collect();
-    let build = base.build.iter().map(|c| inject_assignment_flags(c, &flags)).collect();
+    let configure = base.configure.iter().map(|c| with_flags(c, &flags)).collect();
+    let build = base.build.iter().map(|c| with_flags(c, &flags)).collect();
     Plan { configure, build, env }
+}
+
+/// A command with `flags` written into the flag arguments it carries,
+/// `-DCMAKE_C_FLAGS=…` and `CFLAGS=…` alike. A build command is read as a
+/// configure command is: a CMake configure may sit in a variant's build
+/// list, and `missing_flags` reads its arguments there. `cmake --build`
+/// has no such argument and is left as it is.
+fn with_flags(cmd: &str, flags: &str) -> String {
+    inject_assignment_flags(&inject_cmake_flags(cmd, flags), flags)
 }
 
 /// The flag variables a command can set for the compiler and the linker.
@@ -205,7 +217,16 @@ fn flag_assignments(cmd: &str) -> Vec<Assignment> {
                 }
                 i = j.min(b.len());
             }
-            b'\\' => i += 1,
+            // An escaped byte is part of the word it is in, a blank or a
+            // separator too. A line continuation is removed by the shell:
+            // what follows it starts a word only where the backslash did.
+            b'\\' => {
+                if b.get(i + 1) != Some(&b'\n') {
+                    word_start = false;
+                }
+                i += 2;
+                continue;
+            }
             _ => {}
         }
         word_start = i < b.len() && (b[i].is_ascii_whitespace() || matches!(b[i], b';' | b'&' | b'|' | b'('));
@@ -313,11 +334,34 @@ fn merge_flags(existing: &str, add: &str) -> String {
     out
 }
 
-/// Append `flags` inside `-DCMAKE_C_FLAGS=…` / `-DCMAKE_CXX_FLAGS=…` /
-/// `-DCMAKE_EXE_LINKER_FLAGS=…` arguments (quoted or bare).
+/// The CMake cache variables that hold the compiler's flags.
+const CMAKE_FLAG_KEYS: [&str; 4] = ["-DCMAKE_C_FLAGS=", "-DCMAKE_CXX_FLAGS=", "-DCMAKE_C_FLAGS:STRING=", "-DCMAKE_CXX_FLAGS:STRING="];
+
+/// The values of a command's `-DCMAKE_C_FLAGS=…` and `-DCMAKE_CXX_FLAGS=…`
+/// arguments, quotes excluded, read the way `inject_cmake_flags` writes them.
+fn cmake_flag_values(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in CMAKE_FLAG_KEYS {
+        let mut from = 0;
+        while let Some(i) = cmd[from..].find(key) {
+            let start = from + i + key.len();
+            let rest = &cmd[start..];
+            let value = match rest.chars().next() {
+                Some(q @ ('"' | '\'')) => &rest[1..rest[1..].find(q).map(|e| e + 1).unwrap_or(rest.len())],
+                _ => &rest[..rest.find(' ').unwrap_or(rest.len())],
+            };
+            out.push(value.to_string());
+            from = start;
+        }
+    }
+    out
+}
+
+/// Append `flags` inside `-DCMAKE_C_FLAGS=…` / `-DCMAKE_CXX_FLAGS=…`
+/// arguments (quoted or bare).
 pub fn inject_cmake_flags(cmd: &str, flags: &str) -> String {
     let mut out = cmd.to_string();
-    for key in ["-DCMAKE_C_FLAGS=", "-DCMAKE_CXX_FLAGS=", "-DCMAKE_C_FLAGS:STRING=", "-DCMAKE_CXX_FLAGS:STRING="] {
+    for key in CMAKE_FLAG_KEYS {
         let mut from = 0;
         while let Some(i) = out[from..].find(key) {
             let start = from + i + key.len();
@@ -357,12 +401,27 @@ impl VariantEvidence {
 
 const MARKER: &str = "/tmp/.ngnomes-variant-marker";
 
+/// Coverage notes gcov is tried on, the largest first.
+const NOTES_TRIED: usize = 20;
+
+/// What the build left, by code. A gcov counts only when it reads a
+/// coverage note the build wrote: GCC's gcov reads clang's notes (or
+/// another gcc's) as a list of no files, and `llvm-cov gcov` writes no
+/// JSON, so with either every run would read as reaching nothing. A unit
+/// whose code all sits under a false `#if` leaves a note of no functions,
+/// which gcov reads as no files as well: the largest [`NOTES_TRIED`]
+/// notes are tried, a note with functions being larger than one without,
+/// and one that names a file is enough. With no note at all, a gcov that
+/// is there counts.
 fn evidence_command(variant: Variant) -> String {
     format!(
         "{EVIDENCE_PREFIX} o=$(find . -path ./.git -prune -o -type f -newer {MARKER} \\( -name '*.o' -o -name '*.a' -o -name '*.so' -o -name '*.so.*' -o -name '*.lo' \\) -print 2>/dev/null | head -5000 | wc -l); echo OBJECTS=$o; \
          n=$(find . -path ./.git -prune -o -type f -newer {MARKER} \\( -name '*.o' -o -name '*.so' -o -name '*.so.*' -o -perm -u+x \\) -print 2>/dev/null | grep -v '\\.sh$' | head -300 | xargs -r nm -A 2>/dev/null | grep -c -E '{}'); echo SAN=$n; \
          g=$(find . -path ./.git -prune -o -type f -newer {MARKER} -name '*.gcno' -print 2>/dev/null | head -5000 | wc -l); echo GCNO=$g; \
-         if command -v gcov >/dev/null 2>&1 || command -v llvm-cov >/dev/null 2>&1; then echo GCOV=yes; else echo GCOV=no; fi",
+         notes=$(find . -path ./.git -prune -o -type f -newer {MARKER} -name '*.gcno' -exec wc -c {{}} + 2>/dev/null | grep '\\.gcno$' | sort -rn | head -{NOTES_TRIED}); \
+         if ! command -v gcov >/dev/null 2>&1; then echo GCOV=no; \
+         elif [ -z \"$notes\" ] || [ -n \"$(printf '%s\\n' \"$notes\" | while read -r size note; do if (cd \"$(dirname \"$note\")\" && gcov --json-format --stdout \"$(basename \"$note\")\" 2>/dev/null) | grep -q '\"file\":'; then echo yes; break; fi; done)\" ]; then echo GCOV=yes; \
+         else echo GCOV=no; fi",
         variant.symbol_pattern()
     )
 }
@@ -418,11 +477,16 @@ struct State {
     /// The last proposal that built with the sanitizer but without the
     /// coverage notes: what is kept when nothing better validates.
     uncovered: Option<Plan>,
+    /// Something ran in the container after the last proposal validated (a
+    /// command, another proposal, which deletes every coverage note before
+    /// it builds): the container no longer holds what validated.
+    changed_since_validated: bool,
 }
 
 struct Run {
     sandbox: Arc<dyn Sandbox>,
     timeout: u64,
+    state: Arc<Mutex<State>>,
 }
 #[async_trait]
 impl Tool for Run {
@@ -435,6 +499,7 @@ impl Tool for Run {
             return Ok(ToolResult::error("command must not be empty"));
         }
         let secs = args["timeout_secs"].as_u64().unwrap_or(300).clamp(1, self.timeout);
+        self.state.lock().unwrap().changed_since_validated = true;
         Ok(ToolResult::text(self.sandbox.exec(cmd, &ExecOptions::timeout(secs)).await?.describe()))
     }
 }
@@ -471,6 +536,7 @@ impl Tool for Validate {
             Ok(p) => p,
             Err(e) => return Ok(ToolResult::error(format!("proposal does not match the schema: {e}"))),
         };
+        self.state.lock().unwrap().changed_since_validated = true;
         let (instrumented, ev, log) = execute(self.sandbox.as_ref(), &plan, self.variant, self.timeout).await?;
         // Each proposal is judged by its own evidence.
         let ok = instrumented && !lacks_coverage(self.coverage, &ev);
@@ -481,6 +547,7 @@ impl Tool for Validate {
             st.uncovered = Some(plan.clone());
         }
         if ok {
+            st.changed_since_validated = false;
             st.validated = Some(plan);
             st.evidence = ev.clone();
             Ok(ToolResult::text(format!("VALIDATED: {} object(s), {} sanitizer symbol reference(s), {} coverage note(s), gcov {}. Submit this exact proposal.\n{}", ev.objects, ev.sanitizer_symbols, ev.gcno_files, if ev.gcov_available { "available" } else { "MISSING" }, ngnomes_agent::truncate(&log, 6000))))
@@ -517,7 +584,8 @@ const REPAIR_SYSTEM: &str = "You repair a C/C++ build configuration so the proje
 Goal: a configure+build proposal whose objects reference the sanitizer runtime (ASan/UBSan or TSan) and carry .gcno coverage notes. Typical fixes: pass the flags through the build system's own variables (CMAKE_C_FLAGS, CFLAGS/LDFLAGS for autotools and make, -Db_sanitize for meson), use a separate build directory, drop -Werror, disable shared libs if the sanitizer runtime cannot be linked into them, make sure the link step gets the same flags. \
 Never install packages (no network). Validate with validate_variant, then submit the identical proposal with submit_variant. Do not claim success without validation.";
 
-/// Flags of `wanted` that the recorded variant was not built with.
+/// Flags of `wanted` that the recorded variant was not built with, read
+/// from its commands.
 pub fn missing_flags(v: &BuildVariant, wanted: &str) -> Vec<String> {
     let built: Vec<&str> = v.env.values().map(String::as_str).chain(v.configure.iter().map(String::as_str)).chain(v.build.iter().map(String::as_str)).collect();
     if built.is_empty() {
@@ -526,7 +594,7 @@ pub fn missing_flags(v: &BuildVariant, wanted: &str) -> Vec<String> {
     // A compiler-flags argument of a command takes the place of the
     // environment's value: a flag it does not carry did not reach the
     // compiler, whatever the environment held.
-    let compile_values: Vec<String> = v.configure.iter().chain(v.build.iter()).flat_map(|c| flag_assignments(c)).filter(|a| a.name != "LDFLAGS").map(|a| a.value).collect();
+    let compile_values: Vec<String> = v.configure.iter().chain(v.build.iter()).flat_map(|c| flag_assignments(c).into_iter().filter(|a| a.name != "LDFLAGS").map(|a| a.value).chain(cmake_flag_values(c))).collect();
     wanted
         .split_whitespace()
         .filter(|w| !built.iter().any(|t| t.contains(w)) || compile_values.iter().any(|value| !value.split_whitespace().any(|f| f == *w)))
@@ -534,12 +602,26 @@ pub fn missing_flags(v: &BuildVariant, wanted: &str) -> Vec<String> {
         .collect()
 }
 
+/// Flags of `wanted` that the variant's image was not made for. The
+/// profile records the flags each image was made for, and that record
+/// decides: an image kept without coverage was accepted for those flags,
+/// whatever its commands carry. A variant recorded before that was kept is
+/// read from its commands.
+pub fn stale_flags(profile: &BuildProfile, variant: Variant, wanted: &str) -> Vec<String> {
+    match profile.image_flags.get(variant.name()) {
+        Some(made_for) => wanted.split_whitespace().filter(|w| !made_for.split_whitespace().any(|f| f == *w)).map(String::from).collect(),
+        None => profile.variants.get(variant.name()).map(|v| missing_flags(v, wanted)).unwrap_or_default(),
+    }
+}
+
 /// Bring a recorded variant up to the flags it is missing: appended where
-/// the flags travel in the environment, and the record dropped (so the
-/// commands are derived afresh) where they are written into a command.
+/// the flags travel in the environment (`plan` writes them into the
+/// commands' own flag arguments), and the record dropped (so the commands
+/// are derived afresh) where they travel in no environment variable.
 pub fn refresh_flags(profile: &mut BuildProfile, name: &str, missing: &[String]) {
     profile.sanitized_images.remove(name);
     profile.image_coverage.remove(name);
+    profile.image_flags.remove(name);
     let Some(v) = profile.variants.get_mut(name) else { return };
     let keys: Vec<String> = ["CFLAGS", "CXXFLAGS", "LDFLAGS"].iter().filter(|k| v.env.get(**k).map(|f| f.contains("-fsanitize")).unwrap_or(false)).map(|k| k.to_string()).collect();
     if keys.is_empty() {
@@ -564,9 +646,10 @@ pub fn image_has_coverage(profile: &BuildProfile, variant: Variant) -> bool {
 /// the profile. `Ok(None)` means it could not be produced; the note says why.
 pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, variant: Variant) -> Result<(Option<String>, VariantEvidence, String)> {
     let cfg = &ctx.config.reproduction;
-    // An image built with other flags than this variant asks for today is
+    let wanted = variant.flags(cfg.coverage);
+    // An image made for other flags than this variant asks for today is
     // not this variant's image.
-    let missing = profile.variants.get(variant.name()).map(|v| missing_flags(v, &variant.flags(cfg.coverage))).unwrap_or_default();
+    let missing = stale_flags(profile, variant, &wanted);
     if !missing.is_empty() {
         ctx.note(format!("the {} image was built without {}; rebuilding it", variant.name(), missing.join(" ")));
         refresh_flags(profile, variant.name(), &missing);
@@ -595,10 +678,11 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
     // A build with the sanitizer and no coverage still serves, when nothing
     // better validates: runs say what they found, not what they reached.
     let mut uncovered = without_coverage.then(|| first.clone());
+    let mut changed_after_validation = false;
     if !ok {
         let state: Arc<Mutex<State>> = Arc::default();
         let tools: Vec<Arc<dyn Tool>> = vec![
-            Arc::new(Run { sandbox: Arc::clone(&sandbox), timeout: cfg.sanitizer_build_timeout_secs }),
+            Arc::new(Run { sandbox: Arc::clone(&sandbox), timeout: cfg.sanitizer_build_timeout_secs, state: Arc::clone(&state) }),
             Arc::new(Validate { sandbox: Arc::clone(&sandbox), variant, timeout: cfg.sanitizer_build_timeout_secs, state: Arc::clone(&state), coverage: cfg.coverage }),
             Arc::new(Submit { state: Arc::clone(&state) }),
         ];
@@ -628,6 +712,7 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
                         evidence = st.evidence.clone();
                         log = st.last_log.clone();
                         ok = true;
+                        changed_after_validation = st.changed_since_validated;
                     }
                 }
             }
@@ -635,6 +720,33 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
         }
         if uncovered.is_none() {
             uncovered = state.lock().unwrap().uncovered.clone();
+        }
+    }
+    // The submitted proposal validated, and then the repair went on in its
+    // container (another proposal, which deletes every coverage note before
+    // it builds, or a command): what the container holds is not what
+    // validated. The proposal is built again in a fresh container from the
+    // plain snapshot, and that one is kept; where it needs what the repair
+    // did before it validated, it is built again in the repair's container.
+    // Either build is judged by its own evidence, and neither is kept when
+    // it does not validate.
+    if ok && changed_after_validation {
+        let fresh = ctx.sandboxes.create(&spec).await?;
+        let (instrumented, ev, fresh_log) = execute(fresh.as_ref(), &final_plan, variant, cfg.sanitizer_build_timeout_secs).await?;
+        if instrumented && !lacks_coverage(cfg.coverage, &ev) {
+            let _ = sandbox.destroy().await;
+            (sandbox, evidence, log) = (fresh, ev, fresh_log);
+        } else {
+            let _ = fresh.destroy().await;
+            let (again, ev, again_log) = execute(sandbox.as_ref(), &final_plan, variant, cfg.sanitizer_build_timeout_secs).await?;
+            if again && !lacks_coverage(cfg.coverage, &ev) {
+                (evidence, log) = (ev, again_log);
+            } else {
+                (ok, log) = (false, again_log);
+                if uncovered.is_none() && (instrumented || again) {
+                    uncovered = Some(final_plan.clone());
+                }
+            }
         }
     }
     // The repair may have left its container in any state, and nothing it
@@ -670,6 +782,7 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
     let _ = sandbox.destroy().await;
     profile.sanitized_images.insert(variant.name().into(), image.clone());
     profile.image_coverage.insert(variant.name().into(), evidence.coverage());
+    profile.image_flags.insert(variant.name().into(), wanted.clone());
     profile.variants.insert(variant.name().into(), BuildVariant { configure: final_plan.configure.clone(), build: final_plan.build.clone(), env: final_plan.env.clone() });
     if variant == Variant::AddressUndefined && profile.sanitized.as_ref().map(|s| s.build.is_empty() && s.configure.is_empty()).unwrap_or(true) {
         profile.sanitized = Some(BuildVariant { configure: final_plan.configure.clone(), build: final_plan.build.clone(), env: final_plan.env.clone() });
@@ -680,7 +793,7 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
     let note = if !cfg.coverage || evidence.coverage() {
         note
     } else if !evidence.gcov_available {
-        format!("{note}; WITHOUT COVERAGE: the image has no gcov, and no run in this variant can say what it reached")
+        format!("{note}; WITHOUT COVERAGE: the image has no gcov that reads its coverage notes, and no run in this variant can say what it reached")
     } else {
         format!("{note}; WITHOUT COVERAGE: {} could not bring the coverage flag to the compiler, and no run in this variant can say what it reached", if coverage_lost { "the repair" } else { "the build" })
     };
@@ -818,10 +931,177 @@ mod tests {
         p.variants.insert("thread".into(), BuildVariant { configure: vec!["cmake -S . -B .ngnomes/build-tsan -DCMAKE_C_FLAGS='-fsanitize=thread'".into()], build: vec!["cmake --build .ngnomes/build-tsan -j8".into()], env: BTreeMap::from([("X".to_string(), "1".to_string())]) });
         let t = plan(&p, Variant::Thread, true);
         assert_eq!(t.build, vec!["cmake --build .ngnomes/build-tsan -j8"]);
-        assert_eq!(t.configure[0], "cmake -S . -B .ngnomes/build-tsan -DCMAKE_C_FLAGS='-fsanitize=thread'", "stored commands are not re-injected");
+        // The stored commands are kept, their flags argument brought up to today's flags.
+        assert_eq!(t.configure[0], "cmake -S . -B .ngnomes/build-tsan -DCMAKE_C_FLAGS='-fsanitize=thread -fno-omit-frame-pointer -g -O1 --coverage -fprofile-update=atomic'");
+        assert_eq!(plan(&BuildProfile { variants: [("thread".to_string(), BuildVariant { configure: t.configure.clone(), build: t.build.clone(), env: t.env.clone() })].into(), ..p.clone() }, Variant::Thread, true).configure, t.configure, "a current command is left as it is");
         assert_eq!(t.env["X"], "1");
         let a = plan(&p, Variant::AddressUndefined, true);
         assert_eq!(a.configure, vec!["./configure"], "other variants still derive from the plain build");
+    }
+
+    /// A variant recorded with its flags in `-DCMAKE_C_FLAGS=…`: CMake
+    /// ignores the environment's flags once that argument is given, so a
+    /// flag the argument lacks did not reach the compiler, and the rebuild
+    /// writes it into the argument. Rebuilt, the record is current.
+    #[test]
+    fn a_cmake_flags_argument_is_read_and_brought_up_to_date() {
+        let wanted = Variant::AddressUndefined.flags(true);
+        let old = "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1 --coverage";
+        let mut p = profile();
+        p.sanitized_images.insert("address+undefined".into(), "img:1".into());
+        p.variants.insert("address+undefined".into(), BuildVariant { configure: vec![format!("cmake -S . -B asan -DCMAKE_C_FLAGS='{old}'")], build: vec!["cmake --build asan".into()], env: [("CFLAGS", old), ("CXXFLAGS", old), ("LDFLAGS", old)].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() });
+        let missing = missing_flags(&p.variants["address+undefined"], &wanted);
+        assert_eq!(missing, vec!["-fsanitize-recover=alignment".to_string()]);
+        // Only the argument lacks it: still missing.
+        let mut env_current = p.variants["address+undefined"].clone();
+        env_current.env.values_mut().for_each(|f| *f = wanted.clone());
+        assert_eq!(missing_flags(&env_current, &wanted), vec!["-fsanitize-recover=alignment".to_string()], "the argument takes the environment's place");
+        refresh_flags(&mut p, "address+undefined", &missing);
+        assert!(!p.sanitized_images.contains_key("address+undefined"));
+        let pl = plan(&p, Variant::AddressUndefined, true);
+        assert!(pl.configure[0].contains(&format!("-DCMAKE_C_FLAGS='{old} -fsanitize-recover=alignment'")), "{}", pl.configure[0]);
+        let rebuilt = BuildVariant { configure: pl.configure.clone(), build: pl.build.clone(), env: pl.env.clone() };
+        assert!(missing_flags(&rebuilt, &wanted).is_empty(), "{rebuilt:?}");
+        assert_eq!(cmake_flag_values("cmake -DCMAKE_C_FLAGS=-O2 -DCMAKE_CXX_FLAGS:STRING=\"-O1 -g\" -B b"), vec!["-O2".to_string(), "-O1 -g".to_string()]);
+    }
+
+    /// A CMake configure may sit in a variant's build list (the repair's
+    /// plan needs only `build`). Its `-DCMAKE_C_FLAGS=…` argument is read
+    /// there as in a configure command, and is brought up to today's flags
+    /// the same way, on a recorded variant and a derived one: rebuilt, the
+    /// command carries what the record will say it was built with.
+    #[test]
+    fn a_cmake_configure_in_the_build_list_is_brought_up_to_date() {
+        let wanted = Variant::AddressUndefined.flags(true);
+        let old = "-fsanitize=address,undefined -g --coverage";
+        let mut p = profile();
+        p.sanitized_images.insert("address+undefined".into(), "img:1".into());
+        p.variants.insert("address+undefined".into(), BuildVariant { configure: vec![], build: vec![format!("cmake -S . -B asan -DCMAKE_C_FLAGS='{old}' && cmake --build asan")], env: [("CFLAGS".to_string(), old.to_string())].into() });
+        let missing = missing_flags(&p.variants["address+undefined"], &wanted);
+        assert!(missing.contains(&"-fsanitize-recover=alignment".to_string()), "{missing:?}");
+        refresh_flags(&mut p, "address+undefined", &missing);
+        assert!(p.variants.contains_key("address+undefined") && !p.sanitized_images.contains_key("address+undefined"), "kept, its environment carries the sanitizer, and rebuilt");
+        let pl = plan(&p, Variant::AddressUndefined, true);
+        assert_eq!(pl.build, vec![format!("cmake -S . -B asan -DCMAKE_C_FLAGS='{old} -fno-sanitize-recover=undefined -fsanitize-recover=alignment -fno-omit-frame-pointer -O1' && cmake --build asan")]);
+        let rebuilt = BuildVariant { configure: pl.configure.clone(), build: pl.build.clone(), env: pl.env.clone() };
+        assert!(missing_flags(&rebuilt, &wanted).is_empty(), "the record and the command agree: {rebuilt:?}");
+        assert_eq!(plan(&BuildProfile { variants: [("address+undefined".to_string(), rebuilt)].into(), ..p.clone() }, Variant::AddressUndefined, true).build, pl.build, "a current command is left as it is");
+        // Derived from the plain build, whose configure is in its build list.
+        let mut d = profile();
+        d.plain.configure.clear();
+        d.plain.build = vec!["cmake -S . -B b -DCMAKE_C_FLAGS=-O2 && cmake --build b -j4".into()];
+        let pl = plan(&d, Variant::AddressUndefined, true);
+        assert_eq!(pl.build, vec![format!("cmake -S . -B b -DCMAKE_C_FLAGS=\"-O2 {wanted}\" && cmake --build b -j4")]);
+    }
+
+    /// The flags an image was made for decide whether it is current: an
+    /// image kept from a repair's proposal without coverage was accepted
+    /// for today's flags, whatever its commands carry, and is reused. A
+    /// variant recorded before that was kept is read from its commands.
+    #[test]
+    fn an_image_is_current_for_the_flags_it_was_made_for() {
+        let wanted = Variant::AddressUndefined.flags(true);
+        let mut p = profile();
+        // The kept proposal: its flags in arguments, five of them absent.
+        p.variants.insert("address+undefined".into(), BuildVariant { configure: vec!["./configure CFLAGS='-fsanitize=address,undefined -g'".into()], build: vec!["make".into()], env: BTreeMap::new() });
+        p.sanitized_images.insert("address+undefined".into(), "img:1".into());
+        assert_eq!(stale_flags(&p, Variant::AddressUndefined, &wanted).len(), 5, "read from the commands, as before");
+        p.image_flags.insert("address+undefined".into(), wanted.clone());
+        assert!(stale_flags(&p, Variant::AddressUndefined, &wanted).is_empty(), "made for today's flags");
+        assert!(stale_flags(&p, Variant::AddressUndefined, &Variant::AddressUndefined.flags(false)).is_empty(), "made for more than is asked");
+        // Made for fewer flags than are wanted today: rebuilt, and the record goes with the image.
+        p.image_flags.insert("address+undefined".into(), Variant::AddressUndefined.flags(false));
+        assert_eq!(stale_flags(&p, Variant::AddressUndefined, &wanted), vec!["--coverage".to_string()]);
+        refresh_flags(&mut p, "address+undefined", &["--coverage".to_string()]);
+        assert!(!p.image_flags.contains_key("address+undefined") && !p.sanitized_images.contains_key("address+undefined"));
+    }
+
+    /// A backslash makes the byte after it part of its word, a blank or a
+    /// separator too, so an assignment after an escaped blank is inside
+    /// another word. A line continuation is removed by the shell instead.
+    #[test]
+    fn an_escaped_blank_is_part_of_its_word() {
+        let f = "-fsanitize=address -g --coverage";
+        for kept in ["echo a\\ CFLAGS=-O2", "make CFLAGS=-O2\\ CXXFLAGS=", "make X=1\\;CFLAGS=-O2", "make\\\nCFLAGS=-O2"] {
+            assert_eq!(inject_assignment_flags(kept, f), kept, "{kept}");
+        }
+        assert_eq!(inject_assignment_flags("make \\\nCFLAGS=-O2", f), "make \\\nCFLAGS='-O2 -fsanitize=address -g --coverage'", "a continuation between two words");
+        assert_eq!(inject_assignment_flags("make \\\n  CFLAGS=-O2", f), "make \\\n  CFLAGS='-O2 -fsanitize=address -g --coverage'");
+        assert_eq!(inject_assignment_flags("cp a\\\\ b; make CFLAGS=-O2", f), "cp a\\\\ b; make CFLAGS='-O2 -fsanitize=address -g --coverage'", "an escaped backslash escapes nothing after it");
+    }
+
+    /// A gcov counts only when it reads a note the build wrote: GCC's gcov
+    /// reads clang's notes as no files, and `llvm-cov gcov` writes no JSON.
+    /// A unit whose code all sits under a false `#if` leaves a note of no
+    /// functions, which gcov reads as no files too: the largest notes are
+    /// tried, and one that names a file is enough. Run in the shell with
+    /// stand-ins, the marker moved into a temporary directory.
+    #[test]
+    fn a_gcov_counts_only_when_it_reads_the_builds_notes() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::path::Path;
+        let dir = std::env::temp_dir().join(format!("ngnomes-evidence-{}", uuid::Uuid::new_v4()));
+        let (tree, tools) = (dir.join("tree"), dir.join("tools"));
+        fs::create_dir_all(tree.join("obj")).unwrap();
+        fs::create_dir_all(&tools).unwrap();
+        let script = |path: &Path, body: &str| {
+            fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let host = |t: &str| ["/usr/bin", "/bin"].iter().map(|d| Path::new(d).join(t)).find(|p| p.exists());
+        for t in ["wc", "head", "grep", "xargs", "nm", "dirname", "basename", "sort"] {
+            let Some(p) = host(t) else { return };
+            symlink(p, tools.join(t)).unwrap();
+        }
+        // `find` lists in name order here, so which note it reaches first is
+        // the test's to say; in a tree it is the directory's order.
+        let Some(find) = host("find") else { return };
+        script(&tools.join("find"), &format!("{} \"$@\" | sort", find.display()));
+        let stand_in = |name: &str, tool: &str, body: &str| -> std::path::PathBuf {
+            let d = dir.join(name);
+            fs::create_dir_all(&d).unwrap();
+            script(&d.join(tool), body);
+            d
+        };
+        let reads = stand_in("reads", "gcov", "echo '{\"data_file\": \"a.gcno\", \"files\": [{\"file\": \"src/a.c\", \"lines\": []}]}'");
+        let reads_none = stand_in("none", "gcov", "echo '{\"data_file\": \"a.gcno\", \"files\": []}'");
+        let llvm = stand_in("llvm", "llvm-cov", "exit 1");
+        // GCC's gcov on its own notes: a file for a unit with functions, no
+        // file for one compiled to nothing. Each note it is given is logged.
+        let calls = dir.join("calls");
+        let reads_code = stand_in("code", "gcov", &format!("echo \"$3\" >> {}; if grep -q function \"$3\"; then echo '{{\"files\": [{{\"file\": \"src/z.c\"}}]}}'; else echo '{{\"files\": []}}'; fi", calls.display()));
+        let marker = dir.join("marker");
+        let cmd = evidence_command(Variant::AddressUndefined).replace(MARKER, marker.to_str().unwrap());
+        let gcov_with = |extra: Option<&Path>| -> bool {
+            let path = match extra {
+                Some(e) => format!("{}:{}", e.display(), tools.display()),
+                None => tools.display().to_string(),
+            };
+            let out = std::process::Command::new("/bin/sh").arg("-c").arg(&cmd).current_dir(&tree).env("PATH", path).output().unwrap();
+            parse_evidence(&String::from_utf8_lossy(&out.stdout)).gcov_available
+        };
+        fs::write(&marker, "").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // No notes yet: a gcov is there to read them.
+        assert!(gcov_with(Some(&reads)) && gcov_with(Some(&reads_none)));
+        fs::write(tree.join("obj/a.gcno"), "").unwrap();
+        assert!(gcov_with(Some(&reads)));
+        assert!(!gcov_with(Some(&reads_none)), "a gcov that reads the build's notes as no files reads nothing");
+        assert!(!gcov_with(Some(&llvm)) && !gcov_with(None));
+        // Units compiled to nothing, reached before the one with code: the
+        // largest note is read first, and it names a file.
+        for i in 0..25 {
+            fs::write(tree.join(format!("obj/a{i:02}.gcno")), "gcno").unwrap();
+        }
+        fs::write(tree.join("obj/z.gcno"), "gcno function z in src/z.c").unwrap();
+        assert!(gcov_with(Some(&reads_code)), "a note of no functions says nothing of the gcov");
+        // None names a file: no gcov, after a bounded number of tries.
+        fs::remove_file(tree.join("obj/z.gcno")).unwrap();
+        let _ = fs::remove_file(&calls);
+        assert!(!gcov_with(Some(&reads_code)));
+        assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), NOTES_TRIED, "the largest {NOTES_TRIED} notes are tried");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

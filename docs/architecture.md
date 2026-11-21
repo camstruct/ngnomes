@@ -709,13 +709,25 @@ flowchart TD
    arguments that would take its place (`configure CFLAGS='…'`, `make CFLAGS=…`,
    `-DCMAKE_C_FLAGS=…`). A short repair agent runs when the derived commands fail or
    build without coverage notes, and each proposal it validates is held to the same
-   rule. When nothing it proposes leaves coverage notes, the last build that had the
-   sanitizer is made again in a fresh container from the plain snapshot, never in
-   the one the repair worked in, and kept; the layer says so. The build profile
+   rule. A proposal that validated is kept as it validated: when the repair ran
+   anything in its container after that (another proposal, which first deletes
+   every coverage note, or a command), the proposal is built again in a fresh
+   container from the plain snapshot, or, where it needs what the repair did
+   before, in the repair's own, and that build's evidence is recorded. When nothing
+   it proposes leaves coverage notes, the last build that had the sanitizer is made
+   again in a fresh container from the plain snapshot, never in the one the repair
+   worked in, and kept; the layer says so. A gcov counts only when it reads one of
+   the build's own notes. A unit whose code all sits under a false conditional
+   leaves a note of no functions, which gcov reads as no files, so the twenty
+   largest notes are tried and one that names a file is enough. The build profile
    records which images carry coverage notes, so a reused image is read the way it
-   was built, and a run in one without them reports what it reached as unknown.
-   The image is reused while it was built with the flags its variant asks for, an
-   argument that lacks one counting as built without it. TSan is a separate
+   was built, and a run in one without them reports what it reached as unknown. It
+   also records the flags each image was made for, and the image is reused while
+   those include every flag its variant asks for today; a record from before that
+   is read from its commands, an argument that lacks a flag counting as built
+   without it. A recorded variant is rebuilt with today's flags written into its
+   `CFLAGS=…` and `-DCMAKE_C_FLAGS=…` arguments, in whichever of its commands they
+   stand: a CMake configure may sit in a variant's build list. TSan is a separate
    variant, built only when a race cluster is queued.
 4. **The agent writes a reproducer**: a C driver linked against the built library,
    or an input file plus a script that feeds a built binary. A driver may enumerate
@@ -724,14 +736,17 @@ flowchart TD
    diagnostic and the last attempt's own account of where it stopped, under a
    growing step cap. Each attempt is told its budget and that what it only read
    is not carried; at half of it the agent is reminded to run what it has, and
-   the last step asks for notes for the next attempt.
+   the last step asks for notes for the next attempt. The last attempt is told
+   that none follows, and its last step asks for a run or the submission.
 5. **Every run is judged** and answered with reachability: whether the candidate's
    file, its function and its landmark lines executed. That tells the agent what is
    missing: initialisation, the right call, or the state constraints. A cluster
    whose file is never executed is dropped early. Only the project's counters
    speak for the file: the reproducer's own sources are never taken for it, and a
    file with no counters of this run counts as not executed only when the build
-   has coverage notes of its own and a gcov could read what the run wrote.
+   has coverage notes of its own and gcov read every counter file it was given:
+   GCC's gcov reads clang's counters as no files, and `llvm-cov gcov` writes no
+   JSON.
 6. **Unexpected signals** raised by the target, not by the driver, are promoted to
    new candidates with their own reproducer record.
 7. **The approach is read from the accepted reproducer.** Code parses its sources
@@ -753,9 +768,9 @@ runs on the strong tier; a cluster refused twice is recorded as not reproduced.
 | Any signal | The output is parsed into an outcome and a crash signature (tool, kind, in-tree frames). The signal must be of the class and family the candidate predicted, with a frame in its function or on its path. Frames in the reproducer's own files never count |
 | A long report | A run's output is read whole, up to 1 MiB a stream, so a report of hundreds of frames or allocations is parsed from its first line. One cut even so is still a sanitizer error, known by the closing `SUMMARY:` line and placed by the frame that line names: a run that died under a sanitizer is never read as silent |
 | ASan, UBSan, leaks | ASan and UBSan share a build and count as one class; the family check decides whether the kind is this defect's. A leak report counts only for a resource-family candidate, and so does an exhausted stack (unbounded recursion) |
-| A misaligned access | The one check the build lets a run go past: every other ends the run where it fires. The run is judged by the report that ended it, and the misaligned accesses before it are kept beside it: one of them matches a candidate about a misaligned access. A run that only went past misaligned accesses showed the first. On a patched tree one counts against the patch only on a line the patch wrote |
+| A misaligned access | The one check the build lets a run go past: every other ends the run where it fires. The run is judged by the report that ended it, and the misaligned accesses before it are kept beside it, each with its own report: one of them matches a candidate about a misaligned access, and the run is then recorded with that access's report, while the report it ended on is a signal of its own and is promoted. A run that only went past misaligned accesses showed the first; for a stateful family such an execution does not end the repetition, and a run that only went past them is observed for a predicted state as a silent one is. When that state holds, the run is recorded by it, and the access it went past is a signal of its own and is promoted. On a patched tree one counts against the patch only on a line the patch wrote |
 | Data race | Placed by its two accesses: the innermost project frames of either access stack must be in the candidate's function, its file or on its path. A frame further up is a caller the racing threads share; such a report is a side observation, and a race on a coverage counter is ignored. A concurrency candidate runs in the ThreadSanitizer build, whose report also answers a memory error predicted behind a race |
-| Timeout | A hang only for a candidate that predicts one, and never while the loopback peer was left with the target's last message unanswered: the peer sends one reply per message and then only listens, so a client that waits for an answer the script does not have is waiting, not hanging. This is read per connection, from the whole log: what a connection received after its own last reply and before any close, once the listener's scripted replies are used up. A run that ends with a reply still due (the target sent without the pause the peer answers after) is judged as it is, with a note. The agent is told what the peer received after its last reply |
+| Timeout | A hang only for a candidate that predicts one, and never while the loopback peer was left with the target's last message unanswered: the peer sends one reply per message and then only listens, so a client that waits for an answer the script does not have is waiting, not hanging. This is read per connection, from the whole log: what a connection received after its own last reply and before any close, once the listener's scripted replies are used up. A log longer than what is read, wherever the limit falls, settles nothing. A run that ends with a reply still due (the target sent without the pause the peer answers after) is judged as it is, with a note. The agent is told what the peer received after its last reply |
 | Logic candidate | Matches on one thing only: an assertion of the quoted rule on what the target observably did, raised by the driver with coverage of the candidate's function, or by the target itself. A sanitizer error met on the way is a different defect and is promoted |
 
 Coverage is collected on every run, also when the driver dies on its assertion or
@@ -808,9 +823,9 @@ it is missing.
 
 | What | The rule |
 |---|---|
-| A match | The model's word plays no part. `submit_reproducer` is accepted only after a matched run, and a match must repeat once or is marked flaky |
+| A match | The model's word plays no part. `submit_reproducer` is accepted only after a matched run, with the files that run built and ran, and a match must repeat once or is marked flaky. The record keeps the matched run's files; when anything was written or run after it, the confirmation writes them back and builds them first |
 | Clusters | A merge is accepted only when the members share a function on their paths or a mutated object |
-| The sanitized variant | Validates only when its objects reference the sanitizer runtime and, where the image has a gcov, carry coverage notes. Failing the second only, after the repair, it is kept with a note: runs then say what they found, not what they reached |
+| The sanitized variant | Validates only when its objects reference the sanitizer runtime and, where the image has a gcov that reads the build's notes, carry coverage notes. Failing the second only, after the repair, it is kept with a note: runs then say what they found, not what they reached |
 | The screen | Reproducer sources may not spawn processes, open sockets, load code dynamically or copy the project's sources. A command that links or runs the plain, uninstrumented build is refused: the sanitizer would not see the project's code |
 | What can be observed | A release function must have a releasing role in the facts and must never reach `free()`: a block that can go back to the C library is AddressSanitizer's to watch. A release prediction names the release function, the pointer it is given, the project function that hands such blocks out again, and the function that uses the stale pointer. A watched object is named as a member expression (`ctx->name`; only `->`, `.` and a numeric index) or as the project function that returns the block, with its size parameter |
 
@@ -897,7 +912,7 @@ counts as a reproducer that could not run, never as silence.
 | 1 | The diff applies to an untouched tree | |
 | 2 | The tree builds | With the exact commands the reproducer's sanitizer variant validated under; each reproducer is recompiled from its recorded build command |
 | 3 | The project's lint reports nothing new | By comparison with the unpatched tree: lines are compared without their numbers, and counted. Applies when a lint was seen to work; otherwise the record says there was none |
-| 4 | Every reproducer is silent, its landmark lines still execute, and no new signal appears | A reproducer whose landmark lines no longer execute was not fixed: its path was deleted. A new signal is the patch's when it is raised in a function the patch changed (one that holds a line the patch removed, or two lines it added something between), on a line the patch wrote, or in the defect's own function; raised elsewhere, it is a further defect along the path and becomes a candidate. A leak is placed by who lost the block, not by the frame that allocated it: it is the patch's when a block nothing points at any more (LeakSanitizer's *direct* leak) was allocated while the patched code ran; when no block is direct (a cycle, a list) and every block was; or when the patch takes away a call to `free`, `realloc` or a releasing function that is not put back with the same argument, and a direct block the project allocated leaked, tied, where the facts have the removed call's touch, to the functions that write the released member. The records are read from the whole run, not from the excerpt a report keeps. Blocks that hang on a handle the driver never released are the driver's, and a leak report that was cut settles nothing and counts |
+| 4 | Every reproducer is silent, its landmark lines still execute, and no new signal appears | A reproducer whose landmark lines no longer execute was not fixed: its path was deleted. A new signal is the patch's when it is raised in a function the patch changed (one that holds a line the patch removed, or two lines it added something between), on a line the patch wrote, or in the defect's own function; raised elsewhere, it is a further defect along the path and becomes a candidate. A leak is placed by who lost the block, not by the frame that allocated it: it is the patch's when a block nothing points at any more (LeakSanitizer's *direct* leak) was allocated while the patched code ran; when no block is direct (a cycle, a list) and every block was; or when the patch takes away a call to `free`, `realloc` or a releasing function that is not put back with the same argument, and a direct block the project allocated leaked, tied, where the facts have the removed call's touch, to the functions that write the released member. The records are read from the whole run, not from the excerpt a report keeps. Blocks that hang on a handle the driver never released are the driver's, and a leak report whose first lines the sandbox cut away settles nothing and counts; a cut before the report begins, or in the other stream, leaves it whole |
 | 5 | The project's suite fails nothing beyond its baseline | |
 | 6 | The regression test fails before the patch and passes after | Decided by the project's own test command where there is a usable suite |
 | 7 | The screen passes | No deleted assert or guard, no removed error path, no hang cap, no altered existing test, no file outside scope |

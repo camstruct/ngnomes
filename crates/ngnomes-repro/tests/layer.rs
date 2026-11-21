@@ -485,7 +485,99 @@ async fn a_repair_is_held_to_coverage_and_its_fallback_is_built_fresh() {
     let profile = store.build_profiles().unwrap().into_iter().find(|p| p.sanitized_images.contains_key(variant.name())).unwrap();
     assert_eq!(profile.variants[variant.name()].build, vec!["make -k".to_string()]);
     assert_eq!(profile.image_coverage.get(variant.name()), Some(&false));
+    assert_eq!(profile.image_flags.get(variant.name()), Some(&variant.flags(true)), "the flags it was accepted for");
+
+    // The next scan reuses that image as it was kept: its commands carry
+    // none of the flags, but it was made for today's, and nothing is
+    // built or repaired again.
+    let (repairs, builds) = (routing.requests.lock().unwrap().iter().filter(|r| r.messages.iter().any(|m| m.content.contains("You repair a C/C++ build configuration"))).count(), sb.commands().iter().filter(|c| c.as_str() == "make -k").count());
+    let c2 = LayerContext::new(Uuid::new_v4(), scope(&root), Arc::new(cfg.clone()), store.clone(), Arc::new(RepairMock { inner: routing.clone() }), provider.clone());
+    seed(&root, &store, c2.scan, &cfg);
+    store.put_build_profile(profile).unwrap();
+    let report = ReproductionLayer::new().run(&c2).await.unwrap();
+    assert!(report.summary.contains("reused ") && report.summary.contains("WITHOUT COVERAGE"), "{}", report.summary);
+    assert_eq!(routing.requests.lock().unwrap().iter().filter(|r| r.messages.iter().any(|m| m.content.contains("You repair a C/C++ build configuration"))).count(), repairs, "no repair");
+    assert_eq!(sb.commands().iter().filter(|c| c.as_str() == "make -k").count(), builds, "no build");
     fs::remove_dir_all(&root).ok();
+}
+
+/// A repair agent that validates the proposals it is given in one turn,
+/// optionally runs a command, then submits one of them.
+struct Proposals {
+    validate: Vec<&'static str>,
+    then_run: Option<&'static str>,
+    submit: &'static str,
+}
+
+fn repair_turns(p: &Proposals) -> Arc<ngnomes_llm::MockProvider> {
+    let llm = Arc::new(ngnomes_llm::MockProvider::new());
+    let mut first: Vec<ToolCall> = p.validate.iter().enumerate().map(|(i, b)| ToolCall { id: format!("v{i}"), name: "validate_variant".into(), arguments: json!({"build": [b]}) }).collect();
+    first.extend(p.then_run.map(|c| ToolCall { id: "r".into(), name: "run".into(), arguments: json!({"command": c}) }));
+    llm.push_response(ChatResponse::calls(first));
+    llm.push_response(ChatResponse::calls(vec![ToolCall { id: "s".into(), name: "submit_variant".into(), arguments: json!({"build": [p.submit]}) }]));
+    llm
+}
+
+/// What `ensure_image` kept after a scripted repair, the derived build
+/// having failed: the image, its evidence and note, how many containers
+/// the variant was built in, every command, and the profile.
+async fn after_repair(proposals: Proposals, build_a: Vec<(i32, &'static str)>) -> (Option<String>, ngnomes_repro::sanitize::VariantEvidence, String, usize, Vec<String>, BuildProfile) {
+    let variant = ngnomes_repro::sanitize::Variant::AddressUndefined;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let sb = Arc::new(ScriptedSandbox::new());
+    sb.on_stdout("nm -A", "OBJECTS=3\nSAN=9\nGCNO=3\nGCOV=yes\n");
+    sb.on("make", 2, "make: *** [all] Error 1");
+    sb.on("build-b", 2, "error: no rule to make target");
+    sb.on_sequence("build-a", build_a);
+    let provider = Arc::new(ScriptedProvider::new(sb.clone()));
+    provider.with_image("ngnomes/pkt:abc");
+    let c = LayerContext::new(Uuid::new_v4(), scope(&root), Arc::new(Config::default()), store, repair_turns(&proposals), provider.clone());
+    let mut profile = BuildProfile::empty(ngnomes_core::domain::ProjectKey { name: "pkt".into(), content_hash: "0123456789abcdef0123456789".into() });
+    profile.plain.build = vec!["make".into()];
+    profile.image = Some("ngnomes/pkt:abc".into());
+    let (image, evidence, note) = ngnomes_repro::sanitize::ensure_image(&c, &mut profile, variant).await.unwrap();
+    let containers = provider.specs().iter().filter(|s| s.label.ends_with(&variant.name().replace('+', "-"))).count();
+    fs::remove_dir_all(&root).ok();
+    (image, evidence, note, containers, sb.commands(), profile)
+}
+
+/// A proposal that validated, after which the repair went on in its
+/// container (another proposal, whose preparation deletes every coverage
+/// note; a command), is built again before its image is kept: in a fresh
+/// container from the plain snapshot, or, where it needs what the repair
+/// did there before, in the repair's container. The record is that
+/// build's evidence. Nothing ran after the validation: kept as it is.
+#[tokio::test]
+async fn a_repair_that_went_on_after_its_validation_is_built_again() {
+    let variant = ngnomes_repro::sanitize::Variant::AddressUndefined;
+    let run = after_repair;
+    let position = |cmds: &[String], c: &str| cmds.iter().rposition(|x| x == c);
+
+    // Validated, and submitted at once: the repair's container is the image.
+    let (image, _, _, containers, cmds, _) = run(Proposals { validate: vec!["build-a"], then_run: None, submit: "build-a" }, vec![]).await;
+    assert!(image.is_some() && containers == 1, "{cmds:?}");
+    assert_eq!(cmds.iter().filter(|c| *c == "build-a").count(), 1);
+
+    // Another proposal after it, in the same container: built again fresh.
+    let (image, evidence, note, containers, cmds, profile) = run(Proposals { validate: vec!["build-a", "build-b"], then_run: None, submit: "build-a" }, vec![]).await;
+    assert!(image.is_some() && containers == 2, "a fresh container: {note}");
+    assert!(position(&cmds, "build-a") > position(&cmds, "build-b"), "the image is the build made after the failed one: {cmds:?}");
+    assert!(evidence.coverage() && profile.image_coverage.get(variant.name()) == Some(&true));
+    assert_eq!(profile.variants[variant.name()].build, vec!["build-a".to_string()]);
+
+    // A command after it: the same.
+    let (_, _, _, containers, cmds, _) = run(Proposals { validate: vec!["build-a"], then_run: Some("make clean"), submit: "build-a" }, vec![]).await;
+    assert!(containers == 2 && position(&cmds, "build-a") > position(&cmds, "make clean"), "{cmds:?}");
+
+    // It needs what the repair did before it: the fresh build fails, and it is built again where it validated.
+    let (image, evidence, note, containers, cmds, _) = run(Proposals { validate: vec!["build-a", "build-b"], then_run: None, submit: "build-a" }, vec![(0, ""), (2, "needs the edited Makefile"), (0, "")]).await;
+    assert!(image.is_some() && evidence.coverage() && containers == 2, "{note}");
+    assert_eq!(cmds.iter().filter(|c| *c == "build-a").count(), 3, "validated, fresh, again in the repair's container");
+
+    // Built nowhere again: not kept as validated.
+    let (image, _, note, _, _, _) = run(Proposals { validate: vec!["build-a", "build-b"], then_run: None, submit: "build-a" }, vec![(0, ""), (2, "x"), (2, "x")]).await;
+    assert!(image.is_none() && note.contains("did not validate"), "{note}");
 }
 
 /// The first attempt only says what it found; the second is told it.
@@ -540,6 +632,129 @@ async fn an_attempt_hands_the_next_what_it_said_when_it_stopped() {
     assert!(tasks[0].contains("=== This attempt ===\nIt has 8 steps (attempt 1 of at most 5)"), "{}", tasks[0]);
     let second = tasks.iter().find(|t| t.contains("attempt 2 of at most 5")).expect("a second attempt");
     assert!(second.contains("--- where the last attempt said it stopped (its own account, unverified) ---\nnotes: pkt_parse copies n bytes into a 64-byte buffer"), "{second}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The reproducer agent of a run that matched and was then tidied: one
+/// turn writes A and runs it, the next writes B and submits, then it
+/// only talks.
+struct Tidying {
+    inner: Arc<RoutingMock>,
+}
+const MATCHED: &str = "#include \"pkt.h\"\n/* A */ int main(void){ unsigned char d[80]={0}; pkt_t *p = pkt_new(); return pkt_parse(p, d, 65); }";
+const TIDIED: &str = "#include \"pkt.h\"\n/* B */ int main(void){ unsigned char d[80]={0}; pkt_t *p = pkt_new(); return pkt_parse(p, d, 64); }";
+#[async_trait]
+impl LlmProvider for Tidying {
+    fn name(&self) -> &str {
+        "tidying"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        if !req.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS")) {
+            return self.inner.complete(req).await;
+        }
+        self.inner.requests.lock().unwrap().push(req.clone());
+        let call = |id: &str, name: &str, arguments: serde_json::Value| ToolCall { id: id.into(), name: name.into(), arguments };
+        let mut resp = match req.messages.iter().filter(|m| m.role == Role::Tool).count() {
+            0 => ChatResponse::calls(vec![call("w", "write_reproducer", json!({"path": "repro.c", "content": MATCHED})), call("r", "run_reproducer", json!({"build": BUILD, "run": RUN}))]),
+            2 => ChatResponse::calls(vec![call("w2", "write_reproducer", json!({"path": "repro.c", "content": TIDIED})), call("s", "submit_reproducer", json!({"build": BUILD, "run": RUN, "summary": "65 bytes into a 64-byte buffer"}))]),
+            _ => ChatResponse::text("submitted"),
+        };
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+/// A file written after the matched run is not what the run showed: the
+/// submission is refused, the record keeps the files the match built and
+/// ran, and the confirmation puts them back and builds them again before
+/// it runs, so it runs what is recorded.
+#[tokio::test]
+async fn a_file_written_after_the_match_is_not_what_is_recorded() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let llm = Arc::new(Tidying { inner: routing.clone() });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted(ASAN);
+    let c = ctx(&root, store.clone(), llm, cfg.clone(), sb.clone());
+    let (a, _) = seed(&root, &store, c.scan, &cfg);
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("reproduced 1 of 1 cluster(s)") && !report.summary.contains("flaky"), "{}", report.summary);
+    let told: Vec<String> = routing.requests.lock().unwrap().iter().flat_map(|r| r.messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.clone()).collect::<Vec<_>>()).collect();
+    assert!(told.iter().any(|t| t.contains("the reproducer's files changed after the matched run")), "{told:?}");
+    let r = store.reproducers(c.scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.reproduced() && r.notes.contains("matched by evidence"), "{}", r.notes);
+    let kinds: std::collections::HashMap<String, String> = store.artifacts(c.scan).unwrap().into_iter().map(|a| (a.id, a.kind)).collect();
+    let sources: Vec<String> = r.artifacts.iter().filter(|id| kinds.get(*id).is_some_and(|k| k == "reproducer-source")).map(|id| String::from_utf8(store.artifact_bytes(c.scan, id).unwrap().unwrap()).unwrap()).collect();
+    assert!(sources.len() == 1 && sources[0].contains("/* A */") && !sources[0].contains("/* B */"), "{sources:?}");
+    // The confirmation: A written back over B, built, then run.
+    let cmds = sb.commands();
+    let wrote = |marker: &str| cmds.iter().rposition(|c| c.contains("cat > '.ngnomes-repro/repro.c'") && c.contains(marker));
+    let (a_back, b) = (wrote("/* A */").unwrap(), wrote("/* B */").unwrap());
+    assert!(a_back > b, "{cmds:#?}");
+    let built = cmds.iter().rposition(|c| c == BUILD).unwrap();
+    let ran = cmds.iter().rposition(|c| c == RUN).unwrap();
+    assert!(a_back < built && built < ran, "{cmds:#?}");
+    assert_eq!(r.runs.last().unwrap().build_command, BUILD, "the confirmation built what it ran");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A reproducer agent that only reads: every step calls a reading tool.
+struct Reading {
+    inner: Arc<RoutingMock>,
+}
+#[async_trait]
+impl LlmProvider for Reading {
+    fn name(&self) -> &str {
+        "reading"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        if !req.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS")) {
+            return self.inner.complete(req).await;
+        }
+        self.inner.requests.lock().unwrap().push(req.clone());
+        let mut resp = ChatResponse::calls(vec![ToolCall { id: "t".into(), name: "test_examples".into(), arguments: json!({"api": "pkt_parse"}) }]);
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+/// The last attempt is told that none follows, and its last step asks
+/// for the run or the submission that still counts, not for notes that
+/// nobody would read. The attempts before it hand over notes.
+#[tokio::test]
+async fn the_last_attempt_is_told_none_follows() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let llm = Arc::new(Reading { inner: routing.clone() });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.reproduction.max_iterations = 2;
+    cfg.reproduction.step_schedule = vec![4, 4];
+    let c = ctx(&root, store.clone(), llm, cfg.clone(), scripted(ASAN));
+    seed(&root, &store, c.scan, &cfg);
+    ReproductionLayer::new().run(&c).await.unwrap();
+    let requests: Vec<ChatRequest> = routing.requests.lock().unwrap().iter().filter(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS"))).cloned().collect();
+    let task = |r: &ChatRequest| r.messages.iter().find(|m| m.role == Role::User).map(|m| m.content.clone()).unwrap_or_default();
+    let last_user = |r: &ChatRequest| r.messages.iter().rev().find(|m| m.role == Role::User).map(|m| m.content.clone()).unwrap_or_default();
+    let first: Vec<&ChatRequest> = requests.iter().filter(|r| task(r).contains("attempt 1 of at most 2")).collect();
+    let last: Vec<&ChatRequest> = requests.iter().filter(|r| task(r).contains("it is the last attempt (2 of 2): none follows")).collect();
+    assert!(first.len() == 4 && last.len() == 4, "{} and {}", first.len(), last.len());
+    assert!(last_user(first[3]).contains("reply in text with notes for the next attempt"), "{}", last_user(first[3]));
+    let closing = last_user(last[3]);
+    assert!(closing.contains("last step of the last attempt") && !closing.contains("notes for the next attempt"), "{closing}");
+    assert!(!task(last[0]).contains("The next attempt starts afresh"));
+    assert!(last[2].messages.iter().any(|m| m.content.contains("no attempt follows")), "the reminder at half of it");
     fs::remove_dir_all(&root).ok();
 }
 
@@ -609,6 +824,8 @@ const SHORT: &str = "./.ngnomes-repro/repro 3";
 struct ObservingMock {
     inner: Arc<RoutingMock>,
     field: &'static str,
+    /// Observe from the first run, with no plain run before it.
+    observe_first: bool,
 }
 #[async_trait]
 impl LlmProvider for ObservingMock {
@@ -627,9 +844,9 @@ impl LlmProvider for ObservingMock {
         let call = |name: &str, arguments: serde_json::Value| ChatResponse::calls(vec![ToolCall { id: name.into(), name: name.into(), arguments }]);
         let mut resp = match tool_msgs.len() {
             0 => call("write_reproducer", json!({"path": "repro.c", "content": "#include <stdlib.h>\n#include \"pkt.h\"\nint main(int c, char **v){ unsigned char d[80]; for (int i = 0; i < 80; i++) d[i] = 0x41; pkt_t *p = pkt_new(); return pkt_parse(p, d, atoi(v[1])); }"})),
-            1 => call("run_reproducer", json!({"build": BUILD, "run": LONG})),
+            1 if !self.observe_first => call("run_reproducer", json!({"build": BUILD, "run": LONG})),
             _ if tool_msgs.last().unwrap().contains("MATCH") => call("submit_reproducer", json!({"build": BUILD, "run": LONG, "summary": "65 bytes into the 64-byte member; the last lands in len"})),
-            _ => call("observe_reproducer", json!({"build": "", "run": LONG, "control_run": SHORT, "at": "pkt_parse", "field": self.field})),
+            _ => call("observe_reproducer", json!({"build": BUILD, "run": LONG, "control_run": SHORT, "at": "pkt_parse", "field": self.field})),
         };
         resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
         resp.model = "mock".into();
@@ -666,7 +883,7 @@ async fn a_write_inside_the_object_is_reproduced_by_an_observed_state() {
     use ngnomes_core::domain::{ObservationStatus, StatePrediction, WatchedObject};
     let root = fixture();
     let store = Arc::new(MemoryStore::new());
-    let llm = Arc::new(ObservingMock { inner: RoutingMock::new(), field: "p->buf" });
+    let llm = Arc::new(ObservingMock { inner: RoutingMock::new(), field: "p->buf", observe_first: false });
     let mut cfg = Config::default();
     cfg.pipeline.max_parallel_agents = 1;
     let sb = silent();
@@ -713,6 +930,68 @@ async fn a_write_inside_the_object_is_reproduced_by_an_observed_state() {
     fs::remove_dir_all(&root).ok();
 }
 
+/// A misaligned load in pkt_parse, which the build lets a run go past.
+const MISALIGNED: &str = "/work/src/pkt.c:8:9: runtime error: load of misaligned address 0x602000000011 for type 'unsigned int', which requires 4 byte alignment\n0x602000000011: note: pointer points here\n    #0 0x1 in pkt_parse /work/src/pkt.c:8:9\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:3\n\n";
+
+/// Code that reads through a cast pointer misaligns on every run, and the
+/// build lets a run go past that: the run reached the overrun after it,
+/// and the state is observed as after a silent run.
+#[tokio::test]
+async fn a_run_that_went_past_a_misaligned_access_is_still_observed() {
+    use ngnomes_core::domain::ObservationStatus;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = Arc::new(ObservingMock { inner: RoutingMock::new(), field: "p->buf", observe_first: false });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = silent();
+    sb.on(LONG, 0, MISALIGNED);
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    let (a, _b) = seed(&root, &store, c.scan, &cfg);
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("reproduced 1 of 1 cluster(s)") && !report.summary.contains("flaky"), "{}", report.summary);
+    let r = store.reproducers(c.scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert_eq!(r.observation.as_ref().map(|o| o.status), Some(ObservationStatus::Held), "{}", r.notes);
+    assert!(sb.commands().iter().any(|c| c.contains("observer.py --args ./")));
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The access a run went past before the state it observed is a signal of
+/// its own: the candidate rests on the state, and the access is promoted,
+/// with its own report and without the state. The only run that shows it
+/// is the observed one.
+#[tokio::test]
+async fn a_misaligned_access_before_an_observed_state_is_promoted() {
+    use ngnomes_core::domain::ObservationStatus;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = Arc::new(ObservingMock { inner: RoutingMock::new(), field: "p->buf", observe_first: true });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = silent();
+    sb.on(LONG, 0, MISALIGNED);
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    let (a, _b) = seed(&root, &store, c.scan, &cfg);
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    let s = &report.summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)") && s.contains("1 unexpected signal(s) promoted to candidates"), "{s}");
+    let repros = store.reproducers(c.scan).unwrap();
+    let r = repros.iter().find(|r| r.candidate == a).unwrap();
+    assert_eq!(r.observation.as_ref().map(|o| o.status), Some(ObservationStatus::Held), "{}", r.notes);
+    assert!(r.runs.iter().all(|run| run.observation.is_some()), "every run of the candidate was observed: {:?}", r.runs);
+    let promoted = store.candidates(c.scan).unwrap().into_iter().find(|c| c.sources == vec!["reproduction".to_string()]).expect("promoted candidate");
+    assert_eq!((promoted.function_name.as_str(), promoted.family), ("pkt_parse", CweFamily::Pointer), "{}", promoted.title);
+    assert!(promoted.title.contains("ubsan misaligned observed in pkt_parse"), "{}", promoted.title);
+    let pr = repros.iter().find(|r| r.candidate == promoted.id).unwrap();
+    assert!(pr.signature.as_ref().is_some_and(|s| s.kind == "misaligned") && pr.observation.is_none() && pr.runs.iter().all(|run| run.observation.is_none()), "{pr:?}");
+    let arts = store.artifacts(c.scan).unwrap();
+    let report_of = |kind: &str| pr.artifacts.iter().filter_map(|id| arts.iter().find(|a| &a.id == id && a.kind == kind)).map(|a| String::from_utf8(store.artifact_bytes(c.scan, &a.id).unwrap().unwrap()).unwrap()).collect::<Vec<_>>();
+    let theirs = report_of("sanitizer-report");
+    assert!(theirs.len() == 1 && theirs[0].contains("load of misaligned address"), "{theirs:?}");
+    assert!(report_of("observation").is_empty(), "the state is the candidate's");
+    fs::remove_dir_all(&root).ok();
+}
+
 /// The prediction decides nothing: a member the function assigns
 /// itself, a function off the candidate's path and a shell command are
 /// each refused or dismissed by code.
@@ -720,7 +999,7 @@ async fn a_write_inside_the_object_is_reproduced_by_an_observed_state() {
 async fn a_prediction_the_facts_do_not_bear_out_reproduces_nothing() {
     let root = fixture();
     let store = Arc::new(MemoryStore::new());
-    let llm = Arc::new(ObservingMock { inner: RoutingMock::new(), field: "p->nosuch.x[1]" });
+    let llm = Arc::new(ObservingMock { inner: RoutingMock::new(), field: "p->nosuch.x[1]", observe_first: false });
     let mut cfg = Config::default();
     cfg.pipeline.max_parallel_agents = 1;
     cfg.reproduction.max_iterations = 1;
