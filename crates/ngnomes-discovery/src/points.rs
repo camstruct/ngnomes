@@ -151,7 +151,8 @@ fn overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f32 {
 /// goes with the text it was written about: a point whose text a
 /// newcomer replaces is triaged again on the new claim. So does the
 /// signal the claim expects, unless that claim names none: then the
-/// other's stays, whichever text survives.
+/// other's stays, whichever text survives, where the two claims are of
+/// one family.
 /// `callers` lets a point reported at a direct caller merge into the same
 /// defect reported at the callee ("negation in the callee inflateReset2").
 /// A point that carries a verdict is never merged away and never
@@ -288,7 +289,7 @@ fn fold(kept: Vec<VulnerabilityCandidate>, points: Vec<VulnerabilityCandidate>, 
                             kept.trigger_conditions.push(c);
                         }
                     }
-                    kept.expected_signal = sharper(kept.expected_signal, q.expected_signal);
+                    kept.expected_signal = sharper((kept.family, kept.expected_signal), (q.family, q.expected_signal));
                     *q = kept;
                     merged(&mut keys[i], key, true);
                     continue;
@@ -302,6 +303,9 @@ fn fold(kept: Vec<VulnerabilityCandidate>, points: Vec<VulnerabilityCandidate>, 
                     q.trigger = p.trigger;
                 }
                 let text_taken = !settled && p.score > q.score;
+                // The claim that stood here, before a newcomer's text and
+                // family may take its place.
+                let mine = (q.family, q.expected_signal);
                 if text_taken {
                     q.score = p.score;
                     q.title = p.title.clone();
@@ -325,8 +329,10 @@ fn fold(kept: Vec<VulnerabilityCandidate>, points: Vec<VulnerabilityCandidate>, 
                 }
                 // What the claim expects to see when it is reproduced is
                 // part of the claim, and goes with its text; but a claim
-                // that names no signal takes the other's.
-                q.expected_signal = if text_taken { sharper(p.expected_signal, q.expected_signal) } else { sharper(q.expected_signal, p.expected_signal) };
+                // that names no signal takes the other's, if that is a
+                // claim of the same family.
+                let theirs = (p.family, p.expected_signal);
+                q.expected_signal = if text_taken { sharper(theirs, mine) } else { sharper(mine, theirs) };
                 for s in p.sources {
                     if !q.sources.contains(&s) {
                         q.sources.push(s);
@@ -348,14 +354,17 @@ fn fold(kept: Vec<VulnerabilityCandidate>, points: Vec<VulnerabilityCandidate>, 
     out
 }
 
-/// The signal a merged point expects: its surviving claim's, unless that
-/// names none and the other's does. Layer 4 matches a run against it, and
-/// `Unknown` matches any triage signal, so a merge never loosens it.
-fn sharper(survivor: ExpectedSignal, other: ExpectedSignal) -> ExpectedSignal {
-    if survivor == ExpectedSignal::Unknown {
-        other
-    } else {
-        survivor
+/// The signal a merged point expects, from each claim's family and
+/// signal: the surviving claim's, unless that names none and the other,
+/// a claim of the same family, names one. Layer 4 matches a run against
+/// it, and `Unknown` matches any triage signal, so a merge never loosens
+/// it. Nor does it take a signal from another family: Layer 4 builds the
+/// target for the family the point keeps, and a race's `tsan` is a report
+/// the address-sanitizer build of a temporal point never gives.
+fn sharper(survivor: (CweFamily, ExpectedSignal), other: (CweFamily, ExpectedSignal)) -> ExpectedSignal {
+    match (survivor, other) {
+        ((mine, ExpectedSignal::Unknown), (theirs, signal)) if mine == theirs => signal,
+        ((_, signal), _) => signal,
     }
 }
 
@@ -666,6 +675,41 @@ mod tests {
         assert_eq!((merged.len(), merged[0].id, merged[0].expected_signal), (1, settled.id, ExpectedSignal::Asan), "a settled point that keeps its text");
         let merged = absorb(vec![named.clone()], vec![mk(0.9, "ubsan", "specialist:spatial")], &HashMap::new());
         assert_eq!(merged[0].expected_signal, ExpectedSignal::Ubsan, "a claim that names its own keeps it");
+    }
+
+    /// A claim takes a signal only from a claim of its own family. Layer 4
+    /// builds the target for the family a merged point keeps, and the
+    /// thread-sanitizer report a race expects is one the address-sanitizer
+    /// build of a temporal point never gives: a temporal point that took
+    /// `tsan` could never be matched, where one that names no signal is
+    /// matched by any. Whichever way the two claims meet, the temporal
+    /// survivor keeps its own.
+    #[test]
+    fn a_merge_takes_a_signal_only_from_a_claim_of_its_own_family() {
+        let f = func("worker_release");
+        let mk = |family: &str, cwe: &str, score: f32, signal: &str, source: &str| {
+            let p = point("use after free of job->buf when worker_release races the reader thread", "job->buf freed in worker_release while the reader thread still uses job->buf", family, cwe, score);
+            candidate(PointJson { expected_signal: signal.into(), ..p }, &f, source, None, None).unwrap()
+        };
+        let race = mk("concurrency", "CWE-362", 0.4, "tsan", "specialist:concurrency");
+        assert_eq!((race.family, race.expected_signal), (CweFamily::Concurrency, ExpectedSignal::Tsan));
+        let temporal = |score: f32, signal: &str, source: &str| mk("temporal", "CWE-416", score, signal, source);
+
+        // A restatement that scored higher takes the race's text, and its family with it.
+        let merged = absorb(vec![race.clone()], vec![temporal(0.8, "heap-use-after-free", "specialist:temporal")], &HashMap::new());
+        assert_eq!((merged.len(), merged[0].family, merged[0].expected_signal), (1, CweFamily::Temporal, ExpectedSignal::Unknown), "a newcomer that took the text");
+        // A case an investigation set aside takes the race's place whole.
+        let aside = temporal(0.5, "", "aside:holding");
+        let merged = absorb(vec![race.clone()], vec![aside.clone()], &HashMap::new());
+        assert_eq!((merged.len(), merged[0].id, merged[0].family, merged[0].expected_signal), (1, aside.id, CweFamily::Temporal, ExpectedSignal::Unknown), "a finding that took a guess's place");
+        // A temporal claim keeps its text over a weaker race.
+        let kept = temporal(0.8, "heap-use-after-free", "specialist:temporal");
+        let merged = absorb(vec![kept.clone()], vec![race.clone()], &HashMap::new());
+        assert_eq!((merged.len(), merged[0].id, merged[0].family, merged[0].expected_signal), (1, kept.id, CweFamily::Temporal, ExpectedSignal::Unknown), "a survivor that kept its text");
+
+        // Within one family a claim that names none still takes the other's.
+        let merged = absorb(vec![race.clone()], vec![mk("concurrency", "CWE-362", 0.8, "data race", "generalist")], &HashMap::new());
+        assert_eq!((merged.len(), merged[0].score, merged[0].expected_signal), (1, 0.8, ExpectedSignal::Tsan), "a race that names none takes a race's");
     }
 
     #[test]
