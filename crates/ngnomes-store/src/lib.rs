@@ -168,13 +168,13 @@ pub trait Store: Send + Sync {
     fn build_profiles(&self) -> Result<Vec<BuildProfile>>;
 }
 
-/// Hex SHA-256, the artifact id.
 /// Whether a new reproducer record takes the place of a stored one: the
 /// same candidate, an attempt the model cut short.
 pub fn takes_the_place_of(new: &Reproducer, old: &Reproducer) -> bool {
     old.candidate == new.candidate && old.was_interrupted()
 }
 
+/// Hex SHA-256, the artifact id.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();

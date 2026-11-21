@@ -76,7 +76,12 @@ pub async fn patch_cluster(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc
 
 #[allow(clippy::too_many_arguments)]
 async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>, graph: &Arc<Graph>, sources: &Arc<SourceCache>, job: &Arc<ClusterJob>, rc: RootCause, summary: &str, evidence: &ngnomes_repro::tools::Evidence, cfg: &ngnomes_core::config::PatchConfig) -> Result<ClusterResult> {
-    prepare(sandbox.as_ref(), job).await?;
+    // The job as the image runs it, the coverage shim left out of the
+    // link where it does not compile; the validations inherit it.
+    let job = &match prepare(sandbox.as_ref(), job).await? {
+        std::borrow::Cow::Borrowed(_) => Arc::clone(job),
+        std::borrow::Cow::Owned(j) => Arc::new(j),
+    };
     let state: SharedState = Arc::new(Mutex::new(PatchState::default()));
     let root = ctx.scope.root.clone();
     let tools: Vec<Arc<dyn Tool>> = vec![
@@ -129,6 +134,8 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
         note.push_str(&format!("the reproducer does not build on the unpatched tree ({}), so no patch could be validated and none was attempted; ", ngnomes_agent::truncate(last, 300)));
         max_iterations = 0;
     }
+    // The model stopped answering, or a token budget stopped the agent.
+    let mut stopped = false;
     for i in 0..max_iterations {
         if ctx.skip_requested() {
             note.push_str("skipped by the operator; ");
@@ -158,10 +165,12 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
             Ok(r) => r,
             Err(e) if is_budget(&e) => {
                 note.push_str(&format!("stopped: {e}; "));
+                stopped = true;
                 break;
             }
             Err(ngnomes_core::error::Error::Provider(m)) => {
                 note.push_str(&format!("model unavailable: {m}; "));
+                stopped = true;
                 break;
             }
             Err(e) => return Err(e),
@@ -200,6 +209,14 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
         break;
     }
 
+    // After a stop the judge is not asked: asked of the model that just
+    // failed it abstains, which reads as a pass, and asked after a budget
+    // ran out it spends past it. With the judge on, edits the agent left
+    // unsubmitted are then not reviewed at all: the patch is recorded as
+    // cut short, and a resumed scan makes it again.
+    let unreviewable = stopped && cfg.judge;
+    let mut left_unreviewed = false;
+
     // The agent ran out of steps with edits it never checked. What those
     // edits are worth is the code's call, so the code makes it once: the
     // record then says what the checks found, and a patch that passes
@@ -208,7 +225,10 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
         let st = state.lock().unwrap();
         !st.changes.is_empty() && st.last_validation.is_none()
     };
-    if unchecked && !ctx.skip_requested() && !ctx.past(0.95) {
+    if unchecked && unreviewable {
+        note.push_str("the agent was stopped with edits it never validated, and the judge is not asked after a stop; a resumed scan makes the patch again; ");
+        left_unreviewed = true;
+    } else if unchecked && !ctx.skip_requested() && !ctx.past(0.95) {
         ctx.note(format!("{}: the agent stopped with unvalidated edits; validating them once", job.candidate.function_name));
         // A standalone command only where the suite was already shown
         // unable to detect the defect.
@@ -236,7 +256,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
                         }
                         if ok {
                             accepted = true;
-                            rationale = "The agent ran out of steps before submitting; the harness validated its last edits.".into();
+                            rationale = if stopped { "The agent was stopped before it validated its last edits; the harness validated them." } else { "The agent ran out of steps before submitting; the harness validated its last edits." }.into();
                         }
                     }
                     Some(false) => note.push_str("the agent stopped before validating; the final validation did not pass; "),
@@ -245,6 +265,34 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
                 }
             }
             Err(e) => note.push_str(&format!("edits were never validated (final validation failed to run: {e}); ")),
+        }
+    }
+    // A validation that passed and was never submitted: the steps ran out
+    // right after it, or the agent answered in text. Not submitting says
+    // nothing of the edits, so the judge reviews them as it would have on
+    // submission; one it could not review is recorded as unreviewed.
+    let unsubmitted = !accepted && state.lock().unwrap().last_validation.as_ref().is_some_and(|v| v.failures().is_empty() && v.judge.is_none());
+    if unsubmitted {
+        if !cfg.judge {
+            accepted = true;
+            rationale = "The agent validated its last edits but did not submit them; they passed every check.".into();
+        } else if unreviewable {
+            note.push_str("the agent was stopped after its last edits validated and before it submitted them, and the judge is not asked after a stop; a resumed scan makes the patch again; ");
+            left_unreviewed = true;
+        } else if ctx.skip_requested() || ctx.past(0.95) {
+            note.push_str("the agent validated its last edits but did not submit them, and the cluster was stopped before the judge could review them; ");
+        } else {
+            let diff = state.lock().unwrap().diff();
+            let verdict = judge::judge(ctx, &job.candidate, &rc, &diff, &job.semantics.contracts).await;
+            if verdict.verdict == "root_cause" {
+                accepted = true;
+                rationale = "The agent validated its last edits but did not submit them; the harness had the judge review them.".into();
+            } else {
+                note.push_str(&format!("judge rejected the validated edits the agent did not submit: {}; ", verdict.verdict));
+            }
+            if let Some(v) = state.lock().unwrap().last_validation.as_mut() {
+                v.judge = Some(verdict);
+            }
         }
     }
 
@@ -278,8 +326,9 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
     if !accepted && note.is_empty() {
         note.push_str(if patch.diff.is_empty() { "no edits were made; " } else if st.last_validation.is_none() { "edits were never validated; " } else { "validation did not pass; " });
     }
-    // The model stopped answering: nothing was concluded about the cluster.
-    patch.interrupted = !accepted && note.contains("model unavailable:");
+    // The model stopped answering, or a stop left edits the judge never
+    // saw: nothing was concluded about the cluster.
+    patch.interrupted = !accepted && (note.contains("model unavailable:") || left_unreviewed);
     patch.notes = note.trim_end_matches("; ").to_string();
     Ok(ClusterResult { patch, tokens: llm.used(), renamed: None })
 }

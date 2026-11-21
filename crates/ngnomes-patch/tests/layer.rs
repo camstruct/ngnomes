@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -153,16 +154,26 @@ struct RoutingMock {
     tests: Tests,
     /// The guidelines agent finds a style document and a lint command.
     guidelines: bool,
+    /// The model stops answering at the first request `DownAt` names, and
+    /// every call fails after it.
+    outage: Option<(AtomicBool, DownAt)>,
 }
+
+/// Whether a request, by its system prompt and tool results, is the one
+/// at which the model stops answering.
+type DownAt = fn(&str, &[&str]) -> bool;
 impl RoutingMock {
     fn new(judge_verdict: &'static str) -> Arc<Self> {
         Self::with(judge_verdict, Tests::InSuite)
     }
     fn with(judge_verdict: &'static str, tests: Tests) -> Arc<Self> {
-        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict, tests, guidelines: false })
+        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict, tests, guidelines: false, outage: None })
     }
     fn with_guidelines() -> Arc<Self> {
-        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict: "root_cause", tests: Tests::InSuite, guidelines: true })
+        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict: "root_cause", tests: Tests::InSuite, guidelines: true, outage: None })
+    }
+    fn down_when(tests: Tests, when: DownAt) -> Arc<Self> {
+        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict: "root_cause", tests, guidelines: false, outage: Some((AtomicBool::new(false), when)) })
     }
     fn count(&self, needle: &str) -> usize {
         self.requests.lock().unwrap().iter().filter(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains(needle))).count()
@@ -180,6 +191,12 @@ impl LlmProvider for RoutingMock {
         self.requests.lock().unwrap().push(req.clone());
         let system = req.messages.iter().find(|m| m.role == Role::System).map(|m| m.content.clone()).unwrap_or_default();
         let tool_msgs: Vec<&str> = req.messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.as_str()).collect();
+        if let Some((down, when)) = &self.outage {
+            if down.load(Ordering::SeqCst) || when(&system, &tool_msgs) {
+                down.store(true, Ordering::SeqCst);
+                return Err(ngnomes_core::error::Error::Provider("the model is not answering".into()));
+            }
+        }
         let mut resp = if system.contains("how its maintainers would want a bug fix") {
             ChatResponse::calls(vec![ToolCall { id: "s".into(), name: "submit_semantics".into(), arguments: json!({"style": ["4-space indent", "K&R braces"], "error_handling": ["return -1 on error"], "contracts": ["pkt_parse accepts up to 64 bytes"], "fix_examples": []}) }])
         } else if system.contains("ask of a contribution") && self.guidelines {
@@ -499,6 +516,129 @@ async fn edits_the_agent_never_validated_are_validated_once_by_code() {
     fs::remove_dir_all(&root).ok();
 }
 
+/// A validation that passed but was never submitted (the steps ran out
+/// right after it, or the agent answered in text) is not accepted on the
+/// agent's silence: the judge reviews it as it would have on submission.
+#[tokio::test]
+async fn a_validation_the_agent_did_not_submit_still_goes_to_the_judge() {
+    for (verdict, accepted) in [("superficial", false), ("root_cause", true)] {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let llm = RoutingMock::new(verdict);
+        let mut cfg = Config::default();
+        cfg.pipeline.max_parallel_agents = 1;
+        cfg.patch.max_iterations = 1;
+        // validate_patch is the seventh and last step; submit_patch would be the eighth.
+        cfg.patch.step_schedule = vec![7];
+        let sb = scripted();
+        suite_detects(&sb);
+        let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+        seed(&root, &store, c.scan, &cfg);
+        let report = PatchLayer::new().run(&c).await.unwrap();
+        let p = &store.patches(c.scan).unwrap()[0];
+        assert_eq!(llm.count("strict reviewer"), 1, "{verdict}: {}", report.summary);
+        assert_eq!(p.validation.judge.as_ref().map(|j| j.verdict.as_str()), Some(verdict));
+        assert_eq!(p.validation.is_accepted(), accepted, "{verdict}: {} / {}", report.summary, p.notes);
+        assert!(report.summary.contains(if accepted { "accepted 1 of 1" } else { "accepted 0 of 1" }), "{}", report.summary);
+        if accepted {
+            assert!(p.rationale.contains("did not submit"), "{}", p.rationale);
+        } else {
+            assert!(p.notes.contains("judge rejected") && !p.notes.contains("validation did not pass"), "{}", p.notes);
+            assert_eq!(p.why_not_accepted(), "judge: superficial");
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+    // The judge rejects the first submission; the second iteration
+    // validates again and stops before submitting. The rejection is not
+    // lost: the edits are judged again.
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new("superficial");
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.patch.max_iterations = 2;
+    cfg.patch.step_schedule = vec![8, 7];
+    let sb = scripted();
+    // Pristine baseline; then per iteration the working container, the patched tree and the unpatched one.
+    sb.on_sequence("make test", vec![(0, ""), (0, ""), (0, ""), (2, "test_too_long failed"), (0, ""), (0, ""), (2, "test_too_long failed")]);
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let report = PatchLayer::new().run(&c).await.unwrap();
+    let p = &store.patches(c.scan).unwrap()[0];
+    assert_eq!((llm.count("strict reviewer"), p.iterations), (2, 2), "{}", report.summary);
+    assert!(!p.validation.is_accepted() && report.summary.contains("accepted 0 of 1"), "{} / {}", report.summary, p.notes);
+    assert_eq!(p.validation.judge.as_ref().map(|j| j.verdict.as_str()), Some("superficial"));
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The model stops answering right after the agent's edits validated, or
+/// a token budget stops the agent there, before it could submit them. A
+/// judge asked after the model failed abstains, which reads as a pass, and
+/// one asked after a budget ran out spends past it: the edits are not put
+/// to the judge, and the patch is recorded as cut short, which a resumed
+/// scan makes again.
+#[tokio::test]
+async fn validated_edits_a_stopped_agent_left_are_made_again_not_judged() {
+    for budget in [false, true] {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        // Down from the step that would submit the validated edits.
+        let llm = if budget { RoutingMock::new("root_cause") } else { RoutingMock::down_when(Tests::InSuite, |system, tools| system.contains("ROOT-CAUSE PATCH") && tools.last().is_some_and(|m| m.contains("VALIDATED.") && !m.contains("NOT VALIDATED"))) };
+        let mut cfg = Config::default();
+        cfg.pipeline.max_parallel_agents = 1;
+        cfg.patch.max_iterations = 1;
+        if budget {
+            // Seven steps of 120 fresh tokens: the cap is met at the step that would submit.
+            cfg.patch.max_tokens_per_cluster = 7 * 120;
+        }
+        let sb = scripted();
+        suite_detects(&sb);
+        let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+        seed(&root, &store, c.scan, &cfg);
+        let report = PatchLayer::new().run(&c).await.unwrap();
+        let p = &store.patches(c.scan).unwrap()[0];
+        let why = format!("budget {budget}: {} / {}", report.summary, p.notes);
+        assert_eq!(llm.count("strict reviewer"), 0, "{why}");
+        assert!(p.validation.failures().is_empty() && p.validation.judge.is_none(), "the validation passed and was not reviewed: {why}");
+        assert!(!p.validation.is_accepted() && p.was_interrupted() && p.rationale.is_empty(), "{why} / {}", p.rationale);
+        assert!(report.summary.contains("accepted 0 of 1") && report.summary.contains("1 cut short"), "{why}");
+        fs::remove_dir_all(&root).ok();
+    }
+}
+
+/// Edits the agent had not validated when the model stopped: with the
+/// judge on they are neither checked nor judged, and the patch is made
+/// again on resume; with it off the checks decide, as they would have on
+/// a submission.
+#[tokio::test]
+async fn unvalidated_edits_a_stopped_model_left_are_accepted_only_on_the_checks() {
+    for judge in [true, false] {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        // Down from the step after the last edit.
+        let llm = RoutingMock::down_when(Tests::Unchecked, |system, tools| system.contains("ROOT-CAUSE PATCH") && tools.len() == 3);
+        let mut cfg = Config::default();
+        cfg.pipeline.max_parallel_agents = 1;
+        cfg.patch.max_iterations = 1;
+        cfg.patch.judge = judge;
+        let sb = scripted();
+        // Pristine baseline, the patched tree, the unpatched tree with the test.
+        sb.on_sequence("make test", vec![(0, ""), (0, ""), (2, "test_too_long failed")]);
+        let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+        seed(&root, &store, c.scan, &cfg);
+        let report = PatchLayer::new().run(&c).await.unwrap();
+        let p = &store.patches(c.scan).unwrap()[0];
+        let why = format!("judge {judge}: {} / {}", report.summary, p.notes);
+        assert_eq!(llm.count("strict reviewer"), 0, "{why}");
+        if judge {
+            assert!(!p.validation.applies && !p.validation.is_accepted() && p.was_interrupted(), "neither checked nor judged, made again: {why}");
+        } else {
+            assert!(p.validation.is_accepted() && !p.was_interrupted() && p.rationale.contains("was stopped"), "{why} / {}", p.rationale);
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+}
+
 #[tokio::test]
 async fn a_reproducer_that_does_not_build_on_the_unpatched_tree_ends_the_cluster() {
     let root = fixture();
@@ -731,6 +871,48 @@ async fn an_upstream_fix_is_put_against_the_scans_reproducers() {
     assert_eq!((store.artifacts(c.scan).unwrap().len(), store.reproducers(c.scan).unwrap().len()), before);
 }
 
+/// Only coverage says the defect's lines still ran. Without it, a run
+/// that ends on another report framed in the defect's function is silent
+/// with its lines unknown, not silenced: the frame says the function ran,
+/// not which of its lines did. An image kept without coverage builds its
+/// reproducers without the coverage shim, which links only with coverage.
+#[tokio::test]
+async fn without_coverage_a_silent_run_says_nothing_of_the_defects_lines() {
+    use ngnomes_patch::diff::FileChange;
+    use ngnomes_patch::upstream::{check, replays, verdict, State};
+    const OVERFLOW: &str = "==7==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000050 at pc 0x401234 bp 0x7ffc sp 0x7ffc\nWRITE of size 65 at 0x602000000050 thread T0\n    #0 0x401234 in __asan_memcpy (/usr/lib/libasan.so.8+0x1)\n    #1 0x401300 in pkt_parse /work/src/pkt.c:9\n    #2 0x401400 in main /work/.ngnomes-repro/repro.c:3\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow /work/src/pkt.c:9 in pkt_parse\n";
+    // With the fix in, another report in pkt_parse, on its first line.
+    const OTHER: &str = "/work/src/pkt.c:8:9: runtime error: load of null pointer of type 'unsigned char'\n    #0 0x401300 in pkt_parse /work/src/pkt.c:8\n    #1 0x401400 in main /work/.ngnomes-repro/repro.c:3\n\nSUMMARY: UndefinedBehaviorSanitizer: undefined-behavior /work/src/pkt.c:8:9\n";
+    let fix = vec![FileChange { path: "src/pkt.c".into(), before: Some(PKT_C.into()), after: PKT_C.replace("n <= 65", "n <= 64") }];
+    // An image kept without coverage, and one with coverage whose dump comes back empty.
+    for kept_without_coverage in [true, false] {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let cfg = Config::default();
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.with_file("src/pkt.c", PKT_C);
+        let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), sb.clone());
+        seed(&root, &store, c.scan, &cfg);
+        if kept_without_coverage {
+            let mut p = store.build_profiles().unwrap().remove(0);
+            p.image_coverage.insert("address+undefined".into(), false);
+            store.put_build_profile(p).unwrap();
+        }
+        let jobs = replays(&c).await.unwrap();
+        assert_eq!((jobs[0].settings.coverage, jobs[0].links_shim()), (!kept_without_coverage, !kept_without_coverage), "{:?}", jobs[0].settings.env);
+        sb.on_sequence(RUN, vec![(1, OVERFLOW), (1, OTHER)]);
+        let control = check(&c, &jobs, &[]).await.unwrap();
+        assert_eq!(control.runs[0].state, State::Fires, "{}", control.report);
+        let fixed = check(&c, &jobs, &fix).await.unwrap();
+        assert_eq!((fixed.runs[0].state, fixed.runs[0].landmarks_reached), (State::Silent, None), "{}", fixed.report);
+        let v = verdict(&control, &fixed);
+        assert!(v.silenced.is_empty() && v.silent_unreached.len() == 1, "{v:?}");
+        assert!(!fixed.report.contains("landmark lines still execute") && fixed.report.contains("coverage unknown"), "{}", fixed.report);
+        assert_eq!(sb.commands().iter().any(|c| c.contains("ngnomes_shim.c")), !kept_without_coverage, "the shim is compiled only where it is linked");
+        fs::remove_dir_all(&root).ok();
+    }
+}
+
 /// A leak seen on the patched tree counts against the patch when the
 /// patch lost the block: a direct leak allocated under a function it
 /// changed, whichever helper did the allocating. What a driver leaks by
@@ -800,6 +982,39 @@ async fn a_leak_on_the_patched_tree_counts_when_the_patch_lost_the_block() {
     assert!(!rr.no_new_signal, "a release taken away: {}", rr.report);
 }
 
+/// A free rewritten as a call to one of the scan's releasing functions is
+/// no release taken away when that function frees the pointer it is
+/// given, and is one when it only clears what the pointer owns: the roles
+/// reach the patch layer from the scan's record with their kinds.
+#[tokio::test]
+async fn a_free_rewritten_as_a_function_that_clears_takes_the_release_away() {
+    use ngnomes_core::domain::{ApiRole, RoleKind, RoleSource};
+    use ngnomes_patch::diff::{patch_text, FileChange};
+    use ngnomes_patch::tools::run_reproducers;
+    use ngnomes_patch::upstream::replays;
+    use ngnomes_repro::tools::Evidence;
+    // What the driver leaks: the handle it never released.
+    const HANDLE: &str = "==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 72 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x401 in pkt_new /work/src/pkt.c:6\n    #2 0x407 in main /work/.ngnomes-repro/repro.c:3\n\nSUMMARY: AddressSanitizer: 72 byte(s) leaked in 1 allocation(s).\n";
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let role = |name: &str, kind| ApiRole { name: name.into(), function: None, kind, param: None, may_return_null: false, source: RoleSource::Name, note: String::new() };
+    store.put_api_roles(c.scan, vec![role("pkt_release", RoleKind::Deallocator), role("pkt_reset", RoleKind::Clears)]).unwrap();
+    let job = replays(&c).await.unwrap().remove(0);
+    let evidence = Evidence { store: Arc::new(MemoryStore::new()), scan: c.scan, created_by: "test".into() };
+    let freed = PKT_C.replace("    p->len = n;\n", "    p->len = n;\n    free(p->scratch);\n");
+    let rewritten = |call: &str| patch_text(&[FileChange { path: "src/pkt.c".into(), before: Some(freed.clone()), after: freed.replace("    free(p->scratch);\n", &format!("    {call}(p->scratch);\n")) }]);
+    sb.on(RUN, 23, HANDLE);
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &rewritten("pkt_release")).await.unwrap();
+    assert!(rr.no_new_signal && rr.report.contains("a further signal in pkt_new()"), "a deallocator frees the pointer: {}", rr.report);
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &rewritten("pkt_reset")).await.unwrap();
+    assert!(!rr.no_new_signal && rr.report.contains("NEW signal: lsan leak"), "a function that clears leaves the pointer to leak: {}", rr.report);
+    fs::remove_dir_all(&root).ok();
+}
+
 /// A misaligned access is the one report the build lets a run go on
 /// after, and code that reads a wire format through cast pointers shows
 /// it before and after any patch: on the patched tree it counts against
@@ -828,6 +1043,22 @@ async fn a_misaligned_access_counts_against_a_patch_only_on_a_line_it_wrote() {
     assert!(rr.report.contains("a misaligned access at ? src/pkt.c:10"), "{}", rr.report);
     let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await.unwrap();
     assert!(!rr.no_new_signal, "on the line the patch wrote: {}", rr.report);
+
+    // Every access the run went past is read, wherever it stands and
+    // whichever report ended the run. (Each report ends with the blank
+    // line a sanitizer prints after its stack.)
+    // A further defect in another file, which the patch does not touch.
+    let segv = "==7==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000 (pc 0x401300 bp 0x7ffc sp 0x7ffc T0)\n==7==The signal is caused by a READ memory access.\n    #0 0x401300 in helper /work/src/util.c:4\n    #1 0x401400 in main /work/.ngnomes-repro/repro.c:3\n\nSUMMARY: AddressSanitizer: SEGV /work/src/util.c:4 in helper\n";
+    let old_then_written = format!("{before}\n{written}\n");
+    let written_then_segv = format!("{written}\n{segv}");
+    let old_then_segv = format!("{before}\n{segv}");
+    sb.on_sequence(RUN, vec![(0, old_then_written.as_str()), (1, written_then_segv.as_str()), (1, old_then_segv.as_str())]);
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await.unwrap();
+    assert!(!rr.no_new_signal && rr.report.contains("a misaligned access on a line the patch wrote (src/pkt.c:9)"), "after one it did not write: {}", rr.report);
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await.unwrap();
+    assert!(!rr.no_new_signal && rr.further.is_empty() && rr.report.contains("src/pkt.c:9"), "before another signal that ended the run: {}", rr.report);
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await.unwrap();
+    assert!(rr.no_new_signal && rr.report.contains("a further signal in helper()"), "one it did not write, then a further signal: {}", rr.report);
 }
 
 /// A patch the model cut short concluded nothing: a resumed scan patches
@@ -856,7 +1087,7 @@ async fn a_patch_the_model_cut_short_is_made_again_on_resume() {
 
         let report = PatchLayer::new().run(&c).await.unwrap();
         let s = &report.summary;
-        assert!(s.contains("accepted 1 of 1 patch(es) (1 the model had cut short were tried again)"), "{s}");
+        assert!(s.contains("accepted 1 of 1 patch(es) (1 the model or a token budget had cut short were tried again)"), "{s}");
         let mine: Vec<Patch> = store.patches(c.scan).unwrap().into_iter().filter(|p| p.cluster == Some(cluster)).collect();
         assert_eq!(mine.len(), 1, "the new record takes the cut one's place");
         assert!(mine[0].validation.is_accepted() && !mine[0].was_interrupted());

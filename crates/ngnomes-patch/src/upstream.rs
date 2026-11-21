@@ -41,8 +41,8 @@ pub async fn replays(ctx: &LayerContext) -> Result<Vec<Arc<ClusterJob>>> {
     let key = ngnomes_build::project_key(&ctx.scope.root, &inventory, &ngnomes_build::layer::env_fingerprint(&ctx.config.sandbox))?;
     let profile = ctx.store.build_profile(&key)?.filter(|p| p.validated).ok_or_else(|| Error::Other("no validated build profile for this tree".into()))?;
     let graph = Arc::new(ngnomes_discovery::graph::Graph::load(ctx)?);
-    // The scan's releasing functions: a patch that takes one of their calls away answers for the block.
-    let releases: Arc<std::collections::BTreeSet<String>> = Arc::new(ctx.store.api_roles(ctx.scan).unwrap_or_default().into_iter().filter(|r| matches!(r.kind, ngnomes_core::domain::RoleKind::Deallocator | ngnomes_core::domain::RoleKind::Clears)).map(|r| r.name).collect());
+    // The scan's releasing functions and their roles: a patch that takes one of their calls away answers for the block.
+    let releases = Arc::new(crate::tools::releases_of(ctx.store.api_roles(ctx.scan).unwrap_or_default()));
     let sources = Arc::new(ngnomes_context::sources::SourceCache::new(ctx.scope.root.clone()));
     let kinds: HashMap<String, String> = ctx.store.artifacts(ctx.scan).ok().unwrap_or_default().into_iter().map(|a| (a.id, a.kind)).collect();
     let coverage = ctx.config.reproduction.coverage;
@@ -124,7 +124,8 @@ pub struct Replayed {
     /// The landmark lines of the defect executed, read on the tree the
     /// run was on: with a fix in, the lines are moved through its hunks,
     /// and a line it rewrote is the lines it wrote in its place. `None`:
-    /// no coverage, or the fix deleted every landmark line. A fix that
+    /// no coverage dump said (a signal's frame shows the function ran, not
+    /// its lines), or the fix deleted every landmark line. A fix that
     /// returns before the defect's lines leaves them unreached, and so does
     /// any other change that closes the path the reproducer takes: silence
     /// with the lines unreached does not say which.
@@ -186,61 +187,41 @@ enum Moved {
     Gone { at: u32 },
 }
 
-/// Follow a line of `file` through a unified diff.
+/// Follow a line of `file` through a unified diff. The diff is read by
+/// its hunks' counters (`tools::read_hunks`), and only the hunks of the
+/// file of that path: both paths are relative to the tree. The way back
+/// is `tools::line_before`.
 fn moved(diff: &str, file: &str, line: u32) -> Moved {
-    let ours = |p: &str| {
-        let p = p.trim();
-        let p = p.strip_prefix("a/").or_else(|| p.strip_prefix("b/")).unwrap_or(p);
-        p == file || p.ends_with(&format!("/{file}")) || file.ends_with(&format!("/{p}"))
-    };
-    let mut delta: i64 = 0;
-    let mut in_file = false;
-    let lines: Vec<&str> = diff.lines().collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let l = lines[i];
-        i += 1;
-        if let Some(p) = l.strip_prefix("+++ ") {
-            in_file = ours(p);
-            continue;
-        }
-        let Some((old_start, old_len, new_start, new_len)) = in_file.then(|| ngnomes_discovery::history::hunk_counters(l)).flatten() else { continue };
-        // A hunk that only adds puts its lines after `old_start`.
-        let first = if old_len == 0 { old_start + 1 } else { old_start };
-        if line < first {
-            break;
-        }
-        if line >= first + old_len {
-            delta += i64::from(new_len) - i64::from(old_len);
-            continue;
-        }
-        let (mut o, mut n) = (old_start, new_start);
-        while i < lines.len() && (o < old_start + old_len || lines[i].starts_with('+')) {
-            match lines[i].as_bytes().first() {
-                Some(b'-') => {
-                    let removed = lines[i..].iter().take_while(|x| x.starts_with('-')).count() as u32;
-                    let added = lines[i + removed as usize..].iter().take_while(|x| x.starts_with('+')).count() as u32;
-                    if (o..o + removed).contains(&line) {
-                        return if added > 0 { Moved::Replaced((n..n + added).collect()) } else { Moved::Gone { at: n } };
-                    }
-                    (o, n) = (o + removed, n + added);
-                    i += (removed + added) as usize;
-                    continue;
-                }
-                Some(b'+') => n += 1,
-                Some(b'\\') => {}
-                _ => {
-                    if o == line {
-                        return Moved::To(n);
-                    }
-                    (o, n) = (o + 1, n + 1);
-                }
+    use crate::tools::{read_hunks, Body, Hunks};
+    // The file's hunk lines in order: hunk, kind, number before and after.
+    let mut seen: Vec<(usize, Body, u32, u32)> = Vec::new();
+    let (mut ours, mut hunk) = (false, 0usize);
+    read_hunks(diff, |e| match e {
+        Hunks::File(path) => ours = path == file,
+        Hunks::Hunk => hunk += 1,
+        Hunks::Line(kind, old, new, _) if ours => seen.push((hunk, kind, old, new)),
+        Hunks::Line(..) => {}
+    });
+    // The numbers of the next line before and after the diff, once the
+    // hunk lines above `line` are read.
+    let (mut old_next, mut new_next) = (0u32, 0u32);
+    for (k, &(h, kind, old, new)) in seen.iter().enumerate() {
+        match kind {
+            Body::Context if old == line => return Moved::To(new),
+            Body::Removed if old == line => {
+                // A rewrite is a run of removed lines and the lines added right after it.
+                let end = seen[k..].iter().position(|s| s.0 != h || s.1 != Body::Removed).map_or(seen.len(), |p| k + p);
+                let wrote: Vec<u32> = seen[end..].iter().take_while(|s| s.0 == h && s.1 == Body::Added).map(|s| s.3).collect();
+                return if wrote.is_empty() { Moved::Gone { at: new } } else { Moved::Replaced(wrote) };
             }
-            i += 1;
+            // Below `line`; an added line is put before the line its first number names.
+            _ if old > line => break,
+            Body::Context => (old_next, new_next) = (old + 1, new + 1),
+            Body::Removed => (old_next, new_next) = (old + 1, new),
+            Body::Added => (old_next, new_next) = (old, new + 1),
         }
-        return Moved::To(n);
     }
-    Moved::To((i64::from(line) + delta).max(1) as u32)
+    Moved::To((i64::from(line) + i64::from(new_next) - i64::from(old_next)).max(1) as u32)
 }
 
 /// A replay whose targets are read on the tree with the fix in: each
@@ -311,10 +292,9 @@ pub async fn check(ctx: &LayerContext, jobs: &[Arc<ClusterJob>], changes: &[File
                     out.runs.extend(job.reproducers.iter().map(|r| Replayed { reproducer: r.repro.id, cluster: job.cluster.id, state: State::CouldNotRun, landmarks_reached: None }));
                     continue;
                 }
-                prepare(sb.as_ref(), job).await?;
+                let scanned = prepare(sb.as_ref(), job).await?;
                 // The defect's lines as they stand with the fix in.
-                let scanned: &ClusterJob = job;
-                let (job, gone) = if changes.is_empty() { (scanned.clone(), vec![false; scanned.reproducers.len()]) } else { moved_job(scanned, &diff) };
+                let (job, gone) = if changes.is_empty() { ((*scanned).clone(), vec![false; scanned.reproducers.len()]) } else { moved_job(&scanned, &diff) };
                 let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await?;
                 out.report.push_str(&rr.report);
                 for ((r, record), gone) in job.reproducers.iter().zip(&rr.records).zip(gone) {
@@ -327,8 +307,7 @@ pub async fn check(ctx: &LayerContext, jobs: &[Arc<ClusterJob>], changes: &[File
                     } else {
                         State::Silent
                     };
-                    let reach = &record.reachability;
-                    let landmarks_reached = (reach.known && !gone).then_some(reach.function_reached && (reach.lines_expected.is_empty() || !reach.lines_reached.is_empty()));
+                    let landmarks_reached = crate::tools::landmarks_reached(&job, &r.target, &record.reachability).filter(|_| !gone);
                     out.runs.push(Replayed { reproducer: r.repro.id, cluster: job.cluster.id, state, landmarks_reached });
                 }
             }
@@ -361,6 +340,56 @@ mod tests {
         assert_eq!(moved(diff, "src/pkt.c", 20), Moved::To(21), "the line a pure addition follows");
         assert_eq!(moved(diff, "src/pkt.c", 30), Moved::To(32), "below both hunks");
         assert_eq!(moved(diff, "src/other.c", 30), Moved::To(30), "another file");
+    }
+
+    /// The patch layer reads a line of the patched tree back to the tree as
+    /// scanned (`tools::line_before`) from the same hunks: every line that
+    /// moved comes back to where it was, and a line the fix wrote, alone or
+    /// in place of another, stood nowhere.
+    #[test]
+    fn a_line_read_back_through_the_fix_is_where_it_was() {
+        use crate::tools::line_before;
+        let diff = "--- a/src/pkt.c\n+++ b/src/pkt.c\n@@ -8,7 +8,8 @@ int pkt_parse(pkt_t *p)\n     if (!ok(n)) return -1;\n+    if (n > 64) return -1;\n     memcpy(p->buf, d, n);\n     p->len = n;\n     x = 1;\n-    y = n;\n+    y = n - 1;\n+    z = n;\n     w = 0;\n-    v = 0;\n@@ -20,0 +22,1 @@\n+    added();\n";
+        let mut wrote = Vec::new();
+        for line in 1..=40 {
+            match moved(diff, "src/pkt.c", line) {
+                Moved::To(n) => assert_eq!(line_before(diff, "src/pkt.c", n), Some(line), "line {line}, now {n}"),
+                Moved::Replaced(v) => wrote.extend(v),
+                Moved::Gone { .. } => {}
+            }
+        }
+        wrote.extend([9, 22]);
+        for n in wrote {
+            assert_eq!(line_before(diff, "src/pkt.c", n), None, "line {n} of the fixed tree is the fix's");
+        }
+        assert_eq!(line_before(diff, "src/other.c", 30), Some(30), "another file");
+    }
+
+    /// A diff is read by its hunks' counters and its paths exactly: a
+    /// file of the same name in another directory is another file, a
+    /// hunk that ends in deletions does not run on into the next file's
+    /// headers, and an added line that begins `++ ` is a line.
+    #[test]
+    fn a_line_is_followed_through_its_own_file_only() {
+        use crate::diff::{patch_text, FileChange};
+        let lines = |n: u32, tag: &str| (1..=n).map(|i| format!("{tag} line {i}\n")).collect::<String>();
+        let change = |path: &str, before: String, after: String| FileChange { path: path.into(), before: Some(before), after };
+        // Five lines put at the top of lib/xinclude.c; a check before line 20 of xinclude.c.
+        let (top, lib) = (lines(40, "top"), lines(40, "lib"));
+        let mut changes = vec![change("lib/xinclude.c", lib.clone(), format!("{}{lib}", lines(5, "new"))), change("xinclude.c", top.clone(), top.replacen("top line 20\n", "check;\ntop line 20\n", 1))];
+        for _ in 0..2 {
+            let diff = patch_text(&changes);
+            assert_eq!((moved(&diff, "xinclude.c", 3), moved(&diff, "xinclude.c", 28)), (Moved::To(3), Moved::To(29)), "{diff}");
+            changes.reverse();
+        }
+        // a.c loses its last two lines; b.c follows in the same diff.
+        let b = lines(5, "b");
+        let diff = patch_text(&[change("a.c", lines(12, "a"), lines(10, "a")), change("b.c", b.clone(), b.replacen("b line 3\n", "b line 3x\n", 1))]);
+        assert_eq!((moved(&diff, "a.c", 11), moved(&diff, "a.c", 12)), (Moved::Gone { at: 11 }, Moved::Gone { at: 11 }), "{diff}");
+        // An added line whose text begins `++ `, then another hunk below it.
+        let c = lines(40, "c");
+        let diff = patch_text(&[change("c.c", c.clone(), c.replacen("c line 10\n", "c line 10\n++ counter;\n", 1).replacen("c line 30\n", "c line 30\nextra;\n", 1))]);
+        assert_eq!(moved(&diff, "c.c", 35), Moved::To(37), "{diff}");
     }
 
     /// Each run is read for itself: an image whose build failed leaves

@@ -73,7 +73,7 @@ pub async fn validate(ctx: &LayerContext, job: &ClusterJob, changes: &[FileChang
         Regression::Suite => Some(RegressionKind::ProjectSuite),
         Regression::Command(_) => Some(RegressionKind::Standalone),
     };
-    let mut v = PatchValidation { regression_test_required: job.require_tests, regression_test_kind: kind, ..Default::default() };
+    let mut v = PatchValidation { regression_test_required: job.require_tests, regression_test_kind: kind, judge_required: ctx.config.patch.judge, ..Default::default() };
     let mut log = String::new();
     let mut artifacts: Vec<String> = Vec::new();
     let inventory = job.inventory_paths();
@@ -97,8 +97,8 @@ pub async fn validate(ctx: &LayerContext, job: &ClusterJob, changes: &[FileChang
         let lint = ngnomes_guidelines::lint::check(sb.as_ref(), &job.lint, job.lint_timeout_secs, &job.plan.env).await?;
         v.lint_clean = lint.clean;
         log.push_str(&lint.report);
-        prepare(sb.as_ref(), job).await?;
-        let rr = run_reproducers(sb.as_ref(), job, evidence, 99, &crate::diff::patch_text(changes)).await?;
+        let job = prepare(sb.as_ref(), job).await?;
+        let rr = run_reproducers(sb.as_ref(), &job, evidence, 99, &crate::diff::patch_text(changes)).await?;
         artifacts.extend(rr.records.iter().flat_map(|r| r.artifacts.iter().cloned()));
         v.repro_mitigated = rr.mitigated;
         v.no_new_signal = rr.no_new_signal;
@@ -152,7 +152,7 @@ pub async fn validate(ctx: &LayerContext, job: &ClusterJob, changes: &[FileChang
                 v.regression_test_fails_before = Some(false);
                 return Ok(());
             }
-            prepare(sb.as_ref(), job).await?;
+            let job = prepare(sb.as_ref(), job).await?;
             let (failed, output) = match regression {
                 Regression::Suite => {
                     let run = crate::suite::run(sb.as_ref(), &job.suite, job.test_timeout_secs).await?;

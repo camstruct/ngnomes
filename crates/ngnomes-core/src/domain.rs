@@ -1895,6 +1895,11 @@ pub struct PatchValidation {
     /// lint the harness could run).
     pub lint_clean: Option<bool>,
     pub judge: Option<JudgeVerdict>,
+    /// The judge was on when this validation ran: the patch is accepted
+    /// only once it has said `root_cause`. A validation the judge never
+    /// reviewed (the cluster was stopped first) is not an accepted patch.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub judge_required: bool,
     /// Signals the patched tree raised in functions the patch did not
     /// touch; recorded as new candidates, not counted against the patch.
     pub further_signals: Vec<String>,
@@ -1916,7 +1921,7 @@ impl PatchValidation {
             && self.no_new_signal
             && self.circumvention_flags.is_empty()
             && self.lint_clean != Some(false)
-            && self.judge.as_ref().map(|j| j.verdict == "root_cause").unwrap_or(true)
+            && self.judge.as_ref().map(|j| j.verdict == "root_cause").unwrap_or(!self.judge_required)
             && regression_ok
     }
 
@@ -1994,18 +1999,18 @@ pub struct Patch {
     pub artifacts: Vec<String>,
     #[serde(default)]
     pub notes: String,
-    /// The model stopped answering before the patch was decided: nothing
-    /// was concluded about the cluster, and a resumed scan patches it
-    /// again.
+    /// The model stopped answering before the patch was decided, or it or
+    /// a token budget stopped the agent with edits the judge never saw:
+    /// nothing was concluded about the cluster, and a resumed scan patches
+    /// it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
     pub created_at: UnixSeconds,
 }
 
 impl Patch {
-    /// Cut short by the model and not accepted: the cluster is still to
-    /// be patched. A record written before the flag existed says so in its
-    /// notes.
+    /// Cut short and not accepted: the cluster is still to be patched. A
+    /// record written before the flag existed says so in its notes.
     pub fn was_interrupted(&self) -> bool {
         !self.validation.is_accepted() && (self.interrupted || self.notes.contains("model unavailable:"))
     }
@@ -2314,9 +2319,17 @@ mod tests {
         v.regression_test_fails_before = Some(true);
         v.regression_test_passes_after = Some(true);
         assert!(v.is_accepted());
+        // With the judge on, a validation it never reviewed is not accepted,
+        // though it is no failed criterion of the checks themselves.
+        v.judge_required = true;
+        assert!(!v.is_accepted() && v.failures().is_empty());
         v.judge = Some(JudgeVerdict { verdict: "superficial".into(), reasoning: String::new(), model: String::new() });
         assert!(!v.is_accepted());
         v.judge = Some(JudgeVerdict { verdict: "root_cause".into(), reasoning: String::new(), model: String::new() });
+        assert!(v.is_accepted());
+        // A record written before the field existed reads as one without it.
+        let old: PatchValidation = serde_json::from_str(r#"{"applies":true,"compiles":true,"repro_mitigated":true,"tests_pass":true,"no_new_signal":true}"#).unwrap();
+        assert!(!old.judge_required && old.is_accepted());
         v.circumvention_flags.push("assert removed".into());
         assert!(!v.is_accepted());
         assert!(PatchValidation::default().failures().len() >= 4);

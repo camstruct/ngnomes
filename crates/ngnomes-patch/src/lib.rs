@@ -106,8 +106,9 @@ impl Layer for PatchLayer {
         let clusters = ctx.store.clusters(ctx.scan)?;
         let candidates: HashMap<Uuid, VulnerabilityCandidate> = ctx.store.candidates(ctx.scan)?.into_iter().map(|c| (c.id, c)).collect();
         let stored = ctx.store.patches(ctx.scan)?;
-        // A patch the model cut short concluded nothing: its cluster is
-        // patched again, and the new record takes its place.
+        // A patch the model or a token budget cut short concluded
+        // nothing: its cluster is patched again, and the new record takes
+        // its place.
         let existing: Vec<Uuid> = stored.iter().filter(|p| !p.was_interrupted()).filter_map(|p| p.cluster).collect();
         let retried = stored.iter().filter(|p| p.was_interrupted()).count();
         // New files the accepted patches create, by owner. Patches written
@@ -149,8 +150,8 @@ impl Layer for PatchLayer {
             return Ok(LayerReport::new(format!("skipped: {} cluster(s) to patch but no validated build profile for this tree", todo.len())));
         };
         let graph = Arc::new(ngnomes_discovery::graph::Graph::load(ctx)?);
-        // The scan's releasing functions: a patch that takes one of their calls away answers for the block.
-        let releases: Arc<std::collections::BTreeSet<String>> = Arc::new(ctx.store.api_roles(ctx.scan).unwrap_or_default().into_iter().filter(|r| matches!(r.kind, ngnomes_core::domain::RoleKind::Deallocator | ngnomes_core::domain::RoleKind::Clears)).map(|r| r.name).collect());
+        // The scan's releasing functions and their roles: a patch that takes one of their calls away answers for the block.
+        let releases = Arc::new(tools::releases_of(ctx.store.api_roles(ctx.scan).unwrap_or_default()));
         let sources = Arc::new(ngnomes_context::sources::SourceCache::new(ctx.scope.root.clone()));
 
         // ---- semantics, once (container from the plain image for git history)
@@ -401,13 +402,13 @@ impl Layer for PatchLayer {
         }
         summary.push_str(&format!("; accepted {accepted} of {n_jobs} patch(es)"));
         if retried > 0 {
-            summary.push_str(&format!(" ({retried} the model had cut short were tried again)"));
+            summary.push_str(&format!(" ({retried} the model or a token budget had cut short were tried again)"));
         }
         if rejected > 0 {
             summary.push_str(&format!(", {rejected} not accepted"));
         }
         if interrupted > 0 {
-            summary.push_str(&format!(", {interrupted} cut short by the model (a resumed scan patches them again)"));
+            summary.push_str(&format!(", {interrupted} cut short by the model or a token budget (a resumed scan patches them again)"));
         }
         if n_repairs > 0 {
             summary.push_str(&format!("; {renamed} of {n_repairs} patch(es) sharing a new file name with another written again under free names{}", if still_colliding > 0 { format!(", {still_colliding} kept as they were") } else { String::new() }));
