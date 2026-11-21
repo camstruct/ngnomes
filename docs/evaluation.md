@@ -394,15 +394,23 @@ a function twice, the implementation under one branch of a conditional
 and a stub under the other, are common: curl has 120 such names, GnuTLS
 155, krb5 106, SSSD 47. A call used to reach one definition, often the
 stub, and where the grammar read only the stub the implementation was
-not in the facts at all. With every definition counted and reached:
+not in the facts at all. With every definition counted and reached by
+a call, and then by a pointer as well (an address taken directly or
+through a table):
 
-| Tree | Functions reachable from an entry point, before | After |
-|---|---|---|
-| curl (tuned on) | 4,281 | 4,446 |
-| krb5 | 6,577 | 6,655 |
-| GnuTLS | 4,833 | 4,880 |
-| SSSD | 8,302 | 8,309 |
-| libXi | 141 | 141 |
+| Tree | Functions reachable from an entry point, before | Reached by a call | And by a pointer |
+|---|---|---|---|
+| curl (tuned on) | 4,281 | 4,446 | 4,452 |
+| krb5 | 6,577 | 6,655 | 6,661 |
+| GnuTLS | 4,833 | 4,880 | 4,888 |
+| SSSD | 8,302 | 8,309 | 8,309 |
+| libXi | 141 | 141 | 141 |
+
+The pointers add 225 call edges in curl, 20 in krb5 and 36 in GnuTLS.
+With tables of one name taken in path order, the facts of a tree are
+the same on every run: two runs over krb5 had given 42,079 and 42,075
+call edges, a reference to a table that two crypto backends define
+going to either.
 
 **What sits beside a compared object.** A comparison or copy whose type
 is held by value in a larger struct, through which a caller reaches it,
