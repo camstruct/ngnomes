@@ -141,7 +141,8 @@ implementing.
   wording: a model's own allowance names no reset. A reproduction or
   patch the model cut short is `interrupted` (`was_interrupted`) and a
   resumed scan makes it again in the old record's place; never count it
-  as an attempt.
+  as an attempt. So is a patch whose edits the judge never saw because a
+  token budget stopped its agent: nothing is judged after a stop.
 
 ### Code decides, the model proposes
 
@@ -337,7 +338,7 @@ tree with `cargo run -p ngnomes-patch --example guidelines -- DIR SCAN_ID [PROVI
 | `screen` | Deleted asserts, guards and error paths, each known by shape: any call named `*assert*`, any `if`, any jump to a label or return of an error status. Hang caps, scope, existing tests add-only, build files only to register a new test file |
 | `diff` | unified diffs by code |
 | `judge` | strong tier, reject-only |
-| `agent` | replays the reproducers on the unpatched tree first; one that does not build ends the cluster with the reason. After the iterations, edits never validated are validated once by code, and a passing validation the agent did not submit goes to the judge as a submission does; `PatchValidation::judge_required` keeps a patch the judge never reviewed from reading as accepted |
+| `agent` | replays the reproducers on the unpatched tree first; one that does not build ends the cluster with the reason. After the iterations, edits never validated are validated once by code, and a passing validation the agent did not submit goes to the judge as a submission does; `PatchValidation::judge_required` keeps a patch the judge never reviewed from reading as accepted. After the model or a token budget stopped the agent nothing goes to the judge (it would abstain, which reads as a pass): with the judge on, the patch is `interrupted` and made again on resume |
 | `lib` | New file names are reserved across a scan's patches. A stored accepted patch that shares one with an earlier patch is renumbered by code in `rename` with a reduced re-check, or written again by the agent when the name is not a number. `Store::replace_patch` only when accepted |
 
 Patches never touch the checkout. Debug the conventions and the suite of

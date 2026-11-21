@@ -1989,18 +1989,18 @@ pub struct Patch {
     pub artifacts: Vec<String>,
     #[serde(default)]
     pub notes: String,
-    /// The model stopped answering before the patch was decided: nothing
-    /// was concluded about the cluster, and a resumed scan patches it
-    /// again.
+    /// The model stopped answering before the patch was decided, or it or
+    /// a token budget stopped the agent with edits the judge never saw:
+    /// nothing was concluded about the cluster, and a resumed scan patches
+    /// it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
     pub created_at: UnixSeconds,
 }
 
 impl Patch {
-    /// Cut short by the model and not accepted: the cluster is still to
-    /// be patched. A record written before the flag existed says so in its
-    /// notes.
+    /// Cut short and not accepted: the cluster is still to be patched. A
+    /// record written before the flag existed says so in its notes.
     pub fn was_interrupted(&self) -> bool {
         !self.validation.is_accepted() && (self.interrupted || self.notes.contains("model unavailable:"))
     }

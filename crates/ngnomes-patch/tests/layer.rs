@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -153,16 +154,26 @@ struct RoutingMock {
     tests: Tests,
     /// The guidelines agent finds a style document and a lint command.
     guidelines: bool,
+    /// The model stops answering at the first request `DownAt` names, and
+    /// every call fails after it.
+    outage: Option<(AtomicBool, DownAt)>,
 }
+
+/// Whether a request, by its system prompt and tool results, is the one
+/// at which the model stops answering.
+type DownAt = fn(&str, &[&str]) -> bool;
 impl RoutingMock {
     fn new(judge_verdict: &'static str) -> Arc<Self> {
         Self::with(judge_verdict, Tests::InSuite)
     }
     fn with(judge_verdict: &'static str, tests: Tests) -> Arc<Self> {
-        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict, tests, guidelines: false })
+        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict, tests, guidelines: false, outage: None })
     }
     fn with_guidelines() -> Arc<Self> {
-        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict: "root_cause", tests: Tests::InSuite, guidelines: true })
+        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict: "root_cause", tests: Tests::InSuite, guidelines: true, outage: None })
+    }
+    fn down_when(tests: Tests, when: DownAt) -> Arc<Self> {
+        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict: "root_cause", tests, guidelines: false, outage: Some((AtomicBool::new(false), when)) })
     }
     fn count(&self, needle: &str) -> usize {
         self.requests.lock().unwrap().iter().filter(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains(needle))).count()
@@ -180,6 +191,12 @@ impl LlmProvider for RoutingMock {
         self.requests.lock().unwrap().push(req.clone());
         let system = req.messages.iter().find(|m| m.role == Role::System).map(|m| m.content.clone()).unwrap_or_default();
         let tool_msgs: Vec<&str> = req.messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.as_str()).collect();
+        if let Some((down, when)) = &self.outage {
+            if down.load(Ordering::SeqCst) || when(&system, &tool_msgs) {
+                down.store(true, Ordering::SeqCst);
+                return Err(ngnomes_core::error::Error::Provider("the model is not answering".into()));
+            }
+        }
         let mut resp = if system.contains("how its maintainers would want a bug fix") {
             ChatResponse::calls(vec![ToolCall { id: "s".into(), name: "submit_semantics".into(), arguments: json!({"style": ["4-space indent", "K&R braces"], "error_handling": ["return -1 on error"], "contracts": ["pkt_parse accepts up to 64 bytes"], "fix_examples": []}) }])
         } else if system.contains("ask of a contribution") && self.guidelines {
@@ -552,6 +569,74 @@ async fn a_validation_the_agent_did_not_submit_still_goes_to_the_judge() {
     assert!(!p.validation.is_accepted() && report.summary.contains("accepted 0 of 1"), "{} / {}", report.summary, p.notes);
     assert_eq!(p.validation.judge.as_ref().map(|j| j.verdict.as_str()), Some("superficial"));
     fs::remove_dir_all(&root).ok();
+}
+
+/// The model stops answering right after the agent's edits validated, or
+/// a token budget stops the agent there, before it could submit them. A
+/// judge asked after the model failed abstains, which reads as a pass, and
+/// one asked after a budget ran out spends past it: the edits are not put
+/// to the judge, and the patch is recorded as cut short, which a resumed
+/// scan makes again.
+#[tokio::test]
+async fn validated_edits_a_stopped_agent_left_are_made_again_not_judged() {
+    for budget in [false, true] {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        // Down from the step that would submit the validated edits.
+        let llm = if budget { RoutingMock::new("root_cause") } else { RoutingMock::down_when(Tests::InSuite, |system, tools| system.contains("ROOT-CAUSE PATCH") && tools.last().is_some_and(|m| m.contains("VALIDATED.") && !m.contains("NOT VALIDATED"))) };
+        let mut cfg = Config::default();
+        cfg.pipeline.max_parallel_agents = 1;
+        cfg.patch.max_iterations = 1;
+        if budget {
+            // Seven steps of 120 fresh tokens: the cap is met at the step that would submit.
+            cfg.patch.max_tokens_per_cluster = 7 * 120;
+        }
+        let sb = scripted();
+        suite_detects(&sb);
+        let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+        seed(&root, &store, c.scan, &cfg);
+        let report = PatchLayer::new().run(&c).await.unwrap();
+        let p = &store.patches(c.scan).unwrap()[0];
+        let why = format!("budget {budget}: {} / {}", report.summary, p.notes);
+        assert_eq!(llm.count("strict reviewer"), 0, "{why}");
+        assert!(p.validation.failures().is_empty() && p.validation.judge.is_none(), "the validation passed and was not reviewed: {why}");
+        assert!(!p.validation.is_accepted() && p.was_interrupted() && p.rationale.is_empty(), "{why} / {}", p.rationale);
+        assert!(report.summary.contains("accepted 0 of 1") && report.summary.contains("1 cut short"), "{why}");
+        fs::remove_dir_all(&root).ok();
+    }
+}
+
+/// Edits the agent had not validated when the model stopped: with the
+/// judge on they are neither checked nor judged, and the patch is made
+/// again on resume; with it off the checks decide, as they would have on
+/// a submission.
+#[tokio::test]
+async fn unvalidated_edits_a_stopped_model_left_are_accepted_only_on_the_checks() {
+    for judge in [true, false] {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        // Down from the step after the last edit.
+        let llm = RoutingMock::down_when(Tests::Unchecked, |system, tools| system.contains("ROOT-CAUSE PATCH") && tools.len() == 3);
+        let mut cfg = Config::default();
+        cfg.pipeline.max_parallel_agents = 1;
+        cfg.patch.max_iterations = 1;
+        cfg.patch.judge = judge;
+        let sb = scripted();
+        // Pristine baseline, the patched tree, the unpatched tree with the test.
+        sb.on_sequence("make test", vec![(0, ""), (0, ""), (2, "test_too_long failed")]);
+        let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+        seed(&root, &store, c.scan, &cfg);
+        let report = PatchLayer::new().run(&c).await.unwrap();
+        let p = &store.patches(c.scan).unwrap()[0];
+        let why = format!("judge {judge}: {} / {}", report.summary, p.notes);
+        assert_eq!(llm.count("strict reviewer"), 0, "{why}");
+        if judge {
+            assert!(!p.validation.applies && !p.validation.is_accepted() && p.was_interrupted(), "neither checked nor judged, made again: {why}");
+        } else {
+            assert!(p.validation.is_accepted() && !p.was_interrupted() && p.rationale.contains("was stopped"), "{why} / {}", p.rationale);
+        }
+        fs::remove_dir_all(&root).ok();
+    }
 }
 
 #[tokio::test]
@@ -1002,7 +1087,7 @@ async fn a_patch_the_model_cut_short_is_made_again_on_resume() {
 
         let report = PatchLayer::new().run(&c).await.unwrap();
         let s = &report.summary;
-        assert!(s.contains("accepted 1 of 1 patch(es) (1 the model had cut short were tried again)"), "{s}");
+        assert!(s.contains("accepted 1 of 1 patch(es) (1 the model or a token budget had cut short were tried again)"), "{s}");
         let mine: Vec<Patch> = store.patches(c.scan).unwrap().into_iter().filter(|p| p.cluster == Some(cluster)).collect();
         assert_eq!(mine.len(), 1, "the new record takes the cut one's place");
         assert!(mine[0].validation.is_accepted() && !mine[0].was_interrupted());
