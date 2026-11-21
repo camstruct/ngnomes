@@ -319,6 +319,11 @@ bench's case generator). With a model:
 | `agent` | per-cluster container; iterations with growing step caps and carried context: files, verdicts, the last diagnostic and the last attempt's own account (`handover`); each attempt is told its budget (`prompts::budget_note`), reminded at half of it and asked at the last step for notes (`prompts::CLOSING`); the last attempt is told none follows and asked for a run or the submission (`prompts::LAST_CLOSING`). The record keeps the matched run's files; when anything was written or run after it, the confirmation writes them back and builds them before it runs. `SHIM_LINK` forces the coverage dump into every reproducer link with coverage, without which a driver that dies on its assertion writes no coverage; without coverage the shim is not linked, since the symbol exists only in the coverage runtime. `header` never lets a recorded command end its own comment; `repair_header` mends stored files |
 | `lib` | the layer; promotes unexpected signals to candidates |
 
+Judge a stored scan's runs again with today's parser and judge (no model, no
+container) with `cargo run --release -p ngnomes-repro --example rejudge -- DATA_DIR SCAN_ID TREE [--all] [--stand-in | --stand-in-any]`;
+`--stand-in` gives a verdict that names no report the first one its claim's
+words name in a sanitizer's wording, for measurement only.
+
 ### `ngnomes-guidelines` — once per tree, before patches and reports
 
 | Module | Holds |

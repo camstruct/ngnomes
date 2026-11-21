@@ -3,26 +3,99 @@
 //! No model and no container. Every run a reproduction agent made is
 //! kept as a log; this reads each one back, parses it with today's
 //! `outcome::parse` and judges it with today's `tools::judge` against the
-//! candidate the run was for, and prints where the verdict now differs
-//! from the one stored. A change to how output is read or a match is
-//! decided can then be seen on real runs before it ships.
+//! candidate the run was for (the report that ended the run, then each
+//! misaligned access it went past, as a run is judged), and prints where
+//! the verdict now differs from the one stored. A change to how output is
+//! read or a match is decided can then be seen on real runs before it
+//! ships.
 //!
-//!   cargo run --release -p ngnomes-repro --example rejudge -- DATA_DIR SCAN_ID TREE [--all]
+//!   cargo run --release -p ngnomes-repro --example rejudge -- DATA_DIR SCAN_ID TREE [--all] [--stand-in | --stand-in-any]
 //!
 //! TREE is the scanned tree (for the candidates' source). Runs judged
 //! under the debugger or the peer's record are reported as they were:
 //! their verdict is not in the log. With --all every run is listed.
+//!
+//! `--stand-in` measures what a verdict's predicted report would change
+//! before any verdict has named one: a candidate the verifier did not
+//! reject, and whose verdict names no report, is given the first report
+//! its claim's text names in a sanitizer's own words ("misaligned", "use
+//! after free", "null pointer"), and every run that matches only so is
+//! listed as FLIP with the report it matched on. `--stand-in-any` tries
+//! every report the text names. The words are a measurement's stand-in
+//! for the verifier's answer, never the mechanism: a scan reads the
+//! report from the verdict.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ngnomes_core::domain::{ReproOutcome, VulnerabilityCandidate};
-use ngnomes_repro::outcome;
+use ngnomes_core::domain::{ReproOutcome, RunRecord, Verdict, VulnerabilityCandidate};
+use ngnomes_repro::outcome::{self, Observed};
 use ngnomes_repro::sanitize::Variant;
-use ngnomes_repro::tools::{judge, REPRO_DIR};
+use ngnomes_repro::tools::{judge, judge_went_past, Target, REPRO_DIR};
 use ngnomes_sandbox::CommandOutput;
 use ngnomes_store::{FileStore, Store};
+
+/// A sanitizer's words for a report, as a claim may use them, and the
+/// report they name.
+const WORDS: &[(&str, &str)] = &[
+    ("misaligned", "ubsan misaligned"),
+    ("signed integer overflow", "ubsan signed-integer-overflow"),
+    ("shift exponent", "ubsan shift"),
+    ("left shift of", "ubsan shift"),
+    ("division by zero", "ubsan division-by-zero"),
+    ("index out of bounds", "ubsan index-out-of-bounds"),
+    ("insufficient space for an object", "ubsan object-size"),
+    ("pointer index expression", "ubsan pointer-overflow"),
+    ("pointer overflow", "ubsan pointer-overflow"),
+    ("null pointer", "ubsan null-pointer"),
+    ("not a valid value", "ubsan invalid-value"),
+    ("variable length array bound", "ubsan vla-bound"),
+    ("without returning a value", "ubsan missing-return"),
+    ("heap-buffer-overflow", "asan heap-buffer-overflow"),
+    ("heap buffer overflow", "asan heap-buffer-overflow"),
+    ("stack-buffer-overflow", "asan stack-buffer-overflow"),
+    ("stack buffer overflow", "asan stack-buffer-overflow"),
+    ("stack-buffer-underflow", "asan stack-buffer-underflow"),
+    ("global-buffer-overflow", "asan global-buffer-overflow"),
+    ("global buffer overflow", "asan global-buffer-overflow"),
+    ("container-overflow", "asan container-overflow"),
+    ("use-after-poison", "asan use-after-poison"),
+    ("use after free", "asan heap-use-after-free"),
+    ("use-after-free", "asan heap-use-after-free"),
+    ("stack-use-after-return", "asan stack-use-after-return"),
+    ("stack-use-after-scope", "asan stack-use-after-scope"),
+    ("double free", "asan double-free"),
+    ("double-free", "asan double-free"),
+    ("not malloc()-ed", "asan bad-free"),
+    ("alloc-dealloc-mismatch", "asan alloc-dealloc-mismatch"),
+    ("memcpy-param-overlap", "asan memcpy-param-overlap"),
+    ("negative-size-param", "asan negative-size-param"),
+    ("requested allocation size", "asan requested-allocation-size"),
+    ("allocation-size-too-big", "asan requested-allocation-size"),
+    ("stack overflow", "asan stack-overflow"),
+    ("stack-overflow", "asan stack-overflow"),
+    ("segv", "asan SEGV"),
+    ("memory leak", "lsan leak"),
+    ("data race", "tsan data-race"),
+    ("lock-order-inversion", "tsan lock-order-inversion"),
+    ("thread leak", "tsan thread-leak"),
+    ("assertion", "assertion"),
+];
+
+/// The reports a claim's own text names, in the order it names them.
+fn named_reports(c: &VulnerabilityCandidate) -> Vec<&'static str> {
+    let text = format!("{} {}", c.title, c.description).to_ascii_lowercase();
+    let mut at: Vec<(usize, &'static str)> = WORDS.iter().filter_map(|(w, k)| text.find(w).map(|i| (i, *k))).collect();
+    at.sort();
+    let mut out: Vec<&'static str> = Vec::new();
+    for (_, k) in at {
+        if !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    out
+}
 
 /// A run log as `CommandOutput::describe` wrote it, back into its parts.
 fn output_of(log: &str) -> CommandOutput {
@@ -51,12 +124,35 @@ fn output_of(log: &str) -> CommandOutput {
     out
 }
 
+/// A run judged as `execute_run` judges it: the report that ended it,
+/// then each misaligned access it went past. Returns the verdict, why,
+/// and the report it matched on.
+fn judged(target: &Target, obs: &Observed, run: &RunRecord) -> (bool, String, Option<Observed>) {
+    if obs.outcome == ReproOutcome::NotReproduced {
+        return (false, "no signal".into(), None);
+    }
+    let (matched, why) = judge(target, obs, &run.reachability);
+    if matched {
+        return (true, why, Some(obs.clone()));
+    }
+    match judge_went_past(target, obs, &run.reachability) {
+        Some((k, w)) => (true, format!("{w} (a misaligned access the run went past)"), Some(outcome::went_past(obs, k))),
+        None => (false, why, None),
+    }
+}
+
+fn frames(obs: &Observed) -> String {
+    obs.signature.as_ref().map(|s| s.frames.iter().take(4).cloned().collect::<Vec<_>>().join(" ← ")).unwrap_or_default()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let all = args.iter().any(|a| a == "--all");
-    let args: Vec<&String> = args.iter().filter(|a| *a != "--all").collect();
+    let any = args.iter().any(|a| a == "--stand-in-any");
+    let stand_in = any || args.iter().any(|a| a == "--stand-in");
+    let args: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let [dir, scan, tree] = args.as_slice() else {
-        eprintln!("usage: rejudge DATA_DIR SCAN_ID TREE [--all]");
+        eprintln!("usage: rejudge DATA_DIR SCAN_ID TREE [--all] [--stand-in | --stand-in-any]");
         std::process::exit(2);
     };
     let store = FileStore::open(&PathBuf::from(dir))?;
@@ -65,13 +161,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sources = ngnomes_context::sources::SourceCache::new(PathBuf::from(tree));
     let candidates: HashMap<uuid::Uuid, VulnerabilityCandidate> = store.candidates(scan)?.into_iter().map(|c| (c.id, c)).collect();
     let kinds: HashMap<String, String> = store.artifacts(scan)?.into_iter().map(|a| (a.id, a.kind)).collect();
-    let (mut runs, mut was, mut now, mut changed) = (0usize, 0usize, 0usize, 0usize);
+    let (mut runs, mut was, mut now, mut changed, mut flips) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut clusters_now: Vec<String> = Vec::new();
+    let mut clusters_with: Vec<String> = Vec::new();
+    let mut named = 0usize;
     for r in store.reproducers(scan)? {
         let Some(c) = candidates.get(&r.candidate) else { continue };
         let variant = if r.sanitizer == "thread" { Variant::Thread } else { Variant::AddressUndefined };
         let target = Arc::new(ngnomes_repro::agent::target_for(&graph, &sources, c, variant));
-        let mut cluster_matches = false;
+        // The candidates the stand-in gives a report: one per report
+        // its claim names (the first only, without --stand-in-any).
+        let standing = c.verification.as_ref().is_some_and(|v| v.verdict != Some(Verdict::Rejected) && v.predicted_report.is_empty());
+        let reports: Vec<&str> = if stand_in && standing { named_reports(c).into_iter().take(if any { usize::MAX } else { 1 }).collect() } else { Vec::new() };
+        named += usize::from(!reports.is_empty());
+        let with: Vec<(&str, Target)> = reports
+            .iter()
+            .map(|k| {
+                let mut t = (*target).clone();
+                if let Some(v) = t.candidate.verification.as_mut() {
+                    v.predicted_report = k.to_string();
+                }
+                (*k, t)
+            })
+            .collect();
+        let (mut cluster_matches, mut cluster_with) = (false, false);
         for run in &r.runs {
             if run.observation.is_some() || run.peer.as_ref().is_some_and(|_| run.signature.as_ref().is_some_and(|s| s.tool == "peer")) {
                 continue;
@@ -82,11 +195,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut markers: Vec<&str> = vec!["/work", REPRO_DIR, target.file.as_str()];
             markers.extend(target.facts.files().iter().map(String::as_str));
             let obs = outcome::parse(&out, &markers);
-            let (matched, why) = if obs.outcome == ReproOutcome::NotReproduced { (false, "no signal".to_string()) } else { judge(&target, &obs, &run.reachability) };
+            let (matched, why, _) = judged(&target, &obs, run);
             runs += 1;
             was += usize::from(run.matched_expected);
             now += usize::from(matched);
             cluster_matches |= matched;
+            cluster_with |= matched;
             if matched != run.matched_expected || all {
                 changed += usize::from(matched != run.matched_expected);
                 println!(
@@ -98,15 +212,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if run.matched_expected { "MATCH" } else { "no match" },
                     if matched { "MATCH" } else { "no match" },
                     why.chars().take(140).collect::<String>(),
-                    obs.signature.as_ref().map(|s| s.frames.iter().take(3).cloned().collect::<Vec<_>>().join(" ← ")).unwrap_or_default()
+                    frames(&obs)
                 );
+            }
+            if matched {
+                continue;
+            }
+            for (k, t) in &with {
+                let (ok, why, on) = judged(t, &obs, run);
+                if !ok {
+                    continue;
+                }
+                flips += 1;
+                cluster_with = true;
+                let on = on.unwrap_or_default();
+                println!(
+                    "FLIP    {} run {} ({}, {} {:?}, stand-in `{k}`): {} | on: {} | frames: {}",
+                    &r.candidate.to_string()[..8],
+                    run.iteration,
+                    c.function_name,
+                    c.family.as_str(),
+                    c.verification.as_ref().and_then(|v| v.verdict),
+                    why.chars().take(160).collect::<String>(),
+                    on.signature.as_ref().map(|s| s.headline.chars().take(200).collect::<String>()).unwrap_or_default(),
+                    frames(&on)
+                );
+                break;
             }
         }
         if cluster_matches && !r.reproduced() {
             clusters_now.push(format!("{} ({})", c.function_name, &r.candidate.to_string()[..8]));
         }
+        if cluster_with && !cluster_matches {
+            clusters_with.push(format!("{} ({})", c.function_name, &r.candidate.to_string()[..8]));
+        }
     }
     println!("\n{runs} run(s) judged again: {was} matched as stored, {now} match now, {changed} changed");
     println!("records not reproduced as stored that have a run that matches now: {} {}", clusters_now.len(), clusters_now.join(", "));
+    if stand_in {
+        println!("stand-in: {named} record(s) whose claim names a report; {flips} run(s) match only with it; records that match only with it: {} {}", clusters_with.len(), clusters_with.join(", "));
+    }
     Ok(())
 }
