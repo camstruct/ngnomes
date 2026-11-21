@@ -241,14 +241,19 @@ impl Graph {
     /// (an arithmetic or bitwise operator, an index, a `sizeof`). Left
     /// out: a macro that only renames or forwards, one with nothing
     /// after its name, and a name that is also a function of the tree.
-    /// Where the tree defines a name more than once (a definition per
-    /// build configuration), two are shown.
     ///
     /// A word of the source is taken for a macro only where the macro
     /// can be meant: a function-like one where the word is followed by
     /// its arguments, and a definition made in a source file only for
-    /// code of that file (a header's reaches whoever includes it, which
-    /// is not looked into).
+    /// code of that file. Where the function's own file defines the
+    /// name, its own definitions are the only ones considered: they are
+    /// what its code means, and a header's of that name is either not
+    /// included there or overridden (a file's `MAX_LEVEL 4` is not the
+    /// 64 of an unrelated header that sorts first). Otherwise the
+    /// headers' are, which reach whoever includes them, and which
+    /// headers a file includes is not looked into; where the tree
+    /// defines the name more than once (a definition per build
+    /// configuration), two are shown.
     pub fn definitions_used(&self, file: &std::path::Path, source: &str, max: usize) -> Vec<String> {
         // Whether `word` is somewhere followed by an opening parenthesis.
         let invoked = |word: &str| {
@@ -280,10 +285,11 @@ impl Graph {
                 continue;
             }
             let Some(defs) = self.macros.get(word) else { continue };
+            let own = defs.iter().any(|d| d.file == file);
             let mut texts: Vec<String> = Vec::new();
-            for d in defs {
+            for d in defs.iter().filter(|d| if own { d.file == file } else { ngnomes_core::scope::is_header(&d.file) }) {
                 let (line, replacement, function_like) = read(word, d);
-                if (!ngnomes_core::scope::is_header(&d.file) && d.file != file) || (function_like && !invoked(word)) {
+                if function_like && !invoked(word) {
                     continue;
                 }
                 let wanted = if function_like { computes(&replacement) } else { numeric(&replacement) || names_a_number(&replacement) };
@@ -649,5 +655,28 @@ mod tests {
         let other = "int sum(const char *s, int n)\n{\n  return s[0] + n + ROUNDS + TRUE;\n}\n";
         assert!(graph.definitions_used(std::path::Path::new("jar.c"), other, 12).is_empty(), "a variable named like another file's macro, a constant of another source file, a truth value");
         assert_eq!(graph.definitions_used(std::path::Path::new("aes.c"), "int r(char *t) { return s(t, 2) + ROUNDS; }", 12), vec!["#define ROUNDS 14  [aes.c:2]", "#define s(x, c) x[c]  [aes.c:1]"]);
+    }
+
+    /// A name the function's own file defines means that definition:
+    /// headers elsewhere in the tree that define it too, and sort first,
+    /// are either not included there or overridden. Where the file's own
+    /// definition is not one a reader is shown, nothing of that name is.
+    #[test]
+    fn a_files_own_definition_is_the_one_its_code_means() {
+        let parse = FunctionRecord { id: Uuid::new_v4(), file: "fmt/ts.c".into(), name: "parse_descr".into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: 3, line_end: 12, body_hash: String::new(), is_static: true, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![] };
+        let mut graph = Graph::of(vec![parse], vec![]);
+        for (file, text) in [("codec/rl.h", "#define MAX_LEVEL 64\n#define X(i) XX[i]\n#define FRAC_BITS 23\n"), ("filter/lut.h", "#define MAX_LEVEL 256\n"), ("fmt/ts.c", "#define MAX_LEVEL 4\n#define X(name) case TYPE_##name: return #name;\n")] {
+            for (name, def) in macro_defs(std::path::Path::new(file), text) {
+                graph.macros.entry(name).or_default().push(def);
+            }
+        }
+        let source = "static int parse_descr(struct ctx *d, int t)\n{\n  if (d->level++ >= MAX_LEVEL)\n    return -1;\n  switch (t) {\n  X(PADDING)\n  }\n  return d->bits << FRAC_BITS;\n}\n";
+        assert_eq!(
+            graph.definitions_used(std::path::Path::new("fmt/ts.c"), source, 12),
+            vec!["#define MAX_LEVEL 4  [fmt/ts.c:1]", "#define FRAC_BITS 23  [codec/rl.h:3]"],
+            "the file's own bound, not two headers'; its own case-label macro hides a header's index macro; a name it does not define is a header's"
+        );
+        // Code of another file that defines none of them is shown the headers' as before.
+        assert_eq!(graph.definitions_used(std::path::Path::new("fmt/other.c"), source, 12), vec!["#define MAX_LEVEL 64  [codec/rl.h:1]", "#define MAX_LEVEL 256  [filter/lut.h:1]", "#define FRAC_BITS 23  [codec/rl.h:3]", "#define X(i) XX[i]  [codec/rl.h:2]"]);
     }
 }

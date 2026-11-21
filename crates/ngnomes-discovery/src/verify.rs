@@ -138,7 +138,7 @@ impl Tool for FunctionSource {
         // the state it reads, and who counts on the state it leaves.
         let defined = self.0.definitions_used(&f.file, &self.1.function(f), crate::generate::MAX_DEFINITION_LINES);
         if !defined.is_empty() {
-            out.push_str(&format!("\n\n// definitions of the constants and macros used here:\n//   {}", defined.join("\n//   ")));
+            out.push_str(&format!("\n\n// {}:\n//   {}", crate::generate::DEFINITIONS_HEADING, defined.join("\n//   ")));
         }
         let read: Vec<String> = self.0.flows.consumed_by(f, SOURCE_FLOW_LINES).iter().map(|fl| format!("{}.{} ← {}", fl.type_name, fl.field, fl.writers.join(", "))).collect();
         if !read.is_empty() {

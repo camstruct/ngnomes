@@ -413,7 +413,7 @@ async fn a_function_is_shown_what_its_limits_are_worth() {
     let sources = Arc::new(ngnomes_context::sources::SourceCache::new(root.clone()));
     let tool = ngnomes_discovery::verify::FunctionSource(Arc::clone(&graph), sources);
     let r = ngnomes_agent::Tool::call(&tool, serde_json::json!({"name": "pkt_parse"})).await.unwrap();
-    assert!(r.content.contains("// definitions of the constants and macros used here:\n//   #define PKT_MAX 64  [src/pkt_internal.h:2]\n//   #define PKT_ROOM(n) (PKT_MAX - (n))  [src/pkt_internal.h:3]"), "{}", r.content);
+    assert!(r.content.contains("// definitions of the constants and macros used here, as the tree defines them (a header's whether or not this file includes it; where a name has more than one, which applies depends on the build):\n//   #define PKT_MAX 64  [src/pkt_internal.h:2]\n//   #define PKT_ROOM(n) (PKT_MAX - (n))  [src/pkt_internal.h:3]"), "{}", r.content);
     assert!(!r.content.contains("PKT_LOG(x) note"), "a macro that only forwards is not a definition a size is judged by: {}", r.content);
     fs::remove_dir_all(&root).ok();
 }

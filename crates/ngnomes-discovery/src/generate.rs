@@ -170,7 +170,7 @@ pub(crate) fn function_prompt(ctx: &LayerContext, graph: &Graph, facts: &ngnomes
     if ctx.config.discovery.definitions {
         let defined = graph.definitions_used(&f.file, &sources.function(f), MAX_DEFINITION_LINES);
         if !defined.is_empty() {
-            p.push_str("definitions of the constants and macros used here (as the tree has them; where two are shown, the build picks one):\n");
+            p.push_str(&format!("{DEFINITIONS_HEADING}:\n"));
             for d in &defined {
                 p.push_str(&format!("  {d}\n"));
             }
@@ -200,6 +200,11 @@ const MAX_ROLE_LINES: usize = 16;
 const MAX_FLOW_LINES: usize = 8;
 /// Definitions of the macros a function uses, shown with it.
 pub(crate) const MAX_DEFINITION_LINES: usize = 12;
+/// What those definitions are. They are read from the tree, not from the
+/// build: the function's own file's where it has one, else a header's,
+/// whether or not the file includes it, and nothing says which of a
+/// name's definitions the build configuration chose.
+pub(crate) const DEFINITIONS_HEADING: &str = "definitions of the constants and macros used here, as the tree defines them (a header's whether or not this file includes it; where a name has more than one, which applies depends on the build)";
 /// Fields a function's callers test and it sets only further down, shown per function.
 const MAX_GUARD_LINES: usize = 3;
 /// Members handed on while another function releases them, shown per function.
