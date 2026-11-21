@@ -1234,11 +1234,14 @@ pub async fn again(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceC
     if cfg.hunts == 0 || cfg.variants == 0 || ctx.past(crate::variants::VARIANT_DEADLINE) {
         return Ok(Hunted::default());
     }
-    // What each finished investigation reported, by the functions it placed its findings in.
-    let mut reported: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // What each finished investigation reported: the function and the
+    // title of each finding and each case it set aside.
+    let mut reported: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for (key, record) in records(ctx)? {
-        let functions = ["findings", "set_aside"].into_iter().flat_map(|list| record.get(list).and_then(Value::as_array).into_iter().flatten()).filter_map(|f| f.get("function").and_then(Value::as_str)).map(|f| f.trim().to_string());
-        reported.entry(key).or_default().extend(functions);
+        let own = [("findings", "title"), ("set_aside", "case")].into_iter().flat_map(|(list, field)| {
+            record.get(list).and_then(Value::as_array).into_iter().flatten().filter_map(move |f| Some((f.get("function").and_then(Value::as_str)?.trim().to_string(), f.get(field).and_then(Value::as_str)?.to_string())))
+        });
+        reported.entry(key).or_default().extend(own);
     }
     // Every target there is, not this run's plan: the plan follows the
     // points, and the questions that paid were picked from an earlier state of them.
@@ -1259,14 +1262,28 @@ fn after(key: &str) -> String {
     format!("{}#after", key.split('#').next().unwrap_or(key))
 }
 
+/// Whether a point is one an investigation reported: in the function it
+/// named, under the title it gave, as the point carries it (a title is
+/// clipped to a length, and a case set aside becomes a one-line headline).
+fn reported_as(p: &VulnerabilityCandidate, own: &[(String, String)]) -> bool {
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('…').trim_end().to_string();
+    let title = norm(&p.title);
+    !title.is_empty()
+        && own.iter().any(|(function, reported)| {
+            let reported = norm(reported);
+            function == &p.function_name && !reported.is_empty() && (reported.starts_with(&title) || title.starts_with(&reported))
+        })
+}
+
 /// The investigations to ask again, best first, each with what it is
 /// told is already known. `reported` maps the key of a finished
-/// investigation to the functions its findings were placed in. One is
-/// asked again when a point it raised in one of those functions was
-/// upheld by the verifier, would matter if real (`variants::MIN_STAKE`),
-/// and is neither a misuse of the interface nor outside the project's
-/// policy; and only once.
-pub fn paid(targets: &[Target], reported: &BTreeMap<String, Vec<String>>, points: &[VulnerabilityCandidate], max: usize) -> Vec<(Target, String)> {
+/// investigation to the function and title of each finding it reported
+/// and each case it set aside. One is asked again when a point it raised
+/// itself was upheld by the verifier, would matter if real
+/// (`variants::MIN_STAKE`), and is neither a misuse of the interface nor
+/// outside the project's policy; and only once. Another investigation's
+/// finding in the same function is that one's.
+pub fn paid(targets: &[Target], reported: &BTreeMap<String, Vec<(String, String)>>, points: &[VulnerabilityCandidate], max: usize) -> Vec<(Target, String)> {
     use ngnomes_core::domain::Verdict;
     let mut out: Vec<(u32, Target, String)> = Vec::new();
     for t in targets.iter().filter(|t| !t.key.contains('#')) {
@@ -1274,7 +1291,8 @@ pub fn paid(targets: &[Target], reported: &BTreeMap<String, Vec<String>>, points
             continue;
         }
         // Both runs of a question count as one.
-        let places: BTreeSet<&str> = reported.iter().filter(|(k, _)| k.split('#').next() == Some(t.key.as_str())).flat_map(|(_, fns)| fns.iter().map(String::as_str)).collect();
+        let own: Vec<(String, String)> = reported.iter().filter(|(k, _)| k.split('#').next() == Some(t.key.as_str())).flat_map(|(_, items)| items.iter().cloned()).collect();
+        let places: BTreeSet<&str> = own.iter().map(|(f, _)| f.as_str()).collect();
         if places.is_empty() {
             continue;
         }
@@ -1285,6 +1303,7 @@ pub fn paid(targets: &[Target], reported: &BTreeMap<String, Vec<String>>, points
         let upheld = |p: &&&VulnerabilityCandidate| {
             // A verifier run that ended without a verdict left a placeholder: it upheld nothing.
             (p.sources.contains(&lens) || p.sources.contains(&aside))
+                && reported_as(p, &own)
                 && matches!(p.verdict(), Some(Verdict::Confirmed | Verdict::Plausible))
                 && p.verification.as_ref().map(|v| !v.unassessed()).unwrap_or(false)
                 && !p.misuse_only()
@@ -1497,16 +1516,19 @@ mod tests {
         let targets = vec![target(Kind::Decision, "reuse"), target(Kind::Completeness, "same"), target(Kind::Surface, "parse"), target(Kind::Decision, "quiet")];
         let mut second = target(Kind::Completeness, "same");
         second.key.push_str("#2");
-        let mut reported: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        reported.insert("decision:reuse".into(), vec!["conn_reuse".into()]);
+        let item = |f: &str, t: &str| (f.to_string(), t.to_string());
+        let mut reported: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        reported.insert("decision:reuse".into(), vec![item("conn_reuse", "reuse ignores the proxy setting")]);
         reported.insert("completeness:same".into(), vec![]);
-        reported.insert("completeness:same#2".into(), vec!["cfg_same".into()]);
-        reported.insert("surface:parse".into(), vec!["pkt_parse".into()]);
-        reported.insert("decision:quiet".into(), vec![]);
+        reported.insert("completeness:same#2".into(), vec![item("cfg_same", "ca_set is not compared, which a long title says at length and the point keeps only the first part of")]);
+        reported.insert("surface:parse".into(), vec![item("pkt_parse", "the length is trusted")]);
+        // Reported in the same function as an upheld finding of its kind, but that finding is another investigation's.
+        reported.insert("decision:quiet".into(), vec![item("conn_reuse", "reuse ignores the port")]);
         let points = vec![
             raised("conn_reuse", "reuse ignores the proxy setting", "decision", Some(Confirmed), 90),
             raised("conn_reuse", "reuse ignores the port", "decision", Some(Rejected), 0),
-            raised("cfg_same", "ca_set is not compared", "completeness", Some(Plausible), 120),
+            // Its title as the point carries it, clipped.
+            raised("cfg_same", "ca_set is not compared, which a long title says…", "completeness", Some(Plausible), 120),
             raised("pkt_parse", "the length is trusted", "surface", Some(Rejected), 0),
             // Upheld, but raised in that function by another pass: the question itself did not pay.
             raised("pkt_parse", "an off-by-one", "generalist", Some(Confirmed), 200),
@@ -1523,6 +1545,7 @@ mod tests {
         assert_eq!(paid(&all, &reported, &points, 1).len(), 1);
         // Asked again once.
         reported.insert("completeness:same#after".into(), vec![]);
+        assert!(!again.iter().any(|(t, _)| t.key.starts_with("decision:quiet")), "the upheld finding in conn_reuse is decision:reuse's, not decision:quiet's");
         assert_eq!(paid(&all, &reported, &points, 8).iter().map(|(t, _)| t.key.as_str()).collect::<Vec<_>>(), vec!["decision:reuse#after"]);
         // A misuse of the interface is not worth a second question.
         let mut misuse = points.clone();
