@@ -357,8 +357,9 @@ fn fold(kept: Vec<VulnerabilityCandidate>, points: Vec<VulnerabilityCandidate>, 
 /// The signal a merged point expects, from each claim's family and
 /// signal: the surviving claim's, unless that names none and the other,
 /// a claim of the same family, names one. Layer 4 matches a run against
-/// it, and `Unknown` matches any triage signal, so a merge never loosens
-/// it. Nor does it take a signal from another family: Layer 4 builds the
+/// it, and `Unknown` matches any triage signal, so within a family a merge
+/// never loosens it. It takes no signal from another family, though, and
+/// there a survivor that names none stays `Unknown`: Layer 4 builds the
 /// target for the family the point keeps, and a race's `tsan` is a report
 /// the address-sanitizer build of a temporal point never gives.
 fn sharper(survivor: (CweFamily, ExpectedSignal), other: (CweFamily, ExpectedSignal)) -> ExpectedSignal {
@@ -648,13 +649,14 @@ mod tests {
         assert_eq!((merged[0].title.as_str(), merged[0].triage.as_ref().map(|t| t.quote.as_str())), (guess.title.as_str(), Some("if(len > MAX_HDR) return ERR_TOO_LARGE;")));
     }
 
-    /// A merge never loosens what a reproduction is matched against. A
-    /// claim that names no signal (`Unknown`, which any triage signal
-    /// matches) takes the other point's, whichever text survives: a
+    /// Within a family a merge never loosens what a reproduction is
+    /// matched against. A claim that names no signal (`Unknown`, which any
+    /// triage signal matches) takes the other point's, whichever text
+    /// survives: a
     /// newcomer's that took the place of the text, a finding's that took
     /// the place of a guess, a settled point's that kept its own.
     #[test]
-    fn a_merge_never_loosens_the_expected_signal() {
+    fn within_a_family_a_merge_never_loosens_the_expected_signal() {
         use ngnomes_core::domain::{Verdict, Verification};
         let f = func("hdr_copy");
         let mk = |score: f32, signal: &str, source: &str| candidate(PointJson { expected_signal: signal.into(), ..point("memcpy into the header buffer overflows when len exceeds HDR_MAX", "the memcpy into hdr->buf", "spatial", "CWE-787", score) }, &f, source, None, None).unwrap();
