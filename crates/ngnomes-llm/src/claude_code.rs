@@ -4,9 +4,11 @@
 //! * Claude Code's built-in tools are disabled (`--tools ""`), so nothing it
 //!   does can touch the host; nGnomes' own tools still run in the sandbox.
 //! * Tool calling uses `--json-schema` structured output: every turn the
-//!   model must answer `{action: "call", tool, arguments}` or
-//!   `{action: "answer", answer}`, which the CLI validates and returns in
-//!   `structured_output`. No prose parsing.
+//!   model must answer `{action: "call", calls: [{tool, arguments}, …]}`
+//!   or `{action: "answer", answer}`, which the CLI validates and returns
+//!   in `structured_output`. No prose parsing. A turn may carry several
+//!   calls, run in order, as an API turn can: one call per turn made every
+//!   read of a file a whole turn.
 //! * Conversations continue with `--resume <session_id>`: the provider
 //!   remembers which transcript prefix each session has seen and sends only
 //!   the new messages. If a resume fails, the whole transcript is replayed
@@ -192,20 +194,33 @@ pub fn parse_cli_output(stdout: &str) -> std::result::Result<CliResult, String> 
     serde_json::from_str(&stdout[start..]).map_err(|e| format!("malformed claude output: {e}"))
 }
 
+/// Calls taken from one turn; the rest of a longer list is dropped.
+pub const MAX_CALLS_PER_TURN: usize = 8;
+
 /// Structured-output schema for one turn.
 pub fn turn_schema(tools: &[ToolSpec]) -> Value {
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
     let mut props = json!({
-        "action": {"type": "string", "enum": ["call", "answer"], "description": "call a tool, or give the final answer"},
+        "action": {"type": "string", "enum": ["call", "answer"], "description": "call tools, or give the final answer"},
         "answer": {"type": "string", "description": "the final answer text (action=answer)"}
     });
     if !names.is_empty() {
-        props["tool"] = json!({"type": "string", "enum": names, "description": "tool to call (action=call)"});
         // The arguments must match one tool's own schema: with an untyped
         // object the model occasionally emitted `{}` (3 of 224 calls on
         // libexpat). The API refuses anyOf at the root, not here.
         let shapes: Vec<Value> = tools.iter().map(|t| t.parameters.clone()).collect();
-        props["arguments"] = json!({"anyOf": shapes, "description": "arguments for the tool (action=call), in that tool's schema"});
+        props["calls"] = json!({
+            "type": "array",
+            "description": format!("the tools to call (action=call), run in this order; at most {MAX_CALLS_PER_TURN}"),
+            "items": {
+                "type": "object",
+                "properties": {
+                    "tool": {"type": "string", "enum": names, "description": "tool to call"},
+                    "arguments": {"anyOf": shapes, "description": "arguments for the tool, in that tool's schema"}
+                },
+                "required": ["tool", "arguments"]
+            }
+        });
     }
     json!({"type": "object", "properties": props, "required": ["action"]})
 }
@@ -215,7 +230,7 @@ pub fn tools_preamble(tools: &[ToolSpec]) -> String {
     if tools.is_empty() {
         return String::new();
     }
-    let mut s = String::from("\n\n# Tools\n\nYou work by calling tools, one per turn. Each turn respond with action=\"call\" plus `tool` and `arguments` (matching the tool's parameter schema), or action=\"answer\" with your final `answer`. Tool results arrive in the next user message.\n\nThe tools below exist only through that structured reply: they are not functions you can invoke directly, and a direct invocation fails with \"No such tool available\". That failure says nothing about the tools; reply with action=\"call\" instead of answering without them.\n");
+    let mut s = format!("\n\n# Tools\n\nYou work by calling tools. Each turn respond with action=\"call\" and `calls`, a list of one to {MAX_CALLS_PER_TURN} tool calls, each a `tool` and its `arguments` (matching the tool's parameter schema), or with action=\"answer\" and your final `answer`. The calls of a turn run in the order given, and their results arrive together in the next user message, one per call. A call does not see the results of the calls before it in the same turn: put calls in one turn when none needs another's result (reading several files), or when a later one needs only what an earlier one did (write a file, then run it); a call that depends on what a result says goes in a later turn.\n\nThe tools below exist only through that structured reply: they are not functions you can invoke directly, and a direct invocation fails with \"No such tool available\". That failure says nothing about the tools; reply with action=\"call\" instead of answering without them.\n");
     for t in tools {
         s.push_str(&format!("\n## {}\n{}\nParameters (JSON schema): {}\n", t.name, t.description, t.parameters));
     }
@@ -245,8 +260,10 @@ fn render_full(messages: &[ChatMessage]) -> String {
                     s.push_str(&m.content);
                     s.push('\n');
                 }
-                for c in &m.tool_calls {
-                    s.push_str(&format!("{{\"action\":\"call\",\"tool\":\"{}\",\"arguments\":{}}}\n", c.name, c.arguments));
+                if !m.tool_calls.is_empty() {
+                    let calls: Vec<Value> = m.tool_calls.iter().map(|c| json!({"tool": c.name, "arguments": c.arguments})).collect();
+                    s.push_str(&json!({"action": "call", "calls": calls}).to_string());
+                    s.push('\n');
                 }
                 s.push('\n');
             }
@@ -325,14 +342,26 @@ pub fn response_from(res: &CliResult, model: &str, call_seq: u64) -> Result<Chat
     };
     match so.get("action").and_then(|a| a.as_str()) {
         Some("call") => {
-            let name = so.get("tool").and_then(|t| t.as_str()).unwrap_or("").to_string();
-            let arguments = so.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            Ok(ChatResponse {
-                model: model.into(),
-                content: String::new(),
-                usage,
-                tool_calls: vec![ToolCall { id: format!("cc-{call_seq}"), name, arguments }],
-            })
+            // A list of calls; a lone `tool` and `arguments`, as the schema
+            // once asked, is one call.
+            let listed: Vec<Value> = match so.get("calls").and_then(|c| c.as_array()) {
+                Some(calls) => calls.iter().take(MAX_CALLS_PER_TURN).cloned().collect(),
+                None => vec![so.clone()],
+            };
+            let tool_calls: Vec<ToolCall> = listed
+                .iter()
+                .enumerate()
+                .map(|(i, c)| ToolCall {
+                    id: if i == 0 { format!("cc-{call_seq}") } else { format!("cc-{call_seq}-{i}") },
+                    name: c.get("tool").and_then(|t| t.as_str()).unwrap_or("").to_string(),
+                    arguments: c.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                })
+                .collect();
+            if tool_calls.is_empty() {
+                // An empty list calls nothing: read as an answer, which the agent's nudge handles.
+                return Ok(ChatResponse { model: model.into(), content: res.result.clone(), usage, tool_calls: vec![] });
+            }
+            Ok(ChatResponse { model: model.into(), content: String::new(), usage, tool_calls })
         }
         _ => Ok(ChatResponse {
             model: model.into(),
@@ -473,12 +502,14 @@ mod tests {
     #[test]
     fn schema_and_preamble_list_the_tools() {
         let s = turn_schema(&[spec()]);
-        assert_eq!(s["properties"]["tool"]["enum"][0], "read_file");
-        assert_eq!(s["properties"]["arguments"]["anyOf"][0]["properties"]["path"]["type"], "string");
+        let call = &s["properties"]["calls"]["items"];
+        assert_eq!(s["properties"]["calls"]["type"], "array");
+        assert_eq!(call["properties"]["tool"]["enum"][0], "read_file");
+        assert_eq!(call["properties"]["arguments"]["anyOf"][0]["properties"]["path"]["type"], "string");
         assert_eq!(s["required"][0], "action");
-        assert!(turn_schema(&[])["properties"].get("tool").is_none());
+        assert!(turn_schema(&[])["properties"].get("calls").is_none());
         let p = tools_preamble(&[spec()]);
-        assert!(p.contains("## read_file") && p.contains("action=\"call\""));
+        assert!(p.contains("## read_file") && p.contains("action=\"call\"") && p.contains("run in the order given"));
         assert!(p.contains("not functions you can invoke directly"), "the model must not try native tool calls: {p}");
         assert!(tools_preamble(&[]).is_empty());
     }
@@ -543,6 +574,42 @@ mod tests {
         assert!(second.trim_end().ends_with("all: cc -o x x.c"), "only the new turn is sent: {second}");
         assert!(second.contains("Tool result for call cc-"), "{second}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A turn may carry several calls: they come back in order, each with
+    /// an id of its own, and the next turn of the session is sent every
+    /// result. A lone call in the shape the schema once asked for is read
+    /// too, and a list longer than a turn takes is cut.
+    #[tokio::test]
+    async fn a_turn_carries_several_calls_in_order() {
+        let dir = std::env::temp_dir().join(format!("ngnomes-cc-{}", uuid::Uuid::new_v4()));
+        let two = r#"{"session_id":"sess-A","result":"","structured_output":{"action":"call","calls":[{"tool":"read_file","arguments":{"path":"a.c"}},{"tool":"read_file","arguments":{"path":"b.c"}}]}}"#;
+        let done = r#"{"session_id":"sess-A","result":"","structured_output":{"action":"answer","answer":"read both"}}"#;
+        let bin = fake_claude(&dir, &[two, done]);
+        let p = ClaudeCodeProvider::from_config(&cfg(&bin)).unwrap();
+        let mut msgs = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        let r = p.complete(ChatRequest::new(msgs.clone()).with_tools(vec![spec()])).await.unwrap();
+        assert_eq!(r.tool_calls.iter().map(|c| (c.id.as_str(), c.arguments["path"].as_str().unwrap())).collect::<Vec<_>>(), vec![("cc-1", "a.c"), ("cc-1-1", "b.c")]);
+        msgs.push(r.as_message());
+        msgs.push(ChatMessage::tool_result("cc-1", "int a;"));
+        msgs.push(ChatMessage::tool_result("cc-1-1", "int b;"));
+        let r = p.complete(ChatRequest::new(msgs).with_tools(vec![spec()])).await.unwrap();
+        assert_eq!(r.content, "read both");
+        let log = std::fs::read_to_string(dir.join("calls.log")).unwrap();
+        let second = log.lines().nth(1).unwrap();
+        assert!(second.contains("--resume sess-A") && second.contains("Tool result for call cc-1: int a;") && second.contains("Tool result for call cc-1-1: int b;"), "{second}");
+        std::fs::remove_dir_all(&dir).ok();
+
+        let one = CliResult { structured_output: Some(json!({"action": "call", "tool": "read_file", "arguments": {"path": "x"}})), ..parse_cli_output(r#"{"result":""}"#).unwrap() };
+        assert_eq!(response_from(&one, "m", 4).unwrap().tool_calls[0].arguments["path"], "x");
+        let many: Vec<Value> = (0..12).map(|i| json!({"tool": "read_file", "arguments": {"path": format!("{i}.c")}})).collect();
+        let long = CliResult { structured_output: Some(json!({"action": "call", "calls": many})), ..parse_cli_output(r#"{"result":""}"#).unwrap() };
+        assert_eq!(response_from(&long, "m", 4).unwrap().tool_calls.len(), MAX_CALLS_PER_TURN);
+        // A transcript replayed in full shows a turn's calls in the shape the schema asks for.
+        let mut m = ChatMessage::assistant_calls("", vec![ToolCall { id: "c1".into(), name: "read_file".into(), arguments: json!({"path": "a.c"}) }, ToolCall { id: "c2".into(), name: "read_file".into(), arguments: json!({"path": "b.c"}) }]);
+        m.content.clear();
+        let full = render_full(&[ChatMessage::user("task"), m]);
+        assert!(full.contains(r#"{"action":"call","calls":[{"arguments":{"path":"a.c"},"tool":"read_file"},{"arguments":{"path":"b.c"},"tool":"read_file"}]}"#), "{full}");
     }
 
     /// A CLI that something still holds open for writing cannot be run
