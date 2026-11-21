@@ -705,8 +705,10 @@ flowchart TD
    snapshot with the network off. The flags go into the environment and into the
    arguments that would take its place (`configure CFLAGS='…'`, `make CFLAGS=…`,
    `-DCMAKE_C_FLAGS=…`). A short repair agent runs when the derived commands fail or
-   build without coverage notes; a build that has the sanitizer and still no
-   coverage after the repair is kept, and the layer says so. The build profile
+   build without coverage notes, and each proposal it validates is held to the same
+   rule. When nothing it proposes leaves coverage notes, the last build that had the
+   sanitizer is made again in a fresh container from the plain snapshot, never in
+   the one the repair worked in, and kept; the layer says so. The build profile
    records which images carry coverage notes, so a reused image is read the way it
    was built, and a run in one without them reports what it reached as unknown.
    The image is reused while it was built with the flags its variant asks for, an

@@ -388,6 +388,9 @@ struct State {
     evidence: VariantEvidence,
     last_log: String,
     attempts: u32,
+    /// The last proposal that built with the sanitizer but without the
+    /// coverage notes: what is kept when nothing better validates.
+    uncovered: Option<Plan>,
 }
 
 struct Run {
@@ -414,9 +417,15 @@ struct Validate {
     variant: Variant,
     timeout: u64,
     state: Arc<Mutex<State>>,
-    /// Coverage notes are required: coverage is wanted and the image has
-    /// a gcov to read them with.
+    /// Coverage is wanted: a proposal must leave coverage notes wherever
+    /// its build has a gcov to read them with.
     coverage: bool,
+}
+
+/// A build with the sanitizer that lacks the coverage notes it could have:
+/// coverage is wanted and the image has a gcov to read them with.
+fn lacks_coverage(coverage: bool, ev: &VariantEvidence) -> bool {
+    coverage && ev.gcov_available && ev.gcno_files == 0
 }
 fn plan_schema() -> Value {
     json!({"type":"object","properties":{
@@ -436,10 +445,14 @@ impl Tool for Validate {
             Err(e) => return Ok(ToolResult::error(format!("proposal does not match the schema: {e}"))),
         };
         let (instrumented, ev, log) = execute(self.sandbox.as_ref(), &plan, self.variant, self.timeout).await?;
-        let ok = instrumented && (!self.coverage || ev.gcno_files > 0);
+        // Each proposal is judged by its own evidence.
+        let ok = instrumented && !lacks_coverage(self.coverage, &ev);
         let mut st = self.state.lock().unwrap();
         st.attempts += 1;
         st.last_log = log.clone();
+        if instrumented && !ok {
+            st.uncovered = Some(plan.clone());
+        }
         if ok {
             st.validated = Some(plan);
             st.evidence = ev.clone();
@@ -543,21 +556,23 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
         return Ok((None, VariantEvidence::default(), "the build profile has no snapshot image (host backend or snapshot disabled); reproduction needs the Docker backend".into()));
     };
     let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(base), false, format!("{}-{}", profile.key.name, variant.name().replace('+', "-")));
-    let sandbox = ctx.sandboxes.create(&spec).await?;
+    let mut sandbox = ctx.sandboxes.create(&spec).await?;
     let first = plan(profile, variant, cfg.coverage);
     let (instrumented, mut evidence, mut log) = execute(sandbox.as_ref(), &first, variant, cfg.sanitizer_build_timeout_secs).await?;
     // Coverage is what tells every run what it reached: a build without
     // its notes is repaired like a failed one, where the image has a gcov.
-    let needs_coverage = cfg.coverage && evidence.gcov_available;
-    let without_coverage = instrumented && needs_coverage && evidence.gcno_files == 0;
+    let without_coverage = instrumented && lacks_coverage(cfg.coverage, &evidence);
     let mut ok = instrumented && !without_coverage;
     let mut final_plan = first.clone();
     let mut agent_steps = 0;
+    // A build with the sanitizer and no coverage still serves, when nothing
+    // better validates: runs say what they found, not what they reached.
+    let mut uncovered = without_coverage.then(|| first.clone());
     if !ok {
         let state: Arc<Mutex<State>> = Arc::default();
         let tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(Run { sandbox: Arc::clone(&sandbox), timeout: cfg.sanitizer_build_timeout_secs }),
-            Arc::new(Validate { sandbox: Arc::clone(&sandbox), variant, timeout: cfg.sanitizer_build_timeout_secs, state: Arc::clone(&state), coverage: needs_coverage }),
+            Arc::new(Validate { sandbox: Arc::clone(&sandbox), variant, timeout: cfg.sanitizer_build_timeout_secs, state: Arc::clone(&state), coverage: cfg.coverage }),
             Arc::new(Submit { state: Arc::clone(&state) }),
         ];
         let llm: Arc<dyn ngnomes_llm::LlmProvider> = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Main, cfg.max_tokens_per_cluster));
@@ -591,15 +606,22 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
             }
             Err(e) => log.push_str(&format!("\nrepair agent unavailable: {e}")),
         }
+        if uncovered.is_none() {
+            uncovered = state.lock().unwrap().uncovered.clone();
+        }
     }
-    // A build with the sanitizer and no coverage still serves: runs say
-    // what they found, not what they reached. The repair may have left
-    // the tree in any state, so the derived build is made again.
+    // The repair may have left its container in any state, and nothing it
+    // did there validated: the build without coverage is made again in a
+    // fresh container from the plain snapshot, and that one is kept.
     let mut coverage_lost = false;
-    if !ok && without_coverage {
-        let (again, ev, again_log) = execute(sandbox.as_ref(), &first, variant, cfg.sanitizer_build_timeout_secs).await?;
+    if let (false, Some(fallback)) = (ok, uncovered) {
+        let _ = sandbox.destroy().await;
+        sandbox = ctx.sandboxes.create(&spec).await?;
+        let (again, ev, again_log) = execute(sandbox.as_ref(), &fallback, variant, cfg.sanitizer_build_timeout_secs).await?;
         if again {
-            (ok, evidence, log, final_plan, coverage_lost) = (true, ev, again_log, first.clone(), true);
+            (ok, evidence, log, final_plan, coverage_lost) = (true, ev, again_log, fallback, true);
+        } else {
+            log = again_log;
         }
     }
     if !ok {
@@ -627,12 +649,13 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
     }
     ctx.store.put_build_profile(profile.clone())?;
     let note = format!("built {} ({} sanitizer symbol reference(s), {} coverage note(s){})", tag, evidence.sanitizer_symbols, evidence.gcno_files, if agent_steps > 0 { format!(", repaired in {agent_steps} step(s)") } else { String::new() });
-    let note = if coverage_lost {
-        format!("{note}; WITHOUT COVERAGE: the repair could not bring the coverage flag to the compiler, and no run in this variant can say what it reached")
-    } else if cfg.coverage && evidence.gcno_files == 0 {
+    // The note says what the final build's own evidence shows.
+    let note = if !cfg.coverage || evidence.coverage() {
+        note
+    } else if !evidence.gcov_available {
         format!("{note}; WITHOUT COVERAGE: the image has no gcov, and no run in this variant can say what it reached")
     } else {
-        note
+        format!("{note}; WITHOUT COVERAGE: {} could not bring the coverage flag to the compiler, and no run in this variant can say what it reached", if coverage_lost { "the repair" } else { "the build" })
     };
     Ok((Some(image), evidence, note))
 }

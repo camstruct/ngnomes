@@ -424,6 +424,70 @@ async fn a_variant_without_coverage_notes_is_repaired_and_otherwise_kept_with_a_
     fs::remove_dir_all(&root).ok();
 }
 
+/// The repair agent of a sanitizer build: proposes `make -k`, then gives up.
+struct RepairMock {
+    inner: Arc<RoutingMock>,
+}
+#[async_trait]
+impl LlmProvider for RepairMock {
+    fn name(&self) -> &str {
+        "repair"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        if !req.messages.iter().any(|m| m.role == Role::System && m.content.contains("You repair a C/C++ build configuration")) {
+            return self.inner.complete(req).await;
+        }
+        self.inner.requests.lock().unwrap().push(req.clone());
+        let tried = req.messages.iter().any(|m| m.role == Role::Tool);
+        let mut resp = if tried { ChatResponse::text("I could not get coverage notes.") } else { ChatResponse::calls(vec![ToolCall { id: "v".into(), name: "validate_variant".into(), arguments: json!({"build": ["make -k"]}) }]) };
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+/// When the derived build fails, the repair's proposals are held to the
+/// coverage rule all the same: one that builds with the sanitizer but
+/// leaves no coverage notes does not validate. When nothing better does,
+/// that build is made again in a fresh container from the plain snapshot,
+/// never in the one the repair worked in, and kept with a note that says
+/// why it has no coverage.
+#[tokio::test]
+async fn a_repair_is_held_to_coverage_and_its_fallback_is_built_fresh() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let llm = Arc::new(RepairMock { inner: routing.clone() });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = Arc::new(ScriptedSandbox::new());
+    sb.on_stdout("nm -A", "OBJECTS=3\nSAN=9\nGCNO=0\nGCOV=yes\n");
+    sb.on_sequence("make", vec![(2, "make: *** [all] Error 1")]);
+    sb.on(RUN, 1, ASAN);
+    let provider = Arc::new(ScriptedProvider::new(sb.clone()));
+    provider.with_image("ngnomes/pkt:abc");
+    let c = LayerContext::new(Uuid::new_v4(), scope(&root), Arc::new(cfg.clone()), store.clone(), llm, provider.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    let s = &report.summary;
+    let told: Vec<String> = routing.requests.lock().unwrap().iter().flat_map(|r| r.messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.clone())).collect();
+    assert!(told.iter().any(|t| t.contains("NOT VALIDATED") && t.contains("no coverage notes")), "{told:?}");
+    assert!(s.contains("WITHOUT COVERAGE: the repair could not bring the coverage flag to the compiler"), "{s}");
+    let variant = ngnomes_repro::sanitize::Variant::AddressUndefined;
+    let builds = provider.specs().iter().filter(|spec| spec.label.ends_with(&variant.name().replace('+', "-"))).count();
+    assert_eq!(builds, 2, "the build the repair proposed is made again in a fresh container");
+    let commands = sb.commands();
+    let validated = commands.iter().position(|c| c == "make -k").unwrap();
+    assert!(commands[validated + 1..].iter().any(|c| c == "make -k"), "{commands:?}");
+    let profile = store.build_profiles().unwrap().into_iter().find(|p| p.sanitized_images.contains_key(variant.name())).unwrap();
+    assert_eq!(profile.variants[variant.name()].build, vec!["make -k".to_string()]);
+    assert_eq!(profile.image_coverage.get(variant.name()), Some(&false));
+    fs::remove_dir_all(&root).ok();
+}
+
 /// An attempt the model cut short concluded nothing: a resumed scan makes
 /// it again, and its record takes the old one's place. A record written
 /// before the flag existed is known by its notes.
