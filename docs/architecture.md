@@ -306,7 +306,7 @@ the table lists.
 | The project's own words | Read from the project, not guessed. A word is `static` when the tree has a `#define` that says so. A macro that wraps a parameter list for pre-ANSI compilers is known by its shape. Struct members declared inside conditional-compilation blocks are read from every branch |
 | clang | When the build image has it, parses each compiled file under the compile database's own flags. Definitions and calls hidden behind macros and conditional compilation are merged in. A function stamped out under a name macro (`PREFIX(scanLt)`) is one record |
 | Excluded definitions | A definition clang did not find in a unit it parsed cleanly is marked *excluded*: the text is there and the build's configuration removes it. Only a complete clang pass makes that call |
-| A definition per build configuration | A file may define a function once per branch of a conditional: the implementation, and a stub for the build without it. Each is a function of the tree, also where the grammar reads only one of them, and a call to the name reaches each, and so does a pointer to it, so the implementation and what only it calls stay reachable. A name stands for the definition that is built and, among those, the longest; the tool that shows a function's source shows every definition its file has. |
+| A definition per build configuration | A file may define a function once per branch of a conditional: the implementation, and a stub for the build without it. Each is a function of the tree, also where the grammar reads only one of them, and a call to the name reaches each, and so does a pointer to it, so the implementation and what only it calls stay reachable. A name stands for the definition that is built and, among those, the longest; the tool that shows a function's source shows every definition its file has. What a point or a finding is about is the definition its own record names, never the one its name stands for (see the investigations' findings below) |
 | Member chains | A member access more than one step deep (`a->b.c`) is a touch on the struct the last member belongs to. The chain is resolved once every file's types are known, and dropped where it runs through a type the tree does not define |
 | Members handed on | A member passed to a call (`f(p->buf)`, `free(a->b.c)`) is recorded as handed to, or freed by, that callee. It is the member that is released, not the object: such a line is no release site of the struct, and its function is not one of those that manage it |
 | One name per struct | Code declares objects of one struct under several names (`struct _doc`, `doc_t`, a pointer typedef `docPtr`). Every touch is filed under the name the struct's own record carries, and the record lists the others, so the writers of a field under one name meet its readers under another, and a later layer can resolve a type as a declaration writes it. A struct that has only a typedef's name (`typedef struct { … } name_t;`) has its record under that name |
@@ -572,9 +572,11 @@ triage can bring a point its generator undersold into reach and takes none out.
 The verifier is a strong-tier agent with read-only tools: file reads, grep over the
 whole tree (so the documentation is found), callers, callees with their memory
 roles, path to entry, function source, units, object lifespans, and the writers and
-readers of a struct field. It must trace a path from an entry point and check every
-guard. It may correct a description. A run that ends without a verdict is repeated
-once.
+readers of a struct field. The tools that take a function also take a file: without
+one they answer for the definition the name stands for, and a point whose name has
+several definitions tells the verifier which file to give. It must trace a path from
+an entry point and check every guard. It may correct a description. A run that ends
+without a verdict is repeated once.
 
 | Verdict | What it takes | What follows |
 |---|---|---|
@@ -645,11 +647,11 @@ rejection is looked at once, and its argument stays on the record.
 |---|---|
 | Fix patterns | A pattern keeps only identifiers the facts know and is dropped when none is left. Code picks where it is hunted |
 | Rules | A rule whose quote is not in its passage is dropped. A sentence a rule check copies from a passage must be found there before it joins the ledger |
-| Findings | `submit_findings` finds every evidence quote in the function it names, or refuses the finding. A finding about a decision must quote its rule (a passage of a tree file or of the ledger) or name the outside specification. A sentence quoted from a passage the ledger was read from, a fetched specification included, is found there by code and joins the ledger as a rule, so the verifier can hold the point to it. At most six findings; after two refusals the sound ones are taken and the rest dropped |
+| Findings | `submit_findings` finds every evidence quote in the function it names, or refuses the finding. A finding is filed under the definition of its function that holds every line it quotes from it, whatever definition the name stands for; it is refused when that definition is one the build leaves out, and when no one definition holds them all, with which definition holds which line. A finding about a decision must quote its rule (a passage of a tree file or of the ledger) or name the outside specification. A sentence quoted from a passage the ledger was read from, a fetched specification included, is found there by code and joins the ledger as a rule, so the verifier can hold the point to it. At most six findings; after two refusals the sound ones are taken and the rest dropped |
 | Triage | A refutation counts only when the quoted line is in the source that was shown |
 | Verdicts | `submit_verdict` refuses a rejection or a confirmation without quotes, and a contract, rule or policy passage that is not in the file it names. A policy quote must come from a policy document |
 | Rejections | A rejection must list its remaining cases. One that names a case the quoted code does not cover is refused unless a passage of the project's documentation, found in its file, makes the case intended |
-| Cases set aside | A case an investigation sets aside stands on a line found in the function it names, and is dropped as a point only when a passage found in the tree permits it |
+| Cases set aside | A case an investigation sets aside stands on a line found in a built definition of the function it names, and is filed under that definition. It is dropped as a point only when a passage found in the tree permits it |
 | Rejections that lean on other code | A rejection whose text names a struct field the function never touches is refused until the write of every function that writes the field is quoted from that function's own source. Fields with many writers are ambient state and are not asked about |
 | Logic verdicts | A logic point without a rule cannot be `confirmed`: the tool refuses it, and code checks again when the verdict is recorded. An `observable` mark must name a state the point's family shows as |
 | Overturns | `submit_challenge` overturns a rejection only with lines found in the functions it names. An overturned point becomes `plausible`, never `confirmed` |

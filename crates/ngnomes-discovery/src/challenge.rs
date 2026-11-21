@@ -136,7 +136,7 @@ fn task(graph: &Graph, p: &VulnerabilityCandidate) -> String {
     let v = p.verification.as_ref();
     let path = p.function.map(|id| graph.path_to_entry(id)).unwrap_or_default();
     format!(
-        "THE POINT\ntitle: {}\nfunction: {} ({})\nfamily: {} {}\nlandmarks: {}\ndescription: {}\nraised by: {}\nstatic path from entry: {}\n\nTHE REJECTION\nargument: {}\nquotes it rests on:\n{}\n\nTest the argument. Start by reading each quote in its function.",
+        "THE POINT\ntitle: {}\nfunction: {} ({})\nfamily: {} {}\nlandmarks: {}\ndescription: {}\nraised by: {}\nstatic path from entry: {}\n\nTHE REJECTION\nargument: {}\nquotes it rests on:\n{}\n\nTest the argument. Start by reading each quote in its function.{}",
         p.title,
         p.function_name,
         p.primary_location.file.display(),
@@ -148,6 +148,7 @@ fn task(graph: &Graph, p: &VulnerabilityCandidate) -> String {
         if path.is_empty() { "(none in static graph)".to_string() } else { path.join(" → ") },
         v.map(|v| v.reasoning.as_str()).unwrap_or(""),
         v.map(|v| v.evidence.iter().map(|e| format!("  {}", cap(e, 600))).collect::<Vec<_>>().join("\n")).unwrap_or_default(),
+        crate::verify::which_definition(graph, p),
     )
 }
 

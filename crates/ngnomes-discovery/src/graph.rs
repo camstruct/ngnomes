@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use ngnomes_analysis::Facts;
 use ngnomes_analysis::flows::FieldFlows;
-use ngnomes_core::domain::{AnalysisUnit, ApiRole, CallEdge, FunctionRecord, FunctionUnit, RiskLevel, RoleKind, SharedObject, Subsystem, TypeRecord};
+use ngnomes_core::domain::{AnalysisUnit, ApiRole, CallEdge, FunctionRecord, FunctionUnit, RiskLevel, RoleKind, SharedObject, Subsystem, TypeRecord, VulnerabilityCandidate};
 use ngnomes_core::error::Result;
 use ngnomes_orchestrator::LayerContext;
 use uuid::Uuid;
@@ -555,6 +555,30 @@ impl Graph {
         let mut all: Vec<&FunctionRecord> = self.by_name.get(name).into_iter().flatten().map(|&i| &self.functions[i]).collect();
         all.sort_by_key(|f| (f.excluded, std::cmp::Reverse(f.line_end.saturating_sub(f.line_start))));
         all
+    }
+
+    /// Every definition of a name, those in `file` first: what a point
+    /// or a quote is about is the definition in its own file, which need
+    /// not be the one that stands for the name. `file` is a path from the
+    /// project root, or its last components; without one this is `named`.
+    pub fn named_in(&self, name: &str, file: Option<&str>) -> Vec<&FunctionRecord> {
+        let mut all = self.named(name);
+        if let Some(file) = file.map(|f| f.trim().trim_start_matches("./")).filter(|f| !f.is_empty()) {
+            let file = std::path::Path::new(file);
+            all.sort_by_key(|f| !f.file.ends_with(file));
+        }
+        all
+    }
+
+    /// The definition of a name in `file`, else the one that stands for it.
+    pub fn find_in(&self, name: &str, file: Option<&str>) -> Option<&FunctionRecord> {
+        self.named_in(name, file).into_iter().next()
+    }
+
+    /// The function a point is in: its own record, else the definition
+    /// its name stands for (a point stored before ids were kept).
+    pub fn function_of(&self, p: &VulnerabilityCandidate) -> Option<&FunctionRecord> {
+        p.function.and_then(|id| self.get(id)).or_else(|| self.find(&p.function_name))
     }
 
     /// Function names from an entry point down to `id`, shortest path over

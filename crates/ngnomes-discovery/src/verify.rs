@@ -10,7 +10,7 @@ use ngnomes_agent::fs_tools::{confine, GrepTree, ListDir, ReadFile};
 use ngnomes_agent::{AgentConfig, AgentLoop, AgentOutcome, Tool, ToolResult};
 use ngnomes_context::sources::SourceCache;
 use ngnomes_core::config::Tier;
-use ngnomes_core::domain::{ContractQuote, CweFamily, Verdict, Verification, VulnerabilityCandidate};
+use ngnomes_core::domain::{ContractQuote, CweFamily, FunctionRecord, Verdict, Verification, VulnerabilityCandidate};
 use ngnomes_core::error::Result;
 use ngnomes_llm::ToolSpec;
 use ngnomes_orchestrator::LayerContext;
@@ -24,15 +24,27 @@ use crate::prompts::VERIFIER_SYSTEM;
 
 // ---- facts tools (shared with Layer 4) ------------------------------------
 
+/// The arguments of a facts tool that takes a function: its name, and
+/// the file of the definition meant where the name has several.
+fn named_args() -> Value {
+    json!({"type":"object","properties":{"name":{"type":"string"},"file":{"type":"string","description":"the file of the definition you mean, where the tree defines the name more than once (the file a point names); without it, the definition that stands for the name"}},"required":["name"]})
+}
+
+/// The definition a facts tool's arguments name.
+fn named_in<'a>(graph: &'a Graph, args: &'a Value) -> (&'a str, Option<&'a FunctionRecord>) {
+    let name = args["name"].as_str().unwrap_or("");
+    (name, graph.find_in(name, args["file"].as_str()))
+}
+
 pub struct Callers(pub Arc<Graph>);
 #[async_trait]
 impl Tool for Callers {
     fn spec(&self) -> ToolSpec {
-        ToolSpec { name: "callers".into(), description: "Functions that call the named function (from the static call graph), with files.".into(), parameters: json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}) }
+        ToolSpec { name: "callers".into(), description: "Functions that call the named function (from the static call graph), with files.".into(), parameters: named_args() }
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
-        let name = args["name"].as_str().unwrap_or("");
-        let Some(f) = self.0.find(name) else { return Ok(ToolResult::error(self.0.not_found(name))) };
+        let (name, f) = named_in(&self.0, &args);
+        let Some(f) = f else { return Ok(ToolResult::error(self.0.not_found(name))) };
         let list: Vec<String> = self.0.callers.get(&f.id).into_iter().flatten().filter_map(|id| self.0.get(*id)).map(|c| format!("{} ({}:{}){}", c.name, c.file.display(), c.line_start, c.entry.map(|e| format!(" ENTRY:{e:?}")).unwrap_or_default())).collect();
         Ok(ToolResult::text(if list.is_empty() { "no callers in scope".into() } else { list.join("\n") }))
     }
@@ -42,11 +54,11 @@ pub struct Callees(pub Arc<Graph>);
 #[async_trait]
 impl Tool for Callees {
     fn spec(&self) -> ToolSpec {
-        ToolSpec { name: "callees".into(), description: "Functions the named function calls (resolved ones with files; unresolved are library/macro).".into(), parameters: json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}) }
+        ToolSpec { name: "callees".into(), description: "Functions the named function calls (resolved ones with files; unresolved are library/macro).".into(), parameters: named_args() }
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
-        let name = args["name"].as_str().unwrap_or("");
-        let Some(f) = self.0.find(name) else { return Ok(ToolResult::error(self.0.not_found(name))) };
+        let (name, f) = named_in(&self.0, &args);
+        let Some(f) = f else { return Ok(ToolResult::error(self.0.not_found(name))) };
         let mut out: Vec<String> = Vec::new();
         for e in self.0.call_edges.iter().filter(|e| e.from == f.id) {
             match e.to.and_then(|id| self.0.get(id)) {
@@ -97,11 +109,11 @@ pub struct PathToEntry(pub Arc<Graph>);
 #[async_trait]
 impl Tool for PathToEntry {
     fn spec(&self) -> ToolSpec {
-        ToolSpec { name: "path_to_entry".into(), description: "Shortest call path from an entry point (public API, main, harness) to the named function, from the static call graph.".into(), parameters: json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}) }
+        ToolSpec { name: "path_to_entry".into(), description: "Shortest call path from an entry point (public API, main, harness) to the named function, from the static call graph.".into(), parameters: named_args() }
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
-        let name = args["name"].as_str().unwrap_or("");
-        let Some(f) = self.0.find(name) else { return Ok(ToolResult::error(self.0.not_found(name))) };
+        let (name, f) = named_in(&self.0, &args);
+        let Some(f) = f else { return Ok(ToolResult::error(self.0.not_found(name))) };
         let path = self.0.path_to_entry(f.id);
         Ok(ToolResult::text(if path.is_empty() { "not reachable from any known entry point (static graph; may still be reachable through function pointers or external callers)".into() } else { path.join(" → ") }))
     }
@@ -114,11 +126,11 @@ pub struct FunctionSource(pub Arc<Graph>, pub Arc<SourceCache>);
 #[async_trait]
 impl Tool for FunctionSource {
     fn spec(&self) -> ToolSpec {
-        ToolSpec { name: "function_source".into(), description: "Source code of the named function. Where a file defines it once per build configuration, every such definition is shown.".into(), parameters: json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}) }
+        ToolSpec { name: "function_source".into(), description: "Source code of the named function. Where a file defines it once per build configuration, every such definition is shown; where several files define the name, `file` says which.".into(), parameters: named_args() }
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let name = args["name"].as_str().unwrap_or("");
-        let all = self.0.named(name);
+        let all = self.0.named_in(name, args["file"].as_str());
         let Some(f) = all.first() else { return Ok(ToolResult::error(self.0.not_found(name))) };
         let mut out = format!("// {}:{}-{}\n{}", f.file.display(), f.line_start, f.line_end, self.1.function(f));
         // A second definition in the same file is the same function under
@@ -130,7 +142,7 @@ impl Tool for FunctionSource {
             if other.file == f.file {
                 out.push_str(&format!("\n\n// the same file defines it again, for another build configuration: {}:{}-{}\n{}", other.file.display(), other.line_start, other.line_end, self.1.function(other)));
             } else {
-                out.push_str(&format!("\n\n// another function of this name: {}:{}-{}", other.file.display(), other.line_start, other.line_end));
+                out.push_str(&format!("\n\n// another function of this name: {}:{}-{} (function_source with file \"{}\" shows it)", other.file.display(), other.line_start, other.line_end, other.file.display()));
             }
         }
         // What the source alone does not say, and an agent seldom asks
@@ -156,11 +168,11 @@ pub struct Annotation(pub Arc<Graph>);
 #[async_trait]
 impl Tool for Annotation {
     fn spec(&self) -> ToolSpec {
-        ToolSpec { name: "annotation".into(), description: "Layer 2's annotation of the named function (inputs and trust, size relations, null assumptions, ownership, error paths, assumptions about callees).".into(), parameters: json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}) }
+        ToolSpec { name: "annotation".into(), description: "Layer 2's annotation of the named function (inputs and trust, size relations, null assumptions, ownership, error paths, assumptions about callees).".into(), parameters: named_args() }
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
-        let name = args["name"].as_str().unwrap_or("");
-        let Some(f) = self.0.find(name) else { return Ok(ToolResult::error(self.0.not_found(name))) };
+        let (name, f) = named_in(&self.0, &args);
+        let Some(f) = f else { return Ok(ToolResult::error(self.0.not_found(name))) };
         match self.0.units.get(&f.id) {
             Some(u) => Ok(ToolResult::text(serde_json::to_string_pretty(u)?)),
             None => Ok(ToolResult::text("no annotation for this function (not in the annotated set)")),
@@ -292,6 +304,21 @@ pub(crate) fn rule_problems(root: &Path, ledger: &[ngnomes_core::domain::Project
 pub(crate) fn in_function(graph: &Graph, sources: &SourceCache, function: &str, quote: &str) -> bool {
     let quote = squeeze(quote);
     quote.chars().count() >= MIN_QUOTE_CHARS && graph.by_name.get(function.trim()).into_iter().flatten().any(|&i| squeeze(&sources.function(&graph.functions[i])).contains(&quote))
+}
+
+/// The definition of the named function that holds every one of
+/// `quotes`, whitespace collapsed: the record that what quotes them is
+/// about. A name may have several definitions (one per build
+/// configuration, a static helper in more than one file), and the lines
+/// quoted say which one is meant; among those that hold them all, the
+/// one that stands for the name (`Graph::named`). With no quote, the
+/// name's stand-in.
+pub(crate) fn holder<'a>(graph: &'a Graph, sources: &SourceCache, function: &str, quotes: &[&str]) -> Option<&'a FunctionRecord> {
+    let quotes: Vec<String> = quotes.iter().map(|q| squeeze(q)).collect();
+    graph.named(function.trim()).into_iter().find(|f| {
+        let source = squeeze(&sources.function(f));
+        quotes.iter().all(|q| source.contains(q.as_str()))
+    })
 }
 
 /// The read-only tools every discovery agent has: the checkout, and
@@ -613,10 +640,22 @@ const CHECKPOINT_EVERY: usize = 5;
 pub const VERIFICATION_DEADLINE: f64 = 0.92;
 
 
+/// What a reader of a point is told when its function's name alone does
+/// not say which definition it is about: the file to give the facts
+/// tools, which otherwise answer with the definition that stands for the
+/// name. Empty when the tree defines the name once.
+pub(crate) fn which_definition(graph: &Graph, p: &VulnerabilityCandidate) -> String {
+    if graph.named(&p.function_name).len() < 2 {
+        return String::new();
+    }
+    let file = p.primary_location.file.display();
+    format!(" The tree defines `{}` more than once: give file \"{file}\" to function_source, path_to_entry, callers, callees and annotation to read the definition this point is about.", p.function_name)
+}
+
 fn point_prompt(graph: &Graph, p: &VulnerabilityCandidate) -> String {
     let path = p.function.map(|id| graph.path_to_entry(id)).unwrap_or_default();
     format!(
-        "Suspicious point to verify:\ntitle: {}\nfunction: {} ({})\nfamily: {} {}\nlandmarks: {}\ndescription: {}\nexpected signal: {:?}\ngenerator score: {:.2}\nsources: {}\nstatic path from entry: {}\nproposed trigger scaffold: {}\nproposed trigger conditions: {}\n{}\nVerify it. Start with function_source and path_to_entry.",
+        "Suspicious point to verify:\ntitle: {}\nfunction: {} ({})\nfamily: {} {}\nlandmarks: {}\ndescription: {}\nexpected signal: {:?}\ngenerator score: {:.2}\nsources: {}\nstatic path from entry: {}\nproposed trigger scaffold: {}\nproposed trigger conditions: {}\n{}\nVerify it. Start with function_source and path_to_entry.{}",
         p.title,
         p.function_name,
         p.primary_location.file.display(),
@@ -642,7 +681,8 @@ fn point_prompt(graph: &Graph, p: &VulnerabilityCandidate) -> String {
             "\nThis point was raised by an investigation that read across several functions; its description carries the lines it rests on. Each line was found in the function it names, so the quotes are real: what you are checking is the inference from them.\n"
         } else {
             ""
-        }
+        },
+        which_definition(graph, p)
     )
 }
 
@@ -1219,6 +1259,44 @@ mod tests {
             triage: None, trigger: Default::default(),
             created_at: 0,
         }
+    }
+
+    /// A name can have a definition in each of several files. The lines
+    /// quoted from it say which one is meant, the tools read the one a
+    /// point names by its file, and a reader of the point is told to ask
+    /// for that file.
+    #[test]
+    fn the_lines_quoted_say_which_definition_is_meant() {
+        let root = std::env::temp_dir().join(format!("ngnomes-twins-{}", uuid::Uuid::new_v4()));
+        let files = [
+            ("src/cfg.c", "int cfg_same(const struct cfg *a, const struct cfg *b)\n{\n    return a->port == b->port\n        && a->verify == b->verify;\n}\nint only_here(void) { return 0; }\n"),
+            ("src/compat.c", "static int cfg_same(const struct cfg *a, const struct cfg *b)\n{\n    int same = 1;\n    if (a->port != b->port)\n        same = 0;\n    if (a->depth != b->depth)\n        same = 0;\n    return same;\n}\n"),
+        ];
+        for (p, body) in files {
+            std::fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
+            std::fs::write(root.join(p), body).unwrap();
+        }
+        let facts = ngnomes_analysis::extract::extract_texts(&files.map(|(p, body)| (PathBuf::from(p), body.as_bytes().to_vec())));
+        let graph = Graph::of(facts.functions, vec![]);
+        let sources = SourceCache::new(root.clone());
+        let file = |f: Option<&FunctionRecord>| f.map(|f| f.file.to_string_lossy().into_owned());
+        assert_eq!(file(graph.find("cfg_same")), Some("src/compat.c".into()), "the longer stands for the name");
+        assert_eq!(file(holder(&graph, &sources, "cfg_same", &["return a->port == b->port"])), Some("src/cfg.c".into()));
+        assert_eq!(file(holder(&graph, &sources, " cfg_same ", &["if (a->depth   != b->depth)"])), Some("src/compat.c".into()));
+        assert_eq!(file(holder(&graph, &sources, "cfg_same", &["return a->port == b->port", "if (a->depth != b->depth)"])), None, "no one definition holds both");
+        assert_eq!(file(holder(&graph, &sources, "cfg_same", &[])), Some("src/compat.c".into()), "with no quote, the name's stand-in");
+        for given in ["src/cfg.c", "./src/cfg.c", "cfg.c"] {
+            assert_eq!(file(graph.find_in("cfg_same", Some(given))), Some("src/cfg.c".into()), "{given}");
+        }
+        assert_eq!(file(graph.find_in("cfg_same", Some("fg.c"))), Some("src/compat.c".into()), "a file is matched by whole components");
+        assert_eq!(file(graph.find_in("cfg_same", None)), Some("src/compat.c".into()));
+
+        let mut p = point("cfg_same", 0.5, 1);
+        p.primary_location.file = PathBuf::from("src/cfg.c");
+        assert!(which_definition(&graph, &p).contains("give file \"src/cfg.c\" to function_source"), "{}", which_definition(&graph, &p));
+        assert!(point_prompt(&graph, &p).ends_with(&which_definition(&graph, &p)));
+        assert_eq!(which_definition(&graph, &point("only_here", 0.5, 1)), "", "a name defined once needs no file");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
