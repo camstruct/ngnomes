@@ -894,20 +894,23 @@ const LIBC_FORMATS: &[&str] = &[
 
 /// The names of a tree that take a format and a variable argument list:
 /// functions declared with a character pointer before `...` or a
-/// `va_list`, names defined as another such name, and callees handed a
-/// string with a conversion and arguments after it somewhere in the
-/// tree; and the macros whose replacement calls one, which format a
-/// message whatever they take (`#define check() log("at %d", __LINE__)`).
+/// `va_list`, names defined as another such name, and callees that at
+/// most of their calls in the tree are handed a string with a conversion
+/// and arguments after it (one call that copies the text `"%s"` makes no
+/// formatter); and the macros whose replacement calls one, which format
+/// a message whatever they take (`#define check() log("at %d", __LINE__)`).
 #[derive(Debug, Clone)]
 pub struct Formats {
     names: HashSet<String>,
     macros: HashMap<String, Vec<String>>,
     aliases: HashMap<String, String>,
+    /// Per callee: its calls, and those handed a format.
+    calls: HashMap<String, (u32, u32)>,
 }
 
 impl Default for Formats {
     fn default() -> Self {
-        Self { names: LIBC_FORMATS.iter().map(|s| s.to_string()).collect(), macros: HashMap::new(), aliases: HashMap::new() }
+        Self { names: LIBC_FORMATS.iter().map(|s| s.to_string()).collect(), macros: HashMap::new(), aliases: HashMap::new(), calls: HashMap::new() }
     }
 }
 
@@ -968,10 +971,10 @@ impl Formats {
                     }
                 }
                 "call_expression" => {
-                    if passes_format(n, src) {
-                        if let Some(c) = callee_name(n, src) {
-                            self.names.insert(c);
-                        }
+                    if let Some(c) = callee_name(n, src) {
+                        let seen = self.calls.entry(c).or_default();
+                        seen.0 += 1;
+                        seen.1 += u32::from(passes_format(n, src));
                     }
                 }
                 _ => {}
@@ -980,8 +983,14 @@ impl Formats {
         });
     }
 
-    /// Follow macros and aliases to what they call, until nothing changes.
+    /// Take the callees used as formatters, then follow macros and
+    /// aliases to what they call, until nothing changes.
     pub fn settle(&mut self) {
+        for (c, (all, formatted)) in &self.calls {
+            if *formatted * 2 > *all {
+                self.names.insert(c.clone());
+            }
+        }
         loop {
             let mut grew = false;
             for (m, calls) in &self.macros {
@@ -1360,11 +1369,12 @@ int g(struct s *p, int k)
     fn conversions_and_format_takers_are_known() {
         assert!(has_conversion("\"%s\"") && has_conversion("\"%-*.*s\"") && has_conversion("\"%zu items\"") && has_conversion("\"a%lld\""));
         assert!(!has_conversion("\"100%%\"") && !has_conversion("\"plain\"") && !has_conversion("\"%\""));
-        let src = "int logv(int level, const char *fmt, va_list ap);\nvoid trace(void *ctx, const char *fmt, ...);\nint opener(const char *path, int flags, ...);\n#define TRACE(ctx, ...) do { if(ctx) trace(ctx, __VA_ARGS__); } while(0)\n#define LOGV logv\n#define WRAP(x, ...) other(x)\n#define here() TRACE(0, \"at %d\", __LINE__)\nvoid use(void) { show(\"%d items\", 3); show2(\"%d\"); }\n";
+        let src = "int logv(int level, const char *fmt, va_list ap);\nvoid trace(void *ctx, const char *fmt, ...);\nint opener(const char *path, int flags, ...);\n#define TRACE(ctx, ...) do { if(ctx) trace(ctx, __VA_ARGS__); } while(0)\n#define LOGV logv\n#define WRAP(x, ...) other(x)\n#define here() TRACE(0, \"at %d\", __LINE__)\nvoid use(char *b) { show(\"%d items\", 3); show2(\"%d\"); copy(b, \"%s\", 3); copy(b, b + 4, 4); copy(b, b + 8, 4); }\n";
         let f = formats_of(src);
         let yes: Vec<&str> = ["logv", "trace", "TRACE", "LOGV", "show", "printf", "here"].into_iter().filter(|n| f.takes_format(n)).collect();
         assert_eq!(yes, vec!["logv", "trace", "TRACE", "LOGV", "show", "printf", "here"]);
-        assert!(!f.takes_format("opener") && !f.takes_format("WRAP") && !f.takes_format("show2"));
+        // One call of three that copies the text of a conversion makes no formatter.
+        assert!(!f.takes_format("opener") && !f.takes_format("WRAP") && !f.takes_format("show2") && !f.takes_format("copy"));
     }
 
     /// A ladder thousands of arms long, with a call in every arm, is
