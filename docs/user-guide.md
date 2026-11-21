@@ -589,7 +589,7 @@ the projects the tool was tuned on) or `held-out`.
 | `--generate` | write the sets and run nothing; with `--cases`, `--dev`, `--projects`, `--per-project`, `--max-files`, `--max-kib`, `--min-cases`, `-o` |
 | `--file <sets.json>`, `--sets id,id`, `--split dev\|held-out` | which sets to scan |
 | `--until discovery\|reproduction\|patch` | the last layer run. `discovery` (default) needs no Docker. Beyond it the scan runs to the end of discovery, is scored, and is resumed with reproduction limited to the functions the set's fixes change and those of the points upheld at a fix (`reproduction.only_functions`). The scoreboard credits a reproducer only to those points, so a reproducer for anything else cannot change it; `--reproduce-all` runs the scan in one step and reproduces everything it upheld |
-| `--control` | also scan each set's control, the same tree with the set's fixes applied; a case whose fix does not apply there is left out of the control's scoreboard and named |
+| `--control` | also scan each set's control, the same tree with the set's fixes applied, a fix that was written on earlier ones on top of those; a case whose fix does not apply there is left out of the control's scoreboard and named |
 | `--grade` | a model compares the points with each fix's diff, beside the code's reading |
 | `--cutoff YYYY-MM-DD` | report apart the defects fixed after this day, which a model trained before it cannot have read |
 | `--score SCAN_DIR --sets ID` | score a scan that exists; nothing is scanned. A scan that did not complete is scored as it stands and labelled with how it ended |
@@ -600,7 +600,7 @@ The scoreboard gives, per known defect, the last stage the scan reached:
 | Stage | Decided by |
 |---|---|
 | never raised, not verified, rejected | the points in the functions the fix changes, and their verdicts |
-| elsewhere | a point there was upheld, but none quotes code within three lines of a line the fix changes (spaces and the escapes of a string aside) |
+| elsewhere | a point there was upheld, but none quotes code within three lines of a line the fix changes (spaces aside, and the escapes of a string where that leaves the line unique in its function) |
 | at the fix | an upheld point quotes such code. A statement about place: two defects in the same lines are not told apart |
 | reproduced | a reproducer matched for a point at the fix |
 | **silenced** | a reproducer of one of the defect's own points (at the fix, or in a function the fix changes) that still fires on the tree as scanned stops firing when the upstream fix is put into the tree and the tree rebuilt in the sandbox. This is the stage that says "found": the reproduced defect is the one the fix removes |

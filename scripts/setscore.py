@@ -96,18 +96,26 @@ def plain(s):
 
 def quoted_lines(evidence, lines, lo, hi):
     """The lines of a function (numbered lo..hi in its file) that a piece
-    of evidence quotes: those whose text, spaces and escapes aside, stands
-    in it. A line that says little (a brace, `else`, `return x;`) or that
-    the function holds twice names no place and is left out."""
-    text = plain(evidence)
-    seen = {}
-    for n in range(lo, min(hi, len(lines)) + 1):
-        seen.setdefault(plain(lines[n - 1]), []).append(n)
+    of evidence quotes: those whose text, spaces aside, stands in it as
+    written, and failing that, escapes aside as well. A line that says
+    little (a brace, `else`, `return x;`) or that the function holds
+    twice names no place and is left out. So does a line that reads as
+    another of the function once escapes are read (`"\\n"` and `"\\t"`
+    both read as a space), unless the quote holds it as written."""
+    written, read = squeeze(evidence), plain(evidence)
+    span = range(lo, min(hi, len(lines)) + 1)
+    as_written, as_read = {}, {}
+    for n in span:
+        as_written.setdefault(squeeze(lines[n - 1]), []).append(n)
+        as_read.setdefault(plain(lines[n - 1]), []).append(n)
     out = []
-    for line, at in seen.items():
-        if len(at) == 1 and len(line) >= 12 and len(re.findall(r"[A-Za-z_]\w*", line)) >= 2 and line in text:
-            out.append(at[0])
-    return sorted(out)
+    for n in span:
+        line, reading = squeeze(lines[n - 1]), plain(lines[n - 1])
+        if len(as_written[line]) != 1 or len(reading) < 12 or len(re.findall(r"[A-Za-z_]\w*", reading)) < 2:
+            continue
+        if line in written or (len(as_read[reading]) == 1 and reading in read):
+            out.append(n)
+    return out
 
 
 def near(quoted, changed, window):
@@ -121,20 +129,43 @@ def load(path):
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
+def meets(x, y):
+    """Whether the old sides of two hunks, (start, count), are at one
+    place: two ranges of lines that overlap, two insertions after the
+    same line, or an insertion inside or at the edge of a range."""
+    (a, b), (c, d) = x, y
+    if b and d:
+        return a <= c + d - 1 and c <= a + b - 1
+    if not b and not d:
+        return a == c
+    (s, n), p = (x, c) if b else (y, a)
+    return s - 1 <= p <= s + n - 1
+
+
 def in_control(pl, hunks):
     """A place of the set's tree in its control: the function's lines
     once the fixes are in, and the lines the case's own fix wrote there
     (for lines it only removed, the two lines that now meet). `hunks` is
     the control's diff from the set's tree, every fix at once: of its
-    hunks in the function, the case's are those that hold, within a line,
-    a line the case's fix changes. Another fix's hunk in the same
-    function is not the case's; one that git merged with the case's own
-    comes whole."""
+    hunks in the function, the case's are those at one place with a hunk
+    of the case's own fix (the place's `hunks`, the old side of each in
+    the set's tree). A place written before those were recorded has only
+    the lines its fix changes, and a hunk is the case's when its own
+    lines hold one of them (an insertion, the two lines it goes
+    between). Another fix's hunk in the same function is not the case's;
+    one that git merged with the case's own comes whole."""
     lo, hi = pl["lines"]
     end = lambda a, b: a + b - 1 if b else a
+    own = pl.get("hunks")
     changed = []
     for a, b, c, d in hunks:
-        if end(a, b) >= lo and a <= hi and any(a - 1 <= n <= end(a, b) + 1 for n in pl["changed"]):
+        if end(a, b) < lo or a > hi:
+            continue
+        if own is not None:
+            mine = any(meets((a, b), (h[0], h[1])) for h in own)
+        else:
+            mine = any(a <= n <= (a + b - 1 if b else a + 1) for n in pl["changed"])
+        if mine:
             changed += list(range(c, c + d)) if d else [c, c + 1]
     return {"file": pl["file"], "function": pl["function"], "changed": changed,
             "lines": [lo + sum(d - b for a, b, c, d in hunks if end(a, b) < lo), hi + sum(d - b for a, b, c, d in hunks if a <= hi)]}
@@ -186,9 +217,15 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
     record = json.load(open(checked)) if checked and os.path.exists(checked) else {}
     # A reproducer that no longer fires on the scanned tree itself counts for nothing.
     live = set((record.get("control") or {}).get("fires") or [])
+    # The cases whose fix the reproducers were run with: a record that
+    # says `checked: false` (the fix did not apply to the set's tree, or
+    # nothing fired to check) says nothing of what still fires.
+    ran = set()
     for rec in record.get("fixes") or []:
         silenced.setdefault(rec["case"], []).extend(rec.get("silenced") or [])
         unreached.setdefault(rec["case"], []).extend(rec.get("silent_unreached") or [])
+        if rec.get("checked") is not False:
+            ran.add(rec["case"])
     texts = {}
 
     def lines_of(path):
@@ -262,7 +299,7 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
                      "fixed_on": case.get("fixed_on"), "placed": bool(places), "stage": stage, "raised": len(there),
                      "verified": sum(1 for p in there if verdict(p) is not None), "upheld": sum(1 for p in there if verdict(p) in UPHELD),
                      "at_fix": [{"id": p["id"], "verdict": verdict(p), "title": p.get("title", ""), "sources": p.get("sources", []), "function": p.get("function_name")} for p in best],
-                     "reproduced": len(repro), "silenced": len(quiet), "still_fires": sum(1 for r in repro if r not in quiet) if checked else None,
+                     "reproduced": len(repro), "silenced": len(quiet), "still_fires": sum(1 for r in repro if r not in quiet) if case["id"] in ran else None,
                      "patched": len(mine), "patch_overlaps_fix": overlap if mine else None})
     run = json.load(open(os.path.join(scan_dir, "run.json"))) if os.path.exists(os.path.join(scan_dir, "run.json")) else {}
     tok = run.get("tokens") or {}

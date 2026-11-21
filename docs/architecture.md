@@ -1130,10 +1130,13 @@ The properties that matter have dedicated tests:
   appears in code or prompt text.
 - The bench's own scripts, on small git trees made by the test and a stand-in for
   the scanner (`scripts/test_setbench.py`, run by `crates/ngnomes-cli/tests/scripts.rs`
-  where python3 and git are installed): a control holds every fix that applies and
-  none of one that does not, a stacked fix of only what an earlier fix wrote is no
-  case of the tree, the scoreboard credits a reproducer only to its own defect, and
-  a scan that did not complete is not scored.
+  where python3 and git are installed): a control holds every fix that applies, a
+  stacked one on the earlier fixes it was written on whether or not they are cases of
+  the set, and none of one that does not; a stacked fix of only what an earlier fix
+  wrote is no case of the tree; on a control a case's lines are its own fix's, not a
+  neighbouring fix's; a quote names a line its escapes would confuse with another
+  only as written; the scoreboard credits a reproducer only to its own defect; and a
+  scan that did not complete is not scored.
 
 Benches measure what tests cannot. None is part of `cargo test`; the
 [user guide](user-guide.md#benchmarks-and-debugging) has the options.
