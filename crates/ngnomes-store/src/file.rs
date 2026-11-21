@@ -384,11 +384,13 @@ impl Store for FileStore {
         }
         let key = (artifact.id.clone(), artifact.kind.clone());
         if !index.recorded.contains(&key) {
-            let wrote = self.append_locked(scan, "artifacts.jsonl", &artifact)?;
+            self.append_locked(scan, "artifacts.jsonl", &artifact)?;
             index.recorded.insert(key);
-            if index.read == len {
-                index.read += wrote;
-            }
+            // The offset stays where this read ended: another store may
+            // have appended between the length read above and this line,
+            // so this line's place is not known. The next put reads from
+            // here, this line again (already recorded) and whole lines of
+            // any other.
         }
         Ok(artifact)
     }
