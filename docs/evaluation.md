@@ -424,22 +424,29 @@ defects stands first, and the one behind another is in the list.
 **What a limit is worth.** A hunter is shown the definitions of the
 constants a function uses that hold a number and of the macros it calls
 that compute; where the function's own file defines a name, that file's
-definitions alone. Counted without a model (`pairwise_report`):
+definitions alone, unless they are all defaults. Counted without a model
+(`pairwise_report`):
 
 | Tree | Functions | Shown at least one definition | Lines in all |
 |---|---|---|---|
 | curl `lib/` (tuned on) | 3,922 | 1,217 | 2,506 |
-| krb5 `src/lib/` | 4,138 | 1,455 | 3,372 |
+| krb5 `src/lib/` | 4,138 | 1,455 | 3,379 |
 | GnuTLS `lib/` | 4,192 | 2,473 | 6,041 |
 | libXi | 141 | 39 | 42 |
 
 Before a file's own definition was preferred, the definitions of
 headers that sort first were shown beside it or in its place: in krb5 a
 cipher header's `BLOCK_SIZE` in 13 functions of files that define their
-own, and `MAXHOSTNAMELEN` as 64 and 512 from two headers where the
-function's file says 256; in curl one QUIC backend's stream limits in
-the other's functions. Preferring the file's own took 2 lines off
-curl's count, 27 off krb5's and 5 off GnuTLS's.
+own; in curl one QUIC backend's stream limits in the other's functions.
+Preferring the file's own took 2 lines off curl's count, 27 off krb5's
+and 5 off GnuTLS's. A definition made only where the name is not yet
+defined (`#ifndef NAME`) is a default, and says so; where a file's own
+are all defaults, the headers' are shown after them. krb5's logger.c
+defaults `MAXHOSTNAMELEN` to 256, while a header of the tree defaults
+it to 64 and, on Linux, a system header the file includes says 64
+first: shown the 256 alone, a hunter read the value the build skips.
+That put 7 lines back in krb5's count, most of them another header's
+`MIN` or `MAX` beside a file's own, and none in the others'.
 
 **A full scan can ask few of the questions.** On the stored full scan
 of curl the shapes alone make 808 investigation targets (400 decisions,

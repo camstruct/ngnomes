@@ -149,7 +149,9 @@ fn overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f32 {
 /// shift-by-32 reported as integer, pointer and spatial). The higher score
 /// survives and keeps its family; sources and conditions union. A triage
 /// goes with the text it was written about: a point whose text a
-/// newcomer replaces is triaged again on the new claim.
+/// newcomer replaces is triaged again on the new claim. So does the
+/// signal the claim expects, unless that claim names none: then the
+/// other's stays, whichever text survives.
 /// `callers` lets a point reported at a direct caller merge into the same
 /// defect reported at the callee ("negation in the callee inflateReset2").
 /// A point that carries a verdict is never merged away and never
@@ -286,6 +288,7 @@ fn fold(kept: Vec<VulnerabilityCandidate>, points: Vec<VulnerabilityCandidate>, 
                             kept.trigger_conditions.push(c);
                         }
                     }
+                    kept.expected_signal = sharper(kept.expected_signal, q.expected_signal);
                     *q = kept;
                     merged(&mut keys[i], key, true);
                     continue;
@@ -308,9 +311,6 @@ fn fold(kept: Vec<VulnerabilityCandidate>, points: Vec<VulnerabilityCandidate>, 
                     q.severity = q.severity.max(p.severity);
                     q.family = p.family;
                     q.cwe = p.cwe.clone().or_else(|| q.cwe.clone());
-                    // What the claim expects to see when it is reproduced
-                    // is part of the claim.
-                    q.expected_signal = p.expected_signal;
                     // A triage was written about the claim it read: its
                     // refutation, estimate and trigger go with that text.
                     // The newcomer's claim is triaged on its own words
@@ -323,6 +323,10 @@ fn fold(kept: Vec<VulnerabilityCandidate>, points: Vec<VulnerabilityCandidate>, 
                         q.primary_location = p.primary_location.clone();
                     }
                 }
+                // What the claim expects to see when it is reproduced is
+                // part of the claim, and goes with its text; but a claim
+                // that names no signal takes the other's.
+                q.expected_signal = if text_taken { sharper(p.expected_signal, q.expected_signal) } else { sharper(q.expected_signal, p.expected_signal) };
                 for s in p.sources {
                     if !q.sources.contains(&s) {
                         q.sources.push(s);
@@ -342,6 +346,17 @@ fn fold(kept: Vec<VulnerabilityCandidate>, points: Vec<VulnerabilityCandidate>, 
         }
     }
     out
+}
+
+/// The signal a merged point expects: its surviving claim's, unless that
+/// names none and the other's does. Layer 4 matches a run against it, and
+/// `Unknown` matches any triage signal, so a merge never loosens it.
+fn sharper(survivor: ExpectedSignal, other: ExpectedSignal) -> ExpectedSignal {
+    if survivor == ExpectedSignal::Unknown {
+        other
+    } else {
+        survivor
+    }
 }
 
 /// Which word on the trigger a merged point keeps: the one that claims
@@ -622,6 +637,35 @@ mod tests {
         let merged = absorb(vec![guess.clone()], vec![weaker], &HashMap::new());
         assert_eq!(merged.len(), 1);
         assert_eq!((merged[0].title.as_str(), merged[0].triage.as_ref().map(|t| t.quote.as_str())), (guess.title.as_str(), Some("if(len > MAX_HDR) return ERR_TOO_LARGE;")));
+    }
+
+    /// A merge never loosens what a reproduction is matched against. A
+    /// claim that names no signal (`Unknown`, which any triage signal
+    /// matches) takes the other point's, whichever text survives: a
+    /// newcomer's that took the place of the text, a finding's that took
+    /// the place of a guess, a settled point's that kept its own.
+    #[test]
+    fn a_merge_never_loosens_the_expected_signal() {
+        use ngnomes_core::domain::{Verdict, Verification};
+        let f = func("hdr_copy");
+        let mk = |score: f32, signal: &str, source: &str| candidate(PointJson { expected_signal: signal.into(), ..point("memcpy into the header buffer overflows when len exceeds HDR_MAX", "the memcpy into hdr->buf", "spatial", "CWE-787", score) }, &f, source, None, None).unwrap();
+        let named = mk(0.4, "asan", "generalist");
+        let unnamed = mk(0.8, "heap-buffer-overflow", "specialist:spatial");
+        assert_eq!(unnamed.expected_signal, ExpectedSignal::Unknown);
+        let merged = absorb(vec![named.clone()], vec![unnamed.clone()], &HashMap::new());
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].score, merged[0].expected_signal), (0.8, ExpectedSignal::Asan), "the text of the stronger claim, the signal of the one that names it");
+        let merged = absorb(vec![unnamed.clone()], vec![mk(0.2, "asan", "generalist")], &HashMap::new());
+        assert_eq!((merged.len(), merged[0].score, merged[0].expected_signal), (1, 0.8, ExpectedSignal::Asan), "a weaker claim that names one gives it");
+        let aside = mk(0.5, "", "aside:completeness");
+        let merged = absorb(vec![named.clone()], vec![aside.clone()], &HashMap::new());
+        assert_eq!((merged.len(), merged[0].id, merged[0].expected_signal), (1, aside.id, ExpectedSignal::Asan), "a finding that takes a guess's place");
+        let mut settled = mk(0.3, "", "generalist");
+        settled.verification = Some(Verification { verdict: Some(Verdict::Confirmed), ..Default::default() });
+        let merged = absorb(vec![settled.clone()], vec![named.clone()], &HashMap::new());
+        assert_eq!((merged.len(), merged[0].id, merged[0].expected_signal), (1, settled.id, ExpectedSignal::Asan), "a settled point that keeps its text");
+        let merged = absorb(vec![named.clone()], vec![mk(0.9, "ubsan", "specialist:spatial")], &HashMap::new());
+        assert_eq!(merged[0].expected_signal, ExpectedSignal::Ubsan, "a claim that names its own keeps it");
     }
 
     #[test]
