@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""Tests of the scan-set bench, on small trees made here: casegen.py's
+sets and controls, setscore.py's scoreboard, and setbench.sh's run with a
+stand-in for the scanner. No model, no Docker, no network; git and a
+POSIX shell.
+
+  python3 -I scripts/test_setbench.py
+"""
+import contextlib, io, json, os, shutil, stat, subprocess, sys, tempfile, unittest, warnings
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import casegen  # noqa: E402
+import setscore  # noqa: E402
+
+# Commits made here have a fixed identity, and no configuration of the
+# machine's (hooks, signing) reaches the git the scripts run.
+os.environ.update({"GIT_AUTHOR_NAME": "bench", "GIT_AUTHOR_EMAIL": "bench@example.invalid", "GIT_COMMITTER_NAME": "bench",
+                   "GIT_COMMITTER_EMAIL": "bench@example.invalid", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+
+
+def run(*cmd, env=None):
+    return subprocess.run(cmd, capture_output=True, text=True, check=True, env=env).stdout
+
+
+class Repo:
+    """A repository whose commits are an hour apart, in the order made."""
+
+    def __init__(self, path):
+        self.path, self.clock = path, 1700000000
+        os.makedirs(path)
+        self.git("init", "-q")
+
+    def git(self, *args):
+        return run("git", "-C", self.path, *args)
+
+    def commit(self, files, message):
+        self.clock += 3600
+        for name, text in files.items():
+            os.makedirs(os.path.dirname(os.path.join(self.path, name)), exist_ok=True)
+            with open(os.path.join(self.path, name), "w") as fh:
+                fh.write(text)
+        self.git("add", "-A")
+        date = "@%d +0000" % self.clock
+        run("git", "-C", self.path, "commit", "-q", "-m", message, env=dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date))
+        return self.git("rev-parse", "HEAD").strip()
+
+
+def jsonl(path, records):
+    with open(path, "w") as fh:
+        for r in records:
+            fh.write(json.dumps(r) + "\n")
+
+
+class Scratch(unittest.TestCase):
+    def setUp(self):
+        # The scripts read their records with a bare open(): not what is tested here.
+        warnings.simplefilter("ignore", ResourceWarning)
+        self.tmp = tempfile.mkdtemp(prefix="ngnomes-setbench-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def at(self, *parts):
+        return os.path.join(self.tmp, *parts)
+
+
+# A source with two functions, numbered as setscore reads it.
+SOURCE = """int fill(int n)
+{
+    int total = compute_total(n);
+    if (n < 0)
+        return -1;
+    store_value(total, n);
+    return total;
+}
+
+int copy(const char *s)
+{
+    size_t length = measure_length(s);
+    copy_bytes(buffer, s, length);
+    return (int)length;
+}
+"""
+
+
+class Quotes(unittest.TestCase):
+    def test_a_line_that_holds_an_escape_is_found_in_a_quote_that_gives_it(self):
+        # A delimiter set, as the source has it: the backslashes are in the line.
+        lines = ['    if(!split_at(&ptr, &name, ";\\t\\r\\n=")) {']
+        self.assertEqual(setscore.quoted_lines('parse: if(!split_at(&ptr, &name, ";\\t\\r\\n=")) {', lines, 1, 1), [1])
+        # A format, quoted as a string once more: quote marks and the backslash escaped again.
+        lines = ['        printf("copy: unknown type %d\\n",']
+        self.assertEqual(setscore.quoted_lines('copy: printf(\\"copy: unknown type %d\\\\n\\",', lines, 1, 1), [1])
+
+    def test_a_line_without_an_escape_reads_as_before(self):
+        lines = SOURCE.split("\n")
+        self.assertEqual(setscore.quoted_lines("fill: here   store_value(total,  n);", lines, 1, 8), [6])
+        # Two lines run together by a written line break are two quotes;
+        # a line that says little names no place.
+        self.assertEqual(setscore.quoted_lines("int total = compute_total(n);\\nstore_value(total, n);\\n}", lines, 1, 8), [3, 6])
+
+
+class InControl(unittest.TestCase):
+    def test_a_place_gets_its_own_fix_s_lines_not_every_fix_s_in_the_function(self):
+        place = {"file": "lib/a.c", "function": "f", "lines": [10, 40], "changed": [20]}
+        # (old start, old count, new start, new count) of the control's diff:
+        # another fix's lines at 15, the case's at 20.
+        hunks = [(15, 1, 15, 3), (20, 1, 22, 2)]
+        got = setscore.in_control(place, hunks)
+        self.assertEqual(got["changed"], [22, 23])
+        self.assertEqual(got["lines"], [10, 43])
+
+    def test_a_hunk_git_merged_with_a_neighbour_s_comes_whole(self):
+        # The case only inserts between 31 and 32; git shows it merged with
+        # a rewrite of line 30.
+        place = {"file": "lib/a.c", "function": "f", "lines": [10, 40], "changed": [31, 32]}
+        self.assertEqual(setscore.in_control(place, [(30, 1, 30, 4)])["changed"], [30, 31, 32, 33])
+
+    def test_a_hunk_outside_the_function_is_not_its_place(self):
+        # A helper inserted just before the function's first line.
+        place = {"file": "lib/a.c", "function": "f", "lines": [10, 40], "changed": [10]}
+        got = setscore.in_control(place, [(9, 0, 10, 5), (10, 1, 15, 1)])
+        self.assertEqual(got["changed"], [15])
+        self.assertEqual(got["lines"], [15, 45])
+
+
+class ScanSet(Scratch):
+    """A set of two defects, one in `fill` and one in `copy`, and a scan
+    that stored points, clusters, reproducers and patches."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = Repo(self.at("repo"))
+        self.commit = self.repo.commit({"lib/a.c": SOURCE}, "the tree")
+        self.sets = self.at("sets.json")
+        with open(self.sets, "w") as fh:
+            json.dump({"sets": [{"id": "s", "project": "p", "split": "held-out", "commit": self.commit, "files": ["lib/a.c"], "cases": [
+                {"id": "in-fill", "fixes": ["0" * 40], "places": [{"file": "lib/a.c", "function": "fill", "lines": [1, 8], "changed": [6]}]},
+                {"id": "in-copy", "fixes": ["1" * 40], "places": [{"file": "lib/a.c", "function": "copy", "lines": [10, 15], "changed": [13]}]},
+            ]}]}, fh)
+        self.scan = self.at("scan")
+        os.makedirs(self.scan)
+
+        def point(pid, function, verdict, evidence, file="lib/a.c"):
+            return {"id": pid, "function_name": function, "primary_location": {"file": file}, "title": pid, "sources": ["generalist"],
+                    "verification": {"verdict": verdict, "evidence": evidence}}
+
+        jsonl(os.path.join(self.scan, "candidates.jsonl"), [
+            point("fill-at", "fill", "confirmed", ["fill: store_value(total, n);"]),
+            point("copy-at", "copy", "confirmed", ["copy: copy_bytes(buffer, s, length);"]),
+            # In the fixed function, but quoting nothing of it.
+            point("copy-other", "copy", "plausible", ["copy: the length is never checked"]),
+            # Filed in a caller, quoting the fixed function's changed line.
+            point("caller-at", "caller", "plausible", ["copy: copy_bytes(buffer, s, length);"], file="lib/b.c"),
+            # Elsewhere altogether.
+            point("elsewhere", "other", "confirmed", ["other: something else entirely"], file="lib/b.c"),
+        ])
+        # `elsewhere` shares a cluster with the point at the fix of `in-copy`.
+        jsonl(os.path.join(self.scan, "clusters.jsonl"), [{"id": "k-shared", "members": ["elsewhere", "copy-at"]},
+                                                          {"id": "k-fill", "members": ["fill-at"]}, {"id": "k-other", "members": ["copy-other"]}])
+        jsonl(os.path.join(self.scan, "reproducers.jsonl"), [
+            {"id": "r-elsewhere", "candidate": "elsewhere", "cluster": "k-shared", "expected_matched": True},
+            {"id": "r-fill", "candidate": "fill-at", "cluster": "k-fill", "expected_matched": True},
+            {"id": "r-other", "candidate": "copy-other", "cluster": "k-other", "expected_matched": True},
+        ])
+        valid = {"applies": True, "compiles": True, "repro_mitigated": True, "tests_pass": True}
+        jsonl(os.path.join(self.scan, "patches.jsonl"), [{"cluster": "k-shared", "candidate": "elsewhere", "validation": valid, "diff": ""},
+                                                         {"cluster": "k-fill", "candidate": "fill-at", "validation": valid, "diff": ""}])
+        self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}]})
+
+    def ran(self, run):
+        with open(os.path.join(self.scan, "run.json"), "w") as fh:
+            json.dump(dict(run, tokens={"prompt_tokens": 1000000, "completion_tokens": 0, "cached_tokens": 0}), fh)
+
+    def checked(self, fixes):
+        path = self.at("upstream.json")
+        with open(path, "w") as fh:
+            json.dump({"control": {"fires": ["r-elsewhere", "r-fill", "r-other"]}, "fixes": fixes}, fh)
+        return path
+
+    def rows(self, **kw):
+        _, rows, total = setscore.score(self.sets, "s", self.scan, self.repo.path, **kw)
+        return {r["case"]: r for r in rows}, total
+
+
+class Scoreboard(ScanSet):
+    def test_a_point_is_at_the_fix_by_its_quote_wherever_it_was_filed(self):
+        rows, total = self.rows()
+        self.assertEqual({p["id"] for p in rows["in-copy"]["at_fix"]}, {"copy-at", "caller-at"})
+        self.assertEqual(total["upheld_at_a_known_fix"], 3)
+
+    def test_a_patch_counts_only_for_the_cluster_of_the_defect_s_own_reproducer(self):
+        rows, _ = self.rows()
+        # `in-fill`: its own point reproduced, and that cluster patched.
+        self.assertEqual((rows["in-fill"]["stage"], rows["in-fill"]["patched"]), ("patched", 1))
+        # `in-copy`: the only link to the patch is a cluster its point at the fix shares.
+        self.assertEqual((rows["in-copy"]["stage"], rows["in-copy"]["patched"], rows["in-copy"]["reproduced"]), ("at the fix", 0, 0))
+
+    def test_a_reproducer_of_a_point_filed_elsewhere_is_not_credited_with_the_silencing(self):
+        rows, _ = self.rows(checked=self.checked([{"case": "in-copy", "silenced": ["r-elsewhere"], "silent_unreached": []}]))
+        self.assertEqual((rows["in-copy"]["stage"], rows["in-copy"]["silenced"]), ("at the fix", 0))
+
+    def test_a_reproducer_of_a_point_in_the_fixed_function_is_credited(self):
+        for kind in ("silenced", "silent_unreached"):
+            rows, _ = self.rows(checked=self.checked([{"case": "in-copy", "silenced": [], "silent_unreached": [], kind: ["r-other"]}]))
+            self.assertEqual((rows["in-copy"]["stage"], rows["in-copy"]["silenced"]), ("silenced", 1), kind)
+
+    def test_reproduction_must_cover_the_fixed_functions_and_those_of_the_points_at_a_fix(self):
+        st, rows, _ = setscore.score(self.sets, "s", self.scan, self.repo.path)
+        self.assertEqual(setscore.to_reproduce(st, rows), ["caller", "copy", "fill"])
+        out = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path, "--only-functions")
+        self.assertEqual(json.loads(out), ["caller", "copy", "fill"])
+
+    def test_how_a_scan_ended(self):
+        self.assertEqual(setscore.ended(self.scan), "Completed")
+        self.assertEqual(setscore.ended(self.scan, "discovery"), "Completed")
+        self.assertEqual(setscore.ended(self.scan, "reproduction"), "Completed without reproduction")
+        self.ran({"status": {"Failed": {"reason": "discovery: usage limit still in force"}}, "stages": []})
+        self.assertEqual(setscore.ended(self.scan, "discovery"), "Failed: discovery: usage limit still in force")
+        os.remove(os.path.join(self.scan, "run.json"))
+        self.assertEqual(setscore.ended(self.scan), "unrecorded")
+
+    def test_a_scan_that_did_not_complete_is_labelled_and_left_out_of_a_summary(self):
+        script = os.path.join(HERE, "setscore.py")
+        done = self.at("done.json")
+        run(sys.executable, "-I", script, self.sets, "s", self.scan, self.repo.path, "--json", done, "--quiet")
+        self.ran({"status": "Cancelled", "stages": []})
+        table = run(sys.executable, "-I", script, self.sets, "s", self.scan, self.repo.path, "--json", self.at("cut.json"))
+        self.assertTrue(table.startswith("the scan did not complete (Cancelled)"), table)
+        both = run(sys.executable, "-I", script, "--summary", done, self.at("cut.json"))
+        self.assertIn("left out: %s" % self.at("cut.json"), both)
+        # The two defects of the completed scan, not four.
+        self.assertIn("\n2 known defect(s): ", both)
+
+    def test_on_the_control_a_case_whose_fix_is_not_in_is_left_out(self):
+        control = self.at("control")
+        self.repo.git("worktree", "add", "-q", "--detach", control, self.commit)
+        with open(os.path.join(control, "lib/a.c"), "w") as fh:
+            fh.write(SOURCE.replace("    copy_bytes(buffer, s, length);\n", "    if (length > sizeof buffer)\n        return -1;\n    copy_bytes(buffer, s, length);\n"))
+        record = self.at("control.json")
+        with open(record, "w") as fh:
+            json.dump({"fixed": ["in-copy"], "not_fixed": ["in-fill"]}, fh)
+        st, rows, total = setscore.score(self.sets, "s", self.scan, self.repo.path, control=control, control_record=record)
+        self.assertEqual([r["case"] for r in rows], ["in-copy"])
+        self.assertEqual(total["not_in_control"], ["in-fill"])
+        # The fix's own lines there, numbered in the control.
+        self.assertEqual(st["cases"][0]["places"][0]["changed"], [13, 14])
+
+
+# A function and three fixes of it, one after the other: a bound, then a
+# fix of the bound alone, then a fix of the bound and of the code below it.
+DECODE = """int decode(struct reader *r, unsigned size)
+{
+    if (!read_header(r, &size))
+        return 0;
+    return read_body(r, size);
+}
+"""
+
+
+class StackedFixes(Scratch):
+    def test_a_stacked_fix_that_mends_only_what_an_earlier_fix_wrote_is_not_in_the_tree(self):
+        repo = Repo(self.at("repo"))
+        base = repo.commit({"lib/x.c": DECODE}, "the tree")
+        bound = DECODE.replace("        return 0;\n", "        return 0;\n    if (size > LIMIT && r->mode != FREEING)\n        return 0;\n", 1)
+        f1 = repo.commit({"lib/x.c": bound}, "Enforce a size limit")
+        parens = bound.replace("size > LIMIT && r->mode", "(size > LIMIT) && r->mode")
+        f2 = repo.commit({"lib/x.c": parens}, "Fix a warning")
+        both = parens.replace("(size > LIMIT)", "(size >= LIMIT)").replace("return read_body(r, size);", "return read_body(r, size) > 0;")
+        f3 = repo.commit({"lib/x.c": both}, "Fix the limit and the result")
+        cases = [{"id": "limit", "fix": f1, "file": "lib/x.c"}, {"id": "warning", "fix": f2, "file": "lib/x.c"}, {"id": "result", "fix": f3, "file": "lib/x.c"}]
+        patches = {c["id"]: casegen.fix_patches(repo.path, c) for c in cases}
+        live = casegen.live_at(repo.path, base, cases, patches, self.tmp)
+        self.assertEqual([c["id"] for c, _ in live], ["limit", "result"])
+        self.assertEqual(live[0][1], base)
+        self.assertNotEqual(live[1][1], base, "the last fix applies only on top of the first")
+
+
+# Three functions; fixes of the first two on the main line, and one of the
+# third made on a branch whose code the tree does not have.
+THREE = """int first(int a)
+{
+    int value = scale_input(a);
+    return value;
+}
+
+int second(int b)
+{
+    int count = count_items(b);
+    return count;
+}
+
+int third(int c)
+{
+    int level = read_level(c);
+    return level;
+}
+"""
+
+
+class Control(Scratch):
+    def test_every_fix_that_applies_is_in_once_and_one_that_does_not_leaves_nothing(self):
+        repo = Repo(self.at("src", "p"))
+        base = repo.commit({"lib/y.c": THREE}, "the tree")
+        checked = THREE.replace("    int value = scale_input(a);\n", "    int value = scale_input(a);\n    if (value < 0)\n        return 0;\n")
+        f1 = repo.commit({"lib/y.c": checked}, "Check the value")
+        f2 = repo.commit({"lib/y.c": checked.replace("value < 0", "value <= 0")}, "Check the value at zero too")
+        f3 = repo.commit({"lib/y.c": checked.replace("value < 0", "value <= 0").replace("count_items(b);", "count_items(b) & MASK;")}, "Mask the count")
+        repo.git("checkout", "-q", "-b", "side", base)
+        repo.commit({"lib/y.c": THREE.replace("read_level(c);", "read_level(c) + 1;")}, "Raise the level")
+        f5 = repo.commit({"lib/y.c": THREE.replace("read_level(c);", "read_level(c) + 2;")}, "Raise it further")
+        # Fixed the same day: by day and id, the fix of the fix came first.
+        day = "2026-01-01"
+        cases = [{"id": "b-check", "fixes": [f1], "fixed_on": day}, {"id": "a-check-zero", "fixes": [f2], "fixed_on": day},
+                 {"id": "c-mask", "fixes": [f3], "fixed_on": day}, {"id": "d-mask-too", "fixes": [f3], "fixed_on": day},
+                 {"id": "e-level", "fixes": [f5], "fixed_on": day}]
+        sets = self.at("sets.json")
+        with open(sets, "w") as fh:
+            json.dump({"sets": [{"id": "s", "project": "p", "commit": base, "files": ["lib/y.c"], "cases": cases}]}, fh)
+        tree, out = self.at("control"), self.at("control.json")
+        repo.git("worktree", "add", "-q", "--detach", tree, base)
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            casegen.control_tree(sets, "s", self.at("src"), tree, out)
+        self.assertTrue(said.getvalue().startswith("4 of 5 fixes in; not applied: e-level"), said.getvalue())
+        with open(out) as fh:
+            record = json.load(fh)
+        self.assertEqual(record["fixed"], ["b-check", "a-check-zero", "c-mask", "d-mask-too"])
+        self.assertEqual(record["not_fixed"], ["e-level"])
+        text = open(os.path.join(tree, "lib/y.c")).read()
+        self.assertEqual(text, checked.replace("value < 0", "value <= 0").replace("count_items(b);", "count_items(b) & MASK;"))
+        self.assertEqual(run("git", "-C", tree, "ls-files", "--unmerged"), "")
+        self.assertEqual(run("git", "-C", tree, "rev-parse", "HEAD").strip(), base, "the checkout stays at the set's commit")
+
+
+# setbench.sh's run, with a stand-in for the scanner: it records what it
+# was given, writes the points it is handed, and ends as it is told.
+SCANNER = r'''#!/usr/bin/env python3
+import json, os, shutil, sys
+a = sys.argv[1:]
+cfg = open(a[a.index("--config") + 1]).read()
+until = a[a.index("--until") + 1]
+data = next(l.split("=", 1)[1].strip().strip('"') for l in cfg.splitlines() if l.startswith("data_dir"))
+sid = a[a.index("--resume") + 1] if "--resume" in a else "00000000-0000-4000-8000-000000000001"
+scan = os.path.join(data, "scans", sid)
+os.makedirs(scan, exist_ok=True)
+print("scan id    : %s" % sid)
+run = json.load(open(os.path.join(scan, "run.json"))) if "--resume" in a else {"stages": [], "tokens": {"prompt_tokens": 5, "completion_tokens": 0, "cached_tokens": 0}}
+order = ["inventory", "build", "context", "discovery", "reproduction", "patch", "report"]
+done = [s["stage"] for s in run["stages"] if s["outcome"] == "Succeeded"]
+run["stages"] += [{"stage": l, "outcome": "Succeeded"} for l in order[: order.index(until) + 1] if l not in done]
+fail = os.environ.get("SCANNER_FAILS")
+run["status"] = {"Failed": {"reason": fail}} if fail else "Completed"
+json.dump(run, open(os.path.join(scan, "run.json"), "w"))
+if "--resume" not in a:
+    shutil.copy(os.environ["SCANNER_POINTS"], os.path.join(scan, "candidates.jsonl"))
+with open(os.path.join(scan, "calls.jsonl"), "a") as fh:
+    fh.write(json.dumps({"argv": a, "config": cfg}) + "\n")
+sys.exit(1 if fail else 0)
+'''
+
+
+class Run(ScanSet):
+    def bench(self, **env):
+        scanner = self.at("scanner")
+        with open(scanner, "w") as fh:
+            fh.write(SCANNER)
+        os.chmod(scanner, os.stat(scanner).st_mode | stat.S_IXUSR)
+        work = self.at("work")
+        os.makedirs(os.path.join(work, "src"))
+        os.symlink(self.repo.path, os.path.join(work, "src", "p"))
+        with open(self.sets) as fh:
+            sets = json.load(fh)
+        sets["sets"][0]["repo"] = self.repo.path
+        with open(self.sets, "w") as fh:
+            json.dump(sets, fh)
+        r = subprocess.run(["sh", os.path.join(HERE, "setbench.sh"), "--file", self.sets, "--sets", "s", "--until", "reproduction", work],
+                           capture_output=True, text=True, env=dict(os.environ, NGNOMES_BIN=scanner, NGNOMES_PROVIDER="none",
+                                                                    SCANNER_POINTS=os.path.join(self.scan, "candidates.jsonl"), **env))
+        scan = os.path.join(work, "data", "scans", "00000000-0000-4000-8000-000000000001")
+        calls = [json.loads(l) for l in open(os.path.join(scan, "calls.jsonl"))]
+        records = [f for f in os.listdir(os.path.join(work, "results")) if f.endswith("-s.json")]
+        return r, calls, records
+
+    def test_beyond_discovery_reproduction_is_limited_once_discovery_is_scored(self):
+        r, calls, records = self.bench()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(calls), 2)
+        first, second = calls
+        self.assertEqual(first["argv"][first["argv"].index("--until") + 1], "discovery")
+        self.assertNotIn("[reproduction]", first["config"])
+        self.assertIn("--resume", second["argv"])
+        self.assertEqual(second["argv"][second["argv"].index("--until") + 1], "reproduction")
+        self.assertEqual(second["argv"].count("--targeted"), 1, "the resumed scan keeps its files")
+        self.assertIn('[reproduction]\nonly_functions = ["caller", "copy", "fill"]\n', second["config"])
+        self.assertEqual(len(records), 1)
+        self.assertIn("2 known defect(s)", r.stdout)
+
+    def test_a_scan_that_failed_is_not_scored(self):
+        r, calls, records = self.bench(SCANNER_FAILS="discovery: usage limit still in force")
+        self.assertEqual(len(calls), 1, "nothing is resumed after a failed discovery")
+        self.assertEqual(records, [])
+        self.assertIn("s: not scored, the scan ended Failed: discovery: usage limit still in force", r.stderr)
+        self.assertNotEqual(r.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1107,6 +1107,12 @@ The properties that matter have dedicated tests:
   every source file, outside tests and comments, for the names and symbol prefixes
   of the projects nGnomes has been run on or measured against, and fails when one
   appears in code or prompt text.
+- The bench's own scripts, on small git trees made by the test and a stand-in for
+  the scanner (`scripts/test_setbench.py`, run by `crates/ngnomes-cli/tests/scripts.rs`
+  where python3 and git are installed): a control holds every fix that applies and
+  none of one that does not, a stacked fix of only what an earlier fix wrote is no
+  case of the tree, the scoreboard credits a reproducer only to its own defect, and
+  a scan that did not complete is not scored.
 
 Benches measure what tests cannot. None is part of `cargo test`; the
 [user guide](user-guide.md#benchmarks-and-debugging) has the options.
@@ -1114,7 +1120,7 @@ Benches measure what tests cannot. None is part of `cargo test`; the
 | Bench | Measures |
 |---|---|
 | `scripts/bench.sh` | Discovery on known defects: is the defect found on the commit before its fix, and is the fixed commit left alone. `--functions` narrows each scan to the functions a case names. `--grade` has a model compare the scan's points with the fix's diff and say where the defect was lost: never raised, not verified, or rejected. `--split` runs one half of a generated file |
-| `scripts/setbench.sh` | Scan sets: per project, a tree in which several known defects stand together and the files that hold them, made by code. A scan is given the files and nothing else, and `setscore.py` reads from the store how far it got with each defect: raised, verified, at the place of the fix, reproduced, silenced by the upstream fix, patched; with what else the scan upheld and the tokens per defect reached. A whole project is tuned on or held out. A set's control is the same tree with every fix applied |
+| `scripts/setbench.sh` | Scan sets: per project, a tree in which several known defects stand together and the files that hold them, made by code. A scan is given the files and nothing else, and `setscore.py` reads from the store how far it got with each defect: raised, verified, at the place of the fix, reproduced, silenced by the upstream fix, patched; with what else the scan upheld and the tokens per defect reached. A reproducer counts only for the defect's own points, those at its fix or in a function the fix changes, so beyond discovery a scan is scored when discovery ends and resumed with reproduction limited to them. A scan that did not complete is not scored. A whole project is tuned on or held out. A set's control is the same tree with the set's fixes applied, each fixing commit once and none whose merge conflicts; a case whose fix does not apply there is left out of the control's scoreboard |
 | `upstream_check` (an example of the patch crate) | Makes "found" a matter of execution. The scan's matched reproducers are first run again on the tree as scanned, in a fresh, network-less container of the sanitizer build: the control. Then each known fix is written into such a container, the tree is rebuilt and they run once more. A reproducer that fires in the control and falls silent under a fix reproduced the defect that fix removes; one that no longer fires in the control counts for nothing. No model, and nothing is written to the scan's store |
 | `scripts/selfbench.sh` | Writes cases from a checkout's own recent fixes, by the fix-history pass's rules. No model |
 | `scripts/cvebench.sh` | Writes cases from published records that name fixing commits, each dated by its fix. A case's functions are those whose lines hold a changed line on either side of the fix |

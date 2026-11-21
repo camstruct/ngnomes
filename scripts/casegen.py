@@ -18,9 +18,10 @@ Two ways in, one way a case is made:
       the tree together, and the files that hold them. A scan of such a
       set is told the files and nothing else
 
-  casegen.py control SETS.json SET_ID SRC_DIR TREE_DIR
-      applies every fix of a set to a checkout of its commit: the tree a
-      scan should find none of the set's defects in
+  casegen.py control SETS.json SET_ID SRC_DIR TREE_DIR OUT.json
+      puts the fixes of a set into a checkout of its commit: the tree a
+      scan should find none of the set's defects in. OUT.json says which
+      fixes are in it
 
   casegen.py fixed SETS.json SET_ID SRC_DIR OUT.json
       each fix of a set as file contents, before and after, for the
@@ -124,10 +125,10 @@ class Functions:
 def diff_lines(text):
     """Per file of a unified diff: the lines it removes, numbered in the
     file before, the lines it adds, numbered in the file after, their
-    text, and what the hunk headers name. A line is a line of a hunk
-    while the counts of its header are not used up, so a removed line
-    that begins with `-- ` is a removed line. A file the diff deletes is
-    marked `deleted`."""
+    text, the line before each hunk that only adds (`inserted`), and what
+    the hunk headers name. A line is a line of a hunk while the counts of
+    its header are not used up, so a removed line that begins with `-- `
+    is a removed line. A file the diff deletes is marked `deleted`."""
     files, cur, old = {}, None, ""
     old_no = new_no = old_left = new_left = 0
     for line in text.split("\n"):
@@ -152,16 +153,19 @@ def diff_lines(text):
         elif line.startswith("--- "):
             old = line[4:].strip()
         elif line.startswith("+++ b/"):
-            cur = files.setdefault(line[6:].strip(), {"removed": [], "added": [], "lines": [], "headers": [], "deleted": False})
+            cur = files.setdefault(line[6:].strip(), {"removed": [], "added": [], "inserted": [], "lines": [], "headers": [], "deleted": False})
         elif line.startswith("+++ "):
             # `+++ /dev/null`: the file is gone after the commit.
-            cur = files.setdefault(old[2:], {"removed": [], "added": [], "lines": [], "headers": [], "deleted": True}) if old.startswith("a/") else None
+            cur = files.setdefault(old[2:], {"removed": [], "added": [], "inserted": [], "lines": [], "headers": [], "deleted": True}) if old.startswith("a/") else None
         elif line.startswith("@@"):
             m = HUNK.match(line)
             if m:
                 old_no, new_no = int(m.group(1)), int(m.group(3))
                 old_left = int(m.group(2)) if m.group(2) is not None else 1
                 new_left = int(m.group(4)) if m.group(4) is not None else 1
+                if old_left == 0 and cur is not None:
+                    # A hunk that only adds: `-a,0` is the line it follows.
+                    cur["inserted"].append(old_no)
             fn = hunk_function(line)
             if cur is not None and fn and fn not in cur["headers"]:
                 cur["headers"].append(fn)
@@ -452,16 +456,49 @@ class Tree:
         return git_ok(self.repo, "diff", "--cached", "--no-renames", "-U0", before, "--", *paths, env=self.env)[1].decode("utf-8", "replace")
 
 
+def fix_patch(repo, sha):
+    """What one fixing commit changes in the product's sources and
+    headers, or None. Tests and documentation are left out: they say
+    nothing on whether the defect is in a tree."""
+    names = [n for n in git(repo, "show", "--format=", "--name-only", "--no-renames", sha).split("\n") if n and shipped(n)]
+    return git_ok(repo, "show", "--format=", "--no-renames", sha, "--", *names)[1] if names else None
+
+
 def fix_patches(repo, case):
     """What each fixing commit of a case changes in the product's sources
-    and headers, oldest first. Tests and documentation are left out: they
-    say nothing on whether the defect is in a tree."""
-    patches = []
-    for sha in case.get("fixes") or [case["fix"]]:
-        names = [n for n in git(repo, "show", "--format=", "--name-only", "--no-renames", sha).split("\n") if n and shipped(n)]
-        if names:
-            patches.append(git_ok(repo, "show", "--format=", "--no-renames", sha, "--", *names)[1])
-    return patches
+    and headers, oldest first."""
+    return [p for p in (fix_patch(repo, sha) for sha in case.get("fixes") or [case["fix"]]) if p]
+
+
+def hunks_of(diff):
+    """The hunk headers of a -U0 diff as (old start, old count, new start, new count)."""
+    return [(int(m.group(1)), int(m.group(2)) if m.group(2) is not None else 1, int(m.group(3)), int(m.group(4)) if m.group(4) is not None else 1)
+            for m in (HUNK.match(l) for l in diff.split("\n")) if m]
+
+
+def touched(f):
+    """The lines a diff of one file touches on the side before it: the
+    lines it removes or rewrites, and the two lines each line it only
+    adds is put between."""
+    return set(f["removed"]) | {n for a in f["inserted"] for n in (a, a + 1)}
+
+
+def mends_only_fixes(repo, commit, before, fixed, paths):
+    """Whether a fix, applied to `before` (the tree of `commit` with earlier
+    fixes in) to make the tree `fixed`, touches no line of the files
+    `paths` there but lines the earlier fixes wrote. The code such a fix
+    mends was written after the commit, and its defect is not in the
+    commit's tree."""
+    if not paths:
+        return False
+    lines = {path: touched(f) for path, f in diff_lines(fixed.diff(before, paths)).items()}
+    if not any(lines.values()):
+        return False
+    for path, ns in lines.items():
+        wrote = [(c, d) for _, _, c, d in hunks_of(git(repo, "diff", "--no-renames", "-U0", commit, before, "--", path)) if d]
+        if not all(any(c <= n <= c + d - 1 for c, d in wrote) for n in ns):
+            return False
+    return True
 
 
 def live_at(repo, commit, cases, patches, tmp):
@@ -469,8 +506,10 @@ def live_at(repo, commit, cases, patches, tmp):
     can tell: the fix is not in the commit's history and it applies to
     the tree. A fix that applies only once an earlier one is in (two
     fixes in the same lines) is `stacked` on the tree the earlier ones
-    leave. Returns [(case, before)], oldest fix first, where `before` is
-    the tree the fix was applied to: the commit, or a tree object."""
+    leave, unless all it touches in the case's files is what those fixes
+    wrote: then it mends them, not the commit's code. Returns [(case,
+    before)], oldest fix first, where `before` is the tree the fix was
+    applied to: the commit, or a tree object."""
     tree = Tree(repo, commit, os.path.join(tmp, "tree"))
     if not tree.ok:
         return []
@@ -487,7 +526,8 @@ def live_at(repo, commit, cases, patches, tmp):
             stack.apply_all(patches[c["id"]])
         else:
             before = stack.written()
-            if stack.apply_all(patches[c["id"]]):
+            # The fix stays in the stack either way: later fixes were written on top of it.
+            if stack.apply_all(patches[c["id"]]) and not mends_only_fixes(repo, commit, before, stack, [p for p in c["file"].split(",") if p and product(p)]):
                 out.append((c, before))
     return out
 
@@ -522,18 +562,14 @@ def places(functions, repo, commit, before, patches, case, scanned, tmp):
         if f["deleted"] or not product(path):
             continue
         old, new = git(repo, "show", "%s:%s" % (before, path)), fixed.text(path)
-        touched = set(f["removed"])
-        # A hunk that only adds: `-a,0` is the line it follows.
-        for m in re.finditer(r"^@@ -(\d+),0 \+", fixed.diff(before, [path]), re.M):
-            touched.update((int(m.group(1)), int(m.group(1)) + 1))
+        lines_touched = touched(f)
         base = git(repo, "show", "%s:%s" % (commit, path))
-        hunks = [(int(m.group(1)), int(m.group(2)) if m.group(2) is not None else 1, int(m.group(3)), int(m.group(4)) if m.group(4) is not None else 1)
-                 for m in (HUNK.match(l) for l in git(repo, "diff", "--no-renames", "-U0", commit, before, "--", path).split("\n")) if m] if before != commit else []
+        hunks = hunks_of(git(repo, "diff", "--no-renames", "-U0", commit, before, "--", path)) if before != commit else []
         for fn in placed_functions(functions, path, old, new, f):
             if not fn.get("before"):
                 continue
             lo, hi = fn["before"]
-            lines = sorted({to_base(n, hunks) for n in touched if lo <= n <= hi})
+            lines = sorted({to_base(n, hunks) for n in lines_touched if lo <= n <= hi})
             if hunks:
                 # The function's own lines in the commit's tree: asked for by a line of it.
                 _, there = functions.of(path, base, base, [to_base(lo, hunks), to_base(hi, hunks)] + lines, [])
@@ -690,19 +726,46 @@ def fixed_files(sets_file, set_id, src_dir, out):
     print("%d fix(es) of %s -> %s (%d not applicable to the set's tree)" % (len(records), set_id, out, sum(1 for r in records if not r["changes"])))
 
 
-def control_tree(sets_file, set_id, src_dir, tree_dir):
+def control_tree(sets_file, set_id, src_dir, tree_dir, out):
     """The control of a scan set, in a checkout of the set's commit at
-    `tree_dir`: every fix of the set applied to the working files, oldest
-    first. Prints the cases whose fix is in and those whose is not."""
+    `tree_dir` (a worktree of the clone under `src_dir`): the set's fixes
+    applied in the order the set was made in, by the first commit's time,
+    each as written or merged with what the tree has there, and none of a
+    fix whose merge conflicts. They are applied in an index of their own
+    and the tree they make is then written to the checkout's files, so a
+    fix that does not apply leaves nothing behind. A commit two cases
+    share goes in once, and a case whose commits are all in is fixed.
+    Writes to `out` the cases whose fix is in and those whose fix is not:
+    the scoreboard leaves the second out of the control."""
+    import shutil, tempfile
     st = next(s for s in json.load(open(sets_file))["sets"] if s["id"] == set_id)
     repo = os.path.join(src_dir, st["project"])
-    fixed, left = [], []
-    for c in sorted(st["cases"], key=lambda c: (c.get("fixed_on", ""), c["id"])):
-        ok = True
-        for patch in fix_patches(repo, {"fix": c["fixes"][0], "fixes": c["fixes"]}):
-            ok = ok and (git_ok(tree_dir, "apply", "-", data=patch)[0] or git_ok(tree_dir, "apply", "--3way", "-", data=patch)[0])
-        (fixed if ok else left).append(c["id"])
-    print(json.dumps({"fixed": fixed, "not_fixed": left}))
+    if git(tree_dir, "rev-parse", "HEAD").strip() != st["commit"]:
+        sys.exit("%s is not a checkout of %s's commit %s" % (tree_dir, set_id, st["commit"][:10]))
+    tmp = tempfile.mkdtemp(prefix="ngnomes-control-")
+    stack = Tree(tree_dir, st["commit"], os.path.join(tmp, "control"))
+    patch = {}
+    for c in st["cases"]:
+        for sha in c["fixes"]:
+            if sha not in patch:
+                patch[sha] = fix_patch(repo, sha)
+    when = {c["id"]: int(git(repo, "log", "-n", "1", "--format=%ct", c["fixes"][0]).strip() or 0) for c in st["cases"]}
+    applied, fixed, left = set(), [], []
+    for c in sorted(st["cases"], key=lambda c: (when[c["id"]], c["id"])):
+        todo = [sha for sha in c["fixes"] if sha not in applied]
+        if stack.ok and any(patch[sha] for sha in c["fixes"]) and stack.apply_all([patch[sha] for sha in todo if patch[sha]]):
+            applied.update(todo)
+            fixed.append(c["id"])
+        else:
+            left.append(c["id"])
+    tree = stack.written() if stack.ok else ""
+    shutil.rmtree(tmp, ignore_errors=True)
+    if not tree or not git_ok(tree_dir, "read-tree", "-u", "--reset", tree)[0]:
+        sys.exit("the control of %s could not be written to %s" % (set_id, tree_dir))
+    with open(out, "w") as fh:
+        json.dump({"set": set_id, "fixed": fixed, "not_fixed": left}, fh, indent=1)
+        fh.write("\n")
+    print("%d of %d fixes in%s -> %s" % (len(fixed), len(st["cases"]), "; not applied: " + ", ".join(left) if left else "", out))
 
 
 if __name__ == "__main__":
@@ -716,10 +779,10 @@ if __name__ == "__main__":
         known_cases(argv[1], argv[2], argv[3], json.loads(argv[4]), Functions(helper))
     elif mode == "sets" and len(argv) == 5 and helper:
         scan_sets(argv[1], argv[2], argv[3], json.loads(argv[4]), Functions(helper))
-    elif mode == "control" and len(argv) == 5:
-        control_tree(argv[1], argv[2], argv[3], argv[4])
+    elif mode == "control" and len(argv) == 6:
+        control_tree(argv[1], argv[2], argv[3], argv[4], argv[5])
     elif mode == "fixed" and len(argv) == 5:
         fixed_files(argv[1], argv[2], argv[3], argv[4])
     else:
         sys.exit("usage: casegen.py self REPO N OUT RULES_JSON -- FIX_FUNCTIONS… | casegen.py known RECORDS.json OUT SRC_DIR RULES_JSON -- FIX_FUNCTIONS…"
-                 " | casegen.py sets CASES.json OUT SRC_DIR OPTIONS_JSON -- FIX_FUNCTIONS… | casegen.py control SETS.json SET_ID SRC_DIR TREE_DIR | casegen.py fixed SETS.json SET_ID SRC_DIR OUT.json")
+                 " | casegen.py sets CASES.json OUT SRC_DIR OPTIONS_JSON -- FIX_FUNCTIONS… | casegen.py control SETS.json SET_ID SRC_DIR TREE_DIR OUT.json | casegen.py fixed SETS.json SET_ID SRC_DIR OUT.json")

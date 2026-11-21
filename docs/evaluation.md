@@ -20,8 +20,8 @@ provider's cache.
 |---|---|---|
 | Given the function, does it find a defect someone else published? | 16 of 24 on the development half (OpenSSL 7 of 7, curl 9 of 17) before the losses were studied | [Replication](#replicating-published-findings) |
 | Where are known defects lost? | Five of the eight losses were dismissals: some pass had the behaviour in front of it and let it go as harmless, intended or unlikely | [What the lost cases had in common](#what-the-lost-cases-had-in-common) |
-| Given only the files, does a scan find them? | Half: 7 of 14 in one scan of eight curl files by a model's reading, 8 of 13 by the place of the fix, the two agreeing on 5 | [Fourteen known defects in one scan](#fourteen-known-defects-in-one-scan) |
-| And on a project it was never tuned on? | Discovery yes: 15 of 18 at the place of the fix in libXi, 17 by the grader. Reproduction no: one defect found by execution, its losses traced to three defects of the harness, since fixed | [The first held-out set](#the-first-held-out-set-libxi) |
+| Given only the files, does a scan find them? | Half: 7 of 14 in one scan of eight curl files by a model's reading, 9 of 13 by the place of the fix, the two agreeing on 6 | [Fourteen known defects in one scan](#fourteen-known-defects-in-one-scan) |
+| And on a project it was never tuned on? | Discovery yes: 16 of 18 at the place of the fix in libXi, 17 by the grader. Reproduction no: one defect found by execution, its losses traced to three defects of the harness, since fixed | [The first held-out set](#the-first-held-out-set-libxi) |
 | How is a change judged? | On scan sets of projects it was not tuned on (87 known defects in seven projects), where "found" means a reproducer that the upstream fix silences | [Two measurements](#two-measurements) |
 | Does it work end to end? | Yes, for defects a sanitizer can witness: full scans of libexpat, libxml2 and curl ended in reproduced findings with validated patches | [End-to-end scans](#end-to-end-scans) |
 | Is what it confirms a vulnerability? | Mostly not: input alone triggers 10 to 29% of the points a verifier finds real | [Where the points go](#where-the-points-go) |
@@ -74,9 +74,11 @@ honest:
   cannot tell two defects in the same lines apart (both are measured
   [below](#the-same-scan-read-by-code)). So where a scan reaches
   reproduction, the upstream fix is put into the tree in the sandbox and
-  the scan's reproducers are run again: a reproducer that fires on the
-  tree as scanned and falls silent under the fix reproduced the defect
-  that fix removes. No patch of ours has to resemble the upstream one.
+  the scan's reproducers are run again: a reproducer of one of the
+  defect's own points (at its fix, or in a function the fix changes)
+  that fires on the tree as scanned and falls silent under the fix
+  reproduced the defect that fix removes. No patch of ours has to
+  resemble the upstream one.
 - **What else was reported is counted.** Each scoreboard gives the
   upheld points at no known fix and the tokens per defect reached, and a
   set can be scanned again with every fix applied.
@@ -107,7 +109,7 @@ One finder's records should not define the target either. For three
 held-out projects, `bench/sets-history.json` holds sets made from the
 records together with the project's own recent fixing commits
 (`selfbench.sh`): libXi 18 defects in five files (7 from the records, 11
-from its history), krb5 16 (11 and 5), GnuTLS 14 (5 and 9).
+from its history), krb5 15 (11 and 4), GnuTLS 14 (5 and 9).
 
 ### Given the function: the protocol
 
@@ -269,23 +271,21 @@ the fourteen there: one fix applies only after other changes to its
 file, so code cannot say its defect is in this tree. `setscore.py` then
 reads the stored scan without a model. A defect is **at the fix** when
 an upheld point quotes code within three lines of a line its fix
-changes.
+changes, spaces and the escapes of a string aside.
 
 | Reading | Found, of 13 |
 |---|---|
 | The grader (a model, shown each fix's diff and every point) | 6 |
-| At the fix (code, by place) | 8 |
-| Both | 5 |
+| At the fix (code, by place) | 9 |
+| Both | 6 |
 
-- **Place overcounts where defects are neighbours.** Three of the eight
-  rest on a point about another fault in the same lines: an option
-  packet accepted at any time, beside the missing check of direction; a
-  tab that ends a header's attributes, beside the public-suffix check;
-  one missing field of a comparison, counted for the fix of each of the
-  two fields it lacks.
-- **Place undercounts where the evidence is quoted elsewhere.** One
-  defect the grader found is upheld on lines of its function that the
-  fix does not touch.
+- **Place finds what the grader finds, and overcounts where defects are
+  neighbours.** Every defect the grader found has an upheld point at its
+  fix. Three of the nine rest on a point about another fault in the same
+  lines: an option packet accepted at any time, beside the missing check
+  of direction; a tab that ends a header's attributes, beside the
+  public-suffix check; one missing field of a comparison, counted for
+  the fix of each of the two fields it lacks.
 - **Where a defect was lost can be read by code.** For the four that
   neither reading finds, code says three had points in their function
   that never met a verifier and one had an upheld point there about
@@ -293,9 +293,9 @@ changes.
   of the three describe the defect and were never verified.
 
 Neither reading is a measurement to tune on, which is why a scan set is
-meant to run through reproduction. The scan upheld 131 points, 116 of
-them at no known fix: by either reading it cost 10 to 14 M tokens and
-fifteen to twenty other reports for each known defect it reached.
+meant to run through reproduction. The scan upheld 131 points, 115 of
+them at no known fix: by either reading it cost 9.5 to 14 M tokens and
+thirteen to nineteen other reports for each known defect it reached.
 
 **Where to look can be read from the points.** The same scan's points,
 as they stood before any investigation or verdict, replayed without a
@@ -330,18 +330,18 @@ run. 184 M tokens (64 M fresh); the discovery layer took 28 M of them.
 
 | Stage | Defects, of 18 |
 |---|---|
-| A point upheld at the place of the fix (code) | **15** |
+| A point upheld at the place of the fix (code) | **16** |
 | Found, by the grader's reading of every point | 17 |
 | A reproducer matched for a point at the fix | 4 |
 | **Silenced by its upstream fix (found, by execution)** | **1** |
 | Patched | 0 |
 
 - **Discovery did what it does on the projects it was tuned on, or
-  better.** The other three are in one function, where upheld points
-  sit on other lines than the fixes'. The scan upheld 183 points, 40 of
+  better.** The other two are in one function, where upheld points sit
+  on other lines than the fixes'. The scan upheld 183 points, 40 of
   them at no known fix.
 - **Here the per-function passes carried it**: a pass that reads one
-  function raised a point at 14 of the 15, and one rests on an
+  function raised a point at 15 of the 16, and one rests on an
   investigation alone. On the curl set every new find had come from an
   investigation. The defects differ in kind: a bound that a reply
   breaks is in one function, a decision that does not hold is spread

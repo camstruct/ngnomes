@@ -587,11 +587,11 @@ the projects the tool was tuned on) or `held-out`.
 |---|---|
 | `--generate` | write the sets and run nothing; with `--cases`, `--dev`, `--projects`, `--per-project`, `--max-files`, `--max-kib`, `--min-cases`, `-o` |
 | `--file <sets.json>`, `--sets id,id`, `--split dev\|held-out` | which sets to scan |
-| `--until discovery\|reproduction\|patch` | the last layer run. `discovery` (default) needs no Docker. Beyond it, only what the scan upheld in the functions the set's fixes change is reproduced (`reproduction.only_functions`), since a reproducer for anything else cannot change the scoreboard; `--reproduce-all` lifts that |
-| `--control` | also scan each set's control, the same tree with every fix of the set applied |
+| `--until discovery\|reproduction\|patch` | the last layer run. `discovery` (default) needs no Docker. Beyond it the scan runs to the end of discovery, is scored, and is resumed with reproduction limited to the functions the set's fixes change and those of the points upheld at a fix (`reproduction.only_functions`). The scoreboard credits a reproducer only to those points, so a reproducer for anything else cannot change it; `--reproduce-all` runs the scan in one step and reproduces everything it upheld |
+| `--control` | also scan each set's control, the same tree with the set's fixes applied; a case whose fix does not apply there is left out of the control's scoreboard and named |
 | `--grade` | a model compares the points with each fix's diff, beside the code's reading |
 | `--cutoff YYYY-MM-DD` | report apart the defects fixed after this day, which a model trained before it cannot have read |
-| `--score SCAN_DIR --sets ID` | score a scan that exists; nothing is scanned |
+| `--score SCAN_DIR --sets ID` | score a scan that exists; nothing is scanned. A scan that did not complete is scored as it stands and labelled with how it ended |
 | `--hunts N`, `--max-verified N`, `--challenges N` | the scan's budgets |
 
 The scoreboard gives, per known defect, the last stage the scan reached:
@@ -599,15 +599,23 @@ The scoreboard gives, per known defect, the last stage the scan reached:
 | Stage | Decided by |
 |---|---|
 | never raised, not verified, rejected | the points in the functions the fix changes, and their verdicts |
-| elsewhere | a point there was upheld, but none quotes code within three lines of a line the fix changes |
+| elsewhere | a point there was upheld, but none quotes code within three lines of a line the fix changes (spaces and the escapes of a string aside) |
 | at the fix | an upheld point quotes such code. A statement about place: two defects in the same lines are not told apart |
 | reproduced | a reproducer matched for a point at the fix |
-| **silenced** | a reproducer of the scan that still fires on the tree as scanned stops firing when the upstream fix is put into the tree and the tree rebuilt in the sandbox. This is the stage that says "found": the reproduced defect is the one the fix removes |
-| patched | a validated patch exists for that cluster |
+| **silenced** | a reproducer of one of the defect's own points (at the fix, or in a function the fix changes) that still fires on the tree as scanned stops firing when the upstream fix is put into the tree and the tree rebuilt in the sandbox. This is the stage that says "found": the reproduced defect is the one the fix removes |
+| patched | a validated patch exists for the cluster of such a reproducer |
 
 Below the cases it prints what else the scan upheld (points at no known
 fix) and the tokens and other upheld points per defect reached, so a
-change that finds more by reporting more shows as that.
+change that finds more by reporting more shows as that. A scan of the
+run that failed, was cancelled or stopped before its last layer is
+neither checked nor scored, and the summary of several records leaves
+out, by name, any whose scan did not complete: its defects would read
+as missed and its tokens as spent on them.
+
+The scripts behind it have tests of their own, on small trees made in a
+temporary directory with no model: `python3 -I scripts/test_setbench.py`
+(also run by `cargo test`).
 
 Options of `bench.sh`:
 
