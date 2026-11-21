@@ -820,28 +820,6 @@
      "note": "Fix leak on error in xdr_krb5_principal()"
     },
     {
-     "id": "krb5-self-bdf3a4dc",
-     "fixes": [
-      "bdf3a4dc3c0b76492a5483e40b2112c801495795"
-     ],
-     "fixed_on": "2026-11-10",
-     "places": [
-      {
-       "file": "src/lib/kadm5/kadm_rpc_xdr.c",
-       "function": "xdr_nullstring",
-       "lines": [
-        42,
-        89
-       ],
-       "changed": [
-        52
-       ]
-      }
-     ],
-     "stacked": true,
-     "note": "Fix a warning in kadm_rpc_xdr.c"
-    },
-    {
      "id": "krb5-cve-2026-112317",
      "fixes": [
       "5d79291d7d6732b31a759493a5c0365ed208521a"

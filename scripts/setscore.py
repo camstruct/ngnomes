@@ -2,9 +2,10 @@
 """How far one scan got with each known defect of a scan set, by code.
 
   setscore.py SETS.json SET_ID SCAN_DIR SRC_REPO [--window N] [--cutoff YYYY-MM-DD]
-              [--grade GRADER PROVIDER] [--checked FILE] [--control-of TREE]
-              [--json OUT] [--quiet]
+              [--grade GRADER PROVIDER] [--checked FILE] [--control-of TREE RECORD]
+              [--json OUT] [--quiet] [--only-functions]
   setscore.py --summary [--cutoff YYYY-MM-DD] OUT.json…
+  setscore.py --status SCAN_DIR [LAYER]
 
 A scan set (scripts/setbench.sh --generate) names a tree, files and the
 known defects in them, each with the place its fix lands: the functions
@@ -25,16 +26,20 @@ the last of these stages it reached:
                    candidate, not another member of its cluster: a cluster
                    is a claim of one root cause, and the stage below is
                    what checks it)
-  silenced         a reproducer of the scan no longer fires once the
-                   upstream fix is in the tree (read from --checked, the
-                   record `upstream_check` writes): what it reproduces is
-                   what the fix removes. Any reproducer counts, wherever
-                   its point was filed, when the defect's own lines still
-                   run under the fix; one that goes silent because those
-                   lines are no longer reached counts only for a point in
-                   a function the fix changes
-  patched          a validated patch exists for that cluster; `overlap`
-                   says whether it changes a function the fix changes
+  silenced         a reproducer of one of the defect's own points, a
+                   point at the fix or a point in a function the fix
+                   changes, no longer fires once the upstream fix is in
+                   the tree (read from --checked, the record
+                   `upstream_check` writes): what it reproduces is what
+                   the fix removes. It counts whether the defect's lines
+                   still run under the fix or are no longer reached. A
+                   reproducer of any other point counts for nothing
+                   here, so a reproduction limited to these points
+                   (--only-functions) leaves out nothing that could be
+                   credited
+  patched          a validated patch exists for the cluster of one of
+                   those reproducers; `overlap` says whether it changes a
+                   function the fix changes
 
 "At the fix" is a statement about place, not about meaning: two defects
 in the same few lines are told apart only by `silenced`, or by a reader.
@@ -43,17 +48,27 @@ diff (the bench's grader); its answer is printed beside the code's and
 decides nothing here.
 
 Beside the cases: what else the scan upheld (points at no known fix),
-and what the scan cost, per defect it reached.
+and what the scan cost, per defect it reached. A scan that did not
+complete is scored as it stands, and the table says how it ended.
 
---control-of TREE scores the scan of a set's control: TREE is a checkout
-of the set's commit with every fix of the set applied
-(`casegen.py control`). The places are carried over to it, a fix's own
-lines taking the place of the lines it changed, and a defect that is
-still "at the fix" there is a report the fix did not silence: a false
-alarm, another defect in the same lines, or a fix that left something.
+--control-of TREE RECORD scores the scan of a set's control: TREE is a
+checkout of the set's commit with the set's fixes applied, and RECORD
+the cases whose fix is in it (both written by `casegen.py control`). A
+case whose fix could not be applied is left out and named. The places
+are carried over to the control, the lines a case's own fix wrote there
+taking the place of the lines it changed, and a defect that is still
+"at the fix" there is a report the fix did not silence: a false alarm,
+another defect in the same lines, or a fix that left something.
 
---summary adds up the records several runs wrote with --json. Nothing
-here knows any project.
+--only-functions prints, as JSON, the functions a reproduction must
+cover for every credit above: those the set's fixes change and those of
+the points upheld at a fix. setbench.sh writes them to
+`reproduction.only_functions` once discovery is over.
+
+--summary adds up the records several runs wrote with --json, leaving
+out, by name, a scan that did not complete. --status prints how a scan
+ended: `Completed` only when it completed, and with LAYER only when it
+also ran that layer. Nothing here knows any project.
 """
 import json, os, re, subprocess, sys
 
@@ -69,15 +84,25 @@ def squeeze(s):
     return " ".join(s.split())
 
 
+def plain(s):
+    """Code as a quote of it is compared: the escapes a quote may carry
+    when it was written as a string once more (a backslash, a line
+    break, a tab, a quote mark) read as what they stand for, and spaces
+    squeezed. A source line goes through it as well as the quote, so a
+    line that holds such an escape itself, a format or a set of
+    delimiters, is found in a quote that gives it as it is."""
+    return squeeze(s.replace("\\\\", "\\").replace("\\n", " ").replace('\\"', '"').replace("\\t", " "))
+
+
 def quoted_lines(evidence, lines, lo, hi):
     """The lines of a function (numbered lo..hi in its file) that a piece
-    of evidence quotes: those whose text, spaces aside, stands in it. A
-    line that says little (a brace, `else`, `return x;`) or that the
-    function holds twice names no place and is left out."""
-    text = squeeze(evidence.replace("\\n", " ").replace('\\"', '"').replace("\\t", " "))
+    of evidence quotes: those whose text, spaces and escapes aside, stands
+    in it. A line that says little (a brace, `else`, `return x;`) or that
+    the function holds twice names no place and is left out."""
+    text = plain(evidence)
     seen = {}
     for n in range(lo, min(hi, len(lines)) + 1):
-        seen.setdefault(squeeze(lines[n - 1]), []).append(n)
+        seen.setdefault(plain(lines[n - 1]), []).append(n)
     out = []
     for line, at in seen.items():
         if len(at) == 1 and len(line) >= 12 and len(re.findall(r"[A-Za-z_]\w*", line)) >= 2 and line in text:
@@ -98,21 +123,54 @@ HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 def in_control(pl, hunks):
     """A place of the set's tree in its control: the function's lines
-    once the fixes are in, and the lines the fixes wrote there (for lines
-    they only removed, the two lines that now meet)."""
+    once the fixes are in, and the lines the case's own fix wrote there
+    (for lines it only removed, the two lines that now meet). `hunks` is
+    the control's diff from the set's tree, every fix at once: of its
+    hunks in the function, the case's are those that hold, within a line,
+    a line the case's fix changes. Another fix's hunk in the same
+    function is not the case's; one that git merged with the case's own
+    comes whole."""
     lo, hi = pl["lines"]
     end = lambda a, b: a + b - 1 if b else a
     changed = []
     for a, b, c, d in hunks:
-        if end(a, b) >= lo and a <= hi:
+        if end(a, b) >= lo and a <= hi and any(a - 1 <= n <= end(a, b) + 1 for n in pl["changed"]):
             changed += list(range(c, c + d)) if d else [c, c + 1]
     return {"file": pl["file"], "function": pl["function"], "changed": changed,
             "lines": [lo + sum(d - b for a, b, c, d in hunks if end(a, b) < lo), hi + sum(d - b for a, b, c, d in hunks if a <= hi)]}
 
 
-def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=None):
+def in_words(status):
+    """A scan's status in words: `Completed`, `Cancelled`, `Running`,
+    `Failed: <reason>`, or `unrecorded` where there is no run.json."""
+    if isinstance(status, dict):
+        kind, why = next(iter(status.items()), ("Failed", None))
+        reason = why.get("reason") if isinstance(why, dict) else why
+        return "%s: %s" % (kind, reason) if reason else kind
+    return status or "unrecorded"
+
+
+def ended(scan_dir, layer=None):
+    """How a scan ended, in words. `Completed` only when it completed and,
+    with `layer`, ran that layer to the end: a scan resumed in steps is
+    complete after each of them."""
+    path = os.path.join(scan_dir, "run.json")
+    run = json.load(open(path)) if os.path.exists(path) else {}
+    words = in_words(run.get("status"))
+    if words == "Completed" and layer and not any(s.get("stage") == layer and s.get("outcome") == "Succeeded" for s in run.get("stages") or []):
+        return "Completed without %s" % layer
+    return words
+
+
+def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=None, control_record=None):
     st = next(s for s in json.load(open(sets_file))["sets"] if s["id"] == set_id)
+    left_out = []
     if control:
+        # Only the cases whose fix is in the control: the defect of any
+        # other is still in the tree, and no line there is its fix's.
+        fixed = set(json.load(open(control_record)).get("fixed") or [])
+        left_out = [c["id"] for c in st["cases"] if c["id"] not in fixed]
+        st["cases"] = [c for c in st["cases"] if c["id"] in fixed]
         # The control's own text and line numbers.
         hunks = {}
         for path in st["files"]:
@@ -122,8 +180,6 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
             case["places"] = [in_control(pl, hunks.get(pl["file"], [])) for pl in case.get("places") or []]
     points = load(os.path.join(scan_dir, "candidates.jsonl"))
     by_id = {p["id"]: p for p in points}
-    clusters = load(os.path.join(scan_dir, "clusters.jsonl"))
-    cluster_of = {m: c["id"] for c in clusters for m in c.get("members", [])}
     matched = [r for r in load(os.path.join(scan_dir, "reproducers.jsonl")) if r.get("expected_matched") and not r.get("non_viable")]
     patches = [p for p in load(os.path.join(scan_dir, "patches.jsonl")) if all((p.get("validation") or {}).get(k) for k in ("applies", "compiles", "repro_mitigated", "tests_pass"))]
     silenced, unreached = {}, {}
@@ -164,12 +220,14 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
                     at_fix.append(p)
                     break
         ids = {p["id"] for p in at_fix}
-        group = ids | {m for c in clusters if ids & set(c.get("members", [])) for m in c.get("members", [])}
         repro = [r for r in matched if r.get("candidate") in ids]
-        near_fix = group | {p["id"] for p in there}
-        quiet = [r for r in matched if r["id"] in silenced.get(case["id"], []) or (r["id"] in unreached.get(case["id"], []) and r.get("candidate") in near_fix)]
+        # The defect's own points: at the fix, or filed in a function the
+        # fix changes. Only a reproducer of one of them is credited, as in
+        # `reproduced` not through another member of its cluster.
+        own = ids | {p["id"] for p in there}
+        quiet = [r for r in matched if r.get("candidate") in own and (r["id"] in silenced.get(case["id"], []) or r["id"] in unreached.get(case["id"], []))]
         repro_clusters = {r.get("cluster") for r in (quiet or repro) if r.get("cluster")}
-        mine = [p for p in patches if p.get("cluster") in repro_clusters or p.get("candidate") in group]
+        mine = [p for p in patches if p.get("cluster") in repro_clusters]
         # A patch overlaps the fix when one of its hunks, numbered in the
         # scanned tree, lies in a function the fix changes.
         overlap = False
@@ -203,7 +261,7 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
         rows.append({"set": set_id, "control": bool(control), "case": case["id"], "project": st["project"], "split": st["split"], "cwe": case.get("cwe"), "family": case.get("family"),
                      "fixed_on": case.get("fixed_on"), "placed": bool(places), "stage": stage, "raised": len(there),
                      "verified": sum(1 for p in there if verdict(p) is not None), "upheld": sum(1 for p in there if verdict(p) in UPHELD),
-                     "at_fix": [{"id": p["id"], "verdict": verdict(p), "title": p.get("title", ""), "sources": p.get("sources", [])} for p in best],
+                     "at_fix": [{"id": p["id"], "verdict": verdict(p), "title": p.get("title", ""), "sources": p.get("sources", []), "function": p.get("function_name")} for p in best],
                      "reproduced": len(repro), "silenced": len(quiet), "still_fires": sum(1 for r in repro if r not in quiet) if checked else None,
                      "patched": len(mine), "patch_overlaps_fix": overlap if mine else None})
     run = json.load(open(os.path.join(scan_dir, "run.json"))) if os.path.exists(os.path.join(scan_dir, "run.json")) else {}
@@ -212,7 +270,19 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
              "upheld": len(upheld), "confirmed": sum(1 for p in upheld if verdict(p) == "confirmed"), "upheld_at_a_known_fix": len(attributed),
              "tokens": tok.get("prompt_tokens", 0) + tok.get("completion_tokens", 0),
              "fresh_tokens": tok.get("prompt_tokens", 0) - tok.get("cached_tokens", 0) + tok.get("completion_tokens", 0), "status": run.get("status")}
+    if control:
+        total["not_in_control"] = left_out
     return st, rows, total
+
+
+def to_reproduce(st, rows):
+    """The functions a reproduction must cover for every credit the
+    scoreboard gives: those the fixes change, where the points that
+    `silenced` may credit are filed, and those of the points upheld at a
+    fix, which `reproduced` credits wherever they were filed."""
+    names = {pl["function"] for c in st["cases"] for pl in c.get("places") or []}
+    names |= {a.get("function") for r in rows for a in r["at_fix"]}
+    return sorted(n for n in names if n)
 
 
 def reached(row, stage):
@@ -239,6 +309,8 @@ def grade(st, rows, scan_dir, repo, grader, provider, out_dir):
 
 def table(rows, total, cutoff=None, out=sys.stdout):
     w = out.write
+    if total.get("status") != "Completed":
+        w("the scan did not complete (%s): what follows is what it had stored, not a measurement\n\n" % in_words(total.get("status")))
     graded = any("graded_stage" in r for r in rows)
     w("%-26s %-9s %-10s %-13s %3s %3s  %s\n" % ("case", "class", "fixed", "stage", "pts", "up", ("graded        " if graded else "") + "upheld at the fix"))
     for r in rows:
@@ -252,10 +324,13 @@ def table(rows, total, cutoff=None, out=sys.stdout):
 def summary(rows, totals, cutoff=None, out=sys.stdout):
     w = out.write
     held = [r for r in rows if r.get("control")]
+    apart = [c for t in totals if t.get("control") for c in t.get("not_in_control") or []]
     rows, totals = [r for r in rows if not r.get("control")], [t for t in totals if not t.get("control")]
-    if held:
-        w("\non the control tree(s), every fix applied: %d of %d defect(s) still at the fix (%s)\n" % (
+    if held or apart:
+        w("\non the control tree(s), with the fixes in: %d of %d defect(s) still at the fix (%s)\n" % (
             sum(1 for r in held if reached(r, "at the fix")), len(held), ", ".join(r["case"] for r in held if reached(r, "at the fix")) or "none"))
+    if apart:
+        w("left out of the control(s), their fix could not be applied there: %s\n" % ", ".join(apart))
     n = len(rows)
     if not n:
         return
@@ -301,19 +376,34 @@ if __name__ == "__main__":
         del argv[i:i + 1 + n]
         return vals if n != 1 else vals[0]
 
-    window, cutoff, grader, checked, out, quiet = opt("--window"), opt("--cutoff"), opt("--grade", 2), opt("--checked"), opt("--json"), opt("--quiet", 0) is not None
-    control = opt("--control-of")
-    if opt("--summary", 0) is not None:
-        records = [json.load(open(f)) for f in argv]
-        summary([r for rec in records for r in rec["rows"]], [rec["total"] for rec in records], cutoff)
+    usage = ("usage: setscore.py SETS.json SET_ID SCAN_DIR SRC_REPO [--window N] [--cutoff YYYY-MM-DD] [--grade GRADER PROVIDER] [--checked FILE]"
+             " [--control-of TREE RECORD] [--json OUT] [--quiet] [--only-functions] | setscore.py --summary [--cutoff YYYY-MM-DD] OUT.json…"
+             " | setscore.py --status SCAN_DIR [LAYER]")
+    if argv[:1] == ["--status"]:
+        if len(argv) not in (2, 3):
+            sys.exit(usage)
+        print(ended(argv[1], argv[2] if len(argv) == 3 else None))
         sys.exit(0)
-    if len(argv) != 4:
-        sys.exit("usage: setscore.py SETS.json SET_ID SCAN_DIR SRC_REPO [--window N] [--cutoff YYYY-MM-DD] [--grade GRADER PROVIDER] [--checked FILE] [--control-of TREE] [--json OUT] [--quiet]"
-                 " | setscore.py --summary [--cutoff YYYY-MM-DD] OUT.json…")
-    st, rows, total = score(argv[0], argv[1], argv[2], argv[3], int(window or 3), checked, control)
+    window, cutoff, grader, checked, out, quiet = opt("--window"), opt("--cutoff"), opt("--grade", 2), opt("--checked"), opt("--json"), opt("--quiet", 0) is not None
+    control, only = opt("--control-of", 2), opt("--only-functions", 0) is not None
+    if opt("--summary", 0) is not None:
+        # A scan that failed or was cut short is no measurement: its
+        # defects would read as never raised and its tokens as spent on them.
+        records = [(f, json.load(open(f))) for f in argv]
+        for f, rec in records:
+            if rec["total"].get("status") != "Completed":
+                print("left out: %s (scan %s of %s did not complete: %s)" % (f, rec["total"].get("scan"), rec["total"].get("set"), in_words(rec["total"].get("status"))))
+        kept = [rec for _, rec in records if rec["total"].get("status") == "Completed"]
+        summary([r for rec in kept for r in rec["rows"]], [rec["total"] for rec in kept], cutoff)
+        sys.exit(0)
+    if len(argv) != 4 or (control is not None and len(control) != 2):
+        sys.exit(usage)
+    st, rows, total = score(argv[0], argv[1], argv[2], argv[3], int(window or 3), checked, *(control or (None, None)))
     if grader:
         grade(st, rows, argv[2], argv[3], grader[0], grader[1], (out or os.path.join(argv[2], "setscore")) + ".grades")
     if out:
         json.dump({"total": total, "rows": rows}, open(out, "w"), indent=1)
-    if not quiet:
+    if only:
+        print(json.dumps(to_reproduce(st, rows)))
+    elif not quiet:
         table(rows, total, cutoff)
