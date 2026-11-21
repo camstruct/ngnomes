@@ -3,15 +3,17 @@
 //! Collected by code from the sandbox after the steps exited 0. A marker
 //! file is touched before the steps; afterwards everything newer than the
 //! marker is what the build wrote. The compile database, if declared, is
-//! read out of the sandbox and matched against the in-scope sources.
+//! read out of the sandbox and matched against the in-scope sources, and
+//! can be written back as it was read ([`restore`]).
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
 use ngnomes_core::domain::{BuildEvidence, SourceInventory};
 use ngnomes_core::error::Result;
-use ngnomes_sandbox::{ExecOptions, Sandbox, EVIDENCE_PREFIX};
+use ngnomes_sandbox::{CommandOutput, ExecOptions, Sandbox, EVIDENCE_PREFIX};
 use serde::Deserialize;
 
 const MARKER: &str = "/tmp/.ngnomes-build-marker";
@@ -26,12 +28,13 @@ pub async fn mark(sandbox: &dyn Sandbox) -> Result<()> {
     Ok(())
 }
 
-/// Collect evidence after the steps succeeded.
+/// Collect evidence after the steps succeeded, with the declared compile
+/// database's bytes as the build left them, when it could be read.
 pub async fn collect(
     sandbox: &dyn Sandbox,
     inventory: &SourceInventory,
     compile_commands: Option<&str>,
-) -> Result<BuildEvidence> {
+) -> Result<(BuildEvidence, Option<Vec<u8>>)> {
     let opts = ExecOptions::timeout(300);
     let mut ev = BuildEvidence::default();
 
@@ -71,14 +74,49 @@ pub async fn collect(
         _ => None,
     };
 
+    let mut db = None;
     if let Some(path) = compile_commands {
         if let Ok(bytes) = sandbox.read_file(path).await {
             let (entries, coverage) = compile_db_coverage(&bytes, sandbox.workdir(), inventory);
             ev.compile_commands_entries = Some(entries);
             ev.compile_commands_coverage = Some(coverage);
+            db = Some(bytes);
         }
     }
-    Ok(ev)
+    Ok((ev, db))
+}
+
+/// Raw bytes per `printf` of [`write_command`]: four times as many in
+/// escapes stay under the kernel's limit on one argument, should an
+/// image's `printf` not be its shell's own.
+const WRITE_CHUNK: usize = 16 * 1024;
+
+/// Shell that writes `bytes` to `path` exactly. Every byte is an octal
+/// escape of `printf`: no tool an image may lack, nothing for the shell to
+/// expand, no newline added, and no word of the content in the command for
+/// the host backend's guard to read (a compile database names files and
+/// flags, `curl` among them).
+pub fn write_command(path: &str, bytes: &[u8]) -> String {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    let mut s = String::with_capacity(bytes.len() * 4 + 16 * (bytes.len() / WRITE_CHUNK + 1) + 2 * path.len() + 32);
+    if let Some((dir, _)) = path.rsplit_once('/').filter(|(dir, _)| !dir.is_empty()) {
+        let _ = write!(s, "mkdir -p {} && ", quote(dir));
+    }
+    s.push_str("{ :");
+    for chunk in bytes.chunks(WRITE_CHUNK) {
+        s.push_str(" && printf '");
+        for b in chunk {
+            let _ = write!(s, "\\{b:03o}");
+        }
+        s.push('\'');
+    }
+    let _ = write!(s, "; }} > {}", quote(path));
+    s
+}
+
+/// Write a compile database back to `path` as it was read.
+pub async fn restore(sandbox: &dyn Sandbox, path: &str, bytes: &[u8]) -> Result<CommandOutput> {
+    sandbox.exec(&cmd(&write_command(path, bytes)), &ExecOptions::timeout(300)).await
 }
 
 #[derive(Deserialize)]
@@ -171,19 +209,40 @@ mod tests {
             .on_stdout("readelf", "yes\n")
             .with_file(".ngnomes/build/compile_commands.json", br#"[{"directory":"/work","file":"src/a.c"}]"#.to_vec());
         mark(&sb).await.unwrap();
-        let ev = collect(&sb, &inv(&["src/a.c", "src/b.c"]), Some(".ngnomes/build/compile_commands.json")).await.unwrap();
+        let (ev, db) = collect(&sb, &inv(&["src/a.c", "src/b.c"]), Some(".ngnomes/build/compile_commands.json")).await.unwrap();
         assert_eq!(ev.objects_built, 42);
         assert_eq!(ev.binaries, vec!["out/app", "tools/gen"]);
         assert_eq!(ev.debug_info, Some(true));
         assert_eq!(ev.compile_commands_entries, Some(1));
         assert!((ev.compile_commands_coverage.unwrap() - 0.5).abs() < 1e-6);
+        assert_eq!(db.as_deref(), Some(&br#"[{"directory":"/work","file":"src/a.c"}]"#[..]), "the bytes the evidence counted");
         assert!(sb.commands().iter().all(|c| c.starts_with(EVIDENCE_PREFIX)));
         assert!(sb.build_commands().is_empty());
 
         let sb2 = ScriptedSandbox::new();
-        let ev = collect(&sb2, &inv(&[]), Some("missing.json")).await.unwrap();
+        let (ev, db) = collect(&sb2, &inv(&[]), Some("missing.json")).await.unwrap();
         assert_eq!(ev.objects_built, 0);
         assert_eq!(ev.debug_info, None);
-        assert_eq!(ev.compile_commands_entries, None, "unreadable db = not collected");
+        assert_eq!((ev.compile_commands_entries, db), (None, None), "unreadable db = not collected");
+    }
+
+    /// Written back through a real shell, a database comes out byte for
+    /// byte: quotes, escapes, `%`, `$`, non-ASCII text, no final newline,
+    /// more than one `printf`'s worth, and words the host backend's guard
+    /// refuses in a command.
+    #[tokio::test]
+    async fn a_database_is_written_back_byte_for_byte() {
+        let root = std::env::temp_dir().join(format!("ngnomes-evidence-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let sb = ngnomes_sandbox::HostSandbox::new(&root);
+        let entry = r#"{"directory":"/w","command":"cc -DNAME='\"curl \"' -DFMT=\"%s\\n\" -DHOME=$HOME `id` -c café.c","file":"café.c"}"#;
+        let big = format!("[{}]", vec![entry; 2 * WRITE_CHUNK / entry.len() + 1].join(",\n"));
+        assert!(big.len() > 2 * WRITE_CHUNK && !big.ends_with('\n') && big.contains("curl "));
+        for (path, bytes) in [("b/compile_commands.json", big.as_bytes()), ("o'dd dir/cc.json", b"[]\n".as_slice()), ("empty.json", b"".as_slice())] {
+            let out = restore(&sb, path, bytes).await.unwrap();
+            assert!(out.success(), "{path}: {}", out.stderr);
+            assert_eq!(std::fs::read(root.join(path)).unwrap(), bytes, "{path}");
+        }
+        std::fs::remove_dir_all(&root).ok();
     }
 }

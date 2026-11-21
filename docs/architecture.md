@@ -267,10 +267,11 @@ flowchart TD
 **Decided by code**
 
 - `submit_build` accepts only a proposal identical to one `validate_build`
-  validated. When commands ran in the container after that validation (another
-  proposal's steps, or `run`), it runs the proposal's steps again first, counting no
-  attempt, and accepts it only if they build it: the compile database is exported
-  from that container and the snapshot taken of it.
+  validated. When another proposal's steps ran in the container after that
+  validation, it runs the proposal's steps again first, counting no attempt, accepts
+  it only if they succeed, and writes back the compile database validation read: the
+  database is exported from that container and the snapshot taken of it. The agent's
+  own `run` commands do not count.
 - Validation is evidence, not an exit code: object files newer than a marker,
   executables, debug info in a sampled object, and the compile database's coverage
   of in-scope sources. A fresh environment that compiled nothing does not validate,

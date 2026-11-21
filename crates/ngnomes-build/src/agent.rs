@@ -86,9 +86,9 @@ impl BuildAgent {
             Arc::new(ListDir { root: root.to_path_buf() }),
             Arc::new(ReadFile { root: root.to_path_buf() }),
             Arc::new(Grep { root: root.to_path_buf(), inventory: inv.clone() }),
-            Arc::new(Run { sandbox: self.sandbox.clone(), timeout_secs: self.cfg.step_timeout_secs, state: state.clone() }),
-            Arc::new(ValidateBuild { sandbox: self.sandbox.clone(), cfg: self.cfg.clone(), state: state.clone(), inventory: inv.clone() }),
-            Arc::new(SubmitBuild { sandbox: self.sandbox.clone(), cfg: self.cfg.clone(), state: state.clone(), inventory: inv }),
+            Arc::new(Run { sandbox: self.sandbox.clone(), timeout_secs: self.cfg.step_timeout_secs }),
+            Arc::new(ValidateBuild { sandbox: self.sandbox.clone(), cfg: self.cfg.clone(), state: state.clone(), inventory: inv }),
+            Arc::new(SubmitBuild { sandbox: self.sandbox.clone(), cfg: self.cfg.clone(), state: state.clone() }),
         ];
         let agent = AgentLoop::new(
             self.llm.clone(),
@@ -114,7 +114,10 @@ impl BuildAgent {
                 profile.attempts = attempts;
                 profile.agent_steps = run.steps;
                 if state.lock().unwrap().rebuilt {
-                    profile.notes.push_str("\nthe build steps ran again before this profile was submitted: other commands had run in the build container after it validated");
+                    profile.notes.push_str("\nthe build steps ran again before this profile was submitted: another proposal's steps had run in the build container after it validated");
+                    if profile.compile_commands.is_some() {
+                        profile.notes.push_str(". The compile database is the one validation read, written back after them");
+                    }
                 }
                 let tests = state.lock().unwrap().tests.clone();
                 Ok(BuildResult { profile, attempts, agent_steps: run.steps, tool_calls: run.tool_calls, transcript: run.transcript, tests })
@@ -192,7 +195,7 @@ impl BuildAgent {
                 )));
             }
         }
-        let ev = evidence::collect(self.sandbox.as_ref(), inventory, proposal.compile_commands.as_deref()).await?;
+        let (ev, _) = evidence::collect(self.sandbox.as_ref(), inventory, proposal.compile_commands.as_deref()).await?;
         if ev.objects_built == 0 && ev.binaries.is_empty() && self.sandbox.fresh() {
             return Err(Error::Other(format!(
                 "{label} build exited 0 but produced no object files or executables in a fresh environment, and no model is available to revise it ({provider_msg})"
