@@ -100,7 +100,10 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
     let llm_dyn: Arc<dyn ngnomes_llm::LlmProvider> = llm.clone();
     let semantics = format!("{}{}", prompts::semantics_summary(&job.semantics), prompts::guidelines_summary(&job.guidelines, &job.lint));
     let tests = prompts::tests_summary(&job.tests, &job.suite, job.require_tests);
-    let function_source = graph.find(&rc.creation_site).or_else(|| graph.find(&job.candidate.function_name)).map(|f| ngnomes_context::sources::cap(&sources.function(f), 12_000)).unwrap_or_default();
+    // The candidate's own definition when the root cause is in its function.
+    let own = graph.function_of(&job.candidate);
+    let site = if rc.creation_site == job.candidate.function_name { own } else { graph.find(&rc.creation_site).or(own) };
+    let function_source = site.map(|f| ngnomes_context::sources::cap(&sources.function(f), 12_000)).unwrap_or_default();
 
     let mut patch = Patch::new(job.candidate.id);
     patch.cluster = Some(job.cluster.id);

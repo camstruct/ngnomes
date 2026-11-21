@@ -62,7 +62,7 @@ fn limits(ctx: &LayerContext) -> ResourceLimits {
 
 /// Build the target description from the graph.
 pub fn target_for(graph: &Graph, sources: &SourceCache, c: &VulnerabilityCandidate, variant: Variant) -> Target {
-    let f = c.function.and_then(|id| graph.get(id)).or_else(|| graph.find(&c.function_name)).cloned();
+    let f = graph.function_of(c).cloned();
     let (file, range, landmark_lines) = match &f {
         Some(f) => {
             let body = sources.function(f);
@@ -239,7 +239,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     // other tier accepted.
     let llm_strong: Arc<dyn ngnomes_llm::LlmProvider> = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Strong, cfg.max_tokens_per_cluster));
 
-    let function_source = graph.find(&rep.function_name).map(|f| ngnomes_context::sources::cap(&sources.function(f), 12_000)).unwrap_or_default();
+    let function_source = graph.function_of(rep).map(|f| ngnomes_context::sources::cap(&sources.function(f), 12_000)).unwrap_or_default();
     let path = rep.function.map(|id| graph.path_to_entry(id)).unwrap_or_default();
     let test_hint = crate::tools::test_hint(graph, &rep.function_name);
 

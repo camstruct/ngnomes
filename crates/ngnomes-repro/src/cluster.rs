@@ -69,8 +69,7 @@ pub fn closure(graph: &Graph, c: &VulnerabilityCandidate) -> Closure {
     if let Some(v) = &c.verification {
         functions.extend(v.reachability_path.iter().cloned());
     }
-    let f = c.function.and_then(|id| graph.get(id)).or_else(|| graph.find(&c.function_name));
-    if let Some(f) = f {
+    if let Some(f) = graph.function_of(c) {
         let mut frontier = vec![f.id];
         for _ in 0..2 {
             let mut next = vec![];

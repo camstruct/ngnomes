@@ -110,7 +110,7 @@ pub async fn analyse(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<Sourc
     let cfg = &ctx.config.patch;
     let llm: Arc<dyn ngnomes_llm::LlmProvider> = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Strong, cfg.max_tokens_per_cluster));
     let agent = AgentLoop::new(llm, tools, AgentConfig { max_steps: cfg.rca_max_steps, ..AgentConfig::default() }.nudged(2).labelled(format!("root cause: {}", c.function_name)).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
-    let function_source = graph.find(&c.function_name).map(|f| ngnomes_context::sources::cap(&sources.function(f), 10_000)).unwrap_or_default();
+    let function_source = graph.function_of(c).map(|f| ngnomes_context::sources::cap(&sources.function(f), 10_000)).unwrap_or_default();
     let path = c.function.map(|id| graph.path_to_entry(id)).unwrap_or_default();
     let task = crate::prompts::rca_task(c, repro_summary, &function_source, &path);
     let model = ctx.model_for(Tier::Strong);

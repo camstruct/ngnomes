@@ -394,15 +394,23 @@ a function twice, the implementation under one branch of a conditional
 and a stub under the other, are common: curl has 120 such names, GnuTLS
 155, krb5 106, SSSD 47. A call used to reach one definition, often the
 stub, and where the grammar read only the stub the implementation was
-not in the facts at all. With every definition counted and reached:
+not in the facts at all. With every definition counted and reached by
+a call, and then by a pointer as well (an address taken directly or
+through a table):
 
-| Tree | Functions reachable from an entry point, before | After |
-|---|---|---|
-| curl (tuned on) | 4,281 | 4,446 |
-| krb5 | 6,577 | 6,655 |
-| GnuTLS | 4,833 | 4,880 |
-| SSSD | 8,302 | 8,309 |
-| libXi | 141 | 141 |
+| Tree | Functions reachable from an entry point, before | Reached by a call | And by a pointer |
+|---|---|---|---|
+| curl (tuned on) | 4,281 | 4,446 | 4,452 |
+| krb5 | 6,577 | 6,655 | 6,661 |
+| GnuTLS | 4,833 | 4,880 | 4,888 |
+| SSSD | 8,302 | 8,309 | 8,309 |
+| libXi | 141 | 141 | 141 |
+
+The pointers add 214 call edges in curl, 20 in krb5 and 36 in GnuTLS.
+With tables of one name taken in path order, the facts of a tree are
+the same on every run: two runs over krb5 had given 42,079 and 42,075
+call edges, a reference to a table that two crypto backends define
+going to either.
 
 **What sits beside a compared object.** A comparison or copy whose type
 is held by value in a larger struct, through which a caller reaches it,
@@ -415,14 +423,23 @@ defects stands first, and the one behind another is in the list.
 
 **What a limit is worth.** A hunter is shown the definitions of the
 constants a function uses that hold a number and of the macros it calls
-that compute. Counted without a model (`pairwise_report`):
+that compute; where the function's own file defines a name, that file's
+definitions alone. Counted without a model (`pairwise_report`):
 
 | Tree | Functions | Shown at least one definition | Lines in all |
 |---|---|---|---|
-| curl `lib/` (tuned on) | 3,922 | 1,217 | 2,508 |
-| krb5 `src/lib/` | 4,138 | 1,458 | 3,399 |
-| GnuTLS `lib/` | 4,192 | 2,473 | 6,046 |
+| curl `lib/` (tuned on) | 3,922 | 1,217 | 2,506 |
+| krb5 `src/lib/` | 4,138 | 1,455 | 3,372 |
+| GnuTLS `lib/` | 4,192 | 2,473 | 6,041 |
 | libXi | 141 | 39 | 42 |
+
+Before a file's own definition was preferred, the definitions of
+headers that sort first were shown beside it or in its place: in krb5 a
+cipher header's `BLOCK_SIZE` in 13 functions of files that define their
+own, and `MAXHOSTNAMELEN` as 64 and 512 from two headers where the
+function's file says 256; in curl one QUIC backend's stream limits in
+the other's functions. Preferring the file's own took 2 lines off
+curl's count, 27 off krb5's and 5 off GnuTLS's.
 
 **A full scan can ask few of the questions.** On the stored full scan
 of curl the shapes alone make 808 investigation targets (400 decisions,

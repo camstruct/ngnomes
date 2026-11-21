@@ -44,10 +44,19 @@ fn scope(root: &Path) -> ScanScope {
 /// Seeds the store with Layer 2 output: facts plus a unit for every
 /// reachable function and a briefing per file.
 fn seed(root: &Path, store: &MemoryStore, scan: Uuid) {
+    seed_excluding(root, store, scan, None)
+}
+
+/// `seed`, with the definitions of one file marked as left out of the
+/// build, as a clang pass marks them.
+fn seed_excluding(root: &Path, store: &MemoryStore, scan: Uuid, excluded: Option<&Path>) {
     let scope = scope(root);
     let inv = inventory::resolve(&scope).unwrap();
     store.put_inventory(scan, inv.clone()).unwrap();
-    let facts = extract(root, &inv, &FactsOptions::default()).unwrap();
+    let mut facts = extract(root, &inv, &FactsOptions::default()).unwrap();
+    for f in facts.functions.iter_mut().filter(|f| Some(f.file.as_path()) == excluded) {
+        f.excluded = true;
+    }
     for f in &facts.functions {
         store.put_function(scan, f.clone()).unwrap();
         if f.reachable {
@@ -413,7 +422,7 @@ async fn a_function_is_shown_what_its_limits_are_worth() {
     let sources = Arc::new(ngnomes_context::sources::SourceCache::new(root.clone()));
     let tool = ngnomes_discovery::verify::FunctionSource(Arc::clone(&graph), sources);
     let r = ngnomes_agent::Tool::call(&tool, serde_json::json!({"name": "pkt_parse"})).await.unwrap();
-    assert!(r.content.contains("// definitions of the constants and macros used here:\n//   #define PKT_MAX 64  [src/pkt_internal.h:2]\n//   #define PKT_ROOM(n) (PKT_MAX - (n))  [src/pkt_internal.h:3]"), "{}", r.content);
+    assert!(r.content.contains("// definitions of the constants and macros used here, as the tree defines them (a header's whether or not this file includes it; where a name has more than one, which applies depends on the build):\n//   #define PKT_MAX 64  [src/pkt_internal.h:2]\n//   #define PKT_ROOM(n) (PKT_MAX - (n))  [src/pkt_internal.h:3]"), "{}", r.content);
     assert!(!r.content.contains("PKT_LOG(x) note"), "a macro that only forwards is not a definition a size is judged by: {}", r.content);
     fs::remove_dir_all(&root).ok();
 }
@@ -1467,6 +1476,145 @@ async fn a_case_set_aside_is_kept_and_a_second_run_is_told_what_the_first_tested
     assert_eq!((aside[0].function_name.as_str(), aside[0].family, aside[0].title.as_str()), ("cfg_same", CweFamily::Logic, "two configurations that differ only in depth compare equal"));
     assert!(aside[0].description.contains("set it aside: a deeper chain is only more work") && aside[0].description.contains("Evidence (cfg_same): && a->verify == b->verify;"), "{}", aside[0].description);
     assert_eq!(cands.iter().filter(|p| p.sources.iter().any(|s| s == "hunt:completeness")).count(), 1);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The configuration library with a second `cfg_same`, longer than the
+/// first: a static helper of that name in another file, for builds
+/// without the newer options. It is the one the name stands for.
+fn twin_fixture() -> PathBuf {
+    let root = config_fixture();
+    let files: &[(&str, &str)] = &[
+        ("include/cfg.h", "struct cfg { int port; int verify; int ca_set; int depth; };\nint cfg_same(const struct cfg *a, const struct cfg *b);\nint conn_reuse(const struct cfg *want, const struct cfg *have);\nint compat_reuse(const struct cfg *x, const struct cfg *y);\nvoid cfg_set_ca(struct cfg *c, int on);\n"),
+        ("src/compat.c", "#include \"cfg.h\"\n/* builds without the newer options compare this way */\nstatic int cfg_same(const struct cfg *a, const struct cfg *b)\n{\n    int same = 1;\n    if (a->port != b->port)\n        same = 0;\n    if (a->verify != b->verify)\n        same = 0;\n    if (a->depth != b->depth)\n        same = 0;\n    return same;\n}\nint compat_reuse(const struct cfg *x, const struct cfg *y) { return cfg_same(x, y); }\n"),
+        ("src/main.c", "#include \"cfg.h\"\nint main(void) { struct cfg a = {0}, b = {0}; cfg_set_ca(&a, 1); return conn_reuse(&a, &b) + compat_reuse(&a, &b); }\n"),
+    ];
+    for (p, body) in files {
+        fs::write(root.join(p), body).unwrap();
+    }
+    root
+}
+
+/// Plays one investigation that reports a defect of `cfg_same` on the
+/// lines given, and sets a case aside on a line, again and again.
+struct TwinMock {
+    evidence: Vec<String>,
+    aside: String,
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+#[async_trait]
+impl LlmProvider for TwinMock {
+    fn name(&self) -> &str {
+        "twin"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        self.requests.lock().unwrap().push(req.clone());
+        let system = req.messages.iter().find(|m| m.role == Role::System).map(|m| m.content.clone()).unwrap_or_default();
+        let mut resp = if system.contains("investigating ONE question") {
+            let evidence: Vec<serde_json::Value> = self.evidence.iter().map(|q| json!({"function": "cfg_same", "quote": q})).collect();
+            ChatResponse::calls(vec![ToolCall {
+                id: "t".into(),
+                name: "submit_findings".into(),
+                arguments: json!({"findings": [{"function": "cfg_same", "title": "two configurations that differ in ca_set are the same", "family": "logic", "cwe": "CWE-1023", "landmarks": "the comparison", "description": "ca_set is never read",
+                        "trigger": "input", "score": 0.7, "evidence": evidence,
+                        "rule": [{"file": "docs/options.md", "quote": "the peer is verified against the given certificates and no others"}]}],
+                    "set_aside": [{"function": "cfg_same", "quote": self.aside, "case": "two configurations that differ only in depth compare equal", "why": "harmless"}],
+                    "examined": "the fields the comparison reads"}),
+            }])
+        } else {
+            ChatResponse::text(json!({"families": [], "points": [], "roles": [], "rules": []}).to_string())
+        };
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+/// What the investigation of `TwinMock` leaves: the layer's summary, each
+/// point it raised as (mark, the definition it is filed under), and what
+/// its tool answered when it refused a submission.
+async fn investigate_twins(excluded: Option<&str>, evidence: &[&str], aside: &str) -> (String, Vec<(String, String)>, Vec<String>) {
+    let root = twin_fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = Arc::new(TwinMock { evidence: evidence.iter().map(|q| q.to_string()).collect(), aside: aside.into(), requests: Mutex::new(vec![]) });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.discovery.history = false;
+    cfg.discovery.rules = false;
+    cfg.discovery.triage = false;
+    cfg.discovery.max_points_verified = 0;
+    cfg.discovery.hunts = 1;
+    let sandboxes = Arc::new(ScriptedProvider::new(Arc::new(ScriptedSandbox::new())));
+    let c = LayerContext::new(Uuid::new_v4(), scope(&root), Arc::new(cfg), store.clone(), llm.clone(), sandboxes);
+    seed_excluding(&root, &store, c.scan, excluded.map(Path::new));
+    let report = DiscoveryLayer::new().run(&c).await.unwrap();
+    let functions = store.functions(c.scan).unwrap();
+    let mut filed: Vec<(String, String)> = store
+        .candidates(c.scan)
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.sources.iter().any(|s| s.starts_with("hunt:") || s.starts_with("aside:")))
+        .map(|p| {
+            let rec = functions.iter().find(|f| Some(f.id) == p.function).expect("filed under a function of the facts");
+            assert_eq!((rec.file.as_path(), rec.line_start), (p.primary_location.file.as_path(), p.primary_location.line_start), "the point's place is its function's");
+            (p.sources.iter().find(|s| s.starts_with("hunt:") || s.starts_with("aside:")).unwrap().split(':').next().unwrap().to_string(), format!("{}:{}-{}", rec.file.display(), rec.line_start, rec.line_end))
+        })
+        .collect();
+    filed.sort();
+    let refused: Vec<String> = llm.requests.lock().unwrap().iter().flat_map(|r| r.messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.clone()).collect::<Vec<_>>()).filter(|t| t.contains("Mend these")).collect();
+    fs::remove_dir_all(&root).ok();
+    (report.summary, filed, refused)
+}
+
+/// A name with a definition in each of two files: what an investigation
+/// reports is filed under the definition that holds the lines it quotes,
+/// not under the one the name stands for, and it is refused when that
+/// definition is not built or when no one definition holds them all.
+#[tokio::test]
+async fn a_finding_is_filed_under_the_definition_its_lines_are_in() {
+    // The lines are only in src/cfg.c; the longer compat.c stands for the name.
+    let (summary, filed, refused) = investigate_twins(None, &["return a->port == b->port"], "return a->port == b->port").await;
+    assert!(summary.contains("1 finding(s), 1 case(s) set aside"), "{summary}");
+    assert_eq!(filed, vec![("aside".to_string(), "src/cfg.c:2-6".to_string()), ("hunt".to_string(), "src/cfg.c:2-6".to_string())]);
+    assert!(refused.is_empty(), "{refused:?}");
+
+    // The lines are only in a definition the build leaves out: refused, though the name has a built one.
+    let (summary, filed, refused) = investigate_twins(Some("src/compat.c"), &["if (a->depth != b->depth)"], "if (a->depth != b->depth)").await;
+    assert!(summary.contains("0 finding(s)") && summary.contains("1 finding(s) dropped"), "{summary}");
+    assert!(filed.is_empty(), "{filed:?}");
+    assert!(refused.iter().all(|r| r.contains("the definition of `cfg_same` your evidence is in (src/compat.c:3-13) is not compiled")), "{refused:?}");
+    // The same the other way round: the built definition is the longer one.
+    let (_, filed, refused) = investigate_twins(Some("src/cfg.c"), &["return a->port == b->port"], "return a->port == b->port").await;
+    assert!(filed.is_empty() && !refused.is_empty() && refused[0].contains("(src/cfg.c:2-6) is not compiled"), "{filed:?} {refused:?}");
+
+    // One line from each: no one definition holds them, and the refusal says which holds which.
+    let (_, filed, refused) = investigate_twins(None, &["return a->port == b->port", "if (a->depth != b->depth)"], "if (a->depth != b->depth)").await;
+    assert_eq!(filed, vec![("aside".to_string(), "src/compat.c:3-13".to_string())], "the case set aside stands on its own line");
+    assert!(!refused.is_empty() && refused[0].contains("no one definition holds every line quoted from it (quote 1 is in src/cfg.c:2-6; quote 2 is in src/compat.c:3-13)"), "{refused:?}");
+}
+
+/// The tools read the definition a point names by its file; without a
+/// file they read the one the name stands for and point at the others.
+#[tokio::test]
+async fn the_facts_tools_read_the_definition_in_the_file_given() {
+    use ngnomes_agent::Tool;
+    let root = twin_fixture();
+    let store = Arc::new(MemoryStore::new());
+    let c = ctx(&root, store.clone(), RoutingMock::new(), Config::default());
+    let graph = Arc::new(ngnomes_discovery::graph::Graph::load(&c).unwrap());
+    let sources = Arc::new(ngnomes_context::sources::SourceCache::new(root.clone()));
+    let tool = ngnomes_discovery::verify::FunctionSource(Arc::clone(&graph), Arc::clone(&sources));
+    let plain = tool.call(json!({"name": "cfg_same"})).await.unwrap().content;
+    assert!(plain.starts_with("// src/compat.c:3-13\n") && plain.contains("// another function of this name: src/cfg.c:2-6 (function_source with file \"src/cfg.c\" shows it)"), "{plain}");
+    let given = tool.call(json!({"name": "cfg_same", "file": "src/cfg.c"})).await.unwrap().content;
+    assert!(given.starts_with("// src/cfg.c:2-6\n") && given.contains("return a->port == b->port") && given.contains("// another function of this name: src/compat.c:3-13"), "{given}");
+    let callers = ngnomes_discovery::verify::Callers(Arc::clone(&graph));
+    assert!(callers.call(json!({"name": "cfg_same", "file": "src/cfg.c"})).await.unwrap().content.starts_with("conn_reuse (src/cfg.c:"));
+    assert!(callers.call(json!({"name": "cfg_same"})).await.unwrap().content.starts_with("compat_reuse (src/compat.c:"));
     fs::remove_dir_all(&root).ok();
 }
 

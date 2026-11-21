@@ -52,7 +52,7 @@ use crate::points::{candidate, PointJson};
 use crate::prompts::{hunt_question, HUNT_SYSTEM};
 use crate::rules::Ledger;
 use crate::signals;
-use crate::verify::{in_function, read_only_tools, rule_problems, squeeze, MIN_QUOTE_CHARS};
+use crate::verify::{holder, in_function, read_only_tools, rule_problems, squeeze, MIN_QUOTE_CHARS};
 
 /// What an investigation asks about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -795,16 +795,48 @@ struct FindingJson {
     external_rule: String,
 }
 
+/// The lines a finding quotes from the function it is in: they say which
+/// of the name's definitions it is about.
+fn own_quotes(f: &FindingJson) -> Vec<&str> {
+    f.evidence.iter().filter(|e| e.function.trim() == f.function.trim()).map(|e| e.quote.as_str()).collect()
+}
+
+/// The definition a finding is filed under: the one that holds every
+/// line it quotes from its function.
+fn filed_under<'a>(graph: &'a Graph, sources: &SourceCache, f: &FindingJson) -> Option<&'a FunctionRecord> {
+    holder(graph, sources, &f.function, &own_quotes(f))
+}
+
 /// What a finding still owes before it is a point.
 fn problems(root: &std::path::Path, graph: &Graph, sources: &SourceCache, ledger: &[ProjectRule], passages: &Ledger, f: &FindingJson) -> Vec<String> {
     let mut out = Vec::new();
-    match graph.find(f.function.trim()) {
-        None => {
-            out.push(graph.not_found(f.function.trim()));
-            return out;
-        }
-        Some(rec) if rec.excluded => out.push(format!("`{}` is not compiled in the build this scan works on", rec.name)),
+    let name = f.function.trim();
+    let all = graph.named(name);
+    if all.is_empty() {
+        out.push(graph.not_found(name));
+        return out;
+    }
+    // The definition that holds the lines quoted from the function is
+    // the one the finding is about: refused when the build leaves it
+    // out, whether or not another definition of the name is built.
+    match filed_under(graph, sources, f) {
+        Some(rec) if rec.excluded => out.push(if all.len() > 1 { format!("the definition of `{name}` your evidence is in ({}:{}-{}) is not compiled in the build this scan works on", rec.file.display(), rec.line_start, rec.line_end) } else { format!("`{name}` is not compiled in the build this scan works on") }),
         Some(_) => {}
+        // A line in no definition is said below; lines each in some
+        // definition but in no one of them all are said here.
+        None if own_quotes(f).iter().all(|q| in_function(graph, sources, name, q)) => {
+            let held: Vec<String> = own_quotes(f)
+                .iter()
+                .enumerate()
+                .map(|(i, q)| {
+                    let quote = squeeze(q);
+                    let places: Vec<String> = all.iter().filter(|d| squeeze(&sources.function(d)).contains(&quote)).map(|d| format!("{}:{}-{}", d.file.display(), d.line_start, d.line_end)).collect();
+                    format!("quote {} is in {}", i + 1, places.join(" and "))
+                })
+                .collect();
+            out.push(format!("the tree defines `{name}` more than once and no one definition holds every line quoted from it ({}): a finding is about one function, so quote the lines of the definition the defect is in, and report a defect of another definition as a finding of its own", held.join("; ")));
+        }
+        None => {}
     }
     if f.title.trim().is_empty() || f.description.trim().is_empty() {
         out.push("give a title and a description".into());
@@ -901,8 +933,9 @@ impl Tool for SubmitFindings {
             return Ok(ToolResult::error(format!("{}\nMend these and submit again, or leave out a finding you cannot support.", owed.join("\n"))));
         }
         // A case set aside stands on a line of the function it names,
-        // like a finding. One whose line is not there is dropped without
-        // a refusal: it was not what the run was for.
+        // like a finding, and in a definition the build has. One whose
+        // line is not there is dropped without a refusal: it was not what
+        // the run was for.
         let aside: Vec<Value> = args
             .get("set_aside")
             .and_then(|a| a.as_array())
@@ -910,7 +943,7 @@ impl Tool for SubmitFindings {
             .flatten()
             .filter(|v| {
                 let a: AsideJson = serde_json::from_value((*v).clone()).unwrap_or_default();
-                !a.case.trim().is_empty() && self.graph.find(a.function.trim()).map(|f| !f.excluded).unwrap_or(false) && in_function(&self.graph, &self.sources, &a.function, &a.quote)
+                !a.case.trim().is_empty() && in_function(&self.graph, &self.sources, &a.function, &a.quote) && holder(&self.graph, &self.sources, &a.function, &[a.quote.as_str()]).is_some_and(|f| !f.excluded)
             })
             .take(MAX_SET_ASIDE)
             .cloned()
@@ -943,11 +976,12 @@ struct AsideJson {
 /// A case the project's own documents permit, by a passage code finds
 /// in its file, is no point. These are marked `aside:<kind>` and scored
 /// at the floor a logic point needs to be looked at.
-fn set_aside_points(value: &Value, target: &Target, graph: &Graph, root: &std::path::Path) -> Vec<VulnerabilityCandidate> {
+fn set_aside_points(value: &Value, target: &Target, graph: &Graph, sources: &SourceCache, root: &std::path::Path) -> Vec<VulnerabilityCandidate> {
     let cases: Vec<AsideJson> = value.get("set_aside").cloned().and_then(|a| serde_json::from_value(a).ok()).unwrap_or_default();
     let mut out = Vec::new();
     for a in cases {
-        let Some(rec) = graph.find(a.function.trim()) else { continue };
+        // Under the definition its line is in.
+        let Some(rec) = holder(graph, sources, &a.function, &[a.quote.as_str()]) else { continue };
         if a.permitted_by.as_ref().map(|q| crate::verify::quote_problems(root, "permitted_by", std::slice::from_ref(q)).is_empty()).unwrap_or(false) {
             continue;
         }
@@ -981,12 +1015,13 @@ That is a judgement of the consequence, not evidence that the code prevents the 
     out
 }
 
-/// The findings of a finished investigation as points.
-fn points_of(value: &Value, target: &Target, graph: &Graph) -> Vec<VulnerabilityCandidate> {
+/// The findings of a finished investigation as points, each under the
+/// definition the lines it quotes from its function are in.
+fn points_of(value: &Value, target: &Target, graph: &Graph, sources: &SourceCache) -> Vec<VulnerabilityCandidate> {
     let findings: Vec<FindingJson> = value.get("findings").cloned().and_then(|f| serde_json::from_value(f).ok()).unwrap_or_default();
     let mut out = Vec::new();
     for f in findings {
-        let Some(rec) = graph.find(f.function.trim()) else { continue };
+        let Some(rec) = filed_under(graph, sources, &f) else { continue };
         let mut description = f.description.trim().to_string();
         for e in &f.evidence {
             description.push_str(&format!("\nEvidence ({}): {}", e.function.trim(), cap(&squeeze(&e.quote), 300)));
@@ -1377,8 +1412,8 @@ async fn run_targets(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<Sourc
                         let (points, record) = match &run.outcome {
                             AgentOutcome::Finished(v) => {
                                 s.0.dropped += v.get("dropped").and_then(Value::as_u64).unwrap_or(0) as usize;
-                                let mut points = points_of(v, &t, &graph);
-                                let aside = set_aside_points(v, &t, &graph, &ctx.scope.root);
+                                let mut points = points_of(v, &t, &graph, &sources);
+                                let aside = set_aside_points(v, &t, &graph, &sources, &ctx.scope.root);
                                 s.0.set_aside += aside.len();
                                 points.extend(aside);
                                 // The mark is stored by its content: without the key

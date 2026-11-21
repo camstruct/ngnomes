@@ -42,13 +42,7 @@ pub fn resolve_calls(facts: &mut Facts) {
                 edges.push(CallEdge { from: f.id, to: None, callee: c.clone(), sites: counts[c.as_str()], indirect: false });
                 continue;
             };
-            // A file that defines the callee once per branch of a
-            // conditional (the implementation, and a stub for the build
-            // without it) defines one function: the call reaches
-            // whichever was built, so it reaches each.
-            let file = &facts.functions[j].file;
-            let alternatives = candidates.into_iter().flatten().copied().filter(|&k| k == j || (k != i && facts.functions[k].name == facts.functions[j].name && &facts.functions[k].file == file));
-            for k in alternatives {
+            for k in alternatives(facts, candidates.map(Vec::as_slice).unwrap_or_default(), j, Some(i)) {
                 let t = facts.functions[k].id;
                 if seen_pairs.insert((f.id, t)) {
                     edges.push(CallEdge { from: f.id, to: Some(t), callee: c.clone(), sites: counts[c.as_str()], indirect: false });
@@ -62,18 +56,37 @@ pub fn resolve_calls(facts: &mut Facts) {
     facts.call_edges = edges;
 }
 
+/// The definition `j` a use of its name resolved to, and every other
+/// definition of that name in its file. A file that defines a function
+/// once per branch of a conditional (the implementation, and a stub for
+/// the build without it) defines one function: a call reaches whichever
+/// was built, and so does a pointer to it, so a use reaches each. `user`
+/// is the function that uses the name, which is no alternative of itself.
+fn alternatives<'a>(facts: &'a Facts, candidates: &'a [usize], j: usize, user: Option<usize>) -> impl Iterator<Item = usize> + 'a {
+    let (name, file) = (&facts.functions[j].name, &facts.functions[j].file);
+    candidates.iter().copied().filter(move |&k| k == j || (Some(k) != user && &facts.functions[k].name == name && &facts.functions[k].file == file))
+}
+
 /// Edges for address-taken functions: a function named outside a call
 /// position, directly (`cb = handler`) or through a file-scope table
 /// (`static const struct enc e = { scanProlog, scanContent }` referenced
 /// as `&e`), may be called through the pointer, so it stays reachable from
 /// whoever takes the address. Tables that reference other tables are
-/// followed. The references that resolved are kept in `facts.refs`; the
-/// rest are dropped.
+/// followed. A name that its file defines once per build configuration
+/// is each of those definitions, as it is for a call. The references
+/// that resolved are kept in `facts.refs`; the rest are dropped.
 fn indirect_edges(facts: &Facts, by_name: &HashMap<&str, Vec<usize>>, seen_pairs: &HashSet<(Uuid, Uuid)>) -> (Vec<CallEdge>, HashMap<Uuid, Vec<String>>) {
     // Each table's functions, transitively through other tables.
     let mut tables_by_name: HashMap<&str, Vec<&(std::path::PathBuf, String)>> = HashMap::new();
     for key in facts.tables.keys() {
         tables_by_name.entry(key.1.as_str()).or_default().push(key);
+    }
+    // Files that each define a table of one name (one per backend) are
+    // taken in path order, as definitions of a function are: in the
+    // order of a map, a reference from a third file went to a different
+    // backend each time the facts were made.
+    for tables in tables_by_name.values_mut() {
+        tables.sort();
     }
     let mut table_funcs: HashMap<&(std::path::PathBuf, String), Vec<usize>> = HashMap::new();
     for (key, idents) in &facts.tables {
@@ -86,7 +99,7 @@ fn indirect_edges(facts: &Facts, by_name: &HashMap<&str, Vec<usize>>, seen_pairs
                 if let Some(cands) = by_name.get(id.as_str()) {
                     // A static definition in the table's file wins.
                     let j = cands.iter().copied().find(|&j| facts.functions[j].file == k.0).or_else(|| cands.first().copied());
-                    if let Some(j) = j {
+                    for j in j.into_iter().flat_map(|j| alternatives(facts, cands, j, None)) {
                         if !out.contains(&j) {
                             out.push(j);
                         }
@@ -118,7 +131,7 @@ fn indirect_edges(facts: &Facts, by_name: &HashMap<&str, Vec<usize>>, seen_pairs
                     .or_else(|| cands.iter().copied().find(|&j| !facts.functions[j].is_static))
                     .or_else(|| cands.iter().copied().find(|&j| j != i));
                 if let Some(j) = j {
-                    targets.push((j, r.clone()));
+                    targets.extend(alternatives(facts, cands, j, Some(i)).map(|k| (k, r.clone())));
                     kept_refs.entry(f.id).or_default().push(r.clone());
                 }
             } else if let Some(ts) = tables_by_name.get(r.as_str()) {
@@ -186,7 +199,7 @@ pub fn mark_reachability(facts: &mut Facts) {
 mod tests {
     use super::*;
     use ngnomes_core::domain::{EntryKind, FunctionRecord};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn func(file: &str, name: &str, calls: &[&str], entry: bool) -> FunctionRecord {
         FunctionRecord {
@@ -234,5 +247,61 @@ mod tests {
         assert_eq!(facts.refs.get(&run_id).cloned().unwrap_or_default(), vec!["tables"], "unknown references are dropped");
         let depth = |id| facts.functions.iter().find(|f| f.id == id).unwrap().call_depth;
         assert_eq!((depth(run_id), depth(lt_id), depth(end_id)), (Some(0), Some(1), Some(2)));
+    }
+
+    /// A pointer to a function its file defines once per branch of a
+    /// conditional reaches every one of those definitions, as a call does:
+    /// whichever the build compiles is reached through the table that
+    /// holds its address, and through a variable it is stored in. A static
+    /// function of that name in another file is another function.
+    #[test]
+    fn an_address_taken_reaches_every_definition_its_file_has() {
+        let text = "struct ctx { int n; };\nstruct handler { int (*run)(struct ctx *c); };\n#ifdef NO_FEATURE\nstatic int feature_run(struct ctx *c)\n{\n  (void)c;\n  return -1;\n}\n#else\nstatic int feature_run(struct ctx *c)\n{\n  c->n++;\n  return c->n;\n}\n#endif\nstatic const struct handler feature = { feature_run };\nconst struct handler *lookup(void) { return &feature; }\nvoid install(struct handler *h) { h->run = feature_run; }\nint api_direct(struct ctx *c) { return feature_run(c); }\n";
+        let other = "static int feature_run(void *p) { return p != 0; }\nint other_api(void *p) { return feature_run(p); }\n";
+        let mut facts = crate::extract::extract_texts(&[(PathBuf::from("lib/feat.c"), text.as_bytes().to_vec()), (PathBuf::from("lib/other.c"), other.as_bytes().to_vec())]);
+        for f in facts.functions.iter_mut().filter(|f| f.name == "lookup" || f.name == "install") {
+            f.entry = Some(EntryKind::PublicApi);
+        }
+        resolve_calls(&mut facts);
+        mark_reachability(&mut facts);
+        let at = |file: &str, name: &str, line: u32| facts.functions.iter().find(|f| f.file == Path::new(file) && f.name == name && f.line_start == line).unwrap_or_else(|| panic!("{name}@{line}: {:?}", facts.functions.iter().map(|f| (&f.name, f.line_start)).collect::<Vec<_>>()));
+        let (stub, real, elsewhere) = (at("lib/feat.c", "feature_run", 4).id, at("lib/feat.c", "feature_run", 10).id, at("lib/other.c", "feature_run", 1).id);
+        let reaches = |from: &str| -> Vec<(Uuid, bool)> {
+            let from = facts.functions.iter().find(|f| f.name == from).unwrap().id;
+            let mut to: Vec<(Uuid, bool)> = facts.call_edges.iter().filter(|e| e.from == from).filter_map(|e| e.to.map(|t| (t, e.indirect))).collect();
+            to.sort();
+            to
+        };
+        let both = |indirect: bool| {
+            let mut v = vec![(stub, indirect), (real, indirect)];
+            v.sort();
+            v
+        };
+        assert_eq!(reaches("lookup"), both(true), "through the table");
+        assert_eq!(reaches("install"), both(true), "through a pointer stored");
+        assert_eq!(reaches("api_direct"), both(false), "through a call");
+        assert_eq!(reaches("other_api"), vec![(elsewhere, false)]);
+        assert!(at("lib/feat.c", "feature_run", 10).reachable, "the implementation is reached from the entry points that only take its address");
+    }
+
+    /// A table that several files define (one per backend), referred to
+    /// from a third file, is the one of the first file in path order: the
+    /// same facts every time they are made, whatever order a map holds
+    /// the tables in.
+    #[test]
+    fn a_table_several_files_define_is_taken_in_path_order() {
+        for _ in 0..16 {
+            let mut facts = Facts::default();
+            let user = func("lib/kdf.c", "enc_name", &[], true);
+            let (first, second) = (func("lib/a/aes.c", "aes_encrypt", &[], false), func("lib/b/aes.c", "aes_encrypt", &[], false));
+            let (user_id, first_id) = (user.id, first.id);
+            facts.functions.extend([user, first, second]);
+            for file in ["lib/b/aes.c", "lib/a/aes.c"] {
+                facts.tables.insert((PathBuf::from(file), "enc_aes".into()), vec!["aes_encrypt".into()]);
+            }
+            facts.refs.insert(user_id, vec!["enc_aes".into()]);
+            resolve_calls(&mut facts);
+            assert_eq!(facts.call_edges.iter().filter(|e| e.from == user_id).map(|e| e.to).collect::<Vec<_>>(), vec![Some(first_id)]);
+        }
     }
 }
