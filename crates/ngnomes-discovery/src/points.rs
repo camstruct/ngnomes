@@ -147,7 +147,9 @@ fn overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f32 {
 /// same function and their title+landmarks overlap — within a family (lower
 /// threshold, or same CWE) or across families (higher threshold: the same
 /// shift-by-32 reported as integer, pointer and spatial). The higher score
-/// survives and keeps its family; sources and conditions union.
+/// survives and keeps its family; sources and conditions union. A triage
+/// goes with the text it was written about: a point whose text a
+/// newcomer replaces is triaged again on the new claim.
 /// `callers` lets a point reported at a direct caller merge into the same
 /// defect reported at the callee ("negation in the callee inflateReset2").
 /// A point that carries a verdict is never merged away and never
@@ -306,6 +308,11 @@ fn fold(kept: Vec<VulnerabilityCandidate>, points: Vec<VulnerabilityCandidate>, 
                     q.severity = q.severity.max(p.severity);
                     q.family = p.family;
                     q.cwe = p.cwe.clone().or_else(|| q.cwe.clone());
+                    // A triage was written about the claim it read: its
+                    // refutation, estimate and trigger go with that text.
+                    // The newcomer's claim is triaged on its own words
+                    // (a fresh point has no triage yet).
+                    q.triage = p.triage.clone();
                     // Prefer the callee's location: that is where the root cause lives.
                     if q.function != p.function && is_caller(q.function, p.function) && callers.get(&p.function.unwrap_or_default()).map(|cs| cs.contains(&q.function.unwrap_or_default())).unwrap_or(false) {
                         q.function = p.function;
@@ -583,6 +590,32 @@ mod tests {
             assert_eq!(out.iter().map(|c| c.id).collect::<Vec<_>>(), vec![sibling.id, fresh.id], "{source}: the finding arrives after the variant, as in the layer");
             assert_eq!(absorb(vec![fresh], vec![sibling.clone()], &HashMap::new()).len(), 2, "{source}: the variant arrives after the finding");
         }
+    }
+
+    /// A triage was written about the claim it read. A point that takes a
+    /// newcomer's text leaves the old claim's refutation behind and is
+    /// triaged again on its new words; one that keeps its text keeps its
+    /// triage.
+    #[test]
+    fn a_triage_goes_with_the_text_it_was_written_about() {
+        use ngnomes_core::domain::{Trigger, Triage};
+        let f = func("hdr_copy");
+        let mut guess = candidate(point("len + 1 overflows the header allocation when len is SIZE_MAX", "the allocation of len + 1 for the header copy", "integer", "CWE-190", 0.4), &f, "generalist", None, None).unwrap();
+        guess.triage = Some(Triage { stands: false, likelihood: 0.0, quote: "if(len > MAX_HDR) return ERR_TOO_LARGE;".into(), reason: "bounded above".into(), trigger: Trigger::Caller });
+        guess.priority = 1;
+        let variant = candidate(point("hdr_len + len overflows the allocation for the header copy", "the allocation of hdr_len + len for the header copy", "integer", "CWE-190", 0.8), &f, "variant:abc123", None, None).unwrap();
+
+        let merged = absorb(vec![guess.clone()], vec![variant.clone()], &HashMap::new());
+        assert_eq!(merged.len(), 1, "{:?}", merged.iter().map(|m| &m.title).collect::<Vec<_>>());
+        assert_eq!((merged[0].id, merged[0].title.as_str(), merged[0].sources.clone()), (guess.id, variant.title.as_str(), vec!["generalist".to_string(), "variant:abc123".to_string()]));
+        assert!(merged[0].triage.is_none(), "the refutation of the old claim does not rank the new one: {:?}", merged[0].triage);
+        assert!(crate::triage::wants(&merged[0], 0.0), "the triage pass reads the new claim");
+
+        // A newcomer that scored lower leaves the text, and the triage with it.
+        let weaker = candidate(point("hdr_len + len overflows the allocation for the header copy", "the allocation of hdr_len + len for the header copy", "integer", "CWE-190", 0.2), &f, "variant:abc123", None, None).unwrap();
+        let merged = absorb(vec![guess.clone()], vec![weaker], &HashMap::new());
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].title.as_str(), merged[0].triage.as_ref().map(|t| t.quote.as_str())), (guess.title.as_str(), Some("if(len > MAX_HDR) return ERR_TOO_LARGE;")));
     }
 
     #[test]
