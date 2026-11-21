@@ -42,6 +42,24 @@ pub struct ClaudeCodeProvider {
     sessions: Mutex<HashMap<u64, String>>,
 }
 
+/// Start the CLI. A file that some process still holds open for writing
+/// cannot be run (ETXTBSY): a CLI written just before, while a fork
+/// elsewhere in this process had not yet run its own program and still
+/// held the descriptor. That passes in a moment, so the start is tried a
+/// few times more.
+async fn spawn(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+    let mut tries = 0u64;
+    loop {
+        match cmd.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 5 => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(20 * tries)).await;
+            }
+            started => return started,
+        }
+    }
+}
+
 impl ClaudeCodeProvider {
     pub fn from_config(cfg: &LlmConfig) -> Result<Self> {
         let bin = std::env::var(BIN_ENV).ok().filter(|b| !b.trim().is_empty()).unwrap_or_else(|| cfg.effective_base_url());
@@ -77,12 +95,9 @@ impl ClaudeCodeProvider {
 
     /// Fail with guidance if the CLI is not runnable.
     pub async fn check_available(&self) -> Result<()> {
-        let out = tokio::process::Command::new(&self.bin)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
+        let mut cmd = tokio::process::Command::new(&self.bin);
+        cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let out = async { spawn(&mut cmd).await?.wait_with_output().await }
             .await
             .map_err(|e| Error::Provider(format!("cannot run `{}`: {e}. Install Claude Code or set {BIN_ENV}", self.bin)))?;
         if !out.status.success() {
@@ -116,7 +131,7 @@ impl ClaudeCodeProvider {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| Error::Provider(format!("cannot run `{}`: {e}", self.bin)))?;
+        let mut child = spawn(&mut cmd).await.map_err(|e| Error::Provider(format!("cannot run `{}`: {e}", self.bin)))?;
         if let Some(mut stdin) = child.stdin.take() {
             use tokio::io::AsyncWriteExt;
             // A CLI that exits before reading closes the pipe; its exit
@@ -527,6 +542,29 @@ mod tests {
         assert!(!second.contains("--system-prompt"), "resumed sessions keep their system prompt: {second}");
         assert!(second.trim_end().ends_with("all: cc -o x x.c"), "only the new turn is sent: {second}");
         assert!(second.contains("Tool result for call cc-"), "{second}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A CLI that something still holds open for writing cannot be run
+    /// for a moment ("text file busy"); it is started once it is free.
+    #[tokio::test]
+    async fn a_cli_still_held_for_writing_is_started_once_it_is_free() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ngnomes-busy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("claude");
+        std::fs::write(&path, "#!/bin/sh\necho started\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let held = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            drop(held);
+        });
+        let mut cmd = tokio::process::Command::new(&path);
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped());
+        let out = spawn(&mut cmd).await.expect("started once free").wait_with_output().await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "started\n");
+        release.await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
