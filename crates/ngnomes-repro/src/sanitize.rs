@@ -160,34 +160,57 @@ struct Assignment {
     value: String,
 }
 
-/// The `NAME=value` arguments of a command for the flag variables. Only
-/// an argument that begins a word counts (`EXTRA_CFLAGS=` and
-/// `-DCMAKE_C_FLAGS=` are other variables).
+/// The `NAME=value` arguments of a command for the flag variables that
+/// can be merged into safely. Only a word of the command itself counts:
+/// one that begins a top-level word (`EXTRA_CFLAGS=` and
+/// `-DCMAKE_C_FLAGS=` are other variables, and an assignment inside a
+/// quoted `sh -c '…'` belongs to another command). Only a value that is
+/// single-quoted, double-quoted with no `\`, `$` or backtick, or unquoted
+/// with no quote, escape, expansion or redirection, and that ends its
+/// word, is taken: wrapped in new quotes, any other would read as other
+/// shell. A command left unchanged by this is sent to repair when its
+/// build lacks the flags.
 fn flag_assignments(cmd: &str) -> Vec<Assignment> {
+    let b = cmd.as_bytes();
+    let ends_word = |j: usize| j >= b.len() || b[j].is_ascii_whitespace() || matches!(b[j], b';' | b'&' | b'|' | b')');
     let mut out = Vec::new();
-    for name in FLAG_VARIABLES {
-        let key = format!("{name}=");
-        let mut from = 0;
-        while let Some(i) = cmd[from..].find(&key) {
-            let at = from + i;
-            from = at + key.len();
-            let starts_word = cmd[..at].chars().next_back().is_none_or(|c| c.is_whitespace());
-            if !starts_word {
-                continue;
-            }
-            let start = at + key.len();
-            let rest = &cmd[start..];
-            let (quoted, value_start, value_end) = match rest.chars().next() {
-                Some(q @ ('\'' | '"')) => {
-                    let close = rest[1..].find(q).map(|e| start + 1 + e).unwrap_or(cmd.len());
-                    (true, start + 1, close)
+    let (mut i, mut word_start) = (0usize, true);
+    while i < b.len() {
+        if word_start && !b[i].is_ascii_whitespace() {
+            if let Some(name) = FLAG_VARIABLES.iter().copied().find(|n| cmd[i..].starts_with(&format!("{n}="))) {
+                let v = i + name.len() + 1;
+                let parsed = match b.get(v) {
+                    Some(b'\'') => cmd[v + 1..].find('\'').map(|e| (v + 1, v + 1 + e, true)).filter(|(_, e, _)| ends_word(e + 1)),
+                    Some(b'"') => cmd[v + 1..].find('"').map(|e| (v + 1, v + 1 + e, true)).filter(|(a, e, _)| ends_word(e + 1) && !cmd[*a..*e].contains(['\\', '$', '`'])),
+                    _ => {
+                        let e = (v..b.len()).find(|j| ends_word(*j)).unwrap_or(b.len());
+                        (!cmd[v..e].contains(['\'', '"', '\\', '$', '`', '<', '>', '('])).then_some((v, e, false))
+                    }
+                };
+                if let Some((start, end, quoted)) = parsed.filter(|(a, e, _)| !cmd[*a..*e].contains('$')) {
+                    out.push(Assignment { name, start, end, quoted, value: cmd[start..end].to_string() });
+                    i = end + usize::from(quoted);
+                    word_start = false;
+                    continue;
                 }
-                _ => (false, start, rest.find(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | ')')).map(|e| start + e).unwrap_or(cmd.len())),
-            };
-            out.push(Assignment { name, start: value_start, end: value_end, quoted, value: cmd[value_start..value_end].to_string() });
+            }
         }
+        match b[i] {
+            // A quoted string is one piece of a word, whatever it holds.
+            b'\'' => i = cmd[i + 1..].find('\'').map(|e| i + 1 + e).unwrap_or(b.len()),
+            b'"' => {
+                let mut j = i + 1;
+                while j < b.len() && b[j] != b'"' {
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+                i = j.min(b.len());
+            }
+            b'\\' => i += 1,
+            _ => {}
+        }
+        word_start = i < b.len() && (b[i].is_ascii_whitespace() || matches!(b[i], b';' | b'&' | b'|' | b'('));
+        i += 1;
     }
-    out.sort_by_key(|a| a.start);
     out
 }
 
@@ -202,9 +225,6 @@ pub fn inject_assignment_flags(cmd: &str, flags: &str) -> String {
     let mut out = cmd.to_string();
     // From the last to the first, so earlier positions stay valid.
     for a in flag_assignments(cmd).into_iter().rev() {
-        if a.value.contains('$') {
-            continue;
-        }
         let merged = merge_flags(&a.value, flags);
         let replacement = if !a.quoted && merged.contains(' ') { format!("'{merged}'") } else { merged };
         out.replace_range(a.start..a.end, &replacement);
@@ -506,7 +526,7 @@ pub fn missing_flags(v: &BuildVariant, wanted: &str) -> Vec<String> {
     // A compiler-flags argument of a command takes the place of the
     // environment's value: a flag it does not carry did not reach the
     // compiler, whatever the environment held.
-    let compile_values: Vec<String> = v.configure.iter().chain(v.build.iter()).flat_map(|c| flag_assignments(c)).filter(|a| a.name != "LDFLAGS" && !a.value.contains('$')).map(|a| a.value).collect();
+    let compile_values: Vec<String> = v.configure.iter().chain(v.build.iter()).flat_map(|c| flag_assignments(c)).filter(|a| a.name != "LDFLAGS").map(|a| a.value).collect();
     wanted
         .split_whitespace()
         .filter(|w| !built.iter().any(|t| t.contains(w)) || compile_values.iter().any(|value| !value.split_whitespace().any(|f| f == *w)))
@@ -701,6 +721,22 @@ mod tests {
             assert_eq!(inject_assignment_flags(kept, f), kept);
         }
         assert_eq!(inject_assignment_flags(&inject_assignment_flags("make CFLAGS=-O2", f), f), inject_assignment_flags("make CFLAGS=-O2", f), "merging twice adds nothing");
+        // A value new quotes would change, and an assignment inside another
+        // command's quoted text, are left as they are: such a build goes to repair.
+        for kept in [
+            "./configure CFLAGS=-DVERSION=\\\"1.0\\\"",
+            "./configure CFLAGS=-DVERSION='\"1.0\"'",
+            "sh -c 'cd b && make CFLAGS=-O2 && echo BUILT'",
+            "./configure CFLAGS=\"-DMSG=\\\"hi there\\\" -O2\"",
+            "make CFLAGS=-O2\\ -g",
+            "make CFLAGS=`pkg-config --cflags x`",
+            "make CFLAGS='-O2'-g",
+        ] {
+            assert_eq!(inject_assignment_flags(kept, f), kept, "{kept}");
+        }
+        // After a quoted argument the next word is still read.
+        assert_eq!(inject_assignment_flags("sh -c 'make' && make CFLAGS=-O2", f), "sh -c 'make' && make CFLAGS='-O2 -fsanitize=address -g --coverage'");
+        assert_eq!(inject_assignment_flags("(cd b; make CFLAGS=\"-O2\")", f), "(cd b; make CFLAGS=\"-O2 -fsanitize=address -g --coverage\")");
 
         // A profile whose declared sanitized build passes its flags as arguments.
         let mut p = profile();
