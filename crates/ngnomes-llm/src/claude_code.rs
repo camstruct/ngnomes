@@ -241,13 +241,12 @@ pub fn turn_schema(tools: &[ToolSpec]) -> Value {
         // object the model occasionally emitted `{}` (3 of 224 calls on
         // libexpat). The API refuses anyOf at the root, not here.
         let shapes: Vec<Value> = tools.iter().map(|t| t.parameters.clone()).collect();
-        // An empty list calls nothing. The upper bound stays in the
-        // description: of the array constraints, the API's strict mode
-        // takes only a `minItems` of 0 or 1 and refuses a schema with any
-        // other.
+        // No bounds on the list: the schema stays as it was checked against
+        // the installed CLI. An empty list is read as an answer, which the
+        // agent's nudge handles, and the cap is in the description, with
+        // calls past it named in the next turn.
         props["calls"] = json!({
             "type": "array",
-            "minItems": 1,
             "description": format!("the tools to call (action=call), run in this order; at most {MAX_CALLS_PER_TURN}"),
             "items": {
                 "type": "object",
@@ -544,8 +543,13 @@ mod tests {
         let s = turn_schema(&[spec()]);
         let call = &s["properties"]["calls"]["items"];
         assert_eq!(s["properties"]["calls"]["type"], "array");
-        assert_eq!(s["properties"]["calls"]["minItems"], 1, "an empty list calls nothing");
-        assert!(s["properties"]["calls"].get("maxItems").is_none(), "strict mode refuses an upper bound on an array");
+        // The list has no bounds in the schema, which stays as it was
+        // checked against the installed CLI: an empty list is read as an
+        // answer, and calls past the cap are cut and named next turn.
+        assert!(s["properties"]["calls"].get("minItems").is_none() && s["properties"]["calls"].get("maxItems").is_none(), "{s}");
+        let none = CliResult { structured_output: Some(json!({"action": "call", "calls": []})), ..parse_cli_output(r#"{"result":"nothing to call"}"#).unwrap() };
+        let r = response_from(&none, "m", 1).unwrap();
+        assert!(r.tool_calls.is_empty() && r.content == "nothing to call", "{r:?}");
         assert_eq!(call["properties"]["tool"]["enum"][0], "read_file");
         assert_eq!(call["properties"]["arguments"]["anyOf"][0]["properties"]["path"]["type"], "string");
         assert_eq!(s["required"][0], "action");
