@@ -277,15 +277,17 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         }
         task.push_str(&prompts::budget_note(steps, i + 1, cfg.max_iterations.max(1)));
         let provider = if flagged > 0 { Arc::clone(&llm_strong) } else { Arc::clone(&llm_dyn) };
+        // Notes are for the next attempt; the last has none to write for.
+        let last = i + 1 >= cfg.max_iterations.max(1);
         let mut agent_cfg = AgentConfig { max_steps: steps, ..AgentConfig::default() }
             .nudged(2)
             .labelled(format!("reproduce: {} (iteration {}{})", rep.function_name, i + 1, if flagged > 0 { ", strong tier" } else { "" }))
             .observed(ctx.agent_observer())
             .steered(ctx.agent_steering())
-            .closing(prompts::CLOSING);
+            .closing(if last { prompts::LAST_CLOSING } else { prompts::CLOSING });
         if steps >= 4 {
             let at = steps / 2 + 1;
-            agent_cfg = agent_cfg.reminded(at, prompts::halfway(at - 1, steps));
+            agent_cfg = agent_cfg.reminded(at, prompts::halfway(at - 1, steps, last));
         }
         let agent = AgentLoop::new(provider, tools.clone(), agent_cfg);
         iterations = i + 1;
@@ -376,17 +378,31 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         }
     }
 
-    // Confirmation re-run: the signal must repeat.
+    // Confirmation re-run: the signal must repeat. The files are those the
+    // matched run built and ran. Where anything ran or was written after
+    // it, they are put back and the driver built from them again, or the
+    // confirmation would run what came after.
+    let mut matched_files: Option<Vec<(String, String)>> = None;
     if let Some(idx) = matched_idx {
-        let (run_cmd, plan, script) = {
+        let (build_cmd, run_cmd, plan, script, files, changed) = {
             let st = state.lock().unwrap();
-            (st.runs[idx].run_command.clone(), st.runs[idx].observation.as_ref().map(crate::observe::Plan::of), st.runs[idx].peer.clone())
+            let files = st.run_files.get(idx).cloned().unwrap_or_else(|| st.files.clone());
+            let changed = idx + 1 < st.runs.len() || files != st.files;
+            (st.runs[idx].build_command.clone(), st.runs[idx].run_command.clone(), st.runs[idx].observation.as_ref().map(crate::observe::Plan::of), st.runs[idx].peer.clone(), files, changed)
         };
-        let (record, _obs, _report) = execute_run(sandbox.as_ref(), &target, &settings, &evidence, iterations, "", &run_cmd, None, plan.as_ref(), script.as_ref()).await?;
+        if changed {
+            for (path, content) in &files {
+                sandbox.exec(&crate::tools::write_command(path, content), &ExecOptions::timeout(30)).await?;
+            }
+        }
+        let build = if changed { build_cmd.as_str() } else { "" };
+        let (record, _obs, _report) = execute_run(sandbox.as_ref(), &target, &settings, &evidence, iterations, build, &run_cmd, None, plan.as_ref(), script.as_ref()).await?;
         let repeated = record.matched_expected;
         let mut st = state.lock().unwrap();
         st.runs.push(record);
         st.observed.push(None);
+        st.run_files.push(files.clone());
+        matched_files = Some(files);
         if !repeated {
             reproducer.flaky = true;
             note.push_str("signal did not repeat on the confirmation run (flaky); ");
@@ -394,23 +410,25 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     }
 
     let st = state.lock().unwrap();
+    // A matched record keeps the files of its match, not what was written after it.
+    let files = matched_files.unwrap_or_else(|| st.files.clone());
     reproducer.runs = st.runs.clone();
-    reproducer.files = st.files.iter().map(|(p, _)| p.clone()).collect();
+    reproducer.files = files.iter().map(|(p, _)| p.clone()).collect();
     reproducer.artifacts = st.artifacts.clone();
     if reproducer.expected_matched {
         let (b, r) = st.runs.iter().rev().find(|r| r.matched_expected).map(|r| (r.build_command.clone(), r.run_command.clone())).unwrap_or_default();
-        reproducer.allocation_failure_injected = crate::screen::allocation_failure_injection(st.files.iter().map(|(_, c)| c.as_str()), &b, &r);
+        reproducer.allocation_failure_injected = crate::screen::allocation_failure_injection(files.iter().map(|(_, c)| c.as_str()), &b, &r);
         // How the reproducer got there: through the interface, or by
         // calling and setting what the project keeps to itself.
         let root = ctx.scope.root.clone();
-        let approach = crate::approach::of(graph, &inventory.sources, &|p| std::fs::read_to_string(root.join(p)).ok(), st.files.iter().map(|(p, c)| (p.as_str(), c.as_str())));
+        let approach = crate::approach::of(graph, &inventory.sources, &|p| std::fs::read_to_string(root.join(p)).ok(), files.iter().map(|(p, c)| (p.as_str(), c.as_str())));
         let said = crate::approach::describe(&approach);
         if !said.is_empty() {
             note.push_str(&format!("{said} "));
         }
         reproducer.approach = Some(approach);
     }
-    for (p, content) in &st.files {
+    for (p, content) in &files {
         let shell = !(p.ends_with(".c") || p.ends_with(".cc") || p.ends_with(".cpp") || p.ends_with(".cxx") || p.ends_with(".h"));
         let bytes = if p.ends_with(".c") || p.ends_with(".cc") || p.ends_with(".cpp") || p.ends_with(".cxx") || p.ends_with(".sh") {
             format!("{}{content}", header(rep, &reproducer, &flags, shell, false))

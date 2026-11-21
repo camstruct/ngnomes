@@ -117,19 +117,32 @@ pub fn prior_context(iteration: u32, files: &[(String, String)], runs_summary: &
 
 /// What an attempt is told of its budget and of what the next one is
 /// given: an agent that spends an attempt reading leaves the next nothing.
+/// The last attempt is told that none follows.
 pub fn budget_note(steps: u32, attempt: u32, attempts: u32) -> String {
+    if attempt >= attempts {
+        return format!(
+            "\n=== This attempt ===\nIt has {steps} steps, and it is the last attempt ({attempt} of {attempts}): none follows. Only a run that matches counts. Write and run a reproducer by the middle of the attempt, even an incomplete one: its verdict says what is missing, and there is time left to act on it.\n"
+        );
+    }
     format!(
         "\n=== This attempt ===\nIt has {steps} steps (attempt {attempt} of at most {attempts}). The next attempt starts afresh with your reproducer's files, every run's verdict and coverage, and what you say at the end of this one; what you only read is not carried. Write and run a first reproducer by the middle of the attempt, even an incomplete one: its verdict says what is missing.\n"
     )
 }
 
 /// Put to the agent when half of an attempt's steps are used.
-pub fn halfway(used: u32, steps: u32) -> String {
+pub fn halfway(used: u32, steps: u32, last: bool) -> String {
+    if last {
+        return format!("{used} of this attempt's {steps} steps are used, and no attempt follows. If no reproducer has run yet, write one and run it now, as it stands: only a run can match.");
+    }
     format!("{used} of this attempt's {steps} steps are used. If no reproducer has run yet, write one and run it now, as it stands: a run's verdict and coverage carry into the next attempt, reading does not.")
 }
 
 /// What the last step of an attempt asks for.
 pub const CLOSING: &str = "This is the last step of this attempt. Unless you submit now, reply in text with notes for the next attempt, which starts afresh with your files, the runs' verdicts and these notes: what the target needs to reach the defect (the setup, the calls, the bytes or messages it expects), what each run showed, and what to write or change next.";
+
+/// What the last step of the last attempt asks for: no notes, since no
+/// attempt reads them, but the run or the submission that still counts.
+pub const LAST_CLOSING: &str = "This is the last step of the last attempt, and none follows. If the most recent run matched, submit it now; otherwise run the reproducer once more with your best change: a run that matches counts by its evidence.";
 
 pub const CLUSTER_SYSTEM: &str = "You group verified vulnerability candidates by ROOT CAUSE. Two candidates share a root cause when fixing one defect (one missing check, one wrong invariant, one object corruption) removes both — typically the same callee reached from different call sites, or the same object invariant violated by different writers. Different defects in the same function are NOT one cluster. Answer with ONE JSON object: {\"clusters\":[{\"members\":[\"<id>\",\"<id>\"],\"rationale\":\"one sentence\"}]}. Only list clusters with two or more members; everything else is a singleton.";
 

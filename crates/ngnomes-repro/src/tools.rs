@@ -77,6 +77,9 @@ pub struct ReproState {
     pub runs: Vec<RunRecord>,
     /// Every observation with a signal, parallel to `runs` by index.
     pub observed: Vec<Option<Observed>>,
+    /// The reproducer's files as each run built and ran them, parallel to
+    /// `runs`: a file written after a run is not what that run showed.
+    pub run_files: Vec<Vec<(String, String)>>,
     /// Index into `runs` of the most recent run that matched the prediction.
     pub last_matched: Option<usize>,
     pub artifacts: Vec<String>,
@@ -86,9 +89,23 @@ impl ReproState {
     pub fn last_run(&self) -> Option<&RunRecord> {
         self.runs.last()
     }
-    /// Runs that showed a signal other than the predicted one.
+    /// Runs that showed a signal other than the predicted one, and the
+    /// report a matched run ended on when it matched on a misaligned
+    /// access it went past before it.
     pub fn unexpected(&self) -> Vec<(RunRecord, Observed)> {
-        self.runs.iter().zip(self.observed.iter()).filter(|(r, o)| !r.matched_expected && o.as_ref().map(|o| o.signature.is_some()).unwrap_or(false)).map(|(r, o)| (r.clone(), o.clone().unwrap())).collect()
+        let mut out = Vec::new();
+        for (r, o) in self.runs.iter().zip(self.observed.iter()) {
+            let Some(o) = o else { continue };
+            if !r.matched_expected {
+                if o.signature.is_some() {
+                    out.push((r.clone(), o.clone()));
+                }
+            } else if let Some(f) = o.further.as_deref().filter(|f| f.observed.signature.is_some()) {
+                let run = RunRecord { matched_expected: false, outcome: f.observed.outcome.clone(), signature: f.observed.signature.clone(), artifacts: f.artifacts.clone(), ..r.clone() };
+                out.push((run, f.observed.clone()));
+            }
+        }
+        out
     }
 }
 
@@ -261,6 +278,12 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     };
     let mut observed: Option<Observed> = None;
     let mut last_out = None;
+    // An execution that only went past misaligned accesses ran on after
+    // them, and has not shown what a stateful defect may take several
+    // executions to show: the next one is made. When none shows more, the
+    // first such execution is what the run showed.
+    let hit = |o: &Observed| o.outcome != ReproOutcome::NotReproduced && !o.signature.as_ref().is_some_and(outcome::recoverable);
+    let mut went_past_only: Option<(Observed, ngnomes_sandbox::CommandOutput)> = None;
     for _ in 0..n {
         if settings.coverage {
             let _ = sandbox.exec(&coverage::reset_command(), &ExecOptions::timeout(120)).await;
@@ -270,24 +293,27 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         let out = sandbox.exec(&command, &ExecOptions::timeout(settings.run_timeout_secs).with_env(env.clone()).capturing(RUN_CAPTURE)).await?;
         record.executions += 1;
         record.duration_ms += out.duration_ms;
-        record.exit_code = out.exit_code;
         let obs = outcome::parse(&out, &markers);
-        let hit = obs.outcome != ReproOutcome::NotReproduced;
+        let done = hit(&obs);
+        if went_past_only.is_none() && obs.outcome != ReproOutcome::NotReproduced && !done {
+            went_past_only = Some((obs.clone(), out.clone()));
+        }
         last_out = Some(out);
         observed = Some(obs);
-        if hit {
+        if done {
             break;
         }
     }
+    if !observed.as_ref().is_some_and(hit) {
+        if let Some((obs, out)) = went_past_only {
+            (observed, last_out) = (Some(obs), Some(out));
+        }
+    }
+    record.exit_code = last_out.as_ref().and_then(|o| o.exit_code);
     let mut obs = observed.unwrap_or(Observed { outcome: ReproOutcome::NotReproduced, signature: None, report: String::new(), ..Default::default() });
     if let Some(out) = &last_out {
         if let Some(id) = evidence.put("run-log", out.describe().as_bytes()) {
             record.artifacts.push(id);
-        }
-        if !obs.report.is_empty() {
-            if let Some(id) = evidence.put("sanitizer-report", obs.report.as_bytes()) {
-                record.artifacts.push(id);
-            }
         }
     }
     // What the peer saw of the last execution.
@@ -324,15 +350,26 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     }
     let (mut matched, mut why) = judge(target, &obs, &record.reachability);
     // A misaligned access the run went past may be the defect itself,
-    // when the run went on to end on another report.
+    // when the run went on to end on another report. The run is then
+    // recorded with that access's own report, and the report it ended on
+    // is a signal of its own, kept with its own evidence.
     if !matched {
-        for sig in &obs.recovered {
-            let went_past = Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig.clone()), report: obs.report.clone(), ..Default::default() };
+        for k in 0..obs.recovered.len() {
+            let went_past = Observed { outcome: ReproOutcome::SanitizerError, signature: Some(obs.recovered[k].clone()), report: obs.recovered_reports.get(k).cloned().unwrap_or_default(), ..Default::default() };
             let (ok, w) = judge(target, &went_past, &record.reachability);
             if ok {
                 (matched, why) = (true, format!("{w} (a misaligned access the run went past before it ended on {})", obs.signature.as_ref().map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()));
-                obs.signature = went_past.signature;
-                obs.outcome = went_past.outcome;
+                let mut artifacts = record.artifacts.clone();
+                if !obs.report.is_empty() {
+                    artifacts.extend(evidence.put("sanitizer-report", obs.report.as_bytes()));
+                }
+                let ended = Observed { outcome: obs.outcome.clone(), signature: obs.signature.take(), report: std::mem::take(&mut obs.report), ..Default::default() };
+                obs.further = Some(Box::new(outcome::Further { observed: ended, artifacts }));
+                obs.recovered.remove(k);
+                if k < obs.recovered_reports.len() {
+                    obs.recovered_reports.remove(k);
+                }
+                (obs.outcome, obs.signature, obs.report) = (went_past.outcome, went_past.signature, went_past.report);
                 break;
             }
         }
@@ -359,10 +396,14 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     }
     // A defect no sanitizer reports: the run is repeated under the
     // debugger, and the predicted state decides. A run that raised a
-    // signal is not observed; the signal is what it showed.
+    // signal is not observed; the signal is what it showed. A run that
+    // only went past misaligned accesses ran on to the code after them,
+    // and is observed like a silent one.
+    let mut held = false;
     if let Some(plan) = observation.filter(|_| !matched) {
         let at_peer = plan.prediction == StatePrediction::CredentialAtUnnamedPeer;
-        let decision = if obs.outcome != ReproOutcome::NotReproduced {
+        let went_past = obs.signature.as_ref().is_some_and(outcome::recoverable);
+        let decision = if obs.outcome != ReproOutcome::NotReproduced && !went_past {
             observe::Decision { status: ObservationStatus::Unobserved, why: format!("the run raised a signal before any state could be observed ({why})"), signature: None, report: String::new() }
         } else if at_peer {
             match &heard {
@@ -384,13 +425,18 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
                 record.reachability.file_reached = true;
                 record.reachability.known = true;
             }
-            matched = true;
+            (matched, held) = (true, true);
         }
         why = match decision.status {
             ObservationStatus::Held => decision.why,
-            ObservationStatus::NotHeld => format!("no sanitizer signal, and the predicted state was not observed: {}", decision.why),
+            ObservationStatus::NotHeld => format!("{}, and the predicted state was not observed: {}", if went_past { "only misaligned accesses the run went past" } else { "no sanitizer signal" }, decision.why),
             ObservationStatus::Unobserved => format!("COULD NOT OBSERVE the predicted state: {}", decision.why),
         };
+    }
+    // The sanitizer's report of what the run is recorded as; a state that
+    // held is recorded by the observer's own report, stored above.
+    if !held && !obs.report.is_empty() {
+        record.artifacts.extend(evidence.put("sanitizer-report", obs.report.as_bytes()));
     }
     record.outcome = obs.outcome.clone();
     record.signature = obs.signature.clone();
@@ -411,6 +457,10 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         let text = if obs.report.is_empty() { out.describe() } else { obs.report.clone() };
         report.push_str("--- output ---\n");
         report.push_str(&ngnomes_agent::truncate(&text, 6000));
+    }
+    if let Some(f) = obs.further.as_deref().filter(|f| !f.observed.report.is_empty()) {
+        report.push_str("\n--- the report the run ended on ---\n");
+        report.push_str(&ngnomes_agent::truncate(&f.observed.report, 3000));
     }
     Ok((record, Some(obs), report))
 }
@@ -513,7 +563,8 @@ fn build_or_last(state: &SharedState, build: &str) -> String {
     state.lock().unwrap().runs.iter().rev().find(|r| !r.build_command.trim().is_empty()).map(|r| r.build_command.trim().to_string()).unwrap_or_default()
 }
 
-fn record_run(state: &SharedState, record: RunRecord, obs: Option<Observed>) {
+/// Record a run with the files it built and ran.
+fn record_run(state: &SharedState, record: RunRecord, obs: Option<Observed>, files: Vec<(String, String)>) {
     let mut st = state.lock().unwrap();
     st.artifacts.extend(record.artifacts.iter().cloned());
     let idx = st.runs.len();
@@ -522,6 +573,12 @@ fn record_run(state: &SharedState, record: RunRecord, obs: Option<Observed>) {
     }
     st.runs.push(record);
     st.observed.push(obs);
+    st.run_files.push(files);
+}
+
+/// The reproducer's files as they are now.
+fn current_files(state: &SharedState) -> Vec<(String, String)> {
+    state.lock().unwrap().files.clone()
 }
 
 #[async_trait]
@@ -550,8 +607,9 @@ impl Tool for RunReproducer {
         };
         let repeat = args["repeat"].as_u64().map(|n| n as u32);
         let iteration = self.state.lock().unwrap().iteration;
+        let files = current_files(&self.state);
         let (record, obs, report) = execute_run(self.sandbox.as_ref(), &self.target, &self.settings, &self.evidence, iteration, &build, &run, repeat, None, script.as_ref()).await?;
-        record_run(&self.state, record, obs);
+        record_run(&self.state, record, obs, files);
         Ok(ToolResult::text(report))
     }
 }
@@ -722,8 +780,9 @@ Under the debugger, `run` (and `control_run`) must be the program and plain argu
         }
         let plan = observe::Plan { prediction, control_run };
         let iteration = self.state.lock().unwrap().iteration;
+        let files = current_files(&self.state);
         let (record, obs, report) = execute_run(self.sandbox.as_ref(), &self.target, &self.settings, &self.evidence, iteration, &build, &run, Some(1), Some(&plan), script.as_ref()).await?;
-        record_run(&self.state, record, obs);
+        record_run(&self.state, record, obs, files);
         Ok(ToolResult::text(report))
     }
 }
@@ -739,7 +798,7 @@ impl Tool for SubmitReproducer {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "submit_reproducer".into(),
-            description: "Finish. Accepted only when the most recent run_reproducer produced the predicted signal in the predicted place, and `build`/`run` are exactly that run's commands.".into(),
+            description: "Finish. Accepted only when the most recent run_reproducer produced the predicted signal in the predicted place, `build`/`run` are exactly that run's commands, and the reproducer's files are the ones that run built and ran.".into(),
             parameters: json!({"type":"object","properties":{"build":{"type":"string"},"run":{"type":"string"},"summary":{"type":"string","description":"what the reproducer does and why the defect fires"}},"required":["run","summary"]}),
         }
     }
@@ -747,12 +806,16 @@ impl Tool for SubmitReproducer {
         let st = self.state.lock().unwrap();
         let Some(last) = st.runs.last() else { return Ok(ToolResult::error("nothing has been run yet")) };
         if !last.matched_expected {
-            return Ok(ToolResult::error("the most recent run did not produce the predicted signal in the predicted place; keep iterating (or stop when out of steps — the layer records what you have)"));
+            return Ok(ToolResult::error("the most recent run did not produce the predicted signal in the predicted place; keep iterating (when the steps run out, the layer records the most recent run that matched, with the files that run built)"));
         }
         let build = args["build"].as_str().unwrap_or("").trim();
         let run = args["run"].as_str().unwrap_or("").trim();
         if build != last.build_command.trim() || run != last.run_command.trim() {
             return Ok(ToolResult::error(format!("build/run must be exactly the matched run's commands:\nbuild: {}\nrun: {}", last.build_command, last.run_command)));
+        }
+        if st.run_files.last().is_some_and(|ran| *ran != st.files) {
+            let changed: Vec<&str> = st.files.iter().filter(|f| !st.run_files.last().is_some_and(|ran| ran.contains(f))).map(|(p, _)| p.as_str()).collect();
+            return Ok(ToolResult::error(format!("the reproducer's files changed after the matched run ({}): what is recorded is what a run built and ran. Run the reproducer again as it is now, or write back the version that matched", changed.join(", "))));
         }
         Ok(ToolResult::finish("accepted", args))
     }
@@ -1063,21 +1126,121 @@ mod tests {
         assert_eq!(sb.commands().iter().filter(|c| c.as_str() == ".ngnomes-repro/repro").count(), 3);
     }
 
+    // Real UBSan stacks end with a blank line.
+    const MISALIGNED: &str = "/work/inflate.c:650:9: runtime error: load of misaligned address 0x602000000011 for type 'int', which requires 4 byte alignment\n0x602000000011: note: pointer points here\n    #0 0x1 in inflate /work/inflate.c:650:9\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:9\n\n";
+    const SEGV: &str = "==7==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000 (pc 0x1 bp 0x2 sp 0x3 T0)\n==7==The signal is caused by a READ memory access.\n    #0 0x1 in other /work/zutil.c:9:5\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:12\n\nSUMMARY: AddressSanitizer: SEGV /work/zutil.c:9:5 in other\n";
+
+    fn reports(store: &MemoryStore, scan: ScanId, ids: &[String]) -> Vec<String> {
+        let arts = store.artifacts(scan).unwrap();
+        ids.iter().filter(|id| arts.iter().any(|a| &a.id == *id && a.kind == "sanitizer-report")).map(|id| String::from_utf8(store.artifact_bytes(scan, id).unwrap().unwrap()).unwrap()).collect()
+    }
+
     /// A misaligned access the run went past matches a candidate about
-    /// one, though the run ended on another report.
+    /// one, though the run ended on another report. The run is recorded
+    /// with that access's report, and the report it ended on is a signal
+    /// of its own, with its own report.
     #[tokio::test]
     async fn a_misaligned_access_the_run_went_past_can_be_the_defect() {
         let sb = Arc::new(ScriptedSandbox::new());
         sb.on_stdout("gcov", "NO_GCDA");
-        sb.on(".ngnomes-repro/repro", 1, "/work/inflate.c:650:9: runtime error: load of misaligned address 0x602000000011 for type 'int', which requires 4 byte alignment\n    #0 0x1 in inflate /work/inflate.c:650:9\n==7==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000 (pc 0x1 bp 0x2 sp 0x3 T0)\n    #0 0x1 in other /work/zutil.c:9:5\n");
+        sb.on(".ngnomes-repro/repro", 1, format!("{MISALIGNED}{SEGV}"));
         let mut t = (*target()).clone();
         t.candidate.family = CweFamily::Pointer;
         t.candidate.expected_signal = ExpectedSignal::Ubsan;
         let state: SharedState = Arc::default();
-        let (ev, _) = evidence();
+        let (ev, store) = evidence();
+        let scan = ev.scan;
         let run = RunReproducer { sandbox: sb.clone(), state: state.clone(), target: Arc::new(t), settings: settings(), evidence: ev };
         let r = run.call(json!({"run":".ngnomes-repro/repro"})).await.unwrap();
         assert!(r.content.contains("MATCH") && r.content.contains("a misaligned access the run went past"), "{}", r.content);
+        let output = r.content.split("--- output ---").nth(1).unwrap();
+        assert!(output.contains("misaligned address") && output.contains("--- the report the run ended on ---\n==7==ERROR: AddressSanitizer: SEGV"), "{output}");
+        let st = state.lock().unwrap();
+        let matched = &st.runs[0];
+        assert_eq!(matched.signature.as_ref().map(|s| s.kind.as_str()), Some("misaligned"));
+        let stored = reports(&store, scan, &matched.artifacts);
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        assert!(stored[0].contains("misaligned address") && !stored[0].contains("SEGV"), "the matched run's report is the access it matched on: {}", stored[0]);
+        // The report the run ended on is a signal of its own, shown by its own report.
+        let unexpected = st.unexpected();
+        assert_eq!(unexpected.len(), 1);
+        let (further, obs) = &unexpected[0];
+        assert!(!further.matched_expected && further.signature.as_ref().is_some_and(|s| s.kind == "SEGV") && obs.signature == further.signature);
+        let theirs = reports(&store, scan, &further.artifacts);
+        assert!(theirs.len() == 1 && theirs[0].starts_with("==7==ERROR: AddressSanitizer: SEGV"), "{theirs:?}");
+        assert!(further.artifacts.iter().any(|id| matched.artifacts.contains(id)), "the run log is the run's");
+    }
+
+    /// For a stateful family an execution that only went past misaligned
+    /// accesses ran on after them: the executions go on, and the one that
+    /// shows more is the run's. When none does, the first that went past
+    /// one is.
+    #[tokio::test]
+    async fn an_execution_that_only_went_past_a_misaligned_access_does_not_end_the_repetition() {
+        let uaf = format!("{MISALIGNED}==7==ERROR: AddressSanitizer: heap-use-after-free on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nREAD of size 4 at 0x6020 thread T0\n    #0 0x1 in inflate /work/inflate.c:700:5\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:12\n\nSUMMARY: AddressSanitizer: heap-use-after-free /work/inflate.c:700:5 in inflate\n");
+        let mut t = (*target()).clone();
+        t.candidate.family = CweFamily::Temporal;
+        let (ev, _) = evidence();
+        let sb = ScriptedSandbox::new();
+        sb.on_sequence(".ngnomes-repro/repro", vec![(0, MISALIGNED), (0, MISALIGNED), (1, uaf.as_str())]);
+        let (record, _, text) = execute_run(&sb, &t, &settings(), &ev, 0, "", ".ngnomes-repro/repro", None, None, None).await.unwrap();
+        assert_eq!(record.executions, 3, "{text}");
+        assert!(record.matched_expected && record.signature.as_ref().is_some_and(|s| s.kind == "heap-use-after-free"), "{text}");
+        // Nothing more on any execution: the first that went past one.
+        let sb = ScriptedSandbox::new();
+        sb.on_sequence(".ngnomes-repro/repro", vec![(3, MISALIGNED), (0, ""), (0, "")]);
+        let (record, obs, _) = execute_run(&sb, &t, &settings(), &ev, 0, "", ".ngnomes-repro/repro", None, None, None).await.unwrap();
+        assert_eq!((record.executions, record.exit_code), (3, Some(3)));
+        assert!(record.signature.as_ref().is_some_and(outcome::recoverable) && obs.is_some_and(|o| o.report.contains("misaligned address")));
+    }
+
+    /// A run that only went past a misaligned access ran on to the code
+    /// after it: the predicted state is looked for, as after a silent run.
+    #[tokio::test]
+    async fn a_run_that_went_past_a_misaligned_access_is_observed() {
+        let plan = observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "inflate".into(), object: WatchedObject::Field { expr: "s->window".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro small".into() };
+        let (ev, _) = evidence();
+        for output in [MISALIGNED, ""] {
+            let sb = ScriptedSandbox::new();
+            sb.on(".ngnomes-repro/repro", 0, output);
+            let (record, _, text) = execute_run(&sb, &target(), &settings(), &ev, 0, "", ".ngnomes-repro/repro big", Some(1), Some(&plan), None).await.unwrap();
+            assert!(sb.commands().iter().any(|c| c.contains("observer.py --args")), "the observer ran: {text}");
+            assert!(!text.contains("raised a signal before any state could be observed") && record.observation.is_some(), "{text}");
+        }
+        // Any other signal is what the run showed.
+        let sb = ScriptedSandbox::new();
+        sb.on(".ngnomes-repro/repro", 1, "==1==ERROR: AddressSanitizer: heap-use-after-free on address 0x6\n    #0 0x1 in inflate /work/inflate.c:1234:9\n");
+        let (_, _, text) = execute_run(&sb, &target(), &settings(), &ev, 0, "", ".ngnomes-repro/repro big", Some(1), Some(&plan), None).await.unwrap();
+        assert!(!sb.commands().iter().any(|c| c.contains("observer.py --args")) && text.contains("raised a signal before any state could be observed"), "{text}");
+    }
+
+    /// A file written after the matched run is not what the run showed:
+    /// the submission is refused until the files are the ones that ran.
+    #[tokio::test]
+    async fn a_file_written_after_the_matched_run_is_not_submitted_under_it() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on("--go", 1, ASAN);
+        sb.on_stdout("gcov", "DUMPED");
+        sb.with_file(coverage::DUMP_PATH, GCOV);
+        let state: SharedState = Arc::default();
+        let (ev, _) = evidence();
+        let write = WriteReproducer { sandbox: sb.clone(), state: state.clone(), root: std::env::temp_dir(), inventory: Arc::new(Default::default()) };
+        let run = RunReproducer { sandbox: sb.clone(), state: state.clone(), target: target(), settings: settings(), evidence: ev };
+        let submit = SubmitReproducer { state: state.clone() };
+        let call = json!({"build":"cc .ngnomes-repro/repro.c -o .ngnomes-repro/bin","run":".ngnomes-repro/bin --go","summary":"s"});
+        write.call(json!({"path":"repro.c","content":"/* A */ int main(void){return 0;}"})).await.unwrap();
+        assert!(run.call(call.clone()).await.unwrap().content.contains("MATCH"));
+        write.call(json!({"path":"repro.c","content":"/* B */ int main(void){return 0;}"})).await.unwrap();
+        let r = submit.call(call.clone()).await.unwrap();
+        assert!(r.finish.is_none() && r.content.contains("changed after the matched run (.ngnomes-repro/repro.c)"), "{}", r.content);
+        assert!(state.lock().unwrap().run_files[0][0].1.contains("/* A */"), "the run keeps the files it ran");
+        // The version that matched, written back: accepted.
+        write.call(json!({"path":"repro.c","content":"/* A */ int main(void){return 0;}"})).await.unwrap();
+        assert!(submit.call(call.clone()).await.unwrap().finish.is_some());
+        // Or the new version run, and matched.
+        write.call(json!({"path":"repro.c","content":"/* B */ int main(void){return 0;}"})).await.unwrap();
+        assert!(run.call(call.clone()).await.unwrap().content.contains("MATCH"));
+        assert!(submit.call(call).await.unwrap().finish.is_some());
     }
 
     #[tokio::test]

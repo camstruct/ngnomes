@@ -26,6 +26,21 @@ pub struct Observed {
     /// it (`signature`): the one check the build lets a run recover from.
     /// One of them may be what a candidate is about.
     pub recovered: Vec<CrashSignature>,
+    /// The report of each access in `recovered`, in the same order: from
+    /// its first line to the next report's.
+    pub recovered_reports: Vec<String>,
+    /// The report that ended the run, when what the candidate matched was
+    /// a misaligned access the run went past before it: a signal of its
+    /// own, with the evidence that shows it.
+    pub further: Option<Box<Further>>,
+}
+
+/// A report a matched run ended on that is not the one it matched on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Further {
+    pub observed: Observed,
+    /// The run's artifacts, with this report in the place of the matched one.
+    pub artifacts: Vec<String>,
 }
 
 /// The one report a run goes on after: the build makes the alignment
@@ -42,9 +57,20 @@ pub fn recoverable(sig: &CrashSignature) -> bool {
 /// from the sanitizer runtime, libc and the reproducer driver are dropped.
 pub fn parse(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
     let mut observed = parse_signal(out, tree_markers);
-    // Known by its records too: a stream the sandbox cut has lost the headline.
-    if [&out.stderr, &out.stdout].iter().any(|t| t.contains("LeakSanitizer") || t.contains("leak of ")) {
-        observed.leaks = Leaks::of(&format!("{}\n{}", out.stdout, out.stderr));
+    // Each stream on its own: LeakSanitizer prints at exit, at the end of
+    // the stream it writes to, so a cut at the start of that stream has
+    // most often left the report whole, and a cut in the other stream
+    // removed none of its records. Known by its records too: a stream
+    // the sandbox cut may have lost the headline.
+    for text in [&out.stdout, &out.stderr] {
+        if !(text.contains("LeakSanitizer") || text.contains("leak of ")) {
+            continue;
+        }
+        let leaks = Leaks::of(text);
+        if !leaks.records.is_empty() || text.contains(LEAK_HEADLINE) {
+            observed.leaks.records.extend(leaks.records);
+            observed.leaks.cut |= leaks.cut;
+        }
     }
     observed
 }
@@ -52,15 +78,17 @@ pub fn parse(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
 fn parse_signal(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
     let text = format!("{}\n{}", out.stdout, out.stderr);
     let assertion = text.lines().find(|l| is_assertion(l));
-    let (primary, mut recovered) = parse_sanitizer(&text, tree_markers);
+    let (primary, recovered) = parse_sanitizer(&text, tree_markers);
     let mut observed = parse_primary(out, &text, assertion, primary);
+    let (mut recovered, mut reports): (Vec<CrashSignature>, Vec<String>) = recovered.into_iter().unzip();
     // Nothing ended the run but the misaligned accesses it went past: the
     // first of them is what it showed.
     if observed.outcome == ReproOutcome::NotReproduced && !recovered.is_empty() {
         let sig = recovered.remove(0);
-        observed = Observed { outcome: ReproOutcome::SanitizerError, report: excerpt(&text, &sig.headline), signature: Some(sig), ..Default::default() };
+        observed = Observed { outcome: ReproOutcome::SanitizerError, report: reports.remove(0), signature: Some(sig), ..Default::default() };
     }
     observed.recovered = recovered;
+    observed.recovered_reports = reports;
     observed
 }
 
@@ -160,35 +188,66 @@ fn signal_from_exit(code: Option<i32>, text: &str) -> Option<CrashSignature> {
     Some(CrashSignature { tool: "signal".into(), kind: kind.into(), frames: vec![], headline: format!("process died with {kind} (exit status {code:?})") })
 }
 
+/// The first line of LeakSanitizer's report.
+const LEAK_HEADLINE: &str = "ERROR: LeakSanitizer:";
+
+/// The tool and the kind of the report a line begins, if it begins one.
+fn headline(l: &str) -> Option<(&'static str, String)> {
+    Some(if let Some(rest) = after(l, "ERROR: AddressSanitizer:") {
+        ("asan", asan_kind(rest))
+    } else if after(l, LEAK_HEADLINE).is_some() {
+        ("lsan", "leak".to_string())
+    } else if let Some(rest) = after(l, "ERROR: ThreadSanitizer:") {
+        // A deadly signal in a ThreadSanitizer build (`SEGV on unknown
+        // address`): a fault like any other, one stack, no race.
+        ("signal", asan_kind(rest))
+    } else if let Some(rest) = after(l, "WARNING: ThreadSanitizer:") {
+        ("tsan", tsan_kind(rest))
+    } else if let Some(rest) = after(l, "WARNING: MemorySanitizer:") {
+        ("msan", first_words(rest, 1))
+    } else if let Some(rest) = after(l, "ERROR: UndefinedBehaviorSanitizer:") {
+        ("ubsan", first_words(rest, 1))
+    } else if let Some(rest) = after(l, "runtime error:") {
+        ("ubsan", ubsan_kind(rest))
+    } else if after(l, "ERROR: HWAddressSanitizer:").is_some() {
+        ("asan", "hwasan".to_string())
+    } else {
+        return None;
+    })
+}
+
+/// The text of the report that begins at `lines[0]`: up to the next
+/// report's first line, or through its own closing `SUMMARY:` line, capped.
+fn report_text(lines: &[&str]) -> String {
+    let mut end = lines.len();
+    for (k, l) in lines.iter().enumerate().skip(1) {
+        let t = l.trim();
+        if headline(t).is_some() {
+            end = k;
+            break;
+        }
+        if t.starts_with("SUMMARY:") {
+            end = k + 1;
+            break;
+        }
+    }
+    let mut s = lines[..end].join("\n").trim_end().to_string();
+    if s.len() > 6000 {
+        s.truncate(char_floor(&s, 6000));
+        s.push_str("\n…");
+    }
+    s
+}
+
 /// The first report that ends a run, and before it the reports the run
-/// went past (`recoverable`).
-fn parse_sanitizer(text: &str, tree_markers: &[&str]) -> (Option<CrashSignature>, Vec<CrashSignature>) {
+/// went past (`recoverable`), each with its own text.
+fn parse_sanitizer(text: &str, tree_markers: &[&str]) -> (Option<CrashSignature>, Vec<(CrashSignature, String)>) {
     let lines: Vec<&str> = text.lines().collect();
     let mut headline_seen = false;
-    let mut recovered: Vec<CrashSignature> = Vec::new();
+    let mut recovered: Vec<(CrashSignature, String)> = Vec::new();
     for (i, raw) in lines.iter().enumerate() {
         let l = raw.trim();
-        let (tool, kind) = if let Some(rest) = after(l, "ERROR: AddressSanitizer:") {
-            ("asan", asan_kind(rest))
-        } else if after(l, "ERROR: LeakSanitizer:").is_some() {
-            ("lsan", "leak".to_string())
-        } else if let Some(rest) = after(l, "ERROR: ThreadSanitizer:") {
-            // A deadly signal in a ThreadSanitizer build (`SEGV on unknown
-            // address`): a fault like any other, one stack, no race.
-            ("signal", asan_kind(rest))
-        } else if let Some(rest) = after(l, "WARNING: ThreadSanitizer:") {
-            ("tsan", tsan_kind(rest))
-        } else if let Some(rest) = after(l, "WARNING: MemorySanitizer:") {
-            ("msan", first_words(rest, 1))
-        } else if let Some(rest) = after(l, "ERROR: UndefinedBehaviorSanitizer:") {
-            ("ubsan", first_words(rest, 1))
-        } else if let Some(rest) = after(l, "runtime error:") {
-            ("ubsan", ubsan_kind(rest))
-        } else if after(l, "ERROR: HWAddressSanitizer:").is_some() {
-            ("asan", "hwasan".to_string())
-        } else {
-            continue;
-        };
+        let Some((tool, kind)) = headline(l) else { continue };
         headline_seen = true;
         // A race on a gcov counter is the coverage instrumentation racing
         // with itself, not the project: look for the next report.
@@ -204,7 +263,7 @@ fn parse_sanitizer(text: &str, tree_markers: &[&str]) -> (Option<CrashSignature>
         }
         let sig = CrashSignature { tool: tool.into(), kind, frames, headline: l.to_string() };
         if recoverable(&sig) {
-            recovered.push(sig);
+            recovered.push((sig, report_text(&lines[i..])));
             continue;
         }
         return (Some(sig), recovered);
@@ -685,18 +744,23 @@ pub struct LeakRecord {
     pub frames: Vec<String>,
 }
 
-/// A stream's leak records, and whether the sandbox dropped its start.
+/// A stream's leak records, and whether the sandbox cut the report.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Leaks {
     pub records: Vec<LeakRecord>,
-    /// The stream was longer than a run keeps and its first lines are
-    /// gone: the records that were there may be the ones that matter.
+    /// The stream was longer than a run keeps and the report's first
+    /// lines went with its start: the records that were there may be the
+    /// ones that matter.
     pub cut: bool,
 }
 
 impl Leaks {
+    /// The records of one stream. A stream the sandbox cut is cut for the
+    /// report only when the report's first line went with what was
+    /// dropped: a report that begins after the cut is whole.
     pub fn of(text: &str) -> Leaks {
-        Leaks { records: leak_records(text), cut: text.lines().any(cut_marker) }
+        let cut = text.lines().position(cut_marker).is_some_and(|at| !text.lines().skip(at + 1).any(|l| l.contains(LEAK_HEADLINE)));
+        Leaks { records: leak_records(text), cut }
     }
 }
 
@@ -923,6 +987,13 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert!(o.report.starts_with("==7==ERROR: AddressSanitizer"), "{}", o.report);
         assert_eq!(o.recovered.len(), 2);
         assert!(recoverable(&o.recovered[0]) && o.recovered[0].frames[0] == "? src/wire.c:30");
+        // Each access the run went past keeps its own report, up to the next one's first line.
+        assert_eq!(o.recovered_reports.len(), 2);
+        assert_eq!(o.recovered_reports[1], misaligned.trim_end(), "{:?}", o.recovered_reports);
+        assert!(!o.recovered_reports.iter().any(|r| r.contains("AddressSanitizer")));
+        // With clang's closing line, the report ends there.
+        let closed = format!("{misaligned}\nSUMMARY: UndefinedBehaviorSanitizer: undefined-behavior /work/src/wire.c:30:9\nprogram output\n{overflow}");
+        assert!(parse(&out(Some(1), &closed, false), &["/work/"]).recovered_reports[0].ends_with("undefined-behavior /work/src/wire.c:30:9"));
         assert!(family_matches(CweFamily::Spatial, &o));
         // Nothing else ended it: the misaligned access is what it showed.
         let only = parse(&out(Some(0), misaligned, false), &["/work/"]);
@@ -1089,6 +1160,33 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert_eq!(through(&held, &["doc_parse"]), Some(false), "the driver's handle shares no frame with the change");
     }
 
+    /// LeakSanitizer prints at exit, at the end of its stream: a cut at the
+    /// start of that stream, past which the report begins, has left it
+    /// whole, and a cut in the other stream removed none of its records.
+    /// Such a report still says whose the leak is.
+    #[test]
+    fn a_leak_report_the_cut_left_whole_still_settles_whose_it_is() {
+        let report = "==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 1024 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in calloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x402 in ctx_new /work/lib/ctx.c:40\n    #2 0x403 in main /work/.ngnomes-repro/repro.c:80\n\nIndirect leak of 72 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x404 in parse_body /work/lib/body.c:539\n    #2 0x407 in main /work/.ngnomes-repro/repro.c:91\n\nSUMMARY: AddressSanitizer: 1096 byte(s) leaked in 2 allocation(s).\n";
+        let changed = |f: &str| f.starts_with("parse_body ");
+        let run = |stdout: String, stderr: String| parse(&CommandOutput { command: "./r".into(), exit_code: Some(23), timed_out: false, refused: false, stdout, stderr, duration_ms: 1 }, &["/work"]);
+        let cut = "…[2000000 bytes truncated]\n";
+        let quiet = run(String::new(), report.to_string());
+        assert_eq!(leak_through(&quiet.leaks, &changed), Some(false), "the driver's handle");
+        // A chatty target: its stdout was cut, the report on stderr is whole.
+        let chatty = run(format!("{cut}line 99999 of output\n"), report.to_string());
+        assert_eq!((chatty.leaks.records.len(), chatty.leaks.cut), (2, false));
+        assert_eq!(leak_through(&chatty.leaks, &changed), Some(false));
+        // Warnings filled stderr before the report: the cut is before its first line.
+        let warned = run(String::new(), format!("{cut}warning: bad input 5\nwarning: bad input 6\n{report}"));
+        assert_eq!(leak_through(&warned.leaks, &changed), Some(false));
+        // Cut through the report itself: settles nothing.
+        let through = run(String::new(), format!("{cut}{}", report.split_once("\n\n").unwrap().1));
+        assert!(through.leaks.cut && leak_through(&through.leaks, &changed).is_none());
+        // A report the driver sent to stdout is read there.
+        let redirected = run(format!("{cut}{report}"), String::new());
+        assert_eq!(leak_through(&redirected.leaks, &changed), Some(false));
+    }
+
     /// The leak records are read from the whole stream, not from the
     /// excerpt the report keeps: LeakSanitizer prints the largest blocks
     /// first, and a small block the change lost comes after the driver's.
@@ -1105,7 +1203,7 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert!(!o.report.contains("tree_build") && o.report.len() < 7000, "the excerpt does not reach the last record");
         assert_eq!(o.leaks.records.len(), 41);
         assert_eq!(leak_through(&o.leaks, &|f: &str| f.starts_with("tree_build ")), Some(true));
-        // A stream the sandbox cut settles nothing.
+        // A stream the sandbox cut through the report settles nothing.
         let cut = CommandOutput { stderr: format!("…[2000000 bytes truncated]\n{}", &big[big.len() / 2..]), ..out.clone() };
         assert!(parse(&cut, &["/work"]).leaks.cut);
         // Cuts fall on characters, wherever the bytes lie.
