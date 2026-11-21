@@ -509,6 +509,111 @@ pub fn passages_of_rules(rules: &[ProjectRule], passages: &[Passage], sites: &Ha
     out
 }
 
+/// When a rule names a function: what of the function's name the rule
+/// must use, and how rare that must be.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Naming {
+    /// Two words that stand side by side in the name must stand side by
+    /// side in the rule's sentence or passage (`is_public_suffix` and "a
+    /// public suffix"); otherwise one word of the name in the rule's
+    /// words is enough.
+    pub phrase: bool,
+    /// The most rules, as a share of the ledger, that may use the word or
+    /// the pair: one every rule uses names nothing.
+    pub rule_share: f64,
+    /// The most hunted functions whose names may carry the word or the
+    /// pair; `None` for no limit. A pair a whole family of names carries
+    /// (a prefix) says which family, not which function.
+    pub names: Option<usize>,
+    /// Rules kept per function.
+    pub max: usize,
+}
+
+impl Naming {
+    /// A word of the name that few rules use.
+    pub const WORD: Naming = Naming { phrase: false, rule_share: 0.05, names: None, max: 4 };
+    /// Two words of the name, side by side in the rule, that few rules
+    /// use and few names carry.
+    pub const PHRASE: Naming = Naming { phrase: true, rule_share: 0.05, names: Some(2), max: 4 };
+}
+
+/// Consecutive pairs of the words of `text` that say something.
+fn pairs(text: &str) -> BTreeSet<(String, String)> {
+    let w: Vec<String> = words(text).into_iter().filter(|w| !common(w)).collect();
+    w.windows(2).map(|p| (p[0].clone(), p[1].clone())).collect()
+}
+
+/// The rules each hunted function is named by: the ones that use what
+/// the function's own name says, in words (or pairs of words) few rules
+/// use and, if `naming.names` is set, few other names carry. By its name
+/// the function is where such a rule is enforced. At most `naming.max`
+/// per function, the ones whose shared words are rarest first, then the
+/// ones `plan` would score highest, then in ledger order.
+pub fn named(rules: &[ProjectRule], graph: &Graph, sources: &SourceCache, hunted: &[Uuid], naming: &Naming) -> HashMap<Uuid, Vec<usize>> {
+    let of_rule: Vec<BTreeSet<String>> = rules.iter().map(|r| words(&format!("{} {} {}", r.rule, r.quote, r.subjects.join(" "))).into_iter().filter(|w| !common(w)).collect()).collect();
+    let pairs_of_rule: Vec<BTreeSet<(String, String)>> = rules.iter().map(|r| pairs(&format!("{} {}", r.rule, r.quote))).collect();
+    let mut df: HashMap<&String, usize> = HashMap::new();
+    for ws in &of_rule {
+        for w in ws {
+            *df.entry(w).or_insert(0) += 1;
+        }
+    }
+    let mut pair_df: HashMap<&(String, String), usize> = HashMap::new();
+    for ps in &pairs_of_rule {
+        for p in ps {
+            *pair_df.entry(p).or_insert(0) += 1;
+        }
+    }
+    let weight = |w: &String| 10 + (100.0 * ((rules.len() as f64 + 1.0) / (*df.get(w).unwrap_or(&0) as f64 + 1.0)).ln()) as usize;
+    // A word only one rule uses is rare in a ledger of any size.
+    let floor = ((naming.rule_share * rules.len() as f64) as usize).max(1);
+    let functions: Vec<&FunctionRecord> = hunted.iter().filter_map(|id| graph.get(*id)).collect();
+    let name_words: Vec<BTreeSet<String>> = functions.iter().map(|f| words(&f.name).into_iter().filter(|w| !common(w)).collect()).collect();
+    let name_pairs: Vec<BTreeSet<(String, String)>> = functions.iter().map(|f| pairs(&f.name)).collect();
+    let mut carried: HashMap<&String, usize> = HashMap::new();
+    for ws in &name_words {
+        for w in ws {
+            *carried.entry(w).or_insert(0) += 1;
+        }
+    }
+    let mut pairs_carried: HashMap<&(String, String), usize> = HashMap::new();
+    for ps in &name_pairs {
+        for p in ps {
+            *pairs_carried.entry(p).or_insert(0) += 1;
+        }
+    }
+    let few_names = |n: usize| naming.names.map(|most| n <= most).unwrap_or(true);
+    let mut out = HashMap::new();
+    for (k, f) in functions.iter().enumerate() {
+        let name = &name_words[k];
+        let mut body: Option<BTreeSet<String>> = None;
+        let mut hits: Vec<(usize, usize, usize)> = Vec::new();
+        for (i, ws) in of_rule.iter().enumerate() {
+            // The words of the name this rule names it by.
+            let by: Vec<&String> = if naming.phrase {
+                name_pairs[k].iter().filter(|p| pairs_of_rule[i].contains(*p) && pair_df[p] <= floor && few_names(pairs_carried[p])).flat_map(|(a, b)| [a, b]).collect()
+            } else {
+                ws.iter().filter(|w| name.contains(*w) && df[w] <= floor && few_names(carried[w])).collect()
+            };
+            if by.is_empty() {
+                continue;
+            }
+            let body = body.get_or_insert_with(|| words(&sources.function(f)).into_iter().filter(|w| !common(w)).collect());
+            // `plan`'s score for the pair, to order rules that name the function equally.
+            let shared: usize = ws.iter().filter(|w| name.contains(*w) || body.contains(*w)).map(weight).sum::<usize>() + ws.iter().filter(|w| name.contains(*w)).map(weight).sum::<usize>();
+            let by: BTreeSet<&String> = by.into_iter().collect();
+            hits.push((by.into_iter().map(weight).sum(), shared, i));
+        }
+        if hits.is_empty() {
+            continue;
+        }
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+        hits.truncate(naming.max);
+        out.insert(f.id, hits.into_iter().map(|(_, _, i)| i).collect());
+    }
+    out
+}
+
 /// Collect the rules: documents of the tree, then the specifications
 /// they link to when fetching is allowed.
 pub async fn collect(ctx: &LayerContext, graph: &Graph, hunted: &[Uuid], fetcher: &Arc<dyn Fetcher>) -> Result<Ledger> {
@@ -773,5 +878,66 @@ mod tests {
         // contents, which stated none, is not among them.
         assert_eq!(passages_of_rules(&rules, &passages, &sites).get(&f), Some(&vec![1, 2]));
         assert!(passages_of_rules(&rules, &passages, &HashMap::new()).is_empty());
+    }
+
+    fn function(name: &str) -> FunctionRecord {
+        FunctionRecord { id: Uuid::new_v4(), file: "lib/store.c".into(), name: name.into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: 1, line_end: 2, body_hash: String::new(), is_static: true, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![] }
+    }
+
+    fn rule(id: &str, rule: &str, quote: &str, subjects: &[&str]) -> ProjectRule {
+        ProjectRule { id: id.into(), source: "spec.txt".into(), external: true, quote: quote.into(), rule: rule.into(), subjects: subjects.iter().map(|s| s.to_string()).collect() }
+    }
+
+    #[test]
+    fn a_rule_names_the_function_its_name_says() {
+        let rules = vec![
+            rule("label", "A record whose label is a reserved label must be refused.", "If the label is a reserved label: abort these steps and ignore the record.", &["reserved label"]),
+            rule("header", "Each header must be read before its record.", "The header MUST be read before the record.", &["header", "record"]),
+            rule("parse", "Every record must be parsed exactly once.", "Each record MUST be parsed exactly once.", &["record"]),
+            rule("ticket", "A ticket must not be used after its lifetime.", "A ticket MUST NOT be used after its lifetime.", &["ticket", "lifetime"]),
+        ];
+        let fs = vec![function("is_reserved_label"), function("read_header"), function("store_record")];
+        let ids: Vec<Uuid> = fs.iter().map(|f| f.id).collect();
+        let graph = Graph::of(fs, vec![]);
+        let sources = SourceCache::new(PathBuf::from("/nonexistent"));
+        let by_phrase = named(&rules, &graph, &sources, &ids, &Naming::PHRASE);
+        // "reserved label" stands side by side in the name and in one rule.
+        assert_eq!(by_phrase.get(&ids[0]), Some(&vec![0]));
+        // `read_header` shares two words with a rule, in the other order: no phrase.
+        assert!(!by_phrase.contains_key(&ids[1]));
+        // One word is enough without the phrase, if few rules use it.
+        let by_word = named(&rules, &graph, &sources, &ids, &Naming::WORD);
+        assert_eq!(by_word.get(&ids[1]), Some(&vec![1]));
+        // "record" is in three rules of four: it names nothing.
+        assert!(!by_word.contains_key(&ids[2]));
+    }
+
+    #[test]
+    fn a_phrase_a_family_of_names_carries_names_none_of_them() {
+        let rules = vec![rule("label", "A reserved label must be refused.", "A reserved label MUST be refused.", &["reserved label"]), rule("ticket", "A ticket must not be used past the ticket lifetime.", "A ticket MUST NOT be used past the ticket lifetime.", &["ticket"])];
+        let fs = vec![function("is_reserved_label"), function("reserved_label_count"), function("free_reserved_label"), function("ticket_lifetime_check")];
+        let ids: Vec<Uuid> = fs.iter().map(|f| f.id).collect();
+        let graph = Graph::of(fs, vec![]);
+        let sources = SourceCache::new(PathBuf::from("/nonexistent"));
+        let named_by = named(&rules, &graph, &sources, &ids, &Naming::PHRASE);
+        assert!(ids[..3].iter().all(|id| !named_by.contains_key(id)), "three names carry the pair: {named_by:?}");
+        assert_eq!(named_by.get(&ids[3]), Some(&vec![1]));
+        let any_names = Naming { names: None, ..Naming::PHRASE };
+        assert_eq!(named(&rules, &graph, &sources, &ids, &any_names).len(), 4);
+    }
+
+    #[test]
+    fn the_rule_that_shares_the_rarest_words_comes_first() {
+        let rules = vec![
+            rule("once", "A ticket must be used once.", "A ticket MUST be used once.", &["ticket"]),
+            rule("lifetime", "A ticket must not be used after its lifetime.", "A ticket MUST NOT be used after its lifetime ends.", &["ticket", "lifetime"]),
+            rule("bound", "A ticket must be bound to one session.", "A ticket MUST be bound to the session.", &["ticket", "session"]),
+        ];
+        let f = function("ticket_lifetime_check");
+        let id = f.id;
+        let graph = Graph::of(vec![f], vec![]);
+        let sources = SourceCache::new(PathBuf::from("/nonexistent"));
+        let word = Naming { rule_share: 1.0, max: 2, ..Naming::WORD };
+        assert_eq!(named(&rules, &graph, &sources, &[id], &word).get(&id), Some(&vec![1, 0]));
     }
 }
