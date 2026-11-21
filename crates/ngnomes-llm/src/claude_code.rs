@@ -12,7 +12,8 @@
 //! * Conversations continue with `--resume <session_id>`: the provider
 //!   remembers which transcript prefix each session has seen and sends only
 //!   the new messages. If a resume fails, the whole transcript is replayed
-//!   in a fresh session.
+//!   in a fresh session. A turn that listed more calls than a turn runs is
+//!   told so at the head of the next one.
 //!
 //! Subscription terms are the operator's responsibility: this is their own
 //! Claude Code login, used on their own machine, for their own scans.
@@ -40,8 +41,16 @@ pub struct ClaudeCodeProvider {
     model: String,
     timeout: Duration,
     max_retries: u32,
-    /// transcript-prefix hash → session id that has seen exactly that prefix.
-    sessions: Mutex<HashMap<u64, String>>,
+    /// transcript-prefix hash → the session that has seen exactly that prefix.
+    sessions: Mutex<HashMap<u64, Session>>,
+}
+
+/// A CLI session, filed under the transcript prefix it has seen.
+struct Session {
+    id: String,
+    /// Calls the session's last turn listed past [`MAX_CALLS_PER_TURN`]:
+    /// the session holds them, but they never ran.
+    unrun: usize,
 }
 
 /// Start the CLI. A file that some process still holds open for writing
@@ -194,8 +203,31 @@ pub fn parse_cli_output(stdout: &str) -> std::result::Result<CliResult, String> 
     serde_json::from_str(&stdout[start..]).map_err(|e| format!("malformed claude output: {e}"))
 }
 
-/// Calls taken from one turn; the rest of a longer list is dropped.
+/// Calls taken from one turn. The rest of a longer list does not run, and
+/// the next turn of the session says so ([`unrun_notice`]).
 pub const MAX_CALLS_PER_TURN: usize = 8;
+
+/// Calls a turn listed past [`MAX_CALLS_PER_TURN`], which [`response_from`]
+/// leaves out.
+fn calls_past_cap(res: &CliResult) -> usize {
+    res.structured_output
+        .as_ref()
+        .filter(|so| so.get("action").and_then(|a| a.as_str()) == Some("call"))
+        .and_then(|so| so.get("calls"))
+        .and_then(|c| c.as_array())
+        .map(|c| c.len().saturating_sub(MAX_CALLS_PER_TURN))
+        .unwrap_or(0)
+}
+
+/// What the head of the next turn says when the last one listed more
+/// calls than a turn runs. The session holds the model's whole list and
+/// the results come back for the first calls only: without this the model
+/// reads the calls it is missing results for as calls that ran.
+pub fn unrun_notice(unrun: usize) -> String {
+    let listed = MAX_CALLS_PER_TURN + unrun;
+    let missing = if unrun == 1 { format!("call {listed} did not run") } else { format!("calls {} to {listed} did not run", MAX_CALLS_PER_TURN + 1) };
+    format!("[harness] Your last turn listed {listed} tool calls and a turn runs at most {MAX_CALLS_PER_TURN}: the first {MAX_CALLS_PER_TURN} ran and their results follow; {missing}. Make again the calls you still need.")
+}
 
 /// Structured-output schema for one turn.
 pub fn turn_schema(tools: &[ToolSpec]) -> Value {
@@ -209,8 +241,13 @@ pub fn turn_schema(tools: &[ToolSpec]) -> Value {
         // object the model occasionally emitted `{}` (3 of 224 calls on
         // libexpat). The API refuses anyOf at the root, not here.
         let shapes: Vec<Value> = tools.iter().map(|t| t.parameters.clone()).collect();
+        // An empty list calls nothing. The upper bound stays in the
+        // description: of the array constraints, the API's strict mode
+        // takes only a `minItems` of 0 or 1 and refuses a schema with any
+        // other.
         props["calls"] = json!({
             "type": "array",
+            "minItems": 1,
             "description": format!("the tools to call (action=call), run in this order; at most {MAX_CALLS_PER_TURN}"),
             "items": {
                 "type": "object",
@@ -412,9 +449,9 @@ impl LlmProvider for ClaudeCodeProvider {
             let sessions = self.sessions.lock().unwrap();
             for n in (1..rest.len()).rev() {
                 if rest[n - 1].role == Role::Assistant {
-                    if let Some(sid) = sessions.get(&hash_prefix(&rest[..n])) {
+                    if let Some(s) = sessions.get(&hash_prefix(&rest[..n])) {
                         split_at = Some(n);
-                        session = Some(sid.clone());
+                        session = Some((s.id.clone(), s.unrun));
                         break;
                     }
                 }
@@ -425,11 +462,14 @@ impl LlmProvider for ClaudeCodeProvider {
         let mut last_err = None;
         for attempt in 0..=self.max_retries {
             let (args, prompt) = match (&session, split_at) {
-                (Some(sid), Some(n)) if attempt == 0 => {
+                (Some((sid, unrun)), Some(n)) if attempt == 0 => {
                     let mut a = base.clone();
                     a.push("--resume".into());
                     a.push(sid.clone());
-                    let prompt = rest[n..].iter().map(render_user_turn).collect::<Vec<_>>().join("\n\n");
+                    // The session holds every call its last turn listed;
+                    // only the first ones have results below.
+                    let notice = (*unrun > 0).then(|| unrun_notice(*unrun));
+                    let prompt = notice.into_iter().chain(rest[n..].iter().map(render_user_turn)).collect::<Vec<_>>().join("\n\n");
                     (a, prompt)
                 }
                 _ => {
@@ -450,7 +490,7 @@ impl LlmProvider for ClaudeCodeProvider {
                     if !res.session_id.is_empty() {
                         let mut seen = rest.clone();
                         seen.push(resp.as_message());
-                        self.sessions.lock().unwrap().insert(hash_prefix(&seen), res.session_id.clone());
+                        self.sessions.lock().unwrap().insert(hash_prefix(&seen), Session { id: res.session_id.clone(), unrun: calls_past_cap(&res) });
                     }
                     return Ok(resp);
                 }
@@ -504,6 +544,8 @@ mod tests {
         let s = turn_schema(&[spec()]);
         let call = &s["properties"]["calls"]["items"];
         assert_eq!(s["properties"]["calls"]["type"], "array");
+        assert_eq!(s["properties"]["calls"]["minItems"], 1, "an empty list calls nothing");
+        assert!(s["properties"]["calls"].get("maxItems").is_none(), "strict mode refuses an upper bound on an array");
         assert_eq!(call["properties"]["tool"]["enum"][0], "read_file");
         assert_eq!(call["properties"]["arguments"]["anyOf"][0]["properties"]["path"]["type"], "string");
         assert_eq!(s["required"][0], "action");
@@ -598,6 +640,7 @@ mod tests {
         let log = std::fs::read_to_string(dir.join("calls.log")).unwrap();
         let second = log.lines().nth(1).unwrap();
         assert!(second.contains("--resume sess-A") && second.contains("Tool result for call cc-1: int a;") && second.contains("Tool result for call cc-1-1: int b;"), "{second}");
+        assert!(!second.contains("did not run"), "every call of the turn ran: {second}");
         std::fs::remove_dir_all(&dir).ok();
 
         let one = CliResult { structured_output: Some(json!({"action": "call", "tool": "read_file", "arguments": {"path": "x"}})), ..parse_cli_output(r#"{"result":""}"#).unwrap() };
@@ -610,6 +653,48 @@ mod tests {
         m.content.clear();
         let full = render_full(&[ChatMessage::user("task"), m]);
         assert!(full.contains(r#"{"action":"call","calls":[{"arguments":{"path":"a.c"},"tool":"read_file"},{"arguments":{"path":"b.c"},"tool":"read_file"}]}"#), "{full}");
+    }
+
+    /// A turn that lists more calls than a turn runs: the session holds
+    /// them all, and the next turn carries results for the first eight
+    /// only. It says, ahead of those results, which calls did not run, so
+    /// the model does not read a missing call as one that ran. A turn
+    /// within the cap is told nothing.
+    #[tokio::test]
+    async fn calls_past_the_cap_are_named_at_the_head_of_the_next_turn() {
+        let dir = std::env::temp_dir().join(format!("ngnomes-cc-{}", uuid::Uuid::new_v4()));
+        let nine: Vec<Value> = (0..9).map(|i| json!({"tool": "read_file", "arguments": {"path": format!("{i}.c")}})).collect();
+        let first = json!({"session_id": "sess-A", "result": "", "structured_output": {"action": "call", "calls": nine}}).to_string();
+        let again = r#"{"session_id":"sess-A","result":"","structured_output":{"action":"call","calls":[{"tool":"read_file","arguments":{"path":"8.c"}}]}}"#;
+        let done = r#"{"session_id":"sess-A","result":"","structured_output":{"action":"answer","answer":"read all nine"}}"#;
+        let bin = fake_claude(&dir, &[&first, again, done]);
+        let p = ClaudeCodeProvider::from_config(&cfg(&bin)).unwrap();
+        let mut msgs = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        let mut ran = Vec::new();
+        for _ in 0..2 {
+            let r = p.complete(ChatRequest::new(msgs.clone()).with_tools(vec![spec()])).await.unwrap();
+            msgs.push(r.as_message());
+            for c in &r.tool_calls {
+                let path = c.arguments["path"].as_str().unwrap().to_string();
+                msgs.push(ChatMessage::tool_result(c.id.clone(), format!("contents of {path}")));
+                ran.push(path);
+            }
+        }
+        let r = p.complete(ChatRequest::new(msgs).with_tools(vec![spec()])).await.unwrap();
+        assert_eq!(r.content, "read all nine");
+        assert_eq!(ran, (0..9).map(|i| format!("{i}.c")).collect::<Vec<_>>(), "eight in the first turn, the ninth sent again");
+
+        let log = std::fs::read_to_string(dir.join("calls.log")).unwrap();
+        let stdin = |n: usize| log.lines().nth(n).unwrap().split("STDIN: ").nth(1).unwrap().to_string();
+        let second = stdin(1);
+        assert!(log.lines().nth(1).unwrap().contains("--resume sess-A"));
+        assert!(second.starts_with("[harness] Your last turn listed 9 tool calls"), "the notice leads the turn: {second}");
+        assert!(second.contains("call 9 did not run"), "{second}");
+        assert_eq!(second.matches("Tool result for call").count(), MAX_CALLS_PER_TURN);
+        let third = stdin(2);
+        assert!(!third.contains("did not run") && third.contains("contents of 8.c"), "the turn that ran everything is told nothing: {third}");
+        assert!(unrun_notice(4).contains("calls 9 to 12 did not run"), "{}", unrun_notice(4));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A CLI that something still holds open for writing cannot be run
