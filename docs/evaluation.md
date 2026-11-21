@@ -406,7 +406,7 @@ through a table):
 | SSSD | 8,302 | 8,309 | 8,309 |
 | libXi | 141 | 141 | 141 |
 
-The pointers add 225 call edges in curl, 20 in krb5 and 36 in GnuTLS.
+The pointers add 214 call edges in curl, 20 in krb5 and 36 in GnuTLS.
 With tables of one name taken in path order, the facts of a tree are
 the same on every run: two runs over krb5 had given 42,079 and 42,075
 call edges, a reference to a table that two crypto backends define
