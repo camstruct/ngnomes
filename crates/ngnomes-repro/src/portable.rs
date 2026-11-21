@@ -18,7 +18,7 @@ pub fn flags_for(sanitizer: &str) -> String {
 /// One shell command made portable: harness `echo`/coverage statements
 /// dropped, the flag variables expanded, container paths made relative.
 pub fn command(cmd: &str, flags: &str) -> String {
-    let link: Vec<&str> = flags.split_whitespace().filter(|f| f.starts_with("-fsanitize")).collect();
+    let link: Vec<&str> = flags.split_whitespace().filter(|f| f.starts_with("-fsanitize=")).collect();
     let link = link.join(" ");
     let kept: Vec<String> = statements(cmd).into_iter().filter(|s| !(s.starts_with("echo ") || s.contains("__gcov"))).collect();
     let out = kept
@@ -77,12 +77,12 @@ fn statements(cmd: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
-    const FLAGS: &str = "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1";
+    const FLAGS: &str = "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fsanitize-recover=alignment -fno-omit-frame-pointer -g -O1";
 
     #[test]
     fn harness_variables_and_paths_become_portable() {
         let c = command("cc $NGNOMES_CFLAGS -Iexpat/lib -I/work/.ngnomes/build-asan .ngnomes-repro/repro.c -o .ngnomes-repro/repro /work/.ngnomes/build-asan/libexpat.so -Wl,-rpath,/work/.ngnomes/build-asan $NGNOMES_LDFLAGS", FLAGS);
-        assert_eq!(c, "cc -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1 -Iexpat/lib -I$PWD/.ngnomes/build-asan .ngnomes-repro/repro.c -o .ngnomes-repro/repro $PWD/.ngnomes/build-asan/libexpat.so -Wl,-rpath,$PWD/.ngnomes/build-asan -fsanitize=address,undefined");
+        assert_eq!(c, "cc -fsanitize=address,undefined -fno-sanitize-recover=undefined -fsanitize-recover=alignment -fno-omit-frame-pointer -g -O1 -Iexpat/lib -I$PWD/.ngnomes/build-asan .ngnomes-repro/repro.c -o .ngnomes-repro/repro $PWD/.ngnomes/build-asan/libexpat.so -Wl,-rpath,$PWD/.ngnomes/build-asan -fsanitize=address,undefined");
         let r = command("echo CFLAGS=$NGNOMES_CFLAGS; echo LDFLAGS=$NGNOMES_LDFLAGS; echo ASAN_OPTIONS=$ASAN_OPTIONS; ASAN_OPTIONS=handle_segv=1:allow_user_segv_handler=0 .ngnomes-repro/repro", FLAGS);
         assert_eq!(r, "ASAN_OPTIONS=handle_segv=1:allow_user_segv_handler=0 .ngnomes-repro/repro");
         let s = command("sed -i 's|^int main(void) {|extern void __gcov_dump(void);\\nint main(void) {|; s|x|y|' .ngnomes-repro/repro.c; cc $NGNOMES_CFLAGS -Iexpat/lib .ngnomes-repro/repro.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS", FLAGS);

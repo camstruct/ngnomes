@@ -800,6 +800,36 @@ async fn a_leak_on_the_patched_tree_counts_when_the_patch_lost_the_block() {
     assert!(!rr.no_new_signal, "a release taken away: {}", rr.report);
 }
 
+/// A misaligned access is the one report the build lets a run go on
+/// after, and code that reads a wire format through cast pointers shows
+/// it before and after any patch: on the patched tree it counts against
+/// the patch only on a line the patch wrote.
+#[tokio::test]
+async fn a_misaligned_access_counts_against_a_patch_only_on_a_line_it_wrote() {
+    use ngnomes_patch::diff::{patch_text, FileChange};
+    use ngnomes_patch::tools::run_reproducers;
+    use ngnomes_patch::upstream::replays;
+    use ngnomes_repro::tools::Evidence;
+    let misaligned = |line: u32| format!("/work/src/pkt.c:{line}:5: runtime error: load of misaligned address 0x602000000011 for type 'unsigned int', which requires 4 byte alignment\n    #0 0x1 in pkt_parse /work/src/pkt.c:{line}:5\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:3\n");
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let job = replays(&c).await.unwrap().remove(0);
+    let evidence = Evidence { store: Arc::new(MemoryStore::new()), scan: c.scan, created_by: "test".into() };
+    // The patch writes its check on line 9.
+    let diff = patch_text(&[FileChange { path: "src/pkt.c".into(), before: Some(PKT_C.into()), after: PKT_C.replace("    memcpy(p->buf, d, n);", "    if (n > 64) return -1;\n    memcpy(p->buf, d, n);") }]);
+    let (before, written) = (misaligned(10), misaligned(9));
+    sb.on_sequence(RUN, vec![(0, before.as_str()), (0, written.as_str())]);
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await.unwrap();
+    assert!(rr.mitigated && rr.no_new_signal, "{}", rr.report);
+    assert!(rr.report.contains("a misaligned access at ? src/pkt.c:10"), "{}", rr.report);
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await.unwrap();
+    assert!(!rr.no_new_signal, "on the line the patch wrote: {}", rr.report);
+}
+
 /// A patch the model cut short concluded nothing: a resumed scan patches
 /// the cluster again, and the new record takes the old one's place. A
 /// record written before the flag existed is known by its notes.

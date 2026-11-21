@@ -323,6 +323,20 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         }
     }
     let (mut matched, mut why) = judge(target, &obs, &record.reachability);
+    // A misaligned access the run went past may be the defect itself,
+    // when the run went on to end on another report.
+    if !matched {
+        for sig in &obs.recovered {
+            let went_past = Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig.clone()), report: obs.report.clone(), ..Default::default() };
+            let (ok, w) = judge(target, &went_past, &record.reachability);
+            if ok {
+                (matched, why) = (true, format!("{w} (a misaligned access the run went past before it ended on {})", obs.signature.as_ref().map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()));
+                obs.signature = went_past.signature;
+                obs.outcome = went_past.outcome;
+                break;
+            }
+        }
+    }
     // A run that ran out of time while the peer had nothing left to say
     // was waiting for an answer: the script is too short, and the target
     // did what any client does when the other side falls silent.
@@ -1026,6 +1040,23 @@ mod tests {
         let r = run.call(json!({"run":".ngnomes-repro/repro"})).await.unwrap();
         assert!(r.content.contains("3 execution(s)"), "{}", r.content);
         assert_eq!(sb.commands().iter().filter(|c| c.as_str() == ".ngnomes-repro/repro").count(), 3);
+    }
+
+    /// A misaligned access the run went past matches a candidate about
+    /// one, though the run ended on another report.
+    #[tokio::test]
+    async fn a_misaligned_access_the_run_went_past_can_be_the_defect() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on_stdout("gcov", "NO_GCDA");
+        sb.on(".ngnomes-repro/repro", 1, "/work/inflate.c:650:9: runtime error: load of misaligned address 0x602000000011 for type 'int', which requires 4 byte alignment\n    #0 0x1 in inflate /work/inflate.c:650:9\n==7==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000 (pc 0x1 bp 0x2 sp 0x3 T0)\n    #0 0x1 in other /work/zutil.c:9:5\n");
+        let mut t = (*target()).clone();
+        t.candidate.family = CweFamily::Pointer;
+        t.candidate.expected_signal = ExpectedSignal::Ubsan;
+        let state: SharedState = Arc::default();
+        let (ev, _) = evidence();
+        let run = RunReproducer { sandbox: sb.clone(), state: state.clone(), target: Arc::new(t), settings: settings(), evidence: ev };
+        let r = run.call(json!({"run":".ngnomes-repro/repro"})).await.unwrap();
+        assert!(r.content.contains("MATCH") && r.content.contains("a misaligned access the run went past"), "{}", r.content);
     }
 
     #[tokio::test]

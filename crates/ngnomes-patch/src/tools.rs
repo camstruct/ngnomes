@@ -416,6 +416,19 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
         // A state that could not be observed says nothing: it is not silence.
         let unobserved = record.observation.as_ref().map(|o| o.status == ngnomes_core::domain::ObservationStatus::Unobserved).unwrap_or(false);
         let mut new_signal = !still && obs.as_ref().map(|o| o.signature.is_some() && o.outcome != ngnomes_core::domain::ReproOutcome::NotReproduced).unwrap_or(false);
+        // A misaligned access is the one report a run goes on after: code
+        // that reads a wire format through cast pointers shows it before
+        // and after any patch. It is the patch's only on a line it wrote.
+        let mut went_past: Option<String> = None;
+        if new_signal {
+            if let Some(sig) = obs.as_ref().and_then(|o| o.signature.as_ref()).filter(|s| ngnomes_repro::outcome::recoverable(s)) {
+                let wrote = sig.frames.iter().filter(|f| !ngnomes_repro::outcome::is_driver_frame(f)).take(1).any(|f| ngnomes_repro::outcome::frame_place(f).is_some_and(|(_, file, line)| lines.iter().any(|c| same_file(file, &c.file) && c.added.contains(&line))));
+                if !wrote {
+                    new_signal = false;
+                    went_past = Some(sig.frames.first().cloned().unwrap_or_default());
+                }
+            }
+        }
         // A signal the target raised in a function the patch did not touch
         // (and not the defect's own) is a further defect along the path,
         // not this patch's fault: it becomes a candidate instead.
@@ -463,7 +476,7 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
             "reproducer {} ({}): {}{}{}{}\n",
             i + 1,
             r.target.candidate.title,
-            if unobserved { "COULD NOT OBSERVE — this defect shows only as a state watched under the debugger, and the watch could not be made on this tree; the output below says why".to_string() } else if build_failed { format!("COULD NOT RUN (exit {:?}) — the reproducer did not build or its binary is missing on this tree; the output below says why (a signature it calls may have changed)", record.exit_code) } else if still { "STILL FIRES".to_string() } else if new_signal { format!("silent on the predicted signal but shows a NEW signal: {}", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else if let Some(func) = &elsewhere { format!("silent on the predicted signal; a further signal in {func}(), which the patch does not touch, {} and does not count against this patch ({})", if recorded { "is recorded as a new candidate" } else { "is of a kind that is not recorded (a leak or the driver's own check)" }, obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else { "silent".to_string() },
+            if unobserved { "COULD NOT OBSERVE — this defect shows only as a state watched under the debugger, and the watch could not be made on this tree; the output below says why".to_string() } else if build_failed { format!("COULD NOT RUN (exit {:?}) — the reproducer did not build or its binary is missing on this tree; the output below says why (a signature it calls may have changed)", record.exit_code) } else if still { "STILL FIRES".to_string() } else if new_signal { format!("silent on the predicted signal but shows a NEW signal: {}", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else if let Some(func) = &elsewhere { format!("silent on the predicted signal; a further signal in {func}(), which the patch does not touch, {} and does not count against this patch ({})", if recorded { "is recorded as a new candidate" } else { "is of a kind that is not recorded (a leak or the driver's own check)" }, obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else if let Some(at) = &went_past { format!("silent on the predicted signal; a misaligned access at {at}, which the build lets a run go past and which is not on a line the patch wrote, does not count against it") } else { "silent".to_string() },
             match landmarks { Some(true) => "; landmark lines still execute", Some(false) => "; WARNING: the landmark lines no longer execute — the path was made unreachable, not fixed", None => "; coverage unknown" },
             if build_failed { String::new() } else { format!(" (exit {:?})", record.exit_code) },
             ""

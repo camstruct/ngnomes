@@ -702,7 +702,8 @@ flowchart TD
    container starts. The cheap tier proposes clusters; the representative is the
    member the others pass through.
 3. **The sanitized variant.** ASan+UBSan with `--coverage` is built from the
-   snapshot with the network off. The flags go into the environment and into the
+   snapshot with the network off. Every check ends the run where it fires but
+   alignment, which is reported and gone past. The flags go into the environment and into the
    arguments that would take its place (`configure CFLAGS='…'`, `make CFLAGS=…`,
    `-DCMAKE_C_FLAGS=…`). A short repair agent runs when the derived commands fail or
    build without coverage notes, and each proposal it validates is held to the same
@@ -747,6 +748,7 @@ runs on the strong tier; a cluster refused twice is recorded as not reproduced.
 | Any signal | The output is parsed into an outcome and a crash signature (tool, kind, in-tree frames). The signal must be of the class and family the candidate predicted, with a frame in its function or on its path. Frames in the reproducer's own files never count |
 | A long report | A run's output is read whole, up to 1 MiB a stream, so a report of hundreds of frames or allocations is parsed from its first line. One cut even so is still a sanitizer error, known by the closing `SUMMARY:` line and placed by the frame that line names: a run that died under a sanitizer is never read as silent |
 | ASan, UBSan, leaks | ASan and UBSan share a build and count as one class; the family check decides whether the kind is this defect's. A leak report counts only for a resource-family candidate, and so does an exhausted stack (unbounded recursion) |
+| A misaligned access | The one check the build lets a run go past: every other ends the run where it fires. The run is judged by the report that ended it, and the misaligned accesses before it are kept beside it: one of them matches a candidate about a misaligned access. A run that only went past misaligned accesses showed the first. On a patched tree one counts against the patch only on a line the patch wrote |
 | Data race | Placed by its two accesses: the innermost project frames of either access stack must be in the candidate's function, its file or on its path. A frame further up is a caller the racing threads share; such a report is a side observation, and a race on a coverage counter is ignored. A concurrency candidate runs in the ThreadSanitizer build, whose report also answers a memory error predicted behind a race |
 | Timeout | A hang only for a candidate that predicts one, and never while the loopback peer was left with the target's last message unanswered: the peer sends one reply per message and then only listens, so a client that waits for an answer the script does not have is waiting, not hanging. The agent is told what the peer received after its last reply |
 | Logic candidate | Matches on one thing only: an assertion of the quoted rule on what the target observably did, raised by the driver with coverage of the candidate's function, or by the target itself. A sanitizer error met on the way is a different defect and is promoted |

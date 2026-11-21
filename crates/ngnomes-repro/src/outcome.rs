@@ -22,6 +22,16 @@ pub struct Observed {
     /// LeakSanitizer prints the largest blocks first, so the records that
     /// say whose a leak is may lie past what `report` keeps.
     pub leaks: Leaks,
+    /// Misaligned accesses the run went past before the report that ended
+    /// it (`signature`): the one check the build lets a run recover from.
+    /// One of them may be what a candidate is about.
+    pub recovered: Vec<CrashSignature>,
+}
+
+/// The one report a run goes on after: the build makes the alignment
+/// check recoverable (see `sanitize::Variant::flags`).
+pub fn recoverable(sig: &CrashSignature) -> bool {
+    sig.tool == "ubsan" && sig.kind == "misaligned"
 }
 
 /// Parse one execution. `tree_markers` identify in-tree frames: a source
@@ -42,7 +52,22 @@ pub fn parse(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
 fn parse_signal(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
     let text = format!("{}\n{}", out.stdout, out.stderr);
     let assertion = text.lines().find(|l| is_assertion(l));
-    if let Some(mut sig) = parse_sanitizer(&text, tree_markers) {
+    let (primary, mut recovered) = parse_sanitizer(&text, tree_markers);
+    let mut observed = parse_primary(out, &text, assertion, primary);
+    // Nothing ended the run but the misaligned accesses it went past: the
+    // first of them is what it showed.
+    if observed.outcome == ReproOutcome::NotReproduced && !recovered.is_empty() {
+        let sig = recovered.remove(0);
+        observed = Observed { outcome: ReproOutcome::SanitizerError, report: excerpt(&text, &sig.headline), signature: Some(sig), ..Default::default() };
+    }
+    observed.recovered = recovered;
+    observed
+}
+
+/// What ended the run: the first report that does not let a run go on, an
+/// assertion, a timeout or a deadly signal.
+fn parse_primary(out: &CommandOutput, text: &str, assertion: Option<&str>, primary: Option<CrashSignature>) -> Observed {
+    if let Some(mut sig) = primary {
         // An assertion that ASan reported as ABRT (handle_abort=1) is an
         // assertion failure with a stack trace, not a sanitizer error.
         if let (Some(line), true) = (assertion, sig.kind == "ABRT" || sig.kind == "SIGABRT") {
@@ -53,17 +78,17 @@ fn parse_signal(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
                 }
             }
             let sig = CrashSignature { tool: "assertion".into(), kind: "assertion".into(), frames, headline: line.trim().to_string() };
-            let report = excerpt(&text, &sig.headline);
+            let report = excerpt(text, &sig.headline);
             return Observed { outcome: ReproOutcome::AssertionFailure, signature: Some(sig), report, ..Default::default() };
         }
-        let report = excerpt(&text, &sig.headline);
+        let report = excerpt(text, &sig.headline);
         // A deadly signal the runtime reported is a crash with a stack, not a sanitizer's finding.
         let outcome = if sig.tool == "signal" { ReproOutcome::Crash } else { ReproOutcome::SanitizerError };
         return Observed { outcome, signature: Some(sig), report, ..Default::default() };
     }
     if let Some(line) = assertion {
         let sig = CrashSignature { tool: "assertion".into(), kind: "assertion".into(), frames: assertion_frame(line).into_iter().collect(), headline: line.trim().to_string() };
-        let report = excerpt(&text, &sig.headline);
+        let report = excerpt(text, &sig.headline);
         return Observed { outcome: ReproOutcome::AssertionFailure, signature: Some(sig), report, ..Default::default() };
     }
     if out.timed_out {
@@ -74,8 +99,8 @@ fn parse_signal(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
             ..Default::default()
         };
     }
-    if let Some(sig) = signal_from_exit(out.exit_code, &text) {
-        let report = excerpt(&text, &sig.headline);
+    if let Some(sig) = signal_from_exit(out.exit_code, text) {
+        let report = excerpt(text, &sig.headline);
         return Observed { outcome: ReproOutcome::Crash, signature: Some(sig), report, ..Default::default() };
     }
     Observed { outcome: ReproOutcome::NotReproduced, signature: None, report: String::new(), ..Default::default() }
@@ -135,9 +160,12 @@ fn signal_from_exit(code: Option<i32>, text: &str) -> Option<CrashSignature> {
     Some(CrashSignature { tool: "signal".into(), kind: kind.into(), frames: vec![], headline: format!("process died with {kind} (exit status {code:?})") })
 }
 
-fn parse_sanitizer(text: &str, tree_markers: &[&str]) -> Option<CrashSignature> {
+/// The first report that ends a run, and before it the reports the run
+/// went past (`recoverable`).
+fn parse_sanitizer(text: &str, tree_markers: &[&str]) -> (Option<CrashSignature>, Vec<CrashSignature>) {
     let lines: Vec<&str> = text.lines().collect();
     let mut headline_seen = false;
+    let mut recovered: Vec<CrashSignature> = Vec::new();
     for (i, raw) in lines.iter().enumerate() {
         let l = raw.trim();
         let (tool, kind) = if let Some(rest) = after(l, "ERROR: AddressSanitizer:") {
@@ -174,14 +202,19 @@ fn parse_sanitizer(text: &str, tree_markers: &[&str]) -> Option<CrashSignature> 
                 frames.insert(0, loc);
             }
         }
-        return Some(CrashSignature { tool: tool.into(), kind, frames, headline: l.to_string() });
+        let sig = CrashSignature { tool: tool.into(), kind, frames, headline: l.to_string() };
+        if recoverable(&sig) {
+            recovered.push(sig);
+            continue;
+        }
+        return (Some(sig), recovered);
     }
     // Only for a stream the sandbox cut: output a command filtered itself
     // (`| grep SUMMARY`) is what its author chose to show.
     if headline_seen || !lines.iter().any(|l| cut_marker(l)) {
-        return None;
+        return (None, recovered);
     }
-    summary_signature(&lines, tree_markers)
+    (summary_signature(&lines, tree_markers), recovered)
 }
 
 /// The line `ngnomes_sandbox::tail` puts where it dropped the start of a stream.
@@ -303,6 +336,9 @@ fn ubsan_kind(msg: &str) -> String {
         "division-by-zero"
     } else if m.contains("misaligned") {
         "misaligned"
+    } else if m.contains("insufficient space for an object") {
+        // gcc's object-size check: an access past the end of the object.
+        "object-size"
     } else if m.contains("negation") {
         "negation-overflow"
     } else if m.contains("implicit conversion") {
@@ -572,15 +608,15 @@ pub fn family_matches(family: CweFamily, obs: &Observed) -> bool {
         CweFamily::Spatial => {
             k.contains("overflow") && !k.contains("integer") && !k.contains("shift") && !k.contains("negation") && !k.contains("pointer-overflow")
                 || k.contains("underflow")
-                || matches!(k, "SEGV" | "SIGBUS" | "index-out-of-bounds" | "negative-size-param" | "memcpy-param-overlap" | "strcpy-param-overlap" | "unknown-crash" | "container-overflow" | "use-after-poison")
+                || matches!(k, "SEGV" | "SIGBUS" | "index-out-of-bounds" | "object-size" | "negative-size-param" | "memcpy-param-overlap" | "strcpy-param-overlap" | "unknown-crash" | "container-overflow" | "use-after-poison")
         }
         CweFamily::Temporal => matches!(k, "heap-use-after-free" | "double-free" | "bad-free" | "stack-use-after-return" | "stack-use-after-scope" | "alloc-dealloc-mismatch" | "new-delete-type-mismatch" | "use-of-uninitialized-value" | "SEGV"),
         CweFamily::Pointer => matches!(k, "SEGV" | "SIGBUS" | "null-pointer" | "misaligned" | "invalid-value" | "unknown-crash" | "heap-use-after-free" | "stack-use-after-return" | "stack-use-after-scope" | "double-free" | "bad-free"),
-        CweFamily::Integer => matches!(k, "signed-integer-overflow" | "unsigned-integer-overflow" | "shift" | "implicit-conversion" | "negation-overflow" | "allocation-size-too-big" | "calloc-overflow" | "requested-allocation-size" | "pointer-overflow" | "index-out-of-bounds" | "heap-buffer-overflow"),
+        CweFamily::Integer => matches!(k, "signed-integer-overflow" | "unsigned-integer-overflow" | "shift" | "implicit-conversion" | "negation-overflow" | "allocation-size-too-big" | "calloc-overflow" | "requested-allocation-size" | "pointer-overflow" | "index-out-of-bounds" | "heap-buffer-overflow" | "object-size"),
         CweFamily::Concurrency => sig.tool == "tsan" || k == "hang" || k.contains("race") || k.contains("deadlock") || k.contains("lock"),
         CweFamily::Input => true,
         CweFamily::Resource => matches!(k, "leak" | "hang" | "SEGV" | "null-pointer" | "stack-overflow"),
-        CweFamily::Arithmetic => matches!(k, "division-by-zero" | "SIGFPE" | "FPE" | "allocation-size-too-big" | "calloc-overflow" | "heap-buffer-overflow" | "signed-integer-overflow" | "unsigned-integer-overflow"),        // A decision that does not hold corrupts nothing: only a failed
+        CweFamily::Arithmetic => matches!(k, "division-by-zero" | "SIGFPE" | "FPE" | "allocation-size-too-big" | "calloc-overflow" | "heap-buffer-overflow" | "object-size" | "signed-integer-overflow" | "unsigned-integer-overflow"),        // A decision that does not hold corrupts nothing: only a failed
         // check of the rule shows it. A memory error on the way is
         // another defect.
         CweFamily::Logic => obs.outcome == ReproOutcome::AssertionFailure,
@@ -872,6 +908,36 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert_eq!(sig.frames[1], "add src/foo.c:42");
         assert!(family_matches(CweFamily::Integer, &o));
         assert_eq!(family_for(&sig), CweFamily::Integer);
+    }
+
+    /// The build lets a run go on after a misaligned access and nothing
+    /// else: the report that ended the run is the run's, and the
+    /// misaligned accesses before it are kept beside it. A run that only
+    /// went past misaligned accesses showed the first of them.
+    #[test]
+    fn a_misaligned_access_the_run_went_past_is_kept_beside_what_ended_it() {
+        let misaligned = "/work/src/wire.c:30:9: runtime error: member access within misaligned address 0x602000000011 for type 'struct hdr', which requires 4 byte alignment\n    #0 0x1 in read_hdr /work/src/wire.c:30:9\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:5\n";
+        let overflow = "==7==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nWRITE of size 4 at 0x6020 thread T0\n    #0 0x1 in copy_body /work/src/wire.c:52:5\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:6\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow /work/src/wire.c:52:5 in copy_body\n";
+        let o = parse(&out(Some(1), &format!("{misaligned}{misaligned}{overflow}"), false), &["/work/"]);
+        assert_eq!(o.signature.as_ref().map(|s| s.kind.as_str()), Some("heap-buffer-overflow"));
+        assert!(o.report.starts_with("==7==ERROR: AddressSanitizer"), "{}", o.report);
+        assert_eq!(o.recovered.len(), 2);
+        assert!(recoverable(&o.recovered[0]) && o.recovered[0].frames[0] == "? src/wire.c:30");
+        assert!(family_matches(CweFamily::Spatial, &o));
+        // Nothing else ended it: the misaligned access is what it showed.
+        let only = parse(&out(Some(0), misaligned, false), &["/work/"]);
+        assert_eq!((only.outcome.clone(), only.signature.as_ref().map(|s| s.kind.as_str()), only.recovered.len()), (ReproOutcome::SanitizerError, Some("misaligned"), 0));
+        assert!(family_matches(CweFamily::Pointer, &only));
+        // An assertion that ended the run after it is the run's.
+        let asserted = parse(&out(Some(134), &format!("{misaligned}repro: src/wire.c:60: check: Assertion `n < 8' failed.\n"), false), &["/work/"]);
+        assert_eq!((asserted.outcome.clone(), asserted.recovered.len()), (ReproOutcome::AssertionFailure, 1));
+        // Any other check still ends the run where it fires.
+        let overflowed = parse(&out(Some(1), "/work/src/a.c:3:5: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'\n", false), &["/work/"]);
+        assert!(overflowed.recovered.is_empty() && !recoverable(overflowed.signature.as_ref().unwrap()));
+        // gcc's object-size check reads an access past the end of an object.
+        let past = parse(&out(Some(1), "/work/src/a.c:12:17: runtime error: store to address 0x7c04879e00c0 with insufficient space for an object of type 'char'\n", false), &["/work/"]);
+        assert_eq!(past.signature.as_ref().map(|s| s.kind.as_str()), Some("object-size"));
+        assert!(family_matches(CweFamily::Spatial, &past));
     }
 
     #[test]

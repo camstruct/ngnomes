@@ -57,7 +57,12 @@ impl Variant {
     /// Compiler and linker flags.
     pub fn flags(&self, coverage: bool) -> String {
         let san = match self {
-            Variant::AddressUndefined => "-fsanitize=address,undefined -fno-sanitize-recover=undefined",
+            // Every check but alignment ends the run. Code that reads a
+            // wire format through cast pointers misaligns on every message,
+            // and an aborting alignment check would stop each run before
+            // the defect it is after; reported and gone past, it still
+            // shows when it is the defect.
+            Variant::AddressUndefined => "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fsanitize-recover=alignment",
             Variant::Thread => "-fsanitize=thread",
         };
         let mut s = format!("{san} -fno-omit-frame-pointer -g -O1");
@@ -84,7 +89,9 @@ impl Variant {
         match self {
             Variant::AddressUndefined => {
                 env.insert("ASAN_OPTIONS".into(), "detect_leaks=1:abort_on_error=0:handle_abort=1:symbolize=1:allocator_may_return_null=1:detect_stack_use_after_return=1:print_stacktrace=1".into());
-                env.insert("UBSAN_OPTIONS".into(), "print_stacktrace=1:halt_on_error=1:symbolize=1".into());
+                // The build decides which checks end a run: halting on
+                // every error would make the alignment check fatal again.
+                env.insert("UBSAN_OPTIONS".into(), "print_stacktrace=1:halt_on_error=0:symbolize=1".into());
                 env.insert("LSAN_OPTIONS".into(), "exitcode=23".into());
             }
             Variant::Thread => {
@@ -703,8 +710,8 @@ mod tests {
             env: BTreeMap::new(),
         });
         let pl = plan(&p, Variant::AddressUndefined, true);
-        assert!(pl.configure[0].contains("CFLAGS='-g -O0 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined -O1 --coverage'"), "{}", pl.configure[0]);
-        assert!(pl.configure[0].contains("LDFLAGS='-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1 --coverage'"), "{}", pl.configure[0]);
+        assert!(pl.configure[0].contains("CFLAGS='-g -O0 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined -fsanitize-recover=alignment -O1 --coverage'"), "{}", pl.configure[0]);
+        assert!(pl.configure[0].contains("LDFLAGS='-fsanitize=address,undefined -fno-sanitize-recover=undefined -fsanitize-recover=alignment -fno-omit-frame-pointer -g -O1 --coverage'"), "{}", pl.configure[0]);
 
         // The variant as such a scan recorded it, before this: the environment
         // had the coverage flag, the argument did not.
@@ -746,7 +753,7 @@ mod tests {
     fn plan_derives_from_plain_when_no_sanitized_variant() {
         let pl = plan(&profile(), Variant::AddressUndefined, true);
         assert_eq!(pl.configure, vec!["./configure"]);
-        assert_eq!(pl.env["CFLAGS"], "-O0 -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1 --coverage");
+        assert_eq!(pl.env["CFLAGS"], "-O0 -fsanitize=address,undefined -fno-sanitize-recover=undefined -fsanitize-recover=alignment -fno-omit-frame-pointer -g -O1 --coverage");
         assert!(pl.env["LDFLAGS"].contains("--coverage") && pl.env["LDFLAGS"].contains("-fsanitize=address"));
         let t = plan(&profile(), Variant::Thread, false);
         assert!(t.env["CFLAGS"].contains("-fsanitize=thread") && !t.env["CFLAGS"].contains("coverage"));
@@ -787,7 +794,7 @@ mod tests {
         p.sanitized = Some(BuildVariant { configure: vec!["cmake -S . -B asan -DCMAKE_C_FLAGS=\"-fsanitize=address -g\" -DBUILD_SHARED_LIBS=OFF".into()], build: vec!["cmake --build asan".into()], env: BTreeMap::new() });
         let pl = plan(&p, Variant::AddressUndefined, true);
         assert_eq!(pl.build, vec!["cmake --build asan"]);
-        assert_eq!(pl.configure[0], "cmake -S . -B asan -DCMAKE_C_FLAGS=\"-fsanitize=address -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -O1 --coverage\" -DBUILD_SHARED_LIBS=OFF");
+        assert_eq!(pl.configure[0], "cmake -S . -B asan -DCMAKE_C_FLAGS=\"-fsanitize=address -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fsanitize-recover=alignment -fno-omit-frame-pointer -O1 --coverage\" -DBUILD_SHARED_LIBS=OFF");
         assert!(pl.env["CFLAGS"].contains("--coverage"));
         // TSan never uses the ASan variant.
         let t = plan(&p, Variant::Thread, true);
