@@ -76,7 +76,12 @@ pub async fn patch_cluster(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc
 
 #[allow(clippy::too_many_arguments)]
 async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>, graph: &Arc<Graph>, sources: &Arc<SourceCache>, job: &Arc<ClusterJob>, rc: RootCause, summary: &str, evidence: &ngnomes_repro::tools::Evidence, cfg: &ngnomes_core::config::PatchConfig) -> Result<ClusterResult> {
-    prepare(sandbox.as_ref(), job).await?;
+    // The job as the image runs it, the coverage shim left out of the
+    // link where it does not compile; the validations inherit it.
+    let job = &match prepare(sandbox.as_ref(), job).await? {
+        std::borrow::Cow::Borrowed(_) => Arc::clone(job),
+        std::borrow::Cow::Owned(j) => Arc::new(j),
+    };
     let state: SharedState = Arc::new(Mutex::new(PatchState::default()));
     let root = ctx.scope.root.clone();
     let tools: Vec<Arc<dyn Tool>> = vec![

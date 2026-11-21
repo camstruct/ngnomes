@@ -124,7 +124,8 @@ pub struct Replayed {
     /// The landmark lines of the defect executed, read on the tree the
     /// run was on: with a fix in, the lines are moved through its hunks,
     /// and a line it rewrote is the lines it wrote in its place. `None`:
-    /// no coverage, or the fix deleted every landmark line. A fix that
+    /// no coverage dump said (a signal's frame shows the function ran, not
+    /// its lines), or the fix deleted every landmark line. A fix that
     /// returns before the defect's lines leaves them unreached, and so does
     /// any other change that closes the path the reproducer takes: silence
     /// with the lines unreached does not say which.
@@ -311,10 +312,9 @@ pub async fn check(ctx: &LayerContext, jobs: &[Arc<ClusterJob>], changes: &[File
                     out.runs.extend(job.reproducers.iter().map(|r| Replayed { reproducer: r.repro.id, cluster: job.cluster.id, state: State::CouldNotRun, landmarks_reached: None }));
                     continue;
                 }
-                prepare(sb.as_ref(), job).await?;
+                let scanned = prepare(sb.as_ref(), job).await?;
                 // The defect's lines as they stand with the fix in.
-                let scanned: &ClusterJob = job;
-                let (job, gone) = if changes.is_empty() { (scanned.clone(), vec![false; scanned.reproducers.len()]) } else { moved_job(scanned, &diff) };
+                let (job, gone) = if changes.is_empty() { ((*scanned).clone(), vec![false; scanned.reproducers.len()]) } else { moved_job(&scanned, &diff) };
                 let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await?;
                 out.report.push_str(&rr.report);
                 for ((r, record), gone) in job.reproducers.iter().zip(&rr.records).zip(gone) {
@@ -327,8 +327,7 @@ pub async fn check(ctx: &LayerContext, jobs: &[Arc<ClusterJob>], changes: &[File
                     } else {
                         State::Silent
                     };
-                    let reach = &record.reachability;
-                    let landmarks_reached = (reach.known && !gone).then_some(reach.function_reached && (reach.lines_expected.is_empty() || !reach.lines_reached.is_empty()));
+                    let landmarks_reached = crate::tools::landmarks_reached(&job, &r.target, &record.reachability).filter(|_| !gone);
                     out.runs.push(Replayed { reproducer: r.repro.id, cluster: job.cluster.id, state, landmarks_reached });
                 }
             }

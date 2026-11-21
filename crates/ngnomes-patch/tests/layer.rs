@@ -731,6 +731,48 @@ async fn an_upstream_fix_is_put_against_the_scans_reproducers() {
     assert_eq!((store.artifacts(c.scan).unwrap().len(), store.reproducers(c.scan).unwrap().len()), before);
 }
 
+/// Only coverage says the defect's lines still ran. Without it, a run
+/// that ends on another report framed in the defect's function is silent
+/// with its lines unknown, not silenced: the frame says the function ran,
+/// not which of its lines did. An image kept without coverage builds its
+/// reproducers without the coverage shim, which links only with coverage.
+#[tokio::test]
+async fn without_coverage_a_silent_run_says_nothing_of_the_defects_lines() {
+    use ngnomes_patch::diff::FileChange;
+    use ngnomes_patch::upstream::{check, replays, verdict, State};
+    const OVERFLOW: &str = "==7==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000050 at pc 0x401234 bp 0x7ffc sp 0x7ffc\nWRITE of size 65 at 0x602000000050 thread T0\n    #0 0x401234 in __asan_memcpy (/usr/lib/libasan.so.8+0x1)\n    #1 0x401300 in pkt_parse /work/src/pkt.c:9\n    #2 0x401400 in main /work/.ngnomes-repro/repro.c:3\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow /work/src/pkt.c:9 in pkt_parse\n";
+    // With the fix in, another report in pkt_parse, on its first line.
+    const OTHER: &str = "/work/src/pkt.c:8:9: runtime error: load of null pointer of type 'unsigned char'\n    #0 0x401300 in pkt_parse /work/src/pkt.c:8\n    #1 0x401400 in main /work/.ngnomes-repro/repro.c:3\n\nSUMMARY: UndefinedBehaviorSanitizer: undefined-behavior /work/src/pkt.c:8:9\n";
+    let fix = vec![FileChange { path: "src/pkt.c".into(), before: Some(PKT_C.into()), after: PKT_C.replace("n <= 65", "n <= 64") }];
+    // An image kept without coverage, and one with coverage whose dump comes back empty.
+    for kept_without_coverage in [true, false] {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let cfg = Config::default();
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.with_file("src/pkt.c", PKT_C);
+        let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), sb.clone());
+        seed(&root, &store, c.scan, &cfg);
+        if kept_without_coverage {
+            let mut p = store.build_profiles().unwrap().remove(0);
+            p.image_coverage.insert("address+undefined".into(), false);
+            store.put_build_profile(p).unwrap();
+        }
+        let jobs = replays(&c).await.unwrap();
+        assert_eq!((jobs[0].settings.coverage, jobs[0].links_shim()), (!kept_without_coverage, !kept_without_coverage), "{:?}", jobs[0].settings.env);
+        sb.on_sequence(RUN, vec![(1, OVERFLOW), (1, OTHER)]);
+        let control = check(&c, &jobs, &[]).await.unwrap();
+        assert_eq!(control.runs[0].state, State::Fires, "{}", control.report);
+        let fixed = check(&c, &jobs, &fix).await.unwrap();
+        assert_eq!((fixed.runs[0].state, fixed.runs[0].landmarks_reached), (State::Silent, None), "{}", fixed.report);
+        let v = verdict(&control, &fixed);
+        assert!(v.silenced.is_empty() && v.silent_unreached.len() == 1, "{v:?}");
+        assert!(!fixed.report.contains("landmark lines still execute") && fixed.report.contains("coverage unknown"), "{}", fixed.report);
+        assert_eq!(sb.commands().iter().any(|c| c.contains("ngnomes_shim.c")), !kept_without_coverage, "the shim is compiled only where it is linked");
+        fs::remove_dir_all(&root).ok();
+    }
+}
+
 /// A leak seen on the patched tree counts against the patch when the
 /// patch lost the block: a direct leak allocated under a function it
 /// changed, whichever helper did the allocating. What a driver leaks by

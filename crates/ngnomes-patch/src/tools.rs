@@ -2,6 +2,7 @@
 //! build, reproducer re-runs, test-suite comparison) that both the
 //! working container and the fresh validation containers use.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -107,6 +108,17 @@ impl ClusterJob {
     pub fn inventory_paths(&self) -> Vec<String> {
         self.inventory.sources.iter().map(|p| p.to_string_lossy().into_owned()).collect()
     }
+    /// A reproducer's link takes the coverage shim.
+    pub fn links_shim(&self) -> bool {
+        self.settings.env.get("NGNOMES_LDFLAGS").is_some_and(|l| l.split_whitespace().any(|w| w == shim_object()))
+    }
+    /// The job as it runs where the shim does not compile: linked without
+    /// it, as Layer 4 linked its reproducers there.
+    fn without_shim(&self) -> ClusterJob {
+        let mut job = self.clone();
+        job.settings.env.insert("NGNOMES_LDFLAGS".into(), job.variant.flags(job.settings.coverage));
+        job
+    }
 }
 
 pub type Taken = Arc<Mutex<BTreeMap<String, uuid::Uuid>>>;
@@ -125,19 +137,25 @@ pub fn created_files(diff: &str) -> Vec<String> {
     out
 }
 
-/// Put the reproducers and the coverage shim into a container.
-pub async fn prepare(sandbox: &dyn Sandbox, job: &ClusterJob) -> Result<()> {
+/// Put the reproducers into a container, and the coverage shim where
+/// their link takes it. Returns the job as it runs in that container: a
+/// shim the image cannot compile is left out of the link, as Layer 4 left
+/// it out, so the reproducers build as they did there.
+pub async fn prepare<'a>(sandbox: &dyn Sandbox, job: &'a ClusterJob) -> Result<Cow<'a, ClusterJob>> {
     let opts = ExecOptions::timeout(120);
     sandbox.exec(&format!("mkdir -p {REPRO_DIR}"), &opts).await?;
-    sandbox.exec(&write_command(&format!("{REPRO_DIR}/ngnomes_shim.c"), ngnomes_repro::agent::SHIM_SOURCE), &opts).await?;
-    let flags = job.variant.flags(job.settings.coverage);
-    sandbox.exec(&format!("cc {flags} -c {REPRO_DIR}/ngnomes_shim.c -o {REPRO_DIR}/ngnomes_shim.o"), &opts).await?;
+    let mut shim = true;
+    if job.links_shim() {
+        sandbox.exec(&write_command(&format!("{REPRO_DIR}/ngnomes_shim.c"), ngnomes_repro::agent::SHIM_SOURCE), &opts).await?;
+        let flags = job.variant.flags(job.settings.coverage);
+        shim = sandbox.exec(&format!("cc {flags} -c {REPRO_DIR}/ngnomes_shim.c -o {}", shim_object()), &opts).await?.success();
+    }
     for r in &job.reproducers {
         for (path, content) in &r.files {
             sandbox.exec(&write_command(path, content), &opts).await?;
         }
     }
-    Ok(())
+    Ok(if shim { Cow::Borrowed(job) } else { Cow::Owned(job.without_shim()) })
 }
 
 /// Build the sanitizer variant (the plan's build steps). Returns (ok, log).
@@ -397,6 +415,15 @@ fn in_patch(frame: &str, changed: &std::collections::BTreeSet<String>, lines: &[
     changed.contains(name) || lines.iter().any(|c| same_file(file, &c.file) && c.added.contains(&line))
 }
 
+/// Whether a run's landmark lines executed, as far as its coverage says:
+/// only a record the coverage dump made can say it. One made from a
+/// signal's frame naming the function knows that the function ran, not
+/// which of its lines did. `None`: unknown.
+pub fn landmarks_reached(job: &ClusterJob, target: &Target, reach: &ngnomes_core::domain::ReachabilitySignals) -> Option<bool> {
+    let read = job.settings.coverage && reach.known && (target.landmark_lines.is_empty() || !reach.lines_expected.is_empty());
+    read.then_some(reach.function_reached && (target.landmark_lines.is_empty() || !reach.lines_reached.is_empty()))
+}
+
 /// The function of a signal's first in-tree frame.
 pub fn signal_function(sig: &ngnomes_core::domain::CrashSignature) -> Option<String> {
     sig.frames.iter().find(|f| !f.starts_with("? ") && !ngnomes_repro::outcome::is_driver_frame(f)).map(|f| f.split(' ').next().unwrap_or("?").to_string())
@@ -470,8 +497,7 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
         // No executions = the build failed; 126/127 = the binary is not
         // there or not runnable. Neither is "silent".
         let build_failed = record.executions == 0 || matches!(record.exit_code, Some(126) | Some(127)) || unobserved;
-        let reach = &record.reachability;
-        let landmarks = if reach.known { Some(reach.function_reached && (reach.lines_expected.is_empty() || !reach.lines_reached.is_empty())) } else { None };
+        let landmarks = landmarks_reached(job, &r.target, &record.reachability);
         res.report.push_str(&format!(
             "reproducer {} ({}): {}{}{}{}\n",
             i + 1,
@@ -870,14 +896,22 @@ impl Tool for SubmitPatch {
     }
 }
 
-/// Runtime settings for reproducer runs in patch containers (same as Layer 4).
+/// Runtime settings for reproducer runs in patch containers (same as
+/// Layer 4). The coverage shim is linked only with coverage, as Layer 4
+/// links it: the symbol it pulls in is the coverage runtime's, and
+/// without that runtime nothing would link.
 pub fn run_settings(ctx: &ngnomes_orchestrator::LayerContext, variant: Variant, coverage: bool, dirs: ngnomes_repro::sanitize::BuildDirs) -> RunSettings {
     let r = &ctx.config.reproduction;
     let flags = variant.flags(coverage);
     let mut env: BTreeMap<String, String> = variant.runtime_env();
     env.insert("NGNOMES_CFLAGS".into(), flags.clone());
-    env.insert("NGNOMES_LDFLAGS".into(), format!("{flags} {REPRO_DIR}/ngnomes_shim.o {}", ngnomes_repro::agent::SHIM_LINK));
+    env.insert("NGNOMES_LDFLAGS".into(), if coverage { format!("{flags} {} {}", shim_object(), ngnomes_repro::agent::SHIM_LINK) } else { flags });
     RunSettings { compile_timeout_secs: r.compile_timeout_secs, run_timeout_secs: r.run_timeout_secs, repeat_runs: r.repeat_runs, tsan_repeat_runs: r.tsan_repeat_runs, coverage, env, dirs, project: ctx.scope.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
+}
+
+/// Where `prepare` compiles the coverage shim.
+fn shim_object() -> String {
+    format!("{REPRO_DIR}/ngnomes_shim.o")
 }
 
 /// Evidence sink for a cluster.
@@ -978,6 +1012,45 @@ mod tests {
             semantics: ProjectSemantics::default(), require_tests: tests.known(), tests, paths, suite, guidelines: Default::default(), lint: Default::default(), lint_timeout_secs: 10, taken: Default::default(), prior: None, defect_files: vec!["src/a.c".into()], hang: false, settings: RunSettings { compile_timeout_secs: 1, run_timeout_secs: 1, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env: BTreeMap::new(), dirs: Default::default(), project: String::new() },
             build_timeout_secs: 10, test_timeout_secs: 10,
         })
+    }
+
+    fn context() -> ngnomes_orchestrator::LayerContext {
+        let store: Arc<dyn Store> = Arc::new(ngnomes_store::MemoryStore::new());
+        ngnomes_orchestrator::LayerContext::new(Uuid::new_v4(), ngnomes_core::scope::ScanScope { root: PathBuf::from("."), kind: ngnomes_core::scope::ScanKind::Full, operator: "t".into() }, Arc::new(ngnomes_core::config::Config::default()), store, Arc::new(ngnomes_llm::MockProvider::new()), Arc::new(ngnomes_sandbox::ScriptedProvider::new(Arc::new(ScriptedSandbox::new()))))
+    }
+
+    /// The coverage shim goes into a reproducer's link only where there is
+    /// coverage, as Layer 4 links it: its `-u __gcov_dump` names a symbol
+    /// only the coverage runtime defines, so an image kept without coverage
+    /// would link no reproducer at all.
+    #[tokio::test]
+    async fn the_coverage_shim_is_linked_only_with_coverage() {
+        let ctx = context();
+        let with = run_settings(&ctx, Variant::AddressUndefined, true, Default::default());
+        let without = run_settings(&ctx, Variant::AddressUndefined, false, Default::default());
+        let shim = ngnomes_repro::agent::SHIM_LINK;
+        assert!(with.env["NGNOMES_LDFLAGS"].contains(".ngnomes-repro/ngnomes_shim.o") && with.env["NGNOMES_LDFLAGS"].contains(shim), "{:?}", with.env);
+        assert!(!without.env["NGNOMES_LDFLAGS"].contains("ngnomes_shim") && !without.env["NGNOMES_LDFLAGS"].contains(shim), "{:?}", without.env);
+        assert_eq!(without.env["NGNOMES_LDFLAGS"], without.env["NGNOMES_CFLAGS"]);
+
+        let mut j = (*job(None)).clone();
+        j.settings = without;
+        let sb = ScriptedSandbox::new();
+        assert!(!prepare(&sb, &j).await.unwrap().links_shim());
+        assert!(!sb.commands().iter().any(|c| c.contains("ngnomes_shim")), "no shim without coverage: {:?}", sb.commands());
+        j.settings = with.clone();
+        let sb = ScriptedSandbox::new();
+        let prepared = prepare(&sb, &j).await.unwrap();
+        assert!(sb.commands().iter().any(|c| c.contains("-c .ngnomes-repro/ngnomes_shim.c -o .ngnomes-repro/ngnomes_shim.o")), "{:?}", sb.commands());
+        assert!(matches!(prepared, Cow::Borrowed(_)) && prepared.links_shim());
+        // An image whose compiler cannot build the shim: its reproducers
+        // link without it, with coverage still on.
+        let sb = ScriptedSandbox::new();
+        sb.on("ngnomes_shim.c -o", 127, "sh: cc: not found");
+        let prepared = prepare(&sb, &j).await.unwrap();
+        let ld = &prepared.settings.env["NGNOMES_LDFLAGS"];
+        assert!(!prepared.links_shim() && !ld.contains(shim) && ld.contains("--coverage"), "{ld}");
+        assert!(prepared.settings.coverage && j.links_shim(), "the job it was prepared from is unchanged");
     }
 
     #[tokio::test]
