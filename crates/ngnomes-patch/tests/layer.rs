@@ -499,6 +499,61 @@ async fn edits_the_agent_never_validated_are_validated_once_by_code() {
     fs::remove_dir_all(&root).ok();
 }
 
+/// A validation that passed but was never submitted (the steps ran out
+/// right after it, or the agent answered in text) is not accepted on the
+/// agent's silence: the judge reviews it as it would have on submission.
+#[tokio::test]
+async fn a_validation_the_agent_did_not_submit_still_goes_to_the_judge() {
+    for (verdict, accepted) in [("superficial", false), ("root_cause", true)] {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let llm = RoutingMock::new(verdict);
+        let mut cfg = Config::default();
+        cfg.pipeline.max_parallel_agents = 1;
+        cfg.patch.max_iterations = 1;
+        // validate_patch is the seventh and last step; submit_patch would be the eighth.
+        cfg.patch.step_schedule = vec![7];
+        let sb = scripted();
+        suite_detects(&sb);
+        let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+        seed(&root, &store, c.scan, &cfg);
+        let report = PatchLayer::new().run(&c).await.unwrap();
+        let p = &store.patches(c.scan).unwrap()[0];
+        assert_eq!(llm.count("strict reviewer"), 1, "{verdict}: {}", report.summary);
+        assert_eq!(p.validation.judge.as_ref().map(|j| j.verdict.as_str()), Some(verdict));
+        assert_eq!(p.validation.is_accepted(), accepted, "{verdict}: {} / {}", report.summary, p.notes);
+        assert!(report.summary.contains(if accepted { "accepted 1 of 1" } else { "accepted 0 of 1" }), "{}", report.summary);
+        if accepted {
+            assert!(p.rationale.contains("did not submit"), "{}", p.rationale);
+        } else {
+            assert!(p.notes.contains("judge rejected") && !p.notes.contains("validation did not pass"), "{}", p.notes);
+            assert_eq!(p.why_not_accepted(), "judge: superficial");
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+    // The judge rejects the first submission; the second iteration
+    // validates again and stops before submitting. The rejection is not
+    // lost: the edits are judged again.
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new("superficial");
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.patch.max_iterations = 2;
+    cfg.patch.step_schedule = vec![8, 7];
+    let sb = scripted();
+    // Pristine baseline; then per iteration the working container, the patched tree and the unpatched one.
+    sb.on_sequence("make test", vec![(0, ""), (0, ""), (0, ""), (2, "test_too_long failed"), (0, ""), (0, ""), (2, "test_too_long failed")]);
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let report = PatchLayer::new().run(&c).await.unwrap();
+    let p = &store.patches(c.scan).unwrap()[0];
+    assert_eq!((llm.count("strict reviewer"), p.iterations), (2, 2), "{}", report.summary);
+    assert!(!p.validation.is_accepted() && report.summary.contains("accepted 0 of 1"), "{} / {}", report.summary, p.notes);
+    assert_eq!(p.validation.judge.as_ref().map(|j| j.verdict.as_str()), Some("superficial"));
+    fs::remove_dir_all(&root).ok();
+}
+
 #[tokio::test]
 async fn a_reproducer_that_does_not_build_on_the_unpatched_tree_ends_the_cluster() {
     let root = fixture();

@@ -337,7 +337,7 @@ tree with `cargo run -p ngnomes-patch --example guidelines -- DIR SCAN_ID [PROVI
 | `screen` | Deleted asserts, guards and error paths, each known by shape: any call named `*assert*`, any `if`, any jump to a label or return of an error status. Hang caps, scope, existing tests add-only, build files only to register a new test file |
 | `diff` | unified diffs by code |
 | `judge` | strong tier, reject-only |
-| `agent` | replays the reproducers on the unpatched tree first; one that does not build ends the cluster with the reason |
+| `agent` | replays the reproducers on the unpatched tree first; one that does not build ends the cluster with the reason. After the iterations, edits never validated are validated once by code, and a passing validation the agent did not submit goes to the judge as a submission does; `PatchValidation::judge_required` keeps a patch the judge never reviewed from reading as accepted |
 | `lib` | New file names are reserved across a scan's patches. A stored accepted patch that shares one with an earlier patch is renumbered by code in `rename` with a reduced re-check, or written again by the agent when the name is not a number. `Store::replace_patch` only when accepted |
 
 Patches never touch the checkout. Debug the conventions and the suite of

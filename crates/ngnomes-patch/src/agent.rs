@@ -252,6 +252,31 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
             Err(e) => note.push_str(&format!("edits were never validated (final validation failed to run: {e}); ")),
         }
     }
+    // A validation that passed and was never submitted: the steps ran out
+    // right after it, or the agent answered in text. Not submitting says
+    // nothing of the edits, so the judge reviews them as it would have on
+    // submission; one it could not review is recorded as unreviewed.
+    let unsubmitted = !accepted && state.lock().unwrap().last_validation.as_ref().is_some_and(|v| v.failures().is_empty() && v.judge.is_none());
+    if unsubmitted {
+        if !cfg.judge {
+            accepted = true;
+            rationale = "The agent validated its last edits but did not submit them; they passed every check.".into();
+        } else if ctx.skip_requested() || ctx.past(0.95) {
+            note.push_str("the agent validated its last edits but did not submit them, and the cluster was stopped before the judge could review them; ");
+        } else {
+            let diff = state.lock().unwrap().diff();
+            let verdict = judge::judge(ctx, &job.candidate, &rc, &diff, &job.semantics.contracts).await;
+            if verdict.verdict == "root_cause" {
+                accepted = true;
+                rationale = "The agent validated its last edits but did not submit them; the harness had the judge review them.".into();
+            } else {
+                note.push_str(&format!("judge rejected the validated edits the agent did not submit: {}; ", verdict.verdict));
+            }
+            if let Some(v) = state.lock().unwrap().last_validation.as_mut() {
+                v.judge = Some(verdict);
+            }
+        }
+    }
 
     let st = state.lock().unwrap();
     patch.diff = st.diff();

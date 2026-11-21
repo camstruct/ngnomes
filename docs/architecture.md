@@ -884,7 +884,10 @@ flowchart TD
    the root cause as it now sees it, what the last check showed, what to change),
    and the judge's critique.
    Edits the agent left unvalidated are validated once by code, and accepted if
-   they pass the checks and the judge.
+   they pass the checks and the judge. A validation that passed but was never
+   submitted (the steps ran out right after it, or the agent answered in text)
+   goes to the judge as a submission would. With the judge on, the record says so,
+   and a patch the judge never reviewed is not accepted.
 
 A reproduction that rests on an observed state is replayed by observing again, with
 the peer started again where there was one. A replay that could not be observed

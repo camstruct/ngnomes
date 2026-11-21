@@ -73,7 +73,7 @@ pub async fn validate(ctx: &LayerContext, job: &ClusterJob, changes: &[FileChang
         Regression::Suite => Some(RegressionKind::ProjectSuite),
         Regression::Command(_) => Some(RegressionKind::Standalone),
     };
-    let mut v = PatchValidation { regression_test_required: job.require_tests, regression_test_kind: kind, ..Default::default() };
+    let mut v = PatchValidation { regression_test_required: job.require_tests, regression_test_kind: kind, judge_required: ctx.config.patch.judge, ..Default::default() };
     let mut log = String::new();
     let mut artifacts: Vec<String> = Vec::new();
     let inventory = job.inventory_paths();
