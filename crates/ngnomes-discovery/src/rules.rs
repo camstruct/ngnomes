@@ -509,6 +509,119 @@ pub fn passages_of_rules(rules: &[ProjectRule], passages: &[Passage], sites: &Ha
     out
 }
 
+/// Share of the ledger's rules that may use a word by which a rule names
+/// a function.
+pub const NAMING_IN_RULES: f64 = 0.05;
+/// Share of the tree's function names that may carry such a word (at
+/// least one name always may): a library prefix, or a verb such as
+/// parse or cleanup, is in many names and names none of them.
+pub const NAMING_IN_NAMES: f64 = 0.005;
+/// Words a named function's body must share with the rule, as `plan`
+/// asks of a function whose name shares nothing with a rule.
+pub const NAMING_BODY_WORDS: usize = 3;
+
+/// Which function a rule is enforced in, as far as the names say it.
+///
+/// `plan` checks a rule in every function that shares enough words with
+/// it, and for a decision that is the function and much of what it
+/// calls. A function named after what a rule is about says more: by its
+/// name it is where the rule is enforced. That reading is only as good
+/// as the word. One that many of the ledger's rules use (the protocol's
+/// own name) or that many of the tree's functions carry (a library
+/// prefix, a common verb) names nothing in particular, and one that two
+/// of the functions in question carry does not say which of them. So a
+/// rule names a function by a word that few rules use and few names
+/// carry, that no other function in question carries, and only where
+/// the function's body shares words with the rule beyond its name.
+#[derive(Debug, Default)]
+pub struct Naming {
+    of_rule: Vec<BTreeSet<String>>,
+    in_rules: HashMap<String, usize>,
+    in_names: HashMap<String, usize>,
+    names: usize,
+}
+
+/// A function an investigation can read: the one it starts from, or
+/// one that function calls.
+#[derive(Debug, Clone, Copy)]
+pub struct Readable<'a> {
+    pub id: Uuid,
+    pub name: &'a str,
+    pub body: &'a str,
+}
+
+/// A rule (an index into the ledger's rules) and a function it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Enforced {
+    pub rule: usize,
+    pub function: Uuid,
+    pub words: Vec<String>,
+}
+
+/// The words of a rule that can say what it is about.
+fn words_of_rule(r: &ProjectRule) -> BTreeSet<String> {
+    words(&format!("{} {} {}", r.rule, r.quote, r.subjects.join(" "))).into_iter().filter(|w| !common(w)).collect()
+}
+
+fn words_of_name(name: &str) -> BTreeSet<String> {
+    words(name).into_iter().filter(|w| !common(w)).collect()
+}
+
+impl Naming {
+    /// The ledger's rules, and the name of every function of the tree.
+    pub fn new<'a>(rules: &[ProjectRule], names: impl IntoIterator<Item = &'a str>) -> Self {
+        let of_rule: Vec<BTreeSet<String>> = rules.iter().map(words_of_rule).collect();
+        let mut in_rules: HashMap<String, usize> = HashMap::new();
+        for w in of_rule.iter().flatten() {
+            *in_rules.entry(w.clone()).or_insert(0) += 1;
+        }
+        let (mut in_names, mut count): (HashMap<String, usize>, usize) = (HashMap::new(), 0);
+        for name in names {
+            count += 1;
+            for w in words_of_name(name) {
+                *in_names.entry(w).or_insert(0) += 1;
+            }
+        }
+        Self { of_rule, in_rules, in_names, names: count }
+    }
+
+    /// The words by which rule `rule` names a function called `name`,
+    /// before the other functions in question are looked at.
+    pub fn words(&self, rule: usize, name: &str) -> Vec<String> {
+        let Some(of_rule) = self.of_rule.get(rule) else { return Vec::new() };
+        let few_rules = self.of_rule.len() as f64 * NAMING_IN_RULES;
+        let few_names = (self.names as f64 * NAMING_IN_NAMES).max(1.0);
+        let count = |m: &HashMap<String, usize>, w: &String| m.get(w).copied().unwrap_or(0) as f64;
+        words_of_name(name).into_iter().filter(|w| of_rule.contains(w) && count(&self.in_rules, w) <= few_rules && count(&self.in_names, w) <= few_names).collect()
+    }
+
+    /// Of `readable`, the functions each of `rules` names: by a word of
+    /// `words` that no other name of `readable` carries, with a body that
+    /// shares at least `NAMING_BODY_WORDS` words with the rule.
+    pub fn enforced_in(&self, rules: &[usize], readable: &[Readable]) -> Vec<Enforced> {
+        let mut carried: HashMap<String, usize> = HashMap::new();
+        for f in readable {
+            for w in words_of_name(f.name) {
+                *carried.entry(w).or_insert(0) += 1;
+            }
+        }
+        let mut out = Vec::new();
+        for &rule in rules {
+            for f in readable {
+                let words_named: Vec<String> = self.words(rule, f.name).into_iter().filter(|w| carried.get(w) == Some(&1)).collect();
+                if words_named.is_empty() {
+                    continue;
+                }
+                let body: BTreeSet<String> = words(f.body).into_iter().filter(|w| !common(w)).collect();
+                if self.of_rule[rule].intersection(&body).count() >= NAMING_BODY_WORDS {
+                    out.push(Enforced { rule, function: f.id, words: words_named });
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Collect the rules: documents of the tree, then the specifications
 /// they link to when fetching is allowed.
 pub async fn collect(ctx: &LayerContext, graph: &Graph, hunted: &[Uuid], fetcher: &Arc<dyn Fetcher>) -> Result<Ledger> {
@@ -773,5 +886,44 @@ mod tests {
         // contents, which stated none, is not among them.
         assert_eq!(passages_of_rules(&rules, &passages, &sites).get(&f), Some(&vec![1, 2]));
         assert!(passages_of_rules(&rules, &passages, &HashMap::new()).is_empty());
+    }
+
+    /// A rule names the function called after what it is about, and only
+    /// by a word few rules use, few names carry and no other function in
+    /// question carries, where the body is about the rule too.
+    #[test]
+    fn a_rule_names_the_function_it_is_enforced_in_by_a_rare_word() {
+        let rule = |text: &str| ProjectRule { id: text.chars().take(10).collect(), source: "spec.txt".into(), external: false, quote: String::new(), rule: text.into(), subjects: vec![] };
+        // Twenty rules: "certificate" and "chain" are in most of them, "issuer" and "revocation" in one each.
+        let mut rules = vec![
+            rule("A certificate in the chain is accepted as an issuer only when its constraints say it may issue; absent constraints reject it."),
+            rule("A certificate in the chain must not be accepted when its revocation status is unknown and revocation checking was requested."),
+        ];
+        rules.extend((0..18).map(|i| rule(&format!("The chain must be parsed in order and certificate {i} decoded before it is used."))));
+        // The tree's names: `x509` prefixes many of them, `decode` some, `issuer` and `revocation` one each.
+        let mut names: Vec<String> = vec!["x509_check_issuer".into(), "x509_revocation_state".into(), "x509_decode_chain".into(), "x509_issuer_copy".into()];
+        names.extend((0..300).map(|i| format!("x509_helper_{i}")));
+        names.extend((0..300).map(|i| format!("decode_field_{i}")));
+        let naming = Naming::new(&rules, names.iter().map(String::as_str));
+        assert_eq!(naming.words(0, "x509_check_issuer"), vec!["issuer".to_string()], "the prefix is in hundreds of names, and the words most rules use name nothing");
+        assert!(naming.words(2, "x509_decode_chain").is_empty(), "chain and certificate are in every rule");
+        assert!(naming.words(1, "x509_check_issuer").is_empty(), "the other rule is not about issuers");
+
+        let (issuer, revocation, copy, decode) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let body_issuer = "if (!constraints || !constraints->ca) return reject(issuer);";
+        let body_revocation = "if (status == UNKNOWN && requested) return accept(revocation);";
+        let readable = |with_copy: bool| {
+            let mut r = vec![Readable { id: decode, name: "x509_decode_chain", body: "decode(chain);" }, Readable { id: issuer, name: "x509_check_issuer", body: body_issuer }, Readable { id: revocation, name: "x509_revocation_state", body: body_revocation }];
+            if with_copy {
+                r.push(Readable { id: copy, name: "x509_issuer_copy", body: "memcpy(dst, issuer, len);" });
+            }
+            r
+        };
+        assert_eq!(naming.enforced_in(&[0, 1, 2], &readable(false)), vec![Enforced { rule: 0, function: issuer, words: vec!["issuer".into()] }, Enforced { rule: 1, function: revocation, words: vec!["revocation".into()] }]);
+        // Two of the functions in question carry the word: it does not say which one enforces the rule.
+        assert_eq!(naming.enforced_in(&[0], &readable(true)), vec![]);
+        // A name that matches by accident, with a body about something else.
+        let off = [Readable { id: issuer, name: "x509_check_issuer", body: "return lookup(name);" }];
+        assert!(naming.enforced_in(&[0], &off).is_empty());
     }
 }
