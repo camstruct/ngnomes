@@ -340,21 +340,21 @@ impl Store for FileStore {
         let id = sha256_hex(bytes);
         let rel = PathBuf::from("scans").join(scan.to_string()).join("artifacts").join(&id);
         let full = self.dir.join(&rel);
-        {
-            let _g = self.write_lock.lock().unwrap();
-            if let Some(parent) = full.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if !full.exists() {
-                let tmp = full.with_extension("tmp");
-                fs::write(&tmp, bytes)?;
-                fs::rename(&tmp, &full)?;
-            }
-        }
         let artifact = Artifact { id, kind: kind.into(), path: rel, created_by: created_by.into(), bytes: bytes.len() as u64, encoding: encoding.map(String::from), created_at: now() };
+        // The bytes, the look for a record and the append are one step
+        // under the lock: puts of the same evidence at once record it once.
+        let _g = self.write_lock.lock().unwrap();
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if !full.exists() {
+            let tmp = full.with_extension("tmp");
+            fs::write(&tmp, bytes)?;
+            fs::rename(&tmp, &full)?;
+        }
         let existing: Vec<Artifact> = self.read_lines(scan, "artifacts.jsonl")?;
         if !existing.iter().any(|a| a.id == artifact.id && a.kind == artifact.kind) {
-            self.append_line(scan, "artifacts.jsonl", &artifact)?;
+            self.append_locked(scan, "artifacts.jsonl", &artifact)?;
         }
         Ok(artifact)
     }
@@ -584,6 +584,32 @@ mod tests {
         let patches = store.patches(scan).unwrap();
         assert_eq!(patches.len(), candidates.len());
         assert_eq!(patches.iter().filter(|p| p.cluster == Some(cluster)).map(|p| p.notes.as_str()).collect::<Vec<_>>(), vec!["again"]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Tasks that store the same evidence at once keep one record of it:
+    /// the look for an existing record and the append are one step.
+    #[test]
+    fn the_same_artifact_stored_at_once_is_recorded_once() {
+        let dir = tmp();
+        let store = std::sync::Arc::new(FileStore::open(&dir).unwrap());
+        for round in 0..50 {
+            let scan = Uuid::new_v4();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let writers: Vec<_> = (0..4)
+                .map(|_| {
+                    let (store, barrier) = (store.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        store.put_artifact(scan, "run-log", "test", format!("run log {round}").as_bytes()).unwrap();
+                    })
+                })
+                .collect();
+            for w in writers {
+                w.join().unwrap();
+            }
+            assert_eq!(store.artifacts(scan).unwrap().len(), 1, "round {round}");
+        }
         fs::remove_dir_all(&dir).ok();
     }
 
