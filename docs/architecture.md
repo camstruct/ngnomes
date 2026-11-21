@@ -709,14 +709,23 @@ flowchart TD
    arguments that would take its place (`configure CFLAGS='…'`, `make CFLAGS=…`,
    `-DCMAKE_C_FLAGS=…`). A short repair agent runs when the derived commands fail or
    build without coverage notes, and each proposal it validates is held to the same
-   rule. When nothing it proposes leaves coverage notes, the last build that had the
-   sanitizer is made again in a fresh container from the plain snapshot, never in
-   the one the repair worked in, and kept; the layer says so. The build profile
-   records which images carry coverage notes, so a reused image is read the way it
-   was built, and a run in one without them reports what it reached as unknown.
-   The image is reused while it was built with the flags its variant asks for, an
-   argument that lacks one counting as built without it. TSan is a separate
-   variant, built only when a race cluster is queued.
+   rule. A proposal that validated is kept as it validated: when the repair ran
+   anything in its container after that (another proposal, which first deletes
+   every coverage note, or a command), the proposal is built again in a fresh
+   container from the plain snapshot, or, where it needs what the repair did
+   before, in the repair's own, and that build's evidence is recorded. When nothing
+   it proposes leaves coverage notes, the last build that had the sanitizer is made
+   again in a fresh container from the plain snapshot, never in the one the repair
+   worked in, and kept; the layer says so. A gcov counts only when it reads one of
+   the build's own notes. The build profile records which images carry coverage
+   notes, so a reused image is read the way it was built, and a run in one without
+   them reports what it reached as unknown. It also records the flags each image
+   was made for, and the image is reused while those include every flag its
+   variant asks for today; a record from before that is read from its commands,
+   an argument that lacks a flag counting as built without it. A recorded variant
+   is rebuilt with today's flags written into its `CFLAGS=…` and
+   `-DCMAKE_C_FLAGS=…` arguments. TSan is a separate variant, built only when a
+   race cluster is queued.
 4. **The agent writes a reproducer**: a C driver linked against the built library,
    or an input file plus a script that feeds a built binary. A driver may enumerate
    an explicit, bounded set of inputs; there is no mutation engine. Each iteration
@@ -731,7 +740,9 @@ flowchart TD
    whose file is never executed is dropped early. Only the project's counters
    speak for the file: the reproducer's own sources are never taken for it, and a
    file with no counters of this run counts as not executed only when the build
-   has coverage notes of its own and a gcov could read what the run wrote.
+   has coverage notes of its own and gcov read every counter file it was given:
+   GCC's gcov reads clang's counters as no files, and `llvm-cov gcov` writes no
+   JSON.
 6. **Unexpected signals** raised by the target, not by the driver, are promoted to
    new candidates with their own reproducer record.
 7. **The approach is read from the accepted reproducer.** Code parses its sources
@@ -810,7 +821,7 @@ it is missing.
 |---|---|
 | A match | The model's word plays no part. `submit_reproducer` is accepted only after a matched run, and a match must repeat once or is marked flaky |
 | Clusters | A merge is accepted only when the members share a function on their paths or a mutated object |
-| The sanitized variant | Validates only when its objects reference the sanitizer runtime and, where the image has a gcov, carry coverage notes. Failing the second only, after the repair, it is kept with a note: runs then say what they found, not what they reached |
+| The sanitized variant | Validates only when its objects reference the sanitizer runtime and, where the image has a gcov that reads the build's notes, carry coverage notes. Failing the second only, after the repair, it is kept with a note: runs then say what they found, not what they reached |
 | The screen | Reproducer sources may not spawn processes, open sockets, load code dynamically or copy the project's sources. A command that links or runs the plain, uninstrumented build is refused: the sanitizer would not see the project's code |
 | What can be observed | A release function must have a releasing role in the facts and must never reach `free()`: a block that can go back to the C library is AddressSanitizer's to watch. A release prediction names the release function, the pointer it is given, the project function that hands such blocks out again, and the function that uses the stale pointer. A watched object is named as a member expression (`ctx->name`; only `->`, `.` and a numeric index) or as the project function that returns the block, with its size parameter |
 

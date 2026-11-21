@@ -485,7 +485,99 @@ async fn a_repair_is_held_to_coverage_and_its_fallback_is_built_fresh() {
     let profile = store.build_profiles().unwrap().into_iter().find(|p| p.sanitized_images.contains_key(variant.name())).unwrap();
     assert_eq!(profile.variants[variant.name()].build, vec!["make -k".to_string()]);
     assert_eq!(profile.image_coverage.get(variant.name()), Some(&false));
+    assert_eq!(profile.image_flags.get(variant.name()), Some(&variant.flags(true)), "the flags it was accepted for");
+
+    // The next scan reuses that image as it was kept: its commands carry
+    // none of the flags, but it was made for today's, and nothing is
+    // built or repaired again.
+    let (repairs, builds) = (routing.requests.lock().unwrap().iter().filter(|r| r.messages.iter().any(|m| m.content.contains("You repair a C/C++ build configuration"))).count(), sb.commands().iter().filter(|c| c.as_str() == "make -k").count());
+    let c2 = LayerContext::new(Uuid::new_v4(), scope(&root), Arc::new(cfg.clone()), store.clone(), Arc::new(RepairMock { inner: routing.clone() }), provider.clone());
+    seed(&root, &store, c2.scan, &cfg);
+    store.put_build_profile(profile).unwrap();
+    let report = ReproductionLayer::new().run(&c2).await.unwrap();
+    assert!(report.summary.contains("reused ") && report.summary.contains("WITHOUT COVERAGE"), "{}", report.summary);
+    assert_eq!(routing.requests.lock().unwrap().iter().filter(|r| r.messages.iter().any(|m| m.content.contains("You repair a C/C++ build configuration"))).count(), repairs, "no repair");
+    assert_eq!(sb.commands().iter().filter(|c| c.as_str() == "make -k").count(), builds, "no build");
     fs::remove_dir_all(&root).ok();
+}
+
+/// A repair agent that validates the proposals it is given in one turn,
+/// optionally runs a command, then submits one of them.
+struct Proposals {
+    validate: Vec<&'static str>,
+    then_run: Option<&'static str>,
+    submit: &'static str,
+}
+
+fn repair_turns(p: &Proposals) -> Arc<ngnomes_llm::MockProvider> {
+    let llm = Arc::new(ngnomes_llm::MockProvider::new());
+    let mut first: Vec<ToolCall> = p.validate.iter().enumerate().map(|(i, b)| ToolCall { id: format!("v{i}"), name: "validate_variant".into(), arguments: json!({"build": [b]}) }).collect();
+    first.extend(p.then_run.map(|c| ToolCall { id: "r".into(), name: "run".into(), arguments: json!({"command": c}) }));
+    llm.push_response(ChatResponse::calls(first));
+    llm.push_response(ChatResponse::calls(vec![ToolCall { id: "s".into(), name: "submit_variant".into(), arguments: json!({"build": [p.submit]}) }]));
+    llm
+}
+
+/// What `ensure_image` kept after a scripted repair, the derived build
+/// having failed: the image, its evidence and note, how many containers
+/// the variant was built in, every command, and the profile.
+async fn after_repair(proposals: Proposals, build_a: Vec<(i32, &'static str)>) -> (Option<String>, ngnomes_repro::sanitize::VariantEvidence, String, usize, Vec<String>, BuildProfile) {
+    let variant = ngnomes_repro::sanitize::Variant::AddressUndefined;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let sb = Arc::new(ScriptedSandbox::new());
+    sb.on_stdout("nm -A", "OBJECTS=3\nSAN=9\nGCNO=3\nGCOV=yes\n");
+    sb.on("make", 2, "make: *** [all] Error 1");
+    sb.on("build-b", 2, "error: no rule to make target");
+    sb.on_sequence("build-a", build_a);
+    let provider = Arc::new(ScriptedProvider::new(sb.clone()));
+    provider.with_image("ngnomes/pkt:abc");
+    let c = LayerContext::new(Uuid::new_v4(), scope(&root), Arc::new(Config::default()), store, repair_turns(&proposals), provider.clone());
+    let mut profile = BuildProfile::empty(ngnomes_core::domain::ProjectKey { name: "pkt".into(), content_hash: "0123456789abcdef0123456789".into() });
+    profile.plain.build = vec!["make".into()];
+    profile.image = Some("ngnomes/pkt:abc".into());
+    let (image, evidence, note) = ngnomes_repro::sanitize::ensure_image(&c, &mut profile, variant).await.unwrap();
+    let containers = provider.specs().iter().filter(|s| s.label.ends_with(&variant.name().replace('+', "-"))).count();
+    fs::remove_dir_all(&root).ok();
+    (image, evidence, note, containers, sb.commands(), profile)
+}
+
+/// A proposal that validated, after which the repair went on in its
+/// container (another proposal, whose preparation deletes every coverage
+/// note; a command), is built again before its image is kept: in a fresh
+/// container from the plain snapshot, or, where it needs what the repair
+/// did there before, in the repair's container. The record is that
+/// build's evidence. Nothing ran after the validation: kept as it is.
+#[tokio::test]
+async fn a_repair_that_went_on_after_its_validation_is_built_again() {
+    let variant = ngnomes_repro::sanitize::Variant::AddressUndefined;
+    let run = after_repair;
+    let position = |cmds: &[String], c: &str| cmds.iter().rposition(|x| x == c);
+
+    // Validated, and submitted at once: the repair's container is the image.
+    let (image, _, _, containers, cmds, _) = run(Proposals { validate: vec!["build-a"], then_run: None, submit: "build-a" }, vec![]).await;
+    assert!(image.is_some() && containers == 1, "{cmds:?}");
+    assert_eq!(cmds.iter().filter(|c| *c == "build-a").count(), 1);
+
+    // Another proposal after it, in the same container: built again fresh.
+    let (image, evidence, note, containers, cmds, profile) = run(Proposals { validate: vec!["build-a", "build-b"], then_run: None, submit: "build-a" }, vec![]).await;
+    assert!(image.is_some() && containers == 2, "a fresh container: {note}");
+    assert!(position(&cmds, "build-a") > position(&cmds, "build-b"), "the image is the build made after the failed one: {cmds:?}");
+    assert!(evidence.coverage() && profile.image_coverage.get(variant.name()) == Some(&true));
+    assert_eq!(profile.variants[variant.name()].build, vec!["build-a".to_string()]);
+
+    // A command after it: the same.
+    let (_, _, _, containers, cmds, _) = run(Proposals { validate: vec!["build-a"], then_run: Some("make clean"), submit: "build-a" }, vec![]).await;
+    assert!(containers == 2 && position(&cmds, "build-a") > position(&cmds, "make clean"), "{cmds:?}");
+
+    // It needs what the repair did before it: the fresh build fails, and it is built again where it validated.
+    let (image, evidence, note, containers, cmds, _) = run(Proposals { validate: vec!["build-a", "build-b"], then_run: None, submit: "build-a" }, vec![(0, ""), (2, "needs the edited Makefile"), (0, "")]).await;
+    assert!(image.is_some() && evidence.coverage() && containers == 2, "{note}");
+    assert_eq!(cmds.iter().filter(|c| *c == "build-a").count(), 3, "validated, fresh, again in the repair's container");
+
+    // Built nowhere again: not kept as validated.
+    let (image, _, note, _, _, _) = run(Proposals { validate: vec!["build-a", "build-b"], then_run: None, submit: "build-a" }, vec![(0, ""), (2, "x"), (2, "x")]).await;
+    assert!(image.is_none() && note.contains("did not validate"), "{note}");
 }
 
 /// The first attempt only says what it found; the second is told it.

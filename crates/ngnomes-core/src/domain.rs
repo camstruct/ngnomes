@@ -145,11 +145,20 @@ pub struct BuildProfile {
     /// Whether each sanitizer image carries coverage notes, by variant
     /// name, as its build's evidence showed. An image kept without them
     /// (a repair that could not bring the flag to the compiler, an image
-    /// with no gcov) says so here, and its runs report reachability as
-    /// unknown instead of "not reached". A variant missing from the map
-    /// was recorded before this was kept.
+    /// with no gcov that reads its notes) says so here, and its runs report
+    /// reachability as unknown instead of "not reached". A variant missing
+    /// from the map was recorded before this was kept.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub image_coverage: BTreeMap<String, bool>,
+    /// The compiler flags each sanitizer image was made for, by variant
+    /// name: what the variant asked for when the image was built, whether
+    /// or not its build brought every flag to the compiler (an image kept
+    /// without coverage was accepted for these flags). An image is current
+    /// while it was made for every flag its variant asks for today. A
+    /// variant missing from the map was recorded before this was kept, and
+    /// its commands say what it was built with.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub image_flags: BTreeMap<String, String>,
     /// The validated configure/build commands behind each sanitizer image,
     /// by variant name; Layer 5 rebuilds a patched tree with these.
     #[serde(default)]
@@ -189,6 +198,7 @@ impl BuildProfile {
             test_baseline: None,
             sanitized_images: BTreeMap::new(),
             image_coverage: BTreeMap::new(),
+            image_flags: BTreeMap::new(),
             variants: BTreeMap::new(),
             env_fingerprint: String::new(),
             attempts: 0,
