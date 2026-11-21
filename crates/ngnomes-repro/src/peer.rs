@@ -185,10 +185,22 @@ pub struct Record {
     pub connections: Vec<(usize, u64, Vec<u8>)>,
     /// Replies sent, per listener (2 = the connection to a listening target).
     pub sent: [usize; 3],
-    /// Bytes each listener received after its last reply: what the target
-    /// said that nothing answered, because the script had no reply left
-    /// (or the run ended a moment after).
-    pub unanswered: [Vec<u8>; 3],
+    /// `(listener, connection, bytes)`: what each open connection received
+    /// after the last reply on it, which nothing has answered yet. A
+    /// connection's own reply or its close clears it.
+    pub unanswered: Vec<(usize, u64, Vec<u8>)>,
+    /// The log was longer than what is read: its end is not known.
+    pub cut: bool,
+}
+
+/// The replies a script gives a listener (0 the named one, 1 the other,
+/// 2 the connection to a listening target).
+pub fn replies(script: &PeerScript, listener: usize) -> usize {
+    match listener {
+        0 => script.named.replies.len(),
+        1 => script.other.as_ref().map(|l| l.replies.len()).unwrap_or(0),
+        _ => script.dial.as_ref().map(|l| l.replies.len()).unwrap_or(0),
+    }
 }
 
 impl Record {
@@ -198,11 +210,22 @@ impl Record {
     pub fn received(&self, listener: usize) -> impl Iterator<Item = &Vec<u8>> {
         self.connections.iter().filter(move |(l, _, _)| *l == listener).map(|(_, _, b)| b)
     }
-    /// The listener that was left with the target's last words unanswered,
-    /// and what they were. A target that waits for an answer the script
-    /// does not have is not hanging: the script is too short.
-    pub fn left_waiting(&self) -> Option<(usize, &[u8])> {
-        (0..3).find(|l| !self.unanswered[*l].is_empty()).map(|l| (l, self.unanswered[l].as_slice()))
+    /// The listener left with the target's last words unanswered on an
+    /// open connection, once the script had no reply left for it, and what
+    /// they were. A target that waits for an answer the script does not
+    /// have is not hanging: the script is too short. With replies left the
+    /// peer was still to answer (it does after a moment of quiet), so
+    /// nothing is said here; nor when the log's end was not read.
+    pub fn left_waiting(&self, script: &PeerScript) -> Option<(usize, &[u8])> {
+        if self.cut {
+            return None;
+        }
+        self.unanswered.iter().find(|(l, _, said)| !said.is_empty() && self.sent[*l] >= replies(script, *l)).map(|(l, _, said)| (*l, said.as_slice()))
+    }
+    /// Bytes an open connection received that the peer was still to answer
+    /// when the run ended: its script had replies left.
+    pub fn reply_due(&self, script: &PeerScript) -> bool {
+        !self.cut && self.unanswered.iter().any(|(l, _, said)| !said.is_empty() && self.sent[*l] < replies(script, *l))
     }
     /// For the agent and the evidence: who received what, printable.
     pub fn describe(&self) -> String {
@@ -242,25 +265,27 @@ pub fn parse_log(text: &str) -> Record {
         match w.next() {
             Some("ready") => rec.ready = true,
             Some("error") => rec.error = Some(w.collect::<Vec<_>>().join(" ")),
-            Some(kind @ ("open" | "recv" | "sent")) => {
+            Some(kind @ ("open" | "recv" | "sent" | "close")) => {
                 let (Some(l), Some(c)) = (w.next().and_then(|x| x.parse::<usize>().ok()), w.next().and_then(|x| x.parse::<u64>().ok())) else { continue };
                 match kind {
                     "open" => rec.connections.push((l, c, Vec::new())),
                     "recv" => {
                         let got = unhex(w.next().unwrap_or(""));
-                        if l < 3 {
-                            rec.unanswered[l].extend(&got);
+                        match rec.unanswered.iter_mut().find(|(ul, uc, _)| *ul == l && *uc == c) {
+                            Some((_, _, said)) => said.extend(&got),
+                            None => rec.unanswered.push((l, c, got.clone())),
                         }
                         if let Some((_, _, bytes)) = rec.connections.iter_mut().find(|(cl, cc, _)| *cl == l && *cc == c) {
                             bytes.extend(got);
                         }
                     }
-                    _ => {
+                    "sent" => {
                         if l < 3 {
                             rec.sent[l] += 1;
-                            rec.unanswered[l].clear();
                         }
+                        rec.unanswered.retain(|(ul, uc, _)| !(*ul == l && *uc == c));
                     }
+                    _ => rec.unanswered.retain(|(ul, uc, _)| !(*ul == l && *uc == c)),
                 }
             }
             _ => {}
@@ -269,12 +294,26 @@ pub fn parse_log(text: &str) -> Record {
     rec
 }
 
+/// Bytes of the peer's log that are read.
+const LOG_BYTES: usize = 2 << 20;
+const END_MARK: &str = "NGNOMES-PEER-LINES";
+
 /// Read the log of the run that just ended. Long messages are cut: what
-/// is judged (the head of a request, a command line) comes first.
+/// is judged (the head of a request, a command line) comes first. The
+/// log is read whole up to [`LOG_BYTES`], since whether the target was
+/// left waiting is decided by its end; a longer one is marked cut.
 pub async fn record(sandbox: &dyn Sandbox) -> Result<Record> {
+    let log = format!("{}/log", dir());
     // Read whole: kept by its end, a long log would lose the mark and the first lines.
-    let out = sandbox.exec(&format!("echo {RECORD_MARK}; cut -c1-6000 {}/log 2>/dev/null | head -n 80", dir()), &ExecOptions::timeout(30).capturing(80 * 6_000 + 1_024)).await?;
-    Ok(parse_log(out.stdout.split_once(RECORD_MARK).map(|(_, r)| r).unwrap_or("")))
+    let out = sandbox.exec(&format!("echo {RECORD_MARK}; cut -c1-6000 {log} 2>/dev/null | head -c {LOG_BYTES}; echo; echo {END_MARK} $(cat {log} 2>/dev/null | wc -l)"), &ExecOptions::timeout(30).capturing(LOG_BYTES + 4_096)).await?;
+    let body = out.stdout.split_once(RECORD_MARK).map(|(_, r)| r).unwrap_or("");
+    let (body, total) = match body.rsplit_once(END_MARK) {
+        Some((b, n)) => (b, n.trim().parse::<usize>().ok()),
+        None => (body, None),
+    };
+    let mut rec = parse_log(body);
+    rec.cut = total.is_some_and(|n| body.lines().filter(|l| !l.trim().is_empty()).count() < n);
+    Ok(rec)
 }
 
 // ---- credentials -----------------------------------------------------------

@@ -341,7 +341,12 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     // was waiting for an answer: the script is too short, and the target
     // did what any client does when the other side falls silent.
     if obs.outcome == ReproOutcome::HangTimeout {
-        if let Some((l, said)) = heard.as_ref().and_then(|h| h.left_waiting()) {
+        if let (Some(heard), Some(script)) = (heard.as_ref(), script) {
+            if heard.left_waiting(script).is_none() && heard.reply_due(script) {
+                why.push_str(" (the run ended while the peer still had a reply due: the target sent without the pause the peer answers after)");
+            }
+        }
+        if let Some((l, said)) = heard.as_ref().zip(script).and_then(|(h, s)| h.left_waiting(s)) {
             let who = ["the peer", "the second peer", "the target you dial"][l];
             matched = false;
             why = format!(
@@ -924,10 +929,26 @@ mod tests {
                 assert!(r.content.contains("MATCH: hang observed as predicted"), "every message answered, the target still did not finish: a hang. {}", r.content);
             }
         }
-        // The record keeps what was said after the last reply, per listener.
+        // The record keeps what was said after the last reply, per connection.
+        let one = PeerScript { named: PeerListener { replies: vec![PeerReply::default()], ..Default::default() }, other: Some(PeerListener { replies: vec![PeerReply::default()], ..Default::default() }), ..Default::default() };
         let rec = peer::parse_log("ready\nopen 0 0\nrecv 0 0 aa\nsent 0 0 1\nrecv 0 0 bbcc\nopen 1 0\nrecv 1 0 dd\nsent 1 0 1\n");
-        assert_eq!(rec.left_waiting(), Some((0, &[0xbb, 0xcc][..])));
-        assert_eq!(peer::parse_log("ready\nopen 0 0\nrecv 0 0 aa\nsent 0 0 1\n").left_waiting(), None);
+        assert_eq!(rec.left_waiting(&one), Some((0, &[0xbb, 0xcc][..])));
+        assert_eq!(peer::parse_log("ready\nopen 0 0\nrecv 0 0 aa\nsent 0 0 1\n").left_waiting(&one), None);
+        // A request on a second connection is not answered by the reply on the first.
+        let two = peer::parse_log("ready\nopen 0 0\nopen 0 1\nrecv 0 0 aa\nrecv 0 1 bb\nsent 0 0 1\n");
+        assert_eq!(two.left_waiting(&one), Some((0, &[0xbb][..])));
+        // A connection the target closed after its last words waits on nothing.
+        let closed = peer::parse_log("ready\nopen 0 0\nrecv 0 0 aa\nsent 0 0 1\nrecv 0 0 515549540d0a\nclose 0 0\n");
+        assert_eq!(closed.left_waiting(&one), None);
+        // With replies left in the script the peer was still to answer: no claim, a reply was due.
+        let three = PeerScript { named: PeerListener { replies: vec![PeerReply::default(); 3], ..Default::default() }, ..Default::default() };
+        let due = peer::parse_log("ready\nopen 0 0\nrecv 0 0 aa\nsent 0 0 1\nrecv 0 0 bb\n");
+        assert_eq!(due.left_waiting(&three), None);
+        assert!(due.reply_due(&three) && !due.reply_due(&one));
+        // A log whose end was not read says nothing of it.
+        let mut cut = peer::parse_log("ready\nopen 0 0\nrecv 0 0 aa\nsent 0 0 1\nrecv 0 0 bb\n");
+        cut.cut = true;
+        assert_eq!(cut.left_waiting(&one), None);
     }
 
     #[tokio::test]
