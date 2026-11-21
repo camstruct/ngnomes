@@ -230,7 +230,7 @@ implementing.
 | `evidence` | artifact checks by code |
 | `detect` | heuristics: the prompt hint and the model-free fallback |
 | `proposal` | the structured profile the model submits |
-| `tools` | `list_dir`/`read_file`/`grep` confined to root; `run`/`validate_build` in the sandbox. `validate_build` runs the test command after a full build and refuses one that runs no tests. `submit_build` requires a prior identical VALIDATED. When another proposal's steps ran in the container after it, it runs its steps again first, counting no attempt, and writes back the compile database validation read (a build that records it as it runs, `bear -- make`, lists only what it compiles again): the layer exports that database and snapshots the container. The agent's own `run` does not count |
+| `tools` | `list_dir`/`read_file`/`grep` confined to root; `run`/`validate_build` in the sandbox. `validate_build` runs the test command after a full build and refuses one that runs no tests. `submit_build` requires a prior identical VALIDATED. When another proposal's steps ran in the container after it, it runs its steps again first, counting no attempt; every submission writes back the compile database validation read (a build that records it as it runs, `bear -- make`, lists only what it compiles again): the layer exports that database and snapshots the container. The agent's own `run` does not count |
 | `agent::BuildAgent` | subset builds only above the size threshold; small targeted projects build in full so the tests exist |
 | `layer::BuildLayer` | cache → sandbox → agent → clang installed by code when `context.clang`, git when the tree is a checkout → test baseline (taken from validation's run; none if the runner found no tests) → snapshot → store |
 

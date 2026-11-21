@@ -398,6 +398,13 @@ impl Tool for SubmitBuild {
             }
             return Ok(ToolResult::finish("submitted (its steps ran again first: another proposal's steps had run in the container after it validated)", serde_json::to_value(&proposal)?));
         }
+        // Whatever ran after the validation, the database the layer exports
+        // is the one validation counted: the same proposal validated again
+        // over an up-to-date tree records an empty one when its build
+        // writes the database as it runs.
+        if let Some(why) = self.restore_compile_db(&proposal).await? {
+            return Ok(ToolResult::error(format!("this proposal validated, but {why}")));
+        }
         Ok(ToolResult::finish("submitted", serde_json::to_value(&proposal)?))
     }
 }
@@ -645,6 +652,27 @@ printf '[%s]\n' "$entries" > compile_commands.json
         let st = state.lock().unwrap();
         assert!(st.rebuilt && !st.stale);
         assert_eq!((st.evidence.compile_commands_entries, st.evidence.compile_commands_coverage), (Some(2), Some(1.0)));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// The validated proposal validated again over an up-to-date tree:
+    /// its build compiles nothing and records an empty database, so that
+    /// validation fails. Submitting the proposal that validated first
+    /// writes back the database that validation counted.
+    #[tokio::test]
+    async fn a_submission_writes_back_the_database_validation_counted() {
+        let (root, inv) = intercepting_tree();
+        let state: SharedState = Arc::default();
+        let (validate, submit, _) = host_tools(&root, &inv, &state);
+        assert!(validate.call(intercepted_proposal()).await.unwrap().content.starts_with("VALIDATED"));
+        let validated = fs::read(root.join("compile_commands.json")).unwrap();
+        let again = validate.call(intercepted_proposal()).await.unwrap();
+        assert!(again.content.starts_with("FAILED"), "{}", again.content);
+        assert_eq!(fs::read_to_string(root.join("compile_commands.json")).unwrap(), "[]\n", "the second build recorded nothing");
+        let fin = submit.call(intercepted_proposal()).await.unwrap();
+        assert!(fin.finish.is_some(), "{}", fin.content);
+        assert_eq!(fs::read(root.join("compile_commands.json")).unwrap(), validated);
+        assert!(!state.lock().unwrap().rebuilt, "nothing was built again");
         fs::remove_dir_all(&root).ok();
     }
 
