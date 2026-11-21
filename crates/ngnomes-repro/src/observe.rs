@@ -98,11 +98,23 @@ pub struct Facts {
     /// Functions that take a format themselves: variadic, or given a
     /// `va_list`, or declared with a format attribute.
     forwarders: HashSet<String>,
+    /// The tree's source files, as relative paths: a frame in one of
+    /// them is the project's, however the build spelled its path.
+    files: Vec<String>,
 }
 
 impl Facts {
+    /// The tree's source files.
+    pub fn files(&self) -> &[String] {
+        &self.files
+    }
+
     pub fn of(graph: &Graph) -> Facts {
         let mut out = Facts::default();
+        let mut files: Vec<String> = graph.functions.iter().map(|f| f.file.to_string_lossy().into_owned()).collect();
+        files.sort();
+        files.dedup();
+        out.files = files;
         for f in &graph.functions {
             for t in f.touches.iter().filter(|t| t.type_name != "<lock>") {
                 match (&t.field, t.kind) {

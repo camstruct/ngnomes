@@ -238,7 +238,12 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     };
     let max = if target.variant == Variant::Thread { settings.tsan_repeat_runs } else { settings.repeat_runs.max(1) };
     let n = repeat.unwrap_or(auto).clamp(1, max.max(1));
-    let markers: Vec<&str> = vec![sandbox.workdir(), REPRO_DIR];
+    // What is the project's: the work dir, the reproducer's own files (told
+    // apart later as the driver's), and the tree's source files, which a
+    // build outside the tree names relative to its own directory
+    // (`../../src/a.c`) and a top-level compile by their relative path.
+    let mut markers: Vec<&str> = vec![sandbox.workdir(), REPRO_DIR, target.file.as_str()];
+    markers.extend(target.facts.files().iter().map(String::as_str));
     // This run's canary and, with a peer, its addresses: drawn now, so
     // nothing written before the run can hold them.
     let session = peer::Session::draw(script);

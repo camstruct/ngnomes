@@ -20,9 +20,12 @@ pub struct Observed {
     pub report: String,
 }
 
-/// Parse one execution. `tree_markers` are path fragments that identify
-/// in-tree frames (the work dir and the candidate's file); frames from the
-/// sanitizer runtime, libc and the reproducer driver are dropped.
+/// Parse one execution. `tree_markers` identify in-tree frames: a source
+/// file of the tree (`src/a.c`) matches a frame whose path is that file
+/// or ends in it at a directory boundary (`../../src/a.c`), and the frame
+/// is then named by the tree's own path; any other marker (the work dir,
+/// the reproducer's directory) matches as a fragment of the path. Frames
+/// from the sanitizer runtime, libc and the reproducer driver are dropped.
 pub fn parse(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
     let text = format!("{}\n{}", out.stdout, out.stderr);
     let assertion = text.lines().find(|l| is_assertion(l));
@@ -376,10 +379,43 @@ fn frame(l: &str, tree_markers: &[&str]) -> Option<String> {
     }
     // Drop a trailing `(module+0x…) (BuildId: …)`.
     let loc = loc.split(" (").next().unwrap_or(loc).trim();
-    let in_tree = tree_markers.is_empty() || tree_markers.iter().any(|m| !m.is_empty() && loc.contains(m));
+    // The path without its `:line[:column]`.
+    let path = {
+        let mut p = loc;
+        for _ in 0..2 {
+            if let Some((head, tail)) = p.rsplit_once(':') {
+                if tail.parse::<u32>().is_ok() {
+                    p = head;
+                }
+            }
+        }
+        p
+    };
+    // A source file of the tree, however the build spelled its path: the
+    // path itself, or the path at the end of a longer one at a directory
+    // boundary. A file at the top of the tree has a name too common for
+    // that: it is only met behind `./` and `../` steps or the work dir.
+    let names_file = |m: &str| {
+        if path == m {
+            return true;
+        }
+        let Some(before) = path.strip_suffix(m).and_then(|b| b.strip_suffix('/')) else { return false };
+        m.contains('/') || before.split('/').all(|step| step.is_empty() || step == "." || step == "..") || before == "/work"
+    };
+    let tree_file = tree_markers.iter().copied().filter(|m| !m.is_empty() && ngnomes_core::scope::source_extension(std::path::Path::new(m)).is_some()).find(|m| names_file(m));
+    let in_tree = tree_markers.is_empty() || tree_file.is_some() || tree_markers.iter().any(|m| !m.is_empty() && ngnomes_core::scope::source_extension(std::path::Path::new(m)).is_none() && loc.contains(m));
     if !in_tree {
         return None;
     }
+    // Named by the tree's path: `../../src/a.c:12` is `src/a.c:12`.
+    let renamed;
+    let loc = match tree_file {
+        Some(file) if path != file => {
+            renamed = format!("{file}{}", &loc[path.len()..]);
+            renamed.as_str()
+        }
+        _ => loc,
+    };
     if loc.contains("sanitizer_common") || loc.contains("asan_interceptors") || loc.contains("/libsanitizer/") {
         return None;
     }
@@ -887,6 +923,23 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert_eq!(digest(tsan), "WARNING: ThreadSanitizer: data race (pid=492)\n  Write of size 8 at by thread T2:\n    #0 set_it lib/a.c:12");
         let ubsan = "/work/hash.c:296:14: runtime error: member access within misaligned address 0x55aa57410172 for type 'struct xmlHashEntry', which requires 8 byte alignment";
         assert_eq!(digest(ubsan), "/work/hash.c:296:14: runtime error: member access within misaligned address for type 'struct xmlHashEntry', which requires 8 byte alignment");
+    }
+
+    /// A build outside the tree names its sources relative to its own
+    /// directory, and a top-level compile by their relative path: such a
+    /// frame is the project's, named by the tree's path. A file the tree
+    /// does not have stays out, and so does a common name met elsewhere.
+    #[test]
+    fn a_project_frame_is_known_by_the_trees_file_however_the_build_spelled_it() {
+        let report = "==9==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nREAD of size 4 at 0x6020 thread T0\n    #0 0x7f in memcpy (/usr/lib/libasan.so.8+0x1)\n    #1 0x41 in copy_classes ../../../src/XExtInt.c:1760:9\n    #2 0x42 in __memmove_avx ../sysdeps/x86_64/multiarch/memmove.S:301\n    #3 0x43 in helper /usr/src/debug/other/pkt.c:7\n    #4 0x44 in parse ./pkt.c:12\n    #5 0x45 in wire src/XIQueryDevice.c:91\n    #6 0x46 in main .ngnomes-repro/repro.c:56\n";
+        let markers = ["/work", ".ngnomes-repro", "src/XExtInt.c", "src/XIQueryDevice.c", "pkt.c"];
+        let o = parse(&out(Some(1), report, false), &markers);
+        let sig = o.signature.unwrap();
+        assert_eq!(sig.frames, vec!["copy_classes src/XExtInt.c:1760", "parse pkt.c:12", "wire src/XIQueryDevice.c:91", "main .ngnomes-repro/repro.c:56"], "glibc's own sources and another package's pkt.c are not the tree's");
+        assert!(!driver_raised(&sig), "the overflow is in the project, not in the driver");
+        // Without the tree's files, as runs were judged before: only the driver's frame is left.
+        let old = parse(&out(Some(1), report, false), &["/work", ".ngnomes-repro"]);
+        assert!(driver_raised(old.signature.as_ref().unwrap()));
     }
 
     /// A leak is the change's when a block nothing points at any more was
