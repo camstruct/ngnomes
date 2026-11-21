@@ -90,8 +90,10 @@ impl ReproState {
         self.runs.last()
     }
     /// Runs that showed a signal other than the predicted one, and the
-    /// report a matched run ended on when it matched on a misaligned
-    /// access it went past before it.
+    /// other signal a matched run showed (`Observed::further`): the report
+    /// it ended on when it matched on a misaligned access it went past, or
+    /// the access it went past when it matched on a state observed after
+    /// it. The state is the matched run's, and goes with it.
     pub fn unexpected(&self) -> Vec<(RunRecord, Observed)> {
         let mut out = Vec::new();
         for (r, o) in self.runs.iter().zip(self.observed.iter()) {
@@ -101,7 +103,7 @@ impl ReproState {
                     out.push((r.clone(), o.clone()));
                 }
             } else if let Some(f) = o.further.as_deref().filter(|f| f.observed.signature.is_some()) {
-                let run = RunRecord { matched_expected: false, outcome: f.observed.outcome.clone(), signature: f.observed.signature.clone(), artifacts: f.artifacts.clone(), ..r.clone() };
+                let run = RunRecord { matched_expected: false, outcome: f.observed.outcome.clone(), signature: f.observed.signature.clone(), artifacts: f.artifacts.clone(), observation: None, ..r.clone() };
                 out.push((run, f.observed.clone()));
             }
         }
@@ -398,7 +400,8 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     // debugger, and the predicted state decides. A run that raised a
     // signal is not observed; the signal is what it showed. A run that
     // only went past misaligned accesses ran on to the code after them,
-    // and is observed like a silent one.
+    // and is observed like a silent one; when the state holds, the access
+    // it went past is a signal of its own, kept with its own evidence.
     let mut held = false;
     if let Some(plan) = observation.filter(|_| !matched) {
         let at_peer = plan.prediction == StatePrediction::CredentialAtUnnamedPeer;
@@ -415,10 +418,18 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         };
         record.observation = Some(observe::observation(plan, &decision));
         if decision.held() {
+            let mut further = None;
+            if went_past {
+                let mut artifacts = record.artifacts.clone();
+                if !obs.report.is_empty() {
+                    artifacts.extend(evidence.put("sanitizer-report", obs.report.as_bytes()));
+                }
+                further = Some(Box::new(outcome::Further { observed: std::mem::take(&mut obs), artifacts }));
+            }
             if let Some(id) = evidence.put("observation", decision.report.as_bytes()) {
                 record.artifacts.push(id);
             }
-            obs = Observed { outcome: ReproOutcome::AssertionFailure, signature: decision.signature.clone(), report: decision.report.clone(), ..Default::default() };
+            obs = Observed { outcome: ReproOutcome::AssertionFailure, signature: decision.signature.clone(), report: decision.report.clone(), further, ..Default::default() };
             if !at_peer {
                 // The debugger's stack placed the state in the function.
                 record.reachability.function_reached = true;
@@ -459,7 +470,8 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         report.push_str(&ngnomes_agent::truncate(&text, 6000));
     }
     if let Some(f) = obs.further.as_deref().filter(|f| !f.observed.report.is_empty()) {
-        report.push_str("\n--- the report the run ended on ---\n");
+        let what = if f.observed.signature.as_ref().is_some_and(outcome::recoverable) { "a misaligned access the run went past" } else { "the report the run ended on" };
+        report.push_str(&format!("\n--- {what} ---\n"));
         report.push_str(&ngnomes_agent::truncate(&f.observed.report, 3000));
     }
     Ok((record, Some(obs), report))
@@ -1212,6 +1224,49 @@ mod tests {
         sb.on(".ngnomes-repro/repro", 1, "==1==ERROR: AddressSanitizer: heap-use-after-free on address 0x6\n    #0 0x1 in inflate /work/inflate.c:1234:9\n");
         let (_, _, text) = execute_run(&sb, &target(), &settings(), &ev, 0, "", ".ngnomes-repro/repro big", Some(1), Some(&plan), None).await.unwrap();
         assert!(!sb.commands().iter().any(|c| c.contains("observer.py --args")) && text.contains("raised a signal before any state could be observed"), "{text}");
+    }
+
+    /// What the observer records for `target()`: `window` is the first
+    /// member of the state, `wsize` the next; on the triggering run
+    /// inflate() writes the first byte of `wsize`.
+    fn window_record(overrun: bool) -> String {
+        let arm = json!({"address": 4096, "size": 64, "expr": "s->window", "base": 4096, "type": "state", "type_size": 68, "members": [{"name": "window", "offset": 0, "size": 64}, {"name": "wsize", "offset": 64, "size": 4}], "watched": [4160, 8]});
+        let hits = if overrun { vec![json!({"address": 4160, "length": 8, "changed": [0], "arm": arm, "frames": [{"function": "inflate", "file": "/work/inflate.c", "line": 700}, {"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}]})] } else { vec![] };
+        format!("\nNGNOMES-OBSERVATION\n{}\nNGNOMES-GDB-LOG\n[Inferior 1 (process 9) exited normally]\n", json!({"armed": 1, "at_hits": 1, "arm": arm, "end": {"exit": 0}, "hits": hits}))
+    }
+
+    /// A state that holds after a run that went past a misaligned access:
+    /// the run is recorded by the state, and the access it went past is a
+    /// signal of its own, with its own report, as the report a run ends on
+    /// is when it matched on such an access. It carries no observation:
+    /// the state is the matched run's.
+    #[tokio::test]
+    async fn a_state_observed_after_a_misaligned_access_keeps_the_access_as_a_signal() {
+        let plan = observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "inflate".into(), object: WatchedObject::Field { expr: "s->window".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro small".into() };
+        let sb = ScriptedSandbox::new();
+        sb.on(".ngnomes-repro/repro big", 0, MISALIGNED);
+        sb.on_stdout("observe/trigger.json gdb", window_record(true));
+        sb.on_stdout("observe/control.json gdb", window_record(false));
+        sb.on_stdout("gcov", "NO_GCDA");
+        let (ev, store) = evidence();
+        let scan = ev.scan;
+        let (record, obs, text) = execute_run(&sb, &target(), &settings(), &ev, 0, "", ".ngnomes-repro/repro big", Some(1), Some(&plan), None).await.unwrap();
+        assert!(record.matched_expected && record.signature.as_ref().is_some_and(|s| s.tool == observe::TOOL), "{text}");
+        let state: SharedState = Arc::default();
+        record_run(&state, record, obs, vec![]);
+        let st = state.lock().unwrap();
+        let unexpected = st.unexpected();
+        assert_eq!(unexpected.len(), 1, "the access the run went past is a signal of its own");
+        let (past, o) = &unexpected[0];
+        assert!(!past.matched_expected && past.signature.as_ref().is_some_and(outcome::recoverable) && o.signature == past.signature, "{past:?}");
+        assert!(past.observation.is_none(), "the state observed is the matched run's");
+        let theirs = reports(&store, scan, &past.artifacts);
+        assert!(theirs.len() == 1 && theirs[0].contains("load of misaligned address"), "{theirs:?}");
+        let kinds: Vec<String> = store.artifacts(scan).unwrap().into_iter().filter(|a| past.artifacts.contains(&a.id)).map(|a| a.kind).collect();
+        assert!(kinds.contains(&"run-log".to_string()) && !kinds.contains(&"observation".to_string()), "{kinds:?}");
+        assert!(reports(&store, scan, &st.runs[0].artifacts).is_empty(), "the state is recorded by the observer's report");
+        // The agent is shown the access as one the run went past.
+        assert!(text.contains("--- a misaligned access the run went past ---\n/work/inflate.c:650:9: runtime error: load of misaligned address") && !text.contains("the report the run ended on"), "{text}");
     }
 
     /// A file written after the matched run is not what the run showed:

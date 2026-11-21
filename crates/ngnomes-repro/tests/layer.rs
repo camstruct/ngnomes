@@ -824,6 +824,8 @@ const SHORT: &str = "./.ngnomes-repro/repro 3";
 struct ObservingMock {
     inner: Arc<RoutingMock>,
     field: &'static str,
+    /// Observe from the first run, with no plain run before it.
+    observe_first: bool,
 }
 #[async_trait]
 impl LlmProvider for ObservingMock {
@@ -842,9 +844,9 @@ impl LlmProvider for ObservingMock {
         let call = |name: &str, arguments: serde_json::Value| ChatResponse::calls(vec![ToolCall { id: name.into(), name: name.into(), arguments }]);
         let mut resp = match tool_msgs.len() {
             0 => call("write_reproducer", json!({"path": "repro.c", "content": "#include <stdlib.h>\n#include \"pkt.h\"\nint main(int c, char **v){ unsigned char d[80]; for (int i = 0; i < 80; i++) d[i] = 0x41; pkt_t *p = pkt_new(); return pkt_parse(p, d, atoi(v[1])); }"})),
-            1 => call("run_reproducer", json!({"build": BUILD, "run": LONG})),
+            1 if !self.observe_first => call("run_reproducer", json!({"build": BUILD, "run": LONG})),
             _ if tool_msgs.last().unwrap().contains("MATCH") => call("submit_reproducer", json!({"build": BUILD, "run": LONG, "summary": "65 bytes into the 64-byte member; the last lands in len"})),
-            _ => call("observe_reproducer", json!({"build": "", "run": LONG, "control_run": SHORT, "at": "pkt_parse", "field": self.field})),
+            _ => call("observe_reproducer", json!({"build": BUILD, "run": LONG, "control_run": SHORT, "at": "pkt_parse", "field": self.field})),
         };
         resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
         resp.model = "mock".into();
@@ -881,7 +883,7 @@ async fn a_write_inside_the_object_is_reproduced_by_an_observed_state() {
     use ngnomes_core::domain::{ObservationStatus, StatePrediction, WatchedObject};
     let root = fixture();
     let store = Arc::new(MemoryStore::new());
-    let llm = Arc::new(ObservingMock { inner: RoutingMock::new(), field: "p->buf" });
+    let llm = Arc::new(ObservingMock { inner: RoutingMock::new(), field: "p->buf", observe_first: false });
     let mut cfg = Config::default();
     cfg.pipeline.max_parallel_agents = 1;
     let sb = silent();
@@ -928,6 +930,9 @@ async fn a_write_inside_the_object_is_reproduced_by_an_observed_state() {
     fs::remove_dir_all(&root).ok();
 }
 
+/// A misaligned load in pkt_parse, which the build lets a run go past.
+const MISALIGNED: &str = "/work/src/pkt.c:8:9: runtime error: load of misaligned address 0x602000000011 for type 'unsigned int', which requires 4 byte alignment\n0x602000000011: note: pointer points here\n    #0 0x1 in pkt_parse /work/src/pkt.c:8:9\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:3\n\n";
+
 /// Code that reads through a cast pointer misaligns on every run, and the
 /// build lets a run go past that: the run reached the overrun after it,
 /// and the state is observed as after a silent run.
@@ -936,11 +941,11 @@ async fn a_run_that_went_past_a_misaligned_access_is_still_observed() {
     use ngnomes_core::domain::ObservationStatus;
     let root = fixture();
     let store = Arc::new(MemoryStore::new());
-    let llm = Arc::new(ObservingMock { inner: RoutingMock::new(), field: "p->buf" });
+    let llm = Arc::new(ObservingMock { inner: RoutingMock::new(), field: "p->buf", observe_first: false });
     let mut cfg = Config::default();
     cfg.pipeline.max_parallel_agents = 1;
     let sb = silent();
-    sb.on(LONG, 0, "/work/src/pkt.c:8:9: runtime error: load of misaligned address 0x602000000011 for type 'unsigned int', which requires 4 byte alignment\n0x602000000011: note: pointer points here\n    #0 0x1 in pkt_parse /work/src/pkt.c:8:9\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:3\n\n");
+    sb.on(LONG, 0, MISALIGNED);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     let (a, _b) = seed(&root, &store, c.scan, &cfg);
     let report = ReproductionLayer::new().run(&c).await.unwrap();
@@ -951,6 +956,42 @@ async fn a_run_that_went_past_a_misaligned_access_is_still_observed() {
     fs::remove_dir_all(&root).ok();
 }
 
+/// The access a run went past before the state it observed is a signal of
+/// its own: the candidate rests on the state, and the access is promoted,
+/// with its own report and without the state. The only run that shows it
+/// is the observed one.
+#[tokio::test]
+async fn a_misaligned_access_before_an_observed_state_is_promoted() {
+    use ngnomes_core::domain::ObservationStatus;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = Arc::new(ObservingMock { inner: RoutingMock::new(), field: "p->buf", observe_first: true });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = silent();
+    sb.on(LONG, 0, MISALIGNED);
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    let (a, _b) = seed(&root, &store, c.scan, &cfg);
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    let s = &report.summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)") && s.contains("1 unexpected signal(s) promoted to candidates"), "{s}");
+    let repros = store.reproducers(c.scan).unwrap();
+    let r = repros.iter().find(|r| r.candidate == a).unwrap();
+    assert_eq!(r.observation.as_ref().map(|o| o.status), Some(ObservationStatus::Held), "{}", r.notes);
+    assert!(r.runs.iter().all(|run| run.observation.is_some()), "every run of the candidate was observed: {:?}", r.runs);
+    let promoted = store.candidates(c.scan).unwrap().into_iter().find(|c| c.sources == vec!["reproduction".to_string()]).expect("promoted candidate");
+    assert_eq!((promoted.function_name.as_str(), promoted.family), ("pkt_parse", CweFamily::Pointer), "{}", promoted.title);
+    assert!(promoted.title.contains("ubsan misaligned observed in pkt_parse"), "{}", promoted.title);
+    let pr = repros.iter().find(|r| r.candidate == promoted.id).unwrap();
+    assert!(pr.signature.as_ref().is_some_and(|s| s.kind == "misaligned") && pr.observation.is_none() && pr.runs.iter().all(|run| run.observation.is_none()), "{pr:?}");
+    let arts = store.artifacts(c.scan).unwrap();
+    let report_of = |kind: &str| pr.artifacts.iter().filter_map(|id| arts.iter().find(|a| &a.id == id && a.kind == kind)).map(|a| String::from_utf8(store.artifact_bytes(c.scan, &a.id).unwrap().unwrap()).unwrap()).collect::<Vec<_>>();
+    let theirs = report_of("sanitizer-report");
+    assert!(theirs.len() == 1 && theirs[0].contains("load of misaligned address"), "{theirs:?}");
+    assert!(report_of("observation").is_empty(), "the state is the candidate's");
+    fs::remove_dir_all(&root).ok();
+}
+
 /// The prediction decides nothing: a member the function assigns
 /// itself, a function off the candidate's path and a shell command are
 /// each refused or dismissed by code.
@@ -958,7 +999,7 @@ async fn a_run_that_went_past_a_misaligned_access_is_still_observed() {
 async fn a_prediction_the_facts_do_not_bear_out_reproduces_nothing() {
     let root = fixture();
     let store = Arc::new(MemoryStore::new());
-    let llm = Arc::new(ObservingMock { inner: RoutingMock::new(), field: "p->nosuch.x[1]" });
+    let llm = Arc::new(ObservingMock { inner: RoutingMock::new(), field: "p->nosuch.x[1]", observe_first: false });
     let mut cfg = Config::default();
     cfg.pipeline.max_parallel_agents = 1;
     cfg.reproduction.max_iterations = 1;

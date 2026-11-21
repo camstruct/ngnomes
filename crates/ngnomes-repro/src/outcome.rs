@@ -29,13 +29,15 @@ pub struct Observed {
     /// The report of each access in `recovered`, in the same order: from
     /// its first line to the next report's.
     pub recovered_reports: Vec<String>,
-    /// The report that ended the run, when what the candidate matched was
-    /// a misaligned access the run went past before it: a signal of its
-    /// own, with the evidence that shows it.
+    /// The other signal of a matched run: the report that ended it, when
+    /// what the candidate matched was a misaligned access the run went
+    /// past before it, or the misaligned access it went past, when what
+    /// matched was a state observed after it. A signal of its own, with
+    /// the evidence that shows it.
     pub further: Option<Box<Further>>,
 }
 
-/// A report a matched run ended on that is not the one it matched on.
+/// A report a matched run showed that is not the one it matched on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Further {
     pub observed: Observed,
