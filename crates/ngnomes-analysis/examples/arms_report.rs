@@ -6,11 +6,12 @@
 //! arm does not (`ngnomes_analysis::arms`). Members are named by the
 //! struct they belong to, from the types of the whole tree; callees that
 //! take a format and a variable argument list, and tests of a value the
-//! call is handed itself, are left out. Six readings are counted: the
+//! call is handed itself, are left out. Eight readings are counted: the
 //! one listed with `--list` (an earlier `if` that leaves the block counts
 //! as a test), enclosing conditions only, nothing left out, members the
 //! function only reads (`R` in the list), pairs of the same call (`S`),
-//! and both. `--json` writes a row per file and per pair, the pair's
+//! both, and the first and the fourth with the function's own parameters
+//! and locals counted as members. `--json` writes a row per file and per pair, the pair's
 //! selection named `switch`, `if/else` or `else-if chain`, so that any
 //! set of files or kinds can be counted from the rows. No model.
 
@@ -113,6 +114,8 @@ fn main() {
         ("read-only members", Options { read_only: true, ..Options::default() }),
         ("same call", Options { same_call: true, ..Options::default() }),
         ("read-only members, same call", Options { read_only: true, same_call: true, ..Options::default() }),
+        ("parameters and locals too", Options { values: true, ..Options::default() }),
+        ("parameters and locals too, read-only", Options { values: true, read_only: true, ..Options::default() }),
     ];
     let mut tallies: Vec<Tally> = readings.iter().map(|_| Tally::default()).collect();
     let (mut functions, mut with_selection, mut selections, mut two_arm_pairs) = (0usize, 0usize, BTreeMap::<&str, usize>::new(), 0usize);

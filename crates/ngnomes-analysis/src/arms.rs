@@ -306,8 +306,8 @@ fn chain_of<'a>(x: Node<'a>, src: &'a [u8]) -> Option<(&'a str, Vec<String>)> {
     }
 }
 
-/// The nodes a member access is made of below `x`: they are part of
-/// it, not accesses of their own.
+/// The nodes a member access is made of below `x`, the identifier it
+/// starts from included: they are part of it, not reads of their own.
 fn mark_below(x: Node, inner: &mut HashSet<usize>) {
     let mut cur = x.child_by_field_name("argument");
     while let Some(n) = cur {
@@ -318,13 +318,19 @@ fn mark_below(x: Node, inner: &mut HashSet<usize>) {
             }
             "subscript_expression" => cur = n.child_by_field_name("argument"),
             "parenthesized_expression" => cur = n.named_child(0),
+            "identifier" => {
+                inner.insert(n.id());
+                break;
+            }
             _ => break,
         }
     }
 }
 
 /// The struct members an expression reads, each access once, its
-/// longest form only. What a call is called through is no member read.
+/// longest form only; and, as members without fields, the function's
+/// own parameters and locals it reads outside a member access. What a
+/// call is called through is no read.
 fn members_of(expr: Node, src: &[u8], env: &HashMap<String, String>) -> Vec<Member> {
     let mut out = Vec::new();
     let mut inner: HashSet<usize> = HashSet::new();
@@ -337,7 +343,7 @@ fn members_of(expr: Node, src: &[u8], env: &HashMap<String, String>) -> Vec<Memb
         }
         match x.kind() {
             "call_expression" => {
-                if let Some(f) = x.child_by_field_name("function").filter(|f| f.kind() == "field_expression") {
+                if let Some(f) = x.child_by_field_name("function").filter(|f| f.kind() == "field_expression" || f.kind() == "identifier") {
                     inner.insert(f.id());
                 }
             }
@@ -349,6 +355,12 @@ fn members_of(expr: Node, src: &[u8], env: &HashMap<String, String>) -> Vec<Memb
                     if seen.insert(m.text.clone()) {
                         out.push(m);
                     }
+                }
+            }
+            "identifier" if !inner.contains(&x.id()) => {
+                let name = text(x, src);
+                if env.contains_key(name) && !crate::parse::is_macro_like(name) && seen.insert(name.to_string()) {
+                    out.push(Member { text: name.to_string(), root: Some(name.to_string()), root_type: env.get(name).cloned().filter(|t| !t.is_empty()), fields: Vec::new() });
                 }
             }
             _ => {}
@@ -367,13 +379,13 @@ fn member(x: Node, src: &[u8], env: &HashMap<String, String>) -> Member {
     }
 }
 
-/// The member an assignment, a step or an address lands on: `p->a[i]`
-/// and `(p->a)` are `p->a`.
+/// The member or variable an assignment, a step or an address lands on:
+/// `p->a[i]` and `(p->a)` are `p->a`.
 fn target<'a>(x: Node<'a>) -> Option<Node<'a>> {
     let mut cur = x;
     for _ in 0..16 {
         match cur.kind() {
-            "field_expression" => return Some(cur),
+            "field_expression" | "identifier" => return Some(cur),
             "subscript_expression" => cur = cur.child_by_field_name("argument")?,
             "parenthesized_expression" => cur = kids(cur).into_iter().next()?,
             _ => return None,
@@ -670,11 +682,14 @@ pub struct Options {
     /// Only the same call on both sides: a call with and a call without
     /// the test hand over the same arguments, as written.
     pub same_call: bool,
+    /// Count tests of the function's own parameters and locals beside
+    /// those of struct members (`if(len >= 8)` before a read of 8 bytes).
+    pub values: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { guards: true, handed: false, formats: false, read_only: false, same_call: false }
+        Self { guards: true, handed: false, formats: false, read_only: false, same_call: false, values: false }
     }
 }
 
@@ -718,7 +733,8 @@ fn handed_on(tested: &Member, tested_key: &str, site: &Site, keys: &HashSet<Stri
 /// with: in a ladder each branch is chosen by more conditions than the
 /// one before. With `read_only`, a member the function writes is none
 /// of the differences; with `same_call`, a pair stands only where a call
-/// with the test and one without hand over the same arguments. `key`
+/// with the test and one without hand over the same arguments; with
+/// `values`, the function's parameters and locals count as members. `key`
 /// names a member for comparison across arms; `takes_format` says which
 /// callees take a format and a variable argument list.
 pub fn uneven(f: &FunctionArms, s: &Selection, opts: &Options, key: &dyn Fn(&Member) -> String, takes_format: &dyn Fn(&str) -> bool) -> Vec<Uneven> {
@@ -730,10 +746,12 @@ pub fn uneven(f: &FunctionArms, s: &Selection, opts: &Options, key: &dyn Fn(&Mem
             by_callee.entry(site.callee.as_str()).or_default().entry(k).or_default().push(site);
         }
     }
+    // A parameter or a local counts only when asked for.
+    let counted = |m: &Member| opts.values || !m.fields.is_empty();
     // The first head each member is tested in.
     let mut first_head: HashMap<String, usize> = HashMap::new();
     for (j, t) in s.heads.iter().enumerate() {
-        for mem in &f.tests[*t].members {
+        for mem in f.tests[*t].members.iter().filter(|m| counted(m)) {
             first_head.entry(key(mem)).or_insert(j);
         }
     }
@@ -760,7 +778,7 @@ pub fn uneven(f: &FunctionArms, s: &Selection, opts: &Options, key: &dyn Fn(&Mem
                     if !opts.guards && t.kind == TestKind::Guard {
                         continue;
                     }
-                    for mem in &t.members {
+                    for mem in t.members.iter().filter(|m| counted(m)) {
                         let kk = key(mem);
                         if !opts.handed && handed_on(mem, &kk, site, &keys) {
                             continue;
@@ -1275,6 +1293,38 @@ int step(struct conn *c, int event)
         );
         // Moving to another state is another action.
         assert_eq!(names(Options { same_call: true, ..Options::default() }), vec![r#"send_block conn.retries ["case 2"] ["case 1", "case 3"]"#, r#"send_block conn.retry_max ["case 2"] ["case 1", "case 3"]"#, r#"send_block mode.sending ["case 1"] ["case 2", "case 3"]"#]);
+    }
+
+    /// Sibling arms of a parser that check the length they are handed
+    /// before a read, and one that checks something else: a test of a
+    /// parameter is a difference only when asked for.
+    #[test]
+    fn tests_of_parameters_count_when_asked_for() {
+        let src = r#"
+struct blk { int kind; };
+int option(struct blk *b, const unsigned char *value, unsigned length, int type)
+{
+  unsigned char tmp[8];
+  switch(type) {
+  case 1:
+    if(length == 4)
+      memcpy(tmp, value, 4);
+    break;
+  case 2:
+    if(b->kind == 3)
+      memcpy(tmp, value, 8);
+    break;
+  case 3:
+    if(length == 8)
+      memcpy(tmp, value, 8);
+    break;
+  }
+  return 0;
+}
+"#;
+        let names = |opts: Options| -> Vec<String> { pairs(src, opts).into_iter().map(|p| format!("{} {} {:?} {:?}", p.0, p.1, p.2, p.3)).collect() };
+        assert_eq!(names(Options::default()), vec![r#"memcpy blk.kind ["case 2"] ["case 1", "case 3"]"#]);
+        assert_eq!(names(Options { values: true, ..Options::default() }), vec![r#"memcpy blk.kind ["case 2"] ["case 1", "case 3"]"#, r#"memcpy length ["case 1", "case 3"] ["case 2"]"#]);
     }
 
     /// The left side of `&&` and the condition of `?:` are tests of what
