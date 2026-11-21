@@ -10,3 +10,6 @@
 *.typescript
 *.log
 *.tmp
+
+# Python bytecode (a script that imports casegen.py writes it beside the scripts)
+__pycache__/
