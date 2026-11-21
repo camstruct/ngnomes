@@ -194,12 +194,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let more = all.values().filter(|rs| rs.len() > naming.max).count();
+        let distinct: BTreeSet<usize> = sel.values().flat_map(|(_, rs)| rs.iter().copied()).collect();
         println!("\n{label}");
         println!(
-            "  {} function(s) of {} named, {} pair(s) (per function {}; {} had more than {}); {} of the named function(s) hold a known defect ({} pair(s)), {} do not",
+            "  {} function(s) of {} named, {} pair(s), {} distinct rule(s) of {} (per function {}; {} had more than {}); {} of the named function(s) hold a known defect ({} pair(s)), {} do not",
             sel.len(),
             hunted.len(),
             pairs,
+            distinct.len(),
+            rules.len(),
             per.iter().map(|(n, k)| format!("{n}:{k}")).collect::<Vec<_>>().join(" "),
             more,
             naming.max,
