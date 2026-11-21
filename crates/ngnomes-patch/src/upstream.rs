@@ -189,7 +189,8 @@ enum Moved {
 
 /// Follow a line of `file` through a unified diff. The diff is read by
 /// its hunks' counters (`tools::read_hunks`), and only the hunks of the
-/// file of that path: both paths are relative to the tree.
+/// file of that path: both paths are relative to the tree. The way back
+/// is `tools::line_before`.
 fn moved(diff: &str, file: &str, line: u32) -> Moved {
     use crate::tools::{read_hunks, Body, Hunks};
     // The file's hunk lines in order: hunk, kind, number before and after.
@@ -339,6 +340,29 @@ mod tests {
         assert_eq!(moved(diff, "src/pkt.c", 20), Moved::To(21), "the line a pure addition follows");
         assert_eq!(moved(diff, "src/pkt.c", 30), Moved::To(32), "below both hunks");
         assert_eq!(moved(diff, "src/other.c", 30), Moved::To(30), "another file");
+    }
+
+    /// The patch layer reads a line of the patched tree back to the tree as
+    /// scanned (`tools::line_before`) from the same hunks: every line that
+    /// moved comes back to where it was, and a line the fix wrote, alone or
+    /// in place of another, stood nowhere.
+    #[test]
+    fn a_line_read_back_through_the_fix_is_where_it_was() {
+        use crate::tools::line_before;
+        let diff = "--- a/src/pkt.c\n+++ b/src/pkt.c\n@@ -8,7 +8,8 @@ int pkt_parse(pkt_t *p)\n     if (!ok(n)) return -1;\n+    if (n > 64) return -1;\n     memcpy(p->buf, d, n);\n     p->len = n;\n     x = 1;\n-    y = n;\n+    y = n - 1;\n+    z = n;\n     w = 0;\n-    v = 0;\n@@ -20,0 +22,1 @@\n+    added();\n";
+        let mut wrote = Vec::new();
+        for line in 1..=40 {
+            match moved(diff, "src/pkt.c", line) {
+                Moved::To(n) => assert_eq!(line_before(diff, "src/pkt.c", n), Some(line), "line {line}, now {n}"),
+                Moved::Replaced(v) => wrote.extend(v),
+                Moved::Gone { .. } => {}
+            }
+        }
+        wrote.extend([9, 22]);
+        for n in wrote {
+            assert_eq!(line_before(diff, "src/pkt.c", n), None, "line {n} of the fixed tree is the fix's");
+        }
+        assert_eq!(line_before(diff, "src/other.c", 30), Some(30), "another file");
     }
 
     /// A diff is read by its hunks' counters and its paths exactly: a

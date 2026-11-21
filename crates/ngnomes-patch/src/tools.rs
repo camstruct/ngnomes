@@ -324,6 +324,35 @@ pub(crate) fn read_hunks<'a>(diff: &'a str, mut on: impl FnMut(Hunks<'a>)) {
     }
 }
 
+/// Where a line of `file` as a diff leaves it stood before the diff: the
+/// inverse of `upstream::moved`, read from the same hunks. A line the diff
+/// added stood nowhere. Both paths are relative to the tree.
+pub(crate) fn line_before(diff: &str, file: &str, line: u32) -> Option<u32> {
+    // The file's hunk lines in order: kind, number before and after.
+    let mut seen: Vec<(Body, u32, u32)> = Vec::new();
+    let mut ours = false;
+    read_hunks(diff, |e| match e {
+        Hunks::File(path) => ours = path == file,
+        Hunks::Line(kind, old, new, _) if ours => seen.push((kind, old, new)),
+        _ => {}
+    });
+    // The numbers of the next line before and after the diff, once the
+    // hunk lines above `line` are read.
+    let (mut old_next, mut new_next) = (0u32, 0u32);
+    for &(kind, old, new) in &seen {
+        match kind {
+            Body::Context if new == line => return Some(old),
+            Body::Added if new == line => return None,
+            // Below `line`; a removed line stood before the line its second number names.
+            _ if new > line => break,
+            Body::Context => (old_next, new_next) = (old + 1, new + 1),
+            Body::Removed => (old_next, new_next) = (old + 1, new),
+            Body::Added => (old_next, new_next) = (old, new + 1),
+        }
+    }
+    Some((i64::from(line) + i64::from(old_next) - i64::from(new_next)).max(1) as u32)
+}
+
 /// Each hunk of each file as it reads before the diff and after: every
 /// line with its number and whether the diff changed it.
 struct Sides<'a> {
@@ -583,10 +612,13 @@ fn member_named(pointer: &str) -> Option<&str> {
 /// the released member ties it closer: the block must have been allocated
 /// under a function that writes that member, under the function the call
 /// was removed from, or on a line whose function touches the member
-/// otherwise (its address handed to a helper that sets it). What still
-/// goes by `leak_through` alone: a return added before a release that
-/// stays, and a last pointer overwritten.
-pub fn lost_by_taken(taken: &[TakenRelease], leaks: &ngnomes_repro::outcome::Leaks, functions: &[ngnomes_core::domain::FunctionRecord]) -> bool {
+/// otherwise (its address handed to a helper that sets it). The leak's
+/// frames are numbered on the tree with `diff` in, the facts on the tree
+/// as scanned: a frame's line is read back through the diff before it is
+/// compared with a touch, and a line the diff wrote touches nothing the
+/// facts know. What still goes by `leak_through` alone: a return added
+/// before a release that stays, and a last pointer overwritten.
+pub fn lost_by_taken(taken: &[TakenRelease], leaks: &ngnomes_repro::outcome::Leaks, functions: &[ngnomes_core::domain::FunctionRecord], diff: &str) -> bool {
     use ngnomes_core::domain::TouchKind;
     use ngnomes_repro::outcome::{frame_place, is_driver_frame};
     let direct: Vec<&ngnomes_repro::outcome::LeakRecord> = leaks.records.iter().filter(|r| r.direct && r.frames.iter().any(|f| !is_driver_frame(f))).collect();
@@ -605,7 +637,12 @@ pub fn lost_by_taken(taken: &[TakenRelease], leaks: &ngnomes_repro::outcome::Lea
             .map(|f| f.name.as_str())
             .chain(holder.map(|f| f.name.as_str()))
             .collect();
-        let touched_there = |name: &str, file: &str, line: u32| functions.iter().any(|f| f.name == name && same_file(&f.file.to_string_lossy(), file) && f.touches.iter().any(|x| x.line == line && x.type_name == ty && x.field.as_deref() == Some(field)));
+        let touched_there = |name: &str, file: &str, line: u32| {
+            functions.iter().any(|f| {
+                let path = f.file.to_string_lossy();
+                f.name == name && same_file(&path, file) && line_before(diff, &path, line).is_some_and(|line| f.touches.iter().any(|x| x.line == line && x.type_name == ty && x.field.as_deref() == Some(field)))
+            })
+        };
         direct.iter().any(|r| r.frames.iter().any(|f| !is_driver_frame(f) && frame_place(f).is_some_and(|(name, file, line)| writers.contains(name) || touched_there(name, file, line))))
     })
 }
@@ -705,7 +742,7 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
                         // report that cannot be read settles nothing and
                         // stays a new signal.
                         let own = |frame: &str| in_patch(frame, &changed, &lines) || ngnomes_repro::outcome::frame_place(frame).is_some_and(|(name, _, _)| name == job.candidate.function_name);
-                        if ngnomes_repro::outcome::leak_through(&o.leaks, &own) == Some(false) && !lost_by_taken(&taken, &o.leaks, &job.functions) {
+                        if ngnomes_repro::outcome::leak_through(&o.leaks, &own) == Some(false) && !lost_by_taken(&taken, &o.leaks, &job.functions, diff) {
                             new_signal = false;
                             elsewhere = Some(ngnomes_repro::outcome::leak_site(&o.leaks).unwrap_or_else(|| "the driver".into()));
                             res.further.push((record.clone(), o.clone()));
@@ -1202,15 +1239,15 @@ mod tests {
         let functions = vec![f("item_set_name", 1, 8, vec![touch("name", TouchKind::Write, 5, None)]), f("item_finish", 10, 14, vec![touch("name", TouchKind::Free, 12, Some("free"))])];
         let report = |under: &str| Leaks::of(&format!("==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 6 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in strdup (/usr/lib/libasan.so.8+0xfd)\n    #1 0x401 in {under}\n    #2 0x407 in main /work/.ngnomes-repro/repro.c:9\n\nSUMMARY: AddressSanitizer: 6 byte(s) leaked in 1 allocation(s).\n"));
         let taken = releases_taken(deleted, &releases, &[]);
-        assert!(lost_by_taken(&taken, &report("item_set_name lib/item.c:5"), &functions), "the block the deleted free released");
-        assert!(!lost_by_taken(&taken, &report("handle_new lib/handle.c:40"), &functions), "a block no writer of the member allocated");
-        assert!(!lost_by_taken(&[], &report("item_set_name lib/item.c:5"), &functions), "nothing taken away");
+        assert!(lost_by_taken(&taken, &report("item_set_name lib/item.c:5"), &functions, deleted), "the block the deleted free released");
+        assert!(!lost_by_taken(&taken, &report("handle_new lib/handle.c:40"), &functions, deleted), "a block no writer of the member allocated");
+        assert!(!lost_by_taken(&[], &report("item_set_name lib/item.c:5"), &functions, ""), "nothing taken away");
         // A release the facts cannot tie to a member answers for any block the project allocated.
         let local = "--- a/lib/item.c\n+++ b/lib/item.c\n@@ -11,3 +11,2 @@\n     use(buf);\n-    free(buf);\n     it->done = 1;\n";
-        assert!(lost_by_taken(&releases_taken(local, &releases, &[]), &report("handle_new lib/handle.c:40"), &functions));
+        assert!(lost_by_taken(&releases_taken(local, &releases, &[]), &report("handle_new lib/handle.c:40"), &functions, local));
         // A block only the driver's own code allocated is the driver's.
         let drivers = Leaks::of("==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 6 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x407 in main /work/.ngnomes-repro/repro.c:9\n\n");
-        assert!(!lost_by_taken(&releases_taken(local, &releases, &[]), &drivers, &functions));
+        assert!(!lost_by_taken(&releases_taken(local, &releases, &[]), &drivers, &functions, local));
     }
 
     /// The facts of a small tree, from the analysis itself.
@@ -1318,13 +1355,15 @@ mod tests {
         let releases = Default::default();
         // The driver leaked the connection it opened, which conn_new allocated.
         let drivers = leak(&[(true, &["conn_new /work/src/conn.c:8"])]);
-        let deleted = |line: u32, text: &str| releases_taken(&format!("--- a/src/conn.c\n+++ b/src/conn.c\n@@ -{line},1 +{line},0 @@\n-{text}\n"), &releases, &functions);
-        let host = deleted(12, "    free(c->host.rawalloc);");
+        let deleted = |line: u32, text: &str| format!("--- a/src/conn.c\n+++ b/src/conn.c\n@@ -{line},1 +{line},0 @@\n-{text}\n");
+        let diff = deleted(12, "    free(c->host.rawalloc);");
+        let host = releases_taken(&diff, &releases, &functions);
         assert_eq!(host[0].argument, "c->host.rawalloc");
-        assert!(!lost_by_taken(&host, &drivers, &functions), "tied to the writers of hostname.rawalloc");
-        assert!(lost_by_taken(&host, &leak(&[(true, &["host_set /work/src/conn.c:5"])]), &functions), "the block host_set allocated");
-        let item = deleted(15, "    free(l->items[i].name);");
-        assert!(!lost_by_taken(&item, &drivers, &functions), "tied to the writers of item.name");
+        assert!(!lost_by_taken(&host, &drivers, &functions, &diff), "tied to the writers of hostname.rawalloc");
+        assert!(lost_by_taken(&host, &leak(&[(true, &["host_set /work/src/conn.c:5"])]), &functions, &diff), "the block host_set allocated");
+        let diff = deleted(15, "    free(l->items[i].name);");
+        let item = releases_taken(&diff, &releases, &functions);
+        assert!(!lost_by_taken(&item, &drivers, &functions, &diff), "tied to the writers of item.name");
     }
 
     /// A member set through a helper given its address has no writer in
@@ -1337,10 +1376,28 @@ mod tests {
             ("src/item.c", "#include <stdlib.h>\n#include <string.h>\n#include \"item.h\"\nstatic void set_str(char **dst, const char *s) {\n    free(*dst);\n    *dst = strdup(s);\n}\nitem_t *item_new(void) {\n    item_t *it = calloc(1, sizeof *it);\n    return it;\n}\nvoid item_set_name(item_t *it, const char *s) {\n    set_str(&it->name, s);\n}\nvoid item_finish(item_t *it) {\n    free(it->name);\n}\n"),
         ]);
         // The "fix" of a use after free deletes the free in item_finish.
-        let taken = releases_taken("--- a/src/item.c\n+++ b/src/item.c\n@@ -15,3 +15,2 @@\n void item_finish(item_t *it) {\n-    free(it->name);\n }\n", &Default::default(), &functions);
+        let diff = "--- a/src/item.c\n+++ b/src/item.c\n@@ -15,3 +15,2 @@\n void item_finish(item_t *it) {\n-    free(it->name);\n }\n";
+        let taken = releases_taken(diff, &Default::default(), &functions);
         assert_eq!(taken.len(), 1);
-        assert!(lost_by_taken(&taken, &leak(&[(true, &["set_str /work/src/item.c:6", "item_set_name /work/src/item.c:13"])]), &functions), "the name block it no longer frees");
-        assert!(!lost_by_taken(&taken, &leak(&[(true, &["item_new /work/src/item.c:9"])]), &functions), "the item the driver kept");
+        assert!(lost_by_taken(&taken, &leak(&[(true, &["set_str /work/src/item.c:6", "item_set_name /work/src/item.c:13"])]), &functions, diff), "the name block it no longer frees");
+        assert!(!lost_by_taken(&taken, &leak(&[(true, &["item_new /work/src/item.c:9"])]), &functions, diff), "the item the driver kept");
+    }
+
+    /// A leak's frames are numbered on the patched tree, the facts on the
+    /// tree as scanned: a line is read back through the diff before it is
+    /// compared with a touch. Here the deleted free stands above the setter,
+    /// whose call moves up a line.
+    #[test]
+    fn a_leak_is_tied_on_the_lines_of_the_tree_as_scanned() {
+        const ITEM_C: &str = "#include <stdlib.h>\n#include <string.h>\n#include \"item.h\"\nstatic void set_str(char **dst, const char *s) {\n    free(*dst);\n    *dst = strdup(s);\n}\nitem_t *item_new(void) {\n    item_t *it = calloc(1, sizeof *it);\n    return it;\n}\nvoid item_finish(item_t *it) {\n    free(it->name);\n}\nvoid item_set_name(item_t *it, const char *s) {\n    set_str(&it->name, s);\n}\n";
+        let functions = facts_of(&[("src/item.h", "typedef struct item { char *name; } item_t;\n"), ("src/item.c", ITEM_C)]);
+        let diff = patch_text(&[FileChange { path: "src/item.c".into(), before: Some(ITEM_C.into()), after: ITEM_C.replace("void item_finish(item_t *it) {\n    free(it->name);\n", "void item_finish(item_t *it) {\n") }]);
+        let taken = releases_taken(&diff, &Default::default(), &functions);
+        assert_eq!(taken.iter().map(|t| t.line).collect::<Vec<_>>(), vec![13]);
+        // item_set_name hands the member's address over on line 16, which the patched tree numbers 15.
+        assert!(lost_by_taken(&taken, &leak(&[(true, &["set_str /work/src/item.c:6", "item_set_name /work/src/item.c:15"])]), &functions, &diff), "the name block the deleted free released");
+        assert!(!lost_by_taken(&taken, &leak(&[(true, &["item_set_name /work/src/item.c:16"])]), &functions, &diff), "line 16 of the patched tree is the function's closing brace");
+        assert!(!lost_by_taken(&taken, &leak(&[(true, &["item_new /work/src/item.c:8"])]), &functions, &diff), "the item the driver kept");
     }
 
     /// A double free "fixed" by deleting the second free. The deleted line
