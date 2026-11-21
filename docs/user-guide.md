@@ -589,11 +589,32 @@ the projects the tool was tuned on) or `held-out`.
 | `--generate` | write the sets and run nothing; with `--cases`, `--dev`, `--projects`, `--per-project`, `--max-files`, `--max-kib`, `--min-cases`, `-o` |
 | `--file <sets.json>`, `--sets id,id`, `--split dev\|held-out` | which sets to scan |
 | `--until discovery\|reproduction\|patch` | the last layer run. `discovery` (default) needs no Docker. Beyond it the scan runs to the end of discovery, is scored, and is resumed with reproduction limited to the functions the set's fixes change and those of the points upheld at a fix (`reproduction.only_functions`). The scoreboard credits a reproducer only to those points, so a reproducer for anything else cannot change it; `--reproduce-all` runs the scan in one step and reproduces everything it upheld |
-| `--control` | also scan each set's control, the same tree with the set's fixes applied, a fix that was written on earlier ones on top of those; a case whose fix does not apply there is left out of the control's scoreboard and named |
+| `--control` | also scan each set's control, the same tree with the set's fixes in (below) |
 | `--grade` | a model compares the points with each fix's diff, beside the code's reading |
 | `--cutoff YYYY-MM-DD` | report apart the defects fixed after this day, which a model trained before it cannot have read |
 | `--score SCAN_DIR --sets ID` | score a scan that exists; nothing is scanned. A scan that did not complete is scored as it stands and labelled with how it ended |
 | `--hunts N`, `--max-verified N`, `--challenges N` | the scan's budgets |
+
+**The control.** A set's control is its tree with the set's fixes put
+in, oldest first, each commit once. A fix that applies only on top of
+earlier fixes of the project goes in on what it was written on: the
+commits its case lists as `on`, which are those beneath it that change
+one of its files and, in turn, those that change a file one of these
+changes, since a commit a fix was written on may itself apply only on
+what it was written on. They need not be cases of any set, so a control
+can hold fixes the scoreboard does not count. `ffmpeg-fd9a8f25a0`'s
+holds two, 838c660bb3 and 50e9ef29be, the fixes of two cases no set
+takes. The set's fix of CVE-2026-125251 (053660fdb0, in `vvc/refs.c`)
+was written on 838c660bb3, which changes eight files, `refs.c` and
+`vp9.c` of the set among them, and which does not apply without
+50e9ef29be in `mjpegdec.c`. That fix would also go in on the set's
+earlier fixes alone, so there the rule changes only what else the
+control holds: its `refs.c` and `vp9.c` carry 838c660bb3's changes
+beside the set's, and the defect that commit fixes is gone from the
+control as well. `upstream_check` puts the fix on the same commits and
+credits it with nothing they silence alone. A fix that does not apply on
+what it was written on goes in on the tree as it is; a case whose fix
+does not go in at all is left out of the control's scoreboard and named.
 
 The scoreboard gives, per known defect, the last stage the scan reached:
 

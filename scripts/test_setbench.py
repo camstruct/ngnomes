@@ -360,7 +360,7 @@ class StackedFixes(Scratch):
 
 
 class Beneath(Scratch):
-    def test_only_the_commits_that_change_a_stacked_fix_s_files_are_beneath_it(self):
+    def test_a_commit_of_other_files_is_not_beneath_a_stacked_fix(self):
         # P bounds the size in x.c and changes y.c; S fixes the bound P
         # wrote and the result below it; Q, earlier, changes only z.c.
         repo = Repo(self.at("src", "p"))
@@ -386,6 +386,47 @@ class Beneath(Scratch):
         self.assertTrue(said.getvalue().startswith("1 of 1 fixes in -> "), said.getvalue())
         read = lambda name: open(os.path.join(tree, name)).read()
         self.assertEqual((read("lib/x.c"), read("lib/y.c"), read("lib/z.c")), (x2, y.replace("v + 1", "v + 2"), z))
+
+    def test_what_a_commit_beneath_a_stacked_fix_was_written_on_is_beneath_it_too(self):
+        # S fixes the bound P wrote in x.c. P was written on Q in y.c, a
+        # file S does not change: P goes in only on Q, and S only on P.
+        # (The shape of FFmpeg's fix of CVE-2026-125251, written on
+        # 838c660bb3, which was written on 50e9ef29be in another file.)
+        repo = Repo(self.at("src", "p"))
+        y = "int other(int v)\n{\n    int w = v + 1;\n    return w;\n}\n"
+        base = repo.commit({"lib/x.c": DECODE, "lib/y.c": y}, "the tree")
+        y1 = y.replace("v + 1", "v + 2")
+        q = repo.commit({"lib/y.c": y1}, "Q")
+        x1 = DECODE.replace("        return 0;\n", "        return 0;\n    if (size > LIMIT)\n        return 0;\n", 1)
+        y2 = y1.replace("v + 2", "v + 3")
+        p = repo.commit({"lib/x.c": x1, "lib/y.c": y2}, "P")
+        x2 = x1.replace("size > LIMIT", "size >= LIMIT").replace("return read_body(r, size);", "return read_body(r, size) > 0;")
+        s = repo.commit({"lib/x.c": x2}, "S")
+        cases = [{"id": "Q", "fix": q, "file": "lib/y.c"}, {"id": "P", "fix": p, "file": "lib/x.c,lib/y.c"}, {"id": "S", "fix": s, "file": "lib/x.c"}]
+        patches = {c["id"]: casegen.fix_patches(repo.path, c) for c in cases}
+        live = casegen.live_at(repo.path, base, cases, patches, self.tmp)
+        self.assertEqual([(c["id"], on) for c, _, on in live], [("Q", []), ("P", [q]), ("S", [q, p])])
+        # A set that took S alone. Its control holds Q and P, which no case
+        # of the set names: on P alone S would not go in, and neither would P.
+        sets = self.at("sets.json")
+        with open(sets, "w") as fh:
+            json.dump({"sets": [{"id": "s", "project": "p", "commit": base, "files": ["lib/x.c"], "cases": [
+                {"id": "S", "fixes": [s], "stacked": True, "on": live[-1][2]}]}]}, fh)
+        tree, out = self.at("control"), self.at("control.json")
+        repo.git("worktree", "add", "-q", "--detach", tree, base)
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            casegen.control_tree(sets, "s", self.at("src"), tree, out)
+        self.assertTrue(said.getvalue().startswith("1 of 1 fixes in -> "), said.getvalue())
+        read = lambda name: open(os.path.join(tree, name)).read()
+        self.assertEqual((read("lib/x.c"), read("lib/y.c")), (x2, y2))
+        # The check that runs the reproducers with the fix in puts it on the same commits.
+        fixes = self.at("fixes.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            casegen.fixed_files(sets, "s", self.at("src"), fixes)
+        with open(fixes) as fh:
+            record = json.load(fh)[0]
+        self.assertEqual([(c["path"], c["before"], c["after"]) for c in record["base"]], [("lib/x.c", DECODE, x1), ("lib/y.c", y, y2)])
+        self.assertEqual([(c["path"], c["after"]) for c in record["changes"]], [("lib/x.c", x2), ("lib/y.c", y2)])
 
     def test_a_stacked_fix_that_does_not_apply_on_what_is_listed_beneath_it_goes_in_as_before(self):
         # S was written on L, a case of the set; the set lists X beneath it

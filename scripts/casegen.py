@@ -515,8 +515,11 @@ def under(stack, files):
     """The commits of a stack (oldest first, each with the files it
     changes) that a fix of `files` may need beneath it: those that change
     one of the files, and in turn those that change a file one of them
-    changes. Oldest first. The rest of the stack changes other files and
-    is no part of what the fix applies to."""
+    changes, since a commit the fix was written on may itself apply only
+    on what it was written on, in a file the fix does not change. Oldest
+    first. The rest of the stack changes other files and is no part of
+    what the fix applies to. None of them need be a case of a set, so a
+    control that puts the fix in on them holds fixes it does not count."""
     want, kept = set(files), []
     for sha, changed in reversed(stack):
         if want & set(changed):
