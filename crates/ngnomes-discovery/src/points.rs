@@ -308,6 +308,9 @@ fn fold(kept: Vec<VulnerabilityCandidate>, points: Vec<VulnerabilityCandidate>, 
                     q.severity = q.severity.max(p.severity);
                     q.family = p.family;
                     q.cwe = p.cwe.clone().or_else(|| q.cwe.clone());
+                    // What the claim expects to see when it is reproduced
+                    // is part of the claim.
+                    q.expected_signal = p.expected_signal;
                     // A triage was written about the claim it read: its
                     // refutation, estimate and trigger go with that text.
                     // The newcomer's claim is triaged on its own words
@@ -603,10 +606,13 @@ mod tests {
         let mut guess = candidate(point("len + 1 overflows the header allocation when len is SIZE_MAX", "the allocation of len + 1 for the header copy", "integer", "CWE-190", 0.4), &f, "generalist", None, None).unwrap();
         guess.triage = Some(Triage { stands: false, likelihood: 0.0, quote: "if(len > MAX_HDR) return ERR_TOO_LARGE;".into(), reason: "bounded above".into(), trigger: Trigger::Caller });
         guess.priority = 1;
-        let variant = candidate(point("hdr_len + len overflows the allocation for the header copy", "the allocation of hdr_len + len for the header copy", "integer", "CWE-190", 0.8), &f, "variant:abc123", None, None).unwrap();
+        let mut variant = candidate(point("hdr_len + len overflows the allocation for the header copy", "the allocation of hdr_len + len for the header copy", "integer", "CWE-190", 0.8), &f, "variant:abc123", None, None).unwrap();
+        guess.expected_signal = ngnomes_core::domain::ExpectedSignal::Ubsan;
+        variant.expected_signal = ngnomes_core::domain::ExpectedSignal::Asan;
 
         let merged = absorb(vec![guess.clone()], vec![variant.clone()], &HashMap::new());
         assert_eq!(merged.len(), 1, "{:?}", merged.iter().map(|m| &m.title).collect::<Vec<_>>());
+        assert_eq!(merged[0].expected_signal, ngnomes_core::domain::ExpectedSignal::Asan, "the signal the new claim expects goes with it");
         assert_eq!((merged[0].id, merged[0].title.as_str(), merged[0].sources.clone()), (guess.id, variant.title.as_str(), vec!["generalist".to_string(), "variant:abc123".to_string()]));
         assert!(merged[0].triage.is_none(), "the refutation of the old claim does not rank the new one: {:?}", merged[0].triage);
         assert!(crate::triage::wants(&merged[0], 0.0), "the triage pass reads the new claim");
