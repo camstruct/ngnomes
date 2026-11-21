@@ -1093,6 +1093,11 @@ carries its own `.gitignore`:
         REPORT.md · report.json · fix.patch · reproducer/ · tests/ · evidence/
 ```
 
+Records are appended one line at a time. A record that takes another's place (a
+retried reproduction, a patch made again) is written by reading the file,
+changing it and moving a new file over it, all under the store's one write lock:
+cluster tasks run in parallel, and what one writes in between is never lost.
+
 ## Testing
 
 Unit tests sit beside each module and the workspace must stay green. Layer tests

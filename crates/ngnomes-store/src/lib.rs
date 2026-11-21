@@ -99,17 +99,10 @@ pub trait Store: Send + Sync {
     fn clusters(&self, scan: ScanId) -> Result<Vec<DefectCluster>>;
     fn put_reproducer(&self, scan: ScanId, repro: Reproducer) -> Result<()>;
     /// Store a record in the place of an earlier one for the same
-    /// candidate that the model cut short (`Reproducer::was_interrupted`);
-    /// a plain `put_reproducer` when there is none.
-    fn replace_interrupted_reproducer(&self, scan: ScanId, repro: Reproducer) -> Result<()> {
-        let all = self.reproducers(scan)?;
-        if !all.iter().any(|r| r.candidate == repro.candidate && r.was_interrupted()) {
-            return self.put_reproducer(scan, repro);
-        }
-        let mut kept: Vec<Reproducer> = all.into_iter().filter(|r| !(r.candidate == repro.candidate && r.was_interrupted())).collect();
-        kept.push(repro);
-        self.replace_reproducers(scan, kept)
-    }
+    /// candidate that the model cut short (`takes_the_place_of`); a plain
+    /// `put_reproducer` when there is none. One step: cluster tasks run
+    /// in parallel, and a record another writes meanwhile is kept.
+    fn replace_interrupted_reproducer(&self, scan: ScanId, repro: Reproducer) -> Result<()>;
     /// The scan's reproducer records, all of them, as given.
     fn replace_reproducers(&self, scan: ScanId, all: Vec<Reproducer>) -> Result<()>;
     fn reproducers(&self, scan: ScanId) -> Result<Vec<Reproducer>>;
@@ -176,6 +169,12 @@ pub trait Store: Send + Sync {
 }
 
 /// Hex SHA-256, the artifact id.
+/// Whether a new reproducer record takes the place of a stored one: the
+/// same candidate, an attempt the model cut short.
+pub fn takes_the_place_of(new: &Reproducer, old: &Reproducer) -> bool {
+    old.candidate == new.candidate && old.was_interrupted()
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -389,6 +388,13 @@ impl Store for MemoryStore {
     }
     fn replace_reproducers(&self, scan: ScanId, all: Vec<Reproducer>) -> Result<()> {
         self.scans.lock().unwrap().entry(scan).or_default().reproducers = all;
+        Ok(())
+    }
+    fn replace_interrupted_reproducer(&self, scan: ScanId, repro: Reproducer) -> Result<()> {
+        let mut scans = self.scans.lock().unwrap();
+        let all = &mut scans.entry(scan).or_default().reproducers;
+        all.retain(|r| !takes_the_place_of(&repro, r));
+        all.push(repro);
         Ok(())
     }
     fn append_event(&self, scan: ScanId, event: &ScanEvent) -> Result<()> {

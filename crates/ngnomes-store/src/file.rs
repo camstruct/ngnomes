@@ -95,12 +95,35 @@ impl FileStore {
 
     fn append_line<T: Serialize>(&self, scan: ScanId, file: &str, value: &T) -> Result<()> {
         let _g = self.write_lock.lock().unwrap();
+        self.append_locked(scan, file, value)
+    }
+
+    /// `append_line` for a caller that holds the write lock.
+    fn append_locked<T: Serialize>(&self, scan: ScanId, file: &str, value: &T) -> Result<()> {
         let dir = self.scan_dir(scan);
         fs::create_dir_all(&dir)?;
         let mut f = OpenOptions::new().create(true).append(true).open(dir.join(file))?;
         let mut line = serde_json::to_vec(value)?;
         line.push(b'\n');
         f.write_all(&line)?;
+        Ok(())
+    }
+
+    /// A whole line file written again, for a caller that holds the write
+    /// lock. Written aside and moved over the old file: a crash leaves one
+    /// or the other whole, and a reader sees one or the other.
+    fn write_lines_locked<T: Serialize>(&self, scan: ScanId, file: &str, all: &[T]) -> Result<()> {
+        let dir = self.scan_dir(scan);
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(file);
+        let mut text = Vec::new();
+        for v in all {
+            text.extend(serde_json::to_vec(v)?);
+            text.push(b'\n');
+        }
+        let tmp = path.with_extension("jsonl.tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, &path)?;
         Ok(())
     }
 
@@ -277,17 +300,7 @@ impl Store for FileStore {
     }
     fn replace_candidates(&self, scan: ScanId, candidates: Vec<VulnerabilityCandidate>) -> Result<()> {
         let _g = self.write_lock.lock().unwrap();
-        let dir = self.scan_dir(scan);
-        fs::create_dir_all(&dir)?;
-        let tmp = dir.join("candidates.jsonl.tmp");
-        let mut out = Vec::new();
-        for c in &candidates {
-            out.extend(serde_json::to_vec(c)?);
-            out.push(b'\n');
-        }
-        fs::write(&tmp, out)?;
-        fs::rename(&tmp, dir.join("candidates.jsonl"))?;
-        Ok(())
+        self.write_lines_locked(scan, "candidates.jsonl", &candidates)
     }
     fn put_cluster(&self, scan: ScanId, cluster: DefectCluster) -> Result<()> {
         self.append_line(scan, "clusters.jsonl", &cluster)
@@ -303,17 +316,19 @@ impl Store for FileStore {
     }
     fn replace_reproducers(&self, scan: ScanId, all: Vec<Reproducer>) -> Result<()> {
         let _g = self.write_lock.lock().unwrap();
-        let path = self.scan_dir(scan).join("reproducers.jsonl");
-        let mut text = String::new();
-        for r in &all {
-            text.push_str(&serde_json::to_string(r)?);
-            text.push('\n');
+        self.write_lines_locked(scan, "reproducers.jsonl", &all)
+    }
+    fn replace_interrupted_reproducer(&self, scan: ScanId, repro: Reproducer) -> Result<()> {
+        // Read and written under the one lock: a record another task
+        // appends or rewrites in between is never lost.
+        let _g = self.write_lock.lock().unwrap();
+        let all: Vec<Reproducer> = self.read_lines(scan, "reproducers.jsonl")?;
+        if !all.iter().any(|r| crate::takes_the_place_of(&repro, r)) {
+            return self.append_locked(scan, "reproducers.jsonl", &repro);
         }
-        // Written aside and moved over the old file: a crash leaves one or the other whole.
-        let tmp = path.with_extension("jsonl.tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        let mut kept: Vec<Reproducer> = all.into_iter().filter(|r| !crate::takes_the_place_of(&repro, r)).collect();
+        kept.push(repro);
+        self.write_lines_locked(scan, "reproducers.jsonl", &kept)
     }
     fn append_event(&self, scan: ScanId, event: &ScanEvent) -> Result<()> {
         self.append_line(scan, "events.jsonl", event)
@@ -389,22 +404,14 @@ impl Store for FileStore {
         self.write_json(&self.cache_path("test-conventions", &t.tree_hash), t)
     }
     fn replace_patch(&self, scan: ScanId, patch: Patch) -> Result<()> {
+        // Read and written under the one lock, as a reproducer is.
+        let _g = self.write_lock.lock().unwrap();
         let mut all: Vec<Patch> = self.read_lines(scan, "patches.jsonl")?;
         match all.iter_mut().find(|p| p.cluster == patch.cluster) {
             Some(p) => *p = patch,
-            None => all.push(patch),
+            None => return self.append_locked(scan, "patches.jsonl", &patch),
         }
-        let _g = self.write_lock.lock().unwrap();
-        let path = self.scan_dir(scan).join("patches.jsonl");
-        let mut text = String::new();
-        for p in &all {
-            text.push_str(&serde_json::to_string(p)?);
-            text.push('\n');
-        }
-        let tmp = path.with_extension("jsonl.tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        self.write_lines_locked(scan, "patches.jsonl", &all)
     }
     fn put_guidelines(&self, scan: ScanId, g: ProjectGuidelines) -> Result<()> {
         self.write_json(&self.scan_dir(scan).join("guidelines.json"), &g)
@@ -429,16 +436,7 @@ impl Store for FileStore {
     }
     fn replace_reports(&self, scan: ScanId, reports: Vec<DisclosureReport>) -> Result<()> {
         let _g = self.write_lock.lock().unwrap();
-        let path = self.scan_dir(scan).join("reports.jsonl");
-        let mut text = String::new();
-        for r in &reports {
-            text.push_str(&serde_json::to_string(r)?);
-            text.push('\n');
-        }
-        let tmp = path.with_extension("jsonl.tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        self.write_lines_locked(scan, "reports.jsonl", &reports)
     }
     fn reports(&self, scan: ScanId) -> Result<Vec<DisclosureReport>> {
         self.read_lines(scan, "reports.jsonl")
@@ -518,6 +516,75 @@ mod tests {
             triage: None, trigger: Default::default(),
             created_at: now(),
         }
+    }
+
+    fn patch(cluster: Uuid) -> Patch {
+        Patch {
+            id: Uuid::new_v4(),
+            candidate: Uuid::new_v4(),
+            cluster: Some(cluster),
+            diff: "x".repeat(4000),
+            rationale: String::new(),
+            root_cause: None,
+            files_changed: vec![],
+            regression_test: None,
+            regression_test_command: None,
+            validation: Default::default(),
+            iterations: 0,
+            artifacts: vec![],
+            notes: String::new(),
+            interrupted: false,
+            created_at: now(),
+        }
+    }
+
+    /// Cluster tasks write in parallel: a rewrite that reads a file and
+    /// moves a new one over it must not lose what another task wrote in
+    /// between. Two writers are released together, many times over.
+    #[test]
+    fn parallel_rewrites_lose_no_record() {
+        let dir = tmp();
+        let store = std::sync::Arc::new(FileStore::open(&dir).unwrap());
+        let scan = Uuid::new_v4();
+        // Records the model cut short, one per candidate, for the reproducers to replace.
+        let candidates: Vec<Uuid> = (0..40).map(|_| Uuid::new_v4()).collect();
+        for c in &candidates {
+            let mut r = Reproducer::new(*c);
+            r.interrupted = true;
+            r.notes = "y".repeat(4000);
+            store.put_reproducer(scan, r).unwrap();
+        }
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let writers: Vec<_> = (0..2)
+            .map(|w| {
+                let (store, barrier, candidates) = (store.clone(), barrier.clone(), candidates.clone());
+                std::thread::spawn(move || {
+                    for (i, c) in candidates.iter().enumerate().filter(|(i, _)| i % 2 == w) {
+                        barrier.wait();
+                        store.replace_patch(scan, patch(Uuid::new_v4())).unwrap();
+                        let mut r = Reproducer::new(*c);
+                        r.notes = format!("retried {i}");
+                        store.replace_interrupted_reproducer(scan, r).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        assert_eq!(store.patches(scan).unwrap().len(), candidates.len(), "every new patch is kept");
+        let records = store.reproducers(scan).unwrap();
+        assert_eq!(records.len(), candidates.len(), "one record per candidate");
+        assert!(records.iter().all(|r| r.notes.starts_with("retried") && !r.was_interrupted()), "every cut-short record was replaced");
+        // A patch for a stored cluster takes its record's place.
+        let cluster = store.patches(scan).unwrap()[3].cluster.unwrap();
+        let mut again = patch(cluster);
+        again.notes = "again".into();
+        store.replace_patch(scan, again).unwrap();
+        let patches = store.patches(scan).unwrap();
+        assert_eq!(patches.len(), candidates.len());
+        assert_eq!(patches.iter().filter(|p| p.cluster == Some(cluster)).map(|p| p.notes.as_str()).collect::<Vec<_>>(), vec!["again"]);
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
