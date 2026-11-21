@@ -897,6 +897,39 @@ async fn a_leak_on_the_patched_tree_counts_when_the_patch_lost_the_block() {
     assert!(!rr.no_new_signal, "a release taken away: {}", rr.report);
 }
 
+/// A free rewritten as a call to one of the scan's releasing functions is
+/// no release taken away when that function frees the pointer it is
+/// given, and is one when it only clears what the pointer owns: the roles
+/// reach the patch layer from the scan's record with their kinds.
+#[tokio::test]
+async fn a_free_rewritten_as_a_function_that_clears_takes_the_release_away() {
+    use ngnomes_core::domain::{ApiRole, RoleKind, RoleSource};
+    use ngnomes_patch::diff::{patch_text, FileChange};
+    use ngnomes_patch::tools::run_reproducers;
+    use ngnomes_patch::upstream::replays;
+    use ngnomes_repro::tools::Evidence;
+    // What the driver leaks: the handle it never released.
+    const HANDLE: &str = "==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 72 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x401 in pkt_new /work/src/pkt.c:6\n    #2 0x407 in main /work/.ngnomes-repro/repro.c:3\n\nSUMMARY: AddressSanitizer: 72 byte(s) leaked in 1 allocation(s).\n";
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let role = |name: &str, kind| ApiRole { name: name.into(), function: None, kind, param: None, may_return_null: false, source: RoleSource::Name, note: String::new() };
+    store.put_api_roles(c.scan, vec![role("pkt_release", RoleKind::Deallocator), role("pkt_reset", RoleKind::Clears)]).unwrap();
+    let job = replays(&c).await.unwrap().remove(0);
+    let evidence = Evidence { store: Arc::new(MemoryStore::new()), scan: c.scan, created_by: "test".into() };
+    let freed = PKT_C.replace("    p->len = n;\n", "    p->len = n;\n    free(p->scratch);\n");
+    let rewritten = |call: &str| patch_text(&[FileChange { path: "src/pkt.c".into(), before: Some(freed.clone()), after: freed.replace("    free(p->scratch);\n", &format!("    {call}(p->scratch);\n")) }]);
+    sb.on(RUN, 23, HANDLE);
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &rewritten("pkt_release")).await.unwrap();
+    assert!(rr.no_new_signal && rr.report.contains("a further signal in pkt_new()"), "a deallocator frees the pointer: {}", rr.report);
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &rewritten("pkt_reset")).await.unwrap();
+    assert!(!rr.no_new_signal && rr.report.contains("NEW signal: lsan leak"), "a function that clears leaves the pointer to leak: {}", rr.report);
+    fs::remove_dir_all(&root).ok();
+}
+
 /// A misaligned access is the one report the build lets a run go on
 /// after, and code that reads a wire format through cast pointers shows
 /// it before and after any patch: on the patched tree it counts against

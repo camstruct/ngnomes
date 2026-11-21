@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use ngnomes_agent::{Tool, ToolResult};
-use ngnomes_core::domain::{BuildProfile, DefectCluster, PatchValidation, ProjectSemantics, Reproducer, RunRecord, ScanId, SourceInventory, TestConventions, VulnerabilityCandidate};
+use ngnomes_core::domain::{BuildProfile, DefectCluster, PatchValidation, ProjectSemantics, Reproducer, RoleKind, RunRecord, ScanId, SourceInventory, TestConventions, VulnerabilityCandidate};
 use ngnomes_core::error::Result;
 use ngnomes_llm::ToolSpec;
 use ngnomes_repro::sanitize::{Plan, Variant};
@@ -52,9 +52,10 @@ pub struct ClusterJob {
     /// hunks and a signal's frame to functions.
     pub functions: Arc<Vec<ngnomes_core::domain::FunctionRecord>>,
     /// The functions with a releasing role (deallocators and those that
-    /// clear what their argument owns), by name: a patch that takes one of
-    /// their calls away answers for the block it would have freed.
-    pub releases: Arc<std::collections::BTreeSet<String>>,
+    /// clear what their argument owns), by name and role: a patch that
+    /// takes one of their calls away answers for the block it would have
+    /// freed.
+    pub releases: Arc<Releases>,
     pub reproducers: Vec<ReproInfo>,
     pub variant: Variant,
     pub image: String,
@@ -392,9 +393,10 @@ fn hunk_sides(diff: &str) -> Vec<Sides<'_>> {
 /// with a releasing role that starts on a line it removes, beyond the
 /// releases of the same pointer it adds to the file. A free moved below
 /// the last use takes nothing away, and neither does a release rewritten
-/// as another release of the same pointer; a release function replaced by
-/// one that does less (a bare `free` for a function that frees the
-/// members too) still does. Calls are read as the compiler reads them:
+/// as another that frees the same pointer; a release replaced by a call
+/// that does less still does (a bare `free` for a function that frees the
+/// members too, a function that clears what the pointer owns for a free
+/// of the pointer). Calls are read as the compiler reads them:
 /// whole across their lines, with comments and literals left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TakenRelease {
@@ -417,14 +419,36 @@ fn libc_release(name: &str) -> Option<&'static str> {
     }
 }
 
-pub fn releases_taken(diff: &str, releases: &std::collections::BTreeSet<String>, functions: &[ngnomes_core::domain::FunctionRecord]) -> Vec<TakenRelease> {
-    let is_release = |name: &str| libc_release(name).is_some() || releases.contains(name);
+/// The functions with a releasing role, by name, and which role: a
+/// deallocator frees the pointer it is given, a function that clears
+/// frees what the pointer owns and leaves the pointer itself valid.
+pub type Releases = BTreeMap<String, RoleKind>;
+
+/// The releasing roles among a scan's API roles. A name that clears in
+/// any of its roles (a definition per build configuration) is one that
+/// clears: it is not known to free its pointer.
+pub fn releases_of(roles: impl IntoIterator<Item = ngnomes_core::domain::ApiRole>) -> Releases {
+    let mut out = Releases::new();
+    for r in roles.into_iter().filter(|r| matches!(r.kind, RoleKind::Deallocator | RoleKind::Clears)) {
+        let kind = out.entry(r.name).or_insert(r.kind);
+        if r.kind == RoleKind::Clears {
+            *kind = RoleKind::Clears;
+        }
+    }
+    out
+}
+
+pub fn releases_taken(diff: &str, releases: &Releases, functions: &[ngnomes_core::domain::FunctionRecord]) -> Vec<TakenRelease> {
+    let is_release = |name: &str| libc_release(name).is_some() || releases.contains_key(name);
     let same = |by: &str, callee: &str| by == callee || libc_release(by).is_some() && libc_release(by) == libc_release(callee);
-    // Whether a call to `by` releases at least what one to `callee` did:
-    // any release frees the pointer it is given, which is all the C
-    // library's do; a function of the tree's also frees what the facts
-    // show it calls.
-    let covers = |by: &str, callee: &str| same(by, callee) || libc_release(callee).is_some() || functions.iter().any(|f| f.name == by && f.calls.iter().any(|c| c == callee));
+    // Whether a call to `by` releases at least what one to `callee` did. A
+    // free or realloc released the pointer it was given, and so does any
+    // of the C library's releases or a deallocator, never a function that
+    // clears: that leaves its argument valid, whatever the facts show it
+    // calls. A function of the tree's releases what the facts show it
+    // calls.
+    let frees_pointer = |by: &str| libc_release(by).is_some() || releases.get(by) == Some(&RoleKind::Deallocator);
+    let covers = |by: &str, callee: &str| same(by, callee) || if libc_release(callee).is_some() { frees_pointer(by) } else { functions.iter().any(|f| f.name == by && f.calls.iter().any(|c| c == callee)) };
     let mut out = Vec::new();
     for file in hunk_sides(diff) {
         let mut added: Vec<Option<(String, String)>> = file.new.iter().flat_map(|side| changed_calls(side, &is_release)).map(|(_, callee, argument)| Some((callee, argument))).collect();
@@ -1222,7 +1246,7 @@ mod tests {
     fn a_release_the_patch_takes_away_answers_for_the_block_it_would_have_freed() {
         use ngnomes_core::domain::{ObjectTouch, TouchKind};
         use ngnomes_repro::outcome::Leaks;
-        let releases: std::collections::BTreeSet<String> = ["item_free".to_string()].into();
+        let releases: Releases = [("item_free".to_string(), RoleKind::Deallocator)].into();
         // item_finish frees it->name on line 12; the fix of a use after free deletes the call.
         let deleted = "--- a/lib/item.c\n+++ b/lib/item.c\n@@ -11,3 +11,2 @@\n     use(it->name);\n-    free(it->name);\n     it->done = 1;\n";
         assert_eq!(releases_taken(deleted, &releases, &[]), vec![TakenRelease { file: "lib/item.c".into(), line: 12, callee: "free".into(), argument: "it->name".into() }]);
@@ -1298,8 +1322,8 @@ mod tests {
     /// function replaced by a call that does less still does.
     #[test]
     fn a_release_rewritten_as_another_of_the_same_pointer_takes_nothing_away() {
-        let releases: std::collections::BTreeSet<String> = ["xfree", "FREE_AND_NULL", "item_free", "item_free_all"].iter().map(|s| s.to_string()).collect();
-        let functions = facts_of(&[("src/item.c", "#include <stdlib.h>\nstruct item { char *name; };\nvoid item_free(struct item *it) { free(it->name); free(it); }\nvoid item_free_all(struct item *it) { item_free(it); }\n")]);
+        let releases: Releases = [("xfree", RoleKind::Deallocator), ("FREE_AND_NULL", RoleKind::Deallocator), ("item_free", RoleKind::Deallocator), ("item_free_all", RoleKind::Deallocator), ("item_reset", RoleKind::Clears)].into_iter().map(|(n, k)| (n.to_string(), k)).collect();
+        let functions = facts_of(&[("src/item.c", "#include <stdlib.h>\nstruct item { char *name; };\nvoid item_free(struct item *it) { free(it->name); free(it); }\nvoid item_free_all(struct item *it) { item_free(it); }\nvoid item_reset(struct item *it) { free(it->name); it->name = NULL; }\n")]);
         let taken = |removed: &[&str], added: &[&str]| releases_taken(&rewrite(removed, added), &releases, &functions).into_iter().map(|t| format!("{}({}) line {}", t.callee, t.argument, t.line)).collect::<Vec<_>>();
         let none: Vec<String> = vec![];
         for (what, removed, added) in [
@@ -1324,6 +1348,15 @@ mod tests {
         assert_eq!(taken(&["    free(it->name);"], &[]), vec!["free(it->name) line 11"]);
         assert_eq!(taken(&["    free(it->name);"], &["    my_reset(it->name);"]), vec!["free(it->name) line 11"]);
         assert_eq!(taken(&["    item_free(it);"], &["    free(it);"]), vec!["item_free(it) line 11"], "the name it freed is no longer freed");
+        // A function that clears releases what its argument owns and leaves
+        // the argument itself valid, though the facts show it calling free.
+        assert_eq!(taken(&["    free(it);"], &["    item_reset(it);"]), vec!["free(it) line 11"], "the item is no longer freed");
+        // The roles as a scan records them: an allocator is no release, and
+        // a name that clears in one of its roles is not known to free its pointer.
+        use ngnomes_core::domain::{ApiRole, RoleSource};
+        let role = |name: &str, kind| ApiRole { name: name.into(), function: None, kind, param: None, may_return_null: false, source: RoleSource::Name, note: String::new() };
+        let recorded = releases_of([role("item_new", RoleKind::Allocator), role("item_free", RoleKind::Deallocator), role("item_reset", RoleKind::Deallocator), role("item_reset", RoleKind::Clears)]);
+        assert_eq!(recorded, [("item_free".to_string(), RoleKind::Deallocator), ("item_reset".to_string(), RoleKind::Clears)].into());
         assert_eq!(taken(&["    free(", "        it->name);"], &[]), vec!["free(it->name) line 11"]);
     }
 
