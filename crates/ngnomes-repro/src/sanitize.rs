@@ -114,8 +114,9 @@ pub struct Plan {
 /// Derive the variant's commands from the profile: the declared sanitized
 /// variant when it exists (ASan/UBSan only), otherwise the plain build with
 /// the flags in `CFLAGS`/`CXXFLAGS`/`LDFLAGS`. Flags are also injected into
-/// explicit `-DCMAKE_C_FLAGS=` arguments, which CMake would otherwise let
-/// shadow the environment.
+/// explicit `-DCMAKE_C_FLAGS=` arguments, in a build command as in a
+/// configure command, which CMake would otherwise let shadow the
+/// environment.
 pub fn plan(profile: &BuildProfile, variant: Variant, coverage: bool) -> Plan {
     // A variant that was validated (and possibly repaired by the agent)
     // keeps its exact commands: the thread variant of a CMake tree builds
@@ -128,8 +129,8 @@ pub fn plan(profile: &BuildProfile, variant: Variant, coverage: bool) -> Plan {
         let flags = variant.flags(coverage);
         let mut env = profile.plain.env.clone();
         env.extend(v.env.clone());
-        let configure = v.configure.iter().map(|c| inject_assignment_flags(&inject_cmake_flags(c, &flags), &flags)).collect();
-        let build = v.build.iter().map(|c| inject_assignment_flags(c, &flags)).collect();
+        let configure = v.configure.iter().map(|c| with_flags(c, &flags)).collect();
+        let build = v.build.iter().map(|c| with_flags(c, &flags)).collect();
         return Plan { configure, build, env };
     }
     let base: &BuildVariant = match (variant, &profile.sanitized) {
@@ -144,9 +145,18 @@ pub fn plan(profile: &BuildProfile, variant: Variant, coverage: bool) -> Plan {
         let merged = merge_flags(&cur, &flags);
         env.insert(key.into(), merged);
     }
-    let configure = base.configure.iter().map(|c| inject_assignment_flags(&inject_cmake_flags(c, &flags), &flags)).collect();
-    let build = base.build.iter().map(|c| inject_assignment_flags(c, &flags)).collect();
+    let configure = base.configure.iter().map(|c| with_flags(c, &flags)).collect();
+    let build = base.build.iter().map(|c| with_flags(c, &flags)).collect();
     Plan { configure, build, env }
+}
+
+/// A command with `flags` written into the flag arguments it carries,
+/// `-DCMAKE_C_FLAGS=…` and `CFLAGS=…` alike. A build command is read as a
+/// configure command is: a CMake configure may sit in a variant's build
+/// list, and `missing_flags` reads its arguments there. `cmake --build`
+/// has no such argument and is left as it is.
+fn with_flags(cmd: &str, flags: &str) -> String {
+    inject_assignment_flags(&inject_cmake_flags(cmd, flags), flags)
 }
 
 /// The flag variables a command can set for the compiler and the linker.
@@ -391,18 +401,26 @@ impl VariantEvidence {
 
 const MARKER: &str = "/tmp/.ngnomes-variant-marker";
 
+/// Coverage notes gcov is tried on, the largest first.
+const NOTES_TRIED: usize = 20;
+
 /// What the build left, by code. A gcov counts only when it reads a
 /// coverage note the build wrote: GCC's gcov reads clang's notes (or
 /// another gcc's) as a list of no files, and `llvm-cov gcov` writes no
-/// JSON, so with either every run would read as reaching nothing.
+/// JSON, so with either every run would read as reaching nothing. A unit
+/// whose code all sits under a false `#if` leaves a note of no functions,
+/// which gcov reads as no files as well: the largest [`NOTES_TRIED`]
+/// notes are tried, a note with functions being larger than one without,
+/// and one that names a file is enough. With no note at all, a gcov that
+/// is there counts.
 fn evidence_command(variant: Variant) -> String {
     format!(
         "{EVIDENCE_PREFIX} o=$(find . -path ./.git -prune -o -type f -newer {MARKER} \\( -name '*.o' -o -name '*.a' -o -name '*.so' -o -name '*.so.*' -o -name '*.lo' \\) -print 2>/dev/null | head -5000 | wc -l); echo OBJECTS=$o; \
          n=$(find . -path ./.git -prune -o -type f -newer {MARKER} \\( -name '*.o' -o -name '*.so' -o -name '*.so.*' -o -perm -u+x \\) -print 2>/dev/null | grep -v '\\.sh$' | head -300 | xargs -r nm -A 2>/dev/null | grep -c -E '{}'); echo SAN=$n; \
          g=$(find . -path ./.git -prune -o -type f -newer {MARKER} -name '*.gcno' -print 2>/dev/null | head -5000 | wc -l); echo GCNO=$g; \
-         note=$(find . -path ./.git -prune -o -type f -newer {MARKER} -name '*.gcno' -print 2>/dev/null | head -1); \
+         notes=$(find . -path ./.git -prune -o -type f -newer {MARKER} -name '*.gcno' -exec wc -c {{}} + 2>/dev/null | grep '\\.gcno$' | sort -rn | head -{NOTES_TRIED}); \
          if ! command -v gcov >/dev/null 2>&1; then echo GCOV=no; \
-         elif [ -z \"$note\" ] || (cd \"$(dirname \"$note\")\" && gcov --json-format --stdout \"$(basename \"$note\")\" 2>/dev/null) | grep -q '\"file\":'; then echo GCOV=yes; \
+         elif [ -z \"$notes\" ] || [ -n \"$(printf '%s\\n' \"$notes\" | while read -r size note; do if (cd \"$(dirname \"$note\")\" && gcov --json-format --stdout \"$(basename \"$note\")\" 2>/dev/null) | grep -q '\"file\":'; then echo yes; break; fi; done)\" ]; then echo GCOV=yes; \
          else echo GCOV=no; fi",
         variant.symbol_pattern()
     )
@@ -947,6 +965,35 @@ mod tests {
         assert_eq!(cmake_flag_values("cmake -DCMAKE_C_FLAGS=-O2 -DCMAKE_CXX_FLAGS:STRING=\"-O1 -g\" -B b"), vec!["-O2".to_string(), "-O1 -g".to_string()]);
     }
 
+    /// A CMake configure may sit in a variant's build list (the repair's
+    /// plan needs only `build`). Its `-DCMAKE_C_FLAGS=…` argument is read
+    /// there as in a configure command, and is brought up to today's flags
+    /// the same way, on a recorded variant and a derived one: rebuilt, the
+    /// command carries what the record will say it was built with.
+    #[test]
+    fn a_cmake_configure_in_the_build_list_is_brought_up_to_date() {
+        let wanted = Variant::AddressUndefined.flags(true);
+        let old = "-fsanitize=address,undefined -g --coverage";
+        let mut p = profile();
+        p.sanitized_images.insert("address+undefined".into(), "img:1".into());
+        p.variants.insert("address+undefined".into(), BuildVariant { configure: vec![], build: vec![format!("cmake -S . -B asan -DCMAKE_C_FLAGS='{old}' && cmake --build asan")], env: [("CFLAGS".to_string(), old.to_string())].into() });
+        let missing = missing_flags(&p.variants["address+undefined"], &wanted);
+        assert!(missing.contains(&"-fsanitize-recover=alignment".to_string()), "{missing:?}");
+        refresh_flags(&mut p, "address+undefined", &missing);
+        assert!(p.variants.contains_key("address+undefined") && !p.sanitized_images.contains_key("address+undefined"), "kept, its environment carries the sanitizer, and rebuilt");
+        let pl = plan(&p, Variant::AddressUndefined, true);
+        assert_eq!(pl.build, vec![format!("cmake -S . -B asan -DCMAKE_C_FLAGS='{old} -fno-sanitize-recover=undefined -fsanitize-recover=alignment -fno-omit-frame-pointer -O1' && cmake --build asan")]);
+        let rebuilt = BuildVariant { configure: pl.configure.clone(), build: pl.build.clone(), env: pl.env.clone() };
+        assert!(missing_flags(&rebuilt, &wanted).is_empty(), "the record and the command agree: {rebuilt:?}");
+        assert_eq!(plan(&BuildProfile { variants: [("address+undefined".to_string(), rebuilt)].into(), ..p.clone() }, Variant::AddressUndefined, true).build, pl.build, "a current command is left as it is");
+        // Derived from the plain build, whose configure is in its build list.
+        let mut d = profile();
+        d.plain.configure.clear();
+        d.plain.build = vec!["cmake -S . -B b -DCMAKE_C_FLAGS=-O2 && cmake --build b -j4".into()];
+        let pl = plan(&d, Variant::AddressUndefined, true);
+        assert_eq!(pl.build, vec![format!("cmake -S . -B b -DCMAKE_C_FLAGS=\"-O2 {wanted}\" && cmake --build b -j4")]);
+    }
+
     /// The flags an image was made for decide whether it is current: an
     /// image kept from a repair's proposal without coverage was accepted
     /// for today's flags, whatever its commands carry, and is reused. A
@@ -985,8 +1032,10 @@ mod tests {
 
     /// A gcov counts only when it reads a note the build wrote: GCC's gcov
     /// reads clang's notes as no files, and `llvm-cov gcov` writes no JSON.
-    /// Run in the shell with stand-ins, the marker moved into a temporary
-    /// directory.
+    /// A unit whose code all sits under a false `#if` leaves a note of no
+    /// functions, which gcov reads as no files too: the largest notes are
+    /// tried, and one that names a file is enough. Run in the shell with
+    /// stand-ins, the marker moved into a temporary directory.
     #[test]
     fn a_gcov_counts_only_when_it_reads_the_builds_notes() {
         use std::fs;
@@ -996,20 +1045,32 @@ mod tests {
         let (tree, tools) = (dir.join("tree"), dir.join("tools"));
         fs::create_dir_all(tree.join("obj")).unwrap();
         fs::create_dir_all(&tools).unwrap();
-        for t in ["find", "wc", "head", "grep", "xargs", "nm", "dirname", "basename"] {
-            let Some(p) = ["/usr/bin", "/bin"].iter().map(|d| Path::new(d).join(t)).find(|p| p.exists()) else { return };
+        let script = |path: &Path, body: &str| {
+            fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let host = |t: &str| ["/usr/bin", "/bin"].iter().map(|d| Path::new(d).join(t)).find(|p| p.exists());
+        for t in ["wc", "head", "grep", "xargs", "nm", "dirname", "basename", "sort"] {
+            let Some(p) = host(t) else { return };
             symlink(p, tools.join(t)).unwrap();
         }
+        // `find` lists in name order here, so which note it reaches first is
+        // the test's to say; in a tree it is the directory's order.
+        let Some(find) = host("find") else { return };
+        script(&tools.join("find"), &format!("{} \"$@\" | sort", find.display()));
         let stand_in = |name: &str, tool: &str, body: &str| -> std::path::PathBuf {
             let d = dir.join(name);
             fs::create_dir_all(&d).unwrap();
-            fs::write(d.join(tool), format!("#!/bin/sh\n{body}\n")).unwrap();
-            fs::set_permissions(d.join(tool), fs::Permissions::from_mode(0o755)).unwrap();
+            script(&d.join(tool), body);
             d
         };
         let reads = stand_in("reads", "gcov", "echo '{\"data_file\": \"a.gcno\", \"files\": [{\"file\": \"src/a.c\", \"lines\": []}]}'");
         let reads_none = stand_in("none", "gcov", "echo '{\"data_file\": \"a.gcno\", \"files\": []}'");
         let llvm = stand_in("llvm", "llvm-cov", "exit 1");
+        // GCC's gcov on its own notes: a file for a unit with functions, no
+        // file for one compiled to nothing. Each note it is given is logged.
+        let calls = dir.join("calls");
+        let reads_code = stand_in("code", "gcov", &format!("echo \"$3\" >> {}; if grep -q function \"$3\"; then echo '{{\"files\": [{{\"file\": \"src/z.c\"}}]}}'; else echo '{{\"files\": []}}'; fi", calls.display()));
         let marker = dir.join("marker");
         let cmd = evidence_command(Variant::AddressUndefined).replace(MARKER, marker.to_str().unwrap());
         let gcov_with = |extra: Option<&Path>| -> bool {
@@ -1028,6 +1089,18 @@ mod tests {
         assert!(gcov_with(Some(&reads)));
         assert!(!gcov_with(Some(&reads_none)), "a gcov that reads the build's notes as no files reads nothing");
         assert!(!gcov_with(Some(&llvm)) && !gcov_with(None));
+        // Units compiled to nothing, reached before the one with code: the
+        // largest note is read first, and it names a file.
+        for i in 0..25 {
+            fs::write(tree.join(format!("obj/a{i:02}.gcno")), "gcno").unwrap();
+        }
+        fs::write(tree.join("obj/z.gcno"), "gcno function z in src/z.c").unwrap();
+        assert!(gcov_with(Some(&reads_code)), "a note of no functions says nothing of the gcov");
+        // None names a file: no gcov, after a bounded number of tries.
+        fs::remove_file(tree.join("obj/z.gcno")).unwrap();
+        let _ = fs::remove_file(&calls);
+        assert!(!gcov_with(Some(&reads_code)));
+        assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), NOTES_TRIED, "the largest {NOTES_TRIED} notes are tried");
         let _ = fs::remove_dir_all(&dir);
     }
 

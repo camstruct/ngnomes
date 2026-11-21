@@ -717,15 +717,18 @@ flowchart TD
    it proposes leaves coverage notes, the last build that had the sanitizer is made
    again in a fresh container from the plain snapshot, never in the one the repair
    worked in, and kept; the layer says so. A gcov counts only when it reads one of
-   the build's own notes. The build profile records which images carry coverage
-   notes, so a reused image is read the way it was built, and a run in one without
-   them reports what it reached as unknown. It also records the flags each image
-   was made for, and the image is reused while those include every flag its
-   variant asks for today; a record from before that is read from its commands,
-   an argument that lacks a flag counting as built without it. A recorded variant
-   is rebuilt with today's flags written into its `CFLAGS=…` and
-   `-DCMAKE_C_FLAGS=…` arguments. TSan is a separate variant, built only when a
-   race cluster is queued.
+   the build's own notes. A unit whose code all sits under a false conditional
+   leaves a note of no functions, which gcov reads as no files, so the twenty
+   largest notes are tried and one that names a file is enough. The build profile
+   records which images carry coverage notes, so a reused image is read the way it
+   was built, and a run in one without them reports what it reached as unknown. It
+   also records the flags each image was made for, and the image is reused while
+   those include every flag its variant asks for today; a record from before that
+   is read from its commands, an argument that lacks a flag counting as built
+   without it. A recorded variant is rebuilt with today's flags written into its
+   `CFLAGS=…` and `-DCMAKE_C_FLAGS=…` arguments, in whichever of its commands they
+   stand: a CMake configure may sit in a variant's build list. TSan is a separate
+   variant, built only when a race cluster is queued.
 4. **The agent writes a reproducer**: a C driver linked against the built library,
    or an input file plus a script that feeds a built binary. A driver may enumerate
    an explicit, bounded set of inputs; there is no mutation engine. Each iteration
