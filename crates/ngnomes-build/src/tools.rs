@@ -4,7 +4,9 @@
 //! against the operator's checkout, confined to the project root and with
 //! secret-looking files denied. Execution (`run`, `validate_build`) goes
 //! through the sandbox. `submit_build` finishes the run and is only accepted
-//! after the identical proposal has been validated.
+//! after the identical proposal has been validated. The layer snapshots the
+//! container the agent leaves, so when commands ran there after that
+//! validation, `submit_build` runs the proposal's steps again first.
 
 use std::sync::{Arc, Mutex};
 
@@ -28,6 +30,7 @@ pub use ngnomes_agent::fs_tools::{confine, Grep, ListDir, ReadFile};
 pub struct Run {
     pub sandbox: Arc<dyn Sandbox>,
     pub timeout_secs: u64,
+    pub state: SharedState,
 }
 
 #[async_trait]
@@ -48,6 +51,10 @@ impl Tool for Run {
             return Ok(ToolResult::error("command must not be empty"));
         }
         let secs = args["timeout_secs"].as_u64().unwrap_or(300).clamp(1, self.timeout_secs.max(1));
+        // Code cannot tell a command that only looks from one that changes
+        // the tree: either way the container may no longer hold what the
+        // validated proposal built.
+        self.state.lock().unwrap().stale = true;
         let out = self.sandbox.exec(command, &ExecOptions::timeout(secs)).await?;
         Ok(ToolResult::text(out.describe()))
     }
@@ -72,6 +79,13 @@ pub struct ValidationState {
     /// An earlier attempt of this run compiled the tree: a later attempt that
     /// finds everything up to date is not a no-op build.
     pub compiled: bool,
+    /// Commands ran in the container after `validated` succeeded (another
+    /// proposal's steps, or `run`). The layer exports the compile database
+    /// from this container and snapshots it, so submitting `validated`
+    /// runs its steps again first.
+    pub stale: bool,
+    /// The submitted proposal's steps were run again before it was accepted.
+    pub rebuilt: bool,
 }
 
 /// One run of a profile's test command on the unpatched tree.
@@ -137,6 +151,38 @@ fn parse_proposal(args: &Value) -> std::result::Result<Proposal, String> {
     serde_json::from_value(args.clone()).map_err(|e| format!("proposal does not match the schema: {e}"))
 }
 
+/// Mark the tree for the evidence, then run `steps` in order up to the
+/// first that fails. Whether every step succeeded, and their outputs.
+async fn run_steps(sandbox: &dyn Sandbox, steps: &[String], env: &BTreeMap<String, String>, timeout_secs: u64) -> Result<(bool, Vec<CommandOutput>)> {
+    let opts = ExecOptions::timeout(timeout_secs).with_env(env.clone());
+    evidence::mark(sandbox).await?;
+    let mut outputs = Vec::new();
+    for step in steps {
+        let out = sandbox.exec(step, &opts).await?;
+        let ok = out.success();
+        outputs.push(out);
+        if !ok {
+            return Ok((false, outputs));
+        }
+    }
+    Ok((true, outputs))
+}
+
+/// What is wrong with the compile database a proposal declares, as the
+/// build left it.
+fn compile_db_problem(declared: Option<&str>, ev: &BuildEvidence) -> Option<String> {
+    let cc = declared?;
+    match ev.compile_commands_entries {
+        None => Some(format!("compile_commands `{cc}` was declared but does not exist after the build")),
+        Some(0) => Some(format!("compile_commands `{cc}` exists but has no entries")),
+        Some(_) => None,
+    }
+}
+
+fn outputs_report(outputs: &[CommandOutput]) -> String {
+    outputs.iter().map(|o| o.describe()).collect::<Vec<_>>().join("\n")
+}
+
 pub struct ValidateBuild {
     pub sandbox: Arc<dyn Sandbox>,
     pub cfg: BuildConfig,
@@ -177,21 +223,13 @@ impl Tool for ValidateBuild {
                 )));
             }
             st.attempts += 1;
+            // Until this attempt validates, the container no longer holds
+            // what the last validated proposal built.
+            st.stale = true;
         }
 
-        let opts = ExecOptions::timeout(self.cfg.step_timeout_secs).with_env(proposal.env.clone());
-        evidence::mark(self.sandbox.as_ref()).await?;
-        let mut outputs = Vec::new();
-        let mut ok = true;
-        for step in &steps {
-            let out = self.sandbox.exec(step, &opts).await?;
-            ok = out.success();
-            outputs.push(out);
-            if !ok {
-                break;
-            }
-        }
-        let mut report = outputs.iter().map(|o| o.describe()).collect::<Vec<_>>().join("\n");
+        let (ok, outputs) = run_steps(self.sandbox.as_ref(), &steps, &proposal.env, self.cfg.step_timeout_secs).await?;
+        let mut report = outputs_report(&outputs);
         let (attempts, max) = (self.state.lock().unwrap().attempts, self.cfg.max_attempts);
 
         if !ok {
@@ -205,14 +243,7 @@ impl Tool for ValidateBuild {
 
         // Steps exited 0: now check the build actually produced something.
         let ev = evidence::collect(self.sandbox.as_ref(), &self.inventory, proposal.compile_commands.as_deref()).await?;
-        let mut problems = Vec::new();
-        if let Some(cc) = &proposal.compile_commands {
-            if ev.compile_commands_entries.is_none() {
-                problems.push(format!("compile_commands `{cc}` was declared but does not exist after the build"));
-            } else if ev.compile_commands_entries == Some(0) {
-                problems.push(format!("compile_commands `{cc}` exists but has no entries"));
-            }
-        }
+        let mut problems: Vec<String> = compile_db_problem(proposal.compile_commands.as_deref(), &ev).into_iter().collect();
         let nothing_built = ev.objects_built == 0 && ev.binaries.is_empty();
         let fresh = self.sandbox.fresh() && !self.state.lock().unwrap().compiled;
         if !nothing_built {
@@ -263,6 +294,7 @@ impl Tool for ValidateBuild {
             st.evidence = ev;
             st.tests = tests;
             st.last_error = None;
+            st.stale = false;
             Ok(ToolResult::text(format!(
                 "VALIDATED ({attempts} of {max} attempts used). All {} step(s) succeeded and the build produced artifacts. You may now call submit_build with exactly this proposal.\n\n{report}",
                 steps.len()
@@ -278,7 +310,49 @@ impl Tool for ValidateBuild {
 }
 
 pub struct SubmitBuild {
+    pub sandbox: Arc<dyn Sandbox>,
+    pub cfg: BuildConfig,
     pub state: SharedState,
+    pub inventory: Arc<SourceInventory>,
+}
+
+impl SubmitBuild {
+    /// Run the validated proposal's steps again, so the container holds
+    /// what they build rather than what ran after them. Not an attempt:
+    /// the proposal has validated. `None` when they built it again, the
+    /// reason otherwise.
+    async fn rebuild(&self, proposal: &Proposal) -> Result<Option<String>> {
+        let steps = match proposal.validation_steps() {
+            Ok(s) => s,
+            Err(e) => return Ok(Some(e)),
+        };
+        let (ok, outputs) = run_steps(self.sandbox.as_ref(), &steps, &proposal.env, self.cfg.step_timeout_secs).await?;
+        let report = outputs_report(&outputs);
+        let problem = if ok {
+            let ev = evidence::collect(self.sandbox.as_ref(), &self.inventory, proposal.compile_commands.as_deref()).await?;
+            let problem = compile_db_problem(proposal.compile_commands.as_deref(), &ev);
+            if problem.is_none() {
+                // The database the layer exports is the one these steps
+                // left. What the build writes stays as validation counted
+                // it: a rebuild of an up-to-date tree writes little.
+                let mut st = self.state.lock().unwrap();
+                st.evidence.compile_commands_entries = ev.compile_commands_entries;
+                st.evidence.compile_commands_coverage = ev.compile_commands_coverage;
+                st.evidence.debug_info = ev.debug_info.or(st.evidence.debug_info);
+            }
+            problem
+        } else {
+            Some(format!("a step failed:\n{report}"))
+        };
+        let mut st = self.state.lock().unwrap();
+        st.last_outputs = outputs;
+        st.last_error = problem.as_ref().map(|p| format!("the submitted proposal's steps, run again before submitting: {p}"));
+        if problem.is_none() {
+            st.stale = false;
+            st.rebuilt = true;
+        }
+        Ok(problem)
+    }
 }
 
 #[async_trait]
@@ -286,7 +360,7 @@ impl Tool for SubmitBuild {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "submit_build".into(),
-            description: "Finish with the validated build proposal. Must be identical to a proposal that validate_build reported as VALIDATED.".into(),
+            description: "Finish with the validated build proposal. Must be identical to a proposal that validate_build reported as VALIDATED. If commands ran in the build container after it validated (another validate_build, or run), its steps run again first, counting no attempt, and it is accepted only if they succeed.".into(),
             parameters: proposal_schema(),
         }
     }
@@ -295,23 +369,145 @@ impl Tool for SubmitBuild {
             Ok(p) => p,
             Err(e) => return Ok(ToolResult::error(e)),
         };
-        let st = self.state.lock().unwrap();
-        match &st.validated {
-            Some(v) if *v == proposal => Ok(ToolResult::finish("submitted", serde_json::to_value(&proposal)?)),
-            Some(_) => Ok(ToolResult::error(
-                "submitted proposal differs from the last VALIDATED one; validate this exact proposal first or submit the validated one",
-            )),
-            None => Ok(ToolResult::error("nothing has been validated yet; call validate_build first")),
+        let stale = {
+            let st = self.state.lock().unwrap();
+            match &st.validated {
+                Some(v) if *v == proposal => st.stale,
+                Some(_) => {
+                    return Ok(ToolResult::error(
+                        "submitted proposal differs from the last VALIDATED one; validate this exact proposal first or submit the validated one",
+                    ))
+                }
+                None => return Ok(ToolResult::error("nothing has been validated yet; call validate_build first")),
+            }
+        };
+        if stale {
+            if let Some(why) = self.rebuild(&proposal).await? {
+                return Ok(ToolResult::error(format!(
+                    "commands ran in the build container after this proposal validated, so its steps were run again before submitting, and they did not build it: {why}\n\
+                     What an earlier attempt left in the tree (a build directory configured with other options, files it generated) may be what these steps do not expect. Remove it with `run` and submit again: the steps run again, counting no attempt."
+                )));
+            }
+            return Ok(ToolResult::finish("submitted (its steps were run again first: commands had run in the container after it validated)", serde_json::to_value(&proposal)?));
         }
+        Ok(ToolResult::finish("submitted", serde_json::to_value(&proposal)?))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ngnomes_agent::{AgentConfig, AgentLoop, AgentOutcome};
+    use ngnomes_llm::{ChatResponse, MockProvider, ToolCall};
     use ngnomes_sandbox::ScriptedSandbox;
     use std::fs;
     use std::path::PathBuf;
+
+    /// validate_build, submit_build and run over one container and one state.
+    fn tools(sb: &Arc<ScriptedSandbox>, cfg: BuildConfig, state: &SharedState) -> (ValidateBuild, SubmitBuild, Run) {
+        let sandbox: Arc<dyn Sandbox> = sb.clone();
+        (
+            ValidateBuild { sandbox: sandbox.clone(), cfg: cfg.clone(), state: state.clone(), inventory: Arc::default() },
+            SubmitBuild { sandbox: sandbox.clone(), cfg: cfg.clone(), state: state.clone(), inventory: Arc::default() },
+            Run { sandbox, timeout_secs: cfg.step_timeout_secs, state: state.clone() },
+        )
+    }
+
+    /// One turn validates two proposals and the second fails, after
+    /// configuring the same build directory with another option; the next
+    /// turn submits the first. The layer exports the compile database from
+    /// this container and snapshots it, so the submission runs the first
+    /// proposal's steps again, counting no attempt, and the container's
+    /// last commands are the ones the profile records.
+    #[tokio::test]
+    async fn a_proposal_submitted_after_another_ran_is_built_again_first() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on("cmake --build b2 --target all", 2, "error: SOME_OPTION breaks the build");
+        let state: SharedState = Arc::default();
+        let (validate, submit, run) = tools(&sb, BuildConfig::default(), &state);
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(validate), Arc::new(submit), Arc::new(run)];
+        let p1 = json!({"build_system":"cmake","configure":["cmake -S . -B b2"],"build":["make -C b2"],"notes":"P1"});
+        let p2 = json!({"build_system":"cmake","configure":["cmake -S . -B b2 -DSOME_OPTION=ON"],"build":["cmake --build b2 --target all"],"notes":"P2"});
+        let call = |id: &str, name: &str, args: &Value| ToolCall { id: id.into(), name: name.into(), arguments: args.clone() };
+        let llm = Arc::new(MockProvider::new());
+        llm.push_response(ChatResponse::calls(vec![call("c1", "validate_build", &p1), call("c1-1", "validate_build", &p2)]));
+        llm.push_response(ChatResponse::calls(vec![call("c2", "submit_build", &p1)]));
+        let run = AgentLoop::new(llm, tools, AgentConfig { max_steps: 6, ..AgentConfig::default() }.nudged(2)).run("sys", "task").await.unwrap();
+        assert!(matches!(&run.outcome, AgentOutcome::Finished(v) if v["notes"] == "P1"), "{:?}", run.outcome);
+        assert_eq!(
+            sb.build_commands(),
+            vec!["cmake -S . -B b2", "make -C b2", "cmake -S . -B b2 -DSOME_OPTION=ON", "cmake --build b2 --target all", "cmake -S . -B b2", "make -C b2"],
+            "P1's steps run again after P2's"
+        );
+        let st = state.lock().unwrap();
+        assert_eq!(st.attempts, 2, "running validated steps again is no attempt");
+        assert!(st.rebuilt && !st.stale);
+    }
+
+    /// `run` changes the same container, and code cannot tell a command
+    /// that looks from one that changes the tree.
+    #[tokio::test]
+    async fn a_command_run_after_the_validation_also_builds_it_again() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        let state: SharedState = Arc::default();
+        let (validate, submit, run) = tools(&sb, BuildConfig::default(), &state);
+        let p = json!({"build_system":"make","configure":[],"build":["make all"]});
+        // A command before the validation changes nothing that is submitted.
+        run.call(json!({"command": "cc --version"})).await.unwrap();
+        assert!(validate.call(p.clone()).await.unwrap().content.starts_with("VALIDATED"));
+        run.call(json!({"command": "make clean"})).await.unwrap();
+        let fin = submit.call(p).await.unwrap();
+        assert!(fin.finish.is_some() && fin.content.contains("run again first"), "{}", fin.content);
+        assert_eq!(sb.build_commands(), vec!["cc --version", "make all", "make clean", "make all"]);
+    }
+
+    /// Steps run again over what a failed attempt left may fail where they
+    /// passed before (a build directory cached with the other options).
+    /// The submission is refused with what failed; clearing the directory
+    /// and submitting again runs them again, counting no attempt.
+    #[tokio::test]
+    async fn a_rebuild_that_fails_is_refused_until_the_tree_is_cleared() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on_sequence("cmake -S . -B b", vec![(0, ""), (1, "CMake Error: SOME_OPTION=ON in the cache needs libfoo")]);
+        sb.on("--target extra", 2, "no rule to make target extra");
+        let state: SharedState = Arc::default();
+        let (validate, submit, run) = tools(&sb, BuildConfig::default(), &state);
+        let p1 = json!({"build_system":"cmake","configure":["cmake -S . -B b"],"build":["cmake --build b"]});
+        let p2 = json!({"build_system":"cmake","configure":["cmake -DSOME_OPTION=ON -S . -B b"],"build":["cmake --build b --target extra"]});
+        assert!(validate.call(p1.clone()).await.unwrap().content.starts_with("VALIDATED"));
+        assert!(validate.call(p2).await.unwrap().content.starts_with("FAILED"));
+        let refused = submit.call(p1.clone()).await.unwrap();
+        assert!(refused.finish.is_none(), "{}", refused.content);
+        assert!(refused.content.contains("did not build it") && refused.content.contains("libfoo") && refused.content.contains("submit again"), "{}", refused.content);
+        assert!(state.lock().unwrap().last_error.as_deref().unwrap_or("").contains("libfoo"), "the layer's report names it if the agent gives up");
+        run.call(json!({"command": "rm -rf b"})).await.unwrap();
+        let fin = submit.call(p1).await.unwrap();
+        assert!(fin.finish.is_some(), "{}", fin.content);
+        assert_eq!(state.lock().unwrap().attempts, 2);
+    }
+
+    /// A proposal that validated stays submittable once the attempts are
+    /// spent, though a later attempt changed the container: the steps run
+    /// again instead of the validation being cleared, which at the budget
+    /// would leave nothing to submit.
+    #[tokio::test]
+    async fn at_the_attempt_budget_the_validated_proposal_is_still_submitted() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on("make p0", 2, "no rule p0").on("make p2", 2, "p2 breaks");
+        let state: SharedState = Arc::default();
+        let cfg = BuildConfig::default();
+        assert_eq!(cfg.max_attempts, 4);
+        let (validate, submit, _) = tools(&sb, cfg, &state);
+        let prop = |build: &str| json!({"build_system":"make","configure":[],"build":[build]});
+        for (build, outcome) in [("make p0", "FAILED (1"), ("make p0b", "FAILED (2"), ("make p1", "VALIDATED (3"), ("make p2", "FAILED (4")] {
+            let r = validate.call(prop(build)).await.unwrap();
+            assert!(r.content.starts_with(outcome), "{build}: {}", r.content);
+        }
+        assert!(validate.call(prop("make p3")).await.unwrap().content.contains("budget exhausted"));
+        let fin = submit.call(prop("make p1")).await.unwrap();
+        assert!(fin.finish.is_some(), "{}", fin.content);
+        assert_eq!(sb.build_commands().last().map(String::as_str), Some("make p1"));
+    }
 
     fn fixture() -> PathBuf {
         let root = std::env::temp_dir().join(format!("ngnomes-tools-{}", uuid::Uuid::new_v4()));
@@ -366,8 +562,7 @@ mod tests {
         sb.on("make broken", 2, "no rule");
         let state: SharedState = Arc::default();
         let cfg = BuildConfig { max_attempts: 2, ..BuildConfig::default() };
-        let validate = ValidateBuild { sandbox: sb.clone(), cfg, state: state.clone(), inventory: Arc::default() };
-        let submit = SubmitBuild { state: state.clone() };
+        let (validate, submit, _) = tools(&sb, cfg, &state);
 
         let good = json!({"build_system":"make","configure":[],"build":["make all"]});
         let bad = json!({"build_system":"make","configure":[],"build":["make broken"]});
@@ -461,7 +656,7 @@ mod tests {
     #[tokio::test]
     async fn run_tool_goes_through_the_sandbox() {
         let sb = Arc::new(ScriptedSandbox::new());
-        let run = Run { sandbox: sb.clone(), timeout_secs: 60 };
+        let run = Run { sandbox: sb.clone(), timeout_secs: 60, state: Arc::default() };
         let r = run.call(json!({"command": "cc --version", "timeout_secs": 5})).await.unwrap();
         assert!(r.content.contains("$ cc --version"));
         assert!(run.call(json!({"command": ""})).await.unwrap().content.starts_with("error"));

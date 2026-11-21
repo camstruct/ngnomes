@@ -229,7 +229,7 @@ implementing.
 | `evidence` | artifact checks by code |
 | `detect` | heuristics: the prompt hint and the model-free fallback |
 | `proposal` | the structured profile the model submits |
-| `tools` | `list_dir`/`read_file`/`grep` confined to root; `run`/`validate_build` in the sandbox. `validate_build` runs the test command after a full build and refuses one that runs no tests. `submit_build` requires a prior identical VALIDATED |
+| `tools` | `list_dir`/`read_file`/`grep` confined to root; `run`/`validate_build` in the sandbox. `validate_build` runs the test command after a full build and refuses one that runs no tests. `submit_build` requires a prior identical VALIDATED, and when commands ran in the container after it (another proposal's steps, or `run`) runs its steps again first, counting no attempt: the layer exports the compile database from that container and snapshots it |
 | `agent::BuildAgent` | subset builds only above the size threshold; small targeted projects build in full so the tests exist |
 | `layer::BuildLayer` | cache → sandbox → agent → clang installed by code when `context.clang`, git when the tree is a checkout → test baseline (taken from validation's run; none if the runner found no tests) → snapshot → store |
 
