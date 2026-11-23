@@ -667,6 +667,56 @@ The scripts behind it have tests of their own, on small trees made in a
 temporary directory with no model: `python3 -I scripts/test_setbench.py`
 (also run by `cargo test`).
 
+**The run report.** A scan that reaches reproduction costs tens of
+millions of tokens and many hours, and what makes one broken or wasteful
+shows in its records long before it ends. `scripts/runreport.py` reads a
+scan's own records by code and puts how its run went on one screen.
+After it scores a scan, `setbench.sh` writes the report beside the
+scored record (`<run>-<set>.report.json`) and prints it, read over the
+whole scan, both of its steps. It can be run at any time, during a scan
+as after it, in a second and with no model:
+
+```sh
+python3 -I scripts/runreport.py <data>/scans/<id>                              # what the scan's last start did
+python3 -I scripts/runreport.py <data>/scans/<id> --since all --json r.json    # the whole scan; the JSON has every detail
+python3 -I scripts/runreport.py <data>/scans/<id> --since $(( ($(date +%s) - 3600) * 1000 )) --quiet  # the last hour's anomalies
+```
+
+| Part | What it says |
+|---|---|
+| window, records | the events read: by default those of the scan's last start, which on a resumed scan is the resume; `--since all` reads every start, a number the events from that time (ms since the epoch). The records are kept to the window by the time they carry, and a kind of record that carries none is read whole |
+| how it ended | each layer's outcome and wall time, and the time its model calls were held on a provider's usage limit, which the layer's budget does not count; once more than half of the budget is used, how much |
+| by layer | model calls, fresh tokens (prompt − cached + completion) and all tokens, per layer, model and tier (a call is filed under the first tier configured with its model); per layer its agents, their steps, tool calls per step (near 1.00, one tool call a turn) and the agents the provider's safeguards refused, by the model the refusal names |
+| reproduction | clusters done, reproduced, refused (the record's flag or, in an older record, refusals noted twice or in every iteration), interrupted and not reproduced; per cluster the fresh tokens, attempts and steps (median, p90, max); the clusters the cluster cap stopped and at which attempt; the signals matched; why each unmatched cluster ended; the clusters that spent most without running a reproducer |
+| patch | accepted, not accepted and interrupted patches, and how often each criterion failed |
+
+Why an unmatched cluster ended is the first of these that holds: it was
+interrupted, refused, capped, stopped by the scan's budget, or stopped by
+the operator or the layer's deadline; else how far its runs got, read
+from the record's runs and their coverage: it never wrote a reproducer,
+wrote but never ran one, never built, ran with another signal, reached
+the function without a signal, ran without reaching the candidate's
+function, or ran without coverage.
+
+Each anomaly is one line that names the agent or the cluster, the
+gravest kind first:
+
+| Anomaly | Means |
+|---|---|
+| quiet | run.json reads Running and nothing has been recorded for two hours: the process most likely stopped without recording how (a paused scan is not quiet) |
+| layer failed | a layer failed or timed out, or its process stopped before it ended. The operator's cancel is not one |
+| panic | an agent task panicked |
+| refusals rising | more than half of the attempts that ended in the window's last hour, and at least three, were refused by the provider's safeguards |
+| no coverage | a variant image was built without coverage, or none of a variant's runs (five at least) knew what it reached |
+| model unavailable | attempts ended on an error of the model's provider: when, what it said most often, and the clusters left for a resume to make again |
+| model held | a usage-limit hold of an hour or more |
+| model slow | an agent waited an hour for one answer, beyond any hold or pause |
+| no write | a reproduction or patch attempt of eight steps or more wrote nothing and ran nothing |
+| same run | one command run three times in a row with nothing written between. A reproducer's runs are compared whole, from its record, since an event keeps only the head of their arguments |
+
+`python3 -I scripts/test_runreport.py` (also run by `cargo test`) tests
+the report on scan directories written in a temporary directory.
+
 Options of `bench.sh`:
 
 | Option | Meaning |

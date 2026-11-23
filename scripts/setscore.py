@@ -464,7 +464,8 @@ if __name__ == "__main__":
     if opt("--summary", 0) is not None:
         # A scan that failed or was cut short is no measurement: its
         # defects would read as never raised and its tokens as spent on them.
-        records = [(f, json.load(open(f))) for f in argv]
+        # A run report (runreport.py) lies beside the scored records; only a scored record has a total.
+        records = [(f, rec) for f, rec in ((f, json.load(open(f))) for f in argv) if "total" in rec]
         for f, rec in records:
             if rec["total"].get("status") != "Completed":
                 print("left out: %s (scan %s of %s did not complete: %s)" % (f, rec["total"].get("scan"), rec["total"].get("set"), in_words(rec["total"].get("status"))))

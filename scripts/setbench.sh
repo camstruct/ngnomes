@@ -130,6 +130,10 @@ score() {
   python3 -I "$ROOT/scripts/setscore.py" "$FILE" "$1" "$2" "$WORK/src/$(set_field "$1" project)" --json "$rec" \
     ${CUTOFF:+--cutoff "$CUTOFF"} ${3:+--control-of "$3" "$4"} ${GRADER:+--grade "$GRADER" "$PROVIDER"} \
     $( [ -z "$3" ] && [ -f "$checked" ] && printf '%s' "--checked $checked" )
+  # How the run went, by code (scripts/runreport.py), written beside the
+  # record: the whole scan, since a scan beyond discovery ran in two steps.
+  echo
+  python3 -I "$ROOT/scripts/runreport.py" "$2" --since all --json "${rec%.json}.report.json" || echo "$1: no run report for $2" >&2
 }
 # $1 = scan dir, $2 = layer: how the scan ended; `Completed` only when it
 # completed and ran that layer.
