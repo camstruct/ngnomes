@@ -15,5 +15,11 @@
   "scripts/setscore.py",
   "scripts/stagebench.py",
   "scripts/stagebench.sh"
- ]
+ ],
+ "reviewed": {
+  "digest": "a1db643eff091907b3df670c095d3b41ab021bb0e45560501672540fb5e1c839",
+  "commit": "8d77a1fb6860b0ea6ecc89a4a17f66482773baa7",
+  "date": "2026-11-23",
+  "note": "initial: not yet reviewed"
+ }
 }
