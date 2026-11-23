@@ -16,7 +16,12 @@ Two ways in, one way a case is made:
       scan sets from a case file (scripts/setbench.sh --generate): per
       project, a commit at which several of its cases' defects are in
       the tree together, and the files that hold them. A scan of such a
-      set is told the files and nothing else
+      set is told the files and nothing else. Each set is `dev` or
+      `held-out` per layer (`splits`): OPTIONS_JSON's `dev` names the
+      projects that are dev data for every layer, its `dev_by_layer`
+      ({"discovery": […], "reproduction": […], "patch": […]}) those
+      of one, patch following reproduction unless named; a file
+      written again keeps the projects it held as dev data
 
   casegen.py control SETS.json SET_ID SRC_DIR TREE_DIR OUT.json
       puts the fixes of a set into a checkout of its commit: the tree a
@@ -677,10 +682,44 @@ def choose(live, sizes, max_files, max_kib):
     return files, chosen
 
 
+LAYERS = ("discovery", "reproduction", "patch")
+
+
+def dev_lists(options, written=None):
+    """The projects that are dev data, per layer. One `dev` names is dev
+    data for every layer, one `dev_by_layer` names for its layer, and one
+    given to reproduction for patch too, unless `dev_by_layer` names
+    patch. `written` is the sets file being written again, and what it
+    held stays: a project dev data for a layer there stays so, since what
+    was read of a project cannot be unread (a file written before
+    `dev_by_layer` has one `dev` list for every layer, and one that names
+    no patch list has its reproduction list for patch). Returns (the
+    lists, whether patch is named, what only `written` gave)."""
+    by = options.get("dev_by_layer") or {}
+    unknown = sorted(set(by) - set(LAYERS))
+    if unknown:
+        sys.exit("dev_by_layer names %s: the layers are %s" % (", ".join(unknown), ", ".join(LAYERS)))
+    dev, written = set(options.get("dev") or []), written or {}
+    old = dict(written.get("dev_by_layer") or {layer: written.get("dev") or [] for layer in LAYERS[:2]})
+    named = "patch" in by or "patch" in old
+    old.setdefault("patch", old.get("reproduction") or [])
+    given = {layer: dev | set(by.get(layer) or []) for layer in LAYERS}
+    if "patch" not in by:
+        given["patch"] |= given["reproduction"]
+    lists = {layer: given[layer] | set(old.get(layer) or []) for layer in LAYERS}
+    kept = {layer: sorted(lists[layer] - given[layer]) for layer in (LAYERS if named else LAYERS[:2]) if lists[layer] - given[layer]}
+    return lists, named, kept
+
+
 def scan_sets(cases_file, out, src_dir, options, functions):
     import shutil, tempfile
     cases = json.load(open(cases_file))["cases"]
-    dev = set(options.get("dev") or [])
+    try:
+        with open(out) as fh:
+            written = json.load(fh)
+    except (OSError, ValueError):
+        written = None
+    lists, named, kept = dev_lists(options, written if isinstance(written, dict) else None)
     max_files, max_kib = int(options.get("max_files", 12)), float(options.get("max_kib", 320))
     min_cases, per_project = int(options.get("min_cases", 4)), int(options.get("per_project", 1))
     only = set(options.get("projects") or [])
@@ -744,9 +783,10 @@ def scan_sets(cases_file, out, src_dir, options, functions):
                     if c.get(k):
                         entry[k] = c[k]
                 entries.append(entry)
+            splits = {layer: "dev" if project in lists[layer] else "held-out" for layer in LAYERS}
             sets.append({"id": "%s-%s" % (project.lower(), sha[:10]), "project": project, "repo": mine[0]["repo"], "commit": sha,
                          "committed_on": git(repo, "log", "-n", "1", "--format=%cs", sha).strip(),
-                         "split": "dev" if project in dev else "held-out", "files": files,
+                         "split": splits["discovery"], "splits": splits, "files": files,
                          "kib": round(sum(sizes.get(p, 0) for p in files) / 1024.0), "cases": entries})
             remaining -= {c["id"] for c in chosen}
     shutil.rmtree(tmp, ignore_errors=True)
@@ -754,15 +794,23 @@ def scan_sets(cases_file, out, src_dir, options, functions):
                "cases' fixes still apply, and the files those cases name. A scan of a set is given the files and nothing else. "
                "`places` says where each fix lands in that tree (function, its lines, the lines the fix changes, the old side of "
                "the fix's hunks there), by code; a `stacked` fix applies only on top of earlier fixes of the project, the "
-               "commits `on` lists. `split` is by project: the projects the tool was tuned on are `dev`, every other is "
-               "`held-out`.") % os.path.basename(cases_file)
+               "commits `on` lists. `splits` is by project and layer: a project is `dev` for a layer when the tool was tuned on it "
+               "or its scans were read to change that layer (`dev_by_layer`; patch follows reproduction unless named), every other "
+               "is `held-out`; `split` is the discovery split.") % os.path.basename(cases_file)
+    by_layer = {layer: sorted(lists[layer]) for layer in (LAYERS if named else LAYERS[:2])}
     with open(out, "w") as fh:
-        json.dump({"_comment": comment, "dev": sorted(dev), "sets": sets}, fh, indent=1)
+        json.dump({"_comment": comment, "dev": by_layer["discovery"], "dev_by_layer": by_layer, "sets": sets}, fh, indent=1)
         fh.write("\n")
     print("%d scan set(s) from %d case(s) -> %s" % (len(sets), len(cases), out))
+    print("  dev data, per layer: " + "; ".join("%s %s" % (layer, ", ".join(sorted(lists[layer])) or "none") for layer in LAYERS)
+          + ("" if named else " (patch follows reproduction)"))
+    for layer, names in kept.items():
+        print("  kept from the file written again, dev for %s: %s" % (layer, ", ".join(names)))
     for st in sets:
         placed = sum(1 for c in st["cases"] if c["places"])
-        print("  %-28s %-8s %s  %2d case(s), %d with a function to point at, %2d file(s), %d KiB" % (st["id"], st["split"], st["committed_on"], len(st["cases"]), placed, len(st["files"]), st["kib"]))
+        other = ", ".join("%s %s" % (layer, st["splits"][layer]) for layer in LAYERS[1:] if st["splits"][layer] != st["split"])
+        print("  %-28s %-8s %s  %2d case(s), %d with a function to point at, %2d file(s), %d KiB%s" % (
+            st["id"], st["split"], st["committed_on"], len(st["cases"]), placed, len(st["files"]), st["kib"], " (%s)" % other if other else ""))
 
 
 def fixed_files(sets_file, set_id, src_dir, out):

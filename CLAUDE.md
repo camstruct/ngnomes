@@ -396,6 +396,8 @@ without the operator's explicit step.
 | `scripts/setbench.sh` | **The headline measurement.** `--generate` writes scan sets by code (`bench/sets.json`): per project, the tree at which the most cases' fixes still apply and the files they name, a whole project `dev` (tuned on) or `held-out`. A run scans a set's files with nothing naming a function, optionally its control (the set's fixes applied), and prints the scoreboard. Beyond discovery it scores the scan when discovery ends and resumes it with reproduction limited to what the scoreboard can credit (`reproduction.only_functions`: the fixes' functions and those of the points upheld at a fix), then runs `upstream_check`. A scan that did not complete is neither checked nor scored |
 | `scripts/setscore.py` | The scoreboard of one scan of a set, by code: per known defect the last stage reached (never raised, not verified, rejected, elsewhere, at the fix, reproduced, silenced, patched), what else the scan upheld, tokens per defect reached. A quote and a source line are compared as written, then through one normalisation of their escapes where that leaves the line unique in its function. On a control, a case's lines are those of the control's hunks at one place with its fix's own (`in_control`, `meets`). A reproducer counts only for the defect's own points (at the fix, or in a function it changes), never through a cluster, and a fix the check could not run with (`checked: false`) says nothing of what still fires. `--grade` adds the model grader beside it; it decides no stage. `scripts/test_setbench.py` tests the three scripts |
 | `scripts/reprobench.sh` | The same case files through build, context, discovery and reproduction (`--until reproduction`): was a point in the case's function verified, did a reproducer match, by which signal; the fixed tree is the control. Needs Docker and builds every tree twice. The only measurement of Layer 4's oracles |
+| `scripts/measured.py` + `bench/measured.json` | The guard on the measurement code. The file lists the paths whose code or data decides what a run shows (`casegen.py`, `setscore.py`, the bench scripts, `upstream_check` and `ngnomes_patch::upstream`, `fix_functions` and `history.rs`, the sets and case files; not the run report or the ledger) and `reviewed`: the digest of their contents at the last review, its commit, day and note. `digest` (a listed path not in the tree counts as absent), `status` (exit 1 with what changed since the reviewed commit, the list included), `mark --note` (after a review, of a commit). A script that starts a measured run calls `measured.py gate [--unreviewed] --record FILE` before it builds or scans: `setbench.sh` for every run but `--generate` and `--score`, the staged bench for each of its runs. `--unreviewed` runs anyway and says so at the start and under the scoreboard. A new file that decides a score goes into the list. `scripts/test_measured.py` tests it with the splits and the ledger |
+| `scripts/ledger.py` + `bench/ledger.json` | Judgments of upheld points by readers (`operator`) and maintainers: project, file, function, family, title, signal, judge, outcome (real, not-a-defect, intended, duplicate, unknown), link or note, date. `add` (or `--from` a line of `setscore.py --review-queue`, which `setbench.sh` writes beside each record), `list`, `match SCAN_DIR PROJECT`. A match (same project, file, function and family) is listed beside the scoreboard's proxy for precision and decides nothing |
 
 Grade a generated bench against the fixes (`bench.sh --grade`, or
 `cargo run -p ngnomes-discovery --example grade`; bench-only), and never
@@ -409,11 +411,18 @@ How a change is judged:
   not by a model's reading and not by place. Where a scan stopped at
   discovery, the grader's reading and the place of the fix stand in,
   and are reported as that.
-- Tune on the `dev` projects only. A change is kept when a held-out
-  project's set does not get worse, and it is explained by a class of
-  defect, never by a case.
-- Read the cost beside the finds: other upheld points and tokens per
-  defect reached. A change that finds more by reporting more shows there.
+- Tune on the `dev` projects only, per layer: a project whose stored
+  scan was read to change a layer is dev data for that layer from then on
+  (`dev_by_layer` and each set's `splits` in the sets files; `setbench.sh
+  --split held-out --layer reproduction`). A change is kept when a
+  project's set held out for its layer does not get worse, and it is
+  explained by a class of defect, never by a case.
+- Read the cost beside the finds: other upheld points, how their
+  reproduction ended (the scoreboard's proxy for precision, beside recall
+  by execution) and tokens per defect reached. A change that finds more by
+  reporting more shows there.
+- Review the measurement code before a measured run: `measured.py
+  status`, read what changed, `mark`. Do not mark to let a run start.
 - Replay stored scans first (`setbench.sh --score`, `rank_eval`,
   `hunt_plan`); a new scan is for a milestone.
 

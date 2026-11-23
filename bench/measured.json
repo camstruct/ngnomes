@@ -1,0 +1,19 @@
+{
+ "_comment": "The paths whose code or data decides what a bench run shows (scripts/measured.py). Which sets, cases and fixes there are: casegen.py, the fix_functions example and the fix-history code it places a fix's changed lines with (history::touched_in), and the case and sets files. What a scan's points are scored as and what reproduction is limited to: setscore.py, setbench.sh, and the staged bench (stagebench.sh and its helper stagebench.py). Which reproducer an upstream fix silences: the upstream_check example and ngnomes_patch::upstream. What a run is recorded as made of, and how two runs are compared: manifest.py, compare.py. A listed path that is not in the tree counts as absent, and adding it changes the digest. Left out: the run report and the ledger of judgments, which are read beside a score and decide none of it, and the pipeline code a check runs through, which its own tests hold. `reviewed` is the last review: the digest of the listed paths' contents (measured.py digest), the commit that was reviewed, the day and a note. measured.py mark writes it after a review; a script that starts a measured run calls measured.py gate first, which lets the run start only while the review holds or with --unreviewed, and then says so.",
+ "paths": [
+  "bench/known.json",
+  "bench/sets-history.json",
+  "bench/sets.json",
+  "crates/ngnomes-discovery/examples/fix_functions.rs",
+  "crates/ngnomes-discovery/src/history.rs",
+  "crates/ngnomes-patch/examples/upstream_check.rs",
+  "crates/ngnomes-patch/src/upstream.rs",
+  "scripts/casegen.py",
+  "scripts/compare.py",
+  "scripts/manifest.py",
+  "scripts/setbench.sh",
+  "scripts/setscore.py",
+  "scripts/stagebench.py",
+  "scripts/stagebench.sh"
+ ]
+}

@@ -571,7 +571,7 @@ class Run(ScanSet):
         sets["sets"][0]["repo"] = self.repo.path
         with open(self.sets, "w") as fh:
             json.dump(sets, fh)
-        r = subprocess.run(["sh", os.path.join(HERE, "setbench.sh"), "--file", self.sets, "--sets", "s", "--until", "reproduction", work],
+        r = subprocess.run(["sh", os.path.join(HERE, "setbench.sh"), "--file", self.sets, "--sets", "s", "--until", "reproduction", "--unreviewed", work],
                            capture_output=True, text=True, env=dict(os.environ, NGNOMES_BIN=scanner, NGNOMES_PROVIDER="none",
                                                                     SCANNER_POINTS=os.path.join(self.scan, "candidates.jsonl"), **env))
         scan = os.path.join(work, "data", "scans", "00000000-0000-4000-8000-000000000001")
@@ -599,6 +599,130 @@ class Run(ScanSet):
         self.assertEqual(records, [])
         self.assertIn("s: not scored, the scan ended Failed: discovery: usage limit still in force", r.stderr)
         self.assertNotEqual(r.returncode, 0)
+
+
+def refusals(*iterations):
+    return "; ".join("iteration %d %s" % (i, setscore.REFUSAL_NOTE) for i in iterations)
+
+
+class OtherUpheld(ScanSet):
+    """The points upheld at no known fix, one for each way a reproduction
+    ends: `copy-other` and `elsewhere` by their own reproducer, `beside`
+    through the cluster it shares with `elsewhere`, two refused (the
+    record's flag; the notes of two refusals), one cut short by the
+    model, two concluded without a match (one of them after a single
+    refusal among answered iterations) and one never tried."""
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.scan, "candidates.jsonl")) as fh:
+            points = [json.loads(l) for l in fh]
+
+        def point(pid, priority=0, **verification):
+            return {"id": pid, "function_name": "other", "primary_location": {"file": "lib/b.c", "line_start": 3, "line_end": 9}, "title": pid,
+                    "family": "spatial", "priority": priority, "verification": dict({"verdict": "confirmed", "evidence": ["other: %s();" % pid]}, **verification)}
+
+        points += [point("beside"), point("refused"), point("flagged"), point("cut", fault_only=True), point("failed", 5, attacker_reachable=True),
+                   point("one-refusal"), point("never", rule=[{"file": "doc/api.txt", "quote": "the count is never above the limit"}]),
+                   point("thrown-out", verdict="rejected")]
+        jsonl(os.path.join(self.scan, "candidates.jsonl"), points)
+        jsonl(os.path.join(self.scan, "clusters.jsonl"), [{"id": "k-shared", "members": ["elsewhere", "copy-at", "beside"]}, {"id": "k-fill", "members": ["fill-at"]},
+                                                          {"id": "k-other", "members": ["copy-other"]}] +
+              [{"id": "k-" + p, "members": [p]} for p in ("refused", "flagged", "cut", "failed", "one-refusal", "thrown-out")])
+        jsonl(os.path.join(self.scan, "reproducers.jsonl"), [
+            {"id": "r-elsewhere", "candidate": "elsewhere", "cluster": "k-shared", "expected_matched": True, "outcome": "SanitizerError",
+             "signature": {"tool": "asan", "kind": "heap-buffer-overflow"}},
+            {"id": "r-fill", "candidate": "fill-at", "cluster": "k-fill", "expected_matched": True, "outcome": "SanitizerError"},
+            {"id": "r-other", "candidate": "copy-other", "cluster": "k-other", "expected_matched": True, "outcome": "SanitizerError",
+             "signature": {"tool": "ubsan", "kind": "null-pointer"}},
+            {"id": "r-refused", "candidate": "refused", "cluster": "k-refused", "outcome": "NotReproduced", "iterations": 4, "notes": refusals(3, 4)},
+            {"id": "r-flagged", "candidate": "flagged", "cluster": "k-flagged", "outcome": "NotReproduced", "iterations": 6, "refused": True},
+            {"id": "r-cut", "candidate": "cut", "cluster": "k-cut", "outcome": "NotReproduced", "iterations": 1, "interrupted": True},
+            {"id": "r-failed", "candidate": "failed", "cluster": "k-failed", "outcome": "NotReproduced", "iterations": 6,
+             "signature": {"tool": "timeout", "kind": "hang"}},
+            {"id": "r-one", "candidate": "one-refusal", "cluster": "k-one-refusal", "outcome": "NotReproduced", "iterations": 6, "notes": refusals(4)},
+        ])
+
+    def test_each_other_upheld_point_says_how_its_reproduction_ended(self):
+        _, _, total = setscore.score(self.sets, "s", self.scan, self.repo.path)
+        got = [(o["id"], o["reproduction"], o["signal"], o["reproducer"]) for o in total["other_upheld"]]
+        # What showed most first; between equals, confirmed and then priority.
+        self.assertEqual(got, [("elsewhere", "own reproducer", "asan heap-buffer-overflow", "r-elsewhere"),
+                               ("copy-other", "own reproducer", "ubsan null-pointer", "r-other"),
+                               ("beside", "through its cluster", "asan heap-buffer-overflow", "r-elsewhere"),
+                               ("failed", "not reproduced", None, "r-failed"), ("one-refusal", "not reproduced", None, "r-one"),
+                               ("flagged", "refused", None, "r-flagged"), ("refused", "refused", None, "r-refused"),
+                               ("cut", "interrupted", None, "r-cut"), ("never", "not tried", None, None)])
+        self.assertEqual(len(total["other_upheld"]), total["upheld"] - total["upheld_at_a_known_fix"])
+        self.assertEqual({o["id"]: o["trigger"] for o in total["other_upheld"]}["failed"], "input")
+        self.assertEqual({o["id"]: o["trigger"] for o in total["other_upheld"]}["cut"], "fault")
+
+    def test_a_refusal_and_an_interruption_are_read_as_the_records_define_them(self):
+        refused = setscore.was_refused
+        self.assertTrue(refused({"refused": True, "iterations": 6}))
+        self.assertTrue(refused({"iterations": 4, "notes": refusals(3, 4)}), "the agent gives up at the second refusal")
+        self.assertFalse(refused({"iterations": 6, "notes": refusals(4)}), "one refusal among answered iterations concluded")
+        self.assertTrue(refused({"iterations": 1, "notes": refusals(1)}), "unless it was the only iteration")
+        matched = {"expected_matched": True, "outcome": "SanitizerError", "iterations": 4, "refused": True,
+                   "notes": refusals(2, 3) + "; matched by evidence although the agent did not submit"}
+        self.assertFalse(refused(matched), "a matched record is never refused")
+        cut = setscore.was_interrupted
+        self.assertTrue(cut({"interrupted": True}))
+        self.assertTrue(cut({"notes": "model unavailable: the provider stopped answering; "}))
+        self.assertFalse(cut(dict(matched, interrupted=True)))
+
+    def test_the_summary_puts_the_proxy_beside_recall(self):
+        script = os.path.join(HERE, "setscore.py")
+        checked = self.checked([{"case": "in-fill", "silenced": ["r-fill"], "silent_unreached": []}])
+        record = self.at("record.json")
+        table = run(sys.executable, "-I", script, self.sets, "s", self.scan, self.repo.path, "--checked", checked, "--json", record)
+        self.assertIn("\nrecall by execution: 1 of 2 known defect(s) silenced by their fix\n"
+                      "precision by execution (a proxy): other upheld: 9; reproduced by their own reproducer 2 (asan heap-buffer-overflow 1, "
+                      "ubsan null-pointer 1), through their cluster 1, refused 2, interrupted 1, not reproduced 2, not tried 1\n", table)
+        self.assertIn("what else the scan(s) upheld: 9 point(s) at no known fix", table)
+        # The record carries it per point, and a summary of records reads it back.
+        with open(record) as fh:
+            self.assertEqual(len(json.load(fh)["total"]["other_upheld"]), 9)
+        both = run(sys.executable, "-I", script, "--summary", record)
+        self.assertIn("precision by execution (a proxy): other upheld: 9; reproduced by their own reproducer 2", both)
+        # Without the upstream check recall by execution is not known.
+        unchecked = run(sys.executable, "-I", script, self.sets, "s", self.scan, self.repo.path)
+        self.assertIn("recall by execution: not checked (the reproducers were not run with the fixes in)\n", unchecked)
+        # A record written before the proxy says nothing of it, and is named as such beside one that does.
+        with open(record) as fh:
+            old = json.load(fh)
+        del old["total"]["other_upheld"]
+        with open(self.at("old.json"), "w") as fh:
+            json.dump(old, fh)
+        self.assertIn("\nprecision by execution (a proxy): not recorded (the record(s) were written before it)\n",
+                      run(sys.executable, "-I", script, "--summary", self.at("old.json")))
+        self.assertIn("precision by execution (a proxy): other upheld: 9 (not recorded for 1 scan(s));",
+                      run(sys.executable, "-I", script, "--summary", record, self.at("old.json")))
+
+    def test_the_review_queue_holds_the_other_upheld_points_for_a_reader(self):
+        queue = self.at("queue.jsonl")
+        run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path, "--review-queue", queue, "--quiet")
+        with open(queue) as fh:
+            lines = [json.loads(l) for l in fh]
+        self.assertEqual([l["id"] for l in lines][:3], ["elsewhere", "copy-other", "beside"])
+        self.assertNotIn("thrown-out", [l["id"] for l in lines], "a rejected point is not upheld")
+        failed = next(l for l in lines if l["id"] == "failed")
+        self.assertEqual({k: failed[k] for k in ("set", "project", "scan", "function", "file", "lines", "title", "description", "family", "cwe", "verdict",
+                                                 "trigger", "evidence", "reproduction", "signal", "reproducer")},
+                         {"set": "s", "project": "p", "scan": "scan", "function": "other", "file": "lib/b.c", "lines": [3, 9], "title": "failed",
+                          "description": "", "family": "spatial", "cwe": None, "verdict": "confirmed", "trigger": "input", "evidence": ["other: failed();"],
+                          "reproduction": "not reproduced", "signal": None, "reproducer": "r-failed"})
+        self.assertNotIn("rule", failed)
+        # A point that rests on a rule carries the rule, for the reader to hold the code to.
+        self.assertEqual(next(l for l in lines if l["id"] == "never")["rule"], [{"file": "doc/api.txt", "quote": "the count is never above the limit"}])
+        self.assertEqual(next(l for l in lines if l["id"] == "elsewhere")["signal"], "asan heap-buffer-overflow")
+
+    def test_without_reproduction_the_proxy_is_not_measured(self):
+        os.remove(os.path.join(self.scan, "reproducers.jsonl"))
+        table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path)
+        self.assertIn("\nprecision by execution (a proxy): other upheld: 9; not measured, the scan(s) recorded no reproduction\n", table)
+        _, _, total = setscore.score(self.sets, "s", self.scan, self.repo.path)
+        self.assertEqual({o["reproduction"] for o in total["other_upheld"]}, {"not tried"})
 
 
 if __name__ == "__main__":

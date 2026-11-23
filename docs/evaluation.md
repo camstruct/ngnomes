@@ -22,7 +22,7 @@ provider's cache.
 | Where are known defects lost? | Five of the eight losses were dismissals: some pass had the behaviour in front of it and let it go as harmless, intended or unlikely | [What the lost cases had in common](#what-the-lost-cases-had-in-common) |
 | Given only the files, does a scan find them? | Half: 7 of 14 in one scan of eight curl files by a model's reading, 9 of 13 by the place of the fix, the two agreeing on 6 | [Fourteen known defects in one scan](#fourteen-known-defects-in-one-scan) |
 | And on a project it was never tuned on? | Discovery yes: 16 of 18 at the place of the fix in libXi, 17 by the grader. Reproduction no: one defect found by execution, its losses traced to three defects of the harness, since fixed | [The first held-out set](#the-first-held-out-set-libxi) |
-| How is a change judged? | On scan sets of projects it was not tuned on (87 known defects in seven projects), where "found" means a reproducer that the upstream fix silences | [Two measurements](#two-measurements) |
+| How is a change judged? | On scan sets of projects held out for the layer it changes (80 known defects in six projects held out for every layer), where "found" means a reproducer that the upstream fix silences, read beside how the reproduction of everything else it upheld ended | [Two measurements](#two-measurements) |
 | Does it work end to end? | Yes, for defects a sanitizer can witness: full scans of libexpat, libxml2 and curl ended in reproduced findings with validated patches | [End-to-end scans](#end-to-end-scans) |
 | Is what it confirms a vulnerability? | Mostly not: input alone triggers 10 to 29% of the points a verifier finds real | [Where the points go](#where-the-points-go) |
 | What limits a large scan? | Verifier runs. Thousands of points compete for a few hundred, so the order of the queue decides what is found | [Ordering the verification queue](#ordering-the-verification-queue) |
@@ -61,14 +61,14 @@ the exception, with 21 of its 22 fixed before.
 | Cost | 2.6 M tokens a case | 50 to 90 M tokens for a dozen cases |
 | Used for | a quick diagnostic of one class | **judging a change** |
 
-The rest of this section reports both. Three rules keep the second one
+The rest of this section reports both. Four rules keep the second one
 honest:
 
-- **A project is tuned on or held out, whole.** Everything measured so
-  far was measured on curl and OpenSSL, and changes were made with their
-  misses in view. The other seven projects have been counted (what the
-  facts select) but not scanned. A change is kept when a held-out
-  project's set does not get worse.
+- **A project is tuned on or held out, whole, for each layer.** A
+  project is dev data for a layer once its scans have been read to change
+  that layer, and a change to a layer is kept when the sets of the
+  projects held out for it do not get worse
+  ([which, and why](#held-out-per-layer)).
 - **"Found" is decided by execution.** A model that reads a point and a
   fix agrees with itself only most of the time, and the place of a fix
   cannot tell two defects in the same lines apart (both are measured
@@ -79,9 +79,14 @@ honest:
   that fires on the tree as scanned and falls silent under the fix
   reproduced the defect that fix removes. No patch of ours has to
   resemble the upstream one.
-- **What else was reported is counted.** Each scoreboard gives the
-  upheld points at no known fix and the tokens per defect reached, and a
-  set can be scanned again with every fix applied.
+- **What else was reported is counted, and checked by execution where it
+  can be.** Each scoreboard gives the upheld points at no known fix and
+  the tokens per defect reached, and a set can be scanned again with
+  every fix applied. Beside recall by execution it prints a proxy for
+  precision by execution: how the reproduction of each of those points
+  ended ([below](#precision-beside-recall)).
+- **The code that decides a score is reviewed before a run is paid
+  for** ([below](#the-code-that-decides-a-score)).
 
 `setbench.sh --generate` made 13 scan sets from the cases, by code: per
 project, the tree before one case's fix at which the most cases' fixes
@@ -95,21 +100,102 @@ KiB a set.
 | FFmpeg | held-out | 2 | 17 + 14 | 12 + 12 | resources, bounds |
 | SSSD | held-out | 2 | 15 + 7 | 12 + 7 | bounds, absent fields |
 | krb5 | held-out | 1 | 11 | 10 | resources |
-| libXi | held-out | 1 | 7 | 4 | bounds |
+| libXi | dev | 1 | 7 | 4 | bounds |
 | GnuTLS | held-out | 1 | 6 | 6 | bounds, encodings |
 | Wireshark | held-out | 1 | 6 | 6 | bounds |
 | glibc | held-out | 1 | 4 | 4 | bounds, lifetimes |
 
-122 defects in all, 87 of them in held-out projects, of which 79 were
-fixed after June 2026. The held-out sets are mostly memory safety; the
-tuning so far was mostly on decisions. The first held-out set scanned is
-[libXi's](#the-first-held-out-set-libxi).
+122 defects in all, 80 of them in projects held out for every layer, of
+which 72 were fixed after June 2026. The held-out sets are mostly memory
+safety; the tuning was mostly on decisions until the first held-out set
+scanned, [libXi's](#the-first-held-out-set-libxi), was read to change
+reproduction and discovery: it is dev data now.
 
 One finder's records should not define the target either. For three
-held-out projects, `bench/sets-history.json` holds sets made from the
-records together with the project's own recent fixing commits
-(`selfbench.sh`): libXi 18 defects in five files (7 from the records, 11
-from its history), krb5 15 (11 and 4), GnuTLS 14 (5 and 9).
+projects that were held out when it was made, `bench/sets-history.json`
+holds sets made from the records together with the project's own recent
+fixing commits (`selfbench.sh`): libXi 18 defects in five files (7 from
+the records, 11 from its history), krb5 15 (11 and 4), GnuTLS 14 (5 and
+9).
+
+### Held out, per layer
+
+Reading a held-out project's stored scan to decide what to build tunes
+the tool on that project as surely as scanning a dev project would: the
+next change to the layer read is made with its outcomes in view, and a
+later scan of it measures that change on data it was fitted to. The
+reading is usually of one layer's outcomes, so the hold-out is kept per
+layer. Both sets files name, per layer, the projects that are dev data
+(`dev_by_layer`), and each set carries its split per layer (`splits`;
+patch follows reproduction unless named, and `split`, which older readers
+take, is the discovery split). `setbench.sh --split held-out --layer
+reproduction` runs the sets held out for reproduction, and the
+scoreboard reads each stage with the split of the layer that decides it:
+at the fix with discovery's, reproduced and silenced with
+reproduction's, patched with the patch layer's.
+
+| Project | Discovery | Reproduction, patch | Why |
+|---|---|---|---|
+| curl, OpenSSL | dev | dev | tuned on from the start |
+| libXi | dev | dev | the scan of its set, made while it was held out, was read for a week to fix the reproduction layer, and its stored outcomes (which functions held known defects, what the investigations did there) were read for three discovery measurements that decided what to build |
+| glibc | held-out | held-out | a glibc scan was read once, for two decision investigations, and none of the functions they examined holds a known defect of its set |
+| krb5, FFmpeg | held-out | held-out | kept held out for the next reproduction milestone |
+| SSSD, GnuTLS, Wireshark | held-out | held-out | no scan of theirs has been read to change a layer |
+
+A project leaves the held-out half of a layer once its scan is read to
+change that layer, and does not come back: `setbench.sh --generate`
+keeps the dev projects of the sets file it writes again, and says which
+it kept.
+
+### Precision beside recall
+
+Recall has a measure by execution, `silenced`; a count of the upheld
+points at no known fix says nothing of whether they are real. The
+classes that confirm most readily are the ones maintainers answer with
+"not a vulnerability", so a change that raises recall by upholding more
+of everything would read no worse on the count alone. Beside it the
+scoreboard gives, for each such point, how its reproduction ended, by
+code from the scan's records:
+
+| Ending | Means |
+|---|---|
+| reproduced by its own reproducer | a reproducer made for the point matched, with the signal it gave |
+| through its cluster | only its cluster's reproducer matched, made for another member: a claim of one root cause, not a reproduction of the point |
+| refused | the provider's safeguards ended the attempt (`Reproducer::was_refused`): nothing was concluded |
+| interrupted | the model stopped answering (`Reproducer::was_interrupted`): nothing was concluded |
+| not reproduced | an attempt concluded without a match |
+| not tried | no attempt was made |
+
+It is a proxy: a point that reproduced may still be a defect nobody will
+fix, and one that did not may be real. A run limited to what the
+scoreboard credits (the default beyond discovery) leaves most of these
+points untried, so the proxy is read on a run made with
+`--reproduce-all`. `setscore.py --review-queue` writes the points with
+the lines their verdicts quote, for a reader to judge, and
+`bench/ledger.json` keeps the judgments of readers and maintainers
+(`scripts/ledger.py`). Where it holds judgments of a set's project, the
+scoreboard lists the points that stand where a judged point stood, in its
+class, beside the proxy: a match is a place judged before, never a
+judgment of the new point.
+
+### The code that decides a score
+
+In November the scoreboard and the check were corrected several times
+after runs they had scored were paid for. Through the other members of
+its cluster, one libXi reproducer had counted for five cases; a quote
+whose line held an escape was never at the fix, which moved the curl set
+from 8 to 9 of 13 and libXi's from 15 to 16 of 18; and the check counted
+a run that ran out of time without predicting a hang as silenced. So the
+paths whose code or data decides what a run shows (the generator, the
+scoreboard, the bench scripts, the check and the files of sets and
+cases) are listed in `bench/measured.json` with the digest of their
+contents at their last review, and a measured run starts only while they
+are as reviewed: `setbench.sh` asks before it builds or scans anything.
+`scripts/measured.py status` lists what changed
+since the reviewed commit; `mark` records a review once those changes
+have been read. `--unreviewed` runs anyway, and the run's output says
+so at its start and again under its scoreboard. Scoring a stored scan
+again is never refused.
 
 ### Given the function: the protocol
 
@@ -365,7 +451,9 @@ run. 184 M tokens (64 M fresh); the discovery layer took 28 M of them.
   functions are "reproduced" by place; execution credits one.
 
 Reproduction is the layer to work on next, and it can only be measured
-by running it.
+by running it. This scan is what the reproduction layer was then fixed
+by, and its outcomes were read for discovery measurements too, so libXi
+is dev data for both layers now ([Held out, per layer](#held-out-per-layer)).
 
 ### What the shapes select
 
@@ -867,8 +955,11 @@ model input and output for its 26 calls took 129 KiB compressed.
 
 ## Not yet measured
 
-- The held-out scan sets other than libXi's, and libXi's reproduction
-  again under the fixes it led to.
+- The held-out scan sets (krb5's and FFmpeg's are kept for the next
+  reproduction milestone), and libXi's reproduction again under the
+  fixes it led to, now on dev data.
+- The proxy for precision on a run whose reproduction covers what it
+  upheld (`--reproduce-all`), and the ledger's first judgments.
 - A scan set run through reproduction and patching: which known defects
   a reproducer of the scan stops reproducing under the upstream fix, and
   whether the patches written for them hold.

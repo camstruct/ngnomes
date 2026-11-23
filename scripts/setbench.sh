@@ -16,18 +16,32 @@
 # written by scripts/selfbench.sh from a project's own fixes): per
 # project, the tree before one case's fix at which the most cases' fixes
 # still apply, and the files those cases name, within a size bound. A
-# whole project is `dev` or `held-out`: the projects named with --dev are
-# the ones the tool was tuned on, and a change is judged on the others.
+# whole project is `dev` or `held-out` for each layer: the projects named
+# with --dev are those the tool was tuned on or whose scans were read to
+# change a layer, and a change to a layer is judged on the others.
 #
 # Usage:
-#   scripts/setbench.sh --generate [--cases CASES.json] [--dev project,…] [--projects project,…]
+#   scripts/setbench.sh --generate [--cases CASES.json] [--dev [LAYER=]project,…]… [--projects project,…]
 #                       [--per-project N] [--max-files N] [--max-kib N] [--min-cases N] [-o SETS.json] [workdir]
-#   NGNOMES_PROVIDER=claude-code scripts/setbench.sh [--file SETS.json] [--sets id,…] [--split dev|held-out]
+#   NGNOMES_PROVIDER=claude-code scripts/setbench.sh [--file SETS.json] [--sets id,…] [--split dev|held-out] [--layer LAYER]
 #                       [--hunts N] [--max-verified N] [--challenges N] [--until LAYER] [--reproduce-all]
-#                       [--control] [--grade] [--cutoff YYYY-MM-DD] [workdir]
+#                       [--control] [--grade] [--cutoff YYYY-MM-DD] [--unreviewed] [workdir]
 #   scripts/setbench.sh --score SCAN_DIR --sets ID [--file SETS.json] [--grade] [--cutoff YYYY-MM-DD] [workdir]
 #
 #   --generate  writes the sets and runs nothing. No model.
+#   --dev       with --generate: `--dev p,…` names projects that are dev
+#               data for every layer, `--dev reproduction=p,…` for one
+#               (discovery, reproduction or patch; patch follows
+#               reproduction unless named). A sets file written again
+#               keeps the projects it held as dev data.
+#   --split     the sets of one half, by the split of the layer --layer
+#               names (discovery unless given).
+#   --unreviewed  runs on measurement code changed since its review
+#               (bench/measured.json, scripts/measured.py), and the run's
+#               output says so. Without it such a run is refused before
+#               anything is built or scanned; --generate and --score never
+#               are. What the guard said is kept as <run>.measured beside
+#               the run's records and printed again after the scoreboard.
 #   --until     the last layer run: discovery (the default; no build, no
 #               Docker), reproduction or patch (the tree is built in the
 #               sandbox, as scripts/reprobench.sh does). Discovery is told
@@ -69,12 +83,13 @@ set -eu
 
 GEN=""; CASES_FILE=""; DEV=""; PROJECTS=""; PER=1; MAXF=12; MAXK=320; MINC=4; OUT=""
 FILE=""; SETS=""; SPLIT=""; HUNTS=""; MAXV=""; CHALLENGES=""; UNTIL="discovery"; CONTROL=""; GRADE=""; CUTOFF=""; SCORE=""; ALL=""
+LAYER="discovery"; UNREVIEWED=""
 WORK="${XDG_CACHE_HOME:-$HOME/.cache}/ngnomes-bench"
 while [ $# -gt 0 ]; do
   case "$1" in
     --generate) GEN=1; shift ;;
     --cases) CASES_FILE="$2"; shift 2 ;;
-    --dev) DEV="$2"; shift 2 ;;
+    --dev) DEV="$DEV $2"; shift 2 ;;
     --projects) PROJECTS="$2"; shift 2 ;;
     --per-project) PER="$2"; shift 2 ;;
     --max-files) MAXF="$2"; shift 2 ;;
@@ -84,6 +99,8 @@ while [ $# -gt 0 ]; do
     --file) FILE="$2"; shift 2 ;;
     --sets) SETS="$2"; shift 2 ;;
     --split) SPLIT="$2"; shift 2 ;;
+    --layer) LAYER="$2"; shift 2 ;;
+    --unreviewed) UNREVIEWED=1; shift ;;
     --hunts) HUNTS="$2"; shift 2 ;;
     --max-verified) MAXV="$2"; shift 2 ;;
     --challenges) CHALLENGES="$2"; shift 2 ;;
@@ -104,7 +121,11 @@ if [ -n "$GEN" ]; then
   CASES_FILE="${CASES_FILE:-$ROOT/bench/known.json}"
   OPTIONS="$(python3 -I -c 'import json, sys
 a = sys.argv[1:]
-print(json.dumps({"dev": [p for p in a[0].split(",") if p], "projects": [p for p in a[1].split(",") if p], "per_project": int(a[2]), "max_files": int(a[3]), "max_kib": float(a[4]), "min_cases": int(a[5])}))' "$DEV" "$PROJECTS" "$PER" "$MAXF" "$MAXK" "$MINC")"
+dev, by = [], {}
+for item in a[0].split():
+    layer, _, names = item.rpartition("=")
+    (by.setdefault(layer, []) if layer else dev).extend(p for p in names.split(",") if p)
+print(json.dumps({"dev": dev, "dev_by_layer": by, "projects": [p for p in a[1].split(",") if p], "per_project": int(a[2]), "max_files": int(a[3]), "max_kib": float(a[4]), "min_cases": int(a[5])}))' "$DEV" "$PROJECTS" "$PER" "$MAXF" "$MAXK" "$MINC")"
   python3 -I "$ROOT/scripts/casegen.py" sets "$CASES_FILE" "${OUT:-$FILE}" "$WORK/src" "$OPTIONS" \
     -- cargo run -q --release --manifest-path "$ROOT/Cargo.toml" -p ngnomes-discovery --example fix_functions
   exit 0
@@ -127,7 +148,7 @@ score() {
   [ -d "$WORK/src/$(set_field "$1" project)/.git" ] || git clone -q "$(set_field "$1" repo)" "$WORK/src/$(set_field "$1" project)"
   checked="$WORK/results/$(basename "$2").upstream.json"
   # shellcheck disable=SC2086
-  python3 -I "$ROOT/scripts/setscore.py" "$FILE" "$1" "$2" "$WORK/src/$(set_field "$1" project)" --json "$rec" \
+  python3 -I "$ROOT/scripts/setscore.py" "$FILE" "$1" "$2" "$WORK/src/$(set_field "$1" project)" --json "$rec" --review-queue "${rec%.json}.queue.jsonl" \
     ${CUTOFF:+--cutoff "$CUTOFF"} ${3:+--control-of "$3" "$4"} ${GRADER:+--grade "$GRADER" "$PROVIDER"} \
     $( [ -z "$3" ] && [ -f "$checked" ] && printf '%s' "--checked $checked" )
 }
@@ -158,12 +179,25 @@ s = next(s for s in json.load(open(sys.argv[1]))["sets"] if s["id"] == sys.argv[
 v = s[sys.argv[3]]
 print(" ".join(v) if isinstance(v, list) else v)' "$FILE" "$1" "$2"
 }
+# $1 = set id: its split, or its split per layer where the layers differ.
+halves() {
+  python3 -I -c 'import json, sys
+sys.path.insert(0, sys.argv[3])
+from setscore import splits_of
+s = splits_of(next(s for s in json.load(open(sys.argv[1]))["sets"] if s["id"] == sys.argv[2]))
+print(s["discovery"] if len(set(s.values())) == 1 else ", ".join("%s %s" % kv for kv in s.items()))' "$FILE" "$1" "$ROOT/scripts"
+}
 
 if [ -n "$SCORE" ]; then
   [ -n "$SETS" ] || { echo "--score needs --sets ID: the set the scan was made of" >&2; exit 2; }
   score "$SETS" "$SCORE" "" ""
   exit 0
 fi
+
+case "$LAYER" in discovery|reproduction|patch) ;; *) echo "--layer is discovery, reproduction or patch, not $LAYER" >&2; exit 2 ;; esac
+# The code that decides a score is reviewed before a run is paid for:
+# a run starts on it as reviewed, or with --unreviewed, and says which.
+python3 -I "$ROOT/scripts/measured.py" gate ${UNREVIEWED:+--unreviewed} --record "$WORK/results/$RUN.measured" || exit 2
 
 # NGNOMES_BIN pins the binary, so runs that are compared use the same one.
 if [ -n "${NGNOMES_BIN:-}" ]; then
@@ -190,10 +224,13 @@ write_cfg() {
 }
 
 python3 -I -c 'import json, sys
+sys.path.insert(0, sys.argv[5])
+from setscore import splits_of
 want = [s for s in sys.argv[2].split(",") if s]
 for s in json.load(open(sys.argv[1]))["sets"]:
-    if (not want or s["id"] in want) and (not sys.argv[3] or s["split"] == sys.argv[3]):
-        print(s["id"])' "$FILE" "$SETS" "$SPLIT" > "$WORK/results/$RUN.sets"
+    # The split of the layer named, as the scoreboard reads it.
+    if (not want or s["id"] in want) and (not sys.argv[3] or splits_of(s)[sys.argv[4]] == sys.argv[3]):
+        print(s["id"])' "$FILE" "$SETS" "$SPLIT" "$LAYER" "$ROOT/scripts" > "$WORK/results/$RUN.sets"
 
 # $1 = tree, $2 = log, $3 = control tree or empty, $4 = the record of the
 # fixes in it: scan the set's files, print the scan's directory. Beyond
@@ -233,7 +270,7 @@ while read -r set; do
   tree="$WORK/trees/$set"
   rm -rf "$tree"; git -C "$src" worktree prune >/dev/null 2>&1 || true
   git -C "$src" worktree add -q --detach "$tree" "$commit"
-  echo "== $set ($(set_field "$set" split)): $(echo "$files" | wc -w) file(s) of $project at $(echo "$commit" | cut -c1-10)"
+  echo "== $set ($(halves "$set")): $(echo "$files" | wc -w) file(s) of $project at $(echo "$commit" | cut -c1-10)"
   scan_dir="$(scan "$tree" "$WORK/results/$RUN-$set.log" "" "")"
   if [ -z "$scan_dir" ]; then echo "$set: the scan did not start; see $WORK/results/$RUN-$set.log" >&2; continue; fi
   how="$(ended "$scan_dir" "$UNTIL")"
@@ -266,3 +303,5 @@ echo "== all sets of this run"
 # shellcheck disable=SC2086
 python3 -I "$ROOT/scripts/setscore.py" --summary ${CUTOFF:+--cutoff "$CUTOFF"} "$WORK"/results/"$RUN"-*.json
 echo "records: $WORK/results/$RUN-*.json"
+# Said again beside the scoreboard: whether the code that decided it was as reviewed.
+cat "$WORK/results/$RUN.measured"
