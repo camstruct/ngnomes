@@ -132,7 +132,7 @@ pub fn header(c: &VulnerabilityCandidate, rep: &Reproducer, flags: &str, shell: 
     } else {
         s.push_str(&format!("{line}Sanitizer variant: {} (NGNOMES_CFLAGS=\"{}\")\n", rep.sanitizer, flags));
     }
-    let commands = if portable { crate::portable::build_and_run(&rep.build_and_run, flags) } else { rep.build_and_run.clone() };
+    let commands = if portable { crate::portable::record_commands(rep, flags) } else { rep.build_and_run.clone() };
     for l in commands.lines() {
         s.push_str(&format!("{line}{l}\n"));
     }
@@ -514,12 +514,19 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         // A replay of a campaign's input is made of the files its commands
         // name: the harness, code's main and the input. What else the
         // agent wrote is no part of it.
+        // A request the replay's own allocation cap refused is injection
+        // too: the code went on with a failed allocation.
         let mut read: Vec<&(String, String)> = files.iter().collect();
         if let Some(replay) = reproducer.matched_run().filter(|m| m.campaign.is_some()) {
             (b, r) = (replay.build_command.clone(), replay.run_command.clone());
             read = named_by(&files, &b, &r);
+            reproducer.allocation_failure_injected = crate::fuzz::replay_injection(&reproducer, read.iter().map(|(p, c)| (p.as_str(), c.as_str())));
+        } else {
+            reproducer.allocation_failure_injected = crate::screen::allocation_failure_injection(read.iter().map(|(_, c)| c.as_str()), &b, &r);
         }
-        reproducer.allocation_failure_injected = crate::screen::allocation_failure_injection(read.iter().map(|(_, c)| c.as_str()), &b, &r);
+        if let Some(cap) = reproducer.allocation_failure_injected.as_deref().filter(|_| reproducer.found_by_campaign()) {
+            note.push_str(&format!("the replay injects an allocation failure ({cap}); "));
+        }
         // How the reproducer got there: through the interface, or by
         // calling and setting what the project keeps to itself.
         let root = ctx.scope.root.clone();

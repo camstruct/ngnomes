@@ -339,17 +339,18 @@ fn cwe_number(c: &VulnerabilityCandidate) -> Option<u32> {
 /// Whether a campaign can reproduce the candidate, by its class, its
 /// prediction and who decides its trigger. The families whose defects show
 /// as a fault: spatial, temporal, pointer, integer, arithmetic, and of the
-/// resource family unbounded recursion (CWE-674), which shows as a stack
-/// overflow. Not concurrency (it needs ThreadSanitizer), logic (an asserted
-/// rule, no fault) or input (states the observer and the peer decide). Not
-/// a predicted hang, race, uninitialized read or assertion. Only where the
-/// bytes decide: a byte search cannot reach what the calling application
-/// or a failing environment triggers. And not a point the verifier left to
-/// an observed state, or found reachable only by misusing the interface.
+/// resource family unbounded recursion (CWE-674) predicted to crash, which
+/// shows as the stack exhausted. Not concurrency (it needs
+/// ThreadSanitizer), logic (an asserted rule, no fault) or input (states
+/// the observer and the peer decide). Not a predicted hang, race,
+/// uninitialized read or assertion. Only where the bytes decide: a byte
+/// search cannot reach what the calling application or a failing
+/// environment triggers. And not a point the verifier left to an observed
+/// state, or found reachable only by misusing the interface.
 pub fn fits(c: &VulnerabilityCandidate) -> bool {
     let family = match c.family {
         CweFamily::Spatial | CweFamily::Temporal | CweFamily::Pointer | CweFamily::Integer | CweFamily::Arithmetic => true,
-        CweFamily::Resource => cwe_number(c) == Some(674),
+        CweFamily::Resource => cwe_number(c) == Some(674) && c.expected_signal == ExpectedSignal::Crash,
         CweFamily::Concurrency | CweFamily::Logic | CweFamily::Input => false,
     };
     let signal = !matches!(c.expected_signal, ExpectedSignal::Hang | ExpectedSignal::Tsan | ExpectedSignal::Msan | ExpectedSignal::Assertion);
@@ -883,10 +884,80 @@ pub fn replay_build_command(cc: &str, files: &HarnessFiles, binary: &str, link: 
     format!("{cc} $NGNOMES_CFLAGS {} {REPLAY_PATH} -o {binary}{link} $NGNOMES_LDFLAGS", files.sources())
 }
 
-/// The replay's run: the campaign's allocation behaviour is part of the
-/// recorded command, so every later replay has it too.
+/// The replay's run: the replay binary given the input's hex file. The
+/// campaign's allocation behaviour is no part of it: code gives it to
+/// every run judged by the own-place rule (`replay_env`), so no command
+/// sets a runtime option and every later replay has it too.
 pub fn replay_run_command(binary: &str, hex: &str) -> String {
-    format!("ASAN_OPTIONS=\"$ASAN_OPTIONS:detect_leaks=0:max_allocation_size_mb={ALLOCATION_CAP_MB}\" {binary} {hex}")
+    format!("{binary} {hex}")
+}
+
+/// What a replay of a campaign's input runs with besides the variant's
+/// own options, as the campaign ran: leaks not looked for, and requests
+/// over the allocation cap failing and returning NULL, the code's own
+/// error path to take.
+pub fn replay_options() -> Vec<String> {
+    vec!["detect_leaks=0".into(), "allocator_may_return_null=1".into(), format!("max_allocation_size_mb={ALLOCATION_CAP_MB}")]
+}
+
+/// `ASAN_OPTIONS` with `options` in place of any of the same names.
+fn with_asan_options(asan: &str, options: &[String]) -> String {
+    let names: Vec<&str> = options.iter().map(|o| o.split('=').next().unwrap_or("")).collect();
+    let mut kept: Vec<String> = asan.split(':').filter(|o| !o.is_empty() && !names.contains(&o.split('=').next().unwrap_or(""))).map(str::to_string).collect();
+    kept.extend(options.iter().cloned());
+    kept.join(":")
+}
+
+/// The environment of a run judged by the own-place rule, a replay of a
+/// campaign's input: the run's own, with `replay_options` in its
+/// `ASAN_OPTIONS`. Layer 4, its confirmation, Layer 5 and the upstream
+/// check all run it so, since each places such a record by that rule.
+pub fn replay_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut env = env.clone();
+    let asan = env.get("ASAN_OPTIONS").cloned().unwrap_or_default();
+    env.insert("ASAN_OPTIONS".into(), with_asan_options(&asan, &replay_options()));
+    env
+}
+
+/// The replay's run as a maintainer repeats it outside the harness, whose
+/// variant options a shell does not have: the replay options spelled out
+/// before the command.
+pub fn portable_replay_run(run: &str) -> String {
+    format!("ASAN_OPTIONS={} {run}", replay_options().join(":"))
+}
+
+/// AddressSanitizer's own largest allocation on a 64-bit target: a larger
+/// request fails with or without the cap.
+pub const SANITIZER_MAX_ALLOCATION: u64 = 1 << 40;
+
+/// The first allocation request a replay's cap refused, read from the
+/// sanitizer's warning for it (`WARNING: AddressSanitizer failed to
+/// allocate 0x… bytes`): one over the cap and within the sanitizer's own
+/// limit, which the default allocator would have granted.
+pub fn capped_allocation(text: &str) -> Option<u64> {
+    const MARK: &str = "AddressSanitizer failed to allocate 0x";
+    text.lines()
+        .filter_map(|l| l.split_once(MARK).map(|(_, rest)| rest))
+        .filter_map(|rest| u64::from_str_radix(rest.split(|c: char| !c.is_ascii_hexdigit()).next().unwrap_or(""), 16).ok())
+        .find(|&n| n > ALLOCATION_CAP_MB << 20 && n <= SANITIZER_MAX_ALLOCATION)
+}
+
+/// How a record names a request the replay's cap refused, as the
+/// allocation failure it injected.
+pub fn cap_injection(bytes: u64) -> String {
+    format!("max_allocation_size_mb={ALLOCATION_CAP_MB} refused a request of {} bytes", grouped(bytes))
+}
+
+/// The allocation failure a record whose matched run replays a campaign's
+/// input injects, if it does: one its own files inject, read only from
+/// the files the replay's commands name (`in_replay`), or a request the
+/// replay's cap refused in a matched run. A driver the agent wrote before
+/// the replay is no part of it.
+pub fn replay_injection<'a>(rep: &ngnomes_core::domain::Reproducer, files: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<String> {
+    let replay = rep.matched_run()?;
+    let (build, run) = (replay.build_command.as_str(), replay.run_command.as_str());
+    let read: Vec<&str> = files.into_iter().filter(|(p, _)| in_replay(p, build, run)).map(|(_, c)| c).collect();
+    crate::screen::allocation_failure_injection(read, build, run).or_else(|| rep.runs.iter().filter(|r| r.matched_expected && r.campaign.is_some()).find_map(|r| r.capped_allocation).map(cap_injection))
 }
 
 /// The seeds, written by code from their bytes: the directory emptied,
@@ -994,14 +1065,11 @@ pub fn size_command(path: &str) -> String {
 pub fn campaign_env(symbolizer: &str, minimize: bool) -> BTreeMap<String, String> {
     let mut env = crate::sanitize::Variant::AddressUndefined.runtime_env();
     let asan = env.get("ASAN_OPTIONS").cloned().unwrap_or_default();
-    let mut options: Vec<String> = asan.split(':').filter(|o| !o.is_empty()).filter(|o| !["detect_leaks", "max_allocation_size_mb", "allocator_may_return_null", "dedup_token_length"].contains(&o.split('=').next().unwrap_or(""))).map(str::to_string).collect();
-    options.push("detect_leaks=0".into());
-    options.push(format!("max_allocation_size_mb={ALLOCATION_CAP_MB}"));
-    options.push("allocator_may_return_null=1".into());
+    let mut options = replay_options();
     if minimize {
         options.push("dedup_token_length=3".into());
     }
-    env.insert("ASAN_OPTIONS".into(), options.join(":"));
+    env.insert("ASAN_OPTIONS".into(), with_asan_options(&asan, &options));
     if !symbolizer.is_empty() {
         env.insert("ASAN_SYMBOLIZER_PATH".into(), symbolizer.into());
     }
@@ -2179,13 +2247,14 @@ impl FuzzReproducer {
         let tries = inputs.len();
         for (k, (bytes, note)) in inputs.into_iter().enumerate() {
             let hex = hex_name(&bytes);
+            let run = replay_run_command(&binary, &hex);
             let mut files = fixed.clone();
             files.push((hex.clone(), hex_file(&bytes, &note)));
             {
-                // Whoever runs this input again runs the campaign's find.
+                // The input runs only as this replay, whoever runs it again.
                 let mut st = self.state.lock().unwrap();
-                if !st.inputs.iter().any(|i| i.path == hex) {
-                    st.inputs.push(crate::tools::CampaignInput { path: hex.clone(), campaign, bytes: bytes.clone() });
+                if !st.inputs.iter().any(|i| i.path == hex && i.build == build && i.run == run) {
+                    st.inputs.push(crate::tools::CampaignInput { path: hex.clone(), campaign, bytes: bytes.clone(), build: build.clone(), run: run.clone() });
                 }
             }
             for (path, content) in &files {
@@ -2201,7 +2270,6 @@ impl FuzzReproducer {
                 }
             }
             // Screened as run_reproducer screens a run.
-            let run = replay_run_command(&binary, &hex);
             if let Some(why) = crate::tools::refused(&self.settings, &build, &run).or_else(|| crate::tools::unscreened_include(&crate::tools::current_files(&self.state))) {
                 text.push_str(&format!("the replay's commands were refused: {why}\n"));
                 return Ok(text);
@@ -2777,9 +2845,11 @@ mod tests {
             assert!(!with(&|c| c.expected_signal = signal), "{signal:?}");
         }
         assert!(with(&|c| c.expected_signal = ExpectedSignal::Unknown));
-        // Of the resource family, unbounded recursion only.
+        // Of the resource family, unbounded recursion predicted to crash only.
         assert!(with(&|c| (c.family, c.cwe, c.expected_signal) = (CweFamily::Resource, Some(Cwe("CWE-674".into())), ExpectedSignal::Crash)));
-        assert!(with(&|c| (c.family, c.cwe) = (CweFamily::Resource, Some(Cwe("CWE-674".into())))));
+        for signal in [ExpectedSignal::Asan, ExpectedSignal::Ubsan, ExpectedSignal::Unknown] {
+            assert!(!with(&|c| (c.family, c.cwe, c.expected_signal) = (CweFamily::Resource, Some(Cwe("CWE-674".into())), signal)), "{signal:?}");
+        }
         assert!(!with(&|c| (c.family, c.cwe) = (CweFamily::Resource, Some(Cwe("CWE-401".into())))), "a leak");
         assert!(!with(&|c| (c.family, c.cwe, c.expected_signal) = (CweFamily::Resource, Some(Cwe("CWE-400".into())), ExpectedSignal::Crash)));
         assert!(!with(&|c| (c.family, c.cwe, c.expected_signal) = (CweFamily::Resource, Some(Cwe("CWE-674".into())), ExpectedSignal::Hang)));
@@ -2821,13 +2891,46 @@ mod tests {
         let build = fuzz_build_command(&checks, &project, ".ngnomes-repro/fuzzer-1", "");
         assert!(build.contains("|| clang++ ") && build.contains("-DLLVMFuzzerInitialize=ngnomes_harness_init -DLLVMFuzzerCustomMutator=ngnomes_unused_mutator -DLLVMFuzzerCustomCrossOver=ngnomes_unused_crossover -DLLVMFuzzerMutate=ngnomes_unused_mutate -Ifuzz .ngnomes-repro/tree-c8ca496d-rec_fuzzer.cc .ngnomes-repro/tree-0badc0de-common.c .ngnomes-repro/ngnomes_fuzz_init.o"), "{build}");
         assert_eq!(replay_build_command("cc", &files, ".ngnomes-repro/ngnomes_replay-1c9e04aa", "-Iinclude .ngnomes/build-asan/librec.a"), "cc $NGNOMES_CFLAGS .ngnomes-repro/fuzz-1c9e04aa.c .ngnomes-repro/ngnomes_replay.c -o .ngnomes-repro/ngnomes_replay-1c9e04aa -Iinclude .ngnomes/build-asan/librec.a $NGNOMES_LDFLAGS");
-        assert_eq!(replay_run_command(".ngnomes-repro/ngnomes_replay-1c9e04aa", ".ngnomes-repro/crash-3f9a1c2b7d10.hex"), "ASAN_OPTIONS=\"$ASAN_OPTIONS:detect_leaks=0:max_allocation_size_mb=256\" .ngnomes-repro/ngnomes_replay-1c9e04aa .ngnomes-repro/crash-3f9a1c2b7d10.hex");
+        assert_eq!(replay_run_command(".ngnomes-repro/ngnomes_replay-1c9e04aa", ".ngnomes-repro/crash-3f9a1c2b7d10.hex"), ".ngnomes-repro/ngnomes_replay-1c9e04aa .ngnomes-repro/crash-3f9a1c2b7d10.hex", "no command sets a runtime option");
+        // The replay's allocation behaviour is code's, given to the run by
+        // its rule: the variant's options, leaks off, the cap.
+        let variant = crate::sanitize::Variant::AddressUndefined.runtime_env();
+        let replay = replay_env(&variant);
+        let asan = &replay["ASAN_OPTIONS"];
+        assert!(asan.starts_with("abort_on_error=0:handle_abort=1:symbolize=1:detect_stack_use_after_return=1:print_stacktrace=1:") && asan.ends_with(":detect_leaks=0:allocator_may_return_null=1:max_allocation_size_mb=256") && !asan.contains("detect_leaks=1"), "{asan}");
+        assert_eq!((replay["UBSAN_OPTIONS"].as_str(), replay_env(&replay)["ASAN_OPTIONS"].as_str()), (variant["UBSAN_OPTIONS"].as_str(), asan.as_str()), "the rest as it was; applied twice, the same");
+        assert_eq!(portable_replay_run(".ngnomes-repro/r .ngnomes-repro/crash-3f9a1c2b7d10.hex"), "ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1:max_allocation_size_mb=256 .ngnomes-repro/r .ngnomes-repro/crash-3f9a1c2b7d10.hex");
         assert_eq!(harness_copy("fuzz.c", "x"), format!(".ngnomes-repro/fuzz-{}.c", &ngnomes_context::sources::sha256_hex(b"x")[..8]));
         assert_eq!(tree_copy("fuzz/rec_fuzzer.c", b"x"), format!(".ngnomes-repro/tree-{}-rec_fuzzer.c", &ngnomes_context::sources::sha256_hex(b"x")[..8]));
         let min = minimize_command(".ngnomes-repro/fuzzer-1", "crash-46a5c6d08c0902ec6c71b3f2894d06b786da0ee6", 60, 10, 1536);
         assert!(min.contains("timeout -k 5 60 .ngnomes-repro/fuzzer-1 -minimize_crash=1 -max_total_time=10 -runs=1000000 -timeout=10 -rss_limit_mb=1536 -detect_leaks=0 -close_fd_mask=3 -artifact_prefix=$F/min/ $F/artifacts/crash-46a5c6d08c0902ec6c71b3f2894d06b786da0ee6 > $F/min.log 2>&1; grep -E"), "{min}");
         let check = check_command(".ngnomes-repro/fuzzer-1", "/fuzz/min/minimized-from-x", 10, 1536);
         assert!(check.contains("-artifact_prefix=$F/check/ /fuzz/min/minimized-from-x 2>&1") && check.contains("awk -f $F/fuzz_report.awk $F/one.log"), "{check}");
+    }
+
+    /// A request the replay's cap refused is read from the sanitizer's
+    /// warning, and only one the default allocator would have granted. A
+    /// record whose replay ran into one injects an allocation failure; a
+    /// driver the agent wrote before the replay is no part of it.
+    #[test]
+    fn a_request_the_replays_cap_refused_is_allocation_failure_injection() {
+        use ngnomes_core::domain::{Reproducer, RunRecord};
+        let warn = |n: u64| format!("==7==WARNING: AddressSanitizer failed to allocate 0x{n:x} bytes\n");
+        assert_eq!(capped_allocation(&format!("replay: 9 byte(s)\n{}", warn(0x3000_0001))), Some(0x3000_0001));
+        assert_eq!(capped_allocation(&warn(256 << 20)), None, "within the cap");
+        assert_eq!(capped_allocation(&warn(1 << 41)), None, "over the sanitizer's own limit: refused without the cap too");
+        assert_eq!(capped_allocation(&format!("{}{}", warn(1 << 41), warn(0x4000_0000))), Some(0x4000_0000));
+        assert_eq!(capped_allocation("==7==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020"), None);
+        let mut rep = Reproducer::new(uuid::Uuid::new_v4());
+        let replay = RunRecord { build_command: "cc $NGNOMES_CFLAGS .ngnomes-repro/fuzz-1c9e04aa.c .ngnomes-repro/ngnomes_replay.c -o .ngnomes-repro/ngnomes_replay-1 $NGNOMES_LDFLAGS".into(), run_command: ".ngnomes-repro/ngnomes_replay-1 .ngnomes-repro/crash-3f9a1c2b7d10.hex".into(), matched_expected: true, campaign: Some(0), ..Default::default() };
+        rep.runs = vec![replay.clone(), RunRecord { build_command: String::new(), ..replay }];
+        let files = [(".ngnomes-repro/repro.c", "#include <sys/resource.h>\nint main(void){ struct rlimit l = {1, 1}; return setrlimit(RLIMIT_AS, &l); }\n"), (".ngnomes-repro/fuzz-1c9e04aa.c", "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }\n")];
+        assert_eq!(replay_injection(&rep, files), None, "the earlier driver is no part of the replay");
+        rep.runs[1].capped_allocation = Some(0x3000_0001);
+        assert_eq!(replay_injection(&rep, files).as_deref(), Some("max_allocation_size_mb=256 refused a request of 805,306,369 bytes"));
+        rep.runs[1].capped_allocation = None;
+        let wrapped = [(".ngnomes-repro/fuzz-1c9e04aa.c", "#include <errno.h>\nint LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return n ? 0 : ENOMEM; }\n")];
+        assert_eq!(replay_injection(&rep, wrapped).as_deref(), Some("ENOMEM"), "the harness's own injection still counts");
     }
 
     /// What gcc 16 and clang 23 reported for the triggers: every check by
@@ -2959,7 +3062,9 @@ mod tool_tests {
     const CHECKS: &[&str] = &["signed-integer-overflow", "shift", "integer-divide-by-zero", "bounds", "null", "vla-bound", "nonnull-attribute", "returns-nonnull-attribute", "bool", "builtin", "unreachable", "object-size"];
     const FOUND: &str = "/fuzz/artifacts/crash-a0b38ea226dd9d63609d7a7af658890ed0e4d64f";
     const SMALL: &str = "/fuzz/min/minimized-from-a0b38ea226dd9d63609d7a7af658890ed0e4d64f";
-    const REPLAY_RUN: &str = "ASAN_OPTIONS=\"$ASAN_OPTIONS:detect_leaks=0";
+    /// The replay's run, as code writes it: the replay binary given an
+    /// input's hex file.
+    const REPLAY_RUN: &str = " .ngnomes-repro/crash-";
     const LINK: &str = "-Iinclude .ngnomes/build-asan/librec.a";
 
     fn bytes(name: &str) -> Vec<u8> {
@@ -3123,6 +3228,9 @@ mod tool_tests {
         assert!(found.at_candidate && !found.harness_fault && found.size == 12 && found.minimized == Some(7) && found.replay_matched == Some(true) && found.input_file == hex, "{found:?}");
         (last.build_command.clone(), last.run_command.clone())
         };
+        // The replay runs with the campaign's allocation behaviour, given by code, not by its command.
+        let (_, ran) = r.repro.executed().into_iter().find(|(c, _)| *c == run).unwrap();
+        assert_eq!(ran.env["ASAN_OPTIONS"], "detect_leaks=0:allocator_may_return_null=1:max_allocation_size_mb=256");
         assert_eq!(r.artifact("fuzz-input").unwrap(), bytes("rec-candidate.input"));
         assert_eq!(r.artifact("fuzz-minimized").unwrap(), small);
         let log = String::from_utf8(r.artifact("fuzz-log").unwrap()).unwrap();
@@ -3413,11 +3521,12 @@ mod tool_tests {
         assert_eq!(st.files.iter().find(|(p, _)| p == copy).map(|(_, c)| c.trim_end()), Some(original.trim_end()));
     }
 
-    /// The replay's files and commands are the agent's to run again, and
-    /// a run of what a campaign found is the campaign's whoever starts it:
-    /// judged by the own-place rule, kept with the campaign, never
-    /// promoted. So is a run of the input's bytes under another name, and
-    /// of code's replay main; a driver of the agent's own keeps the path
+    /// The replay's commands are the agent's to run again, as code
+    /// composed them: such a run is the campaign's, judged by the
+    /// own-place rule, kept with the campaign, never promoted. Any other
+    /// run of the input is refused (its bytes under another name, code's
+    /// main with another input), and so is a write over the files code
+    /// wrote for the replay; a driver of the agent's own keeps the path
     /// rule, and no state is observed in a campaign's input.
     #[tokio::test]
     async fn a_campaigns_input_run_again_is_the_campaigns() {
@@ -3446,23 +3555,35 @@ mod tool_tests {
         };
         let again = runner.call(json!({"build": build, "run": run})).await.unwrap().content;
         assert!(again.starts_with("This run replays an input fuzzing campaign 1 found") && !again.contains("MATCH"), "{again}");
-        // Its bytes under another name, run by a driver of the agent's.
+        // Its bytes under another name, run by a driver of the agent's: refused.
         let small = bytes("rec-candidate.min.input");
         let spaced: String = small.iter().map(|b| format!("{b:02x} ")).collect();
         r.tool.state.lock().unwrap().files.extend([(".ngnomes-repro/mine.c".to_string(), "int main(void) { return 0; }".to_string()), (".ngnomes-repro/mine.hex".to_string(), format!("# an input\n{spaced}\n"))]);
         let laundered = runner.call(json!({"build": "cc $NGNOMES_CFLAGS .ngnomes-repro/mine.c -o .ngnomes-repro/mine", "run": ".ngnomes-repro/mine .ngnomes-repro/mine.hex"})).await.unwrap().content;
-        assert!(laundered.contains("replays an input fuzzing campaign 1 found") && !laundered.contains("MATCH"), "{laundered}");
+        assert!(laundered.starts_with("error: refused: this run reads the input fuzzing campaign 1 found") && laundered.contains(&format!("build: {build}\nrun: {run}")), "{laundered}");
+        // Code's main given an input of the agent's: refused too.
+        let binary = run.split_whitespace().next().unwrap();
+        let mains = runner.call(json!({"build": build, "run": format!("{binary} .ngnomes-repro/x.hex")})).await.unwrap().content;
+        assert!(mains.starts_with("error: refused: this run reads the input fuzzing campaign 1 found"), "{mains}");
         // A run that names no such file is the agent's own.
         let own_driver = runner.call(json!({"build": "cc $NGNOMES_CFLAGS .ngnomes-repro/mine.c -o .ngnomes-repro/other", "run": ".ngnomes-repro/other in.bin"})).await.unwrap().content;
         assert!(own_driver.contains("MATCH") && !own_driver.contains("replays an input"), "a driver of the agent's keeps the path rule: {own_driver}");
         {
             let st = r.tool.state.lock().unwrap();
             let campaigns: Vec<Option<u32>> = st.runs.iter().map(|r| r.campaign).collect();
-            assert_eq!(campaigns, vec![Some(0), Some(0), Some(0), Some(0), None]);
-            assert!(st.runs[..4].iter().all(|r| !r.matched_expected));
+            assert_eq!(campaigns, vec![Some(0), Some(0), Some(0), None], "the refused runs ran nothing");
+            assert!(st.runs[..3].iter().all(|r| !r.matched_expected));
             assert!(st.unexpected().is_empty(), "nothing a campaign's input showed is promoted");
             assert_eq!(st.campaign_named("", ".ngnomes-repro/ngnomes_replay-1 .ngnomes-repro/x.hex"), Some(0), "code's replay main with an input of the agent's");
         }
+        // The files code wrote for the replay are not the agent's to change.
+        let writer = crate::tools::WriteReproducer { sandbox: r.repro.clone(), state: Arc::clone(&r.tool.state), root: r.root.clone(), inventory: Arc::clone(&r.tool.inventory) };
+        let hexes: Vec<String> = r.tool.state.lock().unwrap().inputs.iter().map(|i| i.path.clone()).collect();
+        for path in [".ngnomes-repro/fuzz-9dc1a4fc.c".to_string(), REPLAY_PATH.to_string(), hexes[0].clone(), hexes[1].clone()] {
+            let wrote = writer.call(json!({"path": path, "content": "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }\n"})).await.unwrap().content;
+            assert!(wrote.starts_with(&format!("error: refused: {path} is code's own file for a fuzzing campaign's replay")), "{wrote}");
+        }
+        assert!(writer.call(json!({"path": "mine2.c", "content": "int main(void) { return 0; }\n"})).await.unwrap().content.starts_with("wrote "), "the agent's own files are its own");
         let observer = ObserveReproducer { sandbox: r.repro.clone(), state: Arc::clone(&r.tool.state), target, settings: r.tool.settings.clone(), evidence: r.tool.evidence.clone(), graph: Arc::clone(&r.tool.graph), debugger: true };
         let watched = observer.call(json!({"build": build, "run": run, "at": "rec_body", "field": "r->len"})).await.unwrap().content;
         assert!(watched.starts_with("error: ") && watched.contains("fuzzing campaign"), "{watched}");

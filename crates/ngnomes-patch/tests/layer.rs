@@ -115,7 +115,7 @@ fn seed(root: &Path, store: &MemoryStore, scan: Uuid, cfg: &Config) -> (Uuid, Uu
     r.files = vec![".ngnomes-repro/repro.c".into()];
     r.artifacts = vec![src.id];
     r.reachability = ReachabilitySignals { known: true, file_reached: true, function_reached: true, lines_reached: vec![9], lines_expected: vec![9], ..Default::default() };
-    r.runs = vec![RunRecord { iteration: 0, build_command: BUILD.into(), run_command: RUN.into(), executions: 1, exit_code: Some(1), outcome: ReproOutcome::SanitizerError, signature: Some(sig), matched_expected: true, reachability: r.reachability.clone(), artifacts: vec![], duration_ms: 1, observation: None, peer: None, campaign: None }];
+    r.runs = vec![RunRecord { iteration: 0, build_command: BUILD.into(), run_command: RUN.into(), executions: 1, exit_code: Some(1), outcome: ReproOutcome::SanitizerError, signature: Some(sig), matched_expected: true, reachability: r.reachability.clone(), artifacts: vec![], duration_ms: 1, observation: None, peer: None, campaign: None, capped_allocation: None }];
     r.build_and_run = format!("Build: {BUILD}\nRun:   {RUN}");
     store.put_reproducer(scan, r).unwrap();
     (cand.id, cluster.id)
@@ -1109,9 +1109,9 @@ const HARNESS_COPY: &str = ".ngnomes-repro/fuzz-1c9e04aa.c";
 const HARNESS: &str = "#include <stddef.h>\n#include <stdint.h>\n#include \"pkt.h\"\nint LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n    pkt_t *p = pkt_new();\n    pkt_parse(p, data, (unsigned)size);\n    return 0;\n}\n";
 const INPUT_HEX: &str = ".ngnomes-repro/crash-3f9a1c2b7d10.hex";
 const REPLAY_BUILD: &str = "cc $NGNOMES_CFLAGS .ngnomes-repro/fuzz-1c9e04aa.c .ngnomes-repro/ngnomes_replay.c -o .ngnomes-repro/ngnomes_replay-1c9e04aa -Iinclude src/pkt.o $NGNOMES_LDFLAGS";
-const REPLAY_RUN: &str = "ASAN_OPTIONS=\"$ASAN_OPTIONS:detect_leaks=0:max_allocation_size_mb=256\" .ngnomes-repro/ngnomes_replay-1c9e04aa .ngnomes-repro/crash-3f9a1c2b7d10.hex";
-/// Only the replay's run carries it.
-const REPLAYED: &str = "ASAN_OPTIONS=\"$ASAN_OPTIONS:detect_leaks=0";
+const REPLAY_RUN: &str = ".ngnomes-repro/ngnomes_replay-1c9e04aa .ngnomes-repro/crash-3f9a1c2b7d10.hex";
+/// The replay's run: the replay binary given the input's hex file.
+const REPLAYED: &str = "ngnomes_replay-1c9e04aa .ngnomes-repro/crash-";
 
 /// The fixture's defect as the replay shows it, and two reports that are
 /// not it: an overflow in the candidate's file outside its function, and
@@ -1186,6 +1186,48 @@ async fn a_fuzzing_reproducer_replays_on_a_fresh_tree_under_the_own_rule() {
     let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &fix).await.unwrap();
     assert!(rr.mitigated && rr.no_new_signal && rr.further.is_empty(), "{}", rr.report);
     assert!(rr.report.contains("a further signal in pkt_new(), which the patch does not touch, is not recorded: the input was found by a fuzzing campaign, which reproduces and does not discover, and does not count against this patch"), "{}", rr.report);
+    // Every replay ran with the campaign's allocation behaviour, given by
+    // code from the record's rule, and the recorded command sets none.
+    let replays: Vec<_> = sb.executed().into_iter().filter(|(c, _)| c == REPLAY_RUN).collect();
+    assert_eq!(replays.len(), 3);
+    assert!(replays.iter().all(|(_, o)| o.env["ASAN_OPTIONS"].ends_with(":detect_leaks=0:allocator_may_return_null=1:max_allocation_size_mb=256")), "{replays:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The patch layer places a campaign's replay by the record's own rule
+/// when it builds its job, and promotes nothing it shows. On the patched
+/// tree the replay faults in `pkt_new`, in the candidate's file outside
+/// its function: the path rule would call that the defect still firing,
+/// and a driver's further signal there would become a candidate. Neither
+/// happens, and the patch is accepted.
+#[tokio::test]
+async fn the_patch_layer_judges_a_campaigns_replay_by_its_own_rule_and_promotes_nothing() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new("root_cause");
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted();
+    suite_detects(&sb);
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    let (cand, _) = seed(&root, &store, c.scan, &cfg);
+    campaign_record(&store, c.scan);
+    let at_candidate = replay_report("pkt_parse", 9, &["LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-1c9e04aa.c:6", "main /work/.ngnomes-repro/ngnomes_replay.c:107"]);
+    let beside = replay_report("pkt_new", 6, &["LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-1c9e04aa.c:5", "main /work/.ngnomes-repro/ngnomes_replay.c:107"]);
+    // The unpatched tree first, then every patched one.
+    sb.on_sequence(REPLAYED, vec![(1, at_candidate.as_str())]);
+    sb.on(REPLAYED, 1, beside);
+    let before = store.candidates(c.scan).unwrap().len();
+
+    let s = PatchLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("accepted 1 of 1 patch(es)"), "{s}");
+    let p = store.patches(c.scan).unwrap().remove(0);
+    assert_eq!(p.candidate, cand);
+    assert!(p.validation.is_accepted() && p.validation.repro_mitigated && p.validation.no_new_signal, "{:?}", p.validation.failures());
+    assert!(p.validation.further_signals.is_empty(), "{:?}", p.validation.further_signals);
+    assert_eq!(store.candidates(c.scan).unwrap().len(), before, "nothing a campaign's input showed became a candidate");
+    let ran: Vec<_> = sb.executed().into_iter().filter(|(cmd, _)| cmd == REPLAY_RUN).collect();
+    assert!(ran.len() >= 3 && ran.iter().all(|(_, o)| o.env["ASAN_OPTIONS"].ends_with("max_allocation_size_mb=256")), "the unpatched tree, the agent's run, the validation: {}", ran.len());
     fs::remove_dir_all(&root).ok();
 }
 

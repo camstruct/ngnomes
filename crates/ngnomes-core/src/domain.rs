@@ -1520,9 +1520,17 @@ pub struct RunRecord {
     /// The loopback peer the run talked to, if any.
     pub peer: Option<PeerScript>,
     /// The campaign whose input this run replays, as its index in the
-    /// record's `fuzz`: the run is judged by the own-place rule.
+    /// record's `fuzz`: the run is judged by the own-place rule, and made
+    /// with the campaign's allocation behaviour.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub campaign: Option<u32>,
+    /// In a replay of a campaign's input, the first allocation request the
+    /// replay's allocation cap refused, in bytes, as the sanitizer's
+    /// warning gave it. The code ran on with a failed allocation the
+    /// default allocator would have granted: what follows is a failure
+    /// path, and the record counts it as allocation-failure injection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capped_allocation: Option<u64>,
 }
 
 /// How a fuzzing campaign ended, decided by code from its exit status,

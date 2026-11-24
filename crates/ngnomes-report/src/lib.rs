@@ -292,9 +292,19 @@ impl Layer for ReportLayer {
                         texts.push((path.clone(), String::from_utf8_lossy(&b).into_owned()));
                     }
                 }
+                // A replay of a campaign's input is read as Layer 4 reads
+                // it: from the files its commands name, and its own cap.
+                if r.found_by_campaign() {
+                    let replay = r.matched_run().map(|m| (m.build_command.clone(), m.run_command.clone())).unwrap_or_default();
+                    texts.retain(|(p, _)| ngnomes_repro::fuzz::in_replay(p, &replay.0, &replay.1));
+                }
                 if r.allocation_failure_injected.is_none() {
-                    let (b, run) = build_and_run_of(&r.build_and_run);
-                    r.allocation_failure_injected = ngnomes_repro::screen::allocation_failure_injection(texts.iter().map(|(_, t)| t.as_str()), &b, &run);
+                    r.allocation_failure_injected = if r.found_by_campaign() {
+                        ngnomes_repro::fuzz::replay_injection(&r, texts.iter().map(|(p, t)| (p.as_str(), t.as_str())))
+                    } else {
+                        let (b, run) = build_and_run_of(&r.build_and_run);
+                        ngnomes_repro::screen::allocation_failure_injection(texts.iter().map(|(_, t)| t.as_str()), &b, &run)
+                    };
                 }
                 if r.approach.is_none() && !texts.is_empty() {
                     let root = ctx.scope.root.clone();

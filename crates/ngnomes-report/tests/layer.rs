@@ -348,15 +348,14 @@ async fn nothing_to_report_without_findings() {
     fs::remove_dir_all(&root).ok();
 }
 
-/// A reproducer that replays an input a fuzzing campaign found: the
-/// advisory says how the input was found and what the replay is, ships the
-/// input's raw bytes beside the hex file the replay reads, and only the
-/// files the replay is made of, not a driver the agent wrote before it.
-#[tokio::test]
-async fn a_fuzzing_reproducer_says_how_its_input_was_found_and_ships_the_bytes() {
+/// A record whose matched run replays an input a fuzzing campaign found,
+/// with an earlier driver of the agent's beside it that `capped` may say
+/// the replay's own allocation cap refused a request in. Returns the
+/// stored report, its REPORT.md, its directory, the input, its hex file,
+/// and the guards' paths.
+async fn fuzz_report(capped: Option<u64>) -> (ngnomes_core::domain::DisclosureReport, String, PathBuf, Vec<u8>, String, PathBuf, PathBuf) {
     use ngnomes_core::domain::{FuzzCampaign, FuzzEnd, FuzzFinding};
     const BUILD: &str = "cc $NGNOMES_CFLAGS .ngnomes-repro/fuzz-1c9e04aa.c .ngnomes-repro/ngnomes_replay.c -o .ngnomes-repro/ngnomes_replay-1c9e04aa -Iinclude src/pkt.o $NGNOMES_LDFLAGS";
-    const RUN: &str = "ASAN_OPTIONS=\"$ASAN_OPTIONS:detect_leaks=0:max_allocation_size_mb=256\" .ngnomes-repro/ngnomes_replay-1c9e04aa .ngnomes-repro/crash-5a1b.hex";
     let root = fixture();
     let store = Arc::new(MemoryStore::new());
     let mut cfg = Config::default();
@@ -368,27 +367,63 @@ async fn a_fuzzing_reproducer_says_how_its_input_was_found_and_ships_the_bytes()
     let input: Vec<u8> = (0u8..23).map(|b| b.wrapping_mul(37)).collect();
     let hex = ngnomes_repro::fuzz::hex_file(&input, "crash found by libFuzzer in campaign 1 (412 bytes) and minimized");
     let mut r = store.reproducers(c.scan).unwrap().remove(0);
-    let files = [(".ngnomes-repro/repro.c", "/* nGnomes minimal reproducer — an earlier driver */\nint main(void){return 0;}\n".to_string()), (".ngnomes-repro/fuzz-1c9e04aa.c", "/* nGnomes minimal reproducer — the harness */\nint LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }\n".to_string()), (".ngnomes-repro/ngnomes_replay.c", format!("/* nGnomes minimal reproducer — code's main */\n{}", ngnomes_repro::fuzz::REPLAY_SOURCE)), (".ngnomes-repro/crash-5a1b.hex", hex.clone())];
+    // An earlier driver that limited the address space: it did not match, and it is no part of the replay.
+    let files = [(".ngnomes-repro/repro.c", "/* nGnomes minimal reproducer — an earlier driver */\n#include <sys/resource.h>\nint main(void){ struct rlimit l = {1 << 20, 1 << 20}; return setrlimit(RLIMIT_AS, &l); }\n".to_string()), (".ngnomes-repro/fuzz-1c9e04aa.c", "/* nGnomes minimal reproducer — the harness */\nint LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }\n".to_string()), (".ngnomes-repro/ngnomes_replay.c", format!("/* nGnomes minimal reproducer — code's main */\n{}", ngnomes_repro::fuzz::REPLAY_SOURCE)), (".ngnomes-repro/crash-5a1b.hex", hex.clone())];
     r.files = files.iter().map(|(p, _)| p.to_string()).collect();
     let others: Vec<String> = r.artifacts.iter().skip(1).cloned().collect();
     r.artifacts = files.iter().map(|(_, text)| store.put_artifact(c.scan, "reproducer-source", "t", text.as_bytes()).unwrap().id).collect();
     r.artifacts.extend(others);
-    let replay = RunRecord { build_command: BUILD.into(), run_command: RUN.into(), campaign: Some(0), ..r.runs[0].clone() };
-    r.runs = vec![replay.clone(), RunRecord { build_command: String::new(), ..replay }];
-    r.build_and_run = format!("Build: {BUILD}\nRun:   {RUN}");
+    let replay = RunRecord { build_command: BUILD.into(), run_command: FUZZ_RUN.into(), campaign: Some(0), capped_allocation: capped, ..r.runs[0].clone() };
+    r.runs = vec![RunRecord { build_command: "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c -o .ngnomes-repro/repro".into(), run_command: "./.ngnomes-repro/repro".into(), matched_expected: false, ..r.runs[0].clone() }, replay.clone(), RunRecord { build_command: String::new(), ..replay }];
+    r.build_and_run = format!("Build: {BUILD}\nRun:   {FUZZ_RUN}");
+    // As a record written before Layer 4 read these: the report layer decides them.
+    r.allocation_failure_injected = None;
+    r.approach = None;
     r.fuzz = vec![FuzzCampaign { harness: ".ngnomes-repro/fuzz-1c9e04aa.c".into(), ended: FuzzEnd::Crash, seconds_run: 37, executions: 1_204_332, found: Some(FuzzFinding { at_candidate: true, size: 412, minimized: Some(23), input_file: ".ngnomes-repro/crash-5a1b.hex".into(), replay_matched: Some(true), ..Default::default() }), ..Default::default() }];
     store.replace_reproducers(c.scan, vec![r]).unwrap();
 
     ReportLayer::new().run(&c).await.unwrap();
-    let rep = &store.reports(c.scan).unwrap()[0];
+    let rep = store.reports(c.scan).unwrap().remove(0);
     let dir = data.join(&rep.directory);
     let md = fs::read_to_string(dir.join("REPORT.md")).unwrap();
-    assert!(md.contains("The input was found by a coverage-guided fuzzing campaign: libFuzzer ran the harness `reproducer/fuzz-1c9e04aa.c` for 37 s (1,204,332 executions) against the project built with clang, AddressSanitizer, UndefinedBehaviorSanitizer and SanitizerCoverage; the crashing input (412 bytes) was minimized to 23 bytes. `reproducer/ngnomes_replay.c` reads the input file and calls the harness once; the run above is that replay against the sanitized build. The raw input is `reproducer/crash-5a1b.bin`."), "{md}");
+    (rep, md, dir, input, hex, root, data)
+}
+
+const FUZZ_RUN: &str = ".ngnomes-repro/ngnomes_replay-1c9e04aa .ngnomes-repro/crash-5a1b.hex";
+
+/// A reproducer that replays an input a fuzzing campaign found: the
+/// advisory says how the input was found and what the replay is, gives the
+/// replay's allocator options for a shell outside the harness, ships the
+/// input's raw bytes beside the hex file the replay reads and only the
+/// files the replay is made of, and classes it by the replay alone: the
+/// earlier driver's address-space limit is no allocation failure the
+/// replay injects.
+#[tokio::test]
+async fn a_fuzzing_reproducer_says_how_its_input_was_found_and_ships_the_bytes() {
+    let (rep, md, dir, input, hex, root, data) = fuzz_report(None).await;
+    assert!(md.contains("The input was found by a coverage-guided fuzzing campaign: libFuzzer ran the harness `reproducer/fuzz-1c9e04aa.c` for 37 s (1,204,332 executions) against the project built with clang, AddressSanitizer, UndefinedBehaviorSanitizer and SanitizerCoverage; the crashing input (412 bytes) was minimized to 23 bytes. `reproducer/ngnomes_replay.c` reads the input file and calls the harness once; the run above is that replay against the sanitized build, with AddressSanitizer's options as the campaign ran: leaks not looked for, and a request over 256 MB failing and returning NULL. The raw input is `reproducer/crash-5a1b.bin`."), "{md}");
+    assert!(md.contains(&format!("\nRun:   ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1:max_allocation_size_mb=256 {FUZZ_RUN}\n")), "the replay's options spelled out for a shell outside the harness: {md}");
     assert!(md.contains("— reproduced (asan heap-buffer-overflow), input found by a fuzzing campaign\n"), "{md}");
     assert_eq!(fs::read(dir.join("reproducer/crash-5a1b.bin")).unwrap(), input, "the raw bytes");
     assert_eq!(fs::read_to_string(dir.join("reproducer/crash-5a1b.hex")).unwrap(), hex, "the hex file as the replay reads it");
     assert!(dir.join("reproducer/fuzz-1c9e04aa.c").exists() && dir.join("reproducer/ngnomes_replay.c").exists());
     assert!(!dir.join("reproducer/repro.c").exists(), "the earlier driver is no part of the replay");
+    assert_eq!((rep.class, rep.severity), (Some(ngnomes_core::domain::ReportClass::Vulnerability), Severity::High), "{:?}", rep.class_reasons);
+    assert!(rep.class_reasons.is_empty() && !md.contains("setrlimit") && !md.contains("allocation failure"), "{:?}", rep.class_reasons);
+    fs::remove_dir_all(&root).ok();
+    fs::remove_dir_all(&data).ok();
+}
+
+/// A replay in which the allocation cap refused a request the default
+/// allocator would have granted ran on with a failed allocation: the
+/// record injects an allocation failure, so the report is a bug, rated
+/// no higher than Medium.
+#[tokio::test]
+async fn a_replay_the_allocation_cap_made_fail_a_request_is_a_bug() {
+    let (rep, md, _, _, _, root, data) = fuzz_report(Some(0x3000_0001)).await;
+    assert_eq!((rep.class, rep.severity), (Some(ngnomes_core::domain::ReportClass::Bug), Severity::Medium), "{:?}", rep.class_reasons);
+    assert!(rep.class_reasons.iter().any(|w| w == "the reproducer injects an allocation failure (`max_allocation_size_mb=256 refused a request of 805,306,369 bytes`)"), "{:?}", rep.class_reasons);
+    assert!(!md.contains("setrlimit"), "{md}");
     fs::remove_dir_all(&root).ok();
     fs::remove_dir_all(&data).ok();
 }

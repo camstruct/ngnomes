@@ -229,22 +229,43 @@ impl Live {
 /// A campaign finds the fixture's overflow, through a static the compiler
 /// inlined, with a 4-byte length field whose huge values the code handles
 /// beside it and a shallow signed overflow in another function on the way.
-/// A campaign that stops in that other function is answered in one line
-/// and nothing of it is written or promoted; the overflow at the candidate
-/// is minimized, replayed against the gcc build and matched by the
-/// own-place rule; the submission is accepted and the confirmation
-/// repeats. The record's files and commands give the same report in a
+/// The first campaign starts from a seed of the agent's that runs into
+/// that other function at once: it is answered in one line and nothing of
+/// it is written or promoted. With a harness that keeps off that path, the
+/// overflow at the candidate is found, minimized, replayed against the gcc
+/// build and matched by the own-place rule; the submission is accepted and
+/// the confirmation repeats. The record's files, stored with their headers
+/// as Layer 4 stores them, and its commands give the same report in a
 /// fresh container, and none once the defect is fixed and the library
 /// rebuilt.
 #[tokio::test]
 async fn live_a_campaign_finds_the_planted_overflow_and_its_replay_is_judged() {
     let Some(image) = live_image("the live campaign").await else { return };
     let live = Live::new(&image, &[], |_| {}).await;
-    let call = |harness: &str| json!({"harness": harness, "link": LINK, "seeds": ["test/data/*.rec"], "seconds": 30, "max_len": 64});
-    let mut harness = fixture("harness.c");
+    let call = |harness: &str, seeds: &[&str]| json!({"harness": harness, "link": LINK, "seeds": seeds, "seconds": 30, "max_len": 64});
+
+    // A record starting with X, then a byte over zero: rec_other's signed overflow.
+    live.tool.state.lock().unwrap().files.push((".ngnomes-repro/other.hex".into(), "# a record that takes rec_other's path\n5801\n".into()));
+    let text = live.tool.call(call(&fixture("harness.c"), &[".ngnomes-repro/other.hex", "test/data/*.rec"])).await.unwrap().content;
+    eprintln!("---- fuzz_reproducer answered:\n{text}");
+    {
+        let st = live.tool.state.lock().unwrap();
+        let c = &st.campaigns[0];
+        let f = c.found.as_ref().unwrap_or_else(|| panic!("the seed's crash was not found: {text}"));
+        assert!(c.ended == FuzzEnd::Crash && !f.at_candidate && !f.harness_fault && f.input_file.is_empty(), "{text}");
+        // rec_other's own line, whatever function the symbolizer folds it into.
+        let line = std::fs::read_to_string(live.tree.0.join("src/rec.c")).unwrap().lines().position(|l| l.contains("a += buf[1];")).unwrap() + 1;
+        assert!(f.signature.as_ref().is_some_and(|s| s.kind == "signed-integer-overflow" && s.frames.first().is_some_and(|fr| fr.ends_with(&format!("src/rec.c:{line}")))), "{f:?}");
+        assert!(text.contains("which is not rec_body() or a function it calls with it on the stack: recorded, not replayed"), "{text}");
+        assert!(st.inputs.is_empty() && st.runs.is_empty() && !st.files.iter().any(|(p, _)| p.ends_with(".hex") && p != ".ngnomes-repro/other.hex"), "no byte of it is written, and nothing replayed");
+        assert!(st.unexpected().is_empty(), "nothing of it is promoted");
+    }
+    assert!(live.repro.exec(&format!("ls {REPRO_DIR}"), &ExecOptions::timeout(30)).await.unwrap().stdout.lines().all(|f| !f.starts_with("crash-")), "no input in the reproduction container");
+
+    // A harness that keeps off rec_other's path.
     let mut matched = None;
     for _ in 0..3 {
-        let text = live.tool.call(call(&harness)).await.unwrap().content;
+        let text = live.tool.call(call(&fixture("harness_avoid.c"), &["test/data/*.rec"])).await.unwrap().content;
         eprintln!("---- fuzz_reproducer answered:\n{text}");
         let st = live.tool.state.lock().unwrap();
         let c = st.campaigns.last().unwrap_or_else(|| panic!("no campaign was recorded: {text}"));
@@ -252,16 +273,6 @@ async fn live_a_campaign_finds_the_planted_overflow_and_its_replay_is_judged() {
         if text.contains("MATCH:") {
             matched = Some(text);
             break;
-        }
-        if let Some(f) = c.found.as_ref().filter(|f| !f.at_candidate && !f.harness_fault) {
-            assert!(text.contains("recorded, not replayed") && f.input_file.is_empty(), "{text}");
-            assert!(st.inputs.is_empty() && !st.files.iter().any(|(p, _)| p.ends_with(".hex")), "no byte of it is written");
-            assert!(st.unexpected().is_empty(), "nothing of it is promoted");
-            if f.signature.as_ref().is_some_and(|s| s.kind == "signed-integer-overflow") {
-                // rec_other's: answered in one line, and the next campaign keeps off its path.
-                assert!(text.contains("which is not rec_body() or a function it calls with it on the stack: recorded, not replayed") || text.contains("the same report as campaign"), "{text}");
-                harness = fixture("harness_avoid.c");
-            }
         }
     }
     let text = matched.expect("a campaign found rec_body's overflow within three campaigns");
@@ -286,11 +297,23 @@ async fn live_a_campaign_finds_the_planted_overflow_and_its_replay_is_judged() {
     let (again, _, report) = execute_run(live.repro.as_ref(), &own, &live.tool.settings, &live.tool.evidence, 1, "", &run, None, None, None).await.unwrap();
     assert!(again.matched_expected, "{report}");
 
-    // The record's files and commands, in a fresh container.
+    // The record's files as Layer 4 stores them, a C source headed by its
+    // build and run, and its commands, in a fresh container.
+    let mut rep = ngnomes_core::domain::Reproducer::new(live.target.candidate.id);
+    rep.sanitizer = Variant::AddressUndefined.name().into();
+    rep.build_and_run = format!("Build: {build}\nRun:   {run}\nExecutions: 1");
+    rep.signature = again.signature.clone();
+    let flags = Variant::AddressUndefined.flags(true);
+    let stored: Vec<(String, String)> = files
+        .iter()
+        .filter(|(p, _)| fuzz::in_replay(p, &build, &run))
+        .map(|(p, c)| (p.clone(), if p.ends_with(".c") { format!("{}{c}", ngnomes_repro::agent::header(&live.target.candidate, &rep, &flags, false, false)) } else { c.clone() }))
+        .collect();
+    assert!(stored.iter().any(|(p, c)| p.ends_with(".c") && c.starts_with("/* nGnomes minimal reproducer")) && stored.iter().any(|(p, _)| p.ends_with(".hex")), "{stored:?}");
     let fresh = live.provider.create(&SandboxSpec::new(live.tree.0.clone(), Some(live.image.clone()), false, "fuzz-live-fresh")).await.unwrap();
     let settings = standard_settings(fresh.as_ref()).await;
     build_rec(fresh.as_ref(), "cc", &Variant::AddressUndefined.flags(true)).await;
-    for (path, content) in &files {
+    for (path, content) in &stored {
         assert!(fresh.exec(&write_command(path, content), &ExecOptions::timeout(30)).await.unwrap().success());
     }
     let (replayed, _, report) = execute_run(fresh.as_ref(), &own, &settings, &live.tool.evidence, 2, &build, &run, None, None, None).await.unwrap();
@@ -426,7 +449,11 @@ async fn live_ensure_makes_the_fuzzing_build_and_reads_its_evidence() {
         fuzz::Availability::Unavailable(why) => panic!("no campaigns: {why}\n{}", profile.fuzz.as_ref().and_then(|t| t.build_failed.clone()).unwrap_or_default()),
     };
     assert_eq!(site.image, made.0);
-    assert_eq!((site.checks.len(), site.left_out.clone()), (12, vec!["pointer-overflow".to_string()]), "gcc 13 and clang 18 share twelve checks: {:?}", site.checks);
+    // The checks are the image's pair's, as a probe of its own measures them.
+    let (_, probed, _) = probe(&provider, &tree.0, &image).await;
+    assert_eq!((&site.checks, &site.left_out), (&probed.checks, &probed.left_out), "the checks ensure recorded are the probe's");
+    let measured = fuzz::probed_checks();
+    assert!(!site.checks.is_empty() && site.checks.iter().chain(&site.left_out).all(|c| measured.contains(&c.as_str())) && !site.checks.iter().any(|c| site.left_out.contains(c) || c == "alignment"), "{:?} / {:?}", site.checks, site.left_out);
     assert!(site.libraries.contains(&".ngnomes/build-asan/librec.a".to_string()) && site.map.is_none() && !site.symbolizer.is_empty(), "{site:?}");
     let tc = profile.fuzz.clone().unwrap();
     assert!(tc.ready && tc.build_failed.is_none() && tc.install_attempts == 0, "{tc:?}");

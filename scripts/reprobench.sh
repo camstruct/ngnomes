@@ -18,8 +18,12 @@
 #
 # Each record also carries the reproduction's own cost for the case's
 # clusters: `repro_tokens` (fresh tokens of the reproduction agents),
-# `wall_secs`, and the fuzzing `campaigns` and `fuzz_secs`. `tokens` is the
-# whole scan's.
+# `wall_secs`, and the fuzzing `campaigns` and `fuzz_secs`. What the layer
+# spends once, in no cluster's record, is beside it: `layer_secs` and
+# `layer_tokens` are the whole reproduction layer's (its sanitizer builds,
+# clustering and every cluster), and `fuzz_setup_secs` and
+# `fuzz_setup_tokens` the fuzzing toolchain's probes and install and the
+# fuzzing build with its repair. `tokens` is the whole scan's.
 #
 # With --fuzz on, reproduction may run bounded fuzzing campaigns
 # (`reproduction.fuzz.enabled`): compare a run with --fuzz off and one with
@@ -161,6 +165,12 @@ def fuzzed(r):
 ours = [r for r in rows("reproducers.jsonl") if any(i in cands and cands[i]["function_name"] in functions for i in [r["candidate"]] + members.get(r["candidate"], []))]
 campaigns = [c for r in ours for c in r.get("fuzz", [])]
 run = json.load(open(os.path.join(scan_dir, "run.json"))) if scan_dir else {}
+# What the reproduction layer spent once: its own record, and the fuzzing
+# setup its summary states.
+import re
+layer = next((s for s in run.get("stages", []) if s.get("stage") == "reproduction"), {})
+fresh = lambda t: max(t.get("prompt_tokens", 0) - t.get("cached_tokens", 0), 0) + t.get("completion_tokens", 0)
+setup = re.search(r"fuzzing's setup took (\d+) s and (\d+) fresh token", layer.get("summary", ""))
 rec = {"case": cid, "version": version, "points": len(here), "verified": len(verified), "documented": len(documented), "tried": sum(1 for r in rows("reproducers.jsonl") if r["candidate"] in {c["id"] for c in here}),
        "reproduced": bool(hits), "by": sorted({by(r) for r in hits}),
        # A state no sanitizer reports: seen under the debugger or by the loopback peer.
@@ -171,6 +181,10 @@ rec = {"case": cid, "version": version, "points": len(here), "verified": len(ver
        "fuzz_secs": sum(c.get("seconds_run", 0) for c in campaigns),
        "repro_tokens": sum(r.get("tokens", 0) for r in ours),
        "wall_secs": sum(r.get("wall_secs", 0) for r in ours),
+       "layer_secs": max(layer.get("finished_at", 0) - layer.get("started_at", 0), 0),
+       "layer_tokens": fresh(layer.get("tokens", {})),
+       "fuzz_setup_secs": int(setup.group(1)) if setup else 0,
+       "fuzz_setup_tokens": int(setup.group(2)) if setup else 0,
        "titles": [cands[r["candidate"]]["title"] for r in hits if r["candidate"] in cands],
        "scan": os.path.basename(scan_dir) if scan_dir else None,
        "tokens": run.get("tokens", {}).get("prompt_tokens", 0) + run.get("tokens", {}).get("completion_tokens", 0),
@@ -217,7 +231,7 @@ if kinds:
     print("by oracle: " + ", ".join("%s ×%d" % kv for kv in kinds.most_common()))
 print("set aside as documented behaviour, so never tried: %s" % (", ".join(r["case"] for r in v if r["verified"] and r["documented"] == r["verified"]) or "none"))
 print("verified, tried and not reproduced: %s" % (", ".join(r["case"] for r in v if r["verified"] > r["documented"] and not r["reproduced"]) or "none"))
-print("tokens: %d (reproduction: %d fresh, %d s of wall time)" % (sum(r["tokens"] for r in rows), sum(r.get("repro_tokens", 0) for r in rows), sum(r.get("wall_secs", 0) for r in rows)))
-if any(r.get("campaigns") for r in rows):
-    print("fuzzing: %d campaign(s), %d s; the match replays a campaign's input on %d/%d reproduced vulnerable tree(s)" % (sum(r.get("campaigns", 0) for r in rows), sum(r.get("fuzz_secs", 0) for r in rows), sum(bool(r.get("fuzzed")) for r in v if r["reproduced"]), sum(r["reproduced"] for r in v)))
+print("tokens: %d (reproduction: %d fresh, %d s of wall time in the clusters; the whole layer %d fresh, %d s)" % (sum(r["tokens"] for r in rows), sum(r.get("repro_tokens", 0) for r in rows), sum(r.get("wall_secs", 0) for r in rows), sum(r.get("layer_tokens", 0) for r in rows), sum(r.get("layer_secs", 0) for r in rows)))
+if any(r.get("campaigns") or r.get("fuzz_setup_secs") for r in rows):
+    print("fuzzing: %d campaign(s), %d s; its setup %d s and %d fresh token(s); the match replays a campaign's input on %d/%d reproduced vulnerable tree(s)" % (sum(r.get("campaigns", 0) for r in rows), sum(r.get("fuzz_secs", 0) for r in rows), sum(r.get("fuzz_setup_secs", 0) for r in rows), sum(r.get("fuzz_setup_tokens", 0) for r in rows), sum(bool(r.get("fuzzed")) for r in v if r["reproduced"]), sum(r["reproduced"] for r in v)))
 PY

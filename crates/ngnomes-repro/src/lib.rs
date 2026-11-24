@@ -298,7 +298,13 @@ impl Layer for ReproductionLayer {
         // ---- fuzzing campaigns, for the candidates whose bytes decide:
         // the toolchain, its probes and the fuzzing build, once per profile
         let offer = if cfg.fuzz.enabled && images.contains_key(&Variant::AddressUndefined) && todo.iter().any(|cl| fuzz::fits(by_id[&cl.representative])) {
-            match fuzz::ensure(ctx, &mut profile).await {
+            // What the setup costs, once per layer and in no cluster's
+            // record: its wall time without held time, and the fresh tokens
+            // of the fuzzing build's repair.
+            let (began, held, spent) = (std::time::Instant::now(), ctx.control.held_time(), ctx.tokens_used().fresh());
+            let ensured = fuzz::ensure(ctx, &mut profile).await;
+            let setup = format!("; fuzzing's setup took {} s and {} fresh token(s)", began.elapsed().saturating_sub(ctx.control.held_time().saturating_sub(held)).as_secs(), ctx.tokens_used().fresh().saturating_sub(spent));
+            let offer = match ensured {
                 Ok(fuzz::Availability::Ready(site)) => {
                     summary.push_str(&format!("; fuzzing: image {} ({} UBSan check(s); left out: {})", site.image, site.checks.len(), if site.left_out.is_empty() { "none".to_string() } else { site.left_out.join(", ") }));
                     fuzz::Offer::Ready(Arc::new(fuzz::Shared::new(*site, cfg.fuzz.parallel)))
@@ -312,7 +318,9 @@ impl Layer for ReproductionLayer {
                     summary.push_str(&format!("; fuzzing unavailable: {why}"));
                     fuzz::Offer::Unavailable(why)
                 }
-            }
+            };
+            summary.push_str(&setup);
+            offer
         } else {
             fuzz::Offer::Off
         };

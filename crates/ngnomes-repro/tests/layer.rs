@@ -1435,8 +1435,9 @@ async fn live_a_use_after_the_projects_own_release_is_seen_under_the_debugger() 
 const PKT_HARNESS: &str = "#include <stddef.h>\n#include <stdint.h>\n#include \"pkt.h\"\nint LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n    pkt_t *p = pkt_new();\n    pkt_parse(p, data, (unsigned)size);\n    return 0;\n}\n";
 const PKT_LINK: &str = "-Iinclude src/pkt.o";
 const PKT_ARTIFACT: &str = "crash-5e1f0c3a9b7d2e4f6a8c0b1d3e5f7a9c2b4d6e8f";
-/// The replay's run, as code writes it: only it carries this prefix.
-const REPLAY_RUN: &str = "ASAN_OPTIONS=\"$ASAN_OPTIONS:detect_leaks=0";
+/// The replay's run, as code writes it: the replay binary given the
+/// input's hex file.
+const REPLAY_RUN: &str = " .ngnomes-repro/crash-";
 
 /// What is read of a campaign that stopped on the fixture's overflow, in
 /// the fuzzing build, its seed code's.
@@ -1592,7 +1593,8 @@ async fn a_cluster_is_reproduced_by_a_fuzzing_campaign() {
     let report = ReproductionLayer::new().run(&c).await.unwrap();
     let s = &report.summary;
     assert!(s.contains("reproduced 1 of 1 cluster(s)") && !s.contains("flaky"), "{s}");
-    assert!(s.contains("; fuzzing: image ngnomes/") && s.contains("-fuzz:") && s.contains("(12 UBSan check(s); left out: pointer-overflow)"), "{s}");
+    assert!(s.contains("; fuzzing: image ngnomes/") && s.contains("-fuzz:") && s.contains("(12 UBSan check(s); left out: pointer-overflow); fuzzing's setup took "), "{s}");
+    assert!(s.contains(" s and 0 fresh token(s)"), "the fuzzing build validated without a repair: {s}");
     assert!(s.contains("fuzzing: 1 campaign(s) in 1 cluster(s), 0 min; 1 ended at the candidate, 1 replayed as the candidate's; 0 ended elsewhere (recorded, not replayed)"), "{s}");
     assert!(!s.contains("promoted"), "{s}");
 
@@ -1632,6 +1634,14 @@ async fn a_cluster_is_reproduced_by_a_fuzzing_campaign() {
     let last = r.runs.last().unwrap();
     assert!(last.matched_expected && last.campaign == Some(0) && last.build_command.is_empty(), "the confirmation: {last:?}");
     assert!(r.runs.iter().filter(|run| run.matched_expected).all(|run| run.campaign == Some(0)));
+    // The replay and its confirmation run with the campaign's allocation
+    // behaviour, given by code: no command sets a runtime option.
+    let replays: Vec<_> = sb.executed().into_iter().filter(|(c, _)| c.contains(REPLAY_RUN)).collect();
+    assert_eq!(replays.len(), 2, "the replay and its confirmation");
+    for (cmd, opts) in &replays {
+        assert!(!cmd.contains("ASAN_OPTIONS") && opts.env["ASAN_OPTIONS"].ends_with(":detect_leaks=0:allocator_may_return_null=1:max_allocation_size_mb=256"), "{cmd}: {:?}", opts.env);
+    }
+    assert!(r.allocation_failure_injected.is_none() && r.runs.iter().all(|run| run.capped_allocation.is_none()), "no allocation failed");
     assert!(r.tokens > 0 && r.wall_secs >= 1, "{} {}", r.tokens, r.wall_secs);
     assert!(r.approach.as_ref().is_some_and(|a| a.through_interface()), "{:?}", r.approach);
     // The input is stored as code wrote it; the harness and code's main with the reproducer's header.
@@ -1642,6 +1652,67 @@ async fn a_cluster_is_reproduced_by_a_fuzzing_campaign() {
     for kind in ["fuzz-log", "fuzz-input"] {
         assert!(kinds.values().any(|k| k == kind), "{kind}");
     }
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The replay matches at the candidate, and its confirmation shows the
+/// overflow innermost in `pkt_load`, the candidate's caller: the path rule
+/// would take it, since `pkt_load` is on the verified path, but the
+/// confirmation of a campaign's input is judged by the own-place rule, so
+/// the signal did not repeat and the record is flaky.
+#[tokio::test]
+async fn a_campaign_replays_confirmation_is_judged_by_the_own_rule() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let cfg = fuzzing_on();
+    let sb = scripted(ASAN);
+    let caller = ASAN_REPLAY.replace("    #1 0x2 in pkt_parse /work/src/pkt.c:9:5\n", "    #1 0x2 in pkt_load /work/src/pkt.c:13:5\n");
+    sb.on_sequence(REPLAY_RUN, vec![(1, ASAN_REPLAY), (1, caller.as_str())]);
+    let scan = Uuid::new_v4();
+    let (a, _b) = seed(&root, &store, scan, &cfg);
+    let rig = Rig::ready();
+    let (c, _) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), sb.clone());
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)") && s.contains("flaky"), "{s}");
+    let r = store.reproducers(scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.found_by_campaign() && r.flaky && r.notes.contains("signal did not repeat on the confirmation run"), "{}", r.notes);
+    let last = r.runs.last().unwrap();
+    assert!(!last.matched_expected && last.campaign == Some(0) && last.signature.as_ref().is_some_and(|g| g.frames.first().is_some_and(|f| f.starts_with("pkt_load "))), "the confirmation: {last:?}");
+    // The path rule alone would have taken the confirmation's report.
+    let target = ngnomes_repro::agent::target_for(&ngnomes_discovery::graph::Graph::of(store.functions(scan).unwrap(), store.call_edges(scan).unwrap()), &ngnomes_context::sources::SourceCache::new(root.clone()), &store.candidates(scan).unwrap().into_iter().find(|x| x.id == a).unwrap(), ngnomes_repro::sanitize::Variant::AddressUndefined);
+    assert_eq!(target.place, ngnomes_repro::tools::Place::Path);
+    let obs = ngnomes_repro::outcome::Observed { outcome: ReproOutcome::SanitizerError, signature: last.signature.clone(), ..Default::default() };
+    assert!(ngnomes_repro::tools::judge(&target, &obs, &Default::default()).0, "a driver's run of it would match");
+    assert!(!ngnomes_repro::tools::judge(&target.own(), &obs, &Default::default()).0);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A replay whose run the allocation cap made fail a request: the code ran
+/// on with a failed allocation the default allocator would have granted,
+/// so the record says the reproduction injects an allocation failure,
+/// which makes its report a bug.
+#[tokio::test]
+async fn a_request_the_replays_cap_refused_is_recorded_as_injection() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let cfg = fuzzing_on();
+    let sb = scripted(ASAN);
+    sb.on(REPLAY_RUN, 1, format!("==7==WARNING: AddressSanitizer failed to allocate 0x30000001 bytes\n{ASAN_REPLAY}"));
+    let scan = Uuid::new_v4();
+    let (a, _b) = seed(&root, &store, scan, &cfg);
+    let rig = Rig::ready();
+    let (c, _) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), sb.clone());
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    let r = store.reproducers(scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.found_by_campaign() && r.runs.iter().filter(|run| run.campaign.is_some()).all(|run| run.capped_allocation == Some(0x3000_0001)), "{:?}", r.runs);
+    assert_eq!(r.allocation_failure_injected.as_deref(), Some("max_allocation_size_mb=256 refused a request of 805,306,369 bytes"));
+    assert!(r.notes.contains("the replay injects an allocation failure (max_allocation_size_mb=256 refused a request of 805,306,369 bytes)"), "{}", r.notes);
+    // The agent was told so with the replay.
+    let told = reproducing(&routing).iter().flat_map(|q| q.messages.clone()).any(|m| m.role == Role::Tool && m.content.contains("allocation: the replay's cap (max_allocation_size_mb=256) refused a request of 805,306,369 bytes"));
+    assert!(told);
     fs::remove_dir_all(&root).ok();
 }
 
@@ -1750,6 +1821,8 @@ async fn a_fuzzing_build_that_does_not_validate_is_recorded_and_not_retried() {
     let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
     assert!(s.contains("reproduced 1 of 1 cluster(s)") && s.contains("; fuzzing unavailable: the project did not build for fuzzing with clang"), "{s}");
     assert!(routing.count("so the project compiles with clang for fuzzing") >= 1, "the fuzzing build's own repair ran");
+    let setup_tokens: u64 = s.split("fuzzing's setup took ").nth(1).and_then(|t| t.split(" s and ").nth(1)).and_then(|t| t.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(0);
+    assert!(setup_tokens > 0, "the repair's tokens are the setup's, in no cluster's record: {s}");
     let tc = store.build_profiles().unwrap()[0].fuzz.clone().unwrap();
     assert!(tc.ready && tc.build_failed.as_deref().is_some_and(|f| f.contains("did not validate")), "{tc:?}");
     assert!(rig.build.snapshots().is_empty());

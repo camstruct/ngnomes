@@ -136,7 +136,7 @@ pub fn report_markdown(f: &Facts) -> String {
             if !f.sanitized_build.is_empty() {
                 s.push_str(&format!("Project built with sanitizers ({}):\n\n```\n{}\n```\n\n", rep.sanitizer, f.sanitized_build.join("\n")));
             }
-            s.push_str(&format!("Reproducer (compiler flags `{}`):\n\n```\n{}\n```\n\n", flags, ngnomes_repro::portable::build_and_run(rep.build_and_run.trim(), &flags)));
+            s.push_str(&format!("Reproducer (compiler flags `{}`):\n\n```\n{}\n```\n\n", flags, ngnomes_repro::portable::record_commands(rep, &flags)));
             if let Some(g) = &rep.signature {
                 s.push_str(&format!("Observed: `{}`", g.headline.trim()));
                 if !g.frames.is_empty() {
@@ -244,9 +244,10 @@ fn campaign_paragraph(c: &ngnomes_core::domain::FuzzCampaign, input: Option<&(St
     };
     let raw = input.map(|(name, _)| format!(" The raw input is `reproducer/{name}`.")).unwrap_or_default();
     format!(
-        "The input was found by a coverage-guided fuzzing campaign: libFuzzer ran the harness `reproducer/{harness}`{copy_of} for {} s ({} executions) against the project built with clang, AddressSanitizer, UndefinedBehaviorSanitizer and SanitizerCoverage; {shrunk}. `reproducer/ngnomes_replay.c` reads the input file and calls the harness once; the run above is that replay against the sanitized build.{raw}\n\n",
+        "The input was found by a coverage-guided fuzzing campaign: libFuzzer ran the harness `reproducer/{harness}`{copy_of} for {} s ({} executions) against the project built with clang, AddressSanitizer, UndefinedBehaviorSanitizer and SanitizerCoverage; {shrunk}. `reproducer/ngnomes_replay.c` reads the input file and calls the harness once; the run above is that replay against the sanitized build, with AddressSanitizer's options as the campaign ran: leaks not looked for, and a request over {} MB failing and returning NULL.{raw}\n\n",
         c.seconds_run,
-        ngnomes_repro::fuzz::grouped(c.executions)
+        ngnomes_repro::fuzz::grouped(c.executions),
+        ngnomes_repro::fuzz::ALLOCATION_CAP_MB
     )
 }
 

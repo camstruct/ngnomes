@@ -530,7 +530,7 @@ build again.
 | `reports/<scan>/INDEX.md` | the overview: vulnerabilities, bugs, unverified candidates, clusters the provider's safeguards refused to reproduce, and what was set aside on purpose (documented behaviour, misuse of the interface) |
 | `reports/<scan>/findings.sarif` | one result per report, for tooling |
 | `reports/<scan>/ngnomes-<scan8>-<n>-<function>/` | `REPORT.md`, `report.json`, `fix.patch`, `reproducer/`, `tests/`, `evidence/` |
-| `scans/<id>/reproducers.jsonl` `fuzz[]` | with fuzzing on, every campaign a cluster ran: its harness, build, bounds and seed, executions and coverage, how far it got in the candidate's function, how it ended, and what it found (without the input's bytes unless it was replayed). A run that replays a campaign's input names it in `campaign`; the record's `tokens` and `wall_secs` say what the cluster cost |
+| `scans/<id>/reproducers.jsonl` `fuzz[]` | with fuzzing on, every campaign a cluster ran: its harness, build, bounds and seed, executions and coverage, how far it got in the candidate's function, how it ended, and what it found (without the input's bytes unless it was replayed). A run that replays a campaign's input names it in `campaign`, and `capped_allocation` holds a request its allocation cap refused, which makes the record one that injects an allocation failure; the record's `tokens` and `wall_secs` say what the cluster cost, and the layer's summary what fuzzing's setup cost |
 | `profiles/` | validated build profiles with their snapshot image tags |
 | `cache/` | caches shared by scans: briefings, function units, conventions, fix patterns, rules |
 
@@ -556,9 +556,12 @@ References.
 - A reproducer that replays an input a **fuzzing campaign** found says
   so in the proof of concept, in a paragraph written by code: the
   harness, how long the campaign ran, the input's size, and what the
-  replay main does. Its directory holds the harness, `ngnomes_replay.c`,
-  the input as the hex file the replay reads (`crash-<sha12>.hex`) and
-  as raw bytes (`crash-<sha12>.bin`).
+  replay main does. Its run is shown with the allocator options it ran
+  with inside the harness, which a shell outside it does not have
+  (`ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1:max_allocation_size_mb=256`).
+  Its directory holds the harness, `ngnomes_replay.c`, the input as the
+  hex file the replay reads (`crash-<sha12>.hex`) and as raw bytes
+  (`crash-<sha12>.bin`).
 
 ## Publishing branches and drafts
 
@@ -604,7 +607,7 @@ model.
 | `scripts/bench.sh` | One known defect, given its function: is it found on the commit before the fix, and is the fixed commit left alone. Cheap; a diagnostic | a model |
 | `scripts/selfbench.sh REPO` | Writes bench cases from a checkout's own recent fixing commits | git |
 | `scripts/cvebench.sh RECORDS.json` | Writes bench cases from published records (a CVE list with fixing commits), each dated by its fix | git |
-| `scripts/reprobench.sh` | Single cases through build and reproduction: did a reproducer fire, by which signal, and what reproducing it cost. To compare with and without fuzzing, run it with `--fuzz off` and `--fuzz on`, the model pinned, on cases of byte parsers | Docker, a model |
+| `scripts/reprobench.sh` | Single cases through build and reproduction: did a reproducer fire, by which signal, and what reproducing it cost, in its clusters and in the layer as a whole (fuzzing's setup is the layer's, once). To compare with and without fuzzing, run it with `--fuzz off` and `--fuzz on`, the model pinned, on cases of byte parsers, and read the layer's cost beside the clusters' | Docker, a model |
 | `scripts/trials.sh` | The build layer on four real projects | Docker, a model |
 
 ```sh

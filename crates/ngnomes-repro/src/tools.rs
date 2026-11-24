@@ -142,6 +142,10 @@ pub struct CampaignInput {
     /// The campaign that found it.
     pub campaign: u32,
     pub bytes: Vec<u8>,
+    /// Code's replay of it: the harness that found it and code's main,
+    /// built and run against the sanitized build. The only way it runs.
+    pub build: String,
+    pub run: String,
 }
 
 impl ReproState {
@@ -149,12 +153,14 @@ impl ReproState {
         self.runs.last()
     }
 
-    /// The campaign whose input a run replays, whoever asks for it: its
+    /// The campaign whose input a run reads, as far as code can tell: its
     /// build or run command, or a file of the reproducer's, names the hex
     /// file code wrote for a campaign's input or code's replay main, or a
-    /// file they name holds such an input's bytes under another name. Such
-    /// a run replays what a search found, however it is started: it is
-    /// judged by the own-place rule, and nothing it shows is promoted.
+    /// file they name holds such an input's bytes, raw or as hex, under
+    /// another name. Bytes copied into a driver's own source are not
+    /// recognised. Such a run is code's replay or is refused
+    /// (`not_a_replay`); it is judged by the own-place rule, and nothing it
+    /// shows is promoted.
     pub fn campaign_named(&self, build: &str, run: &str) -> Option<u32> {
         let latest = self.inputs.last()?.campaign;
         let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
@@ -175,6 +181,31 @@ impl ReproState {
             }
         }
         texts().any(|t| t.contains(crate::fuzz::REPLAY_NAME)).then_some(latest)
+    }
+
+    /// Why a run that reads campaign `k`'s input is refused, if it is: the
+    /// input runs only as code's replay of it, build and run as code
+    /// composed them. Another harness, a driver of the agent's, or code's
+    /// main given another input would be recorded as the campaign's find
+    /// with a harness or an input the campaign never ran.
+    pub fn not_a_replay(&self, k: u32, build: &str, run: &str) -> Option<String> {
+        if self.inputs.iter().any(|i| i.build == build && i.run == run) {
+            return None;
+        }
+        let replays: Vec<String> = self.inputs.iter().filter(|i| i.campaign == k).map(|i| format!("build: {}\nrun: {}", i.build, i.run)).collect();
+        let again = if replays.is_empty() { String::new() } else { format!(" Run code's replay again as it is:\n{}", replays.join("\n")) };
+        Some(format!("refused: this run reads the input fuzzing campaign {} found, and a campaign's input runs only as code's replay of it, through the harness that found it and code's main: a run of it by another harness, by a driver of yours or with code's main and another input would be recorded as what the campaign found. A driver of your own reproduces from an input you construct, never one a campaign found.{again}", k + 1))
+    }
+
+    /// Whether code wrote `path` for a fuzzing campaign's replay: the
+    /// harness copy a campaign built, an input's hex file, code's main
+    /// and initializer, or a copy of a project file. Such a file stays as
+    /// code wrote it, since the record says the campaign ran it.
+    pub fn code_wrote(&self, path: &str) -> bool {
+        let fuzzed = !self.campaigns.is_empty();
+        self.inputs.iter().any(|i| i.path == path)
+            || self.harnesses.iter().any(|(h, _)| h == path)
+            || fuzzed && (path == crate::fuzz::REPLAY_PATH || path == crate::fuzz::INIT_PATH || path.starts_with(&format!("{REPRO_DIR}/tree-")))
     }
 
     /// Runs that showed a signal other than the predicted one, and the
@@ -295,6 +326,9 @@ impl Tool for WriteReproducer {
         if content.trim().is_empty() {
             return Ok(ToolResult::error("content must not be empty"));
         }
+        if self.state.lock().unwrap().code_wrote(&path) {
+            return Ok(ToolResult::error(format!("refused: {path} is code's own file for a fuzzing campaign's replay (the harness that found an input, code's main, the input's hex file or a copy of a project file), and it stays as code wrote it: the record says the campaign ran it. Write your own files under other names")));
+        }
         if let Some(bad) = screen::screen(&path, content) {
             return Ok(ToolResult::error(format!("refused: reproducers may not use {bad}; a minimal reproducer only calls the project's code")));
         }
@@ -361,7 +395,9 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     // This run's canary and, with a peer, its addresses: drawn now, so
     // nothing written before the run can hold them.
     let session = peer::Session::draw(script);
-    let mut env = settings.env.clone();
+    // A replay of a campaign's input runs as the campaign did: code's
+    // options, never a command's.
+    let mut env = if target.place == Place::Own { crate::fuzz::replay_env(&settings.env) } else { settings.env.clone() };
     env.extend(session.env(script.is_some()));
     if let Some(script) = script {
         if let Err(why) = peer::prepare(sandbox, script, &session).await? {
@@ -407,6 +443,11 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         }
     }
     record.exit_code = last_out.as_ref().and_then(|o| o.exit_code);
+    // A request the replay's cap refused: the code went on with a failed
+    // allocation the default allocator would have granted.
+    if target.place == Place::Own {
+        record.capped_allocation = last_out.as_ref().and_then(|o| crate::fuzz::capped_allocation(&format!("{}\n{}", o.stderr, o.stdout)));
+    }
     let mut obs = observed.unwrap_or(Observed { outcome: ReproOutcome::NotReproduced, signature: None, report: String::new(), ..Default::default() });
     if let Some(out) = &last_out {
         if let Some(id) = evidence.put("run-log", out.describe().as_bytes()) {
@@ -553,6 +594,13 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         report.push_str(&format!("signal: {} {} — {}\nframes: {}\n", sig.tool, sig.kind, sig.headline, if sig.frames.is_empty() { "(none in tree)".to_string() } else { sig.frames.join(" ← ") }));
     }
     report.push_str(&format!("prediction check: {}\n", why));
+    if let Some(n) = record.capped_allocation {
+        report.push_str(&format!(
+            "allocation: the replay's cap (max_allocation_size_mb={}) refused a request of {} bytes, and the code ran on with the failed allocation: what follows is a failure path the default allocator would not have taken, and a reproduction through it is recorded as allocation-failure injection\n",
+            crate::fuzz::ALLOCATION_CAP_MB,
+            crate::fuzz::grouped(n)
+        ));
+    }
     report.push_str(&coverage::diagnose(&record.reachability, &target.file, &target.function));
     report.push('\n');
     if let Some(heard) = &heard {
@@ -651,8 +699,10 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
 /// run; the innermost frame in the project must be the candidate's
 /// (`outcome::at_candidate`); and the kind must be the family's own, with
 /// no family that takes every kind, a SEGV on the zero page only for the
-/// families a NULL dereference belongs to, and a stack exhausted by
-/// recursion only for the resource family.
+/// pointer family, the one a NULL dereference belongs to, and a stack
+/// exhausted by recursion only for the resource family, whose one class
+/// a campaign is offered (unbounded recursion, CWE-674) shows as nothing
+/// else.
 fn judge_own(target: &Target, obs: &Observed, sig: &ngnomes_core::domain::CrashSignature) -> (bool, String) {
     let c = &target.candidate;
     let what = format!("{} {}", sig.tool, sig.kind);
@@ -675,15 +725,23 @@ fn judge_own(target: &Target, obs: &Observed, sig: &ngnomes_core::domain::CrashS
     if !at.at_candidate() {
         return (false, format!("{what} at {frame}, which is not {}() or a function it calls with it on the stack: the fault is elsewhere", target.function));
     }
-    let zero_page = outcome::zero_page(sig, &obs.report) && !matches!(c.family, CweFamily::Pointer | CweFamily::Resource);
+    let zero_page = outcome::zero_page(sig, &obs.report) && c.family != CweFamily::Pointer;
     // AddressSanitizer's stack-overflow is the stack exhausted by
-    // recursion (CWE-674), not a write past a buffer on it.
-    let exhausted = sig.kind == "stack-overflow" && c.family != CweFamily::Resource;
-    if c.family == CweFamily::Input || zero_page || exhausted || !outcome::family_matches(c.family, obs) {
+    // recursion (CWE-674), not a write past a buffer on it; and that is
+    // the one kind the resource family's recursion shows as.
+    let exhausted = sig.kind == "stack-overflow";
+    let kind_ok = match c.family {
+        CweFamily::Input => false,
+        CweFamily::Resource => exhausted,
+        family => !exhausted && outcome::family_matches(family, obs),
+    };
+    if zero_page || !kind_ok {
         let why = if zero_page {
             format!("a SEGV on the zero page is a NULL dereference, not a {} defect", c.family.as_str())
         } else if exhausted {
             format!("a stack overflow is the stack exhausted by unbounded recursion (the resource family's CWE-674), not a {} defect", c.family.as_str())
+        } else if c.family == CweFamily::Resource {
+            "unbounded recursion (CWE-674) shows as the stack exhausted, and this is another kind".to_string()
         } else {
             format!("that kind does not fit the {} family of this candidate", c.family.as_str())
         };
@@ -813,8 +871,16 @@ impl Tool for RunReproducer {
             let st = self.state.lock().unwrap();
             (st.iteration, st.campaign_named(&build, &run))
         };
+        // A campaign's input runs only as code's replay of it: through the
+        // harness that found it and code's main, as the record and the
+        // advisory say it was.
+        if let Some(k) = campaign {
+            if let Some(why) = self.state.lock().unwrap().not_a_replay(k, &build, &run) {
+                return Ok(ToolResult::error(why));
+            }
+        }
         let files = current_files(&self.state);
-        // A run of what a fuzzing campaign found is the campaign's, whoever starts it.
+        // Code's replay of what a campaign found is the campaign's, whoever starts it.
         let target = match campaign {
             Some(_) => Arc::new(self.target.own()),
             None => Arc::clone(&self.target),
@@ -1595,12 +1661,15 @@ mod tests {
         no(segv(CweFamily::Spatial), "zero page");
         no(segv(CweFamily::Temporal), "zero page");
         ok(segv(CweFamily::Pointer));
-        ok(segv(CweFamily::Resource));
+        no(segv(CweFamily::Resource), "zero page");
         // A recursion that exhausts the stack is no buffer overflow, though ASan calls it one.
         let recursion = &["rec_body src/rec.c:9", "rec_body src/rec.c:12", "rec_body src/rec.c:12"];
         no(run(&own, "asan", "stack-overflow", recursion), "stack exhausted by unbounded recursion");
-        let unbounded = Target { candidate: VulnerabilityCandidate { family: CweFamily::Resource, expected_signal: ExpectedSignal::Asan, ..own.candidate.clone() }, ..own.clone() };
+        let unbounded = Target { candidate: VulnerabilityCandidate { family: CweFamily::Resource, expected_signal: ExpectedSignal::Crash, ..own.candidate.clone() }, ..own.clone() };
         ok(run(&unbounded, "asan", "stack-overflow", recursion));
+        // Unbounded recursion shows as nothing else: not a NULL dereference, nor a SEGV elsewhere in memory.
+        no(run(&unbounded, "asan", "null-pointer", &["rec_body src/rec.c:9"]), "shows as the stack exhausted");
+        no(run(&unbounded, "asan", "SEGV", &["rec_body src/rec.c:9"]), "shows as the stack exhausted");
         ok(run(&own, "asan", "stack-buffer-overflow", &["rec_body src/rec.c:9"]));
         assert!(run(&Target { place: Place::Path, ..own.clone() }, "asan", "stack-overflow", recursion).0, "a driver's run is judged as before");
         // A leak and a hang show no place.

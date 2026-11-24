@@ -108,11 +108,13 @@ check() {
 hex() { od -An -tx1 -v "$1" | tr -d ' \n' | fold -w 64; echo; }
 
 # replay NAME HARNESS INPUT: the input through the harness and code's main,
-# against the standard build compiled by gcc (fuzz::replay_commands).
+# against the standard build compiled by gcc (fuzz::replay_build_command,
+# fuzz::replay_run_command), with the options code gives a replay
+# (fuzz::replay_env), which ASAN_OPTIONS above already carries.
 replay() {
     gcc $STANDARD ".ngnomes-repro/$2" .ngnomes-repro/ngnomes_replay.c -o ".ngnomes-repro/ngnomes_replay-$1" -Iinclude .ngnomes/build-std/librec.a
     { echo "# nGnomes fuzz input"; hex "$3"; } > ".ngnomes-repro/$1.hex"
-    ASAN_OPTIONS="$ASAN_OPTIONS:detect_leaks=0:max_allocation_size_mb=256" ".ngnomes-repro/ngnomes_replay-$1" ".ngnomes-repro/$1.hex" > "$tmp/replay.out" 2> "$tmp/replay.err" && echo "exit 0" >> "$tmp/replay.err" || echo "exit $?" >> "$tmp/replay.err"
+    ".ngnomes-repro/ngnomes_replay-$1" ".ngnomes-repro/$1.hex" > "$tmp/replay.out" 2> "$tmp/replay.err" && echo "exit 0" >> "$tmp/replay.err" || echo "exit $?" >> "$tmp/replay.err"
     rewrite < "$tmp/replay.err" > "$out/$1.replay"
 }
 

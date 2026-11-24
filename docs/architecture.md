@@ -805,7 +805,7 @@ matched record is never refused.
 | Data race | Placed by its two accesses: the innermost project frames of either access stack must be in the candidate's function, its file or on its path. A frame further up is a caller the racing threads share; such a report is a side observation, and a race on a coverage counter is ignored. A concurrency candidate runs in the ThreadSanitizer build, whose report also answers a memory error predicted behind a race |
 | Timeout | A hang only for a candidate that predicts one, and never while the loopback peer was left with the target's last message unanswered: the peer sends one reply per message and then only listens, so a client that waits for an answer the script does not have is waiting, not hanging. This is read per connection, from the whole log: what a connection received after its own last reply and before any close, once the listener's scripted replies are used up. A log longer than what is read, wherever the limit falls, settles nothing. A run that ends with a reply still due (the target sent without the pause the peer answers after) is judged as it is, with a note. The agent is told what the peer received after its last reply |
 | Logic candidate | Matches on one thing only: an assertion of the quoted rule on what the target observably did, raised by the driver with coverage of the candidate's function, or by the target itself. A sanitizer error met on the way is a different defect and is promoted |
-| An input a campaign found | Judged by the own-place rule wherever it runs: the campaign's gate, the minimized input's check, the replay and its confirmation, Layer 5 and the upstream check. The innermost frame in the project must be the candidate's, by name or by a line of its range (an inlined copy folded into its caller counts), or a function at most two calls below it, or one its text names, with the candidate further up the same stack. The kind must be the family's own, and no family takes every kind; a SEGV on the zero page counts only for the pointer and resource families, a stack overflow only for the resource family, and a hang, a leak or a fault the harness raised never. A run of such an input is the campaign's whoever starts it: the agent's own run of the replay, or of the input's bytes under another name, is judged and recorded the same way |
+| An input a campaign found | Judged by the own-place rule wherever it runs: the campaign's gate, the minimized input's check, the replay and its confirmation, Layer 5 and the upstream check. The innermost frame in the project must be the candidate's, by name or by a line of its range (an inlined copy folded into its caller counts), or a function at most two calls below it, or one its text names, with the candidate further up the same stack. The kind must be the family's own, and no family takes every kind; a SEGV on the zero page counts only for the pointer family, a stack overflow only for the resource family and the resource family only by a stack overflow (the one class of it a campaign is offered, unbounded recursion), and a hang, a leak or a fault the harness raised never. Such a run is made with the campaign's allocation behaviour, given by code. The input runs only as code's replay of it: the agent may run that replay again as it is, and a run that reads the input any other way is refused, as far as code can tell it does: by the hex file's name, by code's main, or by a file of the reproducer's whose content is the input's bytes, raw or as hex. Bytes copied into a driver's own source are not recognised. The files code wrote for a replay are not the agent's to overwrite |
 
 Coverage is collected on every run, also when the driver dies on its assertion or
 the sanitizer aborts. A file is reported as not executed only if the dump can tell,
@@ -862,8 +862,8 @@ proposes inputs; code decides.
 
 *Who is offered it.* Code decides (`fuzz::fits`): a candidate of the spatial,
 temporal, pointer, integer or arithmetic family, or of the resource family's
-unbounded recursion (CWE-674), which shows as a stack overflow; that predicts no
-hang, race, uninitialised read or assertion; whose trigger the input decides, or
+unbounded recursion (CWE-674) predicted to crash, which shows as a stack overflow;
+that predicts no hang, race, uninitialised read or assertion; whose trigger the input decides, or
 nobody established; and that the verifier neither left to an observed state nor
 found reachable only by misuse. Concurrency, logic and input-family defects are not
 fuzzed: their oracles are ThreadSanitizer, a quoted rule and the observer.
@@ -978,17 +978,24 @@ input as found is replayed.
 and code's fixed main reads it, copies it into a block of exactly its size and calls
 the harness once. The harness, the main and the hex file become reproducer files.
 The replay builds them with the standard build's compiler and the reproducers' flags
-against the sanitized build, and runs with the campaign's allocation cap in its
-recorded command. It is an ordinary run judged by the own-place rule. When the
-minimized input does not show the fault there, the input as found is replayed the
-same way. `submit_reproducer` takes the replay as it takes any matched run, and the
+against the sanitized build. It is an ordinary run judged by the own-place rule, and
+it runs with the campaign's allocation behaviour (leaks not looked for, a request
+over 256 MB failing and returning NULL), which code gives every run judged by that
+rule, in every layer, rather than writing it into the command: no command sets a
+runtime option. A request the cap refused in the replay, one the default allocator
+would have granted, is recorded on the run, and the record then injects an
+allocation failure: the code went on with a failed allocation, so its report is a
+bug. When the minimized input does not show the fault there, the input as found is
+replayed the same way. `submit_reproducer` takes the replay as it takes any matched run, and the
 confirmation repeats it under the same rule.
 
 *Records.* Every campaign is kept on the reproducer record: its harness, build,
 bounds and seed, what libFuzzer counted, how far it got, how it ended, and what it
 found, without the bytes unless they were replayed. A run that replays a campaign's
-input names it. The record also keeps the cluster's fresh tokens and wall time, for
-comparing scans with and without fuzzing.
+input names it, and a request its allocation cap refused. The record also keeps the
+cluster's fresh tokens and wall time, for comparing scans with and without fuzzing;
+what the layer spends once, the toolchain's probes and install and the fuzzing
+build with its repair, is in no cluster's record, and the layer's summary states it.
 
 **Decided by code**
 
@@ -1002,6 +1009,7 @@ comparing scans with and without fuzzing.
 | A campaign's checks | The UndefinedBehaviorSanitizer checks both compilers reported on the probe's triggers, measured per toolchain |
 | What leaves a fuzzing container | An input whose campaign's own report passes the own-place rule, and nothing else. A minimized input only when it passes again on its own |
 | Nothing a campaign proposes is promoted | A run that replays a campaign's input shows no unexpected signal, and a crash a campaign met elsewhere is kept on the campaign only |
+| A replay's allocation failure | A request the replay's allocation cap refused, read from the sanitizer's warning, is recorded on the run when the default allocator would have granted it, and makes the record one that injects an allocation failure |
 | What can be observed | A release function must have a releasing role in the facts and must never reach `free()`: a block that can go back to the C library is AddressSanitizer's to watch. A release prediction names the release function, the pointer it is given, the project function that hands such blocks out again, and the function that uses the stale pointer. A watched object is named as a member expression (`ctx->name`; only `->`, `.` and a numeric index) or as the project function that returns the block, with its size parameter |
 
 **Settings that matter:** `reproduction.max_clusters`, `include_plausible`,
@@ -1165,8 +1173,9 @@ flowchart TD
    reproducer that replays an input a fuzzing campaign found says so, written by
    code: the harness, the campaign's time and executions, the build it ran
    against, the input's size as found and as replayed, and what the replay main
-   does. The advisory ships the files the replay's commands name, and the input as
-   raw bytes beside the hex file the replay reads.
+   does. Its run is shown with the allocator options code gave it, which a shell
+   outside the harness does not have. The advisory ships the files the replay's
+   commands name, and the input as raw bytes beside the hex file the replay reads.
 4. **Identity and duplicates.** The report records the git commit, the tree hash,
    the file and the function. Duplicate hints come from the tree's CHANGELOG, NEWS
    and reflog; a GitHub and NVD query is opt-in (`report.check_upstream`).
@@ -1379,7 +1388,7 @@ Benches measure what tests cannot. None is part of `cargo test`; the
 | `upstream_check` (an example of the patch crate) | Makes "found" a matter of execution. The scan's matched reproducers are first run again on the tree as scanned, in a fresh, network-less container of the sanitizer build: the control. Then each known fix is written into such a container, the tree is rebuilt and they run once more. A reproducer that fires in the control and falls silent under a fix, with the defect's landmark lines shown to run by the coverage dump, reproduced the defect that fix removes. The lines are read where the fix put them: moved by its hunks, and a line it rewrote is the lines it wrote in its place. Silent with the lines unreached, unknown or deleted by the fix is told apart; a run that does not build, or that runs out of time without predicting a hang, could not run; and one that no longer fires in the control counts for nothing. Each run is read for itself, so an image whose build fails with the fix in leaves only its own runs unable to run. No model, and nothing is written to the scan's store |
 | `scripts/selfbench.sh` | Writes cases from a checkout's own recent fixes, by the fix-history pass's rules. No model |
 | `scripts/cvebench.sh` | Writes cases from published records that name fixing commits, each dated by its fix. A case's functions are those whose lines hold a changed line on either side of the fix |
-| `scripts/reprobench.sh` | The same cases through build and reproduction: was a reproducer matched, and by which signal. The fixed tree is the control. With `--fuzz on` campaigns run, and each record says whether the match replays a campaign's input and what reproducing the case cost: fresh tokens, wall time, campaigns |
+| `scripts/reprobench.sh` | The same cases through build and reproduction: was a reproducer matched, and by which signal. The fixed tree is the control. With `--fuzz on` campaigns run, and each record says whether the match replays a campaign's input and what reproducing the case cost: fresh tokens, wall time and campaigns of its clusters, and beside them what the layer spent once, the whole layer's and fuzzing's setup |
 
 A generated case says where a fix was, not what the defect was, so such a bench is
 read through the grader and across many cases. Nothing the grader says reaches a
