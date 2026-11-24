@@ -349,7 +349,12 @@ impl LlmProvider for FlagOnce {
         if repro_agent && !self.flagged.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return Err(ngnomes_core::error::Error::Provider("claude-code: giving up after 4 attempt(s): claude reported an error: API Error: Sonnet 5.5's safeguards flagged this session (https://www.anthropic.com/legal/aup)".into()));
         }
-        self.inner.complete(req).await
+        let mut resp = self.inner.complete(req).await?;
+        // Each reproduction call costs a thousand tokens, so the summary's count shows them.
+        if repro_agent {
+            resp.usage.prompt_tokens = 1000;
+        }
+        Ok(resp)
     }
 }
 
@@ -372,6 +377,10 @@ async fn a_safeguard_refusal_costs_one_iteration_not_the_cluster() {
     assert_eq!(r.iterations, 2, "the refused iteration counts, the second reproduces");
     assert!(r.notes.contains("iteration 1 refused by the provider's safeguards"), "{}", r.notes);
     assert!(!r.refused && !r.was_refused(), "a matched record is not refused");
+    // The second iteration ran on the strong tier: its tokens are the
+    // cluster's, in the record and in the layer's summary alike.
+    assert!(r.tokens >= 3000, "{}", r.tokens);
+    assert!(report.summary.ends_with(&format!("; agent tokens {}k", r.tokens / 1000)), "{}", report.summary);
     fs::remove_dir_all(&root).ok();
 }
 

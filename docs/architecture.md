@@ -1137,9 +1137,12 @@ confirmation repeats it under the same rule.
 bounds and seed, what libFuzzer counted, how far it got, how it ended, and what it
 found, without the bytes unless they were replayed. A run that replays a campaign's
 input names it, and a request its allocation cap refused. The record also keeps the
-cluster's fresh tokens and wall time, for comparing scans with and without fuzzing;
-what the layer spends once, the toolchain's probes and install and the fuzzing
-build with its repair, is in no cluster's record, and the layer's summary states it.
+cluster's fresh tokens, those of both its providers (an iteration after a refusal by
+the provider's safeguards runs on the strong tier), and its wall time, for comparing
+scans with and without fuzzing; the layer's summary sums the same tokens as `agent
+tokens`. What the layer spends once,
+the toolchain's probes and install and the fuzzing build with its repair, is in no
+cluster's record, and the layer's summary states it.
 
 **Decided by code**
 
