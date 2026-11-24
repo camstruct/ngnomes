@@ -138,9 +138,9 @@ reproduction's, patched with the patch layer's.
 |---|---|---|---|
 | curl, OpenSSL | dev | dev | tuned on from the start |
 | libXi | dev | dev | the scan of its set, made while it was held out, was read for a week to fix the reproduction layer, and its stored outcomes (which functions held known defects, what the investigations did there) were read for three discovery measurements that decided what to build |
-| glibc | held-out | held-out | a glibc scan was read once, for two decision investigations, and none of the functions they examined holds a known defect of its set. The callee-targets change read its ledger, its investigation plan and its tree's function names and bodies, and the arm-differences change read its counts |
+| glibc | held-out | held-out | a glibc scan was read once, for two decision investigations, and none of the functions they examined holds a known defect of its set. The callee-targets change read its ledger, its investigation plan and its tree's function names and bodies, and the arm-differences change read its counts. Before the rule for who is offered a fuzzing campaign was chosen, its alternatives were checked on facts made from one of its CVE trees, at the function its fix changes |
 | krb5 | held-out | held-out | the next reproduction milestone, and the project the fuzzing comparison is decided on: its byte parsers, the ASN.1/DER decoders among them, carry fuzz harnesses of their own, and the comparison's arm with fuzzing off is the milestone, so one reading of its outcomes serves both. No scan of it has been read to change a layer, but the arm-differences change was made reading its tree's code |
-| FFmpeg | held-out | held-out | kept held out past the next reproduction milestone. No scan of it has been read to change a layer, but the arm-differences change was made reading its tree's code |
+| FFmpeg | held-out | held-out | kept held out past the next reproduction milestone. No scan of it has been read to change a layer, but the arm-differences change was made reading its tree's code, and before the rule for who is offered a fuzzing campaign was chosen, its alternatives were checked on facts made from two of its CVE trees, at the functions their fixes change |
 | GnuTLS, Wireshark | held-out | held-out | no scan of theirs has been read to change a layer, but the arm-differences change was made reading their trees' code |
 | SSSD | held-out | held-out | no scan of it has been read to change a layer; the arm-differences change read its counts |
 
@@ -154,8 +154,14 @@ counted glibc's and SSSD's selections and set files; and callee targets,
 which read glibc's ledger, plan and tree. Neither can be judged on a
 project it read. For arm differences no held-out project is clean
 (glibc and SSSD only by counts, if counts are accepted); for callee
-targets every one is but glibc. The projects stay held out for every
-other change.
+targets every one is but glibc. One reproduction change read held-out
+projects in the same way: who is offered a fuzzing campaign, whose
+alternatives (reach from the interface functions that take bytes, over
+every edge, without tables, or by direct calls only) were checked on
+facts made from two FFmpeg CVE trees and a glibc one, at the functions
+their fixes change, before the interface rule was chosen. It cannot be
+judged on FFmpeg or glibc; krb5, on which fuzzing is decided, was not
+read. The projects stay held out for every other change.
 
 A project leaves the held-out half of a layer once its scan is read to
 change that layer, and does not come back: `setbench.sh --generate`
