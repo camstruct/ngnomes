@@ -640,6 +640,25 @@ class Scoreboard(ScanSet):
         o = setscore.outcomes(self.scan)
         self.assertEqual((o["patch_untried"], o["patch_to_do"]), (1, 2))
 
+    def test_a_patch_layer_that_left_a_cluster_says_so_apart_from_the_reproduction(self):
+        # Every cluster reproduced; the patch layer skipped one for time.
+        jsonl(os.path.join(self.scan, "clusters.jsonl"), [{"id": "k-shared", "representative": "elsewhere", "members": ["elsewhere", "copy-at"]},
+                                                          {"id": "k-fill", "representative": "fill-at", "members": ["fill-at"]},
+                                                          {"id": "k-other", "representative": "copy-other", "members": ["copy-other"]}])
+        self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}, {"stage": "reproduction", "outcome": "Succeeded"},
+                                                    {"stage": "patch", "outcome": "Succeeded",
+                                                     "summary": "3 cluster(s) to patch; accepted 2 of 2 patch(es), 1 skipped for time"}]})
+        _, total = self.rows()
+        self.assertEqual(total["reproduction"], {"clusters": 3, "made_again": 0, "to_do": 3, "tried": 3, "beyond_max_clusters": 0, "complete": True, "incomplete": None})
+        self.assertEqual(total["patch"], {"to_do": 3, "untried": 1, "cut_short": 0, "complete": False, "incomplete": "of 3 cluster(s) to patch, 1 not tried"})
+        table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path)
+        self.assertIn("the patch layer of scan scan left clusters unpatched (of 3 cluster(s) to patch, 1 not tried): they read as not patched\n", table)
+        self.assertNotIn("the reproduction of scan scan left clusters unfinished", table)
+        # Without its patch layer the record says nothing of patching.
+        self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}, {"stage": "reproduction", "outcome": "Succeeded"}]})
+        _, total = self.rows()
+        self.assertNotIn("patch", total)
+
     def test_at_the_fix_is_counted_by_the_points_at_it_everywhere(self):
         # in-copy is silenced through a point filed in the fixed function
         # that quotes none of its lines: silenced, not at the fix.

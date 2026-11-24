@@ -40,7 +40,9 @@ fields):
   - a record of a run that left clusters untried, cut short or stopped
     before they concluded (a staged run's `staged.complete`, a scan's
     `reproduction.complete`, both setscore.py's `outcomes`), or one that
-    ran reproduction and says nothing of how it ended;
+    ran reproduction and says nothing of how it ended; and one of a scan
+    whose patch layer left clusters untried or cut short (its
+    `patch.complete`), which read as not patched;
   - a record of a run that reproduced whose reproducers were not run with
     the fixes in (no check, a check made before its reproducers, or one
     that could run none of them): one such record would turn the whole
@@ -514,8 +516,8 @@ def own_refusals(name, path, rec, man):
     manifest observed (or scored before records named it); it is a staged
     repeat's record without what its staged layers did; its run left
     clusters untried or cut short, or ran reproduction with no word of how
-    it ended; or its reproduction ran and its reproducers were not run with
-    the fixes in."""
+    it ended, or its patch layer left clusters untried or cut short; or its
+    reproduction ran and its reproducers were not run with the fixes in."""
     out = []
     total = rec["total"]
     seen = man["observed"].get("scan")
@@ -553,6 +555,11 @@ def own_refusals(name, path, rec, man):
             out.append("%s: %s ran reproduction and does not say how its clusters ended (scored before records did): score it again" % (name, path))
         elif ended.get("complete") is not True:
             out.append("%s: %s is of a run that left clusters untried or cut short (%s)" % (name, path, ended.get("incomplete") or "see its counts"))
+        # Its patch layer, apart: a cluster it left untried or cut short reads as not patched.
+        patched = total.get("patch")
+        if isinstance(patched, dict) and patched.get("complete") is not True:
+            out.append("%s: %s is of a run whose patch layer left clusters untried or cut short (%s): they read as not patched" % (
+                name, path, patched.get("incomplete") or "see its counts"))
     if (staged or ran_reproduction(man)) and not checked(total):
         out.append("%s: the reproducers of %s were not run with the fixes in (check: %s): every record of a run that reproduced is checked, or "
                    "the comparison would read some by the fix and some by place. Run upstream_check, score it again with --checked and, for a "

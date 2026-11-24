@@ -832,7 +832,10 @@ tokens as spent on them), and passes over, by name, a file that is no
 scored record. A scan whose reproduction left clusters untried, cut
 short or stopped before they concluded is said to be so under its
 scoreboard, and its record says how its reproduction ended
-(`reproduction`), which a comparison reads. A stored cluster with no
+(`reproduction`), which a comparison reads; one whose patch layer left
+clusters untried or cut short is said to be so apart (`patch`: they
+read as not patched, and its reproduction may have tried every
+cluster). A stored cluster with no
 record of its own each of whose candidates a cluster stored after it, or
 one with its representative's record, holds was made again
 (`made_again`), and is no cluster to do. An earlier version's resumed
@@ -1112,7 +1115,8 @@ fix` is one rule in a comparison), a staged repeat's record without
 what its staged layers did, a record of
 a run that left clusters untried or cut short or that ran reproduction
 with no word of how it ended (a staged repeat's `staged`, a scan's
-`reproduction`), a record of a run that reproduced whose reproducers
+`reproduction`), a record of a scan whose patch layer left clusters
+untried or cut short (its `patch`), a record of a run that reproduced whose reproducers
 were not run with the fixes in (one such record would turn the whole
 comparison from `silenced` to the place of the fix), any field in which
 two manifests of one arm differ, and any field in which the arms differ

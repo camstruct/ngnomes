@@ -1546,6 +1546,28 @@ class Compare(ts.Scratch):
         self.assertIn("the headline is `known defects at the fix`", text)
         self.assertNotIn("clusters reproduced", text)
 
+    def test_a_scan_whose_patch_layer_left_a_cluster_is_refused_by_the_patch_layer_s_word(self):
+        # Scans through the patch layer (no base): every cluster reproduced,
+        # and in one record the patch layer skipped a cluster for time.
+        scan = changed(MANIFEST, base=None, options={"until": "patch", "reproduce_all": "no"},
+                       observed__layers=["inventory", "build", "context", "discovery", "reproduction", "patch"])
+        done = {"to_do": 3, "tried": 3, "complete": True, "incomplete": None}
+
+        def through_patch(patch):
+            rec = scored(["patched"], staged=False)
+            rec["total"]["reproduction"] = dict(done)
+            rec["total"]["patch"] = patch
+            return rec
+
+        whole = through_patch({"to_do": 3, "untried": 0, "cut_short": 0, "complete": True, "incomplete": None})
+        left = through_patch({"to_do": 3, "untried": 1, "cut_short": 0, "complete": False, "incomplete": "of 3 cluster(s) to patch, 1 not tried"})
+        status, text = self.compared(self.arm("a", [whole] * 2, [scan] * 2), self.arm("b", [whole] * 2, [scan] * 2))
+        self.assertEqual(status, 0, text)
+        status, text = self.compared(self.arm("c", [whole, left], [scan] * 2), self.arm("d", [whole] * 2, [scan] * 2))
+        self.assertEqual(status, 2, text)
+        self.assertIn("is of a run whose patch layer left clusters untried or cut short (of 3 cluster(s) to patch, 1 not tried): they read as not patched", text)
+        self.assertNotIn("is of a run that left clusters untried or cut short", text, "its reproduction tried every cluster")
+
     def test_staged_records_are_read_by_their_own_layers_tokens(self):
         staged = {"tokens": 2_000_000, "fresh_tokens": 1_000_000, "clusters_reproduced": 2, "clusters_refused": 1, "complete": True}
         a = self.arm("a", [scored(["silenced"], staged=staged, refused=1)] * 4, [MANIFEST] * 4)

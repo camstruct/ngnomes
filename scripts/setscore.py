@@ -101,7 +101,9 @@ summary. A scan that did not complete is scored as it stands, and the
 table says how it ended. For a scan that ran reproduction the record
 says how its clusters ended (`reproduction`, by `outcomes`): one that
 left clusters untried, cut short, or stopped before they concluded is
-said to be so, since they read as tried and not reproduced. A stored
+said to be so, since they read as tried and not reproduced; and, for a
+scan that ran its patch layer, how that layer's clusters did (`patch`),
+one it left untried or cut short reading as not patched. A stored
 cluster with no record of its own each of whose candidates a later
 cluster, or one with its representative's record, holds was made again
 (`made_again`), and is no cluster to do: a copy an earlier version's
@@ -841,8 +843,14 @@ def outcomes(scan_dir, max_clusters=None, patch=None, patch_max=None):
 
 
 def unfinished(o):
-    """What a scan's reproduction (and patching) left undone, in words, or
+    """What a scan's reproduction and patching left undone, in words, or
     "" when nothing was."""
+    return "; ".join(p for p in (unfinished_reproduction(o), unfinished_patch(o)) if p)
+
+
+def unfinished_reproduction(o):
+    """What a scan's reproduction left undone, in words, or "" when
+    nothing was: the clusters it read as tried and not reproduced."""
     parts = []
     if o["untried"]:
         parts.append("%d not tried (failed, skipped for time or for want of a sanitizer image, cut short by the layer's deadline or stopped by the operator's cancel: the layer's summary and the log's notes say which)" % o["untried"])
@@ -852,15 +860,18 @@ def unfinished(o):
         parts.append("%d stopped by the scan's token budget (pipeline.max_tokens_per_scan)" % len(o["stopped_by_budget"]))
     if o.get("stopped"):
         parts.append("%d stopped by the layer's deadline or the operator before they concluded" % len(o["stopped"]))
-    said = "of %d cluster(s) to do, %s" % (o["to_do"], ", ".join(parts)) if parts else ""
+    return "of %d cluster(s) to do, %s" % (o["to_do"], ", ".join(parts)) if parts else ""
+
+
+def unfinished_patch(o):
+    """What a scan's patch layer left undone, in words, or "" when nothing
+    was (or it did not run): the clusters it read as not patched."""
     patch = []
     if o.get("patch_untried"):
         patch.append("%d not tried" % o["patch_untried"])
     if o.get("patch_cut_short"):
         patch.append("%d cut short by the model, a token budget, the layer's deadline or the operator" % len(o["patch_cut_short"]))
-    if patch:
-        said += ("; " if said else "") + "of %d cluster(s) to patch, %s" % (o["patch_to_do"], ", ".join(patch))
-    return said
+    return "of %d cluster(s) to patch, %s" % (o["patch_to_do"], ", ".join(patch)) if patch else ""
 
 
 def lines_of_file(path):
@@ -1121,13 +1132,19 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
     # (`complete` false), and the fixes it did not reach are unchecked.
     total["check"] = check
     total["check_complete"] = record.get("complete") if record else None
-    # How the reproduction (and patching) ended, for a scan that ran it:
-    # one that left clusters untried or cut short is no measurement of them.
+    # How the reproduction ended, for a scan that ran it, and apart from it
+    # how its patch layer did, for one that ran that: a layer that left
+    # clusters untried or cut short is no measurement of them, the first
+    # reading as tried and not reproduced, the second as not patched.
     if ran_layer(run, "reproduction"):
         o = outcomes(scan_dir)
-        left = unfinished(o)
+        left = unfinished_reproduction(o)
         total["reproduction"] = {"clusters": o["clusters"], "made_again": o["made_again"], "to_do": o["to_do"], "tried": o["tried"],
                                  "beyond_max_clusters": o["beyond_max_clusters"], "complete": not left, "incomplete": left or None}
+        if "patch_to_do" in o:
+            unpatched = unfinished_patch(o)
+            total["patch"] = {"to_do": o["patch_to_do"], "untried": o["patch_untried"], "cut_short": len(o["patch_cut_short"]),
+                              "complete": not unpatched, "incomplete": unpatched or None}
     # The points upheld at no known fix, and how the reproduction of each
     # ended: the proxy by execution for whether they are real. Beside it,
     # the judgments of the ledger they meet.
@@ -1250,9 +1267,11 @@ def summary(rows, totals, cutoff=None, out=sys.stdout):
             made, " (%d found by execution, with no run of their own that matched a prediction: no check runs them again)" % (made - replay) if replay != made else "",
             sum(x for x in ran if x is not None) if any(x is not None for x in ran) else "?", "them" if replay == made else "the %d it can run" % replay,
             sum(t.get("reproducers_firing_again") or 0 for t in totals)))
-    unfinished_scans = [t for t in totals if (t.get("reproduction") or {}).get("complete") is False]
-    for t in unfinished_scans:
-        w("the reproduction of scan %s left clusters unfinished (%s): they read as tried and not reproduced\n" % (t.get("scan"), t["reproduction"].get("incomplete")))
+    for t in totals:
+        if (t.get("reproduction") or {}).get("complete") is False:
+            w("the reproduction of scan %s left clusters unfinished (%s): they read as tried and not reproduced\n" % (t.get("scan"), t["reproduction"].get("incomplete")))
+        if (t.get("patch") or {}).get("complete") is False:
+            w("the patch layer of scan %s left clusters unpatched (%s): they read as not patched\n" % (t.get("scan"), t["patch"].get("incomplete")))
     refused = sum(t.get("refused_clusters") or 0 for t in totals)
     if refused:
         w("clusters the provider's safeguards refused, nothing concluded: %d (reproduction.retry_refused makes them again)\n" % refused)
