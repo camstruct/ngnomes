@@ -359,8 +359,10 @@ impl Layer for ReproductionLayer {
                 }
             }
             if blocked > 0 {
+                const NAMED: usize = 4;
                 let types: Vec<String> = needed.into_iter().collect();
-                summary.push_str(&format!("; fuzzing: {by_class} cluster(s) fit by class, {blocked} blocked by the interface (every interface function that reaches them takes {}, which only code outside the tree makes)", interface::pointers(&types)));
+                let more = if types.len() > NAMED { format!(" ({} more type(s))", types.len() - NAMED) } else { String::new() };
+                summary.push_str(&format!("; fuzzing: {by_class} cluster(s) fit by class, {blocked} blocked by the interface (every interface function that reaches them takes {}{more}, which only code outside the tree makes)", interface::pointers(&types[..types.len().min(NAMED)])));
             }
             if by_class > 0 && !ways_in.applies {
                 summary.push_str("; fuzzing: the facts were made before typedef names were recorded, so the interface does not decide who is offered a campaign (the context layer records them when it runs again)");
