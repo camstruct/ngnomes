@@ -107,6 +107,17 @@ pub struct Ties {
     /// the verifier quoted, each with its file: a lock a thread is blocked
     /// on at a hang's limit is one the claim names where such a line took it.
     pub quoted: Vec<(String, u32)>,
+    /// The candidate's landmark lines in its file, as the judge reads them
+    /// (`coverage::landmark_lines`, as the target's own are read): coverage
+    /// that one of them ran ties an assertion raised outside the tree.
+    pub landmarks: Vec<u32>,
+    /// Those of them that call a release, by code: the C library's `free`
+    /// or `realloc`, or a function the API roles give a releasing role (a
+    /// deallocator, or one that frees what its argument owns). A leak is a
+    /// reference dropped before its release only where coverage shows such
+    /// a line did not run; a landmark that releases nothing (an early exit,
+    /// the faulty statement) says nothing of a release.
+    pub releases: Vec<u32>,
 }
 
 /// A function that reads a member the candidate's code writes.
@@ -134,6 +145,13 @@ impl Ties {
             .and_then(|n| graph.find_in(n, c.primary_location.file.to_str()))
             .map(|f| Site { function: f.name.clone(), file: f.file.to_string_lossy().into_owned(), range: (f.line_start, f.line_end) });
         let Some(f) = graph.function_of(c) else { return ties };
+        // The candidate's landmark lines, and those of them that release.
+        let body = sources.function(f);
+        ties.landmarks = crate::coverage::landmark_lines(&body, f.line_start, &c.landmarks);
+        let body_code = blanked(&body);
+        let body_lines: Vec<&str> = body_code.lines().collect();
+        let line_of = |n: u32| n.checked_sub(f.line_start).and_then(|i| body_lines.get(i as usize).copied());
+        ties.releases = ties.landmarks.iter().copied().filter(|n| line_of(*n).is_some_and(|line| calls_release(graph, line))).collect();
         // The callers' lines that call the candidate, and those the
         // verifier quoted that read what an earlier call of it returned: a
         // variable the caller assigned from the call. The call's own line
@@ -299,6 +317,24 @@ fn blanked(source: &str) -> String {
 fn call_at(line: &str, function: &str) -> Option<usize> {
     let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
     line.match_indices(function).map(|(i, _)| i).find(|&i| !line[..i].ends_with(ident) && line[i + function.len()..].trim_start().starts_with('('))
+}
+
+/// The names a line of code calls: identifiers followed by an argument
+/// list.
+fn called(line: &str) -> impl Iterator<Item = &str> {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    line.match_indices(|c: char| c.is_ascii_alphabetic() || c == '_').filter(move |(i, _)| !line[..*i].ends_with(ident)).filter_map(move |(i, _)| {
+        let end = line[i..].find(|c: char| !ident(c)).map_or(line.len(), |k| i + k);
+        line[end..].trim_start().starts_with('(').then_some(&line[i..end])
+    })
+}
+
+/// Whether a line of code calls a release: the C library's `free` or
+/// `realloc` (`reallocarray` is `realloc` with its size in two
+/// arguments), or a function the API roles give a releasing role.
+fn calls_release(graph: &Graph, line: &str) -> bool {
+    use ngnomes_core::domain::RoleKind;
+    called(line).any(|name| matches!(name, "free" | "realloc" | "reallocarray") || graph.roles.get(name).is_some_and(|roles| roles.iter().any(|r| matches!(r.kind, RoleKind::Deallocator | RoleKind::Clears))))
 }
 
 /// The variable `line` assigns what its call of `function` returns to:
@@ -1232,8 +1268,10 @@ fn called_null(sig: &CrashSignature) -> bool {
 ///   where one has a frame of the project's, otherwise every record's that
 ///   has one. LeakSanitizer names where a block was allocated and never
 ///   the code that dropped the last pointer to it, so a leak also counts
-///   where valid coverage shows the candidate ran and its landmark lines
-///   (the release the claim names) did not, and a record is direct.
+///   where valid coverage shows the candidate ran and none of its landmark
+///   lines that call a release (`Ties::releases`, found by code) did, and
+///   a record with a frame of the project's is direct. A landmark that
+///   releases nothing says nothing of a release.
 /// - a data race, by its two access stacks.
 /// - a use after free or a double free, by its use, release and
 ///   allocation stacks. A use after free also counts where valid coverage
@@ -1278,8 +1316,9 @@ fn placed_by_stacks(target: &Target, obs: &Observed, sig: &CrashSignature, reach
             if placed {
                 return Ok(None);
             }
-            if ran && !reach.lines_expected.is_empty() && reach.lines_reached.is_empty() && leaks.records.iter().any(|r| r.direct) {
-                return Ok(Some(format!("placed by a reference dropped before its release: coverage shows {name}() ran and its landmark lines ({}) did not", reach.lines_expected.iter().map(u32::to_string).collect::<Vec<_>>().join(","))));
+            let releases = &target.ties.releases;
+            if ran && !releases.is_empty() && releases.iter().all(|l| reach.lines_expected.contains(l) && !reach.lines_reached.contains(l)) && !direct.is_empty() {
+                return Ok(Some(format!("placed by a reference dropped before its release: coverage shows {name}() ran and its release at line {} did not", releases.iter().map(u32::to_string).collect::<Vec<_>>().join(","))));
             }
             let which = if direct.is_empty() { "every leak record" } else { "a direct leak record" };
             Err(format!("{what}: {name}() is on the allocation stack of no record that places the leak ({which} must hold it){or}: those blocks were allocated elsewhere (side observation). Make the block {name}() is responsible for leak"))
@@ -3236,9 +3275,10 @@ mod tests {
     /// is direct (a cycle), where every record with a frame of the
     /// project's was. LeakSanitizer never names the code that dropped the
     /// last pointer, so a leak also counts where valid coverage shows the
-    /// candidate ran and its landmark lines (the release it names) did not,
-    /// with a direct record. Blocks only the driver allocated are its own,
-    /// and a cut report settles nothing.
+    /// candidate ran and its landmark line that calls a release did not,
+    /// with a direct record of the project's: a landmark that releases
+    /// nothing says nothing of a release. Blocks only the driver allocated
+    /// are its own, and a cut report settles nothing.
     #[test]
     fn a_leak_is_placed_by_the_records_that_say_whose_blocks_leaked() {
         let t = rec_target(CweFamily::Resource, ExpectedSignal::Asan);
@@ -3265,12 +3305,22 @@ mod tests {
         let mut corrected = t.clone();
         corrected.ties.corrected = Some(Site { function: "rec_new".into(), file: "src/rec_util.c".into(), range: (1, 9) });
         assert!(judged(&corrected, &[(true, &other)], &no_coverage()).0);
-        // A reference dropped before its release, shown by coverage.
+        // A reference dropped before its release, shown by coverage that
+        // the candidate ran and its landmark line that releases did not.
         let (ok, why) = judged(&t, &[(true, &other)], &counted(true, &[]));
-        assert!(ok && why.contains("placed by a reference dropped before its release") && why.contains("landmark lines (14) did not"), "{why}");
-        assert!(!judged(&t, &[(true, &other)], &counted(true, &[14])).0, "the release ran");
-        assert!(!judged(&t, &[(true, &other)], &no_coverage()).0, "no coverage");
-        assert!(!judged(&t, &[(false, &other)], &counted(true, &[])).0, "no direct record");
+        assert!(!ok && why.contains("a direct leak record must hold it"), "a landmark that releases nothing (an early exit, the faulty line) is no release: {why}");
+        let mut releasing = t.clone();
+        releasing.ties.releases = vec![14];
+        let (ok, why) = judged(&releasing, &[(true, &other)], &counted(true, &[]));
+        assert!(ok && why.contains("placed by a reference dropped before its release") && why.contains("its release at line 14 did not"), "{why}");
+        assert!(!judged(&releasing, &[(true, &other)], &counted(true, &[14])).0, "the release ran");
+        assert!(!judged(&releasing, &[(true, &other)], &no_coverage()).0, "no coverage");
+        assert!(!judged(&releasing, &[(true, &other)], &counted(false, &[])).0, "the candidate never ran");
+        assert!(!judged(&releasing, &[(false, &other)], &counted(true, &[])).0, "no direct record");
+        let driver_only = ["rec_main_alloc /work/.ngnomes-repro/repro.c:4", MAIN];
+        assert!(!judged(&releasing, &[(true, &driver_only), (false, &other)], &counted(true, &[])).0, "the one direct record is the driver's own");
+        releasing.ties.releases = vec![15];
+        assert!(!judged(&releasing, &[(true, &other)], &counted(true, &[])).0, "a release line the coverage did not read");
         // A report cut through its records.
         let mut cut = read(&leaked(&[(true, &deep)]));
         cut.leaks.cut = true;
@@ -3448,6 +3498,34 @@ mod tests {
         }
         assert!(call_at("x = rec_find (t);", "rec_find").is_some() && call_at("my_rec_find(t);", "rec_find").is_none() && call_at("rec_finder(t);", "rec_find").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The release a dropped reference skips is found by code: a landmark
+    /// line of the candidate's that calls the C library's `free` or
+    /// `realloc`, or a function the API roles give a releasing role (a
+    /// deallocator, or one that frees what its argument owns). A landmark
+    /// that calls another function, or names a release only in a comment,
+    /// releases nothing.
+    #[test]
+    fn the_release_lines_are_the_landmarks_that_call_a_release() {
+        use ngnomes_core::domain::{ApiRole, FunctionRecord, RoleKind, RoleSource};
+        let dir = std::env::temp_dir().join(format!("ngnomes-releases-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let source = "void rec_reset(struct tab *t) {\n    t->rows = NULL;\n    if (t->rows) free(t->rows);\n    if (t->list) rec_release(t->list);\n    rec_clear(t);\n    rec_flush(t);\n    /* free(t->x) */ rec_note(t);\n}\n";
+        std::fs::write(dir.join("src/rec.c"), source).unwrap();
+        let reset = FunctionRecord { id: Uuid::new_v4(), file: PathBuf::from("src/rec.c"), name: "rec_reset".into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: 1, line_end: 8, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: Some(true), excluded: false, touches: vec![], arm_differences: vec![] };
+        let mut graph = Graph::of(vec![reset.clone()], vec![]);
+        let role = |name: &str, kind| ApiRole { name: name.into(), function: None, kind, param: None, may_return_null: false, source: RoleSource::Name, note: String::new() };
+        for (name, kind) in [("rec_release", RoleKind::Deallocator), ("rec_clear", RoleKind::Clears), ("rec_flush", RoleKind::Allocator)] {
+            graph.roles.insert(name.into(), vec![role(name, kind)]);
+        }
+        let mut c = candidate();
+        (c.function_name, c.function, c.primary_location.file) = ("rec_reset".into(), Some(reset.id), PathBuf::from("src/rec.c"));
+        c.landmarks = "t->rows = NULL, then free(t->rows), rec_release(t->list), rec_clear(t), rec_flush(t) and rec_note(t)".into();
+        let ties = Ties::of(&graph, &SourceCache::new(dir.clone()), &c);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ties.landmarks, vec![3, 4, 5, 6, 7]);
+        assert_eq!(ties.releases, vec![3, 4, 5], "free, a deallocator and a function that clears; an allocator and a release named in a comment release nothing");
     }
 
     /// What the candidate returned is used on a line that reads the

@@ -192,7 +192,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let store = FileStore::open(&PathBuf::from(dir))?;
     let scan = uuid::Uuid::parse_str(scan)?;
-    let graph = ngnomes_discovery::graph::Graph::of(store.functions(scan)?, store.call_edges(scan)?);
+    let mut graph = ngnomes_discovery::graph::Graph::of(store.functions(scan)?, store.call_edges(scan)?);
+    // The API roles, as the layer's graph holds them: a release line a
+    // dropped reference skipped is one that calls a releasing function.
+    for r in store.api_roles(scan)? {
+        graph.roles.entry(r.name.clone()).or_default().push(r);
+    }
     let sources = ngnomes_context::sources::SourceCache::new(PathBuf::from(tree));
     let candidates: HashMap<uuid::Uuid, VulnerabilityCandidate> = store.candidates(scan)?.into_iter().map(|c| (c.id, c)).collect();
     let kinds: HashMap<String, String> = store.artifacts(scan)?.into_iter().map(|a| (a.id, a.kind)).collect();
