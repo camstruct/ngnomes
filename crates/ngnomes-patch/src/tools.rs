@@ -109,6 +109,16 @@ impl ClusterJob {
     pub fn inventory_paths(&self) -> Vec<String> {
         self.inventory.sources.iter().map(|p| p.to_string_lossy().into_owned()).collect()
     }
+    /// The plain build's directory the cluster's containers drop: where it
+    /// has one of its own (`BuildDirs::plain_apart`) and the project's
+    /// suite does not run on it (`SuitePlan::plain_build`). A reproducer
+    /// or a test linked against that uninstrumented library, however it
+    /// found it (a command that names it, a `find`, a script), runs code
+    /// no patch rebuilt into the sanitized build reaches: a correct patch
+    /// would never silence it, and an unchanged one could pass for one.
+    pub fn plain_dropped(&self) -> Option<&str> {
+        self.settings.dirs.plain_apart(&self.inventory.sources).filter(|_| !self.suite.plain_build)
+    }
     /// A reproducer's link takes the coverage shim.
     pub fn links_shim(&self) -> bool {
         self.settings.env.get("NGNOMES_LDFLAGS").is_some_and(|l| l.split_whitespace().any(|w| w == shim_object()))
@@ -151,12 +161,19 @@ pub async fn prepare<'a>(sandbox: &dyn Sandbox, job: &'a ClusterJob) -> Result<C
         let flags = job.variant.flags(job.settings.coverage);
         shim = sandbox.exec(&format!("cc {flags} -c {REPRO_DIR}/ngnomes_shim.c -o {}", shim_object()), &opts).await?.success();
     }
-    for r in &job.reproducers {
+    put_files(sandbox, &job.reproducers).await?;
+    Ok(if shim { Cow::Borrowed(job) } else { Cow::Owned(job.without_shim()) })
+}
+
+/// Write these reproducers' files into the container.
+async fn put_files(sandbox: &dyn Sandbox, reproducers: &[ReproInfo]) -> Result<()> {
+    let opts = ExecOptions::timeout(120);
+    for r in reproducers {
         for (path, content) in &r.files {
             sandbox.exec(&write_command(path, content), &opts).await?;
         }
     }
-    Ok(if shim { Cow::Borrowed(job) } else { Cow::Owned(job.without_shim()) })
+    Ok(())
 }
 
 /// Build the sanitizer variant (the plan's build steps). Returns (ok, log).
@@ -719,15 +736,39 @@ pub fn signal_function(sig: &ngnomes_core::domain::CrashSignature) -> Option<Str
     sig.frames.iter().find(|f| !f.starts_with("? ") && !ngnomes_repro::outcome::is_driver_frame(f)).map(|f| f.split(' ').next().unwrap_or("?").to_string())
 }
 
-/// Run every reproducer of the cluster against the patched tree. `diff`
-/// is the current patch, so a signal raised in a function it does not
-/// touch can be told from one it caused.
+/// Run every reproducer of the cluster against the tree in `sandbox`,
+/// each as a replay of its record is made, the way the upstream check
+/// makes one: from an emptied reproducer directory (the coverage shim
+/// aside) holding its own files alone, built and run by its own commands.
+/// A record whose build makes nothing then runs nothing, never the binary
+/// a sibling's build left there. The directory is left as `prepare` left
+/// it, every reproducer's files and nothing a replay built, for whatever
+/// runs next (a regression command finds there what it finds on the
+/// unpatched tree). `diff` is the current patch, so a signal raised in a
+/// function it does not touch can be told from one it caused.
 pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, iteration: u32, diff: &str) -> Result<ReproResults> {
+    run_each(sandbox, job, evidence, iteration, diff, true).await
+}
+
+/// Run the cluster's reproducers in the reproducer directory as the
+/// caller left it: nothing is emptied or written. The upstream check
+/// empties it and writes one record's files itself, and its later
+/// replays of that record run the binary the first one built.
+pub async fn run_in_place(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, iteration: u32, diff: &str) -> Result<ReproResults> {
+    run_each(sandbox, job, evidence, iteration, diff, false).await
+}
+
+async fn run_each(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, iteration: u32, diff: &str, alone: bool) -> Result<ReproResults> {
     let mut res = ReproResults { mitigated: true, no_new_signal: true, landmarks_still_reached: None, ..Default::default() };
     let changed = changed_functions(diff, &job.functions);
     let lines = changed_lines(diff);
     let taken = releases_taken(diff, &job.releases, &job.functions);
+    let opts = ExecOptions::timeout(120);
     for (i, r) in job.reproducers.iter().enumerate() {
+        if alone {
+            sandbox.exec(&ngnomes_repro::tools::clear_command(), &opts).await?;
+            put_files(sandbox, std::slice::from_ref(r)).await?;
+        }
         // As many executions as the reproduction needed to show the signal, at least.
         let repeat = crate::replay_executions(&r.repro).max(ngnomes_repro::tools::default_executions(&r.target, &job.settings));
         let (record, obs, text) = execute_run(sandbox, &r.target, &job.settings, evidence, iteration, &r.build, &r.run, Some(repeat), r.observe.as_ref(), r.peer.as_ref()).await?;
@@ -821,6 +862,10 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
             res.landmarks_still_reached = Some(res.landmarks_still_reached.unwrap_or(true) && l);
         }
         res.records.push(record);
+    }
+    if alone {
+        sandbox.exec(&ngnomes_repro::tools::clear_command(), &opts).await?;
+        put_files(sandbox, &job.reproducers).await?;
     }
     Ok(res)
 }

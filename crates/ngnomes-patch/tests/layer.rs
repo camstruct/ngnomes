@@ -1006,6 +1006,135 @@ async fn a_replay_runs_its_own_files_alone_without_the_plain_build() {
     fs::remove_dir_all(&root).ok();
 }
 
+/// An autotools profile built out of the tree twice: plain in
+/// `.ngnomes/build`, sanitized in `.ngnomes/build-san`, with this test
+/// command; and a second reproducer of the seeded cluster whose matched
+/// run built nothing (`echo nobuild`), its file `/* C */`.
+fn out_of_tree_with_a_sibling(store: &MemoryStore, scan: Uuid, test: Vec<String>) {
+    use ngnomes_core::domain::BuildVariant;
+    let mut p = store.build_profiles().unwrap().remove(0);
+    p.plain.configure = vec!["mkdir -p .ngnomes/build".into(), "cd .ngnomes/build && ../../configure".into()];
+    p.plain.build = vec!["cd .ngnomes/build && make".into()];
+    p.sanitized = Some(BuildVariant { configure: vec!["mkdir -p .ngnomes/build-san".into(), "cd .ngnomes/build-san && ../../configure".into()], build: vec!["cd .ngnomes/build-san && make".into()], env: Default::default() });
+    p.test = test;
+    p.test_baseline = None;
+    store.put_build_profile(p).unwrap();
+    let src = store.put_artifact(scan, "reproducer-source", "test", b"/* C */\nint main(void){ return 0; }\n").unwrap();
+    let mut sibling = store.reproducers(scan).unwrap().remove(0);
+    (sibling.id, sibling.artifacts) = (Uuid::new_v4(), vec![src.id]);
+    sibling.runs[0].build_command = "echo nobuild".into();
+    store.put_reproducer(scan, sibling).unwrap();
+}
+
+/// Every replay of a reproducer in `cmds` was made alone: after the
+/// reproducer directory was emptied, with one reproducer's files written
+/// (`/* header */` is the seeded one's, built by `BUILD`; `/* C */` the
+/// sibling's, built by `echo nobuild`) and that reproducer's build alone.
+/// Returns how many replays there were.
+fn every_replay_alone(cmds: &[String]) -> usize {
+    let clear = ngnomes_repro::tools::clear_command();
+    let runs: Vec<usize> = cmds.iter().enumerate().filter(|(_, x)| *x == RUN).map(|(i, _)| i).collect();
+    for &ran in &runs {
+        let cleared = cmds[..ran].iter().rposition(|x| *x == clear).unwrap_or_else(|| panic!("no emptied directory before the run at {ran}: {cmds:#?}"));
+        let between = &cmds[cleared..ran];
+        let wrote = |marker: &str| between.iter().any(|x| x.contains("cat > '.ngnomes-repro/repro.c'") && x.contains(marker));
+        let (own, other) = if wrote("/* C */") { (("/* C */", "echo nobuild"), ("/* header */", BUILD)) } else { (("/* header */", BUILD), ("/* C */", "echo nobuild")) };
+        assert!(wrote(own.0) && !wrote(other.0), "one reproducer's files before the run at {ran}: {between:#?}");
+        assert!(between.iter().any(|x| x == own.1) && !between.iter().any(|x| x == other.1), "its own build alone before the run at {ran}: {between:#?}");
+    }
+    runs.len()
+}
+
+/// The patch layer reads a reproducer as the reproduction made it and as
+/// the upstream check replays it. Its validation's container drops the
+/// plain build's own directory, where the suite does not run on it: a
+/// reproducer that found the uninstrumented library there (with `find`,
+/// say) fired on code no patch rebuilds, and a correct patch never
+/// mitigated it. And each reproducer of the cluster is replayed from an
+/// emptied reproducer directory holding its own files alone, so one whose
+/// build makes nothing runs nothing, never its sibling's binary. The
+/// directory is left with every reproducer's files, as `prepare` left it.
+#[tokio::test]
+async fn a_patch_is_validated_without_the_plain_build_and_each_reproducer_alone() {
+    use ngnomes_patch::upstream::replays;
+    use ngnomes_repro::tools::Evidence;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let sb = scripted();
+    let (c, _provider) = ctx_with(&root, store.clone(), &cfg, sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    out_of_tree_with_a_sibling(&store, c.scan, vec![]);
+    let job = replays(&c).await.unwrap().remove(0);
+    assert_eq!(job.reproducers.len(), 2);
+    assert_eq!(job.plain_dropped(), Some(".ngnomes/build"));
+    sb.on(RUN, 1, OVERFLOW_AT_9);
+    let evidence = Evidence { store: Arc::new(MemoryStore::new()), scan: c.scan, created_by: "test".into() };
+    let (v, log, _) = ngnomes_patch::validate::validate(&c, &job, &the_fix(), &ngnomes_patch::validate::Regression::None, &evidence).await.unwrap();
+    assert!(v.applies && v.compiles && !v.repro_mitigated, "{log}");
+    let cmds = sb.commands();
+    let at = |pred: &dyn Fn(&str) -> bool| cmds.iter().position(|x| pred(x)).unwrap_or_else(|| panic!("{cmds:#?}"));
+    let (dropped, built) = (at(&|x| x == "rm -rf -- '.ngnomes/build'"), at(&|x| x == "cd .ngnomes/build-san && make"));
+    assert!(dropped < built, "the plain build is gone before the patched tree is built: {cmds:#?}");
+    assert_eq!(every_replay_alone(&cmds), 2, "{cmds:#?}");
+    // Left as `prepare` left it: every reproducer's files, nothing a replay built.
+    let last = cmds.iter().rposition(|x| x == RUN).unwrap();
+    let after = &cmds[last..];
+    let cleared = after.iter().position(|x| *x == ngnomes_repro::tools::clear_command()).expect("emptied after the last replay");
+    for marker in ["/* header */", "/* C */"] {
+        assert!(after[cleared..].iter().any(|x| x.contains("cat > '.ngnomes-repro/repro.c'") && x.contains(marker)), "{marker} written back: {after:#?}");
+    }
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The working container follows the same rule, so the replay of the
+/// reproducers on the unpatched tree that comes before any edit (a
+/// reproducer that cannot run there ends the cluster) reads each as the
+/// validations will: with the plain build gone, and each replay alone. A
+/// project whose suite runs only on the plain build keeps it, in every
+/// container the suite runs in.
+#[tokio::test]
+async fn the_working_container_replays_as_the_validations_do() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted();
+    let llm = RoutingMock::with("root_cause", Tests::Unknown);
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    // No test command, as the libXi profile has none.
+    out_of_tree_with_a_sibling(&store, c.scan, vec![]);
+    sb.on(RUN, 0, "");
+    let report = PatchLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("of 1 patch(es)"), "{}", report.summary);
+    let cmds = sb.commands();
+    let drop = "rm -rf -- '.ngnomes/build'";
+    let (first_drop, first_run) = (cmds.iter().position(|x| x == drop), cmds.iter().position(|x| x == RUN));
+    assert!(first_drop.is_some() && first_drop < first_run, "the plain build is gone before the replay on the unpatched tree: {cmds:#?}");
+    // The working container, the patched tree's and the unpatched tree's: each drops it.
+    assert_eq!(cmds.iter().filter(|x| *x == drop).count(), 3, "{cmds:#?}");
+    // The replay on the unpatched tree, the agent's run_reproducers, the validation: two reproducers each, each alone.
+    assert_eq!(every_replay_alone(&cmds), 6, "{cmds:#?}");
+    fs::remove_dir_all(&root).ok();
+
+    // A suite that runs only on the plain build: no container of the cluster's drops it.
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), RoutingMock::with("root_cause", Tests::Unknown), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    // `sh run-tests.sh` names no build directory: it cannot be aimed at the sanitized build.
+    out_of_tree_with_a_sibling(&store, c.scan, vec!["sh run-tests.sh".into()]);
+    sb.on(RUN, 0, "");
+    PatchLayer::new().run(&c).await.unwrap();
+    let cmds = sb.commands();
+    assert!(cmds.iter().any(|x| x == "cd .ngnomes/build && make"), "the suite rebuilds the plain build: {cmds:#?}");
+    assert!(!cmds.iter().any(|x| x == drop), "{cmds:#?}");
+    assert_eq!(every_replay_alone(&cmds), 6, "{cmds:#?}");
+    fs::remove_dir_all(&root).ok();
+}
+
 /// A reproducer whose signal comes only sometimes is read by several
 /// replays: on the tree as scanned it fires only if it fires every time,
 /// so one that does not is intermittent and counts for no fix; with a fix

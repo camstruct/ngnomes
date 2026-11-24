@@ -27,6 +27,11 @@ pub struct SuitePlan {
     pub baseline: Option<TestBaseline>,
     /// Which build the tests exercise, for the audit trail.
     pub mode: String,
+    /// The tests run on the plain build, rebuilt with the patch: the
+    /// containers they run in keep its directory. Every other plan runs
+    /// on the variant's build, and its containers drop the plain build's
+    /// own directory (`ClusterJob::plain_dropped`).
+    pub plain_build: bool,
 }
 
 impl SuitePlan {
@@ -144,38 +149,79 @@ fn candidates(profile: &BuildProfile, plan: &Plan, variant: Variant) -> Vec<Suit
         }
     }
     if separate {
-        out.push(SuitePlan { prepare: profile.plain.build.clone(), commands: profile.test.clone(), env: profile.plain.env.clone(), mode: "plain build, rebuilt with the patch".into(), ..Default::default() });
+        out.push(SuitePlan { prepare: profile.plain.build.clone(), commands: profile.test.clone(), env: profile.plain.env.clone(), mode: "plain build, rebuilt with the patch".into(), plain_build: true, ..Default::default() });
     }
     out
 }
 
 /// Decide how the suite runs in this variant's containers by measuring
 /// the candidates on the pristine variant image: the first that passes,
-/// or the first with its failing baseline when none does.
-pub async fn plan(ctx: &LayerContext, profile: &BuildProfile, variant_plan: &Plan, variant: Variant, image: &str) -> Result<SuitePlan> {
+/// or the first with its failing baseline when none does. Each is
+/// measured in a container laid out as those it would run in: one on the
+/// variant's build without the plain build's own directory, where it has
+/// one (`BuildDirs::plain_apart` over `sources`), one on the plain build
+/// with it.
+pub async fn plan(ctx: &LayerContext, profile: &BuildProfile, variant_plan: &Plan, variant: Variant, image: &str, sources: &[std::path::PathBuf]) -> Result<SuitePlan> {
     if profile.test.is_empty() {
         return Ok(SuitePlan::default());
     }
     let cfg = &ctx.config.patch;
     let limits = ResourceLimits { memory: cfg.memory.clone(), cpus: cfg.cpus, pids_limit: cfg.pids_limit };
     let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(image.to_string()), false, "suite-baseline").with_limits(limits);
-    let sandbox = ctx.sandboxes.create(&spec).await?;
+    let apart = BuildDirs::of(profile, variant_plan).plain_apart(sources).map(str::to_string);
     let timeout = ctx.config.build.test_timeout_secs;
-    let result: Result<SuitePlan> = async {
-        let mut first: Option<SuitePlan> = None;
-        for mut cand in candidates(profile, variant_plan, variant) {
-            let r = run(sandbox.as_ref(), &cand, timeout).await?;
-            cand.baseline = Some(TestBaseline { commands: cand.prepare.iter().chain(cand.commands.iter()).cloned().collect(), passed: r.passed, failing_exit_code: r.exit_code, output_tail: ngnomes_agent::truncate(&r.log, 4000), duration_ms: r.duration_ms });
-            if r.passed {
-                return Ok(cand);
+    // The container the candidate before this one ran in, and whether it keeps the plain build.
+    let mut held: Option<(bool, std::sync::Arc<dyn Sandbox>)> = None;
+    let mut first: Option<SuitePlan> = None;
+    let mut chosen: Option<SuitePlan> = None;
+    let mut failed: Option<ngnomes_core::error::Error> = None;
+    for mut cand in candidates(profile, variant_plan, variant) {
+        let keep = cand.plain_build || apart.is_none();
+        if held.as_ref().is_none_or(|(k, _)| *k != keep) {
+            if let Some((_, old)) = held.take() {
+                let _ = old.destroy().await;
             }
-            first.get_or_insert(cand);
+            let made: Result<std::sync::Arc<dyn Sandbox>> = async {
+                let sb = ctx.sandboxes.create(&spec).await?;
+                if let (false, Some(dir)) = (keep, apart.as_deref()) {
+                    if let Err(e) = sb.exec(&ngnomes_repro::tools::drop_command(dir), &ExecOptions::timeout(120)).await {
+                        let _ = sb.destroy().await;
+                        return Err(e);
+                    }
+                }
+                Ok(sb)
+            }
+            .await;
+            match made {
+                Ok(sb) => held = Some((keep, sb)),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
         }
-        Ok(first.unwrap_or_default())
+        let Some((_, sandbox)) = held.as_ref() else { break };
+        let r = match run(sandbox.as_ref(), &cand, timeout).await {
+            Ok(r) => r,
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        };
+        cand.baseline = Some(TestBaseline { commands: cand.prepare.iter().chain(cand.commands.iter()).cloned().collect(), passed: r.passed, failing_exit_code: r.exit_code, output_tail: ngnomes_agent::truncate(&r.log, 4000), duration_ms: r.duration_ms });
+        if r.passed {
+            chosen = Some(cand);
+            break;
+        }
+        first.get_or_insert(cand);
     }
-    .await;
-    let _ = sandbox.destroy().await;
-    let chosen = result?;
+    if let Some((_, sandbox)) = held {
+        let _ = sandbox.destroy().await;
+    }
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    let chosen = chosen.or(first).unwrap_or_default();
     ctx.note(format!("project suite in {} containers: {}", variant.name(), chosen.describe()));
     Ok(chosen)
 }
@@ -210,6 +256,7 @@ mod tests {
         let c = candidates(&cmake_profile(), &variant_plan(), Variant::AddressUndefined);
         let modes: Vec<&str> = c.iter().map(|p| p.mode.as_str()).collect();
         assert_eq!(modes, vec!["address+undefined build", "address+undefined build, leak detection off", "plain build, rebuilt with the patch"]);
+        assert_eq!(c.iter().map(|p| p.plain_build).collect::<Vec<_>>(), vec![false, false, true], "only the plain rebuild runs on the plain build");
         assert_eq!(c[0].commands, vec!["ctest --test-dir .ngnomes/build-asan -j8"]);
         assert!(c[0].env["ASAN_OPTIONS"].contains("detect_leaks=1") && c[1].env["ASAN_OPTIONS"].contains("detect_leaks=0"));
         assert_eq!(c[2].command_line(), "cmake --build .ngnomes/build -j8 && ctest --test-dir .ngnomes/build -j8");
@@ -227,6 +274,39 @@ mod tests {
         opaque.test = vec!["sh run-tests.sh".into()];
         let c = candidates(&opaque, &variant_plan(), Variant::AddressUndefined);
         assert_eq!(c.iter().map(|p| p.mode.as_str()).collect::<Vec<_>>(), vec!["plain build, rebuilt with the patch"]);
+    }
+
+    /// Each way the suite could run is measured in a container laid out
+    /// as those it would run in: on the variant's build without the plain
+    /// build's own directory, on the plain build with it. Its baseline is
+    /// then the result the patch containers compare with.
+    #[tokio::test]
+    async fn each_way_the_suite_runs_is_measured_where_it_would_run() {
+        use std::sync::Arc;
+        let sb = Arc::new(ScriptedSandbox::new());
+        // Neither run on the sanitized build passes; the plain rebuild does.
+        sb.on("ctest --test-dir .ngnomes/build-asan", 8, "1 test failed");
+        let provider = Arc::new(ngnomes_sandbox::ScriptedProvider::new(sb.clone()));
+        let scope = ngnomes_core::scope::ScanScope { root: std::path::PathBuf::from("."), kind: ngnomes_core::scope::ScanKind::Full, operator: "t".into() };
+        let ctx = LayerContext::new(uuid::Uuid::new_v4(), scope, Arc::new(ngnomes_core::config::Config::default()), Arc::new(ngnomes_store::MemoryStore::new()), Arc::new(ngnomes_llm::MockProvider::new()), provider.clone());
+        let chosen = plan(&ctx, &cmake_profile(), &variant_plan(), Variant::AddressUndefined, "img", &[std::path::PathBuf::from("src/a.c")]).await.unwrap();
+        assert!(chosen.plain_build && chosen.baseline.as_ref().is_some_and(|b| b.passed), "{chosen:?}");
+        let cmds = sb.commands();
+        let at = |c: &str| cmds.iter().position(|x| x == c).unwrap_or_else(|| panic!("{c}: {cmds:#?}"));
+        let (dropped, sanitized, plain) = (at("rm -rf -- '.ngnomes/build'"), at("ctest --test-dir .ngnomes/build-asan -j8"), at("cmake --build .ngnomes/build -j8"));
+        assert!(dropped < sanitized && sanitized < plain, "{cmds:#?}");
+        assert_eq!(cmds.iter().filter(|x| x.starts_with("rm -rf")).count(), 1, "the plain rebuild is measured where the plain build is: {cmds:#?}");
+        assert_eq!(provider.specs().len(), 2, "a container for each layout");
+        assert!(sb.is_destroyed());
+        // A tree whose plain build shares the variant's directory has nothing to drop: one container.
+        let sb = Arc::new(ScriptedSandbox::new());
+        let provider = Arc::new(ngnomes_sandbox::ScriptedProvider::new(sb.clone()));
+        let ctx = LayerContext::new(uuid::Uuid::new_v4(), ctx.scope.clone(), Arc::new(ngnomes_core::config::Config::default()), Arc::new(ngnomes_store::MemoryStore::new()), Arc::new(ngnomes_llm::MockProvider::new()), provider.clone());
+        let mut make = BuildProfile::empty(ProjectKey { name: "p".into(), content_hash: "h".into() });
+        make.plain.build = vec!["make".into()];
+        make.test = vec!["make test".into()];
+        let chosen = plan(&ctx, &make, &Plan { build: vec!["make".into()], ..Default::default() }, Variant::Thread, "img", &[]).await.unwrap();
+        assert!(!chosen.plain_build && provider.specs().len() == 1 && !sb.commands().iter().any(|x| x.starts_with("rm -rf")), "{:?}", sb.commands());
     }
 
     #[tokio::test]

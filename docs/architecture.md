@@ -913,13 +913,21 @@ flowchart TD
 | Test conventions | main-tier agent with read access to the whole tree | Every suite the test command runs: what it covers, the test sources a new test is appended to, how a test is added and registered, when a new file is warranted and which build or runner files must list it, and one existing test quoted verbatim as the template | tree hash and the files it names; never when empty |
 | Project guidelines | main-tier agent | Short rules under code style, contribution and vulnerability reports, each naming its document and quoting the passage that states it. With `guidelines.fetch_external` it may also read pages outside the tree: `https`, public hosts, and only a URL written in the tree, a same-host link on a page already read, or `guidelines.urls`. The harness fetches by code, so no container gains network | tree hash and the files it names |
 | The project's lint | proposed by the guidelines agent, proven by code | The command the project runs over its own sources and tests without building: a style checker, a linter, a format check. Nothing in the harness knows such a tool by name | |
-| The suite against the patched build | code, once per sanitizer variant | How Layer 1's test command runs against the variant's build directory, and its result on the unpatched tree. If the suite cannot pass there, it is tried with leak detection off, and failing that the plain build is rebuilt with the patch and tested. A command that would run binaries built before the patch is never used | |
+| The suite against the patched build | code, once per sanitizer variant | How Layer 1's test command runs against the variant's build directory, and its result on the unpatched tree. If the suite cannot pass there, it is tried with leak detection off, and failing that the plain build is rebuilt with the patch and tested. A command that would run binaries built before the patch is never used. Each way is measured in a container laid out as those it would run in: on the variant's build without the plain build's own directory, on the plain build with it | |
 
 **How a cluster is patched**
 
-1. **Replay.** The reproducer is replayed on the unpatched tree first. A driver that
-   does not build there could never be shown silent on a patched tree, so the
-   cluster ends with that reason and no iteration is spent.
+1. **Replay.** The reproducers are replayed on the unpatched tree first. A driver
+   that does not build there could never be shown silent on a patched tree, so the
+   cluster ends with that reason and no iteration is spent. The replay is made as
+   every later one is, in the agent's working container and in each validation's:
+   in a container without the plain build's own directory, unless the project's
+   suite runs only on the plain build, and each reproducer from an emptied
+   reproducer directory holding its own files alone, built and run by its own
+   commands (the upstream check replays a record the same way). A reproducer that
+   linked the uninstrumented library, however it found it, would fire on code no
+   patch rebuilds, and one whose build makes nothing would run a sibling's binary:
+   either would be judged one way before the patch and another after.
 2. **Root-cause analysis** names the creation site, the manifestation site, the
    invariant violated and the fix strategy. It is given the reproduction as it was
    observed: the driver, its commands and the sanitizer's report, which for a race
@@ -980,6 +988,7 @@ counts as a reproducer that could not run, never as silence.
 | What the agent may touch | Existing test lines may not be changed or removed: the project's tests are the specification the fix is held to. Build files stay closed, except that a file the conventions name as the place test files are listed may gain the name of a test file the patch creates, and no build flags. A new test file passes the reproducers' source screen |
 | The regression test | With the patch's test changes alone applied to an unpatched tree the suite must fail, and on the patched tree it must pass. A standalone driver is accepted only when the project has no usable suite, or after a test in the suite was validated and the suite still passed on the unpatched tree, which shows the suite cannot detect that defect. The record and the advisory say which kind of test it is |
 | A signal elsewhere | A signal the patched tree raises in a function the diff does not touch is a further defect along the path: it is promoted to a candidate and does not fail the patch. A signal inside the patched functions does |
+| The containers | Every container of a cluster's patch work (the working one, both of a validation's, a rename's check) is made from the variant's image with the patch layer's limits and no network, and drops the plain build's own directory (`BuildDirs::plain_apart`) unless the chosen suite runs on the plain build, which it then needs. A reproducer is replayed alone, from an emptied reproducer directory; afterwards the directory holds every reproducer's files again and nothing a replay built, so a regression command finds there on the patched tree what it finds on the unpatched one |
 | Records that are refused | A root-cause analysis that names a function the facts lack. A test-conventions record with a path that does not exist or a quoted test that is not in its file. A guideline whose quote is not in its document. A lint command that does not report a violation code planted as a probe, measured again on each variant's image |
 | File names | A patch container refuses a new file whose name another patch of the scan already uses. When stored patches collide, the later one gets free names (`patch.resolve_collisions`): a numbered name is renumbered by code and only what a rename can break is checked again; otherwise the agent writes the patch again |
 | The diff | Generated by code from the agent's edits. Nothing is applied to the operator's checkout |

@@ -135,7 +135,13 @@ The build container starts from `sandbox.image`, gets a copy of the
 project at `/work`, and has network access so the build agent can
 install dependencies. Reproduction, patch and validation containers
 start from the snapshot with the network off and their own memory, CPU
-and process limits. Your checkout is never modified.
+and process limits. Where the plain, uninstrumented build has a
+directory of its own, they drop it: a reproducer linked against that
+library would run code no patch rebuilds, so it is made and replayed
+against the sanitized build only. The patch layer keeps it where the
+project's suite runs only on the plain build. Every replay of a
+reproducer starts from an emptied reproducer directory holding its own
+files. Your checkout is never modified.
 
 Everything nGnomes creates carries the label `ngnomes=1`:
 

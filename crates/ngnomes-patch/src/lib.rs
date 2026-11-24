@@ -236,7 +236,7 @@ impl Layer for PatchLayer {
             let suite = match suites.get(variant.name()) {
                 Some(s) => s.clone(),
                 None => {
-                    let s = suite::plan(ctx, &profile, &plan, variant, &image).await?;
+                    let s = suite::plan(ctx, &profile, &plan, variant, &image, &inventory.sources).await?;
                     suites.insert(variant.name(), s.clone());
                     s
                 }

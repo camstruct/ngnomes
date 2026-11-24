@@ -35,9 +35,23 @@ fn limits(ctx: &LayerContext) -> ResourceLimits {
     ResourceLimits { memory: c.memory.clone(), cpus: c.cpus, pids_limit: c.pids_limit }
 }
 
+/// A container of the cluster's sanitizer image, with the patch layer's
+/// limits and no network, for any of the cluster's patch work: the
+/// working container, a validation, a rename's check. The plain build's
+/// own directory is dropped from it unless the project's suite runs on
+/// the plain build (`ClusterJob::plain_dropped`), so the reproducers, the
+/// suite and a regression command run in one layout before a patch and
+/// after it, and in the same layout the reproduction layer made them in.
 pub(crate) async fn fresh(ctx: &LayerContext, job: &ClusterJob, label: &str) -> Result<std::sync::Arc<dyn Sandbox>> {
     let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(job.image.clone()), false, format!("patch-{label}")).with_limits(limits(ctx));
-    ctx.sandboxes.create(&spec).await
+    let sandbox = ctx.sandboxes.create(&spec).await?;
+    if let Some(plain) = job.plain_dropped() {
+        if let Err(e) = sandbox.exec(&ngnomes_repro::tools::drop_command(plain), &ExecOptions::timeout(120)).await {
+            let _ = sandbox.destroy().await;
+            return Err(e);
+        }
+    }
+    Ok(sandbox)
 }
 
 /// Write changes into a container; `applies` fails when a file's pristine

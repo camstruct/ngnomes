@@ -49,7 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for variant in [Variant::AddressUndefined, Variant::Thread].into_iter().filter(|_| !no_suite) {
         let Some(image) = profile.sanitized_images.get(variant.name()) else { continue };
         let plan = ngnomes_repro::sanitize::plan(&profile, variant, coverage);
-        let chosen = suite::plan(&ctx, &profile, &plan, variant, image).await?;
+        let chosen = suite::plan(&ctx, &profile, &plan, variant, image, &inventory.sources).await?;
         println!("suite in {} containers: {}", variant.name(), chosen.describe());
         plans.push(chosen);
     }

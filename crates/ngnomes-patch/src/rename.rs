@@ -13,7 +13,7 @@ use std::path::Path;
 use ngnomes_core::domain::Patch;
 use ngnomes_core::error::Result;
 use ngnomes_orchestrator::LayerContext;
-use ngnomes_sandbox::{ExecOptions, ResourceLimits, SandboxSpec};
+use ngnomes_sandbox::ExecOptions;
 
 use crate::diff::{patch_text, FileChange};
 use crate::tools::{build_variant, created_files, ClusterJob};
@@ -216,9 +216,8 @@ pub async fn by_number(ctx: &LayerContext, job: &ClusterJob) -> Result<Renamed> 
         (old, new, changes)
     };
 
-    let cfg = &ctx.config.patch;
-    let spec = SandboxSpec::new(root, Some(job.image.clone()), false, "patch-rename").with_limits(ResourceLimits { memory: cfg.memory.clone(), cpus: cfg.cpus, pids_limit: cfg.pids_limit });
-    let sb = ctx.sandboxes.create(&spec).await?;
+    // Laid out as the validation that accepted the patch was.
+    let sb = crate::validate::fresh(ctx, job, "rename").await?;
     let checked: Result<std::result::Result<Option<bool>, String>> = async {
         for c in &changes {
             let out = sb.exec(&ngnomes_repro::tools::write_command(&c.path, &c.after), &ExecOptions::timeout(60)).await?;

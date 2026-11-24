@@ -14,7 +14,6 @@ use ngnomes_discovery::graph::Graph;
 use ngnomes_discovery::verify::{Callees, Callers, FunctionSource, PathToEntry};
 use ngnomes_orchestrator::LayerContext;
 use ngnomes_repro::ledger::{is_budget, LedgeredLlm};
-use ngnomes_sandbox::{ResourceLimits, SandboxSpec};
 
 use crate::tools::{evidence_for, prepare, run_reproducers, Build, ClusterJob, EditFile, PatchState, RunLint, RunReproducers, RunTests, SharedState, SubmitPatch, ValidatePatch, WriteFile};
 use crate::{judge, prompts, rca};
@@ -24,11 +23,6 @@ pub struct ClusterResult {
     pub tokens: u64,
     /// For a patch written again for its file names: whether it was.
     pub renamed: Option<bool>,
-}
-
-fn limits(ctx: &LayerContext) -> ResourceLimits {
-    let c = &ctx.config.patch;
-    ResourceLimits { memory: c.memory.clone(), cpus: c.cpus, pids_limit: c.pids_limit }
 }
 
 /// Reproduction evidence text for the RCA and patch prompts.
@@ -77,10 +71,11 @@ pub async fn patch_cluster(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc
         None => rca::analyse(ctx, graph, sources, &job.inventory, &job.candidate, &summary).await?,
     };
 
-    // ---- working container
-    let label = format!("patch-{}", job.candidate.function_name.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect::<String>());
-    let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(job.image.clone()), false, label).with_limits(limits(ctx));
-    let sandbox = ctx.sandboxes.create(&spec).await?;
+    // ---- working container, laid out as the validations' are: the
+    // reproducers replayed on the unpatched tree here are read as they
+    // will be read on the patched one.
+    let label = job.candidate.function_name.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect::<String>();
+    let sandbox = crate::validate::fresh(ctx, &job, &label).await?;
     let result = run_in(ctx, &sandbox, graph, sources, &job, rc, &summary, &evidence, &cfg).await;
     let _ = sandbox.destroy().await;
     result

@@ -41,7 +41,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::diff::FileChange;
-use crate::tools::{build_variant, prepare, run_reproducers, ClusterJob, ReproInfo};
+use crate::tools::{build_variant, prepare, run_in_place, ClusterJob, ReproInfo};
 
 /// How many times a reproducer is replayed on one tree before what it
 /// shows is read: on the tree as scanned, every time (it fires only if it
@@ -422,7 +422,7 @@ pub async fn check(ctx: &LayerContext, jobs: &[Arc<ClusterJob>], changes: &[File
         let sb = container(ctx, group[0]).await?;
         let result: Result<()> = async {
             let opts = ExecOptions::timeout(120);
-            if let Some(plain) = group[0].settings.dirs.plain_apart(&group[0].inventory.sources) {
+            if let Some(plain) = group[0].plain_dropped() {
                 sb.exec(&ngnomes_repro::tools::drop_command(plain), &opts).await?;
             }
             let applies = crate::validate::apply(sb.as_ref(), changes, &mut out.report).await?;
@@ -450,7 +450,7 @@ pub async fn check(ctx: &LayerContext, jobs: &[Arc<ClusterJob>], changes: &[File
                     let (mut one, gone) = if control { ((*scanned).clone(), vec![false]) } else { moved_job(&scanned, &diff) };
                     let (mut replays, mut lines) = (Vec::new(), Vec::new());
                     for _ in 0..REPLAYS {
-                        let rr = run_reproducers(sb.as_ref(), &one, &evidence, 99, &diff).await?;
+                        let rr = run_in_place(sb.as_ref(), &one, &evidence, 99, &diff).await?;
                         out.report.push_str(&rr.report);
                         let Some(record) = rr.records.first() else { break };
                         let state = state_of(record);
