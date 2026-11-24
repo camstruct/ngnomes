@@ -13,8 +13,8 @@
 #                                                       [--file cases.json] [--split dev|held-out]
 #                                                       [--functions] [--grade] [workdir]
 #         --baseline switches off the logic specialist, the fix-history
-#         hunt, API roles, field flows, the investigations and the second
-#         look at rejections, to measure what they add. --hunts and
+#         hunt, API roles, field flows, arm differences, the investigations
+#         and the second look at rejections, to measure what they add. --hunts and
 #         --challenges set how many investigations and second looks a
 #         scan may run (0 = none).
 #         --max-verified caps the strong-tier verifications of each scan;
@@ -87,7 +87,7 @@ write_cfg() {
     [ -z "$MAXV" ] || printf 'max_points_verified = %s\n' "$MAXV"
     [ -z "$HUNTS" ] || [ -n "$BASELINE" ] || printf 'hunts = %s\n' "$HUNTS"
     [ -z "$CHALLENGES" ] || [ -n "$BASELINE" ] || printf 'challenges = %s\n' "$CHALLENGES"
-    [ -z "$BASELINE" ] || printf 'logic = false\nhistory = false\nfield_flows = false\ndefinitions = false\nrules = false\nhunts = 0\nchallenges = 0\n'
+    [ -z "$BASELINE" ] || printf 'logic = false\nhistory = false\nfield_flows = false\ndefinitions = false\narm_differences = false\nrules = false\nhunts = 0\nchallenges = 0\n'
     printf '[context]\n'
     [ -z "$BASELINE" ] || printf 'roles = false\n'
     [ -z "$1" ] || printf 'only_functions = [%s]\n' "$(printf '%s' "$1" | sed 's/[^,][^,]*/"&"/g')"

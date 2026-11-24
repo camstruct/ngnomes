@@ -33,7 +33,7 @@ fn scope(root: &Path) -> ScanScope {
 }
 
 fn function(name: &str, line: u32) -> FunctionRecord {
-    FunctionRecord { id: Uuid::new_v4(), file: PathBuf::from("src/pkt.c"), name: name.into(), signature: String::new(), params: vec![], return_type: "int".into(), line_start: line, line_end: line + 1, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: Some(1), compiled: None, excluded: false, touches: vec![] }
+    FunctionRecord { id: Uuid::new_v4(), file: PathBuf::from("src/pkt.c"), name: name.into(), signature: String::new(), params: vec![], return_type: "int".into(), line_start: line, line_end: line + 1, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: Some(1), compiled: None, excluded: false, touches: vec![], arm_differences: vec![] }
 }
 
 fn candidate(name: &str, title: &str, priority: u32) -> VulnerabilityCandidate {

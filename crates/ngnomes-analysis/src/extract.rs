@@ -260,6 +260,7 @@ fn extract_bytes(rel: &Path, bytes: &[u8], facts: &mut Facts, declarations: &mut
     };
     facts.files_parsed += 1;
     extract_file(rel, lang, bytes, tree.root_node(), facts, declarations);
+    facts.callees.read(bytes, tree.root_node());
     recover_missing(rel, lang, bytes, facts, declarations);
 }
 
@@ -323,8 +324,10 @@ fn without_conditionals(src: &str, ranges: &[(u32, u32)], first_branch: bool) ->
 /// One result per definition, in order. Each is read from the first
 /// line of its declaration, which may be above the line the scanner
 /// found its name on (`static int` on a line of its own), and only its
-/// own lines are parsed: the line numbers are put right afterwards.
-fn reparse(rel: &Path, lang: Lang, src: &str, defs: &[crate::fallback::ScannedDef], chains_out: &mut HashMap<Uuid, Vec<Chain>>, refs_out: &mut HashMap<Uuid, Vec<String>>) -> Vec<Option<FunctionRecord>> {
+/// own lines are parsed: the line numbers are put right afterwards. What
+/// it holds beside the record (its member chains, its references, its
+/// dispatches) goes under the record's id.
+fn reparse(rel: &Path, lang: Lang, src: &str, defs: &[crate::fallback::ScannedDef], chains_out: &mut HashMap<Uuid, Vec<Chain>>, refs_out: &mut HashMap<Uuid, Vec<String>>, arms_out: &mut HashMap<Uuid, crate::arms::FunctionArms>) -> Vec<Option<FunctionRecord>> {
     let lines_of: Vec<&str> = src.split_inclusive('\n').collect();
     // A line above the name that is part of the declaration: not blank,
     // not a directive, not the end of something else, not a comment's end.
@@ -358,6 +361,7 @@ fn reparse(rel: &Path, lang: Lang, src: &str, defs: &[crate::fallback::ScannedDe
                 let Some(tree) = parse(lang, text.as_bytes()) else { continue };
                 let (mut refs, mut chains) = (HashMap::new(), HashMap::new());
                 let mut got: Option<FunctionRecord> = None;
+                let mut arms = None;
                 walk(tree.root_node(), &mut |n| {
                     if n.kind() != "function_definition" || got.is_some() {
                         return got.is_none();
@@ -366,6 +370,7 @@ fn reparse(rel: &Path, lang: Lang, src: &str, defs: &[crate::fallback::ScannedDe
                     if let Some(f) = function_record(rel, lang, text.as_bytes(), n, &mut refs, &mut chains) {
                         // The whole function, not a piece error recovery cut off.
                         if f.name == d.name && le as usize + from + 2 >= d.line_end as usize {
+                            arms = crate::arms::of_definition(n, text.as_bytes());
                             got = Some(f);
                         }
                     }
@@ -381,6 +386,11 @@ fn reparse(rel: &Path, lang: Lang, src: &str, defs: &[crate::fallback::ScannedDe
                 }
                 if let Some(r) = refs.remove(&f.id) {
                     refs_out.insert(id, r);
+                }
+                if let Some(mut a) = arms {
+                    a.shift(shift);
+                    a.recovered = true;
+                    arms_out.insert(id, a);
                 }
                 f.id = id;
                 f.line_start += shift;
@@ -485,7 +495,7 @@ fn recover_missing(rel: &Path, lang: Lang, bytes: &[u8], facts: &mut Facts, decl
     if missed.is_empty() {
         return;
     }
-    let read = reparse(rel, lang, &src, &missed, &mut facts.chains, &mut facts.refs);
+    let read = reparse(rel, lang, &src, &missed, &mut facts.chains, &mut facts.refs, &mut facts.arms);
     for (n, (d, again)) in missed.into_iter().zip(read).enumerate() {
         facts.recovered_functions += 1;
         // The scanner's span, name and body hash stand; what the second
@@ -521,6 +531,7 @@ fn recover_missing(rel: &Path, lang: Lang, bytes: &[u8], facts: &mut Facts, decl
             compiled: None,
             excluded: false,
             touches,
+            arm_differences: vec![],
         });
     }
 }
@@ -535,6 +546,9 @@ fn extract_file(rel: &Path, lang: Lang, src: &[u8], root: Node, facts: &mut Fact
         match n.kind() {
             "function_definition" => {
                 if let Some(f) = function_record(rel, lang, src, n, &mut facts.refs, &mut facts.chains) {
+                    if let Some(a) = crate::arms::of_definition(n, src) {
+                        facts.arms.insert(f.id, a);
+                    }
                     facts.functions.push(f);
                 }
                 false
@@ -884,6 +898,7 @@ fn function_record(rel: &Path, _lang: Lang, src: &[u8], n: Node, refs_out: &mut 
         compiled: None,
         excluded: false,
         touches,
+        arm_differences: vec![],
     })
 }
 
@@ -1007,7 +1022,7 @@ mod tests {
         assert_eq!(static_aliases(text), vec!["local", "PRIVATE"]);
         let func = |name: &str, signature: &str| FunctionRecord {
             id: uuid::Uuid::new_v4(), file: PathBuf::from("a.c"), name: name.into(), signature: signature.into(), params: vec![], return_type: String::new(), line_start: 1, line_end: 2, body_hash: String::new(), is_static: false,
-            calls: vec![], entry: None, reachable: false, call_depth: None, compiled: None, excluded: false, touches: vec![],
+            calls: vec![], entry: None, reachable: false, call_depth: None, compiled: None, excluded: false, touches: vec![], arm_differences: vec![],
         };
         let mut fns = vec![func("check", "local int check(strm)"), func("api", "int EXPORT api(int x)"), func("helper", "PRIVATE void helper(void)"), func("localize", "int localize(int local_x)"), func("guess", "STATIC int guess(void)")];
         apply_static_aliases(&mut fns, &static_aliases(text).into_iter().collect());
@@ -1090,7 +1105,7 @@ mod member_tests {
         let text = "struct ctx { int n; };\nstruct state { struct ctx *libctx; };\nstruct easy { struct state state; int flags; };\nint broken(int m) { if(m) { {{ return 1;\nint init(struct easy *data, int m)\n{\n#ifdef A\n  if(m) {\n#else\n  if(!m) {\n#endif\n    use_new(data->state.libctx);\n    data->flags = 1;\n  }\n  return 0;\n}\n";
         let def = crate::fallback::ScannedDef { name: "init".into(), line_start: 5, line_end: 16, is_static: false, signature: String::new(), params: vec![], body: String::new() };
         let (mut chains, mut refs) = (HashMap::new(), HashMap::new());
-        let read = reparse(Path::new("a.c"), Lang::C, text, std::slice::from_ref(&def), &mut chains, &mut refs);
+        let read = reparse(Path::new("a.c"), Lang::C, text, std::slice::from_ref(&def), &mut chains, &mut refs, &mut HashMap::new());
         let f = read[0].as_ref().expect("the function is read on its own");
         assert_eq!((f.line_start, f.line_end), (5, 16), "on the lines it has in the file");
         assert_eq!(f.params.iter().map(|p| (p.name.as_str(), p.type_text.as_str())).collect::<Vec<_>>(), vec![("data", "struct easy *data"), ("m", "int m")]);
@@ -1101,7 +1116,7 @@ mod member_tests {
         assert_eq!(chains.get(&id).map(|c| c.iter().map(|c| (c.fields.join("."), c.kind, c.line, c.callee.clone())).collect::<Vec<_>>()), Some(vec![("state.libctx".to_string(), TouchKind::PassedToCall, 12, Some("use_new".to_string())), ("state.libctx".to_string(), TouchKind::Read, 12, None)]));
         // A span that holds no function yields nothing.
         let nothing = crate::fallback::ScannedDef { name: "absent".into(), line_start: 1, line_end: 3, ..def.clone() };
-        assert_eq!(reparse(Path::new("a.c"), Lang::C, text, &[nothing], &mut chains, &mut refs).iter().flatten().count(), 0);
+        assert_eq!(reparse(Path::new("a.c"), Lang::C, text, &[nothing], &mut chains, &mut refs, &mut HashMap::new()).iter().flatten().count(), 0);
         // Directives are blanked in place: a continued one whole, an else branch only when asked.
         let src = "a\n#if X && \\\n   Y\nb\n#else\nc\n#endif\nd\n";
         assert_eq!(without_conditionals(src, &[(1, 8)], false).lines().map(str::trim).collect::<Vec<_>>(), vec!["a", "", "", "b", "", "c", "", "d"]);
@@ -1119,7 +1134,7 @@ mod member_tests {
         // As the scanner reports it: the name's line, and no `static` on it.
         let def = crate::fallback::ScannedDef { name: "parse_try".into(), line_start: 5, line_end: 9, is_static: false, signature: String::new(), params: vec![], body: String::new() };
         let (mut chains, mut refs) = (HashMap::new(), HashMap::new());
-        let read = reparse(Path::new("a.c"), Lang::C, text, std::slice::from_ref(&def), &mut chains, &mut refs);
+        let read = reparse(Path::new("a.c"), Lang::C, text, std::slice::from_ref(&def), &mut chains, &mut refs, &mut HashMap::new());
         let f = read[0].as_ref().expect("read with the line above its name");
         assert_eq!((f.return_type.as_str(), f.is_static, f.line_start, f.id), ("int", true, 4, crate::function_id(Path::new("a.c"), "parse_try", 5)));
         assert!(f.touches.iter().any(|t| t.type_name == "ctx" && t.field.as_deref() == Some("n") && t.kind == TouchKind::Write && t.line == 6), "{:?}", f.touches);
@@ -1128,7 +1143,7 @@ mod member_tests {
         // Two definitions of one name (the arms of a conditional) are two readings.
         let twice = "int pick(int a)\n{\n  return a;\n}\nint pick(int a, int b)\n{\n  return b;\n}\n";
         let defs = [crate::fallback::ScannedDef { name: "pick".into(), line_start: 1, line_end: 4, ..def.clone() }, crate::fallback::ScannedDef { name: "pick".into(), line_start: 5, line_end: 8, ..def.clone() }];
-        let read = reparse(Path::new("a.c"), Lang::C, twice, &defs, &mut chains, &mut refs);
+        let read = reparse(Path::new("a.c"), Lang::C, twice, &defs, &mut chains, &mut refs, &mut HashMap::new());
         assert_eq!(read.iter().map(|f| f.as_ref().map(|f| (f.line_start, f.params.len()))).collect::<Vec<_>>(), vec![Some((1, 1)), Some((5, 2))]);
 
         // Through the whole extraction: braces that balance only branch by branch.

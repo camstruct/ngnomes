@@ -1033,7 +1033,7 @@ mod tests {
     }
 
     fn function(name: &str) -> FunctionRecord {
-        FunctionRecord { id: Uuid::new_v4(), file: "lib/store.c".into(), name: name.into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: 1, line_end: 2, body_hash: String::new(), is_static: true, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![] }
+        FunctionRecord { id: Uuid::new_v4(), file: "lib/store.c".into(), name: name.into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: 1, line_end: 2, body_hash: String::new(), is_static: true, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![], arm_differences: vec![] }
     }
 
     fn rule(id: &str, rule: &str, quote: &str, subjects: &[&str]) -> ProjectRule {

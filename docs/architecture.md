@@ -295,7 +295,7 @@ the table lists.
 
 | Pass | Tier | Produces | Cached by |
 |---|---|---|---|
-| Facts | no model | functions, types, call edges, entry points, reachability and depth, and per struct type every field read, write, allocation, free, lock and hand-off to a call | |
+| Facts | no model | functions, types, call edges, entry points, reachability and depth, per struct type every field read, write, allocation, free, lock and hand-off to a call, and per function its arm differences | |
 | File briefings | cheap, one call per file | what the file does, where untrusted input enters, fixed-size buffers, nullable parameters, conventions | file hash |
 | Subsystems | strong, once | name, entry and core functions, paths, risk level; they drive Layer 3's schedule and the UI's subsystem picker | |
 | Function units | main, one function per call | purpose, inputs and their trust, assumptions about callees. The call shows the function, its briefing, its types and its callees inlined to a budget | body hash |
@@ -319,6 +319,7 @@ the table lists.
 | Any source | A file in another encoding is read with each stray byte replaced, and a tree nested thousands of levels deep (a generated table, an expression of thousands of terms) is walked without recursion: neither stops the pass |
 | Indirect edges | A function whose address is taken, directly or through a file-scope table of pointers, gets indirect call edges, so dispatch through function pointers keeps it reachable. Like a call, the address reaches every definition the function's file has of the name. A table that several files define (one per backend) is, for a reference from another file, the one of the first file in path order, the same each time the facts are made. A table's members are resolved as calls are: a definition in the table's own file, then, for a table a header defines (a copy in every file that includes it), one in the file whose copy is used, then one that is not static. A name a declaration or a definition declares takes no address, however its declarator is written (`char *f(…)`, `int (f)(…)`): a prototype inside a body, or a later function that error recovery took into a body left open |
 | Stable ids | A function id is derived from the file, the name and the starting line, so the pass yields the same ids each time it runs on a tree |
+| Arm differences | A dispatch (a `switch`, or a chain of two conditions or more, `if` … `else if` …) whose arms make one call, one arm under a test of a struct member and a sibling arm without one: `tftp_connect_for_tx` called in `case TFTP_EVENT_OACK` after a test of `UrlState.upload` and in `case TFTP_EVENT_ACK` with none. Each is kept with its function: the callee, the member under the name its struct's record carries, each arm that tests it with the line of the call and of the test, and each arm that does not with the line of the call. A test is a condition the call is under (an `if`, a nested `switch`, a loop, `?:`, the left side of `&&` and `||`) or an earlier `if` of the same block that leaves it (a guard clause); a local that holds a copy of a member (`int up = s->req.up;`) is the member where it is tested, and the record names the local. What chooses an arm (the value switched on, the conditions of the chain up to the arm's own) keeps a member off the side without, and a member an arm tests on both sides of one condition decides nothing there; nor does a test of the value the call is handed (`if (m->len) put(m->buf, m->len);`), though the arm that makes it is not one without. Left out are the members the function writes itself (a counter, its own state), callees that take a format and a variable argument list (the C library's, a function of the tree that takes a character pointer before `...` or a `va_list`, a callee handed a format at most of its calls, a macro that calls one) and the calls in their arguments, and function-like macros whose replacement calls nothing (`#define AVERROR(e) (-(e))`; the replacement is read as the preprocessor reads it, past the comments where the grammar's reading of it stops, and a call made through a parameter, `log args`, is a call) and whose name no definition or prototype of the tree declares (error recovery reads `else return AVERROR(EINVAL);` after a directive as a declaration of `AVERROR`; a declarator inside a body declares nothing). The dispatches are read from the trees extraction parses, a recovered definition's from its own reading, and filed once every file's types and macros are known |
 
 **What is annotated.** By default only entry-reachable functions and subsystem
 cores get a unit (`context.annotate = "all"` widens it), and a narrative is written
@@ -480,7 +481,8 @@ A question is put to a function once: a target on both lists keeps its earlier
 place. The task of an investigation that starts in a function lists what the
 hunters raised there, as guesses to settle with the code they could not see and to
 look past, and apart from them what a verifier has already upheld there, which is
-not to be reported again. The targets are taken best first, and the investigations end when
+not to be reported again. It also carries the function's arm differences, as the
+hunters had them. The targets are taken best first, and the investigations end when
 `discovery.hunt_dry_limit` of them in a row report nothing: `discovery.hunts` is a
 ceiling, not a quota.
 
@@ -537,6 +539,7 @@ Every hunter is told, beyond the function's code, what the facts show around it:
 | State its callers test before calling it, which it sets only through a function it calls | A path that does not reach the write leaves the flag as it was, and the callers run the step again |
 | The members it hands on that another function releases | Whatever keeps the pointer must not outlive the release |
 | What its callers assume it guarantees | Each caller was annotated alone; only this side can say whether the assumption holds |
+| Its arm differences (`discovery.arm_differences`), one line each and at most four: the callee, the arm that tests the member with the tested line as the function has it (and the local it tests the member through, where it tests a copy), and the arms that do not | A handler chosen by a value someone else sends may act without checking this side's own state (what it asked for, its mode, its role) where a sibling arm checks it. Code finds the shape and not which differences are meant, which most are; the tested line is quotable, so a finding or a verdict can stand on it as the code that enforces the rule on a sibling path. The triage, the verifier of a point in the function and an investigation that starts there are shown the same lines |
 | The definitions of the constants it uses that hold a number, and of the macros it calls that compute something (`discovery.definitions`) | A length cannot be judged against a name: what a limit is worth is in a header. They are read from the whole tree, also in a scan pointed at a few files. A name the function's own file defines is shown with that file's definitions alone, which are what its code means; any other with the headers', and the hunter is told that a header's is shown whether or not the file includes it, and that which of a name's definitions applies depends on the build. A definition made only where the name is not yet defined (`#ifndef NAME`, `#if !defined(NAME)`, the `#else` of `#ifdef NAME`) is marked as such: a header included before it, or the system's, gives the value in force, so where a file's own definitions of a name are all such defaults the headers' are shown after them |
 
 An agent that asks for a function's source is given the same definitions and
@@ -580,9 +583,10 @@ whole tree (so the documentation is found), callers, callees with their memory
 roles, path to entry, function source, units, object lifespans, and the writers and
 readers of a struct field. The tools that take a function also take a file: without
 one they answer for the definition the name stands for, and a point whose name has
-several definitions tells the verifier which file to give. It must trace a path from
-an entry point and check every guard. It may correct a description. A run that ends
-without a verdict is repeated once.
+several definitions tells the verifier which file to give. The point comes with its
+function's arm differences, as its hunters and its triage saw them. It must trace a
+path from an entry point and check every guard. It may correct a description. A run
+that ends without a verdict is repeated once.
 
 | Verdict | What it takes | What follows |
 |---|---|---|
@@ -1210,6 +1214,7 @@ signals and the verifier do that job today).
 | Security policy | Found by its file's name. A policy kept in a file called something else, or on a web page, is not read |
 | Fix history | Needs a build image. The benches skip the build and so run without it |
 | Field flows | Cover accesses through a typed variable (`p->len`, `a->b.c`). A write through an alias or a cast is not seen |
+| Arm differences | Seen only where some arm makes the test: a check missing from every arm, a dispatch through a table of function pointers, and a check of a parameter or a local (a length the caller passed) are not. A local has the type of its first declaration in the function, so where two blocks declare one name with different types a member can be filed under the other's struct. Most differences are meant; which are not is left to the hunters that read the line |
 | Trigger values | No fuzzer means concrete triggering values must come from reasoning and bounded enumeration. Defects that need precise timing or multi-process state are the hardest class |
 | Writes inside owned memory | Seen only when contiguous with the object's edge and changing the bytes there. Where one function both overruns a member and assigns the neighbouring member, the facts cannot tell the two writes apart and nothing is reported |
 | Releases into a pool | An access after the project's own release is seen only in the first eight bytes of what the prediction points at, and only for a release function that never reaches `free()`. A double release into a pool, an out-of-bounds read inside a pool or a struct, and uninitialised reads (there is no MemorySanitizer variant) have no oracle |

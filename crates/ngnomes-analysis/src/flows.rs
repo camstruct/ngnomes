@@ -199,6 +199,7 @@ mod tests {
             compiled: None,
             excluded: false,
             touches: touches.iter().map(|(t, f, k)| ObjectTouch { type_name: t.to_string(), field: Some(f.to_string()), kind: *k, line: 1, callee: None }).collect(),
+            arm_differences: vec![],
         }
     }
 

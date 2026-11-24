@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use ngnomes_analysis::Facts;
 use ngnomes_analysis::flows::FieldFlows;
+use ngnomes_analysis::parse::code_of;
 use ngnomes_core::domain::{AnalysisUnit, ApiRole, CallEdge, FunctionRecord, FunctionUnit, RiskLevel, RoleKind, SharedObject, Subsystem, TypeRecord, VulnerabilityCandidate};
 use ngnomes_core::error::Result;
 use ngnomes_orchestrator::LayerContext;
@@ -92,40 +93,6 @@ fn handed_members(functions: &[FunctionRecord]) -> HashMap<(String, String), Vec
             if let (Some(field), Some(callee)) = (&t.field, &t.callee) {
                 out.entry((t.type_name.clone(), field.clone())).or_default().push(Handed { function: f.id, freed: t.kind == TouchKind::Free, callee: callee.clone() });
             }
-        }
-    }
-    out
-}
-
-/// The text of a macro's replacement without its string and character
-/// literals and its comments: what is left is code.
-fn code_of(replacement: &str) -> String {
-    let mut out = String::with_capacity(replacement.len());
-    let mut chars = replacement.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' | '\'' => {
-                while let Some(d) = chars.next() {
-                    if d == '\\' {
-                        chars.next();
-                    } else if d == c {
-                        break;
-                    }
-                }
-                out.push(' ');
-            }
-            '/' if chars.peek() == Some(&'*') => {
-                let mut last = ' ';
-                for d in chars.by_ref() {
-                    if last == '*' && d == '/' {
-                        break;
-                    }
-                    last = d;
-                }
-                out.push(' ');
-            }
-            '/' if chars.peek() == Some(&'/') => break,
-            _ => out.push(c),
         }
     }
     out
@@ -702,6 +669,8 @@ impl Graph {
             tables: Default::default(),
             chains: Default::default(),
             name_aliases: Default::default(),
+            arms: Default::default(),
+            callees: Default::default(),
         }
     }
 }
@@ -715,7 +684,7 @@ mod tests {
     #[test]
     fn the_definitions_a_function_uses_are_shown_limits_first() {
         let header = "#ifndef LIMITS_H\n#define LIMITS_H\n#define MAX_LINE 5000\n#define MAX_NAME (MAX_LINE - \\\n   904)\n#define NEXT(x) (((x) + 1) & 0xffff)\n#define API_EXPORT\n#define LOG_PREFIX \"jar: \"\n#ifdef WIDE\n#define WIDTH 8\n#else\n#define WIDTH 4\n#endif\n#define load(a) load_impl(a)\n#define FIELDS WIDTH\n#define CHECK(x) assert(x)\n#endif\n";
-        let load = FunctionRecord { id: Uuid::new_v4(), file: "jar.c".into(), name: "load".into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: 1, line_end: 8, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![] };
+        let load = FunctionRecord { id: Uuid::new_v4(), file: "jar.c".into(), name: "load".into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: 1, line_end: 8, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![], arm_differences: vec![] };
         let mut graph = Graph::of(vec![load], vec![]);
         for (name, def) in macro_defs(std::path::Path::new("limits.h"), header) {
             graph.macros.entry(name).or_default().push(def);
@@ -751,7 +720,7 @@ mod tests {
     /// definition is not one a reader is shown, nothing of that name is.
     #[test]
     fn a_files_own_definition_is_the_one_its_code_means() {
-        let parse = FunctionRecord { id: Uuid::new_v4(), file: "fmt/ts.c".into(), name: "parse_descr".into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: 3, line_end: 12, body_hash: String::new(), is_static: true, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![] };
+        let parse = FunctionRecord { id: Uuid::new_v4(), file: "fmt/ts.c".into(), name: "parse_descr".into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: 3, line_end: 12, body_hash: String::new(), is_static: true, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![], arm_differences: vec![] };
         let mut graph = Graph::of(vec![parse], vec![]);
         for (file, text) in [("codec/rl.h", "#define MAX_LEVEL 64\n#define X(i) XX[i]\n#define FRAC_BITS 23\n"), ("filter/lut.h", "#define MAX_LEVEL 256\n"), ("fmt/ts.c", "#define MAX_LEVEL 4\n#define X(name) case TYPE_##name: return #name;\n")] {
             for (name, def) in macro_defs(std::path::Path::new(file), text) {
@@ -774,7 +743,7 @@ mod tests {
     /// point filed nowhere is in that one.
     #[test]
     fn a_point_without_a_known_id_is_in_its_own_files_definition() {
-        let def = |file: &str, lines: (u32, u32)| FunctionRecord { id: Uuid::new_v4(), file: file.into(), name: "cfg_same".into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: lines.0, line_end: lines.1, body_hash: String::new(), is_static: true, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![] };
+        let def = |file: &str, lines: (u32, u32)| FunctionRecord { id: Uuid::new_v4(), file: file.into(), name: "cfg_same".into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: lines.0, line_end: lines.1, body_hash: String::new(), is_static: true, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![], arm_differences: vec![] };
         let (own, longer) = (def("src/cfg.c", (1, 5)), def("src/compat.c", (1, 9)));
         let graph = Graph::of(vec![own.clone(), longer.clone()], vec![]);
         let point = crate::points::PointJson { title: "two configurations compare equal".into(), family: "logic".into(), score: 0.5, ..Default::default() };
@@ -796,7 +765,7 @@ mod tests {
     /// after them.
     #[test]
     fn a_files_default_is_shown_as_one_beside_the_headers() {
-        let conn = FunctionRecord { id: Uuid::new_v4(), file: "lib/conn.c".into(), name: "conn_name".into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: 20, line_end: 30, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![] };
+        let conn = FunctionRecord { id: Uuid::new_v4(), file: "lib/conn.c".into(), name: "conn_name".into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: 20, line_end: 30, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![], arm_differences: vec![] };
         let mut graph = Graph::of(vec![conn], vec![]);
         let own = "#include \"config.h\"\n#ifndef NAME_MAX_LEN\n#define NAME_MAX_LEN 64\n#endif\n#if !defined(PATH_LEN)\n/* room for the longest */\n#  define PATH_LEN 4096\n#endif\n#if ! defined HOST_LEN\n#define HOST_LEN 256\n#endif\n#ifdef PORT_MAX\n#define PORT_LIMIT PORT_MAX\n#else\n#define PORT_MAX 65535\n#endif\n#ifndef BUF_LEN\n#define BUF_LEN 512\n#endif\n#undef BUF_LEN\n#define BUF_LEN 128\n";
         for (file, text) in [("lib/config.h", "#ifndef CONFIG_H\n#define CONFIG_H\n#define NAME_MAX_LEN 1024\n#define PATH_LEN 1024\n#define BUF_LEN 2048\n#ifdef BIG\n#define PORT_MAX 1024\n#endif\n#endif\n"), ("lib/conn.c", own)] {

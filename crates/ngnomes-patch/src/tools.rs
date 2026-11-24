@@ -1218,7 +1218,7 @@ mod tests {
     fn hunks_map_to_the_functions_they_overlap() {
         let diff = "--- a/src/a.c\n+++ b/src/a.c\n@@ -10,2 +10,3 @@\n x\n+y\n z\n--- /dev/null\n+++ b/tests/t.c\n@@ -0,0 +1,1 @@\n+int main(void){return 0;}\n";
         assert_eq!(changed_ranges(diff), vec![("src/a.c".to_string(), 10, 12), ("tests/t.c".to_string(), 1, 1)]);
-        let f = |name: &str, file: &str, a: u32, b: u32| ngnomes_core::domain::FunctionRecord { id: Uuid::new_v4(), name: name.into(), file: PathBuf::from(file), signature: String::new(), params: vec![], return_type: String::new(), line_start: a, line_end: b, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![] };
+        let f = |name: &str, file: &str, a: u32, b: u32| ngnomes_core::domain::FunctionRecord { id: Uuid::new_v4(), name: name.into(), file: PathBuf::from(file), signature: String::new(), params: vec![], return_type: String::new(), line_start: a, line_end: b, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![], arm_differences: vec![] };
         let fns = vec![f("before", "src/a.c", 1, 9), f("hit", "src/a.c", 5, 11), f("after", "src/a.c", 20, 30), f("other", "src/b.c", 10, 12)];
         let changed = changed_functions(diff, &fns);
         assert_eq!(changed.into_iter().collect::<Vec<_>>(), vec!["hit".to_string()]);
@@ -1258,7 +1258,7 @@ mod tests {
         assert_eq!(releases_taken(role, &releases, &[])[0].argument, "list[i]");
         assert!(releases_taken("--- a/lib/item.c\n+++ b/lib/item.c\n@@ -20,2 +20,1 @@\n-    my_free_count++;\n     n--;\n", &releases, &[]).is_empty());
 
-        let f = |name: &str, a: u32, b: u32, touches: Vec<ObjectTouch>| ngnomes_core::domain::FunctionRecord { id: Uuid::new_v4(), name: name.into(), file: PathBuf::from("lib/item.c"), signature: String::new(), params: vec![], return_type: String::new(), line_start: a, line_end: b, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches };
+        let f = |name: &str, a: u32, b: u32, touches: Vec<ObjectTouch>| ngnomes_core::domain::FunctionRecord { id: Uuid::new_v4(), name: name.into(), file: PathBuf::from("lib/item.c"), signature: String::new(), params: vec![], return_type: String::new(), line_start: a, line_end: b, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches, arm_differences: vec![] };
         let touch = |field: &str, kind: TouchKind, line: u32, callee: Option<&str>| ObjectTouch { type_name: "item".into(), field: Some(field.into()), kind, line, callee: callee.map(String::from) };
         let functions = vec![f("item_set_name", 1, 8, vec![touch("name", TouchKind::Write, 5, None)]), f("item_finish", 10, 14, vec![touch("name", TouchKind::Free, 12, Some("free"))])];
         let report = |under: &str| Leaks::of(&format!("==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 6 byte(s) in 1 object(s) allocated from:\n    #0 0x7f1 in strdup (/usr/lib/libasan.so.8+0xfd)\n    #1 0x401 in {under}\n    #2 0x407 in main /work/.ngnomes-repro/repro.c:9\n\nSUMMARY: AddressSanitizer: 6 byte(s) leaked in 1 allocation(s).\n"));

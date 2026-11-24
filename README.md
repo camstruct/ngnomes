@@ -54,7 +54,7 @@ flowchart LR
 | Step | What happens | What decides |
 |---|---|---|
 | **Build** | An agent learns the build from the tree, CI files and docs, proves it by building in a container, and snapshots the container | the build ran and produced objects |
-| **Context** | tree-sitter and clang facts (call graph, entry points, field touches, shared objects), then model-written briefings and annotations | the facts; a model claim that contradicts them is recorded, never merged |
+| **Context** | tree-sitter and clang facts (call graph, entry points, field touches, shared objects, the checks one arm of a dispatch makes and a sibling does not), then model-written briefings and annotations | the facts; a model claim that contradicts them is recorded, never merged |
 | **Discovery** | A cheap generalist on every function, specialists where outside data is in play, and a few investigations that follow one question across functions. A verifier confirms or rejects each point with quoted code, most at stake first | every quote is found in the code by code; a rejection must be about the code, not about consequences |
 | **Reproduction** | One network-less container per root cause, sanitizer and coverage builds, an agent that writes a driver or an input | the predicted signal fired in the predicted place, repeated |
 | **Patch** | Root-cause analysis, an edit in a container, a regression test in the project's own suite | seven acceptance criteria on fresh containers, then an independent review |
