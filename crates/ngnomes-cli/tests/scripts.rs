@@ -10,6 +10,21 @@
 use std::path::Path;
 use std::process::Command;
 
+/// `scripts/test_stagebench.py`: pinned binaries, the manifest beside a
+/// result, the staged bench on a scan made in a temporary directory with
+/// stand-ins for the scanner and the upstream check, and the comparison
+/// that refuses runs differing in more than one factor.
+#[test]
+fn staged_bench_manifests_and_comparison_pass_their_own_tests() {
+    if !installed("python3") || !installed("git") {
+        eprintln!("python3 or git is not installed: the staged bench's tests are skipped");
+        return;
+    }
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/test_stagebench.py");
+    let out = Command::new("python3").arg("-I").arg(&script).output().expect("python3 runs");
+    assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
 fn installed(tool: &str) -> bool {
     Command::new(tool).arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
 }

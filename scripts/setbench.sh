@@ -63,8 +63,11 @@
 #         --until reproduction or patch.
 # A scan runs for hours. NGNOMES_BIN, NGNOMES_GRADER and
 # NGNOMES_UPSTREAM_CHECK pin the three binaries a run uses, so that what
-# is measured does not depend on what the tree looks like when it ends.
-# Output: <workdir>/results/<run>-<set>.json per scan and a scoreboard.
+# is measured does not depend on what the tree looks like when it ends
+# (scripts/pin.sh builds a set of them and says what they were built from).
+# Output: <workdir>/results/<run>-<set>.json per scan and a scoreboard;
+# beside each record its manifest (scripts/manifest.py), what the scan was
+# made of and what it used, which scripts/compare.py reads.
 set -eu
 
 GEN=""; CASES_FILE=""; DEV=""; PROJECTS=""; PER=1; MAXF=12; MAXK=320; MINC=4; OUT=""
@@ -151,6 +154,23 @@ upstream() {
       "$3" "$(basename "$2")" "$fixes" "$WORK/results/$(basename "$2").upstream.json" "$CFG" </dev/null
   fi || echo "$1: the upstream fixes could not be put against the reproducers" >&2
 }
+# $1 = make|observe, $2 = the tree or the scan's directory, $3 = control tree
+# or empty: the manifest beside the scan's record, what the scan is made of
+# before it runs and what it used after. It holds the configuration the
+# scan starts with: the functions a second step limits reproduction to are
+# read from the first step's output, not given. A scan runs without one,
+# and compare.py refuses its record. Nothing is written to stdout.
+manifest() {
+  out="$WORK/results/$RUN-$set${3:+-control}.manifest.json"
+  if [ "$1" = make ]; then
+    all=no; [ -z "$ALL" ] || all=yes
+    # shellcheck disable=SC2086
+    python3 -I "$ROOT/scripts/manifest.py" make --out "$out" --bin "$BIN" ${NGNOMES_UPSTREAM_CHECK:+--check "$NGNOMES_UPSTREAM_CHECK"} \
+      --config "$CFG" --tree "$2" --set "$FILE" "$set" --label "$RUN-$set${3:+-control}" --option "until=$UNTIL" --option "reproduce_all=$all" >&2
+  else
+    python3 -I "$ROOT/scripts/manifest.py" observe --scan "$2" "$out" >&2
+  fi || echo "$set: the manifest of the scan is incomplete" >&2
+}
 # $1 = set id, $2 = field: one field of a set, a list joined with spaces.
 set_field() {
   python3 -I -c 'import json, sys
@@ -205,6 +225,7 @@ scan() {
   first="$UNTIL"
   [ "$UNTIL" = discovery ] || [ -n "$ALL" ] || first=discovery
   write_cfg ""
+  manifest make "$1" "$3"
   # shellcheck disable=SC2086
   "$BIN" "$1" --operator bench --provider "$PROVIDER" --config "$CFG" $targets --until "$first" >"$2" 2>&1 </dev/null || true
   id="$(sed -n 's/^scan id *: *//p' "$2" | head -1)"
@@ -223,6 +244,7 @@ scan() {
       echo "nothing for reproduction to cover: the scan stops after discovery" >>"$2"
     fi
   fi
+  manifest observe "$dir" "$3"
   printf '%s' "$dir"
 }
 
@@ -260,9 +282,14 @@ while read -r set; do
   fi
 done < "$WORK/results/$RUN.sets"
 
-ls "$WORK"/results/"$RUN"-*.json >/dev/null 2>&1 || { echo "no scan of this run was scored" >&2; exit 1; }
+# The records this run scored, without the manifests beside them.
+set --
+for f in "$WORK"/results/"$RUN"-*.json; do
+  case "$f" in *.manifest.json) ;; *) [ ! -f "$f" ] || set -- "$@" "$f" ;; esac
+done
+[ $# -gt 0 ] || { echo "no scan of this run was scored" >&2; exit 1; }
 echo
 echo "== all sets of this run"
 # shellcheck disable=SC2086
-python3 -I "$ROOT/scripts/setscore.py" --summary ${CUTOFF:+--cutoff "$CUTOFF"} "$WORK"/results/"$RUN"-*.json
+python3 -I "$ROOT/scripts/setscore.py" --summary ${CUTOFF:+--cutoff "$CUTOFF"} "$@"
 echo "records: $WORK/results/$RUN-*.json"

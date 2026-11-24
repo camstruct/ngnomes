@@ -640,6 +640,90 @@ The scripts behind it have tests of their own, on small trees made in a
 temporary directory with no model: `python3 -I scripts/test_setbench.py`
 (also run by `cargo test`).
 
+**Comparing two ways of running.** Two runs of one binary on one input
+differ, since a model samples, and a run that changed the binary, the
+model and the configuration at once
+credits none of them. A change is credited when the runs compared differ
+in that change alone and each side was run more than once. Four scripts
+make it so:
+
+| Script | Does |
+|---|---|
+| `scripts/pin.sh NAME [workdir]` | builds the release binaries a bench run uses (the CLI, `upstream_check`, `fix_functions`, `grade`) and copies them to `<workdir>/bin/NAME/` with `pin.json`: the commit, whether the tree differed from it and, when it did, the hash of `git diff HEAD`, the time, each binary's hash. A name that exists is refused, and so is a tree that changed during the build |
+| `scripts/manifest.py` | the manifest beside every result, `X.manifest.json` beside `X.json` (`setbench.sh` and `stagebench.sh` write it). Before the run: the binaries with their pins, the configuration as the binary prints it (your own `~/.config/ngnomes/config.toml` included) with the files it was read from, the models per layer and tier, what the bench was told beyond the configuration, the set, the tree, the base scan, the measurement code's digest, the Docker and claude CLI versions. After it: the models the run called and the sanitizer images it used. `manifest.py diff A B` names the fields in which two manifests differ |
+| `scripts/stagebench.sh` | reproduction (with `--with-patch`, patching too) run N times, one after another, on one completed scan's discovery output (the base), each repeat a scan of its own |
+| `scripts/compare.py` | two arms of scored records compared, one factor at a time |
+
+Pin a binary before and after a change, run each on the same base, and
+compare:
+
+```sh
+W=~/.cache/ngnomes-bench
+scripts/pin.sh before $W                     # on the commit before the change
+scripts/pin.sh after $W                      # on the change
+for pin in before after; do
+  scripts/stagebench.sh --base $W/data/scans/SCAN_ID --set SET_ID --bin $W/bin/$pin/ngnomes \
+    --check $W/bin/$pin/upstream_check --config my-run.toml --repeats 3 --label $pin $W
+done
+scripts/compare.py --factor binaries $W/results/before-?.json -- $W/results/after-?.json
+```
+
+**The staged bench.** Each repeat clones the base as its discovery left
+it, into a scan of the same data directory (so the build profile and the
+sanitizer images are shared): its candidates, facts and context, and the
+artifacts discovery wrote, hard-linked; nothing a later layer wrote, and
+no candidate a reproduction promoted. The clone's id is made from the
+base's id, the label and the repeat, so a label run again is refused
+unless `--replace`. The repeat's run is `ngnomes TREE --resume CLONE --only
+reproduction`, the tree being the base's, which must be at the set's
+commit with nothing changed; the base itself is only read. Reproduction is
+limited to the functions the base's discovery scoreboard can credit, as
+`setbench.sh` limits a scan (`--seed credited`, the default), or to those
+of the points upheld at a known fix (`--seed at-fix`), written into the
+configuration's own `[reproduction]` table. A repeat that completes is
+checked against the set's upstream fixes and scored, and
+`<workdir>/results/<label>-<i>.json` holds the scoreboard with what the
+staged layers spent and how their clusters ended (reproduced, refused by
+the provider's safeguards); beside it its manifest, its log and, where
+`scripts/runreport.py` exists, its run report. A repeat that did not
+complete is named and not scored.
+
+**What it costs.** A repeat costs what the base's own reproduction cost a
+cluster, times the clusters it will do, and the script prints that
+estimate before the first repeat. On the stored libXi scan that is 51
+clusters tried for 176 M tokens (63 M fresh) in 6.5 hours, about 3.5 M
+tokens and 8 minutes a cluster; with `reproduction.max_clusters = 60`, a
+repeat comes to about 207 M tokens and 7.7 hours, and three repeats to
+620 M tokens and a day. Past `NGNOMES_STAGE_CONFIRM_TOKENS` (5 M tokens
+for the whole run) it starts only with `--yes`, and so it does when the
+base has no reproduction records to estimate from. A smaller
+`reproduction.max_clusters` in the configuration given makes a cheaper
+comparison of the clusters first in line.
+
+**Reading a comparison.** `compare.py` refuses, with exit status 2 and the
+fields named, a record without a manifest observed after its run, any
+field in which two manifests of one arm differ, and any field in which
+the arms differ outside the factors named with `--factor`. A factor is a
+manifest path and covers what is under it: `binaries` (two pins),
+`binaries.ngnomes.sha256` (the scanner alone), `config.reproduction.model`,
+`config.reproduction.only_functions` (two seeds), `options.layers` (with
+and without the patch layer). What is read from a factor follows it: a
+pin with its binary, the models with the configuration, and the defaults
+a new scanner prints where the configuration files are the same. Times,
+labels, locations and the runs' own scan ids are never weighed; the
+Docker and claude CLI versions are, unless `--allow-host`. Then, per
+metric (known defects at the fix, reproduced, silenced, patched, clusters
+reproduced and refused, other upheld points, tokens and fresh tokens per
+defect reached, those of the staged layers alone), each arm's values,
+mean and range, and a verdict: `B better` or `B worse` only when each arm
+has two records or more and the ranges do not meet; otherwise `no
+difference shown`, with the reason (`the ranges meet`, or `one record in
+A: no spread`). Last, per known defect, how many records of each arm
+reached each stage (`silenced 3/3 | 0/3`). It reads `setbench.sh`'s
+records of discovery runs too; a defect is then reached when an upheld
+point is at its fix. The tests: `python3 -I scripts/test_stagebench.py`
+(also run by `cargo test`).
+
 Options of `bench.sh`:
 
 | Option | Meaning |

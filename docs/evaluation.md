@@ -111,6 +111,35 @@ records together with the project's own recent fixing commits
 (`selfbench.sh`): libXi 18 defects in five files (7 from the records, 11
 from its history), krb5 15 (11 and 4), GnuTLS 14 (5 and 9).
 
+### One factor at a time: the protocol
+
+A reproduction run of one set costs tens of millions of tokens and many
+hours, and two runs of the same binary on the same input differ, since
+the model samples. The runs reported below changed the binary, the model
+and the configuration from one to the next, so no difference between
+two of them can be credited to one change. A comparison of two ways of
+running is made under three more rules:
+
+- **Layer 4 is measured on frozen discovery output.** `stagebench.sh`
+  copies a completed scan as its discovery left it and runs reproduction
+  on each copy, so every run of every arm starts from the same
+  candidates, limited to the same functions. A change to reproduction is
+  then not also measured against what discovery happened to find.
+- **Each arm is repeated.** An arm is two runs or more of one way of
+  running, and a difference counts only where the two arms' ranges do
+  not meet. One run an arm says nothing about spread, and shows nothing.
+- **One factor per comparison.** Every result carries a manifest of what
+  produced it: the binaries by hash and the commit they were built from
+  (`pin.sh`), the configuration as the binary read it, the user's own
+  file included, the models it named and those the run called, the set,
+  the tree, the base scan, the digest of the measurement code, and the
+  Docker and claude CLI versions. `compare.py` refuses two arms that
+  differ anywhere but the factor named, and an arm whose own runs differ
+  at all.
+
+Each repeat that completes is checked against the upstream fixes, so
+"found" keeps its meaning: a reproducer that the fix silences.
+
 ### Given the function: the protocol
 
 Each case is scanned on the commit before its fix, narrowed to the
