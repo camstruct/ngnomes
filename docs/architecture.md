@@ -977,7 +977,9 @@ rule and the observer.
   fuzzing build carries only the checks both compilers report: a check only clang
   reports would stop a campaign on a report no replay can show, and one only gcc
   reports is the campaign's blind spot and is recorded as such. Alignment is never
-  carried.
+  carried. On Ubuntu 24.04's gcc 13.3 and clang 18.1.3, as on gcc 16 and clang 23,
+  it carries twelve checks, leaves `pointer-overflow` out (clang alone reports one
+  on a null base) and finds `function` and `float-cast-overflow` clang's alone.
 - The fuzzing build is a third sanitizer variant, made from the address variant's
   validated commands: clang, AddressSanitizer, SanitizerCoverage without libFuzzer's
   main, the carried checks, no coverage, configured from scratch (a configured CMake

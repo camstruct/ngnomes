@@ -139,7 +139,8 @@ reproduction's, patched with the patch layer's.
 | curl, OpenSSL | dev | dev | tuned on from the start |
 | libXi | dev | dev | the scan of its set, made while it was held out, was read for a week to fix the reproduction layer, and its stored outcomes (which functions held known defects, what the investigations did there) were read for three discovery measurements that decided what to build |
 | glibc | held-out | held-out | a glibc scan was read once, for two decision investigations, and none of the functions they examined holds a known defect of its set. The callee-targets change read its ledger, its investigation plan and its tree's function names and bodies, and the arm-differences change read its counts |
-| krb5, FFmpeg | held-out | held-out | kept held out for the next reproduction milestone. No scan of theirs has been read to change a layer, but the arm-differences change was made reading their trees' code |
+| krb5 | held-out | held-out | the next reproduction milestone, and the project the fuzzing comparison is decided on: its byte parsers, the ASN.1/DER decoders among them, carry fuzz harnesses of their own, and the comparison's arm with fuzzing off is the milestone, so one reading of its outcomes serves both. No scan of it has been read to change a layer, but the arm-differences change was made reading its tree's code |
+| FFmpeg | held-out | held-out | kept held out past the next reproduction milestone. No scan of it has been read to change a layer, but the arm-differences change was made reading its tree's code |
 | GnuTLS, Wireshark | held-out | held-out | no scan of theirs has been read to change a layer, but the arm-differences change was made reading their trees' code |
 | SSSD | held-out | held-out | no scan of it has been read to change a layer; the arm-differences change read its counts |
 
@@ -1189,9 +1190,13 @@ model input and output for its 26 calls took 129 KiB compressed.
 
 ## Not yet measured
 
-- The held-out scan sets (krb5's and FFmpeg's are kept for the next
-  reproduction milestone), and libXi's reproduction again under the
+- The held-out scan sets (krb5's is the next reproduction milestone,
+  FFmpeg's stays held out), and libXi's reproduction again under the
   fixes it led to, now on dev data.
+- Fuzzing against no fuzzing, on krb5's set: four repeats an arm, the
+  fewest `compare.py` can tell apart, its arm with fuzzing off the
+  reproduction milestone itself. Until then fuzzing is off by default
+  (`reproduction.fuzz.enabled`).
 - The proxy for precision on a run whose reproduction covers what it
   upheld (`--reproduce-all`), and the ledger's first judgments.
 - A scan set run through reproduction and patching: which known defects
