@@ -9,7 +9,7 @@
 //! read or a match is decided can then be seen on real runs before it
 //! ships.
 //!
-//!   cargo run --release -p ngnomes-repro --example rejudge -- DATA_DIR SCAN_ID TREE [--all] [--stand-in | --stand-in-any]
+//!   cargo run --release -p ngnomes-repro --example rejudge -- DATA_DIR SCAN_ID TREE [--all] [--stand-in | --stand-in-any] [--pool]
 //!
 //! TREE is the scanned tree (for the candidates' source). Runs judged
 //! under the debugger or the peer's record are reported as they were:
@@ -23,13 +23,20 @@
 //! listed as FLIP with the report it matched on. `--stand-in-any` tries
 //! every report the text names. The words are a measurement's stand-in
 //! for the verifier's answer, never the mechanism: a scan reads the
-//! report from the verdict.
+//! report from the verdict. A candidate promoted from a run's unexpected
+//! signal has no verdict to name one, and gets none. `--pool` lists every
+//! report a run showed, past or ending, that a verdict predicting exactly
+//! it would turn into a match: the most a prediction could add.
+//!
+//! A run whose build or run command set the runtimes' options (which the
+//! screen now refuses) is marked `[options]`, and counted: its verdict
+//! was reached under options the reproducer chose.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ngnomes_core::domain::{ReproOutcome, RunRecord, Verdict, VulnerabilityCandidate};
+use ngnomes_core::domain::{ReportKind, ReproOutcome, RunRecord, Verdict, VulnerabilityCandidate};
 use ngnomes_repro::outcome::{self, Observed};
 use ngnomes_repro::sanitize::Variant;
 use ngnomes_repro::tools::{judge, judge_went_past, Target, REPRO_DIR};
@@ -150,9 +157,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let all = args.iter().any(|a| a == "--all");
     let any = args.iter().any(|a| a == "--stand-in-any");
     let stand_in = any || args.iter().any(|a| a == "--stand-in");
+    let pool = args.iter().any(|a| a == "--pool");
+    let mut pooled = 0usize;
     let args: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let [dir, scan, tree] = args.as_slice() else {
-        eprintln!("usage: rejudge DATA_DIR SCAN_ID TREE [--all] [--stand-in | --stand-in-any]");
+        eprintln!("usage: rejudge DATA_DIR SCAN_ID TREE [--all] [--stand-in | --stand-in-any] [--pool]");
         std::process::exit(2);
     };
     let store = FileStore::open(&PathBuf::from(dir))?;
@@ -162,6 +171,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let candidates: HashMap<uuid::Uuid, VulnerabilityCandidate> = store.candidates(scan)?.into_iter().map(|c| (c.id, c)).collect();
     let kinds: HashMap<String, String> = store.artifacts(scan)?.into_iter().map(|a| (a.id, a.kind)).collect();
     let (mut runs, mut was, mut now, mut changed, mut flips) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    // Runs whose commands set the runtimes' options: all, matched as stored, matching now.
+    let (mut optioned, mut optioned_was, mut optioned_now) = (0usize, 0usize, 0usize);
     let mut clusters_now: Vec<String> = Vec::new();
     let mut clusters_with: Vec<String> = Vec::new();
     let mut named = 0usize;
@@ -171,7 +182,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let target = Arc::new(ngnomes_repro::agent::target_for(&graph, &sources, c, variant));
         // The candidates the stand-in gives a report: one per report
         // its claim names (the first only, without --stand-in-any).
-        let standing = c.verification.as_ref().is_some_and(|v| v.verdict != Some(Verdict::Rejected) && v.predicted_report.is_empty());
+        let standing = c.verification.as_ref().is_some_and(|v| v.verdict != Some(Verdict::Rejected) && v.predicted_report.is_empty() && v.model != "execution");
         let reports: Vec<&str> = if stand_in && standing { named_reports(c).into_iter().take(if any { usize::MAX } else { 1 }).collect() } else { Vec::new() };
         named += usize::from(!reports.is_empty());
         let with: Vec<(&str, Target)> = reports
@@ -201,10 +212,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             now += usize::from(matched);
             cluster_matches |= matched;
             cluster_with |= matched;
+            let options = ngnomes_repro::screen::runtime_options(&format!("{}\n{}", run.build_command, run.run_command));
+            if options.is_some() {
+                optioned += 1;
+                optioned_was += usize::from(run.matched_expected);
+                optioned_now += usize::from(matched);
+            }
+            let marked = options.map(|o| format!(" [options: {o}]")).unwrap_or_default();
             if matched != run.matched_expected || all {
                 changed += usize::from(matched != run.matched_expected);
                 println!(
-                    "{} {} run {} ({}): stored {}, now {} — {} | frames: {}",
+                    "{} {} run {} ({}){marked}: stored {}, now {} — {} | frames: {}",
                     if matched != run.matched_expected { "CHANGED" } else { "       " },
                     &r.candidate.to_string()[..8],
                     run.iteration,
@@ -218,6 +236,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if matched {
                 continue;
             }
+            if pool && c.verification.as_ref().is_some_and(|v| v.verdict != Some(Verdict::Rejected) && v.model != "execution") {
+                // Every report the run showed (the one that ended it, then
+                // each access it went past) that a prediction of exactly that
+                // report would turn into a match: the most any verdict could add.
+                let shown = obs.signature.iter().map(|_| obs.clone()).chain((0..obs.recovered.len()).map(|k| outcome::went_past(&obs, k)));
+                for o in shown {
+                    let Some(k) = o.signature.as_ref().and_then(|s| ReportKind::named(&if s.tool == s.kind { s.kind.clone() } else { format!("{} {}", s.tool, s.kind) })) else { continue };
+                    let mut t = (*target).clone();
+                    if let Some(v) = t.candidate.verification.as_mut() {
+                        v.predicted_report = k.name();
+                    }
+                    if judge(&t, &o, &run.reachability).0 {
+                        pooled += 1;
+                        println!("POOL    {} run {} ({}, {}){marked}: report `{}` | frames: {}", &r.candidate.to_string()[..8], run.iteration, c.function_name, c.family.as_str(), k.name(), frames(&o));
+                    }
+                }
+            }
             for (k, t) in &with {
                 let (ok, why, on) = judged(t, &obs, run);
                 if !ok {
@@ -227,7 +262,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cluster_with = true;
                 let on = on.unwrap_or_default();
                 println!(
-                    "FLIP    {} run {} ({}, {} {:?}, stand-in `{k}`): {} | on: {} | frames: {}",
+                    "FLIP    {} run {} ({}, {} {:?}, stand-in `{k}`){marked}: {} | on: {} | frames: {}",
                     &r.candidate.to_string()[..8],
                     run.iteration,
                     c.function_name,
@@ -248,9 +283,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!("\n{runs} run(s) judged again: {was} matched as stored, {now} match now, {changed} changed");
+    println!("runs whose commands set the runtimes' options: {optioned} ({optioned_was} matched as stored, {optioned_now} match now)");
     println!("records not reproduced as stored that have a run that matches now: {} {}", clusters_now.len(), clusters_now.join(", "));
     if stand_in {
         println!("stand-in: {named} record(s) whose claim names a report; {flips} run(s) match only with it; records that match only with it: {} {}", clusters_with.len(), clusters_with.join(", "));
+    }
+    if pool {
+        println!("pool: {pooled} report(s) a prediction of exactly that report would turn into a match");
     }
     Ok(())
 }
