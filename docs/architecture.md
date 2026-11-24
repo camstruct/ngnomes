@@ -1210,6 +1210,16 @@ The properties that matter have dedicated tests:
   a case's lines are its own fix's, not a neighbouring fix's; a quote names a line
   its escapes would confuse with another only as written; the scoreboard credits a
   reproducer only to its own defect; and a scan that did not complete is not scored.
+- What keeps a measurement honest (`scripts/test_measured.py`, run the same way): a
+  run does not start on score-deciding code changed since its review unless told,
+  and then says so, a step of a run does not read that code changed during the run,
+  and a review is of a commit; each set is split per layer, a sets file written
+  again keeps its dev projects, and a set whose splits disagree with the file's lists
+  is refused; the scoreboard reads each stage with the split of its layer; the proxy
+  for precision reads a refused, an interrupted and a non-viable reproduction as the
+  harness's records define them, counts a cluster's record only for its members and
+  a promoted signal apart; a ledger match decides nothing, and an unreadable ledger
+  stops nothing.
 
 Benches measure what tests cannot. None is part of `cargo test`; the
 [user guide](user-guide.md#benchmarks-and-debugging) has the options.
@@ -1222,10 +1232,22 @@ Benches measure what tests cannot. None is part of `cargo test`; the
 | `scripts/selfbench.sh` | Writes cases from a checkout's own recent fixes, by the fix-history pass's rules. No model |
 | `scripts/cvebench.sh` | Writes cases from published records that name fixing commits, each dated by its fix. A case's functions are those whose lines hold a changed line on either side of the fix |
 | `scripts/reprobench.sh` | The same cases through build and reproduction: was a reproducer matched, and by which signal. The fixed tree is the control |
+| `scripts/measured.py` | Not a bench: the guard on the code that decides a score. `bench/measured.json` lists the paths whose code or data decides what a run shows, itself among them, with the digest of their contents at their last review; a script that starts a measured run asks it first, and a run starts only while the paths are as reviewed, or with `--unreviewed`, which the run's output then says. Each later step that reads those paths asks again, and one that would read them changed during the run is refused unless the run started `--unreviewed` |
+| `scripts/ledger.py` | Not a bench: the judgments of readers and maintainers on points scans upheld (`bench/ledger.json`). The scoreboard lists the ones a scan's points meet, by project, file, function and family, beside its proxy for precision; a match decides nothing |
 
 A generated case says where a fix was, not what the defect was, so such a bench is
 read through the grader and across many cases. Nothing the grader says reaches a
 scan.
+
+A project is tuned on or held out per layer: once its stored scan has been read to
+change a layer, it is dev data for that layer (`splits` on each set), and the
+scoreboard reads each stage with the split of the layer that decides it. Beside
+recall by execution, the scoreboard gives a proxy for precision by execution: for
+each point upheld at no known fix, whether a reproducer of its own matched, the point
+was itself a signal found while another was reproduced (promoted, never verified),
+only a record of its cluster made for another member matched, the attempt never
+reached the file, was refused or cut short (none of which concludes anything), it
+concluded without a match, or no attempt was made.
 
 Model-free helpers show what code sees in a tree or a stored scan: `hunt_plan` (the
 investigations a scan would run, with its stored rule ledger, and what the callees a

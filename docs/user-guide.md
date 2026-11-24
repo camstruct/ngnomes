@@ -591,7 +591,7 @@ model.
 ```sh
 scripts/selfbench.sh ~/src/someproject -n 12                                    # cases from a project's own fixes
 scripts/cvebench.sh records.json -o bench/known.json                            # cases from published records
-scripts/setbench.sh --generate --dev curl,openssl --per-project 2               # scan sets from the cases, by code
+scripts/setbench.sh --generate --dev curl,openssl --dev discovery=libxi --dev reproduction=libxi --per-project 2   # scan sets, by code
 NGNOMES_PROVIDER=claude-code scripts/setbench.sh --split held-out --grade --cutoff 2026-06-30
 NGNOMES_PROVIDER=claude-code scripts/bench.sh --file bench/known.json --cases curl-cve-2026-80255 --functions --grade --versions vulnerable
 ```
@@ -605,13 +605,23 @@ from them, 122 defects) are in the repository
 known defects stand together: the tree before one case's fix at which
 the most cases' fixes still apply, and the files those cases name,
 within a size bound. Code makes the sets and records where each fix
-lands (function, lines). A whole project is `dev` (named with `--dev`:
-the projects the tool was tuned on) or `held-out`.
+lands (function, lines). A whole project is `dev` or `held-out` for each
+layer (`splits`): `--dev p,q` names the projects that are dev data for
+every layer, the ones the tool was tuned on; `--dev reproduction=p`
+names one that is dev data for one layer, because its scans were read to
+change that layer (discovery, reproduction or patch; patch follows
+reproduction unless named). A sets file written again keeps the projects
+it held as dev data, since what was read cannot be unread, and says
+which it kept. A project made dev data by hand changes in both places,
+the file's `dev_by_layer` and its sets' `splits`: a set whose splits
+disagree with the lists is refused. [Evaluation](evaluation.md#held-out-per-layer)
+says which projects are held out for which layer.
 
 | Option of `setbench.sh` | Meaning |
 |---|---|
-| `--generate` | write the sets and run nothing; with `--cases`, `--dev`, `--projects`, `--per-project`, `--max-files`, `--max-kib`, `--min-cases`, `-o` |
-| `--file <sets.json>`, `--sets id,id`, `--split dev\|held-out` | which sets to scan |
+| `--generate` | write the sets and run nothing; with `--cases`, `--dev [LAYER=]p,q` (repeatable), `--projects`, `--per-project`, `--max-files`, `--max-kib`, `--min-cases`, `-o` |
+| `--file <sets.json>`, `--sets id,id`, `--split dev\|held-out` | which sets to scan. `--split` takes the split of the layer `--layer discovery\|reproduction\|patch` names (discovery unless given): judge a change to reproduction with `--split held-out --layer reproduction` |
+| `--unreviewed` | run although the code that decides the score changed since its review, or changes during the run (below); the run's output says so. Without it such a run is refused before anything is built, and a step that would read code changed during the run is refused |
 | `--until discovery\|reproduction\|patch` | the last layer run. `discovery` (default) needs no Docker. Beyond it the scan runs to the end of discovery, is scored, and is resumed with reproduction limited to the functions the set's fixes change and those of the points upheld at a fix (`reproduction.only_functions`). The scoreboard credits a reproducer only to those points, so a reproducer for anything else cannot change it; `--reproduce-all` runs the scan in one step and reproduces everything it upheld |
 | `--control` | also scan each set's control, the same tree with the set's fixes in (below) |
 | `--grade` | a model compares the points with each fix's diff, beside the code's reading |
@@ -663,6 +673,72 @@ run that failed, was cancelled or stopped before its last layer is
 neither checked nor scored, and the summary of several records leaves
 out, by name, any whose scan did not complete: its defects would read
 as missed and its tokens as spent on them.
+
+Beside recall by execution (how many known defects a reproducer of the
+scan stopped reproducing under their fix) it prints a proxy for
+precision by execution: for the points upheld at no known fix, how many
+were reproduced by a reproducer of their own (and with which signals),
+how many were themselves found by execution while another point was
+reproduced (promoted signals, which no verifier upheld), how many only
+through their cluster (a record made for another member or the
+representative), refused by the provider, cut short by the model, never
+reaching their file (non-viable), tried without a match, and never
+tried. A run limited to what the scoreboard credits tries few of them;
+run with `--reproduce-all` when the proxy is what you want to read. A
+check record that ran none of the scan's matched reproducers, made
+before a resume replaced them, is read as no check. The record `--json`
+writes carries the proxy per point (`other_upheld`) and the digest of the
+measurement code that scored it (`measured`), and the by-half line reads
+each stage with the split of the layer that decides it. For a reader to
+judge those points, `setbench.sh` writes them beside each record as
+`<run>-<set>.queue.jsonl`; for a stored scan:
+
+```sh
+python3 -I scripts/setscore.py bench/sets.json SET SCAN_DIR SRC_REPO --quiet --review-queue queue.jsonl
+python3 -I scripts/ledger.py add --from queue.jsonl 4a1f --judge operator --outcome not-a-defect --note "the length is checked by every caller"
+python3 -I scripts/ledger.py add --project P --file F --function NAME --family FAMILY --title TEXT --judge maintainer --outcome intended --link URL
+python3 -I scripts/ledger.py match SCAN_DIR PROJECT      # the entries a scan's upheld points meet
+```
+
+The queue holds each point's place, claim, class, verdict, who decides
+its trigger, the lines its verdict quotes and how its reproduction
+ended. `bench/ledger.json` keeps the judgments: a reader's (`operator`)
+or the project's (`maintainer`), each `real`, `not-a-defect`,
+`intended`, `duplicate` or `unknown`, with a link or a note and the day.
+Where it holds judgments of the set's project, the scoreboard lists
+beside the proxy the points that stand where a judged point stood (same file,
+function and class). A match says that place was judged before; it
+never decides anything about the new point. A ledger that cannot be read
+(a merge left its markers in it, say) is named beside the proxy and
+stops nothing.
+
+**The code that decides a score is reviewed before a run.**
+`bench/measured.json` lists the paths whose code or data decides what a
+run shows and records the digest of their contents at their last
+review. A run of `setbench.sh` starts only while they are as reviewed,
+and otherwise stops before it builds or scans anything, naming what
+changed since the reviewed commit; `--generate` and `--score` are never
+stopped. The run then reads that code as it started on it: before each
+set's scan and control, the limit on its reproduction, the upstream
+check and the score it checks the code again, and a step that would
+read it changed is refused (the stored scan stays, to be scored with
+`--score` or resumed by hand once the change is read). With
+`--unreviewed` those steps go ahead and say so. What the guard said is kept as `<run>.measured`
+beside the run's records and printed at the start of the run and again
+under its scoreboard, with whether the code at the end was the code the
+run started on.
+
+```sh
+python3 -I scripts/measured.py status                                   # as reviewed, or what changed since
+python3 -I scripts/measured.py mark --note "read the scoreboard's diff"  # after reading every change, committed
+```
+
+`mark` records a review of a commit, so it refuses while a listed path,
+or the list, differs from HEAD, and `status` holds a review only while
+its commit holds the contents it names; run `mark` after reading the
+changes, never to let a run start. `python3 -I scripts/test_measured.py`
+tests the guard, the per-layer splits and the ledger (also run by
+`cargo test`).
 
 The scripts behind it have tests of their own, on small trees made in a
 temporary directory with no model: `python3 -I scripts/test_setbench.py`
@@ -857,9 +933,11 @@ How to read a bench:
 - A function-scoped run answers "given the function, is the defect
   found". A full scan also has to choose the function: that is what a
   scan set measures.
-- Tune on the `dev` projects and judge on the held-out ones. A change
-  made to find one case is a change to keep only if it names the class
-  of defect it serves and a held-out set does not get worse.
+- Tune on the `dev` projects and judge on the held-out ones, for the
+  layer the change is to: a project whose scan you read to change a layer
+  is dev data for that layer from then on. A change made to find one
+  case is a change to keep only if it names the class of defect it
+  serves and a held-out set does not get worse.
 - Replay before running: `setbench.sh --score` scores a stored scan
   again in seconds, and the queue and the investigation plan can be
   replayed with the helpers below.

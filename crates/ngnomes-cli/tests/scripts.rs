@@ -54,3 +54,18 @@ fn bench_scripts_pass_their_own_tests() {
     let out = Command::new("python3").arg("-I").arg(&script).output().expect("python3 runs");
     assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }
+
+/// `scripts/test_measured.py`: the guard that refuses a measured run, or
+/// a step of one, on scoring code changed since its review or during the
+/// run, the hold-out per layer, and the ledger of judgments beside the
+/// scoreboard's proxy for precision.
+#[test]
+fn measurement_guard_splits_and_ledger_pass_their_own_tests() {
+    if !installed("python3") || !installed("git") {
+        eprintln!("python3 or git is not installed: the measurement scripts' tests are skipped");
+        return;
+    }
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/test_measured.py");
+    let out = Command::new("python3").arg("-I").arg(&script).output().expect("python3 runs");
+    assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}

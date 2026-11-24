@@ -422,6 +422,8 @@ without the operator's explicit step.
 | `scripts/stagebench.sh` + `stagebench.py` | Layer 4 (5 with `--with-patch`) run N times (default 4) on a completed scan's discovery output. Each repeat is a clone in the base's data directory (id a uuid5 of the base, the label and the repeat): the records through the last discovery record, candidates without those a later layer promoted, the artifacts made by then hard-linked (the store never writes through an existing one), clusters, reproducers, patches and events empty, run.json with those stage records and their tokens as its ledger. Resumed with the paths the base's discovery was given (`targets_of`: the set's files where the inventory holds exactly them), each an argument. The seed (`credited`, as setbench limits reproduction, or `at-fix`) is read from the scoreboard of that output alone. No repeat starts while the base or a clone of it is run (`alone`). The cost is estimated from the base's own reproduction and needs `--yes` past a threshold or where the scan's cap would stop a repeat. A repeat is scored only when it tried every cluster to do (`outcomes`: none without a record, cut short or stopped by the scan's budget), then checked. The base is only read |
 | `scripts/compare.py` | Two arms of scored records with manifests (a manifest or run report given among them is left out by name). Refuses a missing or unobserved manifest, a record given twice or of one scan, a manifest whose binaries or measurement code changed during its run, an incomplete staged run, any field that differs within an arm, and between the arms any outside the `--factor` paths, where what is read from a factor follows it (a pin its binary, the models the configuration, a new scanner's defaults when the configuration files are the same). The upstream check and the measurement digest are covered only by a factor that names them, never by `binaries`. A verdict only where each arm has two records or more and an exact permutation test of the rank sums gives p at most `--level` (0.05; four records an arm are the fewest that can). This is how a Layer 4 change is judged |
 | `scripts/reprobench.sh` | The same case files through build, context, discovery and reproduction (`--until reproduction`): was a point in the case's function verified, did a reproducer match, by which signal; the fixed tree is the control. Needs Docker and builds every tree twice. The only measurement of Layer 4's oracles |
+| `scripts/measured.py` + `bench/measured.json` | The guard on the measurement code. The file lists the paths whose code or data decides what a run shows (`casegen.py`, `setscore.py`, the bench scripts, `upstream_check` and `ngnomes_patch::upstream`, `fix_functions` and `history.rs`, the sets and case files, `measured.py` itself; not the run report or the ledger) and `reviewed`: the digest of their contents at the last review, its commit, day and note. `digest` (a listed path not in the tree counts as absent), `status` (exit 1 with what changed since the reviewed commit, the list included; a review holds only while its commit holds the contents it names), `mark --note` (after a review, of a commit, the list committed too). A script that starts a measured run calls `measured.py gate [--unreviewed] --record RUN.measured` before it builds or scans, `measured.py since RUN.measured --before STEP` before each later step that reads the listed code (a step on code changed during the run is refused unless the run started `--unreviewed`), and `measured.py said RUN.measured` under its scoreboard. `setbench.sh` makes them for every run but `--generate` and `--score`; the staged bench must make them too (the gate before its first repeat, `since` before each check and score). `--unreviewed` runs anyway and says so. A new file that decides a score goes into the list. `scripts/test_measured.py` tests it with the splits and the ledger |
+| `scripts/ledger.py` + `bench/ledger.json` | Judgments of upheld points by readers (`operator`) and maintainers: project, file, function, family, title, signal, judge, outcome (real, not-a-defect, intended, duplicate, unknown), link or note, date. `add` (or `--from` a line of `setscore.py --review-queue`, which `setbench.sh` writes beside each record), `list`, `match SCAN_DIR PROJECT`. A match (same project, file, function and family) is listed beside the scoreboard's proxy for precision and decides nothing; a ledger that cannot be read is named there and stops nothing. The proxy: per point upheld at no known fix, its own reproducer matched (with the signal), it was found by execution while another point was reproduced (a promoted signal), its cluster's matched (a record made for a member or the representative: a promoted record reproduces none of them), or the attempt concluded without a match, never reached the file, was refused, cut short, or never made |
 
 Grade a generated bench against the fixes (`bench.sh --grade`, or
 `cargo run -p ngnomes-discovery --example grade`; bench-only), and never
@@ -435,11 +437,20 @@ How a change is judged:
   not by a model's reading and not by place. Where a scan stopped at
   discovery, the grader's reading and the place of the fix stand in,
   and are reported as that.
-- Tune on the `dev` projects only. A change is kept when a held-out
-  project's set does not get worse, and it is explained by a class of
-  defect, never by a case.
-- Read the cost beside the finds: other upheld points and tokens per
-  defect reached. A change that finds more by reporting more shows there.
+- Tune on the `dev` projects only, per layer: a project whose stored
+  scan was read to change a layer is dev data for that layer from then on
+  (`dev_by_layer` and each set's `splits` in the sets files; `setbench.sh
+  --split held-out --layer reproduction`). A change is kept when a
+  project's set held out for its layer does not get worse, and it is
+  explained by a class of defect, never by a case.
+- Read the cost beside the finds: other upheld points, how their
+  reproduction ended (the scoreboard's proxy for precision, beside recall
+  by execution) and tokens per defect reached. A change that finds more by
+  reporting more shows there.
+- Review the measurement code before a measured run: `measured.py
+  status`, read what changed, `mark`. Do not mark to let a run start, and
+  do not change it under a run: the run refuses the steps that would read
+  the change.
 - Replay stored scans first (`setbench.sh --score`, `rank_eval`,
   `hunt_plan`); a new scan is for a milestone.
 
