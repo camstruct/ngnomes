@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use ngnomes_agent::{Tool, ToolResult};
 use ngnomes_context::sources::SourceCache;
-use ngnomes_core::domain::{CweFamily, EntryKind, ObservationStatus, PeerListener, PeerReply, PeerScript, ReproOutcome, RunRecord, ScanId, StatePrediction, VulnerabilityCandidate, WatchSide, WatchedObject};
+use ngnomes_core::domain::{CweFamily, EntryKind, ObservationStatus, PeerListener, PeerReply, PeerScript, ReproOutcome, RunRecord, ScanId, StatePrediction, Verification, VulnerabilityCandidate, WatchSide, WatchedObject};
 use ngnomes_core::error::Result;
 use ngnomes_discovery::graph::Graph;
 use ngnomes_llm::ToolSpec;
@@ -356,24 +356,20 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     // recorded with that access's own report, and the report it ended on
     // is a signal of its own, kept with its own evidence.
     if !matched {
-        for k in 0..obs.recovered.len() {
-            let went_past = Observed { outcome: ReproOutcome::SanitizerError, signature: Some(obs.recovered[k].clone()), report: obs.recovered_reports.get(k).cloned().unwrap_or_default(), ..Default::default() };
-            let (ok, w) = judge(target, &went_past, &record.reachability);
-            if ok {
-                (matched, why) = (true, format!("{w} (a misaligned access the run went past before it ended on {})", obs.signature.as_ref().map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()));
-                let mut artifacts = record.artifacts.clone();
-                if !obs.report.is_empty() {
-                    artifacts.extend(evidence.put("sanitizer-report", obs.report.as_bytes()));
-                }
-                let ended = Observed { outcome: obs.outcome.clone(), signature: obs.signature.take(), report: std::mem::take(&mut obs.report), ..Default::default() };
-                obs.further = Some(Box::new(outcome::Further { observed: ended, artifacts }));
-                obs.recovered.remove(k);
-                if k < obs.recovered_reports.len() {
-                    obs.recovered_reports.remove(k);
-                }
-                (obs.outcome, obs.signature, obs.report) = (went_past.outcome, went_past.signature, went_past.report);
-                break;
+        if let Some((k, w)) = judge_went_past(target, &obs, &record.reachability) {
+            let went_past = outcome::went_past(&obs, k);
+            (matched, why) = (true, format!("{w} (a misaligned access the run went past before it ended on {})", obs.signature.as_ref().map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()));
+            let mut artifacts = record.artifacts.clone();
+            if !obs.report.is_empty() {
+                artifacts.extend(evidence.put("sanitizer-report", obs.report.as_bytes()));
             }
+            let ended = Observed { outcome: obs.outcome.clone(), signature: obs.signature.take(), report: std::mem::take(&mut obs.report), ..Default::default() };
+            obs.further = Some(Box::new(outcome::Further { observed: ended, artifacts }));
+            obs.recovered.remove(k);
+            if k < obs.recovered_reports.len() {
+                obs.recovered_reports.remove(k);
+            }
+            (obs.outcome, obs.signature, obs.report) = (went_past.outcome, went_past.signature, went_past.report);
         }
     }
     // A run that ran out of time while the peer had nothing left to say
@@ -528,11 +524,27 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
     }
     let in_place = outcome::frame_in(sig, &target.scope_functions) || outcome::frame_in_file(sig, &target.file);
     let family_ok = outcome::family_matches(c.family, obs);
-    match (in_place, family_ok) {
-        (true, true) => (true, format!("MATCH: {} {} with a frame in the predicted place; submit_reproducer will be accepted for this exact build/run", sig.tool, sig.kind)),
-        (true, false) => (false, format!("{} {} in the predicted place, but that kind does not fit the {} family of this candidate — a different defect at the same spot (recorded as a side observation)", sig.tool, sig.kind, c.family.as_str())),
-        (false, _) => (false, format!("{} {} fits the prediction but no project frame is in {} or on its path ({}); the fault is elsewhere (side observation)", sig.tool, sig.kind, target.function, target.scope_functions.iter().take(8).cloned().collect::<Vec<_>>().join(", "))),
+    // The report the verified claim predicts, named before reproduction:
+    // that report, and no other, counts whether or not the family's kinds
+    // take it in. A logic defect is shown by its rule's assertion alone.
+    let predicted = c.verification.as_ref().and_then(Verification::predicts);
+    let as_predicted = c.family != CweFamily::Logic && predicted.is_some_and(|k| k.is(sig));
+    match (in_place, family_ok, as_predicted) {
+        (true, true, _) => (true, format!("MATCH: {} {} with a frame in the predicted place; submit_reproducer will be accepted for this exact build/run", sig.tool, sig.kind)),
+        (true, false, true) => (true, format!("MATCH: {} {}, the report the verified claim predicts, with a frame in the predicted place; submit_reproducer will be accepted for this exact build/run", sig.tool, sig.kind)),
+        (true, false, false) => (false, format!("{} {} in the predicted place, but that kind does not fit the {} family of this candidate{} — a different defect at the same spot (recorded as a side observation)", sig.tool, sig.kind, c.family.as_str(), predicted.map(|k| format!(" and is not the report its verified claim predicts ({})", k.name())).unwrap_or_default())),
+        (false, ..) => (false, format!("{} {} fits the prediction but no project frame is in {} or on its path ({}); the fault is elsewhere (side observation)", sig.tool, sig.kind, target.function, target.scope_functions.iter().take(8).cloned().collect::<Vec<_>>().join(", "))),
     }
+}
+
+/// The first misaligned access a run went past that matches the
+/// candidate, with code's verdict on it: one may be the defect itself,
+/// when the run went on to end on another report.
+pub fn judge_went_past(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::ReachabilitySignals) -> Option<(usize, String)> {
+    (0..obs.recovered.len()).find_map(|k| match judge(target, &outcome::went_past(obs, k), reach) {
+        (true, why) => Some((k, why)),
+        (false, _) => None,
+    })
 }
 
 /// The peer's specification and log hold the second listener's address,
@@ -1255,6 +1267,69 @@ mod tests {
         let theirs = reports(&store, scan, &further.artifacts);
         assert!(theirs.len() == 1 && theirs[0].starts_with("==7==ERROR: AddressSanitizer: SEGV"), "{theirs:?}");
         assert!(further.artifacts.iter().any(|id| matched.artifacts.contains(id)), "the run log is the run's");
+    }
+
+    /// A spatial candidate whose verified claim predicts the report.
+    fn predicting(report: &str) -> Target {
+        let mut t = (*target()).clone();
+        t.candidate.expected_signal = ExpectedSignal::Ubsan;
+        t.candidate.verification = Some(Verification { verdict: Some(ngnomes_core::domain::Verdict::Confirmed), predicted_report: report.into(), ..Default::default() });
+        t
+    }
+
+    fn sanitizer(tool: &str, kind: &str, frame: &str) -> Observed {
+        Observed { outcome: ReproOutcome::SanitizerError, signature: Some(ngnomes_core::domain::CrashSignature { tool: tool.into(), kind: kind.into(), frames: vec![frame.into(), "main .ngnomes-repro/repro.c:9".into()], headline: format!("{tool} {kind}") }), ..Default::default() }
+    }
+
+    /// The report a verified claim predicts reproduces it in the predicted
+    /// place, though the family's kinds leave it out. The same report
+    /// elsewhere, another kind in the place, a claim that predicts no
+    /// report and one that names none are judged as before, and the
+    /// signal class still comes first.
+    #[test]
+    fn the_report_a_verified_claim_predicts_matches_in_the_predicted_place() {
+        let reach = ngnomes_core::domain::ReachabilitySignals::default();
+        let here = sanitizer("ubsan", "misaligned", "inflate inflate.c:650");
+        let (ok, why) = judge(&predicting(""), &here, &reach);
+        assert!(!ok && why.contains("does not fit the spatial family of this candidate — a different defect"), "{why}");
+        let (ok, why) = judge(&predicting("ubsan misaligned"), &here, &reach);
+        assert!(ok && why.contains("ubsan misaligned, the report the verified claim predicts, with a frame in the predicted place"), "{why}");
+        let (ok, why) = judge(&predicting("ubsan misaligned"), &sanitizer("ubsan", "misaligned", "other zutil.c:9"), &reach);
+        assert!(!ok && why.contains("the fault is elsewhere"), "{why}");
+        let (ok, why) = judge(&predicting("ubsan misaligned"), &sanitizer("ubsan", "null-pointer", "inflate inflate.c:650"), &reach);
+        assert!(!ok && why.contains("and is not the report its verified claim predicts (ubsan misaligned)"), "{why}");
+        assert!(!judge(&predicting("none"), &here, &reach).0, "a claim that predicts no report predicts none of them");
+        // The family's own kinds still match a claim that predicts another.
+        assert!(judge(&predicting("ubsan misaligned"), &sanitizer("asan", "heap-buffer-overflow", "inflate inflate.c:700"), &reach).0);
+        // The signal class comes first: a candidate that predicts a race
+        // is not reproduced by any UBSan report.
+        let mut race = predicting("ubsan misaligned");
+        race.candidate.expected_signal = ExpectedSignal::Tsan;
+        assert!(!judge(&race, &here, &reach).0);
+        // A logic defect is shown by its rule's assertion alone, whatever
+        // a record says it predicts.
+        let mut logic = predicting("ubsan misaligned");
+        (logic.candidate.family, logic.candidate.expected_signal) = (CweFamily::Logic, ExpectedSignal::Unknown);
+        assert!(!judge(&logic, &here, &reach).0);
+    }
+
+    /// The misaligned access a run went past is the report a claim may
+    /// predict: a spatial candidate whose claim predicts it is reproduced
+    /// by the access, though the run ended on another report elsewhere.
+    #[tokio::test]
+    async fn a_misaligned_access_the_run_went_past_is_the_report_a_claim_may_predict() {
+        for (report, matches) in [("ubsan misaligned", true), ("", false)] {
+            let sb = ScriptedSandbox::new();
+            sb.on_stdout("gcov", "NO_GCDA");
+            sb.on(".ngnomes-repro/repro", 1, format!("{MISALIGNED}{SEGV}"));
+            let (ev, _) = evidence();
+            let (record, obs, text) = execute_run(&sb, &predicting(report), &settings(), &ev, 0, "", ".ngnomes-repro/repro", Some(1), None, None).await.unwrap();
+            assert_eq!(record.matched_expected, matches, "{report}: {text}");
+            if matches {
+                assert!(text.contains("the report the verified claim predicts") && text.contains("a misaligned access the run went past before it ended on asan SEGV"), "{text}");
+                assert!(record.signature.as_ref().is_some_and(outcome::recoverable) && obs.is_some_and(|o| o.further.is_some_and(|f| f.observed.signature.is_some_and(|s| s.kind == "SEGV"))));
+            }
+        }
     }
 
     /// For a stateful family an execution that only went past misaligned

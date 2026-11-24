@@ -1,6 +1,6 @@
 //! Prompt text for the reproducer agent.
 
-use ngnomes_core::domain::{ExpectedSignal, VulnerabilityCandidate};
+use ngnomes_core::domain::{ExpectedSignal, ReportKind, VulnerabilityCandidate, NO_REPORT};
 
 pub const SYSTEM: &str = "You are the reproduction stage of nGnomes, a defensive harness that finds and FIXES defects in C/C++ code the operator maintains: every reproducer you write exists so the next stage can validate a patch against it, and so the maintainers get a regression test. \
 You write MINIMAL REPRODUCERS for suspected defects in a C/C++ project, inside a disposable container that holds the project built with sanitizer instrumentation and coverage. \
@@ -41,7 +41,7 @@ pub fn logic_note(c: &VulnerabilityCandidate) -> String {
 fn task_text(c: &VulnerabilityCandidate, function_source: &str, path: &[String], variant: &str, flags: &str, build_note: &str, test_hint: &str, members: usize, prior: &str) -> String {
     let v = c.verification.as_ref();
     format!(
-        "Candidate to reproduce{}:\ntitle: {}\nfunction: {} in {} (lines {}-{})\nfamily: {} {}\nexpected signal: {}\nlandmarks: {}\ndescription: {}\ntrigger scaffold: {}\ntrigger conditions: {}\nverifier evidence: {}\nverifier reasoning: {}\nstatic path from entry: {}\n\nFunction source:\n```c\n{}\n```\n\nBuild: the container holds the project built as the `{}` variant (flags `{}`). Put your files under .ngnomes-repro/ (write_reproducer). For a C driver, include the project's headers from the tree (e.g. -I. -Isrc) and link the built library or objects you find with list_dir/grep; $NGNOMES_CFLAGS/$NGNOMES_LDFLAGS carry the sanitizer, coverage and shim flags — always use them. {}\n{}{}\nStart with test_examples and path_to_entry, then write and run.",
+        "Candidate to reproduce{}:\ntitle: {}\nfunction: {} in {} (lines {}-{})\nfamily: {} {}\nexpected signal: {}{}\nlandmarks: {}\ndescription: {}\ntrigger scaffold: {}\ntrigger conditions: {}\nverifier evidence: {}\nverifier reasoning: {}\nstatic path from entry: {}\n\nFunction source:\n```c\n{}\n```\n\nBuild: the container holds the project built as the `{}` variant (flags `{}`). Put your files under .ngnomes-repro/ (write_reproducer). For a C driver, include the project's headers from the tree (e.g. -I. -Isrc) and link the built library or objects you find with list_dir/grep; $NGNOMES_CFLAGS/$NGNOMES_LDFLAGS carry the sanitizer, coverage and shim flags — always use them. {}\n{}{}\nStart with test_examples and path_to_entry, then write and run.",
         if members > 1 { format!(" (representative of {members} candidates sharing this root cause)") } else { String::new() },
         c.title,
         c.function_name,
@@ -51,6 +51,7 @@ fn task_text(c: &VulnerabilityCandidate, function_source: &str, path: &[String],
         c.family.as_str(),
         c.cwe.as_ref().map(|x| x.0.clone()).unwrap_or_default(),
         signal_text(c.expected_signal),
+        predicted_note(c),
         c.landmarks,
         c.description,
         c.trigger_scaffold,
@@ -86,6 +87,18 @@ pub fn observe_note(kinds: &[&str], debugger: bool) -> String {
         }
     }
     note
+}
+
+/// The report the verified claim predicts, as the task states it: the
+/// verifier named it, and a run that shows it in the predicted place
+/// matches.
+pub fn predicted_note(c: &VulnerabilityCandidate) -> String {
+    let named = c.verification.as_ref().map(|v| v.predicted_report.trim()).unwrap_or_default();
+    match ReportKind::named(named) {
+        Some(k) => format!("; the verified claim predicts the report `{}` (\"{}\"), and that report in the predicted place reproduces it", k.name(), k.says),
+        None if named == NO_REPORT => "; the verified claim predicts that no sanitizer reports this defect".to_string(),
+        None => String::new(),
+    }
 }
 
 pub fn signal_text(s: ExpectedSignal) -> &'static str {
@@ -161,5 +174,18 @@ mod tests {
         assert!(t.contains("outside the tree and unchecked: RFC 7469 section 2.6"), "{t}");
         c.family = CweFamily::Spatial;
         assert!(!task(&c, "", &[], "address+undefined", "", "", "", 1, "").contains("LOGIC"));
+    }
+
+    /// The task says which report the verified claim predicts, in the
+    /// tool's words, or that it predicts none; nothing when it names none.
+    #[test]
+    fn the_task_states_the_report_the_claim_predicts() {
+        let mut c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "t".into(), cwe: None, family: CweFamily::Spatial, severity: Severity::Low, primary_location: CodeLocation { file: "src/a.c".into(), line_start: 1, line_end: 2 }, function: None, function_name: "copy".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Unknown, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(Verification { predicted_report: "ubsan misaligned".into(), ..Default::default() }), priority: 1, triage: None, trigger: Default::default(), created_at: 0 };
+        let t = task(&c, "", &[], "address+undefined", "", "", "", 1, "");
+        assert!(t.contains("expected signal: any triage signal; the verified claim predicts the report `ubsan misaligned` (\"misaligned address\")"), "{t}");
+        c.verification.as_mut().unwrap().predicted_report = NO_REPORT.into();
+        assert!(task(&c, "", &[], "address+undefined", "", "", "", 1, "").contains("predicts that no sanitizer reports this defect"));
+        c.verification = None;
+        assert!(task(&c, "", &[], "address+undefined", "", "", "", 1, "").contains("expected signal: any triage signal\nlandmarks:"));
     }
 }

@@ -1005,6 +1005,13 @@ pub struct Verification {
     /// puts it ahead of the other plausible points for reproduction.
     #[serde(default)]
     pub observable: String,
+    /// The report the claim predicts a run shows when the defect happens,
+    /// named before reproduction: a `ReportKind::name`, or `none` for a
+    /// defect that shows as no report; empty when the verifier named none.
+    /// Layer 4 matches a run on exactly this report in the predicted place
+    /// even where the family's kinds leave it out.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub predicted_report: String,
     /// The defect is reached only when the environment fails: an
     /// allocation or a system call that returns an error.
     #[serde(default)]
@@ -1064,6 +1071,11 @@ impl Verification {
     /// behaviour is documented, so it is neither reproduced nor reported.
     pub fn documented_misuse(&self) -> bool {
         self.api_misuse_only && !self.contract.is_empty()
+    }
+
+    /// The report the claim predicts, when it predicts one.
+    pub fn predicts(&self) -> Option<&'static ReportKind> {
+        ReportKind::named(&self.predicted_report)
     }
 
     /// The project's own security policy says a defect of this kind is
@@ -1292,6 +1304,121 @@ impl CrashSignature {
         format!("{}|{}|{}", self.tool, self.kind, frames.join("|"))
     }
 }
+
+/// A kind of report a reproduction run is read as: the tool that raised
+/// it and the kind Layer 4's parser names it by (`CrashSignature`), with
+/// what the tool's report says. The list is the reports the harness's
+/// sanitized builds raise (AddressSanitizer with UndefinedBehaviorSanitizer
+/// and LeakSanitizer, or ThreadSanitizer) and a failed assertion; a
+/// verdict names the one its claim predicts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReportKind {
+    pub tool: &'static str,
+    pub kind: &'static str,
+    /// The words of the report's first line, as the tool prints them.
+    pub says: &'static str,
+}
+
+/// What a verdict says of a defect that shows as no report at all.
+pub const NO_REPORT: &str = "none";
+
+impl ReportKind {
+    /// How a verdict names it: the tool and the kind (`ubsan misaligned`),
+    /// or the kind alone where the two are one (`assertion`).
+    pub fn name(&self) -> String {
+        if self.tool == self.kind {
+            self.kind.to_string()
+        } else {
+            format!("{} {}", self.tool, self.kind)
+        }
+    }
+
+    /// The kind a name stands for, without regard to case or spacing.
+    pub fn named(name: &str) -> Option<&'static ReportKind> {
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        REPORT_KINDS.iter().find(|k| k.name().eq_ignore_ascii_case(&name))
+    }
+
+    /// Whether a run's report is one of this kind.
+    pub fn is(&self, sig: &CrashSignature) -> bool {
+        sig.tool == self.tool && sig.kind == self.kind
+    }
+
+    /// Every name a verdict may give, `none` last.
+    pub fn names() -> Vec<String> {
+        REPORT_KINDS.iter().map(ReportKind::name).chain(std::iter::once(NO_REPORT.to_string())).collect()
+    }
+
+    /// A name a verdict gave, as the list spells it; `None` for a name
+    /// that is not on it.
+    pub fn canonical(name: &str) -> Option<String> {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case(NO_REPORT) {
+            return Some(NO_REPORT.to_string());
+        }
+        ReportKind::named(name).map(ReportKind::name)
+    }
+}
+
+const fn report(tool: &'static str, kind: &'static str, says: &'static str) -> ReportKind {
+    ReportKind { tool, kind, says }
+}
+
+/// The reports a claim may predict. The parser's own tests read each
+/// one's words back to its kind.
+pub const REPORT_KINDS: &[ReportKind] = &[
+    report("asan", "heap-buffer-overflow", "heap-buffer-overflow on address"),
+    report("asan", "stack-buffer-overflow", "stack-buffer-overflow on address"),
+    report("asan", "stack-buffer-underflow", "stack-buffer-underflow on address"),
+    report("asan", "dynamic-stack-buffer-overflow", "dynamic-stack-buffer-overflow on address"),
+    report("asan", "global-buffer-overflow", "global-buffer-overflow on address"),
+    report("asan", "container-overflow", "container-overflow on address"),
+    report("asan", "use-after-poison", "use-after-poison on address"),
+    report("asan", "heap-use-after-free", "heap-use-after-free on address"),
+    report("asan", "stack-use-after-return", "stack-use-after-return on address"),
+    report("asan", "stack-use-after-scope", "stack-use-after-scope on address"),
+    report("asan", "double-free", "attempting double-free on"),
+    report("asan", "bad-free", "attempting free on address which was not malloc()-ed"),
+    report("asan", "alloc-dealloc-mismatch", "alloc-dealloc-mismatch (malloc vs operator delete) on"),
+    report("asan", "new-delete-type-mismatch", "new-delete-type-mismatch on"),
+    report("asan", "memcpy-param-overlap", "memcpy-param-overlap: memory ranges overlap"),
+    report("asan", "strcpy-param-overlap", "strcpy-param-overlap: memory ranges overlap"),
+    report("asan", "negative-size-param", "negative-size-param"),
+    report("asan", "requested-allocation-size", "requested allocation size exceeds maximum supported size"),
+    report("asan", "stack-overflow", "stack-overflow on address"),
+    report("asan", "unknown-crash", "unknown-crash on address"),
+    report("asan", "SEGV", "SEGV on unknown address"),
+    report("asan", "BUS", "BUS on unknown address"),
+    report("asan", "FPE", "FPE on unknown address"),
+    report("asan", "ILL", "ILL on unknown address"),
+    report("asan", "ABRT", "ABRT on unknown address"),
+    report("ubsan", "misaligned", "misaligned address"),
+    report("ubsan", "signed-integer-overflow", "signed integer overflow"),
+    report("ubsan", "negation-overflow", "negation of a value that cannot be represented in its type"),
+    report("ubsan", "shift", "shift exponent too large, or left shift of a negative value"),
+    report("ubsan", "division-by-zero", "division by zero"),
+    report("ubsan", "index-out-of-bounds", "index out of bounds for type"),
+    report("ubsan", "object-size", "insufficient space for an object of type"),
+    report("ubsan", "pointer-overflow", "pointer index expression overflowed"),
+    report("ubsan", "null-pointer", "member access within null pointer"),
+    report("ubsan", "invalid-value", "load of value, which is not a valid value for type"),
+    report("ubsan", "vla-bound", "variable length array bound evaluates to non-positive value"),
+    report("ubsan", "missing-return", "execution reached the end of a value-returning function without returning a value"),
+    report("lsan", "leak", "detected memory leaks"),
+    report("tsan", "data-race", "data race"),
+    report("tsan", "heap-use-after-free", "heap-use-after-free"),
+    report("tsan", "lock-order-inversion", "lock-order-inversion (potential deadlock)"),
+    report("tsan", "thread-leak", "thread leak"),
+    report("tsan", "double-lock-of", "double lock of a mutex"),
+    report("tsan", "unlock-of-an", "unlock of an unlocked mutex (or by a wrong thread)"),
+    report("tsan", "destroy-of-a", "destroy of a locked mutex"),
+    report("tsan", "use-of-an", "use of an invalid mutex (e.g. uninitialized or destroyed)"),
+    report("tsan", "read-lock-of", "read lock of a write locked mutex"),
+    report("tsan", "read-unlock-of", "read unlock of a write locked mutex"),
+    report("tsan", "signal-unsafe-call-inside", "signal-unsafe call inside of a signal"),
+    report("tsan", "signal-handler-spoils", "signal handler spoils errno"),
+    report("assertion", "assertion", "Assertion failed"),
+];
 
 /// A program state the reproducer agent predicts for a defect that no
 /// sanitizer reports. The prediction only names what to watch; whether
@@ -2407,6 +2534,36 @@ mod tests {
     #[test]
     fn severity_orders() {
         assert!(Severity::Critical > Severity::Low);
+    }
+
+    /// A verdict names the report its claim predicts as the list spells
+    /// it, by tool and kind, case and spacing aside; `none` is a name too.
+    /// A record written before the field existed names none.
+    #[test]
+    fn a_verdict_names_a_report_by_tool_and_kind() {
+        assert_eq!(ReportKind::canonical(" UBSan   misaligned "), Some("ubsan misaligned".into()));
+        assert_eq!(ReportKind::canonical("asan segv"), Some("asan SEGV".into()));
+        assert_eq!(ReportKind::canonical("Assertion"), Some("assertion".into()));
+        assert_eq!(ReportKind::canonical("None"), Some(NO_REPORT.into()));
+        assert_eq!(ReportKind::canonical("misaligned"), None, "the tool is part of the name");
+        assert_eq!(ReportKind::canonical("ubsan runtime-error"), None, "a report the parser could not class predicts nothing");
+        let names = ReportKind::names();
+        let mut unique = names.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len());
+        assert_eq!(names.last().map(String::as_str), Some(NO_REPORT));
+
+        let sig = |tool: &str, kind: &str| CrashSignature { tool: tool.into(), kind: kind.into(), ..Default::default() };
+        let v = Verification { predicted_report: "ubsan misaligned".into(), ..Default::default() };
+        let k = v.predicts().unwrap();
+        assert!(k.is(&sig("ubsan", "misaligned")) && !k.is(&sig("asan", "misaligned")) && !k.is(&sig("ubsan", "null-pointer")));
+        assert!(ReportKind::named("tsan heap-use-after-free").unwrap().is(&sig("tsan", "heap-use-after-free")) && !ReportKind::named("asan heap-use-after-free").unwrap().is(&sig("tsan", "heap-use-after-free")));
+        assert!(Verification { predicted_report: NO_REPORT.into(), ..Default::default() }.predicts().is_none());
+        let old: Verification = serde_json::from_str(r#"{"verdict":"confirmed","observable":"","fault_only":false}"#).unwrap();
+        assert!(old.predicted_report.is_empty() && old.predicts().is_none());
+        assert!(!serde_json::to_string(&old).unwrap().contains("predicted_report"), "an empty one is left out of the record");
+        assert!(serde_json::to_string(&v).unwrap().contains(r#""predicted_report":"ubsan misaligned""#));
     }
 
     #[test]
