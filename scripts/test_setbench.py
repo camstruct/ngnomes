@@ -741,6 +741,28 @@ class Scoreboard(ScanSet):
         os.remove(os.path.join(self.scan, "run.json"))
         self.assertEqual(setscore.ended(self.scan), "unrecorded")
 
+    def test_a_summary_reads_each_record_by_its_own_measure(self):
+        # One scan checked against the fixes, another (a copy) not: what a
+        # fix silenced is known of the first alone, and each record's cost
+        # per defect is read by its own measure.
+        script = os.path.join(HERE, "setscore.py")
+        checked = self.checked([{"case": "in-fill", "silenced": ["r-fill"], "silent_unreached": []}, {"case": "in-copy", "silenced": [], "silent_unreached": []}])
+        other = self.at("other-scan")
+        shutil.copytree(self.scan, other)
+        a, b = self.at("a.json"), self.at("b.json")
+        run(sys.executable, "-I", script, self.sets, "s", self.scan, self.repo.path, "--checked", checked, "--json", a, "--quiet")
+        run(sys.executable, "-I", script, self.sets, "s", other, self.repo.path, "--json", b, "--quiet")
+        alone = run(sys.executable, "-I", script, "--summary", a)
+        self.assertIn("per defect silenced: 1.0 M tokens, 2 other upheld point(s)\n", alone)
+        both = run(sys.executable, "-I", script, "--summary", a, b)
+        self.assertIn("4 known defect(s): at the fix 4, reproduced 2, silenced by its fix 1 (of the 2 defect(s) checked; 2 in 1 record(s) had no check), "
+                      "patched 1 (of the 2 defect(s) checked; 2 in 1 record(s) had no check)", both)
+        self.assertIn("reproducers: 3 matched in the checked scan(s); on the tree as scanned the check ran 3 of them", both)
+        self.assertIn("not checked: 1 record(s) (other-scan), with 2 known defect(s) and 3 matched reproducer(s), which no check was put against\n", both)
+        self.assertIn("recall by execution: 1 of 4 known defect(s) silenced by their fix; 2 of them in 1 record(s) with no check\n", both)
+        self.assertIn("per defect silenced over the 1 record(s) checked: 1.0 M tokens, 2 other upheld point(s); "
+                      "per defect at its fix over the 1 record(s) with no check: 0.5 M tokens, 1 other upheld point(s)\n", both)
+
     def test_a_scan_that_did_not_complete_is_labelled_and_left_out_of_a_summary(self):
         script = os.path.join(HERE, "setscore.py")
         done = self.at("done.json")

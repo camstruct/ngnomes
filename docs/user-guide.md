@@ -824,7 +824,11 @@ fix: a point whose reproducer a known fix silenced is credited to that
 defect, wherever it was filed) and the tokens and other upheld points
 per defect reached, so a change that finds more by reporting more shows
 as that. `at the fix` is counted the same way in every line (by class,
-by half, before and after the cutoff). A scan of the run that failed,
+by half, before and after the cutoff). A summary of records some of
+which were checked against the fixes and some not counts silenced and
+patched over the checked records' defects alone, names the others, and
+reads each record's cost by its own measure: per defect silenced over
+the checked records, per defect at its fix over the rest, each apart. A scan of the run that failed,
 was cancelled or stopped before its last layer is neither checked nor
 scored, and the summary of several records leaves out, by name, any
 whose scan did not complete (its defects would read as missed and its

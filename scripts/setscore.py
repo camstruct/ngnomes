@@ -1098,7 +1098,8 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
         best = sorted(at_fix, key=lambda p: (verdict(p) != "confirmed", -p.get("priority", 0)))
         # Held at the fix by a refusal: no point there reproduced, and one sits in a refused cluster.
         refusals = sum(1 for p in at_fix if p["id"] in in_refused) if stage == "at the fix" else 0
-        rows.append({"set": set_id, "control": bool(control), "case": case["id"], "project": st["project"], "split": st["split"], "cwe": case.get("cwe"), "family": case.get("family"),
+        rows.append({"set": set_id, "control": bool(control), "scan": os.path.basename(scan_dir.rstrip("/")), "case": case["id"], "project": st["project"],
+                     "split": st["split"], "cwe": case.get("cwe"), "family": case.get("family"),
                      "fixed_on": case.get("fixed_on"), "placed": bool(places), "stage": stage, "refused": refusals, "raised": len(there),
                      "verified": sum(1 for p in there if verdict(p) is not None), "upheld": sum(1 for p in there if verdict(p) in UPHELD),
                      "at_fix": [{"id": p["id"], "verdict": verdict(p), "title": p.get("title", ""), "sources": p.get("sources", []), "function": p.get("function_name")} for p in best],
@@ -1228,11 +1229,32 @@ def table(rows, total, cutoff=None, out=sys.stdout):
     summary(rows, [total], cutoff, out)
 
 
-def summary(rows, totals, cutoff=None, out=sys.stdout):
+def checked_record(total):
+    """Whether the check was put against a record's reproducers: what a
+    defect's fix silenced is known there, and only there."""
+    return total is not None and total.get("reproducers_firing_again") is not None
+
+
+def records_of(rows, totals):
+    """Each row with the record it was scored in: the one of its scan (and
+    of a control or not), else, where there is one record, that one; None
+    where neither says."""
+    by = {(t.get("scan"), bool(t.get("control"))): t for t in totals}
+    return [(r, by.get((r.get("scan"), bool(r.get("control")))) or (totals[0] if len(totals) == 1 else None)) for r in rows]
+
+
+def summary(rows, totals, cutoff=None, out=sys.stdout, record_of=None):
     """The counts under a scoreboard. `at the fix` is counted by whether an
     upheld point stands at the fix, everywhere: a defect can be silenced
-    through a point filed in the fixed function that is not at it."""
+    through a point filed in the fixed function that is not at it. Of
+    records some of which were checked and some not, silenced and patched
+    are counted over the checked records' defects alone, and each record's
+    cost per defect is read by its own measure: per defect silenced over
+    the checked records, per defect at its fix over the others, each
+    said apart. `record_of`, where given, is the index in `totals` of the
+    record each row was scored in (`records_of` reads it otherwise)."""
     w = out.write
+    pairs = [(r, totals[i]) for r, i in zip(rows, record_of)] if record_of is not None else records_of(rows, totals)
     held = [r for r in rows if r.get("control")]
     apart = [c for t in totals if t.get("control") for c in t.get("not_in_control") or []]
     everything = totals
@@ -1248,25 +1270,37 @@ def summary(rows, totals, cutoff=None, out=sys.stdout):
         return
     # Each count is of what was observed for it: a patch does not stand in
     # for a check that was not run, and `patched` is a patch for the cluster
-    # of a silenced reproducer.
-    checked = any(t.get("reproducers_firing_again") is not None for t in totals)
+    # of a silenced reproducer. A record that was not checked says nothing
+    # of what a fix silenced: its defects are counted apart from those.
+    pairs = [(r, t) for r, t in pairs if not r.get("control")]
+    checked = any(checked_record(t) for t in totals)
+    by_check = [r for r, t in pairs if checked_record(t)]
+    no_check = [r for r, t in pairs if not checked_record(t)]
+    bare = [t for t in totals if not checked_record(t)]
+    apart = " (of the %d defect(s) checked; %d in %d record(s) had no check)" % (len(by_check), len(no_check), len(bare)) if checked and no_check else ""
     loose = sum(1 for r in rows if not r["patched"] and r.get("patched_unchecked"))
     counts = [("at the fix", sum(1 for r in rows if at(r))), ("reproduced", sum(1 for r in rows if r["reproduced"] or r["silenced"])),
-              ("silenced by its fix", sum(1 for r in rows if r["silenced"]) if checked else "not checked"),
-              ("patched", sum(1 for r in rows if r["patched"]) if checked else "not checked"),
+              ("silenced by its fix", "%d%s" % (sum(1 for r in by_check if r["silenced"]), apart) if checked else "not checked"),
+              ("patched", "%d%s" % (sum(1 for r in by_check if r["patched"]), apart) if checked else "not checked"),
               ("refused by the provider", sum(1 for r in rows if r.get("refused")))]
     w("\n%d known defect(s): " % n + ", ".join("%s %s" % kv for kv in counts) + "\n")
     if loose:
         w("with a patch for the cluster of a reproducer at the fix that no check ran with the fix: %d, not counted as patched\n" % loose)
     if checked:
-        ran = [t.get("reproducers_run_by_check") for t in totals]
-        made = sum(t.get("reproducers") or 0 for t in totals)
+        seen = [t for t in totals if checked_record(t)]
+        ran = [t.get("reproducers_run_by_check") for t in seen]
+        made = sum(t.get("reproducers") or 0 for t in seen)
         # A record scored before it counted them names none it cannot replay.
-        replay = sum(t.get("reproducers_replayable", t.get("reproducers") or 0) for t in totals)
-        w("reproducers: %d matched in the scan(s)%s; on the tree as scanned the check ran %s of %s, and %d still fire there\n" % (
-            made, " (%d found by execution, with no run of their own that matched a prediction: no check runs them again)" % (made - replay) if replay != made else "",
+        replay = sum(t.get("reproducers_replayable", t.get("reproducers") or 0) for t in seen)
+        unseen = sum(t.get("reproducers") or 0 for t in bare)
+        w("reproducers: %d matched in the %sscan(s)%s; on the tree as scanned the check ran %s of %s, and %d still fire there\n" % (
+            made, "checked " if bare else "",
+            " (%d found by execution, with no run of their own that matched a prediction: no check runs them again)" % (made - replay) if replay != made else "",
             sum(x for x in ran if x is not None) if any(x is not None for x in ran) else "?", "them" if replay == made else "the %d it can run" % replay,
-            sum(t.get("reproducers_firing_again") or 0 for t in totals)))
+            sum(t.get("reproducers_firing_again") or 0 for t in seen)))
+        if bare:
+            w("not checked: %d record(s) (%s), with %d known defect(s) and %d matched reproducer(s), which no check was put against\n" % (
+                len(bare), ", ".join(str(t.get("scan") or "?") for t in bare), len(no_check), unseen))
     for t in totals:
         if (t.get("reproduction") or {}).get("complete") is False:
             w("the reproduction of scan %s left clusters unfinished (%s): they read as tried and not reproduced\n" % (t.get("scan"), t["reproduction"].get("incomplete")))
@@ -1289,25 +1323,34 @@ def summary(rows, totals, cutoff=None, out=sys.stdout):
     if len({half(r, layer) for r in rows for _, layer, _ in BY_LAYER}) > 1:
         parts = []
         for name, layer, hit in BY_LAYER:
+            # What a fix silenced is known of the checked records' defects alone.
+            told = name in ("silenced by its fix", "patched")
             groups = {}
-            for r in rows:
+            for r in (by_check if told else rows):
                 groups.setdefault(half(r, layer), []).append(r)
             counted = ", ".join("%s %d/%d" % (k, sum(1 for r in v if hit(r)), len(v)) for k, v in sorted(groups.items()))
-            parts.append("%s [%s] %s" % (name, layer, counted if checked or name not in ("silenced by its fix", "patched") else "not checked"))
+            parts.append("%s [%s] %s" % (name, layer, (counted + (" (checked records)" if told and no_check else "")) if checked or not told else "not checked"))
         w("by half, each stage by the split of the layer that decides it: " + "; ".join(parts) + "\n")
     if cutoff:
         late = [r for r in rows if (r.get("fixed_on") or "") > cutoff]
         w("fixed after %s (unseen by a model trained before it): %d/%d at the fix; before: %d/%d\n" % (
             cutoff, sum(1 for r in late if at(r)), len(late), sum(1 for r in rows if r not in late and at(r)), n - len(late)))
-    # A defect is reached when its fix silences a reproducer; without that check, when an upheld point is at its fix.
-    found = sum(1 for r in rows if r["silenced"]) if checked else sum(1 for r in rows if at(r))
     upheld, known, tokens = sum(t["upheld"] for t in totals), sum(t["upheld_at_a_known_fix"] for t in totals), sum(t["tokens"] for t in totals)
     w("what else the scan(s) upheld: %d point(s) at no known fix, of %d upheld (%d confirmed)\n" % (upheld - known, upheld, sum(t["confirmed"] for t in totals)))
-    precision(totals, rows, checked, w)
-    if found:
-        w("per defect %s: %.1f M tokens, %.0f other upheld point(s)\n" % ("silenced" if checked else "at its fix", tokens / 1e6 / found, (upheld - known) / found))
-    else:
-        w("tokens: %.1f M\n" % (tokens / 1e6))
+    precision(totals, rows, checked, w, no_check=(len(no_check), len(bare)), by_check=by_check)
+    # A defect is reached when its fix silences a reproducer; without that
+    # check, when an upheld point is at its fix. Each record's cost is read
+    # by its own measure, and records read by different ones apart.
+    measures = [("silenced", [t for t in totals if checked_record(t)], [r for r in by_check if r["silenced"]]),
+                ("at its fix", bare, [r for r in no_check if at(r)])]
+    measures = [(how, ts, found) for how, ts, found in measures if ts]
+    said = []
+    for how, ts, found in measures:
+        spent, others = sum(t["tokens"] for t in ts), sum(t["upheld"] - t["upheld_at_a_known_fix"] for t in ts)
+        over = " over the %d record(s) %s" % (len(ts), "checked" if how == "silenced" else "with no check") if len(measures) > 1 else ""
+        said.append("per defect %s%s: %.1f M tokens, %.0f other upheld point(s)" % (how, over, spent / 1e6 / len(found), others / len(found)) if found else
+                    "tokens%s: %.1f M, no defect %s" % (over, spent / 1e6, how) if over else "tokens: %.1f M" % (spent / 1e6))
+    w("; ".join(said) + "\n")
     scored_by(everything, w)
 
 
@@ -1317,19 +1360,23 @@ UNCHECKED = {"predates the reproducers": "the check predates the scan's reproduc
              "fired none of them": "none of the scan's reproducers fired on the tree as scanned when the check ran them, so it ran no fix with them"}
 
 
-def precision(totals, rows, checked, w):
+def precision(totals, rows, checked, w, no_check=(0, 0), by_check=None):
     """Recall by execution (how many known defects a reproducer of their
     own stopped reproducing under their fix, where the check was run) and
     beside it how the reproduction of the points upheld at no known fix
     ended: the proxy by execution for whether they are real. Then the
     judgments of the ledger those points meet, as matches. A record
-    written before the proxy has none."""
+    written before the proxy has none. `no_check` is how many defects, in
+    how many records, no check was put against, `by_check` the rows of
+    the records it was (all, where None)."""
     if checked:
-        unrun = sum(1 for r in rows if r.get("still_fires") is None and not r["silenced"])
+        spoken = rows if by_check is None else by_check
+        unrun = sum(1 for r in spoken if r.get("still_fires") is None and not r["silenced"])
         cut = sum(1 for t in totals if t.get("check_complete") is False)
-        w("recall by execution: %d of %d known defect(s) silenced by their fix%s%s\n" % (
-            sum(1 for r in rows if r["silenced"]), len(rows),
+        w("recall by execution: %d of %d known defect(s) silenced by their fix%s%s%s\n" % (
+            sum(1 for r in spoken if r["silenced"]), len(rows),
             " (the check could not say for %d of them: it did not run with their fix, or not with every reproducer of theirs)" % unrun if unrun else "",
+            "; %d of them in %d record(s) with no check" % no_check if no_check[0] else "",
             "; the check of %d scan(s) was cut short before it read every fix" % cut if cut else ""))
     else:
         why = next((UNCHECKED[t["check"]] for t in totals if t.get("check") in UNCHECKED), "the reproducers were not run with the fixes in")
@@ -1481,7 +1528,9 @@ if __name__ == "__main__":
             if rec["total"].get("status") != "Completed":
                 print("left out: %s (scan %s of %s did not complete: %s)" % (f, rec["total"].get("scan"), rec["total"].get("set"), in_words(rec["total"].get("status"))))
         kept = [rec for _, rec in records if rec["total"].get("status") == "Completed"]
-        summary([r for rec in kept for r in rec["rows"]], [rec["total"] for rec in kept], cutoff)
+        # Each row with the record it was scored in.
+        summary([r for rec in kept for r in rec["rows"]], [rec["total"] for rec in kept], cutoff,
+                record_of=[i for i, rec in enumerate(kept) for _ in rec["rows"]])
         sys.exit(0)
     if len(argv) != 4 or (control is not None and len(control) != 2):
         sys.exit(usage)
