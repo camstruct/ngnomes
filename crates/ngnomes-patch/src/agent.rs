@@ -357,7 +357,7 @@ mod tests {
     use uuid::Uuid;
 
     fn def(file: &str, name: &str, lines: (u32, u32)) -> FunctionRecord {
-        FunctionRecord { id: Uuid::new_v4(), file: file.into(), name: name.into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: lines.0, line_end: lines.1, body_hash: String::new(), is_static: true, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![] }
+        FunctionRecord { id: Uuid::new_v4(), file: file.into(), name: name.into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: lines.0, line_end: lines.1, body_hash: String::new(), is_static: true, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![], arm_differences: vec![] }
     }
 
     /// A creation site named by a bare function name is the definition in

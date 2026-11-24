@@ -331,6 +331,7 @@ history_max_sites = 12          # functions hunted per pattern
 history_test = true             # test each pattern on its own commit; drop one that cannot tell the fixed code from the unfixed
 field_flows = true              # show each function who writes the fields it reads
 definitions = true              # and the definitions of the constants and macros it uses
+arm_differences = true          # and the calls one arm of a dispatch makes under a test of a member that a sibling arm makes without one
 triage = true                   # one main-tier call per function re-ranks its points before any verifier runs
 triage_min_score = 0.1          # generator score below which a point is not triaged
 min_score_to_verify = 0.3
@@ -678,7 +679,7 @@ Options of `bench.sh`:
 | `--functions` | hunt only the functions each case names instead of their whole file |
 | `--grade` | have a model compare each scan's points with the fix's diff and say whether the defect was found, and if not, where it was lost: never raised, raised and not verified, or rejected |
 | `--max-verified N`, `--hunts N`, `--challenges N`, `--ensemble N` | the scan's budgets |
-| `--baseline` | switch off logic, rules, fix history, roles, field flows, investigations and second looks, to measure what they add |
+| `--baseline` | switch off logic, rules, fix history, roles, field flows, arm differences, investigations and second looks, to measure what they add |
 
 How to read a bench:
 

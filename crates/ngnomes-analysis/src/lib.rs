@@ -3,9 +3,10 @@
 //! Parses every in-scope C/C++ file with tree-sitter and produces the facts
 //! the model is **not** allowed to invent: function definitions, type
 //! definitions, the call graph (name-resolved against the project's own
-//! definitions), entry points, reachability from them, and every place a
+//! definitions), entry points, reachability from them, every place a
 //! function touches a value of some struct type (the raw material for the
-//! object-lifespan analysis).
+//! object-lifespan analysis), and the calls one arm of a dispatch makes
+//! under a test of a member that a sibling arm makes without one.
 //!
 //! No model is involved anywhere in this crate. Accuracy is "syntactic":
 //! macros are not expanded and overloads are resolved by name, which is why
@@ -60,6 +61,14 @@ pub struct Facts {
     /// stamped out under a name macro (`normal_scanLt` → the record for
     /// `PREFIX(scanLt)`).
     pub name_aliases: std::collections::HashMap<String, uuid::Uuid>,
+    /// Per function, the dispatches extraction read in which two arms
+    /// call one callee. Which struct a tested member belongs to, and which
+    /// callees format a message or are macros that compute a value, are
+    /// known only once every file is read: `finalize` turns each into the
+    /// function's arm differences.
+    pub arms: std::collections::HashMap<uuid::Uuid, arms::FunctionArms>,
+    /// What the tree's files say of the names they call (`arms::Callees`).
+    pub callees: arms::Callees,
 }
 
 impl Facts {
@@ -114,8 +123,12 @@ pub fn extract_raw(root: &Path, inventory: &SourceInventory) -> Result<Facts> {
     extract::extract_all(root, &inventory.sources)
 }
 
-/// Entry points, call resolution, reachability, compiled marks, objects.
+/// Arm differences, entry points, call resolution, reachability,
+/// compiled marks, objects.
 pub fn finalize(facts: &mut Facts, inventory: &SourceInventory, opts: &FactsOptions) {
+    // First, so that what extraction read for them is dropped before the
+    // call graph is built: they need the tree's types and macros only.
+    arms::record(facts);
     entry::mark_entry_points(facts, &inventory.sources, &opts.hint_entries);
     graph::resolve_calls(facts);
     graph::mark_reachability(facts);

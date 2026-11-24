@@ -576,6 +576,11 @@ pub struct DiscoveryConfig {
     /// Show each function the definitions of the macros and constants it
     /// uses: a limit's value is not in the code that tests against it.
     pub definitions: bool,
+    /// Show each function, and the triage, verifier and investigation of
+    /// its points, the calls one arm of a dispatch makes under a test of a
+    /// struct member that a sibling arm makes without one
+    /// (`FunctionRecord::arm_differences`).
+    pub arm_differences: bool,
     /// Collect what the project's documents (and, with
     /// `guidelines.fetch_external`, the specifications they link to)
     /// say the code does, and check the functions each rule governs.
@@ -619,6 +624,7 @@ impl Default for DiscoveryConfig {
             history_test: true,
             field_flows: true,
             definitions: true,
+            arm_differences: true,
             rules: true,
             rules_max_documents: 30,
             rules_max_chunks: 40,

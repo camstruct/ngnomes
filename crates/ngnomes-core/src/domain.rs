@@ -328,6 +328,69 @@ pub struct ObjectTouch {
     pub callee: Option<String>,
 }
 
+/// A call that one arm of a selection (a `switch`, or an `if` / `else if`
+/// chain) makes under a test of a struct member, and a sibling arm of the
+/// same selection makes without one. It is the shape of a check of this
+/// side's own state (what it asked for, its mode, its role) that a path
+/// chosen by someone else skips (CWE-841), and as often a difference the
+/// arms mean to have: the facts say where, not which.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmDifference {
+    /// The function the arms call.
+    pub callee: String,
+    /// The struct the tested member belongs to, under the name its
+    /// record carries, as touches are filed (`Graph::canonical_type` of
+    /// it is itself); where the tree's types do not say which struct that
+    /// is, the type the access starts from, under its record's name where
+    /// it has one, and empty where the function declares nothing the
+    /// access starts from.
+    pub type_name: String,
+    /// The member; where the tree's types do not say which struct a
+    /// member reached through others belongs to, the path to it from
+    /// `type_name` (`state.upload`).
+    pub field: String,
+    /// The member as the code spells it where the first arm tests it
+    /// (`data->state.upload`); for a test through a local copy, as the
+    /// copy is taken.
+    pub written: String,
+    /// The local the first arm tests the member through, where it tests
+    /// a copy (`up`, after `int up = s->req.sending;`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<String>,
+    /// The line the selection starts on.
+    pub selection_line: u32,
+    /// Arms that test the member on the way to every call of the callee
+    /// they make, each with the line of its first such call and test.
+    pub with: Vec<ArmCall>,
+    /// Arms that call the callee with no test of the member on the way,
+    /// each with the line of its first call.
+    pub without: Vec<ArmCall>,
+}
+
+/// One arm of an [`ArmDifference`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmCall {
+    /// The arm as written: `case TFTP_EVENT_ACK`, `else if (type == 2)`, `else`.
+    pub arm: String,
+    pub call_line: u32,
+    /// The line of the test of the member on the way to the call; none
+    /// on the side without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_line: Option<u32>,
+}
+
+impl ArmDifference {
+    /// The member as code names it: `UrlState.upload`, or as written
+    /// where no type is known.
+    pub fn member(&self) -> String {
+        if self.type_name.is_empty() {
+            self.written.clone()
+        } else {
+            format!("{}.{}", self.type_name, self.field)
+        }
+    }
+}
+
 /// A function definition as parsed from source.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunctionRecord {
@@ -361,6 +424,11 @@ pub struct FunctionRecord {
     #[serde(default)]
     pub excluded: bool,
     pub touches: Vec<ObjectTouch>,
+    /// Calls one arm of a selection makes under a test of a struct member
+    /// and a sibling arm makes without one. Facts stored before these were
+    /// read have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arm_differences: Vec<ArmDifference>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2611,5 +2679,37 @@ mod tests {
         let json = serde_json::to_string(&run).unwrap();
         let back: ScanRun = serde_json::from_str(&json).unwrap();
         assert_eq!(back.id, run.id);
+    }
+
+    /// Facts stored before arm differences were read load as a function
+    /// without any, and a function without any is stored as before.
+    #[test]
+    fn a_function_record_without_arm_differences_reads_and_writes_as_before() {
+        let old = r#"{"id":"00000000-0000-0000-0000-000000000000","file":"lib/a.c","name":"f","signature":"int f(void)","params":[],"return_type":"int","line_start":1,"line_end":3,"body_hash":"","is_static":false,"calls":[],"entry":null,"reachable":false,"call_depth":null,"compiled":null,"touches":[]}"#;
+        let mut f: FunctionRecord = serde_json::from_str(old).unwrap();
+        assert!(f.arm_differences.is_empty() && !f.excluded);
+        assert!(!serde_json::to_string(&f).unwrap().contains("arm_differences"));
+        let d = ArmDifference {
+            callee: "start_send".into(),
+            type_name: "request".into(),
+            field: "sending".into(),
+            written: "s->req.sending".into(),
+            through: None,
+            selection_line: 2,
+            with: vec![ArmCall { arm: "case R_OPTIONS".into(), call_line: 5, test_line: Some(4) }],
+            without: vec![ArmCall { arm: "case R_ACK".into(), call_line: 9, test_line: None }],
+        };
+        assert_eq!(d.member(), "request.sending");
+        f.arm_differences.push(d.clone());
+        let json = serde_json::to_string(&f).unwrap();
+        assert!(json.contains(r#""without":[{"arm":"case R_ACK","call_line":9}]"#) && !json.contains("through"), "{json}");
+        let back: FunctionRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.arm_differences, vec![d.clone()]);
+        // A test through a local copy names the local.
+        let copy = ArmDifference { through: Some("up".into()), ..d.clone() };
+        let json = serde_json::to_string(&copy).unwrap();
+        assert!(json.contains(r#""through":"up""#), "{json}");
+        assert_eq!(serde_json::from_str::<ArmDifference>(&json).unwrap(), copy);
+        assert_eq!(ArmDifference { type_name: String::new(), ..d }.member(), "s->req.sending", "a member no declaration types is named as written");
     }
 }

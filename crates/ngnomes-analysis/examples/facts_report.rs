@@ -1,7 +1,7 @@
 //! Debugging aid: `cargo run -p ngnomes-analysis --example facts_report -- DIR [FILE]`
 //! runs the model-free facts pass over a tree (the inventory resolved as a
 //! full scan) and prints the totals, the per-file counts, and for FILE the
-//! functions with their reachability and callers. With `--twice` in place
+//! functions with their reachability, callers and arm differences. With `--twice` in place
 //! of FILE it lists the names a file defines more than once (a definition
 //! per build configuration), each with its lines.
 
@@ -40,6 +40,8 @@ fn main() {
     }
     twice.retain(|_, spans| spans.len() > 1);
     println!("{} name(s) defined more than once in a file, {} definition(s) in all", twice.len(), twice.values().map(Vec::len).sum::<usize>());
+    let uneven = facts.functions.iter().filter(|f| !f.arm_differences.is_empty()).count();
+    println!("{} arm difference(s) in {uneven} function(s): a call one arm of a dispatch makes under a test of a member and a sibling arm makes without one", facts.functions.iter().map(|f| f.arm_differences.len()).sum::<usize>());
     if focus.as_deref() == Some(Path::new("--twice")) {
         for ((file, name), spans) in &twice {
             println!("  {} {}: {}", file.display(), name, spans.iter().map(|(a, b)| format!("{a}-{b}")).collect::<Vec<_>>().join(", "));
@@ -75,6 +77,10 @@ fn main() {
                 f.call_depth.map(|d| d.to_string()).unwrap_or_else(|| "-".into()),
                 callers.join(" ")
             );
+            for d in &f.arm_differences {
+                let arms = |arms: &[ngnomes_core::domain::ArmCall]| arms.iter().map(|a| format!("{} (L{})", a.arm, a.test_line.unwrap_or(a.call_line))).collect::<Vec<_>>().join(", ");
+                println!("      {} under a test of {} in {}; without in {}", d.callee, d.member(), arms(&d.with), arms(&d.without));
+            }
         }
     }
 }

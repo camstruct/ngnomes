@@ -448,6 +448,79 @@ first: shown the 256 alone, a hunter read the value the build skips.
 That put 7 lines back in krb5's count, most of them another header's
 `MIN` or `MAX` beside a file's own, and none in the others'.
 
+**What one arm checks and its sibling does not.** A call that one arm of
+a `switch` or an `else if` chain makes under a test of a struct member,
+and a sibling arm makes without one, of a member the function only
+reads. Counted by the facts pass itself (`arms_report`), each function
+once however many such calls it holds:
+
+| Tree | Functions in the set's files | With an arm difference | Functions in the tree | With an arm difference |
+|---|---|---|---|---|
+| curl, the stored scan's eight files (tuned on) | 201 | 5 | 5,665 | 49 |
+| libXi a340bc0424, the held-out scan's five files | 56 | 1 | 137 | 1 |
+| FFmpeg fd9a8f25a0 | 210 | 3 | 30,912 | 230 |
+| FFmpeg b21727ae6f | 168 | 2 | 31,156 | 230 |
+| glibc | 109 | 0 | 16,871 | 48 |
+| GnuTLS | 114 | 3 | 7,078 | 39 |
+| krb5 | 232 | 3 | 8,199 | 22 |
+| libXi 3a0adabd16 | 55 | 1 | 138 | 1 |
+| SSSD 79821dc9ab | 234 | 0 | 9,552 | 22 |
+| SSSD 42db412156 | 183 | 0 | 9,551 | 22 |
+| Wireshark | 114 | 1 | 137,264 | 266 |
+| The held-out sets (the trees: one per project) | 1,419 | 13 | 210,257 | 628 |
+
+- In curl's TFTP client `tftp_send_first` is selected on `UrlState.upload`:
+  `tftp_connect_for_tx` and `tftp_connect_for_rx` are called in the OACK
+  arm after a test of it and in the ACK and DATA arms with none, the two
+  calls the upstream fix guards. On the tree at that fix (63dd390f) the
+  two are gone, and the fix's own new check in the DATA arm of
+  `tftp_receive_packet` makes one, against the ERROR arm. In libXi the
+  one selection is `XInputWireToEvent`'s `memcpy`: the DeviceStateNotify
+  arm tests `classes_reported`, and the two state-notify arms that fix
+  c4cbdcf7 guards do not. The member is filed under
+  `XDeviceStateNotifyEvent`, the type `sev` is first declared with in
+  the function, where that arm's own `sev` is the wire event: a local
+  has the type of its first declaration, as it has for the touches.
+- The measurement that proposed the reading counted pairs (a selection
+  and a callee) with a prototype over a parse of its own: 21 in 14
+  functions of the sets' files, 1,361 in 682 functions of the trees.
+  Before its noise rules the facts pass finds the same 21 in the sets'
+  files, and in the trees the same pairs on every tree but FFmpeg's,
+  GnuTLS's, krb5's and Wireshark's, 1,353 in 679. In each FFmpeg tree
+  one pair more, in a definition the grammar loses and only its second
+  reading holds. In Wireshark three fewer and in GnuTLS one: an arm that
+  tests the value it hands the call (`if (t2i->info_level == -1) … else
+  proto_tree_add_uint(…, t2i->info_level)`, GnuTLS's DANE matcher
+  comparing the two sizes before `memcmp`) had counted as one without
+  the test. In GnuTLS three more and in krb5 two: a macro's replacement
+  is read past the comments in it, where the grammar's reading of it
+  stops, and a call made through a parameter (`gssrpcint_printf args`)
+  is a call: GnuTLS's handshake macro `IMED_RET` and krb5's `L_PRINTF`
+  then call a function that takes a format, and are left out as such.
+- A function-like macro whose replacement calls nothing makes no call:
+  against the facts without the rule, it takes away 17 differences in
+  curl (`STRCONST`, `FALLTHROUGH`, `DEBUGF`, `VERBOSE`), 203 and 213 in
+  the FFmpeg trees (`AVERROR` 160 and 166 of them), 8 in glibc, 14 in
+  GnuTLS and in krb5, 2 in SSSD and 17 in Wireshark. A local that holds
+  a copy of a member is the member where it is tested: it adds 7 in curl
+  and takes one away, adds 40 in each FFmpeg tree and 35 in Wireshark,
+  and up to 4 in the others. FFmpeg's `AVERROR` counted as a call until
+  a declarator read inside a body stopped counting as a function of the
+  tree: after a directive that splits an `else if` chain, error recovery
+  reads `else return AVERROR(EINVAL);` as a declaration. With both rules
+  FFmpeg goes from 281 and 283 functions to 230, Wireshark from 258 to
+  266. In the sets' files the rules took away one FFmpeg function,
+  `ff_get_buffer`, whose `AVERROR` returns were all it had.
+- Each function's prompt shows at most four differences. The block for
+  `tftp_send_first`, its heading and its two lines, is about 880
+  characters, some 220 tokens, in every prompt that shows the function.
+- On Wireshark, the largest held-out tree (137,264 functions in its `.c`
+  files), the facts pass took 3% longer with the arm differences: 380 s
+  against 370 s, and 558 s against 541 s, each pair run side by side on
+  a machine other work shared, with 4% more processor time in both. Its
+  peak memory went from about 660 to 820 MiB: what extraction keeps of
+  the dispatches and the names the files call until every file is read.
+
 **A full scan can ask few of the questions.** On the stored full scan
 of curl the shapes alone make 808 investigation targets (400 decisions,
 282 surfaces, 105 lifecycles, 21 comparisons) for a default of twelve
@@ -881,5 +954,8 @@ model input and output for its 26 calls took 129 KiB compressed.
 - The fix-history pass and the test of patterns on their own commits on
   any scan (the bench skips the build they need).
 - The trigger forecast on a tree other than curl.
+- What a model makes of an arm difference: whether the line makes a pass
+  raise the point and a verifier keep it, on curl's and libXi's instances
+  and on held-out selections, and how many false points it adds.
 - The class a report is given by code against a maintainer's reading.
 - The libxml2 patches under the corrected suite rules.

@@ -16,7 +16,7 @@ use crate::graph::Graph;
 use crate::history::History;
 use crate::rules::Ledger;
 use crate::points::{candidate, PointsJson};
-use crate::prompts::{generalist_system, history_system, rule_check_system, specialist_system};
+use crate::prompts::{arm_difference_line, generalist_system, history_system, rule_check_system, specialist_system, ARM_DIFFERENCES_HEADING};
 use crate::signals;
 
 pub struct Plan {
@@ -164,6 +164,11 @@ pub(crate) fn function_prompt(ctx: &LayerContext, graph: &Graph, facts: &ngnomes
             }
         }
     }
+    // A check of this side's own state that one arm of a dispatch makes on
+    // the way to a call and a sibling arm does not.
+    if ctx.config.discovery.arm_differences {
+        p.push_str(&arms_block(sources, f));
+    }
     // What the names it tests against are worth. A bound cannot be
     // judged against a name: whether a length fits a buffer, or a count
     // an array, is in a definition somewhere else in the tree.
@@ -189,6 +194,63 @@ pub(crate) fn function_prompt(ctx: &LayerContext, graph: &Graph, facts: &ngnomes
     p.push_str("\n=== context ===\n");
     p.push_str(&context);
     p
+}
+
+/// Arm differences shown with one function.
+pub(crate) const MAX_ARM_LINES: usize = 4;
+/// Lines a quote of a test may run to while it is too short to quote.
+const MAX_QUOTE_LINES: u32 = 3;
+/// Characters of a quoted test shown.
+const MAX_QUOTE_CHARS: usize = 200;
+
+/// Lines of a function from `line` on, as the prompts quote them:
+/// whitespace collapsed, the one line or, while that is shorter than a
+/// quote must be (`verify::MIN_QUOTE_CHARS`), the lines after it too,
+/// never past the function's end. A finding or a verdict that copies it
+/// is a passage code finds in the function (`verify::in_function`) and in
+/// its file. Empty for a line outside the function.
+pub(crate) fn quotable(sources: &SourceCache, f: &ngnomes_core::domain::FunctionRecord, line: u32) -> String {
+    if line < f.line_start || line > f.line_end {
+        return String::new();
+    }
+    let mut end = line;
+    loop {
+        let text = crate::verify::squeeze(&sources.span(&f.file, line, end));
+        if text.chars().count() >= crate::verify::MIN_QUOTE_CHARS || end >= f.line_end || end - line + 1 >= MAX_QUOTE_LINES {
+            // The head of a long line is a passage of it all the same.
+            return text.chars().take(MAX_QUOTE_CHARS).collect::<String>().trim_end().to_string();
+        }
+        end += 1;
+    }
+}
+
+/// A function's arm differences as the prompts show them, at most `max`,
+/// each with the text of the test one arm makes.
+pub(crate) fn arm_lines(sources: &SourceCache, f: &ngnomes_core::domain::FunctionRecord, max: usize) -> Vec<String> {
+    f.arm_differences
+        .iter()
+        .filter(|d| !d.with.is_empty() && !d.without.is_empty())
+        .take(max)
+        .map(|d| {
+            let first = &d.with[0];
+            arm_difference_line(d, &quotable(sources, f, first.test_line.unwrap_or(first.call_line)))
+        })
+        .collect()
+}
+
+/// The heading and the lines of a function's arm differences, or nothing
+/// when it has none: for the per-function passes, the triage, the
+/// verifier and an investigation that starts in the function.
+pub(crate) fn arms_block(sources: &SourceCache, f: &ngnomes_core::domain::FunctionRecord) -> String {
+    let lines = arm_lines(sources, f, MAX_ARM_LINES);
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut s = format!("{ARM_DIFFERENCES_HEADING}:\n");
+    for l in lines {
+        s.push_str(&format!("  {l}\n"));
+    }
+    s
 }
 
 /// A logic point the generalist scored at least this much sends the
@@ -482,5 +544,42 @@ mod tests {
         assert!(model_stopped(0, 1), "nothing worked at all");
         assert!(model_stopped(10, 3), "more than a tenth");
         assert!(!model_stopped(0, 0));
+    }
+
+    /// What the prompts show of an arm difference: the callee, the arms by
+    /// their labels, the member under its struct's name and the tested
+    /// line as the function has it. A finding or a verdict can quote that
+    /// text as the code that enforces the rule on a sibling path: code
+    /// finds it in the function and in its file. A test too short to quote
+    /// is shown with the lines after it.
+    #[test]
+    fn an_arm_difference_is_shown_with_a_test_line_that_can_be_quoted() {
+        let root = std::env::temp_dir().join(format!("ngnomes-arms-{}", Uuid::new_v4()));
+        let src = "struct request { int sending; };\nstruct session { struct request req; };\nint start_send(struct session *s);\nint start_receive(struct session *s);\nint on_reply(struct session *s, int reply)\n{\n  int up = s->req.sending;\n  switch(reply) {\n  case R_OPTIONS:\n    if(s->req.sending)\n      return start_send(s);\n    return 0;\n  case R_ACK:\n    return start_send(s);\n  case R_DATA:\n    return start_receive(s);\n  case R_MORE:\n    if(!up)\n      return start_receive(s);\n    return 1;\n  }\n  return 0;\n}\nint quiet(struct session *s) { return start_send(s); }\n";
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/client.c"), src).unwrap();
+        let inventory = ngnomes_core::domain::SourceInventory { sources: vec!["src/client.c".into()], ..Default::default() };
+        let facts = ngnomes_analysis::extract(&root, &inventory, &Default::default()).unwrap();
+        let graph = Graph::of(facts.functions.clone(), facts.call_edges.clone());
+        let sources = SourceCache::new(root.clone());
+        let f = graph.find("on_reply").unwrap();
+        assert_eq!(
+            arm_lines(&sources, f, MAX_ARM_LINES),
+            vec![
+                "`start_receive` is called in `case R_MORE` under a test of `request.sending` (line 18, through `up`: `if(!up) return start_receive(s);`) and in `case R_DATA` (line 16) without one",
+                "`start_send` is called in `case R_OPTIONS` under a test of `request.sending` (line 10: `if(s->req.sending)`) and in `case R_ACK` (line 14) without one",
+            ]
+        );
+        for (line, quote) in [(10, "if(s->req.sending)"), (18, "if(!up) return start_receive(s);")] {
+            assert_eq!(quotable(&sources, f, line), quote);
+            assert!(crate::verify::in_function(&graph, &sources, "on_reply", quote), "{quote}");
+            let rule = ngnomes_core::domain::ContractQuote { file: "src/client.c".into(), quote: quote.into() };
+            assert!(crate::verify::quote_problems(&root, "rule", &[rule]).is_empty(), "{quote}");
+        }
+        assert_eq!(quotable(&sources, f, 2), "", "a line outside the function is no quote of it");
+        let block = arms_block(&sources, f);
+        assert!(block.starts_with(&format!("{ARM_DIFFERENCES_HEADING}:\n  `start_receive` is called")), "{block}");
+        assert_eq!(arms_block(&sources, graph.find("quiet").unwrap()), "", "a function without a dispatch shows nothing");
+        std::fs::remove_dir_all(&root).ok();
     }
 }

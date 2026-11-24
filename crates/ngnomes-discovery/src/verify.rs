@@ -673,6 +673,18 @@ pub(crate) fn which_definition(graph: &Graph, p: &VulnerabilityCandidate) -> Str
     format!(" The tree defines `{}` more than once: give file \"{file}\" to function_source, path_to_entry, callers, callees and annotation to read the definition this point is about.", p.function_name)
 }
 
+/// What the facts show of the dispatches of a point's function, for its
+/// verifier: the lines the per-function passes and the triage were shown.
+/// Empty when the function has no arm difference.
+fn arms_note(graph: &Graph, sources: &SourceCache, p: &VulnerabilityCandidate) -> String {
+    let block = graph.function_of(p).map(|f| crate::generate::arms_block(sources, f)).unwrap_or_default();
+    if block.is_empty() {
+        block
+    } else {
+        format!("\n\nIn `{}`, {block}", p.function_name)
+    }
+}
+
 fn point_prompt(graph: &Graph, p: &VulnerabilityCandidate) -> String {
     let path = p.function.map(|id| graph.path_to_entry(id)).unwrap_or_default();
     format!(
@@ -1093,9 +1105,10 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
         }
         out.rounds += 1;
         carry.tried.extend(order.iter().map(|&i| points[i].id));
+        let arms = |p: &VulnerabilityCandidate| if cfg.arm_differences { arms_note(graph, sources, p) } else { String::new() };
         let jobs: Vec<(usize, String, String, CweFamily, VerdictFacts)> = order
             .iter()
-            .map(|&i| (i, format!("{}{policy_brief}", point_prompt(graph, &points[i])), format!("verify: {} / {}", points[i].function_name, points[i].family.as_str()), points[i].family, VerdictFacts { function: points[i].function, ..base.clone() }))
+            .map(|&i| (i, format!("{}{}{policy_brief}", point_prompt(graph, &points[i]), arms(&points[i])), format!("verify: {} / {}", points[i].function_name, points[i].family.as_str()), points[i].family, VerdictFacts { function: points[i].function, ..base.clone() }))
             .collect();
         let (llm2, tools2, shared2, ctx2, model2, root2) = (Arc::clone(&llm), Arc::clone(&tools), Arc::clone(&shared), ctx.clone(), model.clone(), root.clone());
         let pool = ctx.pool("verification");

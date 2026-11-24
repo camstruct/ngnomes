@@ -1,7 +1,7 @@
 //! Prompt text for Layer 3. Suspicious points use control-flow landmarks,
 //! never line numbers (FuzzingBrain V2: models hallucinate line numbers).
 
-use ngnomes_core::domain::CweFamily;
+use ngnomes_core::domain::{ArmCall, ArmDifference, CweFamily};
 
 pub const POINT_SCHEMA: &str = r#"{"families": ["which of spatial|temporal|pointer|integer|concurrency|input|resource|arithmetic|logic plausibly apply to this function"],
  "points": [{"title": "short, specific",
@@ -108,6 +108,41 @@ pub fn rule_check_system() -> String {
          Answer with ONE JSON object: {schema}",
         schema = POINT_SCHEMA.replacen("\"points\": [{", "\"points\": [{\"rule\": \"id of the rule this departs from\",\n             \"passage_quote\": \"or, when no listed rule states it, the sentence of a shown passage, verbatim\",\n             ", 1)
     )
+}
+
+/// Over a function's arm differences, wherever the function is shown with
+/// its facts: the calls one arm of a dispatch makes under a test of a
+/// struct member and a sibling arm makes without one. Code found them, and
+/// arms often mean to differ; the question is the class's (CWE-841): a
+/// handler chosen by a value someone else sends, run without a check of
+/// this side's own state.
+pub const ARM_DIFFERENCES_HEADING: &str = "calls one arm of a dispatch makes under a test of a struct member and a sibling arm makes without one (found by code; arms often mean to differ. Where these do not, the arm without the test acts on the value dispatched on, which a peer or a caller may choose, without checking this side's own state: what it asked for, its mode, its role. Does that arm need the test, and what does the call then send or accept? The tested line is the code that enforces the rule on a sibling path, and may be quoted as such)";
+
+/// Arms named on each side of one arm difference.
+const ARMS_NAMED: usize = 3;
+
+/// `a`, `a and b`, `a, b and 2 more`.
+fn arm_list(arms: &[ArmCall], call_lines: bool) -> String {
+    let mut parts: Vec<String> = arms.iter().take(ARMS_NAMED).map(|a| if call_lines { format!("`{}` (line {})", a.arm, a.call_line) } else { format!("`{}`", a.arm) }).collect();
+    if arms.len() > ARMS_NAMED {
+        parts.push(format!("{} more", arms.len() - ARMS_NAMED));
+    }
+    match parts.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    }
+}
+
+/// One arm difference on one line: the callee, the arms that make the call
+/// under the test with the first test's line, the local it tests the
+/// member through if it tests a copy, and `quote`, its text as the
+/// function has it; then the arms that make the call without one.
+pub fn arm_difference_line(d: &ArmDifference, quote: &str) -> String {
+    let line = d.with.first().map(|a| a.test_line.unwrap_or(a.call_line)).unwrap_or_default();
+    let through = d.through.as_ref().map(|l| format!(", through `{l}`")).unwrap_or_default();
+    let test = if quote.is_empty() { format!("line {line}{through}") } else { format!("line {line}{through}: `{quote}`") };
+    format!("`{}` is called in {} under a test of `{}` ({test}) and in {} without one", d.callee, arm_list(&d.with, false), d.member(), arm_list(&d.without, true))
 }
 
 pub const RULES_EXTRACT_SYSTEM: &str = "\

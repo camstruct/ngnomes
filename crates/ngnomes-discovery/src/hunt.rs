@@ -1288,6 +1288,12 @@ fn task(ctx: &LayerContext, graph: &Graph, sources: &SourceCache, lenses: &Lense
             }
         }
     }
+    if ctx.config.discovery.arm_differences {
+        let arms = crate::generate::arms_block(sources, f);
+        if !arms.is_empty() {
+            p.push_str(&format!("In `{}`, {arms}", f.name));
+        }
+    }
     if matches!(t.kind, Kind::Decision | Kind::Completeness) {
         if let Some(brief) = lenses.ledger.brief_with(f.id, &t.rules) {
             p.push_str(&format!("\n{brief}\n"));
@@ -1683,6 +1689,7 @@ mod tests {
             compiled: None,
             excluded: false,
             touches: touches.iter().map(|(t, f, k)| ObjectTouch { type_name: t.to_string(), field: Some(f.to_string()), kind: *k, line: 2, callee: None }).collect(),
+            arm_differences: vec![],
         }
     }
 
