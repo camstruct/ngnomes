@@ -854,8 +854,11 @@ representative), refused by the provider, cut short by the model,
 stopped before they concluded (by the scan's token budget or the
 operator's skip), never reaching their file (non-viable), tried without
 a match, never tried,
-and documented behaviour (a misuse of the interface its documentation
-describes, which reproduction never takes). A run limited to what the
+a misuse of the interface no documentation describes that the intake
+left out (misuse only: it takes one only with
+`reproduction.include_misuse`, so `--reproduce-all` would not try it
+either), and documented behaviour (a misuse of the interface its
+documentation describes, which reproduction never takes). A run limited to what the
 scoreboard credits tries few of them; run with `--reproduce-all` when
 the proxy is what you want to read. A check record that ran none of the
 scan's matched reproducers, made before a resume replaced them, is read

@@ -1615,8 +1615,10 @@ each point upheld at no known fix, whether a reproducer of its own matched, the 
 was itself a signal found while another was reproduced (promoted, never verified),
 only a record of its cluster made for another member matched, the attempt never
 reached the file, was refused, cut short, or stopped by the scan's token budget or the
-operator (none of which concludes anything), it concluded without a match, or no
-attempt was made.
+operator (none of which concludes anything), it concluded without a match, no
+attempt was made, or the intake left it out as a misuse of the interface (one no
+documentation describes, which it takes only with `reproduction.include_misuse`, or
+documented behaviour, which it never takes).
 
 Model-free helpers show what code sees in a tree or a stored scan: `hunt_plan` (the
 investigations a scan would run, with its stored rule ledger, and what the callees a

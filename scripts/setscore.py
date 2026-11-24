@@ -125,10 +125,13 @@ candidate's file (`non-viable`), the provider's safeguards ended it
 (`refused`, as Reproducer::was_refused reads a record), the model cut
 it short (`interrupted`, Reproducer::was_interrupted), or the scan's
 token budget or the operator stopped it (`stopped`, as `outcomes` reads
-the record), and none of these concluded anything; no attempt was made, as for most of them when
-reproduction was limited to what the scoreboard credits; or it is
-documented behaviour, a misuse of the interface its documentation
-describes, which reproduction never takes. The --json record carries it
+the record), and none of these concluded anything; no attempt was made,
+as for most of them when reproduction was limited to what the scoreboard
+credits; it is a misuse of the interface no documentation describes that
+no stored cluster holds (`misuse only`), which the intake leaves out
+unless reproduction.include_misuse, so reproducing everything would not
+have tried it either; or it is documented behaviour, a misuse of the
+interface its documentation describes, which reproduction never takes. The --json record carries it
 per point (`other_upheld`) and counts those found by execution
 (`found_by_execution`), and --review-queue writes those points, with the
 lines their verdicts quote, for a reader to judge. Judgments of readers
@@ -204,9 +207,11 @@ BY_LAYER = (("at the fix", "discovery", lambda r: bool(r["at_fix"])),
 # How the reproduction of a point upheld at no known fix ended, what
 # shows most first; the first three with the signal a matched run gave.
 # Documented behaviour (a misuse its documentation describes) is never
-# reproduced, so it says nothing of the reproduction limit.
+# reproduced, and another misuse only where the operator asks for it
+# (reproduction.include_misuse), so neither says anything of the
+# reproduction limit.
 REPRODUCTION = ("own reproducer", "found by execution", "through its cluster", "not reproduced", "non-viable", "refused", "interrupted", "stopped",
-                "not tried", "documented behaviour")
+                "not tried", "misuse only", "documented behaviour")
 SIGNALLED = REPRODUCTION[:3]
 # What the reproduction and patch agents note (crates/ngnomes-repro/src/agent.rs,
 # crates/ngnomes-patch/src/agent.rs, crates/ngnomes-orchestrator/src/llm.rs):
@@ -391,7 +396,7 @@ def ending(r):
     return "not reproduced"
 
 
-def reproduction_of(p, records, clusters_of, members_of):
+def reproduction_of(p, records, clusters_of, members_of, held=frozenset()):
     """How reproduction ended for one point, and the record that says so.
     First a matched reproducer of its own (for a point found by
     execution, the run it was found in); then a matched one of a cluster
@@ -405,7 +410,14 @@ def reproduction_of(p, records, clusters_of, members_of):
     With no record, no attempt was made: no cluster holds the point, or
     none of its clusters has a record. A misuse of the interface its
     documentation describes (a contract quoted) is documented behaviour,
-    which reproduction never takes (`Verification::documented_misuse`)."""
+    which reproduction never takes (`Verification::documented_misuse`).
+    Another misuse of the interface (`Candidate::misuse_only`) that no
+    record and no stored cluster holds is one the intake left out, as it
+    leaves every one out unless reproduction.include_misuse
+    (`cluster::intake_excluding`): `misuse only`, which reproducing
+    everything would not have tried either. One a stored cluster holds was
+    taken in, and with no record is not tried. `held` is every candidate a
+    stored cluster holds."""
     point = p["id"]
     v = p.get("verification") or {}
     if v.get("api_misuse_only") and v.get("contract"):
@@ -421,6 +433,8 @@ def reproduction_of(p, records, clusters_of, members_of):
         hit = [r for r in mine + theirs if ending(r) == how]
         if hit:
             return how, hit[0]
+    if v.get("api_misuse_only") and v.get("verdict") != "rejected" and point not in held:
+        return "misuse only", None
     return "not tried", None
 
 
@@ -1124,12 +1138,13 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
         for m in k.get("members") or []:
             clusters_of.setdefault(m, set()).add(k["id"])
         members_of.setdefault(k["id"], set()).update((k.get("members") or []) + ([k["representative"]] if k.get("representative") else []))
+    held = {m for k in clusters for m in members(k)}
     judged, matching, unreadable = ledger_of(ledger, st["project"])
     others = []
     for p in upheld:
         if p["id"] in attributed:
             continue
-        how, r = reproduction_of(p, records, clusters_of, members_of)
+        how, r = reproduction_of(p, records, clusters_of, members_of, held)
         o = {"id": p["id"], "function": p.get("function_name"), "file": (p.get("primary_location") or {}).get("file"), "title": p.get("title", ""),
              "family": p.get("family"), "verdict": verdict(p), "trigger": trigger_of(p), "reproduction": how,
              "signal": signal(r) if how in SIGNALLED else None, "reproducer": r.get("id") if r else None}
@@ -1323,7 +1338,8 @@ def precision(totals, rows, checked, w):
           len(others), unrecorded, len(how["own reproducer"]), signals(how["own reproducer"]), len(how["found by execution"]),
           signals(how["found by execution"]), len(how["through its cluster"]), len(how["refused"]), len(how["interrupted"]), len(how["stopped"]),
           len(how["non-viable"]), len(how["not reproduced"]), len(how["not tried"]),
-          "; documented behaviour, never reproduced, %d" % len(how["documented behaviour"]) if how["documented behaviour"] else ""))
+          "".join(said % len(how[s]) for s, said in (("misuse only", "; misuse only, which the intake leaves out unless reproduction.include_misuse, %d"),
+                                                     ("documented behaviour", "; documented behaviour, never reproduced, %d")) if how[s])))
     for said in sorted({(t.get("ledger") or {}).get("unreadable") for t in kept} - {None}):
         w("ledger unreadable, no judgments shown beside the proxy: %s\n" % said)
     judged = {}

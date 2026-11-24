@@ -1483,6 +1483,23 @@ class OtherUpheld(ScanSet):
         table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path)
         self.assertIn("not reproduced 2, not tried 1; documented behaviour, never reproduced, 1\n", table)
 
+    def test_a_misuse_the_intake_left_out_is_listed_apart_from_what_was_not_tried(self):
+        # A misuse of the interface no documentation describes: the intake
+        # takes it only with reproduction.include_misuse, so with no record
+        # and no stored cluster it was left out by the intake, not by the
+        # limit, and reproducing everything would not have tried it.
+        misuse = lambda pid: {"id": pid, "function_name": "other", "primary_location": {"file": "lib/b.c"}, "title": pid, "family": "spatial",
+                              "verification": {"verdict": "plausible", "evidence": ["other: %s();" % pid], "api_misuse_only": True}}
+        jsonl(os.path.join(self.scan, "candidates.jsonl"), setscore.load(os.path.join(self.scan, "candidates.jsonl")) + [misuse("misused"), misuse("taken")])
+        # One a stored cluster holds was taken in (include_misuse on), and with no record is not tried.
+        jsonl(os.path.join(self.scan, "clusters.jsonl"), setscore.load(os.path.join(self.scan, "clusters.jsonl")) +
+              [{"id": "k-taken", "members": ["taken"], "representative": "taken"}])
+        _, _, total = setscore.score(self.sets, "s", self.scan, self.repo.path)
+        got = {o["id"]: o["reproduction"] for o in total["other_upheld"]}
+        self.assertEqual((got["misused"], got["taken"], got["never"]), ("misuse only", "not tried", "not tried"))
+        table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path)
+        self.assertIn("not reproduced 2, not tried 2; misuse only, which the intake leaves out unless reproduction.include_misuse, 1\n", table)
+
     def test_a_refusal_and_an_interruption_are_read_as_the_records_define_them(self):
         refused = setscore.was_refused
         self.assertTrue(refused({"refused": True, "iterations": 6}))
