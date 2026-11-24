@@ -823,7 +823,9 @@ flowchart TD
    that none follows, and its last step asks for a run or the submission.
 5. **Every run is judged** and answered with reachability: whether the candidate's
    file, its function and its landmark lines executed. That tells the agent what is
-   missing: initialisation, the right call, or the state constraints. A cluster
+   missing: initialisation, the right call, or the state constraints. A run that
+   matched is told only what executed, and one that raised another signal is not
+   told that none fired. A cluster
    whose file is never executed is dropped early. Only the project's counters
    speak for the file: the reproducer's own sources are never taken for it, and a
    file with no counters of this run counts as not executed only when the build

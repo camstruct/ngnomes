@@ -373,7 +373,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
             String::new()
         } else {
             let st = state.lock().unwrap();
-            let diag = st.last_run().map(|r| coverage::diagnose(&r.reachability, &target.file, &target.function)).unwrap_or_default();
+            let diag = st.last_run().map(|r| coverage::diagnose(&r.reachability, &target.file, &target.function, coverage::Showed::of(r))).unwrap_or_default();
             prompts::prior_context(i, &st.files, &runs_summary(&st), &diag, &handover, &fuzzed(&st, &rep.function_name))
         };
         let mut task = prompts::task(rep, &function_source, &path, variant.name(), &flags, &build_note, &test_hint, cluster.members.len(), &prior);

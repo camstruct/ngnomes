@@ -230,6 +230,10 @@ async fn clusters_builds_variant_reproduces_and_records_evidence() {
     assert_eq!(sig.frames[0], "pkt_parse src/pkt.c:9");
     assert!(r.reachability.known && r.reachability.function_reached);
     assert_eq!(r.reachability.lines_reached, vec![8, 9], "ok() and memcpy landmark lines executed");
+    // The matched run's answer says what coverage saw, not that no signal fired.
+    let told: Vec<String> = llm.requests.lock().unwrap().iter().flat_map(|q| q.messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.clone()).collect::<Vec<_>>()).collect();
+    let matched = told.iter().find(|t| t.contains("MATCH")).unwrap();
+    assert!(matched.contains("reachability: pkt_parse() executed and landmark lines 8,9 ran (of 8,9).") && !matched.contains("no signal fired"), "{matched}");
     assert_eq!(r.iterations, 1);
     assert_eq!(r.runs.len(), 2);
     assert_eq!(r.files, vec![".ngnomes-repro/repro.c"]);

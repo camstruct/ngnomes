@@ -9,7 +9,7 @@
 //! landmarks matched against the function body (models describe locations
 //! by landmarks, never line numbers).
 
-use ngnomes_core::domain::ReachabilitySignals;
+use ngnomes_core::domain::{ReachabilitySignals, ReproOutcome, RunRecord};
 use serde::Deserialize;
 
 /// Marker touched before a run; `.gcda` files newer than it belong to it.
@@ -185,25 +185,67 @@ fn contains_ident(line: &str, ident: &str) -> bool {
     })
 }
 
-/// Feedback text for the agent (SyzHarness-style diagnostic).
-pub fn diagnose(r: &ReachabilitySignals, file: &str, function: &str) -> String {
+/// What a run showed, as its diagnostic reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Showed {
+    /// No signal fired.
+    Nothing,
+    /// A signal that is not the reproduction: another class, place or kind.
+    Other,
+    /// The run matched the prediction.
+    Match,
+}
+
+impl Showed {
+    pub fn of(run: &RunRecord) -> Showed {
+        if run.matched_expected {
+            Showed::Match
+        } else if run.outcome == ReproOutcome::NotReproduced {
+            Showed::Nothing
+        } else {
+            Showed::Other
+        }
+    }
+}
+
+/// Feedback text for the agent (SyzHarness-style diagnostic): how far the
+/// run got, and what to change only where it fell short. A run that
+/// matched is told what coverage saw and nothing it should change; one
+/// that raised another signal is not told that none fired.
+pub fn diagnose(r: &ReachabilitySignals, file: &str, function: &str, showed: Showed) -> String {
+    let matched = showed == Showed::Match;
     if !r.known {
         return "reachability: unknown (no coverage data for this run — the process may have died before flushing counters, or the file is not compiled with --coverage)".into();
     }
     if !r.file_reached {
+        if matched {
+            return format!("reachability: coverage does not show {file} executing.");
+        }
         return format!("reachability: {file} was NEVER executed. The reproducer does not reach the right code at all: check initialisation, which API/entry you call, and whether this file is linked into what you run.");
     }
     if !r.function_reached {
         let sample: Vec<&str> = r.functions_reached.iter().take(8).map(|s| s.as_str()).collect();
-        return format!("reachability: {file} executed but {function}() was NOT: wrong call, flags, mode or object state. Functions that did run: {}", if sample.is_empty() { "(none recorded)".to_string() } else { sample.join(", ") });
+        let ran = if sample.is_empty() { "(none recorded)".to_string() } else { sample.join(", ") };
+        if matched {
+            return format!("reachability: {file} executed, and coverage does not show {function}() executing. Functions that did run: {ran}");
+        }
+        return format!("reachability: {file} executed but {function}() was NOT: wrong call, flags, mode or object state. Functions that did run: {ran}");
     }
     if r.lines_expected.is_empty() {
         return format!("reachability: {function}() executed (no landmark lines could be located to check further).");
     }
     if r.lines_reached.is_empty() {
+        if matched {
+            return format!("reachability: {function}() executed; none of the landmark lines ({}) did.", fmt_lines(&r.lines_expected));
+        }
         return format!("reachability: {function}() executed but none of the landmark lines ({}) did: the state constraints that lead to the suspect operation are not met — adjust sizes, flags, sequence or contents.", fmt_lines(&r.lines_expected));
     }
-    format!("reachability: {function}() executed and landmark lines {} ran (of {}); the suspect operation executes but no signal fired — the triggering values/boundary are not yet right.", fmt_lines(&r.lines_reached), fmt_lines(&r.lines_expected))
+    let ran = format!("reachability: {function}() executed and landmark lines {} ran (of {})", fmt_lines(&r.lines_reached), fmt_lines(&r.lines_expected));
+    match showed {
+        Showed::Match => format!("{ran}."),
+        Showed::Other => format!("{ran}; the suspect operation executes, and the signal the run raised is not the predicted one (the prediction check says why)."),
+        Showed::Nothing => format!("{ran}; the suspect operation executes but no signal fired — the triggering values/boundary are not yet right."),
+    }
 }
 
 fn fmt_lines(v: &[u32]) -> String {
@@ -256,16 +298,33 @@ mod tests {
 
     #[test]
     fn diagnostics_name_the_missing_level() {
+        let silent = Showed::Nothing;
         let unknown = ReachabilitySignals::default();
-        assert!(diagnose(&unknown, "a.c", "f").contains("unknown"));
+        assert!(diagnose(&unknown, "a.c", "f", silent).contains("unknown"));
         let r = ReachabilitySignals { known: true, ..Default::default() };
-        assert!(diagnose(&r, "a.c", "f").contains("NEVER executed"));
+        assert!(diagnose(&r, "a.c", "f", silent).contains("NEVER executed"));
         let r = ReachabilitySignals { known: true, file_reached: true, functions_reached: vec!["g".into()], ..Default::default() };
-        assert!(diagnose(&r, "a.c", "f").contains("f() was NOT"));
+        assert!(diagnose(&r, "a.c", "f", silent).contains("f() was NOT"));
         let r = ReachabilitySignals { known: true, file_reached: true, function_reached: true, lines_expected: vec![5], ..Default::default() };
-        assert!(diagnose(&r, "a.c", "f").contains("none of the landmark lines"));
+        assert!(diagnose(&r, "a.c", "f", silent).contains("none of the landmark lines"));
         let r = ReachabilitySignals { known: true, file_reached: true, function_reached: true, lines_expected: vec![5], lines_reached: vec![5], ..Default::default() };
-        assert!(diagnose(&r, "a.c", "f").contains("no signal fired"));
+        assert!(diagnose(&r, "a.c", "f", silent).contains("no signal fired"));
+        // A run that matched is told what coverage saw, and nothing it should change.
+        let matched = diagnose(&r, "a.c", "f", Showed::Match);
+        assert_eq!(matched, "reachability: f() executed and landmark lines 5 ran (of 5).");
+        for r in [
+            ReachabilitySignals { known: true, ..Default::default() },
+            ReachabilitySignals { known: true, file_reached: true, ..Default::default() },
+            ReachabilitySignals { known: true, file_reached: true, function_reached: true, lines_expected: vec![5], ..Default::default() },
+        ] {
+            let said = diagnose(&r, "a.c", "f", Showed::Match);
+            assert!(!said.contains("NEVER") && !said.contains("NOT") && !said.contains("adjust") && !said.contains("check initialisation"), "{said}");
+        }
+        // One that raised another signal is not told that none fired.
+        let other = diagnose(&r, "a.c", "f", Showed::Other);
+        assert!(!other.contains("no signal fired") && other.contains("is not the predicted one"), "{other}");
+        let run = |matched: bool, outcome: ReproOutcome| RunRecord { matched_expected: matched, outcome, ..Default::default() };
+        assert_eq!((Showed::of(&run(true, ReproOutcome::SanitizerError)), Showed::of(&run(false, ReproOutcome::SanitizerError)), Showed::of(&run(false, ReproOutcome::NotReproduced))), (Showed::Match, Showed::Other, Showed::Nothing));
         assert!(dump_command("src/inflate.c").contains("-newer") && dump_command("x").contains(DUMP_PATH) && reset_command().contains("touch"));
     }
 

@@ -601,7 +601,7 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
             crate::fuzz::grouped(n)
         ));
     }
-    report.push_str(&coverage::diagnose(&record.reachability, &target.file, &target.function));
+    report.push_str(&coverage::diagnose(&record.reachability, &target.file, &target.function, coverage::Showed::of(&record)));
     report.push('\n');
     if let Some(heard) = &heard {
         report.push_str("--- what the loopback peer saw ---\n");
