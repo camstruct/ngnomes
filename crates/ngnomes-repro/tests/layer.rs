@@ -665,6 +665,8 @@ enum Act {
     Skip(Arc<ngnomes_orchestrator::layer::Control>, Uuid),
     /// The call takes until then.
     Wait(std::time::Instant),
+    /// A skip, and the call takes until then.
+    SkipThenWait(Arc<ngnomes_orchestrator::layer::Control>, Uuid, std::time::Instant),
 }
 
 /// The reproducer agent with `act` at its `at`-th call. It only reads
@@ -698,6 +700,10 @@ impl LlmProvider for AtCall {
                 Act::Cancel(control) => control.cancel(),
                 Act::Skip(control, cluster) => control.skip(*cluster),
                 Act::Wait(until) => tokio::time::sleep_until(tokio::time::Instant::from_std(*until)).await,
+                Act::SkipThenWait(control, cluster, until) => {
+                    control.skip(*cluster);
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(*until)).await;
+                }
             }
         }
         if !self.read {
@@ -779,33 +785,98 @@ async fn a_cancel_in_the_last_step_runs_no_confirmation() {
     fs::remove_dir_all(&root).ok();
 }
 
+/// What a run of the layer came to when the agent's first call outlasted
+/// the layer's deadline (`past_the_deadline`).
+struct PastTheDeadline {
+    root: PathBuf,
+    store: Arc<MemoryStore>,
+    routing: Arc<RoutingMock>,
+    sb: Arc<ScriptedSandbox>,
+    scan: Uuid,
+    a: Uuid,
+    /// The stored cluster the operator skipped at that call, if asked.
+    skipped: Option<Uuid>,
+    summary: String,
+}
+
+/// A run of the layer on a fresh store in which the agent's first call
+/// outlasts the layer's deadline, the operator skipping the cluster at
+/// that call where `skip` asks. The layer's clock starts at the instant
+/// the call's wait is measured from, so the wait always outlasts the
+/// deadline. The deadline is a moment on that clock, and the layer starts
+/// no cluster past 95% of it: where the machine was too loaded for the
+/// cluster's first iteration to start in time, the run is made again on a
+/// fresh store with a longer budget, so the load decides how long the
+/// test takes, never what it finds.
+async fn past_the_deadline(skip: bool) -> PastTheDeadline {
+    use ngnomes_core::domain::DefectCluster;
+    for secs in [2, 8, 32] {
+        let budget = std::time::Duration::from_secs(secs);
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let routing = RoutingMock::new();
+        let control = Arc::new(ngnomes_orchestrator::layer::Control::default());
+        let cfg = two_short_iterations();
+        let sb = scripted(ASAN);
+        let scan = Uuid::new_v4();
+        let (a, b) = seed(&root, &store, scan, &cfg);
+        let skipped = skip.then(|| {
+            let cluster = DefectCluster { id: Uuid::new_v4(), members: vec![a, b], representative: a, rationale: "the first run".into(), shared_callee: None, shared_object: None, created_at: now() };
+            store.put_cluster(scan, cluster.clone()).unwrap();
+            cluster.id
+        });
+        let start = std::time::Instant::now();
+        let late = start + budget + std::time::Duration::from_millis(200);
+        let act = match skipped {
+            Some(cluster) => Act::SkipThenWait(Arc::clone(&control), cluster, late),
+            None => Act::Wait(late),
+        };
+        let mut c = ctx_in(scan, &root, store.clone(), AtCall::new(&routing, 1, true, act), cfg, sb.clone());
+        c.control = control;
+        c.started = start;
+        c.deadline = Some(start + budget);
+        let summary = ReproductionLayer::new().run(&c).await.unwrap().summary;
+        if routing.count("MINIMAL REPRODUCERS") > 0 {
+            return PastTheDeadline { root, store, routing, sb, scan, a, skipped, summary };
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+    panic!("the cluster's first iteration never started before the layer's deadline, given 32 s");
+}
+
 /// The layer's deadline, met at the start of an iteration, cuts the
 /// cluster short: it concluded nothing, so it has no record, as one no
-/// run reached, and a resume makes it again as it was stored.
+/// run reached, and a resume that runs the layer again makes it again as
+/// it was stored. The layer itself finished in time, so a plain resume
+/// would skip it: the summary names the one that does not.
 #[tokio::test]
 async fn the_layers_deadline_leaves_a_cluster_it_cut_short_to_be_made_again() {
-    let root = fixture();
-    let store = Arc::new(MemoryStore::new());
-    let routing = RoutingMock::new();
-    let cfg = two_short_iterations();
-    let sb = scripted(ASAN);
-    let scan = Uuid::new_v4();
-    let (a, _) = seed(&root, &store, scan, &cfg);
-    // The first call of the agent outlasts the layer's deadline.
-    let budget = std::time::Duration::from_secs(2);
-    let late = std::time::Instant::now() + budget + std::time::Duration::from_millis(200);
-    let mut c = ctx_in(scan, &root, store.clone(), AtCall::new(&routing, 1, true, Act::Wait(late)), cfg.clone(), sb.clone());
-    c.deadline = Some(c.started + budget);
-    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
-    assert!(s.contains("reproduced 0 of 1 cluster(s), 1 cut short by the layer's deadline, nothing concluded (a resumed scan makes them again)"), "{s}");
+    let PastTheDeadline { root, store, routing, sb, scan, a, summary, .. } = past_the_deadline(false).await;
+    assert!(summary.contains(&format!("reproduced 0 of 1 cluster(s), 1 cut short by the layer's deadline, nothing concluded (--resume {scan} --only reproduction makes them again)")), "{summary}");
     assert_eq!(routing.count("MINIMAL REPRODUCERS"), 2, "the first iteration, and no second");
     assert!(store.reproducers(scan).unwrap().is_empty(), "{:?}", store.reproducers(scan).unwrap());
     let stored = store.clusters(scan).unwrap();
 
-    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), two_short_iterations(), sb.clone())).await.unwrap().summary;
     assert!(s.contains("1 as an earlier run stored it") && s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
     let records = store.reproducers(scan).unwrap();
     assert!(records.len() == 1 && records[0].candidate == a && records[0].cluster == Some(stored[0].id) && records[0].reproduced(), "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The operator's skip of a cluster, met at the start of an iteration
+/// together with the layer's deadline, ends the cluster with a record
+/// that stands: the skip is the operator's decision about the cluster,
+/// and it is read before the clock.
+#[tokio::test]
+async fn a_skip_met_with_the_layers_deadline_stands() {
+    let PastTheDeadline { root, store, routing, scan, skipped, summary, .. } = past_the_deadline(true).await;
+    assert!(summary.contains("reproduced 0 of 1 cluster(s), 1 not reproduced") && !summary.contains("deadline"), "{summary}");
+    assert_eq!(routing.count("MINIMAL REPRODUCERS"), 2, "the first iteration, and no second");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.len() == 1 && records[0].cluster == skipped && records[0].notes.contains("skipped by the operator") && !records[0].was_interrupted(), "{records:?}");
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), two_short_iterations(), scripted(ASAN))).await.unwrap().summary;
+    assert!(s.starts_with("nothing to reproduce"), "{s}");
     fs::remove_dir_all(&root).ok();
 }
 

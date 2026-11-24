@@ -153,7 +153,7 @@ after every layer, so a crash leaves an accurate record.
 | Audit record | `ScanRun`: scope, operator, status, and a `StageRecord` (outcome, summary, tokens) per layer |
 | Usage limits | A provider that reports its allowance exhausted does not fail the layer. Every call to that model holds, one probe goes out per interval, and work continues from the same step once a call succeeds. Holds are per model; held time is excluded from the budgets. A limit is known by what the provider's messages share (an allowance reached, the page that manages it), since a model's own allowance names no reset. Only after a configured maximum wait is it a provider failure, and an attempt it cuts short is recorded as *interrupted*: a reproduction or a patch whose agent the model stopped concluded nothing, and a resumed scan makes it again in the old record's place |
 | Resume | `--resume <scan-id>` skips the layers that succeeded; `--only <layer>` re-runs named layers on the stored inputs. A context layer that runs again replaces what it stored, with the same function ids, so later records still resolve |
-| Checkpoints | Layers also resume inside themselves: briefings and units are cached by content hash, discovery stores each function's points as it finishes and its verdicts every five, reproduction and patching skip clusters that already have a record. A record stands for its candidate and the members of the cluster it was made for; one to make again is settled by no other. A stored cluster that concluded nothing is made as it was stored, with its id, representative and members, when the run's intake takes its representative in and any of its members is in the intake: one no run reached because the run was stopped first, by the operator's cancel or the layer's deadline, one the model cut short, and one the provider's safeguards refused when `reproduction.retry_refused` asks. Its new record takes the old one's place. A representative is reproduced in one stored cluster at most. Only candidates no stored cluster made holds are clustered; a stored cluster neither made nor going with one made is left as it is, and the layer's summary counts it |
+| Checkpoints | Layers also resume inside themselves: briefings and units are cached by content hash, discovery stores each function's points as it finishes and its verdicts every five, reproduction and patching skip clusters that already have a record. A record stands for its candidate and the members of the cluster it was made for; one to make again is settled by no other. A stored cluster that concluded nothing is made as it was stored, with its id, representative and members, when the intake takes its representative in, whatever `reproduction.only_functions` says of that one, and any of its members is in the intake as `only_functions` narrows it: one left without a record because the operator's cancel or the layer's deadline stopped the run before or during it, one the model cut short, and one the provider's safeguards refused when `reproduction.retry_refused` asks. Its new record takes the old one's place. A representative is reproduced in one stored cluster at most. Only candidates no stored cluster made holds are clustered; a stored cluster neither made nor going with one made is left as it is, and the layer's summary counts it. All of this happens when the reproduction layer runs again: a plain resume runs it after a cancel or a timeout, while a layer that met its deadline and then finished has succeeded, and only `--only reproduction` runs it again |
 
 ### Events and artifacts
 
@@ -759,9 +759,11 @@ flowchart TD
    them. A stored cluster neither made nor going with one is left as it is, and the
    summary counts it, once for each reproduction it would be: its representative
    is outside `reproduction.only_functions`. A cluster made as stored keeps its
-   members, those the intake now leaves out among them, and when it reproduces the
-   report layer counts every one of them with it: none is listed as unverified,
-   left out as a misuse or documented behaviour.
+   members, those the intake now leaves out among them, and once a reproduced
+   record is filed under it, its representative's or one promoted from a signal
+   found while it was reproduced, the report layer counts every one of them as
+   reproduced: none is listed as unverified, refused, left out as a misuse or
+   documented behaviour.
 3. **The sanitized variant.** ASan+UBSan with `--coverage` is built from the
    snapshot with the network off. Every check ends the run where it fires but
    alignment, which is reported and gone past. The flags go into the environment and into the
@@ -823,14 +825,19 @@ of a cluster whose every iteration was refused, is marked *refused*: nothing was
 concluded about the candidate, so it is not counted as not reproduced. A refusal
 that comes after a run of the same iteration matched ends the attempts as any
 match does, and so does any other error of a later call: the record is decided
-from that run. Two stops conclude nothing and leave no record, so a resume makes
-the cluster again, as it was stored: the operator's cancel, which stops the
-cluster at once wherever it is, in the last step of an iteration and before the
-confirmation run too, so that a match it lands after is not confirmed; and the
-layer's deadline, met at the start of an iteration, which the summary counts apart
-from the clusters it never started. The operator's skip of one cluster ends it at
-the start of its next iteration, and its record, not reproduced, stands: that is
-the operator's decision. A resumed scan keeps a refused record, since made again
+from that run. Two stops conclude nothing and leave no record, so a resume that
+runs the layer again makes the cluster again, as it was stored: the operator's
+cancel, which stops the cluster at once wherever it is, in the last step of an
+iteration and before the confirmation run too, so that a match it lands after is
+not confirmed; and the layer's deadline, met at the start of an iteration, which
+the summary counts apart from the clusters it never started. A cancel leaves the
+layer unfinished, as running out of its whole budget does, and a plain resume
+runs it again. A layer that met its deadline and then finished has succeeded, and
+a resume skips a layer that succeeded: `--resume <scan-id> --only reproduction`
+makes those clusters again, as the summary says. The operator's skip of one
+cluster ends it at the start of its next iteration, and its record, not
+reproduced, stands, whether or not the deadline has come there too: that is the
+operator's decision. A resumed scan keeps a refused record, since made again
 with the same access it would most likely be refused again;
 `reproduction.retry_refused` makes it again, and the new record takes the old
 one's place. The layer's summary counts the refused clusters and says how to make
@@ -1086,10 +1093,15 @@ flowchart TD
    lists those a resume asked to would make again or leave as they are, by the
    reproduction layer's own plan, and says how many have their representative
    outside the scan's `reproduction.only_functions`; one whose candidate the intake
-   no longer takes in is not listed there. A candidate is counted as reproduced
-   with every member of the cluster its reproduced record was made for. Then what
-   was set aside on purpose: documented behaviour with its rule, and misuse of the
-   interface with the verifier's reason.
+   no longer takes in is not listed there. A candidate counts as reproduced when
+   it is a member of a cluster a reproduced record is filed under: the
+   representative's own, or one promoted from a signal found while the cluster was
+   reproduced, which names the cluster though its candidate is no member. Such a
+   candidate is left out of the unverified and refused lists and of what was set
+   aside, while an advisory is written only for a cluster whose representative's
+   own record reproduced: the members of a cluster only a promoted record
+   reproduced are in neither. Then what was set aside on purpose: documented
+   behaviour with its rule, and misuse of the interface with the verifier's reason.
 6. **Reports persist across runs.** A report is kept while it still describes its
    cluster's reproducer and patch. When either was replaced, the report is written
    again under the identifier it had. When its cluster is no longer reproduced, the

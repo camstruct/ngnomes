@@ -54,7 +54,8 @@ enum Job {
     /// Not started: the layer's deadline had come.
     Late,
     /// Started and cut short by the layer's deadline before it concluded
-    /// anything: no record, so a resume makes it again.
+    /// anything: no record, so a resume that runs the layer again makes
+    /// it again.
     Stopped,
     Done(Box<(DefectCluster, VulnerabilityCandidate, agent::ClusterResult)>),
 }
@@ -443,8 +444,11 @@ impl Layer for ReproductionLayer {
         if skipped_time > 0 {
             summary.push_str(&format!(", {skipped_time} skipped for time"));
         }
+        // The summary is the record of a layer that finished in time, and a
+        // resume skips a layer that succeeded: only one that runs it again
+        // makes these clusters again.
         if stopped_time > 0 {
-            summary.push_str(&format!(", {stopped_time} cut short by the layer's deadline, nothing concluded (a resumed scan makes them again)"));
+            summary.push_str(&format!(", {stopped_time} cut short by the layer's deadline, nothing concluded (--resume {} --only reproduction makes them again)", ctx.scan));
         }
         if cancelled > 0 {
             summary.push_str(&format!(", {cancelled} stopped by the operator's cancel (a resumed scan makes them again)"));

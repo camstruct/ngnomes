@@ -825,8 +825,9 @@ mod tests {
     /// A cluster that goes with one made takes nothing: the candidates of
     /// the intake it holds beyond the one made are clustered afresh, or no
     /// record would name them, and the report layer counts a member only
-    /// with the cluster a record was made for. On the next resume such a
-    /// candidate, its fresh cluster not reached, is still to be made.
+    /// with a cluster a reproduced record is filed under. On the next
+    /// resume such a candidate, its fresh cluster not reached, is still to
+    /// be made.
     #[test]
     fn the_candidates_a_cluster_made_does_not_hold_are_clustered_afresh() {
         let [a, b, c, m, z, y] = ["fa", "fb", "fc", "fm", "fz", "fy"].map(|n| cand(n, CweFamily::Spatial, &[], 50));

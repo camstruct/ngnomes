@@ -9,12 +9,13 @@
 //! refusal or another error ends the attempts with the match kept. The
 //! result is decided from the runs.
 //!
-//! Two stops conclude nothing and leave no record, so a resume makes the
-//! cluster again as it was stored: the operator's cancel, which stops the
-//! cluster at once wherever it is, before the confirmation run too, and
-//! the layer's deadline, met at the start of an iteration. The operator's
-//! skip of one cluster ends it at the start of its next iteration, and
-//! its record stands: that is the operator's decision.
+//! Two stops conclude nothing and leave no record, so a resume that runs
+//! the layer again makes the cluster again as it was stored: the
+//! operator's cancel, which stops the cluster at once wherever it is,
+//! before the confirmation run too, and the layer's deadline, met at the
+//! start of an iteration. The operator's skip of one cluster ends it at
+//! the start of its next iteration, and its record stands, the deadline
+//! met there too or not: that is the operator's decision.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -271,17 +272,18 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         if ctx.control.cancelled() {
             return Err(Error::Cancelled);
         }
-        // The layer's deadline cut the cluster short: nothing was
-        // concluded about it, so it has no record, as one no run reached,
-        // and a resume makes it again.
-        if ctx.past(0.95) {
-            return Ok(None);
-        }
         // The operator's skip of this cluster ends it with what it came
-        // to, and the record stands.
+        // to, and the record stands: the operator's decision about the
+        // cluster, whether or not the deadline has come too.
         if ctx.skip_requested() {
             note.push_str("skipped by the operator; ");
             break;
+        }
+        // The layer's deadline cut the cluster short: nothing was
+        // concluded about it, so it has no record, as one no run reached,
+        // and a resume that runs the layer again makes it again.
+        if ctx.past(0.95) {
+            return Ok(None);
         }
         let steps = cfg.step_schedule.get(i as usize).or(cfg.step_schedule.last()).copied().unwrap_or(12).max(2);
         state.lock().unwrap().iteration = i;

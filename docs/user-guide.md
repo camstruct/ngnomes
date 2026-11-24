@@ -521,9 +521,15 @@ one.
 
 A cancel, `Ctrl-C` or the UI's `c`, stops each cluster at once, before
 any confirmation run, and leaves it without a record, and so does the
-layer's deadline: a resume makes those clusters again. Skipping one
-cluster (`s`) ends it at the start of its next attempt with a record
-that stands.
+layer's deadline, met at the start of an attempt. A resume makes those
+clusters again when it runs the reproduction layer again. A plain
+`--resume` does after a cancel, which leaves the layer unfinished, or
+after the layer ran out of its time. A layer that met its deadline and
+then finished has succeeded, and a resume skips a layer that succeeded:
+make those clusters with `--resume <scan-id> --only reproduction`, as
+the layer's summary says. Skipping one cluster (`s`) ends it at the
+start of its next attempt with a record that stands, even where the
+deadline has come too.
 
 ## Output
 
