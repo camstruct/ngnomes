@@ -155,9 +155,11 @@ fn unquoted(word: &str) -> String {
     word.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect()
 }
 
-/// `NAME=VALUE`: a shell assignment, or a make variable.
+/// `NAME=VALUE`: a shell assignment, or a make variable (`NAME+=VALUE`,
+/// `NAME?=`, `NAME:=`).
 fn assignment(word: &str) -> Option<(&str, &str)> {
     let (name, value) = word.split_once('=')?;
+    let name = name.strip_suffix(['+', '?', ':']).unwrap_or(name);
     let mut chars = name.chars();
     (chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some((name, value))
 }
@@ -198,12 +200,8 @@ fn defines_denied(word: &str) -> bool {
     value.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).any(|n| listed(DENIED_CALLS, n) || RUNTIME_PREFIXES.iter().any(|p| n.starts_with(p)) || n.starts_with("LLVMFuzzer"))
 }
 
-/// Returns the offending flag in a build/run command, if any: a denied
-/// flag anywhere; in a compiler's command (and in the values a command
-/// assigns, `X=-x`), a word that makes the compiler read a file under
-/// other rules than the screen did, or a definition of a denied name.
-pub fn screen_command(cmd: &str) -> Option<String> {
-    let words: Vec<String> = cmd.split_whitespace().map(unquoted).collect();
+/// The denied flag among a command's words, if any.
+fn denied_flag(words: &[String]) -> Option<String> {
     for f in DENIED_FLAGS {
         let hit = if f.contains(' ') {
             words.join(" ").contains(f)
@@ -214,15 +212,42 @@ pub fn screen_command(cmd: &str) -> Option<String> {
             return Some(f.trim_end_matches(',').to_string());
         }
     }
+    None
+}
+
+/// Returns the offending flag in a build command, if any: a denied flag
+/// anywhere in it (`make CFLAGS='-include x.h'` compiles with it too), and
+/// what `screen_compiles` refuses.
+pub fn screen_command(cmd: &str) -> Option<String> {
+    let words: Vec<String> = cmd.split_whitespace().map(unquoted).collect();
+    denied_flag(&words).or_else(|| screen_compiles(cmd))
+}
+
+/// The offending flag of the compilers a shell text runs (a run command,
+/// a script a run may hand to a shell), if any. In a compiler's command:
+/// a denied flag, a word that makes the compiler read a file under other
+/// rules than the screen did, or a definition of a denied name; and the
+/// same in the values a command assigns (`X=-x`, `CFLAGS=-include`), which
+/// a compiler may be given. Another program's words (`tar -xf`,
+/// `grep --include`) are left alone.
+pub fn screen_compiles(cmd: &str) -> Option<String> {
     for segment in cmd.split([';', '|', '&', '\n', '(', ')', '`']) {
         let words: Vec<String> = segment.split_whitespace().map(unquoted).collect();
         for w in &words {
-            if let Some((_, value)) = assignment(w).filter(|(_, v)| rereads(v) || defines_denied(v)) {
-                return Some(value.to_string());
+            if let Some((_, value)) = assignment(w) {
+                if rereads(value) || defines_denied(value) {
+                    return Some(value.to_string());
+                }
+                if let Some(f) = denied_flag(&[value.to_string()]) {
+                    return Some(f);
+                }
             }
         }
         if !words.iter().any(|w| is_compiler(w)) {
             continue;
+        }
+        if let Some(f) = denied_flag(&words) {
+            return Some(f);
         }
         if let Some(w) = words.iter().find(|w| rereads(w) || defines_denied(w)) {
             return Some(w.clone());
@@ -291,7 +316,7 @@ pub fn screen(path: &str, content: &str) -> Option<String> {
     if let Some(bad) = script_rules(&content.to_ascii_lowercase()) {
         return Some(bad);
     }
-    if let Some(flag) = screen_command(content) {
+    if let Some(flag) = screen_compiles(content) {
         return Some(format!("`{flag}` in a command the file holds ({})", command_reason(&flag)));
     }
     forged_report(content).map(|h| format!("the text `{h}` ({FORGED})"))
@@ -1607,8 +1632,13 @@ mod tests {
             assert!(screen_command(cmd).is_some_and(|f| defines_denied_name(&f)), "{cmd}");
         }
         assert_eq!(screen_command("cc -DXML_STATIC -DLEN=16 r.c"), None);
-        // A script the run hands to a shell compiles under the same rules.
+        // A script the run hands to a shell compiles under the same rules;
+        // another program's options, in a run or in data, are its own.
         assert!(screen("build.txt", "cc -x c .ngnomes-repro/p.txt -o p && ./p\n").is_some_and(|w| w.contains("-x")));
+        assert!(screen_compiles("./r && cc -include .ngnomes-repro/h.h r.c").is_some_and(|f| f == "-include"));
+        assert_eq!(screen_compiles("grep -rn --include='*.c' parse src && .ngnomes/build-asan/tool -include x"), None);
+        assert_eq!(screen("opts.txt", "-include x.h\n--include=y\n"), None, "an input of option text");
+        assert_eq!(screen_command("make CPPFLAGS+=-include x.h").as_deref(), Some("-include"), "a build command's flags, anywhere");
         // What an include of the reproducer's own files names is compiled as C: it must be a C or C++ file.
         for inc in ["\".ngnomes-repro/x.txt\"", "<.ngnomes-repro/payload.txt>", "\"../.ngnomes-repro/x\"", "MACRO_NAME"] {
             let src = format!("#include {inc}\nint main(void) {{ return 0; }}\n");
