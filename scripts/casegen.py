@@ -23,9 +23,11 @@ Two ways in, one way a case is made:
       of one, patch following reproduction unless named; a file
       written again keeps the projects it held as dev data. A set's id
       is its project and commit; where a sets file OPTIONS_JSON's
-      `unique_against` names holds a set of that id with other files,
-      a hash of this one's files is added, so an id names one list of
-      files in every file. Records that name the same fixing commits
+      `unique_against` names holds a set of that id with other files, or
+      the file being written holds one of that id already (a second set
+      of one tree, per_project above one), a hash of this one's files is
+      added, so an id names one list of files in every file and one set
+      in each. Records that name the same fixing commits
       are one case (`one_per_fix`)
 
   casegen.py control SETS.json SET_ID SRC_DIR TREE_DIR OUT.json
@@ -1166,10 +1168,13 @@ def scan_sets(cases_file, out, src_dir, options, functions):
             known = {c["id"]: c for c in mine}
             unknown = [{"case": cid, "why": why} for cid, why in sorted(not_in[sha].items()) if set(known[cid]["file"].split(",")) & set(files)]
             ident = "%s-%s" % (project.lower(), sha[:10])
-            if ident in elsewhere and elsewhere[ident] != sorted(files):
-                # Another file's set of this tree has other files: this one is told apart by its own.
+            made = {s["id"] for s in sets}
+            if (ident in elsewhere and elsewhere[ident] != sorted(files)) or ident in made:
+                # Another set of this tree, in another file or in this one, has other files: this one is told apart by its own.
                 import hashlib
                 ident += "-" + hashlib.sha256("\n".join(sorted(files)).encode()).hexdigest()[:6]
+            # And by its place among the sets of this tree, where even its files are theirs.
+            ident = next(i for i in [ident] + ["%s-%d" % (ident, n) for n in range(2, len(sets) + 3)] if i not in made)
             sets.append({"id": ident, "project": project, "repo": mine[0]["repo"], "commit": sha,
                          "committed_on": git(repo, "log", "-n", "1", "--format=%cs", sha).strip(),
                          "split": splits["discovery"], "splits": splits, "files": files,

@@ -1224,6 +1224,34 @@ class WhatAFixTakes(Scratch):
         self.assertEqual(case["strict"], r"\b(store_value|total)\b", why)
 
 
+class SetIds(Scratch):
+    def test_two_sets_of_one_tree_in_one_file_have_two_ids(self):
+        # Four fixes, each of its own file, made on one tree; a set holds two files.
+        repo = Repo(self.at("src", "p"))
+        names = ["f%d" % i for i in range(1, 5)]
+        base = repo.commit({"lib/%s.c" % n: "int %s(int n)\n{\n    return table[n];\n}\n" % n for n in names}, "the tree")
+        cases = []
+        for i, n in enumerate(names, 1):
+            repo.git("checkout", "-q", "--detach", base)
+            fix = repo.commit({"lib/%s.c" % n: "int %s(int n)\n{\n    return n < LIMIT ? table[n] : 0;\n}\n" % n}, "Bound %s" % n)
+            cases.append({"id": "p-%d" % i, "project": "p", "repo": repo.path, "fix": fix, "fixed_on": "2026-02-0%d" % i, "file": "lib/%s.c" % n,
+                          "function": n, "family": "any"})
+        with open(self.at("cases.json"), "w") as fh:
+            json.dump({"cases": cases}, fh)
+        placer = self.at("placer.py")
+        with open(placer, "w") as fh:
+            fh.write(PLACER)
+        out = self.at("sets.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            casegen.scan_sets(self.at("cases.json"), out, self.at("src"), {"max_files": 2, "per_project": 2, "min_cases": 2},
+                              casegen.Functions([sys.executable, "-I", placer]))
+        made = json.load(open(out))["sets"]
+        self.assertEqual([s["commit"] for s in made], [base, base])
+        self.assertEqual(len({s["id"] for s in made}), 2, [s["id"] for s in made])
+        self.assertEqual(made[0]["id"], "p-%s" % base[:10])
+        self.assertTrue(made[1]["id"].startswith("p-%s-" % base[:10]), made[1]["id"])
+
+
 class Places(Scratch):
     def test_lines_put_above_or_below_a_function_are_not_its_own(self):
         repo = Repo(self.at("src", "p"))
