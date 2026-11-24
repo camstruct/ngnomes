@@ -820,7 +820,7 @@ and as unknown otherwise.
 server: a reply it parses, a redirect it follows, something it sends. Both run
 tools take a `peer` script: a greeting and a list of replies, as text or as bytes
 in hex. Hex is written as a dump is: spaces and line breaks may stand between
-bytes, never inside one, and `00*24` writes 24 bytes of 00, so that long runs of
+bytes, never inside one, and `00*100` writes 100 bytes of 00, so that long runs of
 padding need not be counted out digit by digit. The script is kept as the plain
 hex of the bytes it gives (a run of eight or more equal bytes as a repeat), which
 the record and every replay hold. A script the peer cannot send is refused, as is
