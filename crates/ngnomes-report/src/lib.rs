@@ -179,12 +179,17 @@ impl Layer for ReportLayer {
         };
         let credit = if cfg.credit.trim().is_empty() { ctx.scope.operator.clone() } else { cfg.credit.trim().to_string() };
 
-        // ---- intake: reproduced cluster representatives, in store order
+        // ---- intake: reproduced cluster representatives, in store order.
+        // Documented behaviour is never reported, whatever reproduced it:
+        // its trigger breaks a rule the project's documentation states
+        // (`Verification::documented_misuse`), so the library works as
+        // documented, and the index lists it as that instead.
+        let documented_record = |r: &Reproducer| candidates.get(&r.candidate).is_some_and(|c| c.documented_misuse());
         let mut todo: Vec<(DefectCluster, VulnerabilityCandidate, Reproducer, Option<Patch>)> = Vec::new();
         let mut reportable: BTreeSet<Uuid> = BTreeSet::new();
         let mut kept_ids: HashMap<Uuid, String> = HashMap::new();
         for cl in &clusters {
-            let Some(c) = candidates.get(&cl.representative) else { continue };
+            let Some(c) = candidates.get(&cl.representative).filter(|c| !c.documented_misuse()) else { continue };
             let Some(r) = reproducers.iter().find(|r| r.cluster == Some(cl.id) && r.candidate == c.id && r.reproduced()) else { continue };
             let p = patches.iter().filter(|p| p.cluster == Some(cl.id)).max_by_key(|p| (p.validation.is_accepted(), p.created_at)).cloned();
             reportable.insert(cl.id);
@@ -197,7 +202,10 @@ impl Layer for ReportLayer {
             }
             todo.push((cl.clone(), c.clone(), r.clone(), p));
         }
-        let reported_candidates: BTreeSet<Uuid> = clusters.iter().filter(|cl| reproducers.iter().any(|r| r.cluster == Some(cl.id) && r.reproduced())).flat_map(|cl| cl.members.iter().copied()).collect();
+        // A cluster's members count as reproduced once a record that shows
+        // a defect is filed under it: one whose candidate is documented
+        // behaviour shows the library working as documented.
+        let reported_candidates: BTreeSet<Uuid> = clusters.iter().filter(|cl| reproducers.iter().any(|r| r.cluster == Some(cl.id) && r.reproduced() && !documented_record(r))).flat_map(|cl| cl.members.iter().copied()).collect();
         // Clusters whose reproduction the provider's safeguards ended:
         // nothing was concluded about them, so they are listed apart, with
         // their members, and not as candidates that did not reproduce. The
@@ -229,8 +237,15 @@ impl Layer for ReportLayer {
         let mut misuse: Vec<VulnerabilityCandidate> = candidates.values().filter(|c| left_out(c) && !c.documented_misuse() && !reported_candidates.contains(&c.id)).cloned().collect();
         misuse.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.title.cmp(&b.title)));
         // Set aside by the verifier: the trigger breaks a documented rule.
-        let mut documented: Vec<VulnerabilityCandidate> = candidates.values().filter(|c| c.verdict() != Some(Verdict::Rejected) && c.documented_misuse() && !reported_candidates.contains(&c.id)).cloned().collect();
-        documented.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.title.cmp(&b.title)));
+        // One a reproduction showed all the same is listed with its signal:
+        // its own record, or one filed under a cluster that holds it.
+        let shown_by = |c: &VulnerabilityCandidate| {
+            let own = reproducers.iter().find(|r| r.candidate == c.id && r.reproduced());
+            let held = || reproducers.iter().find(|r| r.reproduced() && clusters.iter().any(|cl| Some(cl.id) == r.cluster && (cl.representative == c.id || cl.members.contains(&c.id))));
+            own.or_else(held).map(|r| r.signature.as_ref().map(|g| format!("{} {}", g.tool, g.kind)).unwrap_or_else(|| format!("{:?}", r.outcome)))
+        };
+        let mut documented: Vec<markdown::Documented> = candidates.values().filter(|c| c.verdict() != Some(Verdict::Rejected) && c.documented_misuse() && !reported_candidates.contains(&c.id)).map(|c| markdown::Documented { candidate: c.clone(), reproduced: shown_by(c) }).collect();
+        documented.sort_by(|a, b| b.candidate.priority.cmp(&a.candidate.priority).then_with(|| a.candidate.title.cmp(&b.candidate.title)));
         if todo.is_empty() && unverified.is_empty() && documented.is_empty() && misuse.is_empty() && refused.is_empty() {
             return Ok(LayerReport::new(format!("nothing to report ({} candidate(s), none confirmed or reproduced)", candidates.len())));
         }
@@ -264,7 +279,7 @@ impl Layer for ReportLayer {
         let repo = identity::github_repo(&root);
         // Withdraw reports of clusters that are no longer reproduced, and
         // the ones about to be written again.
-        let mut withdrawn = 0usize;
+        let (mut withdrawn, mut withdrawn_documented) = (0usize, 0usize);
         let (keep, drop): (Vec<DisclosureReport>, Vec<DisclosureReport>) = std::mem::take(&mut stored).into_iter().partition(|s| s.cluster.map(|c| reportable.contains(&c) && !kept_ids.contains_key(&c)).unwrap_or(true));
         for old in &drop {
             let dir = data_dir.join(&old.directory);
@@ -272,8 +287,13 @@ impl Layer for ReportLayer {
                 let _ = std::fs::remove_dir_all(&dir);
             }
             if !old.cluster.map(|c| reportable.contains(&c)).unwrap_or(false) {
-                withdrawn += 1;
-                ctx.note(format!("{} withdrawn: its cluster is no longer reproduced", old.identifier));
+                if candidates.get(&old.candidate).is_some_and(|c| c.documented_misuse()) {
+                    withdrawn_documented += 1;
+                    ctx.note(format!("{} withdrawn: its candidate is documented behaviour (the trigger breaks a rule the project's documentation states), which is never reported; INDEX.md lists it as that", old.identifier));
+                } else {
+                    withdrawn += 1;
+                    ctx.note(format!("{} withdrawn: its cluster is no longer reproduced", old.identifier));
+                }
             }
         }
         stored = keep;
@@ -566,7 +586,9 @@ impl Layer for ReportLayer {
             summary.push_str(&format!("; {} cluster(s) the provider's safeguards refused, nothing concluded, listed apart in INDEX.md", refused_rows.len()));
         }
         if !documented.is_empty() {
-            summary.push_str(&format!("; {} candidate(s) set aside as documented behaviour", documented.len()));
+            let shown = documented.iter().filter(|d| d.reproduced.is_some()).count();
+            let reproduced = if shown > 0 { format!(" ({shown} of them reproduced, and not reported all the same)") } else { String::new() };
+            summary.push_str(&format!("; {} candidate(s) set aside as documented behaviour{reproduced}", documented.len()));
         }
         if !misuse.is_empty() {
             summary.push_str(&format!("; {} candidate(s) set aside as reachable only by misusing the interface", misuse.len()));
@@ -576,6 +598,9 @@ impl Layer for ReportLayer {
         }
         if withdrawn > 0 {
             summary.push_str(&format!("; {withdrawn} report(s) withdrawn (no longer reproduced)"));
+        }
+        if withdrawn_documented > 0 {
+            summary.push_str(&format!("; {withdrawn_documented} report(s) withdrawn as documented behaviour"));
         }
         if let Some(m) = model_off {
             summary.push_str(&format!("; MODEL PROSE UNAVAILABLE: {}", m.lines().next().unwrap_or("")));

@@ -373,6 +373,56 @@ async fn a_refusal_no_resume_would_make_again_is_not_listed_as_one() {
     fs::remove_dir_all(&data).ok();
 }
 
+/// Documented behaviour is never reported, whatever reproduced it: a
+/// representative whose trigger breaks a rule the documentation states
+/// gets no advisory, and the index lists it as documented behaviour with
+/// the signal its reproduction showed. Its record shows the library
+/// working as documented, so it counts no other member of its cluster as
+/// reproduced: that one is listed as unverified. An advisory written
+/// before the verdict said so is withdrawn, and says why.
+#[tokio::test]
+async fn documented_behaviour_gets_no_advisory_whatever_reproduced_it() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let mut cfg = Config::default();
+    let data = std::env::temp_dir().join(format!("ngnomes-report-data-{}", Uuid::new_v4()));
+    cfg.data_dir = Some(data.clone());
+    let c = ctx(&root, store.clone(), Arc::new(UnavailableProvider::new("no key")), cfg);
+    let (cand, cluster) = seed(&store, c.scan);
+    let first = ReportLayer::new().run(&c).await.unwrap();
+    assert!(first.summary.starts_with("1 report(s) written"), "{}", first.summary);
+    let written = store.reports(c.scan).unwrap()[0].clone();
+    assert!(data.join(&written.directory).join("REPORT.md").exists());
+
+    // The verifier finds the trigger breaks a documented rule; the
+    // cluster also holds the other candidate.
+    let mut all = store.candidates(c.scan).unwrap();
+    let other = all.iter().find(|x| x.id != cand).unwrap().id;
+    for x in all.iter_mut().filter(|x| x.id == cand) {
+        let v = x.verification.as_mut().unwrap();
+        v.api_misuse_only = true;
+        v.contract = vec![ngnomes_core::domain::ContractQuote { file: "doc/pkt.md".into(), quote: "The caller must pass at most 64 bytes.".into() }];
+    }
+    store.replace_candidates(c.scan, all).unwrap();
+    let mut cl = store.clusters(c.scan).unwrap().into_iter().find(|x| x.id == cluster).unwrap();
+    cl.members.push(other);
+    store.put_cluster(c.scan, cl).unwrap();
+
+    let again = ReportLayer::new().run(&c).await.unwrap();
+    let s = &again.summary;
+    assert!(s.starts_with("0 report(s) written") && s.contains("(1 unverified candidate(s) listed in INDEX.md)"), "{s}");
+    assert!(s.contains("1 candidate(s) set aside as documented behaviour (1 of them reproduced, and not reported all the same)") && s.contains("1 report(s) withdrawn as documented behaviour"), "{s}");
+    assert!(store.reports(c.scan).unwrap().is_empty());
+    assert!(!data.join(&written.directory).exists(), "the advisory's directory is removed");
+    let index = fs::read_to_string(data.join("reports").join(c.scan.to_string()).join("INDEX.md")).unwrap();
+    assert!(!index.contains(&written.identifier), "{index}");
+    let (unverified, documented) = (index.find("## Unverified candidates").unwrap(), index.find("## Documented behaviour (not reported)").unwrap());
+    assert!(index[unverified..documented].contains("ok() accepts 65"), "the member is not reproduced by documented behaviour: {index}");
+    assert!(index[documented..].contains("| memcpy into p->buf overflows by one | `src/pkt.c` `pkt_parse` | `doc/pkt.md`: \"The caller must pass at most 64 bytes.\" | reproduced (asan heap-buffer-overflow) |"), "{index}");
+    fs::remove_dir_all(&root).ok();
+    fs::remove_dir_all(&data).ok();
+}
+
 #[tokio::test]
 async fn nothing_to_report_without_findings() {
     let root = fixture();
