@@ -525,7 +525,7 @@ impl Tool for SubmitVerdict {
                 "remaining_cases":{"type":"array","items":{"type":"string"},"description":"required with `rejected`: every case (an input, a setting, a path, a caller) in which the code you quote does NOT prevent what the point describes, including any you judge harmless, unlikely or intended. An empty list says the quoted code prevents it everywhere"},
                 "writers_checked":{"type":"array","description":"for a rejection whose argument involves a struct field the suspicious function does not touch: every function that writes that field, each with the line where it does, copied verbatim",
                     "items":{"type":"object","properties":{"function":{"type":"string"},"quote":{"type":"string","description":"the line of that function that writes the field, verbatim"}},"required":["function","quote"]}},
-                "external_rule":{"type":"string","description":"for a logic point whose rule is stated only outside the tree: the specification and its section, as `RFC <number> section <number>`"},
+                "external_rule":{"type":"string","description":"for a logic point whose rule is stated only outside the tree: the specification (an RFC, the C standard, POSIX, a W3C recommendation, …) and its section, named and numbered as the specification itself does"},
                 "observable":{"type":"string","enum":["write-outside-object","access-after-release","input-as-format","credential-at-unnamed-peer"],"description":"set when the defect, if real, shows as one of the states the reproduction stage decides by code without a sanitizer: a write past a struct member or a pool block; a use of a block after the project's own pool took it back; input used as the format of a printf-family call; a credential sent to a host the application never named (the target took the address from a peer's reply). Leave it out otherwise"},
                 "predicted_report":{"type":"string","enum": ReportKind::names(),"description": predicted_report_description()},
                 "reasoning":{"type":"string"}},
@@ -1479,6 +1479,20 @@ mod tests {
             assert!(described.contains(&format!("`{}` for \"{}\"", k.name(), k.says)), "{described}");
         }
         assert!(described.contains("`assertion`") && described.contains("`none`"), "{described}");
+    }
+
+    /// A rule stated outside the tree is named as its own specification
+    /// numbers it: the verifier is shown several kinds of specification,
+    /// and no one specification or section of one as the form.
+    #[test]
+    fn an_outside_rule_is_described_by_no_one_specification() {
+        let root = tree();
+        let spec = SubmitVerdict::new(root.clone(), CweFamily::Logic).spec();
+        std::fs::remove_dir_all(&root).ok();
+        let external = spec.parameters["properties"]["external_rule"]["description"].as_str().unwrap().to_string();
+        let kinds = ["RFC", "C standard", "POSIX", "W3C"].iter().filter(|k| external.contains(**k)).count();
+        let numbered = external.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit()));
+        assert!(kinds > 1 && !numbered && !external.contains("<number>"), "{external}");
     }
 
     #[tokio::test]
