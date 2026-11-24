@@ -51,11 +51,12 @@ is an argument named as what lies beside a record (X.manifest.json, a
 run report's X.report.json), as a glob of a run's results gives them.
 
 Then, per metric (known defects at the fix, reproduced, silenced by the
-fix, patched; the clusters a staged run reproduced and those the
-provider's safeguards refused, where the records have them; other
-upheld points; the tokens and fresh tokens per defect reached, those of
-the layers a staged run ran where it says), each arm's values, mean and
-range, the p of a two-sided exact permutation test of B's rank sum
+fix, patched, and refused by the provider: held at the fix by a cluster
+its safeguards refused; the clusters a staged run reproduced; the
+clusters the safeguards refused; other upheld points; the tokens and
+fresh tokens per defect reached, those of the layers a staged run ran
+where it says), each arm's values, mean and range, the p of a
+two-sided exact permutation test of B's rank sum
 (every way of dealing the records' values into two arms of their sizes,
 ties sharing ranks), and a verdict: "B better" or "B worse" only when
 each arm has two records or more and p is at most the level (--level,
@@ -71,8 +72,12 @@ defects at the fix`.
 
 A defect is reached when its fix silenced a reproducer of it, where
 every record was checked that way, else when an upheld point is at its
-fix, and the output says which. Per known defect: how many records of
-each arm reached each stage. Nothing here knows any project.
+fix, and the output says which. Both counts of refusals are the
+scoreboard's, by its rule for a refused record (setscore.py's `refused`
+per defect and `refused_clusters`), for a staged run and a scan alike; a
+record scored before the scoreboard counted them has none. Per known
+defect: how many records of each arm reached each stage. Nothing here
+knows any project.
 """
 import itertools, math, os, random, re, sys
 
@@ -181,12 +186,21 @@ def spent(total, fresh):
 
 
 def refused_clusters(total):
-    """The clusters the provider's safeguards refused: the scoreboard's
-    count where it makes one (setscore's rule for a refused record), else
-    the staged run's, counted by the same rule."""
-    if total.get("refused_clusters") is not None:
-        return total["refused_clusters"]
-    return (total.get("staged") or {}).get("clusters_refused")
+    """The clusters the provider's safeguards refused, as the scoreboard
+    counts them (setscore's rule for a refused record), for a staged run
+    and a scan alike. A record scored before the scoreboard counted them
+    has none."""
+    return total.get("refused_clusters")
+
+
+def refused_defects(rows):
+    """The known defects the scoreboard holds at the fix by a refusal: a
+    point there sits in a cluster the provider's safeguards refused, so
+    nothing was concluded about it. None for rows scored before the
+    scoreboard marked them."""
+    if any("refused" not in r for r in rows):
+        return None
+    return sum(1 for r in rows if r["refused"])
 
 
 def metrics(by_silence):
@@ -204,6 +218,7 @@ def metrics(by_silence):
         ("reproduced", lambda rows, t: sum(1 for r in rows if r["reproduced"] or r["silenced"]), True),
         ("silenced by its fix", lambda rows, t: sum(1 for r in rows if r["silenced"]) if checked(t) else None, True),
         ("patched", lambda rows, t: sum(1 for r in rows if r["patched"]), True),
+        ("refused by the provider", lambda rows, t: refused_defects(rows), False),
         ("clusters reproduced", lambda rows, t: (t.get("staged") or {}).get("clusters_reproduced"), True),
         ("clusters refused", lambda rows, t: refused_clusters(t), False),
         ("other upheld points", lambda rows, t: t["upheld"] - t["upheld_at_a_known_fix"], False),

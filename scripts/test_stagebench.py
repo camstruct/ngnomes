@@ -286,14 +286,18 @@ class Base(ts.Scratch):
         os.makedirs(d, exist_ok=True)
         return {"scanner": executable(os.path.join(d, "ngnomes"), SCANNER), "check": executable(os.path.join(d, "upstream_check"), CHECK)}
 
-    def stage(self, outcomes, *extra, label="t", silences=None, config=None):
-        """stagebench.sh with the stand-ins, each repeat's run given the next outcome."""
+    def stage(self, outcomes, *extra, label="t", silences=None, config=None, script=STAGEBENCH, unreviewed=True, scanner=None, env=None):
+        """stagebench.sh with the stand-ins, each repeat's run given the next
+        outcome. The checkout's own measurement code is not what these
+        tests are about, so a run goes ahead on it (--unreviewed) unless
+        told otherwise."""
         bins = self.stand_ins()
         listed = self.at("outcomes-%s.json" % label)
         write_json(listed, outcomes)
-        r = subprocess.run(["sh", STAGEBENCH, "--base", self.base, "--set", "s", "--file", self.sets, "--bin", bins["scanner"], "--check", bins["check"],
-                            "--config", config or self.cfg, "--label", label, "--repeats", str(len(outcomes)), *extra, self.work],
-                           capture_output=True, text=True, env=dict(os.environ, STAND_IN_OUTCOMES=listed, STAND_IN_SILENCES=json.dumps(silences or {})))
+        r = subprocess.run(["sh", script, "--base", self.base, "--set", "s", "--file", self.sets, "--bin", scanner or bins["scanner"], "--check", bins["check"],
+                            "--config", config or self.cfg, "--label", label, "--repeats", str(len(outcomes)), *(["--unreviewed"] if unreviewed else []),
+                            *extra, self.work],
+                           capture_output=True, text=True, env=dict(os.environ, STAND_IN_OUTCOMES=listed, STAND_IN_SILENCES=json.dumps(silences or {}), **(env or {})))
         return r
 
     def staged_plan(self, label):
@@ -745,15 +749,115 @@ class Staged(Base):
         self.assertEqual((r.returncode, r.stdout), (2, ""), "a value that is not one line prints nothing")
 
 
+@READS_CONFIGURATIONS
+class GuardedStage(Base):
+    """stagebench.sh in a checkout of its own whose measured code was
+    reviewed (as test_measured.py makes one for setbench.sh): a run starts
+    on it as reviewed; on code changed since the review it is refused before
+    the first repeat, or goes ahead with --unreviewed and says so; a repeat,
+    a check or a score on code changed during the run is refused."""
+
+    SCRIPTS = ("stagebench.sh", "stagebench.py", "manifest.py", "compare.py", "setscore.py", "casegen.py", "measured.py", "ledger.py")
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.at("root")
+        files = {"scripts/" + n: open(os.path.join(HERE, n)).read() for n in self.SCRIPTS}
+        files["bench/measured.json"] = json.dumps({"paths": ["scripts/setscore.py", "scripts/stagebench.py", "scripts/stagebench.sh"]})
+        ts.Repo(self.root).commit(files, "the bench")
+        r = subprocess.run([sys.executable, "-I", self.script("measured.py"), "mark", "--note", "read by a test"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def script(self, name):
+        return os.path.join(self.root, "scripts", name)
+
+    def guarded(self, outcomes, **kw):
+        return self.stage(outcomes, script=self.script("stagebench.sh"), **kw)
+
+    def said(self, label="t"):
+        """What the guard said in the run, kept beside its records."""
+        return "\n".join(json.load(open(self.results(label + ".measured")))["said"])
+
+    def editing(self):
+        """The stand-in scanner, changing the checkout's scoring code each
+        time it runs a repeat (not when it prints its configuration)."""
+        return executable(self.at("editing-scanner"), "#!/bin/sh\ncase \" $* \" in *\" --print-config \"*) ;; *) printf '# changed during the run\\n' >> '%s' ;; esac\n"
+                          "exec '%s' \"$@\"\n" % (self.script("setscore.py"), self.stand_ins()["scanner"]))
+
+    def test_a_staged_run_starts_on_measurement_code_as_reviewed(self):
+        r = self.guarded(TWO_REPEATS[:1], unreviewed=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = r.stdout
+        # After the plan's estimate, before the first repeat.
+        self.assertLess(out.index("staged: t, 1 repeat(s)"), out.index("measurement code: as reviewed ("))
+        self.assertLess(out.index("measurement code: as reviewed ("), out.index("== t, repeat 1 of 1"))
+        end = out.rstrip().splitlines()[-2:]
+        self.assertTrue(end[0].startswith("measurement code: as reviewed ("), out)
+        self.assertEqual(end[1], "measurement code: at the end of the run, as at its start")
+        self.assertTrue(os.path.exists(self.results("t-1.json")))
+        self.assertIn("measurement code: as reviewed", self.said())
+
+    def test_a_staged_run_on_changed_measurement_code_is_refused_before_any_repeat_unless_told(self):
+        with open(self.script("setscore.py"), "a") as fh:
+            fh.write("# changed after the review\n")
+        r = self.guarded(TWO_REPEATS[:1], unreviewed=False)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("  changed: scripts/setscore.py", r.stderr)
+        self.assertIn("refusing to start a measured run", r.stderr)
+        self.assertFalse(os.path.isdir(self.staged_plan("t")["repeats"]["1"]["dir"]), "no repeat was made")
+        r = self.guarded(TWO_REPEATS[:1])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("  changed: scripts/setscore.py\nmeasurement code: UNREVIEWED, and this run goes ahead (--unreviewed)", r.stdout)
+        self.assertTrue(os.path.exists(self.results("t-1.json")))
+        self.assertTrue(r.stdout.rstrip().endswith("measurement code: at the end of the run, as at its start"), r.stdout[-300:])
+        self.assertIn("UNREVIEWED", self.said())
+
+    def test_a_check_a_score_and_a_repeat_on_code_changed_during_the_run_are_refused(self):
+        r = self.guarded(TWO_REPEATS, unreviewed=False, scanner=self.editing())
+        p = self.staged_plan("t")
+        # The first repeat ran, and changed the code: neither checked nor scored.
+        self.assertEqual(len(read_lines(os.path.join(p["repeats"]["1"]["dir"], "calls.jsonl"))), 1)
+        self.assertIn("measurement code: changed during the run, before the upstream check of t-1 (the run started on it at ", r.stderr)
+        self.assertIn("  changed: scripts/setscore.py\nrefusing the upstream check of t-1: a run is read by the code it started on", r.stderr)
+        self.assertFalse(os.path.exists(p["repeats"]["1"]["checked"]), "not checked")
+        self.assertIn("refusing scoring t-1", r.stderr)
+        self.assertIn("t-1: not scored; its scan is %s" % p["repeats"]["1"]["dir"], r.stderr)
+        # The second is not made at all.
+        self.assertIn("refusing repeat 2 of t", r.stderr)
+        self.assertIn("t-2: not run", r.stderr)
+        self.assertFalse(os.path.isdir(p["repeats"]["2"]["dir"]))
+        self.assertFalse([f for f in os.listdir(self.results("")) if f.startswith("t-") and f.endswith(".json") and not f.endswith(".manifest.json")], "nothing scored")
+        self.assertEqual(r.returncode, 1, "no repeat of t was scored")
+        said = self.said()
+        self.assertIn("refusing scoring t-1", said)
+        self.assertIn("refusing repeat 2 of t", said)
+
+    def test_a_run_started_unreviewed_goes_ahead_on_code_changed_during_it_and_says_so_under_the_scoreboard(self):
+        r = self.guarded(TWO_REPEATS[:1], scanner=self.editing())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("the upstream check of t-1 goes ahead (--unreviewed): what it shows rests on code changed during the run", r.stderr)
+        self.assertIn("scoring t-1 goes ahead (--unreviewed)", r.stderr)
+        self.assertTrue(os.path.exists(self.results("t-1.json")))
+        tail = r.stdout[r.stdout.index("== t: all repeats"):]
+        self.assertIn("scoring t-1 goes ahead (--unreviewed)", tail)
+        self.assertTrue(tail.rstrip().endswith("measurement code: at the end of the run, changed since its start:\n  changed: scripts/setscore.py"), tail)
+
+
 # --- compare.py on records made here
 
 
-def scored(stages, upheld=5, at_known=2, tokens=10_000_000, checked=True, staged=None, status="Completed", refused=None):
-    """A scored record whose defects reached the stages given, in order."""
+def scored(stages, upheld=5, at_known=2, tokens=10_000_000, checked=True, staged=None, status="Completed", refused=None, held=()):
+    """A scored record whose defects reached the stages given, in order.
+    With `refused`, the scoreboard's counts of refusals, as setscore.py
+    writes them: the refused clusters, and on each row the points at the
+    fix in one (1 for the defects `held` names, by position); without it,
+    a record scored before the scoreboard counted them."""
     rows = []
     for n, stage in enumerate(stages):
         rows.append({"case": "case-%d" % n, "stage": stage, "at_fix": [{"id": "p%d" % n}] if stage in ("at the fix", "reproduced", "silenced", "patched") else [],
                      "reproduced": int(stage in ("reproduced", "silenced", "patched")), "silenced": int(stage in ("silenced", "patched")), "patched": int(stage == "patched")})
+        if refused is not None:
+            rows[-1]["refused"] = int(n in held)
     total = {"status": status, "upheld": upheld, "upheld_at_a_known_fix": at_known, "tokens": tokens, "fresh_tokens": tokens // 2,
              "reproducers_firing_again": 0 if checked else None}
     if staged is not None:
@@ -1050,17 +1154,37 @@ class Compare(ts.Scratch):
 
     def test_staged_records_are_read_by_their_own_layers_tokens(self):
         staged = {"tokens": 2_000_000, "fresh_tokens": 1_000_000, "clusters_reproduced": 2, "clusters_refused": 1, "complete": True}
-        a = self.arm("a", [scored(["silenced"], staged=staged)] * 4, [MANIFEST] * 4)
-        b = self.arm("b", [scored(["silenced"], staged=dict(staged, clusters_refused=0))] * 4, [MANIFEST] * 4)
+        a = self.arm("a", [scored(["silenced"], staged=staged, refused=1)] * 4, [MANIFEST] * 4)
+        b = self.arm("b", [scored(["silenced"], staged=dict(staged, clusters_refused=0), refused=0)] * 4, [MANIFEST] * 4)
         status, text = self.compared(a, b)
         self.assertEqual(status, 0, text)
         self.assertRegex(self.line(text, "M tokens per defect reached"), r"2 \[2–2\] +2 \[2–2\] +no difference shown \(p = 1\.000\)")
         self.assertRegex(self.line(text, "clusters refused"), r"1 \[1–1\] +0 \[0–0\] +B better \(p = 0\.029\)$")
         self.assertIn("tokens are those of the layers each staged run ran", text)
-        # The scoreboard's own count, where it makes one, is the one read: a rule for every record.
-        a = self.arm("c", [scored(["silenced"], staged=staged, refused=3)] * 2, [MANIFEST] * 2)
-        _, text = self.compared(a, b)
-        self.assertRegex(self.line(text, "clusters refused"), r"^clusters refused +3 \[3–3\] +0 \[0–0\]")
+
+    def test_the_refusals_compared_are_the_scoreboard_s_counts(self):
+        # The scoreboard's count of refused clusters is the one read, whatever a
+        # staged run counted itself: one rule for every record.
+        staged = {"tokens": 2_000_000, "fresh_tokens": 1_000_000, "clusters_reproduced": 2, "clusters_refused": 1, "complete": True}
+        a = self.arm("a", [scored(["silenced", "at the fix"], staged=staged, refused=3, held=[1])] * 4, [MANIFEST] * 4)
+        b = self.arm("b", [scored(["silenced", "at the fix"], staged=dict(staged, clusters_refused=0), refused=0)] * 4, [MANIFEST] * 4)
+        status, text = self.compared(a, b)
+        self.assertEqual(status, 0, text)
+        self.assertRegex(self.line(text, "clusters refused"), r"^clusters refused +3 \[3–3\] +0 \[0–0\] +B better \(p = 0\.029\)$")
+        # The defects the scoreboard holds at the fix by a refusal, from its rows.
+        self.assertRegex(self.line(text, "refused by the provider"), r"^refused by the provider +1 \[1–1\] +0 \[0–0\] +B better \(p = 0\.029\)$")
+        # A record scored before the scoreboard counted refusals has neither
+        # count, though its staged run counted its own.
+        old = self.arm("c", [scored(["silenced", "at the fix"], staged=staged)] * 4, [MANIFEST] * 4)
+        status, text = self.compared(old, b)
+        self.assertEqual(status, 0, text)
+        self.assertRegex(self.line(text, "clusters refused"), r"^clusters refused +- +0 \[0–0\] +not measured$")
+        self.assertRegex(self.line(text, "refused by the provider"), r"^refused by the provider +- +0 \[0–0\] +not measured$")
+        # Neither is a metric where no record has it.
+        status, text = self.compared(old, self.arm("d", [scored(["silenced", "at the fix"], staged=staged)] * 4, [MANIFEST] * 4))
+        self.assertEqual(status, 0, text)
+        self.assertNotIn("clusters refused", text)
+        self.assertNotIn("refused by the provider", text)
 
     def test_the_command_line(self):
         a = self.arm("a", [scored(["silenced"])], [MANIFEST])

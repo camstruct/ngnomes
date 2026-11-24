@@ -104,27 +104,9 @@ SCAN_BUDGET_NOTE = "stopped: token budget exhausted"
 UNAVAILABLE_NOTE = "model unavailable:"
 # A scan whose record says Running and whose events are older than this, with no process resuming it, is taken as stopped.
 STALE_SECS = 3600
-# What the reproduction agent notes, after "iteration N", for each
-# iteration the provider's safeguards refused (crates/ngnomes-repro/src/agent.rs).
-REFUSAL_NOTE = "refused by the provider's safeguards"
-
-
-def _was_refused(record):
-    """Whether the provider's safeguards ended a reproduction: the
-    record's `refused` flag where the binary writes one, else the notes of
-    its refused iterations, since the agent gives up at the second (one
-    is enough when it was every iteration there was). A matched record
-    never is. The rule is the scoreboard's where setscore.py has it."""
-    if record.get("expected_matched"):
-        return False
-    if record.get("refused"):
-        return True
-    n = str(record.get("notes") or "").count(REFUSAL_NOTE)
-    return n >= 2 or (n > 0 and n >= int(record.get("iterations") or 0))
-
-
-# One rule for what a refusal is: setscore's, which counts a scoreboard's refused clusters, where it is there.
-was_refused = getattr(setscore, "was_refused", None) or _was_refused
+# One rule for what a refusal is: the scoreboard's (`Reproducer::was_refused`
+# as setscore.py reads a record), which counts a scoreboard's refused clusters.
+was_refused = setscore.was_refused
 
 
 # --- the run's configuration

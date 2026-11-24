@@ -217,7 +217,8 @@ scoreboard, the bench scripts, the check and the files of sets and
 cases, and the guard itself) are listed in `bench/measured.json` with
 the digest of their contents at their last review, and a measured run
 starts only while they are as reviewed: `setbench.sh` asks before it
-builds or scans anything. `scripts/measured.py status` lists what
+builds or scans anything, and `stagebench.sh` once its plan is made,
+before its first repeat. `scripts/measured.py status` lists what
 changed since the reviewed commit, and holds a review only while its
 commit holds the contents it names, so a digest pasted into an old
 review reviews nothing; `mark` records a review once those changes have
@@ -228,12 +229,12 @@ scoreboard, the generator and the check run from it as each scan ends.
 So the gate keeps what the run started on, path by path, beside the
 run's records (`<run>.measured`), and every later step that reads that
 code asks again (`measured.py since`): each set's scan and its control,
-the limit set on its reproduction, the upstream check and the score. A
-step that would read code changed during the run is refused, and the
-scan it belongs to stays, to be scored or resumed by hand once the
-change is read. Each
-record carries the digest of the code that scored it, and a summary of
-records scored by different code says so.
+the limit set on its reproduction, the upstream check and the score,
+and in a staged run each repeat, its check and its score. A step that
+would read code changed during the run is refused, and the scan it
+belongs to stays, to be scored or resumed by hand once the change is
+read. Each record carries the digest of the code that scored it, and a
+summary of records scored by different code says so.
 
 `--unreviewed` runs anyway, on code changed before the run or during it,
 and the run's output says so at its start, at each step that went

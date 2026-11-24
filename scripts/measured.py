@@ -60,10 +60,12 @@ A run that calls them:
     python3 -I scripts/measured.py said RUN.measured
 
 scripts/setbench.sh makes the gate call for every run but --generate and
---score, `since` before each score, each upstream check and the limit on
-a scan's reproduction, and `said` under its scoreboard. The staged bench
-(scripts/stagebench.sh) is to make the same calls: the gate before its
-first repeat, `since` before each check and score.
+--score, `since` before each set's scan and control, each score, each
+upstream check and the limit on a scan's reproduction, and `said` under
+its scoreboard. The staged bench (scripts/stagebench.sh) makes the same
+calls: the gate once its plan is made, before the first repeat; `since`
+before each repeat, each upstream check and each score; `said` under its
+scoreboard.
 
 Nothing here knows any project.
 """

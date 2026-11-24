@@ -723,10 +723,14 @@ set's scan and control, the limit on its reproduction, the upstream
 check and the score it checks the code again, and a step that would
 read it changed is refused (the stored scan stays, to be scored with
 `--score` or resumed by hand once the change is read). With
-`--unreviewed` those steps go ahead and say so. What the guard said is kept as `<run>.measured`
-beside the run's records and printed at the start of the run and again
-under its scoreboard, with whether the code at the end was the code the
-run started on.
+`--unreviewed` those steps go ahead and say so. What the guard said is
+kept as `<run>.measured` beside the run's records and printed at the
+start of the run and again under its scoreboard, with whether the code
+at the end was the code the run started on. The staged bench below is
+held to the same review: `stagebench.sh` asks once its plan is made and
+before its first repeat, asks again before each repeat, each upstream
+check and each score, keeps `<label>.measured`, and takes `--unreviewed`
+too.
 
 ```sh
 python3 -I scripts/measured.py status                                   # as reviewed, or what changed since
@@ -830,8 +834,11 @@ reproduced, refused by the provider's safeguards); its own `tokens`
 count the base's discovery as well, which `staged.base_tokens` says.
 Beside it its manifest, its log and, where `scripts/runreport.py`
 exists, its run report. The run ends with the scoreboard of all the
-repeats, what the staged layers alone spent in each, and the list of
-records to hand to `compare.py`.
+repeats, what the staged layers alone spent in each, the list of
+records to hand to `compare.py`, and what the guard on the measurement
+code said (above): a repeat, a check or a score that would read that
+code changed since the run started is refused unless the run started
+with `--unreviewed`.
 
 **What it costs.** A repeat costs what the base's own reproduction cost a
 cluster, times the clusters it will do, and the script prints that
@@ -880,9 +887,12 @@ such as `opus` can come to stand for another model with nothing in the
 records to show it.
 
 Then, per metric (known defects at the fix, reproduced, silenced,
-patched, clusters reproduced and refused, other upheld points, tokens
-and fresh tokens per defect reached, those of the staged layers alone),
-each arm's values, mean and range, and a verdict. The verdict rests on
+patched and refused by the provider, clusters reproduced and refused,
+other upheld points, tokens and fresh tokens per defect reached, those
+of the staged layers alone), each arm's values, mean and range, and a
+verdict. Both counts of refusals are the scoreboard's (`setscore.py`'s
+rule for a refused record): a record scored before it counted them has
+none. The verdict rests on
 an exact permutation test: of every way of dealing the records' values
 into two arms of their sizes, the share whose rank sum for B lies as far
 from its mean as the one observed, or farther, is the `p` printed beside
@@ -903,7 +913,7 @@ above every value of the other:
 So four repeats an arm are the fewest that can show a difference at the
 default level, and `stagebench.sh` makes four unless told otherwise; the
 output says when the records given cannot show one. Each metric is
-tested on its own, so when nothing differs some one of the nine is more
+tested on its own, so when nothing differs some one of the ten is more
 likely to show a difference than any one alone: read the headline first,
 `silenced by its fix` where every record was checked, else `known
 defects at the fix`. Last, per known defect, how many records of each

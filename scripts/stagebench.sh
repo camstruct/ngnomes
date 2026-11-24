@@ -16,7 +16,7 @@
 # Usage:
 #   scripts/stagebench.sh --base SCAN_DIR --set ID [--file SETS.json] --bin BIN --check UPSTREAM_CHECK
 #                         --config CFG [--repeats N] [--label TEXT] [--seed credited|at-fix]
-#                         [--with-patch] [--replace] [--yes] [workdir]
+#                         [--with-patch] [--replace] [--yes] [--unreviewed] [workdir]
 #
 #   --base      a stored scan whose discovery succeeded, <data>/scans/<id>:
 #               the repeats are scans in the same data directory, and share
@@ -57,6 +57,15 @@
 #               whole run) or cannot be estimated, or when the scan's token
 #               cap (pipeline.max_tokens_per_scan, counted from the base's
 #               discovery on) would likely stop a repeat
+#   --unreviewed  runs on measurement code changed since its review
+#               (bench/measured.json, scripts/measured.py), and the run's
+#               output says so. Without it such a run is refused once the
+#               plan is made, before the first repeat. A run reads that
+#               code as it started on it: each repeat, upstream check and
+#               score checks it again, and one that would read it changed
+#               is refused unless the run started with --unreviewed. What
+#               the guard said is kept as <label>.measured beside the
+#               run's records and printed again under the scoreboard
 #
 # Per repeat: a clone of the base as it stood when discovery ended
 # (scripts/stagebench.py says what it holds), a manifest of what the run is
@@ -69,19 +78,26 @@
 # spent, the run report where scripts/runreport.py exists, and what the run
 # used (manifest.py observe). A repeat that left a cluster untried, cut
 # short by the model or stopped by the scan's token budget is not scored.
+# The repeat, its check and its score each read the code that decides a
+# score, and each is made only while that code is as the run started on it
+# (measured.py since), or with --unreviewed.
 # Before the first repeat it prints the cost, estimated from the base's own
 # reproduction records, and asks for --yes past the threshold or where the
-# scan's token cap would likely stop a repeat.
+# scan's token cap would likely stop a repeat; then the code that decides a
+# score is held to its review (scripts/measured.py gate), and the run stops
+# unless the review holds or --unreviewed is given.
 # Needs:  git, python3 (3.11 or later), Docker and a provider login for the
 #         runs.
 # Output: <workdir>/results/<label>-<i>.json (scored record), beside it
-#         .manifest.json, .log and, with runreport.py, .report.txt. At the
-#         end, the scoreboard of every scored repeat (whose tokens count
-#         the base's discovery once in each), what the staged layers alone
-#         spent in each, and the records to hand to compare.py.
+#         .manifest.json, .log and, with runreport.py, .report.txt;
+#         <label>.measured, what the guard said. At the end, the scoreboard
+#         of every scored repeat (whose tokens count the base's discovery
+#         once in each), what the staged layers alone spent in each, the
+#         records to hand to compare.py, and whether the code that scored
+#         them was as reviewed and as the run started on it.
 set -eu
 
-BASE=""; SET=""; FILE=""; BIN=""; CHECK=""; CFG=""; REPEATS=4; LABEL=""; SEED=credited; PATCH=""; REPLACE=""; YES=""
+BASE=""; SET=""; FILE=""; BIN=""; CHECK=""; CFG=""; REPEATS=4; LABEL=""; SEED=credited; PATCH=""; REPLACE=""; YES=""; UNREVIEWED=""
 WORK="${XDG_CACHE_HOME:-$HOME/.cache}/ngnomes-bench"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -97,6 +113,7 @@ while [ $# -gt 0 ]; do
     --with-patch) PATCH=1; shift ;;
     --replace) REPLACE=1; shift ;;
     --yes) YES=1; shift ;;
+    --unreviewed) UNREVIEWED=1; shift ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
     *) WORK="$1"; shift ;;
   esac
@@ -104,7 +121,7 @@ done
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FILE="${FILE:-$ROOT/bench/sets.json}"
 if [ -z "$BASE" ] || [ -z "$SET" ] || [ -z "$BIN" ] || [ -z "$CHECK" ] || [ -z "$CFG" ]; then
-  echo "usage: scripts/stagebench.sh --base SCAN_DIR --set ID [--file SETS.json] --bin BIN --check UPSTREAM_CHECK --config CFG [--repeats N] [--label TEXT] [--seed credited|at-fix] [--with-patch] [--replace] [--yes] [workdir]" >&2
+  echo "usage: scripts/stagebench.sh --base SCAN_DIR --set ID [--file SETS.json] --bin BIN --check UPSTREAM_CHECK --config CFG [--repeats N] [--label TEXT] [--seed credited|at-fix] [--with-patch] [--replace] [--yes] [--unreviewed] [workdir]" >&2
   exit 2
 fi
 case "$REPEATS" in ''|*[!0-9]*) echo "--repeats takes a number" >&2; exit 2 ;; esac
@@ -129,6 +146,19 @@ PLAN="$WORK/results/$LABEL.plan.json"
 # shellcheck disable=SC2086
 python3 -I "$PY" plan --base "$BASE" --set "$SET" --file "$FILE" --bin "$BIN" --config "$CFG" --repeats "$REPEATS" --label "$LABEL" \
   --seed "$SEED" ${PATCH:+--with-patch} ${REPLACE:+--replace} ${YES:+--yes} --work "$WORK" --out "$PLAN"
+# The code that decides a score is reviewed before a run is paid for: the
+# run starts on it as reviewed, or with --unreviewed, and says which, before
+# the first repeat. After the plan, whose refusals leave an earlier run of
+# the label as it was: the gate's record takes the place of that run's.
+MEASURED="$WORK/results/$LABEL.measured"
+python3 -I "$ROOT/scripts/measured.py" gate ${UNREVIEWED:+--unreviewed} --record "$MEASURED" || exit 2
+# $1 = a step of the run that reads the code which decides a score: refused
+# when that code changed since the gate let the run start, unless the run
+# started with --unreviewed. Either way the run's record of the gate says
+# so, and it is printed under the scoreboard.
+unchanged() {
+  python3 -I "$ROOT/scripts/measured.py" since "$MEASURED" --before "$1"
+}
 # $@ = paths: values of the plan, one a line, then a line `.`, which the
 # reader checks: a value may be empty, and a last empty line would be lost.
 fields() {
@@ -162,6 +192,11 @@ $(fields "repeats.$i.id" "repeats.$i.dir" "repeats.$i.record" "repeats.$i.manife
 EOF
   [ "$END" = . ] || { echo "stagebench: the plan $PLAN could not be read" >&2; exit 2; }
   rm -f "$rec" "$man" "$checked" "$report"
+  # A repeat is made by the measured code (its clone, its manifest), hours into a run.
+  if ! unchanged "repeat $i of $LABEL"; then
+    echo "$LABEL-$i: not run" >&2
+    i=$((i + 1)); continue
+  fi
   python3 -I "$PY" clone "$PLAN" "$i"
   echo "== $LABEL, repeat $i of $REPEATS: scan $id"
   # A result whose making is not recorded cannot be compared: no manifest, no run.
@@ -175,13 +210,17 @@ EOF
   how="$(python3 -I "$PY" ran "$PLAN" "$i")"
   if [ "$how" = Completed ]; then
     # Every completed repeat is checked, so each counts a defect as found the same way.
-    if fixes >>"$log" 2>&1; then
+    if ! unchanged "the upstream check of $LABEL-$i"; then
+      echo "$LABEL-$i: not checked against the upstream fixes" >&2
+    elif fixes >>"$log" 2>&1; then
       "$CHECK" "$TREE" "$id" "$FIXES" "$checked" "$RUNCFG" </dev/null >>"$log" 2>&1 || echo "$LABEL-$i: the upstream fixes could not be put against the reproducers; see $log" >&2
     else
       echo "$LABEL-$i: the set's fixes could not be read; see $log" >&2
     fi
     have=""; [ ! -f "$checked" ] || have=1
-    if ! { python3 -I "$ROOT/scripts/setscore.py" "$FILE" "$SET" "$dir" "$SRC" --json "$rec" ${have:+--checked "$checked"} && python3 -I "$PY" annotate "$PLAN" "$i"; }; then
+    if ! unchanged "scoring $LABEL-$i"; then
+      echo "$LABEL-$i: not scored; its scan is $dir, for setscore.py" >&2
+    elif ! { python3 -I "$ROOT/scripts/setscore.py" "$FILE" "$SET" "$dir" "$SRC" --json "$rec" ${have:+--checked "$checked"} && python3 -I "$PY" annotate "$PLAN" "$i"; }; then
       rm -f "$rec"; echo "$LABEL-$i: not scored, the scoreboard could not be made" >&2
     fi
     if [ -f "$ROOT/scripts/runreport.py" ]; then
@@ -210,3 +249,6 @@ python3 -I "$ROOT/scripts/setscore.py" --summary "$@"
 python3 -I "$PY" summary "$PLAN"
 echo "records: $*"
 echo "compare with: scripts/compare.py [--factor PATH]… OTHER-1.json … -- $*"
+# Said again beside the scoreboard: whether the code that decided it was as
+# reviewed, and as the run started on it until its end.
+python3 -I "$ROOT/scripts/measured.py" said "$MEASURED"
