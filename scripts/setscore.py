@@ -899,7 +899,7 @@ def lines_of_file(path):
     return out
 
 
-def read_check(record, matched):
+def read_check(record):
     """What a check record (`upstream_check`) says of each of the scan's
     matched reproducers, per fix: `state` is each reproducer's state on
     the tree as scanned as the check ran it (`fires` on every replay,
@@ -918,14 +918,12 @@ def read_check(record, matched):
     `run_with` holds the cases whose fix the check ran: one that says
     `checked: false` (the fix did not apply, or nothing fired to check)
     has none; `seen` the reproducers the record names at all. A record
-    written before the check listed every run of the control names only
-    what fired, and every other reproducer it ran did not."""
+    that does not list the control's runs (no committed check wrote one)
+    names only what fired: those were run, and of every other reproducer
+    nothing is known, not even that it was run, so it is unchecked."""
     ctl = record.get("control") or {}
     seen = {r.get("reproducer") for r in ctl.get("runs") or [] if r.get("reproducer")} | set(ctl.get("fires") or [])
-    if "runs" in ctl:
-        state = {r.get("reproducer"): r.get("state") for r in ctl.get("runs") or [] if r.get("reproducer")}
-    else:
-        state = {r["id"]: "silent" for r in matched}
+    state = {r.get("reproducer"): r.get("state") for r in ctl.get("runs") or [] if r.get("reproducer")}
     for rid in ctl.get("fires") or []:
         state[rid] = "fires"
     rank = {"silenced": 0, "still": 1, "earlier": 2, "unrun": 3}
@@ -987,7 +985,7 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
     patches = [p for p in load(os.path.join(scan_dir, "patches.jsonl")) if accepted(p.get("validation"))]
     run = json.load(open(os.path.join(scan_dir, "run.json"))) if os.path.exists(os.path.join(scan_dir, "run.json")) else {}
     record = json.load(open(checked)) if checked and os.path.exists(checked) else {}
-    state, answers, run_with, seen = read_check(record, replay) if record else ({}, {}, set(), set())
+    state, answers, run_with, seen = read_check(record) if record else ({}, {}, set(), set())
     # A check that ran none of the scan's reproducers it can run was made
     # before them (a resume replaced them): it checked nothing of this
     # scan. One that could run none of those it was given on the tree as

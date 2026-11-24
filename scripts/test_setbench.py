@@ -477,6 +477,24 @@ class Scoreboard(ScanSet):
         rows, _ = self.rows(checked=theirs)
         self.assertEqual((rows["in-fill"]["still_fires"], rows["in-fill"]["unchecked_reproducers"]), (0, 0))
 
+    def test_a_check_record_that_lists_no_runs_speaks_only_for_what_fired(self):
+        # The check ran r-elsewhere and r-other, and both fired; r-fill was
+        # made after it, by a resume. Without the control's runs the record
+        # says nothing of r-fill: it is unchecked, not silent.
+        path = self.checked([{"case": "in-fill", "silenced": [], "silent_unreached": []}, {"case": "in-copy", "silenced": [], "silent_unreached": []}],
+                            fires=("r-elsewhere", "r-other"))
+        listed, total = self.rows(checked=path)
+        self.assertEqual((listed["in-fill"]["still_fires"], listed["in-fill"]["unchecked_reproducers"], total["reproducers_run_by_check"]), (None, 1, 2))
+        with open(path) as fh:
+            record = json.load(fh)
+        del record["control"]["runs"]
+        with open(path, "w") as fh:
+            json.dump(record, fh)
+        rows, total = self.rows(checked=path)
+        self.assertEqual((rows["in-fill"]["still_fires"], rows["in-fill"]["unchecked_reproducers"], total["reproducers_run_by_check"], total["check"]),
+                         (None, 1, 2, "run"))
+        self.assertEqual(rows["in-copy"]["still_fires"], listed["in-copy"]["still_fires"])
+
     def test_a_check_cut_short_says_so(self):
         # Written after the control and after each fix: one stopped before the last fix leaves that fix's defect unchecked.
         path = self.checked([{"case": "in-fill", "silenced": [], "silent_unreached": []}])
