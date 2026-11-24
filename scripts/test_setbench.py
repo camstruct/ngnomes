@@ -1427,7 +1427,9 @@ class KnownOrder(Scratch):
         said = self.casegen("known", records, cases, self.at("src"), "{}")
         got = json.load(open(cases))["cases"]
         self.assertEqual([(c["fixes"], c["vulnerable"], c["fixed"]) for c in got], [([first, second], first + "^", second)], said)
-        self.assertEqual(got[0]["fix"], first, "the case is made from the first commit written")
+        self.assertEqual(got[0]["fix"], first, "the case is named by the first commit written")
+        # And made of both: the defect's change may be in either.
+        self.assertEqual((got[0]["file"], got[0]["function"]), ("lib/a.c", "fill,copy"))
 
 
 class BenchSplit(unittest.TestCase):

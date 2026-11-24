@@ -21,8 +21,9 @@
 # functions that hold a line the fix changed and `file` is the product
 # source the fix changed most; with several commits, taken in the order
 # their history was written (ancestry first, then commit time), the tree
-# before the first is the vulnerable one and the last the fixed one, and
-# the case lists them all (`fixes`). Records that
+# before the first is the vulnerable one and the last the fixed one, the
+# case lists them all (`fixes`), and its files and functions are those of
+# all of them, read as one change. Records that
 # name the same fixing commits are one case (`also`, `cves`): one defect,
 # fixed once. Whether a case is dev data is its project's, per layer, as a
 # sets file names it (`dev_by_layer`, which bench.sh --split reads): a

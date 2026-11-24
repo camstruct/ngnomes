@@ -292,8 +292,30 @@ def rare_identifiers(repo, sha, path, lines, functions):
     return idents
 
 
+def changed_by(repo, shas, functions):
+    """`changed` over the commits of one fix, in the order they were
+    written: per file, the lines changed in all of them, the functions
+    that hold them (each once, in the order the commits met them) and the
+    changed code, with the first commit that changed the file (`first`). A
+    file one of them deletes is marked `deleted`."""
+    out = {}
+    for sha in shas:
+        for path, f in changed(repo, sha, functions).items():
+            m = out.setdefault(path, {"changed": 0, "functions": [], "lines": [], "removed": [], "deleted": False, "first": sha})
+            m["changed"] += f["changed"]
+            m["lines"] += f["lines"]
+            m["removed"] += [(sha, n) for n in f["removed"]]
+            m["functions"] += [fn for fn in f["functions"] if fn not in m["functions"]]
+            m["deleted"] = m["deleted"] or f["deleted"]
+    return out
+
+
 def case_from(repo, sha, functions, max_changed=None, spread=False):
-    """The case a fixing commit makes, or the reason it makes none.
+    """The case a fixing commit makes, or the reason it makes none; `sha`
+    may be the commits of one fix, in the order they were written, which
+    are read as one change (`changed_by`): a record that names several
+    may hold the defect's change in any of them, and the first written
+    need not be the one.
 
     A case from a project's recent history names the one file the fix
     changed most. A fix named by a record may mend the defect in one
@@ -301,9 +323,12 @@ def case_from(repo, sha, functions, max_changed=None, spread=False):
     most changed lines need not be where the defect was: with `spread`
     the case names up to three product files and the functions the fix
     touched in each."""
-    if len(git(repo, "rev-list", "--parents", "-n", "1", sha).split()) != 2:
+    shas = [sha] if isinstance(sha, str) else list(sha)
+    one = [s for s in shas if len(git(repo, "rev-list", "--parents", "-n", "1", s).split()) == 2]
+    if not one:
         return None, "not a commit with one parent"
-    files = changed(repo, sha, functions)
+    sha = one[0]
+    files = changed_by(repo, one, functions)
     gone = {path: f for path, f in files.items() if f["deleted"]}
     files = {path: f for path, f in files.items() if not f["deleted"]}
     total = sum(f["changed"] for f in files.values())
@@ -348,7 +373,7 @@ def case_from(repo, sha, functions, max_changed=None, spread=False):
                 named.append(fn)
         named = named[:3]
     for path in paths:
-        for ident in rare_identifiers(repo, sha, path, files[path]["lines"], named):
+        for ident in rare_identifiers(repo, files[path]["first"], path, files[path]["lines"], named):
             if ident not in idents:
                 idents.append(ident)
     # The day of the fix: a result can be read apart for the defects a
@@ -438,11 +463,8 @@ def known_cases(records, out, src_dir, rules, functions):
         if len(full) > 1:
             at = written_order(repo, tuple(sorted(full)))
             full.sort(key=lambda c: at[c])
-        case, why = None, ""
-        for sha in full:
-            case, why = case_from(repo, sha, functions, spread=True)
-            if case:
-                break
+        # The commits read as one change: the defect's may be any of them.
+        case, why = case_from(repo, full, functions, spread=True)
         if case is None:
             skipped.append((ident, why))
             continue
