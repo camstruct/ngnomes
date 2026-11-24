@@ -51,11 +51,23 @@ last discovery record, which must have succeeded; a scan whose
 discovery ran again after a later layer, or that is running one of the
 layers through discovery now, is refused as a base.
 
-`observe`, after the run, adds `observed`: the run's scan id, the layers
-its scan record holds, the models its model calls named, per layer and
-tier, and its build profile (found in the data directory by the tree's
-name and the key its build stage recorded) with the sanitizer images the
-profile maps, each with the id Docker gives it.
+`observe`, after the run and after its record was scored, adds
+`observed`: the run's scan id, the layers its scan record holds, the
+models its model calls named, per layer and tier, its build profile
+(found in the data directory by the tree's name and the key its build
+stage recorded) with the sanitizer images the profile maps, each with
+the id Docker gives it, and what the patch layer read (`patch_inputs`:
+the hash of the semantics, test conventions and guidelines the scan
+holds, which the data directory caches by tree). It also takes the
+measurement code's digest again (`measurement`), since the record was
+scored with the code as it is now, and hashes each binary again
+(`binaries_changed` names one whose file is no longer what `make`
+recorded): compare.py refuses a manifest in which either changed.
+
+With the claude-code provider a model call records the name it asked
+for, so a configuration that names a model by an alias (`opus`) says
+nothing of a change in what the alias stands for: name models by their
+full id in a run that is compared.
 
 `diff` prints every field in which two manifests differ, saying of each
 one that compare.py does not weigh (a time, a label, a scan id, a
@@ -82,6 +94,10 @@ LAYERS = ("build", "context", "discovery", "reproduction", "patch", "report")
 TIERS = ("cheap", "main", "strong")
 # Layers with a `model` of their own that takes every tier's place.
 OWN_MODEL = ("reproduction", "patch")
+# Settings that say where a thing is, not what a run does.
+LOCATIONS = ("config.data_dir", "config.llm.api_key_file")
+# What the patch layer read, as the scan holds it: mined once per tree and cached in the data directory.
+PATCH_INPUTS = ("semantics", "test_conventions", "guidelines")
 
 
 class Refused(Exception):
@@ -460,10 +476,28 @@ def observe(scan_dir, path):
     for s in run.get("stages") or []:
         if s.get("stage") not in layers:
             layers.append(s.get("stage"))
+    inputs = {}
+    for name in PATCH_INPUTS:
+        held = os.path.join(scan_dir, name + ".json")
+        if os.path.isfile(held):
+            inputs[name] = sha256_file(held)
     manifest["observed"] = {"scan": run.get("id") or os.path.basename(os.path.abspath(scan_dir)), "path": os.path.abspath(scan_dir), "observed_at": now(),
-                            "layers": layers, "models": models_seen(scan_dir), "profile": (profile or {}).get("key", {}).get("content_hash"), "images": images}
+                            "layers": layers, "models": models_seen(scan_dir), "profile": (profile or {}).get("key", {}).get("content_hash"), "images": images,
+                            "patch_inputs": inputs, "measurement": measurement_digest(), "binaries_changed": changed_binaries(manifest)}
     write_json(path, manifest)
     return manifest
+
+
+def changed_binaries(manifest):
+    """The binaries whose file is no longer the one `make` hashed: rebuilt
+    in place during the run, or gone."""
+    out = []
+    for name, rec in sorted((manifest.get("binaries") or {}).items()):
+        if not isinstance(rec, dict) or not rec.get("path"):
+            continue
+        if not os.path.isfile(rec["path"]) or sha256_file(rec["path"]) != rec.get("sha256"):
+            out.append(name)
+    return out
 
 
 # --- comparing two manifests
@@ -483,9 +517,12 @@ def flatten(value, prefix=""):
 def ignored(path):
     """Why compare.py does not weigh a field, or None. Times, labels and
     the run's own scan id always differ; a location says where a thing
-    is, and its hash says what it is; the files the configuration was
+    is, and its hash says what it is, a setting that names a place (the
+    data directory, a key file) included; the files the configuration was
     read from say where it came from, and the configuration itself is
     weighed, whole."""
+    if path in LOCATIONS:
+        return "a location"
     if path == "config" or path.startswith("config."):
         return None
     last = path.rsplit(".", 1)[-1]

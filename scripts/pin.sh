@@ -5,11 +5,15 @@
 # A bench run takes hours, and a staged comparison runs one binary again
 # and again over days. A binary taken from target/ is whatever the tree
 # held at the last build; a pinned one stays as it was built, and the
-# pin.json beside it says what that was: the commit, whether the tracked
-# files differed from it and, when they did, the sha256 of `git diff HEAD`,
-# the time, and each binary's sha256. scripts/manifest.py records
-# a binary's pin in the manifest of every result made with it, and a
-# comparison of two pins names them as its factor.
+# pin.json beside it says what that was: the commit, whether the tree
+# differed from it and, when it did, the sha256 of `git diff HEAD` and of
+# the files git does not track and does not ignore (names and contents,
+# listed), the time, and each binary's sha256. A file git does not track
+# can be compiled (a new module, an example, a build script), so it makes
+# the tree differ; a nested repository (another checkout under the tree)
+# does not, since Cargo builds the workspace's members. scripts/manifest.py
+# records a binary's pin in the manifest of every result made with it, and
+# a comparison of two pins names them as its factor.
 #
 # Usage:
 #   scripts/pin.sh NAME [workdir]
@@ -18,8 +22,10 @@
 # example and the discovery examples setbench.sh uses (fix_functions,
 # grade), and copies them to <workdir>/bin/NAME/ (default workdir
 # ~/.cache/ngnomes-bench, setbench.sh's). Refuses a NAME that exists, and
-# a tree that changed while it built. CARGO and CARGO_TARGET_DIR are
-# honoured.
+# a tree that changed while it built. The binaries are taken from the
+# target directory Cargo reports (`cargo metadata`), so CARGO_TARGET_DIR
+# and a `build.target-dir` in Cargo's configuration are honoured; CARGO
+# names the cargo to run.
 set -eu
 
 NAME="${1:-}"
@@ -30,19 +36,36 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$WORK/bin/$NAME"
 [ ! -e "$DEST" ] || { echo "pin $NAME exists: $DEST" >&2; exit 2; }
 CARGO="${CARGO:-cargo}"
-TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
+# Where Cargo puts what it builds, as it says: not always ROOT/target.
+TARGET="$("$CARGO" metadata -q --format-version 1 --no-deps --manifest-path "$ROOT/Cargo.toml" | python3 -I -c 'import json, sys
+print(json.load(sys.stdin)["target_directory"])')"
+[ -n "$TARGET" ] || { echo "cargo metadata did not name the target directory" >&2; exit 1; }
 
-# What the tree holds: its commit, and the hash of `git diff HEAD` when its
-# tracked files differ from it. Files git does not track are not part of it:
-# a source the build compiles is named by a tracked one, and the binaries'
-# own hashes say whether two builds are the same program.
+# What the tree holds: its commit; the hash of `git diff HEAD` when its
+# tracked files differ from it; and the files git does not track and does
+# not ignore, by name and content, but for nested repositories (git lists
+# one as a name that ends in /).
 state() {
-  python3 -I -c 'import hashlib, json, subprocess, sys
-git = lambda *a: subprocess.run(["git", "--no-optional-locks", "-C", sys.argv[1], *a], capture_output=True, check=True).stdout
+  python3 -I -c 'import hashlib, json, os, subprocess, sys
+root = sys.argv[1]
+git = lambda *a: subprocess.run(["git", "--no-optional-locks", "-C", root, *a], capture_output=True, check=True).stdout
 diff = git("diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv")
-state = {"commit": git("rev-parse", "HEAD").decode().strip(), "dirty": bool(diff)}
+others = sorted(n for n in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0") if n and not n.endswith(b"/"))
+state = {"commit": git("rev-parse", "HEAD").decode().strip(), "dirty": bool(diff or others)}
 if diff:
     state["diff_sha256"] = hashlib.sha256(diff).hexdigest()
+if others:
+    h = hashlib.sha256()
+    for name in others:
+        h.update(b"%d\0" % len(name) + name + b"\0")
+        try:
+            with open(os.path.join(root.encode(), name), "rb") as fh:
+                data = fh.read()
+        except OSError:
+            data = b"(unreadable)"
+        h.update(b"%d\0" % len(data) + data)
+    state["untracked"] = [n.decode("utf-8", "replace") for n in others]
+    state["untracked_sha256"] = h.hexdigest()
 print(json.dumps(state, sort_keys=True))' "$ROOT"
 }
 
@@ -70,14 +93,17 @@ def sha(path):
             h.update(chunk)
     return h.hexdigest()
 pin = {"name": name, "commit": state["commit"], "dirty": state["dirty"]}
-if state["dirty"]:
-    pin["diff_sha256"] = state["diff_sha256"]
+for k in ("diff_sha256", "untracked", "untracked_sha256"):
+    if k in state:
+        pin[k] = state[k]
 pin["time"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 pin["binaries"] = {b: sha(os.path.join(d, b)) for b in sorted(os.listdir(d))}
 with open(os.path.join(d, "pin.json"), "w") as fh:
     json.dump(pin, fh, indent=1)
     fh.write("\n")
-print("pinned %s at %s%s" % (name, state["commit"][:10], " with changes (%s)" % state["diff_sha256"][:12] if state["dirty"] else ""))' "$TMP" "$NAME" "$after"
+said = ["the diff %s" % state["diff_sha256"][:12]] if "diff_sha256" in state else []
+said += ["%d untracked file(s)" % len(state["untracked"])] if "untracked" in state else []
+print("pinned %s at %s%s" % (name, state["commit"][:10], " with changes (%s)" % ", ".join(said) if said else ""))' "$TMP" "$NAME" "$after"
 mv "$TMP" "$DEST"
 echo "NGNOMES_BIN=$DEST/ngnomes NGNOMES_UPSTREAM_CHECK=$DEST/upstream_check NGNOMES_GRADER=$DEST/grade scripts/setbench.sh …"
 echo "scripts/stagebench.sh --bin $DEST/ngnomes --check $DEST/upstream_check …"

@@ -122,20 +122,37 @@ running is made under three more rules:
 
 - **Layer 4 is measured on frozen discovery output.** `stagebench.sh`
   copies a completed scan as its discovery left it and runs reproduction
-  on each copy, so every run of every arm starts from the same
-  candidates, limited to the same functions. A change to reproduction is
-  then not also measured against what discovery happened to find.
-- **Each arm is repeated.** An arm is two runs or more of one way of
-  running, and a difference counts only where the two arms' ranges do
-  not meet. One run an arm says nothing about spread, and shows nothing.
+  on each copy, resumed with the paths that discovery was given, so
+  every run of every arm starts from the same candidates, limited to the
+  same functions. A change to reproduction is then not also measured
+  against what discovery happened to find. A run that left a cluster
+  untried, cut short by the model or stopped by the scan's token budget
+  is not a measurement and is not scored.
+- **Each arm is repeated, and a difference is tested against the
+  spread.** For each metric, an exact permutation test of the two arms'
+  rank sums gives the chance of a difference at least as large when
+  nothing differs, and a difference counts only where that chance is at
+  most 0.05. The smallest chance arms of a given size can show is that
+  of every value of one arm lying above every value of the other,
+  2/C(a+b, a): one in three at two runs an arm, one in ten at three, one
+  in 35 at four. Four runs an arm are therefore the fewest that can show
+  a difference, and the staged bench makes four. Each metric is tested
+  on its own; the headline is the count of defects whose fix silenced a
+  reproducer.
 - **One factor per comparison.** Every result carries a manifest of what
   produced it: the binaries by hash and the commit they were built from
-  (`pin.sh`), the configuration as the binary read it, the user's own
-  file included, the models it named and those the run called, the set,
-  the tree, the base scan, the digest of the measurement code, and the
-  Docker and claude CLI versions. `compare.py` refuses two arms that
-  differ anywhere but the factor named, and an arm whose own runs differ
-  at all.
+  (`pin.sh`, which counts files git does not track as changes), the
+  configuration as the binary read it, the user's own file included,
+  the models it named and those the run's calls named (with the
+  claude-code provider the name a call asked for, so a configuration
+  that is compared names its models by their full id), the set, the
+  tree, the base scan, the digest of the measurement code before the
+  run and again once the record is scored, and the Docker and claude CLI
+  versions. `compare.py` refuses two arms that differ anywhere but the
+  factor named, an arm whose own runs differ at all, and a run whose
+  binaries or measurement code changed while it ran. The upstream check
+  is measurement code: both arms are checked with one binary unless the
+  comparison names the check as its factor.
 
 Each repeat that completes is checked against the upstream fixes, so
 "found" keeps its meaning: a reproducer that the fix silences.

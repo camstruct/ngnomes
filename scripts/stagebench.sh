@@ -19,20 +19,29 @@
 #                         [--with-patch] [--replace] [--yes] [workdir]
 #
 #   --base      a stored scan whose discovery succeeded, <data>/scans/<id>:
-#               the repeats are scans in the same data directory, which
-#               holds the build profile and the sanitizer images they use.
-#               It is only read; its tree (its run.json's scope root) must
-#               be at the set's commit with nothing changed
+#               the repeats are scans in the same data directory, and share
+#               its build profile, its sanitizer images and the patch
+#               layer's caches with the base and with each other, so no
+#               repeat starts while the base or another clone of it is
+#               being run. The base is only read; its tree (its run.json's
+#               scope root) must be at the set's commit with nothing
+#               changed. Each repeat is resumed with the paths the base's
+#               discovery was given (stagebench.py says how they are read)
 #   --set, --file   the scan set the base is a scan of (default file
 #               bench/sets.json)
 #   --bin, --check  the scanner and the upstream_check example to use:
 #               pinned copies (scripts/pin.sh), so that a run that takes
-#               hours does not depend on what the tree looks like later
+#               hours does not depend on what the tree looks like later.
+#               The check decides `silenced`: give every arm of a
+#               comparison the same one, unless the check is what is
+#               compared (compare.py treats it as measurement code)
 #   --config    the configuration of the runs. Its data directory is made
 #               the base's, and reproduction is limited to the seed's
 #               functions (`reproduction.only_functions`, written into its
 #               own [reproduction] table when it has one)
-#   --repeats   how many runs (default 3). One shows nothing about spread
+#   --repeats   how many runs (default 4: against an arm of as many, the
+#               fewest that can show a difference at compare.py's level;
+#               one shows nothing about spread)
 #   --label     names the run's files and, with the base's id and the
 #               repeat, the id of each repeat's scan (default: the time)
 #   --seed      the functions reproduction covers, read from the
@@ -45,26 +54,34 @@
 #   --replace   make the repeats of a label that was run before again
 #   --yes       run when the estimated cost is past the threshold
 #               (NGNOMES_STAGE_CONFIRM_TOKENS, default 5 M tokens for the
-#               whole run) or cannot be estimated
+#               whole run) or cannot be estimated, or when the scan's token
+#               cap (pipeline.max_tokens_per_scan, counted from the base's
+#               discovery on) would likely stop a repeat
 #
 # Per repeat: a clone of the base as it stood when discovery ended
 # (scripts/stagebench.py says what it holds), a manifest of what the run is
 # made of (scripts/manifest.py make), the run (`BIN TREE --resume CLONE
-# --only reproduction [--only patch]`), then, when it completed, the
-# upstream check (casegen.py fixed and UPSTREAM_CHECK, as setbench.sh runs
-# them; with no matched reproducer it runs nothing and says so), the
-# scoreboard with what the check found (setscore.py --checked), what the
-# staged layers spent, the run report where scripts/runreport.py exists,
-# and what the run used (manifest.py observe).
+# --only reproduction [--only patch] [--targeted PATH]…`), then, when it
+# completed and tried every cluster it was to do to the end, the upstream
+# check (casegen.py fixed and UPSTREAM_CHECK, as setbench.sh runs them;
+# with no matched reproducer it runs nothing and says so), the scoreboard
+# with what the check found (setscore.py --checked), what the staged layers
+# spent, the run report where scripts/runreport.py exists, and what the run
+# used (manifest.py observe). A repeat that left a cluster untried, cut
+# short by the model or stopped by the scan's token budget is not scored.
 # Before the first repeat it prints the cost, estimated from the base's own
-# reproduction records, and asks for --yes past the threshold.
+# reproduction records, and asks for --yes past the threshold or where the
+# scan's token cap would likely stop a repeat.
 # Needs:  git, python3 (3.11 or later), Docker and a provider login for the
 #         runs.
 # Output: <workdir>/results/<label>-<i>.json (scored record), beside it
-#         .manifest.json, .log and, with runreport.py, .report.txt.
+#         .manifest.json, .log and, with runreport.py, .report.txt. At the
+#         end, the scoreboard of every scored repeat (whose tokens count
+#         the base's discovery once in each), what the staged layers alone
+#         spent in each, and the records to hand to compare.py.
 set -eu
 
-BASE=""; SET=""; FILE=""; BIN=""; CHECK=""; CFG=""; REPEATS=3; LABEL=""; SEED=credited; PATCH=""; REPLACE=""; YES=""
+BASE=""; SET=""; FILE=""; BIN=""; CHECK=""; CFG=""; REPEATS=4; LABEL=""; SEED=credited; PATCH=""; REPLACE=""; YES=""
 WORK="${XDG_CACHE_HOME:-$HOME/.cache}/ngnomes-bench"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -112,13 +129,24 @@ PLAN="$WORK/results/$LABEL.plan.json"
 # shellcheck disable=SC2086
 python3 -I "$PY" plan --base "$BASE" --set "$SET" --file "$FILE" --bin "$BIN" --config "$CFG" --repeats "$REPEATS" --label "$LABEL" \
   --seed "$SEED" ${PATCH:+--with-patch} ${REPLACE:+--replace} ${YES:+--yes} --work "$WORK" --out "$PLAN"
-# $@ = paths: values of the plan, one a line.
+# $@ = paths: values of the plan, one a line, then a line `.`, which the
+# reader checks: a value may be empty, and a last empty line would be lost.
 fields() {
   python3 -I "$PY" field "$PLAN" "$@"
 }
-{ IFS= read -r TREE; IFS= read -r RUNCFG; IFS= read -r SRC; IFS= read -r TARGETS; } <<EOF
-$(fields tree runcfg src targets)
+{ IFS= read -r TREE; IFS= read -r RUNCFG; IFS= read -r SRC; IFS= read -r TARGETS_JSON; IFS= read -r END; } <<EOF
+$(fields tree runcfg src targets_option)
 EOF
+[ "$END" = . ] || { echo "stagebench: the plan $PLAN could not be read" >&2; exit 2; }
+# The paths the scan is resumed as targeted at, each an argument of its own:
+# each line `+PATH`, then `.`.
+set --; END=""
+while IFS= read -r t; do
+  case "$t" in +*) set -- "$@" --targeted "${t#+}" ;; .) END=. ;; esac
+done <<EOF
+$(python3 -I "$PY" lines "$PLAN" targets)
+EOF
+[ "$END" = . ] || { echo "stagebench: the plan $PLAN could not be read" >&2; exit 2; }
 LAYERS="--only reproduction${PATCH:+ --only patch}"
 FIXES="$WORK/results/$LABEL.fixes.json"
 rm -f "$FIXES"
@@ -127,23 +155,23 @@ fixes() {
   [ -s "$FIXES" ] || python3 -I "$ROOT/scripts/casegen.py" fixed "$FILE" "$SET" "$WORK/src" "$FIXES"
 }
 
-scored=""
 i=1
 while [ "$i" -le "$REPEATS" ]; do
-  { IFS= read -r id; IFS= read -r dir; IFS= read -r rec; IFS= read -r man; IFS= read -r log; IFS= read -r checked; IFS= read -r report; } <<EOF
+  { IFS= read -r id; IFS= read -r dir; IFS= read -r rec; IFS= read -r man; IFS= read -r log; IFS= read -r checked; IFS= read -r report; IFS= read -r END; } <<EOF
 $(fields "repeats.$i.id" "repeats.$i.dir" "repeats.$i.record" "repeats.$i.manifest" "repeats.$i.log" "repeats.$i.checked" "repeats.$i.report")
 EOF
+  [ "$END" = . ] || { echo "stagebench: the plan $PLAN could not be read" >&2; exit 2; }
   rm -f "$rec" "$man" "$checked" "$report"
   python3 -I "$PY" clone "$PLAN" "$i"
   echo "== $LABEL, repeat $i of $REPEATS: scan $id"
   # A result whose making is not recorded cannot be compared: no manifest, no run.
   if ! python3 -I "$ROOT/scripts/manifest.py" make --out "$man" --bin "$BIN" --check "$CHECK" --config "$RUNCFG" --tree "$TREE" \
-      --set "$FILE" "$SET" --base "$BASE" --label "$LABEL-$i" --option "layers=reproduction${PATCH:+,patch}"; then
+      --set "$FILE" "$SET" --base "$BASE" --label "$LABEL-$i" --option "layers=reproduction${PATCH:+,patch}" --option "targets=$TARGETS_JSON"; then
     echo "$LABEL-$i: not run, its manifest could not be made" >&2
     i=$((i + 1)); continue
   fi
   # shellcheck disable=SC2086
-  "$BIN" "$TREE" --resume "$id" $LAYERS --config "$RUNCFG" --operator bench $TARGETS >"$log" 2>&1 </dev/null || true
+  "$BIN" "$TREE" --resume "$id" $LAYERS --config "$RUNCFG" --operator bench "$@" >"$log" 2>&1 </dev/null || true
   how="$(python3 -I "$PY" ran "$PLAN" "$i")"
   if [ "$how" = Completed ]; then
     # Every completed repeat is checked, so each counts a defect as found the same way.
@@ -152,14 +180,8 @@ EOF
     else
       echo "$LABEL-$i: the set's fixes could not be read; see $log" >&2
     fi
-    if [ -f "$checked" ]; then
-      set -- --checked "$checked"
-    else
-      set --
-    fi
-    if python3 -I "$ROOT/scripts/setscore.py" "$FILE" "$SET" "$dir" "$SRC" --json "$rec" "$@" && python3 -I "$PY" annotate "$PLAN" "$i"; then
-      scored="$scored $rec"
-    else
+    have=""; [ ! -f "$checked" ] || have=1
+    if ! { python3 -I "$ROOT/scripts/setscore.py" "$FILE" "$SET" "$dir" "$SRC" --json "$rec" ${have:+--checked "$checked"} && python3 -I "$PY" annotate "$PLAN" "$i"; }; then
       rm -f "$rec"; echo "$LABEL-$i: not scored, the scoreboard could not be made" >&2
     fi
     if [ -f "$ROOT/scripts/runreport.py" ]; then
@@ -168,14 +190,23 @@ EOF
   else
     echo "$LABEL-$i: not scored, the run ended $how; see $log" >&2
   fi
+  # After the scoring: the measurement code is digested again, as it scored the record.
   python3 -I "$ROOT/scripts/manifest.py" observe --scan "$dir" "$man" || echo "$LABEL-$i: what the run used could not be read" >&2
   i=$((i + 1))
 done
 
-[ -n "$scored" ] || { echo "no repeat of $LABEL was scored" >&2; exit 1; }
+# The records this run scored, each an argument of its own.
+set --; END=""
+while IFS= read -r r; do
+  case "$r" in +*) set -- "$@" "${r#+}" ;; .) END=. ;; esac
+done <<EOF
+$(python3 -I "$PY" records "$PLAN")
+EOF
+[ "$END" = . ] || { echo "stagebench: the records of $PLAN could not be listed" >&2; exit 2; }
+[ $# -gt 0 ] || { echo "no repeat of $LABEL was scored" >&2; exit 1; }
 echo
 echo "== $LABEL: all repeats"
-# shellcheck disable=SC2086
-python3 -I "$ROOT/scripts/setscore.py" --summary $scored
-echo "records:$scored"
-echo "compare with: scripts/compare.py [--factor PATH]… OTHER-1.json … --$scored"
+python3 -I "$ROOT/scripts/setscore.py" --summary "$@"
+python3 -I "$PY" summary "$PLAN"
+echo "records: $*"
+echo "compare with: scripts/compare.py [--factor PATH]… OTHER-1.json … -- $*"

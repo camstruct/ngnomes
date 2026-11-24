@@ -64,10 +64,12 @@
 # A scan runs for hours. NGNOMES_BIN, NGNOMES_GRADER and
 # NGNOMES_UPSTREAM_CHECK pin the three binaries a run uses, so that what
 # is measured does not depend on what the tree looks like when it ends
-# (scripts/pin.sh builds a set of them and says what they were built from).
+# (scripts/pin.sh builds a set of them and says what they were built from);
+# one not pinned is built from the tree before the scan starts.
 # Output: <workdir>/results/<run>-<set>.json per scan and a scoreboard;
 # beside each record its manifest (scripts/manifest.py), what the scan was
-# made of and what it used, which scripts/compare.py reads.
+# made of and, once the record is scored, what it used, which
+# scripts/compare.py reads.
 set -eu
 
 GEN=""; CASES_FILE=""; DEV=""; PROJECTS=""; PER=1; MAXF=12; MAXK=320; MINC=4; OUT=""
@@ -145,27 +147,24 @@ upstream() {
   [ -s "$2/reproducers.jsonl" ] || return 0
   fixes="$WORK/results/$1.fixes.json"
   python3 -I "$ROOT/scripts/casegen.py" fixed "$FILE" "$1" "$WORK/src" "$fixes"
-  # NGNOMES_UPSTREAM_CHECK pins the check's binary, as NGNOMES_BIN pins the
-  # scanner's: a scan runs for hours and the tree may not build when it ends.
-  if [ -n "${NGNOMES_UPSTREAM_CHECK:-}" ]; then
-    "$NGNOMES_UPSTREAM_CHECK" "$3" "$(basename "$2")" "$fixes" "$WORK/results/$(basename "$2").upstream.json" "$CFG" </dev/null
-  else
-    cargo run -q --release --manifest-path "$ROOT/Cargo.toml" -p ngnomes-patch --example upstream_check -- \
-      "$3" "$(basename "$2")" "$fixes" "$WORK/results/$(basename "$2").upstream.json" "$CFG" </dev/null
-  fi || echo "$1: the upstream fixes could not be put against the reproducers" >&2
+  # The binary the manifest names: pinned, or built before the scan.
+  "$CHECK" "$3" "$(basename "$2")" "$fixes" "$WORK/results/$(basename "$2").upstream.json" "$CFG" </dev/null \
+    || echo "$1: the upstream fixes could not be put against the reproducers" >&2
 }
 # $1 = make|observe, $2 = the tree or the scan's directory, $3 = control tree
 # or empty: the manifest beside the scan's record, what the scan is made of
-# before it runs and what it used after. It holds the configuration the
-# scan starts with: the functions a second step limits reproduction to are
-# read from the first step's output, not given. A scan runs without one,
-# and compare.py refuses its record. Nothing is written to stdout.
+# before it runs and, once its record is scored, what it used (a scan that
+# is not scored has no record to compare, and its manifest stays as made).
+# It holds the configuration the scan starts with: the functions a second
+# step limits reproduction to are read from the first step's output, not
+# given. A scan runs without one, and compare.py refuses its record.
+# Nothing is written to stdout.
 manifest() {
   out="$WORK/results/$RUN-$set${3:+-control}.manifest.json"
   if [ "$1" = make ]; then
     all=no; [ -z "$ALL" ] || all=yes
     # shellcheck disable=SC2086
-    python3 -I "$ROOT/scripts/manifest.py" make --out "$out" --bin "$BIN" ${NGNOMES_UPSTREAM_CHECK:+--check "$NGNOMES_UPSTREAM_CHECK"} \
+    python3 -I "$ROOT/scripts/manifest.py" make --out "$out" --bin "$BIN" ${CHECK:+--check "$CHECK"} \
       --config "$CFG" --tree "$2" --set "$FILE" "$set" --label "$RUN-$set${3:+-control}" --option "until=$UNTIL" --option "reproduce_all=$all" >&2
   else
     python3 -I "$ROOT/scripts/manifest.py" observe --scan "$2" "$out" >&2
@@ -191,6 +190,14 @@ if [ -n "${NGNOMES_BIN:-}" ]; then
 else
   cargo build -q --release --manifest-path "$ROOT/Cargo.toml" -p ngnomes-cli
   BIN="$ROOT/target/release/ngnomes"
+fi
+# The upstream check decides `silenced`: NGNOMES_UPSTREAM_CHECK pins it, else
+# it is built now, beside the scanner, so that the manifest names the binary
+# that checks the scan hours later.
+CHECK="${NGNOMES_UPSTREAM_CHECK:-}"
+if [ -z "$CHECK" ] && [ "$UNTIL" != discovery ]; then
+  cargo build -q --release --manifest-path "$ROOT/Cargo.toml" -p ngnomes-patch --example upstream_check
+  CHECK="$ROOT/target/release/examples/upstream_check"
 fi
 CFG="$WORK/setbench.toml"
 # $1 = the functions reproduction is limited to, as a JSON list, or empty:
@@ -244,7 +251,6 @@ scan() {
       echo "nothing for reproduction to cover: the scan stops after discovery" >>"$2"
     fi
   fi
-  manifest observe "$dir" "$3"
   printf '%s' "$dir"
 }
 
@@ -262,6 +268,7 @@ while read -r set; do
   if [ "$how" = Completed ]; then
     [ "$UNTIL" = discovery ] || upstream "$set" "$scan_dir" "$tree"
     score "$set" "$scan_dir" "" ""
+    manifest observe "$scan_dir" ""
   else
     echo "$set: not scored, the scan ended $how; see $WORK/results/$RUN-$set.log (--score reads it as it stands)" >&2
   fi
@@ -276,6 +283,7 @@ while read -r set; do
     how="$(ended "$scan_dir" "$UNTIL")"
     if [ "$how" = Completed ]; then
       score "$set" "$scan_dir" "$control" "$fixed"
+      manifest observe "$scan_dir" "$control"
     else
       echo "$set: the control is not scored, its scan ended $how; see $WORK/results/$RUN-$set-control.log" >&2
     fi

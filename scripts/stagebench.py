@@ -6,28 +6,58 @@
   stagebench.py clone PLAN.json I
   stagebench.py ran PLAN.json I
   stagebench.py annotate PLAN.json I
+  stagebench.py summary PLAN.json
   stagebench.py field PLAN.json PATH…
+  stagebench.py lines PLAN.json PATH
+  stagebench.py records PLAN.json
 
 `plan` checks what a staged run is given and writes what every repeat
 needs: the tree (the base's scope root, which must be at the set's
-commit with nothing changed), the functions reproduction is limited to,
-the run's configuration, an id per repeat, and the cost, estimated from
-the base's own reproduction and confirmed with --yes past a threshold
-(NGNOMES_STAGE_CONFIRM_TOKENS, default 5 M tokens for the whole run).
-Nothing is written before every check has passed: not the run's
-configuration, and nothing in the data directory.
+commit with nothing changed), the paths the scan is resumed as targeted
+at, the functions reproduction is limited to, the run's configuration,
+an id per repeat, and the cost, estimated from the base's own
+reproduction and confirmed with --yes past a threshold
+(NGNOMES_STAGE_CONFIRM_TOKENS, default 5 M tokens for the whole run) or
+where the scan's token cap would likely stop a repeat. Nothing is
+written before every check has passed: not the run's configuration, and
+nothing in the data directory.
 
 The functions come from the scoreboard of the base's discovery output
 alone, as setbench.sh reads it when discovery ends: `credited`, every
 function a credit can need (`setscore.py --only-functions`), or `at-fix`,
 the functions of the points upheld at a known fix.
 
+A resume takes its scope from its command line, and reproduction reads
+the definitions of the whole tree only in a targeted scan, so each
+repeat is resumed with the paths the base's discovery was given: the
+set's files when the base's inventory holds exactly them (a scan of the
+set, as setbench.sh makes one, whose record a later resume may have
+rewritten as a scan of the whole tree), else the paths its record
+names, else none.
+
+The repeats share the data directory's build profile, sanitizer images
+and the patch layer's caches (semantics, test conventions and
+guidelines, by tree) with the base and with each other: `plan`, and
+`clone` before each repeat, refuse while the base or another clone of
+it is being run (its record says Running and a process resumes it, its
+events were written within the hour, or `ps` cannot say).
+
 `clone` makes repeat I's scan: a copy of the base as it stood when its
 discovery ended (below). `ran` says how repeat I's run ended:
-`Completed` only when every layer it was to run succeeded and
-reproduction did not skip. `annotate` adds to repeat I's scored record
-what the layers run spent and how their clusters ended. `field` prints
-values of a plan, one a line and a list as words, for the shell.
+`Completed` only when every layer it was to run succeeded, reproduction
+did not skip, and every cluster it was to do was tried to the end: none
+left without a record (failed, skipped for time or for want of a
+sanitizer image), none cut short by the model, none stopped by the
+scan's token budget, and with the patch layer none of its clusters
+untried or cut short. Clusters beyond `reproduction.max_clusters` are
+not to do. `annotate` adds to repeat I's scored record what the layers
+run spent (and what the base's discovery had spent, which the record's
+own total includes) and how their clusters ended. `summary` prints that
+for every scored repeat. `field` prints values of a plan, one a line,
+then a line `.`, so an empty last value is read as one; `lines` the
+items of a list and `records` the scored records, one a line, each after
+a `+`, then a line `.`: a list the shell reads is whole, or it is not
+read.
 
 A clone holds the base's records through discovery and nothing a later
 layer wrote. Copied: every file of the base but those below. The
@@ -49,10 +79,11 @@ binds a scan run straight through. clone.json beside it names the base.
 The clone is made beside the scans and moved in whole. The base is only
 read.
 """
-import json, os, re, shutil, string, sys, tempfile, uuid
+import json, os, re, shutil, string, sys, tempfile, time, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import compare  # noqa: E402
 import manifest  # noqa: E402
 import setscore  # noqa: E402
 
@@ -65,23 +96,35 @@ REWRITTEN = ("run.json", "candidates.jsonl", "artifacts.jsonl", "artifacts", "cl
 KNOWN = ("inventory.json", "functions.jsonl", "types.jsonl", "call_edges.jsonl", "objects.jsonl", "subsystems.jsonl", "units.jsonl",
          "function_units.jsonl", "edges.jsonl", "api_roles.json", "project_rules.json", "fix_patterns.json")
 CONFIRM_TOKENS = 5_000_000
+# What the reproduction agent notes when the scan's token budget stopped it
+# (`is_budget`); a cluster's own cap ("cluster token cap reached") ends an
+# attempt the configuration bounds, which is a try like any other.
+SCAN_BUDGET_NOTE = "stopped: token budget exhausted"
+# What the agent notes when the model stopped answering (`Reproducer::was_interrupted`, `Patch::was_interrupted`).
+UNAVAILABLE_NOTE = "model unavailable:"
+# A scan whose record says Running and whose events are older than this, with no process resuming it, is taken as stopped.
+STALE_SECS = 3600
 # What the reproduction agent notes, after "iteration N", for each
 # iteration the provider's safeguards refused (crates/ngnomes-repro/src/agent.rs).
 REFUSAL_NOTE = "refused by the provider's safeguards"
 
 
-def was_refused(record):
+def _was_refused(record):
     """Whether the provider's safeguards ended a reproduction: the
     record's `refused` flag where the binary writes one, else the notes of
     its refused iterations, since the agent gives up at the second (one
     is enough when it was every iteration there was). A matched record
-    never is."""
+    never is. The rule is the scoreboard's where setscore.py has it."""
     if record.get("expected_matched"):
         return False
     if record.get("refused"):
         return True
     n = str(record.get("notes") or "").count(REFUSAL_NOTE)
     return n >= 2 or (n > 0 and n >= int(record.get("iterations") or 0))
+
+
+# One rule for what a refusal is: setscore's, which counts a scoreboard's refused clusters, where it is there.
+was_refused = getattr(setscore, "was_refused", None) or _was_refused
 
 
 # --- the run's configuration
@@ -306,6 +349,97 @@ def told(est, repeats, with_patch):
     return "\n".join(lines)
 
 
+def capped(est, cap, spent):
+    """What the scan's token cap leaves a repeat, said when it would
+    likely stop one: the clone's ledger starts at the base's discovery,
+    as a scan run straight through does, and a repeat the cap stopped is
+    not scored. None when the cap leaves room, or there is none."""
+    if not cap:
+        return None
+    left = cap - spent
+    if left <= 0:
+        return "pipeline.max_tokens_per_scan (%.1f M fresh tokens) is spent by the base's discovery alone (%.1f M)" % (cap / 1e6, spent / 1e6)
+    if est is not None and est["per_repeat_fresh_tokens"] > left:
+        return ("a repeat is estimated at %.1f M fresh tokens, and pipeline.max_tokens_per_scan (%.1f M) leaves %.1f M after the base's discovery (%.1f M):"
+                " the cap will likely stop the run, and a repeat it stops is not scored; raise the cap in the configuration given or lower"
+                " reproduction.max_clusters" % (est["per_repeat_fresh_tokens"] / 1e6, cap / 1e6, left / 1e6, spent / 1e6))
+    return None
+
+
+# --- who else is running on the base's data
+
+
+def resumed_now(scan_id):
+    """Whether a process is running a resume of the scan (`--resume ID`
+    among its arguments), or None where `ps` cannot say. Wide output
+    (-ww): a command line is not cut to a width."""
+    out = manifest.answer(["ps", "-A", "-ww", "-o", "args="])
+    if out is None:
+        return None
+    resume = re.compile(r"(?:^|\s)--resume(?:\s+|=)%s(?:\s|$)" % re.escape(scan_id))
+    return any(resume.search(line) for line in out.splitlines())
+
+
+def running(scan_dir):
+    """Whether a scan is being run: its record says Running, and a process
+    resumes it, `ps` cannot say, or its events were written within the
+    hour (a scan started fresh names no id on its command line). A record
+    left Running by a process that died is not; a scan stopped by a
+    signal records Cancelled."""
+    path = os.path.join(scan_dir, "run.json")
+    try:
+        run = manifest.load_json(path)
+    except (OSError, ValueError):
+        return False
+    if run.get("status") != "Running":
+        return False
+    if resumed_now(str(run.get("id") or os.path.basename(scan_dir))) is not False:
+        return True
+    try:
+        return time.time() - os.path.getmtime(os.path.join(scan_dir, "events.jsonl")) < STALE_SECS
+    except OSError:
+        return False
+
+
+def alone(base, base_id, scans, but_label=None):
+    """Refused while the base or a clone of it is being run: they share
+    the data directory's build profile, sanitizer images and caches, and
+    a run with another binary or other flags rebuilds the images under
+    the same names. The clones of `but_label` are this run's own, run one
+    after another by it, and are not looked at."""
+    why = "the repeats share its build profile, sanitizer images and the patch layer's caches; start the staged run once it has ended"
+    if running(base):
+        raise Refused("scan %s, the base, is being run: %s" % (base_id, why))
+    for sid in sorted(os.listdir(scans)):
+        mark = os.path.join(scans, sid, "clone.json")
+        if sid == base_id or not os.path.isfile(mark):
+            continue
+        try:
+            made = manifest.load_json(mark)
+        except (OSError, ValueError):
+            continue
+        if made.get("base") == base_id and (but_label is None or made.get("label") != but_label) and running(os.path.join(scans, sid)):
+            raise Refused("scan %s, a clone of the base (label %s), is being run: %s" % (sid, made.get("label"), why))
+
+
+def targets_of(base, run, st):
+    """The paths the base's discovery was given, which a resume must be
+    given again (it takes its scope from its command line): the set's
+    files when the base's inventory holds exactly those, else the paths
+    its record names, else none (the whole tree). Said with where they
+    were read from."""
+    path = os.path.join(base, "inventory.json")
+    sources = sorted(set((manifest.load_json(path) if os.path.exists(path) else {}).get("sources") or []))
+    files = [str(f) for f in st.get("files") or []]
+    if files and sorted(set(files)) == sources:
+        return files, "the set's files, which the base's inventory holds"
+    kind = (run.get("scope") or {}).get("kind")
+    named = [str(p) for p in ((kind.get("Targeted") or {}).get("paths") or [])] if isinstance(kind, dict) else []
+    if named:
+        return named, "the paths the base's record names"
+    return [], "none: the base's record and its inventory are of the whole tree"
+
+
 # --- the plan
 
 
@@ -355,15 +489,18 @@ def plan(base, set_id, sets_file, bin_path, cfg, repeats, label, seed, with_patc
     _, status = manifest.git(tree, "status", "--porcelain")
     if status.strip():
         raise Refused("the base's tree %s differs from %s's commit: %s" % (tree, set_id, status.decode("utf-8", "replace").strip().splitlines()[0]))
-    kind = scope.get("kind")
-    targeted = [str(p) for p in ((kind.get("Targeted") or {}).get("paths") or [])] if isinstance(kind, dict) else []
+    targets, whence = targets_of(base, run, st)
     src = os.path.join(os.path.abspath(work), "src", st["project"])
     if not os.path.isdir(os.path.join(src, ".git")):
         raise Refused("no clone of %s at %s" % (st["project"], src))
+    # Each value is read by the shell as one line.
+    if any("\n" in str(v) for v in [tree, src, data, os.path.abspath(work)] + targets):
+        raise Refused("a path of the run holds a line break")
+    base_id = uuid.UUID(str(run.get("id")))
+    alone(base, str(base_id), scans)
 
     # The repeats, and whether this label was run before.
     results = os.path.join(os.path.abspath(work), "results")
-    base_id = uuid.UUID(str(run.get("id")))
     repeat = {}
     for i in range(1, repeats + 1):
         sid = str(uuid.uuid5(base_id, "%s/%d" % (label, i)))
@@ -410,11 +547,24 @@ def plan(base, set_id, sets_file, bin_path, cfg, repeats, label, seed, with_patc
         est = estimate(base, candidates, functions, effective, with_patch)
         print("staged: %s, %d repeat(s) of %s on scan %s (set %s), reproduction limited to %d function(s) (%s)" % (
             label, repeats, " and ".join(layers), base_id, set_id, len(functions), seed))
+        print("resumed as a scan of %s (%s)" % (" ".join(targets) or "the whole tree", whence))
         print(told(est, repeats, with_patch), flush=True)
+        if compare.least_p(repeats, repeats) > compare.LEVEL:
+            print("note: against an arm of as many, %d repeat(s) cannot show a difference at compare.py's default level %g (the smallest p is %.3f); 4 can" % (
+                repeats, compare.LEVEL, compare.least_p(repeats, repeats)))
+        spent = manifest.tokens_of(stages)
+        fresh = spent["prompt_tokens"] - spent["cached_tokens"] + spent["completion_tokens"]
+        cap = int((effective.get("pipeline") or {}).get("max_tokens_per_scan") or 0)
+        bound = capped(est, cap, fresh)
+        if bound and cap - fresh <= 0:
+            raise Refused(bound)
+        if bound:
+            print("warning: " + bound, flush=True)
         limit = int(os.environ.get("NGNOMES_STAGE_CONFIRM_TOKENS") or CONFIRM_TOKENS)
-        if (est is None or est["per_repeat_tokens"] * repeats > limit) and not yes:
-            raise Refused("%s: pass --yes to run it (NGNOMES_STAGE_CONFIRM_TOKENS sets the threshold, now %d tokens)" % (
-                "no estimate" if est is None else "past the threshold", limit))
+        why = ["no estimate"] if est is None else ["past the threshold"] if est["per_repeat_tokens"] * repeats > limit else []
+        why += ["the cap will likely stop a repeat"] if bound else []
+        if why and not yes:
+            raise Refused("%s: pass --yes to run it (NGNOMES_STAGE_CONFIRM_TOKENS sets the threshold, now %d tokens)" % (", and ".join(why), limit))
     except BaseException:
         os.remove(aside)
         raise
@@ -424,9 +574,11 @@ def plan(base, set_id, sets_file, bin_path, cfg, repeats, label, seed, with_patc
             if os.path.exists(stem + ext):
                 os.remove(stem + ext)
         print("removed: %s, a repeat of the label's earlier run beyond the %d made now" % (stem + ".json", repeats))
+    rcfg, pcfg = effective.get("reproduction") or {}, effective.get("patch") or {}
     record = {"label": label, "base": base, "base_id": str(base_id), "data": data, "set": set_id, "file": os.path.abspath(sets_file), "tree": tree,
               "src": src, "runcfg": runcfg, "functions": functions, "seed": seed, "layers": layers, "kept": len(stages), "replace": bool(replace),
-              "targets": [w for p in targeted for w in ("--targeted", p)], "estimate": est, "repeats": repeat}
+              "targets": targets, "targets_option": json.dumps(targets), "base_tokens": spent, "max_clusters": rcfg.get("max_clusters"),
+              "patch_max_clusters": pcfg.get("max_clusters"), "estimate": est, "repeats": repeat}
     manifest.write_json(out, record)
 
 
@@ -453,6 +605,8 @@ def clone(base, data, new_id, label="", index=0, replace=False):
     dest = os.path.join(scans, new_id)
     if new_id == base_id or os.path.abspath(dest) == base:
         raise Refused("a clone cannot take its base's place")
+    # Before each repeat: what was alone when the run was planned may not be now.
+    alone(base, base_id, scans, but_label=label)
     if os.path.exists(dest):
         mark = os.path.join(dest, "clone.json")
         if not replace or not os.path.exists(mark) or manifest.load_json(mark).get("base") != base_id:
@@ -510,7 +664,110 @@ def clone(base, data, new_id, label="", index=0, replace=False):
 # --- after a repeat
 
 
+def matched(r):
+    """A reproducer the scoreboard counts: its run matched the prediction (setscore's rule)."""
+    return bool(r.get("expected_matched")) and not r.get("non_viable")
+
+
+def reproduced(r):
+    """`Reproducer::reproduced`: the predicted signal in the predicted place."""
+    return bool(r.get("expected_matched")) and r.get("outcome") != "NotReproduced"
+
+
+def cut_short(r):
+    """`Reproducer::was_interrupted`: the model stopped answering, and nothing was concluded."""
+    return not reproduced(r) and (bool(r.get("interrupted")) or UNAVAILABLE_NOTE in str(r.get("notes") or ""))
+
+
+def budget_stopped(r):
+    """Stopped by the scan's token budget before it concluded."""
+    return not reproduced(r) and not cut_short(r) and SCAN_BUDGET_NOTE in str(r.get("notes") or "")
+
+
+def accepted(patch):
+    return all((patch.get("validation") or {}).get(k) for k in ("applies", "compiles", "repro_mitigated", "tests_pass"))
+
+
+def patch_cut_short(patch):
+    """`Patch::was_interrupted`: not accepted, and the model or a token budget stopped it."""
+    return not accepted(patch) and (bool(patch.get("interrupted")) or UNAVAILABLE_NOTE in str(patch.get("notes") or ""))
+
+
+def outcomes(scan_dir, max_clusters=None, patch=False, patch_max=None):
+    """How a repeat's clusters ended, from its records (the clone started
+    with none). The clusters to do are the first `max_clusters` the
+    layer formed, as it takes them; each is tried when it has a record of
+    its own (its representative's) that concluded: not cut short by the
+    model and not stopped by the scan's token budget. A cluster with no
+    record failed or was skipped (for time, or with no sanitizer image).
+    With `patch`, the patch layer's clusters to do are the first
+    `patch_max` of those whose own reproducer reproduced, each tried when
+    its patch record was not cut short."""
+    clusters = [c for c in records(scan_dir, "clusters.jsonl") if c.get("id")]
+    representative = {c["id"]: c.get("representative") for c in clusters}
+    own = {}
+    for r in records(scan_dir, "reproducers.jsonl"):
+        if r.get("cluster") in representative and r.get("candidate") == representative[r["cluster"]]:
+            own[r["cluster"]] = r
+    ids = [c["id"] for c in clusters]
+    todo = ids[:max(1, int(max_clusters))] if max_clusters is not None else ids
+    out = {"clusters": len(ids), "to_do": len(todo), "beyond_max_clusters": len(ids) - len(todo),
+           "untried": [], "cut_short": [], "stopped_by_budget": [], "reproduced": [], "refused": []}
+    for cid in todo:
+        r = own.get(cid)
+        if r is None:
+            out["untried"].append(cid)
+        elif cut_short(r):
+            out["cut_short"].append(cid)
+        elif budget_stopped(r):
+            out["stopped_by_budget"].append(cid)
+        else:
+            if matched(r):
+                out["reproduced"].append(cid)
+            if was_refused(r):
+                out["refused"].append(cid)
+    out["tried"] = len(todo) - len(out["untried"]) - len(out["cut_short"]) - len(out["stopped_by_budget"])
+    if patch:
+        patches = {pr.get("cluster"): pr for pr in records(scan_dir, "patches.jsonl") if pr.get("cluster")}
+        ready = [cid for cid in ids if cid in own and reproduced(own[cid])]
+        ptodo = ready[:max(1, int(patch_max))] if patch_max is not None else ready
+        out["patch_to_do"] = len(ptodo)
+        out["patch_untried"] = [cid for cid in ptodo if cid not in patches]
+        out["patch_cut_short"] = [cid for cid in ptodo if cid in patches and patch_cut_short(patches[cid])]
+    return out
+
+
+def unfinished(o):
+    """What a repeat left undone, in words, or "" when nothing was."""
+    parts = []
+    if o["untried"]:
+        parts.append("%d not tried (failed, skipped for time or for want of a sanitizer image: the log's notes say which)" % len(o["untried"]))
+    if o["cut_short"]:
+        parts.append("%d cut short by the model (a resumed scan tries them again)" % len(o["cut_short"]))
+    if o["stopped_by_budget"]:
+        parts.append("%d stopped by the scan's token budget (pipeline.max_tokens_per_scan)" % len(o["stopped_by_budget"]))
+    said = "of %d cluster(s) to do, %s" % (o["to_do"], ", ".join(parts)) if parts else ""
+    patch = []
+    if o.get("patch_untried"):
+        patch.append("%d not tried" % len(o["patch_untried"]))
+    if o.get("patch_cut_short"):
+        patch.append("%d cut short by the model or a token budget" % len(o["patch_cut_short"]))
+    if patch:
+        said += ("; " if said else "") + "of %d cluster(s) to patch, %s" % (o["patch_to_do"], ", ".join(patch))
+    return said
+
+
+def outcomes_of(p, i):
+    rep = p["repeats"][str(i)]
+    return outcomes(rep["dir"], p.get("max_clusters"), "patch" in p["layers"], p.get("patch_max_clusters"))
+
+
 def ran(p, i):
+    """`Completed` only when the repeat is a measurement: every layer it
+    was to run succeeded and did not skip, and every cluster it was to do
+    was tried to the end. A cluster cut short or never tried would read
+    as tried and not reproduced, and compare.py would credit the factor
+    with clusters that never ran."""
     rep = p["repeats"][str(i)]
     for layer in p["layers"]:
         how = setscore.ended(rep["dir"], layer)
@@ -518,33 +775,89 @@ def ran(p, i):
             return how
     run = manifest.load_json(os.path.join(rep["dir"], "run.json"))
     for s in (run.get("stages") or [])[p["kept"]:]:
-        if s.get("stage") == "reproduction" and str(s.get("summary") or "").startswith("skipped"):
-            return "Completed, but reproduction skipped: %s" % s["summary"]
-    return "Completed"
+        if s.get("stage") in ("reproduction", "patch") and str(s.get("summary") or "").startswith("skipped"):
+            return "Completed, but %s skipped: %s" % (s["stage"], s["summary"])
+    left = unfinished(outcomes_of(p, i))
+    return "Completed, but %s" % left if left else "Completed"
+
+
+def spent_by(stages):
+    tok = manifest.tokens_of(stages)
+    return {"tokens": tok["prompt_tokens"] + tok["completion_tokens"], "fresh_tokens": tok["prompt_tokens"] - tok["cached_tokens"] + tok["completion_tokens"],
+            "hours": round(sum(max(0, int(s.get("finished_at") or 0) - int(s.get("started_at") or 0)) for s in stages) / 3600.0, 2)}
 
 
 def annotate(p, i):
+    """Repeat I's record gets `total.staged`: what the staged layers spent
+    (the record's own `total.tokens` holds the base's discovery as well,
+    which `base_tokens` says), and how its clusters ended."""
     rep = p["repeats"][str(i)]
     run = manifest.load_json(os.path.join(rep["dir"], "run.json"))
     stages = (run.get("stages") or [])[p["kept"]:]
-    tok = manifest.tokens_of(stages)
-    repros = records(rep["dir"], "reproducers.jsonl")
-    clusters = {c.get("id") for c in records(rep["dir"], "clusters.jsonl") if c.get("id")}
-    matched = {r.get("cluster") for r in repros if r.get("expected_matched") and not r.get("non_viable") and r.get("cluster")}
-    refused = {r.get("cluster") for r in repros if was_refused(r) and r.get("cluster")} - matched
+    o = outcomes_of(p, i)
+    left = unfinished(o)
     rec = manifest.load_json(rep["record"])
-    rec["total"]["staged"] = {"base": p["base_id"], "layers": [s.get("stage") for s in stages], "seed": p["seed"], "functions": len(p["functions"]),
-                              "tokens": tok["prompt_tokens"] + tok["completion_tokens"], "fresh_tokens": tok["prompt_tokens"] - tok["cached_tokens"] + tok["completion_tokens"],
-                              "hours": round(sum(max(0, int(s.get("finished_at") or 0) - int(s.get("started_at") or 0)) for s in stages) / 3600.0, 2),
-                              "clusters": len(clusters), "clusters_reproduced": len(matched), "clusters_refused": len(refused)}
+    staged = {"base": p["base_id"], "layers": [s.get("stage") for s in stages], "seed": p["seed"], "functions": len(p["functions"]),
+              "targets": p.get("targets") or []}
+    staged.update(spent_by(stages))
+    base = p.get("base_tokens") or {}
+    staged["base_tokens"] = {"tokens": int(base.get("prompt_tokens") or 0) + int(base.get("completion_tokens") or 0),
+                             "fresh_tokens": int(base.get("prompt_tokens") or 0) - int(base.get("cached_tokens") or 0) + int(base.get("completion_tokens") or 0)}
+    staged.update({"clusters": o["clusters"], "clusters_to_do": o["to_do"], "clusters_tried": o["tried"], "beyond_max_clusters": o["beyond_max_clusters"],
+                   "clusters_reproduced": len(o["reproduced"]), "clusters_refused": len(o["refused"]), "complete": not left, "incomplete": left or None})
+    if "patch_to_do" in o:
+        staged["clusters_to_patch"] = o["patch_to_do"]
+    rec["total"]["staged"] = staged
     manifest.write_json(rep["record"], rec)
+
+
+def scored(p):
+    """The records of the repeats that were scored, in order."""
+    return [rep["record"] for _, rep in sorted(p["repeats"].items(), key=lambda kv: int(kv[0])) if os.path.exists(rep["record"])]
+
+
+def summary(p, out=sys.stdout):
+    """What the staged layers spent and how their clusters ended, per
+    scored repeat: the scoreboard's own tokens count the base's
+    discovery once in every repeat."""
+    w = out.write
+    rows = []
+    for path in scored(p):
+        staged = (manifest.load_json(path).get("total") or {}).get("staged") or {}
+        rows.append((os.path.basename(path), staged))
+    if not rows:
+        return
+    base = rows[0][1].get("base_tokens") or {}
+    w("the scoreboard's tokens count the base's discovery (%.1f M tokens, %.1f M fresh) once in each repeat; the staged layers alone:\n" % (
+        (base.get("tokens") or 0) / 1e6, (base.get("fresh_tokens") or 0) / 1e6))
+    for name, s in rows:
+        w("  %-28s %7.1f M tokens (%.1f M fresh) in %.1f h; clusters: %s to do, %s tried, %s reproduced, %s refused%s\n" % (
+            name, (s.get("tokens") or 0) / 1e6, (s.get("fresh_tokens") or 0) / 1e6, s.get("hours") or 0, s.get("clusters_to_do", "?"), s.get("clusters_tried", "?"),
+            s.get("clusters_reproduced", "?"), s.get("clusters_refused", "?"), ", %d beyond reproduction.max_clusters" % s["beyond_max_clusters"] if s.get("beyond_max_clusters") else ""))
+    n = len(rows)
+    w("  %-28s %7.1f M tokens (%.1f M fresh) in %.1f h a repeat\n" % (
+        "mean", sum((s.get("tokens") or 0) for _, s in rows) / 1e6 / n, sum((s.get("fresh_tokens") or 0) for _, s in rows) / 1e6 / n,
+        sum((s.get("hours") or 0) for _, s in rows) / n))
 
 
 def field(p, path):
     value = p
     for part in path.split("."):
         value = value[part] if isinstance(value, dict) else value[int(part)]
-    return " ".join(str(v) for v in value) if isinstance(value, list) else ("" if value is None else str(value))
+    text = " ".join(str(v) for v in value) if isinstance(value, list) else ("" if value is None else str(value))
+    if "\n" in text:
+        raise Refused("the plan's %s holds a line break" % path)
+    return text
+
+
+def lines(p, path):
+    value = p
+    for part in path.split("."):
+        value = value[part] if isinstance(value, dict) else value[int(part)]
+    items = [str(v) for v in (value if isinstance(value, list) else [value])]
+    if any("\n" in v for v in items):
+        raise Refused("the plan's %s holds a line break" % path)
+    return items
 
 
 def main(argv):
@@ -587,8 +900,18 @@ def main(argv):
                 annotate(p, i)
         elif mode == "field" and len(rest) >= 2:
             p = manifest.load_json(rest[0])
-            for path in rest[1:]:
-                print(field(p, path))
+            # Every value first, then the line that ends them: a value that cannot be read prints nothing.
+            values = [field(p, path) for path in rest[1:]]
+            print("\n".join(values + ["."]))
+        elif mode == "lines" and len(rest) == 2:
+            print("".join("+%s\n" % item for item in lines(manifest.load_json(rest[0]), rest[1])) + ".")
+        elif mode == "records" and len(rest) == 1:
+            paths = scored(manifest.load_json(rest[0]))
+            if any("\n" in path for path in paths):
+                raise Refused("a record's path holds a line break")
+            print("".join("+%s\n" % path for path in paths) + ".")
+        elif mode == "summary" and len(rest) == 1:
+            summary(manifest.load_json(rest[0]))
         else:
             sys.exit(usage)
     except Refused as e:
