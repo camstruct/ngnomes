@@ -772,10 +772,10 @@ fn judge_own(target: &Target, obs: &Observed, sig: &ngnomes_core::domain::CrashS
     if !at.at_candidate() && released.is_none() && !again {
         let freed = match &asked {
             Some(why) => format!(", and {why}"),
-            None if release => format!(", and the block was not released by {}() or at most two calls below it", target.function),
-            None => String::new(),
+            None if release => format!(", and the block was not released by {}() or at most two calls below it: the fault is elsewhere", target.function),
+            None => ": the fault is elsewhere".to_string(),
         };
-        return (false, format!("{what} at {frame}, which is not {}() or a function at most two calls below it on the stack{freed}: the fault is elsewhere", target.function));
+        return (false, format!("{what} at {frame}, which is not {}() or a function at most two calls below it on the stack{freed}", target.function));
     }
     let zero_page = outcome::zero_page(sig, &obs.report) && c.family != CweFamily::Pointer;
     // AddressSanitizer's stack-overflow is the stack exhausted by
