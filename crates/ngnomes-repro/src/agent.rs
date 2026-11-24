@@ -87,8 +87,9 @@ pub fn target_for(graph: &Graph, sources: &SourceCache, c: &VulnerabilityCandida
     };
     let closure = crate::cluster::closure(graph, c);
     let mut scope_functions: Vec<String> = closure.functions.into_iter().collect();
-    // Below the candidate, for an input a campaign found: what it calls,
-    // and what its text says the fault shows in.
+    // Below the candidate, for an input a campaign found where the harness
+    // entered the project through the candidate: what it calls to depth
+    // two, and what its text says the fault shows in.
     let mut below: Vec<String> = crate::cluster::callees(graph, c).into_iter().collect();
     // Functions the candidate's own text names are predicted places too (the
     // description may say where the corruption *manifests*, e.g. a callee).

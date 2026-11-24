@@ -47,8 +47,9 @@ pub struct Target {
     /// signature frame in any of these counts as "the predicted place".
     pub scope_functions: Vec<String>,
     /// The candidate's callees to depth two, by the facts, and the
-    /// functions its text names: under `Place::Own` a fault in one of
-    /// these counts with the candidate further up the same stack.
+    /// functions its text names: under `Place::Own`, where the harness
+    /// entered the project through the candidate, a fault counts below it
+    /// only in one of these, with the candidate further up the same stack.
     pub below: Vec<String>,
     /// How a signal is placed against the candidate.
     pub place: Place,
@@ -67,9 +68,12 @@ pub enum Place {
     Path,
     /// An input a fuzzing campaign found, which aimed at no defect: the
     /// innermost frame in the project must be the candidate's, or a
-    /// function below it with the candidate further up the same stack;
-    /// the kind must be the family's own, and a hang or a leak is never
-    /// a match.
+    /// function below it with the candidate further up the same stack (at
+    /// any depth, unless the harness entered the project through the
+    /// candidate: then one of `Target::below`); a use after release of the
+    /// temporal family may be placed by the stack that released the block
+    /// instead; the kind must be the family's own, and a hang or a leak is
+    /// never a match.
     Own,
 }
 
@@ -713,15 +717,21 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
 /// the search aimed at no defect, so the first fault anywhere under the
 /// entry is no evidence of this one. A hang, a leak and a fault the
 /// harness raised never match; the signal class is checked as for any
-/// run; the innermost frame in the project must be the candidate's
-/// (`outcome::at_candidate`); and the kind must be the family's own, with
-/// no family that takes every kind, a SEGV on the zero page only for the
-/// pointer family, the one a NULL dereference belongs to, and a stack
-/// exhausted by recursion only for the resource family, whose one class
-/// a campaign is offered (unbounded recursion, CWE-674) shows as nothing
-/// else. The report the verified claim predicts counts whatever the
-/// family's kinds, as in `judge`, where the candidate's own function is
-/// the innermost frame.
+/// run; the innermost frame in the project must be the candidate's, or a
+/// function below it with the candidate further up the stack, at any
+/// depth unless the harness entered the project through the candidate
+/// (`outcome::at_candidate`). A use after release of the temporal family
+/// may instead be placed by the stack that released the block, read the
+/// same way (`outcome::released_at`): the stale pointer is used in a later
+/// user the candidate need not call, and a release made too early is the
+/// class's defect. The kind must be the family's own, with no family that
+/// takes every kind, a SEGV on the zero page only for the pointer family,
+/// the one a NULL dereference belongs to, and a stack exhausted by
+/// recursion only for the resource family, whose one class a campaign is
+/// offered (unbounded recursion, CWE-674) shows as nothing else. The
+/// report the verified claim predicts counts whatever the family's kinds,
+/// as in `judge`, where the candidate's own function is the innermost
+/// frame.
 fn judge_own(target: &Target, obs: &Observed, sig: &ngnomes_core::domain::CrashSignature) -> (bool, String) {
     let c = &target.candidate;
     let what = format!("{} {}", sig.tool, sig.kind);
@@ -741,8 +751,11 @@ fn judge_own(target: &Target, obs: &Observed, sig: &ngnomes_core::domain::CrashS
     let Some(frame) = at.frame().map(str::to_string) else {
         return (false, format!("{what} carries no frame in the project's code, so its place cannot be checked"));
     };
-    if !at.at_candidate() {
-        return (false, format!("{what} at {frame}, which is not {}() or a function it calls with it on the stack: the fault is elsewhere", target.function));
+    let release = c.family == CweFamily::Temporal && sig.tool == "asan" && sig.kind == "heap-use-after-free";
+    let released = if release && !at.at_candidate() { Some(outcome::released_at(obs, &target.spot())).filter(outcome::Innermost::at_candidate) } else { None };
+    if !at.at_candidate() && released.is_none() {
+        let freed = if release { format!(", and the block was not released by {}() or below it", target.function) } else { String::new() };
+        return (false, format!("{what} at {frame}, which is not {}() or a function below it with it on the stack{freed}: the fault is elsewhere", target.function));
     }
     let zero_page = outcome::zero_page(sig, &obs.report) && c.family != CweFamily::Pointer;
     // AddressSanitizer's stack-overflow is the stack exhausted by
@@ -772,8 +785,10 @@ fn judge_own(target: &Target, obs: &Observed, sig: &ngnomes_core::domain::CrashS
         };
         return (false, format!("{what} at the candidate's place ({frame}), but {why} — a different defect at the same spot"));
     }
-    let place = match &at {
-        outcome::Innermost::Below { at, .. } => format!("in {frame}, below {at}"),
+    let place = match (&at, &released) {
+        (_, Some(outcome::Innermost::Below { frame: by, at: under })) => format!("in {frame}, of a block released in {by}, below {under}"),
+        (_, Some(by)) => format!("in {frame}, of a block released in {}", by.frame().unwrap_or("?")),
+        (outcome::Innermost::Below { at, .. }, None) => format!("in {frame}, below {at}"),
         _ => format!("at {frame}"),
     };
     let predicted = if as_predicted { ", the report the verified claim predicts," } else { "" };
@@ -1915,8 +1930,46 @@ mod tests {
         ok(overflow(&["rec_body src/rec.c:14", "rec_parse src/rec.c:21", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:5"]));
         ok(overflow(&["rec_parse src/rec.c:14", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:5"]));
         ok(overflow(&["rec_len src/rec.c:40", "rec_body src/rec.c:12", "rec_parse src/rec.c:21"]));
-        no(overflow(&["rec_len src/rec.c:40", "rec_read src/rec.c:60"]), "not rec_body() or a function it calls");
+        no(overflow(&["rec_len src/rec.c:40", "rec_read src/rec.c:60"]), "not rec_body() or a function below it");
         no(overflow(&["rec_read src/rec.c:60", "rec_body src/rec.c:12"]), "the fault is elsewhere");
+        // Below the candidate at any depth, where the harness came into the
+        // project through another function.
+        let harness = "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:5";
+        let deep = overflow(&["rec_read src/rec.c:60", "rec_copy src/rec.c:70", "rec_body src/rec.c:12", "rec_parse src/rec.c:21", harness]);
+        assert!(deep.0 && deep.1.contains("in rec_read src/rec.c:60, below rec_body src/rec.c:12"), "{}", deep.1);
+        // Not where the harness called the candidate itself: everything it
+        // reached lies below that function, and only its callees to depth
+        // two and the functions its text names count.
+        no(overflow(&["rec_read src/rec.c:60", "rec_copy src/rec.c:70", "rec_body src/rec.c:12", harness]), "the fault is elsewhere");
+        ok(overflow(&["rec_len src/rec.c:40", "rec_body src/rec.c:12", harness]));
+        // Nor where the kept stack was cut before the harness, which does not show where it came in.
+        no(overflow(&["rec_read src/rec.c:60", "rec_copy src/rec.c:70", "rec_body src/rec.c:12", "rec_parse src/rec.c:21"]), "the fault is elsewhere");
+        // A harness that called back into the project through the candidate entered there too.
+        no(overflow(&["rec_read src/rec.c:60", "rec_copy src/rec.c:70", "rec_body src/rec.c:12", "on_record .ngnomes-repro/fuzz-1c9e04aa.c:3", "rec_parse src/rec.c:21", harness]), "the fault is elsewhere");
+        // A use after release faults wherever the stale pointer is next used.
+        // For the temporal family the stack that released the block places it
+        // too, read by the same rule: a release made too early is the defect.
+        let temporal = Target { candidate: VulnerabilityCandidate { family: CweFamily::Temporal, ..own.candidate.clone() }, ..own.clone() };
+        let freed = |t: &Target, kind: &str, frames: &[&str], released: &[&str]| {
+            let sig = CrashSignature { tool: "asan".into(), kind: kind.into(), frames: frames.iter().map(|f| f.to_string()).collect(), headline: format!("ERROR: AddressSanitizer: {kind} on address 0x602000000010") };
+            judge(t, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig), released: released.iter().map(|f| f.to_string()).collect(), ..Default::default() }, &none)
+        };
+        let reader = ["rec_read src/rec.c:60", "rec_next src/rec.c:30", harness];
+        let early = freed(&temporal, "heap-use-after-free", &reader, &["rec_free src/rec.c:80", "rec_drop src/rec.c:85", "rec_body src/rec.c:16", "rec_parse src/rec.c:20", harness]);
+        assert!(early.0 && early.1.contains("in rec_read src/rec.c:60, of a block released in rec_free src/rec.c:80, below rec_body src/rec.c:16"), "{}", early.1);
+        let itself = freed(&temporal, "heap-use-after-free", &reader, &["rec_body src/rec.c:16", "rec_parse src/rec.c:20", harness]);
+        assert!(itself.0 && itself.1.contains("of a block released in rec_body src/rec.c:16"), "{}", itself.1);
+        no(freed(&temporal, "heap-use-after-free", &reader, &["rec_other src/rec.c:90", "rec_parse src/rec.c:20", harness]), "the block was not released by rec_body() or below it");
+        no(freed(&temporal, "heap-use-after-free", &reader, &["rec_free src/rec.c:80", "rec_drop src/rec.c:85", "rec_body src/rec.c:16", harness]), "not released by rec_body()");
+        no(freed(&temporal, "heap-use-after-free", &reader, &["LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:7"]), "not released by rec_body()");
+        no(freed(&temporal, "heap-use-after-free", &reader, &[]), "not released by rec_body()");
+        // Only a use after free is placed so, and only for the temporal family.
+        no(freed(&temporal, "double-free", &reader, &["rec_body src/rec.c:16", "rec_parse src/rec.c:20", harness]), "the fault is elsewhere");
+        let pointer = Target { candidate: VulnerabilityCandidate { family: CweFamily::Pointer, expected_signal: ExpectedSignal::Asan, ..own.candidate.clone() }, ..own.clone() };
+        let pointed = freed(&pointer, "heap-use-after-free", &reader, &["rec_body src/rec.c:16", "rec_parse src/rec.c:20", harness]);
+        assert!(!pointed.0 && !pointed.1.contains("released"), "{}", pointed.1);
+        // The harness's own use of a block the target released is the harness's.
+        no(freed(&temporal, "heap-use-after-free", &["LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:9"], &["rec_body src/rec.c:16", harness]), "raised by the harness itself");
         // A function the text names, on the path, faulting on its own line.
         no(overflow(&["rec_parse src/rec.c:21", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:5"]), "the fault is elsewhere");
         no(overflow(&["LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:9", "rec_body src/rec.c:12"]), "raised by the harness itself");
