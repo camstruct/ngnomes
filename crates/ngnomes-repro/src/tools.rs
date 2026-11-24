@@ -1449,11 +1449,16 @@ fn chosen_checks_refused(settings: &RunSettings, option: &str, holder: &str) -> 
 }
 
 /// What a run would do with the reproducer's files that the screen of
-/// each file alone does not see: a source includes one screened as data
+/// each file alone does not see: the run, or a script of the reproducer's
+/// it runs, hands the output of a program it starts to another command
+/// (`screen::output_taken`), a source includes one screened as data
 /// (`unscreened_include`), a command hands one to the linker, which reads
 /// a text file as a script of its own, or a script chooses the
 /// sanitizer's checks.
 pub(crate) fn files_refused(settings: &RunSettings, build: &str, run: &str, files: &[(String, String)]) -> Option<String> {
+    if let Some(how) = screen::output_taken(build, run, files) {
+        return Some(format!("refused: {how}: {}", screen::OUTPUT_OWN));
+    }
     if let Some(why) = unscreened_include(files) {
         return Some(why);
     }
@@ -2896,6 +2901,26 @@ mod tests {
         }
         assert!(sb.commands().is_empty(), "nothing is built or run: {:?}", sb.commands());
         assert_eq!(files_refused(&settings(), "cc .ngnomes-repro/repro.c -o .ngnomes-repro/r", ".ngnomes-repro/r .ngnomes-repro/opts.txt", &state.lock().unwrap().files), None, "an input the run reads");
+    }
+
+    /// A run hands its program's output to no other command, in the run
+    /// command or a script of the reproducer's it runs: the tool refuses
+    /// it before anything runs, and says that the harness reads the
+    /// output whole itself.
+    #[tokio::test]
+    async fn a_run_that_filters_its_programs_output_is_refused() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        let state: SharedState = Arc::default();
+        let (ev, _) = evidence();
+        let run = RunReproducer { sandbox: sb.clone(), state: state.clone(), target: target(), settings: settings(), evidence: ev };
+        let r = run.call(json!({"build": "cc .ngnomes-repro/repro.c -o .ngnomes-repro/repro", "run": ".ngnomes-repro/repro 2>&1 | head -30"})).await.unwrap();
+        assert!(r.content.contains("refused: the output of `.ngnomes-repro/repro` goes into a pipe to `head -30`: the harness reads the program's output whole"), "{}", r.content);
+        state.lock().unwrap().files.push((".ngnomes-repro/run.sh".to_string(), "#!/bin/sh\n.ngnomes-repro/repro | sed s/inflate_fast/inflate/\n".to_string()));
+        let r = run.call(json!({"build": "", "run": "sh .ngnomes-repro/run.sh"})).await.unwrap();
+        assert!(r.content.contains("goes into a pipe to `sed s/inflate_fast/inflate/`"), "{}", r.content);
+        assert!(sb.commands().is_empty(), "nothing is built or run: {:?}", sb.commands());
+        // Input fed through a pipe, and output sent nowhere, stay.
+        assert_eq!(files_refused(&settings(), "", "printf 'x' | .ngnomes-repro/repro 2>/dev/null", &[]), None);
     }
 
     // ---- where a driver's report is placed --------------------------------

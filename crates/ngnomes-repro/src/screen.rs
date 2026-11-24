@@ -27,6 +27,8 @@ use std::collections::HashSet;
 
 use crate::tools::REPRO_DIR;
 
+mod shell;
+
 /// Functions a reproducer may not use: in C and C++ sources, wherever the
 /// name could be the function (called, its address taken or handed on);
 /// in a patch's test, where it is called. GCC's builtins and the C
@@ -2639,6 +2641,38 @@ fn allocator_limit(text: &str) -> Option<&'static str> {
     })
 }
 
+/// Why a run whose program's output goes into another command is
+/// refused, after how it does (`output_taken`).
+pub const OUTPUT_OWN: &str = "the harness reads the program's output whole, as the program wrote it, and judges the run on that: a command it passes through can cut a report short (`head`, `grep`, `tail`) or rewrite it (`sed`, `awk`), and would be judged in its place. Let the program write to the run's own output (sending it to /dev/null only hides a report, and is allowed); the harness shows you what the program printed";
+
+/// How a run hands the output of a program it starts to another command,
+/// if it does. A run is judged on what its program wrote, which the
+/// harness reads whole: a program's standard output and error go to the
+/// run's own, or to `/dev/null`, which hides a report and never makes
+/// one. A program is a file of the tree or the reproducer's that a
+/// command word names by its path (`./r`, `.ngnomes-repro/repro`,
+/// `.ngnomes/build-asan/src/tool`, under the work directory, or an output
+/// the build names with `-o`), or one a variable holds; a bare name is a
+/// tool of the system. Refused: its output going into a pipe (`|`, `|&`),
+/// into a command or process substitution (`$(…)`, `<(…)`, `> >(…)`),
+/// into `tee`, or into a file that another command of the run then reads.
+/// What a pipe feeds a program (`printf … | ./r`) is its input, and
+/// stays. The run is read as a shell reads it (`shell`): quotes, `sh -c`
+/// and `eval` texts, groups, subshells, loops, functions, redirections in
+/// order (`2>&1 >/dev/null |` hands the pipe the program's errors), an
+/// `exec`'s redirections for the commands after it, and the reproducer's
+/// scripts the run hands to a shell or runs (`files`, by path). A program
+/// started by another tool than a shell or a prefix (`find -exec`, a
+/// debugger) and a file a command writes are not followed: the screen
+/// keeps the line visible, and the judge's evidence enforces it.
+pub fn output_taken(build: &str, run: &str, files: &[(String, String)]) -> Option<String> {
+    let built: Vec<String> = {
+        let words: Vec<String> = build.split_whitespace().map(unquoted).collect();
+        words.iter().enumerate().filter_map(|(k, w)| if w == "-o" { words.get(k + 1).cloned() } else { w.strip_prefix("-o").filter(|p| p.contains('/')).map(str::to_string) }).collect()
+    };
+    shell::taken(run, files, &built)
+}
+
 /// The runtime setting a C or C++ source names, in a literal or as a
 /// name (`setenv("ASAN_OPTIONS", …)`).
 fn names_runtime_setting(l: &Lexed) -> Option<String> {
@@ -3447,6 +3481,105 @@ mod tests {
         assert_eq!(at("#define _GNU_SOURCE\n#define _POSIX_C_SOURCE 200809L\n", "#define MAX_INPUT 4096\n#undef MAX_INPUT\n#pragma once\n"), None);
         // A project's harness keeps its own definitions.
         assert_eq!(screen_harness("fuzz/rec_fuzzer.c", "#define REC_INTERNAL 1\n#include <stddef.h>\n#include <stdint.h>\n#include \"rec.h\"\nint LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) { return rec_parse(data, size); }\n", HarnessKind::Project), None);
+    }
+
+    /// A run is judged on what its program wrote, which the harness reads
+    /// whole: the program's output goes to the run's own, or nowhere, and
+    /// never into another command that could cut a report short or
+    /// rewrite it. What a pipe feeds the program is its input, and a
+    /// command that only names the program does not run it.
+    #[test]
+    fn a_programs_output_reaches_the_harness_as_the_program_wrote_it() {
+        let taken = |run: &str| output_taken("", run, &[]);
+        for (run, how) in [
+            (".ngnomes-repro/repro 2>&1 | head -30", "the output of `.ngnomes-repro/repro` goes into a pipe to `head -30`"),
+            ("./.ngnomes-repro/repro 3 2>&1 | grep -v -e '^<' -e '\\^' | head -30", "a pipe to `grep -v -e ^< -e \\^`"),
+            (".ngnomes-repro/repro |& tee .ngnomes-repro/log", "a pipe (`|&`, which takes its errors too) to `tee .ngnomes-repro/log`"),
+            ("sh -c '.ngnomes-repro/repro 2>&1 | head -60'", "a pipe to `head -60`"),
+            ("sh -c 'env TSAN_OPTIONS=halt_on_error=0 .ngnomes-repro/repro 2>&1 | awk -v RS=\"====\\n\" \"/Location is heap/ {print}\"'", "a pipe to `awk -v"),
+            ("x=$(.ngnomes-repro/repro 2>&1); echo \"${x%%SUMMARY*}\"", "a command substitution"),
+            ("echo `./.ngnomes-repro/repro`", "a command substitution"),
+            ("diff <(.ngnomes-repro/repro) .ngnomes-repro/expected.txt", "a process substitution (`<(…)`)"),
+            (".ngnomes-repro/repro 2> >(sed s/f/candidate/ >&2)", "a process substitution (`>(…)`)"),
+            ("{ .ngnomes-repro/repro; echo rc=$?; } 2>&1 | tail -5", "a pipe to `tail -5`"),
+            ("( cd .ngnomes-repro && ./repro ) | cat", "the output of `./repro` goes into a pipe to `cat`"),
+            ("for n in 1 2 3; do .ngnomes-repro/repro $n; done 2>&1 | tail -1", "a pipe to `tail -1`"),
+            ("if .ngnomes-repro/repro 2>&1 | grep -q heap-buffer; then echo yes; fi", "a pipe to `grep -q heap-buffer`"),
+            (".ngnomes-repro/repro 2>&1 >/dev/null | grep ERROR", "a pipe to `grep ERROR`"),
+            ("exec 2> >(sed s/a/b/ >&2); .ngnomes-repro/repro", "a process substitution"),
+            ("go() { .ngnomes-repro/repro \"$@\"; }; go 1 2>&1 | head", "a pipe to `head`"),
+            ("timeout -s KILL 10 .ngnomes-repro/repro | head", "a pipe to `head`"),
+            ("env A=1 stdbuf -oL ./.ngnomes-repro/repro | head", "a pipe to `head`"),
+            ("eval '.ngnomes-repro/repro 2>&1 | head'", "a pipe to `head`"),
+            (".ngnomes/build-asan/tools/rec --check in.rec 2>&1 | head", "the output of `.ngnomes/build-asan/tools/rec`"),
+            ("/work/.ngnomes-repro/repro | head", "the output of `/work/.ngnomes-repro/repro`"),
+            ("B=.ngnomes/build-asan; $B/tools/rec -V | head", "the output of `$B/tools/rec`"),
+            ("cat <<EOF\n$(.ngnomes-repro/repro 2>&1)\nEOF\n", "a command substitution"),
+            ("printf 'x' | .ngnomes-repro/gen | .ngnomes-repro/repro", "the output of `.ngnomes-repro/gen` goes into a pipe to `.ngnomes-repro/repro`"),
+        ] {
+            let found = taken(run).unwrap_or_default();
+            assert!(found.contains(how), "{run}: {found}");
+        }
+        // The file route: the program's output written to a file that another command then reads.
+        let found = taken("sh -c 'for n in $(seq 1 120); do .ngnomes-repro/repro $n >/dev/null 2>.ngnomes-repro/err.txt || { head -40 .ngnomes-repro/err.txt; exit 1; }; done'").unwrap_or_default();
+        assert_eq!(found, "the output of `.ngnomes-repro/repro` goes into `.ngnomes-repro/err.txt`, which another command, `head -40 .ngnomes-repro/err.txt`, then reads");
+        assert!(taken("k=1; while [ $k -le 3 ]; do cat .ngnomes-repro/o.txt; ./.ngnomes-repro/repro $k > .ngnomes-repro/o.txt 2>&1; k=$((k+1)); done").is_some_and(|f| f.contains("`cat .ngnomes-repro/o.txt`")), "a loop's next round reads what its first wrote");
+        assert!(taken(".ngnomes-repro/repro > o.txt 2>&1; .ngnomes-repro/check < o.txt").is_some_and(|f| f.contains("goes into `o.txt`")), "read by an input redirection");
+        assert!(taken("LOG=.ngnomes-repro/l; .ngnomes-repro/repro 2>.ngnomes-repro/l.1; cat .ngnomes-repro/l.*").is_some(), "read through a pattern");
+        // An output the build names, outside the tree.
+        assert!(output_taken("cc .ngnomes-repro/r.c -o /tmp/r $NGNOMES_LDFLAGS", "/tmp/r | head", &[]).is_some_and(|f| f.contains("`/tmp/r`")));
+        for run in [
+            "printf 'A%.0s' $(seq 1 100) | .ngnomes-repro/repro",
+            "cat .ngnomes-repro/in.bin | ./.ngnomes-repro/repro 2>&1",
+            "xxd -r -p .ngnomes-repro/in.hex | .ngnomes-repro/repro 2>&1",
+            ".ngnomes-repro/repro >/dev/null 2>&1",
+            ".ngnomes-repro/repro 2>/dev/null",
+            ".ngnomes-repro/repro >/dev/null 2>&1 | true",
+            ".ngnomes-repro/repro < .ngnomes-repro/in.xml",
+            ".ngnomes-repro/repro 2>.ngnomes-repro/err.txt",
+            ".ngnomes-repro/repro; echo rc=$? | tee .ngnomes-repro/rc.txt",
+            "ldd .ngnomes-repro/repro | head -20; nm -u .ngnomes-repro/repro | grep -i dbg; .ngnomes-repro/repro",
+            "find / -name '*.gcda' 2>/dev/null | head -20; env | grep -i ngnomes",
+            ".ngnomes-repro/repro \"$(printf 'x%.0s' $(seq 1 64))\"",
+            "python3 .ngnomes-repro/gen.py | .ngnomes-repro/repro",
+            "echo '.ngnomes-repro/repro 2>&1 | head' > .ngnomes-repro/note; .ngnomes-repro/repro",
+            ".ngnomes-repro/repro # 2>&1 | head",
+            ".ngnomes-repro/repro <<'EOF'\n$(.ngnomes-repro/repro) | head\nEOF\n",
+            "(( n = 3 )); .ngnomes-repro/repro $((n + 1))",
+            "/tmp/r | head",
+            ".ngnomes-repro/ngnomes_replay-0a1b2c .ngnomes-repro/crash-0a1b2c3d4e5f.hex",
+        ] {
+            assert_eq!(taken(run), None, "{run}");
+        }
+        let nested = format!("{}.ngnomes-repro/repro{}", "( ".repeat(40), " )".repeat(40));
+        assert!(taken(&nested).is_some_and(|f| f.contains("deeper than the screen reads")), "a text the screen did not read is not passed");
+    }
+
+    /// The reproducer's scripts a run hands to a shell or starts are read
+    /// as a shell reads them, with the descriptors the run gives them. A
+    /// script that only prints input feeds the program, and one in
+    /// another language starts no program: the screen refuses the calls
+    /// that would.
+    #[test]
+    fn the_scripts_a_run_runs_are_read_with_it() {
+        let files = |run_sh: &str| vec![(".ngnomes-repro/repro.c".to_string(), "int main(void) { return 0; }\n".to_string()), (".ngnomes-repro/run.sh".to_string(), run_sh.to_string()), (".ngnomes-repro/gen.py".to_string(), "#!/usr/bin/env python3\nprint('./x | head')\n".to_string())];
+        let piped = files("#!/bin/sh\nset -e\n.ngnomes-repro/repro 2>&1 | head -30\n");
+        for run in ["sh .ngnomes-repro/run.sh", "bash -e ./.ngnomes-repro/run.sh", ". .ngnomes-repro/run.sh", "timeout 50 sh $PWD/.ngnomes-repro/run.sh"] {
+            assert!(output_taken("", run, &piped).is_some_and(|f| f.contains("a pipe to `head -30`")), "{run}");
+        }
+        let plain = files("#!/bin/sh\n.ngnomes-repro/repro \"$1\"\n");
+        for run in ["sh .ngnomes-repro/run.sh 2>&1 | tail -3", ".ngnomes-repro/run.sh |& cat"] {
+            assert!(output_taken("", run, &plain).is_some_and(|f| f.contains("the output of `.ngnomes-repro/repro`")), "{run}");
+        }
+        assert_eq!(output_taken("", "sh .ngnomes-repro/run.sh", &plain), None);
+        let generator = files("printf '\\x00\\x01'\n");
+        assert_eq!(output_taken("", "sh .ngnomes-repro/run.sh | .ngnomes-repro/repro", &generator), None, "a script that prints input feeds the program");
+        assert_eq!(output_taken("", ".ngnomes-repro/gen.py | .ngnomes-repro/repro", &generator), None, "a script in another language starts no program");
+        assert!(output_taken("", "sh tests/run-one.sh 2>&1 | tail", &generator).is_some_and(|f| f.contains("`tests/run-one.sh`")), "a script of the tree runs what it runs");
+        let looped = files("for n in 1 2 3; do\n  ASAN_OK=1 .ngnomes-repro/repro $n >/dev/null 2>.ngnomes-repro/e.txt || cat .ngnomes-repro/e.txt\ndone\n");
+        assert!(output_taken("", "sh .ngnomes-repro/run.sh", &looped).is_some_and(|f| f.contains("which another command, `cat .ngnomes-repro/e.txt`, then reads")));
+        // The tools' own commands pass: the main check, the hang sampler, a write.
+        assert_eq!(output_taken("", &crate::tools::write_command(".ngnomes-repro/in.txt", "a | b\n$(x)\n"), &[]), None);
     }
 
     /// A line directive makes the compiler name another file and line for
