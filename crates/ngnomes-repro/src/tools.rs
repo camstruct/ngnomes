@@ -558,7 +558,13 @@ fn refused(settings: &RunSettings, build: &str, run: &str) -> Option<String> {
     if let Some(private) = peer_private(&format!("{build}\n{run}")) {
         return Some(format!("refused: `{private}` is the harness's own; the reproducer is given $NGNOMES_PEER and may read $NGNOMES_PEER_RECORD"));
     }
+    if let Some(words) = screen::forged_report(&format!("{build}\n{run}")) {
+        return Some(format!("refused: the commands carry `{words}`, words a report begins with; a run is judged on the reports it prints, so a reproducer prints none of its own"));
+    }
     if let Some(flag) = screen::screen_command(build) {
+        if screen::overrides_language(&flag) {
+            return Some(format!("refused: `{flag}` compiles a file under other rules than its name gives it: every file named as C or C++ is held to the C rules, so name each source by what it is (a reproducer has no assembler sources)"));
+        }
         return Some(format!("refused: `{flag}` changes how the project's sources are compiled; reproducers call the project's code as built (link the built library/objects, or compile the project's sources unchanged with $NGNOMES_CFLAGS)"));
     }
     None
