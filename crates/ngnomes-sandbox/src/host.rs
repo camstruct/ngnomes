@@ -84,7 +84,24 @@ impl Sandbox for HostSandbox {
                 });
             }
         }
-        let result = tokio::time::timeout(opts.timeout, child.wait_with_output()).await;
+        // At the limit everything the command started ends with it, as the
+        // in-container `timeout` of the Docker backend ends the command's
+        // process group: read while the shell lives, then the shell.
+        let root = child.id();
+        let result = {
+            let wait = child.wait_with_output();
+            tokio::pin!(wait);
+            tokio::select! {
+                out = &mut wait => Ok(out),
+                _ = tokio::time::sleep(opts.timeout) => {
+                    if let Some(root) = root {
+                        end(&descendants(root));
+                    }
+                    Err(())
+                }
+            }
+            // The shell ends here, with its future (`kill_on_drop`).
+        };
         let duration_ms = started.elapsed().as_millis() as u64;
         Ok(match result {
             Ok(out) => {
@@ -125,6 +142,32 @@ impl Sandbox for HostSandbox {
     async fn destroy(&self) -> Result<()> {
         Ok(())
     }
+}
+
+/// Every process descended from `root`, by the parent each one's
+/// `/proc/PID/stat` names. Empty where there is no `/proc`.
+fn descendants(root: u32) -> Vec<u32> {
+    let parent = |pid: u32| -> Option<u32> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat[stat.rfind(')')? + 1..].split_whitespace().nth(1)?.parse().ok()
+    };
+    let pids: Vec<(u32, u32)> = std::fs::read_dir("/proc").map(|d| d.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok()).filter_map(|pid| Some((pid, parent(pid)?))).collect()).unwrap_or_default();
+    let mut out: Vec<u32> = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(p) = frontier.pop() {
+        let children: Vec<u32> = pids.iter().filter(|(c, pp)| *pp == p && !out.contains(c)).map(|(c, _)| *c).collect();
+        out.extend(&children);
+        frontier.extend(children);
+    }
+    out
+}
+
+/// End processes at once: the limit has passed.
+fn end(pids: &[u32]) {
+    if pids.is_empty() {
+        return;
+    }
+    let _ = std::process::Command::new("kill").arg("-KILL").args(pids.iter().map(u32::to_string)).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -178,6 +221,31 @@ mod tests {
         let out = sb().exec("sleep 10", &opts).await.unwrap();
         assert!(out.timed_out && !out.success());
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// The limit ends what the command started, not the shell alone, as
+    /// the Docker backend's in-container `timeout` ends its process group;
+    /// and a command's own `timeout` ending what it bounds is no timeout of
+    /// the sandbox's, in either backend.
+    #[tokio::test]
+    async fn the_limit_ends_what_the_command_started_and_only_it_is_a_timeout() {
+        let dir = std::env::temp_dir().join(format!("ngnomes-host-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sb = HostSandbox::new(&dir);
+        let out = sb.exec("sleep 30 & echo $! > started; sleep 30; echo never", &ExecOptions::timeout(1)).await.unwrap();
+        assert!(out.timed_out && !out.stdout.contains("never"));
+        let pid: u32 = std::fs::read_to_string(dir.join("started")).unwrap().trim().parse().unwrap();
+        let gone = || std::fs::read_to_string(format!("/proc/{pid}/stat")).map(|s| s[s.rfind(')').unwrap() + 2..].starts_with('Z')).unwrap_or(true);
+        let mut waited = 0;
+        while !gone() && waited < 50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            waited += 1;
+        }
+        assert!(gone(), "the background process the command started outlived the limit");
+        let own = sb.exec("timeout 1 sleep 5", &ExecOptions::timeout(10)).await.unwrap();
+        assert!(!own.timed_out && own.exit_code == Some(124), "{}", own.describe());
+        assert!(!crate::docker::ran_out(own.exit_code, own.duration_ms, Duration::from_secs(10)), "the Docker backend reads it the same way");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

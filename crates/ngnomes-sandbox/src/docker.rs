@@ -168,6 +168,17 @@ pub fn exec_args(name: &str, workdir: &str, command: &str, opts: &ExecOptions) -
     a
 }
 
+/// Whether a command's exit was the in-container `timeout` ending it at
+/// the limit. GNU timeout exits 124; busybox timeout passes the child's
+/// status through (143 = SIGTERM, 137 = SIGKILL). A command that runs a
+/// `timeout` of its own exits 124 too, when its own bound ends what it
+/// bounds, and a build can die of SIGTERM for another reason: it is the
+/// limit only when the wall clock agrees, as the host backend and the test
+/// double report it.
+pub fn ran_out(exit_code: Option<i32>, duration_ms: u64, limit: Duration) -> bool {
+    matches!(exit_code, Some(124) | Some(137) | Some(143)) && duration_ms >= limit.as_millis() as u64 * 9 / 10
+}
+
 pub struct DockerSandbox {
     name: String,
     workdir: String,
@@ -202,13 +213,7 @@ impl Sandbox for DockerSandbox {
         // Backstop: the in-container `timeout` should fire first.
         let mut out = docker_with_stdin(&args, stdin, opts.timeout + Duration::from_secs(30), opts.capture).await?;
         out.command = command.to_string();
-        // GNU timeout exits 124; busybox timeout passes the child's status
-        // through (143 = SIGTERM, 137 = SIGKILL). Only call it a timeout when
-        // the wall clock agrees, so a build that dies of SIGTERM for another
-        // reason is reported as such.
-        let signalled = matches!(out.exit_code, Some(124) | Some(137) | Some(143));
-        let ran_to_limit = out.duration_ms >= opts.timeout.as_millis() as u64 * 9 / 10;
-        if signalled && (out.exit_code == Some(124) || ran_to_limit) {
+        if ran_out(out.exit_code, out.duration_ms, opts.timeout) {
             out.timed_out = true;
             if out.stderr.trim().is_empty() {
                 out.stderr = format!("command exceeded its {}s timeout", opts.timeout.as_secs());
@@ -437,6 +442,15 @@ mod tests {
             assert!(spec().with_scratch(path, size).scratch_problem().is_some(), "{path} {size}");
         }
         assert_eq!(spec().with_scratch("/fuzz", "1024").scratch_problem(), None);
+    }
+
+    #[test]
+    fn only_the_limit_is_the_containers_timeout() {
+        let limit = Duration::from_secs(60);
+        assert!(ran_out(Some(124), 60_050, limit) && ran_out(Some(143), 60_010, limit) && ran_out(Some(137), 70_000, limit));
+        assert!(!ran_out(Some(124), 10_053, limit), "the command's own `timeout 10` ended what it bounded");
+        assert!(!ran_out(Some(143), 2_000, limit), "a SIGTERM from elsewhere");
+        assert!(!ran_out(Some(0), 60_100, limit) && !ran_out(None, 60_100, limit));
     }
 
     #[test]
