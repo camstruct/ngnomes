@@ -690,6 +690,15 @@ pub fn family_matches(family: CweFamily, obs: &Observed) -> bool {
     }
 }
 
+/// Whether a report of this tool and kind is one of the family's kinds,
+/// as `family_matches` takes a run's: such a report is placed by any frame
+/// of the candidate's file or path, and one the family leaves out only by
+/// the candidate's own function.
+pub fn family_takes(family: CweFamily, tool: &str, kind: &str) -> bool {
+    let outcome = if tool == "assertion" { ReproOutcome::AssertionFailure } else { ReproOutcome::SanitizerError };
+    family_matches(family, &Observed { outcome, signature: Some(CrashSignature { tool: tool.into(), kind: kind.into(), ..Default::default() }), ..Default::default() })
+}
+
 /// Directory of the agent's own files inside the work dir. Frames there
 /// belong to the driver, never to the target: they prove nothing about the
 /// predicted place, however the driver's functions are named.

@@ -182,7 +182,7 @@ impl Tool for WriteReproducer {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "write_reproducer".into(),
-            description: format!("Write a reproducer file under {REPRO_DIR}/ in the container (C/C++ driver, input file, shell script). Sources are screened: process spawning, sockets, dlopen and the sanitizer runtime's own interface and options are refused."),
+            description: format!("Write a reproducer file under {REPRO_DIR}/ in the container (C/C++ driver, input file, shell script). Sources are screened: process spawning, sockets, dlopen, the sanitizer and coverage runtimes' own interfaces and options, sanitizer checks other than the variant's, and names a link makes another (linker scripts, --defsym) are refused."),
             parameters: json!({"type":"object","properties":{"path":{"type":"string","description":"file name, e.g. repro.c or input.bin.hex"},"content":{"type":"string"}},"required":["path","content"]}),
         }
     }
