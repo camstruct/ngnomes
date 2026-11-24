@@ -927,6 +927,13 @@ class Staged(Base):
         self.assertNotIn("t-4: not scored", r.stderr)
         self.assertEqual(r.returncode, 0)
         self.assertEqual([os.path.exists(self.results("t-%d.json" % i)) for i in (1, 2, 3, 4)], [False, False, False, True])
+        # Beside the records to hand on, the repeats made and not scored, which a comparison counts.
+        self.assertIn("\nmade and not scored: %s (compare.py counts each among the runs of the arm, and refuses the arm unless --partial)\n" % " ".join(
+            self.results("t-%d.manifest.json" % i) for i in (1, 2, 3)), r.stdout)
+        out = io.StringIO()
+        self.assertEqual(compare.compare([self.results("t-4.json")], [self.results("t-4.json")], out=out), 2)
+        self.assertIn("A: 3 of the 4 run(s) it made not compared (t-1.manifest.json not scored; t-2.manifest.json not scored; t-3.manifest.json not scored)",
+                      out.getvalue())
         staged = json.load(open(self.results("t-4.json")))["total"]["staged"]
         self.assertEqual((staged["clusters_to_do"], staged["clusters_tried"], staged["clusters_reproduced"], staged["complete"]), (2, 2, 1, True))
         # A cluster beyond reproduction.max_clusters is not to do.
@@ -1530,12 +1537,56 @@ class Compare(ts.Scratch):
         self.assertEqual(status, 2)
         self.assertIn("A: no manifest beside %s" % a[1], text)
         self.assertIn("was not observed after its run", text)
+        # A run that did not finish is a run its arm made: refused, unless --partial, which names it.
         a = self.arm("c", [scored(["silenced"]), scored(["silenced"], status={"Failed": {"reason": "cancelled"}})], [MANIFEST, None])
         b = self.arm("d", [scored(["silenced"])] * 2, [MANIFEST] * 2)
         status, text = self.compared(a, b)
-        self.assertEqual(status, 0, text)
+        self.assertEqual(status, 2, text)
         self.assertIn("left out of A: %s (its scan did not complete" % a[1], text)
-        self.assertIn("A: 1 record(s)", text)
+        self.assertIn("A: 1 of the 2 run(s) it made not compared (c-1.manifest.json did not complete)", text)
+        out = io.StringIO()
+        self.assertEqual(compare.compare(a, b, out=out, partial=True), 0, out.getvalue())
+        self.assertIn("A: 1 record(s)", out.getvalue())
+        self.assertIn("A: 2 run(s) made, 1 compared: not compared (--partial): c-1.manifest.json did not complete\n", out.getvalue())
+        self.assertIn("B: 2 run(s) made, 2 compared\n", out.getvalue())
+
+    def test_an_arm_is_read_by_every_run_it_made(self):
+        # A staged run of six repeats, of which two were made and not scored
+        # (a cluster cut short, the scan's cap): their manifests lie beside
+        # the records, and no record beside them.
+        def repeats(label, scored_at, made=6):
+            paths = []
+            for i in range(1, made + 1):
+                man = changed(MANIFEST, label="%s-%d" % (label, i), observed__scan="%s-%d" % (label, i))
+                path = self.at("%s-%d.json" % (label, i))
+                write_json(compare.manifest_of(path), man)
+                if i in scored_at:
+                    rec = scored(["silenced"])
+                    rec["total"]["scan"] = "%s-%d" % (label, i)
+                    write_json(path, rec)
+                    paths.append(path)
+            return paths
+
+        off = repeats("off", {1, 2, 3, 4}, made=4)
+        on = repeats("on", {1, 3, 4, 6})
+        status, text = self.compared(off, on)
+        self.assertEqual(status, 2, text)
+        self.assertIn("B: 2 of the 6 run(s) it made not compared (on-2.manifest.json not scored; on-5.manifest.json not scored)", text)
+        # Given by a glob of the results, the manifests among them: named as runs made and not scored.
+        everything = sorted(on + [compare.manifest_of(p) for p in on] + [self.at("on-2.manifest.json"), self.at("on-5.manifest.json")])
+        status, text = self.compared(off, everything)
+        self.assertEqual(status, 2, text)
+        self.assertIn("left out of B: %s (a manifest with no record beside it: a run made and not scored)" % self.at("on-2.manifest.json"), text)
+        self.assertIn("left out of B: %s (a manifest, read beside its record)" % compare.manifest_of(on[0]), text)
+        # A repeat scored and not given is one too.
+        status, text = self.compared(off[:3], on)
+        self.assertEqual(status, 2, text)
+        self.assertIn("A: 1 of the 4 run(s) it made not compared (off-4.manifest.json scored, not given)", text)
+        # --partial compares the rest, and says what it left.
+        out = io.StringIO()
+        self.assertEqual(compare.compare(off, on, out=out, partial=True), 0, out.getvalue())
+        self.assertIn("B: 6 run(s) made, 4 compared: not compared (--partial): on-2.manifest.json not scored; on-5.manifest.json not scored\n",
+                      out.getvalue())
 
     def test_host_versions_differ_only_when_allowed_and_are_named_when_they_do(self):
         a = self.arm("a", [scored(["silenced"])] * 2, [MANIFEST] * 2)

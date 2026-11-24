@@ -1145,7 +1145,16 @@ comparison from `silenced` to the place of the fix), any field in which
 two manifests of one arm differ, and any field in which the arms differ
 outside the factors named with `--factor`; a manifest or a run report
 named among the records, as a glob of a run's results gives them, is
-left out. A factor is a manifest path and covers what is under it:
+left out. An arm is read by every run it made: a manifest given with no
+record beside it, the manifest of another repeat of a staged record's
+label whose record was not written or not given, and a record of a scan
+that did not complete are runs made and not compared, and an arm with
+any is refused (a factor that keeps runs from finishing, a costlier
+configuration that the scan's cap stops more often, would be judged on
+its survivors), unless `--partial`, which compares the rest and names
+them; each arm's runs made and compared are printed, and `stagebench.sh`
+names its repeats made and not scored beside the records it hands on. A
+factor is a manifest path and covers what is under it:
 `binaries.ngnomes` (two scanners), `config.reproduction.model`,
 `config.reproduction.only_functions` (two seeds), `options.layers` (with
 and without the patch layer, and so what the patch layer read). The

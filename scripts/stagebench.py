@@ -12,6 +12,7 @@
   stagebench.py field PLAN.json PATH…
   stagebench.py lines PLAN.json PATH
   stagebench.py records PLAN.json
+  stagebench.py unscored PLAN.json
 
 `plan` checks what a staged run is given and writes what every repeat
 needs: the tree (the base's scope root, which must be at the set's
@@ -75,7 +76,9 @@ clusters ended. `summary` prints that for every scored repeat. `field`
 prints values of a plan, one a line, then a line `.`, so an empty last
 value is read as one; `lines` the items of a list and `records` the
 scored records, one a line, each after a `+`, then a line `.`: a list
-the shell reads is whole, or it is not read.
+the shell reads is whole, or it is not read. `unscored` names the
+repeats made and not scored (a manifest and no record), which compare.py
+counts among the runs of the arm.
 
 A clone holds the base's records through discovery and nothing a later
 layer wrote. Copied: every file of the base but those below. The
@@ -899,6 +902,14 @@ def scored(p):
     return [rep["record"] for _, rep in sorted(p["repeats"].items(), key=lambda kv: int(kv[0])) if os.path.exists(rep["record"])]
 
 
+def unscored(p):
+    """The manifests of the repeats that were made and not scored, in
+    order: a repeat whose run started (its manifest was made) and that has
+    no record. compare.py reads them as runs of the arm."""
+    return [rep["manifest"] for _, rep in sorted(p["repeats"].items(), key=lambda kv: int(kv[0]))
+            if os.path.exists(rep["manifest"]) and not os.path.exists(rep["record"])]
+
+
 def summary(p, out=sys.stdout):
     """What the staged layers spent and how their clusters ended, per
     scored repeat: the scoreboard's own tokens count the base's
@@ -1002,6 +1013,10 @@ def main(argv):
             print("".join("+%s\n" % path for path in paths) + ".")
         elif mode == "summary" and len(rest) == 1:
             summary(manifest.load_json(rest[0]))
+        elif mode == "unscored" and len(rest) == 1:
+            left = unscored(manifest.load_json(rest[0]))
+            if left:
+                print("made and not scored: %s (compare.py counts each among the runs of the arm, and refuses the arm unless --partial)" % " ".join(left))
         else:
             sys.exit(usage)
     except Refused as e:
