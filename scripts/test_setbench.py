@@ -1506,7 +1506,7 @@ class OtherUpheld(ScanSet):
                       "their fix, or not with every reproducer of theirs)\n"
                       "precision by execution (a proxy): other upheld: 11; reproduced by their own reproducer 2 (asan heap-buffer-overflow 1, "
                       "ubsan null-pointer 1), found by execution while reproducing another 1 (asan heap-use-after-free 1), through their cluster 1, "
-                      "refused 2, interrupted 1, non-viable 1, not reproduced 2, not tried 1\n", table)
+                      "refused 2, interrupted 1, stopped before they concluded 0, non-viable 1, not reproduced 2, not tried 1\n", table)
         self.assertIn("what else the scan(s) upheld: 11 point(s) at no known fix", table)
         # The record carries it per point, and a summary of records reads it back.
         with open(record) as fh:
@@ -1580,6 +1580,32 @@ class OtherUpheld(ScanSet):
         self.assertEqual(ending({"interrupted": True, "refused": True}), "interrupted")
         self.assertEqual(ending({"iterations": 2, "notes": refusals(1, 2)}), "refused")
         self.assertEqual(ending({"iterations": 6, "outcome": "NotReproduced"}), "not reproduced")
+        # Stopped before it concluded, as `outcomes` reads it: by the scan's
+        # token budget, by the operator's skip, or (an earlier version's
+        # record) by the layer's deadline.
+        for notes in (setscore.SCAN_BUDGET_NOTE + ": 5000001 of 5000000 fresh tokens used this scan; ", "skipped by the operator; ",
+                      "layer deadline reached; "):
+            self.assertEqual(ending({"iterations": 1, "outcome": "NotReproduced", "notes": notes}), "stopped", notes)
+
+    def test_a_point_whose_attempt_was_stopped_before_it_concluded_is_not_read_as_tried(self):
+        # `failed` stopped by the scan's token budget, `one-refusal` by the
+        # operator's skip: neither concluded anything, as `outcomes` says.
+        records = setscore.load(os.path.join(self.scan, "reproducers.jsonl"))
+        notes = {"r-failed": "stopped: token budget exhausted: 5000001 of 5000000 fresh tokens used this scan (pipeline.max_tokens_per_scan); ",
+                 "r-one": "skipped by the operator; "}
+        jsonl(os.path.join(self.scan, "reproducers.jsonl"), [dict(r, notes=notes[r["id"]], iterations=1) if r["id"] in notes else r for r in records])
+        self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}, {"stage": "reproduction", "outcome": "Succeeded"}]})
+        o = setscore.outcomes(self.scan)
+        self.assertEqual((o["stopped_by_budget"], o["stopped"]), (["k-failed"], ["k-one-refusal"]))
+        _, _, total = setscore.score(self.sets, "s", self.scan, self.repo.path)
+        got = {x["id"]: x["reproduction"] for x in total["other_upheld"]}
+        self.assertEqual((got["failed"], got["one-refusal"]), ("stopped", "stopped"))
+        table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path)
+        self.assertIn("refused 2, interrupted 1, stopped before they concluded 2, non-viable 1, not reproduced 0, not tried 1\n", table)
+        queue = self.at("queue.jsonl")
+        run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path, "--review-queue", queue, "--quiet")
+        with open(queue) as fh:
+            self.assertEqual({l["id"]: l["reproduction"] for l in map(json.loads, fh)}["failed"], "stopped")
 
 
 class StaleCheck(ScanSet):

@@ -122,9 +122,10 @@ cause and no more (a promoted record is filed under the cluster it was
 found in, but its candidate is no member, so it reproduces none of
 them); the attempt concluded without a match; it never reached the
 candidate's file (`non-viable`), the provider's safeguards ended it
-(`refused`, as Reproducer::was_refused reads a record) or the model cut
-it short (`interrupted`, Reproducer::was_interrupted), and none of these
-concluded anything; no attempt was made, as for most of them when
+(`refused`, as Reproducer::was_refused reads a record), the model cut
+it short (`interrupted`, Reproducer::was_interrupted), or the scan's
+token budget or the operator stopped it (`stopped`, as `outcomes` reads
+the record), and none of these concluded anything; no attempt was made, as for most of them when
 reproduction was limited to what the scoreboard credits; or it is
 documented behaviour, a misuse of the interface its documentation
 describes, which reproduction never takes. The --json record carries it
@@ -204,8 +205,8 @@ BY_LAYER = (("at the fix", "discovery", lambda r: bool(r["at_fix"])),
 # shows most first; the first three with the signal a matched run gave.
 # Documented behaviour (a misuse its documentation describes) is never
 # reproduced, so it says nothing of the reproduction limit.
-REPRODUCTION = ("own reproducer", "found by execution", "through its cluster", "not reproduced", "non-viable", "refused", "interrupted", "not tried",
-                "documented behaviour")
+REPRODUCTION = ("own reproducer", "found by execution", "through its cluster", "not reproduced", "non-viable", "refused", "interrupted", "stopped",
+                "not tried", "documented behaviour")
 SIGNALLED = REPRODUCTION[:3]
 # What the reproduction and patch agents note (crates/ngnomes-repro/src/agent.rs,
 # crates/ngnomes-patch/src/agent.rs, crates/ngnomes-orchestrator/src/llm.rs):
@@ -373,7 +374,10 @@ def ending(r):
     layer counts them: matched, as the scoreboard reads a match
     (`expected_matched`, and not `non_viable`); non-viable, the agent
     never reached the candidate's file; cut short by the model; refused
-    by the provider's safeguards; or concluded without a match."""
+    by the provider's safeguards; stopped before it concluded, by the
+    scan's token budget or by the operator's skip (or, in a record an
+    earlier version wrote, the layer's deadline), as `outcomes` reads it
+    (`budget_stopped`, `stopped_early`); or concluded without a match."""
     if r.get("expected_matched") and not r.get("non_viable"):
         return "matched"
     if r.get("non_viable"):
@@ -382,6 +386,8 @@ def ending(r):
         return "interrupted"
     if was_refused(r):
         return "refused"
+    if budget_stopped(r) or stopped_early(r):
+        return "stopped"
     return "not reproduced"
 
 
@@ -394,7 +400,8 @@ def reproduction_of(p, records, clusters_of, members_of):
     candidate that is none of its members (one promoted from a signal
     while the cluster was reproduced) reproduces none of them. Then what
     an attempt it took part in concluded, before what concluded nothing:
-    no match, then never reaching the file, a refusal, an interruption.
+    no match, then never reaching the file, a refusal, an interruption, a
+    stop (the scan's token budget, the operator).
     With no record, no attempt was made: no cluster holds the point, or
     none of its clusters has a record. A misuse of the interface its
     documentation describes (a contract quoted) is documented behaviour,
@@ -410,7 +417,7 @@ def reproduction_of(p, records, clusters_of, members_of):
         hit = [r for r in found if ending(r) == "matched"]
         if hit:
             return how, hit[0]
-    for how in ("not reproduced", "non-viable", "refused", "interrupted"):
+    for how in ("not reproduced", "non-viable", "refused", "interrupted", "stopped"):
         hit = [r for r in mine + theirs if ending(r) == how]
         if hit:
             return how, hit[0]
@@ -1311,10 +1318,11 @@ def precision(totals, rows, checked, w):
         return " (%s)" % ", ".join("%s %d" % kv for kv in sorted(seen.items(), key=lambda kv: (-kv[1], kv[0]))) if seen else ""
 
     w("precision by execution (a proxy): other upheld: %d%s; reproduced by their own reproducer %d%s, found by execution while reproducing "
-      "another %d%s, through their cluster %d, refused %d, interrupted %d, non-viable %d, not reproduced %d, not tried %d%s\n" % (
+      "another %d%s, through their cluster %d, refused %d, interrupted %d, stopped before they concluded %d, non-viable %d, not reproduced %d, "
+      "not tried %d%s\n" % (
           len(others), unrecorded, len(how["own reproducer"]), signals(how["own reproducer"]), len(how["found by execution"]),
-          signals(how["found by execution"]), len(how["through its cluster"]), len(how["refused"]), len(how["interrupted"]), len(how["non-viable"]),
-          len(how["not reproduced"]), len(how["not tried"]),
+          signals(how["found by execution"]), len(how["through its cluster"]), len(how["refused"]), len(how["interrupted"]), len(how["stopped"]),
+          len(how["non-viable"]), len(how["not reproduced"]), len(how["not tried"]),
           "; documented behaviour, never reproduced, %d" % len(how["documented behaviour"]) if how["documented behaviour"] else ""))
     for said in sorted({(t.get("ledger") or {}).get("unreadable") for t in kept} - {None}):
         w("ledger unreadable, no judgments shown beside the proxy: %s\n" % said)

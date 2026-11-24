@@ -850,8 +850,10 @@ were reproduced by a reproducer of their own (and with which signals),
 how many were themselves found by execution while another point was
 reproduced (promoted signals, which no verifier upheld), how many only
 through their cluster (a record made for another member or the
-representative), refused by the provider, cut short by the model, never
-reaching their file (non-viable), tried without a match, never tried,
+representative), refused by the provider, cut short by the model,
+stopped before they concluded (by the scan's token budget or the
+operator's skip), never reaching their file (non-viable), tried without
+a match, never tried,
 and documented behaviour (a misuse of the interface its documentation
 describes, which reproduction never takes). A run limited to what the
 scoreboard credits tries few of them; run with `--reproduce-all` when
