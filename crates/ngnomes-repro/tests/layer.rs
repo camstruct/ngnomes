@@ -70,6 +70,18 @@ fn candidate(name: &str, title: &str, family: CweFamily, signal: ExpectedSignal,
 
 /// Seeds facts, a validated profile with a snapshot image, and candidates.
 fn seed(root: &Path, store: &MemoryStore, scan: Uuid, cfg: &Config) -> (Uuid, Uuid) {
+    facts_and_profile(root, store, scan, cfg, true);
+    let a = candidate("pkt_parse", "memcpy into p->buf overflows by one", CweFamily::Spatial, ExpectedSignal::Asan, &["main", "pkt_load", "pkt_parse"], 90, store, scan);
+    let b = candidate("pkt_load", "pkt_load passes 65 bytes into pkt_parse", CweFamily::Spatial, ExpectedSignal::Asan, &["main", "pkt_load"], 80, store, scan);
+    store.put_candidate(scan, a.clone()).unwrap();
+    store.put_candidate(scan, b.clone()).unwrap();
+    (a.id, b.id)
+}
+
+/// The facts of a tree as Layer 2 stores them (the typedef names only
+/// where `typedefs` says they were recorded), and a validated profile with
+/// a snapshot image.
+fn facts_and_profile(root: &Path, store: &MemoryStore, scan: Uuid, cfg: &Config, typedefs: bool) {
     let scope = scope(root);
     let inv = inventory::resolve(&scope).unwrap();
     store.put_inventory(scan, inv.clone()).unwrap();
@@ -80,6 +92,9 @@ fn seed(root: &Path, store: &MemoryStore, scan: Uuid, cfg: &Config) -> (Uuid, Uu
     for e in &facts.call_edges {
         store.put_call_edge(scan, e.clone()).unwrap();
     }
+    if typedefs {
+        store.put_typedefs(scan, facts.typedefs.clone()).unwrap();
+    }
     let key = ngnomes_build::project_key(root, &inv, &ngnomes_build::layer::env_fingerprint(&cfg.sandbox)).unwrap();
     let mut profile = BuildProfile::empty(key);
     profile.build_system = "make".into();
@@ -88,11 +103,6 @@ fn seed(root: &Path, store: &MemoryStore, scan: Uuid, cfg: &Config) -> (Uuid, Uu
     profile.validation = ngnomes_core::domain::ValidationScope::Full;
     profile.image = Some("ngnomes/pkt:abc".into());
     store.put_build_profile(profile).unwrap();
-    let a = candidate("pkt_parse", "memcpy into p->buf overflows by one", CweFamily::Spatial, ExpectedSignal::Asan, &["main", "pkt_load", "pkt_parse"], 90, store, scan);
-    let b = candidate("pkt_load", "pkt_load passes 65 bytes into pkt_parse", CweFamily::Spatial, ExpectedSignal::Asan, &["main", "pkt_load"], 80, store, scan);
-    store.put_candidate(scan, a.clone()).unwrap();
-    store.put_candidate(scan, b.clone()).unwrap();
-    (a.id, b.id)
 }
 
 fn ctx(root: &Path, store: Arc<MemoryStore>, llm: Arc<dyn LlmProvider>, config: Config, sandbox: Arc<ScriptedSandbox>) -> LayerContext {
@@ -2190,6 +2200,7 @@ async fn a_cluster_is_reproduced_by_a_fuzzing_campaign() {
     assert!(s.contains(" s and 0 fresh token(s)"), "the fuzzing build validated without a repair: {s}");
     assert!(s.contains("fuzzing: 1 campaign(s) in 1 cluster(s), 0 min; 1 ended at the candidate, 1 replayed as the candidate's; 0 ended elsewhere (recorded, not replayed)"), "{s}");
     assert!(!s.contains("promoted"), "{s}");
+    assert!(!s.contains("blocked by the interface") && !s.contains("before typedef names"), "the tree declares the handle it hands out: {s}");
 
     // The toolchain and the fuzzing build, by code.
     let specs = provider.specs();
@@ -2457,6 +2468,69 @@ async fn nothing_a_campaign_proposed_is_promoted() {
     assert!(r.runs.iter().all(|run| run.campaign == Some(0)) && r.runs.iter().any(|run| run.signature.as_ref().is_some_and(|s| s.kind == "signed-integer-overflow")), "{:?}", r.runs);
     assert_eq!(r.fuzz[0].found.as_ref().unwrap().replay_matched, Some(false));
     fs::remove_dir_all(&root).ok();
+}
+
+/// A library over a connection another library opens: its one interface
+/// function takes a `Link *`, which no code of the tree declares, returns
+/// or allocates; only the application that opens the connection makes one.
+fn link_fixture() -> PathBuf {
+    let root = std::env::temp_dir().join(format!("ngnomes-repro-link-{}", Uuid::new_v4()));
+    let files: &[(&str, &str)] = &[
+        ("include/link.h", "int link_query(Link *l, const unsigned char *req, unsigned n);\n"),
+        ("src/link.c", "#include <string.h>\n#include \"link.h\"\nstatic int decode_reply(unsigned char *buf, unsigned n) {\n    unsigned char out[8];\n    memcpy(out, buf, n);\n    return out[0];\n}\nint link_query(Link *l, const unsigned char *req, unsigned n) {\n    unsigned char b[64];\n    (void)l;\n    memcpy(b, req, n);\n    return decode_reply(b, n);\n}\n"),
+        ("Makefile", "all:\n\tcc -Iinclude -c src/link.c -o link.o\n"),
+    ];
+    for (p, body) in files {
+        let full = root.join(p);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, body).unwrap();
+    }
+    root
+}
+
+/// Every interface function that reaches the candidate takes a pointer to
+/// a type only code outside the tree makes: no harness gets there, however
+/// the bytes decide. Nothing of fuzzing is set up, the agent is offered no
+/// campaign and told nothing of fuzzing, and the summary says why. Facts
+/// made before typedef names were recorded leave the class to decide, and
+/// the summary says that too.
+#[tokio::test]
+async fn a_candidate_only_an_outside_handle_reaches_is_offered_no_campaign() {
+    for recorded in [true, false] {
+        let root = link_fixture();
+        let store = Arc::new(MemoryStore::new());
+        let routing = RoutingMock::new();
+        let mut cfg = fuzzing_on();
+        cfg.reproduction.max_iterations = 1;
+        let scan = Uuid::new_v4();
+        facts_and_profile(&root, &store, scan, &cfg, recorded);
+        let c = candidate("decode_reply", "memcpy into out overflows", CweFamily::Spatial, ExpectedSignal::Asan, &["link_query", "decode_reply"], 90, &store, scan);
+        assert!(ngnomes_repro::fuzz::fits(&c), "its class fits");
+        store.put_candidate(scan, c).unwrap();
+        let rig = Rig::ready();
+        let (ctx, provider) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), scripted(ASAN));
+        let s = ReproductionLayer::new().run(&ctx).await.unwrap().summary;
+        let labels: Vec<String> = provider.specs().iter().map(|s| s.label.clone()).collect();
+        let requests = reproducing(&routing);
+        assert!(!requests.is_empty(), "{s}");
+        if recorded {
+            assert!(s.contains("; fuzzing: 1 cluster(s) fit by class, 1 blocked by the interface (every interface function that reaches them takes a `Link *`, which only code outside the tree makes)"), "{s}");
+            assert!(!s.contains("fuzzing unavailable") && !s.contains("fuzzing: image") && !s.contains("before typedef names"), "{s}");
+            assert!(labels.iter().all(|l| l != "toolchain-probe" && l != "tool-backfill" && !l.starts_with("fuzz-") && !l.ends_with("-fuzz")), "{labels:?}");
+            for r in &requests {
+                assert_eq!(system_text(r), ngnomes_repro::prompts::SYSTEM);
+                assert!(!r.tools.iter().any(|t| t.name == "fuzz_reproducer"));
+                let text: String = r.messages.iter().map(|m| m.content.as_str()).collect();
+                assert!(!text.contains("No fuzzer can run") && !text.contains("fuzz_reproducer"));
+            }
+        } else {
+            assert!(s.contains("; fuzzing: the facts were made before typedef names were recorded, so the interface does not decide who is offered a campaign"), "{s}");
+            assert!(!s.contains("blocked by the interface"), "{s}");
+            assert!(labels.iter().any(|l| l == "toolchain-probe"), "offered by its class alone: {labels:?}");
+            assert!(requests[0].tools.iter().any(|t| t.name == "fuzz_reproducer"));
+        }
+        fs::remove_dir_all(&root).ok();
+    }
 }
 
 /// Fuzzing on, and candidates a byte search cannot reach: one only the

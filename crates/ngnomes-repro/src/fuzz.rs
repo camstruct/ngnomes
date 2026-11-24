@@ -353,6 +353,8 @@ fn cwe_number(c: &VulnerabilityCandidate) -> Option<u32> {
 /// report: `observable` says the defect can show without one, and a write
 /// a campaign pushes past the object, by varying the input's lengths, is
 /// the sanitizer's to stop.
+///
+/// This is the class test; `offered` adds what the facts say of the way in.
 pub fn fits(c: &VulnerabilityCandidate) -> bool {
     let family = match c.family {
         CweFamily::Spatial | CweFamily::Temporal | CweFamily::Pointer | CweFamily::Integer | CweFamily::Arithmetic => true,
@@ -364,6 +366,18 @@ pub fn fits(c: &VulnerabilityCandidate) -> bool {
     let sanitizer = matches!(c.expected_signal, ExpectedSignal::Asan | ExpectedSignal::Ubsan | ExpectedSignal::Crash);
     let state_only = !sanitizer && c.verification.as_ref().is_some_and(|v| !v.observable.is_empty());
     family && signal && !c.promoted() && trigger && !state_only && !c.misuse_only()
+}
+
+/// Whether a campaign is offered for the candidate: its class fits, and
+/// the facts do not show its function out of a harness's reach. A harness
+/// calls the interface and makes what it passes; where every interface
+/// function that reaches the function takes a pointer to a type only code
+/// outside the tree makes, a handle of a library below that the calling
+/// application opens, no harness gets there, whoever decides the bytes
+/// (`interface::Reach::Blocked`). Where the facts are silent the class
+/// decides alone.
+pub fn offered(c: &VulnerabilityCandidate, interface: &crate::interface::Interface, graph: &ngnomes_discovery::graph::Graph) -> bool {
+    fits(c) && !interface.reach(graph, c).blocked()
 }
 
 // ---- names, bytes and escapes -----------------------------------------------
@@ -1692,6 +1706,58 @@ pub fn campaign_line(index: usize, c: &ngnomes_core::domain::FuzzCampaign, funct
     format!("{head}, {} s, {} executions, {ended}{reach}", c.seconds_run, short_count(c.executions))
 }
 
+// ---- campaigns that never got in ---------------------------------------------
+
+/// Campaigns whose inputs never got into the candidate's function, after
+/// which fuzzing is withdrawn from the cluster. The interface can reach a
+/// function no harness gets into (through a connection the library opens
+/// for itself, behind a handle a harness makes); the facts do not say so,
+/// and the campaigns do.
+pub const MISSES_WITHDRAW: usize = 2;
+
+/// Whether a campaign ran inputs through instrumented code and none got
+/// into the candidate's function: it ended without a fault at the
+/// candidate (nothing crashed, a crash elsewhere, one input over its time
+/// or the memory limit), libFuzzer instrumented counters, and its coverage
+/// pass found the function's own line unreached. A reach that is unknown or
+/// inlined says nothing of the kind, and neither does a campaign that ran
+/// no input through the project (its build failed, it did not start,
+/// nothing was instrumented, the harness broke a rule).
+pub fn missed(c: &ngnomes_core::domain::FuzzCampaign) -> bool {
+    matches!(c.ended, FuzzEnd::NothingFound | FuzzEnd::Crash | FuzzEnd::Timeout | FuzzEnd::OutOfMemory) && c.counters > 0 && c.reach.as_ref().is_some_and(|r| r.status == ReachStatus::NotReached)
+}
+
+/// The campaigns, numbered from 1 as the agent is shown them, whose inputs
+/// never got into the function (`missed`).
+pub fn misses(campaigns: &[ngnomes_core::domain::FuzzCampaign]) -> Vec<usize> {
+    campaigns.iter().enumerate().filter(|(_, c)| missed(c)).map(|(i, _)| i + 1).collect()
+}
+
+/// Why fuzzing is withdrawn from the cluster, once `MISSES_WITHDRAW`
+/// campaigns ran inputs that never got into the function; none before.
+pub fn withdrawal(campaigns: &[ngnomes_core::domain::FuzzCampaign], function: &str) -> Option<String> {
+    let missed = misses(campaigns);
+    if missed.len() < MISSES_WITHDRAW {
+        return None;
+    }
+    let numbers: Vec<String> = missed.iter().map(usize::to_string).collect();
+    let (last, rest) = numbers.split_last().expect("at least two");
+    Some(format!("fuzz_reproducer is withdrawn from this cluster: campaigns {} and {last} ran inputs and none got into {function}(); reproduce with run_reproducer, whose coverage says what a driver reaches", rest.join(", ")))
+}
+
+/// What the answer to a campaign adds where its inputs never got into the
+/// function: that a second such campaign withdraws the tool, or that this
+/// one did.
+pub fn miss_note(campaigns: &[ngnomes_core::domain::FuzzCampaign], function: &str) -> String {
+    if !campaigns.last().is_some_and(missed) {
+        return String::new();
+    }
+    match withdrawal(campaigns, function) {
+        Some(why) => format!("\n{why}."),
+        None => format!("\nA second campaign whose inputs never get into {function}() withdraws fuzz_reproducer from this cluster."),
+    }
+}
+
 /// Whether a reproducer file is one a replay of a campaign's input is made
 /// of: its build or run command names it as a word (the harness, its
 /// support sources, code's main, the input), or it is a header.
@@ -2456,6 +2522,10 @@ impl ngnomes_agent::Tool for FuzzReproducer {
 
     async fn call(&self, args: serde_json::Value) -> ngnomes_core::error::Result<ngnomes_agent::ToolResult> {
         use ngnomes_agent::ToolResult;
+        // Withdrawn by what the cluster's campaigns showed: nothing runs.
+        if let Some(why) = withdrawal(&self.state.lock().unwrap().campaigns, &self.target.function) {
+            return Ok(ToolResult::error(why));
+        }
         let prepared = match self.prepare(&args) {
             Ok(p) => p,
             Err(why) => return Ok(ToolResult::error(why)),
@@ -2477,11 +2547,17 @@ impl ngnomes_agent::Tool for FuzzReproducer {
         };
         let kill = kill_step(sb.workdir());
         let _ = sb.exec(&kill, &ngnomes_sandbox::ExecOptions::timeout(30)).await;
+        let before = self.state.lock().unwrap().campaigns.len();
         let ran = self.campaign(&sb, &prepared, seconds, asked).await;
         let _ = sb.exec(&kill, &ngnomes_sandbox::ExecOptions::timeout(30)).await;
         drop(permit);
+        // A campaign this call recorded whose inputs never got into the function.
+        let missed = {
+            let st = self.state.lock().unwrap();
+            if st.campaigns.len() > before { miss_note(&st.campaigns, &self.target.function) } else { String::new() }
+        };
         match ran {
-            Ok(Ran::Answer(text)) => Ok(ToolResult::text(text)),
+            Ok(Ran::Answer(text)) => Ok(ToolResult::text(format!("{text}{missed}"))),
             Ok(Ran::Replay { head, campaign, inputs }) => Ok(ToolResult::text(self.replay(&prepared, head, campaign, inputs).await?)),
             Err(why) => Ok(ToolResult::error(why)),
         }
@@ -3019,6 +3095,47 @@ mod tests {
         assert!(with(&|c| c.verification = Some(Verification { verdict: Some(Verdict::Confirmed), attacker_reachable: true, ..Default::default() })));
     }
 
+    /// The class with the way in. A point in code that parses the bytes a
+    /// caller hands the interface is offered; one in code the interface
+    /// reaches only through a function that takes a handle only code
+    /// outside the tree makes (the connection the bytes come in on) is not,
+    /// whoever decides those bytes. Where the facts are silent (a function
+    /// they lack, facts made before typedef names were recorded) the class
+    /// decides alone, and a class that does not fit is offered nothing.
+    #[test]
+    fn offered_by_class_and_by_the_way_in() {
+        use crate::interface::{Interface, Reach};
+        use ngnomes_discovery::graph::Graph;
+        let header = "typedef struct rec rec_t;\nrec_t *rec_open(void);\nint rec_parse(rec_t *r, const unsigned char *buf, unsigned n);\nint rec_pull(Link *l, rec_t *r);\n";
+        let source = "#include \"rec.h\"\nstruct rec { unsigned char body[16]; unsigned len; };\nstatic int rec_body(rec_t *r, const unsigned char *buf, unsigned n) { unsigned i; for (i = 0; i < n; i++) r->body[i] = buf[i]; return 0; }\nint rec_parse(rec_t *r, const unsigned char *buf, unsigned n) { return rec_body(r, buf, n); }\nstatic int rec_wire(rec_t *r, unsigned char *wire, unsigned n) { unsigned i; for (i = 0; i < n; i++) r->body[i] = wire[i]; return 0; }\nint rec_pull(Link *l, rec_t *r) { unsigned char w[64] = {0}; (void)l; return rec_wire(r, w, 64); }\n";
+        let files = [(PathBuf::from("include/rec.h"), header.as_bytes().to_vec()), (PathBuf::from("src/rec.c"), source.as_bytes().to_vec())];
+        let mut facts = ngnomes_analysis::extract::extract_texts(&files);
+        let inventory = ngnomes_core::domain::SourceInventory { sources: files.iter().map(|(p, _)| p.clone()).collect(), ..Default::default() };
+        ngnomes_analysis::finalize(&mut facts, &inventory, &ngnomes_analysis::FactsOptions::default());
+        let mut graph = Graph::of(facts.functions.clone(), facts.call_edges.clone());
+        graph.types = facts.types.clone();
+        graph.typedefs = Some(facts.typedefs.clone());
+        let interface = Interface::of(&graph);
+        let buffer_fed = rec_target("rec_body", "src/rec.c", (3, 3), vec![]).candidate;
+        let connection_fed = rec_target("rec_wire", "src/rec.c", (5, 5), vec![]).candidate;
+        assert!(fits(&buffer_fed) && fits(&connection_fed), "both fit by class");
+        assert_eq!(interface.reach(&graph, &buffer_fed), Reach::Callable);
+        assert!(offered(&buffer_fed, &interface, &graph));
+        assert_eq!(interface.reach(&graph, &connection_fed), Reach::Blocked { entries: vec!["rec_pull".into()], types: vec!["Link".into()] });
+        assert!(!offered(&connection_fed, &interface, &graph));
+        // A class that does not fit is offered nothing, whatever the way in.
+        let mut hang = buffer_fed.clone();
+        hang.expected_signal = ExpectedSignal::Hang;
+        assert!(!offered(&hang, &interface, &graph));
+        // Silent facts: a function they lack, and facts without typedef names.
+        let mut unknown = connection_fed.clone();
+        unknown.function_name = "rec_generated".into();
+        assert!(offered(&unknown, &interface, &graph));
+        graph.typedefs = None;
+        let before = Interface::of(&graph);
+        assert!(!before.applies && offered(&connection_fed, &before, &graph));
+    }
+
     /// The commands spell out every bound, run from the work dir, and
     /// name nothing the agent wrote.
     #[test]
@@ -3526,6 +3643,51 @@ mod tool_tests {
         r.fuzz.on_stdout("-print_coverage=1", fixture("rec-avoid.cov"));
         let text = r.call(harness_call()).await;
         assert!(text.contains("rec_unused: never reached (no input got into it): check that the harness calls the code on its path (path_to_entry), that the seeds are of the format it parses, and that link names the library built for fuzzing (51 counters are instrumented)."), "{text}");
+    }
+
+    /// Two campaigns that ran inputs none of which got into the function
+    /// withdraw the tool: the first one's answer says a second would, the
+    /// second's says it did, and a third call runs nothing. A reach that is
+    /// shown, or unknown, and a campaign that ran no input through
+    /// instrumented code, count for nothing.
+    #[tokio::test]
+    async fn two_campaigns_that_never_get_in_withdraw_the_tool() {
+        let campaigns = |r: &Rig| r.fuzz.commands().iter().filter(|c| c.contains("-max_total_time=")).count();
+        let r = rig_for(|_| {}, rec_target("rec_unused", "src/rec.c", (56, 58), vec![]));
+        r.campaign_of("rec-nothing");
+        r.fuzz.on_stdout("-print_coverage=1", fixture("rec-avoid.cov"));
+        let first = r.call(harness_call()).await;
+        assert!(first.contains("rec_unused: never reached") && first.ends_with("\nA second campaign whose inputs never get into rec_unused() withdraws fuzz_reproducer from this cluster."), "{first}");
+        let second = r.call(harness_call()).await;
+        assert!(second.ends_with("\nfuzz_reproducer is withdrawn from this cluster: campaigns 1 and 2 ran inputs and none got into rec_unused(); reproduce with run_reproducer, whose coverage says what a driver reaches."), "{second}");
+        assert_eq!(campaigns(&r), 2);
+        let third = r.call(harness_call()).await;
+        assert!(third.starts_with("error: fuzz_reproducer is withdrawn from this cluster: campaigns 1 and 2"), "{third}");
+        assert_eq!((campaigns(&r), r.tool.state.lock().unwrap().campaigns.len()), (2, 2), "nothing ran");
+        // The next attempt is told.
+        assert!(withdrawal(&r.tool.state.lock().unwrap().campaigns, "rec_unused").is_some());
+
+        // Reached (rec_parse's own line), unknown (no line names it) and no
+        // instrumented code: three campaigns each, none withdrawn.
+        let cases = [
+            (("rec_parse", (46, 54)), "rec-nothing", "rec-nothing.cov", (FuzzEnd::NothingFound, Some(ReachStatus::Reached))),
+            (("rec_gone", (60, 62)), "rec-nothing", "rec-nothing.cov", (FuzzEnd::NothingFound, Some(ReachStatus::Unknown))),
+            (("rec_unused", (56, 58)), "end-nocoverage", "rec-avoid.cov", (FuzzEnd::NoCoverage, None)),
+        ];
+        for (target, sections, coverage, shown) in cases {
+            let ((function, range), what) = (target, format!("{} / {sections}", target.0));
+            let r = rig_for(|_| {}, rec_target(function, "src/rec.c", range, vec![]));
+            r.campaign_of(sections);
+            r.fuzz.on_stdout("-print_coverage=1", fixture(coverage));
+            for _ in 0..3 {
+                let text = r.call(harness_call()).await;
+                assert!(!text.contains("withdraw"), "{what}: {text}");
+            }
+            assert_eq!(campaigns(&r), 3, "{what}");
+            let st = r.tool.state.lock().unwrap();
+            assert!(st.campaigns.iter().all(|c| (c.ended, c.reach.as_ref().map(|r| r.status)) == shown), "{what}: {:?}", st.campaigns.iter().map(|c| (c.ended, c.reach.as_ref().map(|r| r.status))).collect::<Vec<_>>());
+            assert!(misses(&st.campaigns).is_empty(), "{what}");
+        }
     }
 
     /// The campaign's length is what the settings, the cluster's allowance

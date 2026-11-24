@@ -185,8 +185,9 @@ impl Short for VulnerabilityCandidate {
 /// Reproduce one cluster. Never fails the layer for a model/budget error:
 /// the note says what happened and the record carries what was observed.
 /// `observe` says the image holds a debugger, so a state no sanitizer
-/// reports can be watched for. `fuzz` is what the layer offers of
-/// fuzzing: where it is ready and the candidate fits, the cluster gets a
+/// reports can be watched for. `fuzz` is what the layer offers this
+/// cluster of fuzzing, `Off` unless its representative is offered a
+/// campaign (`fuzz::offered`): where it is ready, the cluster gets a
 /// fuzzing container of its own, made at its first campaign and torn down
 /// beside the reproduction container. `None`: the layer's deadline came
 /// before the cluster concluded anything, and it has no record; a cancel
@@ -203,14 +204,14 @@ pub async fn reproduce(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<Sou
     // Campaigns only where the address build is the cluster's: the replay
     // runs there.
     let fuzzing = match fuzz {
-        crate::fuzz::Offer::Ready(shared) if variant == Variant::AddressUndefined && crate::fuzz::fits(rep) => {
+        crate::fuzz::Offer::Ready(shared) if variant == Variant::AddressUndefined => {
             let limits = ResourceLimits { memory: cfg.fuzz.memory.clone(), cpus: cfg.cpus, pids_limit: cfg.pids_limit };
             Some((Arc::clone(shared), Arc::new(crate::fuzz::FuzzSite::new(ctx.sandboxes.clone(), ctx.scope.root.clone(), &shared.site.image, &name, limits))))
         }
         _ => None,
     };
     let unavailable = match fuzz {
-        crate::fuzz::Offer::Unavailable(why) if crate::fuzz::fits(rep) => Some(why.as_str()),
+        crate::fuzz::Offer::Unavailable(why) => Some(why.as_str()),
         _ => None,
     };
     let result = run_in(ctx, &sandbox, graph, sources, inventory, cluster, rep, variant, coverage_on, &cfg, dirs, observe, fuzzing.clone(), unavailable).await;
@@ -235,7 +236,7 @@ type Fuzzing = (Arc<crate::fuzz::Shared>, Arc<crate::fuzz::FuzzSite>);
 fn fuzzed<'a>(st: &'a ReproState, function: &str) -> prompts::Fuzzed<'a> {
     let inputs: Vec<&str> = st.inputs.iter().map(|i| i.path.as_str()).collect();
     let fixed: Vec<&str> = st.files.iter().filter(|(p, c)| (p == crate::fuzz::REPLAY_PATH && c == crate::fuzz::REPLAY_SOURCE) || crate::fuzz::is_tree_copy(p, c)).filter(|(p, _)| !st.harnesses.iter().any(|(h, _)| h == p)).map(|(p, _)| p.as_str()).collect();
-    prompts::Fuzzed { harnesses: &st.harnesses, inputs, fixed, campaigns: st.campaigns.iter().enumerate().map(|(i, c)| crate::fuzz::campaign_line(i, c, function)).collect() }
+    prompts::Fuzzed { harnesses: &st.harnesses, inputs, fixed, campaigns: st.campaigns.iter().enumerate().map(|(i, c)| crate::fuzz::campaign_line(i, c, function)).collect(), withdrawn: crate::fuzz::withdrawal(&st.campaigns, function) }
 }
 
 /// The reproducer's files a replay of a campaign's input is made of
@@ -304,8 +305,8 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     if observable {
         tools.push(Arc::new(ObserveReproducer { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), target: Arc::clone(&target), settings: settings.clone(), evidence: evidence.clone(), graph: Arc::clone(graph), debugger: observe }));
     }
-    // Offered where a campaign can run and the candidate's bytes decide
-    // (`fuzz::fits`); the note says where the fuzzing build's libraries are.
+    // Offered where a campaign can run and the candidate is offered one
+    // (`fuzz::offered`); the note says where the fuzzing build's libraries are.
     let fuzz_note = match &fuzzing {
         Some((shared, site)) => {
             tools.push(Arc::new(crate::fuzz::FuzzReproducer {

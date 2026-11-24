@@ -194,6 +194,9 @@ pub struct Fuzzed<'a> {
     pub fixed: Vec<&'a str>,
     /// One line per campaign, in order.
     pub campaigns: Vec<String>,
+    /// Why fuzzing was withdrawn from the cluster, once it was
+    /// (`fuzz::withdrawal`).
+    pub withdrawn: Option<String>,
 }
 
 /// The name a harness copy goes by across its versions: the harness's own
@@ -237,6 +240,9 @@ pub fn prior_context(iteration: u32, files: &[(String, String)], runs_summary: &
     }
     if !fuzzed.campaigns.is_empty() {
         s.push_str(&format!("--- fuzzing campaigns ---\n{}\n", fuzzed.campaigns.join("\n")));
+    }
+    if let Some(why) = &fuzzed.withdrawn {
+        s.push_str(&format!("{why}.\n"));
     }
     s.push_str(&format!("--- runs ---\n{runs_summary}\n--- last diagnostic ---\n{diagnosis}\n"));
     if !handover.trim().is_empty() {
@@ -325,7 +331,7 @@ mod tests {
             (".ngnomes-repro/ngnomes_replay.c".to_string(), "/* code's main */".to_string()),
             (".ngnomes-repro/crash-3f9a1c2b7d10.hex".to_string(), "# nGnomes fuzz input: 2 byte(s)\nabcd\n".to_string()),
         ]);
-        let fuzzed = Fuzzed { harnesses: &harnesses, inputs: vec![".ngnomes-repro/crash-3f9a1c2b7d10.hex"], fixed: vec![".ngnomes-repro/ngnomes_replay.c"], campaigns: vec!["1 (attempt 1): fuzz-1c9e04aa.c, 120 s, 3.4M executions, nothing crashed".into()] };
+        let fuzzed = Fuzzed { harnesses: &harnesses, inputs: vec![".ngnomes-repro/crash-3f9a1c2b7d10.hex"], fixed: vec![".ngnomes-repro/ngnomes_replay.c"], campaigns: vec!["1 (attempt 1): fuzz-1c9e04aa.c, 120 s, 3.4M executions, nothing crashed".into()], withdrawn: None };
         let s = prior_context(2, &files, "", "", "", &fuzzed);
         assert!(s.contains("--- .ngnomes-repro/crash-3f9a1c2b7d10.hex (an input a fuzzing campaign found, written by code) ---\n# nGnomes fuzz input: 2 byte(s)\n--- ") && !s.contains("abcd"), "{s}");
         assert!(s.contains("--- .ngnomes-repro/ngnomes_replay.c (written by code for the replay; not yours to edit) ---\n") && !s.contains("code's main"), "{s}");
@@ -333,6 +339,9 @@ mod tests {
         assert!(s.contains("--- .ngnomes-repro/tree-c8ca496d-rec_fuzzer.c ---\n/* the project's */"), "{s}");
         assert_eq!(s.matches("return 2;").count(), 1, "a replayed harness is shown once: {s}");
         assert!(s.contains("--- fuzzing campaigns ---\n1 (attempt 1): fuzz-1c9e04aa.c, 120 s"), "{s}");
+        assert!(!s.contains("withdrawn"), "{s}");
+        let gone = Fuzzed { withdrawn: Some("fuzz_reproducer is withdrawn from this cluster: campaigns 1 and 2 ran inputs and none got into rec_body()".into()), ..fuzzed.clone() };
+        assert!(prior_context(2, &files, "", "", "", &gone).contains("nothing crashed\nfuzz_reproducer is withdrawn from this cluster: campaigns 1 and 2 ran inputs and none got into rec_body().\n--- runs ---"));
         assert_eq!((harness_name(".ngnomes-repro/fuzz-1c9e04aa.c"), harness_name(".ngnomes-repro/tree-c8ca496d-rec_fuzzer.c")), ("fuzz.c".to_string(), "rec_fuzzer.c".to_string()));
     }
 

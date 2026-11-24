@@ -27,6 +27,7 @@ pub mod approach;
 pub mod cluster;
 pub mod coverage;
 pub mod fuzz;
+pub mod interface;
 pub mod ledger;
 pub mod observe;
 pub mod outcome;
@@ -332,9 +333,40 @@ impl Layer for ReproductionLayer {
             }
         }
 
-        // ---- fuzzing campaigns, for the candidates whose bytes decide:
-        // the toolchain, its probes and the fuzzing build, once per profile
-        let offer = if cfg.fuzz.enabled && images.contains_key(&Variant::AddressUndefined) && todo.iter().any(|cl| fuzz::fits(by_id[&cl.representative])) {
+        // ---- fuzzing campaigns, for the candidates whose bytes decide and
+        // that a harness reaches through the interface (`fuzz::offered`),
+        // decided once per cluster: the toolchain, its probes and the
+        // fuzzing build, once per profile, and only for those
+        let mut offered: HashSet<Uuid> = HashSet::new();
+        if cfg.fuzz.enabled {
+            let ways_in = interface::Interface::of(&graph);
+            let (mut by_class, mut blocked) = (0usize, 0usize);
+            let mut needed: std::collections::BTreeSet<String> = Default::default();
+            for cl in &todo {
+                let rep = by_id[&cl.representative];
+                if !fuzz::fits(rep) {
+                    continue;
+                }
+                by_class += 1;
+                match ways_in.reach(&graph, rep) {
+                    interface::Reach::Blocked { types, .. } => {
+                        blocked += 1;
+                        needed.extend(types);
+                    }
+                    interface::Reach::Silent | interface::Reach::Callable => {
+                        offered.insert(cl.id);
+                    }
+                }
+            }
+            if blocked > 0 {
+                let types: Vec<String> = needed.into_iter().collect();
+                summary.push_str(&format!("; fuzzing: {by_class} cluster(s) fit by class, {blocked} blocked by the interface (every interface function that reaches them takes {}, which only code outside the tree makes)", interface::pointers(&types)));
+            }
+            if by_class > 0 && !ways_in.applies {
+                summary.push_str("; fuzzing: the facts were made before typedef names were recorded, so the interface does not decide who is offered a campaign (the context layer records them when it runs again)");
+            }
+        }
+        let offer = if cfg.fuzz.enabled && images.contains_key(&Variant::AddressUndefined) && !offered.is_empty() {
             // What the setup costs, once per layer and in no cluster's
             // record: its wall time without held time, and the fresh tokens
             // of the fuzzing build's repair.
@@ -377,10 +409,13 @@ impl Layer for ReproductionLayer {
             .collect();
         let skipped_no_variant = todo.len() - jobs.len();
         let n_jobs = jobs.len();
-        let (ctx2, graph2, sources2, inv2, offer2) = (ctx.clone(), Arc::clone(&graph), Arc::clone(&sources), Arc::clone(&inventory), offer.clone());
+        let (ctx2, graph2, sources2, inv2, offer2, offered2) = (ctx.clone(), Arc::clone(&graph), Arc::clone(&sources), Arc::clone(&inventory), offer.clone(), Arc::new(offered));
         let results = pool
             .run_all(jobs, move |(cl, rep, img, v, cov, dirs, observe)| {
-                let (ctx, graph, sources, inv, offer) = (ctx2.clone(), Arc::clone(&graph2), Arc::clone(&sources2), Arc::clone(&inv2), offer2.clone());
+                let (ctx, graph, sources, inv) = (ctx2.clone(), Arc::clone(&graph2), Arc::clone(&sources2), Arc::clone(&inv2));
+                // A cluster whose representative is not offered a campaign
+                // reproduces as it does with fuzzing off.
+                let offer = if offered2.contains(&cl.id) { offer2.clone() } else { fuzz::Offer::Off };
                 async move {
                     if ctx.control.cancelled() {
                         return Err(Error::Cancelled);
