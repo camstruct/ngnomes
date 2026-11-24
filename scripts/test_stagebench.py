@@ -1443,6 +1443,22 @@ class Compare(ts.Scratch):
         b = self.arm("d", [scored(["silenced"])] * 2, [more] * 2)
         self.assertEqual(self.compared(a, b)[0], 0)
 
+    def test_the_fuzzing_image_an_arm_without_fuzzing_lacks_is_no_difference_and_two_in_one_arm_are(self):
+        fuzzed = {"tag": "ngnomes/tree-fuzz:0123456789ab", "id": "sha256:f1", "coverage": None,
+                  "toolchain": {"checks": ["bool", "null"], "left_out": ["pointer-overflow"], "symbolizer": "/usr/bin/llvm-symbolizer"}}
+        on = changed(MANIFEST, config__reproduction__fuzz={"enabled": True}, config_sha256="t2", observed__images__fuzz=fuzzed)
+        off = changed(MANIFEST, config__reproduction__fuzz={"enabled": False})
+        a = self.arm("a", [scored(["silenced"])] * 2, [off] * 2)
+        b = self.arm("b", [scored(["silenced"])] * 2, [on] * 2)
+        status, text = self.compared(a, b, ["config.reproduction.fuzz.enabled"])
+        self.assertEqual(status, 0, text)
+        # Repeats whose campaigns ran in other images, or with another toolchain, are no one arm.
+        for field, value in (("id", "sha256:f2"), ("toolchain", dict(fuzzed["toolchain"], left_out=[]))):
+            b = self.arm("b-" + field, [scored(["silenced"])] * 2, [on, changed(on, **{"observed__images__fuzz__" + field: value})])
+            status, text = self.compared(a, b, ["config.reproduction.fuzz.enabled"])
+            self.assertEqual(status, 2, text)
+            self.assertIn("within B, observed.images.fuzz.%s" % field, text)
+
     def test_manifests_of_one_arm_must_agree(self):
         a = self.arm("a", [scored(["silenced"])] * 2, [MANIFEST, changed(MANIFEST, config__reproduction__max_iterations=8)])
         b = self.arm("b", [scored(["silenced"])] * 2, [MANIFEST] * 2)
@@ -1883,6 +1899,32 @@ class Manifest(Base):
             self.assertEqual(manifest.used_variants({"stages": [{"stage": "reproduction", "summary": summary}]}), {"address+undefined", "thread"}, summary)
         self.assertEqual(manifest.used_variants({"stages": [{"stage": "reproduction", "summary": "1; variants: address+undefined: FAILED — no image | thread: "
                                                              "reused t; reproduced 0 of 1 cluster(s); first: x (address+undefined: reused y)"}]}), {"thread"})
+
+    def test_observe_records_the_fuzzing_image_its_campaigns_ran_in(self):
+        # The layer names the image after its variants; the profile maps it
+        # as `fuzz` and records the toolchain the fuzzing build was made with.
+        profile = os.path.join(self.data, "profiles", "0123456789ab" + "cd" * 26 + ".json")
+        p = json.load(open(profile))
+        p["sanitized_images"]["fuzz"] = "ngnomes/tree-fuzz:0123456789ab"
+        p["fuzz"] = {"ready": True, "symbolizer": "/usr/bin/llvm-symbolizer", "checks": ["bool", "null"], "left_out": ["pointer-overflow"], "install_attempts": 0}
+        write_json(profile, p)
+        out = self.at("m.manifest.json")
+        self.make(out)
+        docker = executable(self.at("docker"), '#!/bin/sh\n[ "$1 $2" = "image inspect" ] && echo "sha256:$5"\n')
+        setup = "; fuzzing's setup took 4 s and 0 fresh token(s); reproduced 1 of 1 cluster(s)"
+        ready = "1 cluster(s); %s; fuzzing: image ngnomes/tree-fuzz:0123456789ab (2 UBSan check(s); left out: pointer-overflow)%s" % (VARIANTS, setup)
+        self.ran_after([dict(self.later[0], summary=ready)] + self.later[1:])
+        r = self.observe(out, env={"NGNOMES_DOCKER": docker})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        seen = json.load(open(out))["observed"]
+        self.assertEqual(seen["images"]["fuzz"], {"tag": "ngnomes/tree-fuzz:0123456789ab", "id": "sha256:ngnomes/tree-fuzz:0123456789ab", "coverage": None,
+                                                  "toolchain": {"checks": ["bool", "null"], "left_out": ["pointer-overflow"], "symbolizer": "/usr/bin/llvm-symbolizer"}})
+        # Off, or unavailable this run, the layer names no image, and the manifest none.
+        for summary in ("1 cluster(s); %s; reproduced 1 of 1 cluster(s)" % VARIANTS,
+                        "1 cluster(s); %s; fuzzing unavailable: the build profile has no snapshot image to fuzz in%s" % (VARIANTS, setup)):
+            self.ran_after([dict(self.later[0], summary=summary)] + self.later[1:])
+            self.assertEqual(self.observe(out, env={"NGNOMES_DOCKER": docker}).returncode, 0)
+            self.assertEqual(sorted(json.load(open(out))["observed"]["images"]), ["address+undefined"], summary)
 
     def test_observe_names_a_binary_rebuilt_during_the_run_and_takes_the_digest_again(self):
         out = self.at("m.manifest.json")

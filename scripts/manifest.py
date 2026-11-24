@@ -61,7 +61,10 @@ models its model calls named, per layer and tier, its build profile
 (found in the data directory by the tree's name and the key its build
 stage recorded) with the sanitizer images of the variants its
 reproduction took (as its stage records name them), each with the id
-Docker gives it after the run, and what the patch layer read (`patch_inputs`:
+Docker gives it after the run, the fuzzing image among them where the
+layer names the one its campaigns ran in, with the toolchain the profile
+records for it (the UBSan checks the fuzzing build carries, those it
+leaves out, the symbolizer), and what the patch layer read (`patch_inputs`:
 the hash of the semantics, test conventions and guidelines the scan
 holds, which the data directory caches by tree). It also takes the
 measurement code's digest again (`measurement`), since the record was
@@ -501,12 +504,18 @@ def profile_of(scan_dir, run):
 # so the list runs to the clause the layer writes after it.
 VARIANT_USED = re.compile(r"(?:^|\| )([A-Za-z0-9+_-]+): (?:built|reused) (\S+?);?(?=\s|$)")
 VARIANTS_END = "; reproduced "
+# And, after the list, the image its fuzzing campaigns ran in, where the
+# toolchain and the fuzzing build were ready: "; fuzzing: image TAG (N UBSan
+# check(s); left out: …)". The profile maps it as the variant `fuzz`.
+FUZZ_IMAGE = re.compile(r"; fuzzing: image (\S+) \(")
+FUZZ_VARIANT = "fuzz"
 
 
 def used_variants(run):
     """The sanitizer variants a scan's reproduction took an image of, as its
     stage records name them: the patch layer patches only clusters a
-    reproduction reproduced, in their images."""
+    reproduction reproduced, in their images. The fuzzing build is one of
+    them (`fuzz`) where the layer names the image its campaigns ran in."""
     used = set()
     for s in run.get("stages") or []:
         if s.get("stage") != "reproduction":
@@ -517,7 +526,10 @@ def used_variants(run):
             continue
         part = text[at + len("variants: "):]
         end = part.find(VARIANTS_END)
-        used.update(m.group(1) for m in VARIANT_USED.finditer(part if end < 0 else part[:end]))
+        part = part if end < 0 else part[:end]
+        used.update(m.group(1) for m in VARIANT_USED.finditer(part))
+        if FUZZ_IMAGE.search(part):
+            used.add(FUZZ_VARIANT)
     return used
 
 
@@ -538,6 +550,12 @@ def observe(scan_dir, path):
             continue
         images[variant] = {"tag": tag, "id": answer([docker(), "image", "inspect", "--format", "{{.Id}}", tag]),
                            "coverage": ((profile or {}).get("image_coverage") or {}).get(variant)}
+        if variant == FUZZ_VARIANT:
+            # What the campaigns were built and read with, as the profile
+            # records the toolchain: the UBSan checks the fuzzing build
+            # carries, the standard build's it leaves out, the symbolizer.
+            tc = (profile or {}).get("fuzz") or {}
+            images[variant]["toolchain"] = {"checks": tc.get("checks") or [], "left_out": tc.get("left_out") or [], "symbolizer": tc.get("symbolizer") or ""}
     layers = []
     for s in run.get("stages") or []:
         if s.get("stage") not in layers:
