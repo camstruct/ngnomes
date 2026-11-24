@@ -93,7 +93,7 @@ EMPTIED = ("clusters.jsonl", "reproducers.jsonl", "patches.jsonl", "events.jsonl
 LEFT_OUT = ("reports.jsonl", "semantics.json", "test_conventions.json", "guidelines.json", "guidance.txt")
 REWRITTEN = ("run.json", "candidates.jsonl", "artifacts.jsonl", "artifacts", "clone.json")
 # The records the store writes through discovery: anything else copied is named.
-KNOWN = ("inventory.json", "functions.jsonl", "types.jsonl", "call_edges.jsonl", "objects.jsonl", "subsystems.jsonl", "units.jsonl",
+KNOWN = ("inventory.json", "functions.jsonl", "types.jsonl", "typedefs.jsonl", "call_edges.jsonl", "objects.jsonl", "subsystems.jsonl", "units.jsonl",
          "function_units.jsonl", "edges.jsonl", "api_roles.json", "project_rules.json", "fix_patterns.json")
 CONFIRM_TOKENS = 5_000_000
 # What the reproduction agent notes when the scan's token budget stopped it

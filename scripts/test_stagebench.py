@@ -218,6 +218,7 @@ class Base(ts.Scratch):
                             ("semantics.json", {"tree_hash": "t"}), ("guidelines.json", {"tree_hash": "t"}), ("test_conventions.json", {"tree_hash": "t"})):
             write_json(self.file(name), value)
         ts.jsonl(self.file("functions.jsonl"), [{"id": "f-fill", "name": "fill", "file": "lib/a.c", "line_start": 1, "line_end": 8}])
+        ts.jsonl(self.file("typedefs.jsonl"), [{"name": "count_t", "target": "unsigned long", "file": "lib/a.h", "line": 3}])
         ts.jsonl(self.file("clusters.jsonl"), [{"id": "k-old", "representative": "fill-at", "members": ["fill-at"]}])
         ts.jsonl(self.file("reproducers.jsonl"), [{"id": "r-old", "candidate": "fill-at", "cluster": "k-old", "expected_matched": True}])
         ts.jsonl(self.file("patches.jsonl"), [{"cluster": "k-old", "candidate": "fill-at", "diff": ""}])
@@ -319,7 +320,7 @@ class Clone(Base):
         before = snapshot(self.base)
         dest, unknown = self.clone()
         # Discovery's records, as they are; what a later layer wrote, empty or left out.
-        for name in ("functions.jsonl", "inventory.json", "api_roles.json", "observations.json"):
+        for name in ("functions.jsonl", "typedefs.jsonl", "inventory.json", "api_roles.json", "observations.json"):
             self.assertEqual(sha256(os.path.join(dest, name)), before[name], name)
         self.assertEqual(unknown, ["observations.json"], "a file the store is not known to write through discovery is named")
         for name in ("clusters.jsonl", "reproducers.jsonl", "patches.jsonl", "events.jsonl"):
