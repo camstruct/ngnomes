@@ -1300,14 +1300,14 @@ async fn an_investigation_asks_what_a_comparison_leaves_out() {
     // By the facts alone: the one function that takes two `cfg` and reads some of its fields.
     let graph = Graph::load(&c).unwrap();
     let in_scope = store.inventory(c.scan).unwrap().unwrap().sources.into_iter().collect();
-    let targets = hunt::plan(&graph, &Default::default(), &Default::default(), &in_scope, true, 8);
+    let targets = hunt::plan(&graph, None, &Default::default(), &Default::default(), &in_scope, true, 8);
     let completeness: Vec<&hunt::Target> = targets.iter().filter(|t| t.kind == hunt::Kind::Completeness && !t.key.ends_with("#2")).collect();
     assert_eq!(completeness.len(), 1, "{targets:?}");
     // With room to spare, the same question is put a second time.
     assert_eq!(targets.iter().filter(|t| t.label == "completeness: cfg_same (second run)").count(), 1, "{targets:?}");
-    assert_eq!(hunt::plan(&graph, &Default::default(), &Default::default(), &in_scope, true, 1).len(), 1);
+    assert_eq!(hunt::plan(&graph, None, &Default::default(), &Default::default(), &in_scope, true, 1).len(), 1);
     assert!(completeness[0].label == "completeness: cfg_same" && completeness[0].lead.contains("Fields it reads: port, verify\nFields it never touches: ca_set, depth"), "{}", completeness[0].lead);
-    assert!(hunt::plan(&graph, &Default::default(), &Default::default(), &in_scope, false, 8).iter().all(|t| t.kind != hunt::Kind::Completeness), "with the logic class off, its questions are not asked");
+    assert!(hunt::plan(&graph, None, &Default::default(), &Default::default(), &in_scope, false, 8).iter().all(|t| t.kind != hunt::Kind::Completeness), "with the logic class off, its questions are not asked");
 
     let report = DiscoveryLayer::new().run(&c).await.unwrap();
     assert!(report.summary.contains("investigations: 1 run (1 completeness), 1 finding(s)"), "{}", report.summary);
@@ -1399,6 +1399,77 @@ async fn investigations_go_where_the_hunters_point() {
     assert!(task.contains("WHAT THE HUNTERS RAISED HERE\n2 point(s) were raised in the starting function"), "{task}");
     let (first, second) = (task.find("- [logic, estimate 0.40, trigger: input] ca_set is stored and never consulted when a connection is reused").expect("the better point"), task.find("- [logic, estimate 0.30, trigger: input] verification can be switched off behind an established peer").expect("the other point"));
     assert!(first < second, "best first");
+    drop(requests);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// Plays hunters and investigations that find nothing.
+struct NothingMock {
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+#[async_trait]
+impl LlmProvider for NothingMock {
+    fn name(&self) -> &str {
+        "nothing"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        self.requests.lock().unwrap().push(req.clone());
+        let system = req.messages.iter().find(|m| m.role == Role::System).map(|m| m.content.clone()).unwrap_or_default();
+        let mut resp = if system.contains("investigating ONE question") {
+            ChatResponse::calls(vec![ToolCall { id: "h".into(), name: "submit_findings".into(), arguments: json!({"findings": [], "examined": "the decision and what it calls"}) }])
+        } else {
+            ChatResponse::text(json!({"families": [], "points": [], "roles": [], "rules": []}).to_string())
+        };
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+/// A decision the ledger holds to rules calls the function one of them
+/// is about, by its name: that function is asked about next, as a
+/// decision of its own, with the rule that named it first in its task.
+#[tokio::test]
+async fn the_callee_a_decisions_rules_name_is_asked_about_next() {
+    use ngnomes_core::domain::ProjectRule;
+    let root = std::env::temp_dir().join(format!("ngnomes-named-{}", Uuid::new_v4()));
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/cookie.c"),
+        "#include <time.h>\nstruct cookie { long expires; };\n\nstatic int is_public_suffix(const struct cookie *co, const char *domain, const char *host)\n{\n    /* a domain that is a public suffix is not acceptable for this host */\n    return !psl_acceptable(domain, host);\n}\n\nstatic long expiry_clock(void)\n{\n    return (long)time(NULL);\n}\n\nint cookie_add(struct cookie *co, const char *domain, const char *host)\n{\n    if(is_public_suffix(co, domain, host))\n        return 1;\n    co->expires = expiry_clock();\n    return 0;\n}\n\nint main(void)\n{\n    struct cookie c;\n    return cookie_add(&c, \"example\", \"example\");\n}\n",
+    )
+    .unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let llm = Arc::new(NothingMock { requests: Mutex::new(vec![]) });
+    let mut cfg = investigation_config();
+    cfg.discovery.rules = true;
+    cfg.discovery.specialists = false;
+    cfg.discovery.max_points_verified = 0;
+    cfg.discovery.hunts = 2;
+    let c = ctx(&root, store.clone(), llm.clone(), cfg);
+    // A stored ledger, as a resumed scan has it: "cookie" is in nearly every rule, "public" and "suffix" in one.
+    let rule = |id: &str, rule: &str, quote: &str| ProjectRule { id: id.into(), source: "docs/cookies.md".into(), external: false, quote: quote.into(), rule: rule.into(), subjects: vec![] };
+    let mut rules = vec![
+        rule("r0", "A cookie whose domain is a public suffix is ignored unless the domain is identical to the request host.", "If the domain-attribute is a public suffix and identical to the request-host, let the domain-attribute be the empty string; otherwise ignore the cookie entirely."),
+        rule("r1", "A cookie whose expiry date has passed is removed from the jar.", "When the expiry date of a cookie is in the past, the cookie is removed from the cookie jar."),
+    ];
+    rules.extend((2..20).map(|i| rule(&format!("r{i}"), &format!("Header {i} of a cookie response is parsed in order."), "A cookie response header is parsed in the order it was sent.")));
+    store.put_project_rules(c.scan, rules).unwrap();
+
+    let report = DiscoveryLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("investigations: 2 run (2 decision; 1 of the decisions at a callee its caller's rules name), 0 finding(s)"), "{}", report.summary);
+    let requests = llm.requests.lock().unwrap();
+    let tasks: Vec<&str> = requests.iter().filter(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains("investigating ONE question"))).map(|r| r.messages[1].content.as_str()).collect();
+    let named = tasks.iter().find(|t| t.contains("WHAT THE FACTS SHOW\n`is_public_suffix`")).expect("the named callee was asked about");
+    assert!(named.contains("`cookie_add` calls it and is held to rule(s) r0, and by its name this function is where they are enforced") && named.contains("the name carries \"public\", \"suffix\""), "{named}");
+    let first = named.lines().find_map(|l| l.strip_prefix("--- rule ")).unwrap_or_default();
+    assert!(first.starts_with("r0 "), "the rule that named it comes first: {named}");
+    // `expiry_clock` carries the word of rule r1 too, but its body is about nothing in it.
+    assert!(!tasks.iter().any(|t| t.contains("`cookie_add` calls it") && t.contains("`expiry_clock`")), "{tasks:?}");
     drop(requests);
     fs::remove_dir_all(&root).ok();
 }

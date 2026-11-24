@@ -493,6 +493,22 @@ ceiling, not a quota.
 | `lifecycle` | A shared object with a release site and several functions that touch it, where the scanned code allocates, releases or writes it. Ranked by the share of the object's users that create or release it: a context every function is passed cannot be followed | Can a pointer outlive the object, or can it be released twice or used half-built? |
 | `holding` | A function that hands a struct member to code whose name says it may keep it (new, create, init, set, add, register, store …), does not release the member itself, while another function does. Ranked by how many such members there are and how few places release each | Can what is handed on outlive the release? Who keeps the bare pointer, and can the keeper live longer than the owner, or the member be replaced while something still refers to the old value? |
 
+A decision held to rules is often enforced in a function it calls, one named after
+what a rule is about: the check that a cookie's domain is no public suffix, under the
+function that stores the cookie. Read under the caller's question it is one call of
+many. So code reads the decision's direct callees, one definition per name, and finds
+those a rule names: by a word of its name that at most 5% of the ledger's rules use
+and at most 0.5% of the tree's function names carry (one name always may), that no
+other of those callees carries, where the callee's text shares at least three words
+with the rule. A named callee the scan hunts is asked about right after its caller,
+as a decision of its own: its lead says which of the caller's rules name it and by
+which words, and its task shows those rules first, then its own. The facts' shape
+gives up its next seat for it, so the hunters keep two seats in three, and the
+callees its own rules name follow it the same way. It is the function's one decision
+question: a callee whose own target came earlier keeps that place. Which callee to
+ask about is decided by code from names and bodies; what the agent concludes there
+stays its own.
+
 With fewer targets than investigations, the best ones are asked a second time. The
 second run comes after the first and is told what the first examined and reported,
 and asked for a different invariant: two runs on one prompt at once settle on the
@@ -1208,8 +1224,9 @@ read through the grader and across many cases. Nothing the grader says reaches a
 scan.
 
 Model-free helpers show what code sees in a tree or a stored scan: `hunt_plan` (the
-investigations a scan would run), `pairwise_report` (a tree's comparisons, copies
-and hand-offs), `policy_report` (what a tree's security policy comes to) and
+investigations a scan would run, with its stored rule ledger, and what the callees a
+decision's rules name add and displace), `pairwise_report` (a tree's comparisons,
+copies and hand-offs), `policy_report` (what a tree's security policy comes to) and
 `rank_eval` (a stored verification queue replayed under two orderings).
 
 ## Status and limitations
@@ -1226,7 +1243,7 @@ signals and the verifier do that job today).
 | Area | Limitation |
 |---|---|
 | Triggers | Who decides a trigger is a model's judgement at every stage. Code checks what it can see (the reproducer's approach, an injected allocation failure, the policy passage, the observed signal), so "vulnerability" means that nothing recorded says otherwise, not that reachability by input was proved. A person decides before anything is sent |
-| Investigations | They are few by design (`discovery.hunts`). On a large tree most decisions, surfaces, objects and hand-offs are not asked about, and the ones that are were ranked by simple counts |
+| Investigations | They are few by design (`discovery.hunts`). On a large tree most decisions, surfaces, objects and hand-offs are not asked about, and the ones that are were ranked by simple counts. A callee a decision's rules name is known by a share of the tree's function names, which on a large tree lets common verbs through |
 | Shapes | The comparison shape covers two parameters of one struct type: a decision that compares a request with a stored object of another type is found only by its name or purpose, or through the rule ledger. A hand-off is known by the callee's name: a keeper whose name does not say it keeps what it is given is not asked about |
 | Security policy | Found by its file's name. A policy kept in a file called something else, or on a web page, is not read |
 | Fix history | Needs a build image. The benches skip the build and so run without it |
