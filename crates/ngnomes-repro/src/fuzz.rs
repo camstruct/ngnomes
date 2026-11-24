@@ -349,10 +349,12 @@ fn cwe_number(c: &VulnerabilityCandidate) -> Option<u32> {
 /// never asked. Only where the bytes decide: a byte search cannot reach
 /// what the calling application or a failing environment triggers. Not a
 /// point found reachable only by misusing the interface. And not one the
-/// verifier left to an observed state that predicts no sanitizer's
-/// report: `observable` says the defect can show without one, and a write
-/// a campaign pushes past the object, by varying the input's lengths, is
-/// the sanitizer's to stop.
+/// verifier left to an observed state that predicts no sanitizer's report
+/// (`predicts_sanitizer`): `observable` says the defect can show without
+/// one, and a campaign stops only on a report. Where the claim predicts
+/// one too, a campaign that varies the input's lengths may push the write
+/// past the object, where AddressSanitizer would stop it; no stored scan
+/// holds a campaign, so how often it does is not measured.
 ///
 /// This is the class test; `offered` adds what the facts say of the way in.
 pub fn fits(c: &VulnerabilityCandidate) -> bool {
@@ -363,9 +365,22 @@ pub fn fits(c: &VulnerabilityCandidate) -> bool {
     };
     let signal = !matches!(c.expected_signal, ExpectedSignal::Hang | ExpectedSignal::Tsan | ExpectedSignal::Msan | ExpectedSignal::Assertion);
     let trigger = matches!(c.decided_by(), Trigger::Input | Trigger::Unknown);
-    let sanitizer = matches!(c.expected_signal, ExpectedSignal::Asan | ExpectedSignal::Ubsan | ExpectedSignal::Crash);
-    let state_only = !sanitizer && c.verification.as_ref().is_some_and(|v| !v.observable.is_empty());
+    let state_only = !predicts_sanitizer(c) && c.verification.as_ref().is_some_and(|v| !v.observable.is_empty());
     family && signal && !c.promoted() && trigger && !state_only && !c.misuse_only()
+}
+
+/// Whether the claim predicts a report of AddressSanitizer or
+/// UndefinedBehaviorSanitizer, the reports a campaign stops on: the
+/// verdict's prediction where it named one (`none` is no report, and a
+/// report of another tool none a campaign stops on), and the point's
+/// expected signal where it named none or a name off the list.
+pub fn predicts_sanitizer(c: &VulnerabilityCandidate) -> bool {
+    let named = c.verification.as_ref().map(|v| v.predicted_report.trim()).filter(|n| !n.is_empty());
+    match named {
+        Some(n) if n.eq_ignore_ascii_case(ngnomes_core::domain::NO_REPORT) => false,
+        Some(n) if ngnomes_core::domain::ReportKind::named(n).is_some() => ngnomes_core::domain::ReportKind::named(n).is_some_and(|k| matches!(k.tool, "asan" | "ubsan")),
+        _ => matches!(c.expected_signal, ExpectedSignal::Asan | ExpectedSignal::Ubsan | ExpectedSignal::Crash),
+    }
 }
 
 /// Whether a campaign is offered for the candidate: its class fits, and
@@ -3112,6 +3127,20 @@ mod tests {
             state(c);
             c.expected_signal = ExpectedSignal::Unknown;
         }), "a state with no report predicted");
+        // The verdict's prediction, named before reproduction, decides where
+        // it named one: `none` keeps a point out whatever the generator
+        // expected, a sanitizer's report lets it in, another tool's does not.
+        let predicting = |c: &mut VulnerabilityCandidate, report: &str, signal| {
+            state(c);
+            c.expected_signal = signal;
+            c.verification.as_mut().unwrap().predicted_report = report.into();
+        };
+        assert!(!with(&|c| predicting(c, "none", ExpectedSignal::Asan)), "an intra-object write no sanitizer sees");
+        assert!(with(&|c| predicting(c, "asan heap-buffer-overflow", ExpectedSignal::Unknown)));
+        assert!(with(&|c| predicting(c, "ubsan index-out-of-bounds", ExpectedSignal::Unknown)));
+        assert!(!with(&|c| predicting(c, "assertion", ExpectedSignal::Asan)));
+        assert!(with(&|c| predicting(c, "a report off the list", ExpectedSignal::Asan)), "a name off the list leaves it to the expected signal");
+        assert!(!with(&|c| predicting(c, "a report off the list", ExpectedSignal::Unknown)));
         assert!(!with(&|c| c.verification = Some(Verification { verdict: Some(Verdict::Confirmed), api_misuse_only: true, ..Default::default() })));
         assert!(with(&|c| c.verification = Some(Verification { verdict: Some(Verdict::Confirmed), attacker_reachable: true, ..Default::default() })));
     }

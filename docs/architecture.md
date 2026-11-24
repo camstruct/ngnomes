@@ -959,9 +959,12 @@ reports, whatever the point says it shows as; that predicts no hang, race,
 uninitialised read or assertion; that a pass raised, not a signal a reproduction
 ran into, whose trigger nobody was asked about; whose trigger the input decides, or
 nobody established; and that the verifier did not find reachable only by misuse.
-A candidate the verifier left to an observed state fits only where it predicts a
-sanitizer's report as well: a campaign that varies an input's lengths pushes a
-write past the object, where AddressSanitizer stops it. Concurrency, logic and
+A candidate the verifier left to an observed state fits only where its claim
+predicts a report of AddressSanitizer or UndefinedBehaviorSanitizer as well, since
+a campaign stops only on a report: by the report the verdict predicts where it
+named one (`none` keeps it out), else by the point's expected signal. A campaign
+that varies an input's lengths may push such a write past the object, where
+AddressSanitizer would stop it; how often it does is not measured. Concurrency, logic and
 input-family defects are not fuzzed: their oracles are ThreadSanitizer, a quoted
 rule and the observer.
 
