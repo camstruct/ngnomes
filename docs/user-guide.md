@@ -233,7 +233,7 @@ written to a config file; the config names the environment variable.
 | `discovery.challenges` | `10` | rejections given a second, independent look |
 | `discovery.variants` | `6` | confirmed findings whose siblings are looked for, and investigations asked a second time |
 | `reproduction.max_clusters` | `10` | root causes reproduced per scan, by priority |
-| `reproduction.fuzz.enabled` | `false` | offer bounded libFuzzer campaigns to the candidates whose bytes decide; the first scan of a project installs clang's runtime into the build image and makes a second sanitizer build |
+| `reproduction.fuzz.enabled` | `false` | offer bounded libFuzzer campaigns to the candidates whose bytes decide and that a harness can reach through the project's interface (the summary counts those it cannot, and the types they need); the first scan of a project installs clang's runtime into the build image and makes a second sanitizer build. A scan whose facts were made before typedef names were recorded offers by class alone, and says so, until its context layer runs again |
 | `patch.max_clusters` | `10` | reproduced root causes patched per scan |
 | `guidelines.fetch_external` | `false` | also read the pages and specifications the tree links to (network) |
 | `report.credit` | `""` | name credited as discoverer; the operator when empty |

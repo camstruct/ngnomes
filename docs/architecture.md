@@ -328,6 +328,7 @@ the table lists.
 | Member chains | A member access more than one step deep (`a->b.c`) is a touch on the struct the last member belongs to. The chain is resolved once every file's types are known, and dropped where it runs through a type the tree does not define |
 | Members handed on | A member passed to a call (`f(p->buf)`, `free(a->b.c)`) is recorded as handed to, or freed by, that callee. It is the member that is released, not the object: such a line is no release site of the struct, and its function is not one of those that manage it |
 | One name per struct | Code declares objects of one struct under several names (`struct _doc`, `doc_t`, a pointer typedef `docPtr`). Every touch is filed under the name the struct's own record carries, and the record lists the others, so the writers of a field under one name meet its readers under another, and a later layer can resolve a type as a declaration writes it. A struct that has only a typedef's name (`typedef struct { … } name_t;`) has its record under that name |
+| Type names | Every name a `typedef` declares is recorded, one per declarator (and a C++ `using` alias), with the type it stands for as written: a scalar, a struct by its tag, a function type or a pointer to one. They are the type names the tree gives itself, beside the struct records: Layer 4 tells a type the tree declares from one only code outside it makes by them. They are stored even where the tree declares none, so facts made before they were recorded are known as such |
 | Any source | A file in another encoding is read with each stray byte replaced, and a tree nested thousands of levels deep (a generated table, an expression of thousands of terms) is walked without recursion: neither stops the pass |
 | Indirect edges | A function whose address is taken, directly or through a file-scope table of pointers, gets indirect call edges, so dispatch through function pointers keeps it reachable. Like a call, the address reaches every definition the function's file has of the name. A table that several files define (one per backend) is, for a reference from another file, the one of the first file in path order, the same each time the facts are made. A table's members are resolved as calls are: a definition in the table's own file, then, for a table a header defines (a copy in every file that includes it), one in the file whose copy is used, then one that is not static. A name a declaration or a definition declares takes no address, however its declarator is written (`char *f(…)`, `int (f)(…)`): a prototype inside a body, or a later function that error recovery took into a body left open |
 | Stable ids | A function id is derived from the file, the name and the starting line, so the pass yields the same ids each time it runs on a tree |
@@ -963,6 +964,39 @@ write past the object, where AddressSanitizer stops it. Concurrency, logic and
 input-family defects are not fuzzed: their oracles are ThreadSanitizer, a quoted
 rule and the observer.
 
+A candidate whose class fits is offered a campaign only where a harness can get to
+it (`fuzz::offered`, by `interface::Interface` from the facts). A harness uses only
+the interface: the functions a public header declares, the project's fuzz harnesses
+and the operator's `entry:` hints, those of them in the build. It makes what it
+passes: bytes, sizes, structs the headers define, an object the interface hands out,
+NULL for a struct the tree keeps to itself. It cannot make a pointer to a type no
+code of the tree makes: a `T *`, neither const nor a function pointer nor written
+with a `struct` keyword, whose `T` is not a builtin or a C library or POSIX type,
+not a name C reserves, not a name the tree declares (a struct record, an alias of
+one, a typedef name, a tag a typedef names, an object-like macro), not one an
+interface function hands out (a `T *` it returns, a `T **` it writes) and not one
+the tree allocates itself. That is a handle of a library below, which the
+application that opens it makes, as a display connection is made by the windowing
+library's open call. An interface function that takes one is not callable from a
+harness. The candidate is refused where the facts reach its function from the
+interface, over every resolved call and address taken, and every interface function
+that reaches it takes such a pointer; the layer's summary counts the clusters
+refused so and names the types. Where the facts say nothing (the function is not in
+them, no interface function reaches it, or they were made before typedef names were
+recorded, which the summary says) the class decides alone. A tree where every
+candidate that fits is refused sets nothing of fuzzing up.
+
+What the facts cannot see is a library that opens its own connection behind a
+handle a harness can make: the interface reaches the function, and no input of a
+harness does. The campaigns show it. A campaign that ran inputs through instrumented
+code (it found nothing, ended on a crash elsewhere, or on an input over its time or
+its memory) and whose coverage pass found the function's own line unreached is a
+miss, unless the input it ended on was running in the function: the pass reads the
+corpus, which never holds that input. An unknown or inlined reach is no miss, nor is
+a campaign that did not run the project. The first miss's answer says that a second
+withdraws the tool; after the second, a call runs nothing and says why, and the next
+attempt is told.
+
 *The toolchain and the fuzzing image*, once per layer run:
 
 - A fixed probe, in a container of the build snapshot without the tree or the
@@ -1559,7 +1593,7 @@ signals and the verifier do that job today).
 | Field flows | Cover accesses through a typed variable (`p->len`, `a->b.c`). A write through an alias or a cast is not seen |
 | Arm differences | Seen only where some arm makes the test: a check missing from every arm, a dispatch through a table of function pointers, and a check of a parameter or a local (a length the caller passed) are not. A local has the type of its first declaration in the function, so where two blocks declare one name with different types a member can be filed under the other's struct. Most differences are meant; which are not is left to the hunters that read the line |
 | Trigger values | Where no campaign fits or runs, concrete triggering values come from reasoning and bounded enumeration. Defects that need precise timing or multi-process state are the hardest class |
-| Fuzzing | Off by default. A campaign stops at its first crash, and the next gets past another function's crash only with a harness or seeds that avoid it. It fits only the families whose defects show as a fault, and only where the input decides the trigger. It is blind to the UndefinedBehaviorSanitizer checks the probe left out, to the C++-only checks, to defects that need an allocation over 256 MB, and to leaks, hangs and states. A build that will not take clang gets no campaigns. The gate places a fault at its function: a fault more than two calls below a candidate the harness calls itself (its callees by the facts aside), a candidate beyond the eight frames in the project a stack keeps, and a use after release a family other than the temporal one predicts, faulting in a reader the candidate does not call, are reproduced by a driver, not a campaign. clang and gcc can differ beyond the probed checks (optimisation, stack frame sizes, uninitialised memory, state kept between inputs), so an input found at the candidate may not replay. A harness can still misuse the interface or steer inputs with a predicate over public fields; the advisory ships the harness and says a campaign found the input |
+| Fuzzing | Off by default. A campaign stops at its first crash, and the next gets past another function's crash only with a harness or seeds that avoid it. It fits only the families whose defects show as a fault, and only where the input decides the trigger. The facts refuse it only a candidate behind a handle no code of the tree makes; they cannot see a library that opens its own connection behind a handle a harness makes, which two campaigns that never get in withdraw it from. The interface rule fails open where the facts have gaps: a definition a macro stamps out or a generated source the facts lack, a name two definitions share, a tree typedef of a pointer to an outside type (it reads types as written, not through typedefs). The other way, a helper library's handle (an allocation library's context) that the tree never allocates for itself counts as one only code outside the tree makes, though a harness could make it; no such tree has been measured. It is blind to the UndefinedBehaviorSanitizer checks the probe left out, to the C++-only checks, to defects that need an allocation over 256 MB, and to leaks, hangs and states. A build that will not take clang gets no campaigns. The gate places a fault at its function: a fault more than two calls below a candidate the harness calls itself (its callees by the facts aside), a candidate beyond the eight frames in the project a stack keeps, and a use after release a family other than the temporal one predicts, faulting in a reader the candidate does not call, are reproduced by a driver, not a campaign. clang and gcc can differ beyond the probed checks (optimisation, stack frame sizes, uninitialised memory, state kept between inputs), so an input found at the candidate may not replay. A harness can still misuse the interface or steer inputs with a predicate over public fields; the advisory ships the harness and says a campaign found the input |
 | Writes inside owned memory | Seen only when contiguous with the object's edge and changing the bytes there. Where one function both overruns a member and assigns the neighbouring member, the facts cannot tell the two writes apart and nothing is reported |
 | Releases into a pool | An access after the project's own release is seen only in the first eight bytes of what the prediction points at, and only for a release function that never reaches `free()`. A double release into a pool, an out-of-bounds read inside a pool or a struct, and uninitialised reads (there is no MemorySanitizer variant) have no oracle |
 | Credentials | A credential at an unnamed host is decided on the wire. Code cannot see whether the reproducer switched on an option that is documented to forward credentials; the verifier and the reader of the advisory are the check. Only the credential carriers listed in Layer 4 are recognised |

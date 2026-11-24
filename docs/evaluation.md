@@ -1161,7 +1161,7 @@ SMTP command construction) were reproduced by a driver assertion with
 the peer sending scripted replies: 5 model calls and 135 k tokens once
 three obstacles in the reproduction tools were removed.
 
-**Who is offered a campaign, and where its fault counts.** Both rules
+**Who is offered a campaign, and where its fault counts.** The rules
 were replayed by code, no model, on 18 stored scans: the libexpat,
 libxml2, curl, cJSON and zlib trials, a curl bench scan, eleven OpenSSL
 CVE scans and libXi's set.
@@ -1184,6 +1184,22 @@ CVE scans and libXi's set.
   the facts' callees to depth two, and all five are refused: in each
   the driver called the candidate itself. Two of those five lie within
   two calls on the stack, through edges the facts lack.
+- Asked where a harness can get to them (`fuzz_offers`, on facts made
+  again from each tree), the 693 upheld points that are not signals a
+  reproduction ran into split by tree. In libXi's (dev data: read to
+  make the rule) 83 of the 89 interface functions take a pointer to a
+  type the tree never declares, 82 of them a `Display *`, and 179 of its
+  183 points are refused, all 71 that fit among them; the 4 left are in
+  its release function, which the caller triggers. In the other 17 scans
+  none of 510 is refused, and the 45 that fit stay offered, the points at
+  the fixes of nine byte-triggered OpenSSL memory CVEs among them. Two of those 45 are
+  offered because the facts say nothing of them: a converter libexpat
+  stamps out by macro, which the facts lack, and a replacement of
+  `getenv` built only on VMS, which no interface function reaches. Of
+  every function, 95.7% of libXi's are out of reach, 0.08% of OpenSSL's
+  (types declared in its template headers) and none of the other trees'.
+  On each scan's own facts, with the tree's typedef names read beside
+  them, the same points are refused.
 
 **Observability.** Event emission took 5 ms of a 181-second run; full
 model input and output for its 26 calls took 129 KiB compressed.
