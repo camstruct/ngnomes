@@ -45,9 +45,50 @@ pub struct Target {
     /// The function, its path from the entry point and its callees: a
     /// signature frame in any of these counts as "the predicted place".
     pub scope_functions: Vec<String>,
+    /// The candidate's callees to depth two, by the facts, and the
+    /// functions its text names: under `Place::Own` a fault in one of
+    /// these counts with the candidate further up the same stack.
+    pub below: Vec<String>,
+    /// How a signal is placed against the candidate.
+    pub place: Place,
     pub variant: Variant,
     /// The static facts an observed state is decided against.
     pub facts: Arc<observe::Facts>,
+}
+
+/// How a run's signal is placed against the candidate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Place {
+    /// A driver aims at one defect: a frame among the first in the
+    /// project that is on the candidate's path from its entry, among its
+    /// callees, named by its text, or in its file places the signal.
+    #[default]
+    Path,
+    /// An input a fuzzing campaign found, which aimed at no defect: the
+    /// innermost frame in the project must be the candidate's, or a
+    /// function below it with the candidate further up the same stack;
+    /// the kind must be the family's own, and a hang or a leak is never
+    /// a match.
+    Own,
+}
+
+impl Target {
+    /// The same target judged by the own-place rule.
+    pub fn own(&self) -> Target {
+        Target { place: Place::Own, ..self.clone() }
+    }
+
+    /// The target a stored record is judged against wherever it is run
+    /// again: by the own-place rule when its matched run replays an input
+    /// a campaign found, and by the path rule otherwise.
+    pub fn for_record(self, record: &ngnomes_core::domain::Reproducer) -> Target {
+        Target { place: if record.found_by_campaign() { Place::Own } else { Place::Path }, ..self }
+    }
+
+    /// Where the candidate is, for `outcome::at_candidate`.
+    pub fn spot(&self) -> outcome::Spot<'_> {
+        outcome::Spot { function: &self.function, file: &self.file, range: self.range, below: &self.below }
+    }
 }
 
 /// Limits and environment for runs.
@@ -486,6 +527,9 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
         return (false, "no signal observed".into());
     }
     let Some(sig) = &obs.signature else { return (false, "no signature".into()) };
+    if target.place == Place::Own {
+        return judge_own(target, obs, sig);
+    }
     if obs.outcome == ReproOutcome::HangTimeout {
         // Only a predicted hang is one. A reproducer that hammers a race
         // under a sanitizer and runs out of time has shown that it is
@@ -533,6 +577,48 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
         (true, false) => (false, format!("{} {} in the predicted place, but that kind does not fit the {} family of this candidate — a different defect at the same spot (recorded as a side observation)", sig.tool, sig.kind, c.family.as_str())),
         (false, _) => (false, format!("{} {} fits the prediction but no project frame is in {} or on its path ({}); the fault is elsewhere (side observation)", sig.tool, sig.kind, target.function, target.scope_functions.iter().take(8).cloned().collect::<Vec<_>>().join(", "))),
     }
+}
+
+/// `judge` by the own-place rule, for an input a fuzzing campaign found:
+/// the search aimed at no defect, so the first fault anywhere under the
+/// entry is no evidence of this one. A hang, a leak and a fault the
+/// harness raised never match; the signal class is checked as for any
+/// run; the innermost frame in the project must be the candidate's
+/// (`outcome::at_candidate`); and the kind must be the family's own, with
+/// no family that takes every kind, and a SEGV on the zero page only for
+/// the families a NULL dereference belongs to.
+fn judge_own(target: &Target, obs: &Observed, sig: &ngnomes_core::domain::CrashSignature) -> (bool, String) {
+    let c = &target.candidate;
+    let what = format!("{} {}", sig.tool, sig.kind);
+    if obs.outcome == ReproOutcome::HangTimeout {
+        return (false, "the run ran out of time: an input a fuzzing campaign found is replayed for a fault, and a hang shows no place".into());
+    }
+    if sig.tool == "lsan" {
+        return (false, "a leak report: an input a fuzzing campaign found is replayed for a fault, and a leak is not one".into());
+    }
+    let at = outcome::at_candidate(sig, &target.spot());
+    if let outcome::Innermost::Driver(frame) = &at {
+        return (false, format!("{what} raised by the harness itself ({frame} is the innermost frame), not by the target"));
+    }
+    if !outcome::signal_class_matches(c.expected_signal, c.family, obs) {
+        return (false, format!("observed {:?} ({what}) but the candidate predicts {} — a different signal class; this is NOT a reproduction of this candidate", obs.outcome, crate::prompts::signal_text(c.expected_signal)));
+    }
+    let Some(frame) = at.frame().map(str::to_string) else {
+        return (false, format!("{what} carries no frame in the project's code, so its place cannot be checked"));
+    };
+    if !at.at_candidate() {
+        return (false, format!("{what} at {frame}, which is not {}() or a function it calls with it on the stack: the fault is elsewhere", target.function));
+    }
+    let zero_page = outcome::zero_page(sig, &obs.report) && !matches!(c.family, CweFamily::Pointer | CweFamily::Resource);
+    if c.family == CweFamily::Input || zero_page || !outcome::family_matches(c.family, obs) {
+        let why = if zero_page { format!("a SEGV on the zero page is a NULL dereference, not a {} defect", c.family.as_str()) } else { format!("that kind does not fit the {} family of this candidate", c.family.as_str()) };
+        return (false, format!("{what} at the candidate's place ({frame}), but {why} — a different defect at the same spot"));
+    }
+    let place = match &at {
+        outcome::Innermost::Below { at, .. } => format!("in {frame}, below {at}"),
+        _ => format!("at {frame}"),
+    };
+    (true, format!("MATCH: {what} {place}, the candidate's own place; submit_reproducer will be accepted for this exact build/run"))
 }
 
 /// The peer's specification and log hold the second listener's address,
@@ -947,7 +1033,7 @@ mod tests {
     }
 
     fn target() -> Arc<Target> {
-        Arc::new(Target { candidate: candidate(), file: "inflate.c".into(), function: "inflate".into(), range: (600, 1300), landmark_lines: vec![650], scope_functions: vec!["inflate".into(), "uncompress".into()], variant: Variant::AddressUndefined, facts: Default::default() })
+        Arc::new(Target { candidate: candidate(), file: "inflate.c".into(), function: "inflate".into(), range: (600, 1300), landmark_lines: vec![650], scope_functions: vec!["inflate".into(), "uncompress".into()], below: vec![], place: Place::Path, variant: Variant::AddressUndefined, facts: Default::default() })
     }
 
     fn settings() -> RunSettings {
@@ -1362,6 +1448,74 @@ mod tests {
         let uaf = ngnomes_core::domain::CrashSignature { tool: "asan".into(), kind: "heap-use-after-free".into(), frames: vec!["suffix_object cJSON.c:2001".into(), "main .ngnomes-repro/repro.c:8".into()], headline: String::new() };
         let (ok, why) = judge(&p, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(uaf), report: String::new(), ..Default::default() }, &ReachabilitySignals::default());
         assert!(ok, "{why}");
+    }
+
+    /// An input a fuzzing campaign found is judged by its innermost frame
+    /// in the project, the family's own kinds, and nothing that shows no
+    /// place; a driver keeps the path rule.
+    #[test]
+    fn the_own_place_rule() {
+        use ngnomes_core::domain::{CrashSignature, ReachabilitySignals};
+        let rec = || {
+            let mut c = candidate();
+            (c.function_name, c.primary_location.file, c.family) = ("rec_body".into(), PathBuf::from("src/rec.c"), CweFamily::Spatial);
+            c.description = "rec_parse hands the record to rec_body, whose memcpy overflows".into();
+            let scope = vec!["rec_body".into(), "rec_parse".into(), "rec_read".into(), "rec_len".into()];
+            Target { candidate: c, file: "src/rec.c".into(), function: "rec_body".into(), range: (6, 18), landmark_lines: vec![14], scope_functions: scope, below: vec!["rec_len".into(), "rec_parse".into()], place: Place::Own, variant: Variant::AddressUndefined, facts: Default::default() }
+        };
+        let none = ReachabilitySignals::default();
+        let run = |t: &Target, tool: &str, kind: &str, frames: &[&str]| {
+            let outcome = match tool { "timeout" => ReproOutcome::HangTimeout, _ => ReproOutcome::SanitizerError };
+            let sig = CrashSignature { tool: tool.into(), kind: kind.into(), frames: frames.iter().map(|f| f.to_string()).collect(), headline: format!("ERROR: {kind} on unknown address 0x602000000010") };
+            judge(t, &Observed { outcome, signature: Some(sig), report: String::new(), ..Default::default() }, &none)
+        };
+        let own = rec();
+        let overflow = |frames: &[&str]| run(&own, "asan", "heap-buffer-overflow", frames);
+        let ok = |v: (bool, String)| assert!(v.0, "{}", v.1);
+        let no = |v: (bool, String), word: &str| assert!(!v.0 && v.1.contains(word), "{word}: {}", v.1);
+        ok(overflow(&["rec_body src/rec.c:14", "rec_parse src/rec.c:21", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:5"]));
+        ok(overflow(&["rec_parse src/rec.c:14", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:5"]));
+        ok(overflow(&["rec_len src/rec.c:40", "rec_body src/rec.c:12", "rec_parse src/rec.c:21"]));
+        no(overflow(&["rec_len src/rec.c:40", "rec_read src/rec.c:60"]), "not rec_body() or a function it calls");
+        no(overflow(&["rec_read src/rec.c:60", "rec_body src/rec.c:12"]), "the fault is elsewhere");
+        // A function the text names, on the path, faulting on its own line.
+        no(overflow(&["rec_parse src/rec.c:21", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:5"]), "the fault is elsewhere");
+        no(overflow(&["LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:9", "rec_body src/rec.c:12"]), "raised by the harness itself");
+        no(overflow(&[]), "no frame in the project");
+        // UBSan's own place: by its line.
+        let ub = |frames: &[&str]| run(&Target { candidate: VulnerabilityCandidate { family: CweFamily::Integer, expected_signal: ExpectedSignal::Ubsan, ..own.candidate.clone() }, ..own.clone() }, "ubsan", "signed-integer-overflow", frames);
+        ok(ub(&["? src/rec.c:12"]));
+        no(ub(&["? src/rec.c:52", "rec_other src/rec.c:52"]), "the fault is elsewhere");
+        // A NULL dereference is no overflow and no use after free.
+        let segv = |family: CweFamily| {
+            let t = Target { candidate: VulnerabilityCandidate { family, expected_signal: ExpectedSignal::Crash, ..own.candidate.clone() }, ..own.clone() };
+            let sig = CrashSignature { tool: "asan".into(), kind: "SEGV".into(), frames: vec!["rec_body src/rec.c:9".into()], headline: "==7==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000008 (pc 0x1 bp 0x2 sp 0x3 T0)".into() };
+            judge(&t, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig), report: String::new(), ..Default::default() }, &none)
+        };
+        no(segv(CweFamily::Spatial), "zero page");
+        no(segv(CweFamily::Temporal), "zero page");
+        ok(segv(CweFamily::Pointer));
+        ok(segv(CweFamily::Resource));
+        // A leak and a hang show no place.
+        let resource = Target { candidate: VulnerabilityCandidate { family: CweFamily::Resource, expected_signal: ExpectedSignal::Crash, ..own.candidate.clone() }, ..own.clone() };
+        no(run(&resource, "lsan", "leak", &["rec_body src/rec.c:10"]), "leak");
+        let hang = Target { candidate: VulnerabilityCandidate { family: CweFamily::Resource, expected_signal: ExpectedSignal::Hang, ..own.candidate.clone() }, ..own.clone() };
+        no(run(&hang, "timeout", "hang", &[]), "ran out of time");
+        // No family takes every kind.
+        let input = Target { candidate: VulnerabilityCandidate { family: CweFamily::Input, ..own.candidate.clone() }, ..own.clone() };
+        no(run(&input, "asan", "heap-buffer-overflow", &["rec_body src/rec.c:14"]), "does not fit the input family");
+        no(run(&own, "asan", "heap-use-after-free", &["rec_body src/rec.c:14"]), "does not fit the spatial family");
+
+        // A driver keeps the path rule: an ancestor on the path places it.
+        let path = Target { place: Place::Path, ..own.clone() };
+        ok(run(&path, "asan", "heap-buffer-overflow", &["rec_read src/rec.c:60", "rec_body src/rec.c:12"]));
+        // A stored record says which rule its replay is judged by.
+        let mut record = ngnomes_core::domain::Reproducer::new(own.candidate.id);
+        record.runs = vec![RunRecord { build_command: "cc r.c".into(), matched_expected: true, ..Default::default() }];
+        assert_eq!(own.clone().for_record(&record).place, Place::Path);
+        record.runs[0].campaign = Some(0);
+        assert_eq!(path.clone().for_record(&record).place, Place::Own);
+        assert_eq!(rec().below, vec!["rec_len".to_string(), "rec_parse".to_string()]);
     }
 
     #[test]

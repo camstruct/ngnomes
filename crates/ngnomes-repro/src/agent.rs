@@ -74,15 +74,24 @@ pub fn target_for(graph: &Graph, sources: &SourceCache, c: &VulnerabilityCandida
     };
     let closure = crate::cluster::closure(graph, c);
     let mut scope_functions: Vec<String> = closure.functions.into_iter().collect();
+    // Below the candidate, for an input a campaign found: what it calls,
+    // and what its text says the fault shows in.
+    let mut below: Vec<String> = crate::cluster::callees(graph, c).into_iter().collect();
     // Functions the candidate's own text names are predicted places too (the
     // description may say where the corruption *manifests*, e.g. a callee).
     let text = format!("{} {} {} {}", c.title, c.landmarks, c.description, c.trigger_scaffold);
     for tok in text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
-        if tok.len() >= 4 && !scope_functions.iter().any(|f| f == tok) && graph.find(tok).is_some() {
+        if tok.len() < 4 || graph.find(tok).is_none() {
+            continue;
+        }
+        if !scope_functions.iter().any(|f| f == tok) {
             scope_functions.push(tok.to_string());
         }
+        if tok != c.function_name && !below.iter().any(|f| f == tok) {
+            below.push(tok.to_string());
+        }
     }
-    Target { candidate: c.clone(), file, function: c.function_name.clone(), range, landmark_lines, scope_functions, variant, facts: Arc::new(crate::observe::Facts::of(graph)) }
+    Target { candidate: c.clone(), file, function: c.function_name.clone(), range, landmark_lines, scope_functions, below, place: crate::tools::Place::Path, variant, facts: Arc::new(crate::observe::Facts::of(graph)) }
 }
 
 fn runs_summary(state: &ReproState) -> String {

@@ -1458,7 +1458,7 @@ mod tests {
             j.candidate.function_name = "item_destroy".into();
             j.functions = Arc::new(functions.clone());
             let cand = j.candidate.clone();
-            let target = Arc::new(Target { candidate: cand.clone(), file: "src/item.c".into(), function: "item_destroy".into(), range: (14, 17), landmark_lines: vec![], scope_functions: vec!["item_destroy".into()], variant: Variant::AddressUndefined, facts: Default::default() });
+            let target = Arc::new(Target { candidate: cand.clone(), file: "src/item.c".into(), function: "item_destroy".into(), range: (14, 17), landmark_lines: vec![], scope_functions: vec!["item_destroy".into()], below: vec![], place: Default::default(), variant: Variant::AddressUndefined, facts: Default::default() });
             let mut repro = Reproducer::new(cand.id);
             repro.outcome = ReproOutcome::SanitizerError;
             j.reproducers = vec![ReproInfo { repro, files: vec![], report: report.into(), build: String::new(), run: "./.ngnomes-repro/repro".into(), target, observe: None, peer: None }];
@@ -1597,7 +1597,7 @@ mod tests {
         let base = job(None);
         let mut j = (*base).clone();
         let cand = j.candidate.clone();
-        let target = Arc::new(Target { candidate: cand.clone(), file: "src/a.c".into(), function: "f".into(), range: (1, 2), landmark_lines: vec![], scope_functions: vec!["f".into()], variant: Variant::AddressUndefined, facts: Default::default() });
+        let target = Arc::new(Target { candidate: cand.clone(), file: "src/a.c".into(), function: "f".into(), range: (1, 2), landmark_lines: vec![], scope_functions: vec!["f".into()], below: vec![], place: Default::default(), variant: Variant::AddressUndefined, facts: Default::default() });
         let mut repro = Reproducer::new(cand.id);
         repro.outcome = ReproOutcome::SanitizerError;
         j.reproducers = vec![ReproInfo { repro, files: vec![], report: String::new(), build: String::new(), run: "./.ngnomes-repro/repro".into(), target, observe: None, peer: None }];
@@ -1627,7 +1627,7 @@ mod tests {
             let base = job(None);
             let mut j = (*base).clone();
             let cand = j.candidate.clone();
-            let target = Arc::new(Target { candidate: cand.clone(), file: "src/a.c".into(), function: "f".into(), range: (1, 2), landmark_lines: vec![], scope_functions: vec!["f".into()], variant: Variant::AddressUndefined, facts: Default::default() });
+            let target = Arc::new(Target { candidate: cand.clone(), file: "src/a.c".into(), function: "f".into(), range: (1, 2), landmark_lines: vec![], scope_functions: vec!["f".into()], below: vec![], place: Default::default(), variant: Variant::AddressUndefined, facts: Default::default() });
             let mut repro = Reproducer::new(cand.id);
             repro.outcome = ReproOutcome::AssertionFailure;
             j.reproducers = vec![ReproInfo { repro, files: vec![], report: String::new(), build: String::new(), run: run.into(), target, observe: Some(plan.clone()), peer: None }];

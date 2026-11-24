@@ -70,20 +70,7 @@ pub fn closure(graph: &Graph, c: &VulnerabilityCandidate) -> Closure {
         functions.extend(v.reachability_path.iter().cloned());
     }
     if let Some(f) = graph.function_of(c) {
-        let mut frontier = vec![f.id];
-        for _ in 0..2 {
-            let mut next = vec![];
-            for id in frontier {
-                for &callee in graph.callees.get(&id).into_iter().flatten() {
-                    if let Some(g) = graph.get(callee) {
-                        if functions.insert(g.name.clone()) {
-                            next.push(callee);
-                        }
-                    }
-                }
-            }
-            frontier = next;
-        }
+        add_callees(graph, f.id, &mut functions);
         for t in &f.touches {
             if matches!(t.kind, TouchKind::Write | TouchKind::Free | TouchKind::Alloc) {
                 objects.insert(t.type_name.clone());
@@ -91,6 +78,36 @@ pub fn closure(graph: &Graph, c: &VulnerabilityCandidate) -> Closure {
         }
     }
     Closure { functions, objects }
+}
+
+/// The functions `from` calls, to depth two, by name, each added to
+/// `seen`; a name already there is neither added again nor walked from.
+fn add_callees(graph: &Graph, from: Uuid, seen: &mut BTreeSet<String>) {
+    let mut frontier = vec![from];
+    for _ in 0..2 {
+        let mut next = vec![];
+        for id in frontier {
+            for &callee in graph.callees.get(&id).into_iter().flatten() {
+                if let Some(g) = graph.get(callee) {
+                    if seen.insert(g.name.clone()) {
+                        next.push(callee);
+                    }
+                }
+            }
+        }
+        frontier = next;
+    }
+}
+
+/// The functions the candidate's function calls, to depth two, by the
+/// facts; the function itself is not among them.
+pub fn callees(graph: &Graph, c: &VulnerabilityCandidate) -> BTreeSet<String> {
+    let mut seen = BTreeSet::from([c.function_name.clone()]);
+    if let Some(f) = graph.function_of(c) {
+        add_callees(graph, f.id, &mut seen);
+    }
+    seen.remove(&c.function_name);
+    seen
 }
 
 /// Why two candidates may share a root cause, per the graph.
