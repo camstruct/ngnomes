@@ -43,7 +43,9 @@ Two ways in, one way a case is made:
       project SETS.json gives that split for discovery
 
 A case says where a defect was, not what it was: `file` is the product
-source the fix changed most, `function` the functions that hold a line
+source the fix changed most (a program's `main` the fix only adds to, a
+test it adds and the call that runs it, counts only where the fix changes
+no other code: `drives_only`), `function` the functions that hold a line
 the fix changed and that exist before it, `strict` a pattern of the
 identifiers the fix changed that are rare in that file. Nobody picks the
 cases and nobody reviews them, so a result is read across many cases and
@@ -95,6 +97,15 @@ def product(path):
     base = parts[-1]
     a_test = base.startswith(("test", "tst-", "tst_")) or "_test" in base or "test_" in base or "fuzz" in base
     return path.endswith((".c", ".cc", ".cpp", ".cxx")) and not a_test and not (set(parts[:-1]) & NOT_PRODUCT)
+
+
+def drives_only(f):
+    """Whether a fix's change to a file is a program's entry point being
+    given more to run: every line it changes there is one it adds, and the
+    one function those lines are in that exists before the fix is `main`.
+    A test the fix adds beside its change, and the call that runs it, is
+    that; the defect was in the code the fix changed, not in the driver."""
+    return not f["removed"] and list(f["functions"]) == ["main"]
 
 
 def code_only(line):
@@ -258,6 +269,11 @@ def case_from(repo, sha, functions, max_changed=None, spread=False):
     candidates = sorted(((f["changed"], path) for path, f in files.items() if product(path) and f["functions"]), reverse=True)
     if not candidates:
         return None, "changes no function of a product source"
+    # A file the fix only gives its program more to run (`drives_only`: a
+    # test it adds, called from `main`) is no place of the defect beside one
+    # whose code it changed, however many lines it adds there.
+    code = [(n, path) for n, path in candidates if not drives_only(files[path])]
+    candidates = code or candidates
     # A fix that takes the faulty code out of the tree leaves no function
     # to point at: what it changes elsewhere is the removal followed
     # through, not where the defect was.
@@ -890,13 +906,21 @@ def places(functions, repo, commit, before, patches, case, scanned, tmp):
     fixed = Tree(repo, before, os.path.join(tmp, "place"))
     if not paths or not fixed.ok or not fixed.apply_all(patches):
         return out
+    read = []
     for path, f in diff_lines(fixed.diff(before, paths)).items():
         if f["deleted"] or not product(path):
             continue
         old, new = git(repo, "show", "%s:%s" % (before, path)), fixed.text(path)
+        placed = placed_functions(functions, path, old, new, f)
+        f["functions"] = [fn["name"] for fn in placed if fn.get("before")]
+        read.append((path, f, old, placed))
+    # A file the fix only gives its program more to run is no place of the defect beside one whose code it changed.
+    if any(not drives_only(f) for _, f, _, _ in read):
+        read = [(path, f, old, placed) for path, f, old, placed in read if not drives_only(f)]
+    for path, f, old, placed in read:
         base = git(repo, "show", "%s:%s" % (commit, path))
         hunks = hunks_of(git(repo, "diff", "--no-renames", "-U0", commit, before, "--", path)) if before != commit else []
-        for fn in placed_functions(functions, path, old, new, f):
+        for fn in placed:
             if not fn.get("before"):
                 continue
             lo, hi = fn["before"]

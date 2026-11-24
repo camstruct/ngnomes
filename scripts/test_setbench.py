@@ -1206,6 +1206,48 @@ class Places(Scratch):
         self.assertEqual([(p["file"], p["function"], p["changed"]) for p in got], [("lib/a.c", "second", [9]), ("lib/b.c", "list_devices", [7])])
 
 
+# A test driver: the program's entry point runs the tests.
+DRIVER = """int test_store(void)
+{
+    return store_value(1, 2) == 0;
+}
+
+int main(void)
+{
+    int failed = 0;
+    failed += !test_store();
+    return failed;
+}
+"""
+
+
+class Drivers(Scratch):
+    def test_a_test_the_fix_adds_and_runs_from_main_is_no_place_of_the_defect(self):
+        repo = Repo(self.at("src", "p"))
+        base = repo.commit({"lib/a.c": SOURCE, "lib/t_a.c": DRIVER}, "the tree")
+        # The fix bounds `fill` in two lines and adds a longer test of it, called from `main`.
+        test = "int test_fill_bound(void)\n{\n    int got = fill(-1);\n    if (got != -1)\n        return 0;\n    got = fill(1 << 30);\n    return got == -1;\n}\n\n"
+        driver = DRIVER.replace("int main(void)\n", test + "int main(void)\n").replace(
+            "    return failed;\n", "    failed += !test_fill_bound();\n    failed += !test_fill_bound();\n    return failed;\n")
+        fix = repo.commit({"lib/a.c": SOURCE.replace("    if (n < 0)\n        return -1;\n", "    if (n < 0 || n > LIMIT)\n        return -2;\n"),
+                           "lib/t_a.c": driver}, "Bound the fill, with a test")
+        placer = self.at("placer.py")
+        with open(placer, "w") as fh:
+            fh.write(PLACER)
+        functions = casegen.Functions([sys.executable, "-I", placer])
+        self.addCleanup(lambda: functions.child and functions.child.kill())
+        for spread in (False, True):
+            case, why = casegen.case_from(repo.path, fix, functions, spread=spread)
+            self.assertEqual((case["file"], case["function"]), ("lib/a.c", "fill"), (spread, why))
+        # Read in a set of both files, the driver is no place of the defect either.
+        got = casegen.places(functions, repo.path, base, base, casegen.fix_patches(repo.path, {"fix": fix}), {"id": "bound", "fix": fix}, ["lib/a.c", "lib/t_a.c"], self.tmp)
+        self.assertEqual([(p["file"], p["function"]) for p in got], [("lib/a.c", "fill")])
+        # A fix that changes nothing but the driver still names it: there is nowhere else.
+        only = repo.commit({"lib/t_a.c": driver.replace("    return failed;\n", "    failed += !test_store();\n    return failed;\n")}, "Run the store test twice")
+        case, _ = casegen.case_from(repo.path, only, functions)
+        self.assertEqual((case["file"], case["function"]), ("lib/t_a.c", "main"))
+
+
 class OnePerFix(unittest.TestCase):
     def test_records_that_name_one_fixing_commit_are_one_case(self):
         cases = [{"id": "p-cve-2", "project": "p", "fix": "a" * 40, "cve": "CVE-2"}, {"id": "p-cve-9", "project": "p", "fix": "b" * 40, "cve": "CVE-9"},
