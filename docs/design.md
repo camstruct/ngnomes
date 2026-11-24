@@ -30,7 +30,7 @@ design requirements, not footnotes.
 | [*SoK: DARPA's AI Cyber Challenge*](https://www.usenix.org/system/files/usenixsecurity26-zhang-cen.pdf) (USENIX Security '26) | Competition-wide lessons: ensembles of independent approaches win, stateful bugs need repeated runs, the wrong sanitizer loses a class, hang "fixes" cap loops. | Independent passes that share findings, repeated runs, a sanitizer per family, multi-PoV patch validation, reflection on patches, SARIF. |
 | [*OpenAnt*](https://arxiv.org/pdf/2606.19149) | Reachability from entry points drops 83 to 99% of functions; adversarial verification removes about half of flagged units before dynamic testing. | Per-function units with callees inlined, reachability as the main cost control, verification before reproduction, labelled evidence levels. |
 | [*Patch Validation in Automated Vulnerability Repair*](https://arxiv.org/pdf/2603.06858) (PVBench) | 42% of patches that pass build, PoC and tests still fail behaviour tests derived from the PoC. | Functionality preservation against the project's own suite, and a regression test, are hard acceptance criteria. |
-| [*SyzHarness*](https://arxiv.org/pdf/2609.23889) | File, function and line reachability tells a failing harness which prerequisite is missing. | Hierarchical reachability fed back each iteration, growing budgets, earlier iterations retained. Its fuzzing half is not adopted. |
+| [*SyzHarness*](https://arxiv.org/pdf/2609.23889) | File, function and line reachability tells a failing harness which prerequisite is missing. | Hierarchical reachability fed back each iteration, growing budgets, earlier iterations retained. Its fuzzing half is adopted for reproduction only. |
 | [*ProtocolGuard*](https://www.ndss-symposium.org/wp-content/uploads/2026-f521-paper.pdf) (NDSS '26) | A defect that corrupts no memory has no oracle until a rule is stated: 158 non-compliance bugs in 11 protocol implementations, 70 confirmed. | Rules taken from documents, the code checked against each, the inconsistency turned into an assertion that execution can fail. Its fuzzing step is not adopted. |
 | [*The History Is the Detector*](https://arxiv.org/abs/2609.05335) (Bugstone-E2E) | Fixing commits become detection rules anchored on identifiers. One-off design flaws and stateful invariants have no rule. | Fix patterns whose candidate sites are found by code and only then judged by a model. |
 | [*LLM-based Vulnerability Detection at Project Scale*](https://arxiv.org/abs/2601.19239) | Misses in C/C++ trace to unmodelled project APIs, above all allocators and deallocators; false positives to context cut at the function boundary. | The project's allocators and release functions as records; callers and guards shown where points are judged. |
@@ -52,9 +52,15 @@ design requirements, not footnotes.
 **Ensemble philosophy** (Team Atlantis, from the SoK): independent
 approaches combine into something more robust than any one of them. Here
 that means several discovery passes that share findings, and diverse
-patch strategies rather than one canonical fixer. **No fuzzing**, by
-design: the papers' fuzzing results inform *what* is worth measuring
-(coverage, reachability), not *how* signals are produced.
+patch strategies rather than one canonical fixer.
+
+**Fuzzing reproduces, it does not discover.** Discovery stays with the
+passes and the verifier, where classes and stakes are reasoned about.
+What a reproduction agent does badly is find concrete bytes for a
+parser: a late attempt costs 1 to 1.7 M tokens, and SyzHarness's
+LLM-only ablation failed on exactly the values. So for an upheld
+candidate reached through bytes, a bounded campaign searches; the gate
+and the replay decide.
 
 ## Cross-cutting decisions
 
@@ -484,8 +490,8 @@ flowchart LR
 The closest published loop is SyzHarness: synthesise a harness, run it,
 and on failure collect reachability as a diagnostic. A crash alone is
 not a reproduction; a matching trace is required. Its LLM-only ablation
-often failed to find concrete *values*: the warning for a system without
-a fuzzer.
+often failed to find concrete *values*: the warning that brought bounded
+campaigns into reproduction.
 
 - **A logic defect is reproduced by asserting its rule.** The driver
   brings the target to the state through its public API and asserts the
@@ -534,6 +540,14 @@ a fuzzer.
   is C, so the parser that reads the project reads it: the internal
   functions it calls, the private fields it writes. Fields of the
   interface's own structures are stated in the report for its reader.
+- **A fuzzer proposes; the gate and the replay decide.** A campaign
+  searches for the bytes of a defect already upheld, and what it finds
+  counts only as an ordinary reproducer: its input leaves the fuzzing
+  container only when its own report is a fault of the candidate's kind
+  at the candidate's function, and it is then replayed through the
+  harness against the build every other run uses and judged by the same
+  rule. A search aims at no defect, so what else it runs into is kept on
+  the campaign and never becomes a candidate.
 
 | Decision | Why |
 |---|---|
@@ -542,8 +556,8 @@ a fuzzer.
 | **A sanitizer per family**: ASan+UBSan by default, TSan as a separate lazy variant for races. | The two do not link together, and the wrong sanitizer loses a class (SoK). MSan needs an instrumented libc and is skipped. |
 | **gcov in the sanitized build**, with a shim that flushes on sanitizer death and fatal signals, and a gcov counted only where it reads the build's own notes: the largest are tried, and one that names a file is enough. | It needs no injected runtime, and `abort()` skips the exit flush. GCC's gcov reads clang's notes as a list of no files and `llvm-cov gcov` writes no JSON: counters read with either would make every run reach nothing, and the cluster would be dropped as never reaching its file. A unit whose code all sits under a false `#ifdef` (a TLS backend that is not built) leaves a note of no functions, which gcov reads as no files too. Judged by the first note found, a gcc build was recorded without coverage, and no run in its image could say what it reached; a note with functions is larger than one without. |
 | **A sanitizer repair's proposal is kept as it validated.** When the repair ran anything after the validation, the proposal is built again before its image is kept. | The proposals share one container, and each deletes every coverage note before it builds: an earlier proposal submitted after a later one failed was snapshotted with no notes and recorded as covered. |
-| **Two reproducer forms** (a driver, or an input plus script) and **bounded enumeration** over an explicit set of sizes, flags or sequences. | Deterministic, and an answer to the warning about concrete values without being a mutation engine. |
-| **Iterations are agent steps with a growing cap**, each restarted with a code-written summary of what came before. | There is no fuzzing time to scale; a summary keeps provider tool-pairing rules intact and costs less than a replayed transcript. |
+| **Three reproducer forms**: a driver, an input plus a script, or the replay of an input a fuzzing campaign found, through its harness and a fixed main; and **bounded enumeration** in a driver over an explicit set of sizes, flags or sequences. | Each is deterministic. A driver's enumeration answers the warning about concrete values where the trigger is a few values away; a campaign answers it where the bytes of a format decide, and its find is replayed as a driver would be. |
+| **Iterations are agent steps with a growing cap**, each restarted with a code-written summary of what came before; **fuzzing time is a separate allowance per cluster**. | A summary keeps provider tool-pairing rules intact and costs less than a replayed transcript. A campaign is one step and minutes of wall time: counted in steps it would be free, and against the steps it would crowd out the reading and writing a reproduction also needs. |
 | **Unexpected sanitizer signals from the target are promoted** to candidates, once per function and family. | A defect met on the way is real and is not the one predicted. |
 | **The container is disposable, not read-only**, and **the driver must link the sanitized build**. | gcov writes next to the objects. Three libxml2 drivers linked the uninstrumented library, so no patch could reach them. |
 | **A run is read whole, and a report that was cut is still a report.** | A sanitizer report is known by its first line. Kept by its last 16 KiB, a leak of thirty allocations or an overflow under a deep stack lost that line and the run read as silent: 20 run logs in two stored scans, two of them the runs that accepted a patch. |
@@ -551,6 +565,27 @@ a fuzzer.
 | **A refusal is not a negative result.** A cluster the provider's safeguards ended is recorded as refused, never as not reproduced, and is counted and listed apart. | The refusal is the provider's verdict on the transcript, not the attempt's on the defect. In the held-out libXi scan the safeguards ended 12 of 51 clusters, 11 of them in functions a known fix changes: they were 12 of the 25 clusters the layer counted as not reproduced. |
 | **A refused cluster is made again only when asked** (`reproduction.retry_refused`), once the access to the model has changed. | Refusals came in runs: in 12 of the 16 clusters with a refusal, the next attempt was refused too. They also came late: 8 of those 24 refused attempts had used more than a million tokens when the refusal came, and the 12 clusters cost 32.6 M tokens. Made again with the same access, an attempt most likely spends that again for the same answer. |
 | **A cluster made again is the one stored**, with its representative and members, not clustered afresh. | Clustered again, another member could stand for the cluster: the old record would stay beside the new one, and the scoreboard credits a reproducer only to its own candidate, so a defect reproduced under another representative would read as lost. |
+
+How campaigns are run, each choice with what it rests on. The
+measurements were taken on Ubuntu 24.04's gcc 13 and clang 18, and on
+gcc 16 and clang 23.
+
+| Decision | Why |
+|---|---|
+| **One process per campaign, bounded, stopping at its first crash.** No fork mode, jobs or merge, and no option the agent writes. | Fork mode with `-ignore_crashes` wrote ten inputs for two defects on LLVM 23 and then crashed in its own parent. One process stops at the first fault, and the next campaign starts from the corpus the last one left. |
+| **A clang build of its own, derived from the address variant and held to its own evidence.** | libFuzzer needs clang, and the standard build is gcc with `--coverage`: clang objects built with it reference `llvm_gcda_*`, and a harness link without the flag fails. Derived from the address variant, the fuzzing build keeps its library layout, so `link` names the same files for the campaign and the replay. A configured CMake directory keeps its compiler, and clang leaves the sanitizer runtime out of shared libraries, so a link with `-Wl,--no-undefined` fails with 36 undefined references where gcc's passes: both are in the repair text. |
+| **The UndefinedBehaviorSanitizer checks are measured per toolchain**, and the fuzzing build carries only those both compilers report. | clang reports `function`, `float-cast-overflow` and a pointer overflow on a null base where gcc does not, so a campaign would stop on a report no replay can show. A check only gcc reports is a blind spot of campaigns and is recorded as one; the replay still reports it. |
+| **The replay runs against the gcc build, from a hex file, with the campaign's allocation cap in its recorded command.** | Every other run, the judge, coverage and Layer 5 use that build. A crash a clang campaign found replayed there from a hex file, compiled as C and as C++, with the same report at the same line. A 4-byte length field ended campaigns on libFuzzer's malloc limit even where the code checks for NULL; with requests over 256 MB failing, the code took its own error path, and the replay has to fail the same requests. |
+| **No byte leaves the fuzzing container before the own-place gate.** The innermost frame in the project must be the candidate's, or a callee at most two calls down with the candidate on the stack. | The path rule counts a frame anywhere on the verifier's path from the entry, and a harness enters through that path: a campaign's first crash anywhere under the entry would have read as the candidate reproduced. A function the candidate's text names does not count on its own, since the text often names the whole path. A line of the candidate's range counts, because `addr2line` folds an inlined static into its caller's name. |
+| **Nothing a campaign proposes is promoted**, in Layer 4 or in Layer 5. | A search aims at no defect. Promoted into the cluster, its finds would have to be fixed by the cluster's patch, which covers every reproduced record of a cluster together, and one that does not build stops it. |
+| **A project harness's initializer is renamed, and called by code's.** | `LLVMFuzzerInitialize` runs before libFuzzer parses its flags and can replace them: one that appended `-runs=7 -seed=4242` overrode the command line. Renamed with `-D` and called by code's own initializer with a private `argv`, it ran and saw its `argv[0]`, and libFuzzer kept code's seed and run count. Reading a campaign checks the seed it ran with. |
+| **A harness reaches the project through its interface only.** | A finding through internals would be a bug report anyway, and internal state is where a harness could steer a search toward a property of its own choosing. Such a reproduction is a driver's. |
+| **A campaign prints no coverage; a pass over its corpus reads it.** | With `-print_coverage=1` the listing comes after the report: 67 KB on a 400-function target and 2.1 MB on 2,000, so no fixed tail holds the report. Read by file and line range, the pass also sees an inlined static, which has no function line of its own. |
+| **Minimization with dedup tokens, kept only where it passes the gate again.** | The minimizer accepts any crash of a shorter input: a 30-byte overflow in one function shrank to a 2-byte NULL dereference in another. With `dedup_token_length=3` it stops at the mismatch, and the last input that crashed with the original stack is the one taken, never the last one written. |
+| **The toolchain is installed by fixed text, without the tree, and probed.** | Ubuntu's clang installs without `libclang-rt-<major>-dev`, which holds libFuzzer and the runtimes; installing it by name made the probe pass. A container that starts with the tree would commit a second copy of it into the image. A failure is final only when the install ran to its end and the probe still fails, or after three attempts: a mirror's failure is not the distribution's. |
+| **Harness and input names are content-addressed.** | A record must not depend on a file edited after it: a project harness is copied byte for byte, the replay names the copy, and the input's hex file is named by the hash of its bytes. |
+| **One fuzzing container per cluster, with a fixed kill step around every call.** | Only code's commands run there and a harness spawns nothing, so the kill step does what a fresh container would, without a copy of the tree and a corpus round trip through the host for every campaign. A process left in the background would outlive its exec and the time accounting. |
+| **Off until measured.** | A change is kept when reproduced clusters per fresh token improve beyond the run-to-run spread on a held-out project. Until then a scan is as it was, and the first scan of a project pays the install and a second sanitizer build only when asked. |
 
 Rules the oracle needed, each closed by code. With them the accepted
 reproducers are nine-line drivers that call the public API as built.
@@ -708,6 +743,11 @@ Duplicate submissions cost the most triage effort (SoK).
 | **A test baseline after a subset build** | Such a project has none, which leaves Layer 5 without its regression comparison. The patch container should build the test targets first. |
 | **Minimum viable build reduction** | Compiling only the translation units one reproducer needs, and linking a harness, needs Layer 2's graph and a concrete candidate. |
 | **More than one build configuration per scan** | A defect in a backend the build excludes is not hunted. |
+| **Fuzzing beyond reproduction** | libFuzzer's fork mode and going on past a crash; filing what a campaign met elsewhere, even as points for a later scan's verifier; corpora kept across scans; an automatic campaign on a harness the project ships before the agent starts; observing a campaign's finds for a state. |
+| **Fuzzing for more classes** | The input family, predicted hangs, assertions, races and uninitialised reads, leaks and the resource classes other than unbounded recursion, logic and property harnesses, defects the caller or a failing environment triggers; campaigns under MemorySanitizer or ThreadSanitizer; the C++-only UndefinedBehaviorSanitizer checks. |
+| **Fuzzing a build that will not take clang** | Compiling the project's sources with the harness by hand would compile the project with flags the agent chose; it needs the compile database's per-file flags to keep the program as built. A gcc engine (AFL++'s plugin) is the other way. |
+| **Tuning campaigns** | Value profiles, entropic schedules and options the agent supplies. |
+| **The zero-page rule for drivers** | A SEGV on the zero page counts only for the pointer and resource families when a campaign's input is judged. For a driver's runs it would be a separate change, replayed on stored verdicts first. |
 
 | Open | What is missing |
 |---|---|

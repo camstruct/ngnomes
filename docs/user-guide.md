@@ -233,6 +233,7 @@ written to a config file; the config names the environment variable.
 | `discovery.challenges` | `10` | rejections given a second, independent look |
 | `discovery.variants` | `6` | confirmed findings whose siblings are looked for, and investigations asked a second time |
 | `reproduction.max_clusters` | `10` | root causes reproduced per scan, by priority |
+| `reproduction.fuzz.enabled` | `false` | offer bounded libFuzzer campaigns to the candidates whose bytes decide; the first scan of a project installs clang's runtime into the build image and makes a second sanitizer build |
 | `patch.max_clusters` | `10` | reproduced root causes patched per scan |
 | `guidelines.fetch_external` | `false` | also read the pages and specifications the tree links to (network) |
 | `report.credit` | `""` | name credited as discoverer; the operator when empty |
@@ -368,6 +369,18 @@ memory = "1g"                   # reproduction container limits
 cpus = 1.0
 pids_limit = 256
 max_tokens_per_cluster = 1500000
+
+[reproduction.fuzz]
+enabled = false                 # offer fuzz_reproducer to the candidates it fits; off, reproduction runs exactly as before
+campaign_secs = 120             # one campaign, when the agent does not ask for a length
+max_campaign_secs = 600         # the longest campaign the agent may ask for (at most 600)
+max_secs_per_cluster = 600      # a cluster's builds, campaigns, coverage passes and minimizations together
+input_timeout_secs = 10         # an input that runs longer ends the campaign as a hang
+max_len = 4096                  # largest input when the agent does not ask (at most 65536)
+minimize_secs = 60              # shrinking a crashing input (0 = keep it as found)
+memory = "2g"                   # the fuzzing container's limit; libFuzzer's is this less 512 MB
+parallel = 2                    # campaigns running at once across the layer
+seed = 0                        # libFuzzer's random seed; 0 = drawn per campaign, recorded either way
 
 [patch]
 # model = "..."                 # one model for every call of this layer, whatever the tier
@@ -517,6 +530,7 @@ build again.
 | `reports/<scan>/INDEX.md` | the overview: vulnerabilities, bugs, unverified candidates, clusters the provider's safeguards refused to reproduce, and what was set aside on purpose (documented behaviour, misuse of the interface) |
 | `reports/<scan>/findings.sarif` | one result per report, for tooling |
 | `reports/<scan>/ngnomes-<scan8>-<n>-<function>/` | `REPORT.md`, `report.json`, `fix.patch`, `reproducer/`, `tests/`, `evidence/` |
+| `scans/<id>/reproducers.jsonl` `fuzz[]` | with fuzzing on, every campaign a cluster ran: its harness, build, bounds and seed, executions and coverage, how far it got in the candidate's function, how it ended, and what it found (without the input's bytes unless it was replayed). A run that replays a campaign's input names it in `campaign`; the record's `tokens` and `wall_secs` say what the cluster cost |
 | `profiles/` | validated build profiles with their snapshot image tags |
 | `cache/` | caches shared by scans: briefings, function units, conventions, fix patterns, rules |
 
@@ -539,6 +553,12 @@ References.
 - The **reproducer directory** holds the exact build and run commands
   that produced the signal, so a maintainer can reproduce it without
   nGnomes.
+- A reproducer that replays an input a **fuzzing campaign** found says
+  so in the proof of concept, in a paragraph written by code: the
+  harness, how long the campaign ran, the input's size, and what the
+  replay main does. Its directory holds the harness, `ngnomes_replay.c`,
+  the input as the hex file the replay reads (`crash-<sha12>.hex`) and
+  as raw bytes (`crash-<sha12>.bin`).
 
 ## Publishing branches and drafts
 
@@ -584,7 +604,7 @@ model.
 | `scripts/bench.sh` | One known defect, given its function: is it found on the commit before the fix, and is the fixed commit left alone. Cheap; a diagnostic | a model |
 | `scripts/selfbench.sh REPO` | Writes bench cases from a checkout's own recent fixing commits | git |
 | `scripts/cvebench.sh RECORDS.json` | Writes bench cases from published records (a CVE list with fixing commits), each dated by its fix | git |
-| `scripts/reprobench.sh` | Single cases through build and reproduction: did a reproducer fire, by which signal | Docker, a model |
+| `scripts/reprobench.sh` | Single cases through build and reproduction: did a reproducer fire, by which signal, and what reproducing it cost. To compare with and without fuzzing, run it with `--fuzz off` and `--fuzz on`, the model pinned, on cases of byte parsers | Docker, a model |
 | `scripts/trials.sh` | The build layer on four real projects | Docker, a model |
 
 ```sh
