@@ -49,6 +49,16 @@ pub const NAME: &str = "reproduction";
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ReproductionLayer;
 
+/// What became of one cluster the layer set out to reproduce.
+enum Job {
+    /// Not started: the layer's deadline had come.
+    Late,
+    /// Started and cut short by the layer's deadline before it concluded
+    /// anything: no record, so a resume makes it again.
+    Stopped,
+    Done(Box<(DefectCluster, VulnerabilityCandidate, agent::ClusterResult)>),
+}
+
 impl ReproductionLayer {
     pub fn new() -> Self {
         Self
@@ -295,10 +305,15 @@ impl Layer for ReproductionLayer {
             .run_all(jobs, move |(cl, rep, img, v, cov, dirs, observe)| {
                 let (ctx, graph, sources, inv) = (ctx2.clone(), Arc::clone(&graph2), Arc::clone(&sources2), Arc::clone(&inv2));
                 async move {
-                    if ctx.past(0.95) {
-                        return Ok(None);
+                    if ctx.control.cancelled() {
+                        return Err(Error::Cancelled);
                     }
-                    let res = agent::reproduce(&ctx, &graph, &sources, &inv, &cl, &rep, &img, v, cov, &dirs, observe).await?;
+                    if ctx.past(0.95) {
+                        return Ok(Job::Late);
+                    }
+                    let Some(res) = agent::reproduce(&ctx, &graph, &sources, &inv, &cl, &rep, &img, v, cov, &dirs, observe).await? else {
+                        return Ok(Job::Stopped);
+                    };
                     // Stored as soon as the cluster is decided, so a cancelled
                     // layer keeps every finished cluster and `watch` sees it.
                     let repro = &res.reproducer;
@@ -313,12 +328,13 @@ impl Layer for ReproductionLayer {
                     };
                     ctx.finding("reproducer", repro.id, format!("{}: {said}{}", rep.title, repro.signature.as_ref().map(|s| format!(" ({} {})", s.tool, s.kind)).unwrap_or_default()));
                     ctx.store.replace_interrupted_reproducer(ctx.scan, repro.clone())?;
-                    Ok(Some((cl, rep, res)))
+                    Ok(Job::Done(Box::new((cl, rep, res))))
                 }
             })
             .await;
 
         let (mut reproduced, mut flaky, mut non_viable, mut not_reproduced, mut skipped_time) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let (mut stopped_time, mut cancelled) = (0usize, 0usize);
         let (mut interrupted, mut refused) = (0usize, 0usize);
         // Made again: attempts the model had cut short, and those the provider had refused.
         let (mut retried, mut refused_again) = (0usize, 0usize);
@@ -329,9 +345,19 @@ impl Layer for ReproductionLayer {
         let mut failed = 0usize;
         for r in results {
             let (cl, rep, res) = match r {
-                Ok(Some(x)) => x,
-                Ok(None) => {
+                Ok(Job::Done(done)) => *done,
+                Ok(Job::Late) => {
                     skipped_time += 1;
+                    continue;
+                }
+                Ok(Job::Stopped) => {
+                    stopped_time += 1;
+                    continue;
+                }
+                // Stopped by the operator's cancel, before it started or
+                // during it: no record, and a resume makes it again.
+                Err(Error::Cancelled) => {
+                    cancelled += 1;
                     continue;
                 }
                 Err(e) => {
@@ -416,6 +442,12 @@ impl Layer for ReproductionLayer {
         }
         if skipped_time > 0 {
             summary.push_str(&format!(", {skipped_time} skipped for time"));
+        }
+        if stopped_time > 0 {
+            summary.push_str(&format!(", {stopped_time} cut short by the layer's deadline, nothing concluded (a resumed scan makes them again)"));
+        }
+        if cancelled > 0 {
+            summary.push_str(&format!(", {cancelled} stopped by the operator's cancel (a resumed scan makes them again)"));
         }
         if skipped_no_variant > 0 {
             summary.push_str(&format!(", {skipped_no_variant} skipped (no sanitizer variant)"));

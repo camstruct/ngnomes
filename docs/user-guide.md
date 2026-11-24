@@ -517,6 +517,12 @@ again under the same representative, the representative is reproduced
 once, in one of them, and its new record takes the place of each refused
 one.
 
+A cancel, `Ctrl-C` or the UI's `c`, stops each cluster at once, before
+any confirmation run, and leaves it without a record, and so does the
+layer's deadline: a resume makes those clusters again. Skipping one
+cluster (`s`) ends it at the start of its next attempt with a record
+that stands.
+
 ## Output
 
 Everything a scan produces lives under the data directory, by default

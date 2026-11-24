@@ -153,7 +153,7 @@ after every layer, so a crash leaves an accurate record.
 | Audit record | `ScanRun`: scope, operator, status, and a `StageRecord` (outcome, summary, tokens) per layer |
 | Usage limits | A provider that reports its allowance exhausted does not fail the layer. Every call to that model holds, one probe goes out per interval, and work continues from the same step once a call succeeds. Holds are per model; held time is excluded from the budgets. A limit is known by what the provider's messages share (an allowance reached, the page that manages it), since a model's own allowance names no reset. Only after a configured maximum wait is it a provider failure, and an attempt it cuts short is recorded as *interrupted*: a reproduction or a patch whose agent the model stopped concluded nothing, and a resumed scan makes it again in the old record's place |
 | Resume | `--resume <scan-id>` skips the layers that succeeded; `--only <layer>` re-runs named layers on the stored inputs. A context layer that runs again replaces what it stored, with the same function ids, so later records still resolve |
-| Checkpoints | Layers also resume inside themselves: briefings and units are cached by content hash, discovery stores each function's points as it finishes and its verdicts every five, reproduction and patching skip clusters that already have a record. A record stands for its candidate and the members of the cluster it was made for; one to make again is settled by no other. A stored cluster that concluded nothing is made as it was stored, with its id, representative and members, when the run's intake takes its representative in and any of its members is in the intake: one no run reached because the run was stopped first, one the model cut short, and one the provider's safeguards refused when `reproduction.retry_refused` asks. Its new record takes the old one's place. A representative is reproduced in one stored cluster at most. Only candidates no stored cluster made holds are clustered; a stored cluster neither made nor going with one made is left as it is, and the layer's summary counts it |
+| Checkpoints | Layers also resume inside themselves: briefings and units are cached by content hash, discovery stores each function's points as it finishes and its verdicts every five, reproduction and patching skip clusters that already have a record. A record stands for its candidate and the members of the cluster it was made for; one to make again is settled by no other. A stored cluster that concluded nothing is made as it was stored, with its id, representative and members, when the run's intake takes its representative in and any of its members is in the intake: one no run reached because the run was stopped first, by the operator's cancel or the layer's deadline, one the model cut short, and one the provider's safeguards refused when `reproduction.retry_refused` asks. Its new record takes the old one's place. A representative is reproduced in one stored cluster at most. Only candidates no stored cluster made holds are clustered; a stored cluster neither made nor going with one made is left as it is, and the layer's summary counts it |
 
 ### Events and artifacts
 
@@ -712,8 +712,9 @@ flowchart TD
    candidate and the members of the cluster it was made for, the ones the report
    layer counts with it, and no other cluster's. A member whose own record is to
    be made again is settled by none. A stored cluster that concluded nothing,
-   because no run reached it, the model cut it short, or the provider refused it
-   and the operator asks for it again, is made as it was stored when this run's intake takes its representative in, whatever
+   because no run reached it, the model or the layer's deadline cut it short, or
+   the provider refused it and the operator asks for it again, is made as it was
+   stored when this run's intake takes its representative in, whatever
    `reproduction.only_functions` says of that one, and any of its members is in
    the intake: the run that stored it took it in that way. One whose
    representative the intake leaves out for what it is (rejected, a misuse the run
@@ -799,9 +800,14 @@ of a cluster whose every iteration was refused, is marked *refused*: nothing was
 concluded about the candidate, so it is not counted as not reproduced. A refusal
 that comes after a run of the same iteration matched ends the attempts as any
 match does, and so does any other error of a later call: the record is decided
-from that run. Only the operator's cancel stops the cluster at once, without the
-confirmation run and without a record; a resume makes the cluster again, as it
-was stored. A resumed scan keeps a refused record, since made again
+from that run. Two stops conclude nothing and leave no record, so a resume makes
+the cluster again, as it was stored: the operator's cancel, which stops the
+cluster at once wherever it is, in the last step of an iteration and before the
+confirmation run too, so that a match it lands after is not confirmed; and the
+layer's deadline, met at the start of an iteration, which the summary counts apart
+from the clusters it never started. The operator's skip of one cluster ends it at
+the start of its next iteration, and its record, not reproduced, stands: that is
+the operator's decision. A resumed scan keeps a refused record, since made again
 with the same access it would most likely be refused again;
 `reproduction.retry_refused` makes it again, and the new record takes the old
 one's place. The layer's summary counts the refused clusters and says how to make
