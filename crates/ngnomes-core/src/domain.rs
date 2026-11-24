@@ -2528,8 +2528,10 @@ pub struct SourceInventory {
     pub evidence: Vec<PathBuf>,
     /// Total bytes across `sources`.
     pub total_bytes: u64,
-    /// The SHA-256 of each source, as the inventory layer read it: what a
-    /// later reader of the tree compares it with to know it is the tree
+    /// The SHA-256 of every source of the tree, as the inventory layer
+    /// read it: those `sources` lists and, for a targeted scan, every
+    /// other source of the tree too, which the facts are read from. What
+    /// a later reader of the tree compares it with to know it is the tree
     /// the scan read (`ngnomes_patch::upstream::same_tree`). Empty in an
     /// inventory written before they were kept, and not written then.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]

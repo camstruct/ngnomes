@@ -159,13 +159,11 @@ pub async fn run(ctx: &LayerContext, inventory: &SourceInventory) -> Result<(Fac
     let opts = FactsOptions { hint_entries: hint_entries(ctx.operator_hints.as_deref()), compiled_files: compiled };
     let root = ctx.scope.root.clone();
     // Facts always cover the whole tree: a targeted scan narrows what the
-    // model looks at, not what the call graph knows about.
+    // model looks at, not what the call graph knows about. The inventory
+    // layer keeps the digests of the same sources (`whole_tree`).
     let inv = match &ctx.scope.kind {
         ngnomes_core::scope::ScanKind::Full => inventory.clone(),
-        ngnomes_core::scope::ScanKind::Targeted { .. } => {
-            let full = ngnomes_core::scope::ScanScope { root: root.clone(), kind: ngnomes_core::scope::ScanKind::Full, operator: ctx.scope.operator.clone() };
-            ngnomes_orchestrator::inventory::resolve(&full).unwrap_or_else(|_| inventory.clone())
-        }
+        ngnomes_core::scope::ScanKind::Targeted { .. } => ngnomes_orchestrator::inventory::whole_tree(&ctx.scope).unwrap_or_else(|_| inventory.clone()),
     };
     let (root2, inv2) = (root.clone(), inv.clone());
     let mut facts = tokio::task::spawn_blocking(move || extract_raw(&root2, &inv2))

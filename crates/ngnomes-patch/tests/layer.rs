@@ -1481,8 +1481,10 @@ async fn a_check_records_each_fix_as_it_goes_and_one_that_failed_as_unchecked() 
 /// control would be whatever that tree holds. An edit that keeps a file's
 /// size is seen: by the digest of each source where the inventory
 /// recorded them, and, in an inventory from before they were kept, by the
-/// bodies of the functions the facts recorded. A scan with neither cannot
-/// be shown to have read the tree.
+/// bodies of the functions the facts recorded. The digests are of every
+/// source of the tree, which the facts were read from, whatever the scan
+/// targeted, and the tree may hold no source beside them. A scan with
+/// neither digests nor facts cannot be shown to have read the tree.
 #[tokio::test]
 async fn a_check_refuses_a_tree_the_scan_did_not_read() {
     use ngnomes_patch::upstream::{same_tree, Compared};
@@ -1514,6 +1516,30 @@ async fn a_check_refuses_a_tree_the_scan_did_not_read() {
     let why = same_tree(&c).unwrap_err();
     assert!(why.contains("src/pkt.c in") && why.contains("its digest differs"), "{why}");
     fs::write(root.join("src/pkt.c"), PKT_C).unwrap();
+    // A scan of one file, as a set's is, read the facts of the whole tree: the inventory layer
+    // keeps the digest of every source of it, and the check compares them all.
+    let targeted = ScanScope { kind: ScanKind::Targeted { paths: vec![PathBuf::from("src/pkt.c")], subsystem: None }, ..scope(&root) };
+    let ct = LayerContext::new(c.scan, targeted, Arc::new(cfg.clone()), store.clone(), RoutingMock::new("root_cause"), Arc::new(ScriptedProvider::new(scripted())));
+    inventory::InventoryLayer.run(&ct).await.unwrap();
+    let one = store.inventory(c.scan).unwrap().unwrap();
+    assert_eq!(one.sources, vec![PathBuf::from("src/pkt.c")]);
+    assert_eq!(same_tree(&c), Ok(Compared::Digests { sources: inv.sources.len() }));
+    // An edit of a source outside the scanned file, which keeps its size.
+    let main = fs::read_to_string(root.join("src/main.c")).unwrap();
+    fs::write(root.join("src/main.c"), main.replace("\"x\", 1", "\"y\", 1")).unwrap();
+    let why = same_tree(&c).unwrap_err();
+    assert!(why.contains("src/main.c in") && why.contains("its digest differs"), "{why}");
+    fs::write(root.join("src/main.c"), &main).unwrap();
+    // A source that was not in the tree the scan read, or one that is gone from it.
+    fs::write(root.join("src/string.h"), "/* found first on the include path */\n").unwrap();
+    let why = same_tree(&c).unwrap_err();
+    assert!(why.contains("src/string.h is in") && why.contains("was not when the scan read the tree"), "{why}");
+    fs::remove_file(root.join("src/string.h")).unwrap();
+    fs::remove_file(root.join("test/test_pkt.c")).unwrap();
+    assert!(same_tree(&c).unwrap_err().contains("test/test_pkt.c is not in"));
+    fs::write(root.join("test/test_pkt.c"), TEST_C).unwrap();
+    assert_eq!(same_tree(&c), Ok(Compared::Digests { sources: inv.sources.len() }));
+    store.put_inventory(c.scan, inv.clone()).unwrap();
     // Neither digests nor facts: nothing shows what the scan read.
     let bare = Arc::new(MemoryStore::new());
     let c2 = ctx(&root, bare.clone(), RoutingMock::new("root_cause"), cfg.clone(), scripted());

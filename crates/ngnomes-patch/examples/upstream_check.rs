@@ -4,12 +4,14 @@
 //!   cargo run --release -p ngnomes-patch --example upstream_check -- DIR SCAN_ID FIXES.json OUT.json
 //!
 //! DIR is the scanned tree and SCAN_ID one of its scans that ran through
-//! reproduction; DIR must be the tree the scan read, as it read it (its
-//! recorded root, and the sources its inventory lists, by the digest the
-//! inventory recorded of each, or for an inventory written before those
-//! were kept by the bodies of the functions its facts recorded and the
-//! sources' sizes; the check says which), or nothing is run. A scan with
-//! neither is refused. FIXES.json is what `scripts/casegen.py
+//! reproduction; DIR must be the tree the scan read, as it read it, or
+//! nothing is run: its recorded root, and every C or C++ source of the
+//! tree (the whole tree's, which the facts were read from, whatever the
+//! scan targeted) by the digest the inventory recorded of each, with no
+//! source added or gone since; or, for an inventory written before those
+//! were kept, the bodies of the functions its facts recorded and the sizes
+//! of the sources it lists. The check says which. A scan with neither
+//! digests nor facts is refused. FIXES.json is what `scripts/casegen.py
 //! fixed` writes for a scan set: per known defect, the files its fix
 //! changes, each as it is in the scanned tree and as it is with the fix in
 //! (`[{"case": "…", "changes": [{"path", "before", "after"}], "base": […]}]`).

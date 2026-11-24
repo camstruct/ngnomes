@@ -52,8 +52,10 @@ pub const REPLAYS: u32 = 3;
 /// How `same_tree` found the tree to hold what the scan read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compared {
-    /// By the SHA-256 of every source the scan's inventory lists, recorded
-    /// as the inventory read them.
+    /// By the SHA-256 of every source of the tree, recorded as the scan's
+    /// inventory read them: those it lists and, for a targeted scan, every
+    /// other source the facts were read from; and no source is in the tree
+    /// now that was not then.
     Digests { sources: usize },
     /// The inventory was written before its digests were kept: by the body
     /// of every function the scan's facts recorded, extracted again from
@@ -65,7 +67,7 @@ pub enum Compared {
 impl std::fmt::Display for Compared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Compared::Digests { sources } => write!(f, "compared by the digest of each of the {sources} source(s) its inventory lists, recorded as it read them"),
+            Compared::Digests { sources } => write!(f, "compared by the digest of each of the {sources} source(s) of the tree, recorded as its inventory read them, and no source added since"),
             Compared::Bodies { functions } => write!(f, "compared by the body of each of the {functions} function(s) its facts recorded, read again from the tree, and by the sizes of the sources its inventory lists: the inventory was written before the digests of its sources were kept"),
         }
     }
@@ -80,14 +82,16 @@ fn sha256(bytes: &[u8]) -> String {
 /// copies the tree into each container, so on another tree the "control"
 /// would be whatever that tree holds. The scan's recorded root, where the
 /// store holds its run, must be this one, every source its inventory
-/// lists must be here, and they must hold what the scan read: by the
-/// digest of each, recorded when the inventory was read, or, for an
-/// inventory written before digests were kept, by the body of every
+/// lists must be here, and the tree must hold what the scan read: by the
+/// digest of every source of the tree, recorded when the inventory was
+/// read (those it lists and, for a targeted scan, every other source,
+/// which the facts were read from), with no source added since; or, for
+/// an inventory written before digests were kept, by the body of every
 /// function the scan's facts recorded, extracted again from the tree as
 /// the facts were extracted (a definition clang alone found is its lines),
-/// with the sources' sizes beside them. A scan with no digests and no
-/// facts cannot be shown to have read this tree and is refused. Returns
-/// how the tree was compared, for the check to say.
+/// with the listed sources' sizes beside them. A scan with no digests and
+/// no facts cannot be shown to have read this tree and is refused.
+/// Returns how the tree was compared, for the check to say.
 pub fn same_tree(ctx: &LayerContext) -> std::result::Result<Compared, String> {
     let root = &ctx.scope.root;
     if let Some(run) = ctx.store.scan_run(ctx.scan).ok().flatten() {
@@ -104,15 +108,28 @@ pub fn same_tree(ctx: &LayerContext) -> std::result::Result<Compared, String> {
             Err(_) => return Err(format!("{} is not in {}, and the scan read it", path.display(), root.display())),
         }
     }
+    // The facts cover the whole tree, whatever the scan targeted, and every container copies it.
+    let whole = || ngnomes_orchestrator::inventory::whole_tree(&ctx.scope).map_err(|e| e.to_string());
     if !inventory.digests.is_empty() {
-        for path in &inventory.sources {
-            let recorded = inventory.digests.get(path).ok_or_else(|| format!("the scan's inventory holds no digest of {}", path.display()))?;
-            let now = std::fs::read(root.join(path)).map_err(|e| format!("{} could not be read in {}: {e}", path.display(), root.display()))?;
+        if let Some(path) = inventory.sources.iter().find(|p| !inventory.digests.contains_key(*p)) {
+            return Err(format!("the scan's inventory holds no digest of {}", path.display()));
+        }
+        // Every source of the tree the inventory read, the ones it lists among them.
+        for (path, recorded) in &inventory.digests {
+            let now = match std::fs::read(root.join(path)) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(format!("{} is not in {}, and the scan read it", path.display(), root.display())),
+                Err(e) => return Err(format!("{} could not be read in {}: {e}", path.display(), root.display())),
+            };
             if sha256(&now) != *recorded {
                 return Err(format!("{} in {} does not hold what the scan read: its digest differs from the one its inventory recorded", path.display(), root.display()));
             }
         }
-        return Ok(Compared::Digests { sources: inventory.sources.len() });
+        // And nothing beside them: a source added since (a header found first on an include path) changes what is built.
+        if let Some(path) = whole()?.sources.iter().find(|p| !inventory.digests.contains_key(*p)) {
+            return Err(format!("{} is in {}, and was not when the scan read the tree", path.display(), root.display()));
+        }
+        return Ok(Compared::Digests { sources: inventory.digests.len() });
     }
     if bytes != inventory.total_bytes {
         return Err(format!("the {} source(s) the scan read hold {bytes} bytes in {}, and {} when it read them: the tree has changed", inventory.sources.len(), root.display(), inventory.total_bytes));
@@ -121,9 +138,8 @@ pub fn same_tree(ctx: &LayerContext) -> std::result::Result<Compared, String> {
     if stored.is_empty() {
         return Err("the scan's inventory was written before the digests of its sources were kept, and the scan holds no facts to read them by: nothing shows that this is the tree it read".into());
     }
-    // The facts cover the whole tree, whatever the scan targeted: read every source again.
-    let whole = ngnomes_orchestrator::inventory::resolve(&ngnomes_core::scope::ScanScope { root: root.clone(), kind: ngnomes_core::scope::ScanKind::Full, operator: ctx.scope.operator.clone() }).map_err(|e| e.to_string())?;
-    let facts = ngnomes_analysis::extract_raw(root, &whole).map_err(|e| format!("the tree's functions could not be read again: {e}"))?;
+    // Read every source of the tree again, as the facts were read.
+    let facts = ngnomes_analysis::extract_raw(root, &whole()?).map_err(|e| format!("the tree's functions could not be read again: {e}"))?;
     let now: HashMap<Uuid, &str> = facts.functions.iter().map(|f| (f.id, f.body_hash.as_str())).collect();
     let mut lines: HashMap<std::path::PathBuf, Vec<String>> = HashMap::new();
     for f in &stored {

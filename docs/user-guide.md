@@ -728,12 +728,15 @@ fixes in, one silent then is theirs (`earlier`), one that could not run
 then says nothing, and a base that does not apply or build leaves the
 case unchecked; the record holds what the base did. The check refuses
 a tree other than the one the scan read: its recorded root, the sources
-its inventory lists, and what they hold, by the digest the inventory
-recorded of each (an edit that keeps a file's size, as a fix's often
-does, is seen), or, in a scan whose inventory was written before those
-were kept, by the bodies of the functions its facts recorded and the
-sources' sizes. It says which on its first line, and refuses a scan
-with neither digests nor facts. It writes its record after
+its inventory lists, and what the tree holds, by the digest the
+inventory recorded of every C and C++ source of the tree, whatever the
+scan targeted (the facts were read from all of them, and each container
+copies the whole tree; an edit that keeps a file's size, as a fix's
+often does, is seen, and so is a source added or gone), or, in a scan
+whose inventory was written before those were kept, by the bodies of
+the functions its facts recorded and the sizes of the sources it lists.
+It says which on its first line, and refuses a scan with neither
+digests nor facts. It writes its record after
 the control and after each fix (`complete` once all are read), and
 records a fix whose check failed in the sandbox as unchecked, with the
 error, and goes on.

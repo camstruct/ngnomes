@@ -8,8 +8,9 @@
 //! targeted scan takes its sources from the selected subtrees only, but its
 //! build files and evidence from the whole tree: the project builds the same
 //! way whatever part of it is scanned, so the build profile (and its cache
-//! key) is shared with a full scan. Every selected path must exist inside
-//! the project root.
+//! key) is shared with a full scan. So are the digests the layer keeps: of
+//! every source of the tree, which the facts are read from. Every selected
+//! path must exist inside the project root.
 
 use std::path::{Path, PathBuf};
 
@@ -202,8 +203,28 @@ pub fn digests(root: &Path, inv: &SourceInventory) -> std::collections::BTreeMap
     inv.sources.iter().filter_map(|rel| std::fs::read(root.join(rel)).ok().map(|bytes| (rel.clone(), format!("{:x}", Sha256::digest(&bytes))))).collect()
 }
 
+/// Every source of the tree `scope` is rooted in, whatever it targets:
+/// the sources the facts are read from (`ngnomes_context::facts`), and
+/// those a later reader compares with what the scan read.
+pub fn whole_tree(scope: &ScanScope) -> Result<SourceInventory> {
+    resolve(&ScanScope { kind: ScanKind::Full, ..scope.clone() })
+}
+
+/// The inventory of `scope`, with the digest of every source of the tree:
+/// those it lists and, for a targeted scope, every other source the walk
+/// sees, since the facts are read from the whole tree and every container
+/// copies it.
+pub fn with_digests(scope: &ScanScope) -> Result<SourceInventory> {
+    let mut inv = resolve(scope)?;
+    inv.digests = match scope.kind {
+        ScanKind::Full => digests(&scope.root, &inv),
+        ScanKind::Targeted { .. } => digests(&scope.root, &whole_tree(scope)?),
+    };
+    Ok(inv)
+}
+
 /// The always-first layer: resolves and persists the inventory, with the
-/// digest of each source it lists.
+/// digest of every source of the tree (`with_digests`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct InventoryLayer;
 
@@ -215,14 +236,7 @@ impl Layer for InventoryLayer {
 
     async fn run(&self, ctx: &LayerContext) -> Result<LayerReport> {
         let scope = ctx.scope.clone();
-        let inv = tokio::task::spawn_blocking(move || {
-            resolve(&scope).map(|mut inv| {
-                inv.digests = digests(&scope.root, &inv);
-                inv
-            })
-        })
-        .await
-        .map_err(|e| Error::Other(format!("inventory task failed: {e}")))??;
+        let inv = tokio::task::spawn_blocking(move || with_digests(&scope)).await.map_err(|e| Error::Other(format!("inventory task failed: {e}")))??;
         let summary = format!(
             "{} source file(s), {} build file(s), {} evidence file(s), {} KiB",
             inv.sources.len(),
@@ -318,18 +332,29 @@ pub(crate) mod tests {
         fs::remove_dir_all(&root).ok();
     }
 
-    /// The layer keeps the SHA-256 of every source it lists, as it read it,
-    /// so a later reader can tell that a tree still holds what the scan
-    /// read: an edit that keeps a file's size changes its digest.
+    /// The layer keeps the SHA-256 of every source of the tree, as it read
+    /// it, so a later reader can tell that a tree still holds what the scan
+    /// read: an edit that keeps a file's size changes its digest. A targeted
+    /// scan lists the sources of its subtrees, and keeps the digests of the
+    /// whole tree's all the same: its facts are read from all of them.
     #[tokio::test]
-    async fn the_inventory_keeps_the_digest_of_each_source() {
+    async fn the_inventory_keeps_the_digest_of_every_source_of_the_tree() {
         use std::sync::Arc;
         let root = fixture_project();
-        let store = Arc::new(ngnomes_store::MemoryStore::new());
-        let ctx = LayerContext::new(uuid::Uuid::new_v4(), scope(&root, ScanKind::Full), Arc::new(ngnomes_core::config::Config::default()), store.clone(), Arc::new(ngnomes_llm::MockProvider::new()), Arc::new(ngnomes_sandbox::ScriptedProvider::new(Arc::new(ngnomes_sandbox::ScriptedSandbox::new()))));
-        InventoryLayer.run(&ctx).await.unwrap();
-        let inv = ngnomes_store::Store::inventory(store.as_ref(), ctx.scan).unwrap().unwrap();
+        let layer = |kind: ScanKind| {
+            let store = Arc::new(ngnomes_store::MemoryStore::new());
+            let ctx = LayerContext::new(uuid::Uuid::new_v4(), scope(&root, kind), Arc::new(ngnomes_core::config::Config::default()), store.clone(), Arc::new(ngnomes_llm::MockProvider::new()), Arc::new(ngnomes_sandbox::ScriptedProvider::new(Arc::new(ngnomes_sandbox::ScriptedSandbox::new()))));
+            async move {
+                InventoryLayer.run(&ctx).await.unwrap();
+                ngnomes_store::Store::inventory(store.as_ref(), ctx.scan).unwrap().unwrap()
+            }
+        };
+        let inv = layer(ScanKind::Full).await;
         assert_eq!(inv.digests.keys().collect::<Vec<_>>(), inv.sources.iter().collect::<Vec<_>>(), "one digest a source");
+        let targeted = layer(ScanKind::Targeted { paths: vec![PathBuf::from("src/net")], subsystem: None }).await;
+        assert_eq!(targeted.sources, vec![PathBuf::from("src/net/tcp.cpp")]);
+        assert_eq!(targeted.digests, inv.digests, "the whole tree's, as the facts read it");
+        assert_eq!(whole_tree(&scope(&root, ScanKind::Targeted { paths: vec![PathBuf::from("src/net")], subsystem: None })).unwrap().sources, inv.sources);
         let main = PathBuf::from("src/main.c");
         let before = inv.digests[&main].clone();
         assert_eq!(before.len(), 64);
