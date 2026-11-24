@@ -90,7 +90,7 @@ impl Target {
     /// (`record_use`).
     pub fn for_record(self, record: &ngnomes_core::domain::Reproducer) -> Target {
         let place = if record.found_by_campaign() { Place::Own } else { Place::Path };
-        let mut t = Target { place, ..self };
+        let mut t = Target { place, record_use: None, ..self };
         if place == Place::Own && t.candidate.family == CweFamily::Temporal {
             let used = record.matched_run().and_then(|r| r.signature.as_ref()).filter(|s| s.tool == "asan" && s.kind == "heap-use-after-free");
             t.record_use = used.and_then(|s| match outcome::at_candidate(s, &t.spot()) {
