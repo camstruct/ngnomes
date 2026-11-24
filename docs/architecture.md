@@ -862,7 +862,10 @@ flowchart TD
    every project file reads as never run), it was taken for this candidate (a
    promoted candidate's run was made for another), and the claim was not
    corrected to a function in another file, of which the candidate's file says
-   nothing.
+   nothing. A frame of the report's own stack that is the candidate's, by its
+   name in its file or at a line of its range, shows that it ran whatever the
+   dump says; a function of its name in another file, as every file may define
+   a static of one name, shows nothing of it.
 6. **Unexpected signals** raised by the target, not by the driver, are promoted to
    new candidates with their own reproducer record, and only from a frame of a
    function the project compiles: a definition of the facts, built, in the file

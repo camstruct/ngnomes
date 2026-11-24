@@ -937,11 +937,14 @@ fn own_timeout_note(out: &ngnomes_sandbox::CommandOutput, run: &str, limit: u64)
 }
 
 /// Sanitizer frames prove function-level reachability too: a frame of the
-/// report that names the candidate's function shows that it ran, whatever
-/// the coverage dump says. It never makes the dump's counters the
-/// project's (`ReachabilitySignals::project_counters`).
+/// report that is the candidate's (its name in its file, or a line of its
+/// range there, `outcome::on_stack`) shows that it ran, whatever the
+/// coverage dump says. A function of the same name in another file (a
+/// static each file defines) shows nothing of the candidate. It never
+/// makes the dump's counters the project's
+/// (`ReachabilitySignals::project_counters`).
 pub fn ran_by_frames(target: &Target, obs: &Observed, reach: &mut ngnomes_core::domain::ReachabilitySignals) {
-    if obs.signature.as_ref().is_some_and(|sig| outcome::frame_in(sig, std::slice::from_ref(&target.function))) {
+    if obs.signature.as_ref().is_some_and(|sig| outcome::on_stack(&sig.frames, &target.spot())) {
         reach.function_reached = true;
         reach.file_reached = true;
         reach.known = true;
@@ -3091,6 +3094,30 @@ mod tests {
         let mut promoted = t.clone();
         promoted.ties.promoted = true;
         assert!(!judge(&promoted, &null, &counted(true, &[])).0);
+    }
+
+    /// A frame shows the candidate ran only where it is the candidate's, in
+    /// its own file: a function of its name in another file (a static each
+    /// file defines) neither overrides valid coverage that says it never
+    /// ran nor stands in for coverage that it did, which the ties held to
+    /// such coverage read.
+    #[test]
+    fn a_frame_shows_the_candidate_ran_only_in_its_own_file() {
+        let mut t = rec_target(CweFamily::Pointer, ExpectedSignal::Ubsan);
+        t.ties.readers = vec![Reader { function: "rec_use".into(), file: "src/rec_util.c".into(), member: "rec.child".into() }];
+        let null = |candidate_frame: &str| read(&ubsan("member access within null pointer of type 'struct rec'", "/work/src/rec_util.c:70", &["rec_use /work/src/rec_util.c:70", candidate_frame, MAIN]));
+        let namesake = null("rec_body /work/src/rec_util.c:20");
+        let mut reach = counted(false, &[]);
+        ran_by_frames(&t, &namesake, &mut reach);
+        assert!(!reach.function_reached, "a function of its name in another file");
+        let (ok, why) = judge(&t, &namesake, &reach);
+        assert!(!ok && why.contains("never ran"), "valid coverage that it never ran stands: {why}");
+        // Its own frame, by name or by a line of its range, shows that it ran.
+        for frame in ["rec_body /work/src/rec.c:12", "rec_inlined /work/src/rec.c:14"] {
+            let mut reach = counted(false, &[]);
+            ran_by_frames(&t, &null(frame), &mut reach);
+            assert!(reach.function_reached && reach.file_reached, "{frame}");
+        }
     }
 
     /// LeakSanitizer's report of every block a run leaked: whole stacks,
