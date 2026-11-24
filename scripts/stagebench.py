@@ -40,8 +40,11 @@ the definitions of the whole tree only in a targeted scan, so each
 repeat is resumed with the paths the base's discovery was given: the
 set's files when the base's inventory holds exactly them (a scan of the
 set, as setbench.sh makes one, whose record a later resume may have
-rewritten as a scan of the whole tree), else the paths its record
-names, else none.
+rewritten as a scan of the whole tree), or none when its inventory
+holds every source of the tree, as a scan of the whole tree takes them
+(`tree_sources`). The record's own scope decides nothing: a resume
+given no paths writes "the whole tree" over it. Any other base was made
+of other files than the set's, and is refused.
 
 The repeats share the data directory's build profile, sanitizer images
 and the patch layer's caches (semantics, test conventions and
@@ -461,29 +464,90 @@ def tree_as_set(tree, commit, set_id, data):
         raise Refused("the base's tree %s differs from %s's commit: %s%s" % (tree, set_id, changes[0], " (and %d more)" % (len(changes) - 1) if len(changes) > 1 else ""))
 
 
-def targets_of(base, run, st):
+# What the inventory layer reads as C or C++ (`ngnomes_core::scope`:
+# SOURCE_EXTENSIONS, HEADER_EXTENSIONS, `source_extension`) and the hidden
+# directories it walks all the same (`HIDDEN_ALLOWLIST`). A test reads
+# both lists back from the Rust, so they cannot drift apart.
+SOURCE_EXTENSIONS = ("c", "cc", "cpp", "cxx", "c++", "h", "hh", "hpp", "hxx", "h++", "inl", "ipp", "tcc")
+HEADER_EXTENSIONS = ("h", "hh", "hpp", "hxx", "h++", "inl")
+HIDDEN_WALKED = (".github", ".gitlab", ".circleci", ".buildkite", ".woodpecker")
+
+
+def source_extension(path):
+    """The extension a file is read by as C or C++, as the inventory reads
+    it: its own, or a header template's (`name.h.in`, `name.hin`)."""
+    name = path.rsplit("/", 1)[-1].lower()
+    if "." not in name:
+        return None
+    stem, own = name.rsplit(".", 1)
+    if own == "hin":
+        return "h"
+    if own == "in":
+        inner = stem.rsplit(".", 1)[1] if "." in stem else None
+        return inner if inner in HEADER_EXTENSIONS else None
+    return own if own in SOURCE_EXTENSIONS else None
+
+
+def tree_sources(tree):
+    """The sources a scan of the whole tree takes from a checkout, as the
+    inventory layer walks it: each file git tracks there that its ignore
+    rules do not cover, under no hidden directory but the CI ones, read as
+    C or C++. `tree_as_set` has shown the checkout holds its commit and
+    nothing beyond it. None where git cannot list it."""
+    ok, tracked = manifest.git(tree, "ls-files", "-z", "--cached")
+    ok_ignored, ignored = manifest.git(tree, "ls-files", "-z", "--cached", "--ignored", "--exclude-standard")
+    if not (ok and ok_ignored):
+        return None
+    left_out = {n.decode("utf-8", "surrogateescape") for n in ignored.split(b"\0") if n}
+    every = []
+    for name in (n.decode("utf-8", "surrogateescape") for n in tracked.split(b"\0") if n):
+        hidden = any(part.startswith(".") and part not in HIDDEN_WALKED for part in name.split("/"))
+        if name not in left_out and not hidden and source_extension(name):
+            every.append(name)
+    return sorted(set(every))
+
+
+def targets_of(base, run, st, tree):
     """The paths the base's discovery was given, which a resume must be
     given again (it takes its scope from its command line): the set's
     files when the base's inventory holds exactly those, or none for a
-    base of the whole tree (its record a scan of the whole tree, its
-    inventory every file of the set and more). Said with where they were
-    read from. Any other base was made of other files than the set's (a
-    set of another sets file under the same id, a scan given other
-    paths): seeded and scored as this set it would measure another scan,
-    and it is refused."""
+    base of the whole tree, whose inventory holds every source of the
+    tree as a scan of the whole tree takes them (`tree_sources`), and
+    nothing else. The
+    record's scope decides nothing: a resume given no paths writes "the
+    whole tree" over it, so a scan of five files resumed so reads as one
+    of the whole tree. Said with where they were read from. Any other
+    base was made of other files than the set's (a set of another sets
+    file under the same id, a scan given other paths, a scan of more of
+    the set's tree than the set): seeded and scored as this set it would
+    measure another scan, and it is refused."""
     path = os.path.join(base, "inventory.json")
     sources = sorted(set((manifest.load_json(path) if os.path.exists(path) else {}).get("sources") or []))
     files = [str(f) for f in st.get("files") or []]
     if files and sorted(set(files)) == sources:
         return files, "the set's files, which the base's inventory holds"
-    kind = (run.get("scope") or {}).get("kind")
     missing = sorted(set(files) - set(sources))
-    if kind == "Full" and sources and not missing:
-        return [], "none: the base's record and its inventory are of the whole tree"
+    every = tree_sources(tree)
+    unread = sorted(set(every or []) - set(sources))
+    foreign = sorted(set(sources) - set(every or []))
+    if sources and not missing and every and not unread and not foreign:
+        return [], "none: the base's inventory holds every source of the tree, as a scan of the whole tree takes them"
+    kind = (run.get("scope") or {}).get("kind")
     named = [str(p) for p in ((kind.get("Targeted") or {}).get("paths") or [])] if isinstance(kind, dict) else []
+    if missing:
+        why = "its inventory lacks %s" % ", ".join(missing[:5])
+    elif every is not None and foreign:
+        why = "its inventory holds %s, which is no source of the tree at the set's commit: it was made of another tree" % ", ".join(foreign[:3])
+    elif named:
+        why = "it was given %s" % ", ".join(named[:5])
+    elif every is None:
+        why = "its inventory holds %d other source(s), and git could not list the tree's to tell whether it is a scan of the whole tree" % len(set(sources) - set(files))
+    else:
+        why = "its inventory holds %d other source(s) and not every source of the tree (%s%s), so it is no scan of the whole tree%s" % (
+            len(set(sources) - set(files)), ", ".join(unread[:3]), " and %d more" % (len(unread) - 3) if len(unread) > 3 else "",
+            ", whatever its record says: a resume given no paths writes the whole tree over a record" if kind == "Full" else "")
     raise Refused("the base was not made of set %s's files: %s. Make the base of the set's files (setbench.sh with the same sets file), or give "
-                  "the sets file it was made of" % (st.get("id"), "its inventory lacks %s" % ", ".join(missing[:5]) if missing else
-                                                    "it was given %s" % ", ".join(named[:5]) if named else "its inventory holds %d other source(s)" % len(set(sources) - set(files))))
+                  "the sets file it was made of" % (st.get("id"), why))
 
 
 # --- the plan
@@ -530,7 +594,7 @@ def plan(base, set_id, sets_file, bin_path, cfg, repeats, label, seed, with_patc
     if not os.path.isdir(tree):
         raise Refused("the base's tree %s is missing" % (tree or "(none recorded)"))
     tree_as_set(tree, st.get("commit"), set_id, data)
-    targets, whence = targets_of(base, run, st)
+    targets, whence = targets_of(base, run, st, tree)
     src = os.path.join(os.path.abspath(work), "src", st["project"])
     if not os.path.isdir(os.path.join(src, ".git")):
         raise Refused("no clone of %s at %s" % (st["project"], src))

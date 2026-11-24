@@ -254,6 +254,18 @@ class Base(ts.Scratch):
     def file(self, name):
         return os.path.join(self.base, name)
 
+    def grow(self, files):
+        """The set's tree with these files committed in it: the set's
+        commit is the new one."""
+        for name, text in files.items():
+            with open(os.path.join(self.tree, name), "w") as fh:
+                fh.write(text)
+        ts.run("git", "-C", self.tree, "add", "-A")
+        ts.run("git", "-C", self.tree, "commit", "-q", "-m", "more sources")
+        sets = json.load(open(self.sets))
+        sets["sets"][0]["commit"] = ts.run("git", "-C", self.tree, "rev-parse", "HEAD").strip()
+        write_json(self.sets, sets)
+
     def inventory(self, sources):
         write_json(self.file("inventory.json"), {"sources": sources, "build_files": [], "evidence": [], "total_bytes": 300})
 
@@ -575,16 +587,60 @@ class Plan(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(p["targets"], ["lib/a.c"])
         self.assertIn("resumed as a scan of lib/a.c (the set's files, which the base's inventory holds)", r.stdout)
-        # A scan of the whole tree indeed: its inventory holds more than the set's files.
+        # A scan of the whole tree indeed: its inventory holds every source of the tree, more than the set's files.
+        self.grow({"lib/b.c": "int b;\n"})
         self.inventory(["lib/a.c", "lib/b.c"])
         r, p = self.plan(label="whole")
         self.assertEqual((p["targets"], p["targets_option"]), ([], "[]"))
         self.assertIn("resumed as a scan of the whole tree", r.stdout)
-        # A scan of other paths, as its record names them: no base of this set.
-        self.ran_after(self.later, kind={"Targeted": {"paths": ["lib", "docs/a file.txt"], "subsystem": None}})
+
+    def test_a_resumed_scan_of_more_files_than_the_set_s_is_no_scan_of_the_whole_tree(self):
+        # The set's tree holds three sources; the base was made of two of them (another set's files), and a
+        # resume given no paths has written "the whole tree" over its record.
+        self.grow({"lib/b.c": "int b;\n", "lib/c.c": "int c;\n"})
+        self.inventory(["lib/a.c", "lib/b.c"])
+        self.ran_after(self.later, kind="Full")
+        r, _ = self.plan(label="two")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("the base was not made of set s's files: its inventory holds 1 other source(s) and not every source of the tree (lib/c.c), so it is no scan "
+                      "of the whole tree, whatever its record says", r.stderr)
+        # A scan of other paths, as its record names them: no base of this set either.
+        self.ran_after(self.later, kind={"Targeted": {"paths": ["lib/a.c", "lib/b.c"], "subsystem": None}})
         r, _ = self.plan(label="named")
         self.assertEqual(r.returncode, 2, r.stdout)
-        self.assertIn("the base was not made of set s's files: it was given lib, docs/a file.txt", r.stderr)
+        self.assertIn("the base was not made of set s's files: it was given lib/a.c, lib/b.c", r.stderr)
+        # An inventory of sources the tree does not have was made of another tree.
+        self.inventory(["lib/a.c", "lib/b.c", "lib/c.c", "lib/d.c"])
+        self.ran_after(self.later, kind="Full")
+        r, _ = self.plan(label="other")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("its inventory holds lib/d.c, which is no source of the tree at the set's commit", r.stderr)
+        # A base whose inventory holds every source of the tree and no other is one of the whole tree, whatever scope it was given.
+        self.inventory(["lib/a.c", "lib/b.c", "lib/c.c"])
+        self.ran_after(self.later, kind={"Targeted": {"paths": ["lib"], "subsystem": None}})
+        r, p = self.plan(label="whole")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(p["targets"], [])
+        self.assertIn("resumed as a scan of the whole tree (none: the base's inventory holds every source of the tree", r.stdout)
+
+    def test_a_scan_of_the_whole_tree_takes_its_sources_as_the_inventory_layer_walks_them(self):
+        repo = ts.Repo(self.at("walked"))
+        repo.commit({"src/a.c": "", "src/a.h.in": "", "src/b.hin": "", "src/c.txt.in": "", "include/x.HPP": "", "Makefile": "", ".hidden/h.c": "",
+                     ".github/ci.c": "", "vendor/v.c": "", "src/.secret.c": "", ".gitignore": "vendor/\n"}, "a tree")
+        # Tracked, and covered by the ignore rules: the inventory's walk leaves it out all the same.
+        repo.git("add", "-f", "vendor/v.c")
+        repo.git("commit", "-q", "-m", "a vendored file")
+        self.assertEqual(stagebench.tree_sources(repo.path), [".github/ci.c", "include/x.HPP", "src/a.c", "src/a.h.in", "src/b.hin"])
+        self.assertIsNone(stagebench.tree_sources(self.at("no-such-checkout")))
+
+    def test_the_extensions_and_the_walked_directories_are_the_inventory_s(self):
+        def listed(path, name):
+            text = open(os.path.join(HERE, "..", path)).read()
+            body = text.split("const %s: &[&str] = &[" % name, 1)[1].split("];", 1)[0]
+            return tuple(w.strip().strip('"') for w in body.split(",") if w.strip())
+        self.assertEqual(stagebench.SOURCE_EXTENSIONS, listed("crates/ngnomes-core/src/scope.rs", "SOURCE_EXTENSIONS"))
+        self.assertEqual(stagebench.HEADER_EXTENSIONS, listed("crates/ngnomes-core/src/scope.rs", "HEADER_EXTENSIONS"))
+        self.assertEqual(stagebench.HIDDEN_WALKED, listed("crates/ngnomes-orchestrator/src/inventory.rs", "HIDDEN_ALLOWLIST"))
 
     def test_a_base_made_of_other_files_than_the_set_s_is_refused(self):
         # A set of another sets file under the same id: the base's scan read other files.
@@ -767,6 +823,7 @@ class Staged(Base):
         self.assertEqual(targeted(self.calls("full")[0]["argv"]), ["lib/a.c"])
         self.assertTrue(os.path.exists(self.results("full-1.json")))
         # A scan of the whole tree indeed: the run is given no path, and it still runs.
+        self.grow({"lib/b.c": "int b;\n"})
         self.inventory(["lib/a.c", "lib/b.c"])
         r = self.stage(TWO_REPEATS[:1], label="whole")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

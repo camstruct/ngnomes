@@ -950,9 +950,13 @@ the set's commit with nothing changed; the base itself is only read. A
 resume takes its scope from its command line, and reproduction reads the
 definitions of the whole tree only in a targeted scan, so each repeat is
 given the paths the base's discovery was given: the set's files when the
-base's inventory holds exactly those (a later resume without
-`--targeted` may have rewritten the base's record as a scan of the whole
-tree), else the paths the record names. Reproduction is limited to the
+base's inventory holds exactly those, or none when it holds every source
+of the tree and no other, as a scan of the whole tree takes them (read
+from the checkout with git, walked as the inventory walks a tree). The
+record's own scope decides nothing: a later resume without `--targeted`
+rewrites it as a scan of the whole tree, so a scan of five files resumed
+that way reads as one of the whole tree. Any other base, a scan of more
+files than the set's among them, is refused. Reproduction is limited to the
 functions the base's discovery scoreboard can credit, as `setbench.sh`
 limits a scan (`--seed credited`, the default), or to those of the
 points upheld at a known fix (`--seed at-fix`), written into the
