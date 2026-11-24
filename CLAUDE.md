@@ -45,8 +45,9 @@ enforced in code; keep them that way.
      report states an impact that was not observed.
    - A fuzzing campaign only proposes inputs. One leaves the fuzzing
      container only when the campaign's own report is a fault of the
-     candidate's family at the candidate's function (`tools::judge`
-     under `Place::Own`), and nothing a campaign proposes is promoted.
+     candidate's family, or the report its verdict predicts, at the
+     candidate's function (`tools::judge` under `Place::Own`), and
+     nothing a campaign proposes is promoted.
      A harness may not set libFuzzer's options, name a sanitizer hook,
      or end a run itself.
 2. **Sandboxed execution.**
@@ -437,7 +438,7 @@ a scanned tree with `cargo run -p ngnomes-patch --example test_conventions -- DI
 | `screen` | prose: known functions, observed signal, no capability claims; a bug report may not call itself a vulnerability. `without_unobserved` strips such sentences from the fallback text |
 | `identity` | git commit from `.git/HEAD`; local CHANGELOG/reflog duplicate hints. Reads only |
 | `upstream` | opt-in GitHub/NVD query |
-| `markdown` | advisory layout + index (refused clusters apart from the unverified, with their last reproducer files); the proof of concept rendered portable via `ngnomes_repro::portable`, and for a replay of a campaign's input a code-written paragraph on how it was found |
+| `markdown` | advisory layout + index (refused clusters apart from the unverified, with their last reproducer files); the proof of concept rendered portable via `ngnomes_repro::portable`, and for a replay of a campaign's input a code-written paragraph on how it was found and its run with the allocator options code gave it (`portable::record_commands`) |
 | `sarif` | SARIF output |
 | `lib` | directories under `<data>/reports/<scan>/`. A report whose reproducer or patch was replaced is rewritten under its identifier; one whose cluster is no longer reproduced is withdrawn. A replay of a campaign's input ships the files its commands name and the input as raw bytes (`crash-<sha12>.bin`). `INDEX.md` lists a refusal with how to make it again only where a resume asked to would make it again or leave it (`cluster::Plan::fate`), and counts as reproduced every member of a cluster a reproduced record is filed under, one promoted from a signal found there included; an advisory is written only for a cluster whose representative's own record reproduced, so the members of a cluster only a promoted record reproduced are listed nowhere |
 
