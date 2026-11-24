@@ -400,3 +400,40 @@ async fn live_a_project_harness_initializer_cannot_change_libfuzzers_options() {
     assert!(seen.starts_with(".ngnomes-repro/fuzzer-"), "the initializer ran and saw the fuzzer's argv[0]: {seen}");
     live.finish().await;
 }
+
+/// `fuzz::ensure` on a profile whose snapshot has the toolchain: probed,
+/// its checks measured, and the fuzzing build derived from the plain one,
+/// made with clang and held to its evidence by real objects (the
+/// sanitizer, SanitizerCoverage, no gcov, no handler of a left-out check,
+/// the library it made); then a later run uses the image as it is.
+#[tokio::test]
+async fn live_ensure_makes_the_fuzzing_build_and_reads_its_evidence() {
+    let Some(image) = live_image("the live fuzzing build").await else { return };
+    // The build as a project's script does it: the compiler and flags from the environment.
+    const BUILD: &str = "set -e\nmkdir -p .ngnomes/build-asan\n${CC:-cc} $CFLAGS -Iinclude -c src/rec.c -o .ngnomes/build-asan/rec.o\n${CC:-cc} $CFLAGS -Iinclude -c src/legacy/rec.c -o .ngnomes/build-asan/legacy_rec.o\nar rcs .ngnomes/build-asan/librec.a .ngnomes/build-asan/rec.o .ngnomes/build-asan/legacy_rec.o\n";
+    let tree = tree(&[("build.sh", BUILD)]);
+    let provider = Arc::new(DockerProvider::new(SandboxConfig::default()));
+    let mut profile = BuildProfile::empty(ProjectKey { name: format!("livetest-rec-{}", &Uuid::new_v4().simple().to_string()[..8]), content_hash: "0123456789abcdef0123456789abcdef".into() });
+    profile.build_system = "script".into();
+    profile.plain.build = vec!["sh build.sh".into()];
+    profile.validated = true;
+    profile.image = Some(image.clone());
+    let made = Image(ngnomes_repro::sanitize::image_tag(&profile, Variant::Fuzz));
+    let store = Arc::new(MemoryStore::new());
+    let ctx = LayerContext::new(Uuid::new_v4(), scope(&tree.0), Arc::new(Config::default()), store.clone(), Arc::new(ngnomes_llm::MockProvider::new()), provider.clone());
+    let site = match fuzz::ensure(&ctx, &mut profile).await.unwrap() {
+        fuzz::Availability::Ready(site) => site,
+        fuzz::Availability::Unavailable(why) => panic!("no campaigns: {why}\n{}", profile.fuzz.as_ref().and_then(|t| t.build_failed.clone()).unwrap_or_default()),
+    };
+    assert_eq!(site.image, made.0);
+    assert_eq!((site.checks.len(), site.left_out.clone()), (12, vec!["pointer-overflow".to_string()]), "gcc 13 and clang 18 share twelve checks: {:?}", site.checks);
+    assert!(site.libraries.contains(&".ngnomes/build-asan/librec.a".to_string()) && site.map.is_none() && !site.symbolizer.is_empty(), "{site:?}");
+    let tc = profile.fuzz.clone().unwrap();
+    assert!(tc.ready && tc.build_failed.is_none() && tc.install_attempts == 0, "{tc:?}");
+    assert_eq!(profile.variants["fuzz"].env["CC"], "clang");
+    assert!(provider.image_exists(&made.0).await.unwrap());
+    // The next run takes the image as it is.
+    let started = std::time::Instant::now();
+    assert!(matches!(fuzz::ensure(&ctx, &mut profile).await.unwrap(), fuzz::Availability::Ready(_)));
+    assert!(started.elapsed() < std::time::Duration::from_secs(30), "no probe and no build the second time");
+}

@@ -1378,6 +1378,13 @@ fn first_line(text: &str) -> &str {
     text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
 }
 
+/// Why a fuzzing build did not validate, for a summary: the last line of
+/// its output, where a build's error is.
+fn build_failure(note: &str) -> String {
+    let last = note.lines().map(str::trim).rev().find(|l| !l.is_empty() && !l.starts_with("---") && !l.starts_with("[exit code") && !l.starts_with("repair agent unavailable")).unwrap_or("");
+    format!("the build's last line: `{}`", ngnomes_agent::truncate(last, 300))
+}
+
 /// A compiler as the standard build's environment names it, when it is a
 /// plain word or two a command can carry (`gcc`, `ccache gcc`); otherwise
 /// none, and the replay compiles with `cc` or `c++`.
@@ -1422,7 +1429,7 @@ pub async fn ensure(ctx: &ngnomes_orchestrator::LayerContext, profile: &mut ngno
         return Ok(Availability::Unavailable(format!("clang with libFuzzer and its sanitizer runtimes cannot be installed into the build image ({})", first_line(&recorded.note))));
     }
     if let Some(failed) = &recorded.build_failed {
-        return Ok(Availability::Unavailable(format!("the project did not build for fuzzing with clang, and is not tried again until a build file changes ({})", first_line(failed.lines().nth(1).unwrap_or(failed)))));
+        return Ok(Availability::Unavailable(format!("the project did not build for fuzzing with clang, and is not tried again until a build file changes ({})", build_failure(failed))));
     }
     if recorded.ready {
         if let Some(image) = profile.sanitized_images.get(Variant::Fuzz.name()).cloned() {
@@ -1476,7 +1483,7 @@ pub async fn ensure(ctx: &ngnomes_orchestrator::LayerContext, profile: &mut ngno
     ctx.store.put_build_profile(profile.clone())?;
     let (image, _, note) = sanitize::ensure_image(ctx, profile, Variant::Fuzz).await?;
     let Some(image) = image else {
-        return Ok(Availability::Unavailable(format!("the project did not build for fuzzing with clang ({})", first_line(note.lines().nth(1).unwrap_or(&note)))));
+        return Ok(Availability::Unavailable(format!("the project did not build for fuzzing with clang ({})", build_failure(&note))));
     };
     Ok(match site_of(ctx, profile, image) {
         Ok(site) => Availability::Ready(Box::new(site)),
@@ -2721,6 +2728,15 @@ mod tests {
         assert!(campaign_line(0, &replayed, "f").ends_with("ended at the candidate, and its input replayed as the candidate's (.ngnomes-repro/crash-3f9a1c2b7d10.hex)"));
         let unbuilt = FuzzCampaign { ended: FuzzEnd::BuildFailed, ..base };
         assert_eq!(campaign_line(0, &unbuilt, "f"), "1 (attempt 1): fuzz-1c9e04aa.c: the harness did not build");
+    }
+
+    /// A fuzzing build that did not validate is named by its output's last
+    /// line, where the build's error is, not by the command that began it.
+    #[test]
+    fn a_failed_fuzzing_build_is_named_by_its_last_line() {
+        let note = "sanitizer variant `fuzz` did not validate (3 repair step(s)); last output:\n$ make\n[exit code 127, 43 ms]\n--- stderr (tail) ---\nsh: 1: make: not found\n";
+        assert_eq!(build_failure(note), "the build's last line: `sh: 1: make: not found`");
+        assert_eq!(build_failure("x\n\nrepair agent unavailable: no model\n"), "the build's last line: `x`");
     }
 
     /// The sanitized build's libraries against what the fuzzing build made,
