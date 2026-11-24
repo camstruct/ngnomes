@@ -1325,9 +1325,23 @@ model input and output for its 26 calls took 129 KiB compressed.
   out; a layer's clock leaves out only the time held during it; the
   harness's installs into an image (gdb for the observer, git for the
   fix history) run in a container without the tree; and the facts
-  record the tree's typedef names. Both arms of the comparison run this
-  version, so it sees none of these; a comparison with a scan of the
-  version before does.
+  record the tree's typedef names. The same version replays a
+  reproducer as its reproduction made it, which no set has measured
+  either: the plain build, where it has a directory of its own, is in no
+  reproduction or check container, and in a patch container only where
+  the project's suite runs on it (the reproduction agent's task says it
+  is not there); the confirmation is made from an emptied reproducer
+  directory with the matched run's files, by its own build and run, with
+  the executions the match was allowed, which the record keeps, and a
+  record whose files and commands do not rebuild its driver there is
+  marked as such, neither flaky nor a step lower in severity; the patch
+  layer replays each reproducer alone, from its own files, before its
+  edits as after them, in containers laid out as the reproduction's,
+  where its suite's baseline and the lint are measured too; and the
+  upstream check replays each reproducer three times, reads an
+  intermittent one apart and runs under the reproduction layer's limits.
+  Both arms of the comparison run this version, so it sees none of
+  these; a comparison with a scan of the version before does.
 - The proxy for precision on a run whose reproduction covers what it
   upheld (`--reproduce-all`), and the ledger's first judgments.
 - A scan set run through reproduction and patching: which known defects
