@@ -80,9 +80,10 @@
 # completed and tried every cluster it was to do to the end, the upstream
 # check (casegen.py fixed and UPSTREAM_CHECK, as setbench.sh runs them;
 # with no matched reproducer it runs nothing and says so), the scoreboard
-# with what the check found (setscore.py --checked), what the staged layers
-# spent, the run report where scripts/runreport.py exists, and what the run
-# used (manifest.py observe). A repeat that left a cluster untried, cut
+# with what the check found (setscore.py --checked) and the run's record of
+# its gate (--gate), whose verdict the record carries, what the staged
+# layers spent, the run report where scripts/runreport.py exists, and what
+# the run used (manifest.py observe). A repeat that left a cluster untried, cut
 # short by the model or stopped by the scan's token budget is not scored.
 # The repeat, its check and its score each read the code that decides a
 # score, and each is made only while that code is as the run started on it
@@ -237,7 +238,8 @@ EOF
     have=""; [ ! -f "$checked" ] || have=1
     if ! unchanged "scoring $LABEL-$i"; then
       echo "$LABEL-$i: not scored; its scan is $dir, for setscore.py" >&2
-    elif ! { python3 -I "$ROOT/scripts/setscore.py" "$FILE" "$SET" "$dir" "$SRC" --json "$rec" ${have:+--checked "$checked"} && python3 -I "$PY" annotate "$PLAN" "$i"; }; then
+    elif ! { python3 -I "$ROOT/scripts/setscore.py" "$FILE" "$SET" "$dir" "$SRC" --json "$rec" ${have:+--checked "$checked"} --gate "$MEASURED" \
+             && python3 -I "$PY" annotate "$PLAN" "$i"; }; then
       rm -f "$rec"; echo "$LABEL-$i: not scored, the scoreboard could not be made" >&2
     fi
     if [ -f "$ROOT/scripts/runreport.py" ]; then

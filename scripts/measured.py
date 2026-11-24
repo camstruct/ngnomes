@@ -77,7 +77,10 @@ each upstream check and the limit on a scan's reproduction, and `said`
 under its scoreboard. The staged bench (scripts/stagebench.sh) makes the
 same calls: the gate, with its check and its sets file, once its plan
 is made, before the first repeat; `since` before each repeat, each
-upstream check and each score; `said` under its scoreboard.
+upstream check and each score; `said` under its scoreboard. Both hand
+the run's record to the scoreboard (setscore.py --gate), so each record
+the run scores carries what the gate said of the code, the check and
+the sets file, which a comparison reads (scripts/compare.py).
 
 Nothing here knows any project.
 """
@@ -278,11 +281,17 @@ def check_held(root, data, binary):
     names a commit here whose listed paths are those the review read, and
     says the tree it was built from did not differ from that commit in a
     listed path (pin.sh names the paths that differed)."""
-    paths, mark = listed(data), data.get("reviewed") or {}
     if read_file(binary) is None:
         return False, ["measurement code: no upstream check at %s" % binary]
-    pin = pin_of(binary)
-    if pin is None:
+    return pin_held(root, data, pin_of(binary), binary)
+
+
+def pin_held(root, data, pin, binary):
+    """check_held for a pin as it was read (a manifest keeps the pin that
+    listed its binary when the run was made, or "unpinned"): (held, what
+    to say)."""
+    paths, mark = listed(data), data.get("reviewed") or {}
+    if not isinstance(pin, dict):
         return False, ["measurement code: the upstream check %s has no pin that lists it (scripts/pin.sh): what it was built from is not known, so it "
                        "is not the reviewed code" % binary]
     commit, name = str(pin.get("commit") or ""), pin.get("name") or "?"
@@ -320,10 +329,19 @@ def also_held(root, data, path):
     bytes_now = read_file(real)
     if bytes_now is None:
         return False, ["measurement code: no file %s, which the run reads" % path]
-    if mark.get("commit") and any(at_commit(root, mark["commit"], p) == bytes_now for p in paths):
+    if contents_held(root, data, sha(bytes_now)):
         return True, ["measurement code: %s, which the run reads, holds a listed path's contents as reviewed" % path]
     return False, ["measurement code: %s, which the run reads, is not what the review read: it is no listed path, and its contents are those of none at "
                    "the review's commit" % path]
+
+
+def contents_held(root, data, digest):
+    """Whether contents of this sha256 are those of a listed path at the
+    review's commit: a file a run read, as a manifest records it by hash."""
+    mark = data.get("reviewed") or {}
+    if not digest or not mark.get("commit"):
+        return False
+    return any(sha(at_commit(root, mark["commit"], p)) == digest for p in listed(data))
 
 
 def gate(root, file, unreviewed, record, check=None, also=()):

@@ -21,9 +21,19 @@ fields):
     measurement code's digest differs after the run from before it, and
     a record scored by other measurement code than its manifest observed
     (scored again since), or scored before records named that code;
-  - a record scored on measurement code no review holds (it was not as
-    reviewed when it was scored, and it is not the code this checkout's
-    review holds), unless --unreviewed, which the output then says;
+  - a record held to no review, unless --unreviewed, which the output
+    then says. A record is held when its run scored it under a gate that
+    let the run start on reviewed code, the upstream check it was given
+    and the sets file it reads included (setscore.py --gate: `review.by`
+    gate and `reviewed`); else when, against this checkout's review, the
+    code that scored it is the reviewed code (or, scored without a gate,
+    was as reviewed then), the upstream check its manifest names was built
+    from it (by its pin) and the sets file it read holds a listed path's
+    reviewed contents;
+  - a record scored by a run whose gate held another upstream check than
+    its manifest names;
+  - records scored with different windows around a changed line
+    (setscore.py --window): `at the fix` is one rule in a comparison;
   - a staged repeat's record without what its staged layers did (its
     manifest names a base, and the record has no `staged` block);
   - a record of a run that left clusters untried, cut short or stopped
@@ -75,8 +85,11 @@ Then, per metric (known defects at the fix, reproduced, silenced by the
 fix, patched, and refused by the provider: held at the fix by a cluster
 its safeguards refused; the clusters a staged run reproduced; the
 clusters the safeguards refused; other upheld points, those a verifier
-upheld at no known fix; found by execution, the points a reproducer's
-signal raised, counted apart and with no direction; the tokens and
+upheld at no known fix, in a staged run what discovery upheld at no fix
+by place, the same in every repeat, so that a point a silenced
+reproducer credits to a defect is not counted twice; found by
+execution, the points a reproducer's signal raised, counted apart and
+with no direction; the tokens and
 fresh tokens per defect reached, those of the layers a staged run ran
 where it says), each arm's values, mean and range, the p of a
 two-sided exact permutation test of B's rank sum
@@ -114,6 +127,8 @@ project.
 import itertools, json, math, os, random, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The checkout whose review of the measurement code a record is held to.
+ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import manifest  # noqa: E402
 
@@ -266,7 +281,14 @@ def found_by_execution(total):
 def other_upheld(total):
     """The upheld points at no known fix that a verifier upheld: those
     found by execution are counted apart, since an arm that finds more of
-    them by execution has not reported more."""
+    them by execution has not reported more. In a staged run discovery's
+    points are its base's in every repeat, so the count is what discovery
+    upheld at no fix by place (setscore.py's
+    `upheld_at_no_fix_by_discovery`): a point a silenced reproducer
+    credits to a known defect is counted by `silenced`, and is not counted
+    a second time as less reported beside it."""
+    if total.get("staged") and "upheld_at_no_fix_by_discovery" in total:
+        return total["upheld_at_no_fix_by_discovery"]
     return total["upheld"] - total["upheld_at_a_known_fix"] - (found_by_execution(total) or 0)
 
 
@@ -426,28 +448,55 @@ def pairs(items):
     return [(items[i], items[j]) for i in range(len(items)) for j in range(i + 1, len(items))]
 
 
-def reviewed_digest():
-    """The digest of the measurement code as this checkout's review holds
-    it (bench/measured.json's marker, when its commit holds those
-    contents: scripts/measured.py), or None where there is none."""
+def review_now():
+    """This checkout's review of the measurement code: its root, its list
+    and the digest and commit of its marker (bench/measured.json, when the
+    marker's commit holds those contents: scripts/measured.py), or None
+    where there is none."""
     try:
         import measured
-        root = os.path.dirname(HERE)
-        with open(os.path.join(root, "bench", "measured.json")) as fh:
+        with open(os.path.join(ROOT, "bench", "measured.json")) as fh:
             data = json.load(fh)
         mark = data.get("reviewed") or {}
-        if mark.get("digest") and measured.digest_at(root, mark.get("commit"), measured.listed(data)) == mark["digest"]:
-            return mark["digest"]
+        if mark.get("digest") and measured.digest_at(ROOT, mark.get("commit"), measured.listed(data)) == mark["digest"]:
+            return {"root": ROOT, "data": data, "digest": mark["digest"], "commit": mark["commit"]}
     except (Exception, SystemExit):
         pass
     return None
 
 
-def on_reviewed_code(total, reviewed):
-    """Whether a record was scored on measurement code a review holds: its
-    review held when it was scored (`reviewed`), or the code that scored it
-    (`measured`) is the code this checkout's review holds."""
-    return total.get("reviewed") is True or (bool(total.get("measured")) and total.get("measured") == reviewed)
+def held(total, man, now):
+    """Whether a record's measurement is held to a review: (held, why not).
+    It is when its run scored it under a gate that let the run start on
+    reviewed code, the upstream check it was given and the sets file it
+    reads included, with nothing the gate held changed by the time of the
+    score (`review.by` gate, and `reviewed`). Otherwise it is held to this
+    checkout's review (`now`), part by part: the code that scored it (its
+    digest is the reviewed one, or, scored without a gate, the listed
+    code's status held when it was scored), the upstream check its
+    manifest names (its pin names a commit whose listed paths are those the
+    review read: measured.pin_held; an unpinned check is not held), and the
+    sets file it read (its hash is that of a listed path at the review's
+    commit)."""
+    review = total.get("review") or {}
+    gated = review.get("by") == "gate"
+    if gated and total.get("reviewed") is True:
+        return True, None
+    if now is None:
+        return False, "this checkout holds no review to hold it to (no marker in bench/measured.json that its commit holds)"
+    import measured
+    why = []
+    if total.get("measured") != now["digest"] and (gated or total.get("reviewed") is not True):
+        why.append("it was scored by measurement code no review holds (%s)" % manifest.shown(total.get("measured"), 16))
+    check = (man.get("binaries") or {}).get("upstream_check")
+    if isinstance(check, dict):
+        ok, said = measured.pin_held(now["root"], now["data"], check.get("pin"), check.get("path") or "it names")
+        if not ok:
+            why.append(" ".join(l.strip() for l in said).replace("measurement code: ", "", 1))
+    sets = man.get("set")
+    if isinstance(sets, dict) and not measured.contents_held(now["root"], now["data"], (sets.get("file") or {}).get("sha256")):
+        why.append("the sets file it read (%s) holds the contents of no listed path at the review's commit" % (sets.get("file") or {}).get("path"))
+    return not why, "; ".join(why)
 
 
 def ran_reproduction(man):
@@ -483,6 +532,12 @@ def own_refusals(name, path, rec, man):
         out.append("%s: %s was scored by measurement code %s, not the code its manifest observed (%s): scored again since. Observe the manifest "
                    "again (manifest.py observe) once it is scored by the code its run started on" % (
                        name, path, manifest.shown(total["measured"], 24), manifest.shown(man["observed"]["measurement"], 24)))
+    # The check a run's gate held is the one its manifest names, or the record is of another check's findings.
+    gate_check = (total.get("review") or {}).get("check")
+    named = ((man.get("binaries") or {}).get("upstream_check") or {}).get("sha256")
+    if gate_check and gate_check != named:
+        out.append("%s: %s was scored by a run whose gate held another upstream check (%s) than its manifest names (%s): the check that decided its "
+                   "`silenced` is not the one recorded" % (name, path, manifest.shown(gate_check, 16), manifest.shown(named, 16)))
     staged = total.get("staged")
     if man.get("base") and not staged:
         out.append("%s: %s is a staged repeat's record without what its staged layers did (stagebench.py annotate): its tokens would be read as the "
@@ -570,7 +625,8 @@ def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LE
     """Prints the comparison; returns its exit status."""
     w = out.write
     refusals, arms, given, scans = [], [], {}, {}
-    reviewed = reviewed_digest()
+    now = review_now()
+    loose = []
     for name, paths in (("A", arm_a), ("B", arm_b)):
         kept = []
         for path in paths:
@@ -606,9 +662,12 @@ def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LE
                 refusals.append("%s: %s was not observed after its run (manifest.py observe)" % (name, mpath))
                 continue
             refusals += own_refusals(name, path, rec, man)
-            if not unreviewed and not on_reviewed_code(rec["total"], reviewed):
-                refusals.append("%s: %s was scored by measurement code no review holds (%s): read and mark the code (measured.py), or "
-                                "--unreviewed compares it all the same and says so" % (name, path, manifest.shown(rec["total"].get("measured"), 16)))
+            ok, why = held(rec["total"], man, now)
+            if not ok:
+                loose.append(path)
+                if not unreviewed:
+                    refusals.append("%s: %s is held to no review: %s. Read and mark the code (measured.py), score the record with its run's record of "
+                                    "its gate (setscore.py --gate), or --unreviewed compares it all the same and says so" % (name, path, why))
             scan = man["observed"].get("scan") or rec["total"].get("scan")
             if scan and scan in scans:
                 refusals.append("%s: %s and %s are records of one scan, %s" % (name, scans[scan], path, scan))
@@ -618,6 +677,16 @@ def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LE
         if not kept:
             refusals.append("%s: no record to compare" % name)
         arms.append(kept)
+    # One rule for `at the fix` in every record: the window around a changed line each was scored with.
+    windows = {}
+    for kept in arms:
+        for path, rec, _ in kept:
+            windows.setdefault(rec["total"].get("window"), []).append(path)
+    if len(windows) > 1:
+        refusals.append("the records were scored with different windows around a changed line (setscore.py --window): %s; a defect is at its fix "
+                        "by one rule in every record of a comparison" % "; ".join(
+                            "%s in %s" % ("not recorded" if w is None else w, ", ".join(ps[:2]) + (" and %d more" % (len(ps) - 2) if len(ps) > 2 else ""))
+                            for w, ps in sorted(windows.items(), key=lambda kv: (kv[0] is None, kv[0] or 0))))
     if not refusals:
         refusals = refusals_of(arms, factors, allow_host)
     if refusals:
@@ -644,10 +713,9 @@ def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LE
         w("no factor named: the arms are runs of one way of running, and any difference between them is spread\n")
     for k, values in sorted(host_allowed(arms).items()):
         w("allowed to differ (--allow-host): %s: %s\n" % (k, "; ".join("%s %s" % (n, manifest.shown(v, 24)) for n, v in values)))
-    loose = [p for p, r, _ in a + b if not on_reviewed_code(r["total"], reviewed)]
     if loose:
-        w("measurement code: %d record(s) scored on code no review holds, compared all the same (--unreviewed): what they show rests on code "
-          "nobody reviewed\n" % len(loose))
+        w("measurement code: %d record(s) held to no review (the code that scored them, their upstream check or their sets file), compared all the same "
+          "(--unreviewed): what they show rests on code nobody reviewed\n" % len(loose))
     # Runs made in two blocks, one arm after the other: what drifts with time is credited to the factor.
     made = [[m.get("made_at") for _, _, m in arm] for arm in (a, b)]
     if all(made[0]) and all(made[1]) and (max(made[0]) < min(made[1]) or max(made[1]) < min(made[0])):

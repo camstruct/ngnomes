@@ -659,21 +659,28 @@ The scoreboard gives, per known defect, the last stage the scan reached:
 | elsewhere | a point there was upheld, but none quotes code within three lines of a line the fix changes (spaces aside, and the escapes of a string where that leaves the line unique in its function) |
 | at the fix | an upheld point quotes such code: its evidence names the function (`NAME:`, or the name and a qualifier before the colon, `NAME (file.c:12):`) and holds one of its lines. A statement about place: two defects in the same lines are not told apart |
 | reproduced | a reproducer matched for a point at the fix |
-| **silenced** | a reproducer of one of the defect's own points (at the fix, or in a function the fix changes) that still fires on the tree as scanned stops firing when the upstream fix is put into the tree and the tree rebuilt in the sandbox. This is the stage that says "found": the reproduced defect is the one the fix removes. It does not need a point at the fix: one filed in the fixed function, a signal promoted by a reproduction among them, can be silenced |
+| **silenced** | a reproducer of one of the defect's own points (at the fix, or in a function the fix changes) that still fires on the tree as scanned stops firing when the upstream fix is put into the tree and the tree rebuilt in the sandbox. This is the stage that says "found": the reproduced defect is the one the fix removes. It does not need a point at the fix: one filed in the fixed function and upheld by a verifier can be silenced. A point found by execution cannot: its record keeps only the run it was found in, made for another point's prediction, and the check replays a reproducer only by a run of its own that matched |
 | patched | a patch the patch layer accepted (every criterion of its validation, the judge's included) exists for the cluster of such a silenced reproducer. Without a check there is no `patched`: a patch for the cluster of a reproducer at the fix that no check ran with the fix is counted apart, as not checked |
 
-The check is read reproducer by reproducer. A reproducer the check did
-not run on the tree as scanned, one it could not run with a fix in (it
-did not build, the build with the fix failed, it ran out of time), and
-every reproducer of a fix it did not run (`checked: false`) is
-unchecked; one that is silent with a stacked fix's earlier fixes alone
-is theirs, and neither still fires nor is silenced. A defect the check
-could not speak for (no reproducer of its own silenced, and one left
-unchecked) has no `still_fires`, and the recall line counts it apart;
-a defect with no reproducer of its own has nothing a check could
-silence. A check that could run none of the scan's reproducers on the
-tree as scanned is read as no check, and the line under the scoreboard
-says how many of the matched reproducers the check ran.
+The check is read reproducer by reproducer, of those it runs again: a
+matched reproducer one of whose runs matched the prediction, as the
+check takes them. A record promoted from a signal is never one (its
+run was made for another point), so it neither can be silenced nor
+leaves anything unchecked. A reproducer the check did not run on the
+tree as scanned, one it could not run with a fix in (it did not build,
+the build with the fix failed, it ran out of time), and every
+reproducer of a fix it did not run (`checked: false`, whatever the
+control said of it) is unchecked; one that is silent with a stacked
+fix's earlier fixes alone is theirs, and neither still fires nor is
+silenced. A defect the check could not speak for (no reproducer of its
+own silenced, and one left unchecked) has no `still_fires`, and the
+recall line counts it apart; a defect with no reproducer of its own the
+check runs has nothing a check could silence. A check that could run
+none of the scan's reproducers on the tree as scanned is read as no
+check, and so is one none of them fired for there (it then runs no fix
+with them, whatever made them silent). The line under the scoreboard
+says how many of the matched reproducers the check can run, and how
+many it ran.
 
 A defect whose point at the fix sits in a cluster the provider's
 safeguards refused to reproduce keeps the stage it reached and is
@@ -693,7 +700,11 @@ tokens as spent on them), and passes over, by name, a file that is no
 scored record. A scan whose reproduction left clusters untried, cut
 short or stopped before they concluded is said to be so under its
 scoreboard, and its record says how its reproduction ended
-(`reproduction`), which a comparison reads.
+(`reproduction`), which a comparison reads. A resumed reproduction
+clusters again, under new ids, the candidates of clusters no attempt was
+made for: a stored cluster with no record whose candidates other
+clusters' records all stand for was made again (`made_again`), and is
+no cluster to do.
 
 Beside recall by execution (how many known defects a reproducer of the
 scan stopped reproducing under their fix) it prints a proxy for
@@ -710,9 +721,14 @@ scoreboard credits tries few of them; run with `--reproduce-all` when
 the proxy is what you want to read. A check record that ran none of the
 scan's matched reproducers, made before a resume replaced them, is read
 as no check. The record `--json` writes carries the proxy per point
-(`other_upheld`), the count of those found by execution, the digest of
-the measurement code that scored it (`measured`) and whether its review
-held then (`reviewed`), and the by-half line reads each stage with the
+(`other_upheld`), the count of those found by execution, how it was
+scored (`window`, and `checked_sha256`, the hash of the check record it
+read), the digest of the measurement code that scored it (`measured`)
+and whether its review held then (`reviewed`, and on what that rests,
+`review`): a run's own score is handed the run's record of its gate
+(`--gate RUN.measured`), whose verdict holds the upstream check and the
+sets file to the review besides the code; scored without one, it is the
+listed code's status alone. The by-half line reads each stage with the
 split of the layer that decides it. For a reader to
 judge those points, `setbench.sh` writes them beside each record as
 `<run>-<set>.queue.jsonl`; for a stored scan:
@@ -766,9 +782,13 @@ started on. The staged bench below is held to the same review:
 `stagebench.sh` asks once its plan is made and before its first repeat,
 with its check and its sets file, asks again before each repeat, each
 upstream check and each score, keeps `<label>.measured`, and takes
-`--unreviewed` too. Each scored record says whether the review held for
-the code that scored it, and a comparison refuses a record no review
-holds unless told.
+`--unreviewed` too. Each record a run scores carries its gate's verdict,
+and a comparison refuses a record held to no review unless told: not by
+its run's gate, nor, against the checkout's review, by the code that
+scored it, the check its manifest names (by its pin) and the sets file
+it read. A record scored by hand (`--score`, or `setscore.py` itself)
+has no gate's verdict, so its check is held by its manifest's pin; pass
+the run's `<run>.measured` with `--gate` to score it as the run would.
 
 ```sh
 python3 -I scripts/measured.py status                                   # as reviewed, or what changed since
@@ -926,9 +946,12 @@ or two records of one scan, a manifest of another scan than its record,
 a manifest whose binaries changed while the run used them or whose
 measurement code changed before its record was scored, a record scored
 by other measurement code than its manifest observed (scored again
-since) or before records named that code, a record scored on code no
-review holds (unless `--unreviewed`, which the output then says), a
-staged repeat's record without what its staged layers did, a record of
+since) or before records named that code, a record held to no review
+(above; unless `--unreviewed`, which the output then says), a record
+whose run's gate held another upstream check than its manifest names,
+records scored with different windows around a changed line (`at the
+fix` is one rule in a comparison), a staged repeat's record without
+what its staged layers did, a record of
 a run that left clusters untried or cut short or that ran reproduction
 with no word of how it ended (a staged repeat's `staged`, a scan's
 `reproduction`), a record of a run that reproduced whose reproducers
@@ -965,9 +988,12 @@ mean and range, and a verdict. Silenced and patched are counted over
 the defects the check spoke for in every record, and the output names
 those it left out; `patched` is a patch for the cluster of a silenced
 reproducer. Other upheld points are those a verifier upheld at no known
-fix; the points a reproducer's signal raised (found by execution) are
-counted apart, with no direction, since finding more of them says
-nothing against an arm. Both counts of refusals are the scoreboard's
+fix; in a staged run, what discovery upheld at no fix by place, which
+is the base's in every repeat: a point a silenced reproducer credits to
+a known defect is counted once, by `silenced`. The points a
+reproducer's signal raised (found by execution) are counted apart, with
+no direction, since finding more of them says nothing against an arm.
+Both counts of refusals are the scoreboard's
 (`setscore.py`'s rule for a refused record): a record scored before it
 counted them has none. The verdict rests on
 an exact permutation test: of every way of dealing the records' values

@@ -198,6 +198,30 @@ class Guarded(bench.Scratch):
         for path in ("crates/ngnomes-patch/src/upstream.rs", "crates/ngnomes-patch/src/tools.rs", "crates/ngnomes-repro/src/tools.rs",
                      "crates/ngnomes-repro/src/outcome.rs", "crates/ngnomes-core/src/domain.rs"):
             self.assertIn(path, paths)
+        # And what a replayed run goes through before its report is read: the
+        # screen that refuses its commands (a refused run is no match), the
+        # coverage a driver's assertion is judged by, and the sandbox that
+        # runs each command, with its time limits and the output it keeps.
+        for path in ("crates/ngnomes-repro/src/screen.rs", "crates/ngnomes-repro/src/coverage.rs", "crates/ngnomes-sandbox/src/lib.rs",
+                     "crates/ngnomes-sandbox/src/docker.rs", "crates/ngnomes-sandbox/src/output.rs"):
+            self.assertIn(path, paths)
+
+    def test_what_a_listed_source_compiles_in_is_listed_with_it(self):
+        # A file a listed source compiles in (the observer's gdb script, the
+        # peer's C source) is that source's code, and decides as it does.
+        root = os.path.dirname(HERE)
+        with open(os.path.join(root, "bench", "measured.json")) as fh:
+            paths = json.load(fh)["paths"]
+        compiled = 0
+        for path in paths:
+            if not path.endswith(".rs"):
+                continue
+            with open(os.path.join(root, path)) as fh:
+                text = fh.read()
+            for name in re.findall(r'include_(?:str|bytes)!\(\s*"([^"]+)"\s*\)', text):
+                compiled += 1
+                self.assertIn(os.path.normpath(os.path.join(os.path.dirname(path), name)), paths, "%s compiles in %s" % (path, name))
+        self.assertGreaterEqual(compiled, 2, "observer.py and peer.c, at least")
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root reads a file whatever its mode")
     def test_a_listed_path_that_cannot_be_read_is_named(self):
@@ -462,6 +486,59 @@ class GuardedRun(bench.ScanSet):
         r = self.setbench("--until", "reproduction", env={"NGNOMES_UPSTREAM_CHECK": self.pinned_check()})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("from the reviewed code", r.stdout)
+        self.assertEqual(self.recorded_review(), (True, {"by": "gate", "unreviewed": False, "check": self.hash_of(self.pinned_check())}))
+        # Let start only unreviewed, the run's record says so, though the listed code is as reviewed.
+        r = self.setbench("--until", "reproduction", "--unreviewed", env={"NGNOMES_UPSTREAM_CHECK": unpinned})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.recorded_review(), (False, {"by": "gate", "unreviewed": True, "check": self.hash_of(unpinned)}))
+        self.assertIn("which no review held when it scored them (or its run's gate did not hold the upstream check or the sets file to it)", r.stdout)
+
+    def hash_of(self, path):
+        with open(path, "rb") as fh:
+            return __import__("hashlib").sha256(fh.read()).hexdigest()
+
+    def recorded_review(self):
+        """What the last run's record says of its review: (reviewed, review), the gate's record named apart."""
+        results = os.path.join(self.work, "results")
+        record = max((os.path.join(results, f) for f in os.listdir(results) if f.endswith("-s.json")), key=os.path.getmtime)
+        with open(record) as fh:
+            total = json.load(fh)["total"]
+        review = dict(total["review"])
+        self.assertTrue(review.pop("gate").endswith(".measured"))
+        self.assertEqual((review.pop("changed"), review.pop("sets_held")), ([], True))
+        return total["reviewed"], review
+
+    def test_a_score_made_by_hand_with_the_run_s_gate_is_held_as_the_run_s_own(self):
+        r = self.setbench()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        results = os.path.join(self.work, "results")
+        gate = next(os.path.join(results, f) for f in os.listdir(results) if f.endswith(".measured"))
+        scan = os.path.join(self.work, "data", "scans", "00000000-0000-4000-8000-000000000001")
+        score = lambda sets, *a: python(os.path.join(self.root, "scripts", "setscore.py"), sets, "s", scan, os.path.join(self.work, "src", "p"),
+                                        "--json", self.at("by-hand.json"), "--quiet", *a)
+
+        def review():
+            with open(self.at("by-hand.json")) as fh:
+                total = json.load(fh)["total"]
+            return total["reviewed"], total["review"]["by"], total["review"].get("sets_held")
+
+        self.assertEqual(score(self.sets, "--gate", gate).returncode, 0)
+        self.assertEqual(review(), (True, "gate", True))
+        # Another sets file than the one the gate held: the gate's verdict does not cover it.
+        other = self.at("elsewhere", "sets.json")
+        write(other, read(self.sets))
+        self.assertEqual(score(other, "--gate", gate).returncode, 0)
+        self.assertEqual(review(), (False, "gate", False))
+        # Without the gate, the listed code's status alone.
+        self.assertEqual(score(self.sets).returncode, 0)
+        self.assertEqual(review(), (True, "status", None))
+        # The code changed since the gate: its verdict no longer holds for this score.
+        with open(os.path.join(self.root, "scripts", "setscore.py"), "a") as fh:
+            fh.write("# changed after the run\n")
+        self.assertEqual(score(self.sets, "--gate", gate).returncode, 0)
+        with open(self.at("by-hand.json")) as fh:
+            total = json.load(fh)["total"]
+        self.assertEqual((total["reviewed"], total["review"]["changed"]), (False, ["scripts/setscore.py"]))
 
     def test_the_binaries_built_are_taken_from_the_target_directory_cargo_names(self):
         # A stale scanner in the checkout's target/, and a cargo that builds elsewhere.

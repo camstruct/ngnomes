@@ -4,6 +4,7 @@
   setscore.py SETS.json SET_ID SCAN_DIR SRC_REPO [--window N] [--cutoff YYYY-MM-DD]
               [--grade GRADER PROVIDER] [--checked FILE] [--control-of TREE RECORD]
               [--json OUT] [--quiet] [--only-functions] [--review-queue OUT.jsonl] [--ledger FILE]
+              [--gate RUN.measured]
   setscore.py --summary [--cutoff YYYY-MM-DD] OUT.json…
   setscore.py --status SCAN_DIR [LAYER]
 
@@ -41,7 +42,9 @@ the last of these stages it reached:
                    here, so a reproduction limited to these points
                    (--only-functions) leaves out nothing that could be
                    credited. It does not need a point at the fix: one
-                   filed in the fixed function can be silenced
+                   filed in the fixed function, upheld by a verifier,
+                   can be silenced (a point found by execution has no
+                   reproducer the check runs)
   patched          a patch the patch layer accepted
                    (PatchValidation::is_accepted: every criterion, the
                    judge's included) exists for the cluster of one of
@@ -52,18 +55,23 @@ the last of these stages it reached:
                    answer for is counted apart (`patched_unchecked`), and
                    the defect stays where it was
 
-The check is read reproducer by reproducer. On the tree as scanned a
+The check is read reproducer by reproducer, of those it runs again: a
+matched reproducer one of whose runs matched the prediction
+(`replayable`, as `ngnomes_patch::upstream::replays` takes them). A
+record promoted from an unexpected signal keeps only the run it was
+found in, made for another point, so no check runs it again and no fix
+can silence it; it leaves nothing unchecked. On the tree as scanned a
 reproducer fires, is silent (it no longer fires, so nothing can silence
 it) or could not run, and one the check did not run is unchecked. With a
 fix in, one that fires there is silenced, still fires, is silent with a
 stacked fix's earlier fixes already (theirs, not this fix's), or could
 not be run (it did not build, the build with the fix failed): unchecked.
 A fix the check did not run (`checked: false`) leaves every reproducer
-of its defect unchecked. A defect the check spoke for has `still_fires`,
-the reproducers at its fix that still fire; one with a reproducer of its
-own left unchecked and none silenced has none, and the recall line
-counts it apart. A defect with no reproducer of its own has nothing a
-check could silence.
+of its defect unchecked, whatever the control said of it. A defect the
+check spoke for has `still_fires`, the reproducers at its fix that still
+fire; one with a reproducer of its own left unchecked and none silenced
+has none, and the recall line counts it apart. A defect with no
+reproducer of its own the check runs has nothing a check could silence.
 
 "At the fix" is a statement about place, not about meaning: two defects
 in the same few lines are told apart only by `silenced`, or by a reader.
@@ -78,13 +86,20 @@ count of such defects is printed beside the others.
 
 Beside the cases: what else the scan upheld (points at no known fix: a
 point at a fix, or one whose reproducer a known fix silenced, is that
-defect's), and what the scan cost, per defect it reached. `at the fix`
+defect's; `upheld_at_no_fix_by_discovery` counts, by place alone, those
+a verifier upheld at no fix, which a reproduction can change neither by
+what it silences nor by what it finds), and what the scan cost, per
+defect it reached. `at the fix`
 is counted by whether a point stands at the fix, in every line of the
 summary. A scan that did not complete is scored as it stands, and the
 table says how it ended. For a scan that ran reproduction the record
 says how its clusters ended (`reproduction`, by `outcomes`): one that
 left clusters untried, cut short, or stopped before they concluded is
-said to be so, since they read as tried and not reproduced.
+said to be so, since they read as tried and not reproduced. A resumed
+reproduction clusters again what no attempt was made for, under new
+ids: a stored cluster with no record whose candidates other clusters'
+records all stand for was made again (`made_again`), and is no cluster
+to do.
 
 Recall is measured by execution (`silenced`); whether the other upheld
 points are real is not, so beside it stands a proxy by execution: how
@@ -114,13 +129,21 @@ project, the points that stand where a judged point stood, in its
 class, are listed beside the proxy: as matches, never as decisions. A
 ledger that cannot be read is named there and changes nothing else.
 
-A check record (--checked) that ran none of the scan's matched
-reproducers was made before them, as when a resume replaced them: it is
+A check record (--checked) that ran none of the scan's reproducers it
+can run was made before them, as when a resume replaced them: it is
 read as no check, and so is one that could run none of them on the tree
-as scanned. A scan whose reproduction matched nothing has nothing to
-check. The --json record, written aside and moved into place, carries
-the digest of the measurement code that scored it (scripts/measured.py
-digest) and whether its review held then (`reviewed`), and the
+as scanned, and one none of them fired for there (it then ran no fix
+with them). A scan whose reproduction left no reproducer a check runs
+has nothing to check. The --json record, written aside and moved into
+place, carries how it was scored (`window`, and `checked_sha256`, the
+hash of the check record read), the digest of the measurement code that
+scored it (scripts/measured.py digest) and whether its review held then
+(`reviewed`, and on what that rests, `review`). A run's own scoring
+passes the run's record of its gate (--gate RUN.measured, as setbench.sh
+and stagebench.sh do): its verdict holds the upstream check the run was
+given and the sets file it reads to the review besides the code, and it
+holds only while nothing the gate held has changed since. Scored
+without one, `reviewed` is the listed code's status alone. The
 scoreboard and --summary say when its records were scored by different
 code or by code no review held.
 
@@ -156,7 +179,7 @@ short) is passed over, by name. --status prints how a scan ended:
 that layer and did not skip it (a layer that could not run records
 itself as `skipped: …`). Nothing here knows any project.
 """
-import json, os, re, subprocess, sys
+import hashlib, json, os, re, subprocess, sys
 
 STAGES = ["never raised", "not verified", "rejected", "elsewhere", "at the fix", "reproduced", "silenced", "patched"]
 UPHELD = ("confirmed", "plausible")
@@ -261,6 +284,18 @@ def half(row, layer):
 def reproduced(r):
     """Reproducer::reproduced: the predicted signal in the predicted place."""
     return bool(r.get("expected_matched")) and r.get("outcome") != "NotReproduced"
+
+
+def replayable(r):
+    """Whether the upstream check runs a matched reproducer again, as
+    `ngnomes_patch::upstream::replays` takes one: it reproduced, and one of
+    its runs matched the prediction, whose build and run commands the check
+    replays (`ngnomes_patch::commands`). A record promoted from an
+    unexpected signal keeps the run it was found in, a run made for another
+    candidate's prediction that did not match it: no check runs it again,
+    so no fix can silence it, and that no check ran it says nothing of the
+    check."""
+    return reproduced(r) and any(isinstance(x, dict) and x.get("matched_expected") for x in r.get("runs") or [])
 
 
 def was_interrupted(r):
@@ -399,15 +434,25 @@ def measured_digest():
     return measured_state()[0]
 
 
-def measured_state():
-    """(digest, reviewed): the digest of the code that decides a score as
-    this scoring reads it, and whether the review in bench/measured.json
-    holds for it (scripts/measured.py status); (None, None) where the
-    checkout has neither, or they cannot be read."""
+def measured_state(gate=None, sets_file=None):
+    """(digest, reviewed, review): the digest of the code that decides a
+    score as this scoring reads it, whether the review held for what
+    decided this score, and on what that rests. With the run's record of
+    its gate (`measured.py gate --record`, `gate`): the gate's verdict,
+    which holds the upstream check the run was given and the sets file it
+    reads to the review as well as the listed code, and only while nothing
+    the gate held has changed since and the sets file this scoring reads
+    (`sets_file`) is one the gate held (`review.by` gate). Without one: the
+    listed code's status alone (scripts/measured.py status; `review.by`
+    status), which says nothing of the check that wrote the record read
+    nor of the sets file, so a comparison holds those to the review
+    itself. (None, None, …) where the checkout has no list or no guard, or
+    they cannot be read."""
     root = os.path.dirname(HERE)
     code, listing = os.path.join(HERE, "measured.py"), os.path.join(root, "bench", "measured.json")
+    review = {"by": "gate", "gate": os.path.abspath(gate)} if gate else {"by": "status"}
     if not (os.path.exists(code) and os.path.exists(listing)):
-        return None, None
+        return None, None, review
     try:
         import importlib.util
         spec = importlib.util.spec_from_file_location("ngnomes_bench_measured", code)
@@ -415,10 +460,24 @@ def measured_state():
         spec.loader.exec_module(measured)
         with open(listing) as fh:
             digest = measured.digest(root, json.load(fh))
-        ok, _ = measured.status(root, listing)
-        return digest, bool(ok)
+        if not gate:
+            ok, _ = measured.status(root, listing)
+            return digest, bool(ok), review
     except (Exception, SystemExit):
-        return None, None
+        return None, None, review
+    try:
+        kept = measured.started(gate)
+        changed = measured.drift(root, kept)
+    except (Exception, SystemExit) as e:
+        review["unreadable"] = str(e)[:300]
+        return digest, False, review
+    review.update({"unreviewed": bool(kept.get("unreviewed")), "changed": changed, "check": (kept.get("check") or {}).get("sha256")})
+    if sets_file:
+        # Held by the gate as a listed path, or as a file the run reads beside them.
+        real = os.path.abspath(sets_file)
+        rel = os.path.relpath(real, kept.get("root") or root)
+        review["sets_held"] = real in (kept.get("also") or {}) or (not rel.startswith("..") and rel in (kept.get("files") or {}))
+    return digest, kept.get("reviewed") is True and not changed and review.get("sets_held") is not False, review
 
 
 def git(repo, *args):
@@ -469,6 +528,15 @@ def near(quoted, changed, window):
 
 def load(path):
     return [json.loads(l) for l in open(path)] if os.path.exists(path) else []
+
+
+def file_sha256(path):
+    """The sha256 of a file's bytes, or None where it cannot be read."""
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return None
 
 
 # What the reproduction agent notes, after "iteration N", for each
@@ -600,36 +668,60 @@ def ended(scan_dir, layer=None):
     return words
 
 
+def members(cluster):
+    """The candidates a cluster holds: its members and its representative."""
+    return {m for m in (cluster.get("members") or []) + [cluster.get("representative")] if m}
+
+
+def superseded(clusters, own):
+    """The stored clusters a later reproduction made again: no record was
+    made for one, and every candidate it holds is held by a cluster stored
+    after it (the store appends them, in the order they were made) or by
+    another that has its representative's record. A resumed reproduction
+    clusters again the candidates of a cluster nobody tried (the run was
+    cancelled before it, or ran out of time), under new ids, and leaves
+    the old cluster stored: it is no cluster to do, and what became of its
+    candidates is the later clusters' to say, tried, untried or beyond the
+    cap."""
+    holding = {}
+    for i, c in enumerate(clusters):
+        for m in members(c):
+            holding.setdefault(m, []).append(i)
+    later = lambda i, m: any(j > i or (j != i and clusters[j]["id"] in own) for j in holding.get(m, ()))
+    return {c["id"] for i, c in enumerate(clusters) if c["id"] not in own and members(c) and all(later(i, m) for m in members(c))}
+
+
 def outcomes(scan_dir, max_clusters=None, patch=None, patch_max=None):
-    """How a scan's clusters ended, from its records, for a scan whose
-    reproduction ran once on candidates no earlier reproduction had
-    clustered (a staged repeat, a scan run straight through). The
-    clusters to do are all but those beyond `reproduction.max_clusters`
-    (`max_clusters`, else the count the layer's own record gives). A
-    cluster is tried when its representative's record concluded: not cut
-    short by the model, not stopped by the scan's token budget, by the
-    layer's deadline or by the operator; one to do with no record failed
-    or was skipped (for time, or with no sanitizer image). Which clusters
-    were beyond the cap is not read from the store's order, which is not
-    the order the layer took them in: the clusters with no record, less
-    those beyond it, were not tried. With `patch` (by default: when the
-    scan ran its patch layer), the patch layer's clusters to do are those
-    whose representative's reproducer reproduced, the first `patch_max`
-    in the store's order (else every one, less those the layer's record
-    counts as skipped or failed), each tried when its patch record was
-    not cut short."""
+    """How a scan's clusters ended, from its records. The clusters to do
+    are those stored, less those a later reproduction made again (a
+    resumed scan's: `superseded`), less those beyond
+    `reproduction.max_clusters` (`max_clusters`, else the count the
+    layer's last record gives). A cluster is tried when its
+    representative's record concluded: not cut short by the model, not
+    stopped by the scan's token budget, by the layer's deadline or by the
+    operator; one to do with no record failed or was skipped (for time, or
+    with no sanitizer image). Which clusters were beyond the cap is not
+    read from the store's order, which is not the order the layer took
+    them in: the clusters with no record, less those beyond it, were not
+    tried. With `patch` (by default: when the scan ran its patch layer),
+    the patch layer's clusters to do are those whose representative's
+    reproducer reproduced, the first `patch_max` in the store's order
+    (else every one, less those the layer's record counts as skipped or
+    failed), each tried when its patch record was not cut short."""
     path = os.path.join(scan_dir, "run.json")
     try:
         run = json.load(open(path)) if os.path.exists(path) else {}
     except ValueError:
         run = {}
     stages = run.get("stages") or []
-    clusters = [c for c in lines_of_file(os.path.join(scan_dir, "clusters.jsonl")) if c.get("id")]
-    representative = {c["id"]: c.get("representative") for c in clusters}
+    stored = [c for c in lines_of_file(os.path.join(scan_dir, "clusters.jsonl")) if c.get("id")]
+    representative = {c["id"]: c.get("representative") for c in stored}
     own = {}
     for r in lines_of_file(os.path.join(scan_dir, "reproducers.jsonl")):
         if r.get("cluster") in representative and r.get("candidate") == representative[r["cluster"]]:
             own[r["cluster"]] = r
+    again = superseded(stored, own)
+    clusters = [c for c in stored if c["id"] not in again]
     ids = [c["id"] for c in clusters]
     if max_clusters is not None:
         beyond = max(0, len(ids) - max(1, int(max_clusters)))
@@ -637,8 +729,8 @@ def outcomes(scan_dir, max_clusters=None, patch=None, patch_max=None):
         last = [s for s in stages if s.get("stage") == "reproduction" and s.get("outcome") == "Succeeded" and not skipped(s)][-1:]
         m = BEYOND.search(str(last[0].get("summary") or "")) if last else None
         beyond = min(len(ids), int(m.group(1))) if m else 0
-    out = {"clusters": len(ids), "to_do": len(ids) - beyond, "beyond_max_clusters": beyond, "cut_short": [], "stopped_by_budget": [], "stopped": [],
-           "reproduced": [], "refused": []}
+    out = {"clusters": len(stored), "made_again": len(again), "to_do": len(ids) - beyond, "beyond_max_clusters": beyond, "cut_short": [],
+           "stopped_by_budget": [], "stopped": [], "reproduced": [], "refused": []}
     out["untried"] = max(0, sum(1 for cid in ids if cid not in own) - beyond)
     for cid in ids:
         r = own.get(cid)
@@ -783,6 +875,8 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
     records = load(os.path.join(scan_dir, "reproducers.jsonl"))
     clusters = load(os.path.join(scan_dir, "clusters.jsonl"))
     matched = [r for r in records if r.get("expected_matched") and not r.get("non_viable")]
+    # Those the upstream check runs again: never one promoted from a signal.
+    replay = [r for r in matched if replayable(r)]
     # The points of the clusters the provider's safeguards refused to
     # reproduce: nothing was concluded about them.
     refused = [r for r in records if was_refused(r)]
@@ -792,19 +886,23 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
     patches = [p for p in load(os.path.join(scan_dir, "patches.jsonl")) if accepted(p.get("validation"))]
     run = json.load(open(os.path.join(scan_dir, "run.json"))) if os.path.exists(os.path.join(scan_dir, "run.json")) else {}
     record = json.load(open(checked)) if checked and os.path.exists(checked) else {}
-    state, answers, run_with, seen = read_check(record, matched) if record else ({}, {}, set(), set())
-    # A check that ran none of the scan's matched reproducers was made
+    state, answers, run_with, seen = read_check(record, replay) if record else ({}, {}, set(), set())
+    # A check that ran none of the scan's reproducers it can run was made
     # before them (a resume replaced them): it checked nothing of this
     # scan. One that could run none of those it was given on the tree as
-    # scanned says nothing either.
-    listed = [r for r in matched if r["id"] in seen]
-    stale = bool(record) and bool(matched) and not listed
-    blind = bool(record) and bool(matched) and bool(listed) and not any(state.get(r["id"]) in ("fires", "silent") for r in listed)
-    check = "predates the reproducers" if stale else "could run none of them" if blind else "run" if record else None
-    if stale or blind:
+    # scanned says nothing either, and nor does one none of them fired
+    # for there: it ran no fix with them (upstream_check marks every fix
+    # unchecked), whatever made them silent.
+    listed = [r for r in replay if r["id"] in seen]
+    ran = [r for r in listed if state.get(r["id"]) in ("fires", "silent")]
+    stale = bool(record) and bool(replay) and not listed
+    blind = bool(record) and bool(listed) and not ran
+    dead = bool(record) and bool(ran) and not any(state.get(r["id"]) == "fires" for r in ran)
+    check = "predates the reproducers" if stale else "could run none of them" if blind else "fired none of them" if dead else "run" if record else None
+    if stale or blind or dead:
         record, state, answers, run_with = {}, {}, {}, set()
-    # A scan whose reproduction ran and matched nothing has nothing a check could silence.
-    if check is None and not matched and ran_layer(run, "reproduction"):
+    # A scan whose reproduction left no reproducer a check can run has nothing a check could silence.
+    if not replay and (check is not None or ran_layer(run, "reproduction")):
         check = "nothing to check"
     usable = check in ("run", "nothing to check")
     # A reproducer that no longer fires on the scanned tree itself counts for nothing.
@@ -813,12 +911,13 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
     def answer(rid, case):
         """What the check says the case's fix did to one reproducer:
         silenced, still, earlier, dead (it no longer fires on the tree as
-        scanned, so nothing can silence it) or unrun."""
+        scanned, so nothing can silence it) or unrun. A fix the check did
+        not run says nothing, whatever the control said."""
         s = state.get(rid)
+        if s not in ("fires", "silent") or case not in run_with:
+            return "unrun"
         if s == "silent":
             return "dead"
-        if s != "fires" or case not in run_with:
-            return "unrun"
         return answers.get(case, {}).get(rid, "unrun")
 
     texts = {}
@@ -834,7 +933,7 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
 
     verdict = verdict_of
     upheld = [p for p in points if verdict(p) in UPHELD]
-    attributed, rows = set(), []
+    attributed, placed, rows = set(), set(), []
     for case in st["cases"]:
         places = case.get("places") or []
         names_of = {(pl["file"], pl["function"]) for pl in places}
@@ -853,9 +952,10 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
         repro = [r for r in matched if r.get("candidate") in ids]
         # The defect's own points: at the fix, or filed in a function the
         # fix changes. Only a reproducer of one of them is credited, as in
-        # `reproduced` not through another member of its cluster.
+        # `reproduced` not through another member of its cluster, and only
+        # one the check can run: what it leaves unchecked is its own doing.
         own = ids | {p["id"] for p in there}
-        mine_matched = [r for r in matched if r.get("candidate") in own]
+        mine_matched = [r for r in replay if r.get("candidate") in own]
         told = {r["id"]: answer(r["id"], case["id"]) for r in mine_matched} if usable else {}
         quiet = [r for r in mine_matched if told.get(r["id"]) == "silenced"]
         unrun = [r for r in mine_matched if told.get(r["id"]) == "unrun"]
@@ -901,6 +1001,7 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
         # The points credited to the defect: those at its fix, and the
         # upheld ones whose reproducer its fix silenced, wherever filed.
         attributed |= ids | {r.get("candidate") for r in quiet if verdict(by_id.get(r.get("candidate")) or {}) in UPHELD}
+        placed |= ids
         best = sorted(at_fix, key=lambda p: (verdict(p) != "confirmed", -p.get("priority", 0)))
         # Held at the fix by a refusal: no point there reproduced, and one sits in a refused cluster.
         refusals = sum(1 for p in at_fix if p["id"] in in_refused) if stage == "at the fix" else 0
@@ -913,13 +1014,18 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
                      "unchecked_reproducers": len(unrun) if usable else len(mine_matched),
                      "patched": len(mine), "patched_unchecked": len(loose), "patch_overlaps_fix": overlap if mine or loose else None})
     tok = run.get("tokens") or {}
-    total = {"set": set_id, "control": bool(control), "reproducers": len(matched), "refused_clusters": len(refused),
-             "reproducers_run_by_check": sum(1 for r in matched if state.get(r["id"]) in ("fires", "silent")) if usable else None,
-             "reproducers_firing_again": len([r for r in matched if r["id"] in live]) if usable else None,
+    total = {"set": set_id, "control": bool(control), "reproducers": len(matched), "reproducers_replayable": len(replay), "refused_clusters": len(refused),
+             "reproducers_run_by_check": sum(1 for r in replay if state.get(r["id"]) in ("fires", "silent")) if usable else None,
+             "reproducers_firing_again": len([r for r in replay if r["id"] in live]) if usable else None,
              "scan": os.path.basename(scan_dir.rstrip("/")), "points": len(points), "verdicts": sum(1 for p in points if verdict(p)),
              "upheld": len(upheld), "confirmed": sum(1 for p in upheld if verdict(p) == "confirmed"), "upheld_at_a_known_fix": len(attributed),
+             # What discovery upheld beside the known defects, by place alone: the points a
+             # verifier upheld at no fix, whatever reproduction later silenced or found.
+             "upheld_at_no_fix_by_discovery": sum(1 for p in upheld if p["id"] not in placed and not by_execution(p)),
              "tokens": tok.get("prompt_tokens", 0) + tok.get("completion_tokens", 0),
-             "fresh_tokens": tok.get("prompt_tokens", 0) - tok.get("cached_tokens", 0) + tok.get("completion_tokens", 0), "status": run.get("status")}
+             "fresh_tokens": tok.get("prompt_tokens", 0) - tok.get("cached_tokens", 0) + tok.get("completion_tokens", 0), "status": run.get("status"),
+             # How it was scored: the window around a changed line, and the check record read.
+             "window": window, "checked_sha256": file_sha256(checked) if checked else None}
     if control:
         total["not_in_control"] = left_out
     # A summary reads each row's stage with the split of the layer that decides it.
@@ -935,8 +1041,8 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
     if ran_layer(run, "reproduction"):
         o = outcomes(scan_dir)
         left = unfinished(o)
-        total["reproduction"] = {"clusters": o["clusters"], "to_do": o["to_do"], "tried": o["tried"], "beyond_max_clusters": o["beyond_max_clusters"],
-                                 "complete": not left, "incomplete": left or None}
+        total["reproduction"] = {"clusters": o["clusters"], "made_again": o["made_again"], "to_do": o["to_do"], "tried": o["tried"],
+                                 "beyond_max_clusters": o["beyond_max_clusters"], "complete": not left, "incomplete": left or None}
     # The points upheld at no known fix, and how the reproduction of each
     # ended: the proxy by execution for whether they are real. Beside it,
     # the judgments of the ledger they meet.
@@ -1051,8 +1157,12 @@ def summary(rows, totals, cutoff=None, out=sys.stdout):
         w("with a patch for the cluster of a reproducer at the fix that no check ran with the fix: %d, not counted as patched\n" % loose)
     if checked:
         ran = [t.get("reproducers_run_by_check") for t in totals]
-        w("reproducers: %d matched in the scan(s); on the tree as scanned the check ran %s of them, and %d still fire there\n" % (
-            sum(t.get("reproducers") or 0 for t in totals), sum(x for x in ran if x is not None) if any(x is not None for x in ran) else "?",
+        made = sum(t.get("reproducers") or 0 for t in totals)
+        # A record scored before it counted them names none it cannot replay.
+        replay = sum(t.get("reproducers_replayable", t.get("reproducers") or 0) for t in totals)
+        w("reproducers: %d matched in the scan(s)%s; on the tree as scanned the check ran %s of %s, and %d still fire there\n" % (
+            made, " (%d found by execution, with no run of their own that matched a prediction: no check runs them again)" % (made - replay) if replay != made else "",
+            sum(x for x in ran if x is not None) if any(x is not None for x in ran) else "?", "them" if replay == made else "the %d it can run" % replay,
             sum(t.get("reproducers_firing_again") or 0 for t in totals)))
     unfinished_scans = [t for t in totals if (t.get("reproduction") or {}).get("complete") is False]
     for t in unfinished_scans:
@@ -1098,7 +1208,8 @@ def summary(rows, totals, cutoff=None, out=sys.stdout):
 
 # Why a check says nothing of a scan, by what the record holds.
 UNCHECKED = {"predates the reproducers": "the check predates the scan's reproducers: it ran none of them",
-             "could run none of them": "the check could run none of the scan's reproducers on the tree as scanned"}
+             "could run none of them": "the check could run none of the scan's reproducers on the tree as scanned",
+             "fired none of them": "none of the scan's reproducers fired on the tree as scanned when the check ran them, so it ran no fix with them"}
 
 
 def precision(totals, rows, checked, w):
@@ -1167,17 +1278,20 @@ def precision(totals, rows, checked, w):
 def scored_by(totals, w):
     """Which measurement code scored the records (`measured`, the digest
     scripts/measured.py gives its paths) and whether its review held then
-    (`reviewed`): said when the records carry it, and every version named
-    when they differ, since scores read by different code are not one
-    measurement."""
+    (`reviewed`: for a record a run scored, its gate's verdict on the code,
+    the upstream check and the sets file): said when the records carry it,
+    and every version named when they differ, since scores read by
+    different code are not one measurement."""
     if not any("measured" in t for t in totals):
         return
     versions = {}
     for t in totals:
         versions[t.get("measured")] = versions.get(t.get("measured"), 0) + 1
     unreviewed = sum(1 for t in totals if t.get("reviewed") is False)
-    said = "" if not unreviewed else (", which no review held when it scored them" if unreviewed == len(totals) else
-                                      "; %d record(s) scored on code no review held" % unreviewed)
+    gated = any((t.get("review") or {}).get("by") == "gate" and t.get("reviewed") is False for t in totals)
+    why = " (or its run's gate did not hold the upstream check or the sets file to it)" if gated else ""
+    said = "" if not unreviewed else (", which no review held when it scored them%s" % why if unreviewed == len(totals) else
+                                      "; %d record(s) scored on code no review held%s" % (unreviewed, why))
     if len(versions) == 1 and None not in versions:
         w("scored by measurement code %s (scripts/measured.py digest)%s\n" % (next(iter(versions))[:12], said))
         return
@@ -1221,7 +1335,7 @@ if __name__ == "__main__":
         return vals if n != 1 else vals[0]
 
     usage = ("usage: setscore.py SETS.json SET_ID SCAN_DIR SRC_REPO [--window N] [--cutoff YYYY-MM-DD] [--grade GRADER PROVIDER] [--checked FILE]"
-             " [--control-of TREE RECORD] [--json OUT] [--quiet] [--only-functions] [--review-queue OUT.jsonl] [--ledger FILE]"
+             " [--control-of TREE RECORD] [--json OUT] [--quiet] [--only-functions] [--review-queue OUT.jsonl] [--ledger FILE] [--gate RUN.measured]"
              " | setscore.py --summary [--cutoff YYYY-MM-DD] OUT.json… | setscore.py --status SCAN_DIR [LAYER]")
     if argv[:1] == ["--status"]:
         if len(argv) not in (2, 3):
@@ -1230,9 +1344,13 @@ if __name__ == "__main__":
         sys.exit(0)
     window, cutoff, grader, checked, out, quiet = opt("--window"), opt("--cutoff"), opt("--grade", 2), opt("--checked"), opt("--json"), opt("--quiet", 0) is not None
     control, only = opt("--control-of", 2), opt("--only-functions", 0) is not None
-    queue, ledger = opt("--review-queue"), opt("--ledger")
+    queue, ledger, gate = opt("--review-queue"), opt("--ledger"), opt("--gate")
     if ledger is not None and not os.path.isfile(ledger):
         sys.exit("--ledger %s: no such file" % ledger)
+    if gate is not None and not os.path.isfile(gate):
+        sys.exit("--gate %s: no such file (the run's record of its gate, measured.py gate --record)" % gate)
+    if window is not None and not window.isdigit():
+        sys.exit("--window takes a number of lines, not %r" % window)
     if opt("--summary", 0) is not None:
         # A scan that failed or was cut short is no measurement: its
         # defects would read as never raised and its tokens as spent on them.
@@ -1263,7 +1381,7 @@ if __name__ == "__main__":
     st, rows, total = score(argv[0], argv[1], argv[2], argv[3], int(window or 3), checked, *(control or (None, None)),
                             ledger=None if only else ledger or LEDGER)
     if not only:
-        total["measured"], total["reviewed"] = measured_state()
+        total["measured"], total["reviewed"], total["review"] = measured_state(gate, argv[0])
     if queue:
         review_queue(st, total, argv[2], queue)
     if grader:

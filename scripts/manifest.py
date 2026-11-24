@@ -496,8 +496,11 @@ def profile_of(scan_dir, run):
 
 
 # How the reproduction layer names the sanitizer images it took (crates/ngnomes-repro/src/lib.rs):
-# "variants: address+undefined: built TAG (…) | thread: reused TAG".
-VARIANT_USED = re.compile(r"(?:^|\| )([A-Za-z0-9+_-]+): (?:built|reused) (\S+)")
+# "variants: address+undefined: built TAG (…) | thread: reused TAG; reproduced N of M cluster(s)…".
+# A variant's own note may hold a `;` (sanitize.rs: "reused TAG; WITHOUT COVERAGE: …"),
+# so the list runs to the clause the layer writes after it.
+VARIANT_USED = re.compile(r"(?:^|\| )([A-Za-z0-9+_-]+): (?:built|reused) (\S+?);?(?=\s|$)")
+VARIANTS_END = "; reproduced "
 
 
 def used_variants(run):
@@ -512,8 +515,9 @@ def used_variants(run):
         at = text.find("variants: ")
         if at < 0:
             continue
-        part = text[at + len("variants: "):].split(";")[0]
-        used.update(m.group(1) for m in VARIANT_USED.finditer(part))
+        part = text[at + len("variants: "):]
+        end = part.find(VARIANTS_END)
+        used.update(m.group(1) for m in VARIANT_USED.finditer(part if end < 0 else part[:end]))
     return used
 
 

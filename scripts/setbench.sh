@@ -49,7 +49,8 @@
 #               changed is refused unless the run started with
 #               --unreviewed. What the guard said is kept as <run>.measured
 #               beside the run's records and printed again under the
-#               scoreboard.
+#               scoreboard, and each record the run scores carries its
+#               verdict (setscore.py --gate), which compare.py reads.
 #   --until     the last layer run: discovery (the default; no build, no
 #               Docker), reproduction or patch (the tree is built in the
 #               sandbox, as scripts/reprobench.sh does). Discovery is told
@@ -189,10 +190,13 @@ score() {
   }
   [ -d "$WORK/src/$(set_field "$1" project)/.git" ] || git clone -q "$(set_field "$1" repo)" "$WORK/src/$(set_field "$1" project)"
   checked="$WORK/results/$(basename "$2").upstream.json"
-  # shellcheck disable=SC2086
+  [ -z "$3" ] && [ -f "$checked" ] || checked=""
+  # A run's own score carries its gate's verdict (the code, the check and
+  # the sets file it was held to); a stored scan scored by --score has none.
+  gate=""; [ -n "$SCORE" ] || gate="$WORK/results/$RUN.measured"
   python3 -I "$ROOT/scripts/setscore.py" "$FILE" "$1" "$2" "$WORK/src/$(set_field "$1" project)" --json "$rec" --review-queue "${rec%.json}.queue.jsonl" \
     ${CUTOFF:+--cutoff "$CUTOFF"} ${3:+--control-of "$3" "$4"} ${GRADER:+--grade "$GRADER" "$PROVIDER"} \
-    $( [ -z "$3" ] && [ -f "$checked" ] && printf '%s' "--checked $checked" )
+    ${checked:+--checked "$checked"} ${gate:+--gate "$gate"}
   report "$1" "$2" "$rec"
   SCORED=1
 }

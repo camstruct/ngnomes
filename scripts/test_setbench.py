@@ -58,6 +58,26 @@ def jsonl(path, records):
             fh.write(json.dumps(r) + "\n")
 
 
+# A run of a reproducer that matched its prediction: the upstream check
+# replays its build and run commands (ngnomes_patch::commands).
+MATCHED_RUN = {"iteration": 1, "build_command": "cc -o repro repro.c", "run_command": "./repro", "outcome": "SanitizerError", "matched_expected": True}
+
+
+def reproducer(rid, candidate, cluster, **fields):
+    """A matched reproducer record as the reproduction layer writes one: its
+    run matched the prediction, and the upstream check runs it again."""
+    return dict({"id": rid, "candidate": candidate, "cluster": cluster, "expected_matched": True, "outcome": "SanitizerError", "runs": [MATCHED_RUN]}, **fields)
+
+
+def promoted_record(rid, candidate, cluster, found_while, **fields):
+    """The record of a signal promoted to a candidate while another point was
+    reproduced (ngnomes_repro::promote): matched, with the one run it was
+    found in, which was made for the other point's prediction and did not
+    match it, so no check runs it again."""
+    return dict({"id": rid, "candidate": candidate, "cluster": cluster, "expected_matched": True, "outcome": "SanitizerError",
+                 "runs": [dict(MATCHED_RUN, matched_expected=False)], "notes": "promoted from an unexpected signal while reproducing %s" % found_while}, **fields)
+
+
 # A validation the patch layer accepts (PatchValidation::is_accepted): it
 # applies, compiles, silences the reproducers with no new signal and passes
 # the suite; no judge, regression test or lint was required.
@@ -216,11 +236,8 @@ class ScanSet(Scratch):
         # `elsewhere` shares a cluster with the point at the fix of `in-copy`.
         jsonl(os.path.join(self.scan, "clusters.jsonl"), [{"id": "k-shared", "members": ["elsewhere", "copy-at"]},
                                                           {"id": "k-fill", "members": ["fill-at"]}, {"id": "k-other", "members": ["copy-other"]}])
-        jsonl(os.path.join(self.scan, "reproducers.jsonl"), [
-            {"id": "r-elsewhere", "candidate": "elsewhere", "cluster": "k-shared", "expected_matched": True},
-            {"id": "r-fill", "candidate": "fill-at", "cluster": "k-fill", "expected_matched": True},
-            {"id": "r-other", "candidate": "copy-other", "cluster": "k-other", "expected_matched": True},
-        ])
+        jsonl(os.path.join(self.scan, "reproducers.jsonl"), [reproducer("r-elsewhere", "elsewhere", "k-shared"), reproducer("r-fill", "fill-at", "k-fill"),
+                                                             reproducer("r-other", "copy-other", "k-other")])
         jsonl(os.path.join(self.scan, "patches.jsonl"), [{"cluster": "k-shared", "candidate": "elsewhere", "validation": ACCEPTED, "diff": ""},
                                                          {"cluster": "k-fill", "candidate": "fill-at", "validation": ACCEPTED, "diff": ""}])
         self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}]})
@@ -333,24 +350,48 @@ class Scoreboard(ScanSet):
         self.assertEqual(self.rows()[0]["in-copy"]["stage"], "not verified")
 
     def test_a_point_whose_reproducer_the_fix_silenced_is_credited_to_the_defect(self):
-        # A signal of the target found while copy-other was reproduced,
-        # promoted and filed in the fixed function: its evidence is a
-        # sanitizer headline, which quotes no line of the fix.
+        # copy-other is filed in the fixed function and quotes nothing of it: at no fix, until its own reproducer is silenced by the fix.
+        _, total = self.rows()
+        self.assertIn("copy-other", {o["id"] for o in total["other_upheld"]})
+        rows, total = self.rows(checked=self.checked([{"case": "in-copy", "silenced": ["r-other"], "silent_unreached": []}]))
+        self.assertEqual((rows["in-copy"]["stage"], rows["in-copy"]["silenced"]), ("silenced", 1))
+        self.assertNotIn("copy-other", {o["id"] for o in total["other_upheld"]}, "it silenced a known defect")
+        self.assertEqual(total["upheld_at_a_known_fix"], 4)
+        self.assertEqual(len(total["other_upheld"]), total["upheld"] - total["upheld_at_a_known_fix"])
+        # What discovery upheld at no fix is counted by place alone, whatever the check silenced.
+        self.assertEqual(total["upheld_at_no_fix_by_discovery"], 2)
+        self.assertEqual(self.rows()[1]["upheld_at_no_fix_by_discovery"], 2)
+
+    def test_a_reproducer_found_by_execution_is_one_no_check_runs_and_leaves_nothing_unchecked(self):
+        # A signal of the target raised while fill-at was reproduced, promoted
+        # and filed in the fixed function. Its record keeps the run it was
+        # found in, made for fill-at's prediction, which did not match it: the
+        # upstream check never replays it (ngnomes_patch::commands).
         points = setscore.load(os.path.join(self.scan, "candidates.jsonl")) + [
-            {"id": "promoted", "function_name": "copy", "primary_location": {"file": "lib/a.c"}, "title": "promoted", "sources": ["reproduction"],
+            {"id": "promoted", "function_name": "fill", "primary_location": {"file": "lib/a.c"}, "title": "promoted", "sources": ["reproduction"],
              "verification": {"verdict": "confirmed", "evidence": ["ERROR: AddressSanitizer: stack-buffer-overflow"], "model": "execution"}}]
         jsonl(os.path.join(self.scan, "candidates.jsonl"), points)
-        records = setscore.load(os.path.join(self.scan, "reproducers.jsonl")) + [{"id": "r-promoted", "candidate": "promoted", "cluster": "k-other", "expected_matched": True}]
-        jsonl(os.path.join(self.scan, "reproducers.jsonl"), records)
-        _, total = self.rows()
-        self.assertIn("promoted", {o["id"] for o in total["other_upheld"]})
-        self.assertEqual(total["found_by_execution"], 1)
-        rows, total = self.rows(checked=self.checked([{"case": "in-copy", "silenced": ["r-promoted"], "silent_unreached": []}],
-                                                     fires=("r-elsewhere", "r-fill", "r-other", "r-promoted")))
-        self.assertEqual((rows["in-copy"]["stage"], rows["in-copy"]["silenced"], rows["in-copy"]["at_fix"] != []), ("silenced", 1, True))
-        self.assertNotIn("promoted", {o["id"] for o in total["other_upheld"]}, "it silenced a known defect")
-        self.assertEqual((total["upheld_at_a_known_fix"], total["found_by_execution"]), (4, 0))
-        self.assertEqual(len(total["other_upheld"]), total["upheld"] - total["upheld_at_a_known_fix"])
+        jsonl(os.path.join(self.scan, "reproducers.jsonl"), setscore.load(os.path.join(self.scan, "reproducers.jsonl")) +
+              [promoted_record("r-promoted", "promoted", "k-fill", "fill-at")])
+        self.assertEqual([r["id"] for r in setscore.load(os.path.join(self.scan, "reproducers.jsonl")) if setscore.replayable(r)], ["r-elsewhere", "r-fill", "r-other"])
+        # The check ran what it can run, and the fix of in-fill silenced nothing: r-fill still fires.
+        checked = self.checked([{"case": "in-fill", "silenced": [], "silent_unreached": []}, {"case": "in-copy", "silenced": [], "silent_unreached": []}])
+        rows, total = self.rows(checked=checked)
+        fill = rows["in-fill"]
+        self.assertEqual((fill["stage"], fill["silenced"], fill["still_fires"], fill["unchecked_reproducers"]), ("reproduced", 0, 1, 0))
+        self.assertEqual((total["reproducers"], total["reproducers_replayable"], total["reproducers_run_by_check"], total["check"]), (4, 3, 3, "run"))
+        # It stays among the other upheld points, found by execution.
+        self.assertEqual(({o["id"]: o["reproduction"] for o in total["other_upheld"]}["promoted"], total["found_by_execution"]), ("found by execution", 1))
+        table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path, "--checked", checked)
+        self.assertIn("reproducers: 4 matched in the scan(s) (1 found by execution, with no run of their own that matched a prediction: no check runs them "
+                      "again); on the tree as scanned the check ran 3 of the 3 it can run, and 3 still fire there\n", table)
+        self.assertIn("\nrecall by execution: 0 of 2 known defect(s) silenced by their fix\n", table)
+        # A scan whose only matched reproducers are found by execution has nothing a check could silence.
+        jsonl(os.path.join(self.scan, "reproducers.jsonl"), [promoted_record("r-promoted", "promoted", "k-fill", "fill-at")])
+        self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}, {"stage": "reproduction", "outcome": "Succeeded", "summary": "1"}]})
+        for given in ({}, {"checked": self.checked([{"case": "in-fill", "checked": False}, {"case": "in-copy", "checked": False}], fires=())}):
+            rows, total = self.rows(**given)
+            self.assertEqual((total["check"], total["reproducers_firing_again"], rows["in-fill"]["still_fires"]), ("nothing to check", 0, 0), given)
 
     def test_a_reproducer_of_a_point_filed_elsewhere_is_not_credited_with_the_silencing(self):
         rows, _ = self.rows(checked=self.checked([{"case": "in-copy", "silenced": ["r-elsewhere"], "silent_unreached": []}]))
@@ -409,6 +450,81 @@ class Scoreboard(ScanSet):
         self.assertIn("silenced by its fix not checked", table)
         self.assertIn("recall by execution: not checked (the check could run none of the scan's reproducers on the tree as scanned)\n", table)
 
+    def test_a_check_none_of_whose_reproducers_fired_on_the_tree_as_scanned_is_no_check(self):
+        # Every reproducer ran on the control and none fired: upstream_check then runs no fix, and marks every one unchecked.
+        dead = self.checked([{"case": "in-fill", "checked": False, "silenced": [], "silent_unreached": []},
+                             {"case": "in-copy", "checked": False, "silenced": [], "silent_unreached": []}],
+                            fires=(), runs=[{"reproducer": r, "state": "silent"} for r in ("r-elsewhere", "r-fill", "r-other")])
+        rows, total = self.rows(checked=dead)
+        self.assertEqual((total["check"], total["reproducers_firing_again"], total["reproducers_run_by_check"]), ("fired none of them", None, None))
+        self.assertEqual({r["still_fires"] for r in rows.values()}, {None})
+        table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path, "--checked", dead)
+        self.assertIn("silenced by its fix not checked", table)
+        self.assertIn("recall by execution: not checked (none of the scan's reproducers fired on the tree as scanned when the check ran them, so it ran no "
+                      "fix with them)\n", table)
+        # A record written before the check listed every run names only what fired: here none of them, and it is no check either.
+        with open(dead) as fh:
+            old = json.load(fh)
+        del old["control"]["runs"]
+        with open(self.at("old.json"), "w") as fh:
+            json.dump(old, fh)
+        self.assertEqual(self.rows(checked=self.at("old.json"))[1]["check"], "predates the reproducers")
+        # One fix the check did not run, beside one it did: the reproducers of its defect are unchecked, whatever the control said of them.
+        partial = self.checked([{"case": "in-fill", "checked": False, "silenced": [], "silent_unreached": []}, {"case": "in-copy", "silenced": [], "silent_unreached": []}],
+                               fires=("r-elsewhere", "r-other"), runs=[{"reproducer": r, "state": "silent" if r == "r-fill" else "fires"} for r in ("r-elsewhere", "r-fill", "r-other")])
+        rows, total = self.rows(checked=partial)
+        self.assertEqual(total["check"], "run")
+        self.assertEqual((rows["in-fill"]["still_fires"], rows["in-fill"]["unchecked_reproducers"]), (None, 1))
+        self.assertEqual(rows["in-copy"]["still_fires"], 0)
+
+    def test_a_resumed_scan_s_clusters_made_again_are_not_left_untried(self):
+        # The first reproduction stored clusters and was cancelled before it
+        # tried them; resumed, it clustered their candidates again under new
+        # ids and tried those. k-copy-old's candidate was cut short in its
+        # new cluster: counted once, there.
+        clusters = os.path.join(self.scan, "clusters.jsonl")
+        jsonl(clusters, [{"id": "k-shared-old", "representative": "elsewhere", "members": ["elsewhere", "copy-at"]},
+                         {"id": "k-fill-old", "representative": "fill-at", "members": ["fill-at"]},
+                         {"id": "k-copy-old", "representative": "copy-other", "members": ["copy-other"]},
+                         {"id": "k-shared", "representative": "elsewhere", "members": ["elsewhere", "copy-at"]},
+                         {"id": "k-fill", "representative": "fill-at", "members": ["fill-at"]},
+                         {"id": "k-other", "representative": "copy-other", "members": ["copy-other"]}])
+        stages = [{"stage": "discovery", "outcome": "Succeeded"}, {"stage": "reproduction", "outcome": {"Failed": "cancelled by the operator"}},
+                  {"stage": "reproduction", "outcome": "Succeeded", "summary": "3 candidate(s) → 3 root-cause cluster(s) (1 merged); reproduced 3 of 3 cluster(s)"}]
+        self.ran({"status": "Completed", "stages": stages})
+        _, total = self.rows()
+        self.assertEqual(total["reproduction"], {"clusters": 6, "made_again": 3, "to_do": 3, "tried": 3, "beyond_max_clusters": 0, "complete": True, "incomplete": None})
+        records = setscore.load(os.path.join(self.scan, "reproducers.jsonl"))
+        jsonl(os.path.join(self.scan, "reproducers.jsonl"), [dict(r, expected_matched=False, outcome="NotReproduced", interrupted=True) if r["id"] == "r-other" else r
+                                                            for r in records])
+        o = setscore.outcomes(self.scan)
+        self.assertEqual((o["made_again"], o["to_do"], o["untried"], o["cut_short"], o["tried"]), (3, 3, 0, ["k-other"], 2))
+        # A cluster one of whose candidates no record stands for was not tried, whatever became of the others.
+        jsonl(clusters, setscore.load(clusters) + [{"id": "k-lost", "representative": "caller-at", "members": ["caller-at", "fill-at"]}])
+        o = setscore.outcomes(self.scan)
+        self.assertEqual((o["made_again"], o["to_do"], o["untried"]), (3, 4, 1))
+        self.assertIn("of 4 cluster(s) to do, 1 not tried", setscore.unfinished(o))
+        # Clustered again later and left beyond the cap, it is that later cluster's: beyond, not untried.
+        jsonl(clusters, setscore.load(clusters) + [{"id": "k-caller", "representative": "caller-at", "members": ["caller-at"]}])
+        self.ran({"status": "Completed", "stages": stages[:2] + [dict(stages[2], summary=stages[2]["summary"] + ", 1 cluster(s) beyond reproduction.max_clusters")]})
+        o = setscore.outcomes(self.scan)
+        self.assertEqual((o["made_again"], o["to_do"], o["beyond_max_clusters"], o["untried"], o["tried"]), (4, 3, 1, 0, 2))
+
+    def test_how_a_record_was_scored_is_in_it(self):
+        silenced = self.checked([{"case": "in-fill", "silenced": ["r-fill"], "silent_unreached": []}])
+        _, total = self.rows(checked=silenced, window=5)
+        with open(silenced, "rb") as fh:
+            self.assertEqual((total["window"], total["checked_sha256"]), (5, __import__("hashlib").sha256(fh.read()).hexdigest()))
+        record = self.at("record.json")
+        run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path, "--json", record, "--quiet")
+        with open(record) as fh:
+            total = json.load(fh)["total"]
+        self.assertEqual((total["window"], total["checked_sha256"], total["review"]), (3, None, {"by": "status"}))
+        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path, "--window", "three"],
+                           capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--window takes a number of lines", r.stderr)
+
     def test_a_reproduction_that_matched_nothing_has_nothing_to_check(self):
         jsonl(os.path.join(self.scan, "reproducers.jsonl"), [])
         self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}, {"stage": "reproduction", "outcome": "Succeeded", "summary": "3 candidate(s)"}]})
@@ -429,7 +545,7 @@ class Scoreboard(ScanSet):
                    "reused img; reproduced 2 of 2, 1 cluster(s) beyond reproduction.max_clusters"}]
         self.ran({"status": "Completed", "stages": stages})
         _, total = self.rows()
-        self.assertEqual(total["reproduction"], {"clusters": 3, "to_do": 2, "tried": 2, "beyond_max_clusters": 1, "complete": True, "incomplete": None})
+        self.assertEqual(total["reproduction"], {"clusters": 3, "made_again": 0, "to_do": 2, "tried": 2, "beyond_max_clusters": 1, "complete": True, "incomplete": None})
         records = setscore.load(os.path.join(self.scan, "reproducers.jsonl"))
         jsonl(os.path.join(self.scan, "reproducers.jsonl"), [dict(r, expected_matched=False, outcome="NotReproduced", iterations=0, notes="layer deadline reached; ")
                                                             if r["id"] == "r-fill" else r for r in records])
@@ -910,11 +1026,9 @@ class OtherUpheld(ScanSet):
                                                           {"id": "k-fill", "members": ["fill-at"]}, {"id": "k-other", "members": ["copy-other"]}] +
               [{"id": "k-" + p, "members": [p], "representative": p} for p in ("refused", "flagged", "cut", "failed", "one-refusal", "thrown-out", "astray")])
         jsonl(os.path.join(self.scan, "reproducers.jsonl"), [
-            {"id": "r-elsewhere", "candidate": "elsewhere", "cluster": "k-shared", "expected_matched": True, "outcome": "SanitizerError",
-             "signature": {"tool": "asan", "kind": "heap-buffer-overflow"}},
-            {"id": "r-fill", "candidate": "fill-at", "cluster": "k-fill", "expected_matched": True, "outcome": "SanitizerError"},
-            {"id": "r-other", "candidate": "copy-other", "cluster": "k-other", "expected_matched": True, "outcome": "SanitizerError",
-             "signature": {"tool": "ubsan", "kind": "null-pointer"}},
+            reproducer("r-elsewhere", "elsewhere", "k-shared", signature={"tool": "asan", "kind": "heap-buffer-overflow"}),
+            reproducer("r-fill", "fill-at", "k-fill"),
+            reproducer("r-other", "copy-other", "k-other", signature={"tool": "ubsan", "kind": "null-pointer"}),
             {"id": "r-refused", "candidate": "refused", "cluster": "k-refused", "outcome": "NotReproduced", "iterations": 4, "notes": refusals(3, 4)},
             {"id": "r-flagged", "candidate": "flagged", "cluster": "k-flagged", "outcome": "NotReproduced", "iterations": 6, "refused": True},
             {"id": "r-cut", "candidate": "cut", "cluster": "k-cut", "outcome": "NotReproduced", "iterations": 1, "interrupted": True},
@@ -922,8 +1036,7 @@ class OtherUpheld(ScanSet):
              "signature": {"tool": "timeout", "kind": "hang"}},
             {"id": "r-one", "candidate": "one-refusal", "cluster": "k-one-refusal", "outcome": "NotReproduced", "iterations": 6, "notes": refusals(4)},
             # Filed under the cluster it was found in, for a candidate that is none of its members.
-            {"id": "r-promoted", "candidate": "promoted", "cluster": "k-refused", "expected_matched": True, "outcome": "SanitizerError",
-             "signature": {"tool": "asan", "kind": "heap-use-after-free"}, "notes": "promoted from an unexpected signal while reproducing refused"},
+            promoted_record("r-promoted", "promoted", "k-refused", "refused", signature={"tool": "asan", "kind": "heap-use-after-free"}),
             {"id": "r-astray", "candidate": "astray", "cluster": "k-astray", "outcome": "NotReproduced", "iterations": 2, "non_viable": True},
         ])
 

@@ -182,11 +182,15 @@ reproducer, and 11 of 41 points stood among those reproduced through
 their cluster only by a promoted record. Read as above, of its 197 other
 upheld points 67 were reproduced by their own reproducer, 27 were found
 by execution, 30 through their cluster, 71 did not reproduce and 2
-never reached their file. A point whose reproducer a known fix silenced
-is that defect's, wherever it was filed, and is no other upheld point:
-a point found by execution quotes a sanitizer's headline, never a line
-of the fix, and on the stored libXi scan all six of its were filed in
-functions the set's fixes change.
+never reached their file. A point a verifier upheld whose reproducer a
+known fix silenced is that defect's, wherever it was filed, and is no
+other upheld point. A point found by execution cannot be credited so:
+its record keeps only the run it was found in, made for another point's
+prediction, and the upstream check replays a reproducer only by a run
+of its own that matched. On the stored libXi scan all six such points
+were filed in functions the set's fixes change; the check runs the
+other 40 of its 46 matched reproducers, and the six leave no defect
+unchecked.
 
 Recall by execution is read from the check's record (`upstream_check`),
 reproducer by reproducer. A record that ran none of the scan's matched
@@ -194,14 +198,22 @@ reproducers was made before them, as when a resumed reproduction
 replaced them, and is read as no check: on the stored libXi scan the
 check was made on 17 November, before its reproduction was resumed, and
 names none of the reproducers the scan has matched since. One that
-could run none of them on the tree as scanned says nothing either. A
-reproducer the check never ran, or could not run with a fix in (it did
-not build, the build with the fix failed), is unchecked for that fix,
-and a defect whose own reproducers the check did not all answer for,
-none of them silenced, is counted apart: the stored libXi check could
-not build three of the eighteen fixes, which use names the scanned tree
-does not declare. One silent with a stacked fix's earlier fixes alone is
-theirs: it neither still fires nor is silenced by the fix above them.
+could run none of them on the tree as scanned says nothing either, and
+nor does one none of them fired for there: it then runs no fix with
+them. A reproducer the check never ran, or could not run with a fix in
+(it did not build, the build with the fix failed), is unchecked for that
+fix, and so is every reproducer of a fix the check did not run; a defect
+whose own reproducers the check did not all answer for, none of them
+silenced, is counted apart: the stored libXi check could not build three
+of the eighteen fixes, which use names the scanned tree does not
+declare. One silent with a stacked fix's earlier fixes alone is theirs:
+it neither still fires nor is silenced by the fix above them.
+
+The libXi scan's reproduction was cancelled and resumed five times, and
+a resumed reproduction clusters again, under new ids, the candidates of
+clusters no attempt was made for. Its 99 stored clusters hold 32 such
+copies, every candidate of each tried in a cluster made later: they are
+no clusters to do, and the scan tried all 67 it had to do.
 
 It is a proxy: a point that reproduced may still be a defect nobody will
 fix, and one that did not may be real. A run limited to what the
@@ -251,10 +263,15 @@ set on its reproduction, the upstream check and the score, and in a
 staged run each repeat, its check and its score. A step that would read
 code changed during the run is refused, and the scan it belongs to
 stays, to be scored or resumed by hand once the change is read. Each
-record carries the digest of the code that scored it and whether the
-review held for it then; a summary of records scored by different code
-says so, and a comparison refuses a record whose code no review holds,
-or one scored again by other code than its manifest observed.
+record carries the digest of the code that scored it, the window and
+the check record it was scored with, and whether the review held for it
+then: for a record the run scored, the gate's verdict on the code, the
+check and the sets file. A summary of records scored by different code
+says so, and a comparison refuses a record held to no review (neither
+by its run's gate nor, against the checkout's review, by its code, the
+check its manifest names and the sets file it read), records scored
+with different windows, and one scored again by other code than its
+manifest observed.
 
 `--unreviewed` runs anyway, on code changed before the run or during it,
 and the run's output says so at its start, at each step that went
@@ -293,8 +310,12 @@ running is made under three more rules:
   show a difference, and the staged bench makes four. Each metric is
   tested on its own; the headline is the count of defects whose fix
   silenced a reproducer, over the defects the check spoke for in every
-  run. The test holds its level only when the runs of the two arms could
-  have come in any order: run one after the other in two blocks, any
+  run. Beside it, the points upheld at no known fix are counted as
+  discovery upheld them, the same in every repeat: a point that a
+  silenced reproducer credits to a defect is counted once, as silenced,
+  and not again as less reported. The test holds its level only when
+  the runs of the two arms could have come in any order: run one after
+  the other in two blocks, any
   drift between them (the provider, its models) is credited to the
   factor, so the arms' runs are taken in turn, and `compare.py` says when
   they were not.
