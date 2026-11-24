@@ -380,6 +380,9 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         };
         let mut task = prompts::task(rep, &function_source, &path, variant.name(), &flags, &build_note, &test_hint, cluster.members.len(), &prior);
         task.push_str(prompts::PEER_NOTE);
+        if rep.expected_signal == ngnomes_core::domain::ExpectedSignal::Hang {
+            task.push_str(&prompts::hang_note(rep, cfg.run_timeout_secs));
+        }
         if observable {
             task.push_str(&prompts::observe_note(&kinds, observe));
         }

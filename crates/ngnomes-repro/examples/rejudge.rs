@@ -16,7 +16,11 @@
 //! peer's record are reported as they were: their verdict is not in the
 //! log. A run that replays an input a fuzzing campaign found is judged by
 //! the own-place rule, as every layer judges one, and any other run by the
-//! path rule and the report's own stacks. A run's coverage is its stored
+//! path rule and the report's own stacks. A run that ran out of time is
+//! placed by the stacks its sampler stored (`hang-record`), and refused
+//! where it stored none, as a run is today; one whose exit status 124 came
+//! well before its limit is the reproducer's own `timeout`, no timeout of
+//! the sandbox's. A run's coverage is its stored
 //! dump read again for the candidate, as a run reads it today (whether the
 //! dump held the project's counters among it), and the report's frames; a
 //! run that stored no dump keeps the coverage it recorded. With --all every
@@ -45,6 +49,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ngnomes_core::domain::{ReachabilitySignals, ReportKind, ReproOutcome, Verdict, VulnerabilityCandidate};
+use ngnomes_repro::hang;
 use ngnomes_repro::outcome::{self, Observed};
 use ngnomes_repro::sanitize::Variant;
 use ngnomes_repro::tools::{judge, judge_went_past, ran_by_frames, Target, REPRO_DIR};
@@ -114,7 +119,9 @@ fn named_reports(c: &VulnerabilityCandidate) -> Vec<&'static str> {
 }
 
 /// A run log as `CommandOutput::describe` wrote it, back into its parts.
-fn output_of(log: &str) -> CommandOutput {
+/// `exit_code` is the one the run recorded: a log of a run that timed out
+/// shows none.
+fn output_of(log: &str, exit_code: Option<i32>) -> CommandOutput {
     let mut out = CommandOutput { command: String::new(), exit_code: None, timed_out: false, refused: false, stdout: String::new(), stderr: String::new(), duration_ms: 0 };
     let mut lines = log.lines();
     if let Some(first) = lines.next() {
@@ -123,6 +130,16 @@ fn output_of(log: &str) -> CommandOutput {
     if let Some(status) = lines.next() {
         out.timed_out = status.contains("timed out");
         out.exit_code = status.split("exit code ").nth(1).and_then(|r| r.split(|c: char| !(c.is_ascii_digit() || c == '-')).next()).and_then(|n| n.parse().ok());
+        out.duration_ms = status.rsplit(", ").next().and_then(|r| r.trim_end_matches(']').trim_end_matches(" ms").parse().ok()).unwrap_or(0);
+    }
+    // A run the Docker backend once called timed out on its exit status 124
+    // alone, well before its limit: the reproducer's own `timeout` ended it,
+    // and the sandbox reads it as that now (`docker::ran_out`).
+    let limit = log.split("exceeded its ").nth(1).and_then(|r| r.split("s timeout").next()).and_then(|n| n.parse::<u64>().ok());
+    if let (true, Some(limit), Some(124)) = (out.timed_out, limit, exit_code) {
+        if !ngnomes_sandbox::docker::ran_out(Some(124), out.duration_ms, std::time::Duration::from_secs(limit)) {
+            (out.timed_out, out.exit_code) = (false, Some(124));
+        }
     }
     let mut into: Option<&mut String> = None;
     for line in lines {
@@ -216,10 +233,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let Some(log) = run.artifacts.iter().find(|a| kinds.get(*a).map(String::as_str) == Some("run-log")).and_then(|a| store.artifact_bytes(scan, a).ok().flatten()) else { continue };
             let text = String::from_utf8_lossy(&ngnomes_orchestrator::layer::gunzip(&log)).into_owned();
-            let out = output_of(&text);
+            let out = output_of(&text, run.exit_code);
             let mut markers: Vec<&str> = vec!["/work", REPRO_DIR, target.file.as_str()];
             markers.extend(target.facts.files().iter().map(String::as_str));
-            let obs = outcome::parse(&out, &markers);
+            let mut obs = outcome::parse(&out, &markers);
+            // A hang as a run reads it today: the stacks its sampler took,
+            // where the run stored them, and what its command waited on.
+            if obs.outcome == ReproOutcome::HangTimeout {
+                let raw = run.artifacts.iter().find(|a| kinds.get(*a).map(String::as_str) == Some("hang-record")).and_then(|a| store.artifact_bytes(scan, a).ok().flatten()).and_then(|b| hang::parse(&String::from_utf8_lossy(&ngnomes_orchestrator::layer::gunzip(&b))));
+                if let Some(raw) = raw {
+                    obs = outcome::stalled(&out, &markers, hang::stall(&raw, &markers, hang::gap(60)));
+                }
+                if let Some(stall) = obs.stall.as_mut() {
+                    stall.waiting = hang::waiting_elsewhere(&run.run_command, &[], None, None);
+                }
+            }
             // The run's coverage as a run reads it today: the dump it
             // stored, read for this target, then the report's frames. A
             // run that stored no dump keeps what it recorded.

@@ -27,6 +27,7 @@ pub mod approach;
 pub mod cluster;
 pub mod coverage;
 pub mod fuzz;
+pub mod hang;
 pub mod interface;
 pub mod ledger;
 pub mod observe;
@@ -336,11 +337,25 @@ impl Layer for ReproductionLayer {
         let mut observe_ready = false;
         if cfg.observe && todo.iter().any(|cl| observe::needs_debugger(by_id[&cl.representative].family)) {
             if let Some((img, _)) = images.get(&Variant::AddressUndefined) {
-                match observe::ensure_debugger(ctx, &profile, img).await {
+                match observe::ensure_debugger(ctx, &profile, img, "observing states no sanitizer reports").await {
                     Ok(true) => observe_ready = true,
                     Ok(false) => ctx.note("no debugger with Python scripting in the address+undefined image and none could be installed: writes that stay inside an object or a pool block, and input used as a format, will not be observed"),
                     Err(e) => ctx.note(format!("the debugger check failed ({e}): states will not be observed")),
                 }
+            }
+        }
+        // ---- a debugger in each image a hang is to be placed in: a hang is
+        // placed only by stacks the debugger takes at the time limit
+        for v in [Variant::AddressUndefined, Variant::Thread] {
+            let hangs = todo.iter().any(|cl| {
+                let rep = by_id[&cl.representative];
+                rep.expected_signal == ngnomes_core::domain::ExpectedSignal::Hang && Variant::for_family(rep.family) == v
+            });
+            let Some((img, _)) = images.get(&v).filter(|_| hangs && !(v == Variant::AddressUndefined && observe_ready)) else { continue };
+            match observe::ensure_debugger(ctx, &profile, img, "taking the stacks that place a hang").await {
+                Ok(true) => {}
+                Ok(false) => ctx.note(format!("no debugger with Python scripting in the {} image and none could be installed: no stack can be taken at a run's time limit there, so no hang is placed", v.name())),
+                Err(e) => ctx.note(format!("the debugger check failed ({e}): no stack can be taken at a run's time limit in the {} image, so no hang is placed", v.name())),
             }
         }
 

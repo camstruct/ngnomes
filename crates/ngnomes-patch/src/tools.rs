@@ -834,7 +834,10 @@ async fn run_each(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, 
                                 res.further.push((record.clone(), o.clone()));
                             }
                         }
-                    } else if let Some(func) = signal_function(sig) {
+                    } else if let Some(func) = signal_function(sig).filter(|_| sig.tool != "timeout") {
+                        // A run that still runs out of time under the patch
+                        // is no further defect of another function, wherever
+                        // its stack is at the limit: it hangs yet.
                         let frame = sig.frames.iter().find(|f| !f.starts_with("? ") && !ngnomes_repro::outcome::is_driver_frame(f));
                         if !ngnomes_repro::outcome::driver_raised(sig) && func != job.candidate.function_name && !frame.is_some_and(|f| in_patch(f, &changed, &lines)) {
                             new_signal = false;
@@ -1559,6 +1562,28 @@ mod tests {
     use ngnomes_sandbox::ScriptedSandbox;
     use std::path::PathBuf;
     use uuid::Uuid;
+
+    /// A patched run that still runs out of time hangs yet, wherever the
+    /// stacks at the limit put it: a new signal, never a further defect of
+    /// a function the patch does not touch.
+    #[tokio::test]
+    async fn a_run_that_still_hangs_under_the_patch_is_a_new_signal_wherever_it_is() {
+        let mut j = (*job(None)).clone();
+        let cand = VulnerabilityCandidate { expected_signal: ExpectedSignal::Hang, family: ngnomes_core::domain::CweFamily::Resource, ..j.candidate.clone() };
+        let target = Arc::new(Target { candidate: cand.clone(), file: "src/a.c".into(), function: "f".into(), range: (1, 2), landmark_lines: vec![], scope_functions: vec!["f".into()], place: Default::default(), record_use: None, variant: Variant::AddressUndefined, facts: Default::default(), ties: Default::default() });
+        let mut repro = Reproducer::new(cand.id);
+        repro.outcome = ngnomes_core::domain::ReproOutcome::HangTimeout;
+        j.reproducers = vec![ReproInfo { repro, files: vec![], report: String::new(), build: String::new(), run: "./.ngnomes-repro/repro".into(), target, observe: None, peer: None }];
+        let thread = |cpu: u32| format!(r#"{{"lwp": 7, "cpu": {cpu}, "syscall": -1, "frames": [{{"function": "g", "file": "/work/src/b.c", "line": 9}}, {{"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}}]}}"#);
+        let record = format!(r#"{{"pid": 7, "samples": [{{"threads": [{}]}}, {{"threads": [{}]}}], "armed": [{{"lwp": 7, "function": "g", "file": "/work/src/b.c", "caller": {{"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}}}}], "returned": [], "end": {{"stopped": true}}, "errors": []}}"#, thread(1), thread(90));
+        let sb = ScriptedSandbox::new();
+        sb.on("/.hang/hang.py --args", 124, "");
+        sb.with_file(ngnomes_repro::hang::record_path(), record);
+        let store: Arc<dyn Store> = Arc::new(ngnomes_store::MemoryStore::new());
+        let ev = Evidence { store, scan: Uuid::new_v4(), created_by: "t".into() };
+        let res = run_reproducers(&sb, &j, &ev, 0, "").await.unwrap();
+        assert!(res.mitigated && !res.no_new_signal && res.report.contains("NEW signal: timeout hang"), "{}", res.report);
+    }
 
     fn job(test_dir: Option<&str>) -> Arc<ClusterJob> {
         let cand = VulnerabilityCandidate {

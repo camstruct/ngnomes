@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::outcome::{self, Observed};
-use crate::{coverage, observe, peer};
+use crate::{coverage, hang, observe, peer};
 use crate::sanitize::Variant;
 use crate::screen;
 
@@ -101,6 +101,10 @@ pub struct Ties {
     /// facts) that the candidate or a function it calls, to depth two,
     /// writes.
     pub readers: Vec<Reader>,
+    /// The lines of the candidate and of what it calls, to depth two, that
+    /// the verifier quoted, each with its file: a lock a thread is blocked
+    /// on at a hang's limit is one the claim names where such a line took it.
+    pub quoted: Vec<(String, u32)>,
 }
 
 /// A function that reads a member the candidate's code writes.
@@ -163,6 +167,15 @@ impl Ties {
                 }
             }
             frontier = next;
+        }
+        for g in reached.iter().filter_map(|id| graph.get(*id)) {
+            let file = g.file.to_string_lossy().into_owned();
+            for (i, line) in sources.function(g).lines().enumerate() {
+                let text = unspaced(line);
+                if text.len() >= MIN_QUOTED && quoted.iter().any(|q| q.contains(&text)) {
+                    ties.quoted.push((file.clone(), g.line_start + i as u32));
+                }
+            }
         }
         let member = |t: &ngnomes_core::domain::ObjectTouch| t.field.as_ref().filter(|_| !t.type_name.is_empty() && t.type_name != "<lock>").map(|field| (t.type_name.clone(), field.clone()));
         let written: std::collections::BTreeSet<(String, String)> = reached.iter().filter_map(|id| graph.get(*id)).flat_map(|g| g.touches.iter().filter(|t| t.kind == TouchKind::Write).filter_map(member)).collect();
@@ -647,10 +660,18 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
             return Ok((record, None, report));
         }
     }
+    // A run of a candidate that predicts a hang starts its program as the
+    // debugger's child, which takes every thread's stack before the limit
+    // and at it (`hang`): running out of time alone places nothing.
+    let limit = settings.run_timeout_secs;
+    let sampled = hang::wanted(target) && hang::startable(run).is_ok() && sandbox.exec(&write_command(&format!("{}/hang.py", hang::dir()), hang::SCRIPT), &ExecOptions::timeout(30)).await?.success();
+    let inner = if sampled { hang::command(run, sandbox.workdir(), limit) } else { run.to_string() };
+    let allowed = if sampled { hang::exec_timeout(limit) } else { limit };
     let command = match script {
-        Some(_) => peer::wrap(run, settings.run_timeout_secs + 5),
-        None => run.to_string(),
+        Some(_) => peer::wrap(&inner, allowed + 5),
+        None => inner,
     };
+    let mut hang_record: Option<String> = None;
     let mut observed: Option<Observed> = None;
     let mut last_out = None;
     // An execution that only went past misaligned accesses ran on after
@@ -665,10 +686,16 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         }
         // The run's output is read as data: a sanitizer's report is known by
         // its first line, which is the first thing a kept tail would drop.
-        let out = sandbox.exec(&command, &ExecOptions::timeout(settings.run_timeout_secs).with_env(env.clone()).capturing(RUN_CAPTURE)).await?;
+        let out = sandbox.exec(&command, &ExecOptions::timeout(allowed).with_env(env.clone()).capturing(RUN_CAPTURE)).await?;
         record.executions += 1;
         record.duration_ms += out.duration_ms;
-        let obs = outcome::parse(&out, &markers);
+        let obs = if sampled {
+            let (obs, text) = sampled_outcome(sandbox, &out, &markers, limit).await;
+            hang_record = text.or(hang_record);
+            obs
+        } else {
+            outcome::parse(&out, &markers)
+        };
         let done = hit(&obs);
         if went_past_only.is_none() && obs.outcome != ReproOutcome::NotReproduced && !done {
             went_past_only = Some((obs.clone(), out.clone()));
@@ -707,6 +734,24 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         }
         None => None,
     };
+    // What code reads of a run that ran out of time before any stack: it
+    // waited on the peer, ran a build, or bounded itself; and, for a run
+    // that was not sampled, why no stack was taken.
+    if obs.outcome == ReproOutcome::HangTimeout {
+        let scripts = scripts_run(sandbox, run).await;
+        let waiting = hang::waiting_elsewhere(run, &scripts, heard.as_ref(), script);
+        let stall = obs.stall.get_or_insert_with(|| hang::Stall::unsampled("the run was not stopped under the debugger at its limit"));
+        stall.waiting = waiting;
+        if hang::wanted(target) && !sampled {
+            stall.unsampled = Some(match hang::startable(run) {
+                Err(why) => why,
+                Ok(()) => "the debugger's script could not be written into the container".into(),
+            });
+        }
+        if let Some(id) = hang_record.as_ref().and_then(|text| evidence.put("hang-record", text.as_bytes())) {
+            record.artifacts.push(id);
+        }
+    }
     // Coverage after the last execution.
     if settings.coverage {
         let dump = sandbox.exec(&coverage::dump_command(&target.file), &ExecOptions::timeout(300)).await?;
@@ -739,26 +784,6 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
                 obs.recovered_reports.remove(k);
             }
             (obs.outcome, obs.signature, obs.report) = (went_past.outcome, went_past.signature, went_past.report);
-        }
-    }
-    // A run that ran out of time while the peer had nothing left to say
-    // was waiting for an answer: the script is too short, and the target
-    // did what any client does when the other side falls silent.
-    if obs.outcome == ReproOutcome::HangTimeout {
-        if let (Some(heard), Some(script)) = (heard.as_ref(), script) {
-            if heard.left_waiting(script).is_none() && heard.reply_due(script) {
-                why.push_str(" (the run ended while the peer still had a reply due: the target sent without the pause the peer answers after)");
-            }
-        }
-        if let Some((l, said)) = heard.as_ref().zip(script).and_then(|(h, s)| h.left_waiting(s)) {
-            let who = ["the peer", "the second peer", "the target you dial"][l];
-            matched = false;
-            why = format!(
-                "the run ran out of time WAITING ON THE PEER, not in the target: after {who}'s last reply ({} sent) the target sent {} more byte(s) that no reply answered, and waited. A client that waits for an answer is not hanging. Give the peer a reply for each message the target sends (the bytes are below, in order) until it reaches the code the candidate is about. Unanswered, starting with: {}",
-                heard.as_ref().map(|h| h.sent[l]).unwrap_or(0),
-                said.len(),
-                peer::hex(&said[..said.len().min(96)])
-            );
         }
     }
     // A defect no sanitizer reports: the run is repeated under the
@@ -819,6 +844,9 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     record.matched_expected = matched;
 
     report.push_str(&format!("outcome: {:?} (exit status {:?}, {} execution(s))\n", obs.outcome, record.exit_code, record.executions));
+    if let Some(note) = last_out.as_ref().and_then(|o| own_timeout_note(o, run, limit)) {
+        report.push_str(&note);
+    }
     if let Some(sig) = &obs.signature {
         report.push_str(&format!("signal: {} {} — {}\nframes: {}\n", sig.tool, sig.kind, sig.headline, if sig.frames.is_empty() { "(none in tree)".to_string() } else { outcome::shown(&sig.frames) }));
     }
@@ -836,8 +864,17 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         report.push_str("--- what the loopback peer saw ---\n");
         report.push_str(&ngnomes_agent::truncate(&heard.describe(), 3000));
     }
+    // A hang's stacks, and the program's own output beside them.
+    let stacks = obs.stall.as_ref().filter(|s| !s.samples.is_empty());
+    if let Some(stall) = stacks {
+        report.push_str("--- the stacks at the time limit ---\n");
+        report.push_str(&ngnomes_agent::truncate(&hang::render(stall), 4000));
+    }
     if let Some(out) = &last_out {
-        let text = if obs.report.is_empty() { out.describe() } else { obs.report.clone() };
+        // A sampled run is shown under the reproducer's own command: the
+        // harness's sampler around it is no part of what it wrote.
+        let shown = if sampled { ngnomes_sandbox::CommandOutput { command: format!("{}   (run under the harness's debugger, which stops it at the time limit)", run.trim()), ..out.clone() } } else { out.clone() };
+        let text = if obs.report.is_empty() || stacks.is_some() { shown.describe() } else { obs.report.clone() };
         report.push_str("--- output ---\n");
         report.push_str(&ngnomes_agent::truncate(&text, 6000));
     }
@@ -847,6 +884,56 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         report.push_str(&ngnomes_agent::truncate(&f.observed.report, 3000));
     }
     Ok((record, Some(obs), report))
+}
+
+/// What an execution of a sampled run showed (`hang::command`): a run the
+/// sampler stopped at its limit is a timeout with the stacks it took, one
+/// whose program ended first is read as any run, and one that ran out of
+/// time without the debugger says why none was taken. With the script's
+/// record, as it wrote it.
+async fn sampled_outcome(sandbox: &dyn Sandbox, out: &ngnomes_sandbox::CommandOutput, markers: &[&str], limit: u64) -> (Observed, Option<String>) {
+    let text = sandbox.read_file(&hang::record_path()).await.ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+    match text.as_deref().and_then(hang::parse) {
+        // Stopped by the timer, at least once: the run reached its limit.
+        Some(raw) if raw.stopped() || (raw.end.is_none() && !raw.samples.is_empty()) => (outcome::stalled(out, markers, hang::stall(&raw, markers, hang::gap(limit))), text),
+        Some(_) => (outcome::parse(out, markers), text),
+        None => {
+            let mut obs = outcome::parse(out, markers);
+            if obs.outcome == ReproOutcome::HangTimeout {
+                let why = sandbox.read_file(&hang::unsampled_path()).await.ok().map(|b| String::from_utf8_lossy(&b).trim().to_string()).filter(|w| !w.is_empty()).unwrap_or_else(|| "the debugger left no record".into());
+                obs.stall = Some(hang::Stall::unsampled(why));
+            }
+            (obs, None)
+        }
+    }
+}
+
+/// The reproducer's scripts that a run command runs: files of its
+/// directory that the command hands to a shell (`sh F`, `. F`), that are
+/// named `.sh`, or that begin with `#!`. A check of the command reads them
+/// too.
+async fn scripts_run(sandbox: &dyn Sandbox, run: &str) -> Vec<String> {
+    let words: Vec<&str> = run.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '\'' | '"')).filter(|w| !w.is_empty()).collect();
+    let mut out = Vec::new();
+    for (k, word) in words.iter().enumerate().filter(|(_, w)| w.contains(REPRO_DIR)).take(4) {
+        let shelled = k > 0 && matches!(words[k - 1].rsplit('/').next(), Some("sh" | "bash" | "dash" | "." | "source"));
+        let Ok(bytes) = sandbox.read_file(word.trim_start_matches("./")).await else { continue };
+        if bytes.len() > 64 << 10 || bytes.contains(&0) {
+            continue;
+        }
+        if shelled || word.ends_with(".sh") || bytes.starts_with(b"#!") {
+            out.push(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+    out
+}
+
+/// What the agent is told of a run that ended on exit status 124 well
+/// before its limit while it ran `timeout` itself: that bound was the
+/// reproducer's own, and no time limit of the harness's.
+fn own_timeout_note(out: &ngnomes_sandbox::CommandOutput, run: &str, limit: u64) -> Option<String> {
+    let under = out.duration_ms < limit * 1000 * 9 / 10;
+    (out.exit_code == Some(124) && !out.timed_out && under && screen::time_bound(run).is_some()).then(|| format!("note: exit status 124 after {} ms, well under the run's {limit} s limit, is what the reproducer's own `timeout` returns when its bound ends the program: no time limit of the harness's was reached, and a hang is shown only by the harness's stacks at its own limit\n", out.duration_ms))
 }
 
 /// Sanitizer frames prove function-level reachability too: a frame of the
@@ -900,12 +987,15 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
         // Only a predicted hang is one. A reproducer that hammers a race
         // under a sanitizer and runs out of time has shown that it is
         // slow, and a patch could never make that go away.
-        let ok = c.expected_signal == ExpectedSignal::Hang;
-        return (ok, if ok {
-            "MATCH: hang observed as predicted (location cannot be checked for hangs)".into()
-        } else {
-            "the run exceeded its time limit, but this candidate does not predict a hang: running out of time proves nothing. Bound the reproducer's work so it finishes well inside the limit, do not redirect the target's output away, and let the sanitizer report the defect".into()
-        });
+        if c.expected_signal != ExpectedSignal::Hang {
+            return (false, "the run exceeded its time limit, but this candidate does not predict a hang: running out of time proves nothing. Bound the reproducer's work so it finishes well inside the limit, do not redirect the target's output away, and let the sanitizer report the defect".into());
+        }
+        // A predicted hang is the candidate's only where the stacks taken
+        // at the limit place it there (`hang::decide`).
+        return match hang::decide(target, obs.stall.as_ref()) {
+            Ok(how) => (true, format!("MATCH: {how}; submit_reproducer will be accepted for this exact build/run")),
+            Err(why) => (false, why),
+        };
     }
     // A failing assert() in the reproducer itself demonstrates a *logic*
     // defect only: the value the driver expected is the model's claim, so
@@ -1830,23 +1920,124 @@ mod tests {
     const ASAN: &str = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6\nWRITE of size 1\n    #0 0x1 in inflate /work/inflate.c:1234:9\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:20\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow\n";
     const GCOV: &str = r#"{"files":[{"file":"inflate.c","functions":[{"name":"inflate","execution_count":1}],"lines":[{"line_number":650,"count":1}]}]}"#;
 
+    /// Two stops of one thread running in `frame` under the driver's
+    /// `main`, the call into it followed from the first and, with
+    /// `returned`, returning before the second.
+    fn running_in(frame: &str, returned: bool) -> hang::Stall {
+        let function = frame.split(' ').next().unwrap_or("").to_string();
+        let at = |cpu| hang::Thread { lwp: 7, frames: vec![frame.to_string(), "main .ngnomes-repro/repro.c:3".to_string()], inner: vec![], cpu: Some(cpu), syscall: Some(-1) };
+        let call = hang::Call { lwp: 7, function, caller: "main .ngnomes-repro/repro.c:3".into() };
+        hang::Stall { samples: vec![hang::Sample { threads: vec![at(100)] }, hang::Sample { threads: vec![at(200)] }], armed: vec![call.clone()], returned: if returned { vec![call] } else { vec![] }, gap_secs: 2, ..Default::default() }
+    }
+
+    /// The record the sampler's script writes of a run it stopped at the
+    /// limit: one thread running in `function` of `file` under `main`.
+    fn hang_record(function: &str, file: &str, returned: bool) -> String {
+        let frames = format!(r#"[{{"function": "{function}", "file": "/work/{file}", "line": 700}}, {{"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}}]"#);
+        let call = format!(r#"{{"lwp": 7, "function": "{function}", "file": "/work/{file}", "caller": {{"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}}}}"#);
+        let thread = |cpu: u32| format!(r#"{{"lwp": 7, "cpu": {cpu}, "syscall": -1, "frames": {frames}}}"#);
+        format!(r#"{{"pid": 7, "samples": [{{"threads": [{}]}}, {{"threads": [{}]}}], "armed": [{call}], "returned": [{}], "end": {{"stopped": true}}, "errors": []}}"#, thread(100), thread(200), if returned { call.as_str() } else { "" })
+    }
+
+    /// A timeout is a hang only where one is predicted, and only where the
+    /// stacks taken at the limit place it at the candidate: a timeout with
+    /// no stack is never accepted unplaced.
     #[test]
-    fn running_out_of_time_is_a_hang_only_where_one_is_predicted() {
-        let timeout = outcome::Observed { outcome: ReproOutcome::HangTimeout, signature: Some(ngnomes_core::domain::CrashSignature { tool: "timeout".into(), kind: "hang".into(), ..Default::default() }), report: String::new(), ..Default::default() };
+    fn running_out_of_time_is_a_hang_only_where_one_is_predicted_and_placed() {
+        let bare = outcome::parse(&ngnomes_sandbox::CommandOutput { command: "./r".into(), exit_code: None, timed_out: true, refused: false, stdout: String::new(), stderr: String::new(), duration_ms: 10_000 }, &["/work"]);
+        assert_eq!(bare.outcome, ReproOutcome::HangTimeout);
+        let placed = outcome::Observed { stall: Some(running_in("inflate inflate.c:700", false)), ..bare.clone() };
         let reach = ngnomes_core::domain::ReachabilitySignals::default();
-        let with = |family: CweFamily, expected: ExpectedSignal| {
+        let with = |family: CweFamily, expected: ExpectedSignal, obs: &Observed| {
             let mut t = (*target()).clone();
             t.candidate.family = family;
             t.candidate.expected_signal = expected;
-            judge(&t, &timeout, &reach)
+            judge(&t, obs, &reach)
         };
-        assert!(with(CweFamily::Resource, ExpectedSignal::Hang).0);
-        assert!(with(CweFamily::Concurrency, ExpectedSignal::Hang).0, "a predicted deadlock");
+        let (ok, why) = with(CweFamily::Resource, ExpectedSignal::Hang, &placed);
+        assert!(ok && why.starts_with("MATCH: a hang placed by the stacks taken at the time limit"), "{why}");
+        let (ok, why) = with(CweFamily::Resource, ExpectedSignal::Hang, &bare);
+        assert!(!ok && why.contains("no stack could be taken there (the run was not stopped under the debugger at its limit)") && why.contains("never accepted unplaced"), "{why}");
+        let looped = outcome::Observed { stall: Some(running_in("inflate inflate.c:700", true)), ..bare.clone() };
+        assert!(with(CweFamily::Resource, ExpectedSignal::Hang, &looped).1.contains("the driver loops"));
         // A race hunted with a stress loop that is merely slow under the sanitizer.
         for expected in [ExpectedSignal::Tsan, ExpectedSignal::Asan] {
-            let (ok, why) = with(CweFamily::Concurrency, expected);
+            let (ok, why) = with(CweFamily::Concurrency, expected, &placed);
             assert!(!ok && why.contains("does not predict a hang") && why.contains("Bound the reproducer's work"), "{why}");
         }
+    }
+
+    /// A run of a candidate that predicts a hang runs under the sampler:
+    /// what it took at the limit places the hang, a driver's loop around a
+    /// call that returns does not, and a program that ends first is read as
+    /// any run. A run the debugger cannot start, one that waited on a build
+    /// or bounded itself, and one in a container with no debugger say why.
+    #[tokio::test]
+    async fn a_hang_is_placed_by_the_stacks_the_sampler_took_at_the_limit() {
+        let hang = Target { candidate: VulnerabilityCandidate { expected_signal: ExpectedSignal::Hang, family: CweFamily::Resource, ..candidate() }, ..(*target()).clone() };
+        let sampler = "/.hang/hang.py --args";
+        let run = |sb: Arc<ScriptedSandbox>, command: &'static str| {
+            let hang = hang.clone();
+            async move {
+                let (ev, store) = evidence();
+                let (record, obs, text) = execute_run(sb.as_ref(), &hang, &settings(), &ev, 0, "", command, Some(1), None, None).await.unwrap();
+                let kinds: Vec<String> = store.artifacts(ev.scan).unwrap().into_iter().map(|a| a.kind).collect();
+                (record, obs.unwrap(), text, kinds)
+            }
+        };
+        // Stopped at the limit, running in the candidate under one call: a hang.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on(sampler, 124, "").on_stdout("gcov", "NO_GCDA");
+        sb.with_file(hang::record_path(), hang_record("inflate", "inflate.c", false));
+        let (record, obs, text, kinds) = run(Arc::clone(&sb), ".ngnomes-repro/repro").await;
+        assert!(record.matched_expected && obs.outcome == ReproOutcome::HangTimeout, "{text}");
+        assert!(text.contains("MATCH: a hang placed by the stacks taken at the time limit: thread 7 was running with inflate() on its stack"), "{text}");
+        assert!(text.contains("--- the stacks at the time limit ---") && text.contains("thread 7: running, 100 tick(s) of processor time"), "{text}");
+        assert_eq!(record.signature.as_ref().unwrap().frames, vec!["inflate inflate.c:700".to_string(), "main .ngnomes-repro/repro.c:3".to_string()], "the signature shows the stack at the limit");
+        assert!(kinds.contains(&"hang-record".to_string()) && kinds.contains(&"sanitizer-report".to_string()), "{kinds:?}");
+        let (command, opts) = sb.executed().into_iter().find(|(c, _)| c.contains(sampler)).unwrap();
+        assert!(command.contains("--args sh -c 'exec \"$@\" >&3 2>&4 3>&- 4>&-' sh .ngnomes-repro/repro 3>&1") && opts.timeout == std::time::Duration::from_secs(100), "{command}");
+        assert!(sb.commands().iter().any(|c| c.contains("cat > '.ngnomes-repro/.hang/hang.py'")), "the script is written first");
+        // The driver's call returned between the stops and was made again: its loop.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on(sampler, 124, "").on_stdout("gcov", "NO_GCDA");
+        sb.with_file(hang::record_path(), hang_record("inflate", "inflate.c", true));
+        let (record, _, text, _) = run(sb, ".ngnomes-repro/repro").await;
+        assert!(!record.matched_expected && text.contains("the driver loops around a call that returns"), "{text}");
+        // The program ended before the limit: its own report is what the run showed.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on(sampler, 1, ASAN).on_stdout("gcov", "NO_GCDA");
+        sb.with_file(hang::record_path(), r#"{"pid": 7, "samples": [], "end": {"exit": 1}, "errors": []}"#);
+        let (record, obs, _, _) = run(sb, ".ngnomes-repro/repro").await;
+        assert!(obs.outcome == ReproOutcome::SanitizerError && obs.stall.is_none() && record.exit_code == Some(1));
+        // No debugger in the container: the program ran as it is, and nothing places its timeout.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on_timeout(sampler).on_stdout("gcov", "NO_GCDA");
+        sb.with_file(hang::unsampled_path(), "there is no debugger with Python scripting in this container\n");
+        let (record, _, text, _) = run(sb, ".ngnomes-repro/repro").await;
+        assert!(!record.matched_expected && text.contains("no stack could be taken there (there is no debugger with Python scripting in this container)"), "{text}");
+        // A run the debugger cannot start is run as it is, and its timeout is placed by nothing.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on_timeout("run.sh").on_stdout("gcov", "NO_GCDA");
+        sb.with_file(".ngnomes-repro/run.sh", "#!/bin/sh\n./.ngnomes-repro/repro < .ngnomes-repro/in\n");
+        let (record, _, text, _) = run(Arc::clone(&sb), "sh .ngnomes-repro/run.sh").await;
+        assert!(!record.matched_expected && text.contains("the run starts `sh`, which starts another program or runs a script") && text.contains("never accepted unplaced"), "{text}");
+        assert!(!sb.commands().iter().any(|c| c.contains(sampler)), "not sampled");
+        // What the run waited on, by code: a build its script runs, its own `timeout`.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on_timeout("build.sh").on_stdout("gcov", "NO_GCDA");
+        sb.with_file(".ngnomes-repro/build.sh", "cmake --build .ngnomes-repro/b -j16 2>&1 | tail -3\n");
+        let (_, _, text, _) = run(sb, "sh .ngnomes-repro/build.sh").await;
+        assert!(text.contains("the run command runs a build (`cmake`)"), "{text}");
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on_timeout("timeout 58").on_stdout("gcov", "NO_GCDA");
+        let (_, _, text, _) = run(sb, "timeout 58 .ngnomes-repro/repro").await;
+        assert!(text.contains("bounds the program with its own `timeout` (`timeout 58 .ngnomes-repro/repro`)"), "{text}");
+        // Its own `timeout` ended it well before the limit: no time limit was reached at all.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on("timeout 3", 124, "").on_stdout("gcov", "NO_GCDA");
+        let (record, obs, text, _) = run(sb, "timeout 3 .ngnomes-repro/repro").await;
+        assert!(obs.outcome == ReproOutcome::NotReproduced && !record.matched_expected && text.contains("note: exit status 124 after 1 ms, well under the run's 10 s limit, is what the reproducer's own `timeout` returns"), "{text}");
     }
 
     #[test]
@@ -1910,27 +2101,32 @@ mod tests {
     /// A run with a peer: the peer is compiled once, started around the
     /// run with the run's own exit status kept, and what it received is
     /// part of the answer. The reproducer's environment names the first
-    /// listener only.
+    /// listener only. A run that ran out of time while the peer still held
+    /// replies, or had none for what the target last sent, waited on the
+    /// peer; one whose exchange ended is placed by its stacks.
     #[tokio::test]
     async fn a_run_that_waits_on_the_peer_is_not_a_hang() {
-        // A candidate that predicts a hang, and a run that runs out of time.
+        // A candidate that predicts a hang, and a run the sampler stopped at its limit.
         let hang = Arc::new(Target { candidate: VulnerabilityCandidate { expected_signal: ngnomes_core::domain::ExpectedSignal::Hang, family: CweFamily::Resource, ..candidate() }, ..(*target()).clone() });
         let left_waiting = "NGNOMES-PEER-RECORD\nready\nopen 0 0\nrecv 0 0 6c000b00\nsent 0 0 32\nrecv 0 0 62000500\n";
         let answered = "NGNOMES-PEER-RECORD\nready\nopen 0 0\nrecv 0 0 6c000b00\nsent 0 0 32\n";
-        for (log, waits) in [(left_waiting, true), (answered, false)] {
+        let held = |n: usize| json!({"replies": vec![json!({"hex": "01000b00"}); n]});
+        for (log, peer, says) in [(left_waiting, held(1), "WAITING ON THE PEER"), (answered, held(3), "still held 2 of its 3 scripted replies (1 sent)"), (answered, held(1), "MATCH: a hang placed by the stacks")] {
             let sb = Arc::new(ScriptedSandbox::new());
             sb.on("test -x", 1, "");
             sb.on_stdout("NGNOMES-PEER-RECORD", log);
             sb.on_stdout("gcov", "NO_GCDA");
-            sb.on_timeout("( .ngnomes-repro/repro )");
+            sb.on("/.hang/hang.py --args", 124, "");
+            sb.with_file(hang::record_path(), hang_record("inflate", "inflate.c", false));
             let (ev, _) = evidence();
             let run = RunReproducer { sandbox: sb.clone(), state: Arc::default(), target: Arc::clone(&hang), settings: settings(), evidence: ev };
-            let r = run.call(json!({"build": "cc repro.c -o out", "run": ".ngnomes-repro/repro", "peer": {"replies": [{"hex": "01000b00"}]}})).await.unwrap();
-            if waits {
-                assert!(!r.content.contains("MATCH") && r.content.contains("WAITING ON THE PEER") && r.content.contains("Unanswered, starting with: 62000500"), "{}", r.content);
-            } else {
-                assert!(r.content.contains("MATCH: hang observed as predicted"), "every message answered, the target still did not finish: a hang. {}", r.content);
+            let r = run.call(json!({"build": "cc repro.c -o out", "run": ".ngnomes-repro/repro", "peer": peer})).await.unwrap();
+            assert!(r.content.contains(says), "{says}: {}", r.content);
+            if says == "WAITING ON THE PEER" {
+                assert!(!r.content.contains("MATCH") && r.content.contains("Unanswered, starting with: 62000500"), "{}", r.content);
             }
+            // The sampled run inside the peer's lifetime, which lasts as long as it may.
+            assert!(sb.commands().iter().any(|c| c.contains(".peer/received 105 & ngnomes_peer=$!") && c.contains("( mkdir -p .ngnomes-repro/.hang;")), "{:?}", sb.commands());
         }
         // A script written as a dump reaches the peer, and the record, as
         // the bytes it gives.
@@ -3023,7 +3219,8 @@ mod tests {
     #[test]
     fn valid_coverage_that_says_the_candidate_never_ran_refuses_the_run() {
         let hang = rec_target(CweFamily::Resource, ExpectedSignal::Hang);
-        let timeout = Observed { outcome: ReproOutcome::HangTimeout, signature: Some(CrashSignature { tool: "timeout".into(), kind: "hang".into(), ..Default::default() }), ..Default::default() };
+        // A hang the stacks at the limit place, its coverage aside.
+        let timeout = Observed { outcome: ReproOutcome::HangTimeout, signature: Some(CrashSignature { tool: "timeout".into(), kind: "hang".into(), ..Default::default() }), stall: Some(running_in("rec_body src/rec.c:15", false)), ..Default::default() };
         assert!(judge(&hang, &timeout, &counted(true, &[])).0);
         let (ok, why) = judge(&hang, &timeout, &counted(false, &[]));
         assert!(!ok && why.contains("shows that rec_body() never ran (its file ran and the function did not)"), "{why}");

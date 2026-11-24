@@ -2346,6 +2346,46 @@ fn command_word(words: &[String]) -> Option<&String> {
     words.iter().find(|w| !(COMMAND_PREFIXES.contains(&w.as_str()) || assignment(w).is_some() || w.starts_with('-') || w.chars().all(|c| c.is_ascii_digit())))
 }
 
+/// The simple commands of a shell text, each as its words with quotes
+/// gone: split where a command ends or a quoted one begins (what `sh -c
+/// '…'` is given is run).
+fn simple_commands(text: &str) -> impl Iterator<Item = Vec<String>> + '_ {
+    text.split([';', '|', '&', '\n', '(', ')', '{', '}', '`', '\'', '"']).map(|segment| segment.split_whitespace().map(unquoted).filter(|w| !w.is_empty()).collect::<Vec<_>>()).filter(|words| !words.is_empty())
+}
+
+/// Tools that build: a build system's driver, or a step of one.
+const BUILD_TOOLS: &[&str] = &["make", "gmake", "bmake", "cmake", "ninja", "meson", "scons", "bazel", "configure", "autoreconf", "autoconf", "automake", "libtool"];
+
+/// The build a shell text runs, if it runs one: the command word of one
+/// of its simple commands is a compiler, a linker or a build tool. A run
+/// that runs out of time while compiling shows the build's time, not the
+/// target's.
+pub fn runs_build(text: &str) -> Option<String> {
+    simple_commands(text).find_map(|words| {
+        let word = command_word(&words)?;
+        let base = word.rsplit('/').next().unwrap_or(word);
+        (is_compiler(word) || is_linker(word) || BUILD_TOOLS.contains(&base)).then(|| base.to_string())
+    })
+}
+
+/// The `timeout` a shell text bounds a command with, as written, if it
+/// bounds one: `timeout` among the words that introduce a simple
+/// command's command word (`env A=1 timeout -k 5 30 ./r`). An argument of
+/// that name (`./r --timeout 5`) bounds nothing.
+pub fn time_bound(text: &str) -> Option<String> {
+    simple_commands(text).find_map(|words| {
+        for w in &words {
+            if w.rsplit('/').next() == Some("timeout") {
+                return Some(words.join(" "));
+            }
+            if !(COMMAND_PREFIXES.contains(&w.as_str()) || assignment(w).is_some() || w.starts_with('-') || w.chars().all(|c| c.is_ascii_digit())) {
+                return None;
+            }
+        }
+        None
+    })
+}
+
 /// Whether a word names a linker run directly: `ld`, `ld.bfd`,
 /// `x86_64-linux-gnu-ld`, `ld.lld`, `lld`, `mold`, `gold`.
 fn is_linker(word: &str) -> bool {

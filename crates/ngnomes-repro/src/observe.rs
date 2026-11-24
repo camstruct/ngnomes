@@ -1037,10 +1037,11 @@ pub fn observation(plan: &Plan, d: &Decision) -> Observation {
     Observation { prediction: plan.prediction.clone(), control_run: plan.control_run.clone(), status: d.status, detail: d.signature.as_ref().map(|s| s.headline.clone()).unwrap_or_else(|| d.why.clone()) }
 }
 
-/// Make sure the variant image holds a debugger the script can run in:
-/// look, install by code when it is missing, look again. `false` leaves
-/// the layer as it was before states could be observed.
-pub async fn ensure_debugger(ctx: &ngnomes_orchestrator::LayerContext, profile: &ngnomes_core::domain::BuildProfile, image: &str) -> Result<bool> {
+/// Make sure the variant image holds a debugger the scripts can run in
+/// (this module's observer, `hang`'s sampler): look, install by code when
+/// it is missing, for `purpose`, look again. `false` leaves the layer as it
+/// was before states could be observed or hangs placed.
+pub async fn ensure_debugger(ctx: &ngnomes_orchestrator::LayerContext, profile: &ngnomes_core::domain::BuildProfile, image: &str, purpose: &str) -> Result<bool> {
     let look = || async {
         let spec = ngnomes_sandbox::SandboxSpec::new(ctx.scope.root.clone(), Some(image.to_string()), false, "debugger-check");
         let sandbox = ctx.sandboxes.create(&spec).await?;
@@ -1051,7 +1052,7 @@ pub async fn ensure_debugger(ctx: &ngnomes_orchestrator::LayerContext, profile: 
     if look().await? {
         return Ok(true);
     }
-    if !ngnomes_build::layer::backfill_image(ctx, profile, image, "gdb", "observing states no sanitizer reports").await? {
+    if !ngnomes_build::layer::backfill_image(ctx, profile, image, "gdb", purpose).await? {
         return Ok(false);
     }
     look().await

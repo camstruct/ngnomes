@@ -6,7 +6,8 @@
 //! runtime error: <msg>`), ThreadSanitizer (`WARNING: ThreadSanitizer:
 //! <kind>`), MemorySanitizer, glibc/musl assertion messages, fatal signals
 //! reported through the shell's `128 + n` exit status, and the sandbox's
-//! timeout flag.
+//! timeout flag. A run that ran out of time is a hang with no place until
+//! stacks taken at its limit are attached (`stalled`, `hang::Stall`).
 
 use ngnomes_core::domain::{CrashSignature, CweFamily, ExpectedSignal, ReproOutcome};
 use ngnomes_sandbox::CommandOutput;
@@ -47,6 +48,10 @@ pub struct Observed {
     /// matched was a state observed after it. A signal of its own, with
     /// the evidence that shows it.
     pub further: Option<Box<Further>>,
+    /// Of a run that ran out of time: the stacks taken at its limit, or
+    /// why none were, and what code read of what it was waiting on. A
+    /// timeout's place is decided from them alone (`hang::decide`).
+    pub stall: Option<crate::hang::Stall>,
 }
 
 /// A report a matched run showed that is not the one it matched on.
@@ -152,10 +157,13 @@ fn parse_primary(out: &CommandOutput, text: &str, assertion: Option<&str>, prima
         return Observed { outcome: ReproOutcome::AssertionFailure, signature: Some(sig), report, ..Default::default() };
     }
     if out.timed_out {
+        // Where the run was when its time ran out is known only from a
+        // stack taken there, which a sampled run attaches (`stalled`).
         return Observed {
             outcome: ReproOutcome::HangTimeout,
-            signature: Some(CrashSignature { tool: "timeout".into(), kind: "hang".into(), frames: vec![], headline: "execution exceeded its time limit".into() }),
+            signature: Some(CrashSignature { tool: "timeout".into(), kind: "hang".into(), frames: vec![], headline: TIMEOUT_HEADLINE.into() }),
             report: String::new(),
+            stall: Some(crate::hang::Stall::unsampled("the run was not stopped under the debugger at its limit")),
             ..Default::default()
         };
     }
@@ -164,6 +172,26 @@ fn parse_primary(out: &CommandOutput, text: &str, assertion: Option<&str>, prima
         return Observed { outcome: ReproOutcome::Crash, signature: Some(sig), report, ..Default::default() };
     }
     Observed { outcome: ReproOutcome::NotReproduced, signature: None, report: String::new(), ..Default::default() }
+}
+
+/// The headline of a run that ran out of time.
+pub const TIMEOUT_HEADLINE: &str = "execution exceeded its time limit";
+
+/// A run the harness's sampler stopped at its limit (`hang::command`):
+/// the run's output read as a timeout's, with the stacks taken there. The
+/// signature shows the in-tree frames of the thread the stacks put first
+/// (`hang::Stall::principal`), and the report is the stacks themselves.
+pub fn stalled(out: &CommandOutput, tree_markers: &[&str], stall: crate::hang::Stall) -> Observed {
+    let mut obs = parse(&CommandOutput { timed_out: true, ..out.clone() }, tree_markers);
+    if obs.outcome != ReproOutcome::HangTimeout {
+        return obs;
+    }
+    if let Some(sig) = obs.signature.as_mut() {
+        sig.frames = stall.principal().map(|t| t.frames.clone()).unwrap_or_default();
+    }
+    obs.report = crate::hang::render(&stall);
+    obs.stall = Some(stall);
+    obs
 }
 
 fn is_assertion(l: &str) -> bool {
@@ -675,7 +703,7 @@ fn matching_open(s: &str) -> Option<usize> {
 /// unsigned long)` is `rec_body`, `int read<int>(unsigned char const*&)`
 /// is `read<int>`; a C name is itself. Frames are two words, the function
 /// and the place, wherever they are read.
-fn function_name(func: &str) -> String {
+pub(crate) fn function_name(func: &str) -> String {
     if !func.contains(|c: char| c.is_whitespace() || c == '(') {
         return func.to_string();
     }
