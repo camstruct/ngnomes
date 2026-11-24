@@ -603,8 +603,20 @@ pub struct LinkRules<'a> {
     pub harness_dir: Option<&'a str>,
 }
 
-/// The absolute directories an include or library path may be under.
-const SYSTEM_DIRS: &[&str] = &["/usr/include", "/usr/lib", "/usr/local/include", "/usr/local/lib"];
+/// The absolute directories an include or library path may be under:
+/// the system's headers and libraries, `lib64` where the distribution
+/// keeps 64-bit libraries apart.
+const SYSTEM_DIRS: &[&str] = &["/usr/include", "/usr/lib", "/usr/lib64", "/usr/local/include", "/usr/local/lib", "/usr/local/lib64"];
+
+/// How `link` names the tree's own files, said where a word named one
+/// another way.
+const RELATIVE: &str = "name the tree's files by paths relative to the tree, without /work/ or $PWD";
+
+/// The refusal of a word with a character outside the grammar.
+fn outside_grammar(w: &str, c: char) -> String {
+    let hint = if w.contains("$PWD") || w.contains("${PWD}") { format!("; {RELATIVE}") } else { String::new() };
+    format!("`{w}`: link words use only letters, digits and _./+=,- (`{c}` is none of them), so no shell is in them{hint}")
+}
 
 /// A path without its `.` steps and repeated or trailing slashes, as the
 /// file system reads it: `./.ngnomes//build/./x.a` is `.ngnomes/build/x.a`.
@@ -629,7 +641,7 @@ fn path_problem(path: &str, system: bool, rules: &LinkRules) -> Option<String> {
     }
     if path.starts_with('/') {
         let under = SYSTEM_DIRS.iter().any(|d| path == *d || path.strip_prefix(d).is_some_and(|r| r.starts_with('/')));
-        return (!(system && under)).then(|| format!("`{path}`: an absolute path is accepted only for -I, -isystem, -iquote and -L, under {}", SYSTEM_DIRS.join(", ")));
+        return (!(system && under)).then(|| format!("`{path}`: an absolute path is accepted only for -I, -isystem, -iquote and -L, under {}; {RELATIVE}", SYSTEM_DIRS.join(", ")));
     }
     if path.split('/').any(|c| c == REPRO_DIR || c == ".git") {
         return Some(format!("`{path}`: nothing under {REPRO_DIR} or .git"));
@@ -673,7 +685,7 @@ pub fn link_words(link: &str, rules: &LinkRules) -> Result<Link, String> {
         let w = words[i];
         i += 1;
         if let Some(c) = w.chars().find(|c| !(c.is_ascii_alphanumeric() || "_./+=,-".contains(*c))) {
-            return Err(format!("`{w}`: link words use only letters, digits and _./+=,- (`{c}` is none of them), so no shell is in them"));
+            return Err(outside_grammar(w, c));
         }
         let path_flag = ["-isystem", "-iquote", "-I", "-L"].into_iter().find(|f| w.starts_with(f));
         if let Some(flag) = path_flag {
@@ -681,8 +693,8 @@ pub fn link_words(link: &str, rules: &LinkRules) -> Result<Link, String> {
             let path = if joined.is_empty() {
                 let Some(next) = words.get(i) else { return Err(format!("`{w}` needs a directory")) };
                 i += 1;
-                if next.chars().any(|c| !(c.is_ascii_alphanumeric() || "_./+=,-".contains(c))) {
-                    return Err(format!("`{next}`: link words use only letters, digits and _./+=,-"));
+                if let Some(c) = next.chars().find(|c| !(c.is_ascii_alphanumeric() || "_./+=,-".contains(*c))) {
+                    return Err(outside_grammar(next, c));
                 }
                 out.words.push(lead(flag));
                 normal(next)
@@ -2430,7 +2442,7 @@ impl ngnomes_agent::Tool for FuzzReproducer {
                 "harness": {"type": "string", "description": "the source of one C or C++ file defining int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)"},
                 "harness_file": {"type": "string", "description": "instead of `harness`: a fuzz harness the project ships, as a path in the tree; code copies it"},
                 "name": {"type": "string", "description": "file name for `harness`: .c, .cc, .cpp or .cxx; default fuzz.c"},
-                "link": {"type": "string", "description": "words for the harness's compile and link, as in a run_reproducer build without the compiler, the flag variables, the harness and -o: include directories, the sanitized build's libraries or objects, -l for system libraries"},
+                "link": {"type": "string", "description": "words for the harness's compile and link, as in a run_reproducer build without the compiler, the flag variables, the harness and -o: include directories and the sanitized build's libraries or objects by paths relative to the tree, -l for system libraries"},
                 "seeds": {"type": "array", "items": {"type": "string"}, "description": "valid inputs of the format: tree paths or globs (test/data/*.xml), or files you wrote under .ngnomes-repro/ (a .hex one is decoded)"},
                 "dictionary": {"type": "array", "items": {"type": "string"}, "description": "tokens of the format (keywords, magic numbers); \\xNN stands for a byte"},
                 "max_len": {"type": "integer", "description": "largest input in bytes; at most 65536"},
@@ -2821,6 +2833,19 @@ mod tests {
             assert!(link_words(bad, &rules).is_err(), "{bad}");
         }
         assert!(link_words("-DHAVE_CONFIG_H", &LinkRules::default()).unwrap_err().contains("no compile database"));
+        // The system's libraries where a distribution keeps 64-bit ones apart.
+        assert_eq!(link_words("-L/usr/lib64 -L/usr/local/lib64/rec -I/usr/local/include -lz", &rules).unwrap().render(None), "-L/usr/lib64 -L/usr/local/lib64/rec -I/usr/local/include -lz");
+        assert!(link_words("-L/usr/lib64x", &rules).is_err(), "at a path boundary");
+        // The tree's own files by the work dir's path or the shell's: refused, with how to name them.
+        for word in ["-I/work/include", "/work/.ngnomes/build-asan/librec.a", "-Wl,-rpath,/work/.ngnomes/build-asan"] {
+            let why = link_words(word, &rules).unwrap_err();
+            assert!(why.contains("absolute path") && why.contains("relative to the tree, without /work/ or $PWD"), "{word}: {why}");
+        }
+        for word in ["-Wl,-rpath,$PWD/.ngnomes/build-asan", "${PWD}/.ngnomes/build-asan/librec.a"] {
+            assert!(link_words(word, &rules).unwrap_err().contains("relative to the tree, without /work/ or $PWD"), "{word}");
+        }
+        assert!(link_words("-I $PWD/include", &rules).unwrap_err().contains("without /work/ or $PWD"), "the word after a path flag");
+        assert!(!link_words("$NGNOMES_LDFLAGS", &rules).unwrap_err().contains("$PWD"), "said only where the word names the work dir");
         assert!(link_words("-L.ngnomes/build-asan .ngnomes/buildx/a.a", &rules).is_ok(), "a sibling of the plain build is not it");
         // A project harness's support sources come from its own directory, and are named by their copies.
         let project = LinkRules { harness_dir: Some("fuzz"), ..rules };
