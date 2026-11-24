@@ -344,7 +344,7 @@ words name in a sanitizer's wording, for measurement only.
 |---|---|
 | `lib` | Main-tier agent over the project's own documents. Rules under `code_style`/`contribution`/`report`, each quoted from a tree file or a fetched page; `submit_guidelines` refuses the rest. Cached by tree hash + named-file hashes (`tree_hash`) |
 | `fetch` | Opt-in `guidelines.fetch_external`: https, public hosts, only URLs written in the tree, same-host links of pages read, or `guidelines.urls`. By code on the host, never from a container |
-| `lint` | Project-agnostic. `try_lint` records a command only after it flagged a planted probe; `plan` re-measures per variant image; `check`/`regression` compare a tree with the unpatched baseline |
+| `lint` | Project-agnostic. `try_lint` records a command only after it flagged a planted probe; `plan` re-measures per variant image, in a container laid out as the variant's patch containers; `check`/`regression` compare a tree with the unpatched baseline |
 
 Keep it tool-agnostic: no linter is named in code. Debug on a scanned
 tree with `cargo run -p ngnomes-patch --example guidelines -- DIR SCAN_ID [PROVIDER]`.
