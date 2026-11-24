@@ -162,7 +162,9 @@ impl Layer for ReproductionLayer {
             resume_note.push_str(&format!("; {} stored cluster(s) that concluded nothing are left as they are: none of their members is in this run's intake", left.len()));
         }
         // A run that asks about particular functions reproduces what was
-        // upheld there and nothing else: when nothing is, it says so.
+        // upheld there, and a stored cluster that concluded nothing with a
+        // member there, under its own representative wherever that one is:
+        // when there is nothing to make, it says so.
         if ordered.is_empty() {
             let narrowed = if upheld > 0 { format!("; {upheld} are outside the functions of reproduction.only_functions") } else { String::new() };
             return Ok(LayerReport::new(format!("nothing to reproduce ({} candidate(s), none confirmed{}{narrowed}){resume_note}", all.len(), if cfg.include_plausible { " or plausible" } else { "" })));

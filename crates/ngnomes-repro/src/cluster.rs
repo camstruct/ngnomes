@@ -63,11 +63,15 @@ pub struct Plan {
     pub upheld: usize,
     /// Stored clusters to make as they were stored, with their
     /// representative and members: one whose record is to be made again,
-    /// or one no run reached.
+    /// or one no run reached. No two have one representative.
     pub stored: Vec<DefectCluster>,
     /// Stored clusters not concluded, none of whose members is in the
-    /// intake: left as they are.
+    /// intake and that go with no cluster made: left as they are, one for
+    /// each reproduction they would be.
     pub left: Vec<DefectCluster>,
+    /// What the clusters in `stored` take: their members, and those of a
+    /// stored cluster that goes with them (`plan`).
+    pub taken: HashSet<Uuid>,
     /// The intake's candidates that no stored cluster holds: these alone
     /// are clustered.
     pub fresh: Vec<VulnerabilityCandidate>,
@@ -89,14 +93,23 @@ fn members(cl: &DefectCluster) -> impl Iterator<Item = Uuid> + '_ {
 /// It is made as it was stored, with its representative and members,
 /// when any of its members is in the intake, whether or not its
 /// representative is: the run that stored it took it in that way, and the
-/// new record takes the old one's place. Clustered afresh, another member could
-/// stand for it, and the old record would stay. A candidate is made in
-/// one stored cluster at most: first the clusters whose record is to be
-/// made again, then those no run reached, each the one stored last
-/// first, since an earlier version stored a cluster again each time a
-/// resume clustered its members afresh. A stored cluster none of whose
-/// members is in the intake is left as it is. Only the intake's
-/// candidates that no stored cluster holds are clustered.
+/// new record takes the old one's place. Clustered afresh, another member
+/// could stand for it, and the old record would stay. A stored cluster
+/// none of whose members is in the intake is left as it is.
+///
+/// Stored clusters overlap where an earlier version clustered afresh on
+/// each resume, so they are taken in order: first those whose record is
+/// to be made again, then the rest, each the one stored last first. A
+/// representative is reproduced in one of them at most: a cluster whose
+/// representative is reproduced in one taken before it goes with that
+/// one, its members taken with it, and the candidate's new record takes
+/// the place of each of its records that concluded nothing. A cluster no
+/// record names also goes with one that holds its representative as a
+/// member, as a standing record of that one would settle it, and is not
+/// made when it would add nothing of the intake. One whose record is to
+/// be made again is made whenever a member of it is in the intake, so
+/// that the record is replaced. Only the intake's candidates that no
+/// stored cluster holds are clustered.
 pub fn plan(candidates: &[VulnerabilityCandidate], records: &[Reproducer], clusters: &[DefectCluster], cfg: &ReproductionConfig) -> Plan {
     let again = |r: &Reproducer| made_again(r, cfg.retry_refused);
     let mut done: HashSet<Uuid> = records.iter().filter(|r| !again(r)).map(|r| r.candidate).collect();
@@ -119,30 +132,71 @@ pub fn plan(candidates: &[VulnerabilityCandidate], records: &[Reproducer], clust
     let known: HashSet<Uuid> = candidates.iter().map(|c| c.id).collect();
     // The clusters whose representative's record is to be made again.
     let redo: HashSet<(Uuid, Uuid)> = records.iter().filter(|r| again(r)).filter_map(|r| r.cluster.map(|cl| (r.candidate, cl))).collect();
+    let to_redo = |cl: &DefectCluster| redo.contains(&(cl.representative, cl.id));
     // Not concluded, in the order they are taken: those to make again
-    // first, then those never reached, each the one stored last first.
+    // first, then the rest, each the one stored last first.
     let mut open: Vec<&DefectCluster> = clusters.iter().rev().filter(|cl| known.contains(&cl.representative) && !done.contains(&cl.representative)).collect();
-    open.sort_by_key(|cl| !redo.contains(&(cl.representative, cl.id)));
-    let mut held: HashSet<Uuid> = HashSet::new();
+    open.sort_by_key(|cl| !to_redo(cl));
+    // Whether a cluster not made goes with others: its representative is
+    // reproduced in one of them, or, when no record names the cluster,
+    // held in one as a member.
+    let goes_with = |cl: &DefectCluster, reps: &HashSet<Uuid>, held: &HashSet<Uuid>| reps.contains(&cl.representative) || (!to_redo(cl) && held.contains(&cl.representative));
+    // The representatives reproduced, and what the clusters made take.
+    let mut reps: HashSet<Uuid> = HashSet::new();
+    let mut taken: HashSet<Uuid> = HashSet::new();
     let mut stored = Vec::new();
-    for cl in &open {
-        if members(cl).any(|m| wanted.contains(&m) && !held.contains(&m)) {
-            held.extend(members(cl));
-            stored.push((*cl).clone());
+    let mut rest: Vec<&DefectCluster> = Vec::new();
+    for cl in open {
+        let made = !reps.contains(&cl.representative)
+            && if to_redo(cl) {
+                members(cl).any(|m| wanted.contains(&m))
+            } else {
+                !taken.contains(&cl.representative) && members(cl).any(|m| wanted.contains(&m) && !taken.contains(&m))
+            };
+        if made {
+            reps.insert(cl.representative);
+            taken.extend(members(cl));
+            stored.push(cl.clone());
+        } else if goes_with(cl, &reps, &taken) {
+            taken.extend(members(cl));
+        } else {
+            rest.push(cl);
         }
     }
-    // Left: none of its members in the intake, and one of them in no
-    // cluster made or counted before it, so a cluster stored twice is
-    // counted once.
+    // One set aside may go with a cluster made after it, and its members
+    // with it, until nothing changes.
+    loop {
+        let before = rest.len();
+        rest.retain(|cl| {
+            let with = goes_with(cl, &reps, &taken);
+            if with {
+                taken.extend(members(cl));
+            }
+            !with
+        });
+        if rest.len() == before {
+            break;
+        }
+    }
+    // Left: none of its members in the intake, counted once for each
+    // reproduction it would be, by the same rule: one that would go with
+    // a cluster counted before it is not counted again. One no record
+    // names whose members in the intake other clusters take would add
+    // nothing, and is not counted.
+    let (mut counted_reps, mut counted) = (HashSet::new(), HashSet::new());
     let mut left = Vec::new();
-    for cl in &open {
-        if !members(cl).any(|m| wanted.contains(&m)) && members(cl).any(|m| !held.contains(&m)) {
-            held.extend(members(cl));
-            left.push((*cl).clone());
+    for cl in rest {
+        if members(cl).any(|m| wanted.contains(&m)) {
+            continue;
         }
+        if !goes_with(cl, &counted_reps, &counted) {
+            counted_reps.insert(cl.representative);
+            left.push(cl.clone());
+        }
+        counted.extend(members(cl));
     }
-    let fresh = ordered.iter().filter(|c| !held.contains(&c.id)).cloned().collect();
-    Plan { done, ordered, upheld, stored, left, fresh }
+    let fresh = ordered.iter().filter(|c| !taken.contains(&c.id)).cloned().collect();
+    Plan { done, ordered, upheld, stored, left, taken, fresh }
 }
 
 /// What the model answers.
@@ -503,6 +557,89 @@ mod tests {
         let p = plan(std::slice::from_ref(&e), &[], &[stored(&[&ghost, &e], &ghost)], &ReproductionConfig::default());
         assert!(p.stored.is_empty() && p.left.is_empty());
         assert_eq!(ids(&p.fresh), vec![e.id]);
+    }
+
+    fn reps(p: &Plan) -> Vec<Uuid> {
+        p.stored.iter().map(|cl| cl.representative).collect()
+    }
+
+    /// A representative is reproduced in one stored cluster at most. An
+    /// earlier version clustered a representative again with another
+    /// candidate on a resume, so two stored clusters name it: the one
+    /// taken first is made, and the other goes with it, its members
+    /// taken with it and none clustered afresh, as a standing record of
+    /// the one made would settle them. The same holds for a cluster whose
+    /// representative a cluster made holds as a member.
+    #[test]
+    fn a_representative_is_reproduced_in_one_stored_cluster_at_most() {
+        let [a, b, c] = ["fa", "fb", "fc"].map(|f| cand(f, CweFamily::Spatial, &[], 50));
+        let candidates = [a.clone(), b.clone(), c.clone()];
+        let (x, y) = (stored(&[&a, &b], &a), stored(&[&a, &c], &a));
+        // X's record was cut short; Y, stored after it, no run reached.
+        let mut cut = Reproducer::new(a.id);
+        cut.cluster = Some(x.id);
+        cut.interrupted = true;
+        let p = plan(&candidates, std::slice::from_ref(&cut), &[x.clone(), y.clone()], &ReproductionConfig::default());
+        assert_eq!(p.stored.iter().map(|cl| cl.id).collect::<Vec<_>>(), vec![x.id], "the record's own cluster, in its place");
+        assert!(p.fresh.is_empty() && p.left.is_empty() && [a.id, b.id, c.id].iter().all(|id| p.taken.contains(id)), "{p:?}");
+        // Neither reached: the one stored last is made.
+        let p = plan(&candidates, &[], &[x.clone(), y.clone()], &ReproductionConfig::default());
+        assert_eq!(p.stored.iter().map(|cl| cl.id).collect::<Vec<_>>(), vec![y.id]);
+        assert!(p.fresh.is_empty() && p.left.is_empty(), "{p:?}");
+        // {b} alone, stored last: its representative is a member of X,
+        // which is made for a and settles b with it.
+        let lone = stored(&[&b], &b);
+        let p = plan(&candidates, std::slice::from_ref(&cut), &[x.clone(), lone], &ReproductionConfig::default());
+        assert_eq!(p.stored.iter().map(|cl| cl.id).collect::<Vec<_>>(), vec![x.id]);
+        assert_eq!(ids(&p.fresh), vec![c.id], "c is in no stored cluster");
+        // Different representatives that share a member are each made once.
+        let z = stored(&[&b, &c], &c);
+        let p = plan(&candidates, &[], &[x, z], &ReproductionConfig::default());
+        assert_eq!(reps(&p), vec![c.id, a.id]);
+    }
+
+    /// A cluster whose record is to be made again is made in that
+    /// record's place whenever a member of it is in the intake, unless its
+    /// representative is reproduced in another cluster, whose record then
+    /// takes the place of its own. Here two refused clusters over one
+    /// pair, each with its own representative, are both made, so neither
+    /// refusal is kept beside a record that stands for its candidate. One
+    /// none of whose members is in the intake is left as it is, and
+    /// counted, though a cluster made holds its representative.
+    #[test]
+    fn a_cluster_to_make_again_is_made_in_its_records_place_when_a_member_is_in_the_intake() {
+        let [a, b, d, e] = ["fa", "fb", "fd", "fe"].map(|f| cand(f, CweFamily::Spatial, &[], 50));
+        let refused = |c: &VulnerabilityCandidate, cl: &DefectCluster| {
+            let mut r = Reproducer::new(c.id);
+            r.cluster = Some(cl.id);
+            r.refused = true;
+            r
+        };
+        let retry = ReproductionConfig { retry_refused: true, ..Default::default() };
+        let (x, y) = (stored(&[&a, &b], &a), stored(&[&a, &b], &b));
+        let records = [refused(&a, &x), refused(&b, &y)];
+        let p = plan(&[a.clone(), b.clone()], &records, &[x.clone(), y.clone()], &retry);
+        assert_eq!(p.stored.iter().map(|cl| cl.id).collect::<Vec<_>>(), vec![y.id, x.id]);
+        assert!(p.fresh.is_empty() && p.left.is_empty());
+        // R = {d}, refused, d outside the intake; M = {a, d}, no run
+        // reached it, a in the intake. M is made; R is left as it is, and
+        // counted once though stored twice.
+        let (r, r2, m) = (stored(&[&d], &d), stored(&[&d], &d), stored(&[&a, &d], &a));
+        let only = ReproductionConfig { only_functions: vec!["fa".into()], ..retry.clone() };
+        let candidates = [a.clone(), d.clone(), e.clone()];
+        let both = [refused(&d, &r), refused(&d, &r2)];
+        let p = plan(&candidates, &both, &[r.clone(), r2.clone(), m.clone()], &only);
+        assert_eq!(ids(&p.ordered), vec![a.id]);
+        assert_eq!(p.stored.iter().map(|cl| cl.id).collect::<Vec<_>>(), vec![m.id]);
+        assert_eq!(p.left.iter().map(|cl| cl.id).collect::<Vec<_>>(), vec![r2.id]);
+        // N = {d, e}, no run reached it, e in the intake: N is made with
+        // d, its representative, and both of R's records go with it,
+        // since d's new record takes their place.
+        let n = stored(&[&d, &e], &d);
+        let only = ReproductionConfig { only_functions: vec!["fe".into()], ..retry.clone() };
+        let p = plan(&candidates, &both, &[r.clone(), r2.clone(), n.clone()], &only);
+        assert_eq!(p.stored.iter().map(|cl| cl.id).collect::<Vec<_>>(), vec![n.id]);
+        assert!(p.left.is_empty() && p.fresh.is_empty(), "{p:?}");
     }
 
     /// Stored clusters overlap where an earlier version clustered afresh

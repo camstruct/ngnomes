@@ -12,7 +12,9 @@
 //! them. What the intake takes in (`only_functions`, `include_misuse`,
 //! `include_plausible`) decides what is made again: a refused cluster is
 //! made again as it was stored when any of its members is in the intake,
-//! and is left as it is when none is.
+//! and is left as it is when none is. Where an earlier version stored
+//! another cluster with the same representative, the representative is
+//! reproduced in one of them, and its new record takes the place of each.
 //!
 //! A record written before `Reproducer::refused` existed is known by its
 //! notes. A matched record is never refused, whatever its notes say: those
@@ -23,7 +25,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use ngnomes_core::config::Config;
-use ngnomes_core::domain::{DefectCluster, Reproducer, VulnerabilityCandidate};
+use ngnomes_core::domain::{Reproducer, VulnerabilityCandidate};
 use ngnomes_repro::cluster;
 use ngnomes_store::{FileStore, Store};
 
@@ -51,16 +53,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let plan = cluster::plan(&all, &records, &clusters, &config.reproduction);
     let refusals = |r: &Reproducer| r.refused_iterations().len();
     let refused: Vec<&Reproducer> = records.iter().filter(|r| r.was_refused()).collect();
-    let holds = |cl: &DefectCluster, r: &Reproducer| Some(cl.id) == r.cluster || cl.representative == r.candidate || cl.members.contains(&r.candidate);
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for r in &refused {
-        // What the resume makes of it, as the layer would.
+        // What the resume makes of it, as the layer would. Its candidate
+        // reproduced in another cluster gets a new record that takes the
+        // refused one's place, as it does in its own.
         let (kind, status) = if plan.stored.iter().any(|cl| Some(cl.id) == r.cluster) {
             ("again", "made again as stored")
-        } else if plan.stored.iter().any(|cl| holds(cl, r)) || plan.fresh.iter().any(|c| c.id == r.candidate) {
-            ("elsewhere", "made in another cluster")
+        } else if plan.stored.iter().any(|cl| cl.representative == r.candidate) {
+            ("elsewhere", "made again in another stored cluster with the same representative")
+        } else if plan.fresh.iter().any(|c| c.id == r.candidate) {
+            ("elsewhere", "made again in a cluster made afresh (its own is not stored)")
         } else if plan.done.contains(&r.candidate) {
             ("stands", "stands (another record stands for it)")
+        } else if plan.taken.contains(&r.candidate) {
+            ("left", "left as it is (no member of its cluster in the intake; a cluster made holds its candidate as a member)")
         } else {
             ("left", "left as it is (no member of its cluster in the intake)")
         };

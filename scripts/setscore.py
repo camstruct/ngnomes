@@ -155,6 +155,16 @@ def was_refused(record):
     return last in refused and (len(refused) >= 2 or len(refused) >= last)
 
 
+def was_interrupted(record):
+    """Whether the model cut a reproduction short, as
+    `Reproducer::was_interrupted` reads it: not reproduced, and its flag,
+    or for a record written before the flag, its notes. Nothing was
+    concluded, and a resumed scan makes it again."""
+    if record.get("expected_matched") and record.get("outcome") != "NotReproduced":
+        return False
+    return bool(record.get("interrupted")) or "model unavailable:" in (record.get("notes") or "")
+
+
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 

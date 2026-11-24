@@ -36,7 +36,10 @@
 #               with reproduction limited to the functions the set's
 #               fixes change and those of the points upheld at a fix
 #               (`reproduction.only_functions`, read from the scoreboard
-#               of the first step). The scoreboard credits a reproducer
+#               of the first step; a cluster an earlier attempt stored
+#               that concluded nothing is made as it was stored when a
+#               member of it is there, under its representative wherever
+#               that one is). The scoreboard credits a reproducer
 #               only to those points, so a reproducer for anything else
 #               cannot change it, and reproducing everything costs most
 #               of a scan. --reproduce-all runs the scan in one step and

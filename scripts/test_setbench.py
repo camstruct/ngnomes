@@ -659,29 +659,34 @@ json.dump({"status": "Completed", "stages": [], "tokens": {"prompt_tokens": 5, "
 
 
 class ReproBench(Scratch):
-    def test_a_case_the_provider_refused_is_counted_apart_from_those_tried(self):
+    def test_a_case_whose_attempts_concluded_nothing_is_counted_apart_from_those_tried(self):
         repo = Repo(self.at("repo"))
         repo.commit({"lib/a.c": SOURCE}, "the tree")
         fix = repo.commit({"lib/a.c": SOURCE.replace("    copy_bytes(buffer, s, length);\n", "    if (length > sizeof buffer)\n        return -1;\n    copy_bytes(buffer, s, length);\n")}, "Bound the copy")
         cases = self.at("cases.json")
         with open(cases, "w") as fh:
-            json.dump({"cases": [{"id": "in-copy", "project": "p", "repo": repo.path, "fix": fix, "file": "lib/a.c", "function": "copy"},
-                                 {"id": "in-fill", "project": "p", "repo": repo.path, "fix": fix, "file": "lib/a.c", "function": "fill"}]}, fh)
+            json.dump({"cases": [{"id": "in-%s" % f, "project": "p", "repo": repo.path, "fix": fix, "file": "lib/a.c", "function": f} for f in ("copy", "fill", "scan")]}, fh)
         records = self.at("records")
         os.makedirs(records)
 
         def point(pid, function):
             return {"id": pid, "function_name": function, "primary_location": {"file": "lib/a.c"}, "title": pid, "verification": {"verdict": "confirmed", "evidence": []}}
 
-        jsonl(os.path.join(records, "candidates.jsonl"), [point("copy-at", "copy"), point("fill-at", "fill")])
+        jsonl(os.path.join(records, "candidates.jsonl"), [point("copy-at", "copy"), point("fill-at", "fill"), point("fill-too", "fill"), point("move-at", "move"), point("scan-at", "scan")])
         jsonl(os.path.join(records, "clusters.jsonl"), [{"id": "k-copy", "representative": "copy-at", "members": ["copy-at"]},
-                                                        {"id": "k-fill", "representative": "fill-at", "members": ["fill-at"]}])
+                                                        {"id": "k-fill", "representative": "fill-at", "members": ["fill-at"]},
+                                                        {"id": "k-move", "representative": "move-at", "members": ["move-at", "fill-too"]},
+                                                        {"id": "k-scan", "representative": "scan-at", "members": ["scan-at"]}])
         refusals = "iteration 2 %s; iteration 3 %s" % (setscore.REFUSAL_NOTE, setscore.REFUSAL_NOTE)
         # `copy-at`: the provider's safeguards ended it, a record written
-        # before the flag. `fill-at`: tried, and it did not reproduce.
+        # before the flag. `fill-at`: refused too, but `fill-too`, in the
+        # same function, was tried as a member of `move-at`'s cluster, and
+        # it did not reproduce. `scan-at`: the model cut it short.
         jsonl(os.path.join(records, "reproducers.jsonl"), [
             {"id": "r-copy", "candidate": "copy-at", "cluster": "k-copy", "expected_matched": False, "outcome": "NotReproduced", "iterations": 3, "notes": refusals},
-            {"id": "r-fill", "candidate": "fill-at", "cluster": "k-fill", "expected_matched": False, "outcome": "NotReproduced", "iterations": 5, "notes": ""}])
+            {"id": "r-fill", "candidate": "fill-at", "cluster": "k-fill", "expected_matched": False, "outcome": "NotReproduced", "iterations": 3, "refused": True, "notes": refusals},
+            {"id": "r-move", "candidate": "move-at", "cluster": "k-move", "expected_matched": False, "outcome": "NotReproduced", "iterations": 5, "notes": ""},
+            {"id": "r-scan", "candidate": "scan-at", "cluster": "k-scan", "expected_matched": False, "outcome": "NotReproduced", "iterations": 2, "interrupted": True, "notes": "model unavailable: the session ended"}])
         scanner = self.at("scanner")
         with open(scanner, "w") as fh:
             fh.write(REPRO_SCANNER)
@@ -694,13 +699,21 @@ class ReproBench(Scratch):
         self.assertEqual(r.returncode, 0, r.stderr)
         out = r.stdout
         self.assertRegex(out, r"in-copy +vulnerable +1 +no +- \(refused by the provider: nothing concluded\)\n")
-        self.assertRegex(out, r"in-fill +vulnerable +1 +no +-\n")
+        self.assertRegex(out, r"in-fill +vulnerable +2 +no +-\n")
+        self.assertRegex(out, r"in-scan +vulnerable +1 +no +- \(cut short by the model: nothing concluded\)\n")
         self.assertIn("verified, tried and not reproduced: in-fill\n", out)
         self.assertIn("refused by the provider: nothing concluded: in-copy\n", out)
+        self.assertIn("cut short by the model: nothing concluded: in-scan\n", out)
         results = [f for f in os.listdir(os.path.join(work, "results")) if f.endswith(".jsonl")]
         rows = {row["case"]: row for row in setscore.load(os.path.join(work, "results", results[0]))}
-        self.assertEqual((rows["in-copy"]["tried"], rows["in-copy"]["refused"]), (0, 1))
-        self.assertEqual((rows["in-fill"]["tried"], rows["in-fill"]["refused"]), (1, 0))
+        self.assertEqual({c: (row["tried"], row["refused"], row["cut"]) for c, row in rows.items()}, {"in-copy": (0, 1, 0), "in-fill": (1, 1, 0), "in-scan": (0, 0, 1)})
+
+    def test_a_record_cut_short_is_known_by_its_flag_or_its_notes(self):
+        self.assertTrue(setscore.was_interrupted({"interrupted": True, "outcome": "NotReproduced"}))
+        self.assertTrue(setscore.was_interrupted({"notes": "model unavailable: claude-code exited", "outcome": "NotReproduced"}))
+        self.assertFalse(setscore.was_interrupted({"notes": "", "outcome": "NotReproduced", "iterations": 5}))
+        # Reproduced before the model stopped answering: the match stands.
+        self.assertFalse(setscore.was_interrupted({"interrupted": True, "expected_matched": True, "outcome": "SanitizerError"}))
 
 
 if __name__ == "__main__":

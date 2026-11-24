@@ -351,7 +351,7 @@ corpus_examples = 3
 max_clusters = 10               # root-cause clusters reproduced per scan, priority order
 include_plausible = true        # after every confirmed candidate
 include_misuse = false          # also reproduce what only a misuse of the interface reaches
-only_functions = []             # reproduce only what was upheld in these functions (empty = everything)
+only_functions = []             # reproduce only what was upheld in these functions (empty = everything), and a stored cluster that concluded nothing with a member here, under its own representative
 retry_refused = false           # on a resume, make again the clusters the provider's safeguards refused
 max_iterations = 5              # agent episodes per cluster
 step_schedule = [8, 12, 16, 20, 24]   # tool-calling steps per episode
@@ -507,7 +507,9 @@ One none of whose members is in the intake, because
 left as it is, and the layer's summary counts it. The same holds for a
 cluster the model cut short, and for one a stopped run never reached: a
 resume makes it as it was stored and clusters only what no stored
-cluster holds.
+cluster holds. Where an earlier version stored a cluster again under the
+same representative, the representative is reproduced once, in one of
+them, and its new record takes the place of each refused one.
 
 ## Output
 
@@ -592,7 +594,7 @@ model.
 | `scripts/bench.sh` | One known defect, given its function: is it found on the commit before the fix, and is the fixed commit left alone. Cheap; a diagnostic | a model |
 | `scripts/selfbench.sh REPO` | Writes bench cases from a checkout's own recent fixing commits | git |
 | `scripts/cvebench.sh RECORDS.json` | Writes bench cases from published records (a CVE list with fixing commits), each dated by its fix | git |
-| `scripts/reprobench.sh` | Single cases through build and reproduction: did a reproducer fire, by which signal; a case the provider's safeguards refused is listed apart | Docker, a model |
+| `scripts/reprobench.sh` | Single cases through build and reproduction: did a reproducer fire, by which signal; a case the provider's safeguards refused, or the model cut short, is listed apart | Docker, a model |
 | `scripts/trials.sh` | The build layer on four real projects | Docker, a model |
 
 ```sh

@@ -5,8 +5,10 @@
 //! episode so the agent revises instead of restarting. Early termination
 //! when the file is never reached, and at the provider's second refusal,
 //! which is recorded as such (`Reproducer::refused`). An iteration with a
-//! matched run is the last, whatever became of a later call in it. The
-//! result is decided from the runs.
+//! matched run is the last, whatever became of a later call in it: a
+//! refusal or another error ends the attempts with the match kept, and
+//! only the operator's cancel stops the cluster at once. The result is
+//! decided from the runs.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -320,7 +322,10 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
                 note.push_str(&format!("model unavailable: {m}; "));
                 break;
             }
-            Err(e) if matched_now => {
+            // A cancel stops at once, match or not: the confirmation would
+            // run after it. The cluster, stored without a record, is made
+            // again on a resume.
+            Err(e) if matched_now && !matches!(e, ngnomes_core::error::Error::Cancelled) => {
                 note.push_str(&format!("iteration {} ended after its match: {e}; ", i + 1));
                 break;
             }
