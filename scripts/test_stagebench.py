@@ -189,7 +189,11 @@ class Base(ts.Scratch):
     discovery, and after them those a reproduction and a patch layer
     wrote, which a clone leaves out."""
 
-    BASE = "11111111-1111-4111-8111-111111111111"
+    # Drawn for each run of the suite: a resume of the base is told by its
+    # id on a command line (`stagebench.resumed_now` reads `ps`), and two
+    # copies of the suite run at once (two worktrees) must not see each
+    # other's stand-in resumes as their own.
+    BASE = str(uuid.uuid4())
     T = 1800000000
 
     def setUp(self):
@@ -433,6 +437,22 @@ class Alone(Base):
         os.utime(self.file("events.jsonl"))
         self.assertEqual(self.plan()[0].returncode, 2)
         # Left Running by a process that died.
+        os.utime(self.file("events.jsonl"), (old, old))
+        r, _ = self.plan()
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_each_copy_of_the_suite_draws_its_own_base_and_is_not_stopped_by_another_s_resume(self):
+        # Another copy of the suite, as another worktree runs it, with its stand-in resume of its base running.
+        code = "import sys; sys.path.insert(0, %r); import test_stagebench; print(test_stagebench.Base.BASE)" % HERE
+        other = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, check=True).stdout.strip()
+        self.assertNotEqual(other, self.BASE)
+        resume = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "--resume", other])
+        self.addCleanup(lambda: (resume.kill(), resume.wait()))
+        self.assertTrue(stagebench.resumed_now(other))
+        self.assertFalse(stagebench.resumed_now(self.BASE))
+        # Our base, left Running by a process that died: nothing runs it.
+        self.ran_after(self.later, status="Running")
+        old = time.time() - 2 * stagebench.STALE_SECS
         os.utime(self.file("events.jsonl"), (old, old))
         r, _ = self.plan()
         self.assertEqual(r.returncode, 0, r.stderr)
