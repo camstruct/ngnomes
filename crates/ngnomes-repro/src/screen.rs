@@ -311,6 +311,9 @@ pub fn screen(path: &str, content: &str) -> Option<String> {
     if let Some(bad) = script_rules(&content.to_ascii_lowercase()) {
         return Some(bad);
     }
+    if let Some(setting) = runtime_options(content) {
+        return Some(format!("`{setting}` ({RUNTIME_OPTIONS_OWN})"));
+    }
     if let Some(flag) = screen_compiles(content) {
         return Some(format!("`{flag}` in a command the file holds ({})", command_reason(&flag)));
     }
@@ -357,6 +360,12 @@ fn screen_c(l: &Lexed) -> Option<String> {
         if let Some(t) = names(toks).find(|t| RUNTIME_PREFIXES.iter().any(|p| t.text.starts_with(p))) {
             return Some(format!("`{}` (the sanitizer and coverage runtimes' own interface: defined, it changes how a run is judged; called, it makes or hides a report the build would not)", t.text));
         }
+    }
+    if let Some(bad) = runtime_interface(l) {
+        return Some(bad);
+    }
+    if let Some(name) = names_runtime_setting(l) {
+        return Some(format!("`{name}` ({RUNTIME_OPTIONS_OWN})"));
     }
     if let Some(h) = l.strings().find_map(headline_in) {
         return Some(format!("a string literal with `{h}` ({FORGED})"));
@@ -1244,9 +1253,12 @@ fn handed_allocator(src: &str) -> Option<String> {
 /// Markers of allocation-failure injection in reproducer sources (an
 /// allocator hook, interposition or one the reproducer supplies, an
 /// address-space limit) and in the
-/// build or run commands (symbol wrapping, preloading). Returns the first
-/// marker found; a reproducer that needs one demonstrates a defect on an
-/// out-of-memory path, which the severity computation steps down.
+/// build or run commands (symbol wrapping, preloading, a limit of the
+/// sanitizer's own allocator). Returns the first marker found; a
+/// reproducer that needs one demonstrates a defect on an out-of-memory
+/// path, which the severity computation steps down. The screen refuses
+/// the sanitizer's options in a command now; a stored record that set
+/// one still carries it.
 pub fn allocation_failure_injection<'a>(sources: impl IntoIterator<Item = &'a str>, build: &str, run: &str) -> Option<String> {
     const SOURCE_MARKERS: &[&str] = &["__malloc_hook", "__realloc_hook", "mallopt(", "RLIMIT_AS", "RLIMIT_DATA", "setrlimit(", "ENOMEM"];
     const DEFINITIONS: &[&str] = &["void *malloc(", "void* malloc(", "void *calloc(", "void* calloc(", "void *realloc(", "void* realloc("];
@@ -1269,7 +1281,106 @@ pub fn allocation_failure_injection<'a>(sources: impl IntoIterator<Item = &'a st
     if run.contains("LD_PRELOAD=") {
         return Some("LD_PRELOAD".into());
     }
+    if let Some(limit) = ALLOCATOR_LIMITS.iter().find(|l| build.contains(**l) || run.contains(**l)) {
+        return Some(format!("the sanitizer's allocation limit `{limit}`"));
+    }
     None
+}
+
+// ---- the runtimes' interface and options --------------------------------
+
+/// The macros of the sanitizer's interface header, which call the
+/// runtime (`__asan_poison_memory_region`). A project's own header may
+/// define them too, so they are refused by name, wherever they come from.
+const RUNTIME_MACROS: &[&str] = &["ASAN_POISON_MEMORY_REGION", "ASAN_UNPOISON_MEMORY_REGION"];
+
+/// The directory the sanitizers' interface headers are installed in
+/// (`<sanitizer/asan_interface.h>`, `<sanitizer/common_interface_defs.h>`).
+const RUNTIME_HEADER_DIR: &str = "sanitizer";
+
+/// The options of AddressSanitizer's allocator that limit what it hands
+/// out: under one of them an allocation the variant makes is refused.
+const ALLOCATOR_LIMITS: &[&str] = &["max_allocation_size_mb", "malloc_limit_mb", "soft_rss_limit_mb", "hard_rss_limit_mb"];
+
+/// Why a reproducer touches neither runtime.
+const RUNTIME_OWN: &str = "the sanitizer runtime is the harness's: a reproducer that poisons memory, annotates it or calls the runtime's report functions makes or hides a report the defect would not";
+
+/// Where a C or C++ source reaches the sanitizer runtime other than by a
+/// name of its interface (`RUNTIME_PREFIXES`): the macros that call it,
+/// and the headers that declare it.
+fn runtime_interface(l: &Lexed) -> Option<String> {
+    for (_, toks) in l.streams() {
+        if let Some(t) = names(toks).find(|t| RUNTIME_MACROS.contains(&t.text.as_str())) {
+            return Some(format!("`{}` (a macro that calls the sanitizer runtime; {RUNTIME_OWN})", t.text));
+        }
+    }
+    l.includes.iter().find(|i| i.form != Form::Computed && runtime_header(&i.path)).map(|i| format!("`{}` (the sanitizer runtime's own interface; {RUNTIME_OWN})", i.written()))
+}
+
+/// Whether an include names a header of the sanitizers' interface: a
+/// file in their `sanitizer/` directory, by whatever path.
+fn runtime_header(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+    parts.len() >= 2 && parts[parts.len() - 2] == RUNTIME_HEADER_DIR
+}
+
+/// Whether a name is a setting a runtime reads from the environment: a
+/// sanitizer's options (`ASAN_OPTIONS`, `UBSAN_OPTIONS`, `LSAN_OPTIONS`,
+/// `TSAN_OPTIONS`, `MSAN_OPTIONS`, every `<tool>SAN_OPTIONS`), the
+/// symbolizer it names frames with, and where the coverage runtime
+/// writes its counters.
+pub fn is_runtime_setting(name: &str) -> bool {
+    let upper = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_uppercase());
+    name.strip_suffix("SAN_OPTIONS").is_some_and(upper)
+        || name.strip_suffix("SAN_ACTIVATION_OPTIONS").is_some_and(upper)
+        || name.strip_suffix("_SYMBOLIZER_PATH").is_some_and(upper)
+        || matches!(name, "GCOV_PREFIX" | "GCOV_PREFIX_STRIP")
+}
+
+/// The runtime setting a shell text names (a build or run command, a
+/// script a run may hand to a shell), whether it sets, changes, clears or
+/// reads it, or the command that would run without the harness's
+/// environment (`env -i`, `exec -c`). Comment lines are left out. Every
+/// run is made with the variant's own options, and a report is judged as
+/// they produce it.
+pub fn runtime_options(text: &str) -> Option<String> {
+    for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        if let Some(w) = line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).find(|w| is_runtime_setting(w)) {
+            return Some(w.to_string());
+        }
+        for segment in line.split([';', '|', '&', '(', ')', '`']) {
+            let words: Vec<String> = segment.split_whitespace().map(unquoted).collect();
+            for (k, w) in words.iter().enumerate() {
+                // The options that empty the environment: `env -i`, `env -`,
+                // `env --ignore-environment`, and bash's `exec -c`.
+                let clears = |o: &str| match w.rsplit('/').next().unwrap_or(w) {
+                    "env" => o == "-" || o == "--ignore-environment" || (o.starts_with('-') && !o.starts_with("--") && o.contains('i')),
+                    "exec" => o.starts_with('-') && !o.starts_with("--") && o.contains('c'),
+                    _ => false,
+                };
+                if let Some(o) = words[k + 1..].iter().take_while(|o| o.starts_with('-')).find(|o| clears(o)) {
+                    return Some(format!("{} {o}", w.rsplit('/').next().unwrap_or(w)));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Why a runtime setting a reproducer names is refused, in a few words.
+pub const RUNTIME_OPTIONS_OWN: &str = "the runtimes' options are the harness's: every run is made with the variant's own, and a report is judged as they produce it, so a reproducer sets, changes, clears and reads none of them";
+
+/// Whether a text sets one of the sanitizer allocator's limits, the way
+/// a reproducer would make an allocation fail through the runtime.
+pub fn limits_allocator(text: &str) -> bool {
+    ALLOCATOR_LIMITS.iter().any(|l| text.contains(l)) || text.contains("allocator_may_return_null")
+}
+
+/// The runtime setting a C or C++ source names, in a literal or as a
+/// name (`setenv("ASAN_OPTIONS", …)`).
+fn names_runtime_setting(l: &Lexed) -> Option<String> {
+    let in_literal = l.strings().find_map(|s| s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).find(|w| is_runtime_setting(w)).map(str::to_string));
+    in_literal.or_else(|| l.streams().find_map(|(_, toks)| names(toks).find(|t| is_runtime_setting(&t.text)).map(|t| t.text.clone())))
 }
 
 #[cfg(test)]
@@ -1604,5 +1715,51 @@ mod tests {
         let fresh: String = (0..40).map(|i| format!("    assert(check_{i}(obj) == {i});\n")).collect();
         assert!(!is_copy_of(&fresh, &original));
         assert!(!is_copy_of("int main(void){return 0;}", &original), "short files are never copies");
+    }
+
+    /// A reproducer does not make the report it is judged by: it reaches
+    /// the sanitizer runtime neither through the macros that call it nor
+    /// through the headers that declare it, whatever path names them, and
+    /// names none of the runtimes' options.
+    #[test]
+    fn the_sanitizer_runtime_is_reached_through_no_macro_header_or_option() {
+        let poisoned = "#include <stdlib.h>\n#include \"lib.h\"\nint main(void) { char *p = lib_buffer(16); ASAN_POISON_MEMORY_REGION(p + 8, 8); return lib_read(p, 16); }\n";
+        assert!(screen("repro.c", poisoned).is_some_and(|w| w.contains("ASAN_POISON_MEMORY_REGION") && w.contains("macro")), "a project's header may define the macro");
+        assert!(screen("repro.c", "#define UNPOISON(p, n) ASAN_UNPOISON_MEMORY_REGION(p, n)\nint main(void) { return 0; }").is_some_and(|w| w.contains("ASAN_UNPOISON_MEMORY_REGION")));
+        for inc in ["<sanitizer/asan_interface.h>", "\"sanitizer/lsan_interface.h\"", "</usr/lib/clang/19/include/sanitizer/common_interface_defs.h>", "<./sanitizer//tsan_interface.h>"] {
+            let src = format!("#include {inc}\nint main(void) {{ return 0; }}\n");
+            assert!(screen("repro.c", &src).is_some_and(|w| w.contains("interface") && w.contains("#include")), "{inc}");
+        }
+        assert!(screen("repro.cc", "#include_next <sanitizer/msan_interface.h>\nint f();").is_some());
+        // A file named like the directory, or in another, is the project's.
+        for inc in ["\"sanitizer.h\"", "<sanitizers/policy.h>", "\"html/sanitizer_rules.h\""] {
+            assert_eq!(screen("repro.c", &format!("#include {inc}\nint main(void) {{ return 0; }}\n")), None, "{inc}");
+        }
+        assert_eq!(screen("repro.c", "int f(struct region *r) { return r->ASAN_POISON_MEMORY_REGION + r[0].ASAN_UNPOISON_MEMORY_REGION; }"), None, "a member is no macro");
+        // The options, named in a source, a script or an input a run may hand to a shell.
+        assert!(screen("repro.c", "#include <stdlib.h>\nint main(void) { setenv(\"ASAN_OPTIONS\", \"max_allocation_size_mb=1\", 1); return 0; }").is_some_and(|w| w.contains("`ASAN_OPTIONS`") && w.contains("harness's")));
+        for (file, text, word) in [
+            ("run.sh", "#!/bin/sh\nASAN_OPTIONS=max_allocation_size_mb=1:allocator_may_return_null=1 ./r in.bin\n", "ASAN_OPTIONS"),
+            ("run.sh", "#!/bin/sh\nexport UBSAN_OPTIONS=halt_on_error=1\n./r\n", "UBSAN_OPTIONS"),
+            ("run.sh", "unset LSAN_OPTIONS; ./r", "LSAN_OPTIONS"),
+            ("env.txt", "TSAN_OPTIONS=report_signal_unsafe=0\n", "TSAN_OPTIONS"),
+            ("run.py", "import os\nos.environ['HWASAN_OPTIONS'] = 'x'\n", "HWASAN_OPTIONS"),
+            ("run.sh", "ASAN_SYMBOLIZER_PATH=/bin/false ./r", "ASAN_SYMBOLIZER_PATH"),
+            ("run.sh", "GCOV_PREFIX=/tmp/elsewhere ./r", "GCOV_PREFIX"),
+            ("run.sh", "#!/bin/sh\nenv -i ./r in.bin\n", "env -i"),
+            ("run.sh", "/usr/bin/env --ignore-environment PATH=/bin ./r", "env --ignore-environment"),
+            ("run.sh", "exec -c ./r", "exec -c"),
+        ] {
+            assert!(screen(file, text).is_some_and(|w| w.contains(&format!("`{word}`"))), "{file}: {text}");
+        }
+        for text in ["#!/bin/sh\n# ASAN_OPTIONS are the harness's\n./r in.bin\n", "env FOO=1 ./r", "env -u FOO ./r", "echo asan_options; ./r --options", "MY_ASAN_OPTIONS=1 ./r", "exec ./r"] {
+            assert_eq!(runtime_options(text), None, "{text}");
+        }
+        assert_eq!(runtime_options("cc r.c -o r\nASAN_OPTIONS=detect_leaks=0 ./r").as_deref(), Some("ASAN_OPTIONS"));
+        assert!(is_runtime_setting("MSAN_OPTIONS") && is_runtime_setting("ASAN_ACTIVATION_OPTIONS") && !is_runtime_setting("SAN_OPTIONS") && !is_runtime_setting("NGNOMES_CFLAGS"));
+        // A stored record that limited the sanitizer's allocator made an
+        // allocation fail through the runtime: that is allocation-failure injection.
+        assert_eq!(allocation_failure_injection(["int main(void){ return 0; }"], "cc r.c -o r", "ASAN_OPTIONS=max_allocation_size_mb=1 ./r").as_deref(), Some("the sanitizer's allocation limit `max_allocation_size_mb`"));
+        assert_eq!(allocation_failure_injection(["int main(void){ return 0; }"], "cc r.c -o r", "ASAN_OPTIONS=detect_leaks=0 ./r"), None, "another option limits no allocation");
     }
 }

@@ -182,7 +182,7 @@ impl Tool for WriteReproducer {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "write_reproducer".into(),
-            description: format!("Write a reproducer file under {REPRO_DIR}/ in the container (C/C++ driver, input file, shell script). Sources are screened: process spawning, sockets and dlopen are refused."),
+            description: format!("Write a reproducer file under {REPRO_DIR}/ in the container (C/C++ driver, input file, shell script). Sources are screened: process spawning, sockets, dlopen and the sanitizer runtime's own interface and options are refused."),
             parameters: json!({"type":"object","properties":{"path":{"type":"string","description":"file name, e.g. repro.c or input.bin.hex"},"content":{"type":"string"}},"required":["path","content"]}),
         }
     }
@@ -573,6 +573,9 @@ fn refused(settings: &RunSettings, build: &str, run: &str) -> Option<String> {
     if let Some(words) = screen::forged_report(&format!("{build}\n{run}")) {
         return Some(format!("refused: the commands carry `{words}`, words a report begins with; a run is judged on the reports it prints, so a reproducer prints none of its own"));
     }
+    if let Some(setting) = screen::runtime_options(&format!("{build}\n{run}")) {
+        return Some(runtime_options_refused(settings, &setting, &format!("{build}\n{run}")));
+    }
     if let Some(flag) = screen::screen_command(build).or_else(|| screen::screen_compiles(run)) {
         if screen::overrides_language(&flag) {
             return Some(format!("refused: `{flag}` makes the compiler read a file under other rules than its name gives it (a language, an assembler or LLVM source, options from a file, a standard without `//` comments, options past the driver): every file named as C or C++ is held to the C rules, so name each source by what it is and give the compiler its options on the command line"));
@@ -583,6 +586,21 @@ fn refused(settings: &RunSettings, build: &str, run: &str) -> Option<String> {
         return Some(format!("refused: `{flag}` changes how the project's sources are compiled; reproducers call the project's code as built (link the built library/objects, or compile the project's sources unchanged with $NGNOMES_CFLAGS)"));
     }
     None
+}
+
+/// Why a command that names a runtime setting is refused, with the
+/// harness's own way: the variant's options, which every run is made
+/// with, and allocation-failure injection for an allocation that is to
+/// fail.
+fn runtime_options_refused(settings: &RunSettings, setting: &str, commands: &str) -> String {
+    let own: Vec<String> = settings.env.iter().filter(|(k, _)| screen::is_runtime_setting(k)).map(|(k, v)| format!("{k}={v}")).collect();
+    let own = if own.is_empty() { String::new() } else { format!(" ({})", own.join(" ")) };
+    let failing = if screen::limits_allocator(commands) {
+        ". To make an allocation fail, fail it from the reproducer, as allocation-failure injection is done and recorded: an allocator it hands the project's own allocator interface, or an address-space limit it sets; under the variant's options a refused allocation returns NULL"
+    } else {
+        ""
+    };
+    format!("refused: `{setting}`: the runtimes' options are the harness's. Every run is made with the variant's own{own}, and a report is judged as they produce it, so a command sets, changes, clears and reads none of them{failing}")
 }
 
 /// A source of the reproducer's that includes, by its file name, one of
@@ -1574,6 +1592,33 @@ mod tests {
         assert!(r.content.contains("defines a name"), "{}", r.content);
         assert_eq!(repro_path("foo/bar.c").unwrap(), ".ngnomes-repro/foo/bar.c");
         assert!(repro_path("/etc/x").is_err());
+    }
+
+    /// The runtimes' options are the harness's: a command that sets,
+    /// clears or drops them is refused before anything runs, with the
+    /// variant's own options and, for an allocation that is to fail, the
+    /// way allocation-failure injection is done.
+    #[tokio::test]
+    async fn a_command_that_sets_the_runtimes_options_is_refused() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        let (ev, _) = evidence();
+        let mut s = settings();
+        s.env = crate::sanitize::Variant::AddressUndefined.runtime_env();
+        let run = RunReproducer { sandbox: sb.clone(), state: Arc::default(), target: target(), settings: s.clone(), evidence: ev };
+        let r = run.call(json!({"build":"cc .ngnomes-repro/repro.c -o .ngnomes-repro/repro","run":"ASAN_OPTIONS=max_allocation_size_mb=1:allocator_may_return_null=1 .ngnomes-repro/repro"})).await.unwrap();
+        assert!(r.content.contains("refused: `ASAN_OPTIONS`: the runtimes' options are the harness's"), "{}", r.content);
+        assert!(r.content.contains("ASAN_OPTIONS=detect_leaks=1:") && r.content.contains("allocation-failure injection"), "{}", r.content);
+        for (build, command) in [("", "UBSAN_OPTIONS=halt_on_error=0 .ngnomes-repro/repro"), ("export LSAN_OPTIONS=exitcode=0 && cc r.c -o r", "./r"), ("", "env -i .ngnomes-repro/repro")] {
+            let r = run.call(json!({"build": build, "run": command})).await.unwrap();
+            assert!(r.content.contains("the runtimes' options are the harness's") && !r.content.contains("allocation-failure"), "{command}: {}", r.content);
+        }
+        assert!(sb.commands().is_empty(), "nothing is built or run: {:?}", sb.commands());
+        // A script the run hands to a shell is written under the same rule.
+        let write = WriteReproducer { sandbox: sb.clone(), state: Arc::default(), root: std::env::temp_dir(), inventory: Arc::default() };
+        let w = write.call(json!({"path":"run.sh","content":"#!/bin/sh\nexport ASAN_OPTIONS=detect_leaks=0\n./.ngnomes-repro/repro\n"})).await.unwrap();
+        assert!(w.content.contains("refused") && w.content.contains("ASAN_OPTIONS"), "{}", w.content);
+        // The observer's control run as well.
+        assert!(refused(&s, "", "TSAN_OPTIONS=halt_on_error=0 ./r small").is_some_and(|w| w.contains("TSAN_OPTIONS")));
     }
 
     /// An include of one of the reproducer's own files that is not named
