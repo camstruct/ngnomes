@@ -1224,7 +1224,24 @@ model input and output for its 26 calls took 129 KiB compressed.
 - Fuzzing against no fuzzing, on krb5's set: four repeats an arm, the
   fewest `compare.py` can tell apart, its arm with fuzzing off the
   reproduction milestone itself. Until then fuzzing is off by default
-  (`reproduction.fuzz.enabled`).
+  (`reproduction.fuzz.enabled`). Off, fuzzing runs no campaign and adds
+  no tool, prompt text, install or image, but the version that carries
+  it reproduces otherwise than the one before it in ways no set has
+  measured: the screen reads a driver's sources as the compilers read
+  them in every mode and holds a run's commands to the rules of the
+  compilers they run, line directives and flags that rename the files a
+  report names among what it refuses; a run's reachability tells a run
+  that matched, or raised another signal, nothing to change; an injected
+  allocation failure is read from the run the record is made of, where a
+  confirmation that reused its binary used to hide it; each record keeps
+  its cluster's fresh tokens, of both tiers, and its wall time, and the
+  layer's summary counts the strong tier's tokens too, which it left
+  out; a layer's clock leaves out only the time held during it; the
+  harness's installs into an image (gdb for the observer, git for the
+  fix history) run in a container without the tree; and the facts
+  record the tree's typedef names. Both arms of the comparison run this
+  version, so it sees none of these; a comparison with a scan of the
+  version before does.
 - The proxy for precision on a run whose reproduction covers what it
   upheld (`--reproduce-all`), and the ledger's first judgments.
 - A scan set run through reproduction and patching: which known defects

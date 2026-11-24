@@ -373,7 +373,7 @@ pids_limit = 256
 max_tokens_per_cluster = 1500000
 
 [reproduction.fuzz]
-enabled = false                 # offer fuzz_reproducer to the candidates it fits; off, reproduction runs exactly as before
+enabled = false                 # offer fuzz_reproducer to the candidates it fits; off: no campaign, tool, prompt text, toolchain install or fuzzing image
 campaign_secs = 120             # one campaign, when the agent does not ask for a length
 max_campaign_secs = 600         # the longest campaign the agent may ask for (at most 600)
 max_secs_per_cluster = 600      # a cluster's builds, campaigns, coverage passes and minimizations together
@@ -637,7 +637,7 @@ model.
 | `scripts/bench.sh` | One known defect, given its function: is it found on the commit before the fix, and is the fixed commit left alone. Cheap; a diagnostic | a model |
 | `scripts/selfbench.sh REPO` | Writes bench cases from a checkout's own recent fixing commits | git |
 | `scripts/cvebench.sh RECORDS.json` | Writes bench cases from published records (a CVE list with fixing commits), each dated by its fix | git |
-| `scripts/reprobench.sh` | Single cases through build and reproduction: did a reproducer fire, by which signal, and what reproducing it cost, in its clusters and in the layer as a whole (fuzzing's setup is the layer's, once); a case the provider's safeguards refused, or the model cut short, is listed apart. To compare with and without fuzzing, run it with `--fuzz off` and `--fuzz on`, the model pinned, on cases of byte parsers, and read the layer's cost beside the clusters' | Docker, a model |
+| `scripts/reprobench.sh` | Single cases through build and reproduction: did a reproducer fire, by which signal, and what reproducing it cost, in its clusters and in the layer as a whole (fuzzing's setup is the layer's, once); a case the provider's safeguards refused, or the model cut short, is listed apart. `--fuzz on` against `--fuzz off`, the model pinned, on cases of byte parsers, is a dev check of what campaigns do and cost, the layer's cost read beside the clusters'; whether fuzzing stays is decided on krb5's set, which is held out for reproduction, with `stagebench.sh` on one base: a configuration with `reproduction.fuzz.enabled = true` against the same without, four repeats an arm, compared by `compare.py --factor config.reproduction.fuzz.enabled` | Docker, a model |
 | `scripts/trials.sh` | The build layer on four real projects | Docker, a model |
 
 ```sh

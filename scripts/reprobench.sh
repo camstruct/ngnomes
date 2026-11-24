@@ -26,8 +26,14 @@
 # fuzzing build with its repair. `tokens` is the whole scan's.
 #
 # With --fuzz on, reproduction may run bounded fuzzing campaigns
-# (`reproduction.fuzz.enabled`): compare a run with --fuzz off and one with
-# --fuzz on, the model pinned, on cases of byte parsers.
+# (`reproduction.fuzz.enabled`). A run with --fuzz off beside one with
+# --fuzz on, the model pinned, on cases of byte parsers, is a dev check of
+# what campaigns do and cost. Whether fuzzing stays is decided on krb5's
+# set, held out for reproduction: scripts/stagebench.sh on one base, a
+# configuration with reproduction.fuzz.enabled = true against the same
+# without, four repeats an arm, compared by
+# `scripts/compare.py --factor config.reproduction.fuzz.enabled` (this
+# script writes no manifest, so compare.py takes none of its records).
 #
 # A record counts for a case when its candidate, or a member of the
 # cluster it was made for, is in the case's function: a cluster's
