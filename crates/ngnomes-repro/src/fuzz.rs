@@ -858,7 +858,9 @@ pub struct HarnessFiles {
 }
 
 impl HarnessFiles {
-    fn sources(&self) -> String {
+    /// The renames and the include directory both builds give the sources,
+    /// each word followed by a blank.
+    fn flags(&self) -> String {
         let mut s = String::new();
         if self.project {
             s.push_str(&renames());
@@ -867,12 +869,55 @@ impl HarnessFiles {
         if let Some(dir) = &self.include_dir {
             s.push_str(&format!("-I{} ", if dir.is_empty() { "." } else { dir }));
         }
+        s
+    }
+
+    fn sources(&self) -> String {
+        let mut s = self.flags();
         s.push_str(&self.harness);
         for f in &self.support {
             s.push(' ');
             s.push_str(f);
         }
         s
+    }
+}
+
+/// The fixed check of a source the screen left to what its build compiles
+/// (`screen::main_in_branch`): `copy` compiled alone, by `compile` (the
+/// compiler and the flags of the build it is checked for) with the renames
+/// and include directory both builds give it, and the object's defined
+/// symbols read. It prints one line: `NGNOMES-MAIN-DEFINED` where the
+/// object defines `main`, `NGNOMES-MAIN-ABSENT` where it does not,
+/// `NGNOMES-MAIN-UNBUILT` where it did not compile (the build then says
+/// why), and `NGNOMES-MAIN-UNREAD` where no symbol lister read it.
+pub fn main_check_command(compile: &str, files: &HarnessFiles, copy: &str) -> String {
+    format!(
+        "o=/tmp/ngnomes-main-check-$$.o; rm -f \"$o\"; {compile} {}-c {copy} -o \"$o\" >/dev/null 2>&1 || {{ rm -f \"$o\" \"${{o%.o}}.gcno\"; echo NGNOMES-MAIN-UNBUILT; exit 0; }}; \
+s=$(nm -P --defined-only \"$o\" 2>/dev/null || llvm-nm -P --defined-only \"$o\" 2>/dev/null); r=$?; rm -f \"$o\" \"${{o%.o}}.gcno\"; [ \"$r\" -eq 0 ] || {{ echo NGNOMES-MAIN-UNREAD; exit 0; }}; \
+printf '%s\\n' \"$s\" | awk '$1 == \"main\" {{ m = 1 }} END {{ print (m ? \"NGNOMES-MAIN-DEFINED\" : \"NGNOMES-MAIN-ABSENT\") }}'",
+        files.flags()
+    )
+}
+
+/// What the check of a source's object said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainCheck {
+    Absent,
+    Defined,
+    /// The source did not compile: the build that follows says why.
+    Unbuilt,
+    /// Its object could not be read, or the check printed nothing.
+    Unread,
+}
+
+/// Read the check's output by its last marker line.
+pub fn parse_main_check(stdout: &str) -> MainCheck {
+    match stdout.lines().rev().map(str::trim).find(|l| l.starts_with("NGNOMES-MAIN-")) {
+        Some("NGNOMES-MAIN-ABSENT") => MainCheck::Absent,
+        Some("NGNOMES-MAIN-DEFINED") => MainCheck::Defined,
+        Some("NGNOMES-MAIN-UNBUILT") => MainCheck::Unbuilt,
+        _ => MainCheck::Unread,
     }
 }
 
@@ -1760,6 +1805,10 @@ struct Prepared {
     max_len: u32,
     /// Names the replay's binary: the harness, its support sources and `link`.
     hash: String,
+    /// The copies of a project's sources that name `main` only in a branch
+    /// of a conditional: each build's object of them is checked for one
+    /// before anything is linked (`main_check_command`).
+    check_main: Vec<String>,
 }
 
 /// What a campaign came to.
@@ -1966,6 +2015,8 @@ impl FuzzReproducer {
         whole.push_str(&link.render(None));
         let project_flag = !project.is_empty();
         let support_copies: Vec<String> = support.iter().map(|(p, _)| p.clone()).collect();
+        // A model's harness names no main anywhere (the screen refused it).
+        let check_main: Vec<String> = std::iter::once((&copy, &text)).chain(support.iter().map(|(p, b)| (p, b))).filter(|(_, body)| project_flag && screen::main_in_branch(body)).map(|(p, _)| p.clone()).collect();
         Ok(Prepared {
             files: HarnessFiles { harness: copy, support: support_copies, include_dir, project: project_flag },
             harness_text: text,
@@ -1977,6 +2028,7 @@ impl FuzzReproducer {
             dict_entries: entries.len() as u32,
             max_len,
             hash: short_hash(whole.as_bytes(), 8),
+            check_main,
         })
     }
 
@@ -2028,6 +2080,14 @@ impl FuzzReproducer {
             if !out.success() {
                 return Err(format!("could not write the seeds: {}", out.stderr.trim()));
             }
+        }
+        // A main a branch of a project's source keeps for another engine is
+        // decided by the object the fuzzing build compiles, before it links.
+        let compiler = if is_cplusplus(&p.files.harness) { "clang++" } else { "clang" };
+        let (refused, took) = main_checked(sb.as_ref(), &format!("{compiler} {}", harness_flags(&site.checks)), p, "the fuzzing build compiles it", &BTreeMap::from([("TMPDIR".to_string(), "/tmp".to_string())])).await.map_err(|e| format!("the fuzzing container: {e}"))?;
+        self.site.add_spent(std::time::Duration::from_millis(took));
+        if let Some(why) = refused {
+            return Err(format!("refused: {why}; no campaign was built or run"));
         }
         let link = p.link.render(site.map.as_ref());
         let binary = format!("{REPRO_DIR}/fuzzer-{}", short_hash(format!("{}\0{}\0{link}", p.hash, harness_flags(&site.checks)).as_bytes(), 8));
@@ -2285,6 +2345,16 @@ impl FuzzReproducer {
                 text.push_str(&format!("the replay's commands were refused: {why}\n"));
                 return Ok(text);
             }
+            // The replay's compiler may take another branch than clang did:
+            // its object is checked the same way, before code's main is linked beside it.
+            if k == 0 {
+                let (refused, _) = main_checked(self.sandbox.as_ref(), &format!("{cc} $NGNOMES_CFLAGS"), p, &format!("{cc} compiles it for the replay"), &self.settings.env).await?;
+                if let Some(why) = refused {
+                    self.replayed(campaign, None);
+                    text.push_str(&format!("the replay was not built: {why}\n"));
+                    return Ok(text);
+                }
+            }
             let iteration = self.state.lock().unwrap().iteration;
             let current = crate::tools::current_files(&self.state);
             let (mut record, obs, report) = crate::tools::execute_run(self.sandbox.as_ref(), &own, &self.settings, &self.evidence, iteration, &build, &run, None, None, None).await?;
@@ -2321,6 +2391,27 @@ impl FuzzReproducer {
             }
         }
     }
+}
+
+/// Each source of a project harness that names `main` only in a branch of
+/// a conditional, checked as `compile` builds it (`main_check_command`):
+/// why the build may not go on, if it may not, and the time it took. An
+/// object that defines `main` is refused (libFuzzer brings the campaign's
+/// main, and code the replay's), and so is one no symbol lister could read;
+/// a source that did not compile is left to the build, which says why.
+async fn main_checked(sb: &dyn ngnomes_sandbox::Sandbox, compile: &str, p: &Prepared, how: &str, env: &BTreeMap<String, String>) -> ngnomes_core::error::Result<(Option<String>, u64)> {
+    let mut took = 0;
+    for copy in &p.check_main {
+        let out = sb.exec(&main_check_command(compile, &p.files, copy), &ngnomes_sandbox::ExecOptions::timeout(120).with_env(env.clone())).await?;
+        took += out.duration_ms;
+        let why = match parse_main_check(&out.stdout) {
+            MainCheck::Absent | MainCheck::Unbuilt => continue,
+            MainCheck::Defined => format!("{copy} defines `main` as {how}: libFuzzer brings the campaign's main and code the replay's, so a harness's build defines none; a branch for another engine is kept only where the build does not take it"),
+            MainCheck::Unread => format!("{copy} names `main` in a branch of a conditional, and its object as {how} could not be read for one (no nm or llvm-nm)"),
+        };
+        return Ok((Some(why), took));
+    }
+    Ok((None, took))
 }
 
 /// The gate: the report is a fault of the candidate's kind at its place,
@@ -3556,6 +3647,95 @@ mod tool_tests {
         std::fs::write(r.root.join("fuzz/rec_fuzzer.c"), "int changed;\n").unwrap();
         let st = r.tool.state.lock().unwrap();
         assert_eq!(st.files.iter().find(|(p, _)| p == copy).map(|(_, c)| c.trim_end()), Some(original.trim_end()));
+    }
+
+    /// A harness the project keeps for several engines names a main for
+    /// another one in a branch of a conditional. Each build's object
+    /// decides: the fuzzing build's before anything links, the replay's
+    /// before code's main is linked beside it; one that defines `main`
+    /// stops there, with the reason.
+    #[tokio::test]
+    async fn a_project_harness_with_main_in_a_branch_is_decided_by_each_builds_object() {
+        let engines = "#include <stddef.h>\n#include <stdint.h>\n#include \"rec.h\"\n#ifndef REC_NO_FUZZ_LIBFUZZER\nint LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n    rec_parse(data, size);\n    return 0;\n}\n#elif !defined(REC_NO_FUZZ_AFL)\nint main(void) {\n    unsigned char buf[16] = {0};\n    rec_parse(buf, sizeof buf);\n    return 0;\n}\n#endif\n";
+        let call = json!({"harness_file": "fuzz/engines_fuzzer.c", "link": LINK});
+        let copy = tree_copy("fuzz/engines_fuzzer.c", engines.as_bytes());
+        // The fuzzing build's object defines main: nothing is linked or run.
+        let r = rig(|_| {});
+        std::fs::write(r.root.join("fuzz/engines_fuzzer.c"), engines).unwrap();
+        r.fuzz.on_stdout("ngnomes-main-check", "NGNOMES-MAIN-DEFINED\n");
+        let text = r.call(call.clone()).await;
+        assert!(text.starts_with("error: refused: ") && text.contains(&format!("{copy} defines `main` as the fuzzing build compiles it")) && text.contains("no campaign was built or run"), "{text}");
+        let check = r.fuzz.commands().into_iter().find(|c| c.contains("ngnomes-main-check")).unwrap();
+        assert!(check.contains(&format!("clang {} -DLLVMFuzzerInitialize=ngnomes_harness_init", harness_flags(&r.tool.shared.site.checks))) && check.contains(&format!("-Ifuzz -c {copy} -o ")), "{check}");
+        assert!(!r.fuzz.commands().iter().any(|c| c.contains("|| clang ") || c.contains("-max_total_time")), "nothing built or run");
+        assert!(r.tool.state.lock().unwrap().campaigns.is_empty() && r.repro.commands().is_empty());
+        // An object no symbol lister read is not taken for one without main.
+        let r = rig(|_| {});
+        std::fs::write(r.root.join("fuzz/engines_fuzzer.c"), engines).unwrap();
+        let text = r.call(call.clone()).await;
+        assert!(text.contains("could not be read for one (no nm or llvm-nm)"), "{text}");
+        // The fuzzing build leaves the branch out; the replay's compiler takes it.
+        let r = rig(|_| {});
+        std::fs::write(r.root.join("fuzz/engines_fuzzer.c"), engines).unwrap();
+        r.fuzz.on_stdout("ngnomes-main-check", "NGNOMES-MAIN-ABSENT\n");
+        r.repro.on_stdout("ngnomes-main-check", "NGNOMES-MAIN-DEFINED\n");
+        r.campaign_of("rec-candidate");
+        r.fuzz.on_stdout("-minimize_crash=1", "");
+        r.fuzz.with_file(FOUND, bytes("rec-candidate.input"));
+        let text = r.call(call.clone()).await;
+        assert!(text.contains(&format!("the replay was not built: {copy} defines `main` as cc compiles it for the replay")), "{text}");
+        let check = r.repro.commands().into_iter().find(|c| c.contains("ngnomes-main-check")).unwrap();
+        assert!(check.contains("cc $NGNOMES_CFLAGS -DLLVMFuzzerInitialize=ngnomes_harness_init") && check.contains(&format!("-Ifuzz -c {copy} -o ")), "{check}");
+        assert!(!r.repro.commands().iter().any(|c| c.contains(REPLAY_RUN)), "no replay was built or run");
+        assert_eq!(r.tool.state.lock().unwrap().campaigns[0].found.as_ref().unwrap().replay_matched, Some(false));
+        // Neither object defines it: the campaign and its replay go on as for any harness.
+        let r = rig(|_| {});
+        std::fs::write(r.root.join("fuzz/engines_fuzzer.c"), engines).unwrap();
+        r.fuzz.on_stdout("ngnomes-main-check", "NGNOMES-MAIN-ABSENT\n");
+        r.repro.on_stdout("ngnomes-main-check", "NGNOMES-MAIN-ABSENT\n");
+        r.campaign_of("rec-candidate");
+        r.fuzz.on_stdout("-minimize_crash=1", "");
+        r.fuzz.with_file(FOUND, bytes("rec-candidate.input"));
+        let (code, out) = replay("rec-candidate.replay");
+        r.repro.on(REPLAY_RUN, code, out.replace(".ngnomes-repro/fuzz-9dc1a4fc.c:6", &format!("{copy}:5")));
+        let text = r.call(call).await;
+        assert!(text.contains("MATCH"), "{text}");
+        // A harness with no main anywhere is not checked at all.
+        let r = rig(|_| {});
+        r.campaign_of("rec-nothing");
+        r.call(harness_call()).await;
+        assert!(!r.fuzz.commands().iter().chain(r.repro.commands().iter()).any(|c| c.contains("ngnomes-main-check")));
+    }
+
+    /// The check is fixed text, and what it reads of an object is what
+    /// the compilers put there: run where they are installed.
+    #[test]
+    fn the_main_check_reads_the_object() {
+        let files = HarnessFiles { harness: ".ngnomes-repro/tree-1-engines.c".into(), support: vec![], include_dir: Some("fuzz".into()), project: true };
+        let cmd = main_check_command("clang -fsanitize=address,fuzzer -g -O1", &files, ".ngnomes-repro/tree-1-engines.c");
+        assert!(cmd.contains("clang -fsanitize=address,fuzzer -g -O1 -DLLVMFuzzerInitialize=ngnomes_harness_init") && cmd.contains("-Ifuzz -c .ngnomes-repro/tree-1-engines.c -o \"$o\""), "{cmd}");
+        assert_eq!(crate::screen::screen_run(&cmd, "rec"), None, "the check passes the run screen");
+        assert_eq!((parse_main_check("x\nNGNOMES-MAIN-ABSENT\n"), parse_main_check("NGNOMES-MAIN-DEFINED"), parse_main_check("NGNOMES-MAIN-UNBUILT\n"), parse_main_check("")), (MainCheck::Absent, MainCheck::Defined, MainCheck::Unbuilt, MainCheck::Unread));
+        let Some(cc) = ["cc", "gcc", "clang"].into_iter().find(|c| std::process::Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success())) else { return };
+        let dir = std::env::temp_dir().join(format!("ngnomes-main-check-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".ngnomes-repro")).unwrap();
+        let src = "#include <stddef.h>\nint LLVMFuzzerTestOneInput(const unsigned char *d, size_t n) { (void)d; (void)n; return 0; }\n#ifdef WITH_MAIN\nint main(void) { return 0; }\n#endif\n#ifdef WITH_WEAK\n__attribute__((weak)) int main(void) { return 0; }\n#endif\n";
+        std::fs::write(dir.join(".ngnomes-repro/tree-1-engines.c"), src).unwrap();
+        let plain = HarnessFiles { include_dir: None, project: false, ..files };
+        let run = |flags: &str| {
+            // The object goes where the test's own files are, not into the host's /tmp.
+            let cmd = main_check_command(&format!("{cc} {flags}"), &plain, ".ngnomes-repro/tree-1-engines.c").replace("/tmp/ngnomes-main-check", &dir.join("check").to_string_lossy());
+            let out = std::process::Command::new("sh").arg("-c").arg(cmd).current_dir(&dir).output().unwrap();
+            parse_main_check(&String::from_utf8_lossy(&out.stdout))
+        };
+        let listed = ["nm", "llvm-nm"].into_iter().any(|t| std::process::Command::new(t).arg("--version").output().is_ok_and(|o| o.status.success()));
+        if listed {
+            assert_eq!(run(""), MainCheck::Absent);
+            assert_eq!(run("-DWITH_MAIN"), MainCheck::Defined);
+            assert_eq!(run("-DWITH_WEAK"), MainCheck::Defined, "a weak main is one too");
+        }
+        assert_eq!(run("-DWITH_MAIN -Dint=@"), MainCheck::Unbuilt);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The replay's commands are the agent's to run again, as code

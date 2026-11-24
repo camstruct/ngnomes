@@ -565,7 +565,9 @@ const LAYOUT_PRAGMAS: &[&str] = &["pack", "scalar_storage_order", "ms_struct"];
 /// Why a fuzz harness may not be built, if it may not. Every harness is
 /// one .c, .cc, .cpp or .cxx file held to the C rules of every reproducer
 /// source; it defines `LLVMFuzzerTestOneInput` and no `main` (cc also
-/// builds it for the replay, with code's main), includes no libFuzzer
+/// builds it for the replay, with code's main), but for a project
+/// harness's `main` inside a conditional group, which the objects its
+/// builds compile decide (`main_in_branch`); it includes no libFuzzer
 /// header, no source file, none of the reproducer's files and nothing by
 /// an absolute path, and keeps out of the loopback peer's. A
 /// model-written harness names no other libFuzzer identifier (the
@@ -610,7 +612,10 @@ fn harness_rules(path: &str, content: &str, kind: HarnessKind, entry: bool) -> O
     if entry && !defines(HARNESS_ENTRY) {
         return Some(format!("no `{HARNESS_ENTRY}`: a harness defines int {HARNESS_ENTRY}(const uint8_t *data, size_t size)"));
     }
-    if defines("main") {
+    // A project's harness may keep a main for another engine in a branch
+    // of a conditional: the object its build compiles decides (`mains`).
+    let mains = mains(&l);
+    if !mains.is_empty() && (kind == HarnessKind::Model || mains.iter().any(|&in_branch| !in_branch)) {
         return Some("`main`: libFuzzer brings the campaign's main and code the replay's, so a harness defines none".into());
     }
     for inc in &l.includes {
@@ -675,6 +680,37 @@ fn harness_rules(path: &str, content: &str, kind: HarnessKind, entry: bool) -> O
         }
     }
     None
+}
+
+/// Each place a source names `main` as a function (defined, declared or
+/// called), and whether it lies inside a conditional group.
+fn mains(l: &Lexed) -> Vec<bool> {
+    let code = &l.code;
+    (0..code.len()).filter(|&k| code[k].is_ident("main") && !member(code, k) && called(code, k)).map(|k| conditional_depth(l, l.code_at[k]) > 0).collect()
+}
+
+/// How many conditional groups are open at a point of the spliced source.
+fn conditional_depth(l: &Lexed, at: usize) -> usize {
+    let mut depth = 0usize;
+    for (d, _) in l.directives.iter().zip(&l.directive_at).take_while(|(_, pos)| **pos < at) {
+        match d.name.as_str() {
+            "if" | "ifdef" | "ifndef" => depth += 1,
+            "endif" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth
+}
+
+/// Whether a project harness or one of its support sources names `main`
+/// only inside conditional groups. The screen passes such a source, a
+/// harness kept for several engines, and leaves it to what the build
+/// compiles: its object is checked for a `main` before anything links it
+/// (`fuzz::main_check_command`). A model-written harness names no `main`
+/// anywhere.
+pub fn main_in_branch(content: &str) -> bool {
+    let mains = mains(&lex(content, Mode::MODERN));
+    !mains.is_empty() && mains.iter().all(|&in_branch| in_branch)
 }
 
 /// Whether a harness is C++ by its name, as the compilers take it.
@@ -3214,6 +3250,20 @@ mod tests {
         assert!(screen_support("fuzz/util.c", &format!("{util}static void s(void) {{ system(\"x\"); }}\n")).is_some());
         assert!(screen_support("fuzz/util.h", util).is_some(), "a source of the harness's directory");
         assert!(screen_support("fuzz/util.c", &format!("{util}int f(void) {{ return LLVMFuzzerRunDriver(0, 0, 0); }}\n")).is_some());
+        // A project's harness kept for several engines: its main for another
+        // one in a branch of a conditional is left to the object its build
+        // compiles. Outside every branch, or in a model's harness, it is refused.
+        let engines = "#include <stdint.h>\n#include <stdlib.h>\n#include \"rec.h\"\n#ifndef REC_NO_FUZZ_LIBFUZZER\nint LLVMFuzzerInitialize(int *argc, char ***argv) { (void)argc; (void)argv; return 0; }\nint LLVMFuzzerTestOneInput(const uint8_t *buf, size_t len) { return rec_parse(buf, len); }\n#elif !defined(REC_NO_FUZZ_AFL)\nint main(int argc, char **argv) {\n  unsigned char buf[64] = {0};\n  (void)argc; (void)argv;\n  return rec_parse(buf, sizeof buf);\n}\n#else\n#error \"no fuzzing engine\"\n#endif\n";
+        assert_eq!(screen_harness("fuzz/driver.c", engines, HarnessKind::Project), None);
+        assert!(main_in_branch(engines));
+        assert!(screen_harness("fuzz/driver.c", engines, HarnessKind::Model).is_some_and(|w| w.contains("`main`")), "a model's harness, in a branch too");
+        let outside = format!("{engines}int main(void) {{ return 0; }}\n");
+        assert!(screen_harness("fuzz/driver.c", &outside, HarnessKind::Project).is_some_and(|w| w.contains("`main`")));
+        assert!(!main_in_branch(&outside), "one outside every branch");
+        let closed = "#ifdef REC_TRACE\nstatic int trace = 1;\n#endif\nint main(void) { return 0; }\n";
+        assert!(!main_in_branch(closed), "after a group that was closed");
+        assert!(!main_in_branch(&wrap("")), "no main at all");
+        assert_eq!(screen_support("fuzz/util.c", &format!("{util}#if defined(REC_STANDALONE)\nint main(void) {{ return rec_fuzz_twice(0, 0); }}\n#endif\n")), None);
     }
 
     /// libFuzzer reads its options from the process's argument list: a

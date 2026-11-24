@@ -1008,7 +1008,12 @@ else of libFuzzer's, screened on the host before anything runs:
 - a harness the project ships is copied by code byte for byte. Its libFuzzer hooks
   are renamed in both builds, so its initializer is called by code's own with an
   argument list libFuzzer never parses and cannot change the campaign's options. Its
-  support sources come from its own directory and are copied the same way.
+  support sources come from its own directory and are copied the same way. One kept
+  for several engines may name a `main` for another engine, inside a conditional
+  group only: the object each build compiles of it decides. A fixed command
+  compiles the source alone as the fuzzing build does, and as the replay's compiler
+  does, and lists the object's symbols; one that defines `main` (or cannot be read)
+  stops the campaign, or the replay, with that reason, before anything is linked.
 
 `link` is split into words of a fixed grammar: include and library paths, system
 libraries, `-pthread`, a language standard, the linker's run path and grouping
