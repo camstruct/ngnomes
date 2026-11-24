@@ -526,12 +526,27 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
     let family_ok = outcome::family_matches(c.family, obs);
     // The report the verified claim predicts, named before reproduction:
     // that report, and no other, counts whether or not the family's kinds
-    // take it in. A logic defect is shown by its rule's assertion alone.
+    // take it in, where the claim's own function raises it. A report the
+    // family leaves out may be ambient (code that reads a format through
+    // cast pointers misaligns on every message, and a callback misaligns
+    // in whichever function it is reached through), so a frame elsewhere
+    // in the file or on the path does not place it. A logic defect is
+    // shown by its rule's assertion alone.
     let predicted = c.verification.as_ref().and_then(Verification::predicts);
     let as_predicted = c.family != CweFamily::Logic && predicted.is_some_and(|k| k.is(sig));
+    let own = outcome::innermost_in(sig, &target.function, &target.file, target.range);
     match (in_place, family_ok, as_predicted) {
         (true, true, _) => (true, format!("MATCH: {} {} with a frame in the predicted place; submit_reproducer will be accepted for this exact build/run", sig.tool, sig.kind)),
-        (true, false, true) => (true, format!("MATCH: {} {}, the report the verified claim predicts, with a frame in the predicted place; submit_reproducer will be accepted for this exact build/run", sig.tool, sig.kind)),
+        (true, false, true) if own => (true, format!("MATCH: {} {}, the report the verified claim predicts, raised in {}; submit_reproducer will be accepted for this exact build/run", sig.tool, sig.kind, target.function)),
+        (true, false, true) => (false, format!(
+            "{} {} is the report the verified claim predicts, but it was raised in {}, not in {}: outside the {} family that report counts only where the claim's own function raises it (side observation). Make the defect happen in {}",
+            sig.tool,
+            sig.kind,
+            sig.frames.iter().find(|f| !outcome::is_driver_frame(f)).map(String::as_str).unwrap_or("?"),
+            target.function,
+            c.family.as_str(),
+            target.function
+        )),
         (true, false, false) => (false, format!("{} {} in the predicted place, but that kind does not fit the {} family of this candidate{} — a different defect at the same spot (recorded as a side observation)", sig.tool, sig.kind, c.family.as_str(), predicted.map(|k| format!(" and is not the report its verified claim predicts ({})", k.name())).unwrap_or_default())),
         (false, ..) => (false, format!("{} {} fits the prediction but no project frame is in {} or on its path ({}); the fault is elsewhere (side observation)", sig.tool, sig.kind, target.function, target.scope_functions.iter().take(8).cloned().collect::<Vec<_>>().join(", "))),
     }
@@ -1338,7 +1353,7 @@ mod tests {
         let (ok, why) = judge(&predicting(""), &here, &reach);
         assert!(!ok && why.contains("does not fit the spatial family of this candidate — a different defect"), "{why}");
         let (ok, why) = judge(&predicting("ubsan misaligned"), &here, &reach);
-        assert!(ok && why.contains("ubsan misaligned, the report the verified claim predicts, with a frame in the predicted place"), "{why}");
+        assert!(ok && why.contains("ubsan misaligned, the report the verified claim predicts, raised in inflate"), "{why}");
         let (ok, why) = judge(&predicting("ubsan misaligned"), &sanitizer("ubsan", "misaligned", "other zutil.c:9"), &reach);
         assert!(!ok && why.contains("the fault is elsewhere"), "{why}");
         let (ok, why) = judge(&predicting("ubsan misaligned"), &sanitizer("ubsan", "null-pointer", "inflate inflate.c:650"), &reach);
@@ -1356,6 +1371,45 @@ mod tests {
         let mut logic = predicting("ubsan misaligned");
         (logic.candidate.family, logic.candidate.expected_signal) = (CweFamily::Logic, ExpectedSignal::Unknown);
         assert!(!judge(&logic, &here, &reach).0);
+    }
+
+    /// Outside the claim's family the predicted report counts only where
+    /// the claim's own function raises it: its innermost frame in the tree
+    /// is that function, by name or, for a static inlined into its caller,
+    /// by line. Another function of the file, or one on the path, raising
+    /// it under a frame of the candidate's is another place; the family's
+    /// own kinds are placed as before.
+    #[test]
+    fn a_predicted_report_outside_the_family_is_placed_by_its_innermost_frame() {
+        let reach = ngnomes_core::domain::ReachabilitySignals::default();
+        let raised = |frames: &[&str]| Observed {
+            outcome: ReproOutcome::SanitizerError,
+            signature: Some(ngnomes_core::domain::CrashSignature { tool: "ubsan".into(), kind: "misaligned".into(), frames: frames.iter().map(|f| f.to_string()).chain(["main .ngnomes-repro/repro.c:9".to_string()]).collect(), headline: "misaligned".into() }),
+            ..Default::default()
+        };
+        let t = predicting("ubsan misaligned");
+        for (frames, ok) in [
+            (&["inflate inflate.c:650"][..], true),
+            // Inlined into another function of the file, still at a line of the candidate's.
+            (&["inflate_table_lookup inflate.c:701", "uncompress uncompr.c:30"][..], true),
+            // Another function of the file, below the candidate.
+            (&["updatewindow inflate.c:1420", "inflate inflate.c:650"][..], false),
+            // A function on the candidate's path.
+            (&["uncompress uncompr.c:30", "inflate inflate.c:650"][..], false),
+            // The candidate's name in another file is another definition.
+            (&["inflate infback.c:650", "inflate inflate.c:650"][..], false),
+        ] {
+            let (matched, why) = judge(&t, &raised(frames), &reach);
+            assert_eq!(matched, ok, "{frames:?}: {why}");
+            if !ok {
+                assert!(why.contains("only where the claim's own function raises it") && why.contains(frames[0]), "{why}");
+            }
+        }
+        // The family's own kinds keep the place they had: a frame of the file.
+        let mut overflow = raised(&["updatewindow inflate.c:1420", "inflate inflate.c:650"]);
+        overflow.signature.as_mut().unwrap().tool = "asan".into();
+        overflow.signature.as_mut().unwrap().kind = "heap-buffer-overflow".into();
+        assert!(judge(&t, &overflow, &reach).0);
     }
 
     /// The misaligned access a run went past is the report a claim may

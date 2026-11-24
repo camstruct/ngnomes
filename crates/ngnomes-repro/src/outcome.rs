@@ -865,6 +865,22 @@ pub fn frame_in_file(sig: &CrashSignature, file: &str) -> bool {
     sig.frames.iter().filter(|f| !is_driver_frame(f)).any(|f| in_file(f, file))
 }
 
+/// True when the innermost frame a report has in the scanned tree (the
+/// first that is not the driver's) is in the function `function` of
+/// `file`, whose lines are `range`: a frame of that file named so, or,
+/// for a static the compiler inlined into its caller and a symbolizer
+/// named by the caller, at one of the function's lines. A frame further
+/// out, another function of the file, or one on the path is not the
+/// function raising the report.
+pub fn innermost_in(sig: &CrashSignature, function: &str, file: &str, range: (u32, u32)) -> bool {
+    let Some(f) = sig.frames.iter().find(|f| !is_driver_frame(f)) else { return false };
+    if !in_file(f, file) {
+        return false;
+    }
+    let name = f.split_whitespace().next().unwrap_or("");
+    name == function || frame_place(f).is_some_and(|(_, _, line)| range.0 <= line && line <= range.1)
+}
+
 /// The signal was raised by the reproducer itself (an `assert()` in the
 /// driver): only its innermost frame is in the driver and no target frame
 /// precedes it.
