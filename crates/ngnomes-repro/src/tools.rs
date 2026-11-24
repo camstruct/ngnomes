@@ -6,8 +6,9 @@
 //! after such a run. `observe_reproducer` is the same run for a defect no
 //! sanitizer reports: the agent predicts a state, and `observe` watches
 //! for it under the debugger and decides. `test_examples` shows how the
-//! project's own tests and harnesses call an API (entry information only;
-//! nothing is fuzzed).
+//! project's own tests and harnesses call an API. A fuzzing campaign
+//! (`fuzz::FuzzReproducer`) only proposes an input: code replays it as a
+//! run of this module's, judged by the own-place rule.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -124,6 +125,11 @@ pub struct ReproState {
     /// Index into `runs` of the most recent run that matched the prediction.
     pub last_matched: Option<usize>,
     pub artifacts: Vec<String>,
+    /// Every fuzz harness a campaign built, as (copy, content): a harness
+    /// enters `files` only when an input it found is replayed.
+    pub harnesses: Vec<(String, String)>,
+    /// The fuzzing campaigns run, in order; a run's `campaign` indexes them.
+    pub campaigns: Vec<ngnomes_core::domain::FuzzCampaign>,
 }
 
 impl ReproState {
@@ -135,10 +141,16 @@ impl ReproState {
     /// it ended on when it matched on a misaligned access it went past, or
     /// the access it went past when it matched on a state observed after
     /// it. The state is the matched run's, and goes with it.
+    ///
+    /// A run that replays an input a fuzzing campaign found shows none: a
+    /// search aims at no defect, and what it ran into is not promoted.
     pub fn unexpected(&self) -> Vec<(RunRecord, Observed)> {
         let mut out = Vec::new();
         for (r, o) in self.runs.iter().zip(self.observed.iter()) {
             let Some(o) = o else { continue };
+            if r.campaign.is_some() {
+                continue;
+            }
             if !r.matched_expected {
                 if o.signature.is_some() {
                     out.push((r.clone(), o.clone()));
@@ -181,23 +193,29 @@ pub struct WriteReproducer {
 
 impl WriteReproducer {
     fn copies_project_source(&self, path: &str, content: &str) -> Option<String> {
-        let base = path.rsplit('/').next().unwrap_or(path);
-        let stem = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base).to_ascii_lowercase();
-        for src in &self.inventory.sources {
-            let sb = src.file_name().map(|f| f.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-            let ss = sb.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or(sb.clone());
-            let related = sb == base.to_ascii_lowercase() || ss == stem || content.len() > 4000;
-            if !related {
-                continue;
-            }
-            if let Ok(orig) = std::fs::read_to_string(self.root.join(src)) {
-                if screen::is_copy_of(content, &orig) {
-                    return Some(src.to_string_lossy().into_owned());
-                }
+        copies_project_source(&self.root, &self.inventory, path, content)
+    }
+}
+
+/// The project source a reproducer's file copies, if it copies one: a
+/// modified copy reproduces the modification, not the bug.
+pub(crate) fn copies_project_source(root: &std::path::Path, inventory: &ngnomes_core::domain::SourceInventory, path: &str, content: &str) -> Option<String> {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    let stem = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base).to_ascii_lowercase();
+    for src in &inventory.sources {
+        let sb = src.file_name().map(|f| f.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let ss = sb.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or(sb.clone());
+        let related = sb == base.to_ascii_lowercase() || ss == stem || content.len() > 4000;
+        if !related {
+            continue;
+        }
+        if let Ok(orig) = std::fs::read_to_string(root.join(src)) {
+            if screen::is_copy_of(content, &orig) {
+                return Some(src.to_string_lossy().into_owned());
             }
         }
-        None
     }
+    None
 }
 
 /// Normalise a model-supplied path to `.ngnomes-repro/<name>`; refuse escapes.
@@ -298,12 +316,7 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     };
     let max = if target.variant == Variant::Thread { settings.tsan_repeat_runs } else { settings.repeat_runs.max(1) };
     let n = repeat.unwrap_or(auto).clamp(1, max.max(1));
-    // What is the project's: the work dir, the reproducer's own files (told
-    // apart later as the driver's), and the tree's source files, which a
-    // build outside the tree names relative to its own directory
-    // (`../../src/a.c`) and a top-level compile by their relative path.
-    let mut markers: Vec<&str> = vec![sandbox.workdir(), REPRO_DIR, target.file.as_str()];
-    markers.extend(target.facts.files().iter().map(String::as_str));
+    let markers = tree_markers(sandbox.workdir(), target);
     // This run's canary and, with a peer, its addresses: drawn now, so
     // nothing written before the run can hold them.
     let session = peer::Session::draw(script);
@@ -518,6 +531,17 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     Ok((record, Some(obs), report))
 }
 
+/// What is the project's in a run's output: the work dir, the reproducer's
+/// own files (told apart later as the driver's), and the tree's source
+/// files, which a build outside the tree names relative to its own
+/// directory (`../../src/a.c`) and a top-level compile by their relative
+/// path.
+pub(crate) fn tree_markers<'a>(workdir: &'a str, target: &'a Target) -> Vec<&'a str> {
+    let mut markers: Vec<&str> = vec![workdir, REPRO_DIR, target.file.as_str()];
+    markers.extend(target.facts.files().iter().map(String::as_str));
+    markers
+}
+
 /// Code's verdict on whether this observation reproduces the candidate.
 /// `reach` is the run's coverage, used for the driver-assertion rule.
 pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::ReachabilitySignals) -> (bool, String) {
@@ -628,7 +652,7 @@ pub fn peer_private(text: &str) -> Option<&'static str> {
 }
 
 /// Why a build/run pair is refused, if it is.
-fn refused(settings: &RunSettings, build: &str, run: &str) -> Option<String> {
+pub(crate) fn refused(settings: &RunSettings, build: &str, run: &str) -> Option<String> {
     if run.is_empty() {
         return Some("run must not be empty".into());
     }
@@ -689,7 +713,7 @@ fn build_or_last(state: &SharedState, build: &str) -> String {
 }
 
 /// Record a run with the files it built and ran.
-fn record_run(state: &SharedState, record: RunRecord, obs: Option<Observed>, files: Vec<(String, String)>) {
+pub(crate) fn record_run(state: &SharedState, record: RunRecord, obs: Option<Observed>, files: Vec<(String, String)>) {
     let mut st = state.lock().unwrap();
     st.artifacts.extend(record.artifacts.iter().cloned());
     let idx = st.runs.len();
@@ -702,7 +726,7 @@ fn record_run(state: &SharedState, record: RunRecord, obs: Option<Observed>, fil
 }
 
 /// The reproducer's files as they are now.
-fn current_files(state: &SharedState) -> Vec<(String, String)> {
+pub(crate) fn current_files(state: &SharedState) -> Vec<(String, String)> {
     state.lock().unwrap().files.clone()
 }
 

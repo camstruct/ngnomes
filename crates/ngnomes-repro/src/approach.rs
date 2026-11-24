@@ -99,6 +99,58 @@ fn prototypes(path: &Path, text: &str) -> Vec<String> {
 /// driver does not define itself, whose definition it could only have
 /// from such a file.
 pub fn of<'a>(graph: &Graph, tree_sources: &[PathBuf], tree_text: &dyn Fn(&Path) -> Option<String>, files: impl IntoIterator<Item = (&'a str, &'a str)>) -> ReproApproach {
+    read(graph, tree_sources, tree_text, files, false).0
+}
+
+/// What a fuzz harness reaches the project by that is not its interface.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PastInterface {
+    /// Functions it calls that it had to reach past the public headers for.
+    pub calls: Vec<String>,
+    /// Fields it reads or writes of structures defined outside them, as
+    /// `type.field`.
+    pub fields: Vec<String>,
+}
+
+impl PastInterface {
+    pub fn is_empty(&self) -> bool {
+        self.calls.is_empty() && self.fields.is_empty()
+    }
+
+    /// One clause for a refusal.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.calls.is_empty() {
+            parts.push(format!("it calls {}, which {} not part of the project's interface", self.calls.join(", "), if self.calls.len() == 1 { "is" } else { "are" }));
+        }
+        if !self.fields.is_empty() {
+            parts.push(format!("it reads or sets {} of a structure the project keeps to itself", self.fields.join(", ")));
+        }
+        parts.join("; ")
+    }
+}
+
+/// `of` for a fuzz harness, which reaches the project only through its
+/// interface: a call it reached past the public headers for, and a read
+/// as well as a write of a field of a structure defined outside them, is
+/// reaching past it. The internals are where a harness would steer a
+/// search toward a property of its own choosing, and a finding through
+/// them is a bug by its approach anyway.
+pub fn harness_reach<'a>(graph: &Graph, tree_sources: &[PathBuf], tree_text: &dyn Fn(&Path) -> Option<String>, files: impl IntoIterator<Item = (&'a str, &'a str)>) -> PastInterface {
+    let (a, reads) = read(graph, tree_sources, tree_text, files, true);
+    let mut fields = a.internal_writes;
+    for r in reads {
+        if !fields.contains(&r) {
+            fields.push(r);
+        }
+    }
+    fields.sort();
+    PastInterface { calls: a.internal_calls, fields }
+}
+
+/// The approach, and with `reads` the fields of private structures the
+/// files read as well.
+fn read<'a>(graph: &Graph, tree_sources: &[PathBuf], tree_text: &dyn Fn(&Path) -> Option<String>, files: impl IntoIterator<Item = (&'a str, &'a str)>, reads: bool) -> (ReproApproach, Vec<String>) {
     let texts: Vec<(PathBuf, Vec<u8>)> = files.into_iter().filter(|(name, _)| is_source(name)).map(|(name, text)| (PathBuf::from(name), text.as_bytes().to_vec())).collect();
     let mut driver = ngnomes_analysis::extract::extract_texts(&texts);
     // The structures the driver defines itself: a write to one of those
@@ -127,6 +179,7 @@ pub fn of<'a>(graph: &Graph, tree_sources: &[PathBuf], tree_text: &dyn Fn(&Path)
     let declared_inside: BTreeSet<String> = inside.iter().filter(|p| is_header(p)).filter_map(|p| tree_text(p)).flat_map(|t| ngnomes_analysis::fallback::scan_prototypes(&t)).collect();
 
     let mut out = ReproApproach::default();
+    let mut internal_reads: Vec<String> = Vec::new();
     for f in &driver.functions {
         for call in f.calls.iter().filter(|c: &&String| !own.contains(c.as_str())) {
             let defs: Vec<_> = graph.by_name.get(call).into_iter().flatten().map(|&i| &graph.functions[i]).collect();
@@ -137,16 +190,22 @@ pub fn of<'a>(graph: &Graph, tree_sources: &[PathBuf], tree_text: &dyn Fn(&Path)
                 out.internal_calls.push(call.clone());
             }
         }
-        for t in f.touches.iter().filter(|t| t.kind == TouchKind::Write) {
+        for t in f.touches.iter().filter(|t| t.kind == TouchKind::Write || (reads && t.kind == TouchKind::Read)) {
             let Some(field) = t.field.as_deref() else { continue };
             if own_types.contains(&t.type_name) {
                 continue;
             }
             let Some(record) = record_for(graph, &t.type_name, field) else { continue };
             let name = format!("{}.{field}", record.name);
-            let list = if interface(record) {
+            let private = !interface(record) && (is_header(&record.file) || inside.contains(&&record.file));
+            let list = if t.kind == TouchKind::Read {
+                if !private {
+                    continue;
+                }
+                &mut internal_reads
+            } else if interface(record) {
                 &mut out.interface_writes
-            } else if is_header(&record.file) || inside.contains(&&record.file) {
+            } else if private {
                 &mut out.internal_writes
             } else {
                 // Defined in a source file the driver does not include: the
@@ -161,7 +220,8 @@ pub fn of<'a>(graph: &Graph, tree_sources: &[PathBuf], tree_text: &dyn Fn(&Path)
     out.internal_calls.sort();
     out.internal_writes.sort();
     out.interface_writes.sort();
-    out
+    internal_reads.sort();
+    (out, internal_reads)
 }
 
 /// One sentence for a report, or nothing when the reproducer keeps to
@@ -253,6 +313,29 @@ mod tests {
         // name the tree defines only for itself (a static) is, in the driver, somebody else's function.
         let own = "#include \"doc.h\"\nstruct node { int kind; struct node *next; };\nstatic struct node keep;\nint main(void) { keep.kind = 3; keep.next = 0; doc_free(doc_parse(\"x\", 1)); return keep.kind; }\n";
         assert!(of(&graph, &sources, &read, [("driver.c", own)]).through_interface());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A fuzz harness keeps to the interface: an internal call, or a read
+    /// as well as a write of a private structure's field, is reaching past
+    /// it; the interface's own structures are its to read.
+    #[test]
+    fn a_harness_reaches_the_project_through_its_interface_only() {
+        let (root, graph, sources) = tree();
+        let read = |p: &Path| std::fs::read_to_string(root.join(p)).ok();
+        let harness = |body: &str| format!("#include <stddef.h>\n#include <stdint.h>\n#include \"doc.h\"\n{body}\n");
+        let clean = harness("int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { struct doc *x = doc_parse((const char *)d, (int)n); if (x && x->flags) doc_free(x); return 0; }");
+        let past = harness_reach(&graph, &sources, &read, [(".ngnomes-repro/fuzz-1.c", clean.as_str())]);
+        assert!(past.is_empty(), "{past:?}");
+        // Steering by a private structure's field is reaching past it, read or written.
+        let steer = format!("#include \"../src/node.h\"\n{}", harness("int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { struct doc *x = doc_parse((const char *)d, (int)n); if (x && x->root && x->root->kind == 7) doc_free(x); return 0; }"));
+        let past = harness_reach(&graph, &sources, &read, [(".ngnomes-repro/fuzz-2.c", steer.as_str())]);
+        assert_eq!((past.calls.clone(), past.fields.clone()), (vec![], vec!["node.kind".to_string()]), "{past:?}");
+        assert!(past.describe().contains("reads or sets node.kind of a structure the project keeps to itself"));
+        // The same read in a driver says nothing: a driver's approach is about what it sets.
+        assert!(of(&graph, &sources, &read, [("driver.c", steer.as_str())]).through_interface());
+        let call = format!("#include \"../src/node.h\"\n{}", harness("int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { struct doc *x = doc_parse((const char *)d, (int)n); if (x && x->root) node_unlink(x->root); return 0; }"));
+        assert_eq!(harness_reach(&graph, &sources, &read, [(".ngnomes-repro/fuzz-3.c", call.as_str())]).calls, vec!["node_unlink".to_string()]);
         std::fs::remove_dir_all(&root).ok();
     }
 }

@@ -26,6 +26,10 @@ pub struct ScriptedSandbox {
     /// sandbox reports it: no exit code, `timed_out`.
     timeouts: Mutex<Vec<String>>,
     calls: Mutex<Vec<String>>,
+    /// The options each command ran with, parallel to `calls`.
+    options: Mutex<Vec<ExecOptions>>,
+    /// The paths `read_file` was asked for.
+    reads: Mutex<Vec<String>>,
     snapshots: Mutex<Vec<String>>,
     destroyed: Mutex<bool>,
     pub allow_system_changes: bool,
@@ -67,6 +71,15 @@ impl ScriptedSandbox {
     pub fn commands(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
+    /// Each command with the options it ran with (environment, timeout,
+    /// working directory), in order.
+    pub fn executed(&self) -> Vec<(String, ExecOptions)> {
+        self.calls.lock().unwrap().iter().cloned().zip(self.options.lock().unwrap().iter().cloned()).collect()
+    }
+    /// The paths read out of the sandbox, in order.
+    pub fn reads(&self) -> Vec<String> {
+        self.reads.lock().unwrap().clone()
+    }
     pub fn snapshots(&self) -> Vec<String> {
         self.snapshots.lock().unwrap().clone()
     }
@@ -91,6 +104,7 @@ impl Sandbox for ScriptedSandbox {
     }
     async fn exec(&self, command: &str, opts: &ExecOptions) -> Result<CommandOutput> {
         self.calls.lock().unwrap().push(command.to_string());
+        self.options.lock().unwrap().push(opts.clone());
         let seq = self.seq_rules.lock().unwrap().iter_mut().find(|(p, q)| command.contains(p.as_str()) && !q.is_empty()).and_then(|(_, q)| q.pop_front());
         let rule = self.rules.lock().unwrap().iter().find(|(p, _, _)| command.contains(p.as_str())).cloned();
         let (code, stderr) = seq.or_else(|| rule.map(|(_, c, e)| (c, e))).unwrap_or((0, String::new()));
@@ -118,6 +132,7 @@ impl Sandbox for ScriptedSandbox {
         })
     }
     async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+        self.reads.lock().unwrap().push(path.to_string());
         self.files
             .lock()
             .unwrap()

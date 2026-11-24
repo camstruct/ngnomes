@@ -520,6 +520,17 @@ const BEFORE_MAIN: &[&str] = &["constructor", "destructor", "section", "init_pri
 /// member (`.x`, `->x`), a label, an object and a name the harness
 /// declares in an enclosing scope are not the function of that name.
 pub fn screen_harness(path: &str, content: &str, kind: HarnessKind) -> Option<String> {
+    harness_rules(path, content, kind, true)
+}
+
+/// Why a support source of a project harness, a source of the harness's
+/// own directory its builds compile beside it, may not be built: the rules
+/// of a project harness, but for the entry point, which is the harness's.
+pub fn screen_support(path: &str, content: &str) -> Option<String> {
+    harness_rules(path, content, HarnessKind::Project, false)
+}
+
+fn harness_rules(path: &str, content: &str, kind: HarnessKind, entry: bool) -> Option<String> {
     let name = path.rsplit('/').next().unwrap_or(path);
     if !HARNESS_EXTENSIONS.iter().any(|e| name.ends_with(e) && name.len() > e.len()) {
         return Some(format!("`{name}`: a harness is one .c, .cc, .cpp or .cxx file"));
@@ -533,7 +544,7 @@ pub fn screen_harness(path: &str, content: &str, kind: HarnessKind) -> Option<St
     let l = lex(content, Mode::MODERN);
     let code = &l.code;
     let defines = |n: &str| (0..code.len()).any(|k| code[k].is_ident(n) && !member(code, k) && called(code, k));
-    if !defines(HARNESS_ENTRY) {
+    if entry && !defines(HARNESS_ENTRY) {
         return Some(format!("no `{HARNESS_ENTRY}`: a harness defines int {HARNESS_ENTRY}(const uint8_t *data, size_t size)"));
     }
     if defines("main") {
@@ -1764,6 +1775,14 @@ mod tests {
         assert!(screen_harness("fuzz/rec_fuzzer.c", &wrap("#include </fuzz/seeds/s0>"), HarnessKind::Project).is_some(), "no harness includes by an absolute path");
         assert_eq!(RENAMED_HOOKS.iter().map(|(h, _)| *h).collect::<Vec<_>>(), vec!["LLVMFuzzerInitialize", "LLVMFuzzerCustomMutator", "LLVMFuzzerCustomCrossOver", "LLVMFuzzerMutate"]);
         assert_eq!(quoted_includes(&wrap("#include <x.h>\n#include \"sub/y.h\"")), vec!["rec.h".to_string(), "sub/y.h".to_string()]);
+        // A project harness's support source: its rules, without the entry point.
+        let util = "#include <stddef.h>\n#include \"rec.h\"\nint rec_fuzz_twice(const unsigned char *d, size_t n) { assert(n); return rec_parse(d, n) + rec_parse(d, n); }\n";
+        assert_eq!(screen_support("fuzz/util.c", util), None);
+        assert!(screen_harness("fuzz/util.c", util, HarnessKind::Project).is_some_and(|w| w.contains("LLVMFuzzerTestOneInput")));
+        assert!(screen_support("fuzz/util.c", &format!("{util}int main(void) {{ return 0; }}\n")).is_some_and(|w| w.contains("main")));
+        assert!(screen_support("fuzz/util.c", &format!("{util}static void s(void) {{ system(\"x\"); }}\n")).is_some());
+        assert!(screen_support("fuzz/util.h", util).is_some(), "a source of the harness's directory");
+        assert!(screen_support("fuzz/util.c", &format!("{util}int f(void) {{ return LLVMFuzzerRunDriver(0, 0, 0); }}\n")).is_some());
     }
 
     /// A test of the project's own suite is judged by its exit status: it
