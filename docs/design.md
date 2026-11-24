@@ -709,7 +709,7 @@ reproducers are nine-line drivers that call the public API as built.
 | Dangling-pointer kinds belong to the pointer family, and functions the candidate's own text names count as predicted places. | A genuine use-after-free was rejected because the family table was incomplete. |
 | The report a verified claim predicts matches where its family's kinds leave it out, when the claim's own function raises it: its innermost frame in the tree is that function's, by name or, for an inlined static, by line. The verifier names it before any reproduction, from the parser's own names for the reports the builds raise, and a test reads each name back from its sanitizer's words. | In the libXi scan (made while the project was held out, and dev data for reproduction since it was read) 9 runs showed UBSan's misaligned access in the predicted function and were refused as not of the spatial family: 6 for a claim that the gesture class advances the arena by 12 bytes where 16 were reserved, so the classes after it "are then written misaligned. This is undefined behaviour: UBSan flags it", the defect whose upstream fix pads the class "to avoid misalignment"; 3 for doubles placed off 8-byte alignment. Taking the alignment check into the spatial family would match overflow candidates on accesses that have nothing to do with them, since wire-format code misaligns on every message; letting the reproduction agent say which report it expected would let it name whatever it saw. Replayed with no model over the stored runs of four scans, a claim's own words in a sanitizer's wording standing in for the verifier's answer, 25 runs of 5 candidates turn into matches (9 libXi, 3 curl, 13 libxml2, none libexpat), and each report is the claim's own defect: the misaligned class and doubles, a missing return, a handler freed by a failed registration and then closed, a list freed by a failed copy and then used. Of the 63 runs of 14 candidates the family refuses in place, the other 38 stay refused. Taking every report a claim's text names turns 2 more into matches, both a double free by a driver's own deallocator: the one unrelated report met, and why a verdict names one. Placed by any frame of the candidate's file or path, though, a report the family leaves out was in reach of a prediction wherever it was raised: over the same stored scans with zlib's and cJSON's, 137 reports a verdict naming exactly that report would have turned into matches (`rejudge --pool`), 21 of them misaligned accesses in a hash table's file, raised under a callback that a type-confusion claim, with nothing to say about alignment, reached. Held to the innermost frame, 83 remain (69 of them libXi's, none of zlib's, curl's or libexpat's), and of the 25 runs the stand-in turned, 16 still match: libXi's 9, whose accesses are all in the claim's own function, and 7 of libxml2's. Curl's 3, a missing return raised in a callee, and 6 of libxml2's, raised in another function the claim names or in a callee, do not. No match on a stored verdict changes. |
 | A timeout is a hang only where a hang was predicted. | Three race candidates were "reproduced" by stress loops that outran sixty seconds under ThreadSanitizer. |
-| A timeout is no hang while the peer had the target's last message unanswered. | In the libXi scan (held out then, dev data for reproduction since), 105 runs ended on the time limit, every one of them with a peer whose script had run out while the client waited for its next reply; the agents were told only that time had run out. |
+| A timeout is no hang while the peer had the target's last message unanswered, or still held replies for a conversation the target had begun. | In the libXi scan (held out then, dev data for reproduction since), 105 runs ended on the time limit, every one of them with a peer whose script had run out while the client waited for its next reply; the agents were told only that time had run out. A later match there was a client still waiting on a peer that held three of its six replies (below). |
 | A race is placed by its two accesses, not by a caller they share. | A candidate matched on a race between two functions it never mentions; five patch iterations could not silence it. |
 | A memory error predicted behind a race is matched on ThreadSanitizer's report, in a build with atomic coverage counters. | The class check refused the only report such a defect can have, and the instrumentation raced with itself. |
 | A denied tool is refused where it is the command word, and the project's own name is not one. | On a project named after such a tool every path to its own library was refused: 502 tool calls in the stored curl scan. |
@@ -754,9 +754,61 @@ candidate's defect as stored and 2 that only main's judge accepts, 2 that
 were another defect and 6 that were none. None of the 201 records not judged
 that main's judge accepts (174 as stored, 27 that only it accepts) changes.
 Of the 26 judged records still accepted, 16 are the candidate's defect. The
-other 10 are five timeouts, which no rule here places, and five records the
-verifier had marked as reachable only by misuse of the interface, which the
+other 10 are five timeouts, which the hang rules below refuse, and five records
+the verifier had marked as reachable only by misuse of the interface, which the
 intake leaves out of a fresh run.
+
+### Where a hang is placed
+
+A timeout had no frame and no place, and matched any candidate that predicted a
+hang. The same census found 7 such records reproduced as stored (3.3% of the 215;
+18 runs), cited by 6 advisories, 2 of them High. Five were no defect of the
+project: a driver's own loop around a call that returns at once, a client still
+waiting on a peer that held three of its six replies, the reproducer's own
+`timeout 10`, which the Docker backend read as its 60-second limit because both
+exit 124, a build run as the run command, and a driver blocked on its own
+semaphore after calling internal functions. The other two were the candidate's
+defect, and in neither did the stall show it: in one the evidence was the
+library's return codes, and the stall would have come without the defect; the
+other needs a control run that differs only by the defect's precondition. These
+figures are dev data.
+
+| Rule | Why |
+|---|---|
+| **A timeout counts as a hang only where a stack taken at the limit places it.** One with no stack is refused with the reason, never accepted unplaced. | No stored run has a stack, so on the stored evidence the rule refuses all 7, the two candidate defects with them. A timeout that matches unplaced is what a patch can never remove: every one of the five was the driver's or the environment's. |
+| **Checks by code come first:** a peer that still held replies, a build in the run command or a script it runs, the reproducer's own `timeout`. | Each says what was waited on before any stack is read, and what to change: they refuse 3 of the 5 alone. Exit status 124 is what `timeout` returns, so the Docker backend reads it as its own limit only when the wall clock agrees, as the host backend and the test double already did. |
+| **The candidate on the stack of a thread that is running.** A thread waiting in poll, select, read, recv, accept, a sleep, a condition variable, a semaphore, a join or a child is waiting. | A waiting thread waits on something else: input, a timer, another thread, a peer. Both stored candidate defects stalled in a driver loop that waited in a poll or a sleep between calls. |
+| **For a deadlock or improper locking (CWE-833, CWE-667, CWE-764), a thread blocked acquiring a lock.** Elsewhere a lock counts only where the verifier quoted the line that took it. | There the blocked threads are the defect. For any other class, a thread blocked on a lock is waiting for the thread that holds it. |
+| **One call of the driver's that did not return between two stops.** | A driver that calls the target again and again, around a call that returns at once, is in the library most of the time, so one stack has the candidate on it: one of the five was a filter's receive called on an empty buffer in a loop with no wait. The first stop follows each of the driver's calls into the project to its return, so the second can tell one call that never returned from many that did. |
+
+How the stacks are taken was settled on the host (gcc 16, clang 23, gdb 18):
+
+- **The sanitizer's own report at the limit** (`handle_abort=1` with `timeout -s ABRT`)
+  was the cheapest, and failed three ways. With the coverage shim linked, as every
+  reproducer with coverage is, the shim's own SIGABRT handler replaces
+  AddressSanitizer's and no stack is printed. Without it, AddressSanitizer prints
+  the one thread that takes the signal, the main thread: a worker spinning in the
+  candidate while main sat in `pthread_join` read as waiting. One report is one
+  stop, which cannot tell a driver's loop from a call that never returns.
+- **gdb, with the program as its child,** gives every thread's stack, two stops and
+  a breakpoint at each call's return. It needs no permission to attach, which
+  Yama, as many distributions set it, refuses to any process that is not the
+  program's ancestor. gdb's own output goes to a log, the program's where the
+  run's goes. Code's timer is a shell loop beside gdb that interrupts the
+  program, so the script needs no thread of its own inside gdb's Python, whose
+  locking differs between gdb versions.
+- **`/proc`** gives each thread's processor time and the system call it is in. The
+  script reads both at each stop: the kernel's word on whether a thread was
+  running.
+
+What the choice costs: a sampled run must be the program and plain arguments;
+LeakSanitizer cannot run under a tracer, so a sampled run looks for no leak; and
+the program is killed at the limit, as a timeout always killed it, with no
+coverage. Ending it with SIGABRT, so that the shim writes its counters, was tried:
+under ThreadSanitizer the dump inside the handler is a signal-unsafe call, which
+ThreadSanitizer reports as a finding, and the process then stalled. The seven
+stored clusters are to be made again with stacks, and the rule judged again on
+held-out runs.
 
 ## Layer 5 · Patch
 
