@@ -16,8 +16,8 @@ fn installed(tool: &str) -> bool {
 
 /// `scripts/test_runreport.py` writes scan directories, events and records
 /// in the shapes the harness writes them, and reads them with the run
-/// report that `setbench.sh` prints after each scan it scores. Its last
-/// test runs the bench with the stand-in scanner, so it needs git too.
+/// report that `setbench.sh` prints after each scan, scored or not. Two of
+/// its tests run the bench with the stand-in scanner, so it needs git too.
 #[test]
 fn run_report_passes_its_own_tests() {
     if !installed("python3") || !installed("git") {

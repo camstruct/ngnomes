@@ -19,10 +19,11 @@ puts on one screen:
                  completion); beside each layer its agents, their steps,
                  tool calls per step and refusals
   reproduction   clusters done, reproduced, refused, interrupted and not
-                 reproduced; per cluster the tokens, attempts and steps;
-                 the cluster cap's hits; the signals matched; why each
-                 unmatched cluster ended; the clusters that spent most
-                 without running a reproducer
+                 reproduced; the clusters made again from an earlier run
+                 and how that went; per cluster the tokens, attempts and
+                 steps over the window's runs; the cluster cap's hits; the
+                 signals matched; why each unmatched cluster ended; the
+                 clusters that spent most without running a reproducer
   patch          accepted, not accepted, interrupted, and the criteria
                  that failed
   anomalies      one line each, naming the cluster or the agent
@@ -32,8 +33,11 @@ what its last start did, the events from the last scan_started on;
 `all` is everything; a number is the events from that time on, in
 milliseconds since the epoch. A record is kept to the window by the time
 it carries; a kind of record that carries none is kept whole, and the
-report says which. --json OUT writes everything, details included;
---quiet prints only the anomalies.
+report says which. Whether the scan has gone quiet is read from the
+whole stream, whatever the window. Where the events begin after the scan
+did, `all` adds the layer runs run.json keeps from before them. --json
+OUT writes everything, details included; --quiet prints only the
+anomalies.
 
 Every count is decided by code from what the harness wrote, and the
 texts read here are the harness's own, each named where it is written.
@@ -87,7 +91,7 @@ WRITES = {"write_reproducer", "write_file", "edit_file"}
 MAKERS = {"reproduce", "patch"}
 
 MANY_STEPS = 8            # the steps of a first reproduction attempt (reproduction.step_schedule)
-SAME_RUN = 3              # one command run this many times in a row, nothing written between
+SAME_RUN = 3              # one command run this many times by one agent, nothing written between
 LONG = 3600 * 1000        # a model held or unanswered this long was unavailable
 QUIET = 2 * 3600 * 1000   # a scan that reads Running and has recorded nothing this long
 HOUR = 3600 * 1000
@@ -345,19 +349,26 @@ def label(a):
 
 class Stream:
     """What the events of the window say, folded as they are read. A start
-    (scan_started) is one process of the scan: what it left open ends with it."""
+    (scan_started) is one process of the scan: what it left open ends with
+    it. Each start in the window is a run, numbered from 1 (0 is what the
+    window holds before its first start)."""
 
     def __init__(self, since_ms=None):
         self.since_ms = since_ms
         self.n, self.first, self.last, self.win = 0, None, None, 0
-        self.starts, self.finished = [], None
+        self.starts, self.start_of, self.finished = [], {}, None
         self.stages, self.open, self.ran_here = [], {}, set()
         self.tokens = {"layer": {}, "model": {}, "tier": {}}
+        # (layer, cluster) -> run -> the cluster's model calls in that run.
         self.cluster_tokens = {}
         self.agents, self.current, self.steps = {}, {}, {}
         self.holds, self.holding = [], {}
         self.paused, self.pause_from, self.paused_at_end = [], None, False
         self.waits, self.progress, self.texts = [], {}, []
+        # Whatever the window: the stream's last event and whether the scan
+        # stood paused after it, and, before the window, when each layer at
+        # work as it begins was started.
+        self.latest, self.paused_now, self.prior = None, False, {}
 
     def agent(self, e):
         aid = e.get("agent")
@@ -391,24 +402,48 @@ class Stream:
             self.paused.append((self.pause_from, at_ms))
             self.pause_from = None
 
+    def stage(self, layer, start, before, budget=None):
+        """A layer's run in the window. One that began before the window is
+        timed from the window's start, and carries when it began where the
+        events before the window say."""
+        st = {"layer": layer, "start": start, "end": None, "seen": None, "outcome": None, "summary": "", "budget_secs": budget, "before": before,
+              "began": self.prior.get(layer) if before else start, "win": self.win}
+        self.stages.append(st)
+        self.ran_here.add(layer)
+        return st
+
     def add(self, e):
         k, ts, layer, cluster = e.get("event"), e.get("ts_ms") or 0, e.get("layer") or "", e.get("cluster")
+        paused_before = self.paused_now
+        self.latest = ts if self.latest is None else max(self.latest, ts)
+        if k == "scan_started":
+            self.paused_now = False
+        elif k == "paused":
+            self.paused_now = bool(e.get("paused"))
         if self.since_ms is not None and ts < self.since_ms:
+            if k == "scan_started":
+                self.prior = {}
+            elif k == "layer_started":
+                self.prior[layer] = ts
+            elif k == "layer_finished":
+                self.prior.pop(layer, None)
             return
         before = self.last
+        if not self.n and paused_before and self.since_ms is not None and k != "scan_started":
+            # Paused before the window and not resumed before it: paused from its start.
+            self.pause_from = self.since_ms
         self.n += 1
         self.first = ts if self.first is None else min(self.first, ts)
         self.last = ts if self.last is None else max(self.last, ts)
         if k not in ("scan_started", "layer_started", "layer_finished") and layer and layer not in self.ran_here:
             # A layer at work that did not start in the window began before it.
-            self.open[layer] = {"layer": layer, "start": None, "end": None, "seen": None, "outcome": None, "summary": "", "budget_secs": None, "before": True}
-            self.stages.append(self.open[layer])
-            self.ran_here.add(layer)
+            self.open[layer] = self.stage(layer, None, True)
         if k == "scan_started":
             if before is not None:
                 self.ended_with_process(before)
             self.win += 1
             self.starts.append(e)
+            self.start_of[self.win] = ts
             self.finished = None
         elif k == "scan_finished":
             self.finished = e
@@ -416,16 +451,12 @@ class Stream:
         elif k == "layer_started":
             if layer in self.open:
                 self.open[layer].update(seen=before, outcome="no end recorded")
-            self.open[layer] = {"layer": layer, "start": ts, "end": None, "seen": None, "outcome": None, "summary": "", "budget_secs": e.get("budget_secs"), "before": False}
-            self.stages.append(self.open[layer])
-            self.ran_here.add(layer)
+            self.open[layer] = self.stage(layer, ts, False, e.get("budget_secs"))
         elif k == "layer_finished":
-            self.ran_here.add(layer)
             st = self.open.pop(layer, None)
             if st is None:
                 # Begun before the window: its time in the window runs from the window's start.
-                st = {"layer": layer, "start": None, "seen": None, "budget_secs": None, "before": True}
-                self.stages.append(st)
+                st = self.stage(layer, None, True)
             st.update(end=ts, outcome=outcome_words(e.get("outcome")), summary=e.get("summary") or "")
             self.text(e, "its outcome", st["outcome"])
             self.text(e, "its summary", st["summary"])
@@ -434,7 +465,7 @@ class Stream:
             for book, key in (("layer", layer), ("model", model), ("tier", e.get("tier") or "none")):
                 spend(self.tokens[book].setdefault(key, ledger()), e)
             if cluster:
-                spend(self.cluster_tokens.setdefault((layer, cluster, self.win), ledger()), e)
+                spend(self.cluster_tokens.setdefault((layer, cluster), {}).setdefault(self.win, ledger()), e)
                 # A cluster's attempts run one after the other: the call is the running one's.
                 a = self.agents.get(self.current.get((layer, cluster)))
                 if a is not None:
@@ -488,7 +519,8 @@ class Stream:
                 self.paused.append((self.pause_from, ts))
                 self.pause_from = None
         elif k == "layer_progress":
-            self.progress[(layer, e.get("what"))] = (e.get("done"), e.get("total"))
+            # The layer's own count, per run: what that run set out to do.
+            self.progress[(layer, e.get("what"), self.win)] = (e.get("done"), e.get("total"))
 
     def close(self, running):
         """The window's end: a layer still open runs on when the scan does,
@@ -512,11 +544,15 @@ class Stream:
 
 # --- records -----------------------------------------------------------------
 
+def unique(items):
+    """The records of a file, a record the store wrote again once, as it was written last."""
+    return list({r.get("id", i): r for i, r in enumerate(items)}.values())
+
+
 def windowed(items, start_s):
     """(the records kept, how, how many there are): with a window, those
-    created in it where the records carry a time, else all of them. A record
-    the store wrote again counts once, as it was written last."""
-    items = list({r.get("id", i): r for i, r in enumerate(items)}.values())
+    created in it where the records carry a time, else all of them."""
+    items = unique(items)
     if start_s is None:
         return items, "all", len(items)
     if items and not any(isinstance(r.get("created_at"), (int, float)) for r in items):
@@ -589,18 +625,22 @@ def failures(v):
 # --- reproduction ------------------------------------------------------------
 
 # A cluster's state, in words.
-STATES = {"done": "done", "in progress": "in progress", "left": "left without a record", "gone": "no longer stored"}
+STATES = {"done": "done", "in progress": "in progress", "cut short": "made again and cut short", "left": "left without a record",
+          "remade": "left, and clustered afresh", "gone": "no longer stored"}
 
-ENDED = ["interrupted", "refused", "cap", "scan budget", "stopped", "never wrote a reproducer", "wrote but never ran", "never built",
+ENDED = ["interrupted", "refused", "cap", "scan budget", "stopped", "non-viable", "never wrote a reproducer", "wrote but never ran", "never built",
          "ran with another signal", "reached the function without a signal", "ran without reaching the candidate's function", "ran without coverage"]
 
 
 def why_ended(rec, attempt):
     """Why a cluster that did not reproduce ended: the first stop from
     outside its attempts that holds (the model, the provider, a cap, the
-    operator), else how far its runs got. The runs are read from the
-    record, which holds each run whole with its coverage verdict
-    (RunRecord::reachability, what the run tools' answer states)."""
+    operator), then the agent's own (`non_viable`: the candidate's file
+    never ran in the iterations reproduction.give_up_after_unreached
+    allows; the layer counts it apart too), else how far its runs got. The
+    runs are read from the record, which holds each run whole with its
+    coverage verdict (RunRecord::reachability, what the run tools' answer
+    states). `attempt` is the attempts of the run that made the record."""
     notes, outs = rec.get("notes") or "", [a["outcome"] or "" for a in attempt]
     if interrupted(rec):
         return "interrupted"
@@ -612,6 +652,8 @@ def why_ended(rec, attempt):
         return "scan budget"
     if any(s in notes for s in STOPPED):
         return "stopped"
+    if rec.get("non_viable"):
+        return "non-viable"
     made = rec.get("runs") or []
     if not made and not any(runs(a) for a in attempt):
         return "wrote but never ran" if rec.get("files") or any(writes(a) for a in attempt) else "never wrote a reproducer"
@@ -635,23 +677,25 @@ def signal_of(r):
 
 
 def same_run(a, made=None):
-    """The most times an agent ran one command in a row with nothing written
-    between: (times, tool, command). A reproduction attempt's runs are read
-    whole from its record (`made`, when they line up one for one with the
-    calls that made a run): the event keeps only the head of a call's
-    arguments, and two peer scripts differ past it. Otherwise a call whose
-    arguments were cut is no command that can be compared."""
+    """The most times an agent ran one command with nothing written since
+    its first run of it, whatever else it ran between: (times, tool,
+    command). A successful write starts the count again: what runs after
+    it runs something new. A reproduction attempt's runs are read whole
+    from its record (`made`, when they line up one for one with the calls
+    that made a run): the event keeps only the head of a call's arguments,
+    and two peer scripts differ past it. Otherwise a call whose arguments
+    were cut is no command that can be compared."""
     making = [c for c in a["calls"] if c["tool"] in REPRO_RUNS and ok(c)]
     aligned = made is not None and len(made) == len(making)
-    best, last, n, k = (0, "", ""), None, 0, 0
+    best, seen, k = (0, "", ""), Counter(), 0
     for c in a["calls"]:
         if c["tool"] in WRITES:
             if ok(c):
-                last, n = None, 0
+                seen.clear()
             continue
         if not ok(c):
             continue
-        key, shown = (c["tool"] + "\0" + c["args"], c["args"]) if not c["cut"] else (None, c["args"])
+        key, shown = (c["tool"] + "\0" + c["args"] if not c["cut"] else None), c["args"]
         if c["tool"] in REPRO_RUNS:
             if aligned:
                 r = made[k]
@@ -659,29 +703,56 @@ def same_run(a, made=None):
                 shown = " ; ".join(x for x in (r.get("build_command"), r.get("run_command")) if x)
             k += 1
         if key is None:
-            last, n = None, 0
             continue
-        n, last = (n + 1 if key == last else 1), key
-        if n > best[0]:
-            best = (n, c["tool"], shown)
+        seen[key] += 1
+        if seen[key] > best[0]:
+            best = (seen[key], c["tool"], shown)
     return best
 
 
-def reproduction(s, repros, window_clusters, all_clusters, cands, running):
-    """Layer 4, cluster by cluster, from its record and its attempts. A
-    cluster with no record is in progress while the run that made its
-    attempts runs, left when that run ended, and gone when the store no
-    longer holds the cluster either (an earlier run's, since replaced)."""
+def iteration_of(a, i):
+    """An attempt's iteration, 0 the first: the number its label gives (the
+    reproduction agent writes it), else its place among its run's attempts."""
+    m = re.search(r"\(iteration (\d+)", a.get("label") or "")
+    return int(m.group(1)) - 1 if m else i
+
+
+def outcome_of(rec):
+    """A record's outcome, as the layer reads it."""
+    return "reproduced" if reproduced(rec) else "interrupted" if interrupted(rec) else "refused" if refused(rec) else "not reproduced"
+
+
+def reproduction(s, repros, every, window_clusters, all_clusters, cands, live):
+    """Layer 4, cluster by cluster, from its record and its attempts.
+    `repros` are the records kept to the window, `every` all the store
+    holds; a cluster's figures are summed over the window's runs. A
+    cluster is
+
+      done         when a record kept to the window stands for it;
+      in progress  while the run still going makes it, afresh or again: a
+                   record that run is to replace counts for nothing until
+                   it is replaced;
+      cut short    when a run that ended made it again and wrote nothing:
+                   the store keeps the record from before (one kept to the
+                   window is done, and marked so);
+      left         when a run that ended attempted it and there is no record;
+      remade       when it was left and a later cluster of the same
+                   representative candidate took its place (a resume
+                   clusters such a candidate afresh);
+      gone         when there is no record and the store no longer holds
+                   the cluster either (an earlier run's, since replaced)."""
     layer = "reproduction"
     by_id = {c["id"]: c for c in all_clusters if c.get("id")}
+    kept = {r.get("id") for r in repros}
     own, promoted = {}, []
-    for r in repros:
+    for r in every:
         cl = by_id.get(r.get("cluster"))
         mine = not (r.get("notes") or "").startswith(PROMOTED)
         if cl and mine:
             mine = r.get("candidate") == cl.get("representative") or r.get("candidate") in (cl.get("members") or [])
         if not mine:
-            promoted.append(r)
+            if r.get("id") in kept:
+                promoted.append(r)
         elif (r.get("created_at") or 0) >= (own.get(r.get("cluster")) or {}).get("created_at", -1):
             own[r.get("cluster")] = r
     attempts = {}
@@ -689,57 +760,103 @@ def reproduction(s, repros, window_clusters, all_clusters, cands, running):
         if a["layer"] == layer and a["cluster"]:
             attempts.setdefault(a["cluster"], []).append(a)
     rows = []
-    for cid in sorted(set(own) | set(attempts), key=str):
+    for cid in sorted({c for c, r in own.items() if r.get("id") in kept} | set(attempts), key=str):
         ags = sorted(attempts.get(cid, []), key=lambda a: a["start"] or 0)
-        latest = max((a["win"] for a in ags), default=None)
-        attempt = [a for a in ags if a["win"] == latest]
+        runs_of = {}
+        for a in ags:
+            runs_of.setdefault(a["win"], []).append(a)
+        latest = max(runs_of, default=None)
+        began = {w: run[0]["start"] or 0 for w, run in runs_of.items()}
         rec = own.get(cid)
-        # A record older than the attempts is one they are making again.
-        if rec and attempt and attempt[0]["start"] and (rec.get("created_at") or 0) * 1000 < attempt[0]["start"] - 1000:
-            rec = None
-        cand = cands.get((by_id.get(cid) or {}).get("representative")) or cands.get((rec or {}).get("candidate")) or {}
-        function = cand.get("function_name") or next((a["label"].split(": ", 1)[1].split(" (")[0] for a in attempt if ": " in a["label"]), "?")
-        usage = s.cluster_tokens.get((layer, cid, latest))
-        caps = [m for m in (CAP_OF.search(t) for t in [(rec or {}).get("notes") or ""] + [a["outcome"] or "" for a in attempt]) if m]
-        if rec:
+        # A record's time is in whole seconds: written by attempts that began before its second ended.
+        written = (rec.get("created_at") or 0) * 1000 + 1000 if rec else None
+        made_by = max((w for w in runs_of if began[w] <= written), default=None) if rec else None
+        older = rec is not None and latest is not None and began[latest] > written
+        making = live and latest == s.win
+        cl = by_id.get(cid) or {}
+        if rec is not None and older and making:
+            state = "in progress"
+        elif rec is not None and rec.get("id") in kept:
             state = "done"
+        elif rec is not None:
+            state = "cut short"
         elif cid not in by_id:
             state = "gone"
-        elif latest == s.win and (running or any(a["end"] is None for a in attempt)):
+        elif making:
             state = "in progress"
         else:
             state = "left"
-        row = {"cluster": cid, "function": function, "family": cand.get("family"), "state": state,
-               "fresh": fresh(usage) if usage else None, "total": whole(usage) if usage else None, "calls": usage["calls"] if usage else 0,
-               "attempts": len(attempt) if attempt else (rec or {}).get("iterations"), "steps": sum(steps_of(a) for a in attempt) if attempt else None,
-               "writes": sum(writes(a) for a in attempt), "runs": sum(runs(a) for a in attempt),
-               "builds_failed": sum(1 for a in attempt for c in a["calls"] if c["tool"] in REPRO_RUNS and c["head"].startswith("BUILD FAILED")),
-               "refused_attempts": sum(1 for a in attempt if refusal(a)), "models": dict(sum((a["models"] for a in attempt), Counter())),
-               "cap": bool(caps) or any(TASK_CAP in (a["outcome"] or "") for a in attempt), "cap_of": int(caps[0].group(2)) if caps else None, "cap_at": None,
-               "agents": [{"agent": a["id"], "label": a["label"], "steps": steps_of(a), "outcome": short(a["outcome"], 200) or None,
-                           "writes": writes(a), "runs": runs(a), "fresh": fresh(a["usage"])} for a in attempt]}
-        if row["cap"]:
-            row["cap_at"] = next((i + 1 for i, a in enumerate(attempt) if TASK_CAP in (a["outcome"] or "")), None) or (rec or {}).get("iterations")
-        if rec:
+        cand = cands.get(cl.get("representative")) or cands.get((rec or {}).get("candidate")) or {}
+        function = cand.get("function_name") or next((a["label"].split(": ", 1)[1].split(" (")[0] for a in ags if ": " in a["label"]), "?")
+        usage = ledger()
+        for t in (s.cluster_tokens.get((layer, cid)) or {}).values():
+            for k in usage:
+                usage[k] += t[k]
+        notes = (rec.get("notes") or "") if rec is not None and rec.get("id") in kept else ""
+        caps = [m for m in (CAP_OF.search(t) for t in [notes] + [a["outcome"] or "" for a in ags]) if m]
+        bound = [iteration_of(a, i) + 1 for w in sorted(runs_of) for i, a in enumerate(runs_of[w]) if TASK_CAP in (a["outcome"] or "")]
+        row = {"cluster": cid, "function": function, "family": cand.get("family"), "representative": cl.get("representative") or (rec or {}).get("candidate"),
+               "state": state, "runs_of_layer": len(runs_of),
+               # Taken up again: before the window's last attempts at it came a record, another run's attempts, or the cluster's own record stored before that run began.
+               "again": older or len(runs_of) > 1 or (bool(cl) and s.start_of.get(latest) is not None and (cl.get("created_at") or 0) * 1000 + 1000 <= s.start_of[latest]),
+               "cut_short": older and not making,
+               "fresh": fresh(usage) if usage["calls"] else None, "total": whole(usage) if usage["calls"] else None, "calls": usage["calls"],
+               "attempts": len(ags) if ags else (rec or {}).get("iterations"), "steps": sum(steps_of(a) for a in ags) if ags else None,
+               "writes": sum(writes(a) for a in ags), "runs": sum(runs(a) for a in ags),
+               "builds_failed": sum(1 for a in ags for c in a["calls"] if c["tool"] in REPRO_RUNS and c["head"].startswith("BUILD FAILED")),
+               "refused_attempts": sum(1 for a in ags if refusal(a)), "models": dict(sum((a["models"] for a in ags), Counter())),
+               "cap": bool(caps or bound), "cap_of": int(caps[0].group(2)) if caps else None,
+               "cap_at": bound[-1] if bound else ((rec or {}).get("iterations") if caps else None),
+               "agents": [{"agent": a["id"], "label": a["label"], "run": a["win"], "steps": steps_of(a), "outcome": short(a["outcome"], 200) or None,
+                           "writes": writes(a), "runs": runs(a), "fresh": fresh(a["usage"])} for a in ags]}
+        record_run = runs_of.get(made_by, []) if made_by is not None else []
+        if state == "done":
             row.update(record=rec.get("id"), sanitizer=rec.get("sanitizer"), iterations=rec.get("iterations"), notes=short(rec.get("notes"), 300),
-                       outcome="reproduced" if reproduced(rec) else "interrupted" if interrupted(rec) else "refused" if refused(rec) else "not reproduced",
-                       flaky=bool(rec.get("flaky")) if reproduced(rec) else None, signal=signal_of(rec) if reproduced(rec) else None,
-                       ended=None if reproduced(rec) else why_ended(rec, attempt),
+                       outcome=outcome_of(rec), flaky=bool(rec.get("flaky")) if reproduced(rec) else None, signal=signal_of(rec) if reproduced(rec) else None,
+                       ended=None if reproduced(rec) else why_ended(rec, record_run), stands=None,
                        ran=row["runs"] > 0 or any((r.get("executions") or 0) > 0 for r in rec.get("runs") or []))
         else:
-            row.update(outcome=None, ended=None, ran=row["runs"] > 0)
-        row["_attempt"], row["_rec"] = attempt, rec
+            row.update(outcome=None, ended=None, ran=row["runs"] > 0, stands=outcome_of(rec) if rec is not None else None)
+        # The attempts the record's runs line up with, and the record.
+        row["_attempt"], row["_rec"] = (record_run, rec) if state == "done" else (runs_of.get(latest, []), None)
         rows.append(row)
+    # A cluster left by a run that ended, whose candidate a later cluster
+    # stands for: one made after its last attempt, or one at work or done.
+    made = {}
+    for c in all_clusters:
+        made.setdefault(c.get("representative"), []).append(((c.get("created_at") or 0) * 1000, c.get("id")))
+    taken = {r["representative"] for r in rows if r["state"] not in ("left", "gone")}
+    for r in rows:
+        last = max((a["start"] or 0 for a in attempts.get(r["cluster"], [])), default=0)
+        if r["state"] == "left" and (r["representative"] in taken or any(t > last and other != r["cluster"] for t, other in made.get(r["representative"], []))):
+            r["state"] = "remade"
     done = [r for r in rows if r["state"] == "done"]
     unmatched = [r for r in done if r["outcome"] != "reproduced"]
     capped = [r for r in rows if r["cap"]]
+    again = [r for r in rows if r["again"]]
+    # Of how many. One run read: the layer's own count of the clusters it
+    # queued, once it has counted one done; before that, the clusters
+    # known so far, at least. Several runs: each cluster they made or
+    # worked on once, by its representative candidate, which a cluster
+    # made afresh on a resume keeps; those no longer stored are apart.
+    in_runs = sorted({st["win"] for st in s.stages if st["layer"] == layer} | {a["win"] for run in attempts.values() for a in run})
+    known = {r["representative"] or r["cluster"] for r in rows if r["state"] != "gone"} | {c.get("representative") or c.get("id") for c in window_clusters}
+    counted = (s.progress.get((layer, "clusters", in_runs[0])) or (None, None))[1] if len(in_runs) == 1 else None
+    if counted:
+        of, by = counted, "the layer"
+    else:
+        of, by = len(known), "the runs" if len(in_runs) > 1 else "known so far"
     return {
-        "clusters": (s.progress.get((layer, "clusters")) or (None, None))[1] or len(window_clusters) or len(done),
+        "clusters": of, "counted_by": by, "runs": len(in_runs),
         "done": len(done), "in_progress": sum(1 for r in rows if r["state"] == "in progress"), "left": sum(1 for r in rows if r["state"] == "left"),
+        "cut_short": sum(1 for r in rows if r["state"] == "cut short"), "remade": sum(1 for r in rows if r["state"] == "remade"),
         "gone": sum(1 for r in rows if r["state"] == "gone"),
         "reproduced": sum(1 for r in done if r["outcome"] == "reproduced"), "flaky": sum(1 for r in done if r.get("flaky")),
         "refused": sum(1 for r in done if r["outcome"] == "refused"), "interrupted": sum(1 for r in done if r["outcome"] == "interrupted"),
         "not_reproduced": sum(1 for r in done if r["outcome"] == "not reproduced"),
+        "again": {"clusters": len(again), "done": dict(Counter(r["outcome"] for r in again if r["state"] == "done" and not r["cut_short"]).most_common()),
+                  "in_progress": sum(1 for r in again if r["state"] == "in progress"),
+                  "cut_short": dict(Counter(r["outcome"] or r["stands"] for r in again if r["cut_short"]).most_common())},
         "signals": dict(Counter(r["signal"] for r in done if r["signal"]).most_common()),
         "promoted": dict(Counter(signal_of(r) for r in promoted).most_common()),
         "per_cluster": {"fresh_tokens": spread([r["fresh"] for r in done]), "attempts": spread([r["attempts"] for r in done]), "steps": spread([r["steps"] for r in done])},
@@ -779,6 +896,19 @@ def patching(patches, cands):
 
 # --- the report --------------------------------------------------------------
 
+def run_stage(st):
+    """A layer's run as run.json records it once it ended: no hold, no budget."""
+    a, b = (st.get("started_at") or 0) * 1000, (st.get("finished_at") or 0) * 1000
+    return {"layer": st.get("stage"), "start_ms": a, "end_ms": b, "began_ms": a, "running": False, "outcome": outcome_words(st.get("outcome")),
+            "began_before_window": False, "wall_ms": b - a, "held_ms": 0, "budget_secs": 0, "counted_ms": b - a, "summary": st.get("summary") or "", "from": "run.json"}
+
+
+def run_tokens(t):
+    """run.json's count of a layer's model calls, or the scan's, as a ledger."""
+    t = t or {}
+    return {"calls": t.get("calls") or 0, "prompt": t.get("prompt_tokens") or 0, "completion": t.get("completion_tokens") or 0, "cached": t.get("cached_tokens") or 0}
+
+
 def build(scan_dir, since="resume", now_ms=None):
     """Everything the report says, as one record."""
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
@@ -800,11 +930,11 @@ def build(scan_dir, since="resume", now_ms=None):
     start_s = None if begin is None else int(begin // 1000)
 
     info, kept = {}, {}
-    every = {name: list(records(os.path.join(scan_dir, name + ".jsonl"))) for name in ("reproducers", "clusters", "patches")}
+    every = {name: unique(records(os.path.join(scan_dir, name + ".jsonl"))) for name in ("reproducers", "clusters", "patches")}
     for name, items in every.items():
         kept[name], how, of = windowed(items, start_s)
         info[name] = {"kept": len(kept[name]), "of": of, "how": how}
-    wanted = {c.get("representative") for c in every["clusters"]} | {r.get("candidate") for r in kept["reproducers"]} | {p.get("candidate") for p in kept["patches"]}
+    wanted = {c.get("representative") for c in every["clusters"]} | {r.get("candidate") for r in every["reproducers"]} | {p.get("candidate") for p in kept["patches"]}
     cands = {c["id"]: {"function_name": c.get("function_name"), "family": c.get("family")} for c in records(os.path.join(scan_dir, "candidates.jsonl")) if c.get("id") in wanted}
 
     held = [(h["start"], h["end"]) for h in s.holds]
@@ -813,31 +943,42 @@ def build(scan_dir, since="resume", now_ms=None):
         stop = st["end"] if st["end"] is not None else st["seen"]
         wall = stop - st["start"] if st["start"] is not None and stop is not None else None
         held_ms = overlap(held, st["start"], stop) if wall is not None else 0
-        stages.append({"layer": st["layer"], "start_ms": st["start"], "end_ms": st["end"], "running": st["outcome"] == "running", "outcome": st["outcome"],
+        stages.append({"layer": st["layer"], "start_ms": st["start"], "end_ms": st["end"], "began_ms": st["began"], "running": st["outcome"] == "running", "outcome": st["outcome"],
                        "began_before_window": st["before"], "wall_ms": wall, "held_ms": held_ms, "budget_secs": st.get("budget_secs") or 0,
-                       "counted_ms": wall - held_ms if wall is not None else None, "summary": st.get("summary") or ""})
+                       "counted_ms": wall - held_ms if wall is not None else None, "summary": st.get("summary") or "", "from": "events"})
     tokens = {book: {k: booked(t) for k, t in rows.items()} for book, rows in s.tokens.items()}
+    early, before = [], ledger()
     if not s.n:
         # No events: what run.json says of the layers that ran in the window.
         for st in run.get("stages") or []:
             if start_s is None or (st.get("started_at") or 0) >= start_s:
-                a, b = (st.get("started_at") or 0) * 1000, (st.get("finished_at") or 0) * 1000
-                stages.append({"layer": st.get("stage"), "start_ms": a, "end_ms": b, "running": False, "outcome": outcome_words(st.get("outcome")),
-                               "began_before_window": False, "wall_ms": b - a, "held_ms": 0, "budget_secs": 0, "counted_ms": b - a, "summary": st.get("summary") or ""})
-                t = st.get("tokens") or {}
-                led = {"calls": t.get("calls") or 0, "prompt": t.get("prompt_tokens") or 0, "completion": t.get("completion_tokens") or 0, "cached": t.get("cached_tokens") or 0}
+                stages.append(run_stage(st))
+                led = run_tokens(st.get("tokens"))
                 if led["calls"] or whole(led):
                     prior = tokens["layer"].get(st.get("stage")) or ledger()
                     tokens["layer"][st.get("stage")] = booked({k: prior[k] + led[k] for k in led})
+    elif begin is None:
+        # The whole scan, and the events may begin after it did (a stream
+        # kept from a later start on): run.json keeps the layer runs that
+        # ended before them. Its seconds are whole, so one that began in the
+        # second of the first event is the stream's.
+        early = [st for st in run.get("stages") or [] if ((st.get("started_at") or 0) + 1) * 1000 <= s.first]
+        stages[:0] = [run_stage(st) for st in early]
+        for st in early:
+            for k, v in run_tokens(st.get("tokens")).items():
+                before[k] += v
     # The layers in the order they ran, then any other the calls name.
     order = list(dict.fromkeys([st["layer"] for st in stages] + list(tokens["layer"]) + [a["layer"] for a in s.agents.values()]))
     tokens["layer"] = {k: tokens["layer"][k] for k in order if k in tokens["layer"]}
     for book in ("model", "tier"):
         tokens[book] = dict(sorted(tokens[book].items(), key=lambda kv: -kv[1]["total"]))
-    all_calls = ledger()
+    all_calls = dict(before)
     for t in tokens["layer"].values():
         for k in all_calls:
             all_calls[k] += t[k]
+    # What run.json counts and neither the events nor its earlier layer runs do.
+    unseen = fresh(run_tokens(run.get("tokens"))) - fresh(all_calls) if begin is None and s.n else 0
+    tokens["before_events"] = booked(before) if early else None
     tokens["all"] = booked(all_calls)
     agents = {}
     for layer in order:
@@ -850,14 +991,18 @@ def build(scan_dir, since="resume", now_ms=None):
     refusals = {"attempts": len(s.agents), "refused": len(refusing), "by_layer": dict(Counter(a["layer"] for a in refusing).most_common()),
                 "by_model": dict(Counter(refused_by(a) for a in refusing).most_common())}
 
-    repro = reproduction(s, kept["reproducers"], kept["clusters"], every["clusters"], cands, running)
+    # The reproduction layer still at work when the window ends: what it makes is in progress.
+    live = any(st["layer"] == "reproduction" and st["outcome"] == "running" for st in s.stages)
+    repro = reproduction(s, kept["reproducers"], every["reproducers"], kept["clusters"], every["clusters"], cands, live)
     report = {"made_ms": now_ms,
               "scan": {"dir": os.path.abspath(scan_dir), "id": run.get("id") or os.path.basename(os.path.abspath(scan_dir)), "status": status,
                        "root": (run.get("scope") or {}).get("root"), "operator": (run.get("scope") or {}).get("operator")},
               "window": {"since": since, "start_ms": begin if begin is not None else s.first, "end_ms": s.last, "events": s.n, "of": n_events, "starts": len(s.starts),
                          "resumed": bool((start or {}).get("resumed")) if since == "resume" else None, "layers": (start or {}).get("layers") if since == "resume" else None,
                          "start_recorded": start is not None, "finished": status_words(str(s.finished.get("status"))) if s.finished else None,
-                         "paused_at_end": s.paused_at_end},
+                         "paused_at_end": s.paused_at_end, "stream_last_ms": s.latest,
+                         "before_events": {"stages": len(early), "from_ms": (early[0].get("started_at") or 0) * 1000, "fresh": fresh(before)} if early else None,
+                         "unseen_fresh": unseen if unseen > 0 else None},
               "records": info, "stages": stages,
               "holds": [{"model": h["model"], "start_ms": h["start"], "end_ms": h["end"], "held_ms": h["end"] - h["start"], "lifted": h["lifted"], "why": h["why"]} for h in s.holds],
               "held_ms": union(held), "tokens": tokens, "agents": agents, "refusals": refusals, "reproduction": repro, "patch": patching(kept["patches"], cands)}
@@ -883,12 +1028,15 @@ def anomalies(report, s, repro, now_ms):
         out.append({"kind": kind, "text": text, "layer": layer, "cluster": cluster, "agent": agent})
 
     # The scan's process ended without saying how: run.json still reads
-    # Running and nothing has been recorded for hours. A pause is the operator's.
-    if report["scan"]["status"] == "Running" and s.last is not None and now_ms - s.last >= QUIET and not s.paused_at_end:
-        flag("quiet", "the scan reads Running but has recorded nothing for %s, since %s: its process may have ended without recording how" % (dur(now_ms - s.last), at(s.last)))
+    # Running and the stream, whatever the window, has recorded nothing for
+    # hours. A pause is the operator's.
+    if report["scan"]["status"] == "Running" and s.latest is not None and now_ms - s.latest >= QUIET and not s.paused_now:
+        flag("quiet", "the scan reads Running but has recorded nothing for %s, since %s: its process may have ended without recording how" % (dur(now_ms - s.latest), at(s.latest)))
     for st in report["stages"]:
         if st["outcome"] == "no end recorded":
-            flag("layer failed", "%s started at %s and has no end recorded: its process stopped first" % (st["layer"], at(st["start_ms"])), st["layer"])
+            began = ("began before the window" if st["began_ms"] is None else "started at %s, before the window," % at(st["began_ms"])) if st["began_before_window"] \
+                else "started at %s" % at(st["start_ms"])
+            flag("layer failed", "%s %s and has no end recorded: its process stopped first" % (st["layer"], began), st["layer"])
         elif st["outcome"] not in ("Succeeded", "running") and CANCELLED not in st["outcome"]:
             flag("layer failed", "%s ended %s (%s)" % (st["layer"], short(st["outcome"], 160), at(st["end_ms"])), st["layer"])
     seen = set()
@@ -958,11 +1106,12 @@ def anomalies(report, s, repro, now_ms):
     for a in sorted(s.agents.values(), key=lambda a: a["start"] or 0):
         made, row = None, rows.get(a["cluster"]) if a["layer"] == "reproduction" else None
         if row and row["_rec"] and a in row["_attempt"]:
-            i = row["_attempt"].index(a)
+            # The record's runs of this attempt: those of its iteration.
+            i = iteration_of(a, row["_attempt"].index(a))
             made = [x for x in row["_rec"].get("runs") or [] if x.get("iteration") == i]
         times, tool, shown = same_run(a, made)
         if times >= SAME_RUN:
-            flag("same run", "%s: %s %d times in a row, nothing written between: %s" % (label(a), tool, times, short(shown, 100)), a["layer"], a["cluster"], a["id"])
+            flag("same run", "%s: %s %d times, nothing written between: %s" % (label(a), tool, times, short(shown, 100)), a["layer"], a["cluster"], a["id"])
     return out
 
 
@@ -1005,8 +1154,16 @@ def text(rep, quiet=False):
             what = "from the time given"
         w("window: %s, %s to %s, %s; %d of %d event(s)%s" % (what, at(win["start_ms"]), at(win["end_ms"], win["start_ms"]), dur((win["end_ms"] or 0) - (win["start_ms"] or 0)),
                                                          win["events"], win["of"], "; it ended %s" % win["finished"] if win["finished"] else ""))
+        early = win.get("before_events")
+        if early or win.get("unseen_fresh"):
+            # The events begin after the scan did, or miss what run.json counts.
+            w("  the events do not hold the whole scan:%s%s" % (
+                " run.json has %d layer run(s) from %s on that ended before the first event (%s fresh tokens)" % (early["stages"], at(early["from_ms"]), tok(early["fresh"])) if early else "",
+                "%s run.json counts %s fresh tokens more than these hold" % (";" if early else "", tok(win["unseen_fresh"])) if win.get("unseen_fresh") else ""))
+    elif win["of"]:
+        w("window: no event from %s on; the last of the scan's %d event(s) was at %s" % (at(win["start_ms"]), win["of"], at(win["stream_last_ms"])))
     else:
-        w("window: no event recorded%s" % ("" if win["of"] else ": the scan has no events.jsonl"))
+        w("window: no event recorded%s" % ("" if os.path.exists(os.path.join(sc["dir"], "events.jsonl")) else ": the scan has no events.jsonl"))
     how = {"by time": "kept to the window by the time they carry", "all": "all of them", "untimed": "all of them, as they carry no time"}
     groups = {}
     for name, r in rep["records"].items():
@@ -1055,7 +1212,10 @@ def text(rep, quiet=False):
             t, g = tk["layer"].get(layer) or booked(ledger()), ag.get(layer)
             w("  %-28s %6d %9s %9s %7s %7s %10s %7s" % (short(layer or "-", 28), t["calls"], tok(t["fresh"]), tok(t["total"]), g["agents"] if g else "-", g["steps"] if g else "-",
                                                      "%.2f" % (g["tool_calls"] / g["steps"]) if g and g["steps"] else "-", g["refused"] if g else "-"))
-        if len(tk["layer"]) > 1:
+        if tk.get("before_events"):
+            t = tk["before_events"]
+            w("  %-28s %6d %9s %9s" % ("before the events (run.json)", t["calls"], tok(t["fresh"]), tok(t["total"])))
+        if len(tk["layer"]) > 1 or tk.get("before_events"):
             w("  %-28s %6d %9s %9s" % ("all", tk["all"]["calls"], tok(tk["all"]["fresh"]), tok(tk["all"]["total"])))
         for book, n in (("model", 3), ("tier", 3)):
             items = list(tk[book].items())
@@ -1077,9 +1237,18 @@ def text(rep, quiet=False):
     else:
         state = ["%d in progress" % rp["in_progress"]] if rp["in_progress"] else []
         state += ["%d left without a record by a run that ended" % rp["left"]] if rp["left"] else []
-        w("reproduction: %d of %d cluster(s) done%s%s" % (rp["done"], rp["clusters"], "".join(", " + x for x in state),
-                                                          "; %d of an earlier run no longer stored" % rp["gone"] if rp["gone"] else ""))
+        state += ["%d made again and cut short" % rp["cut_short"]] if rp["cut_short"] else []
+        w("reproduction: %d of %s%d cluster(s) done%s%s%s" % (rp["done"], "at least " if rp["counted_by"] == "known so far" else "", rp["clusters"],
+                                                              " over %d runs" % rp["runs"] if rp["runs"] > 1 else "", "".join(", " + x for x in state),
+                                                              "; %d of an earlier run no longer stored" % rp["gone"] if rp["gone"] else ""))
         w("  reproduced %d%s, refused %d, interrupted %d, not reproduced %d" % (rp["reproduced"], " (%d flaky)" % rp["flaky"] if rp["flaky"] else "", rp["refused"], rp["interrupted"], rp["not_reproduced"]))
+        ag = rp["again"]
+        if ag["clusters"]:
+            # Clusters an earlier run had taken up: how their retries went.
+            parts = ["done %d: %s" % (sum(ag["done"].values()), counts(ag["done"]))] if ag["done"] else []
+            parts += ["in progress %d" % ag["in_progress"]] if ag["in_progress"] else []
+            parts += ["cut short %d, the earlier record standing: %s" % (sum(ag["cut_short"].values()), counts(ag["cut_short"]))] if ag["cut_short"] else []
+            w("  made again: %d%s" % (ag["clusters"], " (%s)" % "; ".join(parts) if parts else ""))
         if rp["signals"]:
             w("  signals matched: " + short(counts(rp["signals"]), 150))
         if rp["promoted"]:
@@ -1088,7 +1257,7 @@ def text(rep, quiet=False):
         if pc["fresh_tokens"]["n"] or pc["attempts"]["n"]:
             parts = ["%s %s / %s / %s" % (name, f(pc[key]["median"]), f(pc[key]["p90"]), f(pc[key]["max"]))
                      for name, key, f in (("fresh tokens", "fresh_tokens", tok), ("attempts", "attempts", str), ("steps", "steps", str)) if pc[key]["n"]]
-            w("  per cluster done, median / p90 / max: " + "; ".join(parts))
+            w("  per cluster done%s, median / p90 / max: " % (" (over all its runs)" if rp["runs"] > 1 else "") + "; ".join(parts))
         cap = rp["cap"]
         if cap["hits"]:
             a = cap["at_attempt"]

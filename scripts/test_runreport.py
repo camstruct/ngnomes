@@ -60,6 +60,10 @@ class Scan:
     def note(self, ts, text, layer="reproduction", cluster=None):
         self.ev("note", ts, layer, None, cluster, text=text)
 
+    def progress(self, ts, done, total, layer="reproduction"):
+        """The layer's own count, written by its pool after each cluster that ended."""
+        self.ev("layer_progress", ts, layer, what="clusters", done=done, total=total)
+
     def attempt(self, ts, cluster, function, n, steps, outcome="answered", model="model-a", layer="reproduction", kind="reproduce", tokens=(1000, 100, 400), first_wait=1000):
         """One attempt of a cluster: `steps` lists each step's tool calls as
         (tool, arguments, result). Each step is answered by one model call
@@ -351,8 +355,8 @@ class Reproduction(Scratch):
         cid, cand = self.scan.cluster(function, self.created)
         return cid, self.scan.reproducer(cid, cand, self.created + 60, **kw)
 
-    def rows(self):
-        rep = self.report()
+    def rows(self, since="resume"):
+        rep = self.report(since)
         return rep, {r["function"]: r for r in rep["reproduction"]["rows"]}
 
     def test_reproduced_refused_interrupted_and_not_reproduced(self):
@@ -368,6 +372,7 @@ class Reproduction(Scratch):
         self.done("cut-but-matched", outcome="AssertionFailure", matched=True, interrupted=True, signature=ASSERTED)
         # A matched record is never refused, whatever its notes say.
         self.done("matched-with-no-signal", outcome="NotReproduced", matched=True, notes="%s; %s" % (REFUSED % 1, REFUSED % 2), iterations=2)
+        self.scan.progress(T0 + 9 * HOUR, 11, 11)
         rep, rows = self.rows()
         self.assertEqual({f: r["outcome"] for f, r in rows.items()}, {
             "matched": "reproduced", "matched-after-a-refusal": "reproduced", "flagged": "refused", "flagged-false-but-noted": "refused", "twice": "refused",
@@ -376,7 +381,7 @@ class Reproduction(Scratch):
         rp = rep["reproduction"]
         self.assertEqual((rp["done"], rp["reproduced"], rp["refused"], rp["interrupted"], rp["not_reproduced"]), (11, 3, 4, 2, 2))
         self.assertEqual(rp["signals"], {"asan heap-buffer-overflow": 2, "assertion": 1})
-        self.assertEqual(rp["clusters"], 11, "the clusters of the window when the layer reported no progress")
+        self.assertEqual((rp["clusters"], rp["counted_by"]), (11, "the layer"))
         text = runreport.text(rep)
         self.assertIn("reproduction: 11 of 11 cluster(s) done", text)
         self.assertIn("  reproduced 3, refused 4, interrupted 2, not reproduced 2", text)
@@ -401,7 +406,7 @@ class Reproduction(Scratch):
         self.assertEqual(rep["reproduction"]["clusters"], 5, "the layer's own count of clusters")
         self.assertIn("  per cluster done, median / p90 / max: fresh tokens 10 k / 23 k / 23 k; attempts 2 / 3 / 3; steps 6 / 9 / 9", runreport.text(rep))
 
-    def test_a_cluster_s_tokens_are_those_of_its_last_start(self):
+    def test_a_cluster_s_figures_are_summed_over_the_window(self):
         sc = self.scan
         cid, cand = sc.cluster("again", self.created)
         sc.attempt(T0 + HOUR, cid, "again", 1, [[READ]] * 3)
@@ -413,8 +418,13 @@ class Reproduction(Scratch):
         sc.records["reproducers"][-1].update(notes="", interrupted=False, created_at=t // 1000 + 1, runs=[run_record(0)])
         rep = self.report("all")
         row = next(r for r in rep["reproduction"]["rows"] if r["function"] == "again")
+        # Three calls of the first run and two of the second, each 700 fresh.
+        self.assertEqual((row["state"], row["attempts"], row["steps"], row["fresh"], row["again"]), ("done", 2, 5, 5 * 700, True))
+        self.assertEqual(rep["tokens"]["layer"]["reproduction"]["fresh"], 5 * 700)
+        self.assertIn("per cluster done (over all its runs), median / p90 / max: fresh tokens 4 k / 4 k / 4 k; attempts 2 / 2 / 2", runreport.text(rep))
+        # The last start alone: its own attempt.
+        row = next(r for r in self.report()["reproduction"]["rows"] if r["function"] == "again")
         self.assertEqual((row["state"], row["attempts"], row["fresh"]), ("done", 1, 2 * 700))
-        self.assertEqual(rep["tokens"]["layer"]["reproduction"]["fresh"], 5 * 700, "the layer's tokens are every start's")
 
     def test_the_cluster_cap_and_the_attempt_it_bound_at(self):
         sc = self.scan
@@ -443,6 +453,9 @@ class Reproduction(Scratch):
             ("skipped", [[[WRITE], [RAN]]], dict(runs=[run_record(0)], notes="skipped by the operator")),
             ("budget", [[[WRITE], [RAN]]], dict(runs=[run_record(0)], notes="stopped: token budget exhausted: 10 of 5 fresh tokens used this scan (pipeline.max_tokens_per_scan; cache reads are not counted)")),
             ("capped", [[[WRITE], [RAN]], [[READ]]], dict(runs=[run_record(0)], notes="stopped: " + CAP)),
+            # The agent's own stop, before what its runs gave (one hung).
+            ("non-viable", [[[WRITE], [RAN]]], dict(runs=[run_record(0, known=True, file=False, outcome="HangTimeout")], non_viable=True,
+                                                     notes="non-viable: the candidate's file was never executed in 3 iteration(s); ")),
         ]
         t = T0 + HOUR
         for function, attempts, kw in cases:
@@ -462,14 +475,14 @@ class Reproduction(Scratch):
             "never-wrote": "never wrote a reproducer", "wrote-not-ran": "wrote but never ran", "never-built": "never built",
             "unreached": "ran without reaching the candidate's function", "reached": "reached the function without a signal", "other-signal": "ran with another signal",
             "no-coverage": "ran without coverage", "stopped": "stopped", "skipped": "stopped", "budget": "scan budget", "capped": "cap", "refused": "refused",
-            "interrupted": "interrupted"})
+            "interrupted": "interrupted", "non-viable": "non-viable"})
         ended = rep["reproduction"]["ended"]
         self.assertEqual(list(ended), [c for c in runreport.ENDED if c in ended], "in the order of the classes")
         self.assertEqual(rows["never-built"]["builds_failed"], 1)
         text = runreport.text(rep)
-        self.assertIn("  why the 13 unmatched ended: interrupted 1, refused 1, cap 1, scan budget 1, stopped 2, never wrote a reproducer 1, wrote but never ran 1,", text)
-        self.assertIn("    never built 1, ran with another signal 1, reached the function without a signal 1, ran without reaching the candidate's function 1,\n"
-                      "    ran without coverage 1\n", text)
+        self.assertIn("  why the 14 unmatched ended: interrupted 1, refused 1, cap 1, scan budget 1, stopped 2, non-viable 1, never wrote a reproducer 1,", text)
+        self.assertIn("    wrote but never ran 1, never built 1, ran with another signal 1, reached the function without a signal 1,\n"
+                      "    ran without reaching the candidate's function 1, ran without coverage 1\n", text)
 
     def test_the_clusters_that_spent_most_without_running_and_the_refusals_by_model(self):
         sc = self.scan
@@ -514,34 +527,161 @@ class Reproduction(Scratch):
         self.assertEqual(rep["reproduction"]["promoted"], {"asan heap-buffer-overflow": 1})
         self.assertIn("unexpected signals promoted to candidates: asan heap-buffer-overflow 1", runreport.text(rep))
 
-    def test_a_cluster_with_no_record_is_in_progress_left_or_gone(self):
+    def test_a_cluster_with_no_record_is_in_progress_left_remade_or_gone(self):
         sc = self.scan
-        cid, _ = sc.cluster("working", self.created)
+        # The layer at work: its end is not recorded yet.
+        sc.events = [e for e in sc.events if e["event"] != "layer_finished"]
+        sc.run["status"] = "Running"
+        cid, cand = sc.cluster("working", self.created)
         sc.attempt(T0 + HOUR, cid, "working", 1, [[READ]])
         sc.ev("agent_started", T0 + 2 * HOUR, "reproduction", ident(), cid, label="reproduce: working (iteration 2)", max_steps=12)
         rep, rows = self.rows()
         self.assertEqual(rows["working"]["state"], "in progress", "an attempt has not ended")
         sc.events.pop()
         rep, rows = self.rows()
-        self.assertEqual(rows["working"]["state"], "left", "the run ended and the scan is not running")
-        self.assertIn("reproduction: 0 of 1 cluster(s) done, 1 left without a record by a run that ended", runreport.text(rep))
-        sc.run["status"] = "Running"
+        self.assertEqual(rows["working"]["state"], "in progress", "between two attempts of a running layer")
+        # The layer ended (an operator's cancel) and its attempt with it, unrecorded.
+        sc.ev("agent_started", T0 + 2 * HOUR, "reproduction", ident(), cid, label="reproduce: working (iteration 2)", max_steps=12)
+        sc.finish("reproduction", T0 + 3 * HOUR, 'Failed("cancelled by the operator")')
+        sc.run["status"] = "Cancelled"
         rep, rows = self.rows()
-        self.assertEqual(rows["working"]["state"], "in progress", "between two attempts of a running scan")
+        self.assertEqual(rows["working"]["state"], "left", "the run ended")
+        self.assertIn("reproduction: 0 of at least 1 cluster(s) done, 1 left without a record by a run that ended", runreport.text(rep))
+        # A later run clustered its candidate afresh: that cluster takes its place.
+        sc.records["clusters"].append(dict(sc.records["clusters"][-1], id=ident(), created_at=(T0 + 5 * HOUR) // 1000))
+        rep, rows = self.rows("all")
+        self.assertEqual((rows["working"]["state"], rep["reproduction"]["left"], rep["reproduction"]["remade"]), ("remade", 0, 1))
+        sc.records["clusters"].pop()
         # The store no longer holds the cluster: an earlier run's, since replaced.
         sc.records["clusters"] = []
         rep, rows = self.rows()
         self.assertEqual((rows["working"]["state"], rep["reproduction"]["gone"], rep["reproduction"]["in_progress"]), ("gone", 1, 0))
         self.assertIn("; 1 of an earlier run no longer stored", runreport.text(rep))
 
+    def test_two_runs_read_whole_count_each_cluster_once(self):
+        sc = Scan(os.path.join(self.tmp, "two"))
+        self.scan = sc
+        sc.run["status"] = "Completed"
+        # Run 1: three clusters; one reproduced, one cut short by the model,
+        # the third still at work when the operator cancelled.
+        sc.start(T0, ("reproduction",), resumed=False)
+        sc.layer("reproduction", T0)
+        made = T0 // 1000
+        a, ca = sc.cluster("alpha", made)
+        b, cb = sc.cluster("beta", made)
+        c, cc = sc.cluster("gamma", made)
+        _, t = sc.attempt(T0 + MIN, a, "alpha", 1, [[WRITE], [RAN]])
+        sc.reproducer(a, ca, t // 1000 + 1, runs=[run_record(0)], outcome="SanitizerError", matched=True, signature=SIG)
+        sc.progress(t + 1000, 1, 3)
+        _, t = sc.attempt(t + MIN, b, "beta", 1, [[READ]] * 3)
+        sc.progress(t + 1000, 2, 3)
+        sc.ev("agent_started", t + MIN, "reproduction", ident(), c, label="reproduce: gamma (iteration 1)", max_steps=8)
+        sc.finish("reproduction", T0 + 4 * HOUR, 'Failed("cancelled by the operator")')
+        # Run 2: beta made again (its new record took the old one's place),
+        # gamma's candidate clustered afresh, and a new cluster.
+        sc.start(T0 + 5 * HOUR, ("reproduction",))
+        sc.layer("reproduction", T0 + 5 * HOUR)
+        c2 = ident()
+        sc.records["clusters"].append(dict(sc.records["clusters"][-1], id=c2, created_at=(T0 + 5 * HOUR) // 1000))
+        d, cd = sc.cluster("delta", (T0 + 5 * HOUR) // 1000)
+        t = T0 + 5 * HOUR + MIN
+        _, t = sc.attempt(t, b, "beta", 1, [[WRITE], [RAN]])
+        sc.reproducer(b, cb, t // 1000 + 1, runs=[run_record(0)], outcome="SanitizerError", matched=True, signature=SIG)
+        sc.progress(t + 1000, 1, 3)
+        _, t = sc.attempt(t + MIN, c2, "gamma", 1, [[WRITE], [RAN]])
+        sc.reproducer(c2, cc, t // 1000 + 1, runs=[run_record(0)])
+        sc.progress(t + 1000, 2, 3)
+        _, t = sc.attempt(t + MIN, d, "delta", 1, [[WRITE], [RAN]])
+        sc.reproducer(d, cd, t // 1000 + 1, runs=[run_record(0)], outcome="SanitizerError", matched=True, signature=SIG)
+        sc.progress(t + 1000, 3, 3)
+        sc.finish("reproduction", t + MIN)
+        rep = self.report("all")
+        rp = rep["reproduction"]
+        # Four candidates: alpha, beta, gamma (clustered twice) and delta.
+        self.assertEqual((rp["clusters"], rp["counted_by"], rp["runs"], rp["done"], rp["left"], rp["remade"]), (4, "the runs", 2, 4, 0, 1))
+        self.assertEqual((rp["reproduced"], rp["not_reproduced"]), (3, 1))
+        rows = {r["cluster"]: r for r in rp["rows"]}
+        self.assertEqual((rows[b]["attempts"], rows[b]["steps"], rows[b]["fresh"], rows[b]["again"]), (2, 5, 5 * 700, True), "beta over both runs")
+        self.assertEqual(rows[c]["state"], "remade")
+        text = runreport.text(rep)
+        self.assertIn("reproduction: 4 of 4 cluster(s) done over 2 runs\n", text)
+        self.assertIn("  made again: 1 (done 1: reproduced 1)\n", text)
+        # The last run alone: the layer's own count of what it queued.
+        rp = self.report()["reproduction"]
+        self.assertEqual((rp["clusters"], rp["counted_by"], rp["runs"], rp["done"]), (3, "the layer", 1, 3))
+
+    def test_a_retry_of_refused_clusters_that_was_cancelled_keeps_their_records(self):
+        sc = self.scan
+        sc.events, sc.run["status"] = [], "Cancelled"
+        sc.start(T0, ("reproduction",), resumed=False)
+        sc.layer("reproduction", T0)
+        t, ids = T0, []
+        for i in range(5):
+            cid, cand = sc.cluster("f%d" % i, T0 // 1000)
+            if i < 3:
+                _, t = sc.attempt(t, cid, "f%d" % i, 1, [[WRITE], [RAN]])
+                sc.reproducer(cid, cand, t // 1000 + 1, runs=[run_record(0)], outcome="SanitizerError", matched=True, signature=SIG)
+            else:
+                _, t = sc.refused_attempt(t, cid, "f%d" % i, 1)
+                _, t = sc.refused_attempt(t, cid, "f%d" % i, 2)
+                sc.reproducer(cid, cand, t // 1000 + 1, iterations=2, runs=[], files=[], refused=True, notes="%s; %s" % (REFUSED % 1, REFUSED % 2))
+            sc.progress(t + 1000, i + 1, 5)
+            ids.append(cid)
+        sc.finish("reproduction", t + MIN)
+        # retry_refused: the two refused clusters are made again; the operator cancels during their first attempts.
+        t2 = T0 + 6 * HOUR
+        sc.start(t2, ("reproduction",))
+        sc.layer("reproduction", t2)
+        for cid, n in ((ids[3], 3), (ids[4], 4)):
+            sc.ev("agent_started", t2 + 1000, "reproduction", ident(), cid, label="reproduce: f%d (iteration 1)" % n, max_steps=8)
+        sc.finish("reproduction", t2 + HOUR, 'Failed("cancelled by the operator")')
+        rp = self.report("all")["reproduction"]
+        self.assertEqual((rp["done"], rp["reproduced"], rp["refused"], rp["left"], rp["in_progress"]), (5, 3, 2, 0, 0), "the store's records stand")
+        self.assertEqual(rp["again"], {"clusters": 2, "done": {}, "in_progress": 0, "cut_short": {"refused": 2}})
+        self.assertEqual([r["state"] for r in rp["rows"] if r["cut_short"]], ["done", "done"])
+        text = runreport.text(self.report("all"))
+        self.assertIn("  reproduced 3, refused 2, interrupted 0, not reproduced 0\n", text)
+        self.assertIn("  made again: 2 (cut short 2, the earlier record standing: refused 2)\n", text)
+        # The last start: its two attempts wrote nothing, and the records from before it stand.
+        rep = self.report()
+        rp = rep["reproduction"]
+        self.assertEqual((rp["done"], rp["cut_short"], rp["left"], rp["refused"]), (0, 2, 0, 0))
+        self.assertIn("reproduction: 0 of at least 2 cluster(s) done, 2 made again and cut short\n", runreport.text(rep))
+        # While the retry runs, the records it is to replace count for nothing.
+        sc.events.pop()
+        sc.run["status"] = "Running"
+        rp = self.report("all", now=t2 + 2 * MIN)["reproduction"]
+        self.assertEqual((rp["done"], rp["refused"], rp["in_progress"], rp["again"]["in_progress"]), (3, 0, 2, 2))
+
+    def test_before_the_layer_counts_its_clusters_the_count_is_a_floor(self):
+        sc = self.scan
+        sc.events = [e for e in sc.events if e["event"] != "layer_finished"]
+        sc.run["status"] = "Running"
+        # Two clusters stored by an earlier run and made again, and three made by this one, none finished.
+        old = [sc.cluster("old%d" % i, (T0 - 2 * HOUR) // 1000)[0] for i in range(2)]
+        for i in range(3):
+            sc.cluster("new%d" % i, T0 // 1000)
+        for i, cid in enumerate(old):
+            sc.ev("agent_started", T0 + MIN, "reproduction", ident(), cid, label="reproduce: old%d (iteration 1)" % i, max_steps=8)
+        rep = self.report(now=T0 + 2 * MIN)
+        rp = rep["reproduction"]
+        self.assertEqual((rp["clusters"], rp["counted_by"], rp["in_progress"]), (5, "known so far", 2))
+        self.assertIn("reproduction: 0 of at least 5 cluster(s) done, 2 in progress\n", runreport.text(rep))
+        # Once a cluster ends, the layer's own count.
+        sc.progress(T0 + 3 * MIN, 1, 12)
+        self.assertEqual(self.report(now=T0 + 4 * MIN)["reproduction"]["clusters"], 12)
+
     def test_an_attempt_making_a_record_again_is_in_progress(self):
         sc = self.scan
+        sc.events = [e for e in sc.events if e["event"] != "layer_finished"]
         cid, cand = sc.cluster("again", self.created)
         sc.reproducer(cid, cand, self.created, notes="model unavailable: " + TIMEOUT, interrupted=True)
         sc.run["status"] = "Running"
         sc.ev("agent_started", T0 + 3 * HOUR, "reproduction", ident(), cid, label="reproduce: again (iteration 1)", max_steps=8)
         rep, rows = self.rows()
-        self.assertEqual((rows["again"]["state"], rep["reproduction"]["interrupted"]), ("in progress", 0))
+        self.assertEqual((rows["again"]["state"], rows["again"]["stands"], rep["reproduction"]["interrupted"]), ("in progress", "interrupted", 0),
+                         "the record it is to replace counts for nothing meanwhile")
+        self.assertIn("  made again: 1 (in progress 1)", runreport.text(rep))
 
 
 class Patching(Scratch):
@@ -621,16 +761,16 @@ class Anomalies(Scratch):
         sc.reproducer(cid, cand, t // 1000 + 1, runs=runs, iterations=2)
         rep = self.report()
         found = [a for a in rep["anomalies"] if a["kind"] == "same run"]
-        self.assertEqual([a["agent"] for a in found], [a2], "iteration 1 ran each command at most twice in a row")
-        self.assertIn("run_reproducer 3 times in a row, nothing written between: cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c -o .ngnomes-repro/repro ; .ngnomes-repro/repro", found[0]["text"])
+        self.assertEqual([a["agent"] for a in found], [a2], "iteration 1 ran each command at most twice with nothing written between")
+        self.assertIn("run_reproducer 3 times, nothing written between: cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c -o .ngnomes-repro/repro ; .ngnomes-repro/repro", found[0]["text"])
         # With no record to read the runs from, cut arguments are no command.
         sc.records["reproducers"] = []
         self.assertNotIn("same run", self.kinds(self.report()))
         # Arguments the event kept whole are compared as they are.
         make = [[("run", {"command": "make -j8"}, "exit 2: make: *** [all] Error 2")]] * 3
         sc.attempt(t + HOUR, None, "build", 1, make, layer="build", kind="build")
-        self.assertEqual(self.found(self.report(), "same run")[0][-len("run 3 times in a row, nothing written between: {\"command\":\"make -j8\"}"):],
-                         "run 3 times in a row, nothing written between: {\"command\":\"make -j8\"}")
+        self.assertEqual(self.found(self.report(), "same run")[0][-len("run 3 times, nothing written between: {\"command\":\"make -j8\"}"):],
+                         "run 3 times, nothing written between: {\"command\":\"make -j8\"}")
 
     def test_a_variant_image_without_coverage(self):
         sc = self.scan
@@ -741,6 +881,53 @@ class Anomalies(Scratch):
         sc.run["status"] = "Completed"
         self.assertNotIn("quiet", self.kinds(self.report(now=T0 + 4 * HOUR)))
 
+    def test_quiet_is_read_from_the_whole_stream_whatever_the_window(self):
+        sc = self.scan
+        sc.events = sc.events[:-1]
+        sc.call(T0 + HOUR, "reproduction")
+        sc.run["status"] = "Running"
+        now = T0 + 4 * HOUR
+        # The last hour holds no event: the process stopped three hours ago.
+        rep = self.report(str(now - HOUR), now=now)
+        self.assertEqual(rep["window"]["events"], 0)
+        self.assertEqual(self.found(rep, "quiet"), ["the scan reads Running but has recorded nothing for 3h00m, since 11-18 12:06: its process may have ended without recording how"])
+        self.assertIn("window: no event from 11-18 14:06 on; the last of the scan's 3 event(s) was at 11-18 12:06\n", runreport.text(rep))
+        self.assertTrue(runreport.text(rep, quiet=True).startswith("the scan reads Running"))
+        # A pause before the window, never lifted, is the operator's.
+        sc.ev("paused", T0 + HOUR + MIN, paused=True)
+        self.assertNotIn("quiet", self.kinds(self.report(str(now - HOUR), now=now)))
+        sc.ev("paused", T0 + HOUR + 2 * MIN, paused=False)
+        self.assertIn("quiet", self.kinds(self.report(str(now - HOUR), now=now)))
+
+    def test_one_command_run_three_times_among_others_with_nothing_written(self):
+        sc = self.scan
+        make = ("run", {"command": "make -j8"}, "exit 2: make: *** [all] Error 2")
+        conf = ("run", {"command": "./configure"}, "exit 1: configure: error")
+        agent, t = sc.attempt(T0, None, "build", 1, [[make], [conf], [make], [conf], [make], [conf]], layer="build", kind="build")
+        self.assertEqual(self.found(self.report(), "same run"), ['build: build (iteration 1) [agent %s]: run 3 times, nothing written between: {"command":"make -j8"}' % agent[:8]])
+        # A write starts the count again: what runs after it is a new try.
+        wrote = ("write_file", {"path": "configure.ac"}, "wrote 120 bytes to configure.ac")
+        sc.attempt(t, None, "patch", 1, [[make], [conf], [make], [wrote], [make], [conf]], layer="patch", kind="patch")
+        self.assertEqual(len(self.found(self.report(), "same run")), 1)
+
+    def test_a_layer_begun_before_the_window_is_named_with_its_start(self):
+        sc = self.scan
+        sc.events = []
+        sc.start(T0, ("reproduction",))
+        sc.layer("reproduction", T0)
+        sc.call(T0 + 5 * HOUR, "reproduction")
+        # The process stopped without a word; the scan was started again.
+        sc.start(T0 + 6 * HOUR, ("reproduction",))
+        sc.layer("reproduction", T0 + 6 * HOUR, T0 + 7 * HOUR)
+        rep = self.report(str(T0 + 4 * HOUR), now=T0 + 8 * HOUR)
+        self.assertEqual([(s["outcome"], s["start_ms"], s["began_ms"], s["wall_ms"]) for s in rep["stages"]],
+                         [("no end recorded", T0 + 4 * HOUR, T0, HOUR), ("Succeeded", T0 + 6 * HOUR, T0 + 6 * HOUR, HOUR)])
+        self.assertEqual(self.found(rep, "layer failed"), ["reproduction started at 11-18 11:06, before the window, and has no end recorded: its process stopped first"])
+        # A stream that begins inside the layer does not say when it began.
+        sc.events = sc.events[2:]
+        rep = self.report(str(T0 + 4 * HOUR), now=T0 + 8 * HOUR)
+        self.assertEqual(self.found(rep, "layer failed"), ["reproduction began before the window and has no end recorded: its process stopped first"])
+
     def test_the_gravest_kinds_first(self):
         sc = self.scan
         sc.events = sc.events[:-1]
@@ -767,6 +954,7 @@ class Screen(Scratch):
             _, t = sc.attempt(t, cid, "function_%02d" % i, 2, [[WRITE], [RAN], [RAN], [RAN]] if i % 2 else [[READ]] * 8, outcome="error: " + CAP if i % 5 == 0 else "answered")
             sc.reproducer(cid, cand, t // 1000 + 1, iterations=2, runs=[run_record(1)] * 3 if i % 2 else [], files=["r.c"] if i % 2 else [],
                           outcome="SanitizerError" if i % 7 == 0 else "NotReproduced", matched=i % 7 == 0, signature=SIG if i % 7 == 0 else None)
+            sc.progress(t + 1000, i + 1, 40)
         for i in range(6):
             sc.note(T0 + 3 * HOUR + i * 2 * HOUR, "usage limit reached for model-%d (rate limited); holding its calls, probing every 300s; other models continue" % i)
             sc.note(T0 + 5 * HOUR + i * 2 * HOUR - 1, "usage limit lifted for model-%d after 7200s; its calls continue" % i)
@@ -795,7 +983,7 @@ class Screen(Scratch):
         self.assertTrue(all(f in lines for f in firsts.values()))
         self.assertEqual(lines[0], "patch ended Failed: io error: disk full (11-18 21:06)")
         self.assertTrue(lines[1].startswith("reproduction: a variant image without coverage"))
-        self.assertTrue(any("run_reproducer 3 times in a row" in l for l in lines), lines)
+        self.assertTrue(any("run_reproducer 3 times, nothing written between" in l for l in lines), lines)
 
     def test_a_crowded_screen_still_fits(self):
         sc = self.big()
@@ -858,6 +1046,36 @@ class Screen(Scratch):
         self.assertIn("window: no event recorded: the scan has no events.jsonl", text)
         self.assertIn("  discovery      Failed: usage limit still in force, 1h00m", text)
 
+    def test_a_stream_that_begins_after_the_scan_says_what_only_run_json_holds(self):
+        sc = self.scan
+
+        def stage(name, a, b, calls, outcome="Succeeded"):
+            return {"stage": name, "started_at": a // 1000, "finished_at": b // 1000, "outcome": outcome, "summary": "", "agent_tasks": 0,
+                    "tokens": {"calls": calls, "prompt_tokens": 1000 * calls, "completion_tokens": 100 * calls, "cached_tokens": 400 * calls}}
+        sc.run["stages"] = [stage("build", T0, T0 + MIN, 1), stage("discovery", T0 + MIN, T0 + HOUR, 10),
+                            stage("reproduction", T0 + HOUR, T0 + 2 * HOUR, 20, {"Failed": "usage limit still in force"}), stage("reproduction", T0 + 10 * HOUR, T0 + 11 * HOUR, 2)]
+        sc.run["tokens"] = {"calls": 33, "prompt_tokens": 33000, "completion_tokens": 3300, "cached_tokens": 13200}
+        # The events kept begin at the scan's last start.
+        sc.start(T0 + 10 * HOUR, ("reproduction",))
+        sc.layer("reproduction", T0 + 10 * HOUR)
+        sc.call(T0 + 10 * HOUR + MIN, "reproduction")
+        sc.call(T0 + 10 * HOUR + 2 * MIN, "reproduction")
+        sc.finish("reproduction", T0 + 11 * HOUR)
+        rep = self.report("all", now=T0 + 12 * HOUR)
+        self.assertEqual([(s["layer"], s["from"]) for s in rep["stages"]], [("build", "run.json"), ("discovery", "run.json"), ("reproduction", "run.json"), ("reproduction", "events")])
+        self.assertEqual((rep["tokens"]["before_events"]["fresh"], rep["tokens"]["all"]["fresh"], rep["window"]["unseen_fresh"]), (31 * 700, 33 * 700, None))
+        text = runreport.text(rep)
+        self.assertIn("  the events do not hold the whole scan: run.json has 3 layer run(s) from 11-18 11:06 on that ended before the first event (22 k fresh tokens)\n", text)
+        self.assertIn("  discovery      Succeeded, 59m\n", text)
+        self.assertIn("  before the events (run.json)     31      22 k      34 k\n", text)
+        self.assertIn("  all                              33      23 k      36 k\n", text)
+        self.assertEqual(self.found(rep, "layer failed"), ["reproduction ended Failed: usage limit still in force (11-18 13:06)"])
+        # More than the events and the earlier layer runs hold.
+        sc.run["tokens"]["prompt_tokens"] += 10000
+        self.assertIn("(22 k fresh tokens); run.json counts 10 k fresh tokens more than these hold\n", runreport.text(self.report("all", now=T0 + 12 * HOUR)))
+        # The last start's window is the stream's own.
+        self.assertEqual([s["from"] for s in self.report(now=T0 + 12 * HOUR)["stages"]], ["events"])
+
     def test_a_reader_that_stops_early_is_no_error(self):
         self.big()
         self.scan.write()
@@ -898,6 +1116,25 @@ class Bench(unittest.TestCase):
         self.assertIn("\nhow it ended\n", r.stdout)
         self.assertIn("\nanomalies: none\n", r.stdout)
         self.assertIn("2 known defect(s)", r.stdout.split("== all sets of this run")[1], "the run's scoreboard reads the scored records only")
+
+    def test_a_scan_that_was_not_scored_has_a_report_too(self):
+        import test_setbench
+        case = test_setbench.Run("test_a_scan_that_failed_is_not_scored")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        r, _, records = test_setbench.Run.bench(case, SCANNER_FAILS="discovery: usage limit still in force")
+        self.assertEqual(records, [])
+        results = os.path.join(case.at("work"), "results")
+        reports = [f for f in os.listdir(results) if f.endswith("-s.report.json")]
+        self.assertEqual(len(reports), 1, os.listdir(results))
+        with open(os.path.join(results, reports[0])) as fh:
+            rep = json.load(fh)
+        self.assertEqual(rep["scan"]["status"], "Failed: discovery: usage limit still in force")
+        self.assertIn("\nhow it ended\n", r.stdout)
+        # Its report beside the run's records does not make the run a scored one.
+        self.assertIn("no scan of this run was scored", r.stderr)
+        self.assertNotIn("== all sets of this run", r.stdout)
+        self.assertNotEqual(r.returncode, 0)
 
 
 if __name__ == "__main__":
