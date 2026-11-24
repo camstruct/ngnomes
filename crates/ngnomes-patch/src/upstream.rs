@@ -49,30 +49,99 @@ use crate::tools::{build_variant, prepare, run_in_place, ClusterJob, ReproInfo};
 /// fires ends it). Fixed in code, so no run of the bench chooses it.
 pub const REPLAYS: u32 = 3;
 
-/// Whether a stored scan's records were made on this tree: every source
-/// the inventory lists is here and their sizes add up to what it counted.
-/// A replay copies the tree into each container, so on another tree the
-/// "control" would be whatever that tree holds. The scan's recorded root,
-/// where the store holds its run, must be this one.
-pub fn same_tree(ctx: &LayerContext) -> std::result::Result<(), String> {
+/// How `same_tree` found the tree to hold what the scan read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compared {
+    /// By the SHA-256 of every source the scan's inventory lists, recorded
+    /// as the inventory read them.
+    Digests { sources: usize },
+    /// The inventory was written before its digests were kept: by the body
+    /// of every function the scan's facts recorded, extracted again from
+    /// the tree as the facts were, and by the sizes of the sources the
+    /// inventory lists, since what lies between functions is in no body.
+    Bodies { functions: usize },
+}
+
+impl std::fmt::Display for Compared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Compared::Digests { sources } => write!(f, "compared by the digest of each of the {sources} source(s) its inventory lists, recorded as it read them"),
+            Compared::Bodies { functions } => write!(f, "compared by the body of each of the {functions} function(s) its facts recorded, read again from the tree, and by the sizes of the sources its inventory lists: the inventory was written before the digests of its sources were kept"),
+        }
+    }
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Whether a stored scan's records were made on this tree. A replay
+/// copies the tree into each container, so on another tree the "control"
+/// would be whatever that tree holds. The scan's recorded root, where the
+/// store holds its run, must be this one, every source its inventory
+/// lists must be here, and they must hold what the scan read: by the
+/// digest of each, recorded when the inventory was read, or, for an
+/// inventory written before digests were kept, by the body of every
+/// function the scan's facts recorded, extracted again from the tree as
+/// the facts were extracted (a definition clang alone found is its lines),
+/// with the sources' sizes beside them. A scan with no digests and no
+/// facts cannot be shown to have read this tree and is refused. Returns
+/// how the tree was compared, for the check to say.
+pub fn same_tree(ctx: &LayerContext) -> std::result::Result<Compared, String> {
+    let root = &ctx.scope.root;
     if let Some(run) = ctx.store.scan_run(ctx.scan).ok().flatten() {
         let recorded = std::fs::canonicalize(&run.scope.root).unwrap_or_else(|_| run.scope.root.clone());
-        if recorded != ctx.scope.root {
-            return Err(format!("the scan was made of {}, not of {}", run.scope.root.display(), ctx.scope.root.display()));
+        if recorded != *root {
+            return Err(format!("the scan was made of {}, not of {}", run.scope.root.display(), root.display()));
         }
     }
     let inventory = ctx.store.inventory(ctx.scan).ok().flatten().ok_or_else(|| "the scan has no source inventory".to_string())?;
     let mut bytes = 0u64;
     for path in &inventory.sources {
-        match std::fs::metadata(ctx.scope.root.join(path)) {
+        match std::fs::metadata(root.join(path)) {
             Ok(m) => bytes += m.len(),
-            Err(_) => return Err(format!("{} is not in {}, and the scan read it", path.display(), ctx.scope.root.display())),
+            Err(_) => return Err(format!("{} is not in {}, and the scan read it", path.display(), root.display())),
         }
     }
-    if bytes != inventory.total_bytes {
-        return Err(format!("the {} source(s) the scan read hold {bytes} bytes in {}, and {} when it read them: the tree has changed", inventory.sources.len(), ctx.scope.root.display(), inventory.total_bytes));
+    if !inventory.digests.is_empty() {
+        for path in &inventory.sources {
+            let recorded = inventory.digests.get(path).ok_or_else(|| format!("the scan's inventory holds no digest of {}", path.display()))?;
+            let now = std::fs::read(root.join(path)).map_err(|e| format!("{} could not be read in {}: {e}", path.display(), root.display()))?;
+            if sha256(&now) != *recorded {
+                return Err(format!("{} in {} does not hold what the scan read: its digest differs from the one its inventory recorded", path.display(), root.display()));
+            }
+        }
+        return Ok(Compared::Digests { sources: inventory.sources.len() });
     }
-    Ok(())
+    if bytes != inventory.total_bytes {
+        return Err(format!("the {} source(s) the scan read hold {bytes} bytes in {}, and {} when it read them: the tree has changed", inventory.sources.len(), root.display(), inventory.total_bytes));
+    }
+    let stored: Vec<_> = ctx.store.functions(ctx.scan).map_err(|e| format!("the scan's facts could not be read: {e}"))?.into_iter().filter(|f| !f.body_hash.is_empty()).collect();
+    if stored.is_empty() {
+        return Err("the scan's inventory was written before the digests of its sources were kept, and the scan holds no facts to read them by: nothing shows that this is the tree it read".into());
+    }
+    // The facts cover the whole tree, whatever the scan targeted: read every source again.
+    let whole = ngnomes_orchestrator::inventory::resolve(&ngnomes_core::scope::ScanScope { root: root.clone(), kind: ngnomes_core::scope::ScanKind::Full, operator: ctx.scope.operator.clone() }).map_err(|e| e.to_string())?;
+    let facts = ngnomes_analysis::extract_raw(root, &whole).map_err(|e| format!("the tree's functions could not be read again: {e}"))?;
+    let now: HashMap<Uuid, &str> = facts.functions.iter().map(|f| (f.id, f.body_hash.as_str())).collect();
+    let mut lines: HashMap<std::path::PathBuf, Vec<String>> = HashMap::new();
+    for f in &stored {
+        let at = format!("{}() at {}:{}", f.name, f.file.display(), f.line_start);
+        match now.get(&f.id) {
+            Some(h) if *h == f.body_hash => {}
+            Some(_) => return Err(format!("{at} does not hold what the scan read: its body differs from the one the facts recorded")),
+            None => {
+                // A definition the facts took from clang alone: its body is its lines.
+                let text = lines.entry(f.file.clone()).or_insert_with(|| std::fs::read_to_string(root.join(&f.file)).map(|s| s.lines().map(String::from).collect()).unwrap_or_default());
+                let body = text.iter().skip(f.line_start.saturating_sub(1) as usize).take((f.line_end.saturating_sub(f.line_start) + 1) as usize).cloned().collect::<Vec<_>>().join("\n");
+                if sha256(body.as_bytes()) != f.body_hash {
+                    return Err(format!("{at}, as the scan's facts recorded it, is not in {}: the tree has changed", root.display()));
+                }
+            }
+        }
+    }
+    Ok(Compared::Bodies { functions: stored.len() })
 }
 
 /// Every cluster of the scan with a matched reproducer whose sanitizer

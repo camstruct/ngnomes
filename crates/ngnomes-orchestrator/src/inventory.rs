@@ -194,7 +194,16 @@ pub fn resolve(scope: &ScanScope) -> Result<SourceInventory> {
     Ok(inv)
 }
 
-/// The always-first layer: resolves and persists the inventory.
+/// The SHA-256 of each source of `inv`, read from the tree at `root`: kept
+/// with the inventory so a later reader can tell whether the tree still
+/// holds what the scan read. A source that cannot be read gets none.
+pub fn digests(root: &Path, inv: &SourceInventory) -> std::collections::BTreeMap<PathBuf, String> {
+    use sha2::{Digest, Sha256};
+    inv.sources.iter().filter_map(|rel| std::fs::read(root.join(rel)).ok().map(|bytes| (rel.clone(), format!("{:x}", Sha256::digest(&bytes))))).collect()
+}
+
+/// The always-first layer: resolves and persists the inventory, with the
+/// digest of each source it lists.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct InventoryLayer;
 
@@ -206,9 +215,14 @@ impl Layer for InventoryLayer {
 
     async fn run(&self, ctx: &LayerContext) -> Result<LayerReport> {
         let scope = ctx.scope.clone();
-        let inv = tokio::task::spawn_blocking(move || resolve(&scope))
-            .await
-            .map_err(|e| Error::Other(format!("inventory task failed: {e}")))??;
+        let inv = tokio::task::spawn_blocking(move || {
+            resolve(&scope).map(|mut inv| {
+                inv.digests = digests(&scope.root, &inv);
+                inv
+            })
+        })
+        .await
+        .map_err(|e| Error::Other(format!("inventory task failed: {e}")))??;
         let summary = format!(
             "{} source file(s), {} build file(s), {} evidence file(s), {} KiB",
             inv.sources.len(),
@@ -301,6 +315,28 @@ pub(crate) mod tests {
         assert_eq!(inv.sources, vec![PathBuf::from("src/net/tcp.cpp")]);
         assert_eq!(inv.build_files, vec![PathBuf::from("CMakeLists.txt"), PathBuf::from("src/net/Makefile")]);
         assert_eq!(inv.evidence.len(), 4);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// The layer keeps the SHA-256 of every source it lists, as it read it,
+    /// so a later reader can tell that a tree still holds what the scan
+    /// read: an edit that keeps a file's size changes its digest.
+    #[tokio::test]
+    async fn the_inventory_keeps_the_digest_of_each_source() {
+        use std::sync::Arc;
+        let root = fixture_project();
+        let store = Arc::new(ngnomes_store::MemoryStore::new());
+        let ctx = LayerContext::new(uuid::Uuid::new_v4(), scope(&root, ScanKind::Full), Arc::new(ngnomes_core::config::Config::default()), store.clone(), Arc::new(ngnomes_llm::MockProvider::new()), Arc::new(ngnomes_sandbox::ScriptedProvider::new(Arc::new(ngnomes_sandbox::ScriptedSandbox::new()))));
+        InventoryLayer.run(&ctx).await.unwrap();
+        let inv = ngnomes_store::Store::inventory(store.as_ref(), ctx.scan).unwrap().unwrap();
+        assert_eq!(inv.digests.keys().collect::<Vec<_>>(), inv.sources.iter().collect::<Vec<_>>(), "one digest a source");
+        let main = PathBuf::from("src/main.c");
+        let before = inv.digests[&main].clone();
+        assert_eq!(before.len(), 64);
+        let text = fs::read_to_string(root.join(&main)).unwrap();
+        fs::write(root.join(&main), text.replacen('i', "j", 1)).unwrap();
+        assert_eq!(fs::read_to_string(root.join(&main)).unwrap().len(), text.len());
+        assert_ne!(digests(&root, &inv)[&main], before, "a change of the same size is seen");
         fs::remove_dir_all(&root).ok();
     }
 

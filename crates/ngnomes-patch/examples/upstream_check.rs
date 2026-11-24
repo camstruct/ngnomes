@@ -5,8 +5,11 @@
 //!
 //! DIR is the scanned tree and SCAN_ID one of its scans that ran through
 //! reproduction; DIR must be the tree the scan read, as it read it (its
-//! recorded root, and the sources its inventory lists, of the sizes it
-//! counted), or nothing is run. FIXES.json is what `scripts/casegen.py
+//! recorded root, and the sources its inventory lists, by the digest the
+//! inventory recorded of each, or for an inventory written before those
+//! were kept by the bodies of the functions its facts recorded and the
+//! sources' sizes; the check says which), or nothing is run. A scan with
+//! neither is refused. FIXES.json is what `scripts/casegen.py
 //! fixed` writes for a scan set: per known defect, the files its fix
 //! changes, each as it is in the scanned tree and as it is with the fix in
 //! (`[{"case": "…", "changes": [{"path", "before", "after"}], "base": […]}]`).
@@ -91,9 +94,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // No model is called, so none is set up: a call would fail, loudly.
     let llm: Arc<dyn ngnomes_llm::LlmProvider> = Arc::new(ngnomes_llm::UnavailableProvider::new("the upstream check asks no model"));
     let ctx = LayerContext::new(scan, scope, Arc::new(config), Arc::clone(&store), llm, sandboxes);
-    if let Err(why) = same_tree(&ctx) {
-        eprintln!("refusing to check scan {scan} against {}: {why}", root.display());
-        std::process::exit(2);
+    match same_tree(&ctx) {
+        Ok(how) => eprintln!("{} holds what scan {scan} read ({how})", root.display()),
+        Err(why) => {
+            eprintln!("refusing to check scan {scan} against {}: {why}", root.display());
+            std::process::exit(2);
+        }
     }
     let fixes: Vec<Fix> = serde_json::from_str(&std::fs::read_to_string(fixes)?)?;
     let fixes: Vec<KnownFix> = fixes.iter().map(|f| KnownFix { case: f.case.clone(), changes: changes(&f.changes), base: changes(&f.base) }).collect();

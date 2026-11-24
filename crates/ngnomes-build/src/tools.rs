@@ -707,6 +707,7 @@ printf '[%s]\n' "$entries" > compile_commands.json
             build_files: vec![PathBuf::from("Makefile")],
             evidence: vec![PathBuf::from("README.md")],
             total_bytes: 0,
+            ..Default::default()
         });
         let ls = ListDir { root: root.clone() }.call(json!({"path": "."})).await.unwrap();
         assert!(ls.content.contains("src/") && ls.content.contains("Makefile"));

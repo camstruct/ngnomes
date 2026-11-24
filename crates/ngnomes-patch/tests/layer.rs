@@ -1336,24 +1336,51 @@ async fn a_check_records_each_fix_as_it_goes_and_one_that_failed_as_unchecked() 
     fs::remove_dir_all(&root).ok();
 }
 
-/// The check runs only on the tree the scan read: every source the
-/// inventory lists, of the sizes it counted, under the root the scan
-/// recorded. Each container is copied from the tree, so on another tree
-/// the control would be whatever that tree holds.
+/// The check runs only on the tree the scan read: under the root the scan
+/// recorded, with every source the inventory lists, holding what the scan
+/// read. Each container is copied from the tree, so on another tree the
+/// control would be whatever that tree holds. An edit that keeps a file's
+/// size is seen: by the digest of each source where the inventory
+/// recorded them, and, in an inventory from before they were kept, by the
+/// bodies of the functions the facts recorded. A scan with neither cannot
+/// be shown to have read the tree.
 #[tokio::test]
 async fn a_check_refuses_a_tree_the_scan_did_not_read() {
-    use ngnomes_patch::upstream::same_tree;
+    use ngnomes_patch::upstream::{same_tree, Compared};
     let root = fixture();
     let store = Arc::new(MemoryStore::new());
     let cfg = Config::default();
     let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), scripted());
     seed(&root, &store, c.scan, &cfg);
-    assert_eq!(same_tree(&c), Ok(()));
+    // The seeded inventory has no digests, as one written before they were kept.
+    let functions = store.functions(c.scan).unwrap().len();
+    assert_eq!(same_tree(&c), Ok(Compared::Bodies { functions }));
+    // The fix's own edit, which keeps the file's size.
+    let fixed = PKT_C.replace("n <= 65", "n <= 64");
+    assert_eq!(fixed.len(), PKT_C.len());
+    fs::write(root.join("src/pkt.c"), &fixed).unwrap();
+    let why = same_tree(&c).unwrap_err();
+    assert!(why.contains("ok() at src/pkt.c:5 does not hold what the scan read"), "{why}");
     fs::write(root.join("src/pkt.c"), format!("{PKT_C}/* one more line */\n")).unwrap();
     assert!(same_tree(&c).unwrap_err().contains("the tree has changed"));
     fs::remove_file(root.join("src/pkt.c")).unwrap();
     assert!(same_tree(&c).unwrap_err().contains("src/pkt.c is not in"));
     fs::write(root.join("src/pkt.c"), PKT_C).unwrap();
+    // An inventory that recorded the digest of each source, as the inventory layer now does.
+    let mut inv = store.inventory(c.scan).unwrap().unwrap();
+    inv.digests = ngnomes_orchestrator::inventory::digests(&root, &inv);
+    store.put_inventory(c.scan, inv.clone()).unwrap();
+    assert_eq!(same_tree(&c), Ok(Compared::Digests { sources: inv.sources.len() }));
+    fs::write(root.join("src/pkt.c"), &fixed).unwrap();
+    let why = same_tree(&c).unwrap_err();
+    assert!(why.contains("src/pkt.c in") && why.contains("its digest differs"), "{why}");
+    fs::write(root.join("src/pkt.c"), PKT_C).unwrap();
+    // Neither digests nor facts: nothing shows what the scan read.
+    let bare = Arc::new(MemoryStore::new());
+    let c2 = ctx(&root, bare.clone(), RoutingMock::new("root_cause"), cfg.clone(), scripted());
+    inv.digests.clear();
+    bare.put_inventory(c2.scan, inv).unwrap();
+    assert!(same_tree(&c2).unwrap_err().contains("holds no facts to read them by"));
     let mut run = ngnomes_core::domain::ScanRun::new(scope(&std::env::temp_dir()));
     run.id = c.scan;
     store.put_scan_run(run).unwrap();

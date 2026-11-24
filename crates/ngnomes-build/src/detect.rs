@@ -148,6 +148,7 @@ mod tests {
             build_files: files.iter().map(PathBuf::from).collect(),
             evidence: vec![],
             total_bytes: 0,
+            ..Default::default()
         }
     }
     fn bd() -> PathBuf {

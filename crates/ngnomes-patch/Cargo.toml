@@ -10,6 +10,7 @@ authors.workspace = true
 
 [dependencies]
 ngnomes-core = { path = "../ngnomes-core" }
+ngnomes-analysis = { path = "../ngnomes-analysis" }
 ngnomes-store = { path = "../ngnomes-store" }
 ngnomes-llm = { path = "../ngnomes-llm" }
 ngnomes-agent = { path = "../ngnomes-agent" }
@@ -27,5 +28,3 @@ tokio.workspace = true
 uuid.workspace = true
 sha2.workspace = true
 
-[dev-dependencies]
-ngnomes-analysis = { path = "../ngnomes-analysis" }

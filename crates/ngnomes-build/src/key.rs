@@ -86,6 +86,7 @@ mod tests {
             build_files: vec![PathBuf::from("Makefile")],
             evidence: vec![],
             total_bytes: 6,
+            ..Default::default()
         };
         let k1 = project_key(&root, &inv, "docker|ubuntu:24.04|copy").unwrap();
         assert_eq!(k1.name, root.file_name().unwrap().to_str().unwrap());
