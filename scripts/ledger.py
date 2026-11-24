@@ -47,6 +47,11 @@ COMMENT = ("Judgments of points scans upheld, by readers and maintainers (script
            "place and a class judged before, never a judgment of the new point.")
 
 
+class Unreadable(Exception):
+    """A ledger that cannot be read as one. The scoreboard says so beside
+    its proxy and goes on: the ledger decides nothing."""
+
+
 def read(path):
     """The ledger as stored; an absent file is an empty ledger."""
     if not os.path.exists(path):
@@ -55,9 +60,13 @@ def read(path):
         with open(path) as fh:
             data = json.load(fh)
     except (OSError, ValueError) as e:
-        sys.exit("the ledger %s could not be read: %s" % (path, e))
+        raise Unreadable("the ledger %s could not be read: %s" % (path, e))
     if not isinstance(data, dict) or not isinstance(data.setdefault("entries", []), list):
-        sys.exit("the ledger %s is not a ledger: an object whose `entries` is a list" % path)
+        raise Unreadable("the ledger %s is not a ledger: an object whose `entries` is a list" % path)
+    wrong = [i for i, e in enumerate(data["entries"]) if not isinstance(e, dict)]
+    if wrong:
+        raise Unreadable("the ledger %s is not a ledger: entr%s %s %s not an object" % (
+            path, "y" if len(wrong) == 1 else "ies", ", ".join(str(i) for i in wrong[:5]), "is" if len(wrong) == 1 else "are"))
     return data
 
 
@@ -221,4 +230,7 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Unreadable as e:
+        sys.exit(str(e))

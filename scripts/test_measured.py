@@ -154,11 +154,107 @@ class Guarded(bench.Scratch):
         self.assertIn("  changed: bench/sets.json", r.stderr)
         self.assertIn("refusing to start a measured run", r.stderr)
         self.assertIn("--unreviewed", r.stderr)
-        self.assertEqual(read(record), r.stderr)
+        kept = json.loads(read(record))
+        self.assertEqual(("\n".join(kept["said"]) + "\n", kept["reviewed"], kept["unreviewed"]), (r.stderr, False, False))
         r = self.guard("gate", "--unreviewed", "--record", record)
         self.assertEqual(r.returncode, 0)
         self.assertIn("measurement code: UNREVIEWED, and this run goes ahead (--unreviewed)", r.stdout)
-        self.assertEqual(read(record), r.stdout)
+        kept = json.loads(read(record))
+        self.assertEqual(("\n".join(kept["said"]) + "\n", kept["unreviewed"]), (r.stdout, True))
+        # What the run starts on, path by path: an absent path as absent.
+        self.assertEqual(sorted(kept["files"]), sorted(self.listed["paths"]))
+        self.assertIsNone(kept["files"]["scripts/later.py"])
+        self.assertEqual(kept["digest"], measured.digest(self.root, self.listed))
+
+    def test_a_marker_its_commit_does_not_hold_reviews_nothing(self):
+        self.assertEqual(self.guard("mark", "--note", "read").returncode, 0)
+        old = self.marker()
+        write(os.path.join(self.root, "scripts/score.py"), "print('scored differently')\n")
+        self.repo.git("commit", "-q", "-am", "a change nobody read")
+        # The digest pasted into the old review, as if it had been read.
+        path = os.path.join(self.root, "bench", "measured.json")
+        with open(path) as fh:
+            data = json.load(fh)
+        data["reviewed"]["digest"] = self.guard("digest").stdout.strip()
+        write(path, json.dumps(data))
+        r = self.guard("status")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("is not that of its commit %s's listed paths (pasted by hand" % old["commit"][:10], r.stdout)
+        # A review's commit that is not in the repository cannot be checked against.
+        data["reviewed"] = dict(old, commit="0" * 40, digest=data["reviewed"]["digest"])
+        write(path, json.dumps(data))
+        r = self.guard("status")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("cannot be read here (not in this repository, or no git)", r.stdout)
+
+    def test_the_guard_is_among_the_paths_it_guards(self):
+        with open(os.path.join(os.path.dirname(HERE), "bench", "measured.json")) as fh:
+            paths = json.load(fh)["paths"]
+        self.assertIn("scripts/measured.py", paths)
+        self.assertNotIn("scripts/ledger.py", paths, "the ledger decides nothing")
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root reads a file whatever its mode")
+    def test_a_listed_path_that_cannot_be_read_is_named(self):
+        self.assertEqual(self.guard("mark", "--note", "read").returncode, 0)
+        path = os.path.join(self.root, "scripts/score.py")
+        os.chmod(path, 0)
+        self.addCleanup(os.chmod, path, 0o644)
+        for command in ("digest", "status", "gate"):
+            r = self.guard(command)
+            self.assertNotEqual(r.returncode, 0, command)
+            self.assertIn("measured path scripts/score.py cannot be read", r.stderr, command)
+            self.assertNotIn("Traceback", r.stderr, command)
+
+    def test_a_review_is_of_the_list_as_committed_too(self):
+        path = os.path.join(self.root, "bench", "measured.json")
+        write(path, json.dumps({"paths": self.listed["paths"] + ["scripts/other.py"]}))
+        r = self.guard("mark", "--note", "read")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("the paths bench/measured.json lists differ from HEAD's", r.stderr)
+        self.assertIsNone(self.marker())
+
+    def test_a_run_is_held_to_the_code_it_started_on(self):
+        self.assertEqual(self.guard("mark", "--note", "read").returncode, 0)
+        record = self.at("run.measured")
+        self.assertEqual(self.guard("gate", "--record", record).returncode, 0)
+        r = self.guard("since", record, "--before", "scoring set s")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""), "nothing changed: nothing said")
+        write(os.path.join(self.root, "scripts/score.py"), "print('scored differently')\n")
+        write(os.path.join(self.root, "scripts/later.py"), "x = 1\n")
+        write(os.path.join(self.root, "scripts/other.py"), "x = 9\n")
+        r = self.guard("since", record, "--before", "scoring set s")
+        self.assertEqual(r.returncode, 1)
+        lines = r.stderr.splitlines()
+        self.assertTrue(lines[0].startswith("measurement code: changed during the run, before scoring set s (the run started on it at "), lines)
+        self.assertEqual(lines[1:3], ["  changed: scripts/later.py (new since)", "  changed: scripts/score.py"])
+        self.assertTrue(lines[3].startswith("refusing scoring set s: a run is read by the code it started on"), lines)
+        # A change made and taken back is no change.
+        write(os.path.join(self.root, "scripts/score.py"), "print('score')\n")
+        os.remove(os.path.join(self.root, "scripts/later.py"))
+        self.assertEqual(self.guard("since", record, "--before", "the next step").returncode, 0)
+        write(os.path.join(self.root, "bench/sets.json"), "{\"sets\": [1]}\n")
+        # The account under the scoreboard: the gate, each check that found a change, and the end.
+        r = self.guard("said", record)
+        self.assertEqual(r.returncode, 0)
+        said = r.stdout.splitlines()
+        self.assertTrue(said[0].startswith("measurement code: as reviewed ("), said)
+        self.assertEqual(said[1:5], lines)
+        self.assertEqual(said[5:], ["measurement code: at the end of the run, changed since its start:", "  changed: bench/sets.json"])
+
+    def test_a_run_started_unreviewed_goes_ahead_on_code_changed_during_it_and_says_so(self):
+        record = self.at("run.measured")
+        self.assertEqual(self.guard("gate", "--unreviewed", "--record", record).returncode, 0)
+        write(os.path.join(self.root, "scripts/score.py"), "print('scored differently')\n")
+        r = self.guard("since", record, "--before", "the upstream check of s")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("  changed: scripts/score.py\nthe upstream check of s goes ahead (--unreviewed): what it shows rests on code changed during the run",
+                      r.stderr)
+        self.assertIn("the upstream check of s goes ahead (--unreviewed)", self.guard("said", record).stdout)
+        # A record that is not a gate's holds nothing to go by.
+        write(record, "{}")
+        r = self.guard("since", record, "--before", "a step")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is not a record of a gate", r.stderr)
 
 
 class GuardedRun(bench.ScanSet):
@@ -182,26 +278,35 @@ class GuardedRun(bench.ScanSet):
         with open(self.sets, "w") as fh:
             json.dump(sets, fh)
 
-    def setbench(self, *args):
+    def setbench(self, *args, env=None, scanner=True):
+        given = dict(env if env is not None and "PATH" in env else os.environ, NGNOMES_PROVIDER="none",
+                     SCANNER_POINTS=os.path.join(self.scan, "candidates.jsonl"))
+        if scanner:
+            given["NGNOMES_BIN"] = self.scanner
+        else:
+            given.pop("NGNOMES_BIN", None)
+        if env is not None:
+            given.update(env)
         return subprocess.run(["sh", os.path.join(self.root, "scripts", "setbench.sh"), "--file", self.sets, "--sets", "s", *args, self.work],
-                              capture_output=True, text=True, env=dict(os.environ, NGNOMES_BIN=self.scanner, NGNOMES_PROVIDER="none",
-                                                                       SCANNER_POINTS=os.path.join(self.scan, "candidates.jsonl")))
+                              capture_output=True, text=True, env=given)
 
     def scanned(self):
         return os.path.exists(os.path.join(self.work, "data", "scans", "00000000-0000-4000-8000-000000000001", "calls.jsonl"))
 
     def said(self):
-        """What the gate said at the start of the last run, kept beside its records."""
+        """What the guard said in the last run, kept beside its records."""
         results = os.path.join(self.work, "results")
         found = [os.path.join(results, f) for f in os.listdir(results) if f.endswith(".measured")]
         self.assertTrue(found)
-        return read(max(found, key=os.path.getmtime))
+        return "\n".join(json.loads(read(max(found, key=os.path.getmtime)))["said"])
 
     def test_a_run_starts_on_measurement_code_as_reviewed(self):
         r = self.setbench()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(r.stdout.startswith("measurement code: as reviewed ("), r.stdout)
-        self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("measurement code: as reviewed ("), r.stdout)
+        end = r.stdout.rstrip().splitlines()[-2:]
+        self.assertTrue(end[0].startswith("measurement code: as reviewed ("), r.stdout)
+        self.assertEqual(end[1], "measurement code: at the end of the run, as at its start")
         self.assertIn("\n== s (held-out): 1 file(s) of p at ", r.stdout)
         self.assertTrue(self.scanned())
         # Beside the scored record, the points it upheld at no known fix, for a reader.
@@ -225,7 +330,7 @@ class GuardedRun(bench.ScanSet):
         self.assertTrue(self.scanned())
         self.assertIn("UNREVIEWED", self.said())
         self.assertTrue(r.stdout.rstrip().endswith("measurement code: UNREVIEWED, and this run goes ahead (--unreviewed): what it shows rests on "
-                                                   "code nobody reviewed"), r.stdout[-300:])
+                                                   "code nobody reviewed\nmeasurement code: at the end of the run, as at its start"), r.stdout[-300:])
         self.assertIn("2 known defect(s)", r.stdout)
 
     def test_scoring_a_stored_scan_is_never_refused(self):
@@ -234,7 +339,58 @@ class GuardedRun(bench.ScanSet):
         r = self.setbench("--score", self.scan)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("2 known defect(s)", r.stdout)
-        self.assertNotIn("measurement code", r.stdout + r.stderr)
+        self.assertNotIn("measurement code:", r.stdout + r.stderr)
+        self.assertNotIn("refusing", r.stdout + r.stderr)
+
+    def editing(self):
+        """A scanner that changes the bench's own scoring code while it scans."""
+        path = self.at("editing-scanner")
+        write(path, "#!/bin/sh\nprintf '# changed during the scan\\n' >> \"$SCANNER_EDITS\"\nexec \"$SCANNER_REAL\" \"$@\"\n")
+        os.chmod(path, 0o755)
+        return {"NGNOMES_BIN": path, "SCANNER_REAL": self.scanner, "SCANNER_EDITS": os.path.join(self.root, "scripts", "setscore.py")}
+
+    def test_a_score_on_code_changed_during_the_run_is_refused(self):
+        r = self.setbench(env=self.editing())
+        self.assertTrue(self.scanned())
+        self.assertIn("measurement code: changed during the run, before scoring s (the run started on it at ", r.stderr)
+        self.assertIn("  changed: scripts/setscore.py\nrefusing scoring s: a run is read by the code it started on", r.stderr)
+        self.assertIn("s: not scored; its scan is ", r.stderr)
+        self.assertNotIn("known defect(s)", r.stdout, "nothing was scored")
+        self.assertIn("refusing scoring s", self.said())
+        self.assertNotEqual(r.returncode, 0, "no scan of this run was scored")
+
+    def test_a_run_started_unreviewed_scores_code_changed_during_it_and_says_so_under_the_scoreboard(self):
+        r = self.setbench("--unreviewed", env=self.editing())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("scoring s goes ahead (--unreviewed): what it shows rests on code changed during the run", r.stderr)
+        tail = r.stdout[r.stdout.index("== all sets of this run"):]
+        self.assertIn("scoring s goes ahead (--unreviewed)", tail)
+        self.assertTrue(tail.rstrip().endswith("measurement code: at the end of the run, changed since its start:\n  changed: scripts/setscore.py"), tail)
+        # The record carries the digest of the code that scored it: the code as changed.
+        results = os.path.join(self.work, "results")
+        record = next(f for f in os.listdir(results) if f.endswith("-s.json"))
+        with open(os.path.join(results, record)) as fh:
+            self.assertEqual(json.load(fh)["total"]["measured"], measured.digest(self.root, {"paths": ["scripts/setscore.py", "scripts/setbench.sh"]}))
+
+    def test_a_limit_on_reproduction_read_from_changed_code_is_refused(self):
+        r = self.setbench("--until", "reproduction", env=self.editing())
+        self.assertIn("refusing limiting the reproduction of s", r.stderr)
+        with open(os.path.join(self.work, "data", "scans", "00000000-0000-4000-8000-000000000001", "calls.jsonl")) as fh:
+            self.assertEqual(len(fh.readlines()), 1, "the scan was not resumed past discovery")
+        self.assertIn("s: not scored, the scan ended Completed without reproduction", r.stderr)
+
+    def test_the_gate_comes_before_anything_is_built(self):
+        with open(os.path.join(self.root, "scripts", "setscore.py"), "a") as fh:
+            fh.write("# changed after the review\n")
+        tools = self.at("tools")
+        write(os.path.join(tools, "cargo"), "#!/bin/sh\necho \"$@\" >> '%s'\n" % self.at("cargo-calls"))
+        os.chmod(os.path.join(tools, "cargo"), 0o755)
+        env = dict(os.environ, PATH=tools + os.pathsep + os.environ["PATH"])
+        env.pop("NGNOMES_GRADER", None)
+        r = self.setbench("--grade", env=env, scanner=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("refusing to start a measured run", r.stderr)
+        self.assertFalse(os.path.exists(self.at("cargo-calls")), "no grader and no scanner was built")
 
     def test_an_unknown_layer_is_refused_before_anything_runs(self):
         r = self.setbench("--layer", "build")
@@ -372,6 +528,21 @@ class SplitRun(bench.ScanSet):
         self.assertEqual(chosen("--split", "held-out", "--layer", "reproduction"), ["held-out"])
         self.assertEqual(chosen("--split", "dev", "--layer", "patch"), ["read-for-reproduction", "before-splits"])
         self.assertIn("\n== before-splits (dev): ", said["out"])
+
+    def test_a_project_named_in_a_list_and_not_in_its_sets_stops_the_run(self):
+        # The natural edit once a scan has been read: the project added to
+        # the file's list, its set left as it was.
+        with open(self.sets) as fh:
+            data = json.load(fh)
+        data["sets"][0].update(repo=self.repo.path, splits={"discovery": "held-out", "reproduction": "held-out", "patch": "held-out"})
+        data["dev_by_layer"] = {"discovery": [], "reproduction": ["p"]}
+        write(self.sets, json.dumps(data))
+        work = self.at("work")
+        r = subprocess.run(["sh", os.path.join(HERE, "setbench.sh"), "--file", self.sets, "--unreviewed", "--split", "held-out", "--layer", "reproduction", work],
+                           capture_output=True, text=True, env=dict(os.environ, NGNOMES_BIN="false", NGNOMES_PROVIDER="none"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("set s of project p: its split disagrees with the file's dev_by_layer (reproduction held-out, where dev_by_layer makes it dev", r.stderr)
+        self.assertNotIn("\n== s ", r.stdout, "nothing was scanned")
 
 
 def row(case, splits, at_fix=False, reproduced=0, silenced=0, patched=0):

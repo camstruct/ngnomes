@@ -4,7 +4,9 @@
   measured.py digest
   measured.py status
   measured.py mark --note TEXT
-  measured.py gate [--unreviewed] [--record FILE]
+  measured.py gate [--unreviewed] --record FILE
+  measured.py since FILE --before STEP
+  measured.py said FILE
 
   Each takes --file MEASURED.json (default bench/measured.json) and
   --root DIR (default: the repository this script is in).
@@ -14,32 +16,54 @@ and an example of the patch crate: which sets, cases and fixes there
 are, what a scan's points are scored as, what reproduction is limited
 to, which reproducer an upstream fix silences. A bug there changes what
 a run shows after the run was paid for. bench/measured.json lists those
-paths and records the last review of them as a digest of their
-contents, and a measured run starts only while the paths are as they
-were reviewed.
+paths (this script among them) and records the last review of them as a
+digest of their contents, and a measured run starts only while the
+paths are as they were reviewed, and reads them only as they were when
+it started.
 
   digest  the digest of the listed paths as they are now: sha256 over
           each path, in order of name, and its content. A listed path
           that does not exist counts as absent, so the list may name a
           file another branch adds, and adding it changes the digest.
-  status  exits 0 when the digest is the one the review recorded, else
-          1, and prints the listed paths whose contents differ from those
-          at the review's commit (read with git).
+  status  exits 0 when the digest is the one the review recorded and the
+          review's commit holds those contents, else 1, and prints the
+          listed paths whose contents differ from those at the review's
+          commit (read with git). A marker whose digest its commit does
+          not hold (pasted by hand, or taken of contents never committed)
+          reviews nothing.
   mark    records a review: the digest, the commit (HEAD), the day and a
           note. Run it after reading every change `status` lists, never
-          to let a run start. It refuses while a listed path differs from
-          HEAD: a review is of a commit.
+          to let a run start. It refuses while a listed path, or the list,
+          differs from HEAD: a review is of a commit.
   gate    what a script calls before it starts a measured run, before it
-          builds or scans anything, stopping when the call fails:
+          builds or scans anything, stopping when the call fails. It
+          prints the status and exits 1 unless the review holds or
+          --unreviewed was given, in which case it says that the run goes
+          ahead on unreviewed code. --record writes FILE, the run's record
+          of its gate: what it said, whether --unreviewed was given, and
+          the hash of each listed path as the run starts on it.
+  since   what the script calls again before each step that reads the
+          listed code (a score, a check, the limit set on a later layer):
+          exits 0 when the listed paths are as FILE recorded them at the
+          start, else names what changed during the run and exits 1,
+          unless the run started with --unreviewed, when the step goes
+          ahead and says so. Either way what it said is added to FILE.
+  said    prints FILE's account, for under the run's scoreboard: what
+          the gate said, what changed during the run and which steps
+          that stopped, and whether the code at the end is as at the
+          start.
 
-            python3 -I scripts/measured.py gate [--unreviewed] --record FILE
+A run that calls them:
 
-          scripts/setbench.sh makes it for every run but --generate and
-          --score, and the staged bench (scripts/stagebench.sh) for every
-          run it starts. It prints the status and exits 1 unless the
-          review holds or --unreviewed was given, in which case it says
-          that the run goes ahead on unreviewed code. --record writes what
-          it said to FILE, beside the run's records.
+    python3 -I scripts/measured.py gate [--unreviewed] --record RUN.measured || exit
+    python3 -I scripts/measured.py since RUN.measured --before "scoring set X" || skip the step
+    python3 -I scripts/measured.py said RUN.measured
+
+scripts/setbench.sh makes the gate call for every run but --generate and
+--score, `since` before each score, each upstream check and the limit on
+a scan's reproduction, and `said` under its scoreboard. The staged bench
+(scripts/stagebench.sh) is to make the same calls: the gate before its
+first repeat, `since` before each check and score.
 
 Nothing here knows any project.
 """
@@ -67,6 +91,13 @@ def content(root, path):
         return None
     except IsADirectoryError:
         sys.exit("measured path %s is a directory: list the files that decide a score" % path)
+    except OSError as e:
+        sys.exit("measured path %s cannot be read (%s): what it holds cannot be known, so nothing is as reviewed" % (path, e.strerror or e))
+
+
+def sha(data):
+    """A path's content as a run's record keeps it: its sha256, or None for an absent path."""
+    return None if data is None else hashlib.sha256(data).hexdigest()
 
 
 def digest_of(contents):
@@ -95,6 +126,14 @@ def at_commit(root, commit, path):
     """A path's bytes at a commit, or None where the commit has no such file."""
     r = git(root, "cat-file", "blob", "%s:./%s" % (commit, path))
     return r.stdout if r.returncode == 0 else None
+
+
+def digest_at(root, commit, paths):
+    """The digest of the listed paths as a commit holds them, or None
+    where the commit cannot be read here."""
+    if not commit or git(root, "cat-file", "-e", "%s^{commit}" % commit).returncode != 0:
+        return None
+    return digest_of({p: at_commit(root, commit, p) for p in paths})
 
 
 def changed(root, commit, paths):
@@ -133,6 +172,15 @@ def status(root, file):
         return False, ["measurement code: never reviewed (no `reviewed` marker in %s)" % name]
     said = "%s of %s: %s" % (mark.get("date") or "?", (mark.get("commit") or "?")[:10], mark.get("note") or "")
     if mark["digest"] == digest(root, data):
+        # A marker is a review of its commit: one whose digest that commit
+        # does not hold reviewed other contents than these.
+        held = digest_at(root, mark.get("commit"), paths)
+        if held is None:
+            return False, ["measurement code: its review's commit %s cannot be read here (not in this repository, or no git), so the review "
+                           "cannot be checked against it" % (mark.get("commit") or "?")[:10]]
+        if held != mark["digest"]:
+            return False, ["measurement code: the review's digest is not that of its commit %s's listed paths (pasted by hand, or taken of "
+                           "contents that were not committed): it reviews nothing. Review the paths and mark again" % mark["commit"][:10]]
         return True, ["measurement code: as reviewed (%s)" % said]
     lines = ["measurement code: changed since its review (%s)" % said]
     diff = changed(root, mark.get("commit"), paths)
@@ -167,6 +215,16 @@ def mark(root, file, note):
         sys.exit("%s is not a git checkout with a commit: a review is of a commit" % root)
     if dirty:
         sys.exit("commit first: a review is of a commit, and these listed paths differ from HEAD:\n" + "\n".join("  " + p for p in dirty))
+    # The list is part of what is reviewed: HEAD's must be the one read here.
+    name = shown(root, file)
+    if name != file:
+        then = at_commit(root, head, name)
+        try:
+            committed = listed(json.loads(then)) if then else None
+        except ValueError:
+            committed = None
+        if committed != paths:
+            sys.exit("commit first: a review is of a commit, and the paths %s lists differ from HEAD's" % name)
     data["reviewed"] = {"digest": digest(root, data), "commit": head, "date": datetime.date.today().isoformat(), "note": note}
     with open(file, "w") as fh:
         json.dump(data, fh, indent=1)
@@ -181,12 +239,84 @@ def gate(root, file, unreviewed, record):
     elif not ok:
         lines.append("refusing to start a measured run: read the changes listed, record the review with `scripts/measured.py mark --note TEXT`, "
                      "or run with --unreviewed, which the run's output then says")
-    text = "\n".join(lines) + "\n"
     if record:
-        with open(record, "w") as fh:
-            fh.write(text)
+        # What the run starts on, path by path, for `since` to hold it to.
+        try:
+            with open(file) as fh:
+                paths = listed(json.load(fh))
+        except (OSError, ValueError):
+            paths = []
+        files = {p: sha(content(root, p)) for p in paths}
+        kept = {"started": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "root": root, "list": shown(root, file),
+                "digest": digest_of({p: content(root, p) for p in paths}) if paths else None, "files": files, "reviewed": ok,
+                "unreviewed": bool(unreviewed), "said": lines}
+        try:
+            keep(record, kept)
+        except OSError as e:
+            sys.exit("the run's record of its gate cannot be written to %s: %s" % (record, e))
+    text = "\n".join(lines) + "\n"
     (sys.stdout if ok or unreviewed else sys.stderr).write(text)
     return 0 if ok or unreviewed else 1
+
+
+def keep(record, kept):
+    with open(record, "w") as fh:
+        json.dump(kept, fh, indent=1)
+        fh.write("\n")
+
+
+def started(record):
+    """A run's record of its gate (`gate --record`)."""
+    try:
+        with open(record) as fh:
+            kept = json.load(fh)
+    except (OSError, ValueError) as e:
+        sys.exit("measurement code: the run's record of its gate (%s) cannot be read (%s), so what the run started on is not known" % (record, e))
+    if not isinstance(kept, dict) or not isinstance(kept.get("files"), dict) or not isinstance(kept.get("said"), list):
+        sys.exit("measurement code: %s is not a record of a gate (`measured.py gate --record`)" % record)
+    return kept
+
+
+def drift(root, kept):
+    """The listed paths whose contents differ from those the run started
+    on, each with what happened to it, read in the checkout the gate read."""
+    root = kept.get("root") or root
+    out = []
+    for path, then in sorted(kept["files"].items()):
+        now = sha(content(root, path))
+        if now != then:
+            out.append(path + (" (new since)" if then is None else " (removed since)" if now is None else ""))
+    return out
+
+
+def since(root, record, step):
+    """Before a step of a run reads the listed code: (go ahead, what to say)."""
+    kept = started(record)
+    diff = drift(root, kept)
+    if not diff:
+        return True, []
+    lines = ["measurement code: changed during the run, before %s (the run started on it at %s):" % (step, kept.get("started") or "?")]
+    lines += ["  changed: %s" % p for p in diff]
+    if kept.get("unreviewed"):
+        lines.append("%s goes ahead (--unreviewed): what it shows rests on code changed during the run" % step)
+    else:
+        lines.append("refusing %s: a run is read by the code it started on. Once the change is reviewed, make the step again by hand "
+                     "(for a score: setbench.sh --score), or start the run with --unreviewed" % step)
+    kept["said"] = kept["said"] + lines
+    try:
+        keep(record, kept)
+    except OSError as e:
+        sys.exit("the run's record of its gate cannot be written to %s: %s" % (record, e))
+    return bool(kept.get("unreviewed")), lines
+
+
+def said(root, record):
+    """A run's account of its measurement code, for under its scoreboard."""
+    kept = started(record)
+    diff = drift(root, kept)
+    end = ["measurement code: at the end of the run, as at its start"] if not diff else (
+        ["measurement code: at the end of the run, changed since its start:"] + ["  changed: %s" % p for p in diff])
+    return kept["said"] + end
 
 
 def main(argv):
@@ -195,17 +325,25 @@ def main(argv):
     common.add_argument("--root", default=ROOT, help="the checkout the paths are read in (default: the one this script is in)")
     parser = argparse.ArgumentParser(description="The code that decides a bench's score, reviewed before a measured run.")
     sub = parser.add_subparsers(dest="command", required=True)
-    said = {"digest": "print the digest of the measured paths as they are now",
-            "status": "exit 0 when the measured paths are as reviewed, else 1 with the paths changed since the review's commit",
-            "mark": "record a review of the measured paths at HEAD. Run it after reading every change `status` lists, never to let a run start",
-            "gate": "what a script calls before it starts a measured run: the status, and exit 1 unless the review holds or --unreviewed is given"}
-    sub.add_parser("digest", parents=[common], help=said["digest"], description=said["digest"])
-    sub.add_parser("status", parents=[common], help=said["status"], description=said["status"])
-    m = sub.add_parser("mark", parents=[common], help=said["mark"], description=said["mark"])
+    helps = {"digest": "print the digest of the measured paths as they are now",
+             "status": "exit 0 when the measured paths are as reviewed, else 1 with the paths changed since the review's commit",
+             "mark": "record a review of the measured paths at HEAD. Run it after reading every change `status` lists, never to let a run start",
+             "gate": "what a script calls before it starts a measured run: the status, and exit 1 unless the review holds or --unreviewed is given",
+             "since": "what a run calls before each step that reads the measured code: exit 1 when it changed since the run's gate, "
+                      "unless the run started with --unreviewed",
+             "said": "the run's account of its measurement code, for under its scoreboard"}
+    sub.add_parser("digest", parents=[common], help=helps["digest"], description=helps["digest"])
+    sub.add_parser("status", parents=[common], help=helps["status"], description=helps["status"])
+    m = sub.add_parser("mark", parents=[common], help=helps["mark"], description=helps["mark"])
     m.add_argument("--note", required=True, help="what was reviewed, and by whom")
-    g = sub.add_parser("gate", parents=[common], help=said["gate"], description=said["gate"])
+    g = sub.add_parser("gate", parents=[common], help=helps["gate"], description=helps["gate"])
     g.add_argument("--unreviewed", action="store_true", help="go ahead on code changed since its review, and say so")
-    g.add_argument("--record", help="also write what was said to this file, beside the run's records")
+    g.add_argument("--record", help="the run's record of its gate, beside its records: what was said, and what the run starts on")
+    n = sub.add_parser("since", parents=[common], help=helps["since"], description=helps["since"])
+    n.add_argument("record", help="the run's record of its gate")
+    n.add_argument("--before", required=True, help="the step about to run, in words")
+    t = sub.add_parser("said", parents=[common], help=helps["said"], description=helps["said"])
+    t.add_argument("record", help="the run's record of its gate")
     a = parser.parse_args(argv)
     root = os.path.abspath(a.root)
     file = os.path.abspath(a.file) if a.file else os.path.join(root, "bench", "measured.json")
@@ -225,6 +363,14 @@ def main(argv):
         if not a.note.strip():
             sys.exit("--note says what was reviewed: it may not be empty")
         mark(root, file, a.note.strip())
+        return 0
+    if a.command == "since":
+        go, lines = since(root, a.record, a.before.strip() or "the next step")
+        if lines:
+            sys.stderr.write("\n".join(lines) + "\n")
+        return 0 if go else 1
+    if a.command == "said":
+        print("\n".join(said(root, a.record)))
         return 0
     return gate(root, file, a.unreviewed, a.record)
 
