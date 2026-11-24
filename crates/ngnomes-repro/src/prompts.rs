@@ -14,6 +14,61 @@ Rules that the tools enforce: the target's code is used AS BUILT — never copy,
 The reproducer is a caller of the project's API and must be one its documentation allows: keep to the documented call order, object lifetimes and argument ranges (check the public headers and the reference documentation when a sequence is unusual). A signal that only appears when the driver breaks a documented rule shows the documented behaviour, not the defect; if the candidate cannot be triggered otherwise, say so and stop. \
 Do not use system(), exec*, fork, sockets, dlopen or network tools; they are refused. Keep the reproducer small and self-explanatory. Never claim success in text; the tools decide.";
 
+/// The passage of `SYSTEM` on the forms a reproducer takes, and what takes
+/// its place where `fuzz_reproducer` is offered.
+const FORMS: &str = "It may enumerate an explicit, bounded set of inputs (sizes, flags, sequences) in a loop when the exact triggering value is uncertain — enumeration, not random mutation. Two forms are allowed: (1) a C/C++ driver linked against the built library, or (2) an input file plus a shell script that feeds it to a built binary.";
+const FORMS_WITH_FUZZING: &str = "It may enumerate an explicit, bounded set of inputs (sizes, flags, sequences) in a loop when the exact triggering value is uncertain — enumeration, not random mutation: the one search a reproduction may run is fuzz_reproducer's. Three forms are allowed: (1) a C/C++ driver linked against the built library, (2) an input file plus a shell script that feeds it to a built binary, or (3) a fuzz harness given to fuzz_reproducer, whose found input code replays as a driver of form (1).";
+
+/// The reproducer agent's system text: `SYSTEM` as it is, unless the
+/// cluster is offered `fuzz_reproducer`, whose search is then the one a
+/// reproduction may run.
+pub fn system(fuzz: bool) -> String {
+    if fuzz {
+        SYSTEM.replacen(FORMS, FORMS_WITH_FUZZING, 1)
+    } else {
+        SYSTEM.to_string()
+    }
+}
+
+/// Added to the task where `fuzz_reproducer` is offered, after the
+/// observer's note. `libraries` says where the fuzzing build's libraries
+/// are (`libraries_line`).
+pub fn fuzz_note(function: &str, libraries: &str) -> String {
+    format!(
+        "\n\nFuzzing. When the defect is reached through bytes the target parses (a document or file, a message, a record read from a buffer) and those bytes alone decide whether it happens, fuzz_reproducer searches for the input: you write a harness, a fuzzer runs it, and code replays what it finds as an ordinary reproducer. For such a defect fuzz first: a campaign costs one step, a reasoned-out input many.\n\n\
+The harness is one C or C++ file that defines `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and nothing else of libFuzzer's. It hands `data` and `size` to the project's public interface the way an application would (the parse call for a document, the decoder for a message, fmemopen for an API that takes a FILE*) and returns 0. It has no main and no libFuzzer header, because cc also compiles it for the replay; it includes no file of yours, opens and creates no files, and never ends the run itself (no exit, abort, assert, signal or longjmp): only the target's fault ends a campaign. Pass the length the buffer has, free what you create and reset what you set, so each input runs as if it were the only one. If the project ships a fuzz harness that reaches the candidate's function (test_examples lists them), give its path as `harness_file` instead, with any support source of its own directory in `link`.\n\n\
+Give `seeds`, valid inputs of the format from the project's tests, and a `dictionary` of its keywords and magic numbers: a fuzzer that starts from valid inputs gets deep sooner. Give `link` as plain words: include directories, the sanitized build's libraries or objects, -l for system libraries. {libraries}\n\n\
+A campaign stops at its first crash, and only a fault in {function}() or in a function it calls (with it still on the stack) is replayed. A crash elsewhere is named in one line, and the next campaign gets past it only with a harness or seeds that avoid that path. A campaign that finds nothing says whether {function}() ran and which of its lines did not.\n\n\
+Fuzzing does not fit a defect that needs a sequence of calls the application makes, a state it sets up, a race, or a conversation with a server: use run_reproducer, with `peer` for a client.\n"
+    )
+}
+
+/// Where the fuzzing build's libraries are, for `fuzz_note`. `map` is
+/// (the sanitized build's directory, the fuzzing build's) where they
+/// differ; `missing` are the sanitized build's libraries the fuzzing build
+/// did not make, `common` those it did, and `made` what it made.
+pub fn libraries_line(map: Option<&(String, String)>, missing: &[String], common: &[String], made: &[String]) -> String {
+    let mut s = match map {
+        Some((standard, fuzzing)) => format!("The fuzzing build is in `{fuzzing}` where the sanitized build is in `{standard}`: write `link` with `{standard}`; code uses `{fuzzing}` for the campaign."),
+        None if missing.is_empty() => "The fuzzing build has the sanitized build's libraries in the same places.".to_string(),
+        None => String::new(),
+    };
+    if !missing.is_empty() {
+        let instead = if common.is_empty() { format!(" (it made {})", if made.is_empty() { "none".to_string() } else { made.join(", ") }) } else { format!("; link {} instead", common.join(", ")) };
+        if !s.is_empty() {
+            s.push(' ');
+        }
+        s.push_str(&format!("The fuzzing build did not make {}: a harness linked with them does not build{instead}.", missing.join(", ")));
+    }
+    s
+}
+
+/// Added to the task of a candidate fuzzing fits, where fuzzing is on and
+/// no campaign can run for the project.
+pub fn fuzz_unavailable(reason: &str) -> String {
+    format!("\n\nNo fuzzer can run for this project ({reason}), so the input is yours to construct: reason it out from the code, or enumerate a bounded set of candidates in the driver.\n")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn task(c: &VulnerabilityCandidate, function_source: &str, path: &[String], variant: &str, flags: &str, build_note: &str, test_hint: &str, members: usize, prior: &str) -> String {
     let mut task = task_text(c, function_source, path, variant, flags, build_note, test_hint, members, prior);
@@ -101,11 +156,64 @@ pub fn signal_text(s: ExpectedSignal) -> &'static str {
     }
 }
 
+/// What the prior context shows of the attempts' fuzzing; all empty where
+/// nothing was fuzzed, and the context is then what it is without fuzzing.
+#[derive(Debug, Clone, Default)]
+pub struct Fuzzed<'a> {
+    /// Every harness a campaign built, oldest first, as (copy, content):
+    /// the newest of each name is shown in full, the others by name.
+    pub harnesses: &'a [(String, String)],
+    /// The hex files code wrote for campaigns' inputs, shown by their
+    /// comment line.
+    pub inputs: Vec<&'a str>,
+    /// Files code wrote that are no one's to edit (its replay main, its
+    /// copies of project files), shown by name.
+    pub fixed: Vec<&'a str>,
+    /// One line per campaign, in order.
+    pub campaigns: Vec<String>,
+}
+
+/// The name a harness copy goes by across its versions: the harness's own
+/// name without the content hash code put in it.
+fn harness_name(copy: &str) -> String {
+    let base = copy.rsplit('/').next().unwrap_or(copy);
+    if let Some((_, rest)) = base.strip_prefix("tree-").and_then(|r| r.split_once('-')) {
+        return rest.to_string();
+    }
+    match base.rsplit_once('.') {
+        Some((stem, ext)) => format!("{}.{ext}", stem.rsplit_once('-').map(|(s, _)| s).unwrap_or(stem)),
+        None => base.to_string(),
+    }
+}
+
 /// Prior-iteration context, so the next iteration edits instead of restarting.
-pub fn prior_context(iteration: u32, files: &[(String, String)], runs_summary: &str, diagnosis: &str, handover: &str) -> String {
+pub fn prior_context(iteration: u32, files: &[(String, String)], runs_summary: &str, diagnosis: &str, handover: &str, fuzzed: &Fuzzed) -> String {
     let mut s = format!("\n=== Prior iterations ({iteration} so far) ===\n");
     for (path, content) in files {
-        s.push_str(&format!("--- {path} (your last version) ---\n{}\n", ngnomes_agent::truncate(content, 6000)));
+        if fuzzed.harnesses.iter().any(|(h, _)| h == path) {
+            continue;
+        }
+        if fuzzed.inputs.contains(&path.as_str()) {
+            s.push_str(&format!("--- {path} (an input a fuzzing campaign found, written by code) ---\n{}\n", content.lines().next().unwrap_or("")));
+        } else if fuzzed.fixed.contains(&path.as_str()) {
+            s.push_str(&format!("--- {path} (written by code for the replay; not yours to edit) ---\n"));
+        } else {
+            s.push_str(&format!("--- {path} (your last version) ---\n{}\n", ngnomes_agent::truncate(content, 6000)));
+        }
+    }
+    if !fuzzed.harnesses.is_empty() {
+        s.push_str("--- fuzz harnesses (the newest of each name in full) ---\n");
+        let newest: Vec<usize> = (0..fuzzed.harnesses.len()).filter(|&i| !fuzzed.harnesses[i + 1..].iter().any(|(h, _)| harness_name(h) == harness_name(&fuzzed.harnesses[i].0))).collect();
+        for (i, (path, content)) in fuzzed.harnesses.iter().enumerate() {
+            if newest.contains(&i) {
+                s.push_str(&format!("--- {path} ---\n{}\n", ngnomes_agent::truncate(content, 6000)));
+            } else {
+                s.push_str(&format!("(older: {path})\n"));
+            }
+        }
+    }
+    if !fuzzed.campaigns.is_empty() {
+        s.push_str(&format!("--- fuzzing campaigns ---\n{}\n", fuzzed.campaigns.join("\n")));
     }
     s.push_str(&format!("--- runs ---\n{runs_summary}\n--- last diagnostic ---\n{diagnosis}\n"));
     if !handover.trim().is_empty() {
@@ -161,5 +269,59 @@ mod tests {
         assert!(t.contains("outside the tree and unchecked: RFC 7469 section 2.6"), "{t}");
         c.family = CweFamily::Spatial;
         assert!(!task(&c, "", &[], "address+undefined", "", "", "", 1, "").contains("LOGIC"));
+    }
+
+    /// Off, the system text is `SYSTEM` byte for byte; offered, one
+    /// passage changes and nothing else.
+    #[test]
+    fn the_system_text_changes_only_where_fuzzing_is_offered() {
+        assert!(SYSTEM.contains(FORMS), "the passage is SYSTEM's own");
+        assert_eq!(system(false), SYSTEM);
+        let fuzzing = system(true);
+        assert!(fuzzing.contains(FORMS_WITH_FUZZING) && !fuzzing.contains(FORMS));
+        assert_eq!(fuzzing.replace(FORMS_WITH_FUZZING, FORMS), SYSTEM);
+    }
+
+    /// Without fuzzing the prior context is what it always was; with it,
+    /// harnesses are shown once each by name and the newest in full, a
+    /// campaign's input by its comment line, code's files by name, and the
+    /// campaigns one line each.
+    #[test]
+    fn the_prior_context_shows_campaigns_and_their_files_by_rule() {
+        let files = vec![(".ngnomes-repro/repro.c".to_string(), "int main(void) { return 0; }".to_string())];
+        let plain = prior_context(2, &files, "run 1 (iteration 1): NotReproduced", "the file was reached", "", &Fuzzed::default());
+        assert_eq!(plain, "\n=== Prior iterations (2 so far) ===\n--- .ngnomes-repro/repro.c (your last version) ---\nint main(void) { return 0; }\n--- runs ---\nrun 1 (iteration 1): NotReproduced\n--- last diagnostic ---\nthe file was reached\nRevise the reproducer (do not start from scratch unless the approach is wrong).\n");
+        let harnesses = vec![
+            (".ngnomes-repro/fuzz-1c9e04aa.c".to_string(), "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 1; }".to_string()),
+            (".ngnomes-repro/tree-c8ca496d-rec_fuzzer.c".to_string(), "/* the project's */".to_string()),
+            (".ngnomes-repro/fuzz-77ab01c2.c".to_string(), "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 2; }".to_string()),
+        ];
+        let mut files = files.clone();
+        files.extend([
+            (".ngnomes-repro/fuzz-77ab01c2.c".to_string(), harnesses[2].1.clone()),
+            (".ngnomes-repro/ngnomes_replay.c".to_string(), "/* code's main */".to_string()),
+            (".ngnomes-repro/crash-3f9a1c2b7d10.hex".to_string(), "# nGnomes fuzz input: 2 byte(s)\nabcd\n".to_string()),
+        ]);
+        let fuzzed = Fuzzed { harnesses: &harnesses, inputs: vec![".ngnomes-repro/crash-3f9a1c2b7d10.hex"], fixed: vec![".ngnomes-repro/ngnomes_replay.c"], campaigns: vec!["1 (attempt 1): fuzz-1c9e04aa.c, 120 s, 3.4M executions, nothing crashed".into()] };
+        let s = prior_context(2, &files, "", "", "", &fuzzed);
+        assert!(s.contains("--- .ngnomes-repro/crash-3f9a1c2b7d10.hex (an input a fuzzing campaign found, written by code) ---\n# nGnomes fuzz input: 2 byte(s)\n--- ") && !s.contains("abcd"), "{s}");
+        assert!(s.contains("--- .ngnomes-repro/ngnomes_replay.c (written by code for the replay; not yours to edit) ---\n") && !s.contains("code's main"), "{s}");
+        assert!(s.contains("(older: .ngnomes-repro/fuzz-1c9e04aa.c)") && s.contains("return 2;") && !s.contains("return 1;"), "{s}");
+        assert!(s.contains("--- .ngnomes-repro/tree-c8ca496d-rec_fuzzer.c ---\n/* the project's */"), "{s}");
+        assert_eq!(s.matches("return 2;").count(), 1, "a replayed harness is shown once: {s}");
+        assert!(s.contains("--- fuzzing campaigns ---\n1 (attempt 1): fuzz-1c9e04aa.c, 120 s"), "{s}");
+        assert_eq!((harness_name(".ngnomes-repro/fuzz-1c9e04aa.c"), harness_name(".ngnomes-repro/tree-c8ca496d-rec_fuzzer.c")), ("fuzz.c".to_string(), "rec_fuzzer.c".to_string()));
+    }
+
+    #[test]
+    fn the_libraries_line_says_where_the_fuzzing_build_is() {
+        assert_eq!(libraries_line(None, &[], &["build/librec.a".into()], &["build/librec.a".into()]), "The fuzzing build has the sanitized build's libraries in the same places.");
+        let map = ("build-asan".to_string(), "build-fuzz".to_string());
+        assert_eq!(libraries_line(Some(&map), &[], &[], &[]), "The fuzzing build is in `build-fuzz` where the sanitized build is in `build-asan`: write `link` with `build-asan`; code uses `build-fuzz` for the campaign.");
+        let line = libraries_line(None, &["build/librec.so".into()], &["build/librec.a".into()], &["build/librec.a".into()]);
+        assert_eq!(line, "The fuzzing build did not make build/librec.so: a harness linked with them does not build; link build/librec.a instead.");
+        assert!(libraries_line(None, &["build/librec.so".into()], &[], &["build/x.a".into()]).ends_with("(it made build/x.a)."));
+        assert!(fuzz_note("rec_parse", "LIBS").contains("only a fault in rec_parse() or in a function it calls (with it still on the stack) is replayed") && fuzz_note("f", "LIBS").contains("-l for system libraries. LIBS\n\n"));
+        assert_eq!(fuzz_unavailable("no network"), "\n\nNo fuzzer can run for this project (no network), so the input is yours to construct: reason it out from the code, or enumerate a bounded set of candidates in the driver.\n");
     }
 }

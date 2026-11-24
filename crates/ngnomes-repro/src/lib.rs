@@ -13,6 +13,11 @@
 //!    gcov (`coverage`), reproducer sources screened (`screen`).
 //! 5. **Unexpected signals** are promoted to new candidates (`source =
 //!    reproduction`), with the run that showed them as their reproducer.
+//!    Nothing a fuzzing campaign proposes is promoted: a candidate whose
+//!    bytes decide may be reproduced by a bounded campaign (`fuzz`, off by
+//!    default), whose input code replays as an ordinary run judged by the
+//!    own-place rule, and what else a search ran into is recorded on the
+//!    campaign only.
 //!
 //! Everything that executes goes through `Sandbox::exec`; nothing here lets
 //! the model assert an outcome.
@@ -125,6 +130,46 @@ pub fn promote(functions: &[ngnomes_core::domain::FunctionRecord], from: &Vulner
         triage: None, trigger: Default::default(),
         created_at: now(),
     })
+}
+
+/// The layer's fuzzing campaigns, counted for its summary.
+#[derive(Debug, Default)]
+struct Campaigns {
+    campaigns: usize,
+    clusters: usize,
+    seconds: u64,
+    at_candidate: usize,
+    replayed: usize,
+    elsewhere: usize,
+}
+
+impl Campaigns {
+    fn add(&mut self, fuzz: &[ngnomes_core::domain::FuzzCampaign]) {
+        self.campaigns += fuzz.len();
+        self.clusters += usize::from(!fuzz.is_empty());
+        for c in fuzz {
+            self.seconds += c.seconds_run;
+            let Some(f) = &c.found else { continue };
+            self.at_candidate += usize::from(f.at_candidate);
+            self.replayed += usize::from(f.replay_matched == Some(true));
+            self.elsewhere += usize::from(c.ended == ngnomes_core::domain::FuzzEnd::Crash && !f.at_candidate && !f.harness_fault);
+        }
+    }
+
+    /// The summary's line; none where nothing was fuzzed.
+    fn line(&self) -> Option<String> {
+        (self.campaigns > 0).then(|| {
+            format!(
+                "fuzzing: {} campaign(s) in {} cluster(s), {} min; {} ended at the candidate, {} replayed as the candidate's; {} ended elsewhere (recorded, not replayed)",
+                self.campaigns,
+                self.clusters,
+                self.seconds.div_ceil(60),
+                self.at_candidate,
+                self.replayed,
+                self.elsewhere
+            )
+        })
+    }
 }
 
 #[async_trait]
@@ -250,6 +295,28 @@ impl Layer for ReproductionLayer {
             }
         }
 
+        // ---- fuzzing campaigns, for the candidates whose bytes decide:
+        // the toolchain, its probes and the fuzzing build, once per profile
+        let offer = if cfg.fuzz.enabled && images.contains_key(&Variant::AddressUndefined) && todo.iter().any(|cl| fuzz::fits(by_id[&cl.representative])) {
+            match fuzz::ensure(ctx, &mut profile).await {
+                Ok(fuzz::Availability::Ready(site)) => {
+                    summary.push_str(&format!("; fuzzing: image {} ({} UBSan check(s); left out: {})", site.image, site.checks.len(), if site.left_out.is_empty() { "none".to_string() } else { site.left_out.join(", ") }));
+                    fuzz::Offer::Ready(Arc::new(fuzz::Shared::new(*site, cfg.fuzz.parallel)))
+                }
+                Ok(fuzz::Availability::Unavailable(why)) => {
+                    summary.push_str(&format!("; fuzzing unavailable: {why}"));
+                    fuzz::Offer::Unavailable(why)
+                }
+                Err(e) => {
+                    let why = format!("the fuzzing toolchain could not be checked: {e}");
+                    summary.push_str(&format!("; fuzzing unavailable: {why}"));
+                    fuzz::Offer::Unavailable(why)
+                }
+            }
+        } else {
+            fuzz::Offer::Off
+        };
+
         // ---- reproduce, one container per cluster, bounded parallelism
         let pool = ctx.pool("clusters");
         let jobs: Vec<(ngnomes_core::domain::DefectCluster, VulnerabilityCandidate, String, Variant, bool, sanitize::BuildDirs, bool)> = todo
@@ -265,15 +332,15 @@ impl Layer for ReproductionLayer {
             .collect();
         let skipped_no_variant = todo.len() - jobs.len();
         let n_jobs = jobs.len();
-        let (ctx2, graph2, sources2, inv2) = (ctx.clone(), Arc::clone(&graph), Arc::clone(&sources), Arc::clone(&inventory));
+        let (ctx2, graph2, sources2, inv2, offer2) = (ctx.clone(), Arc::clone(&graph), Arc::clone(&sources), Arc::clone(&inventory), offer.clone());
         let results = pool
             .run_all(jobs, move |(cl, rep, img, v, cov, dirs, observe)| {
-                let (ctx, graph, sources, inv) = (ctx2.clone(), Arc::clone(&graph2), Arc::clone(&sources2), Arc::clone(&inv2));
+                let (ctx, graph, sources, inv, offer) = (ctx2.clone(), Arc::clone(&graph2), Arc::clone(&sources2), Arc::clone(&inv2), offer2.clone());
                 async move {
                     if ctx.past(0.95) {
                         return Ok(None);
                     }
-                    let res = agent::reproduce(&ctx, &graph, &sources, &inv, &cl, &rep, &img, v, cov, &dirs, observe).await?;
+                    let res = agent::reproduce(&ctx, &graph, &sources, &inv, &cl, &rep, &img, v, cov, &dirs, observe, &offer).await?;
                     // Stored as soon as the cluster is decided, so a cancelled
                     // layer keeps every finished cluster and `watch` sees it.
                     let repro = &res.reproducer;
@@ -302,6 +369,7 @@ impl Layer for ReproductionLayer {
         let mut top: Option<String> = None;
         let mut tokens = 0u64;
         let mut failed = 0usize;
+        let mut campaigns = Campaigns::default();
         for r in results {
             let (cl, rep, res) = match r {
                 Ok(Some(x)) => x,
@@ -319,6 +387,7 @@ impl Layer for ReproductionLayer {
             retried += usize::from(cut.contains(&rep.id));
             refused_again += usize::from(refused_before.contains(&rep.id));
             let repro = res.reproducer;
+            campaigns.add(&repro.fuzz);
             if repro.reproduced() {
                 reproduced += 1;
                 if let Some(s) = &repro.signature {
@@ -400,6 +469,9 @@ impl Layer for ReproductionLayer {
         }
         if promoted > 0 {
             summary.push_str(&format!("; {promoted} unexpected signal(s) promoted to candidates"));
+        }
+        if let Some(line) = campaigns.line() {
+            summary.push_str(&format!("; {line}"));
         }
         if let Some(t) = top {
             summary.push_str(&format!("; first: {t}"));

@@ -1427,3 +1427,403 @@ async fn live_a_use_after_the_projects_own_release_is_seen_under_the_debugger() 
     sb.destroy().await.unwrap();
     fs::remove_dir_all(&root).ok();
 }
+
+// ---- fuzzing: off by default; these tests turn it on --------------------------
+
+/// The harness a fuzzing agent writes for the fixture: the bytes go to
+/// `pkt_parse` through the public header.
+const PKT_HARNESS: &str = "#include <stddef.h>\n#include <stdint.h>\n#include \"pkt.h\"\nint LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n    pkt_t *p = pkt_new();\n    pkt_parse(p, data, (unsigned)size);\n    return 0;\n}\n";
+const PKT_LINK: &str = "-Iinclude src/pkt.o";
+const PKT_ARTIFACT: &str = "crash-5e1f0c3a9b7d2e4f6a8c0b1d3e5f7a9c2b4d6e8f";
+/// The replay's run, as code writes it: only it carries this prefix.
+const REPLAY_RUN: &str = "ASAN_OPTIONS=\"$ASAN_OPTIONS:detect_leaks=0";
+
+/// What is read of a campaign that stopped on the fixture's overflow, in
+/// the fuzzing build, its seed code's.
+fn pkt_sections() -> String {
+    format!(
+        "NGNOMES-FUZZ-HEAD\nINFO: Seed: 2716\nINFO: Loaded 1 modules   (31 inline 8-bit counters): 31 [0x1, 0x20), \nINFO:        0 files found in /fuzz/corpus\nINFO:        0 files found in /fuzz/seeds\n\
+NGNOMES-FUZZ-REPORT\n=================================================================\n==9==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x7bf2a3df0e11 at pc 0x1 bp 0x2 sp 0x3\nWRITE of size 65 at 0x7bf2a3df0e11 thread T0\n    #0 0x1 in __asan_memcpy ??:?\n    #1 0x2 in pkt_parse /work/src/pkt.c:9\n    #2 0x3 in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-0.c:6\n    #3 0x4 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?\n    #4 0x5 in main ??:?\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow ??:? in __asan_memcpy\n==9==ABORTING\nstat::number_of_executed_units: 2165\nstat::average_exec_per_sec:     0\nstat::peak_rss_mb:              42\nNGNOMES-FUZZ-EXIT 23\n\
+NGNOMES-FUZZ-STATUS\n#2124\tREDUCE cov: 13 ft: 14 corp: 6/34b lim: 21 exec/s: 0 rss: 40Mb L: 11/11\nNGNOMES-FUZZ-ARTIFACTS\n{PKT_ARTIFACT} 65\n"
+    )
+}
+
+/// The replay against the sanitized build: the overflow in the fixture's
+/// function, under the harness and code's main.
+const ASAN_REPLAY: &str = "=================================================================\n==7==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nWRITE of size 65 at 0x6020 thread T0\n    #0 0x1 in __asan_memcpy /src/libsanitizer/asan/asan_interceptors_memintrinsics.cpp:22\n    #1 0x2 in pkt_parse /work/src/pkt.c:9:5\n    #2 0x3 in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-0.c:6\n    #3 0x4 in main /work/.ngnomes-repro/ngnomes_replay.c:107\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow /work/src/pkt.c:9:5 in pkt_parse\n";
+
+/// The probe of the UndefinedBehaviorSanitizer checks as the host's pair
+/// answers it: gcc misses the null base of pointer-overflow, `function` and
+/// `float-cast-overflow`.
+fn ubsan_probe_output() -> String {
+    ngnomes_repro::fuzz::UBSAN_TRIGGERS
+        .iter()
+        .map(|(trigger, check, _)| format!("NGNOMES-UBSAN {trigger} {check} gcc={} clang=1\n", u8::from(!matches!(*trigger, "pointer-overflow-null-base" | "function" | "float-cast-overflow"))))
+        .collect()
+}
+
+/// The containers fuzzing adds, each a sandbox of its own: the probes of
+/// the snapshot, the install into it, the fuzzing build and the cluster's
+/// fuzzing container.
+struct Rig {
+    probe: Arc<ScriptedSandbox>,
+    install: Arc<ScriptedSandbox>,
+    build: Arc<ScriptedSandbox>,
+    fuzz: Arc<ScriptedSandbox>,
+}
+
+impl Rig {
+    /// A toolchain that works, a fuzzing build that validates, and a
+    /// campaign that stops on the fixture's overflow.
+    fn ready() -> Rig {
+        let rig = Rig::broken();
+        rig.probe.on_stdout("NGNOMES-FUZZ-READY", "NGNOMES-FUZZ-READY\nNGNOMES-FUZZ-SYMBOLIZER=/usr/bin/addr2line\n");
+        rig.probe.on_stdout("NGNOMES-UBSAN", ubsan_probe_output());
+        rig.build.on_stdout("nm -A", "OBJECTS=3\nSAN=9\nSANCOV=4\nGCNO=0\nGCOVREFS=0\nUBEXTRA=0\nGCOV=no\n");
+        rig.fuzz.on_stdout("awk -v sections=1", pkt_sections());
+        rig.fuzz.on_stdout("-minimize_crash=1", "");
+        rig.fuzz.with_file(format!("/fuzz/artifacts/{PKT_ARTIFACT}"), vec![0x41u8; 65]);
+        rig
+    }
+    /// Containers that print nothing: no toolchain, nothing built.
+    fn broken() -> Rig {
+        Rig { probe: Arc::new(ScriptedSandbox::new()), install: Arc::new(ScriptedSandbox::new()), build: Arc::new(ScriptedSandbox::new()), fuzz: Arc::new(ScriptedSandbox::new()) }
+    }
+    /// A layer context whose provider routes fuzzing's containers to the
+    /// rig's sandboxes, and everything else to `sb`.
+    fn ctx(&self, scan: Uuid, root: &Path, store: Arc<MemoryStore>, llm: Arc<dyn LlmProvider>, config: Config, sb: Arc<ScriptedSandbox>) -> (LayerContext, Arc<ScriptedProvider>) {
+        let provider = Arc::new(ScriptedProvider::new(sb));
+        provider.with_image("ngnomes/pkt:abc");
+        let name = store.build_profiles().unwrap().first().map(|p| p.key.name.clone()).expect("seeded");
+        provider.route("toolchain-probe", Arc::clone(&self.probe));
+        provider.route("tool-backfill", Arc::clone(&self.install));
+        provider.route(format!("{name}-fuzz"), Arc::clone(&self.build));
+        provider.route("fuzz-", Arc::clone(&self.fuzz));
+        (LayerContext::new(scan, scope(root), Arc::new(config), store, llm, provider.clone()), provider)
+    }
+}
+
+/// Another scan of the seeded tree, with the build profile as the earlier
+/// scans left it.
+fn rescan(root: &Path, store: &MemoryStore, cfg: &Config) -> Uuid {
+    let kept = store.build_profiles().unwrap();
+    let scan = Uuid::new_v4();
+    seed(root, store, scan, cfg);
+    for p in kept {
+        store.put_build_profile(p).unwrap();
+    }
+    scan
+}
+
+fn fuzzing_on() -> Config {
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.reproduction.fuzz.enabled = true;
+    cfg.reproduction.fuzz.seed = 2716;
+    cfg
+}
+
+/// A reproduction agent that fuzzes where it is offered the tool, and
+/// submits what the replay matched; otherwise it reproduces as the routing
+/// mock does.
+struct FuzzingMock {
+    inner: Arc<RoutingMock>,
+}
+#[async_trait]
+impl LlmProvider for FuzzingMock {
+    fn name(&self) -> &str {
+        "fuzzing"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        let reproducing = req.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS"));
+        if !reproducing || !req.tools.iter().any(|t| t.name == "fuzz_reproducer") {
+            return self.inner.complete(req).await;
+        }
+        self.inner.requests.lock().unwrap().push(req.clone());
+        let told: Vec<&str> = req.messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.as_str()).collect();
+        let call = |name: &str, arguments: serde_json::Value| ChatResponse::calls(vec![ToolCall { id: name.into(), name: name.into(), arguments }]);
+        let mut resp = match told.last() {
+            None => call("fuzz_reproducer", json!({"harness": PKT_HARNESS, "link": PKT_LINK, "seconds": 60})),
+            Some(last) if last.contains("MATCH") => {
+                let line = |key: &str| last.lines().find_map(|l| l.strip_prefix(key)).unwrap_or("").to_string();
+                call("submit_reproducer", json!({"build": line("build: "), "run": line("run: "), "summary": "the campaign's input overruns buf"}))
+            }
+            Some(_) => ChatResponse::text("nothing to add"),
+        };
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+/// A request's system text as the layer wrote it, without what the agent
+/// loop adds about tool results.
+fn system_text(r: &ChatRequest) -> &str {
+    let system = r.messages.iter().find(|m| m.role == Role::System).map(|m| m.content.as_str()).unwrap_or("");
+    system.split("\n\nTool results are raw data").next().unwrap_or(system)
+}
+
+/// The requests of the reproduction agent.
+fn reproducing(routing: &RoutingMock) -> Vec<ChatRequest> {
+    routing.requests.lock().unwrap().iter().filter(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS"))).cloned().collect()
+}
+
+/// A cluster reproduced by a campaign: the toolchain is found, its checks
+/// probed and the fuzzing build made with clang; the agent fuzzes, the
+/// campaign stops at the candidate, code replays the input against the
+/// sanitized build and the agent submits that replay, whose confirmation
+/// is judged by the own-place rule too.
+#[tokio::test]
+async fn a_cluster_is_reproduced_by_a_fuzzing_campaign() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let cfg = fuzzing_on();
+    let sb = scripted(ASAN);
+    sb.on(REPLAY_RUN, 1, ASAN_REPLAY);
+    let scan = Uuid::new_v4();
+    let (a, _b) = seed(&root, &store, scan, &cfg);
+    let rig = Rig::ready();
+    let (c, provider) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), sb.clone());
+
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    let s = &report.summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)") && !s.contains("flaky"), "{s}");
+    assert!(s.contains("; fuzzing: image ngnomes/") && s.contains("-fuzz:") && s.contains("(12 UBSan check(s); left out: pointer-overflow)"), "{s}");
+    assert!(s.contains("fuzzing: 1 campaign(s) in 1 cluster(s), 0 min; 1 ended at the candidate, 1 replayed as the candidate's; 0 ended elsewhere (recorded, not replayed)"), "{s}");
+    assert!(!s.contains("promoted"), "{s}");
+
+    // The toolchain and the fuzzing build, by code.
+    let specs = provider.specs();
+    let probes: Vec<_> = specs.iter().filter(|s| s.label == "toolchain-probe").collect();
+    assert!(probes.len() == 1 && probes.iter().all(|s| !s.network && !s.tree), "{probes:?}");
+    assert!(!specs.iter().any(|s| s.label == "tool-backfill"), "a toolchain that works is not installed");
+    assert!(rig.build.snapshots().iter().any(|t| t.starts_with("ngnomes/") && t.contains("-fuzz:")), "{:?}", rig.build.snapshots());
+    let profile = store.build_profiles().unwrap().remove(0);
+    assert_eq!(profile.variants["fuzz"].env["CC"], "clang");
+    let tc = profile.fuzz.as_ref().unwrap();
+    assert!(tc.ready && tc.checks.len() == 12 && tc.left_out == vec!["pointer-overflow".to_string()] && tc.symbolizer == "/usr/bin/addr2line", "{tc:?}");
+    // One fuzzing container for the cluster, without network, torn down.
+    let fuzzing: Vec<_> = specs.iter().filter(|s| s.label.starts_with("fuzz-")).collect();
+    assert!(fuzzing.len() == 1 && !fuzzing[0].network && fuzzing[0].scratch.len() == 2, "{fuzzing:?}");
+    assert!(rig.fuzz.is_destroyed());
+
+    // The agent was offered the tool, told how to use it, and given the system text that allows it.
+    let requests = reproducing(&routing);
+    assert!(requests[0].tools.iter().any(|t| t.name == "fuzz_reproducer"));
+    let system = system_text(&requests[0]);
+    assert_eq!(system, ngnomes_repro::prompts::system(true));
+    assert!(system.contains("Three forms are allowed") && system.contains("the one search a reproduction may run is fuzz_reproducer's"), "{system}");
+    let task = &requests[0].messages[1].content;
+    assert!(task.contains("\n\nFuzzing. When the defect is reached through bytes the target parses") && task.contains("only a fault in pkt_parse() or in a function it calls") && task.contains("The fuzzing build has the sanitized build's libraries in the same places."), "{task}");
+
+    // The record: the campaign, the replay's files, the confirmation under the own-place rule.
+    let r = store.reproducers(scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.reproduced() && r.found_by_campaign() && !r.flaky, "{}", r.notes);
+    assert_eq!(r.fuzz.len(), 1);
+    let campaign = &r.fuzz[0];
+    assert_eq!((campaign.ended, campaign.seed), (ngnomes_core::domain::FuzzEnd::Crash, 2716));
+    let found = campaign.found.as_ref().unwrap();
+    assert!(found.at_candidate && found.replay_matched == Some(true) && found.size == 65 && found.input_file.ends_with(".hex"), "{found:?}");
+    assert!(r.files.iter().any(|f| f.starts_with(".ngnomes-repro/fuzz-") && f.ends_with(".c")) && r.files.contains(&".ngnomes-repro/ngnomes_replay.c".to_string()) && r.files.contains(&found.input_file), "{:?}", r.files);
+    let last = r.runs.last().unwrap();
+    assert!(last.matched_expected && last.campaign == Some(0) && last.build_command.is_empty(), "the confirmation: {last:?}");
+    assert!(r.runs.iter().filter(|run| run.matched_expected).all(|run| run.campaign == Some(0)));
+    assert!(r.tokens > 0 && r.wall_secs >= 1, "{} {}", r.tokens, r.wall_secs);
+    assert!(r.approach.as_ref().is_some_and(|a| a.through_interface()), "{:?}", r.approach);
+    // The input is stored as code wrote it; the harness and code's main with the reproducer's header.
+    let kinds: std::collections::HashMap<String, String> = store.artifacts(scan).unwrap().into_iter().map(|a| (a.id, a.kind)).collect();
+    let sources: Vec<String> = r.artifacts.iter().filter(|id| kinds.get(*id).is_some_and(|k| k == "reproducer-source")).map(|id| String::from_utf8(store.artifact_bytes(scan, id).unwrap().unwrap()).unwrap()).collect();
+    assert!(sources.iter().any(|s| s.starts_with("# nGnomes fuzz input: 65 byte(s)")), "{sources:?}");
+    assert!(sources.iter().filter(|s| s.starts_with("/* nGnomes minimal reproducer")).count() == 2, "{sources:?}");
+    for kind in ["fuzz-log", "fuzz-input"] {
+        assert!(kinds.values().any(|k| k == kind), "{kind}");
+    }
+    fs::remove_dir_all(&root).ok();
+}
+
+/// Off, as it is by default: no probe, no install, no fuzzing container,
+/// no tool and no word of fuzzing in any request, the system text as it
+/// always was, and no campaign on the record.
+#[tokio::test]
+async fn with_fuzzing_off_nothing_changes() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    assert!(!cfg.reproduction.fuzz.enabled, "off by default");
+    let scan = Uuid::new_v4();
+    let (a, _b) = seed(&root, &store, scan, &cfg);
+    let rig = Rig::ready();
+    let (c, provider) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), scripted(ASAN));
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("reproduced 1 of 1 cluster(s)") && !report.summary.contains("fuzzing"), "{}", report.summary);
+    assert!(provider.specs().iter().all(|s| !["toolchain-probe", "tool-backfill"].contains(&s.label.as_str()) && !s.label.starts_with("fuzz-") && !s.label.ends_with("-fuzz")), "{:?}", provider.specs());
+    let requests = reproducing(&routing);
+    assert!(!requests.is_empty());
+    for r in &requests {
+        assert_eq!(system_text(r), ngnomes_repro::prompts::SYSTEM);
+        assert!(!r.tools.iter().any(|t| t.name == "fuzz_reproducer"));
+        let text = format!("{}{}", r.messages.iter().map(|m| m.content.as_str()).collect::<String>(), serde_json::to_string(&r.tools).unwrap());
+        for word in ["fuzz_reproducer", "libFuzzer", "LLVMFuzzerTestOneInput", "No fuzzer can run", "harness_file"] {
+            assert!(!text.contains(word), "{word}");
+        }
+    }
+    let r = store.reproducers(scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.fuzz.is_empty() && !r.found_by_campaign());
+    assert!(store.build_profiles().unwrap()[0].fuzz.is_none(), "the profile was never looked at for fuzzing");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// No toolchain in the snapshot: one that installed and still does not
+/// work is recorded for good, the agent is told in one line and reproduces
+/// as before, and no later scan tries again. An install that did not run
+/// to its end is tried again on the next scan.
+#[tokio::test]
+async fn without_a_toolchain_the_agent_is_told_and_reproduces_as_before() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let cfg = fuzzing_on();
+    let scan = Uuid::new_v4();
+    seed(&root, &store, scan, &cfg);
+    let rig = Rig::broken();
+    let (c, provider) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), scripted(ASAN));
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    assert!(s.contains("; fuzzing unavailable: clang with libFuzzer and its sanitizer runtimes are not in the build image (attempt 1: the install ran to its end and the probe still found no working clang with libFuzzer"), "{s}");
+    let specs = provider.specs();
+    assert_eq!(specs.iter().filter(|s| s.label == "toolchain-probe").count(), 2, "probed, installed, probed again");
+    let install: Vec<_> = specs.iter().filter(|s| s.label == "tool-backfill").collect();
+    assert!(install.len() == 1 && install[0].network && !install[0].tree, "{install:?}");
+    assert_eq!(rig.install.commands(), vec![ngnomes_repro::fuzz::TOOLCHAIN_INSTALL.to_string()], "the fixed install alone");
+    let tc = store.build_profiles().unwrap()[0].fuzz.clone().unwrap();
+    assert!(tc.final_failure && !tc.ready && tc.install_attempts == 1, "{tc:?}");
+    let requests = reproducing(&routing);
+    assert!(requests.iter().all(|r| !r.tools.iter().any(|t| t.name == "fuzz_reproducer") && system_text(r) == ngnomes_repro::prompts::SYSTEM));
+    let task = &requests[0].messages[1].content;
+    assert_eq!(task.matches("No fuzzer can run for this project (").count(), 1, "{task}");
+
+    // The next scan does not try again.
+    let scan2 = rescan(&root, &store, &cfg);
+    let (c2, provider2) = rig.ctx(scan2, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), scripted(ASAN));
+    let s = ReproductionLayer::new().run(&c2).await.unwrap().summary;
+    assert!(s.contains("; fuzzing unavailable: clang with libFuzzer and its sanitizer runtimes cannot be installed into the build image"), "{s}");
+    assert!(provider2.specs().iter().all(|s| s.label != "toolchain-probe" && s.label != "tool-backfill"));
+
+    // An install that fails on its way is not final.
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let rig = Rig::broken();
+    rig.install.on("apt-get update", 100, "E: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/noble/InRelease");
+    for round in 1..=2u32 {
+        let scan = rescan(&root, &store, &cfg);
+        let (c, _) = rig.ctx(scan, &root, store.clone(), RoutingMock::new(), cfg.clone(), scripted(ASAN));
+        let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+        assert!(s.contains(&format!("(attempt {round}: the install did not run to its end: the install exited Some(100)")) && s.contains("tried again on a later scan"), "{s}");
+        let tc = store.build_profiles().unwrap().into_iter().find_map(|p| p.fuzz).unwrap();
+        assert!(!tc.final_failure && tc.install_attempts == round, "{tc:?}");
+    }
+    assert_eq!(rig.install.commands().len(), 2, "tried on each scan");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A fuzzing build that does not validate is recorded on the profile and
+/// is not built again for it; reproduction goes on without campaigns.
+#[tokio::test]
+async fn a_fuzzing_build_that_does_not_validate_is_recorded_and_not_retried() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let cfg = fuzzing_on();
+    let scan = Uuid::new_v4();
+    seed(&root, &store, scan, &cfg);
+    let rig = Rig::ready();
+    // Built, but without SanitizerCoverage: no fuzzing build.
+    let rig = Rig { build: Arc::new(ScriptedSandbox::new()), ..rig };
+    rig.build.on_stdout("nm -A", "OBJECTS=3\nSAN=9\nSANCOV=0\nGCNO=0\nGCOVREFS=0\nUBEXTRA=0\nGCOV=no\n");
+    let (c, _) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), scripted(ASAN));
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)") && s.contains("; fuzzing unavailable: the project did not build for fuzzing with clang"), "{s}");
+    assert!(routing.count("so the project compiles with clang for fuzzing") >= 1, "the fuzzing build's own repair ran");
+    let tc = store.build_profiles().unwrap()[0].fuzz.clone().unwrap();
+    assert!(tc.ready && tc.build_failed.as_deref().is_some_and(|f| f.contains("did not validate")), "{tc:?}");
+    assert!(rig.build.snapshots().is_empty());
+    let builds = rig.build.commands().len();
+
+    let scan2 = rescan(&root, &store, &cfg);
+    let (c2, provider2) = rig.ctx(scan2, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), scripted(ASAN));
+    let s = ReproductionLayer::new().run(&c2).await.unwrap().summary;
+    assert!(s.contains("is not tried again until a build file changes"), "{s}");
+    assert_eq!(rig.build.commands().len(), builds, "not built again");
+    assert!(provider2.specs().iter().all(|s| s.label != "toolchain-probe"), "nor probed");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A replay that shows another signal than the candidate's in the
+/// sanitized build: the search aimed at no defect, so nothing it ran into
+/// is promoted, and no reproducer record is made for it.
+#[tokio::test]
+async fn nothing_a_campaign_proposed_is_promoted() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let mut cfg = fuzzing_on();
+    cfg.reproduction.max_iterations = 1;
+    let sb = scripted(ASAN);
+    sb.on(REPLAY_RUN, 1, "/work/src/pkt.c:7:12: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'\n    #0 0x1 in pkt_new /work/src/pkt.c:7:12\n    #1 0x2 in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-0.c:5\n    #2 0x3 in main /work/.ngnomes-repro/ngnomes_replay.c:107\n");
+    let scan = Uuid::new_v4();
+    let (a, _b) = seed(&root, &store, scan, &cfg);
+    let rig = Rig::ready();
+    let (c, _) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), sb.clone());
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 0 of 1 cluster(s)") && !s.contains("promoted"), "{s}");
+    assert!(s.contains("1 ended at the candidate, 0 replayed as the candidate's"), "{s}");
+    assert_eq!(store.candidates(scan).unwrap().len(), 2, "no candidate is made of it");
+    let records = store.reproducers(scan).unwrap();
+    assert_eq!(records.len(), 1, "no record either");
+    let r = &records[0];
+    assert!(r.candidate == a && !r.reproduced());
+    assert!(r.runs.iter().all(|run| run.campaign == Some(0)) && r.runs.iter().any(|run| run.signature.as_ref().is_some_and(|s| s.kind == "signed-integer-overflow")), "{:?}", r.runs);
+    assert_eq!(r.fuzz[0].found.as_ref().unwrap().replay_matched, Some(false));
+    fs::remove_dir_all(&root).ok();
+}
+
+/// Fuzzing on, and candidates a byte search cannot reach: one only the
+/// calling application triggers, one predicted to hang, a logic defect.
+/// None is offered the tool, and the toolchain is never looked at.
+#[tokio::test]
+async fn candidates_that_do_not_fit_get_no_tool() {
+    type Change = fn(&mut VulnerabilityCandidate);
+    let caller: Change = |c| c.verification.as_mut().unwrap().attacker_reachable = false;
+    let hang: Change = |c| c.expected_signal = ExpectedSignal::Hang;
+    let logic: Change = |c| {
+        c.family = CweFamily::Logic;
+        c.expected_signal = ExpectedSignal::Assertion;
+    };
+    for (what, change) in [("caller", caller), ("hang", hang), ("logic", logic)] {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let routing = RoutingMock::new();
+        let mut cfg = fuzzing_on();
+        cfg.reproduction.max_iterations = 1;
+        let scan = Uuid::new_v4();
+        seed(&root, &store, scan, &cfg);
+        let mut candidates = store.candidates(scan).unwrap();
+        candidates.iter_mut().for_each(change);
+        assert!(candidates.iter().all(|c| !ngnomes_repro::fuzz::fits(c)), "{what}");
+        store.replace_candidates(scan, candidates).unwrap();
+        let rig = Rig::ready();
+        let (c, provider) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), scripted(ASAN));
+        let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+        assert!(!s.contains("fuzzing"), "{what}: {s}");
+        assert!(provider.specs().iter().all(|s| s.label != "toolchain-probe" && !s.label.starts_with("fuzz-")), "{what}");
+        let requests = reproducing(&routing);
+        assert!(!requests.is_empty() && requests.iter().all(|r| !r.tools.iter().any(|t| t.name == "fuzz_reproducer") && system_text(r) == ngnomes_repro::prompts::SYSTEM), "{what}");
+        fs::remove_dir_all(&root).ok();
+    }
+}

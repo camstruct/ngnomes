@@ -14,7 +14,9 @@
 //!
 //! clang, libFuzzer and the sanitizer runtimes are installed into the
 //! build snapshot by fixed text (`toolchain_install`) and found by a
-//! fixed probe (`TOOLCHAIN_PROBE`), both run by code.
+//! fixed probe (`TOOLCHAIN_PROBE`), both run by code; `ensure` decides
+//! once per layer run whether campaigns can run for the profile, and
+//! records why not.
 //!
 //! A campaign runs in its cluster's network-less fuzzing container, from
 //! the work dir, bounded in time, memory, disk and input size, and stops
@@ -1323,6 +1325,237 @@ impl Shared {
     }
 }
 
+// ---- availability -------------------------------------------------------------
+
+/// Whether campaigns can run for a profile, and where.
+#[derive(Debug, Clone)]
+pub enum Availability {
+    Ready(Box<Site>),
+    /// No campaign can run for this profile, and why.
+    Unavailable(String),
+}
+
+/// What the layer offers a cluster of fuzzing.
+#[derive(Clone, Default)]
+pub enum Offer {
+    /// Fuzzing is off, or nothing queued fits it: reproduction runs exactly
+    /// as it does without it.
+    #[default]
+    Off,
+    /// Campaigns can run, at the layer's site and slots.
+    Ready(std::sync::Arc<Shared>),
+    /// Fuzzing is on and no campaign can run for this project: why.
+    Unavailable(String),
+}
+
+/// The container the toolchain is probed in: the build snapshot, with no
+/// network and without the tree.
+fn probe_spec(ctx: &ngnomes_orchestrator::LayerContext, image: &str) -> ngnomes_sandbox::SandboxSpec {
+    ngnomes_sandbox::SandboxSpec::new(ctx.scope.root.clone(), Some(image.to_string()), false, "toolchain-probe").without_tree()
+}
+
+/// The toolchain probe and, where the toolchain works, the probe of the
+/// UndefinedBehaviorSanitizer checks, in one container of `image`.
+async fn probe(ctx: &ngnomes_orchestrator::LayerContext, image: &str) -> ngnomes_core::error::Result<(ToolchainProbe, Option<UbsanProbe>)> {
+    use ngnomes_sandbox::ExecOptions;
+    let sb = ctx.sandboxes.create(&probe_spec(ctx, image)).await?;
+    let probed = async {
+        let tc = parse_toolchain_probe(&sb.exec(TOOLCHAIN_PROBE, &ExecOptions::timeout(300).capturing(16 << 10)).await?.stdout);
+        if !tc.ready {
+            return Ok((tc, None));
+        }
+        let standard = crate::sanitize::Variant::AddressUndefined.flags(false);
+        let out = sb.exec(&ubsan_probe_command(&standard), &ExecOptions::timeout(900).capturing(64 << 10)).await?;
+        Ok::<_, ngnomes_core::error::Error>((tc, Some(parse_ubsan_probe(&out.stdout))))
+    }
+    .await;
+    let _ = sb.destroy().await;
+    probed
+}
+
+/// The first line of a text, for a summary.
+fn first_line(text: &str) -> &str {
+    text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
+}
+
+/// A compiler as the standard build's environment names it, when it is a
+/// plain word or two a command can carry (`gcc`, `ccache gcc`); otherwise
+/// none, and the replay compiles with `cc` or `c++`.
+fn plain_compiler(value: Option<&String>) -> String {
+    let value = value.map(|v| v.trim()).unwrap_or("");
+    let plain = !value.is_empty() && value.split_whitespace().count() <= 2 && value.chars().all(|c| c.is_ascii_alphanumeric() || "_./+- ".contains(c)) && !value.split_whitespace().any(|w| w.starts_with('-'));
+    if plain { value.split_whitespace().collect::<Vec<_>>().join(" ") } else { String::new() }
+}
+
+/// The site of a profile whose fuzzing image is current: what the probes
+/// and the build recorded, where the fuzzing build's directory stands to
+/// the sanitized build's, the defines the compile database records, and
+/// the standard build's compilers for the replay.
+fn site_of(ctx: &ngnomes_orchestrator::LayerContext, profile: &ngnomes_core::domain::BuildProfile, image: String) -> std::result::Result<Site, String> {
+    use crate::sanitize::{self, BuildDirs, Variant};
+    let tc = profile.fuzz.clone().unwrap_or_default();
+    let coverage = ctx.config.reproduction.coverage && sanitize::image_has_coverage(profile, Variant::AddressUndefined);
+    let standard = sanitize::plan(profile, Variant::AddressUndefined, coverage);
+    let fuzzing = sanitize::plan(profile, Variant::Fuzz, false);
+    let map = sanitize::fuzz_layout(BuildDirs::of(profile, &standard).sanitized.as_deref(), BuildDirs::of(profile, &fuzzing).sanitized.as_deref())?;
+    let defines = profile.compile_db_export.as_ref().and_then(|p| std::fs::read(p).ok()).map(|db| recorded_defines(&db));
+    Ok(Site { image, symbolizer: tc.symbolizer, checks: tc.checks, left_out: tc.left_out, libraries: tc.libraries, map, defines, cc: plain_compiler(standard.env.get("CC")), cxx: plain_compiler(standard.env.get("CXX")) })
+}
+
+/// Whether campaigns can run for this profile, by code, in this order:
+/// a failure recorded for it (the toolchain cannot be installed, or the
+/// fuzzing build did not validate) stands; a current fuzzing image is
+/// used as it is; otherwise the build snapshot is probed for clang with
+/// libFuzzer and its runtimes, which are installed into it by fixed text
+/// where the configuration allows (`ngnomes_build::layer::backfill_install`,
+/// in a container with the network and without the tree), the
+/// UndefinedBehaviorSanitizer checks both compilers report are probed in a
+/// container without either, and the fuzzing build is made
+/// (`sanitize::ensure_image`). What was found is recorded on the profile.
+/// An install that could not be tried (another backend, no network, no
+/// snapshots) is not recorded, and the next scan probes again.
+pub async fn ensure(ctx: &ngnomes_orchestrator::LayerContext, profile: &mut ngnomes_core::domain::BuildProfile) -> ngnomes_core::error::Result<Availability> {
+    use crate::sanitize::{self, Variant};
+    use ngnomes_build::layer::{backfill_install, InstallOutcome};
+    let recorded = profile.fuzz.clone().unwrap_or_default();
+    if recorded.final_failure {
+        return Ok(Availability::Unavailable(format!("clang with libFuzzer and its sanitizer runtimes cannot be installed into the build image ({})", first_line(&recorded.note))));
+    }
+    if let Some(failed) = &recorded.build_failed {
+        return Ok(Availability::Unavailable(format!("the project did not build for fuzzing with clang, and is not tried again until a build file changes ({})", first_line(failed.lines().nth(1).unwrap_or(failed)))));
+    }
+    if recorded.ready {
+        if let Some(image) = profile.sanitized_images.get(Variant::Fuzz.name()).cloned() {
+            let wanted = sanitize::wanted_flags(profile, Variant::Fuzz, false);
+            if sanitize::stale_flags(profile, Variant::Fuzz, &wanted).is_empty() && ctx.sandboxes.image_exists(&image).await? {
+                return Ok(match site_of(ctx, profile, image) {
+                    Ok(site) => Availability::Ready(Box::new(site)),
+                    Err(why) => Availability::Unavailable(why),
+                });
+            }
+        }
+    }
+    let Some(base) = profile.image.clone() else {
+        return Ok(Availability::Unavailable("the build profile has no snapshot image to fuzz in".into()));
+    };
+    let (mut tc, mut checks) = probe(ctx, &base).await?;
+    let mut toolchain = recorded;
+    if !tc.ready {
+        let outcome = backfill_install(ctx, profile, &base, &toolchain_install()).await?;
+        if let InstallOutcome::NotTried(why) = &outcome {
+            return Ok(Availability::Unavailable(format!("the build image has no clang with libFuzzer and its runtimes, and none can be installed: {why}")));
+        }
+        toolchain.install_attempts += 1;
+        if outcome.installed() {
+            (tc, checks) = probe(ctx, &base).await?;
+        }
+        toolchain.final_failure = outcome.is_final(tc.ready, toolchain.install_attempts);
+        if !tc.ready {
+            let why = match &outcome {
+                InstallOutcome::Installed { incomplete: false } => "the install ran to its end and the probe still found no working clang with libFuzzer (a distribution or C library without the runtime)".to_string(),
+                InstallOutcome::Installed { incomplete: true } => "the distribution had no package of clang's runtime by either name, and the probe found none".to_string(),
+                InstallOutcome::Failed(why) => format!("the install did not run to its end: {}", first_line(why)),
+                InstallOutcome::NotTried(why) => why.clone(),
+            };
+            toolchain.ready = false;
+            toolchain.note = format!("attempt {}: {why}{}", toolchain.install_attempts, if toolchain.final_failure { "; not tried again for this profile" } else { "; tried again on a later scan" });
+            let note = toolchain.note.clone();
+            profile.fuzz = Some(toolchain);
+            ctx.store.put_build_profile(profile.clone())?;
+            return Ok(Availability::Unavailable(format!("clang with libFuzzer and its sanitizer runtimes are not in the build image ({note})")));
+        }
+    }
+    let checks = checks.unwrap_or_default();
+    toolchain.ready = true;
+    toolchain.final_failure = false;
+    toolchain.symbolizer = tc.symbolizer;
+    toolchain.note = format!("{} UndefinedBehaviorSanitizer check(s) both compilers report; left out: {}", checks.checks.len(), if checks.left_out.is_empty() { "none".to_string() } else { checks.left_out.join(", ") });
+    toolchain.checks = checks.checks;
+    toolchain.left_out = checks.left_out;
+    profile.fuzz = Some(toolchain);
+    ctx.store.put_build_profile(profile.clone())?;
+    let (image, _, note) = sanitize::ensure_image(ctx, profile, Variant::Fuzz).await?;
+    let Some(image) = image else {
+        return Ok(Availability::Unavailable(format!("the project did not build for fuzzing with clang ({})", first_line(note.lines().nth(1).unwrap_or(&note)))));
+    };
+    Ok(match site_of(ctx, profile, image) {
+        Ok(site) => Availability::Ready(Box::new(site)),
+        Err(why) => Availability::Unavailable(why),
+    })
+}
+
+/// Of the libraries the sanitized build made (`standard`, as the replay
+/// links them), those the fuzzing build did not make where the campaign
+/// looks for them, and those it did. A fuzzing build that listed no
+/// libraries says nothing either way.
+pub fn libraries_compared(site: &Site, standard: &[String]) -> (Vec<String>, Vec<String>) {
+    if site.libraries.is_empty() {
+        return (Vec::new(), standard.to_vec());
+    }
+    let made: Vec<String> = site.libraries.iter().map(|l| normal(l)).collect();
+    standard.iter().cloned().partition(|s| {
+        let at = site.map.as_ref().map(|m| map_dir(s, m)).unwrap_or_else(|| normal(s));
+        !made.contains(&at)
+    })
+}
+
+/// `3400112` as `3.4M`, `41000` as `41k`.
+fn short_count(n: u64) -> String {
+    match n {
+        0..=9_999 => n.to_string(),
+        10_000..=999_999 => format!("{}k", n / 1000),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
+/// A campaign in one line, for the next attempt: its harness, its time
+/// and executions, how it ended, and how far it got in the candidate's
+/// function.
+pub fn campaign_line(index: usize, c: &ngnomes_core::domain::FuzzCampaign, function: &str) -> String {
+    let harness = base_name(&c.harness);
+    let head = format!("{} (attempt {}): {harness}", index + 1, c.iteration + 1);
+    if c.ended == FuzzEnd::BuildFailed {
+        return format!("{head}: the harness did not build");
+    }
+    let found = c.found.as_ref();
+    let ended = match c.ended {
+        FuzzEnd::NothingFound => "nothing crashed".to_string(),
+        FuzzEnd::Crash => match found {
+            Some(f) if f.harness_fault => "the harness itself faulted".to_string(),
+            Some(f) if f.at_candidate => match f.replay_matched {
+                Some(true) => format!("ended at the candidate, and its input replayed as the candidate's ({})", f.input_file),
+                Some(false) => "ended at the candidate, and its input did not show it in the sanitized build".to_string(),
+                None => "ended at the candidate".to_string(),
+            },
+            Some(f) if f.same_as.is_some() => format!("ended on the same report as campaign {} (not replayed)", f.same_as.unwrap_or(0) + 1),
+            _ => format!("ended on {} (not replayed)", shown(found.and_then(|f| f.signature.as_ref()), found.and_then(|f| f.signature.as_ref()).and_then(|s| s.frames.first()).map(String::as_str))),
+        },
+        FuzzEnd::Timeout => "an input ran longer than its time (not replayed)".to_string(),
+        FuzzEnd::OutOfMemory => "it went over its memory limit (not replayed)".to_string(),
+        FuzzEnd::NoCoverage => "the code it calls is not instrumented for fuzzing".to_string(),
+        FuzzEnd::HarnessError => "the harness or the project ended the run, or the fuzzer did not run with code's options".to_string(),
+        FuzzEnd::DidNotStart => "the fuzzer did not start".to_string(),
+        FuzzEnd::Killed => "it was killed by its memory limit or its time bound".to_string(),
+        FuzzEnd::BuildFailed => unreachable!("answered above"),
+    };
+    let reach = match c.reach.as_ref() {
+        Some(r) => match r.status {
+            ReachStatus::Reached => format!("; {function} reached{}", r.edges.map(|(a, b)| format!(", {a} of {b} edges")).unwrap_or_default()),
+            ReachStatus::Inlined => format!("; {function} inlined into {}, reached", r.inlined_into),
+            ReachStatus::NotReached => format!("; {function} never reached"),
+            ReachStatus::Unknown => String::new(),
+        },
+        None => String::new(),
+    };
+    format!("{head}, {} s, {} executions, {ended}{reach}", c.seconds_run, short_count(c.executions))
+}
+
+/// Whether a reproducer file is a copy code made of a project's file for a
+/// campaign: `.ngnomes-repro/tree-<sha8 of its content>-<name>`.
+pub fn is_tree_copy(path: &str, content: &str) -> bool {
+    path.strip_prefix(&format!("{REPRO_DIR}/tree-")).is_some_and(|rest| rest.split_once('-').is_some_and(|(hash, _)| hash == short_hash(content.as_bytes(), 8)))
+}
+
 /// A cluster's fuzzing container, made at its first campaign and kept for
 /// the cluster, so the corpus carries over from one campaign to the next;
 /// and the wall time the cluster's fuzzing has taken.
@@ -2465,6 +2698,40 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the next attempt reads of a campaign, one line each.
+    #[test]
+    fn a_campaign_reads_in_one_line() {
+        use ngnomes_core::domain::{CrashSignature, FuzzCampaign, FuzzFinding};
+        let base = FuzzCampaign { iteration: 0, harness: ".ngnomes-repro/fuzz-1c9e04aa.c".into(), seconds_run: 120, executions: 3_400_112, ..Default::default() };
+        let nothing = FuzzCampaign { reach: Some(CampaignReach { status: ReachStatus::Reached, edges: Some((3, 16)), ..Default::default() }), ..base.clone() };
+        assert_eq!(campaign_line(1, &nothing, "rec_parse"), "2 (attempt 1): fuzz-1c9e04aa.c, 120 s, 3.4M executions, nothing crashed; rec_parse reached, 3 of 16 edges");
+        let sig = CrashSignature { tool: "asan".into(), kind: "heap-buffer-overflow".into(), frames: vec!["other_fn src/x.c:88".into()], ..Default::default() };
+        let elsewhere = FuzzCampaign { iteration: 1, seconds_run: 41, executions: 41_000, ended: FuzzEnd::Crash, found: Some(FuzzFinding { signature: Some(sig), size: 9, ..Default::default() }), ..base.clone() };
+        assert_eq!(campaign_line(2, &elsewhere, "rec_parse"), "3 (attempt 2): fuzz-1c9e04aa.c, 41 s, 41k executions, ended on asan heap-buffer-overflow in other_fn src/x.c:88 (not replayed)");
+        let replayed = FuzzCampaign { ended: FuzzEnd::Crash, found: Some(FuzzFinding { at_candidate: true, replay_matched: Some(true), input_file: ".ngnomes-repro/crash-3f9a1c2b7d10.hex".into(), ..Default::default() }), ..base.clone() };
+        assert!(campaign_line(0, &replayed, "f").ends_with("ended at the candidate, and its input replayed as the candidate's (.ngnomes-repro/crash-3f9a1c2b7d10.hex)"));
+        let unbuilt = FuzzCampaign { ended: FuzzEnd::BuildFailed, ..base };
+        assert_eq!(campaign_line(0, &unbuilt, "f"), "1 (attempt 1): fuzz-1c9e04aa.c: the harness did not build");
+    }
+
+    /// The sanitized build's libraries against what the fuzzing build made,
+    /// through the directory map; code's copies of project files; the
+    /// compilers a replay can name.
+    #[test]
+    fn libraries_copies_and_compilers() {
+        let site = Site { libraries: vec!["build-fuzz/librec.a".into()], map: Some(("build-asan".into(), "build-fuzz".into())), ..Default::default() };
+        let (missing, common) = libraries_compared(&site, &["build-asan/librec.a".into(), "build-asan/librec.so".into()]);
+        assert_eq!((missing, common), (vec!["build-asan/librec.so".to_string()], vec!["build-asan/librec.a".to_string()]));
+        let unlisted = Site { libraries: vec![], ..site };
+        assert!(libraries_compared(&unlisted, &["build-asan/librec.a".into()]).0.is_empty(), "a build that listed nothing says nothing");
+        let body = "int rec_fuzz_parse_twice(void);\n";
+        assert!(is_tree_copy(&tree_copy("fuzz/rec_fuzz_util.c", body.as_bytes()), body));
+        assert!(!is_tree_copy(".ngnomes-repro/tree-00000000-rec_fuzz_util.c", body) && !is_tree_copy(".ngnomes-repro/repro.c", body));
+        let named = |v: &str| plain_compiler(Some(&v.to_string()));
+        assert_eq!((named("gcc"), named(" ccache  gcc "), named("/usr/bin/gcc-13")), ("gcc".to_string(), "ccache gcc".to_string(), "/usr/bin/gcc-13".to_string()));
+        assert_eq!((named("$(evil)"), named("gcc -m32"), named("a b c"), plain_compiler(None)), (String::new(), String::new(), String::new(), String::new()));
     }
 
     #[test]

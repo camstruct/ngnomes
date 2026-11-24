@@ -5,7 +5,10 @@
 //! episode so the agent revises instead of restarting. Early termination
 //! when the file is never reached, and at the provider's second refusal,
 //! which is recorded as such (`Reproducer::refused`). The result is
-//! decided from the runs.
+//! decided from the runs. A candidate whose bytes decide may also be
+//! offered `fuzz_reproducer`, in a fuzzing container of the cluster's own
+//! (`fuzz`); a match that replays a campaign's input is confirmed by the
+//! own-place rule it matched under.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -101,9 +104,10 @@ fn runs_summary(state: &ReproState) -> String {
         .enumerate()
         .map(|(i, r)| {
             format!(
-                "run {} (iteration {}): {:?}{}{} | build: {} | run: {}",
+                "run {} (iteration {}{}): {:?}{}{} | build: {} | run: {}",
                 i + 1,
                 r.iteration + 1,
+                r.campaign.map(|k| format!(", replays campaign {}'s input", k + 1)).unwrap_or_default(),
                 r.outcome,
                 r.signature.as_ref().map(|s| format!(" {} {} [{}]", s.tool, s.kind, s.frames.iter().take(2).cloned().collect::<Vec<_>>().join(" ← "))).unwrap_or_default(),
                 if r.matched_expected { " MATCHED" } else { "" },
@@ -170,22 +174,63 @@ impl Short for VulnerabilityCandidate {
 /// Reproduce one cluster. Never fails the layer for a model/budget error:
 /// the note says what happened and the record carries what was observed.
 /// `observe` says the image holds a debugger, so a state no sanitizer
-/// reports can be watched for.
+/// reports can be watched for. `fuzz` is what the layer offers of
+/// fuzzing: where it is ready and the candidate fits, the cluster gets a
+/// fuzzing container of its own, made at its first campaign and torn down
+/// beside the reproduction container.
 #[allow(clippy::too_many_arguments)]
-pub async fn reproduce(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, image: &str, variant: Variant, coverage_available: bool, dirs: &crate::sanitize::BuildDirs, observe: bool) -> Result<ClusterResult> {
+pub async fn reproduce(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, image: &str, variant: Variant, coverage_available: bool, dirs: &crate::sanitize::BuildDirs, observe: bool, fuzz: &crate::fuzz::Offer) -> Result<ClusterResult> {
+    let started = std::time::Instant::now();
     let cfg = ctx.config.reproduction.clone();
     let coverage_on = cfg.coverage && coverage_available;
-    let label = format!("repro-{}", rep.function_name.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect::<String>());
-    let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(image.to_string()), false, label).with_limits(limits(ctx));
+    let name: String = rep.function_name.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect();
+    let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(image.to_string()), false, format!("repro-{name}")).with_limits(limits(ctx));
     let ctx = &ctx.tagged(None, Some(cluster.id));
     let sandbox = ctx.sandboxes.create(&spec).await?;
-    let result = run_in(ctx, &sandbox, graph, sources, inventory, cluster, rep, variant, coverage_on, &cfg, dirs, observe).await;
+    // Campaigns only where the address build is the cluster's: the replay
+    // runs there.
+    let fuzzing = match fuzz {
+        crate::fuzz::Offer::Ready(shared) if variant == Variant::AddressUndefined && crate::fuzz::fits(rep) => {
+            let limits = ResourceLimits { memory: cfg.fuzz.memory.clone(), cpus: cfg.cpus, pids_limit: cfg.pids_limit };
+            Some((Arc::clone(shared), Arc::new(crate::fuzz::FuzzSite::new(ctx.sandboxes.clone(), ctx.scope.root.clone(), &shared.site.image, &name, limits))))
+        }
+        _ => None,
+    };
+    let unavailable = match fuzz {
+        crate::fuzz::Offer::Unavailable(why) if crate::fuzz::fits(rep) => Some(why.as_str()),
+        _ => None,
+    };
+    let result = run_in(ctx, &sandbox, graph, sources, inventory, cluster, rep, variant, coverage_on, &cfg, dirs, observe, fuzzing.clone(), unavailable).await;
+    if let Some((_, site)) = &fuzzing {
+        site.destroy().await;
+    }
     let _ = sandbox.destroy().await;
-    result
+    // In whole seconds, rounded up: a recorded cluster took some time.
+    result.map(|mut r| {
+        r.reproducer.wall_secs = started.elapsed().as_millis().div_ceil(1000) as u64;
+        r
+    })
+}
+
+/// A cluster's fuzzing: the layer's site and slots, and the cluster's own
+/// fuzzing container.
+type Fuzzing = (Arc<crate::fuzz::Shared>, Arc<crate::fuzz::FuzzSite>);
+
+/// What the next attempt is told of the attempts' fuzzing.
+fn fuzzed<'a>(st: &'a ReproState, function: &str) -> prompts::Fuzzed<'a> {
+    let inputs: Vec<&str> = st.inputs.iter().map(|i| i.path.as_str()).collect();
+    let fixed: Vec<&str> = st.files.iter().filter(|(p, c)| (p == crate::fuzz::REPLAY_PATH && c == crate::fuzz::REPLAY_SOURCE) || crate::fuzz::is_tree_copy(p, c)).filter(|(p, _)| !st.harnesses.iter().any(|(h, _)| h == p)).map(|(p, _)| p.as_str()).collect();
+    prompts::Fuzzed { harnesses: &st.harnesses, inputs, fixed, campaigns: st.campaigns.iter().enumerate().map(|(i, c)| crate::fuzz::campaign_line(i, c, function)).collect() }
+}
+
+/// The reproducer's files a replay of a campaign's input is made of: those
+/// its build or run command names, and headers.
+fn named_by<'a>(files: &'a [(String, String)], build: &str, run: &str) -> Vec<&'a (String, String)> {
+    files.iter().filter(|(p, _)| p.ends_with(".h") || build.split_whitespace().chain(run.split_whitespace()).any(|w| w == p)).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, variant: Variant, coverage_on: bool, cfg: &ngnomes_core::config::ReproductionConfig, dirs: &crate::sanitize::BuildDirs, observe: bool) -> Result<ClusterResult> {
+async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, variant: Variant, coverage_on: bool, cfg: &ngnomes_core::config::ReproductionConfig, dirs: &crate::sanitize::BuildDirs, observe: bool, fuzzing: Option<Fuzzing>, fuzz_unavailable: Option<&str>) -> Result<ClusterResult> {
     let flags = variant.flags(coverage_on);
     // Prepare the reproducer dir and the coverage shim.
     let prep = ExecOptions::timeout(120);
@@ -211,11 +256,12 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     };
     // The build exists in the container only, where the agent's file
     // tools do not look: say what was built, so no step is spent finding it.
+    let mut standard_libraries: Vec<String> = Vec::new();
     if let Some(san) = dirs.sanitized.as_deref().filter(|d| !d.contains('\'')) {
         let listed = sandbox.exec(&format!("find '{san}' -maxdepth 5 \\( -type f -o -type l \\) \\( -name '*.a' -o -name '*.so' \\) 2>/dev/null | sort | head -n 24"), &prep).await?;
-        let libraries: Vec<&str> = listed.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-        if !libraries.is_empty() {
-            build_note.push_str(&format!(" It is in the container, not in the tree your file tools read. Libraries built there: {}.", libraries.join(", ")));
+        standard_libraries = listed.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+        if !standard_libraries.is_empty() {
+            build_note.push_str(&format!(" It is in the container, not in the tree your file tools read. Libraries built there: {}.", standard_libraries.join(", ")));
         }
     }
     let evidence = Evidence { store: Arc::clone(&ctx.store), scan: ctx.scan, created_by: format!("{}/reproduction/{}", ctx.scan, rep.id) };
@@ -235,7 +281,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         Arc::new(Callees(Arc::clone(graph))),
         Arc::new(PathToEntry(Arc::clone(graph))),
         Arc::new(FunctionSource(Arc::clone(graph), Arc::clone(sources))),
-        Arc::new(TestExamples { graph: Arc::clone(graph), sources: Arc::clone(sources) }),
+        Arc::new(TestExamples { graph: Arc::clone(graph), sources: Arc::clone(sources), fuzz: fuzzing.is_some() }),
         Arc::new(WriteReproducer { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), root: root.clone(), inventory: Arc::clone(inventory) }),
         Arc::new(RunReproducer { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), target: Arc::clone(&target), settings: settings.clone(), evidence: evidence.clone() }),
         Arc::new(SubmitReproducer { state: Arc::clone(&state) }),
@@ -243,12 +289,36 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     if observable {
         tools.push(Arc::new(ObserveReproducer { sandbox: Arc::clone(sandbox), state: Arc::clone(&state), target: Arc::clone(&target), settings: settings.clone(), evidence: evidence.clone(), graph: Arc::clone(graph), debugger: observe }));
     }
+    // Offered where a campaign can run and the candidate's bytes decide
+    // (`fuzz::fits`); the note says where the fuzzing build's libraries are.
+    let fuzz_note = match &fuzzing {
+        Some((shared, site)) => {
+            tools.push(Arc::new(crate::fuzz::FuzzReproducer {
+                ctx: ctx.clone(),
+                shared: Arc::clone(shared),
+                site: Arc::clone(site),
+                sandbox: Arc::clone(sandbox),
+                state: Arc::clone(&state),
+                target: Arc::clone(&target),
+                settings: settings.clone(),
+                evidence: evidence.clone(),
+                graph: Arc::clone(graph),
+                root: root.clone(),
+                inventory: Arc::clone(inventory),
+            }));
+            let (missing, common) = crate::fuzz::libraries_compared(&shared.site, &standard_libraries);
+            prompts::fuzz_note(&rep.function_name, &prompts::libraries_line(shared.site.map.as_ref(), &missing, &common, &shared.site.libraries))
+        }
+        None => fuzz_unavailable.map(prompts::fuzz_unavailable).unwrap_or_default(),
+    };
+    let system = prompts::system(fuzzing.is_some());
     let llm = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Main, cfg.max_tokens_per_cluster));
     let llm_dyn: Arc<dyn ngnomes_llm::LlmProvider> = llm.clone();
     // After a safeguard refusal the next iteration runs on the strong tier:
     // the refusals seen so far were one model's classifier, on prompts the
     // other tier accepted.
-    let llm_strong: Arc<dyn ngnomes_llm::LlmProvider> = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Strong, cfg.max_tokens_per_cluster));
+    let strong = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Strong, cfg.max_tokens_per_cluster));
+    let llm_strong: Arc<dyn ngnomes_llm::LlmProvider> = strong.clone();
 
     let function_source = graph.function_of(rep).map(|f| ngnomes_context::sources::cap(&sources.function(f), 12_000)).unwrap_or_default();
     let path = rep.function.map(|id| graph.path_to_entry(id)).unwrap_or_default();
@@ -279,13 +349,14 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         } else {
             let st = state.lock().unwrap();
             let diag = st.last_run().map(|r| coverage::diagnose(&r.reachability, &target.file, &target.function)).unwrap_or_default();
-            prompts::prior_context(i, &st.files, &runs_summary(&st), &diag, &handover)
+            prompts::prior_context(i, &st.files, &runs_summary(&st), &diag, &handover, &fuzzed(&st, &rep.function_name))
         };
         let mut task = prompts::task(rep, &function_source, &path, variant.name(), &flags, &build_note, &test_hint, cluster.members.len(), &prior);
         task.push_str(prompts::PEER_NOTE);
         if observable {
             task.push_str(&prompts::observe_note(&kinds, observe));
         }
+        task.push_str(&fuzz_note);
         task.push_str(&prompts::budget_note(steps, i + 1, cfg.max_iterations.max(1)));
         let provider = if flagged > 0 { Arc::clone(&llm_strong) } else { Arc::clone(&llm_dyn) };
         // Notes are for the next attempt; the last has none to write for.
@@ -302,7 +373,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         }
         let agent = AgentLoop::new(provider, tools.clone(), agent_cfg);
         iterations = i + 1;
-        let run = match agent.run(prompts::SYSTEM, &task).await {
+        let run = match agent.run(&system, &task).await {
             Ok(r) => r,
             Err(e) if is_budget(&e) => {
                 note.push_str(&format!("stopped: {e}; "));
@@ -399,13 +470,16 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     // matched run built and ran. Where anything ran or was written after
     // it, they are put back and the driver built from them again, or the
     // confirmation would run what came after.
+    // A match that replays a campaign's input is confirmed by the rule it
+    // matched under, the own-place rule, and its confirmation is the
+    // campaign's too.
     let mut matched_files: Option<Vec<(String, String)>> = None;
     if let Some(idx) = matched_idx {
-        let (build_cmd, run_cmd, plan, script, files, changed) = {
+        let (build_cmd, run_cmd, plan, script, files, changed, campaign) = {
             let st = state.lock().unwrap();
             let files = st.run_files.get(idx).cloned().unwrap_or_else(|| st.files.clone());
             let changed = idx + 1 < st.runs.len() || files != st.files;
-            (st.runs[idx].build_command.clone(), st.runs[idx].run_command.clone(), st.runs[idx].observation.as_ref().map(crate::observe::Plan::of), st.runs[idx].peer.clone(), files, changed)
+            (st.runs[idx].build_command.clone(), st.runs[idx].run_command.clone(), st.runs[idx].observation.as_ref().map(crate::observe::Plan::of), st.runs[idx].peer.clone(), files, changed, st.runs[idx].campaign)
         };
         if changed {
             for (path, content) in &files {
@@ -413,7 +487,9 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
             }
         }
         let build = if changed { build_cmd.as_str() } else { "" };
-        let (record, _obs, _report) = execute_run(sandbox.as_ref(), &target, &settings, &evidence, iterations, build, &run_cmd, None, plan.as_ref(), script.as_ref()).await?;
+        let confirming = if campaign.is_some() { Arc::new(target.own()) } else { Arc::clone(&target) };
+        let (mut record, _obs, _report) = execute_run(sandbox.as_ref(), &confirming, &settings, &evidence, iterations, build, &run_cmd, None, plan.as_ref(), script.as_ref()).await?;
+        record.campaign = campaign;
         let repeated = record.matched_expected;
         let mut st = state.lock().unwrap();
         st.runs.push(record);
@@ -432,13 +508,22 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     reproducer.runs = st.runs.clone();
     reproducer.files = files.iter().map(|(p, _)| p.clone()).collect();
     reproducer.artifacts = st.artifacts.clone();
+    reproducer.fuzz = st.campaigns.clone();
     if reproducer.expected_matched {
-        let (b, r) = st.runs.iter().rev().find(|r| r.matched_expected).map(|r| (r.build_command.clone(), r.run_command.clone())).unwrap_or_default();
-        reproducer.allocation_failure_injected = crate::screen::allocation_failure_injection(files.iter().map(|(_, c)| c.as_str()), &b, &r);
+        let (mut b, mut r) = st.runs.iter().rev().find(|r| r.matched_expected).map(|r| (r.build_command.clone(), r.run_command.clone())).unwrap_or_default();
+        // A replay of a campaign's input is made of the files its commands
+        // name: the harness, code's main and the input. What else the
+        // agent wrote is no part of it.
+        let mut read: Vec<&(String, String)> = files.iter().collect();
+        if let Some(replay) = reproducer.matched_run().filter(|m| m.campaign.is_some()) {
+            (b, r) = (replay.build_command.clone(), replay.run_command.clone());
+            read = named_by(&files, &b, &r);
+        }
+        reproducer.allocation_failure_injected = crate::screen::allocation_failure_injection(read.iter().map(|(_, c)| c.as_str()), &b, &r);
         // How the reproducer got there: through the interface, or by
         // calling and setting what the project keeps to itself.
         let root = ctx.scope.root.clone();
-        let approach = crate::approach::of(graph, &inventory.sources, &|p| std::fs::read_to_string(root.join(p)).ok(), files.iter().map(|(p, c)| (p.as_str(), c.as_str())));
+        let approach = crate::approach::of(graph, &inventory.sources, &|p| std::fs::read_to_string(root.join(p)).ok(), read.iter().map(|(p, c)| (p.as_str(), c.as_str())));
         let said = crate::approach::describe(&approach);
         if !said.is_empty() {
             note.push_str(&format!("{said} "));
@@ -462,8 +547,10 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         }
     }
     reproducer.notes = note.trim_end_matches("; ").to_string();
+    // Fresh tokens of both of the cluster's providers.
+    reproducer.tokens = llm.used() + strong.used();
     let unexpected = st.unexpected();
-    Ok(ClusterResult { reproducer, unexpected, tokens: llm.used(), note: String::new() })
+    Ok(ClusterResult { tokens: reproducer.tokens, reproducer, unexpected, note: String::new() })
 }
 
 /// A provider error that is the model's safety layer refusing the

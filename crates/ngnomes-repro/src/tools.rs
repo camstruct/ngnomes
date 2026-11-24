@@ -1044,12 +1044,19 @@ impl Tool for SubmitReproducer {
 pub struct TestExamples {
     pub graph: Arc<Graph>,
     pub sources: Arc<SourceCache>,
+    /// `fuzz_reproducer` is offered, and can run a harness this lists.
+    pub fuzz: bool,
 }
 
 #[async_trait]
 impl Tool for TestExamples {
     fn spec(&self) -> ToolSpec {
-        ToolSpec { name: "test_examples".into(), description: "How the project's own tests, example programs and fuzz harnesses call the named API: source of up to three entry functions (main/test/harness) that call it. Entry information only.".into(), parameters: json!({"type":"object","properties":{"api":{"type":"string"}},"required":["api"]}) }
+        let description = if self.fuzz {
+            "How the project's own tests, example programs and fuzz harnesses (fuzz_reproducer can run one as `harness_file`) call the named API: source of up to three entry functions (main/test/harness) that call it. Entry information only."
+        } else {
+            "How the project's own tests, example programs and fuzz harnesses call the named API: source of up to three entry functions (main/test/harness) that call it. Entry information only."
+        };
+        ToolSpec { name: "test_examples".into(), description: description.into(), parameters: json!({"type":"object","properties":{"api":{"type":"string"}},"required":["api"]}) }
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let api = args["api"].as_str().unwrap_or("").trim();
