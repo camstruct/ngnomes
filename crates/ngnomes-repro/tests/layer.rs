@@ -2433,6 +2433,85 @@ async fn a_campaign_replays_confirmation_is_judged_by_the_own_rule() {
     fs::remove_dir_all(&root).ok();
 }
 
+/// The replay matches, and its confirmation, made from the replay's own
+/// files in an emptied directory, does not build there: the record does
+/// not rebuild its reproducer on its own. That says nothing of the signal,
+/// which was not tried again, so the record is not flaky. The replay stays
+/// the run the record is made of, the campaign stays on both runs, and the
+/// summary counts the record apart.
+#[tokio::test]
+async fn a_campaign_replay_its_own_files_do_not_rebuild_is_not_self_contained() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let cfg = fuzzing_on();
+    let sb = scripted(ASAN);
+    sb.on(REPLAY_RUN, 1, ASAN_REPLAY);
+    // The replay's build: made in the iteration, and not from the record's files alone.
+    sb.on_sequence("ngnomes_replay.c -o .ngnomes-repro/ngnomes_replay-", vec![(0, ""), (1, "cc: error: no such file or directory")]);
+    let scan = Uuid::new_v4();
+    let (a, _b) = seed(&root, &store, scan, &cfg);
+    let rig = Rig::ready();
+    let (c, _) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), sb.clone());
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s) (1 whose files and commands do not rebuild the reproducer on their own") && !s.contains("flaky"), "{s}");
+    let r = store.reproducers(scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.reproduced() && r.found_by_campaign() && r.not_self_contained && !r.flaky, "{}", r.notes);
+    assert!(r.notes.contains("did not build or run its driver") && !r.notes.contains("flaky"), "{}", r.notes);
+    let (replay, last) = (&r.runs[0], r.runs.last().unwrap());
+    assert!(replay.matched_expected && replay.campaign == Some(0), "{replay:?}");
+    assert!(!last.matched_expected && last.executions == 0 && last.campaign == Some(0) && last.build_command == replay.build_command, "the confirmation: {last:?}");
+    assert_eq!(ngnomes_core::domain::Reproducer::matched_index_of(&r.runs), Some(0), "the replay is the run the record is made of");
+    // Its build was tried in an emptied directory holding the replay's files.
+    let cmds = sb.commands();
+    let cleared = cmds.iter().rposition(|x| *x == ngnomes_repro::tools::clear_command()).expect("emptied");
+    assert!(cmds[cleared..].iter().any(|x| *x == replay.build_command) && !cmds[cleared..].iter().any(|x| x.contains(&replay.run_command)), "built, never run: {:#?}", &cmds[cleared..]);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// With fuzzing on, the reproduction container drops the plain build's
+/// own directory as it does with fuzzing off, before anything is written,
+/// and a campaign's containers are left as code makes them: the fuzzing
+/// build is made from the build snapshot by code, and an input it found
+/// counts only through its replay in the reproduction container, which
+/// links the sanitized build.
+#[tokio::test]
+async fn with_fuzzing_on_only_the_reproduction_container_drops_the_plain_build() {
+    use ngnomes_core::domain::BuildVariant;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let cfg = fuzzing_on();
+    let sb = scripted(ASAN);
+    sb.on(REPLAY_RUN, 1, ASAN_REPLAY);
+    let scan = Uuid::new_v4();
+    let (a, _b) = seed(&root, &store, scan, &cfg);
+    // An autotools tree built out of it twice: plain in .ngnomes/build, sanitized in .ngnomes/build-san.
+    let mut p = store.build_profiles().unwrap().remove(0);
+    p.plain.configure = vec!["mkdir -p .ngnomes/build".into(), "cd .ngnomes/build && ../../configure".into()];
+    p.plain.build = vec!["cd .ngnomes/build && make".into()];
+    p.sanitized = Some(BuildVariant { configure: vec!["mkdir -p .ngnomes/build-san".into(), "cd .ngnomes/build-san && ../../configure".into()], build: vec!["cd .ngnomes/build-san && make".into()], env: Default::default() });
+    store.put_build_profile(p).unwrap();
+    let rig = Rig::ready();
+    let (c, _) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), sb.clone());
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)") && s.contains("1 replayed as the candidate's"), "{s}");
+    let r = store.reproducers(scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.reproduced() && r.found_by_campaign() && !r.flaky && !r.not_self_contained, "{}", r.notes);
+    let drop = ngnomes_repro::tools::drop_command(".ngnomes/build");
+    let cmds = sb.commands();
+    let dropped = cmds.iter().position(|x| *x == drop).unwrap_or_else(|| panic!("{cmds:#?}"));
+    let first_write = cmds.iter().position(|x| x.contains("cat > '.ngnomes-repro/")).unwrap_or_else(|| panic!("{cmds:#?}"));
+    assert!(cmds.iter().position(|x| x.starts_with("cd .ngnomes/build-san && make")).unwrap() < dropped && dropped < first_write, "gone before the replay's files are written: {cmds:#?}");
+    assert!(!rig.build.commands().is_empty() && !rig.fuzz.commands().is_empty(), "the fuzzing build was made and a campaign ran");
+    for (what, box_) in [("the fuzzing build", &rig.build), ("the campaign", &rig.fuzz), ("the probe", &rig.probe)] {
+        assert!(!box_.commands().iter().any(|x| *x == drop), "{what}'s container keeps what code made it with: {:#?}", box_.commands());
+    }
+    let told = reproducing(&routing).iter().flat_map(|q| q.messages.clone()).filter(|m| m.role == Role::User).map(|m| m.content).collect::<Vec<_>>().join("\n");
+    assert!(told.contains("The plain, uninstrumented build (`.ngnomes/build`) is not in this container."), "{told}");
+    fs::remove_dir_all(&root).ok();
+}
+
 /// A replay whose run the allocation cap made fail a request: the code ran
 /// on with a failed allocation the default allocator would have granted,
 /// so the record says the reproduction injects an allocation failure,
@@ -2463,7 +2542,10 @@ async fn a_request_the_replays_cap_refused_is_recorded_as_injection() {
 
 /// Off, as it is by default: no probe, no install, no fuzzing container,
 /// no tool and no word of fuzzing in any request, the system text as it
-/// always was, and no campaign on the record.
+/// always was, and no campaign on the record. The confirmation is a
+/// driver's: made from the matched run's files in an emptied directory by
+/// its own build and run, judged by the path rule and run with the
+/// variant's own options, not a replay's.
 #[tokio::test]
 async fn with_fuzzing_off_nothing_changes() {
     let root = fixture();
@@ -2475,7 +2557,8 @@ async fn with_fuzzing_off_nothing_changes() {
     let scan = Uuid::new_v4();
     let (a, _b) = seed(&root, &store, scan, &cfg);
     let rig = Rig::ready();
-    let (c, provider) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), scripted(ASAN));
+    let sb = scripted(ASAN);
+    let (c, provider) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), sb.clone());
     let report = ReproductionLayer::new().run(&c).await.unwrap();
     assert!(report.summary.contains("reproduced 1 of 1 cluster(s)") && !report.summary.contains("fuzzing"), "{}", report.summary);
     assert!(provider.specs().iter().all(|s| !["toolchain-probe", "tool-backfill"].contains(&s.label.as_str()) && !s.label.starts_with("fuzz-") && !s.label.ends_with("-fuzz")), "{:?}", provider.specs());
@@ -2492,6 +2575,17 @@ async fn with_fuzzing_off_nothing_changes() {
     let r = store.reproducers(scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
     assert!(r.fuzz.is_empty() && !r.found_by_campaign());
     assert!(store.build_profiles().unwrap()[0].fuzz.is_none(), "the profile was never looked at for fuzzing");
+    assert!(r.reproduced() && !r.flaky && !r.not_self_contained && r.runs.iter().all(|run| run.campaign.is_none() && run.capped_allocation.is_none()), "{r:?}");
+    let last = r.runs.last().unwrap();
+    assert!(last.matched_expected && (last.build_command.as_str(), last.run_command.as_str()) == (BUILD, RUN), "the confirmation: {last:?}");
+    let cmds = sb.commands();
+    let cleared = cmds.iter().rposition(|x| *x == ngnomes_repro::tools::clear_command()).expect("emptied before the confirmation");
+    let after = &cmds[cleared..];
+    let at = |pred: &dyn Fn(&str) -> bool| after.iter().position(|x| pred(x)).unwrap_or_else(|| panic!("{after:#?}"));
+    let (wrote, built, ran) = (at(&|x| x.contains("cat > '.ngnomes-repro/repro.c'")), at(&|x| x == BUILD), at(&|x| x == RUN));
+    assert!(wrote < built && built < ran, "its files, its build, its run: {after:#?}");
+    let runs: Vec<_> = sb.executed().into_iter().filter(|(x, _)| x == RUN).collect();
+    assert!(runs.len() >= 2 && runs.iter().all(|(_, o)| o.env["ASAN_OPTIONS"].contains("detect_leaks=1") && !o.env["ASAN_OPTIONS"].contains("max_allocation_size_mb")), "the variant's own options: {runs:?}");
     fs::remove_dir_all(&root).ok();
 }
 

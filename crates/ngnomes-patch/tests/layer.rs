@@ -1882,3 +1882,133 @@ async fn the_upstream_check_places_a_fuzz_record_by_its_own_rule() {
     assert_eq!(jobs[0].reproducers[0].run, REPLAY_RUN);
     fs::remove_dir_all(&root).ok();
 }
+
+/// The fixture's overflow as a driver shows it in `pkt_new`: in the
+/// candidate's file, outside its function.
+fn driver_beside() -> String {
+    OVERFLOW_AT_9.replace("pkt_parse /work/src/pkt.c:9", "pkt_new /work/src/pkt.c:6").replace("/work/src/pkt.c:9 in pkt_parse", "/work/src/pkt.c:6 in pkt_new")
+}
+
+/// The frames a replay's report has below the project's: the harness, then code's main.
+const REPLAY_BELOW: &[&str] = &["LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-1c9e04aa.c:6", "main /work/.ngnomes-repro/ngnomes_replay.c:107"];
+
+/// Every replay of `run` in `cmds` was made alone: after the reproducer
+/// directory was emptied, with `own` files written and none of `other`,
+/// and `build` run with neither `other_build` nor another reproducer's
+/// files. Returns how many there were.
+fn replayed_alone(cmds: &[String], run: &str, build: &str, own: &[&str], other_build: &str, other: &[&str]) -> usize {
+    let clear = ngnomes_repro::tools::clear_command();
+    let runs: Vec<usize> = cmds.iter().enumerate().filter(|(_, x)| *x == run).map(|(i, _)| i).collect();
+    for &ran in &runs {
+        let cleared = cmds[..ran].iter().rposition(|x| *x == clear).unwrap_or_else(|| panic!("no emptied directory before {run}: {cmds:#?}"));
+        let between = &cmds[cleared..ran];
+        let wrote = |path: &str| between.iter().any(|x| x.contains(&format!("cat > '{path}'")));
+        assert!(own.iter().all(|p| wrote(p)) && !other.iter().any(|p| wrote(p)), "its own files alone before {run}: {between:#?}");
+        assert!(between.iter().any(|x| x == build) && !between.iter().any(|x| x == other_build), "its own build alone before {run}: {between:#?}");
+    }
+    runs.len()
+}
+
+/// A cluster whose reproducers are a campaign's replay and a driver: the
+/// patch layer replays each alone, from an emptied reproducer directory
+/// holding its own files (the harness copy, code's replay main and the
+/// input's hex file; the driver's source) and built and run by its own
+/// commands, and judges each by its own record's rule. A fault in the
+/// candidate's file outside its function still fires for the driver (the
+/// path rule) and not for the replay (the own-place rule), which runs with
+/// the campaign's allocation behaviour while the driver runs with the
+/// variant's own options.
+#[tokio::test]
+async fn a_campaigns_replay_and_a_driver_are_each_replayed_alone_by_their_own_rule() {
+    use ngnomes_patch::tools::{prepare, run_reproducers};
+    use ngnomes_patch::upstream::replays;
+    use ngnomes_repro::fuzz::REPLAY_PATH;
+    use ngnomes_repro::tools::{Evidence, Place};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let mut driver = store.reproducers(c.scan).unwrap().remove(0);
+    campaign_record(&store, c.scan);
+    driver.id = Uuid::new_v4();
+    store.put_reproducer(c.scan, driver.clone()).unwrap();
+    let job = replays(&c).await.unwrap().remove(0);
+    assert_eq!(job.reproducers.len(), 2);
+    let d = job.reproducers.iter().position(|r| r.repro.id == driver.id).unwrap();
+    assert_eq!((job.reproducers[d].target.place, job.reproducers[1 - d].target.place), (Place::Path, Place::Own));
+    let job = prepare(sb.as_ref(), &job).await.unwrap();
+    sb.on(RUN, 1, driver_beside());
+    sb.on(REPLAYED, 1, replay_report("pkt_new", 6, REPLAY_BELOW));
+    let evidence = Evidence { store: Arc::new(MemoryStore::new()), scan: c.scan, created_by: "test".into() };
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, "").await.unwrap();
+    let line = |i: usize| rr.report.lines().find(|l| l.starts_with(&format!("reproducer {} ", i + 1))).unwrap_or_default().to_string();
+    assert!(line(d).contains("STILL FIRES") && !line(1 - d).contains("STILL FIRES"), "{}", rr.report);
+    let cmds = sb.commands();
+    let fuzzed = [HARNESS_COPY, REPLAY_PATH, INPUT_HEX];
+    assert_eq!(replayed_alone(&cmds, REPLAY_RUN, REPLAY_BUILD, &fuzzed, BUILD, &[".ngnomes-repro/repro.c"]), 1);
+    assert_eq!(replayed_alone(&cmds, RUN, BUILD, &[".ngnomes-repro/repro.c"], REPLAY_BUILD, &fuzzed), 1);
+    let options = |run: &str| sb.executed().into_iter().find(|(x, _)| x == run).map(|(_, o)| o.env["ASAN_OPTIONS"].clone()).unwrap();
+    assert!(options(REPLAY_RUN).ends_with(":detect_leaks=0:allocator_may_return_null=1:max_allocation_size_mb=256"), "{}", options(REPLAY_RUN));
+    assert!(options(RUN).contains("detect_leaks=1") && !options(RUN).contains("max_allocation_size_mb"), "the variant's own: {}", options(RUN));
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The upstream check replays a campaign's record as Layer 4 confirmed it:
+/// in a container without the plain build's own directory, from an emptied
+/// reproducer directory holding the replay's own files, built by its own
+/// command once and replayed `REPLAYS` times with the campaign's allocation
+/// behaviour, and judged by the own-place rule. The candidate's fault
+/// fires on every replay of the tree as scanned; a fault in its file
+/// outside its function is not the candidate's for the replay, so it does
+/// not fire; and the fix silences it.
+#[tokio::test]
+async fn the_upstream_check_replays_a_campaigns_record_from_its_own_files_by_its_own_rule() {
+    use ngnomes_core::domain::BuildVariant;
+    use ngnomes_patch::upstream::{check, replays, verdict, State, REPLAYS};
+    use ngnomes_repro::fuzz::REPLAY_PATH;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    campaign_record(&store, c.scan);
+    // An autotools tree built out of it twice: plain in .ngnomes/build, sanitized in .ngnomes/build-san.
+    let mut p = store.build_profiles().unwrap().remove(0);
+    p.plain.configure = vec!["mkdir -p .ngnomes/build".into(), "cd .ngnomes/build && ../../configure".into()];
+    p.plain.build = vec!["cd .ngnomes/build && make".into()];
+    p.sanitized = Some(BuildVariant { configure: vec!["mkdir -p .ngnomes/build-san".into(), "cd .ngnomes/build-san && ../../configure".into()], build: vec!["cd .ngnomes/build-san && make".into()], env: Default::default() });
+    store.put_build_profile(p).unwrap();
+    let jobs = replays(&c).await.unwrap();
+    assert_eq!(jobs[0].plain_dropped(), Some(".ngnomes/build"));
+    let id = jobs[0].reproducers[0].repro.id;
+    let (at, beside) = (replay_report("pkt_parse", 9, REPLAY_BELOW), replay_report("pkt_new", 6, REPLAY_BELOW));
+    let n = REPLAYS as usize;
+    let mut answers: Vec<(i32, &str)> = vec![(1, at.as_str()); n];
+    answers.extend(vec![(1, beside.as_str()); n]);
+    answers.extend(vec![(0, ""); n]);
+    sb.on_sequence(REPLAYED, answers);
+    // The tree as scanned: the candidate's fault, every time.
+    let control = check(&c, &jobs, &[]).await.unwrap();
+    assert!(control.applies && control.compiles, "{}", control.report);
+    assert_eq!(control.runs.iter().map(|r| (r.reproducer, r.state, r.replays.len())).collect::<Vec<_>>(), vec![(id, State::Fires, n)]);
+    let cmds = sb.commands();
+    let at_ = |pred: &dyn Fn(&str) -> bool| cmds.iter().position(|x| pred(x)).unwrap_or_else(|| panic!("{cmds:#?}"));
+    let (dropped, built) = (at_(&|x| x == "rm -rf -- '.ngnomes/build'"), at_(&|x| x.starts_with("cd .ngnomes/build-san && make")));
+    assert!(dropped < built && built < at_(&|x| x == REPLAY_BUILD), "the plain build gone, the tree built, then the replay: {cmds:#?}");
+    assert_eq!(replayed_alone(&cmds, REPLAY_RUN, REPLAY_BUILD, &[HARNESS_COPY, REPLAY_PATH, INPUT_HEX], BUILD, &[".ngnomes-repro/repro.c"]), n);
+    assert_eq!(cmds.iter().filter(|x| *x == REPLAY_BUILD).count(), 1, "the later replays run the binary the first built");
+    let replays_made: Vec<_> = sb.executed().into_iter().filter(|(x, _)| x == REPLAY_RUN).collect();
+    assert!(replays_made.iter().all(|(_, o)| o.env["ASAN_OPTIONS"].ends_with(":detect_leaks=0:allocator_may_return_null=1:max_allocation_size_mb=256")), "{replays_made:?}");
+    // In the candidate's file but not its function: no fire by the replay's rule.
+    let beside_check = check(&c, &jobs, &[]).await.unwrap();
+    assert_eq!(beside_check.runs[0].state, State::Silent, "{}", beside_check.report);
+    // The fix: silent on every replay, and silenced.
+    let fixed = check(&c, &jobs, &the_fix()).await.unwrap();
+    assert_eq!((fixed.runs[0].state, fixed.runs[0].replays.len()), (State::Silent, n), "{}", fixed.report);
+    let v = verdict(&control, &fixed);
+    assert_eq!((v.silenced.clone(), v.silent_unreached.len(), v.still.len()), (vec![id], 0, 0), "{v:?}");
+    fs::remove_dir_all(&root).ok();
+}
