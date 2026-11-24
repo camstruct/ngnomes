@@ -1252,9 +1252,14 @@ the operator's skip or, in a record an earlier version wrote, by the
 layer's deadline, which now leaves the cluster no record; the agent gave
 it up as non-viable (the candidate's file never ran); else how far its
 runs got, read from the record's runs and their coverage: it never wrote
-a reproducer, wrote but never ran one, never built, ran with another
-signal, reached the function without a signal, ran without reaching the
-candidate's function, or ran without coverage.
+a reproducer, wrote but never ran one, fuzzed without a replay (its
+campaigns ran, and none of their inputs was replayed against the
+sanitized build), never built, ran with another signal, reached the
+function without a signal, ran without reaching the candidate's
+function, or ran without coverage. A campaign's call writes its harness
+and runs something: the fuzzing build, and a campaign unless that build
+failed, which the record's campaigns say. A campaign's replay is one of
+the record's runs.
 
 Each anomaly is one line that names the agent or the cluster, the
 gravest kind first:
@@ -1269,8 +1274,8 @@ gravest kind first:
 | model unavailable | attempts ended on an error of the model's provider: when, what it said most often, and the clusters left for a resume to make again |
 | model held | a usage-limit hold of an hour or more |
 | model slow | an agent waited an hour for one answer, beyond any hold or pause |
-| no write | a reproduction or patch attempt of eight steps or more wrote nothing and ran nothing |
-| same run | one agent ran one command three times with nothing written since its first run of it, whatever else it ran between. A reproducer's runs are compared whole, from its record, since an event keeps only the head of their arguments |
+| no write | a reproduction or patch attempt of eight steps or more wrote nothing and ran nothing; a fuzzing campaign the tool took counts as both |
+| same run | one agent ran one command three times with nothing written since its first run of it, whatever else it ran between. A reproducer's runs are compared whole, from its record, since an event keeps only the head of their arguments; a campaign is none of them, nor a write |
 
 `python3 -I scripts/test_runreport.py` (also run by `cargo test`) tests
 the report on scan directories written in a temporary directory.

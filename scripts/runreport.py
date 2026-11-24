@@ -91,6 +91,15 @@ NAMED = re.compile(r"API Error: (.+?)'s safeguards")
 RUNS = {"run", "validate_build", "validate_variant", "run_reproducer", "observe_reproducer", "build", "run_reproducers", "run_tests", "validate_patch", "try_lint", "run_lint"}
 REPRO_RUNS = {"run_reproducer", "observe_reproducer"}
 WRITES = {"write_reproducer", "write_file", "edit_file"}
+# The reproduction agent's fuzzing tool (crates/ngnomes-repro/src/fuzz.rs):
+# code writes the harness the agent gives, builds it for fuzzing and runs a
+# campaign, and replays an input that crashed at the candidate as a run the
+# record keeps with its campaign (RunRecord::campaign). An answer that is
+# no error reports that build, so the call wrote its harness and ran
+# something; whether a campaign ran after the build the event keeps too
+# little of the answer to say, and the record's campaigns do
+# (FuzzCampaign::ended).
+FUZZ = {"fuzz_reproducer"}
 # Agents that make something, by their label's first word: a reproduction
 # attempt (crates/ngnomes-repro/src/agent.rs) and a patch attempt
 # (crates/ngnomes-patch/src/agent.rs). Each is there to write and run.
@@ -294,14 +303,16 @@ def ok(c):
 
 def executed(c):
     """A call that ran something. A reproducer's run ran its program when the
-    answer is an outcome, not a failed build or a peer that did not start."""
+    answer is an outcome, not a failed build or a peer that did not start;
+    a campaign's call ran its build at least when the answer is no error."""
     if c["tool"] in REPRO_RUNS:
         return c["head"].startswith("outcome:")
-    return c["tool"] in RUNS and ok(c)
+    return (c["tool"] in RUNS or c["tool"] in FUZZ) and ok(c)
 
 
 def writes(a):
-    return sum(1 for c in a["calls"] if c["tool"] in WRITES and ok(c))
+    """Files the agent wrote, a campaign's harness among them."""
+    return sum(1 for c in a["calls"] if (c["tool"] in WRITES or c["tool"] in FUZZ) and ok(c))
 
 
 def runs(a):
@@ -310,7 +321,13 @@ def runs(a):
 
 def tried(a):
     """Run calls the tool took, whether or not what they built ran."""
-    return sum(1 for c in a["calls"] if c["tool"] in RUNS and ok(c))
+    return sum(1 for c in a["calls"] if (c["tool"] in RUNS or c["tool"] in FUZZ) and ok(c))
+
+
+def fuzzed(rec):
+    """Whether a record's campaigns ran: one whose harness did not build,
+    or whose fuzzer did not start, ran none."""
+    return any((c or {}).get("ended") not in ("build_failed", "did_not_start") for c in (rec or {}).get("fuzz") or [])
 
 
 def steps_of(a):
@@ -490,7 +507,7 @@ class Stream:
             s[1] += e.get("tool_calls") or 0
         elif k == "tool_call":
             a, tool = self.agent(e), e.get("tool") or "?"
-            if tool in RUNS or tool in WRITES:
+            if tool in RUNS or tool in WRITES or tool in FUZZ:
                 # Only what is written and run is kept: a read changes nothing the report counts.
                 args = e.get("args") or ""
                 a["calls"].append({"tool": tool, "args": args if tool in RUNS else "", "head": (e.get("result") or "")[:24], "cut": args.endswith("…")})
@@ -627,8 +644,8 @@ def failures(v):
 STATES = {"done": "done", "in progress": "in progress", "cut short": "made again and cut short", "left": "left without a record",
           "remade": "left, and clustered afresh", "gone": "no longer stored"}
 
-ENDED = ["interrupted", "refused", "cap", "scan budget", "stopped", "non-viable", "never wrote a reproducer", "wrote but never ran", "never built",
-         "ran with another signal", "reached the function without a signal", "ran without reaching the candidate's function", "ran without coverage"]
+ENDED = ["interrupted", "refused", "cap", "scan budget", "stopped", "non-viable", "never wrote a reproducer", "wrote but never ran", "fuzzed without a replay",
+         "never built", "ran with another signal", "reached the function without a signal", "ran without reaching the candidate's function", "ran without coverage"]
 
 
 def why_ended(rec, attempt):
@@ -639,7 +656,9 @@ def why_ended(rec, attempt):
     allows; the layer counts it apart too), else how far its runs got. The
     runs are read from the record, which holds each run whole with its
     coverage verdict (RunRecord::reachability, what the run tools' answer
-    states). `attempt` is the attempts of the run that made the record."""
+    states), a campaign's replay among them; a campaign that was replayed
+    by none is read from the record's campaigns. `attempt` is the attempts
+    of the run that made the record."""
     notes, outs = rec.get("notes") or "", [a["outcome"] or "" for a in attempt]
     if interrupted(rec):
         return "interrupted"
@@ -658,7 +677,7 @@ def why_ended(rec, attempt):
         return "wrote but never ran" if rec.get("files") or any(writes(a) for a in attempt) else "never wrote a reproducer"
     ran = [r for r in made if (r.get("executions") or 0) > 0]
     if not ran:
-        return "never built"
+        return "fuzzed without a replay" if fuzzed(rec) else "never built"
     if any(r.get("outcome") not in (None, "NotReproduced") for r in ran):
         return "ran with another signal"
     reach = [r.get("reachability") or {} for r in ran]
@@ -682,12 +701,18 @@ def same_run(a, made=None):
     it runs something new. A reproduction attempt's runs are read whole
     from its record (`made`, when they line up one for one with the calls
     that made a run): the event keeps only the head of a call's arguments,
-    and two peer scripts differ past it. Otherwise a call whose arguments
-    were cut is no command that can be compared."""
+    and two peer scripts differ past it. A campaign's replay is a run of
+    the record that the fuzzing tool made, no run call, and a campaign is
+    neither a command run again (the corpus carries over from one to the
+    next) nor a write of the files a run builds. Otherwise a call whose
+    arguments were cut is no command that can be compared."""
+    made = None if made is None else [r for r in made if r.get("campaign") is None]
     making = [c for c in a["calls"] if c["tool"] in REPRO_RUNS and ok(c)]
     aligned = made is not None and len(made) == len(making)
     best, seen, k = (0, "", ""), Counter(), 0
     for c in a["calls"]:
+        if c["tool"] in FUZZ:
+            continue
         if c["tool"] in WRITES:
             if ok(c):
                 seen.clear()

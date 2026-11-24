@@ -135,6 +135,19 @@ RAN = ("run_reproducer", {"build": "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c -o
 FAILED_BUILD = ("run_reproducer", {"build": "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c -o .ngnomes-repro/repro", "run": ".ngnomes-repro/repro"},
                 "BUILD FAILED $ cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c -o .ngnomes-repro/repro [exit code 1, 40 ms] repro.c:1: error: expected ';'")
 NOT_HEX = ("run_reproducer", {"build": "", "run": ".ngnomes-repro/repro", "peer": {"replies": [{"hex": "0x01"}]}}, "error: `0x01` is not hex: two hex digits per byte, nothing else")
+# The fuzzing tool's calls (crates/ngnomes-repro/src/fuzz.rs), their answers
+# as an event keeps them: a long build command first, then how the campaign went.
+HARNESS = {"harness": "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n){return 0;}", "link": "-Iinclude .ngnomes/build-asan/librec.a"}
+FUZZ_BUILD = ("fuzzing build: [ -x .ngnomes-repro/fuzzer-0123abcd ] || clang -fsanitize=address,fuzzer,alignment,bool,bounds,null -fno-sanitize-recover=alignment,"
+              "bool,bounds,null -fno-omit-frame-pointer -g -O1 .ngnomes-repro/fuzz-0123abcd.c /fuzz/ngnomes_init.o -o .ngnomes-repro/fuzzer-0123abcd -Iinclude "
+              ".ngnomes/build-asan/librec.a")
+FUZZED = ("fuzz_reproducer", HARNESS, FUZZ_BUILD + " — built; 412 counters instrumented campaign 1: 120 of 120 s, 81,234 executions (676/s), corpus 31; nothing crashed.")
+FUZZ_REPLAYED = ("fuzz_reproducer", HARNESS, FUZZ_BUILD + " — built; 412 counters instrumented campaign 2: 41 of 120 s, 22,108 executions (539/s) found: "
+                 "heap-buffer-overflow (fuzzing build), at the candidate; 65 bytes --- replay against the sanitized build (judged as a run) --- outcome: SanitizerError MATCH")
+FUZZ_UNBUILT = ("fuzz_reproducer", HARNESS, FUZZ_BUILD + " — FAILED fuzz-0123abcd.c:1:10: fatal error: 'rec.h' file not found")
+FUZZ_REFUSED = ("fuzz_reproducer", HARNESS, "error: the cluster's fuzzing time is spent (600 of 600 s); reproduce with run_reproducer")
+REPLAY = {"build": "cc $NGNOMES_CFLAGS .ngnomes-repro/fuzz-0123abcd.c .ngnomes-repro/ngnomes_replay.c -o .ngnomes-repro/ngnomes_replay-0123abcd .ngnomes/build-asan/librec.a $NGNOMES_LDFLAGS",
+          "run": ".ngnomes-repro/ngnomes_replay-0123abcd .ngnomes-repro/crash-836203944f4c.hex"}
 
 
 class Scratch(unittest.TestCase):
@@ -506,6 +519,33 @@ class Reproduction(Scratch):
         self.assertIn("    wrote but never ran 1, never built 1, ran with another signal 1, reached the function without a signal 1,\n"
                       "    ran without reaching the candidate's function 1, ran without coverage 1\n", text)
 
+    def test_a_campaign_writes_its_harness_and_runs_and_one_replayed_by_none_ended_so(self):
+        sc = self.scan
+        t = T0 + HOUR
+        for function, steps, kw in (
+                # Reproduced through a campaign's replay, which the record keeps with its campaign, and its confirmation.
+                ("replayed", [[READ]] * 6 + [[FUZZED], [FUZZ_REPLAYED]],
+                 dict(outcome="SanitizerError", matched=True, signature=SIG, files=[".ngnomes-repro/fuzz-0123abcd.c", ".ngnomes-repro/ngnomes_replay.c", ".ngnomes-repro/crash-836203944f4c.hex"],
+                      runs=[dict(run_record(0, outcome="SanitizerError", matched=True, signature=SIG, function=True, **REPLAY), campaign=1),
+                            dict(run_record(1, outcome="SanitizerError", matched=True, signature=SIG, function=True, **REPLAY), campaign=1)],
+                      fuzz=[{"iteration": 0, "ended": "nothing_found"}, {"iteration": 0, "ended": "crash"}])),
+                # Two campaigns that ran, neither replayed.
+                ("fuzzed", [[READ]] * 6 + [[FUZZED], [FUZZED]], dict(runs=[], files=[], fuzz=[{"iteration": 0, "ended": "nothing_found"}, {"iteration": 0, "ended": "crash"}])),
+                # A harness that did not build ran no campaign.
+                ("unbuilt", [[READ]] * 7 + [[FUZZ_UNBUILT]], dict(runs=[], files=[], fuzz=[{"iteration": 0, "ended": "build_failed"}])),
+                # A call the tool refused wrote and ran nothing.
+                ("refused-call", [[READ]] * 7 + [[FUZZ_REFUSED]], dict(runs=[], files=[]))):
+            cid, cand = sc.cluster(function, self.created)
+            _, t = sc.attempt(t, cid, function, 1, steps)
+            sc.reproducer(cid, cand, t // 1000 + 1, **kw)
+        rep, rows = self.rows()
+        self.assertEqual({f: (r["writes"], r["runs"], r["ran"]) for f, r in rows.items()},
+                         {"replayed": (2, 2, True), "fuzzed": (2, 2, True), "unbuilt": (1, 1, True), "refused-call": (0, 0, False)})
+        self.assertEqual({f: r["outcome"] if r["outcome"] == "reproduced" else r["ended"] for f, r in rows.items()},
+                         {"replayed": "reproduced", "fuzzed": "fuzzed without a replay", "unbuilt": "never built", "refused-call": "never wrote a reproducer"})
+        self.assertEqual([a["text"].split(" [")[0] for a in rep["anomalies"] if a["kind"] == "no write"], ["reproduce: refused-call (iteration 1)"])
+        self.assertIn("fuzzed without a replay 1, never built 1", runreport.text(rep))
+
     def test_the_clusters_that_spent_most_without_running_and_the_refusals_by_model(self):
         sc = self.scan
         t = T0 + HOUR
@@ -804,6 +844,28 @@ class Anomalies(Scratch):
         sc.attempt(t + HOUR, None, "build", 1, make, layer="build", kind="build")
         self.assertEqual(self.found(self.report(), "same run")[0][-len("run 3 times, nothing written between: {\"command\":\"make -j8\"}"):],
                          "run 3 times, nothing written between: {\"command\":\"make -j8\"}")
+
+    def test_a_campaign_between_runs_of_one_driver_neither_runs_it_nor_writes_its_files(self):
+        sc = self.scan
+        cid, cand = sc.cluster("runner", T0 // 1000)
+        long = {"build": "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c -o .ngnomes-repro/repro", "run": ".ngnomes-repro/repro",
+                "peer": {"replies": [{"hex": "00" * 200}]}}
+        call = ("run_reproducer", json.dumps(long, separators=(",", ":"), sort_keys=True)[:400] + "…", RAN[2])
+        # A campaign whose input was replayed, without a match, between the driver's first run and its next two.
+        unmatched = ("fuzz_reproducer", HARNESS, FUZZ_BUILD + " — built; 412 counters instrumented campaign 1: 41 of 120 s, 22,108 executions (539/s) found: "
+                     "heap-buffer-overflow (fuzzing build), at the candidate; 65 bytes --- replay against the sanitized build (judged as a run) --- outcome: NotReproduced")
+        agent, t = sc.attempt(T0, cid, "runner", 1, [[WRITE], [call], [unmatched], [call], [call]])
+        peer = {"named": {"greeting": "", "greeting_hex": "", "replies": [{"send": "", "hex": "00" * 200, "close": False}]}, "other": None, "dial": None}
+        replay = dict(run_record(0, **REPLAY), campaign=0)
+        sc.reproducer(cid, cand, t // 1000 + 1, runs=[run_record(0, peer=peer), replay, run_record(0, peer=peer), run_record(0, peer=peer)],
+                      fuzz=[{"iteration": 0, "ended": "crash"}])
+        found = [a for a in self.report()["anomalies"] if a["kind"] == "same run"]
+        self.assertEqual([a["agent"] for a in found], [agent], "the record's runs line up with the run calls once the campaign's replay is set aside")
+        self.assertIn("run_reproducer 3 times, nothing written between: cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c -o .ngnomes-repro/repro ; .ngnomes-repro/repro", found[0]["text"])
+        # Campaigns in a row are no command run again: the corpus carries over from one to the next.
+        other, _ = sc.cluster("fuzzer", T0 // 1000)
+        sc.attempt(t, other, "fuzzer", 1, [[FUZZED]] * 3)
+        self.assertEqual([a["agent"] for a in self.report()["anomalies"] if a["kind"] == "same run"], [agent])
 
     def test_a_variant_image_without_coverage(self):
         sc = self.scan
