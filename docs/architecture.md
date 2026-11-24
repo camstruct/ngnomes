@@ -1138,7 +1138,9 @@ would have granted, is recorded on the run, and the record then injects an
 allocation failure: the code went on with a failed allocation, so its report is a
 bug. When the minimized input does not show the fault there, the input as found is
 replayed the same way. `submit_reproducer` takes the replay as it takes any matched run, and the
-confirmation repeats it under the same rule.
+confirmation repeats it under the same rule, as it repeats any match: from an emptied
+reproducer directory holding the replay's own files (the harness or code's copies,
+code's main, the input's hex file), built and run by the replay's own commands.
 
 *Records.* Every campaign is kept on the reproducer record: its harness, build,
 bounds and seed, what libFuzzer counted, how far it got, how it ended, and what it
@@ -1376,7 +1378,7 @@ PROFILE.json [CREDIT]` re-renders stored reports without model calls.
 
 | What | The rule |
 |---|---|
-| The class (`severity::bug_reasons`) | A report is a bug when the verifier found that the calling application decides the trigger, or that an allocation or a system call has to fail, or did not establish who does; when the reproducer injects an allocation failure (read from the run the record is made of, the last matched run that built, with the files it built and ran: a confirmation that reused its binary built nothing, and an earlier matched run built again without the injection is not what the record ships); when the reproducer calls a function that is not part of the interface or sets a field of a structure the project keeps to itself; when what was observed is a leak; or when the verifier quoted the project's security policy. Each reason is listed, and a policy passage is printed as the project wrote it. A bug report is not embargoed |
+| The class (`severity::bug_reasons`) | A report is a bug when the verifier found that the calling application decides the trigger, or that an allocation or a system call has to fail, or did not establish who does; when the reproducer injects an allocation failure (read from the run the record is made of, the last matched run that built, with the files it built and ran: the confirmation builds again from those files by the same command, one recorded before it did reused the binary and built nothing, and an earlier matched run built again without the injection is not what the record ships); when the reproducer calls a function that is not part of the interface or sets a field of a structure the project keeps to itself; when what was observed is a leak; or when the verifier quoted the project's security policy. Each reason is listed, and a policy passage is printed as the project wrote it. A bug report is not embargoed |
 | The severity | Computed from the observed signal's kind. Raised a step when input alone decides the trigger. Lowered a step each for a misuse of the interface (informational when the misuse breaks a quoted rule), a signal that did not repeat, a trigger that needs the environment to fail, and a reproducer that reaches past the interface. A bug is never rated above Medium. CVSS is not assessed |
 | The evidence level | Statically confirmed, reproduced, or reproduced with a validated patch |
 | The prose screen | The description may name only known functions and the observed signal, and may claim no capability or severity. A bug report may not call itself a vulnerability or speak of an attacker |

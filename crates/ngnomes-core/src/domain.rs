@@ -2077,7 +2077,9 @@ impl Reproducer {
 
     /// The run a replay of this record repeats: the last matched run that
     /// built something, else the last matched run (a confirmation re-run
-    /// has no build command, and a fresh tree must compile the driver).
+    /// recorded before it built again has no build command, and a fresh
+    /// tree must compile the driver). Its confirmation, where it matched,
+    /// is that run: it builds by the matched run's command from its files.
     pub fn matched_run(&self) -> Option<&RunRecord> {
         Self::matched_index_of(&self.runs).map(|i| &self.runs[i])
     }

@@ -573,9 +573,10 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
             read = named_by(&files, &replay.build_command, &replay.run_command);
             reproducer.allocation_failure_injected = crate::fuzz::replay_injection(&reproducer, read.iter().map(|(p, c)| (p.as_str(), c.as_str())));
         } else {
-            // The run the record is made of, with the files it built and
-            // ran: the confirmation's own build is empty where it reused
-            // that run's binary.
+            // The run the record is made of (`Reproducer::matched_index_of`),
+            // with the files it built and ran: the confirmation, where it
+            // matched, built again from the matched run's files by its
+            // command, and reads as that run does.
             reproducer.allocation_failure_injected = crate::screen::matched_injection(&st.runs, |i| st.run_files.get(i).unwrap_or(&files).iter().map(|(_, c)| c.as_str()).collect());
         }
         if let Some(cap) = reproducer.allocation_failure_injected.as_deref().filter(|_| reproducer.found_by_campaign()) {

@@ -709,7 +709,9 @@ mod injection_tests {
         r.runs = vec![run("cc r.c -Wl,--wrap=malloc -o r"), run("")];
         r.build_and_run = "Build: (nothing to build)\nRun:   ./r\nExecutions: 1".into();
         let texts = vec![(".ngnomes-repro/r.c".to_string(), "int main(void){return 0;}".to_string())];
-        assert_eq!(injection_of(&r, &texts).as_deref(), Some("--wrap=malloc"), "the confirmation's empty build hides nothing");
+        assert_eq!(injection_of(&r, &texts).as_deref(), Some("--wrap=malloc"), "the empty build of a confirmation recorded before it built again hides nothing");
+        r.runs = vec![run("cc r.c -Wl,--wrap=malloc -o r"), run("cc r.c -Wl,--wrap=malloc -o r")];
+        assert_eq!(injection_of(&r, &texts).as_deref(), Some("--wrap=malloc"), "a confirmation that built again by the matched run's command");
         r.runs = vec![run("cc r.c -o r"), run("")];
         assert_eq!(injection_of(&r, &texts), None);
         // An earlier matched build that wrapped the allocator, built again without the wrap.
