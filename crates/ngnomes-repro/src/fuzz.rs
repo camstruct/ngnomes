@@ -2319,7 +2319,13 @@ impl FuzzReproducer {
                         (None, Some(at)) if at.at_candidate() => format!("ended on {what}: {why}: recorded, not replayed. {past}"),
                         (None, Some(_)) => {
                             let uaf = self.target.candidate.family == CweFamily::Temporal && c.observed.signature.as_ref().is_some_and(|s| s.tool == "asan" && s.kind == "heap-use-after-free");
-                            let freed = if uaf { format!(", and its block was not released by {}() or at most two calls below it", self.target.function) } else { String::new() };
+                            // Released at the candidate, but on the harness's own request: the judge's reason.
+                            let asked = c.observed.signature.as_ref().filter(|_| uaf && outcome::released_at(&c.observed, &own.spot()).at_candidate()).and_then(|s| crate::tools::release_asked(&own, &c.observed, s));
+                            let freed = match asked {
+                                Some(why) => format!(", and {why}"),
+                                None if uaf => format!(", and its block was not released by {}() or at most two calls below it", self.target.function),
+                                None => String::new(),
+                            };
                             format!("ended on {what}, which is not {}() or a function at most two calls below it on the stack{freed}: recorded, not replayed. {past}", self.target.function)
                         }
                     };
@@ -2509,7 +2515,7 @@ impl ngnomes_agent::Tool for FuzzReproducer {
     fn spec(&self) -> ngnomes_llm::ToolSpec {
         ngnomes_llm::ToolSpec {
             name: "fuzz_reproducer".into(),
-            description: "For a defect reached through bytes the target parses. Code builds your harness with clang against the project built for fuzzing and runs one bounded libFuzzer campaign in a network-less container, stopping at the first crash. A crash in the candidate's function or at most two calls below it, and for a temporal defect a use after free of a block the candidate or a function at most two calls below it released, is shrunk, written as a hex file and replayed through the same harness against the sanitized build; that replay is judged like a run_reproducer run, and submit_reproducer takes its build and run. A crash elsewhere is named in one line and not replayed. When nothing crashes, the answer says how far the campaign got in the candidate's function. Give `harness` (one C or C++ file defining only `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and handing the bytes to the project's public interface) or `harness_file` (a fuzz harness the project ships).".into(),
+            description: "For a defect reached through bytes the target parses. Code builds your harness with clang against the project built for fuzzing and runs one bounded libFuzzer campaign in a network-less container, stopping at the first crash. A crash in the candidate's function or at most two calls below it, and for a temporal defect a use after free of a block the candidate or a function at most two calls below it released (not on the harness's own request, by its call of a function that releases what it is given), is shrunk, written as a hex file and replayed through the same harness against the sanitized build; that replay is judged like a run_reproducer run, and submit_reproducer takes its build and run. A crash elsewhere is named in one line and not replayed. When nothing crashes, the answer says how far the campaign got in the candidate's function. Give `harness` (one C or C++ file defining only `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and handing the bytes to the project's public interface) or `harness_file` (a fuzz harness the project ships).".into(),
             parameters: serde_json::json!({"type": "object", "properties": {
                 "harness": {"type": "string", "description": "the source of one C or C++ file defining int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)"},
                 "harness_file": {"type": "string", "description": "instead of `harness`: a fuzz harness the project ships, as a path in the tree; code copies it"},

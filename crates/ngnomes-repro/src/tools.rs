@@ -716,7 +716,8 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
 /// may instead be placed by the stack that released the block, read the
 /// same way (`outcome::released_at`): the stale pointer is used in a later
 /// user the candidate need not call, and a release made too early is the
-/// class's defect. The kind must be the family's own, with no family that
+/// class's defect. Not where the harness asked for the release
+/// (`release_asked`). The kind must be the family's own, with no family that
 /// takes every kind, a SEGV on the zero page only for the pointer family,
 /// the one a NULL dereference belongs to, and a stack exhausted by
 /// recursion only for the resource family, whose one class a campaign is
@@ -744,9 +745,15 @@ fn judge_own(target: &Target, obs: &Observed, sig: &ngnomes_core::domain::CrashS
         return (false, format!("{what} carries no frame in the project's code, so its place cannot be checked"));
     };
     let release = c.family == CweFamily::Temporal && sig.tool == "asan" && sig.kind == "heap-use-after-free";
-    let released = if release && !at.at_candidate() { Some(outcome::released_at(obs, &target.spot())).filter(outcome::Innermost::at_candidate) } else { None };
+    let by_release = if release && !at.at_candidate() { Some(outcome::released_at(obs, &target.spot())).filter(outcome::Innermost::at_candidate) } else { None };
+    let asked = by_release.as_ref().and_then(|_| release_asked(target, obs, sig));
+    let released = by_release.filter(|_| asked.is_none());
     if !at.at_candidate() && released.is_none() {
-        let freed = if release { format!(", and the block was not released by {}() or at most two calls below it", target.function) } else { String::new() };
+        let freed = match &asked {
+            Some(why) => format!(", and {why}"),
+            None if release => format!(", and the block was not released by {}() or at most two calls below it", target.function),
+            None => String::new(),
+        };
         return (false, format!("{what} at {frame}, which is not {}() or a function at most two calls below it on the stack{freed}: the fault is elsewhere", target.function));
     }
     let zero_page = outcome::zero_page(sig, &obs.report) && c.family != CweFamily::Pointer;
@@ -785,6 +792,20 @@ fn judge_own(target: &Target, obs: &Observed, sig: &ngnomes_core::domain::CrashS
     };
     let predicted = if as_predicted { ", the report the verified claim predicts," } else { "" };
     (true, format!("MATCH: {what}{predicted} {place}, the candidate's own place; submit_reproducer will be accepted for this exact build/run"))
+}
+
+/// Why the stack that released a block may not place a use of it: the
+/// harness asked for the release. Placed by it, a use after release is
+/// the candidate's only where the stack shows the call of the harness's
+/// it ran under, and that call was not to a function whose role is to
+/// release what it is given (a deallocator by the facts), unless the use
+/// ran inside the same call: a harness that closes a handle through the
+/// interface and then uses it has made the use itself.
+pub(crate) fn release_asked(target: &Target, obs: &Observed, sig: &ngnomes_core::domain::CrashSignature) -> Option<String> {
+    let Some((call, entry)) = outcome::harness_call(&obs.released) else {
+        return Some("the stack that released the block does not show the harness's call it ran under, so whether the harness asked for the release cannot be told".into());
+    };
+    (target.facts.deallocates(entry) && !sig.frames.iter().any(|f| f == call)).then(|| format!("the block was released when the harness called {entry}(), which releases what it is given, and used after that call returned: the harness made that use itself"))
 }
 
 /// The first misaligned access a run went past that matches the
@@ -1950,6 +1971,21 @@ mod tests {
         no(freed(&temporal, "heap-use-after-free", &reader, &["rec_free src/rec.c:80", "rec_drop src/rec.c:85", "rec_flush src/rec.c:88", "rec_body src/rec.c:16", harness]), "not released by rec_body()");
         no(freed(&temporal, "heap-use-after-free", &reader, &["LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:7"]), "not released by rec_body()");
         no(freed(&temporal, "heap-use-after-free", &reader, &[]), "not released by rec_body()");
+        // A release stack cut before the harness's frames does not show who asked for the release.
+        no(freed(&temporal, "heap-use-after-free", &reader, &["rec_free src/rec.c:80", "rec_body src/rec.c:16"]), "does not show the harness's call");
+        // A harness that releases through the interface, then uses the
+        // handle, made the use itself: the release function did what the
+        // harness asked. Inside the same call, or where the facts give the
+        // function no releasing role, the release stack places it.
+        let closing = |facts: crate::observe::Facts| Target { function: "rec_close".into(), range: (78, 92), facts: Arc::new(facts), ..temporal.clone() };
+        let dealloc = closing(crate::observe::Facts::default().with_deallocator("rec_close"));
+        let close = ["rec_close src/rec.c:80", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:6"];
+        let count = ["rec_count src/rec.c:60", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:7"];
+        no(freed(&dealloc, "heap-use-after-free", &count, &close), "released when the harness called rec_close(), which releases what it is given, and used after that call returned");
+        assert!(freed(&closing(Default::default()), "heap-use-after-free", &count, &close).0, "no releasing role by the facts");
+        let within = ["rec_len src/rec.c:40", "rec_write src/rec.c:70", "rec_flush src/rec.c:75", "rec_close src/rec.c:88", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:6"];
+        let own_call = freed(&dealloc, "heap-use-after-free", &within, &close);
+        assert!(own_call.0 && own_call.1.contains("of a block released in rec_close src/rec.c:80"), "a use inside the release function's own call: {}", own_call.1);
         // Only a use after free is placed so, and only for the temporal family.
         no(freed(&temporal, "double-free", &reader, &["rec_body src/rec.c:16", "rec_parse src/rec.c:20", harness]), "the fault is elsewhere");
         let pointer = Target { candidate: VulnerabilityCandidate { family: CweFamily::Pointer, expected_signal: ExpectedSignal::Asan, ..own.candidate.clone() }, ..own.clone() };

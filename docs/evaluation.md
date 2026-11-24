@@ -1176,18 +1176,23 @@ CVE scans and libXi's set.
   unbounded-recursion entry lets in no upheld point: none of the entry's
   upheld points predicts asan, and thirteen unverified ones do.
 - Of the 199 matched driver reproductions, the own-place rule accepts
-  129: 122 by the fault's own stack, at most two calls below the
-  candidate on the run's stack, and seven more by the stack that
-  released the block, uses of a block the candidate released before a
-  later user read it. By the facts' callees to depth two, matched by
-  name at any depth below the candidate, it would accept 125. Two calls
-  on the stack take one fault those did not, in a function the
-  candidate called through a pointer the facts do not resolve, and
-  leave out four they took, whose fault lies three to seven calls down:
-  a data race of a concurrency point, which is never offered a campaign,
-  and three uses after free the candidate's defect left to a later call,
-  one of which the release stack places. Each accepted reproduction is
-  the candidate's own defect. Of the points that fit by class, 59 are
+  128: 122 by the fault's own stack, at most two calls below the
+  candidate on the run's stack, and six more by the stack that released
+  the block, uses of a block the candidate released before a later user
+  read it, each released inside a call the driver made to a function
+  that ends nothing it is given. A seventh the release stack would place
+  is one the driver asked for: released by its call of the parser's own
+  free function and used by its next call, it is left to a driver (that
+  scan's facts were made before roles were mined, so the replay takes
+  the free function's role from its code). By the facts' callees to
+  depth two, matched by name at any depth below the candidate, the rule
+  would accept 125. Two calls on the stack take one fault those did not,
+  in a function the candidate called through a pointer the facts do not
+  resolve, and leave out four they took, whose fault lies three to seven
+  calls down: a data race of a concurrency point, which is never offered
+  a campaign, and three uses after free the candidate's defect left to a
+  later call, the seventh above among them. Each accepted reproduction
+  is the candidate's own defect. Of the points that fit by class, 59 are
   accepted either way: a use after free the candidate's defect leaves to
   its second call, seven calls below it, is left out, and one whose
   block the candidate released is taken in by the release stack.

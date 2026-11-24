@@ -866,6 +866,16 @@ pub fn released_at(obs: &Observed, spot: &Spot) -> Innermost {
     at_candidate(&CrashSignature { frames: obs.released.clone(), ..Default::default() }, spot)
 }
 
+/// The call of the harness's that a stack ran under: the nearest harness
+/// frame above the stack's innermost frame in the project, and the
+/// function of the frame right below it, the one the harness called.
+/// None where the kept stack shows no harness frame above it.
+pub fn harness_call(frames: &[String]) -> Option<(&str, &str)> {
+    let first = frames.iter().position(|f| !is_driver_frame(f))?;
+    let k = (first + 1..frames.len()).find(|&k| is_driver_frame(&frames[k]))?;
+    Some((frames[k].as_str(), frame_function(&frames[k - 1])))
+}
+
 fn strip_workdir(loc: &str) -> String {
     for prefix in ["/work/", "/src/", "./"] {
         if let Some(rest) = loc.strip_prefix(prefix) {
@@ -1444,6 +1454,10 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert_eq!(at_candidate(o.signature.as_ref().unwrap(), &spot), Innermost::Elsewhere("rec_read src/rec.c:60".into()));
         assert_eq!(released_at(&o, &spot), Innermost::Below { frame: "rec_free src/rec.c:80".into(), at: "rec_body src/rec.c:16".into() }, "released in what rec_body called");
         assert_eq!(released_at(&o, &Spot { function: "rec_parse", file: "src/rec.c", range: (20, 30) }), Innermost::Elsewhere("rec_free src/rec.c:80".into()));
+        // The harness's call each stack ran under: the release in rec_body, the use under code's main.
+        assert_eq!(harness_call(&o.released), Some(("LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:6", "rec_body")));
+        assert_eq!(harness_call(&o.signature.as_ref().unwrap().frames), Some(("main .ngnomes-repro/ngnomes_replay.c:107", "rec_next")));
+        assert_eq!(harness_call(&o.released[..2]), None, "a stack cut before the harness");
         // A thread named in the section's line; the double free's first release.
         let named = report.replace("freed by thread T0 here:", "freed by thread T1 (worker) here:");
         assert_eq!(parse(&out(Some(1), &named, false), &markers).released.len(), 3);
