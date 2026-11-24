@@ -1183,6 +1183,47 @@ class WhatAFixNeeds(Scratch):
         self.assertEqual(casegen.live_at(repo.path, release, cases, patches, self.tmp), [])
 
 
+class WhatAFixTakes(Scratch):
+    """What a fix takes from the code it was written on is code of that
+    tree: not a name it declares itself, not a word of a comment, not a
+    name the C library defines."""
+
+    def test_a_name_the_fix_declares_or_the_c_library_defines_or_a_comment_holds_is_not_taken(self):
+        repo = Repo(self.at("src", "p"))
+        base = repo.commit({"lib/a.c": SOURCE}, "the tree")
+        # Later code elsewhere uses the words the fix will use, which the tree does not hold.
+        repo.commit({"lib/b.c": "int sum(int *v, int n)\n{\n    int running = 0;\n    while (n--)\n        running += v[n] < SIZE_MAX ? v[n] : 0;\n    return running;\n}\n"},
+                    "Add a sum")
+        # The fix declares `running` itself, bounds by SIZE_MAX, and says why in a comment whose lines start with no `*`.
+        fixed = SOURCE.replace("    store_value(total, n);\n",
+                               "    /* the value is stored\n       unchecked otherwise */\n    int running = total;\n    if ((size_t)running < SIZE_MAX)\n"
+                               "        store_value(running, n);\n")
+        fix = repo.commit({"lib/a.c": fixed}, "Bound the stored value")
+        case = {"id": "bound", "fix": fix, "file": "lib/a.c"}
+        words, declared = casegen.added_words(repo.path, fix)
+        self.assertIn("running", declared)
+        self.assertNotIn("unchecked", words, "a word of a block comment")
+        self.assertEqual(casegen.taken_words(repo.path, case), {"total", "store_value", "n"})
+        patches = {"bound": casegen.fix_patches(repo.path, case)}
+        left = {}
+        live = casegen.live_at(repo.path, base, [case], patches, self.tmp, left)
+        self.assertEqual(([c["id"] for c, _, _ in live], left), (["bound"], {}), "its defect is in the tree, whatever later code holds")
+
+    def test_a_strict_pattern_is_of_code_alone(self):
+        repo = Repo(self.at("src", "p"))
+        repo.commit({"lib/a.c": SOURCE}, "the tree")
+        fixed = ("#include <stdint.h>\n" + SOURCE).replace("    store_value(total, n);\n",
+                                                         "    /* a value past the mask\n       would wrap around */\n    store_value(total & 0x570091d, n);\n")
+        fix = repo.commit({"lib/a.c": fixed}, "Mask the stored value")
+        placer = self.at("placer.py")
+        with open(placer, "w") as fh:
+            fh.write(PLACER)
+        functions = casegen.Functions([sys.executable, "-I", placer])
+        self.addCleanup(lambda: functions.child and functions.child.kill())
+        case, why = casegen.case_from(repo.path, fix, functions)
+        self.assertEqual(case["strict"], r"\b(store_value|total)\b", why)
+
+
 class Places(Scratch):
     def test_lines_put_above_or_below_a_function_are_not_its_own(self):
         repo = Repo(self.at("src", "p"))

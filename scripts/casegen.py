@@ -47,7 +47,9 @@ source the fix changed most (a program's `main` the fix only adds to, a
 test it adds and the call that runs it, counts only where the fix changes
 no other code: `drives_only`), `function` the functions that hold a line
 the fix changed and that exist before it, `strict` a pattern of the
-identifiers the fix changed that are rare in that file. Nobody picks the
+identifiers of the code the fix changed (no word of a comment, of a
+preprocessor directive or of a number: `code_lines`) that are rare in
+that file. Nobody picks the
 cases and nobody reviews them, so a result is read across many cases and
 graded against each fix's diff, never case by case. Nothing here knows
 any project.
@@ -108,13 +110,52 @@ def drives_only(f):
     return not f["removed"] and list(f["functions"]) == ["main"]
 
 
-def code_only(line):
-    """A changed line without its comments and string contents: the pattern is about code."""
-    s = line.strip()
-    if s.startswith(("//", "/*", "*")):
-        return ""
-    s = re.sub(r'"(?:[^"\\]|\\.)*"', '""', s)
-    return s.split("//")[0].split("/*")[0]
+# The words of a preprocessor directive, and what an inclusion names: no identifier of the code.
+DIRECTIVE = re.compile(r"^\s*#\s*\w*")
+INCLUDED = re.compile(r"<[^>\n]*>")
+LITERAL = re.compile(r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'')
+
+
+def code_lines(text):
+    """A source's lines as code alone, numbered from 1 (index 0 is empty):
+    comments blanked, a block comment across every line it spans, the
+    contents of string and character literals blanked, and a preprocessor
+    directive's own word, what an inclusion names and `defined` left out,
+    so that what is read of a line is its identifiers and operators."""
+    out, in_comment = [""], False
+    for line in (text or "").split("\n"):
+        code, i = [], 0
+        while i < len(line):
+            if in_comment:
+                end = line.find("*/", i)
+                if end < 0:
+                    i = len(line)
+                    break
+                in_comment, i = False, end + 2
+                code.append(" ")
+                continue
+            if line.startswith("//", i):
+                break
+            if line.startswith("/*", i):
+                in_comment, i = True, i + 2
+                continue
+            m = LITERAL.match(line, i)
+            if m:
+                code.append(m.group(0)[0] * 2)
+                i = m.end()
+                continue
+            code.append(line[i])
+            i += 1
+        s = "".join(code)
+        if DIRECTIVE.match(s):
+            s = INCLUDED.sub(" ", DIRECTIVE.sub(" ", s, count=1))
+            s = re.sub(r"\bdefined\b", " ", s)
+        out.append(s)
+    return out
+
+
+# An identifier, not the tail of a number (`0x570091d`, `10ULL`).
+WORD = re.compile(r"(?<![\w])[A-Za-z_]\w*")
 
 
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -224,18 +265,23 @@ def changed(repo, sha, functions):
         if f["deleted"]:
             f["lines"] = []
             continue
-        f["lines"] = [code_only(l) for l in f["lines"]]
+        # The changed lines as code, read in the whole file on each side: a
+        # line inside a block comment is no code wherever the comment opened.
+        old, new = git(repo, "show", "%s^:%s" % (sha, path)), git(repo, "show", "%s:%s" % (sha, path))
+        before, after = code_lines(old), code_lines(new)
+        f["lines"] = [before[n] for n in f["removed"] if n < len(before)] + [after[n] for n in f["added"] if n < len(after)]
         if product(path):
-            old, new = git(repo, "show", "%s^:%s" % (sha, path)), git(repo, "show", "%s:%s" % (sha, path))
             f["functions"] = [fn["name"] for fn in placed_functions(functions, path, old, new, f)]
     return files
 
 
 def rare_identifiers(repo, sha, path, lines, functions):
-    """Identifiers the fix changed that are rare in the file it changed."""
+    """Identifiers the fix changed that are rare in the file it changed:
+    of its code alone (`code_lines`: no comment, no preprocessor word, no
+    tail of a number)."""
     before = git(repo, "show", "%s^:%s" % (sha, path)).splitlines()
     idents = []
-    for ident in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", "\n".join(lines)):
+    for ident in (w for w in WORD.findall("\n".join(lines)) if len(w) >= 4):
         if ident in KEYWORDS or ident in idents or ident in functions:
             continue
         word = re.compile(r"\b%s\b" % re.escape(ident))
@@ -554,30 +600,68 @@ def fix_patches(repo, case):
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
-def patch_words(patch):
-    """The identifiers of the code a fix's patch adds. A line is read by
-    its hunk's counters, so an added line that begins `++` is an added
-    line; comments and the contents of strings are no code (`code_only`)."""
-    text = patch.decode("utf-8", "replace") if isinstance(patch, bytes) else patch or ""
-    added = set()
-    old_left = new_left = 0
-    for line in text.split("\n"):
-        first = line[:1]
-        if (old_left or new_left) and first in ("", " ", "-", "+", "\\"):
-            if first == "+":
-                added |= set(IDENT.findall(code_only(line[1:]))) - KEYWORDS
-                new_left = max(new_left - 1, 0)
-            elif first == "-":
-                old_left = max(old_left - 1, 0)
-            elif first != "\\":
-                old_left, new_left = max(old_left - 1, 0), max(new_left - 1, 0)
+# Names the C standard library defines (its headers' macros and types, the
+# functions a fix most often calls, the error numbers POSIX adds): a fix
+# that uses one takes nothing from the code it was written on, whatever
+# that code mentions.
+LIBC = frozenset("""CHAR_BIT SCHAR_MIN SCHAR_MAX UCHAR_MAX CHAR_MIN CHAR_MAX MB_LEN_MAX SHRT_MIN SHRT_MAX USHRT_MAX INT_MIN INT_MAX UINT_MAX
+LONG_MIN LONG_MAX ULONG_MAX LLONG_MIN LLONG_MAX ULLONG_MAX INT8_MIN INT16_MIN INT32_MIN INT64_MIN INT8_MAX INT16_MAX INT32_MAX INT64_MAX
+UINT8_MAX UINT16_MAX UINT32_MAX UINT64_MAX INTPTR_MIN INTPTR_MAX UINTPTR_MAX INTMAX_MIN INTMAX_MAX UINTMAX_MAX PTRDIFF_MIN PTRDIFF_MAX
+SIZE_MAX SIG_ATOMIC_MIN SIG_ATOMIC_MAX WCHAR_MIN WCHAR_MAX WINT_MIN WINT_MAX INT8_C INT16_C INT32_C INT64_C UINT8_C UINT16_C UINT32_C
+UINT64_C INTMAX_C UINTMAX_C intptr_t uintptr_t intmax_t uintmax_t ptrdiff_t max_align_t wchar_t offsetof errno EDOM EILSEQ ERANGE
+EINVAL ENOMEM EOVERFLOW EAGAIN EIO ENOENT EEXIST EPERM EACCES EBADF EFAULT EBUSY ENOSPC EINTR ENOTSUP ENOSYS EPROTO EMSGSIZE FILE EOF
+BUFSIZ SEEK_SET SEEK_CUR SEEK_END stdin stdout stderr printf fprintf sprintf snprintf vsnprintf vfprintf fputs fputc fgets fgetc fopen
+fclose fread fwrite fflush fseek ftell sscanf puts putchar getchar malloc calloc realloc free abort exit atoi atol strtol strtoul strtoll
+strtoull qsort bsearch abs labs getenv EXIT_SUCCESS EXIT_FAILURE memcpy memmove memset memcmp memchr strlen strnlen strcpy strncpy
+strcat strncat strcmp strncmp strchr strrchr strstr strdup strndup strerror strspn strcspn strtok assert static_assert isalpha isdigit
+isspace isalnum isxdigit isupper islower isprint toupper tolower PRId8 PRId16 PRId32 PRId64 PRIu8 PRIu16 PRIu32 PRIu64 PRIx8 PRIx16
+PRIx32 PRIx64 PRIdMAX PRIuMAX PRIdPTR PRIuPTR""".split())
+# What a declaration of code reads as, comments and literals blanked: a type
+# (its qualifiers before it), and the name it declares before `=`, `;`,
+# `,`, `[` or `)`; a definition of a function; a macro.
+QUALIFIERS = r"(?:(?:const|volatile|static|extern|register|inline|unsigned|signed|short|long|struct|union|enum)\s+)*"
+DECLARES = re.compile(r"(?:^|[;{(,])\s*" + QUALIFIERS + r"([A-Za-z_]\w*)(?:\s+|\s*\*[\s*]*)(?:const\s+)?([A-Za-z_]\w*)\s*(?=[=;,\[)])", re.M)
+DEFINES = re.compile(r"^\s*(?:(?:static|inline|extern)\s+)*" + QUALIFIERS + r"([A-Za-z_]\w*)[\s*]+([A-Za-z_]\w*)\s*\(", re.M)
+MACRO = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)", re.M)
+# The words that begin a statement, never a type.
+STATEMENT = frozenset("return goto case sizeof else do if while for switch break continue default typedef".split())
+
+
+def declared_names(code, raw=""):
+    """The names some code declares itself: a variable or a parameter
+    (`int n = …`, `char *s;`, `size_t i, j`), a function it defines, a
+    macro it defines (read from `raw`, the lines as written). Read by the
+    shape of a declaration, comments and literals blanked."""
+    out = {m.group(1) for m in MACRO.finditer(raw)}
+    for pattern in (DECLARES, DEFINES):
+        out |= {m.group(2) for m in pattern.finditer(code) if m.group(1) not in STATEMENT}
+    # The further names of a list of declarators: `int i, j;`.
+    for m in re.finditer(r"(?:^|[;{(])\s*" + QUALIFIERS + r"([A-Za-z_]\w*)\s+[^;=()]*?;", code, re.M):
+        if m.group(1) not in STATEMENT and m.group(1) in KEYWORDS:
+            out |= set(re.findall(r"(?:^|,)\s*\**\s*([A-Za-z_]\w*)\s*(?=[,;\[]|$)", m.group(0).split(m.group(1), 1)[1].rstrip(";")))
+    return out
+
+
+@functools.lru_cache(maxsize=None)
+def added_words(repo, sha):
+    """The identifiers of the code one fixing commit adds to the product's
+    sources and headers, read as code in the files it writes (`code_lines`:
+    a line in a block comment is no code wherever the comment opened), and
+    of them the names that code declares itself (`declared_names`):
+    (words, declared)."""
+    names = fix_files(repo, sha)
+    if not names:
+        return frozenset(), frozenset()
+    words, declared = set(), set()
+    for path, f in diff_lines(git(repo, "show", "--format=", "-U0", "--no-renames", sha, "--", *names)).items():
+        if f["deleted"]:
             continue
-        old_left = new_left = 0
-        m = HUNK.match(line)
-        if m:
-            old_left = int(m.group(2)) if m.group(2) is not None else 1
-            new_left = int(m.group(4)) if m.group(4) is not None else 1
-    return added
+        text = git(repo, "show", "%s:%s" % (sha, path))
+        code, raw = code_lines(text), text.split("\n")
+        added = "\n".join(code[n] for n in f["added"] if n < len(code))
+        words |= set(WORD.findall(added)) - KEYWORDS
+        declared |= declared_names(added, "\n".join(raw[n - 1] for n in f["added"] if 0 < n <= len(raw)))
+    return frozenset(words), frozenset(declared)
 
 
 @functools.lru_cache(maxsize=None)
@@ -627,19 +711,24 @@ def held_words(repo, rev, words, paths):
     return (set(words) & near) | words_at(repo, rev, tuple(sorted(set(words) - near)))
 
 
-def taken_words(repo, case, patches):
+def taken_words(repo, case, patches=None):
     """The names a case's fix takes from code written before it: the
-    identifiers of the code its patch adds that the tree it was written on
-    (the parent of its first commit) holds. A name the fix brings in
-    itself (a variable it declares) is not one. A tree that holds none of
-    one of them does not hold the code the fix was written for. The lines
-    around the change are not read as the tree's: they are the tree the
-    fix was written on, which may be later code."""
-    added = set()
-    for p in patches:
-        added |= patch_words(p)
-    first = (case.get("fixes") or [case["fix"]])[0]
-    return held_words(repo, first + "^", added, fixed_paths(repo, case))
+    identifiers of the code its commits add (`added_words`, comments aside)
+    that the tree it was written on (the parent of its first commit)
+    holds. A name the fix brings in itself (a variable, a parameter, a
+    function or a macro it declares) is not one, and nor is a name the C
+    standard library defines (`LIBC`), which no code of the tree need
+    hold. A tree that holds none of one of them does not hold the code the
+    fix was written for. The lines around the change are not read as the
+    tree's: they are the tree the fix was written on, which may be later
+    code."""
+    fixes = case.get("fixes") or [case["fix"]]
+    added, declared = set(), set()
+    for sha in fixes:
+        words, mine = added_words(repo, sha)
+        added |= words
+        declared |= mine
+    return held_words(repo, fixes[0] + "^", added - declared - LIBC, fixed_paths(repo, case))
 
 
 @functools.lru_cache(maxsize=None)
@@ -796,8 +885,8 @@ def live_at(repo, commit, cases, patches, tmp, left=None):
         """The case's fix went onto the stack."""
         nonlocal stacked
         stacked += mine
-        for p in patches[c["id"]]:
-            for w in patch_words(p):
+        for sha in c.get("fixes") or [c["fix"]]:
+            for w in added_words(repo, sha)[0]:
                 wrote.setdefault(w, []).extend(sha for sha, _ in mine)
 
     for c in in_written_order(repo, cases):
