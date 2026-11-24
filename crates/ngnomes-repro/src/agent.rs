@@ -259,7 +259,9 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
             ldflags.push_str(&format!(" {REPRO_DIR}/ngnomes_shim.o {SHIM_LINK}"));
         }
     }
-    let mut env: BTreeMap<String, String> = variant.runtime_env();
+    // The runtime alone handles the signals it reports: the shim's own
+    // handlers would take them, and no report would be printed.
+    let mut env: BTreeMap<String, String> = variant.run_env();
     env.insert("NGNOMES_CFLAGS".into(), flags.clone());
     env.insert("NGNOMES_LDFLAGS".into(), ldflags);
 

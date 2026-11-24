@@ -1273,7 +1273,7 @@ impl Tool for SubmitPatch {
 pub fn run_settings(ctx: &ngnomes_orchestrator::LayerContext, variant: Variant, coverage: bool, dirs: ngnomes_repro::sanitize::BuildDirs) -> RunSettings {
     let r = &ctx.config.reproduction;
     let flags = variant.flags(coverage);
-    let mut env: BTreeMap<String, String> = variant.runtime_env();
+    let mut env: BTreeMap<String, String> = variant.run_env();
     env.insert("NGNOMES_CFLAGS".into(), flags.clone());
     env.insert("NGNOMES_LDFLAGS".into(), if coverage { format!("{flags} {} {}", shim_object(), ngnomes_repro::agent::SHIM_LINK) } else { flags });
     RunSettings { compile_timeout_secs: r.compile_timeout_secs, run_timeout_secs: r.run_timeout_secs, repeat_runs: r.repeat_runs, tsan_repeat_runs: r.tsan_repeat_runs, coverage, env, dirs, project: ctx.scope.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
@@ -1629,6 +1629,12 @@ mod tests {
         assert!(with.env["NGNOMES_LDFLAGS"].contains(".ngnomes-repro/ngnomes_shim.o") && with.env["NGNOMES_LDFLAGS"].contains(shim), "{:?}", with.env);
         assert!(!without.env["NGNOMES_LDFLAGS"].contains("ngnomes_shim") && !without.env["NGNOMES_LDFLAGS"].contains(shim), "{:?}", without.env);
         assert_eq!(without.env["NGNOMES_LDFLAGS"], without.env["NGNOMES_CFLAGS"]);
+        // The shim's handlers never take a signal the sanitizer reports.
+        for settings in [&with, &without] {
+            assert!(ngnomes_repro::sanitize::EXCLUSIVE_SIGNALS.iter().all(|o| settings.env["ASAN_OPTIONS"].split(':').any(|x| x == *o)), "{:?}", settings.env);
+        }
+        let threaded = run_settings(&ctx, Variant::Thread, true, Default::default());
+        assert!(threaded.env["TSAN_OPTIONS"].contains("handle_segv=2"), "{:?}", threaded.env);
 
         let mut j = (*job(None)).clone();
         j.settings = without;

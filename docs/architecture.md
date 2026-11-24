@@ -942,7 +942,13 @@ do not say the attempts ended there. A matched record is never refused.
 
 Coverage is collected on every run, also when the driver dies on its assertion or
 the sanitizer aborts. A file is reported as not executed only if the dump can tell,
-and as unknown otherwise.
+and as unknown otherwise. The shim that writes the counters when a sanitizer ends
+the run is linked into every reproducer with coverage, and a reproducer's runs give
+the sanitizer's runtime alone the fatal signals it reports (SIGSEGV, SIGBUS,
+SIGFPE, SIGILL, SIGABRT): a handler the program installs, the shim's among them,
+would take the signal and print no report, and the runtime's death callback still
+writes the counters. A fuzzing campaign and the project's own test suite run with
+the variant's options as they are.
 
 **A hang's stacks** are taken by a fixed gdb script, run by code. The run must be
 the program and plain arguments, since the debugger starts the program itself: a
