@@ -44,14 +44,39 @@ void lib_lock(int first) {
     pthread_mutex_unlock(y);
     pthread_mutex_unlock(x);
 }
+void lib_each(void (*cb)(void)) {
+    ticks++;
+    cb();
+}
+void lib_loop(int (*cb)(int)) {
+    for (;;) ticks += cb(1);
+}
+#include <time.h>
+void lib_busy(long ms) {
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    do { ticks++; clock_gettime(CLOCK_MONOTONIC, &b); } while ((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000 < ms);
+}
 ";
 
 const DRIVER: &str = "#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/time.h>
 #include <unistd.h>
 int lib_spin(int n); int lib_again(void); int lib_wait(int fd); void lib_lock(int first);
+void lib_each(void (*cb)(void)); void lib_loop(int (*cb)(int)); void lib_busy(long ms);
 static void *locker(void *arg) { lib_lock(arg != 0); return 0; }
+static volatile int interrupts;
+static void on_int(int s) { (void)s; interrupts++; }
+static void *poker(void *a) { (void)a; usleep(500000); kill(getpid(), SIGINT); usleep(500000); kill(getpid(), SIGINT); return 0; }
+static sigjmp_buf attempt;
+static void on_alarm(int s) { (void)s; siglongjmp(attempt, 1); }
+static volatile unsigned long spun;
+static void spin_cb(void) { for (;;) spun++; }
+static int quick_cb(int n) { return n; }
 int main(int argc, char **argv) {
     const char *m = argc > 1 ? argv[1] : \"\";
     printf(\"driver %s\\n\", m);
@@ -60,6 +85,10 @@ int main(int argc, char **argv) {
     if (!strcmp(m, \"again\")) { while (lib_again() == -11) {} return 0; }
     if (!strcmp(m, \"wait\")) { int p[2]; if (pipe(p)) return 2; return lib_wait(p[0]); }
     if (!strcmp(m, \"deadlock\")) { pthread_t x, y; pthread_create(&x, 0, locker, (void *)1); pthread_create(&y, 0, locker, 0); pthread_join(x, 0); pthread_join(y, 0); return 0; }
+    if (!strcmp(m, \"selfint\")) { pthread_t t; signal(SIGINT, on_int); pthread_create(&t, 0, poker, 0); lib_busy(2000); pthread_join(t, 0); printf(\"interrupted %d\\n\", interrupts); return 0; }
+    if (!strcmp(m, \"bounded\")) { struct itimerval cut = { {0, 0}, {0, 300000} }, off = { {0, 0}, {0, 0} }; signal(SIGALRM, on_alarm); for (int i = 0; i < 1000; i++) if (sigsetjmp(attempt, 1) == 0) { setitimer(ITIMER_REAL, &cut, 0); lib_spin(1); setitimer(ITIMER_REAL, &off, 0); } return 0; }
+    if (!strcmp(m, \"callback\")) { lib_each(spin_cb); return 0; }
+    if (!strcmp(m, \"callbacks\")) { lib_loop(quick_cb); return 0; }
     return 3;
 }
 ";
@@ -107,10 +136,16 @@ fn target(function: &str, range: (u32, u32), cwe: &str) -> Target {
     Target { candidate, file: "src/lib.c".into(), function: function.into(), range, landmark_lines: vec![], scope_functions: vec![function.into()], place: Default::default(), record_use: None, variant: Variant::AddressUndefined, facts: Default::default(), ties: Default::default() }
 }
 
-/// The run of one case, in a directory of its own.
+/// The run of one case, in a directory of its own, with a time limit of
+/// four seconds.
 async fn case(dir: &Path, t: &Target, mode: &str) -> (RunRecord, String) {
+    case_within(dir, t, mode, 4).await
+}
+
+/// The run of one case with a time limit of `limit` seconds.
+async fn case_within(dir: &Path, t: &Target, mode: &str, limit: u64) -> (RunRecord, String) {
     let sb = HostSandbox::new(dir);
-    let settings = RunSettings { compile_timeout_secs: 120, run_timeout_secs: 4, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env: Default::default(), dirs: BuildDirs::default(), project: "p".into() };
+    let settings = RunSettings { compile_timeout_secs: 120, run_timeout_secs: limit, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env: Default::default(), dirs: BuildDirs::default(), project: "p".into() };
     let evidence = Evidence { store: std::sync::Arc::new(MemoryStore::new()), scan: Uuid::new_v4(), created_by: "test".into() };
     let (record, _, text) = execute_run(&sb, t, &settings, &evidence, 0, "cc -g -O0 -pthread -o .ngnomes-repro/repro .ngnomes-repro/repro.c src/lib.c", &format!(".ngnomes-repro/repro {mode}"), Some(1), None, None).await.unwrap();
     (record, text)
@@ -152,4 +187,54 @@ async fn the_sampler_places_a_hang_by_the_stacks_it_takes_at_the_limit() {
     assert!(locked.matched_expected && locked_text.contains("blocked acquiring a lock in pthread_mutex_lock()"), "{locked_text}");
     assert!(!other.matched_expected && other_text.contains("that the verifier's quotes do not take"), "{other_text}");
     assert!(ended.outcome == ReproOutcome::NotReproduced && ended.exit_code == Some(3) && ended_text.contains("driver none"), "{ended_text}");
+}
+
+/// The sampler only watches. A SIGINT the program sends itself reaches it,
+/// and is no stop of the harness's timer, which alone stops it: a program
+/// that interrupts itself and then ends well inside its limit did not run
+/// out of time.
+#[tokio::test]
+async fn a_signal_the_program_raises_itself_reaches_it_and_stops_nothing() {
+    if let Some(why) = unavailable() {
+        eprintln!("skipping the live hang sampler: {why}");
+        return;
+    }
+    let dir = tree();
+    let (ran, text) = case_within(&dir.0, &target("lib_busy", (37, 41), "CWE-835"), "selfint", 8).await;
+    assert!(ran.outcome == ReproOutcome::NotReproduced && !ran.matched_expected && ran.exit_code == Some(0), "{text}");
+    assert!(text.contains("interrupted 2"), "the program's own handler took both: {text}");
+}
+
+/// A hang is one call that does not return. A driver that bounds each
+/// attempt with a timer and jumps out of it, then calls the candidate
+/// again from the same line, left each call between the stops: the calls
+/// ended, whatever the stacks say at each stop.
+#[tokio::test]
+async fn a_call_the_driver_jumps_out_of_and_makes_again_is_no_hang() {
+    if let Some(why) = unavailable() {
+        eprintln!("skipping the live hang sampler: {why}");
+        return;
+    }
+    let dir = tree();
+    let (bounded, text) = case(&dir.0, &target("lib_spin", (5, 11), "CWE-835"), "bounded").await;
+    assert!(!bounded.matched_expected && bounded.outcome == ReproOutcome::HangTimeout, "{text}");
+    assert!(text.contains("the driver loops") || text.contains("is the loop, not the target"), "{text}");
+}
+
+/// A hang is the candidate's code that never returns, never the driver's:
+/// a driver callback that spins under the candidate, and never returns
+/// between the stops, is the driver's loop. A library loop that keeps
+/// calling a callback that returns each time is the library's.
+#[tokio::test]
+async fn a_hang_in_the_drivers_own_callback_is_the_drivers() {
+    if let Some(why) = unavailable() {
+        eprintln!("skipping the live hang sampler: {why}");
+        return;
+    }
+    let trees: Vec<Tree> = (0..2).map(|_| tree()).collect();
+    let (each, looping) = (target("lib_each", (29, 32), "CWE-835"), target("lib_loop", (33, 35), "CWE-835"));
+    let ((spun, spun_text), (looped, looped_text)) = tokio::join!(case(&trees[0].0, &each, "callback"), case(&trees[1].0, &looping, "callbacks"));
+    assert!(!spun.matched_expected && spun.outcome == ReproOutcome::HangTimeout, "{spun_text}");
+    assert!(spun_text.contains("the driver's own code"), "{spun_text}");
+    assert!(looped.matched_expected, "{looped_text}");
 }

@@ -6,20 +6,27 @@
 //! of time with no defect of the target's. So a run of a candidate that
 //! predicts a hang starts its program as the debugger's child (`SCRIPT`),
 //! and code's timer stops it twice before the run's time limit, `gap`
-//! seconds apart. Each stop records every thread's stack, its processor
+//! seconds apart; a SIGINT the program sends itself is delivered to it and
+//! stops nothing. Each stop records every thread's stack, its processor
 //! time and the system call it is in. The calls the driver had made into
-//! the project at the first stop are followed to their return.
+//! the project at the first stop, and the project into the driver's code,
+//! are followed to their end: a return, or the function entered again
+//! from the frame that made the call, which a jump out of it leaves.
 //!
 //! `decide` holds the hang only where the stack at the limit has the
 //! candidate on it (`outcome::on_stack`), in a thread that is running: one
-//! that waits for input, a timer, another thread or a peer is waiting, not
-//! hanging. For a deadlock or improper locking (CWE-833, CWE-667, CWE-764)
-//! it must be a thread blocked acquiring a lock, since there the blocked
-//! threads are the defect; elsewhere a lock counts only where the verifier
-//! quoted the line that takes it. The candidate's call must also be one
-//! call of the driver's that did not return between the stops. Cheap
-//! checks by code come first (`waiting_elsewhere`), and a run whose stack
-//! could not be taken is refused with the reason, never accepted unplaced.
+//! that gained at least half the gap's processor time, or that waits for
+//! nothing and gained some; one that waits for input, a timer, another
+//! thread or a peer is waiting, not hanging. For a deadlock or improper
+//! locking (CWE-833, CWE-667, CWE-764) it must be a thread blocked
+//! acquiring a lock, since there the blocked threads are the defect;
+//! elsewhere a lock counts only where the verifier quoted the line that
+//! takes it. The candidate's call must also be one call of the driver's
+//! that did not end between the stops, and the thread must not sit inside
+//! a call of the driver's own code that did not end either. What code
+//! reads of what the run waited on (`waiting_elsewhere`) is the reason a
+//! run whose stack could not be taken is refused, never accepted unplaced,
+//! and is added to a refusal the stacks made.
 
 use ngnomes_core::domain::{ExpectedSignal, PeerScript, VulnerabilityCandidate};
 use serde::Deserialize;
@@ -138,6 +145,9 @@ exec {run}"
 #[serde(default)]
 pub struct Raw {
     pub pid: u64,
+    /// The kernel's clock ticks per second, in which processor time is
+    /// counted (`sysconf(_SC_CLK_TCK)`).
+    pub hz: Option<u64>,
     pub samples: Vec<RawSample>,
     /// The calls into the program's code followed from the first stop.
     pub armed: Vec<RawCall>,
@@ -208,6 +218,8 @@ pub struct Stall {
     pub returned: Vec<Call>,
     /// Seconds between the stops.
     pub gap_secs: u64,
+    /// Clock ticks per second of the processor time the stops record.
+    pub hz: u64,
     /// Why no stack was taken, when none was.
     pub unsampled: Option<String>,
     /// What the run was waiting on, by code, when it was not the target:
@@ -261,8 +273,16 @@ impl Stall {
         let last = self.samples.last()?;
         let project = |t: &Thread| t.frames.iter().any(|f| !outcome::is_driver_frame(f));
         let before = |t: &Thread| self.samples.first().and_then(|s| s.threads.iter().find(|b| b.lwp == t.lwp));
-        let running = last.threads.iter().find(|t| project(t) && doing(before(t), t) == Doing::Running);
+        let running = last.threads.iter().find(|t| project(t) && doing(before(t), t, self.busy_ticks()) == Doing::Running);
         running.or_else(|| last.threads.iter().find(|t| project(t))).or_else(|| last.threads.iter().find(|t| !t.frames.is_empty()))
+    }
+
+    /// The processor time, in clock ticks, that a thread running all along
+    /// gains in half the gap between the stops: one that gained at least
+    /// that much was running, whatever call a stop caught it in.
+    pub fn busy_ticks(&self) -> u64 {
+        let hz = if self.hz == 0 { CLOCK_TICKS } else { self.hz };
+        self.gap_secs * hz / 2
     }
 }
 
@@ -290,8 +310,12 @@ pub fn stall(raw: &Raw, markers: &[&str], gap_secs: u64) -> Stall {
         Some(e) => format!("the debugger took {} of the two stacks ({e})", samples.len()),
         None => format!("the debugger took {} of the two stacks", samples.len()),
     });
-    Stall { samples, armed: raw.armed.iter().map(call).collect(), returned: raw.returned.iter().map(call).collect(), gap_secs, unsampled, waiting: None }
+    Stall { samples, armed: raw.armed.iter().map(call).collect(), returned: raw.returned.iter().map(call).collect(), gap_secs, hz: raw.hz.filter(|h| *h > 0).unwrap_or(CLOCK_TICKS), unsampled, waiting: None }
 }
+
+/// The clock ticks per second Linux counts processor time in, where a
+/// record does not say.
+pub const CLOCK_TICKS: u64 = 100;
 
 // ---- what a thread was doing -----------------------------------------------
 
@@ -333,11 +357,15 @@ fn call_name(function: &str) -> String {
     s.to_string()
 }
 
+/// Spin locks: a thread blocked acquiring one burns processor time.
+const SPINS: &[&str] = &["pthread_spin_lock"];
+
 /// What a thread was doing at the limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Doing {
-    /// Running the program's code: in no call that waits or locks and in
-    /// no system call, and it gained processor time between the stops.
+    /// Running the program's code: it gained at least half the gap's
+    /// processor time between the stops, or it was in no call that waits
+    /// or locks and in no system call and gained some.
     Running,
     /// Acquiring a lock, by the call named.
     Locking(String),
@@ -361,15 +389,30 @@ impl Doing {
 }
 
 /// What thread `last` was doing at the limit, `first` being the same
-/// thread at the first stop: the call the program made into the C library
-/// last (the outermost of the frames inside its innermost frame in the
-/// tree) when that call locks or waits, else any call inside it that does,
-/// else the system call the kernel says it is in, else whether it gained
-/// processor time between the stops.
-fn doing(first: Option<&Thread>, last: &Thread) -> Doing {
+/// thread at the first stop. The kernel's word comes first: a thread that
+/// gained at least `busy` clock ticks of processor time between the stops
+/// was running, whatever call the last stop caught it in (a loop that
+/// writes each round, or reads at the end of its input, spends most of its
+/// time running), unless it was spinning on a spin lock. A thread that
+/// gained less is read by what it was in: the call the program made into
+/// the C library last (the outermost of the frames inside its innermost
+/// frame in the tree) when that call locks or waits, else any call inside
+/// it that does, else the system call the kernel says it is in, else
+/// whether it gained processor time at all.
+fn doing(first: Option<&Thread>, last: &Thread, busy: u64) -> Doing {
     let names: Vec<String> = last.inner.iter().map(|f| call_name(f)).collect();
     let locks = |n: &String| LOCKS.contains(&n.as_str());
     let waits = |n: &String| WAITS.contains(&n.as_str());
+    let gained = match (first.and_then(|t| t.cpu), last.cpu) {
+        (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+        _ => None,
+    };
+    if let Some(spin) = names.last().filter(|n| SPINS.contains(&n.as_str())) {
+        return Doing::Locking(spin.clone());
+    }
+    if busy > 0 && gained.is_some_and(|g| g >= busy) {
+        return Doing::Running;
+    }
     if let Some(made) = names.last() {
         if locks(made) {
             return Doing::Locking(made.clone());
@@ -387,9 +430,10 @@ fn doing(first: Option<&Thread>, last: &Thread) -> Doing {
     if let Some(nr) = last.syscall.filter(|n| *n >= 0) {
         return Doing::Waiting(format!("system call {nr}"));
     }
-    match (first.and_then(|t| t.cpu), last.cpu) {
-        (Some(a), Some(b)) if b > a => Doing::Running,
-        _ => Doing::Idle,
+    if gained.is_some_and(|g| g > 0) {
+        Doing::Running
+    } else {
+        Doing::Idle
     }
 }
 
@@ -424,21 +468,26 @@ fn no_stack(name: &str, why: &str) -> String {
 }
 
 /// Whether the stacks taken at the limit place a hang at the candidate,
-/// and how; or why not. The cheap checks by code (`Stall::waiting`) come
-/// first, then the stacks: a thread at the limit with the candidate on its
-/// stack that is running (for the locking classes, blocked acquiring a
-/// lock; elsewhere a lock counts where the verifier quoted the line that
-/// takes it), under one call of the driver's that the first stop followed
-/// and that did not return before the second.
+/// and how; or why not. The stacks decide: a thread at the limit with the
+/// candidate on its stack that is running (for the locking classes,
+/// blocked acquiring a lock; elsewhere a lock counts where the verifier
+/// quoted the line that takes it), under one call of the driver's that the
+/// first stop followed and that did not return before the second, and not
+/// inside a call of the driver's own code (a callback) that did not return
+/// either. What code read of what the run waited on (`Stall::waiting`)
+/// says why a timeout with no stack has no place, and is added to a
+/// refusal the stacks made: where the stacks place the hang, a client
+/// waiting on its peer is already refused as waiting in its receive.
 pub fn decide(target: &Target, stall: Option<&Stall>) -> std::result::Result<String, String> {
     let name = target.function.as_str();
     let Some(stall) = stall else { return Err(no_stack(name, "the run was not made by the harness's sampler")) };
-    if let Some(why) = &stall.waiting {
-        return Err(why.clone());
-    }
     let (first, last) = match (stall.samples.first(), stall.samples.last()) {
         (Some(first), Some(last)) if stall.samples.len() >= 2 => (first, last),
-        _ => return Err(no_stack(name, stall.unsampled.as_deref().unwrap_or("none was taken"))),
+        _ => return Err(stall.waiting.clone().unwrap_or_else(|| no_stack(name, stall.unsampled.as_deref().unwrap_or("none was taken")))),
+    };
+    let besides = |why: String| match &stall.waiting {
+        Some(waited) => format!("{why}. Code also read of the run: {waited}"),
+        None => why,
     };
     let lock_class = locking(&target.candidate);
     let places = target.places();
@@ -452,7 +501,7 @@ pub fn decide(target: &Target, stall: Option<&Stall>) -> std::result::Result<Str
             continue;
         };
         let before = Some(before);
-        let did = doing(before, t);
+        let did = doing(before, t, stall.busy_ticks());
         let claimed = matches!(did, Doing::Locking(_)) && !lock_class && quoted_lock(target, t);
         let shown = outcome::shown(&t.frames);
         let qualifies = match &did {
@@ -475,7 +524,7 @@ pub fn decide(target: &Target, stall: Option<&Stall>) -> std::result::Result<Str
         let same = |c: &Call| c.lwp == t.lwp && c.function == function && c.caller == caller;
         let from = if caller.is_empty() { "the thread's own start".to_string() } else { caller.clone() };
         if stall.returned.iter().any(same) {
-            refusals.push((0, format!("{name}() is on thread {}'s stack at the limit ({shown}), but the call into {function}() made from {from} returned in the {} s between the two stacks and was made again: the driver loops around a call that returns, and that loop is the driver's, not a hang of the target. A hang is one call that does not return: make a single call of the target's not return", t.lwp, stall.gap_secs)));
+            refusals.push((0, format!("{name}() is on thread {}'s stack at the limit ({shown}), but the call into {function}() made from {from} ended in the {} s between the two stacks (it returned, or was left by a jump out of it) and was made again: the driver loops around a call that ends, and that loop is the driver's, not a hang of the target. A hang is one call that does not return: make a single call of the target's not return", t.lwp, stall.gap_secs)));
             continue;
         }
         if !stall.armed.iter().any(same) {
@@ -490,6 +539,10 @@ pub fn decide(target: &Target, stall: Option<&Stall>) -> std::result::Result<Str
             }));
             continue;
         }
+        if let Some(why) = in_drivers_code(stall, before, t, at) {
+            refusals.push((0, format!("{name}() is on thread {}'s stack at the limit ({shown}), but {why}. A callback of the driver's that never returns is the driver's own loop, not the target's: let it return, and make the target's own code not return", t.lwp)));
+            continue;
+        }
         let how = match &did {
             Doing::Locking(call) if claimed => format!("blocked acquiring a lock in {call}() on a line the verifier quoted"),
             other => other.says(),
@@ -497,14 +550,14 @@ pub fn decide(target: &Target, stall: Option<&Stall>) -> std::result::Result<Str
         return Ok(format!("a hang placed by the stacks taken at the time limit: thread {} was {how} with {name}() on its stack ({shown}), under one call into {function}() made from {from} that did not return in the {} s between the two stacks", t.lwp, stall.gap_secs));
     }
     if let Some((_, why)) = refusals.into_iter().min_by_key(|(rank, _)| *rank) {
-        return Err(why);
+        return Err(besides(why));
     }
     let threads: Vec<String> = last
         .threads
         .iter()
         .filter(|t| !t.frames.is_empty())
         .take(4)
-        .map(|t| format!("thread {} {} in {}", t.lwp, doing(first.threads.iter().find(|b| b.lwp == t.lwp), t).says(), outcome::shown(&t.frames[..t.frames.len().min(3)])))
+        .map(|t| format!("thread {} {} in {}", t.lwp, doing(first.threads.iter().find(|b| b.lwp == t.lwp), t, stall.busy_ticks()).says(), outcome::shown(&t.frames[..t.frames.len().min(3)])))
         .collect();
     let threads = if threads.is_empty() { "no thread had a frame in the tree".to_string() } else { threads.join("; ") };
     // The driver's calls into the project returned between the stops: it
@@ -512,9 +565,34 @@ pub fn decide(target: &Target, stall: Option<&Stall>) -> std::result::Result<Str
     let mut returned: Vec<&str> = stall.returned.iter().map(|c| c.function.as_str()).collect();
     returned.dedup();
     if !returned.is_empty() {
-        return Err(format!("at the time limit no thread's stack has {name}() on it ({threads}), and the driver's calls into {}() returned between the two stacks: the driver loops around calls that return, and that loop is the driver's, not a hang of the target. A hang is one call that does not return: make a single call of the target's not return", returned.join("(), ")));
+        return Err(besides(format!("at the time limit no thread's stack has {name}() on it ({threads}), and the driver's calls into {}() returned between the two stacks: the driver loops around calls that return, and that loop is the driver's, not a hang of the target. A hang is one call that does not return: make a single call of the target's not return", returned.join("(), "))));
     }
-    Err(format!("at the time limit no thread's stack has {name}() on it ({threads}): the run's time ran out elsewhere, not in the candidate (side observation). Make the driver reach {name}() and the loop or the wait the candidate names in it"))
+    Err(besides(format!("at the time limit no thread's stack has {name}() on it ({threads}): the run's time ran out elsewhere, not in the candidate (side observation). Make the driver reach {name}() and the loop or the wait the candidate names in it")))
+}
+
+/// Where thread `t`, with the candidate's frame at `at`, sits at the limit
+/// inside a call of the driver's own code that the project made (a
+/// callback) and that did not end between the stops, or whose end could
+/// not be told: what keeps the candidate's call from returning is then the
+/// driver's code. A callback that returned and was called again is the
+/// project's loop.
+fn in_drivers_code(stall: &Stall, before: Option<&Thread>, t: &Thread, at: usize) -> Option<String> {
+    for i in (0..at).rev() {
+        let f = &t.frames[i];
+        let Some(caller) = t.frames.get(i + 1).filter(|c| outcome::is_driver_frame(f) && !outcome::is_driver_frame(c)) else { continue };
+        let function = outcome::frame_function(f);
+        let same = |c: &Call| c.lwp == t.lwp && c.function == function && c.caller == *caller;
+        if stall.returned.iter().any(same) {
+            continue;
+        }
+        if stall.armed.iter().any(same) {
+            return Some(format!("the thread was inside the driver's own code: {function}(), which {caller} called, did not return in the {} s between the two stacks", stall.gap_secs));
+        }
+        if before.is_some_and(|b| b.frames.windows(2).any(|w| outcome::frame_function(&w[0]) == function && w[1] == *caller)) {
+            return Some(format!("the thread was inside the driver's own code: {function}(), which {caller} called, was there at the first stop too, and whether it returned between the two stacks could not be told"));
+        }
+    }
+    None
 }
 
 /// The stacks, for the agent and the stored report.
@@ -531,11 +609,11 @@ pub fn render(stall: &Stall) -> String {
             _ => String::new(),
         };
         let frames = if t.frames.is_empty() { "(no frame in the tree)".to_string() } else { outcome::shown(&t.frames) };
-        s.push_str(&format!("  thread {}: {}{gained}: {frames}\n", t.lwp, doing(before, t).says()));
+        s.push_str(&format!("  thread {}: {}{gained}: {frames}\n", t.lwp, doing(before, t, stall.busy_ticks()).says()));
     }
     if !stall.returned.is_empty() {
         let calls: Vec<String> = stall.returned.iter().take(6).map(|c| format!("{}() from {}", c.function, if c.caller.is_empty() { "a thread's start" } else { &c.caller })).collect();
-        s.push_str(&format!("Calls into the project that returned between the stops: {}\n", calls.join("; ")));
+        s.push_str(&format!("Calls followed from the first stop that ended between the stops: {}\n", calls.join("; ")));
     }
     s
 }
@@ -675,27 +753,42 @@ mod tests {
         }
     }
 
-    /// A thread is running when it is in no call that waits or locks and
-    /// in no system call, and gained processor time between the stops; the
-    /// call the program made last says what it waits in.
+    /// The kernel's word comes first: a thread that gained at least half
+    /// the gap's processor time between the stops was running, whatever
+    /// call the last stop caught it in, unless it spins on a spin lock. A
+    /// thread that gained less is read by the call the program made last,
+    /// then by the system call it is in, then by whether it gained any.
     #[test]
     fn a_thread_is_running_waiting_or_blocked_on_a_lock() {
+        const BUSY: u64 = 500;
         let spin = |cpu| thread(1, &["lib_spin src/lib.c:8", MAIN], &[], cpu, Some(-1));
-        assert_eq!(doing(Some(&spin(188)), &spin(289)), Doing::Running);
-        assert_eq!(doing(Some(&spin(289)), &spin(289)), Doing::Idle, "no processor time gained");
-        assert_eq!(doing(None, &spin(289)), Doing::Idle, "nothing to compare with");
+        assert_eq!(doing(Some(&spin(188)), &spin(289), BUSY), Doing::Running);
+        assert_eq!(doing(Some(&spin(289)), &spin(289), BUSY), Doing::Idle, "no processor time gained");
+        assert_eq!(doing(None, &spin(289), BUSY), Doing::Idle, "nothing to compare with");
         let poll = thread(1, &["lib_wait src/lib.c:21", MAIN], &["poll", "__interceptor_poll"], 0, Some(7));
-        assert_eq!(doing(None, &poll), Doing::Waiting("poll".into()));
+        assert_eq!(doing(None, &poll, BUSY), Doing::Waiting("poll".into()));
         let lock = thread(2, &["lib_lock_ab src/lib.c:27"], &["?", "pthread_mutex_lock", "__interceptor_pthread_mutex_lock"], 0, Some(202));
-        assert_eq!(doing(None, &lock), Doing::Locking("pthread_mutex_lock".into()));
+        assert_eq!(doing(None, &lock, BUSY), Doing::Locking("pthread_mutex_lock".into()));
         let sleep = thread(1, &[MAIN], &["clock_nanosleep", "nanosleep", "usleep"], 0, Some(230));
-        assert_eq!(doing(None, &sleep), Doing::Waiting("usleep".into()));
+        assert_eq!(doing(None, &sleep, BUSY), Doing::Waiting("usleep".into()));
         let line = thread(1, &[MAIN], &["read", "_IO_file_underflow", "?"], 0, Some(0));
-        assert_eq!(doing(None, &line), Doing::Waiting("read".into()), "a wait inside the call the program made");
+        assert_eq!(doing(None, &line, BUSY), Doing::Waiting("read".into()), "a wait inside the call the program made");
         let futex = thread(1, &["lib_x src/lib.c:9"], &["syscall"], 0, Some(202));
-        assert_eq!(doing(None, &futex), Doing::Waiting("system call 202".into()), "the kernel says it is in a system call");
+        assert_eq!(doing(None, &futex, BUSY), Doing::Waiting("system call 202".into()), "the kernel says it is in a system call");
         let runtime = thread(3, &["lib_spin src/lib.c:9"], &["__tsan_read8"], 289, Some(-1));
-        assert_eq!(doing(Some(&thread(3, &[], &[], 188, None)), &runtime), Doing::Running, "a runtime's hook is no wait");
+        assert_eq!(doing(Some(&thread(3, &[], &[], 188, None)), &runtime, BUSY), Doing::Running, "a runtime's hook is no wait");
+        // A loop that writes each round, or reads at the end of its input,
+        // runs most of the gap: caught in the call, it was running.
+        let writing = |cpu, inner: &[&str], nr| thread(4, &["lib_spin src/lib.c:9", MAIN], inner, cpu, Some(nr));
+        assert_eq!(doing(Some(&writing(10, &["write"], 1)), &writing(1000, &["write"], 1), BUSY), Doing::Running, "990 ticks in 10 s, caught in write(2)");
+        assert_eq!(doing(Some(&writing(10, &["read"], 0)), &writing(1000, &["read"], 0), BUSY), Doing::Running, "a read that returns at once, at the end of its input");
+        assert_eq!(doing(Some(&writing(10, &["read"], 0)), &writing(12, &["read"], 0), BUSY), Doing::Waiting("read".into()), "a read that waits gains little");
+        let spinning = |cpu| thread(5, &["lib_lock src/lib.c:9", MAIN], &["pthread_spin_lock"], cpu, Some(-1));
+        assert_eq!(doing(Some(&spinning(10)), &spinning(1000), BUSY), Doing::Locking("pthread_spin_lock".into()), "a spin lock burns its time blocked");
+        let uncontended = |cpu| thread(6, &["lib_spin src/lib.c:9", MAIN], &["pthread_mutex_lock"], cpu, Some(-1));
+        assert_eq!(doing(Some(&uncontended(10)), &uncontended(1000), BUSY), Doing::Running, "a loop that takes a free mutex each round runs");
+        assert_eq!(Stall { gap_secs: 10, hz: 0, ..Default::default() }.busy_ticks(), 500);
+        assert_eq!(Stall { gap_secs: 4, hz: 250, ..Default::default() }.busy_ticks(), 500);
     }
 
     /// A hang is placed where the stack at the limit has the candidate on
@@ -714,7 +807,7 @@ mod tests {
         assert!(decide(&t, Some(&stall(deep(188), deep(289), vec![call(7, "lib_run", MAIN)], vec![]))).is_ok());
         // The driver's call returned between the stops and was made again: the driver loops.
         let why = decide(&t, Some(&stall(at(7, 188), at(9, 289), followed.clone(), followed.clone()))).unwrap_err();
-        assert!(why.contains("returned in the 10 s between the two stacks and was made again") && why.contains("the driver loops"), "{why}");
+        assert!(why.contains("ended in the 10 s between the two stacks (it returned, or was left by a jump out of it) and was made again") && why.contains("the driver loops"), "{why}");
         // Caught between two of the driver's calls: the candidate on no stack, and the calls returned.
         let between = thread(7, &[MAIN], &[], 289, Some(-1));
         let why = decide(&t, Some(&stall(at(7, 188), between, followed.clone(), followed.clone()))).unwrap_err();
@@ -741,9 +834,64 @@ mod tests {
         assert!(decide(&t, None).unwrap_err().contains("never accepted unplaced"));
         let why = decide(&t, Some(&Stall::unsampled("there is no debugger with Python scripting in this container"))).unwrap_err();
         assert!(why.contains("no stack could be taken there (there is no debugger") && why.contains("never accepted unplaced"), "{why}");
-        // What code read of the run before any stack comes first.
+        // The stacks decide where they were taken; what code read of the
+        // run says why a timeout with no stack has no place, and is added
+        // to a refusal the stacks made.
         let waited = Stall { waiting: Some("the run command runs a build".into()), ..s.clone() };
-        assert_eq!(decide(&t, Some(&waited)).unwrap_err(), "the run command runs a build");
+        assert!(decide(&t, Some(&waited)).is_ok());
+        let unstacked = Stall { waiting: Some("the run command runs a build".into()), ..Stall::unsampled("no debugger") };
+        assert_eq!(decide(&t, Some(&unstacked)).unwrap_err(), "the run command runs a build");
+        let refused = Stall { waiting: Some("the peer still held replies".into()), ..stall(at(7, 188), at(9, 289), followed.clone(), followed.clone()) };
+        let why = decide(&t, Some(&refused)).unwrap_err();
+        assert!(why.contains("the driver loops") && why.ends_with("Code also read of the run: the peer still held replies"), "{why}");
+    }
+
+    /// A target that spins in the candidate on a crafted reply never asks
+    /// for the peer's next reply, so the peer still holds the rest of its
+    /// script: the stacks, which show the candidate running, place the
+    /// hang. A client that waits for an answer is refused as waiting in
+    /// its receive.
+    #[test]
+    fn a_hang_the_stacks_place_stands_whatever_the_peer_still_held() {
+        let t = target("CWE-835");
+        let heard = peer::parse_log("ready\nopen 0 1\nrecv 0 1 6869\nsent 0 1\nrecv 0 1 6869\nsent 0 1\nrecv 0 1 6869\nsent 0 1\n");
+        let waiting = waiting_elsewhere("./r", &[], Some(&heard), Some(&script(4)));
+        assert!(waiting.as_deref().is_some_and(|w| w.contains("still held 1 of its 4 scripted replies")), "{waiting:?}");
+        let spin = |line: u32, cpu: u64| thread(7, &[&format!("lib_spin src/lib.c:{line}"), MAIN], &[], cpu, Some(-1));
+        let spinning = Stall { waiting: waiting.clone(), ..stall(spin(7, 188), spin(9, 1100), vec![call(7, "lib_spin", MAIN)], vec![]) };
+        assert!(decide(&t, Some(&spinning)).is_ok_and(|how| how.contains("was running with lib_spin() on its stack")));
+        let recv = |cpu| thread(7, &["lib_spin src/lib.c:9", MAIN], &["recv", "__interceptor_recv"], cpu, Some(45));
+        let client = Stall { waiting, ..stall(recv(10), recv(10), vec![call(7, "lib_spin", MAIN)], vec![]) };
+        let why = decide(&t, Some(&client)).unwrap_err();
+        assert!(why.contains("waiting in recv()") && why.contains("still held 1 of its 4 scripted replies"), "{why}");
+    }
+
+    /// The driver's own code holds a hang only to the rule every other
+    /// report is held to: what the driver raised is the driver's. A thread
+    /// inside a callback of the driver's that the candidate called and that
+    /// did not return between the stops is the driver's loop, or its own
+    /// lock's wait. A callback that returned and was called again is the
+    /// project's loop, and so is one that began after the first stop.
+    #[test]
+    fn a_hang_inside_the_drivers_own_callback_is_the_drivers() {
+        let cb = "spin_cb .ngnomes-repro/repro.c:5";
+        let parse = "lib_spin src/lib.c:9";
+        let inside = |cpu| thread(7, &[cb, parse, MAIN], &[], cpu, Some(-1));
+        let armed = vec![call(7, "lib_spin", MAIN), call(7, "spin_cb", parse)];
+        let why = decide(&target("CWE-835"), Some(&stall(inside(188), inside(1100), armed.clone(), vec![]))).unwrap_err();
+        assert!(why.contains("inside the driver's own code: spin_cb(), which lib_spin src/lib.c:9 called, did not return"), "{why}");
+        let again = stall(inside(188), inside(1100), armed.clone(), vec![call(7, "spin_cb", parse)]);
+        assert!(decide(&target("CWE-835"), Some(&again)).is_ok(), "a callback that returned and was called again");
+        let looping = |cpu| thread(7, &[parse, MAIN], &[], cpu, Some(-1));
+        assert!(decide(&target("CWE-835"), Some(&stall(looping(188), inside(1100), vec![call(7, "lib_spin", MAIN)], vec![]))).is_ok(), "a callback that began after the first stop");
+        let unfollowed = decide(&target("CWE-835"), Some(&stall(inside(188), inside(1100), vec![call(7, "lib_spin", MAIN)], vec![]))).unwrap_err();
+        assert!(unfollowed.contains("whether it returned between the two stacks could not be told"), "{unfollowed}");
+        // The driver's own lock callback, blocked in its semaphore.
+        let lock_cb = "lock_cb .ngnomes-repro/repro.c:7";
+        let blocked = || thread(8, &[lock_cb, "lib_spin src/lib.c:24", MAIN], &["sem_wait"], 3, Some(202));
+        let held = Stall { samples: vec![Sample { threads: vec![blocked()] }, Sample { threads: vec![blocked()] }], armed: vec![call(8, "lib_spin", MAIN), call(8, "lock_cb", "lib_spin src/lib.c:24")], returned: vec![], gap_secs: 10, ..Default::default() };
+        let why = decide(&target("CWE-833"), Some(&held)).unwrap_err();
+        assert!(why.contains("inside the driver's own code: lock_cb()"), "{why}");
     }
 
     /// A thread the project started has no driver frame above the
@@ -844,7 +992,7 @@ mod tests {
         let s = stall(thread(7, &["lib_spin src/lib.c:7", MAIN], &[], 188, Some(-1)), thread(7, &["lib_spin src/lib.c:9", MAIN], &[], 289, Some(-1)), vec![], vec![call(7, "lib_again", MAIN)]);
         let r = render(&s);
         assert!(r.contains("thread 7: running, 101 tick(s) of processor time between the stops: lib_spin src/lib.c:9 ← main .ngnomes-repro/repro.c:11"), "{r}");
-        assert!(r.contains("returned between the stops: lib_again() from main .ngnomes-repro/repro.c:11"), "{r}");
+        assert!(r.contains("ended between the stops: lib_again() from main .ngnomes-repro/repro.c:11"), "{r}");
         assert!(render(&Stall::unsampled("no debugger")).contains("no stack was taken at the time limit: no debugger"));
     }
 }

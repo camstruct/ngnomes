@@ -8,12 +8,17 @@
 # needed, with its own output where the run's output goes. The harness's
 # timer interrupts it twice (SIGINT to its process, which the program never
 # receives): each time, every thread's stack is recorded, with the processor
-# time the kernel counts for the thread and the system call it is in. At the
-# first stop, each call a frame of the driver makes into the program's code,
-# and each thread's outermost frame of that code, is followed to its return:
-# a call that returns before the second stop is recorded. After the second
-# stop the program is killed. A program that ends first is recorded with how
-# it ended, and its exit status is the debugger's.
+# time the kernel counts for the thread and the system call it is in. A
+# SIGINT the program sends itself is no stop of the timer's: the kernel says
+# who sent it, and it is delivered to the program. At the first stop, each
+# call a frame of the driver makes into the project's code, each call a
+# frame of the project makes into the driver's (a callback), and each
+# thread's outermost frame of the project, is followed to its end: a call
+# that returns before the second stop is recorded, and so is one whose
+# function is entered again from the frame that made the call, which left
+# it some other way (a jump out of it). After the second stop the program
+# is killed. A program that ends first is recorded with how it ended, and
+# its exit status is the debugger's.
 #
 # The script records what it saw and decides nothing: whether the run hangs
 # in the candidate is decided by the harness from this record. It changes no
@@ -34,8 +39,11 @@ MAX_FRAMES = 96
 MAX_FOLLOWED = 256
 MAX_STOPS = 1000
 
-res = {"pid": 0, "samples": [], "armed": [], "returned": [], "end": None, "errors": []}
+res = {"pid": 0, "hz": os.sysconf("SC_CLK_TCK"), "samples": [], "armed": [], "returned": [], "end": None, "errors": []}
 state = {"event": None, "exited": False, "between": False}
+SI_USER = 0
+# Entry breakpoints by function, for the calls followed into it.
+again = {}
 
 
 def note(message):
@@ -101,16 +109,22 @@ def stack():
     return frames, objects
 
 
+def ended(call):
+    """A followed call ended between the stops: recorded once."""
+    if state["between"] and not call.get("ended"):
+        call["ended"] = True
+        res["returned"].append({key: call[key] for key in ("lwp", "function", "file", "caller")})
+
+
 class Back(gdb.FinishBreakpoint):
-    """A call into the program's code returns."""
+    """A followed call returns."""
 
     def __init__(self, frame, call):
         super().__init__(frame, internal=True)
         self.call = call
 
     def stop(self):
-        if state["between"]:
-            res["returned"].append(self.call)
+        ended(self.call)
         return False
 
     def out_of_scope(self):
@@ -119,15 +133,73 @@ class Back(gdb.FinishBreakpoint):
         pass
 
 
+def program_frame(frame):
+    try:
+        sal = frame.find_sal()
+        return bool(sal.symtab) and sal.symtab.fullname().startswith(WORK)
+    except gdb.error:
+        return False
+
+
+class Again(gdb.Breakpoint):
+    """A followed function entered again: a call followed into it from the
+    frame that now calls it again has ended, whether it returned or was
+    left by a jump out of it (longjmp), which no return breakpoint sees.
+    Only watches."""
+
+    def __init__(self, spec):
+        super().__init__(spec, internal=True)
+        self.calls = []
+
+    def stop(self):
+        if not state["between"] or all(call.get("ended") for call, _ in self.calls):
+            return False
+        try:
+            lwp = gdb.selected_thread().ptid[1]
+            caller = gdb.newest_frame().older()
+            while caller is not None and not program_frame(caller):
+                caller = caller.older()
+            if caller is None:
+                return False
+            for call, made_from in self.calls:
+                if call["lwp"] == lwp and made_from == caller:
+                    ended(call)
+        except gdb.error:
+            pass
+        return False
+
+
+def watch_entry(frame, call, caller):
+    """Watch the entry of the function a followed call went into, for the
+    same caller frame calling it again: its first instruction, which a call
+    alone runs (a breakpoint on the function's name sits past its prologue,
+    on its first line, which may be its loop)."""
+    try:
+        symbol = frame.function()
+        if symbol is None or frame.type() != gdb.NORMAL_FRAME:
+            return
+        spec = "*0x%x" % int(symbol.value().address)
+        if spec not in again:
+            again[spec] = Again(spec)
+        again[spec].calls.append((call, caller))
+    except (ValueError, RuntimeError, gdb.error) as e:
+        note("%s could not be watched for its next call: %s" % (call["function"], e))
+
+
 def follow(lwp, frames, objects):
-    """Follow to its return each call a driver frame makes into the program's
-    code, and the outermost frame of that code on a thread no driver frame is on."""
+    """Follow to its end each call a driver frame makes into the project's
+    code, each call a project frame makes into the driver's, and the
+    outermost frame of the project on a thread no driver frame is on."""
     for k, f in enumerate(frames):
-        if not program(f) or driver(f):
+        if not program(f):
             continue
-        older = [g for g in frames[k + 1:] if program(g)]
-        caller = older[0] if older else None
-        if caller is not None and not driver(caller):
+        callers = [j for j in range(k + 1, len(frames)) if program(frames[j])]
+        caller = frames[callers[0]] if callers else None
+        if driver(f):
+            # A callback: the project's frame made a call into the driver's code.
+            if caller is None or driver(caller):
+                continue
+        elif caller is not None and not driver(caller):
             continue
         if len(res["armed"]) >= MAX_FOLLOWED:
             return
@@ -137,6 +209,9 @@ def follow(lwp, frames, objects):
             res["armed"].append(call)
         except (ValueError, RuntimeError, gdb.error) as e:
             note("%s could not be followed to its return: %s" % (f["function"], e))
+            continue
+        if callers:
+            watch_entry(objects[k], call, objects[callers[0]])
 
 
 def sample():
@@ -158,6 +233,20 @@ def sample():
     res["samples"].append({"threads": taken})
 
 
+def timer_stop(event):
+    """Whether a SIGINT stop is the harness's timer's: a signal another
+    process sent (SI_USER), not one the program sent itself. A program that
+    raises SIGINT or sends it to its own process is given it."""
+    try:
+        info = gdb.parse_and_eval("$_siginfo")
+        if int(info["si_code"]) != SI_USER:
+            return False
+        return int(info["_sifields"]["_kill"]["si_pid"]) != gdb.selected_inferior().pid
+    except gdb.error as e:
+        note("who sent a SIGINT could not be read: %s" % e)
+        return True
+
+
 def main():
     for setting in ("pagination off", "confirm off", "startup-with-shell off", "disable-randomization off", "print thread-events off", "print inferior-events off", "width 0", "height 0"):
         try:
@@ -174,14 +263,20 @@ def main():
         f.write("%d\n" % res["pid"])
     os.rename(PIDFILE + ".part", PIDFILE)
     stops = 0
+    resume = "continue"
     while not state["exited"] and stops < MAX_STOPS:
         stops += 1
         state["event"] = None
-        gdb.execute("continue", to_string=True)
+        gdb.execute(resume, to_string=True)
+        resume = "continue"
         event = state["event"]
         if state["exited"] or event is None:
             break
         if isinstance(event, gdb.SignalEvent) and event.stop_signal == "SIGINT":
+            if not timer_stop(event):
+                # The program's own: it receives it, and nothing is taken.
+                resume = "signal SIGINT"
+                continue
             state["between"] = False
             sample()
             if len(res["samples"]) >= 2:

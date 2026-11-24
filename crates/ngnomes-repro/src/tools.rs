@@ -1009,13 +1009,16 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
 /// What an execution of a sampled run showed (`hang::command`): a run the
 /// sampler stopped at its limit is a timeout with the stacks it took, one
 /// whose program ended first is read as any run, and one that ran out of
-/// time without the debugger says why none was taken. With the script's
-/// record, as it wrote it.
+/// time without the debugger says why none was taken. A record that says
+/// the program was stopped counts only for a run that lasted until the
+/// timer's first stop, a gap before the limit: a stop the program made
+/// itself is no timer's. With the script's record, as it wrote it.
 async fn sampled_outcome(sandbox: &dyn Sandbox, out: &ngnomes_sandbox::CommandOutput, markers: &[&str], limit: u64) -> (Observed, Option<String>) {
     let text = sandbox.read_file(&hang::record_path()).await.ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+    let first_stop_ms = limit.saturating_sub(hang::gap(limit)) * 1000;
     match text.as_deref().and_then(hang::parse) {
         // Stopped by the timer, at least once: the run reached its limit.
-        Some(raw) if raw.stopped() || (raw.end.is_none() && !raw.samples.is_empty()) => (outcome::stalled(out, markers, hang::stall(&raw, markers, hang::gap(limit))), text),
+        Some(raw) if (raw.stopped() || (raw.end.is_none() && !raw.samples.is_empty())) && out.duration_ms >= first_stop_ms => (outcome::stalled(out, markers, hang::stall(&raw, markers, hang::gap(limit))), text),
         Some(_) => (outcome::parse(out, markers), text),
         None => {
             let mut obs = outcome::parse(out, markers);
@@ -2130,7 +2133,7 @@ mod tests {
         };
         // Stopped at the limit, running in the candidate under one call: a hang.
         let sb = Arc::new(ScriptedSandbox::new());
-        sb.on(sampler, 124, "").on_stdout("gcov", "NO_GCDA");
+        sb.on(sampler, 124, "").on_duration(sampler, 10_500).on_stdout("gcov", "NO_GCDA");
         sb.with_file(hang::record_path(), hang_record("inflate", "inflate.c", false));
         let (record, obs, text, kinds) = run(Arc::clone(&sb), ".ngnomes-repro/repro").await;
         assert!(record.matched_expected && obs.outcome == ReproOutcome::HangTimeout, "{text}");
@@ -2143,10 +2146,18 @@ mod tests {
         assert!(sb.commands().iter().any(|c| c.contains("cat > '.ngnomes-repro/.hang/hang.py'")), "the script is written first");
         // The driver's call returned between the stops and was made again: its loop.
         let sb = Arc::new(ScriptedSandbox::new());
-        sb.on(sampler, 124, "").on_stdout("gcov", "NO_GCDA");
+        sb.on(sampler, 124, "").on_duration(sampler, 10_500).on_stdout("gcov", "NO_GCDA");
         sb.with_file(hang::record_path(), hang_record("inflate", "inflate.c", true));
         let (record, _, text, _) = run(sb, ".ngnomes-repro/repro").await;
-        assert!(!record.matched_expected && text.contains("the driver loops around a call that returns"), "{text}");
+        assert!(!record.matched_expected && text.contains("the driver loops around a call that ends"), "{text}");
+        // A record of two stops from a run that ended before the timer's
+        // first stop (eight seconds into a ten-second limit) was stopped by
+        // no timer: it is read as any run, and no hang.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on(sampler, 124, "").on_duration(sampler, 2_700).on_stdout("gcov", "NO_GCDA");
+        sb.with_file(hang::record_path(), hang_record("inflate", "inflate.c", false));
+        let (record, obs, text, _) = run(sb, ".ngnomes-repro/repro").await;
+        assert!(!record.matched_expected && obs.outcome != ReproOutcome::HangTimeout && obs.stall.is_none(), "{text}");
         // The program ended before the limit: its own report is what the run showed.
         let sb = Arc::new(ScriptedSandbox::new());
         sb.on(sampler, 1, ASAN).on_stdout("gcov", "NO_GCDA");
@@ -2254,19 +2265,34 @@ mod tests {
         let left_waiting = "NGNOMES-PEER-RECORD\nready\nopen 0 0\nrecv 0 0 6c000b00\nsent 0 0 32\nrecv 0 0 62000500\n";
         let answered = "NGNOMES-PEER-RECORD\nready\nopen 0 0\nrecv 0 0 6c000b00\nsent 0 0 32\n";
         let held = |n: usize| json!({"replies": vec![json!({"hex": "01000b00"}); n]});
-        for (log, peer, says) in [(left_waiting, held(1), "WAITING ON THE PEER"), (answered, held(3), "still held 2 of its 3 scripted replies (1 sent)"), (answered, held(1), "MATCH: a hang placed by the stacks")] {
+        // The candidate's thread waiting in its receive, on a peer that had
+        // its message unanswered or still held replies: what code read of
+        // the peer says what it waited on. A target that spins on a reply
+        // never asks for the next: its stacks place the hang, whatever the
+        // peer still held.
+        let receiving = r#"{"pid": 7, "samples": [{"threads": [{"lwp": 7, "cpu": 100, "syscall": 45, "frames": [{"function": "recv", "file": "", "line": 0}, {"function": "inflate", "file": "/work/inflate.c", "line": 700}, {"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}]}]}, {"threads": [{"lwp": 7, "cpu": 100, "syscall": 45, "frames": [{"function": "recv", "file": "", "line": 0}, {"function": "inflate", "file": "/work/inflate.c", "line": 700}, {"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}]}]}], "armed": [{"lwp": 7, "function": "inflate", "file": "/work/inflate.c", "caller": {"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}}], "returned": [], "end": {"stopped": true}, "errors": []}"#;
+        let spinning = hang_record("inflate", "inflate.c", false);
+        for (log, peer, record, says) in [
+            (left_waiting, held(1), receiving.to_string(), "WAITING ON THE PEER"),
+            (answered, held(3), receiving.to_string(), "still held 2 of its 3 scripted replies (1 sent)"),
+            (answered, held(3), spinning.clone(), "MATCH: a hang placed by the stacks"),
+            (answered, held(1), spinning.clone(), "MATCH: a hang placed by the stacks"),
+        ] {
             let sb = Arc::new(ScriptedSandbox::new());
             sb.on("test -x", 1, "");
             sb.on_stdout("NGNOMES-PEER-RECORD", log);
             sb.on_stdout("gcov", "NO_GCDA");
-            sb.on("/.hang/hang.py --args", 124, "");
-            sb.with_file(hang::record_path(), hang_record("inflate", "inflate.c", false));
+            sb.on("/.hang/hang.py --args", 124, "").on_duration("/.hang/hang.py --args", 10_500);
+            sb.with_file(hang::record_path(), record);
             let (ev, _) = evidence();
             let run = RunReproducer { sandbox: sb.clone(), state: Arc::default(), target: Arc::clone(&hang), settings: settings(), evidence: ev };
             let r = run.call(json!({"build": "cc repro.c -o out", "run": ".ngnomes-repro/repro", "peer": peer})).await.unwrap();
             assert!(r.content.contains(says), "{says}: {}", r.content);
+            if !says.starts_with("MATCH") {
+                assert!(!r.content.contains("MATCH") && r.content.contains("waiting in recv()"), "{}", r.content);
+            }
             if says == "WAITING ON THE PEER" {
-                assert!(!r.content.contains("MATCH") && r.content.contains("Unanswered, starting with: 62000500"), "{}", r.content);
+                assert!(r.content.contains("Unanswered, starting with: 62000500"), "{}", r.content);
             }
             // The sampled run inside the peer's lifetime, which lasts as long as it may.
             assert!(sb.commands().iter().any(|c| c.contains(".peer/received 105 & ngnomes_peer=$!") && c.contains("( mkdir -p .ngnomes-repro/.hang;")), "{:?}", sb.commands());
