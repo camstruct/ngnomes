@@ -104,7 +104,6 @@ pub fn reachability(json: &str, file: &str, function: &str, range: (u32, u32), l
     if json.is_empty() || json.starts_with("NO_GCDA") {
         return None;
     }
-    let base = file.rsplit('/').next().unwrap_or(file);
     // One or more JSON documents (several objects' gcda, possibly
     // concatenated); pick the one that covers the candidate's file.
     let docs: Vec<GcovJson> = serde_json::Deserializer::from_str(json).into_iter::<GcovJson>().filter_map(|d| d.ok()).collect();
@@ -115,14 +114,16 @@ pub fn reachability(json: &str, file: &str, function: &str, range: (u32, u32), l
     // library, a test binary): the one that ran is the one that counts.
     // The reproducer's own sources are never the candidate's file, whatever
     // they are called, and a document that does not name the file says
-    // nothing of its lines.
+    // nothing of its lines: one of another file of the tree with the same
+    // name (another `utils.c`) among them, so the file is read by its path
+    // (`outcome::is_file`).
     let repro = format!("{}/", crate::tools::REPRO_DIR);
     let own = |f: &GcovFile| f.file.starts_with(&repro) || f.file.starts_with(&format!("./{repro}")) || f.file.contains(&format!("/{repro}"));
     // A file of the tree the run's counters name, whatever its counts: the
     // run linked the project's instrumented code. A system header's inline
     // functions have counters in the driver's own notes, and are not it.
     let project_counters = docs.iter().flat_map(|d| d.files.iter()).any(|f| !own(f) && crate::outcome::tree_file(&f.file, project).is_some());
-    let covering: Vec<&GcovFile> = docs.iter().flat_map(|d| d.files.iter()).filter(|f| !own(f) && f.file.rsplit('/').next().unwrap_or(&f.file) == base).collect();
+    let covering: Vec<&GcovFile> = docs.iter().flat_map(|d| d.files.iter()).filter(|f| !own(f) && crate::outcome::is_file(&f.file, file, project)).collect();
     let ran = |f: &&GcovFile| f.lines.iter().any(|l| l.count > 0);
     let Some(f) = covering.iter().copied().find(ran).or(covering.first().copied()) else {
         // Counters were written and none is this file's: the file did
@@ -302,7 +303,7 @@ mod tests {
         assert_eq!(r.functions_reached, vec!["inflate"]);
         assert_eq!(r.lines_reached, vec![650]);
         assert_eq!(r.lines_expected, vec![650, 700]);
-        let r = reachability(JSON, "inflate.c", "inflateReset", (1400, 1450), &[], PROJECT).unwrap();
+        let r = reachability(JSON, "src/inflate.c", "inflateReset", (1400, 1450), &[], PROJECT).unwrap();
         assert!(r.file_reached && !r.function_reached);
         assert!(reachability("NO_GCDA\n", "a.c", "f", (1, 2), &[], PROJECT).is_none());
         assert!(reachability("", "a.c", "f", (1, 2), &[], PROJECT).is_none());
@@ -323,6 +324,31 @@ mod tests {
         assert!(r.function_reached, "{r:?}");
         let cmd = dump_command("lib/urlapi.c");
         assert!(cmd.contains("-name 'urlapi.gcda' -o -name 'urlapi.*.gcda'") && cmd.contains("-name 'urlapi.*.gcno'"), "{cmd}");
+    }
+
+    /// The candidate's counters are its own file's, by path: another file
+    /// of the tree with the same name (a run links both `utils.c`) says
+    /// nothing of the candidate's lines, in whatever order the dump lists
+    /// them. A document whose path names no file of the tree is the
+    /// candidate's where the two paths end one another.
+    #[test]
+    fn the_candidates_counters_are_its_own_files_not_a_namesakes() {
+        let doc = |file: &str, lines: &[(u32, u64)]| format!(r#"{{"files":[{{"file":"{file}","functions":[],"lines":[{}]}}]}}"#, lines.iter().map(|(l, c)| format!(r#"{{"line_number":{l},"count":{c}}}"#)).collect::<Vec<_>>().join(","));
+        let project: &[&str] = &["libavcodec/utils.c", "libavformat/utils.c"];
+        // The candidate's file never ran; the other utils.c ran lines 120 and 130 of its own.
+        let codec = doc("libavcodec/utils.c", &[(120, 1), (130, 1)]);
+        let format = doc("libavformat/utils.c", &[(120, 0), (130, 0)]);
+        for dump in [format!("{codec}\n{format}\n"), format!("{format}\n{codec}\n")] {
+            let r = reachability(&dump, "libavformat/utils.c", "ff_read_frame", (100, 140), &[130], project).unwrap();
+            assert!(r.known && !r.file_reached && !r.function_reached && r.lines_reached.is_empty(), "{r:?}");
+        }
+        // The candidate's file ran line 130; the other, listed first, ran line 10 alone.
+        let dump = format!("{}\n{}\n", doc("../../libavcodec/utils.c", &[(10, 1)]), doc("/work/libavformat/utils.c", &[(130, 1)]));
+        let r = reachability(&dump, "libavformat/utils.c", "ff_read_frame", (100, 140), &[130], project).unwrap();
+        assert!(r.function_reached && r.lines_reached == vec![130], "{r:?}");
+        // Named by the file's name alone, from its own directory: the candidate's.
+        let r = reachability(&doc("utils.c", &[(130, 1)]), "libavformat/utils.c", "ff_read_frame", (100, 140), &[130], project).unwrap();
+        assert!(r.function_reached, "{r:?}");
     }
 
     #[test]

@@ -865,7 +865,15 @@ flowchart TD
    nothing. A frame of the report's own stack that is the candidate's, by its
    name in its file or at a line of its range, shows that it ran whatever the
    dump says; a function of its name in another file, as every file may define
-   a static of one name, shows nothing of it.
+   a static of one name, shows nothing of it. A file is a file of the tree by
+   its path, in the dump as on a stack: the longest file of the tree a path
+   names, else the file the path ends, or that ends it, at a directory
+   boundary. Another file with the same name (two `utils.c` in two
+   directories) is another file, its counters say nothing of the candidate's
+   lines, and a fault in it at a line of the candidate's range is not the
+   candidate's: read by the name alone, such a fault matched, and with a fix
+   that writes lines above the candidate's function in the candidate's file,
+   the range moved past it and the same unchanged report read as silenced.
 6. **Unexpected signals** raised by the target, not by the driver, are promoted to
    new candidates with their own reproducer record, and only from a frame of a
    function the project compiles: a definition of the facts, built, in the file

@@ -785,17 +785,23 @@ pub(crate) fn function_name(func: &str) -> String {
 /// marker (the work dir, the reproducer's directory) places a path that
 /// holds it. With no markers at all, every path is the project's.
 fn placed<'m>(path: &str, tree_markers: &[&'m str]) -> (Option<&'m str>, bool) {
-    let names_file = |m: &str| {
-        if path == m {
-            return true;
-        }
-        let Some(before) = path.strip_suffix(m).and_then(|b| b.strip_suffix('/')) else { return false };
-        m.contains('/') || before.split('/').all(|step| step.is_empty() || step == "." || step == "..") || before == "/work"
-    };
+    let names_file = |m: &str| names_path(path, m);
     let source = |m: &str| ngnomes_core::scope::source_extension(std::path::Path::new(m)).is_some();
     let tree_file = tree_markers.iter().copied().filter(|m| !m.is_empty() && source(m)).find(|m| names_file(m));
     let in_tree = tree_markers.is_empty() || tree_file.is_some() || tree_markers.iter().any(|m| !m.is_empty() && !source(m) && path.contains(m));
     (tree_file, in_tree)
+}
+
+/// Whether a path, as a build or a tool spelled it, names the tree's file
+/// `m` (a relative path): the path itself, or a longer one that ends in it
+/// at a directory boundary; a file at the top of the tree only behind `./`
+/// and `../` steps or the work dir, its name being too common for more.
+fn names_path(path: &str, m: &str) -> bool {
+    if path == m {
+        return true;
+    }
+    let Some(before) = path.strip_suffix(m).and_then(|b| b.strip_suffix('/')) else { return false };
+    m.contains('/') || before.split('/').all(|step| step.is_empty() || step == "." || step == "..") || before == "/work"
 }
 
 /// A path as a build or a tool spelled it (`../../src/a.c`, `/work/src/a.c`)
@@ -862,6 +868,9 @@ pub struct Spot<'a> {
     pub file: &'a str,
     /// The function's lines in its file.
     pub range: (u32, u32),
+    /// The tree's source files, as relative paths: a frame in another of
+    /// them is in another file, whatever its name (`in_file`).
+    pub files: &'a [String],
 }
 
 /// How many calls below the candidate's frame a fault may lie and still
@@ -931,11 +940,13 @@ pub fn same_file(a: &str, b: &str) -> bool {
     a == b || a.strip_suffix(b).is_some_and(|r| r.ends_with('/')) || b.strip_suffix(a).is_some_and(|r| r.ends_with('/'))
 }
 
-/// Whether a frame is the candidate's: it names the candidate's function,
-/// or lies in its file at a line of its range. A static function a
-/// symbolizer folds into its caller keeps its own lines.
+/// Whether a frame is the candidate's: it lies in the candidate's file
+/// (`in_file`) and names the candidate's function, or lies at a line of
+/// its range: a static function a symbolizer folds into its caller keeps
+/// its own lines. A function of the same name in another file (a static
+/// each file defines) is not the candidate.
 fn is_spot(frame: &str, spot: &Spot) -> bool {
-    frame_function(frame) == spot.function || frame_line(frame).is_some_and(|(file, line)| same_file(file, spot.file) && (spot.range.0..=spot.range.1).contains(&line))
+    in_file(frame, spot.file, spot.files) && (frame_function(frame) == spot.function || frame_line(frame).is_some_and(|(_, line)| (spot.range.0..=spot.range.1).contains(&line)))
 }
 
 /// Whether the candidate's function was running when the report was made:
@@ -946,12 +957,12 @@ pub fn ran_in(sig: &CrashSignature, spot: &Spot) -> bool {
 }
 
 /// Whether a stack passes through a function: one of its frames that is
-/// not the driver's lies in the function's file (by its name, as
-/// `innermost_in` reads a file) and names the function or, for a static
-/// the compiler inlined into its caller, lies at one of its lines. UBSan's
-/// own `? file:line` frame counts by its line. At any depth.
+/// not the driver's lies in the function's file (`in_file`) and names the
+/// function or, for a static the compiler inlined into its caller, lies
+/// at one of its lines. UBSan's own `? file:line` frame counts by its
+/// line. At any depth.
 pub fn on_stack(frames: &[String], spot: &Spot) -> bool {
-    frames.iter().any(|f| !is_driver_frame(f) && in_file(f, spot.file) && (frame_function(f) == spot.function || frame_line(f).is_some_and(|(_, line)| (spot.range.0..=spot.range.1).contains(&line))))
+    frames.iter().any(|f| !is_driver_frame(f) && is_spot(f, spot))
 }
 
 /// The innermost frame of a stack in the project: the first that is not
@@ -1353,17 +1364,33 @@ fn names(frame: &str, functions: &[String]) -> bool {
     functions.iter().any(|g| g == name)
 }
 
-/// Whether a frame lies in `file`, compared by the file's name:
-/// amalgamated units and `#line` directives make full paths unreliable.
-pub fn in_file(frame: &str, file: &str) -> bool {
-    let base = file.rsplit('/').next().unwrap_or(file);
-    frame.split_whitespace().nth(1).map(|loc| loc.rsplit('/').next().unwrap_or(loc).starts_with(&format!("{base}:"))).unwrap_or(false)
+/// Whether a frame lies in `file`, a file of the tree, by path: a file of
+/// the same name in another directory is another file. A frame whose path
+/// names one of the tree's files (`files`, and `file` itself), as frames
+/// are named (`tree_path`), lies in the longest of them that it names;
+/// one whose path names none of them (a build that names a file only by
+/// its name, a `#line` directive) lies in `file` where either path ends
+/// the other at a directory boundary (`same_file`).
+pub fn in_file(frame: &str, file: &str, files: &[String]) -> bool {
+    frame_path(frame).is_some_and(|path| is_file(path, file, files))
+}
+
+/// Whether a path, as a build or a tool spelled it, is `file` of the tree
+/// (`in_file`): the longest of the tree's files (`files`, and `file`
+/// itself) that it names, or, where it names none, the file it ends or
+/// that ends it at a directory boundary. A coverage listing names files
+/// the way frames do.
+pub fn is_file<S: AsRef<str>>(path: &str, file: &str, files: &[S]) -> bool {
+    match files.iter().map(AsRef::as_ref).chain(std::iter::once(file)).filter(|f| names_path(path, f)).max_by_key(|f| f.len()) {
+        Some(named) => named == file,
+        None => same_file(path, file),
+    }
 }
 
 /// Is one of a race's accesses in the predicted place: a frame of
 /// `accesses` that names one of `functions` or lies in `file`?
-pub fn access_in(accesses: &[Vec<String>], functions: &[String], file: &str) -> bool {
-    accesses.iter().flatten().any(|f| names(f, functions) || in_file(f, file))
+pub fn access_in(accesses: &[Vec<String>], functions: &[String], file: &str, files: &[String]) -> bool {
+    accesses.iter().flatten().any(|f| names(f, functions) || in_file(f, file, files))
 }
 
 /// True when some *target* frame names one of `functions` (the candidate's
@@ -1373,10 +1400,9 @@ pub fn frame_in(sig: &CrashSignature, functions: &[String]) -> bool {
     sig.frames.iter().filter(|f| !is_driver_frame(f)).any(|f| names(f, functions))
 }
 
-/// True when some target frame is in `file` (basename comparison;
-/// amalgamated units and `#line` directives make full paths unreliable).
-pub fn frame_in_file(sig: &CrashSignature, file: &str) -> bool {
-    sig.frames.iter().filter(|f| !is_driver_frame(f)).any(|f| in_file(f, file))
+/// True when some target frame is in `file` (`in_file`).
+pub fn frame_in_file(sig: &CrashSignature, file: &str, files: &[String]) -> bool {
+    sig.frames.iter().filter(|f| !is_driver_frame(f)).any(|f| in_file(f, file, files))
 }
 
 /// True when the innermost frame a report has in the scanned tree (the
@@ -1386,9 +1412,9 @@ pub fn frame_in_file(sig: &CrashSignature, file: &str) -> bool {
 /// named by the caller, at one of the function's lines. A frame further
 /// out, another function of the file, or one on the path is not the
 /// function raising the report.
-pub fn innermost_in(sig: &CrashSignature, function: &str, file: &str, range: (u32, u32)) -> bool {
+pub fn innermost_in(sig: &CrashSignature, function: &str, file: &str, range: (u32, u32), files: &[String]) -> bool {
     let Some(f) = sig.frames.iter().find(|f| !is_driver_frame(f)) else { return false };
-    if !in_file(f, file) {
+    if !in_file(f, file, files) {
         return false;
     }
     let name = f.split_whitespace().next().unwrap_or("");
@@ -1502,7 +1528,7 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert!(o.report.contains("SUMMARY"));
         assert!(frame_in(&sig, &["inflate".to_string()]));
         assert!(!frame_in(&sig, &["inflateInit2_".to_string()]), "allocation history is not the fault frame");
-        assert!(frame_in_file(&sig, "src/inflate.c"));
+        assert!(frame_in_file(&sig, "src/inflate.c", &[]));
         assert!(signal_class_matches(ExpectedSignal::Asan, CweFamily::Spatial, &o));
         assert!(signal_class_matches(ExpectedSignal::Crash, CweFamily::Spatial, &o));
         assert!(signal_class_matches(ExpectedSignal::Ubsan, CweFamily::Spatial, &o), "one build, one class");
@@ -1628,7 +1654,7 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
     fn driver_frames_never_count_and_abort_assertions_keep_their_trace() {
         let sig = CrashSignature { tool: "assertion".into(), kind: "assertion".into(), frames: vec!["apply_patch .ngnomes-repro/repro.c:15".into()], headline: String::new() };
         assert!(!frame_in(&sig, &["apply_patch".to_string()]), "a driver function named after a target function is still the driver");
-        assert!(!frame_in_file(&sig, "repro.c"));
+        assert!(!frame_in_file(&sig, "repro.c", &[]));
         assert!(driver_raised(&sig));
         let text = "repro: .ngnomes-repro/repro.c:9: main: Assertion `it == NULL' failed.\n==1==ERROR: AddressSanitizer: ABRT on unknown address 0x0 (pc 0x1)\n    #0 0x1 in abort /lib/x.c:1\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:9\n    #2 0x3 in __libc_start_main (/lib/libc.so.6+0x2)\n";
         let o = parse(&out(Some(1), text, false), &["/work/", ".ngnomes-repro"]);
@@ -1653,10 +1679,10 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         let o = parse(&out(Some(1), report, false), &markers);
         assert_eq!(o.signature.as_ref().unwrap().frames, vec!["rec_read src/rec.c:60", "rec_next src/rec.c:30", "main .ngnomes-repro/ngnomes_replay.c:107"]);
         assert_eq!(o.released, vec!["rec_free src/rec.c:80", "rec_body src/rec.c:16", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:6"]);
-        let spot = Spot { function: "rec_body", file: "src/rec.c", range: (6, 18) };
+        let spot = Spot { function: "rec_body", file: "src/rec.c", range: (6, 18), files: &[] };
         assert_eq!(at_candidate(o.signature.as_ref().unwrap(), &spot), Innermost::Elsewhere("rec_read src/rec.c:60".into()));
         assert_eq!(released_at(&o, &spot), Innermost::Below { frame: "rec_free src/rec.c:80".into(), at: "rec_body src/rec.c:16".into() }, "released in what rec_body called");
-        assert_eq!(released_at(&o, &Spot { function: "rec_parse", file: "src/rec.c", range: (20, 30) }), Innermost::Elsewhere("rec_free src/rec.c:80".into()));
+        assert_eq!(released_at(&o, &Spot { function: "rec_parse", file: "src/rec.c", range: (20, 30), files: &[] }), Innermost::Elsewhere("rec_free src/rec.c:80".into()));
         // The harness's call each stack ran under: the release in rec_body, the use under code's main.
         assert_eq!(harness_call(&o.released), Some(("LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:6", "rec_body")));
         assert_eq!(harness_call(&o.signature.as_ref().unwrap().frames), Some(("main .ngnomes-repro/ngnomes_replay.c:107", "rec_next")));
@@ -1695,9 +1721,9 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         let accesses = race_accesses(deep);
         assert_eq!(accesses, vec![vec!["url_match_connect_config lib/url.c:608".to_string(), "url_match_conn lib/url.c:969".to_string()], vec!["cf_dns_connect lib/vdns/cf-dns.c:321".to_string(), "Curl_conn_connect lib/connect.c:321".to_string()]]);
         // A caller further up in the candidate's file does not place it.
-        assert!(!access_in(&accesses, &["cpool_remove_conn".to_string(), "Curl_cpool_find".to_string()], "lib/conncache.c"));
-        assert!(access_in(&accesses, &["cf_dns_connect".to_string()], "lib/conncache.c"));
-        assert!(access_in(&accesses, &[], "lib/url.c"));
+        assert!(!access_in(&accesses, &["cpool_remove_conn".to_string(), "Curl_cpool_find".to_string()], "lib/conncache.c", &[]));
+        assert!(access_in(&accesses, &["cf_dns_connect".to_string()], "lib/conncache.c", &[]));
+        assert!(access_in(&accesses, &[], "lib/url.c", &[]));
         // A race on a coverage counter is skipped; the report after it counts.
         let counter = real.replace("global 'keylog_file_fp'", "global '__gcov0.keylog_open'");
         assert!(parse(&out(Some(66), &counter, false), &[]).signature.is_none());
@@ -1771,7 +1797,7 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
     /// the stack's frame at the same line.
     #[test]
     fn the_innermost_frame_is_placed_against_the_candidate() {
-        let spot = Spot { function: "rec_body", file: "src/rec.c", range: (6, 18) };
+        let spot = Spot { function: "rec_body", file: "src/rec.c", range: (6, 18), files: &[] };
         let at = |frames: &[&str]| at_candidate(&CrashSignature { tool: "asan".into(), kind: "heap-buffer-overflow".into(), frames: frames.iter().map(|f| f.to_string()).collect(), headline: String::new() }, &spot);
         assert_eq!(at(&["rec_body src/rec.c:14", "rec_parse src/rec.c:21"]), Innermost::Candidate("rec_body src/rec.c:14".into()));
         assert!(at(&["rec_parse src/rec.c:14", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1.c:5"]).at_candidate(), "a static folded into its caller keeps its lines");
@@ -1820,7 +1846,7 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
             let lines: Vec<String> = frames.iter().enumerate().map(|(k, f)| format!("    #{k} 0x{k}1 in {f}")).collect();
             format!("==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nREAD of size 1 at 0x6020 thread T0\n{}\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow\n", lines.join("\n"))
         };
-        let spot = Spot { function: "rec_body", file: "src/rec.c", range: (6, 18) };
+        let spot = Spot { function: "rec_body", file: "src/rec.c", range: (6, 18), files: &[] };
         let deep = parse(&out(Some(1), &report(&["rec_deep3 /work/src/rec.c:93:5", "rec_deep2 /work/src/rec.c:85:5", "rec_deep1 /work/src/rec.c:77:5", "rec_helper /work/src/rec.c:31:5", "rec_body /work/src/rec.c:12:5", "rec_helper /work/src/rec.c:30:5", "rec_body /work/src/rec.c:12:5", "LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-1.c:5:3"]), false), &markers).signature.unwrap();
         assert_eq!(deep.frames.iter().filter(|f| f.starts_with("rec_body ")).count(), 1, "{:?}", deep.frames);
         assert_eq!(at_candidate(&deep, &spot), Innermost::Elsewhere("rec_deep3 src/rec.c:93".into()));
@@ -1837,7 +1863,7 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         let report = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nREAD of size 1 at 0x6020 thread T0\n    #0 0x55 in rec_body(unsigned char const*, unsigned long) /work/.ngnomes-repro/fuzz-1c9e04aa.cc:7:44\n    #1 0x56 in Rec::parse(unsigned char const*, unsigned long) const /work/src/rec.cc:14:5\n    #2 0x57 in int read<int>(unsigned char const*&) /work/src/rec.cc:30:3\n    #3 0x58 in (anonymous namespace)::helper(int) /work/src/rec.cc:40:1\n    #4 0x59 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?\n    #5 0x5a in foo(int, char) (/work/librec.so+0x12)\n    #6 0x5b in fuzzer::GlobalEnv::secondsSinceProcessStartUp() const fuzzer.o:?\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow /work/.ngnomes-repro/fuzz-1c9e04aa.cc:7:44 in rec_body(unsigned char const*, unsigned long)\n";
         let sig = parse(&out(Some(1), report, false), &markers).signature.unwrap();
         assert_eq!(sig.frames, vec!["rec_body .ngnomes-repro/fuzz-1c9e04aa.cc:7", "Rec::parse src/rec.cc:14", "read<int> src/rec.cc:30", "helper src/rec.cc:40"]);
-        let spot = Spot { function: "rec_body", file: "src/rec.cc", range: (6, 18) };
+        let spot = Spot { function: "rec_body", file: "src/rec.cc", range: (6, 18), files: &[] };
         assert_eq!(at_candidate(&sig, &spot), Innermost::Driver("rec_body .ngnomes-repro/fuzz-1c9e04aa.cc:7".into()), "the harness's own function");
         assert!(driver_raised(&sig));
         assert!(is_driver_frame("rec_body(unsigned char const*, unsigned long) .ngnomes-repro/fuzz.cc:7"), "the place is the last word");
@@ -1947,6 +1973,38 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         }
     }
 
+    /// A frame lies in a file by its path: another file of the tree with
+    /// the same name, at a line of the candidate's range or in a function
+    /// of the candidate's name, is another file's. A path that names no
+    /// file of the tree lies in the file it ends, or that ends it, at a
+    /// directory boundary.
+    #[test]
+    fn a_frame_lies_in_its_own_file_not_in_a_namesake() {
+        let files: Vec<String> = ["libavcodec/utils.c", "libavformat/utils.c", "libavcodec/a.c", "libavcodec/b.c", "utils.c"].iter().map(|f| f.to_string()).collect();
+        let other = "ff_read_frame_flush libavformat/utils.c:550";
+        assert!(!in_file(other, "libavcodec/utils.c", &files) && in_file(other, "libavformat/utils.c", &files));
+        assert!(!in_file(other, "utils.c", &files), "the top-level file of that name is another file");
+        assert!(in_file("avcodec_align_dimensions2 libavcodec/utils.c:520", "libavcodec/utils.c", &files));
+        assert!(in_file("avcodec_align_dimensions2 ../../libavcodec/utils.c:520", "libavcodec/utils.c", &files), "a build outside the tree");
+        assert!(in_file("f utils.c:10", "utils.c", &files));
+        // A path that names no file of the tree: by the path's end.
+        assert!(in_file("f build/libavcodec/utils.c:10", "libavcodec/utils.c", &[]));
+        assert!(!in_file("f gen/utils.c:10", "libavcodec/utils.c", &[]), "a namesake in another directory");
+        // Placed against a candidate: the namesake's frame is no frame of it, by line or by name.
+        let spot = Spot { function: "avcodec_align_dimensions2", file: "libavcodec/utils.c", range: (500, 600), files: &files };
+        assert!(!on_stack(&[other.to_string()], &spot), "a line of the range in another file's utils.c");
+        assert!(on_stack(&["avcodec_align_dimensions2 libavcodec/utils.c:530".to_string()], &spot));
+        let sig = |frame: &str| CrashSignature { tool: "asan".into(), kind: "heap-buffer-overflow".into(), frames: vec![frame.to_string(), "main .ngnomes-repro/repro.c:3".into()], headline: String::new() };
+        assert!(!frame_in_file(&sig(other), "libavcodec/utils.c", &files));
+        assert!(!innermost_in(&sig(other), "avcodec_align_dimensions2", "libavcodec/utils.c", (500, 600), &files));
+        let decode = Spot { function: "decode_frame", file: "libavcodec/a.c", range: (100, 200), files: &files };
+        assert_eq!(at_candidate(&sig("decode_frame libavcodec/b.c:900"), &decode), Innermost::Elsewhere("decode_frame libavcodec/b.c:900".into()), "a static of the same name in another file");
+        assert_eq!(at_candidate(&sig("decode_frame libavcodec/a.c:150"), &decode), Innermost::Candidate("decode_frame libavcodec/a.c:150".into()));
+        assert!(!ran_in(&sig("decode_frame libavcodec/b.c:900"), &decode));
+        let race = vec![vec!["ff_read_frame_flush libavformat/utils.c:550".to_string()]];
+        assert!(!access_in(&race, &[], "libavcodec/utils.c", &files));
+    }
+
     /// A stack is read whole: the frame that places a report may lie far
     /// from the fault. A model is shown its innermost eight, and told how
     /// many more there are.
@@ -1962,10 +2020,10 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert!(shown.starts_with("rec_step0 src/rec.c:100 ← rec_step1") && shown.contains("rec_step7 src/rec.c:107 ← … (5 more)") && !shown.contains("rec_step8"), "{shown}");
         assert_eq!(super::shown(&sig.frames[..3]), "rec_step0 src/rec.c:100 ← rec_step1 src/rec.c:101 ← rec_step2 src/rec.c:102");
         // The stack passes through a function at any depth, by its name in its file or at one of its lines.
-        assert!(on_stack(&sig.frames, &Spot { function: "rec_step11", file: "src/rec.c", range: (1, 2) }));
-        assert!(on_stack(&sig.frames, &Spot { function: "rec_inlined", file: "src/rec.c", range: (110, 120) }));
-        assert!(!on_stack(&sig.frames, &Spot { function: "rec_step11", file: "src/other.c", range: (1, 2) }));
-        assert!(!on_stack(&sig.frames, &Spot { function: "main", file: "repro.c", range: (1, 9) }), "the driver's frames are not the project's");
+        assert!(on_stack(&sig.frames, &Spot { function: "rec_step11", file: "src/rec.c", range: (1, 2), files: &[] }));
+        assert!(on_stack(&sig.frames, &Spot { function: "rec_inlined", file: "src/rec.c", range: (110, 120), files: &[] }));
+        assert!(!on_stack(&sig.frames, &Spot { function: "rec_step11", file: "src/other.c", range: (1, 2), files: &[] }));
+        assert!(!on_stack(&sig.frames, &Spot { function: "main", file: "repro.c", range: (1, 9), files: &[] }), "the driver's frames are not the project's");
         assert_eq!(innermost_project(&["? src/rec.c:5".to_string(), "rec_a src/rec.c:5".to_string()]), Some("rec_a src/rec.c:5"));
         assert_eq!(innermost_project(&["main .ngnomes-repro/r.c:1".to_string(), "? src/rec.c:5".to_string()]), Some("? src/rec.c:5"));
     }

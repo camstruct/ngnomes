@@ -72,8 +72,10 @@ pub struct Site {
 }
 
 impl Site {
-    pub fn spot(&self) -> outcome::Spot<'_> {
-        outcome::Spot { function: &self.function, file: &self.file, range: self.range }
+    /// Where the function is, for `outcome::on_stack`; `files` are the
+    /// tree's source files.
+    pub fn spot<'a>(&'a self, files: &'a [String]) -> outcome::Spot<'a> {
+        outcome::Spot { function: &self.function, file: &self.file, range: self.range, files }
     }
 }
 
@@ -402,14 +404,14 @@ impl Target {
 
     /// Where the candidate is, for `outcome::at_candidate`.
     pub fn spot(&self) -> outcome::Spot<'_> {
-        outcome::Spot { function: &self.function, file: &self.file, range: self.range }
+        outcome::Spot { function: &self.function, file: &self.file, range: self.range, files: self.facts.files() }
     }
 
     /// The candidate's place and, where the verifier corrected the claim
     /// to another function, that function's: a frame of either is the
     /// candidate's on a driver's report.
     pub fn places(&self) -> Vec<outcome::Spot<'_>> {
-        std::iter::once(self.spot()).chain(self.ties.corrected.as_ref().map(Site::spot)).collect()
+        std::iter::once(self.spot()).chain(self.ties.corrected.as_ref().map(|c| c.spot(self.facts.files()))).collect()
     }
 
     /// The lines of the candidate's file a run's coverage reports on: its
@@ -434,8 +436,7 @@ impl Target {
     /// for), and the claim was not corrected to a function in another
     /// file, of which the candidate's file says nothing.
     pub fn coverage_valid(&self, reach: &ngnomes_core::domain::ReachabilitySignals) -> bool {
-        let base = |f: &str| f.rsplit('/').next().unwrap_or(f).to_string();
-        reach.known && reach.project_counters && !self.ties.promoted && self.ties.corrected.as_ref().is_none_or(|c| base(&c.file) == base(&self.file))
+        reach.known && reach.project_counters && !self.ties.promoted && self.ties.corrected.as_ref().is_none_or(|c| c.file == self.file)
     }
 }
 
@@ -1169,13 +1170,13 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
     // them: a frame of the candidate's file far up one stack is a caller
     // both threads share, and the race under it may be any other code's.
     let accesses = if sig.tool == "tsan" && sig.kind.contains("race") { outcome::race_accesses(&obs.report) } else { Vec::new() };
-    if !accesses.is_empty() && !outcome::access_in(&accesses, &target.scope_functions, &target.file) {
+    if !accesses.is_empty() && !outcome::access_in(&accesses, &target.scope_functions, &target.file, target.facts.files()) {
         let racing: Vec<&str> = accesses.iter().filter_map(|a| a.first()).map(String::as_str).collect();
         return (false, format!("{} {} fits the prediction, but neither racing access ({}) is in {}, in its file or on its path: this race is between other code, not the predicted defect (side observation). Make the candidate's own unsynchronised access race", sig.tool, sig.kind, racing.join(" and "), target.function));
     }
     // The function a corrected verdict names is in the predicted place too.
-    let corrected = target.ties.corrected.as_ref().is_some_and(|s| outcome::on_stack(&sig.frames, &s.spot()));
-    let in_place = outcome::frame_in(sig, &target.scope_functions) || outcome::frame_in_file(sig, &target.file) || corrected;
+    let corrected = target.ties.corrected.as_ref().is_some_and(|s| outcome::on_stack(&sig.frames, &s.spot(target.facts.files())));
+    let in_place = outcome::frame_in(sig, &target.scope_functions) || outcome::frame_in_file(sig, &target.file, target.facts.files()) || corrected;
     let family_ok = outcome::family_matches(c.family, obs);
     // The report the verified claim predicts, named before reproduction:
     // that report, and no other, counts whether or not the family's kinds
@@ -1187,7 +1188,7 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
     // shown by its rule's assertion alone.
     let predicted = c.verification.as_ref().and_then(Verification::predicts);
     let as_predicted = c.family != CweFamily::Logic && predicted.is_some_and(|k| k.is(sig));
-    let own = outcome::innermost_in(sig, &target.function, &target.file, target.range);
+    let own = outcome::innermost_in(sig, &target.function, &target.file, target.range, target.facts.files());
     let accepted = "submit_reproducer will be accepted for this exact build/run";
     let placed = |what: String| match placed_by_stacks(target, obs, sig, reach) {
         Ok(None) => (true, format!("MATCH: {what}; {accepted}")),
@@ -1256,7 +1257,7 @@ fn never_ran(target: &Target, obs: &Observed, sig: &CrashSignature, reach: &ngno
     if target.places().iter().any(|p| stacks.iter().any(|s| outcome::on_stack(s, p))) {
         return None;
     }
-    if !reach.file_reached && stacks.iter().any(|s| s.iter().any(|f| !outcome::is_driver_frame(f) && outcome::in_file(f, &target.file))) {
+    if !reach.file_reached && stacks.iter().any(|s| s.iter().any(|f| !outcome::is_driver_frame(f) && outcome::in_file(f, &target.file, target.facts.files()))) {
         return None;
     }
     let how = if reach.file_reached { "its file ran and the function did not" } else { "its file never ran" };
@@ -1269,7 +1270,7 @@ fn never_ran(target: &Target, obs: &Observed, sig: &CrashSignature, reach: &ngno
 /// A function on `frames` that reads a member the candidate's code
 /// writes, by the facts, and the member.
 fn reader_on<'a>(target: &'a Target, frames: &[String]) -> Option<&'a Reader> {
-    frames.iter().filter(|f| !outcome::is_driver_frame(f)).find_map(|f| target.ties.readers.iter().find(|r| outcome::frame_function(f) == r.function && outcome::in_file(f, &r.file)))
+    frames.iter().filter(|f| !outcome::is_driver_frame(f)).find_map(|f| target.ties.readers.iter().find(|r| outcome::frame_function(f) == r.function && outcome::in_file(f, &r.file, target.facts.files())))
 }
 
 /// The stack a use after free used the block on: AddressSanitizer's own
@@ -3212,6 +3213,40 @@ mod tests {
     }
 
     const MAIN: &str = "main /work/.ngnomes-repro/repro.c:9";
+
+    /// A report is placed by the path of the file its frame lies in: in a
+    /// tree with two `utils.c`, a fault in the other one, at a line of the
+    /// candidate's range or in a function of its name, is no frame of the
+    /// candidate, by the path rule or the own-place rule, and does not show
+    /// that the candidate ran. Moved through a fix's hunks, the candidate's
+    /// range would no longer cover that line and the same report, which the
+    /// fix never touched, would read as silenced.
+    #[test]
+    fn a_report_in_a_namesake_file_is_not_the_candidates() {
+        let mut t = rec_target(CweFamily::Spatial, ExpectedSignal::Asan);
+        (t.candidate.function_name, t.candidate.primary_location.file) = ("avcodec_align_dimensions2".into(), PathBuf::from("libavcodec/utils.c"));
+        (t.file, t.function, t.range, t.scope_functions) = ("libavcodec/utils.c".into(), "avcodec_align_dimensions2".into(), (500, 600), vec!["avcodec_align_dimensions2".into()]);
+        t.facts = Arc::new(crate::observe::Facts::default().with_files(&["libavcodec/utils.c", "libavformat/utils.c"]));
+        let markers = tree_markers("/work", &t);
+        let run = |frame: &str| {
+            let out = ngnomes_sandbox::CommandOutput { command: "./r".into(), exit_code: Some(1), timed_out: false, refused: false, stdout: String::new(), stderr: asan("heap-buffer-overflow", &[frame, MAIN]), duration_ms: 1 };
+            outcome::parse(&out, &markers)
+        };
+        let other = run("ff_read_frame_flush /work/libavformat/utils.c:550");
+        let (ok, why) = judge(&t, &other, &no_coverage());
+        assert!(!ok && why.contains("no project frame is in avcodec_align_dimensions2"), "{why}");
+        let mut reach = no_coverage();
+        ran_by_frames(&t, &other, &mut reach);
+        assert!(!reach.function_reached && !reach.known, "a namesake's frame shows nothing of the candidate");
+        let own = run("avcodec_align_dimensions2 /work/libavcodec/utils.c:550");
+        assert!(judge(&t, &own, &no_coverage()).0, "{}", judge(&t, &own, &no_coverage()).1);
+        // By the own-place rule too: a static of the candidate's name in another file.
+        let mut decode = t.own();
+        (decode.function, decode.file, decode.range) = ("decode_frame".into(), "libavcodec/utils.c".into(), (100, 200));
+        let static_elsewhere = run("decode_frame /work/libavformat/utils.c:900");
+        let (ok, why) = judge(&decode, &static_elsewhere, &no_coverage());
+        assert!(!ok && why.contains("which is not decode_frame()"), "{why}");
+    }
 
     /// A driver is written for one claim: its report is the claim's where
     /// the candidate's function is on the report's own stack, at any depth,

@@ -838,7 +838,7 @@ pub fn decide(plan: &Plan, target: &Target, facts: &Facts, workdir: &str, run: &
     let released = matches!(plan.prediction, StatePrediction::AccessAfterRelease { .. });
     let label = if released { "access after release" } else { "write outside an object" };
     let sig = CrashSignature { tool: TOOL.into(), kind: plan.prediction.kind().into(), frames: first.frames.clone(), headline: format!("{label}: {}() at {} {}", first.writer, first.place, first.what) };
-    if !(outcome::frame_in(&sig, &target.scope_functions) || outcome::frame_in(&sig, std::slice::from_ref(&target.function)) || outcome::frame_in_file(&sig, &target.file)) {
+    if !(outcome::frame_in(&sig, &target.scope_functions) || outcome::frame_in(&sig, std::slice::from_ref(&target.function)) || outcome::frame_in_file(&sig, &target.file, target.facts.files())) {
         return Decision::of(ObservationStatus::NotHeld, format!("{}() at {} {}, but that function is neither {}() nor on its path or in its file: a {label} elsewhere is not this candidate's defect", first.writer, first.place, first.what, target.function));
     }
     let control = match control {
@@ -890,7 +890,7 @@ pub fn decide_format(target: &Target, facts: &Facts, workdir: &str, canary: &str
             (Some((caller, place)), _) => {
                 let frames: Vec<String> = project.iter().map(|(f, p)| format!("{f} {p}")).collect();
                 let sig = CrashSignature { tool: BREAKPOINT.into(), kind: StatePrediction::InputAsFormat.kind().into(), frames, headline: format!("input used as a format: {caller}() at {place} calls {sink}() with a format that carries the reproducer's canary") };
-                if outcome::frame_in(&sig, &target.scope_functions) || outcome::frame_in(&sig, std::slice::from_ref(&target.function)) || outcome::frame_in_file(&sig, &target.file) {
+                if outcome::frame_in(&sig, &target.scope_functions) || outcome::frame_in(&sig, std::slice::from_ref(&target.function)) || outcome::frame_in_file(&sig, &target.file, target.facts.files()) {
                     let mut report = format!("State observed under gdb (breakpoints on the C library's formatted-output functions), decided by code.\nPrediction: {}.\n\nRun: {}\nCanary: {canary}\n  {sink}() was called with the format `{}`\n", describe(&StatePrediction::InputAsFormat), run.trim(), hit.format.as_deref().unwrap_or("").chars().take(200).collect::<String>().replace('\n', "\\n"));
                     for (n, f) in sig.frames.iter().enumerate() {
                         report.push_str(&format!("    #{n} {f}\n"));
