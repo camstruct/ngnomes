@@ -1283,6 +1283,8 @@ def summary(rows, totals, cutoff=None, out=sys.stdout, record_of=None):
         w("left out of the control(s), their fix could not be applied there: %s\n" % ", ".join(apart))
     n = len(rows)
     if not n:
+        # A control's scoreboard, or a summary of controls alone, says which code scored it too.
+        scored_by(everything, w)
         return
     # Each count is of what was observed for it: a patch does not stand in
     # for a check that was not run, and `patched` is a patch for the cluster

@@ -819,6 +819,15 @@ class Scoreboard(ScanSet):
         self.assertEqual(total["not_in_control"], ["in-fill"])
         # The fix's own lines there, numbered in the control.
         self.assertEqual(st["cases"][0]["places"][0]["changed"], [13, 14])
+        # A control's scoreboard says which measurement code scored it, and
+        # whether a review held that code, as a scan's does.
+        script, scored = os.path.join(HERE, "setscore.py"), self.at("control-scored.json")
+        table = run(sys.executable, "-I", script, self.sets, "s", self.scan, self.repo.path, "--control-of", control, record, "--json", scored)
+        with open(scored) as fh:
+            digest = json.load(fh)["total"]["measured"]
+        self.assertIn("on the control tree(s), with the fixes in: 1 of 1 defect(s) still at the fix (in-copy)\n", table)
+        self.assertIn("scored by measurement code %s (scripts/measured.py digest)" % digest[:12], table)
+        self.assertIn("scored by measurement code %s (scripts/measured.py digest)" % digest[:12], run(sys.executable, "-I", script, "--summary", scored))
 
 
 # A function and three fixes of it, one after the other: a bound, then a
