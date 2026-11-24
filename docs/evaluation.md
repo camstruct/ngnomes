@@ -713,10 +713,11 @@ once however many such calls it holds:
   `ff_get_buffer`, whose `AVERROR` returns were all it had.
 - Each function's prompt showed at most four differences, the first in
   the order the facts record them (callee by name), and did not say how
-  many it left out. Replayed on dev and trial trees no design read
-  (`arms_display`, no model), that hid the lines below; every one is
-  shown now, a tested line's text once, up to 40 a function, which none
-  of these reaches:
+  many it left out. Replayed on dev and trial trees, each whole
+  (`arms_display`, no model; curl's is the tree the change was designed
+  on, and its design measured none of the others), that hid the lines
+  below; every one is shown now, a tested line's text once, up to 40 a
+  function, which none of these reaches:
 
   | Tree | Functions with a difference | Lines | Hidden by four | Largest function now |
   |---|---|---|---|---|
@@ -724,7 +725,7 @@ once however many such calls it holds:
   | zlib c21cbec | 3 | 6 | 0 | `inflate`, 2 lines, 1,096 characters |
   | libpng a70313d | 14 | 53 | 18 (34%) | `png_image_read_colormap`, 12 lines, 4,025 characters |
   | libexpat f1368246 | 4 | 43 | 32 (74%) | `doProlog`, 24 lines, 9,762 characters |
-  | libexpat at 6890c80750's parent | 3 | 43 | 33 (77%) | `doProlog`, 25 lines, 9,778 characters |
+  | libexpat at 6890c80750's parent | 4 | 44 | 33 (75%) | `doProlog`, 25 lines, 9,778 characters |
   | libexpat at 4007706509's parent | 3 | 23 | 13 (57%) | `doProlog`, 12 lines, 4,712 characters |
   | libxml2 2034036d | 81 | 201 | 53 (26%) | `xmlRelaxNGValidateState`, 25 lines, 6,685 characters |
   | curl, the audit scan's tree (tuned on) | 49 | 91 | 7 (8%) | `http_add_hd`, 7 lines, 2,483 characters |
@@ -1069,7 +1070,7 @@ into a memory or resource point.
 | Scan | Raw points | Kept: all it absorbed | Kept: as scans run now | Largest survivors stand for (raw points; functions they came from) |
 |---|---|---|---|---|
 | curl, eight files (tuned on) | 2,708 in 201 functions | 840 | 1,209 | 73, 63, 32, 26 (from 11, 8, 4, 2) → 14, 14, 13, 12 (from 1, 1, 2, 1) |
-| libXi, five files (held out) | 1,111 in 56 functions | 189 | 337 | 91, 89, 44, 38 (from 3, 5, 3, 4) → 19, 19, 17, 15 (from 2, 1, 2, 2) |
+| libXi, five files (held out then, dev data since) | 1,111 in 56 functions | 189 | 337 | 91, 89, 44, 38 (from 3, 5, 3, 4) → 19, 19, 17, 15 (from 2, 1, 2, 2) |
 
 - **Likeness chained.** Each point a survivor absorbed added its words
   to what the next was compared with, so a point unlike the first was
