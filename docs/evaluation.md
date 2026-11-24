@@ -1166,24 +1166,24 @@ were replayed by code, no model, on 18 stored scans: the libexpat,
 libxml2, curl, cJSON and zlib trials, a curl bench scan, eleven OpenSSL
 CVE scans and libXi's set.
 
-- Of 740 upheld points, 137 fitted before the change and 116 after.
-  Offering a campaign to a point the verifier left to an observed state,
-  where it also predicts a sanitizer's report, adds 18: five of the
-  OpenSSL scans, among them the points at the fixes of CVE-2025-9230,
-  CVE-2025-11187 and CVE-2025-15467, and thirteen of libXi's. Refusing
-  the signals a reproduction ran into removes 39, 26 of them libxml2's.
-  Taking the resource family by its unbounded-recursion entry adds no
-  upheld point: no upheld one predicts asan, and thirteen unverified ones
-  do.
+- Of 740 upheld points, 116 fit. Offering a campaign to a point the
+  verifier left to an observed state where it also predicts a
+  sanitizer's report lets in 18 the observed state alone would keep
+  out: five points of the OpenSSL scans, among them those at the fixes
+  of CVE-2025-9230, CVE-2025-11187 and CVE-2025-15467, and thirteen of
+  libXi's. Refusing the signals a reproduction ran into keeps out 39, 26
+  of them libxml2's. Taking the resource family by its
+  unbounded-recursion entry lets in no upheld point: none of the entry's
+  upheld points predicts asan, and thirteen unverified ones do.
 - Of the 199 matched driver reproductions, the own-place rule accepts
-  125 at depth two and 132 at any depth with the release stack: a fault
-  in a function the candidate called through a pointer the facts do not
-  resolve, and six uses after free placed by the stack that released
-  the block. Each is the candidate's own defect. Of the 48 reproductions
-  of fitting points outside libXi, five have their fault beyond the
-  facts' callees to depth two, and all five stay refused: in each the
-  driver called the candidate itself. Two of those five lie within two
-  calls on the stack, through edges the facts lack.
+  132; read at depth two alone it would accept 125. The seven are a
+  fault in a function the candidate called through a pointer the facts
+  do not resolve, and six uses after free placed by the stack that
+  released the block, each the candidate's own defect. Five
+  reproductions of fitting points outside libXi have their fault beyond
+  the facts' callees to depth two, and all five are refused: in each
+  the driver called the candidate itself. Two of those five lie within
+  two calls on the stack, through edges the facts lack.
 
 **Observability.** Event emission took 5 ms of a 181-second run; full
 model input and output for its 26 calls took 129 KiB compressed.
