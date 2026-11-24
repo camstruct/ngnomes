@@ -19,12 +19,13 @@
 //! are only the ones a function's name, purpose or points mark.
 //!
 //! A decision whose rules name one of its callees brings that callee in
-//! right after it (`hunt::at_callees`). The plan is printed with them,
+//! right after it (`hunt::at_callees`) where `discovery.callee_targets`
+//! is on, which it is not by default. The plan is printed with them,
 //! and after it what they add within the budget and what they displace
 //! from it (a target of the hunters' list, one of the facts' shape, or
 //! the second run of a question when there are fewer targets than
-//! investigations): the plan without them is the one made when the
-//! callees' bodies are not read. `--floors` measures the tests by which
+//! investigations): the plan without them is the one a scan makes with
+//! the setting off. `--floors` measures the tests by which
 //! a rule names a callee (`rules::Floors`): how many callees the decision
 //! targets would bring in under the strict tests and with each test
 //! loosened or tightened, what the shares come to in rules and names,
@@ -109,7 +110,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let name_of = |id: uuid::Uuid| graph.get(id).map(|f| f.name.clone()).unwrap_or_default();
     let ids = |t: &Target| t.rules.iter().filter_map(|&i| ledger.rules.get(i)).map(|r| r.id.as_str()).collect::<Vec<_>>().join(",");
     println!("{} function(s) annotated in scope, {} investigation target(s): {}", graph.functions.iter().filter(|f| in_scope.contains(&f.file) && graph.units.contains_key(&f.id)).count(), all.len(), Kind::ALL.iter().map(|k| format!("{} {}", by_kind.get(k).copied().unwrap_or(0), k.as_str())).collect::<Vec<_>>().join(", "));
-    println!("\nwith {budget} investigation(s):");
+    println!(
+        "\nwith {budget} investigation(s), the callees a decision's rules name seated ({}):",
+        if ctx.config.discovery.callee_targets { "discovery.callee_targets is on: the plan of this configuration" } else { "discovery.callee_targets is off, as by default: this configuration plans without them" }
+    );
     for (i, t) in planned.iter().enumerate() {
         match t.seat {
             Seat::Named(by) => println!("  {:>3}. {}  [named by the rules of {}: {}]", i + 1, t.label, name_of(by), ids(t)),

@@ -1431,8 +1431,10 @@ impl LlmProvider for NothingMock {
 }
 
 /// A decision the ledger holds to rules calls the function one of them
-/// is about, by its name: that function is asked about next, as a
-/// decision of its own, with the rule that named it first in its task.
+/// is about, by its name: with `discovery.callee_targets` that function is
+/// asked about next, as a decision of its own, with the rule that named it
+/// first in its task. Off, as by default until a bench run shows those
+/// seats pay, it is not.
 #[tokio::test]
 async fn the_callee_a_decisions_rules_name_is_asked_about_next() {
     use ngnomes_core::domain::ProjectRule;
@@ -1446,11 +1448,13 @@ async fn the_callee_a_decisions_rules_name_is_asked_about_next() {
     let store = Arc::new(MemoryStore::new());
     let llm = Arc::new(NothingMock { requests: Mutex::new(vec![]) });
     let mut cfg = investigation_config();
+    assert!(!cfg.discovery.callee_targets, "off by default: a run turns it on");
+    cfg.discovery.callee_targets = true;
     cfg.discovery.rules = true;
     cfg.discovery.specialists = false;
     cfg.discovery.max_points_verified = 0;
     cfg.discovery.hunts = 2;
-    let c = ctx(&root, store.clone(), llm.clone(), cfg);
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone());
     // A stored ledger, as a resumed scan has it: "cookie" is in nearly every rule, "public" and "suffix" in one.
     let rule = |id: &str, rule: &str, quote: &str| ProjectRule { id: id.into(), source: "docs/cookies.md".into(), external: false, quote: quote.into(), rule: rule.into(), subjects: vec![] };
     let mut rules = vec![
@@ -1458,11 +1462,11 @@ async fn the_callee_a_decisions_rules_name_is_asked_about_next() {
         rule("r1", "A cookie whose expiry date has passed is removed from the jar.", "When the expiry date of a cookie is in the past, the cookie is removed from the cookie jar."),
     ];
     rules.extend((2..20).map(|i| rule(&format!("r{i}"), &format!("Header {i} of a cookie response is parsed in order."), "A cookie response header is parsed in the order it was sent.")));
-    store.put_project_rules(c.scan, rules).unwrap();
+    store.put_project_rules(c.scan, rules.clone()).unwrap();
 
     let report = DiscoveryLayer::new().run(&c).await.unwrap();
     assert!(report.summary.contains("investigations: 2 run (2 decision; 1 of the decisions at a callee its caller's rules name), 0 finding(s)"), "{}", report.summary);
-    let requests = llm.requests.lock().unwrap();
+    let requests = llm.requests.lock().unwrap().clone();
     let tasks: Vec<&str> = requests.iter().filter(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains("investigating ONE question"))).map(|r| r.messages[1].content.as_str()).collect();
     let named = tasks.iter().find(|t| t.contains("WHAT THE FACTS SHOW\n`is_public_suffix`")).expect("the named callee was asked about");
     assert!(named.contains("`cookie_add` calls it and is held to rule(s) r0, and by its name this function is where they are enforced") && named.contains("the name carries \"public\", \"suffix\""), "{named}");
@@ -1470,7 +1474,16 @@ async fn the_callee_a_decisions_rules_name_is_asked_about_next() {
     assert!(first.starts_with("r0 "), "the rule that named it comes first: {named}");
     // `expiry_clock` carries the word of rule r1 too, but its body is about nothing in it.
     assert!(!tasks.iter().any(|t| t.contains("`cookie_add` calls it") && t.contains("`expiry_clock`")), "{tasks:?}");
-    drop(requests);
+
+    // Off, as by default: no callee is asked about for its caller's rules.
+    let store = Arc::new(MemoryStore::new());
+    let llm = Arc::new(NothingMock { requests: Mutex::new(vec![]) });
+    cfg.discovery.callee_targets = Config::default().discovery.callee_targets;
+    let c = ctx(&root, store.clone(), llm.clone(), cfg);
+    store.put_project_rules(c.scan, rules).unwrap();
+    let report = DiscoveryLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains(" decision), ") && !report.summary.contains("at a callee its caller's rules name"), "{}", report.summary);
+    assert!(llm.requests.lock().unwrap().iter().all(|r| r.messages.iter().all(|m| !m.content.contains("calls it and is held to rule(s)"))));
     fs::remove_dir_all(&root).ok();
 }
 
@@ -2427,14 +2440,16 @@ impl LlmProvider for ArmsMock {
 /// by the per-function passes, the triage, the verifier of a point there
 /// and an investigation that starts there. The tested line is shown as
 /// the function has it, and a finding or a verdict that quotes it as the
-/// code that enforces the rule on a sibling path stands on it. Switched
-/// off, no prompt shows them.
+/// code that enforces the rule on a sibling path stands on it. Off, as by
+/// default until a bench run shows the lines help, no prompt shows them.
 #[tokio::test]
 async fn every_reader_of_a_dispatch_is_shown_its_arm_differences() {
     let root = dispatch_fixture();
     let store = Arc::new(MemoryStore::new());
     let llm = Arc::new(ArmsMock { requests: Mutex::new(vec![]) });
     let mut cfg = Config::default();
+    assert!(!cfg.discovery.arm_differences, "off by default: a run turns them on");
+    cfg.discovery.arm_differences = true;
     cfg.pipeline.max_parallel_agents = 1;
     cfg.discovery.history = false;
     cfg.discovery.rules = false;
@@ -2469,9 +2484,9 @@ async fn every_reader_of_a_dispatch_is_shown_its_arm_differences() {
     assert_eq!(finding.verdict(), Some(Verdict::Confirmed), "a logic point confirmed on the tested line keeps its verdict");
     assert_eq!(finding.verification.as_ref().unwrap().rule, vec![ngnomes_core::domain::ContractQuote { file: "src/client.c".into(), quote: "if(s->req.sending)".into() }]);
 
-    // Switched off: none of the readers is shown the lines.
+    // Off, as by default: none of the readers is shown the lines.
     let llm = Arc::new(ArmsMock { requests: Mutex::new(vec![]) });
-    cfg.discovery.arm_differences = false;
+    cfg.discovery.arm_differences = Config::default().discovery.arm_differences;
     let c = ctx(&root, Arc::new(MemoryStore::new()), llm.clone(), cfg);
     DiscoveryLayer::new().run(&c).await.unwrap();
     assert!(llm.requests.lock().unwrap().iter().all(|r| r.messages.iter().all(|m| !m.content.contains("calls one arm of a dispatch"))));

@@ -481,10 +481,10 @@ A question is put to a function once: a target on both lists keeps its earlier
 place. The task of an investigation that starts in a function lists what the
 hunters raised there, as guesses to settle with the code they could not see and to
 look past, and apart from them what a verifier has already upheld there, which is
-not to be reported again. It also carries the function's arm differences, as the
-hunters had them. The targets are taken best first, and the investigations end when
-`discovery.hunt_dry_limit` of them in a row report nothing: `discovery.hunts` is a
-ceiling, not a quota.
+not to be reported again. With `discovery.arm_differences` it also carries the
+function's arm differences, as the hunters had them. The targets are taken best
+first, and the investigations end when `discovery.hunt_dry_limit` of them in a row
+report nothing: `discovery.hunts` is a ceiling, not a quota.
 
 | Kind | Target by shape, chosen by code | The question |
 |---|---|---|
@@ -498,18 +498,19 @@ ceiling, not a quota.
 A decision held to rules is often enforced in a function it calls, one named after
 what a rule is about: the check that a cookie's domain is no public suffix, under the
 function that stores the cookie. Read under the caller's question it is one call of
-many. So code reads the decision's direct callees, one definition per name, and finds
-those a rule names: by a word of its name that at most 5% of the ledger's rules use
-and at most 0.5% of the tree's function names carry (one name always may), that no
-other of those callees carries, where the callee's text shares at least three words
-with the rule. A named callee the scan hunts is asked about right after its caller,
-as a decision of its own: its lead says which of the caller's rules name it and by
-which words, and its task shows those rules first, then its own. The facts' shape
-gives up its next seat for it, so the hunters keep two seats in three, and the
-callees its own rules name follow it the same way. It is the function's one decision
-question: a callee whose own target came earlier keeps that place. Which callee to
-ask about is decided by code from names and bodies; what the agent concludes there
-stays its own.
+many. So, with `discovery.callee_targets` (off by default until a bench run shows
+these seats pay), code reads the decision's direct callees, one definition per name,
+and finds those a rule names: by a word of its name that at most 5% of the ledger's
+rules use and at most 0.5% of the tree's function names carry (one name always may),
+that no other of those callees carries, where the callee's text shares at least
+three words with the rule. A named callee the scan hunts is asked about right after
+its caller, as a decision of its own: its lead says which of the caller's rules name
+it and by which words, and its task shows those rules first, then its own. The
+facts' shape gives up its next seat for it, so the hunters keep two seats in three,
+and the callees its own rules name follow it the same way. It is the function's one
+decision question: a callee whose own target came earlier keeps that place. Which
+callee to ask about is decided by code from names and bodies; what the agent
+concludes there stays its own.
 
 With fewer targets than investigations, the best ones are asked a second time. The
 second run comes after the first and is told what the first examined and reported,
@@ -555,7 +556,7 @@ Every hunter is told, beyond the function's code, what the facts show around it:
 | State its callers test before calling it, which it sets only through a function it calls | A path that does not reach the write leaves the flag as it was, and the callers run the step again |
 | The members it hands on that another function releases | Whatever keeps the pointer must not outlive the release |
 | What its callers assume it guarantees | Each caller was annotated alone; only this side can say whether the assumption holds |
-| Its arm differences (`discovery.arm_differences`), one line each and at most four: the callee, the arm that tests the member with the tested line as the function has it (and the local it tests the member through, where it tests a copy), and the arms that do not | A handler chosen by a value someone else sends may act without checking this side's own state (what it asked for, its mode, its role) where a sibling arm checks it. Code finds the shape and not which differences are meant, which most are; the tested line is quotable, so a finding or a verdict can stand on it as the code that enforces the rule on a sibling path. The triage, the verifier of a point in the function and an investigation that starts there are shown the same lines |
+| Its arm differences (`discovery.arm_differences`, off by default until a bench run shows they help), one line each and at most four: the callee, the arm that tests the member with the tested line as the function has it (and the local it tests the member through, where it tests a copy), and the arms that do not | A handler chosen by a value someone else sends may act without checking this side's own state (what it asked for, its mode, its role) where a sibling arm checks it. Code finds the shape and not which differences are meant, which most are; the tested line is quotable, so a finding or a verdict can stand on it as the code that enforces the rule on a sibling path. The triage, the verifier of a point in the function and an investigation that starts there are shown the same lines |
 | The definitions of the constants it uses that hold a number, and of the macros it calls that compute something (`discovery.definitions`) | A length cannot be judged against a name: what a limit is worth is in a header. They are read from the whole tree, also in a scan pointed at a few files. A name the function's own file defines is shown with that file's definitions alone, which are what its code means; any other with the headers', and the hunter is told that a header's is shown whether or not the file includes it, and that which of a name's definitions applies depends on the build. A definition made only where the name is not yet defined (`#ifndef NAME`, `#if !defined(NAME)`, the `#else` of `#ifdef NAME`) is marked as such: a header included before it, or the system's, gives the value in force, so where a file's own definitions of a name are all such defaults the headers' are shown after them |
 
 An agent that asks for a function's source is given the same definitions and
@@ -599,10 +600,11 @@ whole tree (so the documentation is found), callers, callees with their memory
 roles, path to entry, function source, units, object lifespans, and the writers and
 readers of a struct field. The tools that take a function also take a file: without
 one they answer for the definition the name stands for, and a point whose name has
-several definitions tells the verifier which file to give. The point comes with its
-function's arm differences, as its hunters and its triage saw them. It must trace a
-path from an entry point and check every guard. It may correct a description. A run
-that ends without a verdict is repeated once.
+several definitions tells the verifier which file to give. With
+`discovery.arm_differences` the point comes with its function's arm differences, as
+its hunters and its triage saw them. It must trace a path from an entry point and
+check every guard. It may correct a description. A run that ends without a verdict
+is repeated once.
 
 | Verdict | What it takes | What follows |
 |---|---|---|
@@ -1269,7 +1271,7 @@ signals and the verifier do that job today).
 | Area | Limitation |
 |---|---|
 | Triggers | Who decides a trigger is a model's judgement at every stage. Code checks what it can see (the reproducer's approach, an injected allocation failure, the policy passage, the observed signal), so "vulnerability" means that nothing recorded says otherwise, not that reachability by input was proved. A person decides before anything is sent |
-| Investigations | They are few by design (`discovery.hunts`). On a large tree most decisions, surfaces, objects and hand-offs are not asked about, and the ones that are were ranked by simple counts. A callee a decision's rules name is known by a share of the tree's function names, which on a large tree lets common verbs through |
+| Investigations | They are few by design (`discovery.hunts`). On a large tree most decisions, surfaces, objects and hand-offs are not asked about, and the ones that are were ranked by simple counts. With `discovery.callee_targets`, a callee a decision's rules name is known by a share of the tree's function names, which on a large tree lets common verbs through |
 | Shapes | The comparison shape covers two parameters of one struct type: a decision that compares a request with a stored object of another type is found only by its name or purpose, or through the rule ledger. A hand-off is known by the callee's name: a keeper whose name does not say it keeps what it is given is not asked about |
 | Security policy | Found by its file's name. A policy kept in a file called something else, or on a web page, is not read |
 | Fix history | Needs a build image. The benches skip the build and so run without it |

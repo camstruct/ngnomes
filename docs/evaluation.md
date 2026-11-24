@@ -1138,6 +1138,11 @@ model input and output for its 26 calls took 129 KiB compressed.
 - The trigger forecast on a tree other than curl.
 - What a model makes of an arm difference: whether the line makes a pass
   raise the point and a verifier keep it, on curl's and libXi's instances
-  and on held-out selections, and how many false points it adds.
+  and on held-out selections, and how many false points it adds. Until
+  then the line is off by default (`discovery.arm_differences`).
+- The callees a decision's rules name, asked about on a scan set: whether
+  the seats they take find more than the questions they push out, beyond
+  the one controlled case. Until then they are off by default
+  (`discovery.callee_targets`).
 - The class a report is given by code against a maintainer's reading.
 - The libxml2 patches under the corrected suite rules.

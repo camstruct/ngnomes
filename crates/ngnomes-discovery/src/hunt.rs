@@ -14,8 +14,9 @@
 //! in. Code chooses what is asked about, from the facts:
 //!
 //! - **decision**: a function that takes or feeds a security decision
-//!   (`signals::decides`) or that the ledger holds to a rule, and right
-//!   after it each callee its rules name (`at_callees`);
+//!   (`signals::decides`) or that the ledger holds to a rule, and, with
+//!   `discovery.callee_targets` (off by default), right after it each
+//!   callee its rules name (`at_callees`);
 //! - **completeness**: a function that takes two objects of one struct
 //!   type and deals with some of its fields and not others. For a
 //!   comparison that is CWE-1023 by shape: what it leaves out is listed
@@ -555,7 +556,8 @@ pub fn plan(graph: &Graph, sources: Option<&SourceCache>, ledger: &Ledger, leads
 /// (`at_callees`). Such a callee is asked about right after its caller,
 /// with those rules first, and the facts' shape gives up its next seat
 /// for it. The callees its own rules name come after it in the same way.
-/// That needs the callees' bodies; without `sources` no callee is named.
+/// That needs the callees' bodies; without `sources` no callee is named,
+/// and the layer gives them only with `discovery.callee_targets`.
 pub fn targets(graph: &Graph, sources: Option<&SourceCache>, ledger: &Ledger, leads: &Leads, in_scope: &BTreeSet<PathBuf>, logic: bool) -> Vec<Target> {
     let mut by_kind: BTreeMap<Kind, Vec<Target>> = BTreeMap::new();
     let hunted = |f: &&FunctionRecord| is_hunted(graph, in_scope, f);
@@ -1366,6 +1368,14 @@ fn done(ctx: &LayerContext) -> Result<BTreeSet<String>> {
     Ok(ctx.store.artifacts(ctx.scan)?.iter().filter(|a| a.kind == DONE).filter_map(|a| a.created_by.strip_prefix("discovery/hunt/").map(str::to_string)).collect())
 }
 
+/// The bodies `targets` reads to name the callees a decision's rules name
+/// (`at_callees`): only with `discovery.callee_targets`, which is off until
+/// a bench run shows those seats pay. Without them no callee is named, and
+/// the plan is the one the hunters and the facts' shape make alone.
+fn naming_from<'a>(cfg: &ngnomes_core::config::DiscoveryConfig, sources: &'a SourceCache) -> Option<&'a SourceCache> {
+    cfg.callee_targets.then_some(sources)
+}
+
 /// Run the scan's investigations. Their points go to the store as each
 /// one finishes, with a mark, so a resumed scan asks nothing twice.
 pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, lenses: &Arc<Lenses>, in_scope: &BTreeSet<PathBuf>, points: &[VulnerabilityCandidate]) -> Result<Hunted> {
@@ -1375,7 +1385,7 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
         return Ok(out);
     }
     let leads = Arc::new(Leads::of(points));
-    let targets = plan(graph, Some(sources.as_ref()), &lenses.ledger, &leads, in_scope, cfg.logic, cfg.hunts);
+    let targets = plan(graph, naming_from(cfg, sources), &lenses.ledger, &leads, in_scope, cfg.logic, cfg.hunts);
     out.planned = targets.len();
     let finished = done(ctx)?;
     let mut pending: Vec<Target> = targets.into_iter().filter(|t| !finished.contains(&t.key)).collect();
@@ -1463,7 +1473,7 @@ pub async fn again(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceC
     // Every target there is, not this run's plan: the plan follows the
     // points, and the questions that paid were picked from an earlier state of them.
     let leads = Arc::new(Leads::of(points));
-    let targets = targets(graph, Some(sources.as_ref()), &lenses.ledger, &leads, in_scope, cfg.logic);
+    let targets = targets(graph, naming_from(cfg, sources), &lenses.ledger, &leads, in_scope, cfg.logic);
     let todo = paid(&targets, &reported, points, cfg.variants);
     if todo.is_empty() {
         return Ok(Hunted::default());

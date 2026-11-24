@@ -224,7 +224,10 @@ flowchart LR
   path, which a decision needs to be confirmed. Whether a model given the
   line raises the point and keeps it, and how many false points the line
   adds, is not measured yet: until it is, the shape chooses no
-  investigation.
+  investigation, and the line is shown only where a run asks for it
+  (`discovery.arm_differences`, off by default) until a set run shows
+  that a dev set gains and no held-out set loses. The facts record the
+  differences either way.
 
 ### Questions across functions
 
@@ -330,7 +333,10 @@ flowchart LR
   defect's function (from 42nd to 53rd). Of the 6 new ones there, the
   public-suffix check is the only one at a known defect; the per-case
   scans, pointed at a fix's file, say little about that rate. The
-  evidence for the gain is one defect with a controlled comparison.
+  evidence for the gain is one defect with a controlled comparison, so
+  the seats are taken only where a run asks for them
+  (`discovery.callee_targets`, off by default) until a set run shows that
+  a dev set gains and no held-out set loses.
 - **The naming tests were read off one project's words.** Measured on
   the two held-out ledgers there are, the share of rules and the body
   test sit on a plateau rather than at a knee: on libXi the rules of a

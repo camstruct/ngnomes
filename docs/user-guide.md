@@ -316,6 +316,7 @@ only_functions = []             # annotate and hunt only functions with these na
 hunts = 12                      # investigations: strong-tier agents that each take one question across functions (0 = none)
 hunt_max_steps = 30             # tool-calling steps per investigation
 hunt_dry_limit = 12             # stop investigating after this many in a row found nothing (0 = never)
+callee_targets = false          # ask next about each callee a decision's rules name, as a decision of its own (off until a bench run shows it pays)
 specialists = true              # CWE-family prompts where signals flag a family
 specialists_everywhere = false  # false = every specialist but the logic one runs only where data from outside is in play
 ensemble = 1                    # 2 = run the generalist twice and keep the union
@@ -331,7 +332,7 @@ history_max_sites = 12          # functions hunted per pattern
 history_test = true             # test each pattern on its own commit; drop one that cannot tell the fixed code from the unfixed
 field_flows = true              # show each function who writes the fields it reads
 definitions = true              # and the definitions of the constants and macros it uses
-arm_differences = true          # and the calls one arm of a dispatch makes under a test of a member that a sibling arm makes without one
+arm_differences = false         # and the calls one arm of a dispatch makes under a test of a member that a sibling arm makes without one (off until a bench run shows it helps)
 triage = true                   # one main-tier call per function re-ranks its points before any verifier runs
 triage_min_score = 0.1          # generator score below which a point is not triaged
 min_score_to_verify = 0.3

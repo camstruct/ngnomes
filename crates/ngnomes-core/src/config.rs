@@ -515,6 +515,11 @@ pub struct DiscoveryConfig {
     /// With it, `hunts` can be set as a ceiling and left to this to
     /// stop. 0 = run the whole allowance.
     pub hunt_dry_limit: usize,
+    /// Seat, right after a decision the ledger holds to rules, each hunted
+    /// callee those rules name (`hunt::at_callees`), as a decision of its
+    /// own with those rules first. Off by default until a bench run shows
+    /// it helps on the dev sets and no held-out set gets worse.
+    pub callee_targets: bool,
     /// Rejections given a second, independent look: the ones that would
     /// matter most if the verifier was wrong. 0 = none.
     pub challenges: usize,
@@ -579,7 +584,9 @@ pub struct DiscoveryConfig {
     /// Show each function, and the triage, verifier and investigation of
     /// its points, the calls one arm of a dispatch makes under a test of a
     /// struct member that a sibling arm makes without one
-    /// (`FunctionRecord::arm_differences`).
+    /// (`FunctionRecord::arm_differences`). The facts record them either
+    /// way. Off by default until a bench run shows the lines help on the
+    /// dev sets and no held-out set gets worse.
     pub arm_differences: bool,
     /// Collect what the project's documents (and, with
     /// `guidelines.fetch_external`, the specifications they link to)
@@ -603,6 +610,7 @@ impl Default for DiscoveryConfig {
             hunts: 12,
             hunt_max_steps: 30,
             hunt_dry_limit: 12,
+            callee_targets: false,
             challenges: 10,
             variants: 6,
             ensemble: 1,
@@ -624,7 +632,7 @@ impl Default for DiscoveryConfig {
             history_test: true,
             field_flows: true,
             definitions: true,
-            arm_differences: true,
+            arm_differences: false,
             rules: true,
             rules_max_documents: 30,
             rules_max_chunks: 40,
