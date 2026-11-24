@@ -17,8 +17,10 @@ fields):
     manifest, or with one not observed after its run;
   - a record given twice, two records of one scan, and a manifest that
     is of another scan than its record;
-  - a manifest whose binaries changed during the run, or whose
-    measurement code's digest differs after the run from before it, and
+  - a manifest whose binaries changed during the run, whose user's or
+    tree's configuration file did (a later step and the upstream check
+    read the configuration again), or whose measurement code's digest
+    differs after the run from before it, and
     a record scored by other measurement code than its manifest observed
     (scored again since), or scored before records named that code;
   - a record held to no review, unless --unreviewed, which the output
@@ -571,6 +573,12 @@ def own_refusals(name, path, rec, man):
     changed = man["observed"].get("binaries_changed") or []
     if changed:
         out.append("%s: %s changed during the run of %s: what ran is not what the manifest names" % (name, ", ".join(changed), path))
+    # A later step resolved the configuration again from its files: the user's or the tree's changed, and it read another one.
+    moved = [r for r in man["observed"].get("config_changed") or [] if r in ("user", "tree")]
+    if moved:
+        out.append("%s: the %s configuration file changed during the run of %s: its later steps and its upstream check read another configuration "
+                   "than its manifest names (%s)" % (name, " and the ".join("user's" if r == "user" else "tree's" for r in moved), path,
+                                                     ", ".join(str((man.get("config_files") or {}).get(r, {}).get("path")) for r in moved)))
     if "measurement" in man["observed"] and man["observed"]["measurement"] != man.get("measurement"):
         out.append("%s: the measurement code changed between the start of %s and its scoring (%s | %s)" % (
             name, path, manifest.shown(man.get("measurement"), 24), manifest.shown(man["observed"]["measurement"], 24)))

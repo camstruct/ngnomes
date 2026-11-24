@@ -2125,6 +2125,37 @@ class Manifest(Base):
             manifest.measurement_digest = was
         self.assertEqual(seen["measurement"], "after")
 
+    def test_observe_hashes_the_configuration_s_files_again(self):
+        # The user's own file, edited while the run went on (as when a model's allowance ran out).
+        user = self.at("xdg", "ngnomes", "config.toml")
+        os.makedirs(os.path.dirname(user))
+        with open(user, "w") as fh:
+            fh.write('[reproduction]\nmax_iterations = 4\n')
+        out = self.at("m.manifest.json")
+        env = {"XDG_CONFIG_HOME": self.at("xdg")}
+        self.assertEqual(self.make(out, env=env).returncode, 0)
+        self.assertEqual(self.observe(out, env=env).returncode, 0)
+        seen = json.load(open(out))["observed"]
+        self.assertEqual((seen["config_changed"], seen["config_files"]["user"]["sha256"]), ([], sha256(user)))
+        with open(user, "w") as fh:
+            fh.write('[reproduction]\nmax_iterations = 9\n')
+        self.assertEqual(self.observe(out, env=env).returncode, 0)
+        made = json.load(open(out))
+        self.assertEqual((made["observed"]["config_changed"], made["observed"]["config_files"]["user"]["sha256"]), (["user"], sha256(user)))
+        self.assertEqual(made["config_files"]["user"]["sha256"] != sha256(user), True, "what make recorded stays")
+        # A comparison refuses it; neither field is weighed between two manifests.
+        rec = scored(["silenced"])
+        rec["total"]["scan"] = made["observed"]["scan"]
+        path = self.at("m.json")
+        write_json(path, rec)
+        refusals = compare.own_refusals("A", path, rec, made)
+        self.assertIn("A: the user's configuration file changed during the run of %s: its later steps and its upstream check read another configuration than "
+                      "its manifest names (%s)" % (path, user), refusals)
+        self.assertEqual([k for k, _, _ in compare.unexplained(changed(MANIFEST, observed__config_changed=["given"],
+                                                                       observed__config_files={"given": {"path": "/g", "sha256": "g2"}}), MANIFEST)], [])
+        # The given file, rewritten by a bench's later step, is recorded and refuses nothing.
+        self.assertEqual([r for r in compare.own_refusals("A", path, rec, changed(made, observed__config_changed=["given"])) if "configuration file" in r], [])
+
     def test_diff_names_the_fields_that_differ_and_why_one_is_not_weighed(self):
         a, b = self.at("a.json"), self.at("b.json")
         write_json(a, MANIFEST)
