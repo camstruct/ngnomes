@@ -1726,6 +1726,22 @@ class Compare(ts.Scratch):
             self.assertIn("A: %s is held to no review: %s" % (self.at("%s-0.json" % name), said), text, name)
         # Scored by hand on code as reviewed then, with a check pinned at the review and a sets file it read: held.
         self.assertEqual(self.compared(self.arm("by-hand", [scored(["silenced"], review="status", measured=digest)] * 2, [pinned] * 2), good)[0], 0)
+        # Not held by its run's gate for a reason no later review answers: the
+        # checkout's review does not hold it either, though every part of it
+        # is the reviewed code now.
+        for name, review, said in (
+                ("changed", {"unreviewed": True, "changed": ["scripts/setscore.py"]},
+                 "the measurement code changed during its run (scripts/setscore.py), and the steps before its score read the earlier code"),
+                ("sets", {"changed": [], "sets_held": False}, "it was scored with a sets file its run's gate did not hold"),
+                ("record", {"changed": [], "check_record_held": False}, "its check record was not written by the check its run's gate held"),
+                ("unread", {"unreadable": "no such file"}, "its run's record of its gate could not be read when it was scored (no such file)")):
+            record = scored(["silenced"], reviewed=False, measured=digest)
+            record["total"]["review"].update(review)
+            status, text = self.compared(self.arm(name, [record] * 2, [pinned] * 2), good)
+            self.assertEqual(status, 2, (name, text))
+            self.assertIn("A: %s is held to no review: its run's gate says so: %s" % (self.at("%s-0.json" % name), said), text, name)
+            out = io.StringIO()
+            self.assertEqual(compare.compare(self.arm(name + "-told", [record] * 2, [pinned] * 2), good, out=out, unreviewed=True), 0, out.getvalue())
         # With no review here, only a gate's verdict holds a record.
         compare.ROOT = self.at("nowhere")
         status, text = self.compared(self.arm("none", [scored(["silenced"], review="status", measured=digest)] * 2, [pinned] * 2), good)

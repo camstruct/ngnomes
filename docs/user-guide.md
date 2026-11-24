@@ -946,7 +946,11 @@ upstream check and each score, keeps `<label>.measured`, and takes
 and a comparison refuses a record held to no review unless told: not by
 its run's gate, nor, against the checkout's review, by the code that
 scored it, the check its manifest names (by its pin) and the sets file
-it read. A record scored by hand (`--score`, or `setscore.py` itself)
+it read. A record whose gate said why it was not held in a way no later
+review answers (code changed during the run, which the steps before the
+score read as it was; a sets file or a check record the gate did not
+hold; a gate record that could not be read) is not held by the
+checkout's review either. A record scored by hand (`--score`, or `setscore.py` itself)
 has no gate's verdict, so its check is held by its manifest's pin; pass
 the run's `<run>.measured` with `--gate` to score it as the run would.
 

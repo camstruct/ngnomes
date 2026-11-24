@@ -25,7 +25,10 @@ fields):
     then says. A record is held when its run scored it under a gate that
     let the run start on reviewed code, the upstream check it was given
     and the sets file it reads included (setscore.py --gate: `review.by`
-    gate and `reviewed`); else when, against this checkout's review, the
+    gate and `reviewed`); never when that gate's record says why not in a
+    way no later review answers (code changed during the run, a sets file
+    or a check record the gate did not hold, a gate record that could not
+    be read); else when, against this checkout's review, the
     code that scored it is the reviewed code (or, scored without a gate,
     was as reviewed then), the upstream check its manifest names was built,
     by its pin, at a commit whose check code (the source closure of the
@@ -489,11 +492,28 @@ def held(total, man, now):
     closure of the check the list names, is what the review read, with none
     of it changed in the tree it was built from: measured.pin_held; an
     unpinned check is not held), and the sets file it read (its hash is
-    that of a listed path at the review's commit)."""
+    that of a listed path at the review's commit). A record its run's gate
+    scored as not held for a reason the checkout's review cannot answer is
+    not held by it: listed code changed during the run (the steps before
+    the score read the earlier code), a sets file the gate did not hold, a
+    check record another check wrote, or a gate record that could not be
+    read."""
     review = total.get("review") or {}
     gated = review.get("by") == "gate"
     if gated and total.get("reviewed") is True:
         return True, None
+    if gated:
+        against = []
+        if review.get("changed"):
+            against.append("the measurement code changed during its run (%s), and the steps before its score read the earlier code" % ", ".join(review["changed"][:3]))
+        if review.get("sets_held") is False:
+            against.append("it was scored with a sets file its run's gate did not hold")
+        if review.get("check_record_held") is False:
+            against.append("its check record was not written by the check its run's gate held")
+        if review.get("unreadable"):
+            against.append("its run's record of its gate could not be read when it was scored (%s)" % manifest.shown(review["unreadable"], 80))
+        if against:
+            return False, "its run's gate says so: " + "; ".join(against)
     if now is None:
         return False, "this checkout holds no review to hold it to (no marker in bench/measured.json that its commit holds)"
     import measured
