@@ -307,6 +307,9 @@ if [ -z "$CHECK" ] && [ "$UNTIL" != discovery ]; then
   cargo build -q --release --manifest-path "$ROOT/Cargo.toml" -p ngnomes-patch --example upstream_check
   target_dir
   CHECK="$TARGET/release/examples/upstream_check"
+  # The binary built from the code the gate held: its hash goes into the
+  # run's record, so a check built again during the run is a change of it.
+  python3 -I "$ROOT/scripts/measured.py" built "$WORK/results/$RUN.measured" --check "$CHECK" || exit 2
 fi
 CFG="$WORK/setbench.toml"
 # $1 = the functions reproduction is limited to, as a JSON list, or empty:

@@ -923,7 +923,9 @@ upstream check: a pinned one, whose `pin.json` must name a commit whose
 check code is the code the review read, with none of it changed in the
 tree it was built from (an unpinned check given by path is not as
 reviewed), or the check's code in this checkout, for the one
-`setbench.sh` builds here. A run that stops at discovery runs no check,
+`setbench.sh` builds here, and that binary by its hash once it is built
+(a check built again in the target directory during the run is a change
+of it). A run that stops at discovery runs no check,
 so the pipeline it measures may change without a review of its own; a
 comparison that changes the pipeline beyond discovery gives both arms
 the check pinned at the reviewed commit. The run then reads that code as it started on it: before each

@@ -444,6 +444,30 @@ class CheckCode(bench.Scratch):
         self.assertEqual(r.returncode, 1)
         self.assertIn("  changed: crates/d/src/new.rs (new since)\nrefusing the upstream check of s", r.stderr)
 
+    def test_a_check_built_here_is_held_by_its_hash_once_built(self):
+        self.assertEqual(self.guard("mark", "--note", "read").returncode, 0)
+        record = self.at("run.measured")
+        self.assertEqual(self.guard("gate", "--check-here", "--record", record).returncode, 0)
+        binary = self.at("target", "release", "examples", "upstream_check")
+        write(binary, "#!/bin/sh\nexit 0\n")
+        r = self.guard("built", record, "--check", binary)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        kept = json.loads(read(record))
+        self.assertEqual((kept["check"]["path"], kept["check"]["sha256"]), (binary, measured.sha(b"#!/bin/sh\nexit 0\n")))
+        self.assertEqual(self.guard("since", record, "--before", "the upstream check of s").returncode, 0)
+        # Built again in the target directory during the run, from code changed and put back: what checks is not what the run started with.
+        write(binary, "#!/bin/sh\nexit 1\n")
+        r = self.guard("since", record, "--before", "the upstream check of s")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("  changed: the upstream check %s\nrefusing the upstream check of s" % binary, r.stderr)
+        self.assertIn("the upstream check built here from that code: %s" % binary, self.guard("said", record).stdout)
+        # A run given its check builds none.
+        given = self.at("given.measured")
+        self.assertEqual(self.guard("gate", "--unreviewed", "--check", binary, "--record", given).returncode, 0)
+        r = self.guard("built", given, "--check", binary)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("held an upstream check it was given", r.stderr)
+
 
 class GuardedRun(bench.ScanSet):
     """setbench.sh in a checkout of its own whose measured code was
@@ -707,6 +731,21 @@ class GuardedRun(bench.ScanSet):
         made = next((f for f in os.listdir(results) if f.endswith("-s.manifest.json")), None)
         self.assertIsNotNone(made, r.stderr + str(os.listdir(results)))
         self.assertEqual(json.loads(read(os.path.join(results, made)))["binaries"]["ngnomes"]["path"], os.path.join(built, "release", "ngnomes"))
+
+    def test_a_check_built_here_is_named_by_its_hash_in_the_run_s_gate_record(self):
+        # A cargo that builds the scanner's stand-in and a stand-in check in a target directory of its own.
+        built, tools = self.at("cargo-target"), self.at("tools")
+        write(os.path.join(tools, "cargo"), "#!/bin/sh\nif [ \"$1\" = metadata ]; then printf '{\"target_directory\": \"%s\"}\\n'; exit 0; fi\n"
+              "case \"$*\" in *upstream_check*) mkdir -p '%s/release/examples' && printf '#!/bin/sh\\nexit 0\\n' > '%s/release/examples/upstream_check' "
+              "&& chmod +x '%s/release/examples/upstream_check' ;; esac\n" % (built, built, built, built))
+        os.chmod(os.path.join(tools, "cargo"), 0o755)
+        r = self.setbench("--until", "reproduction", env=dict(os.environ, PATH=tools + os.pathsep + os.environ["PATH"], NGNOMES_UPSTREAM_CHECK=""))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        check = os.path.join(built, "release", "examples", "upstream_check")
+        results = os.path.join(self.work, "results")
+        kept = json.loads(read(next(os.path.join(results, f) for f in os.listdir(results) if f.endswith(".measured"))))
+        self.assertEqual((kept["check"]["path"], kept["check"]["sha256"]), (check, self.hash_of(check)))
+        self.assertEqual(self.recorded_review(), (True, {"by": "gate", "unreviewed": False, "check": self.hash_of(check)}))
 
     def test_a_limit_on_reproduction_read_from_changed_code_is_refused(self):
         r = self.setbench("--until", "reproduction", env=dict(self.editing(), NGNOMES_UPSTREAM_CHECK=self.pinned_check()))

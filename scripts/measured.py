@@ -5,6 +5,7 @@
   measured.py status
   measured.py mark --note TEXT
   measured.py gate [--unreviewed] --record FILE [--check UPSTREAM_CHECK | --check-here] [--also FILE]…
+  measured.py built FILE --check UPSTREAM_CHECK
   measured.py since FILE --before STEP
   measured.py said FILE
 
@@ -77,6 +78,12 @@ it, so a change to the pipeline it measures needs no review of its own.
           given, and the hash of each listed path, of each --also file and
           of the check (or of each file of its code, with --check-here) as
           the run starts on them.
+  built   what a run that builds its upstream check here (gate
+          --check-here) calls once it is built: the binary's path and
+          hash go into FILE, so `since` holds the binary the run checks
+          with as it holds a check it is given, and a check built again
+          in the checkout's target directory during the run (from code
+          changed and put back, say) is a change of it.
   since   what the script calls again before each step that reads the
           listed code (a score, a check, the limit set on a later layer):
           exits 0 when the listed paths, the --also files and the check
@@ -99,7 +106,7 @@ scripts/setbench.sh makes the gate call for every run but --generate and
 --score, with the sets file it reads (--also) and, for a run beyond
 discovery, the check it runs: a pinned one given (NGNOMES_UPSTREAM_CHECK),
 that check (--check), else the one it builds from this checkout
-(--check-here); `since` before each set's scan and control, each score,
+(--check-here, and `built` once it is built); `since` before each set's scan and control, each score,
 each upstream check and the limit on a scan's reproduction, and `said`
 under its scoreboard. The staged bench (scripts/stagebench.sh) makes the
 same calls: the gate, with its check and its sets file, once its plan
@@ -718,6 +725,25 @@ def drift(root, kept):
     return out
 
 
+def built(record, binary):
+    """After a run that holds its check's code here builds its upstream
+    check: the binary's path and hash added to the run's record of its
+    gate, as `gate --check` records a check it is given."""
+    kept = started(record)
+    if kept.get("check") and not kept["check"].get("built_here"):
+        sys.exit("measurement code: the run's gate held an upstream check it was given (%s): it builds none here" % kept["check"].get("path"))
+    data = read_file(binary)
+    if data is None:
+        sys.exit("measurement code: no upstream check at %s" % binary)
+    kept["check"] = {"path": os.path.abspath(binary), "sha256": sha(data), "built_here": True}
+    kept["said"] = kept["said"] + ["measurement code: the upstream check built here from that code: %s (%s)" % (os.path.abspath(binary), sha(data)[:16])]
+    try:
+        keep(record, kept)
+    except OSError as e:
+        sys.exit("the run's record of its gate cannot be written to %s: %s" % (record, e))
+    print(kept["said"][-1])
+
+
 def since(root, record, step):
     """Before a step of a run reads the listed code: (go ahead, what to say)."""
     kept = started(record)
@@ -760,7 +786,8 @@ def main(argv):
              "gate": "what a script calls before it starts a measured run: the status, and exit 1 unless the review holds or --unreviewed is given",
              "since": "what a run calls before each step that reads the measured code: exit 1 when it changed since the run's gate, "
                       "unless the run started with --unreviewed",
-             "said": "the run's account of its measurement code, for under its scoreboard"}
+             "said": "the run's account of its measurement code, for under its scoreboard",
+             "built": "what a run that builds its upstream check here calls once it is built: its hash, for `since` to hold it to"}
     sub.add_parser("digest", parents=[common], help=helps["digest"], description=helps["digest"])
     sub.add_parser("status", parents=[common], help=helps["status"], description=helps["status"])
     m = sub.add_parser("mark", parents=[common], help=helps["mark"], description=helps["mark"])
@@ -773,6 +800,9 @@ def main(argv):
                    help="the run builds its upstream check from this checkout: the check's code here is held to the review, and to what the run started on")
     g.add_argument("--also", action="append", default=[], metavar="FILE",
                    help="another file the run reads that decides a score (the sets file): held to the review and to what the run started on")
+    b = sub.add_parser("built", parents=[common], help=helps["built"], description=helps["built"])
+    b.add_argument("record", help="the run's record of its gate")
+    b.add_argument("--check", required=True, help="the upstream check the run built from this checkout")
     n = sub.add_parser("since", parents=[common], help=helps["since"], description=helps["since"])
     n.add_argument("record", help="the run's record of its gate")
     n.add_argument("--before", required=True, help="the step about to run, in words")
@@ -805,6 +835,9 @@ def main(argv):
         return 0 if go else 1
     if a.command == "said":
         print("\n".join(said(root, a.record)))
+        return 0
+    if a.command == "built":
+        built(a.record, a.check)
         return 0
     return gate(root, file, a.unreviewed, a.record, a.check, a.also, a.check_here)
 
