@@ -1169,7 +1169,7 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
     // A data race is placed by its two accesses, not by whoever called
     // them: a frame of the candidate's file far up one stack is a caller
     // both threads share, and the race under it may be any other code's.
-    let accesses = if sig.tool == "tsan" && sig.kind.contains("race") { outcome::race_accesses(&obs.report) } else { Vec::new() };
+    let accesses: Vec<Vec<String>> = if sig.tool == "tsan" && sig.kind.contains("race") { outcome::accesses_of(obs).into_iter().map(|s| s.into_iter().take(2).collect()).collect() } else { Vec::new() };
     if !accesses.is_empty() && !outcome::access_in(&accesses, &target.scope_functions, &target.file, target.facts.files()) {
         let racing: Vec<&str> = accesses.iter().filter_map(|a| a.first()).map(String::as_str).collect();
         return (false, format!("{} {} fits the prediction, but neither racing access ({}) is in {}, in its file or on its path: this race is between other code, not the predicted defect (side observation). Make the candidate's own unsynchronised access race", sig.tool, sig.kind, racing.join(" and "), target.function));
@@ -1277,7 +1277,7 @@ fn reader_on<'a>(target: &'a Target, frames: &[String]) -> Option<&'a Reader> {
 /// stack, ThreadSanitizer's first access.
 fn use_stack(obs: &Observed, sig: &CrashSignature) -> Vec<String> {
     if sig.tool == "tsan" {
-        if let Some(first) = outcome::access_stacks(&obs.report).into_iter().next() {
+        if let Some(first) = outcome::accesses_of(obs).into_iter().next() {
             return first;
         }
     }
@@ -3572,6 +3572,25 @@ mod tests {
         assert!(!o.report.contains("__gcov") && o.report.contains("rec_store"), "{}", o.report);
         assert_eq!(outcome::race_accesses(&o.report)[1], vec!["rec_set src/rec.c:50".to_string(), "rec_store src/rec_util.c:20".to_string()]);
         assert!(judge(&t, &o, &no_coverage()).0);
+    }
+
+    /// A race's two accesses are read whole from the run's own output: the
+    /// report kept for the record is capped, and a deep first stack pushes
+    /// the second access, the candidate's, past the cap.
+    #[test]
+    fn a_race_is_placed_by_accesses_read_past_the_kept_report() {
+        let mut t = rec_target(CweFamily::Concurrency, ExpectedSignal::Tsan);
+        t.variant = Variant::Thread;
+        (t.function, t.range, t.scope_functions) = ("rec_set".into(), (45, 55), vec!["rec_set".into()]);
+        t.candidate.function_name = "rec_set".into();
+        let worker = "worker /work/.ngnomes-repro/repro.c:12";
+        let deep: Vec<String> = (0..120).map(|i| format!("parse_level{i} /work/src/parse.c:{}", 100 + i)).collect();
+        let first: Vec<&str> = deep.iter().map(String::as_str).chain([worker]).collect();
+        let o = read(&race(&first, &["rec_set /work/src/rec.c:50", worker]));
+        assert!(!o.report.contains("rec_set"), "the second access is past the kept report: {} bytes", o.report.len());
+        assert_eq!(outcome::accesses_of(&o).get(1).and_then(|s| s.first()).map(String::as_str), Some("rec_set src/rec.c:50"));
+        let (ok, why) = judge(&t, &o, &no_coverage());
+        assert!(ok, "{why}");
     }
 
     /// Coverage from a dump that held the project's counters, saying the

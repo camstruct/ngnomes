@@ -42,6 +42,10 @@ pub struct Observed {
     /// ThreadSanitizer's use after free, `Location is heap block … allocated
     /// by …:`), read the same way: where the block came from.
     pub allocated: Vec<String>,
+    /// The access stacks of a ThreadSanitizer report (`access_stacks`),
+    /// read whole from the report's own lines of the output: `report` is
+    /// capped, and a deep first stack pushes the second past the cap.
+    pub accesses: Vec<Vec<String>>,
     /// The other signal of a matched run: the report that ended it, when
     /// what the candidate matched was a misaligned access the run went
     /// past before it, or the misaligned access it went past, when what
@@ -112,6 +116,10 @@ fn parse_signal(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
     if let (Some(sig), Some(at)) = (observed.signature.as_ref(), at) {
         let (released, allocated) = histories(&text, at, sig, tree_markers);
         (observed.released, observed.allocated) = (released, allocated);
+        if sig.tool == "tsan" {
+            let lines: Vec<&str> = text.lines().skip(at).collect();
+            observed.accesses = access_stacks(&lines[..report_end(&lines)].join("\n"));
+        }
     }
     let (mut recovered, mut reports): (Vec<CrashSignature>, Vec<String>) = recovered.into_iter().unzip();
     // Nothing ended the run but the misaligned accesses it went past: the
@@ -317,21 +325,25 @@ fn headline(l: &str) -> Option<(&'static str, String)> {
     })
 }
 
-/// The text of the report that begins at `lines[0]`: up to the next
-/// report's first line, or through its own closing `SUMMARY:` line, capped.
-fn report_text(lines: &[&str]) -> String {
-    let mut end = lines.len();
+/// Where the report that begins at `lines[0]` ends: at the next report's
+/// first line, or past its own closing `SUMMARY:` line.
+fn report_end(lines: &[&str]) -> usize {
     for (k, l) in lines.iter().enumerate().skip(1) {
         let t = l.trim();
         if headline(t).is_some() {
-            end = k;
-            break;
+            return k;
         }
         if t.starts_with("SUMMARY:") {
-            end = k + 1;
-            break;
+            return k + 1;
         }
     }
+    lines.len()
+}
+
+/// The text of the report that begins at `lines[0]`: up to the next
+/// report's first line, or through its own closing `SUMMARY:` line, capped.
+fn report_text(lines: &[&str]) -> String {
+    let end = report_end(lines);
     let mut s = lines[..end].join("\n").trim_end().to_string();
     if s.len() > 6000 {
         s.truncate(char_floor(&s, 6000));
@@ -1224,6 +1236,17 @@ pub fn is_driver_frame(frame: &str) -> bool {
 /// and where the memory was allocated say nothing about the race's place.
 pub fn race_accesses(report: &str) -> Vec<Vec<String>> {
     access_stacks(report).into_iter().map(|s| s.into_iter().take(2).collect()).collect()
+}
+
+/// The access stacks of a run's ThreadSanitizer report: those the parse
+/// read whole from the report's own lines (`Observed::accesses`), else
+/// those of the report it kept.
+pub fn accesses_of(obs: &Observed) -> Vec<Vec<String>> {
+    if obs.accesses.is_empty() {
+        access_stacks(&obs.report)
+    } else {
+        obs.accesses.clone()
+    }
 }
 
 /// The two access stacks of a ThreadSanitizer report (the access and the
