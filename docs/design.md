@@ -57,10 +57,9 @@ patch strategies rather than one canonical fixer.
 **Fuzzing reproduces, it does not discover.** Discovery stays with the
 passes and the verifier, where classes and stakes are reasoned about.
 What a reproduction agent does badly is find concrete bytes for a
-parser: a late attempt costs 1 to 1.7 M tokens, and SyzHarness's
-LLM-only ablation failed on exactly the values. So for an upheld
-candidate reached through bytes, a bounded campaign searches; the gate
-and the replay decide.
+parser: SyzHarness's LLM-only ablation failed on exactly the values. So
+for an upheld candidate reached through bytes, a bounded campaign
+searches; the gate and the replay decide.
 
 ## Cross-cutting decisions
 
