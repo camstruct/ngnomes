@@ -75,7 +75,7 @@ const PREFIXES: &[Prefix] = &[
 
 /// The dynamic loader, run as a program (`/lib64/ld-linux-x86-64.so.2 ./r`),
 /// starts the program it is given.
-const LOADER: Prefix = prefix("ld.so", &["--library-path", "--preload", "--audit", "--argv0", "--inhibit-rpath", "--glibc-hwcaps-prepend", "--glibc-hwcaps-mask"], 0);
+const LOADER: Prefix = prefix("ld.so", &["--library-path", "--preload", "--audit", "--argv0", "--inhibit-rpath"], 0);
 
 /// The prefix a command word is, by its name.
 fn prefix_of(word: &str) -> Option<&'static Prefix> {
