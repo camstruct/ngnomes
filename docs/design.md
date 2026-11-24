@@ -810,6 +810,60 @@ ThreadSanitizer reports as a finding, and the process then stalled. The seven
 stored clusters are to be made again with stacks, and the rule judged again on
 held-out runs.
 
+### What a run's output goes through
+
+A run is judged on what its program printed, and the harness reads that whole.
+A run command could pass the output through another command first: the same
+census found 52 stored matched runs, in 28 records, that filtered it through
+`grep`, `head` or `tail`, and one judged candidate defect, a leak on an
+allocation-failure path, could not be placed because its run had cut the leak
+report short. These figures are dev data.
+
+| Rule | Why |
+|---|---|
+| **The output of a program the run starts goes to the run's own output, or to `/dev/null`**: never into a pipe, a command or process substitution, `tee`, or a file that another command of the run then reads. | A filter that cuts can leave a report short of the frame that places it, or of its free and allocation stacks; one that rewrites (`sed s/f/candidate/`) can rename frames to the candidate's; and a pipe makes the run's exit status the filter's, so a program that aborted reads as one that exited 0. `/dev/null` only hides a report, which the judge then does not match: it can make none. The harness reads the output whole and shows the agent the report, so a run gives up nothing by leaving it alone. |
+| **A program is named by its path**: a file of the tree or the reproducer's, an output the build names with `-o`, or one a variable holds. A bare name is a tool of the system. | A command word with a slash runs that file, and a bare one is looked up on `PATH`, where the build installs nothing. What a pipe feeds a program (`printf … \| ./r`) is its input, which a run needs. |
+| **The run is read as a shell reads it**, with the reproducer's shell scripts it runs. | A filter sat inside `sh -c '…'` text, a loop or a script the run hands to a shell as often as in the command itself, and the order of redirections decides which stream a pipe takes (`2>&1 >/dev/null \|` hands it the errors). A loop is read twice, so a file one round writes and the next reads counts. A text nested deeper than the reading goes is refused, not passed. |
+
+Replayed with no model over the census's 797 stored matched runs, each with its
+record's final files: the run screen as it stood refused 375, the same runs as
+the census's own replay of it, and the new rule refuses 62, of which 43 were
+refused already for setting the runtimes' options. It refuses 19 more, all of
+them pipes, in 11 records; 8 of the 19 are stored matches, and 11 match only
+under today's judge. In 12 of the 19 the filter changed what was recorded:
+three `grep` runs dropped lines of that leak report, `head -40` cut two
+use-after-free reports before their summary, a `sed` rewrote the frames of a
+race, and six `head -30` runs ended inside the shadow-byte dump that follows a
+summary. Eighteen recorded exit status 0, the filter's, for a program that had
+reported or aborted; the nineteenth recorded the 66 its own script wrote. The
+rule reads only what the run and its scripts say: a program another tool
+starts (`find -exec`, a debugger), and a file a program opens and writes
+itself, are not followed, as elsewhere in the screen, and the judge's evidence
+holds the line there.
+
+### What a promoted signal carries
+
+A signal the target raised that the run was not judged on is promoted to a
+candidate of its own, with a verdict by execution. That verdict carried none
+of what the verdict of the candidate being reproduced says of how its defect
+is reached, though the signal came from the same reproducer's approach. Of the
+47 promoted records the census found reproduced as stored, 12 were raised while
+reproducing a candidate the verifier had marked as reachable only by misusing
+the interface (1 libexpat, 7 libxml2, 1 curl, 3 zlib), and each was filed
+without that mark. The readers judged one of them: the representative's own
+race, made by two driver threads that shared one document, which the
+representative's verdict calls a misuse; no defect of the project. These
+figures are dev data.
+
+| Rule | Why |
+|---|---|
+| **A promoted candidate carries, from the verdict of the candidate whose reproducer raised its signal, the misuse of the interface with the documentation it was quoted from, the failing environment and the configuration the trigger needs.** | They say how the defect was reached, and the promoted signal was reached the same way: by the same driver, its calls, its injected failure, its build. A misuse with a quoted rule makes the promoted signal documented behaviour, as it makes the candidate's. |
+| **Who decides its trigger stays unknown**, and what the verdict says of the defect itself (the policy, the predicted report, whether input reaches it) is not carried. A rejected verdict carries nothing. | The promoted signal is another defect, and nobody asked who can cause it. A misuse or a failing environment in the driver is a reason it is a bug whatever input could do, so the report layer reads them beside the unknown trigger. Layer 4's intake never takes a promoted candidate in, whatever it carries: its record stands. |
+
+On the census only the misuse could be carried: the verdicts that quote a rule,
+name a failing environment or a configuration are libXi's, whose six promoted
+records were raised under verdicts with none of them.
+
 ## Layer 5 · Patch
 
 Of patches that pass build, PoC and the existing tests, 42% fail tests
@@ -916,6 +970,7 @@ Duplicate submissions cost the most triage effort (SoK).
 | **Text for a reader is clipped on a sentence, without a marker.** | A "[truncated: N more chars]" marker meant for a model's context went into six advisories. |
 | **Duplicate hints always local, upstream opt-in.** CHANGELOG, NEWS and the reflog are only read; GitHub issues and NVD are queried only with `report.check_upstream`. | That query is the one place the pipeline would send the internet anything derived from a finding. Fetching guideline pages sends only URLs the project itself published. |
 | **Full reports only for reproduced clusters.** Confirmed but unreproduced candidates are listed in the index as unverified. | An advisory without a reproducer asks the maintainer to do the proving. |
+| **Documented behaviour gets no advisory, whatever reproduced it.** A representative whose trigger breaks a rule the documentation states is listed in the index as documented behaviour, with the signal where a reproduction showed it, and its record counts no other member of its cluster as reproduced. | The library worked as documented, and the rule the verifier quoted is what a maintainer would answer. Reproduction never takes such a candidate in, but a record made before the verdict quoted the rule, or a signal promoted from such a reproduction, was written up all the same. A record of documented behaviour shows the library working as documented, so it reproduces no other call site's defect. On the census the rule changes no advisory: 49 of its 125 rest on a verdict that marks a misuse, none of them with a rule quoted (those verdicts predate the quotes), and a misuse with no rule against it is still reported, as a bug a step lower. libXi's nine verdicts that quote one were never reproduced. These figures are dev data. |
 
 ## Publishing
 

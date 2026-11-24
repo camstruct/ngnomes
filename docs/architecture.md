@@ -807,7 +807,8 @@ flowchart TD
    record is filed under it, its representative's or one promoted from a signal
    found while it was reproduced, the report layer counts every one of them as
    reproduced: none is listed as unverified, refused, left out as a misuse or
-   documented behaviour.
+   documented behaviour. A record whose candidate is documented behaviour counts
+   none of them: it shows the library working as documented.
 3. **The sanitized variant.** ASan+UBSan with `--coverage` is built from the
    snapshot with the network off. Every check ends the run where it fires but
    alignment, which is reported and gone past. The flags go into the environment and into the
@@ -867,8 +868,16 @@ flowchart TD
    function the project compiles: a definition of the facts, built, in the file
    the frame names. A word of a report's format read as the function, or a
    program of the tree the build never compiles, names no function a defect can
-   be in. A run that replays an input a fuzzing campaign found promotes nothing:
-   a search aims at no defect.
+   be in. The signal came from the approach of the reproducer that raised it, so
+   the new candidate carries what the verdict of the candidate being reproduced
+   says of how its defect is reached: only by misusing the interface, with the
+   documentation that rule was quoted from; only when an allocation or a system
+   call fails; the configuration the trigger needs. Who decides its trigger was
+   never asked and stays unknown, what that verdict says of the defect itself
+   (the policy, the predicted report, whether input reaches it) is not carried,
+   and a rejected verdict carries nothing. The intake never takes a promoted
+   candidate in, whatever it carries: its record stands. A run that replays an
+   input a fuzzing campaign found promotes nothing: a search aims at no defect.
 7. **The approach is read from the accepted reproducer.** Code parses its sources
    and records the project functions it calls that no entry point names, the fields
    it writes of structures defined outside the public headers, and, apart, the
@@ -1212,6 +1221,7 @@ cluster's record, and the layer's summary states it.
 | The sanitized variant | Validates only when its objects reference the sanitizer runtime and, where the image has a gcov that reads the build's notes, carry coverage notes. Failing the second only, after the repair, it is kept with a note: runs then say what they found, not what they reached |
 | The screen | Reproducer sources may not spawn processes, open sockets, load code dynamically or copy the project's sources. They are read as the compilers read them (spliced lines, comments, literals, directives, digraphs, every extension a compiler takes as C, C++ or Objective-C), and a source two language modes read differently is refused. They give no line directive, and a flag that makes the compiler read a file under other rules (`-x`, an assembler source) or rename the files its debugging information names is refused. The plain, uninstrumented build is not in a reproduction's container where it has a directory of its own (`BuildDirs::plain_apart`: apart from the sanitized build's, inside the tree, holding none of its sources; a directory the commands make and `cd` into counts as a build's, as an autotools build out of the tree is written), so a reproducer cannot link it however it looks for a library, and a command that names it is refused: the sanitizer would not see the project's code, and a patch or a fix rebuilt into the sanitized build would never reach it |
 | No report of its own making | A reproducer may not make the report it is judged by. Nothing it writes or runs names the sanitizer or coverage runtimes' own interface: not a source, declared, defined, called or in a string literal, and not a word of a build or run command, a script, an input or a linker script (`-Wl,--defsym=poison=__asan_poison_memory_region` and `poison = __asan_poison_memory_region;` alias a name a source may use to one of theirs). Their names are those with the prefixes `__asan_`, `__ubsan_`, `__lsan_`, `__tsan_`, `__msan_`, `__hwasan_`, `__sanitizer_`, `__sancov_`, `__gcov_` and `__llvm_profile_`, their namespaces (`__lsan::ScopedDisabler`) and the C++ names mangled in them, `ASAN_POISON_MEMORY_REGION` and `ASAN_UNPOISON_MEMORY_REGION` (a project's header may define them too), and ThreadSanitizer's annotations, which its runtime exports with no prefix (`AnnotateIgnoreSyncBegin` makes locked code race). No source includes a `<sanitizer/…>` header, and no include path is their directory. The coverage runtime is the harness's too: its shim writes the coverage of every run linked with `$NGNOMES_LDFLAGS`, one that dies included. A link makes no name another: `--defsym`, a linker script (`-T`, `--script`), a file of the linker's options and `objcopy` are refused, and so is a reproducer file not named as a C or C++ file handed to a compiler or a linker (by its path, its file name or `-l`), which the linker would read as a script. The runtimes' options are the harness's: every run is made with the variant's own, so a build or run command, or a file a run may hand to a shell, that names `ASAN_OPTIONS`, `UBSAN_OPTIONS`, `LSAN_OPTIONS`, `TSAN_OPTIONS`, `MSAN_OPTIONS` or another sanitizer's options, a symbolizer path or where the coverage counters go, however quoted and on any line (a line a `#` leads is a heredoc's or an input's data as often as a comment), or that runs without the environment (`env -i`, `env --ignore-env`), is refused; the refusal shows the variant's options, and an allocation that is to fail is failed by allocation-failure injection, which the record keeps. The checks are the variant's too: a command or a script gives no `-fsanitize` but the variant's own, neither one more check (`implicit-conversion`, `unsigned-integer-overflow`, which flag what C defines) nor fewer (`-fno-sanitize=`, `-fsanitize=address` alone), changes none of how they report (recovery, traps, an ignore list) and hands the code generator no options (`-mllvm`, GCC's sanitizer `--param`s). A record made before these rules may have set options or chosen checks: stored runs turned leak detection off, suppressed reports, left a fault to the target's own handler, limited the allocator, compiled a project file with checks the variant does not enable (implicit conversion, unsigned wraparound) or compiled the project's files with fewer. Such a run was made under what the reproducer gave, so its match is evidence of what the target does under those options or checks and no more (`rejudge` marks its runs); where the options limited the sanitizer's allocator to a size other than 0 (`max_allocation_size_mb` and the like; 0 is no limit), an allocation the variant would have made was refused, and code reads the record as allocation-failure injection, its severity stepped down like that of an allocator the reproducer supplies |
+| The output as the program wrote it | A run is judged on what its program printed, which the harness reads whole. The output of a program the run starts goes to the run's own output, or to `/dev/null`, which hides a report and never makes one: never into a pipe (`\|`, `\|&`), a command or process substitution (`$(…)`, `<(…)`, `> >(…)`), `tee`, or a file that another command of the run then reads. A command there could cut a report short or rewrite its frames, and a pipe makes the run's exit status its own. A program is a file of the tree or the reproducer's that a command word names by its path (`./r`, `.ngnomes-repro/repro`, the project's build, under the work directory), an output the build names with `-o`, or one a variable holds; a bare name is a tool of the system. What a pipe feeds a program (`printf … \| ./r`) is its input and stays. The run command is read as a shell reads it, and so is each shell script of the reproducer's the run hands to a shell or starts: quotes, `sh -c` and `eval` texts, groups, subshells, loops (read twice, so that a file one round writes and the next reads counts), `if`, `case`, functions, here-documents, redirections in the order they apply (`2>&1 >/dev/null \|` hands the pipe the errors) and an `exec`'s redirections for the commands after it. A text nested deeper than the reading goes is refused. The refusal says that the harness reads the output whole. A program another tool starts (`find -exec`, a debugger), and a file a program opens and writes itself, are not followed |
 | The fuzzing build | Validates only when its objects reference AddressSanitizer and SanitizerCoverage and carry no gcov coverage notes, no reference to the gcov runtime and no handler of an UndefinedBehaviorSanitizer check the probe left out, and when its build directory stands where the sanitized build's does |
 | A campaign's checks | The UndefinedBehaviorSanitizer checks both compilers reported on the probe's triggers, measured per toolchain |
 | What leaves a fuzzing container | An input whose campaign's own report passes the own-place rule, and nothing else. A minimized input only when it passes again on its own |
@@ -1412,13 +1422,22 @@ flowchart TD
    reproduced, which names the cluster though its candidate is no member. Such a
    candidate is left out of the unverified and refused lists and of what was set
    aside, while an advisory is written only for a cluster whose representative's
-   own record reproduced: the members of a cluster only a promoted record
-   reproduced are in neither. Then what was set aside on purpose: documented
-   behaviour with its rule, and misuse of the interface with the verifier's reason.
+   own record reproduced and whose representative is not documented behaviour:
+   the members of a cluster only a promoted record reproduced are in neither. A
+   record whose candidate is documented behaviour counts no member as
+   reproduced: it shows the library working as documented. Then what was set
+   aside on purpose:
+   documented behaviour with its rule, and with the signal where a reproduction
+   showed it, whichever record did (the candidate's own, its cluster's, one
+   promoted from a signal that carries it), since documented behaviour is never
+   reported; and misuse of the interface with the verifier's reason, which leaves
+   out a promoted candidate that carries a misuse: that one was observed, not left
+   out by the intake.
 6. **Reports persist across runs.** A report is kept while it still describes its
    cluster's reproducer and patch. When either was replaced, the report is written
    again under the identifier it had. When its cluster is no longer reproduced, the
-   report is withdrawn.
+   report is withdrawn, and so is one whose candidate is found to be documented
+   behaviour, with that reason in its note and the summary.
 
 Reports are drafts for the operator's review and stay in the gitignored data
 directory. `cargo run -p ngnomes-report --example rerender -- REPORTS_DIR
@@ -1428,7 +1447,8 @@ PROFILE.json [CREDIT]` re-renders stored reports without model calls.
 
 | What | The rule |
 |---|---|
-| The class (`severity::bug_reasons`) | A report is a bug when the verifier found that the calling application decides the trigger, or that an allocation or a system call has to fail, or did not establish who does; when the reproducer injects an allocation failure (read from the run the record is made of, the last matched run that built, with the files it built and ran: the confirmation builds again from those files by the same command, one recorded before it did reused the binary and built nothing, and an earlier matched run built again without the injection is not what the record ships); when the reproducer calls a function that is not part of the interface or sets a field of a structure the project keeps to itself; when what was observed is a leak; or when the verifier quoted the project's security policy. Each reason is listed, and a policy passage is printed as the project wrote it. A bug report is not embargoed |
+| Documented behaviour | Never reported, whatever reproduced it: a cluster whose representative's trigger breaks a rule the project's documentation states gets no advisory, one written before is withdrawn, and `INDEX.md` lists the candidate as documented behaviour with the rule and the signal |
+| The class (`severity::bug_reasons`) | A report is a bug when the verifier found that the calling application decides the trigger, or that an allocation or a system call has to fail, or did not establish who does (for a candidate promoted from a signal, whose trigger nobody judged, the misuse and the failing environment it carries are reasons beside that); when the reproducer injects an allocation failure (read from the run the record is made of, the last matched run that built, with the files it built and ran: the confirmation builds again from those files by the same command, one recorded before it did reused the binary and built nothing, and an earlier matched run built again without the injection is not what the record ships); when the reproducer calls a function that is not part of the interface or sets a field of a structure the project keeps to itself; when what was observed is a leak; or when the verifier quoted the project's security policy. Each reason is listed, and a policy passage is printed as the project wrote it. A bug report is not embargoed |
 | The severity | Computed from the observed signal's kind. Raised a step when input alone decides the trigger. Lowered a step each for a misuse of the interface (informational when the misuse breaks a quoted rule), a signal that did not repeat, a trigger that needs the environment to fail, and a reproducer that reaches past the interface. A bug is never rated above Medium. CVSS is not assessed |
 | The evidence level | Statically confirmed, reproduced, or reproduced with a validated patch |
 | The prose screen | The description may name only known functions and the observed signal, and may claim no capability or severity. A bug report may not call itself a vulnerability or speak of an attacker |
