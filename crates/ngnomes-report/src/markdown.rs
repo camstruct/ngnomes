@@ -19,6 +19,9 @@ pub struct Facts<'a> {
     pub guidance: Vec<(String, String)>,
     /// What the project's own documents ask of a vulnerability report.
     pub project_rules: &'a [ngnomes_core::domain::GuidelineRule],
+    /// The input a fuzzing campaign found, as the report ships it: its raw
+    /// file under `reproducer/` and its size in bytes.
+    pub fuzz_input: Option<(String, usize)>,
 }
 
 fn date(ts: i64) -> String {
@@ -113,7 +116,7 @@ pub fn report_markdown(f: &Facts) -> String {
     s.push_str("## Timeline\n\n");
     s.push_str(&format!("- {} — discovered (static analysis, verified)\n", date(c.created_at)));
     if let Some(rep) = f.reproducer {
-        s.push_str(&format!("- {} — reproduced ({})\n", date(rep.created_at), rep.signature.as_ref().map(|g| format!("{} {}", g.tool, g.kind)).unwrap_or_else(|| format!("{:?}", rep.outcome))));
+        s.push_str(&format!("- {} — reproduced ({}){}\n", date(rep.created_at), rep.signature.as_ref().map(|g| format!("{} {}", g.tool, g.kind)).unwrap_or_else(|| format!("{:?}", rep.outcome)), if rep.found_by_campaign() { ", input found by a fuzzing campaign" } else { "" }));
     }
     if let Some(p) = f.patch {
         s.push_str(&format!("- {} — patch {}\n", date(p.created_at), if p.validation.is_accepted() { "validated" } else { "attempted, not accepted" }));
@@ -146,6 +149,9 @@ pub fn report_markdown(f: &Facts) -> String {
                     ngnomes_repro::observe::PEER => s.push_str(". No memory is corrupted, so no sanitizer reports it. It was observed by a loopback peer run next to the reproducer: the reproducer is given the address of one listener and sets a canary as the credential for it; a second listener on another loopback host, whose address appears only in the first listener's reply, receives that credential. The record is in `evidence/observation.txt`.\n\n"),
                     _ => s.push_str(". Sanitizer report in `evidence/`.\n\n"),
                 }
+            }
+            if let Some(c) = rep.matched_campaign() {
+                s.push_str(&campaign_paragraph(c, f.fuzz_input.as_ref()));
             }
             if let Some(by_hand) = ngnomes_repro::observe::by_hand(rep, "reproducer") {
                 let mut needs = Vec::new();
@@ -212,6 +218,9 @@ pub fn report_markdown(f: &Facts) -> String {
     s.push_str(&format!("{}, with the nGnomes pipeline.\n\n", f.operator));
     s.push_str("## References\n\n");
     s.push_str("- `report.json` — the structured record (candidate, reproducer, patch, validation)\n- `reproducer/` — reproducer sources, each headed by its build and run commands\n");
+    if f.reproducer.is_some_and(|rep| rep.found_by_campaign()) {
+        s.push_str("- `reproducer/` also holds the fuzz harness, `ngnomes_replay.c` and the input the campaign found, as the hex file the replay reads and as raw bytes\n");
+    }
     if f.patch.is_some() {
         s.push_str("- `fix.patch`, `tests/` — the patch and the regression test\n");
     }
@@ -220,6 +229,25 @@ pub fn report_markdown(f: &Facts) -> String {
         s.push_str(&format!("\n_Facts screen notes: {}_\n", r.screen_notes.join("; ")));
     }
     s
+}
+
+/// How the input of a reproducer that replays a fuzzing campaign's find
+/// was found, in the proof of concept: the harness, the campaign, the
+/// build it ran against, the input's size, and what the replay is.
+fn campaign_paragraph(c: &ngnomes_core::domain::FuzzCampaign, input: Option<&(String, usize)>) -> String {
+    let harness = c.harness.rsplit('/').next().unwrap_or(&c.harness);
+    let copy_of = if c.project_harness.is_empty() { String::new() } else { format!(" (a copy of the project's own `{}`)", c.project_harness) };
+    let found = c.found.as_ref().map(|f| f.size as usize).unwrap_or(0);
+    let shrunk = match input {
+        Some((_, n)) if *n != found && found > 0 => format!("the crashing input ({found} bytes) was minimized to {n} bytes"),
+        _ => format!("the crashing input ({found} bytes) is replayed as found"),
+    };
+    let raw = input.map(|(name, _)| format!(" The raw input is `reproducer/{name}`.")).unwrap_or_default();
+    format!(
+        "The input was found by a coverage-guided fuzzing campaign: libFuzzer ran the harness `reproducer/{harness}`{copy_of} for {} s ({} executions) against the project built with clang, AddressSanitizer, UndefinedBehaviorSanitizer and SanitizerCoverage; {shrunk}. `reproducer/ngnomes_replay.c` reads the input file and calls the harness once; the run above is that replay against the sanitized build.{raw}\n\n",
+        c.seconds_run,
+        ngnomes_repro::fuzz::grouped(c.executions)
+    )
 }
 
 /// A cluster whose reproduction the provider's safeguards refused, as the
@@ -367,7 +395,7 @@ mod tests {
         report.severity = crate::severity::compute(&c, Some(&rep));
         report.class = Some(crate::severity::classify(&c, Some(&rep)));
         report.class_reasons = crate::severity::bug_reasons(&c, Some(&rep));
-        let facts = |report: &DisclosureReport, c: &VulnerabilityCandidate| super::report_markdown(&super::Facts { report, candidate: c, reproducer: Some(&rep), patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[] });
+        let facts = |report: &DisclosureReport, c: &VulnerabilityCandidate| super::report_markdown(&super::Facts { report, candidate: c, reproducer: Some(&rep), patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[], fuzz_input: None });
         let md = facts(&report, &c);
         assert!(md.contains("· **Class** bug · **Status** DRAFT — a bug report: goes to the project the way its ordinary fixes do ·"), "{md}");
         assert!(md.contains("**MEDIUM** (triage severity") && md.contains("Trigger decided by: input data alone."), "{md}");
@@ -397,7 +425,7 @@ mod tests {
         let c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "Pin not enforced without a certificate".into(), cwe: None, family: CweFamily::Logic, severity: Severity::Low, primary_location: CodeLocation { file: "lib/tls.c".into(), line_start: 1, line_end: 1 }, function: None, function_name: "check_peer".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Assertion, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(v), priority: 1, triage: None, trigger: Default::default(), created_at: 0 };
         let mut report = DisclosureReport::new(c.id, true);
         report.description = "The pin is skipped.".into();
-        let md = super::report_markdown(&super::Facts { report: &report, candidate: &c, reproducer: None, patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[] });
+        let md = super::report_markdown(&super::Facts { report: &report, candidate: &c, reproducer: None, patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[], fuzz_input: None });
         assert!(md.contains("The pin is skipped.\n\nThe rule this behaviour breaks, as the project states it:\n\n> libcurl aborts the connection if the key does not match.\n>\n> — `docs/opts/PINNEDPUBLICKEY.md`\n\n## Severity"), "{md}");
     }
 
@@ -415,7 +443,7 @@ mod tests {
         rep.observation = Some(observation);
         rep.build_and_run = "Build: cc repro.c\nRun:   ./.ngnomes-repro/repro 65\nControl: ./.ngnomes-repro/repro 3".into();
         let report = DisclosureReport::new(c.id, true);
-        let md = super::report_markdown(&super::Facts { report: &report, candidate: &c, reproducer: Some(&rep), patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[] });
+        let md = super::report_markdown(&super::Facts { report: &report, candidate: &c, reproducer: Some(&rep), patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[], fuzz_input: None });
         assert!(md.contains("reproduced (watchpoint write-outside-object)"), "{md}");
         assert!(md.contains("No sanitizer reports this write") && md.contains("`evidence/observation.txt`") && !md.contains("Sanitizer report in `evidence/`"), "{md}");
         assert!(md.contains("NGNOMES_OBS_SPEC=reproducer/observe-spec.json NGNOMES_OBS_OUT=trigger.json ASAN_OPTIONS=detect_leaks=0 gdb -q -nx -batch -x reproducer/observer.py --args ./.ngnomes-repro/repro 65\n"), "{md}");
@@ -429,7 +457,7 @@ mod tests {
         rep.observation = Some(Observation { prediction: StatePrediction::CredentialAtUnnamedPeer, control_run: String::new(), status: ObservationStatus::Held, detail: String::new() });
         rep.runs[0].run_command = "./.ngnomes-repro/repro".into();
         rep.peer = Some(script);
-        let md = super::report_markdown(&super::Facts { report: &report, candidate: &c, reproducer: Some(&rep), patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[] });
+        let md = super::report_markdown(&super::Facts { report: &report, candidate: &c, reproducer: Some(&rep), patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[], fuzz_input: None });
         assert!(md.contains("observed by a loopback peer run next to the reproducer") && md.contains("`reproducer/peer.c` is the loopback peer"), "{md}");
         assert!(md.contains("export NGNOMES_PEER=127.0.0.1:18080 NGNOMES_PEER_HOST=127.0.0.1 NGNOMES_PEER_PORT=18080 ") && md.contains("cc -O1 -o peer reproducer/peer.c\n./peer reproducer/peer-spec.txt peer.log received 60 &\n./.ngnomes-repro/repro\n"), "{md}");
         assert!(!md.contains("observer.py"), "nothing is watched under the debugger: {md}");

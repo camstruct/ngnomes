@@ -1550,6 +1550,13 @@ pub fn campaign_line(index: usize, c: &ngnomes_core::domain::FuzzCampaign, funct
     format!("{head}, {} s, {} executions, {ended}{reach}", c.seconds_run, short_count(c.executions))
 }
 
+/// Whether a reproducer file is one a replay of a campaign's input is made
+/// of: its build or run command names it as a word (the harness, its
+/// support sources, code's main, the input), or it is a header.
+pub fn in_replay(path: &str, build: &str, run: &str) -> bool {
+    path.ends_with(".h") || build.split_whitespace().chain(run.split_whitespace()).any(|w| w == path)
+}
+
 /// Whether a reproducer file is a copy code made of a project's file for a
 /// campaign: `.ngnomes-repro/tree-<sha8 of its content>-<name>`.
 pub fn is_tree_copy(path: &str, content: &str) -> bool {
@@ -1695,7 +1702,7 @@ fn base_name(p: &str) -> &str {
 }
 
 /// `1204332` as `1,204,332`.
-fn grouped(n: u64) -> String {
+pub fn grouped(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {

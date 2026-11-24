@@ -64,6 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cluster_members: rec.cluster.members.len(),
             guidance: vec![],
             project_rules: &[],
+            fuzz_input: ngnomes_report::replayed_input(&rec.reproducer).map(|hex| ngnomes_report::bin_name(&hex)).and_then(|bin| std::fs::metadata(dir.join("reproducer").join(&bin)).ok().map(|m| (bin, m.len() as usize))),
         });
         std::fs::write(dir.join("REPORT.md"), md)?;
         if let Some(p) = &rec.patch {

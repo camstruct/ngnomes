@@ -11,7 +11,9 @@
 //!
 //! TREE is the scanned tree (for the candidates' source). Runs judged
 //! under the debugger or the peer's record are reported as they were:
-//! their verdict is not in the log. With --all every run is listed.
+//! their verdict is not in the log. A run that replays an input a fuzzing
+//! campaign found is judged by the own-place rule, as every layer judges
+//! one, and any other run by the path rule. With --all every run is listed.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -70,9 +72,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for r in store.reproducers(scan)? {
         let Some(c) = candidates.get(&r.candidate) else { continue };
         let variant = if r.sanitizer == "thread" { Variant::Thread } else { Variant::AddressUndefined };
-        let target = Arc::new(ngnomes_repro::agent::target_for(&graph, &sources, c, variant));
+        let path = Arc::new(ngnomes_repro::agent::target_for(&graph, &sources, c, variant));
+        let own = Arc::new(path.own());
         let mut cluster_matches = false;
         for run in &r.runs {
+            let target = if run.campaign.is_some() { &own } else { &path };
             if run.observation.is_some() || run.peer.as_ref().is_some_and(|_| run.signature.as_ref().is_some_and(|s| s.tool == "peer")) {
                 continue;
             }
@@ -82,7 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut markers: Vec<&str> = vec!["/work", REPRO_DIR, target.file.as_str()];
             markers.extend(target.facts.files().iter().map(String::as_str));
             let obs = outcome::parse(&out, &markers);
-            let (matched, why) = if obs.outcome == ReproOutcome::NotReproduced { (false, "no signal".to_string()) } else { judge(&target, &obs, &run.reachability) };
+            let (matched, why) = if obs.outcome == ReproOutcome::NotReproduced { (false, "no signal".to_string()) } else { judge(target, &obs, &run.reachability) };
             runs += 1;
             was += usize::from(run.matched_expected);
             now += usize::from(matched);

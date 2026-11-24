@@ -1102,3 +1102,109 @@ async fn a_patch_the_model_cut_short_is_made_again_on_resume() {
         fs::remove_dir_all(&root).ok();
     }
 }
+
+// ---- a reproducer that replays an input a fuzzing campaign found ------------
+
+const HARNESS_COPY: &str = ".ngnomes-repro/fuzz-1c9e04aa.c";
+const HARNESS: &str = "#include <stddef.h>\n#include <stdint.h>\n#include \"pkt.h\"\nint LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n    pkt_t *p = pkt_new();\n    pkt_parse(p, data, (unsigned)size);\n    return 0;\n}\n";
+const INPUT_HEX: &str = ".ngnomes-repro/crash-3f9a1c2b7d10.hex";
+const REPLAY_BUILD: &str = "cc $NGNOMES_CFLAGS .ngnomes-repro/fuzz-1c9e04aa.c .ngnomes-repro/ngnomes_replay.c -o .ngnomes-repro/ngnomes_replay-1c9e04aa -Iinclude src/pkt.o $NGNOMES_LDFLAGS";
+const REPLAY_RUN: &str = "ASAN_OPTIONS=\"$ASAN_OPTIONS:detect_leaks=0:max_allocation_size_mb=256\" .ngnomes-repro/ngnomes_replay-1c9e04aa .ngnomes-repro/crash-3f9a1c2b7d10.hex";
+/// Only the replay's run carries it.
+const REPLAYED: &str = "ASAN_OPTIONS=\"$ASAN_OPTIONS:detect_leaks=0";
+
+/// The fixture's defect as the replay shows it, and two reports that are
+/// not it: an overflow in the candidate's file outside its function, and
+/// another function's overflow on the patched tree.
+fn replay_report(function: &str, line: u32, below: &[&str]) -> String {
+    let mut frames = vec![format!("    #0 0x1 in __asan_memcpy /src/libsanitizer/asan/asan_interceptors_memintrinsics.cpp:22\n    #1 0x2 in {function} /work/src/pkt.c:{line}:5")];
+    frames.extend(below.iter().enumerate().map(|(i, f)| format!("    #{} 0x3 in {f}", i + 2)));
+    format!("=================================================================\n==7==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nWRITE of size 65 at 0x6020 thread T0\n{}\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow /work/src/pkt.c:{line}:5 in {function}\n", frames.join("\n"))
+}
+
+/// The seeded record as a fuzzing campaign's: the replay of the input it
+/// found through the harness and code's main, matched and confirmed under
+/// the own-place rule. Returns the input's hex file as code wrote it.
+fn campaign_record(store: &MemoryStore, scan: Uuid) -> String {
+    use ngnomes_core::domain::{FuzzCampaign, FuzzEnd, FuzzFinding};
+    let mut r = store.reproducers(scan).unwrap().remove(0);
+    let hex = ngnomes_repro::fuzz::hex_file(&[0x41; 65], "crash found by libFuzzer in campaign 1, as found");
+    let sources = [format!("/* nGnomes minimal reproducer — header */\n{HARNESS}"), format!("/* nGnomes minimal reproducer — header */\n{}", ngnomes_repro::fuzz::REPLAY_SOURCE), hex.clone()];
+    r.files = vec![HARNESS_COPY.into(), ngnomes_repro::fuzz::REPLAY_PATH.into(), INPUT_HEX.into()];
+    r.artifacts = sources.iter().map(|s| store.put_artifact(scan, "reproducer-source", "test", s.as_bytes()).unwrap().id).collect();
+    let replay = RunRecord { build_command: REPLAY_BUILD.into(), run_command: REPLAY_RUN.into(), campaign: Some(0), ..r.runs[0].clone() };
+    r.runs = vec![replay.clone(), RunRecord { build_command: String::new(), ..replay }];
+    r.fuzz = vec![FuzzCampaign { harness: HARNESS_COPY.into(), ended: FuzzEnd::Crash, seconds_run: 37, executions: 1_204_332, found: Some(FuzzFinding { at_candidate: true, size: 65, input_file: INPUT_HEX.into(), replay_matched: Some(true), ..Default::default() }), ..Default::default() }];
+    r.build_and_run = format!("Build: {REPLAY_BUILD}\nRun:   {REPLAY_RUN}");
+    assert!(r.found_by_campaign());
+    store.replace_reproducers(scan, vec![r]).unwrap();
+    hex
+}
+
+/// Layer 5 replays a campaign's input as Layer 4 recorded it: the files
+/// byte for byte, the hex file unchanged, the recorded build and run, and
+/// the own-place rule. It still fires on the unpatched tree; a fault in
+/// the candidate's file outside its function is not the candidate's for
+/// it; and on the patched tree a further signal elsewhere is no finding
+/// and does not count against the patch.
+#[tokio::test]
+async fn a_fuzzing_reproducer_replays_on_a_fresh_tree_under_the_own_rule() {
+    use ngnomes_patch::diff::{patch_text, FileChange};
+    use ngnomes_patch::tools::{prepare, run_reproducers};
+    use ngnomes_patch::upstream::replays;
+    use ngnomes_repro::tools::{Evidence, Place};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let hex = campaign_record(&store, c.scan);
+    let job = replays(&c).await.unwrap().remove(0);
+    let info = &job.reproducers[0];
+    assert_eq!(info.target.place, Place::Own);
+    assert_eq!((info.build.as_str(), info.run.as_str()), (REPLAY_BUILD, REPLAY_RUN), "the replay that built");
+    let job = prepare(sb.as_ref(), &job).await.unwrap();
+    let wrote = |path: &str| sb.commands().into_iter().find(|c| c.contains(&format!("cat > '{path}'"))).unwrap_or_default();
+    assert!(wrote(INPUT_HEX).contains(&hex), "the hex file byte for byte");
+    assert!(wrote(HARNESS_COPY).contains(HARNESS) && wrote(ngnomes_repro::fuzz::REPLAY_PATH).contains("LLVMFuzzerTestOneInput"));
+
+    let at_candidate = replay_report("pkt_parse", 9, &["LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-1c9e04aa.c:6", "main /work/.ngnomes-repro/ngnomes_replay.c:107"]);
+    let beside = replay_report("pkt_new", 6, &["LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-1c9e04aa.c:5", "main /work/.ngnomes-repro/ngnomes_replay.c:107"]);
+    let further = "/work/src/pkt.c:6:30: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'\n    #0 0x1 in pkt_new /work/src/pkt.c:6:30\n    #1 0x2 in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-1c9e04aa.c:5\n    #2 0x3 in main /work/.ngnomes-repro/ngnomes_replay.c:107\n";
+    sb.on_sequence(REPLAYED, vec![(1, at_candidate.as_str()), (1, beside.as_str()), (1, further)]);
+    let evidence = Evidence { store: Arc::new(MemoryStore::new()), scan: c.scan, created_by: "test".into() };
+    // The unpatched tree: it fires, built with the recorded command.
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, "").await.unwrap();
+    assert!(!rr.mitigated && rr.report.contains("STILL FIRES"), "{}", rr.report);
+    assert!(sb.commands().iter().any(|c| c == REPLAY_BUILD), "the recorded build");
+    // In the candidate's file but not its function: the path rule would take it, the replay's rule does not.
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, "").await.unwrap();
+    assert!(!rr.report.contains("STILL FIRES"), "{}", rr.report);
+    // The patched tree: another function's report is not promoted and does not count.
+    let fix = patch_text(&[FileChange { path: "src/pkt.c".into(), before: Some(PKT_C.into()), after: PKT_C.replace("n <= 65", "n <= 64") }]);
+    let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &fix).await.unwrap();
+    assert!(rr.mitigated && rr.no_new_signal && rr.further.is_empty(), "{}", rr.report);
+    assert!(rr.report.contains("a further signal in pkt_new(), which the patch does not touch, is not recorded: the input was found by a fuzzing campaign, which reproduces and does not discover, and does not count against this patch"), "{}", rr.report);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The upstream check places a record as every other layer does: the
+/// own-place rule for a replay of a campaign's input, the path rule for a
+/// driver.
+#[tokio::test]
+async fn the_upstream_check_places_a_fuzz_record_by_its_own_rule() {
+    use ngnomes_patch::upstream::replays;
+    use ngnomes_repro::tools::Place;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), scripted());
+    seed(&root, &store, c.scan, &cfg);
+    assert_eq!(replays(&c).await.unwrap()[0].reproducers[0].target.place, Place::Path, "a driver");
+    campaign_record(&store, c.scan);
+    let jobs = replays(&c).await.unwrap();
+    assert_eq!(jobs[0].reproducers[0].target.place, Place::Own, "a campaign's replay");
+    assert_eq!(jobs[0].reproducers[0].run, REPLAY_RUN);
+    fs::remove_dir_all(&root).ok();
+}

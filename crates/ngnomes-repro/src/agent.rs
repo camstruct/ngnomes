@@ -223,10 +223,10 @@ fn fuzzed<'a>(st: &'a ReproState, function: &str) -> prompts::Fuzzed<'a> {
     prompts::Fuzzed { harnesses: &st.harnesses, inputs, fixed, campaigns: st.campaigns.iter().enumerate().map(|(i, c)| crate::fuzz::campaign_line(i, c, function)).collect() }
 }
 
-/// The reproducer's files a replay of a campaign's input is made of: those
-/// its build or run command names, and headers.
+/// The reproducer's files a replay of a campaign's input is made of
+/// (`fuzz::in_replay`).
 fn named_by<'a>(files: &'a [(String, String)], build: &str, run: &str) -> Vec<&'a (String, String)> {
-    files.iter().filter(|(p, _)| p.ends_with(".h") || build.split_whitespace().chain(run.split_whitespace()).any(|w| w == p)).collect()
+    files.iter().filter(|(p, _)| crate::fuzz::in_replay(p, build, run)).collect()
 }
 
 #[allow(clippy::too_many_arguments)]

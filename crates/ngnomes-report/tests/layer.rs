@@ -347,3 +347,48 @@ async fn nothing_to_report_without_findings() {
     assert!(report.summary.starts_with("nothing to report"), "{}", report.summary);
     fs::remove_dir_all(&root).ok();
 }
+
+/// A reproducer that replays an input a fuzzing campaign found: the
+/// advisory says how the input was found and what the replay is, ships the
+/// input's raw bytes beside the hex file the replay reads, and only the
+/// files the replay is made of, not a driver the agent wrote before it.
+#[tokio::test]
+async fn a_fuzzing_reproducer_says_how_its_input_was_found_and_ships_the_bytes() {
+    use ngnomes_core::domain::{FuzzCampaign, FuzzEnd, FuzzFinding};
+    const BUILD: &str = "cc $NGNOMES_CFLAGS .ngnomes-repro/fuzz-1c9e04aa.c .ngnomes-repro/ngnomes_replay.c -o .ngnomes-repro/ngnomes_replay-1c9e04aa -Iinclude src/pkt.o $NGNOMES_LDFLAGS";
+    const RUN: &str = "ASAN_OPTIONS=\"$ASAN_OPTIONS:detect_leaks=0:max_allocation_size_mb=256\" .ngnomes-repro/ngnomes_replay-1c9e04aa .ngnomes-repro/crash-5a1b.hex";
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let mut cfg = Config::default();
+    let data = std::env::temp_dir().join(format!("ngnomes-report-data-{}", Uuid::new_v4()));
+    cfg.data_dir = Some(data.clone());
+    let c = ctx(&root, store.clone(), Arc::new(UnavailableProvider::new("no key")), cfg);
+    seed(&store, c.scan);
+    // The input as found was 412 bytes; the one replayed, minimized, is 23.
+    let input: Vec<u8> = (0u8..23).map(|b| b.wrapping_mul(37)).collect();
+    let hex = ngnomes_repro::fuzz::hex_file(&input, "crash found by libFuzzer in campaign 1 (412 bytes) and minimized");
+    let mut r = store.reproducers(c.scan).unwrap().remove(0);
+    let files = [(".ngnomes-repro/repro.c", "/* nGnomes minimal reproducer — an earlier driver */\nint main(void){return 0;}\n".to_string()), (".ngnomes-repro/fuzz-1c9e04aa.c", "/* nGnomes minimal reproducer — the harness */\nint LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }\n".to_string()), (".ngnomes-repro/ngnomes_replay.c", format!("/* nGnomes minimal reproducer — code's main */\n{}", ngnomes_repro::fuzz::REPLAY_SOURCE)), (".ngnomes-repro/crash-5a1b.hex", hex.clone())];
+    r.files = files.iter().map(|(p, _)| p.to_string()).collect();
+    let others: Vec<String> = r.artifacts.iter().skip(1).cloned().collect();
+    r.artifacts = files.iter().map(|(_, text)| store.put_artifact(c.scan, "reproducer-source", "t", text.as_bytes()).unwrap().id).collect();
+    r.artifacts.extend(others);
+    let replay = RunRecord { build_command: BUILD.into(), run_command: RUN.into(), campaign: Some(0), ..r.runs[0].clone() };
+    r.runs = vec![replay.clone(), RunRecord { build_command: String::new(), ..replay }];
+    r.build_and_run = format!("Build: {BUILD}\nRun:   {RUN}");
+    r.fuzz = vec![FuzzCampaign { harness: ".ngnomes-repro/fuzz-1c9e04aa.c".into(), ended: FuzzEnd::Crash, seconds_run: 37, executions: 1_204_332, found: Some(FuzzFinding { at_candidate: true, size: 412, minimized: Some(23), input_file: ".ngnomes-repro/crash-5a1b.hex".into(), replay_matched: Some(true), ..Default::default() }), ..Default::default() }];
+    store.replace_reproducers(c.scan, vec![r]).unwrap();
+
+    ReportLayer::new().run(&c).await.unwrap();
+    let rep = &store.reports(c.scan).unwrap()[0];
+    let dir = data.join(&rep.directory);
+    let md = fs::read_to_string(dir.join("REPORT.md")).unwrap();
+    assert!(md.contains("The input was found by a coverage-guided fuzzing campaign: libFuzzer ran the harness `reproducer/fuzz-1c9e04aa.c` for 37 s (1,204,332 executions) against the project built with clang, AddressSanitizer, UndefinedBehaviorSanitizer and SanitizerCoverage; the crashing input (412 bytes) was minimized to 23 bytes. `reproducer/ngnomes_replay.c` reads the input file and calls the harness once; the run above is that replay against the sanitized build. The raw input is `reproducer/crash-5a1b.bin`."), "{md}");
+    assert!(md.contains("— reproduced (asan heap-buffer-overflow), input found by a fuzzing campaign\n"), "{md}");
+    assert_eq!(fs::read(dir.join("reproducer/crash-5a1b.bin")).unwrap(), input, "the raw bytes");
+    assert_eq!(fs::read_to_string(dir.join("reproducer/crash-5a1b.hex")).unwrap(), hex, "the hex file as the replay reads it");
+    assert!(dir.join("reproducer/fuzz-1c9e04aa.c").exists() && dir.join("reproducer/ngnomes_replay.c").exists());
+    assert!(!dir.join("reproducer/repro.c").exists(), "the earlier driver is no part of the replay");
+    fs::remove_dir_all(&root).ok();
+    fs::remove_dir_all(&data).ok();
+}

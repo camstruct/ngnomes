@@ -396,11 +396,27 @@ impl Layer for ReportLayer {
             // reproducer sources (artifacts in `files` order)
             let srcs: Vec<&String> = r.artifacts.iter().filter(|id| artifacts_meta.get(*id).map(|k| k == "reproducer-source").unwrap_or(false)).collect();
             let flags = ngnomes_repro::portable::flags_for(&r.sanitizer);
+            // A replay of an input a fuzzing campaign found ships what it is
+            // made of, the files its commands name, and the input's bytes as
+            // a raw file beside the hex file the replay reads.
+            let replay = r.matched_run().filter(|m| m.campaign.is_some()).map(|m| (m.build_command.clone(), m.run_command.clone()));
+            let input = replayed_input(&r);
+            let mut fuzz_input: Option<(String, usize)> = None;
             for (path, id) in r.files.iter().zip(srcs.iter()) {
+                if replay.as_ref().is_some_and(|(build, run)| !ngnomes_repro::fuzz::in_replay(path, build, run)) {
+                    continue;
+                }
                 if let Some(b) = ctx.store.artifact_bytes(ctx.scan, id)? {
                     let name = path.rsplit('/').next().unwrap_or(path);
                     write_dir(&dir.join("reproducer"), name, &portable_source(&b, &c, &r, &flags))?;
                     copied.push((*id).clone());
+                    if input.as_deref() == Some(path.as_str()) {
+                        if let Ok(raw) = ngnomes_repro::fuzz::unhex(&String::from_utf8_lossy(&b)) {
+                            let bin = bin_name(path);
+                            write_dir(&dir.join("reproducer"), &bin, &raw)?;
+                            fuzz_input = Some((bin, raw.len()));
+                        }
+                    }
                 }
             }
             for id in &r.artifacts {
@@ -481,7 +497,7 @@ impl Layer for ReportLayer {
                 })
                 .collect();
             let sanitized_build = profile.as_ref().map(|pr| sanitized_build_commands(pr, &r.sanitizer)).unwrap_or_default();
-            let md = markdown::report_markdown(&markdown::Facts { report: &rep, candidate: &c, reproducer: Some(&r), patch: p.as_ref(), operator: &credit, disclosure_days: cfg.disclosure_days, sanitized_build, cluster_members: cl.members.len(), guidance, project_rules: &report_rules });
+            let md = markdown::report_markdown(&markdown::Facts { report: &rep, candidate: &c, reproducer: Some(&r), patch: p.as_ref(), operator: &credit, disclosure_days: cfg.disclosure_days, sanitized_build, cluster_members: cl.members.len(), guidance, project_rules: &report_rules, fuzz_input });
             write_dir(&dir, "REPORT.md", md.as_bytes())?;
             let record_json = serde_json::json!({ "report": &rep, "candidate": &c, "cluster": &cl, "reproducer": &r, "patch": &p });
             write_dir(&dir, "report.json", serde_json::to_string_pretty(&record_json)?.as_bytes())?;
@@ -551,6 +567,20 @@ impl Layer for ReportLayer {
         }
         Ok(LayerReport::new(summary).with_tasks(written.len() as u32))
     }
+}
+
+/// The hex file of the input a fuzzing campaign found that a record's
+/// matched run replays, as its run command names it.
+pub fn replayed_input(r: &Reproducer) -> Option<String> {
+    let run = r.matched_run().filter(|m| m.campaign.is_some())?;
+    run.run_command.split_whitespace().find(|w| w.ends_with(".hex") && r.files.iter().any(|f| f == w)).map(str::to_string)
+}
+
+/// The name a report ships a replayed input's raw bytes under: its hex
+/// file's, `crash-<sha12>.bin`.
+pub fn bin_name(hex: &str) -> String {
+    let base = hex.rsplit('/').next().unwrap_or(hex);
+    format!("{}.bin", base.strip_suffix(".hex").unwrap_or(base))
 }
 
 /// The sanitized build the reproducer ran against, as commands a reader can
