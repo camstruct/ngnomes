@@ -741,6 +741,27 @@ class Scoreboard(ScanSet):
         os.remove(os.path.join(self.scan, "run.json"))
         self.assertEqual(setscore.ended(self.scan), "unrecorded")
 
+    def test_a_point_found_by_execution_decides_none_of_the_stages_below_the_fix(self):
+        points = setscore.load(os.path.join(self.scan, "candidates.jsonl"))
+        for p in points:
+            if p["id"] == "fill-at":
+                p["verification"] = {"verdict": "rejected", "evidence": ["fill: if (n < 0)"], "reasoning": "guarded"}
+        # Reproducing another point ran into a signal in `fill`: promoted,
+        # confirmed by that run and by no verifier, filed in the fixed function.
+        promoted = {"id": "promoted", "function_name": "fill", "primary_location": {"file": "lib/a.c"}, "title": "a signal in fill",
+                    "sources": ["reproduction"], "verification": {"verdict": "confirmed", "evidence": ["==1==ERROR: AddressSanitizer: heap-buffer-overflow"],
+                                                                   "model": "execution"}}
+        jsonl(os.path.join(self.scan, "candidates.jsonl"), points + [promoted])
+        rows, total = self.rows()
+        fill = rows["in-fill"]
+        self.assertEqual((fill["stage"], fill["raised"], fill["verified"], fill["upheld"], fill["found_by_execution"]), ("rejected", 1, 1, 0, 1))
+        # Alone there, it leaves the defect never raised.
+        jsonl(os.path.join(self.scan, "candidates.jsonl"), [p for p in points if p["id"] != "fill-at"] + [promoted])
+        rows, _ = self.rows()
+        self.assertEqual((rows["in-fill"]["stage"], rows["in-fill"]["raised"], rows["in-fill"]["found_by_execution"]), ("never raised", 0, 1))
+        table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path)
+        self.assertRegex(table, r"in-fill +- +- +never raised +0 +0  1 found by execution there; \n")
+
     def test_a_summary_reads_each_record_by_its_own_measure(self):
         # One scan checked against the fixes, another (a copy) not: what a
         # fix silenced is known of the first alone, and each record's cost

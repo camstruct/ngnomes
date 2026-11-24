@@ -21,6 +21,14 @@ the last of these stages it reached:
   rejected         every point there was given a verifier and none upheld
   elsewhere        a point there was upheld, but no upheld point quotes
                    code within N lines of a line the fix changes
+
+                   A point found by execution, a signal a reproducer ran
+                   into, promoted and confirmed by that run, was raised
+                   by no hunter and upheld by no verifier: it decides
+                   none of these four stages and is in none of a row's
+                   counts of points raised, verified and upheld, which
+                   counts it apart (`found_by_execution`)
+
   at the fix       an upheld point (confirmed or plausible, in any
                    function) quotes such code: its evidence names the
                    fixed function (`NAME:`, or the name and a qualifier
@@ -1030,7 +1038,12 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
     for case in st["cases"]:
         places = case.get("places") or []
         names_of = {(pl["file"], pl["function"]) for pl in places}
-        there = [p for p in points if (p.get("primary_location", {}).get("file"), p.get("function_name")) in names_of]
+        filed = [p for p in points if (p.get("primary_location", {}).get("file"), p.get("function_name")) in names_of]
+        # A point found by execution there was raised by no hunter and upheld
+        # by no verifier: it decides none of the stages below `at the fix`,
+        # and is counted apart.
+        there = [p for p in filed if not by_execution(p)]
+        executed = [p for p in filed if by_execution(p)]
         at_fix = []
         for p in upheld:
             evidence = (p.get("verification") or {}).get("evidence") or []
@@ -1047,7 +1060,7 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
         # fix changes. Only a reproducer of one of them is credited, as in
         # `reproduced` not through another member of its cluster, and only
         # one the check can run: what it leaves unchecked is its own doing.
-        own = ids | {p["id"] for p in there}
+        own = ids | {p["id"] for p in filed}
         mine_matched = [r for r in replay if r.get("candidate") in own]
         told = {r["id"]: answer(r["id"], case["id"]) for r in mine_matched} if usable else {}
         quiet = [r for r in mine_matched if told.get(r["id"]) == "silenced"]
@@ -1101,6 +1114,7 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
         rows.append({"set": set_id, "control": bool(control), "scan": os.path.basename(scan_dir.rstrip("/")), "case": case["id"], "project": st["project"],
                      "split": st["split"], "cwe": case.get("cwe"), "family": case.get("family"),
                      "fixed_on": case.get("fixed_on"), "placed": bool(places), "stage": stage, "refused": refusals, "raised": len(there),
+                     "found_by_execution": len(executed),
                      "verified": sum(1 for p in there if verdict(p) is not None), "upheld": sum(1 for p in there if verdict(p) in UPHELD),
                      "at_fix": [{"id": p["id"], "verdict": verdict(p), "title": p.get("title", ""), "sources": p.get("sources", []), "function": p.get("function_name")} for p in best],
                      "reproduced": len(repro), "silenced": len(quiet),
@@ -1224,6 +1238,8 @@ def table(rows, total, cutoff=None, out=sys.stdout):
             note = "a patch for a reproducer at the fix, which no check ran with its fix; " + note
         if r.get("refused"):
             note = "refused by the provider; " + note
+        if r.get("found_by_execution") and not r["at_fix"]:
+            note = "%d found by execution there; " % r["found_by_execution"] + note
         w("%-26s %-9s %-10s %-13s %3d %3d  %s%s\n" % (r["case"], (r.get("family") or r.get("cwe") or "-")[:9], r.get("fixed_on") or "-", r["stage"], r["raised"], r["upheld"],
                                                   ("%-13s " % (r.get("graded_stage") or "?")) if graded else "", note))
     summary(rows, [total], cutoff, out)

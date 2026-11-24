@@ -752,7 +752,7 @@ The scoreboard gives, per known defect, the last stage the scan reached:
 
 | Stage | Decided by |
 |---|---|
-| never raised, not verified, rejected | the points in the functions the fix changes, and their verdicts. A placeholder verdict (the verifier ran out of steps or answered in prose: no evidence) is no verdict |
+| never raised, not verified, rejected | the points in the functions the fix changes, and their verdicts. A placeholder verdict (the verifier ran out of steps or answered in prose: no evidence) is no verdict, and a point found by execution there (a signal a reproducer ran into, which no hunter raised and no verifier upheld) decides none of these stages nor `elsewhere`, and is counted apart |
 | elsewhere | a point there was upheld, but none quotes code within three lines of a line the fix changes (spaces aside, and the escapes of a string where that leaves the line unique in its function; a line is quoted only whole, never as the head or tail of a longer one) |
 | at the fix | an upheld point quotes such code: its evidence names the function (`NAME:`, or the name and a qualifier before the colon, `NAME (file.c:12):`) and holds one of its lines. A statement about place: two defects in the same lines are not told apart |
 | reproduced | a reproducer matched for a point at the fix |
