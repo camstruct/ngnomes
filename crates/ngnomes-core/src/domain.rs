@@ -1326,8 +1326,13 @@ impl VulnerabilityCandidate {
         // A candidate a reproduction ran into carries a verdict nobody
         // reached by reading: the signal was seen, and who can cause it
         // was never asked.
-        let promoted = !self.sources.is_empty() && self.sources.iter().all(|s| s == "reproduction");
-        self.verification.as_ref().filter(|_| !promoted).and_then(|v| known(v.trigger())).or_else(|| self.triage.as_ref().and_then(|t| known(t.trigger))).unwrap_or(self.trigger)
+        self.verification.as_ref().filter(|_| !self.promoted()).and_then(|v| known(v.trigger())).or_else(|| self.triage.as_ref().and_then(|t| known(t.trigger))).unwrap_or(self.trigger)
+    }
+    /// A signal a reproduction ran into, promoted to a candidate: every
+    /// source is `reproduction`. Its verdict is the run's, and no pass
+    /// asked who decides its trigger.
+    pub fn promoted(&self) -> bool {
+        !self.sources.is_empty() && self.sources.iter().all(|s| s == "reproduction")
     }
     /// The impact of the point's class: of its CWE entry, or of its
     /// family when the entry is not one the table knows.

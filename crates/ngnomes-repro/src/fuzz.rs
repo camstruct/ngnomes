@@ -339,24 +339,31 @@ fn cwe_number(c: &VulnerabilityCandidate) -> Option<u32> {
 /// Whether a campaign can reproduce the candidate, by its class, its
 /// prediction and who decides its trigger. The families whose defects show
 /// as a fault: spatial, temporal, pointer, integer, arithmetic, and of the
-/// resource family unbounded recursion (CWE-674) predicted to crash, which
-/// shows as the stack exhausted. Not concurrency (it needs
-/// ThreadSanitizer), logic (an asserted rule, no fault) or input (states
-/// the observer and the peer decide). Not a predicted hang, race,
-/// uninitialized read or assertion. Only where the bytes decide: a byte
-/// search cannot reach what the calling application or a failing
-/// environment triggers. And not a point the verifier left to an observed
-/// state, or found reachable only by misusing the interface.
+/// resource family its CWE-674 entry, unbounded recursion, which shows as
+/// the stack exhausted: AddressSanitizer reports that itself, so the entry
+/// decides, not whether the point says crash or asan. Not concurrency (it
+/// needs ThreadSanitizer), logic (an asserted rule, no fault) or input
+/// (states the observer and the peer decide). Not a predicted hang, race,
+/// uninitialized read or assertion, for any family. Not a signal a
+/// reproduction ran into and was promoted: who decides its trigger was
+/// never asked. Only where the bytes decide: a byte search cannot reach
+/// what the calling application or a failing environment triggers. Not a
+/// point found reachable only by misusing the interface. And not one the
+/// verifier left to an observed state that predicts no sanitizer's
+/// report: `observable` says the defect can show without one, and a write
+/// a campaign pushes past the object, by varying the input's lengths, is
+/// the sanitizer's to stop.
 pub fn fits(c: &VulnerabilityCandidate) -> bool {
     let family = match c.family {
         CweFamily::Spatial | CweFamily::Temporal | CweFamily::Pointer | CweFamily::Integer | CweFamily::Arithmetic => true,
-        CweFamily::Resource => cwe_number(c) == Some(674) && c.expected_signal == ExpectedSignal::Crash,
+        CweFamily::Resource => cwe_number(c) == Some(674),
         CweFamily::Concurrency | CweFamily::Logic | CweFamily::Input => false,
     };
     let signal = !matches!(c.expected_signal, ExpectedSignal::Hang | ExpectedSignal::Tsan | ExpectedSignal::Msan | ExpectedSignal::Assertion);
     let trigger = matches!(c.decided_by(), Trigger::Input | Trigger::Unknown);
-    let observable = c.verification.as_ref().is_some_and(|v| !v.observable.is_empty());
-    family && signal && trigger && !observable && !c.misuse_only()
+    let sanitizer = matches!(c.expected_signal, ExpectedSignal::Asan | ExpectedSignal::Ubsan | ExpectedSignal::Crash);
+    let state_only = !sanitizer && c.verification.as_ref().is_some_and(|v| !v.observable.is_empty());
+    family && signal && !c.promoted() && trigger && !state_only && !c.misuse_only()
 }
 
 // ---- names, bytes and escapes -----------------------------------------------
@@ -2845,20 +2852,46 @@ mod tests {
             assert!(!with(&|c| c.expected_signal = signal), "{signal:?}");
         }
         assert!(with(&|c| c.expected_signal = ExpectedSignal::Unknown));
-        // Of the resource family, unbounded recursion predicted to crash only.
-        assert!(with(&|c| (c.family, c.cwe, c.expected_signal) = (CweFamily::Resource, Some(Cwe("CWE-674".into())), ExpectedSignal::Crash)));
-        for signal in [ExpectedSignal::Asan, ExpectedSignal::Ubsan, ExpectedSignal::Unknown] {
+        // Of the resource family, unbounded recursion by its entry, whatever
+        // the point says the exhausted stack shows as; the signal rule still holds.
+        for signal in [ExpectedSignal::Crash, ExpectedSignal::Asan, ExpectedSignal::Ubsan, ExpectedSignal::Unknown] {
+            assert!(with(&|c| (c.family, c.cwe, c.expected_signal) = (CweFamily::Resource, Some(Cwe("CWE-674".into())), signal)), "{signal:?}");
+        }
+        for signal in [ExpectedSignal::Hang, ExpectedSignal::Tsan, ExpectedSignal::Msan, ExpectedSignal::Assertion] {
             assert!(!with(&|c| (c.family, c.cwe, c.expected_signal) = (CweFamily::Resource, Some(Cwe("CWE-674".into())), signal)), "{signal:?}");
         }
         assert!(!with(&|c| (c.family, c.cwe) = (CweFamily::Resource, Some(Cwe("CWE-401".into())))), "a leak");
-        assert!(!with(&|c| (c.family, c.cwe, c.expected_signal) = (CweFamily::Resource, Some(Cwe("CWE-400".into())), ExpectedSignal::Crash)));
-        assert!(!with(&|c| (c.family, c.cwe, c.expected_signal) = (CweFamily::Resource, Some(Cwe("CWE-674".into())), ExpectedSignal::Hang)));
+        assert!(!with(&|c| (c.family, c.cwe, c.expected_signal) = (CweFamily::Resource, Some(Cwe("CWE-400".into())), ExpectedSignal::Crash)), "a crash is not the entry");
+        assert!(!with(&|c| (c.family, c.cwe, c.expected_signal) = (CweFamily::Resource, None, ExpectedSignal::Crash)));
         // Who decides the trigger.
         assert!(!with(&|c| c.trigger = Trigger::Caller));
         assert!(!with(&|c| c.trigger = Trigger::Fault));
         assert!(with(&|c| c.trigger = Trigger::Input));
-        // The verifier's word: left to an observed state, or reached only by misuse.
-        assert!(!with(&|c| c.verification = Some(Verification { verdict: Some(Verdict::Plausible), observable: "write-outside-object".into(), ..Default::default() })));
+        // A signal a reproduction ran into: nobody asked who decides its
+        // trigger, and its verdict is the run's.
+        let promoted = |c: &mut VulnerabilityCandidate| {
+            c.sources = vec!["reproduction".into()];
+            c.verification = Some(Verification { verdict: Some(Verdict::Confirmed), attacker_reachable: true, ..Default::default() });
+        };
+        assert!(!with(&promoted));
+        assert!(!with(&|c| {
+            promoted(c);
+            c.trigger = Trigger::Input;
+        }), "not even with a generator's word");
+        assert!(with(&|c| c.sources = vec!["reproduction".into(), "hunt:surface".into()]), "a point a pass raised too");
+        // The verifier's word: reached only by misuse, or left to an observed
+        // state, which keeps a point out only where it predicts no sanitizer's report.
+        let state = |c: &mut VulnerabilityCandidate| c.verification = Some(Verification { verdict: Some(Verdict::Plausible), observable: "write-outside-object".into(), attacker_reachable: true, ..Default::default() });
+        for signal in [ExpectedSignal::Asan, ExpectedSignal::Ubsan, ExpectedSignal::Crash] {
+            assert!(with(&|c| {
+                state(c);
+                c.expected_signal = signal;
+            }), "{signal:?}: a campaign can push the write past the object");
+        }
+        assert!(!with(&|c| {
+            state(c);
+            c.expected_signal = ExpectedSignal::Unknown;
+        }), "a state with no report predicted");
         assert!(!with(&|c| c.verification = Some(Verification { verdict: Some(Verdict::Confirmed), api_misuse_only: true, ..Default::default() })));
         assert!(with(&|c| c.verification = Some(Verification { verdict: Some(Verdict::Confirmed), attacker_reachable: true, ..Default::default() })));
     }

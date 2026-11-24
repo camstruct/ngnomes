@@ -950,11 +950,16 @@ proposes inputs; code decides.
 
 *Who is offered it.* Code decides (`fuzz::fits`): a candidate of the spatial,
 temporal, pointer, integer or arithmetic family, or of the resource family's
-unbounded recursion (CWE-674) predicted to crash, which shows as a stack overflow;
-that predicts no hang, race, uninitialised read or assertion; whose trigger the input decides, or
-nobody established; and that the verifier neither left to an observed state nor
-found reachable only by misuse. Concurrency, logic and input-family defects are not
-fuzzed: their oracles are ThreadSanitizer, a quoted rule and the observer.
+unbounded recursion (CWE-674), which shows as the stack overflow AddressSanitizer
+reports, whatever the point says it shows as; that predicts no hang, race,
+uninitialised read or assertion; that a pass raised, not a signal a reproduction
+ran into, whose trigger nobody was asked about; whose trigger the input decides, or
+nobody established; and that the verifier did not find reachable only by misuse.
+A candidate the verifier left to an observed state fits only where it predicts a
+sanitizer's report as well: a campaign that varies an input's lengths pushes a
+write past the object, where AddressSanitizer stops it. Concurrency, logic and
+input-family defects are not fuzzed: their oracles are ThreadSanitizer, a quoted
+rule and the observer.
 
 *The toolchain and the fuzzing image*, once per layer run:
 

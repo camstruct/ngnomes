@@ -177,6 +177,7 @@ mod tests {
         let mut promoted = p.clone();
         promoted.sources = vec!["reproduction".into()];
         promoted.triage = None;
+        assert!(promoted.promoted() && !p.promoted());
         assert_eq!(promoted.decided_by(), Trigger::Caller, "the generator's word, where there is nothing better");
         promoted.trigger = Trigger::Unknown;
         assert_eq!(promoted.decided_by(), Trigger::Unknown);
