@@ -139,9 +139,12 @@ and process limits. Where the plain, uninstrumented build has a
 directory of its own, they drop it: a reproducer linked against that
 library would run code no patch rebuilds, so it is made and replayed
 against the sanitized build only. The patch layer keeps it where the
-project's suite runs only on the plain build. Every replay of a
-reproducer starts from an emptied reproducer directory holding its own
-files. Your checkout is never modified.
+project's suite runs only on the plain build. It measures the project's
+lint in the same layout, so a lint that reads the plain build (a command
+run in its directory, a linter given the compile database there) is
+left out where the directory is dropped, and a note says so. Every
+replay of a reproducer starts from an emptied reproducer directory
+holding its own files. Your checkout is never modified.
 
 Everything nGnomes creates carries the label `ngnomes=1`:
 

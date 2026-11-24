@@ -14,7 +14,7 @@ use ngnomes_core::domain::{BuildProfile, TestBaseline};
 use ngnomes_core::error::Result;
 use ngnomes_orchestrator::LayerContext;
 use ngnomes_repro::sanitize::{BuildDirs, Plan, Variant};
-use ngnomes_sandbox::{ExecOptions, ResourceLimits, Sandbox, SandboxSpec};
+use ngnomes_sandbox::{ExecOptions, Sandbox};
 
 /// How the suite runs in this variant's containers.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -30,11 +30,21 @@ pub struct SuitePlan {
     /// The tests run on the plain build, rebuilt with the patch: the
     /// containers they run in keep its directory. Every other plan runs
     /// on the variant's build, and its containers drop the plain build's
-    /// own directory (`ClusterJob::plain_dropped`).
+    /// own directory (`SuitePlan::plain_dropped`).
     pub plain_build: bool,
 }
 
 impl SuitePlan {
+    /// The plain build's directory the containers drop where the suite
+    /// runs this way: where the plain build has one of its own
+    /// (`BuildDirs::plain_apart` over the inventory's `sources`) and the
+    /// suite does not run on it. The one rule for every container of a
+    /// variant's patch work, and for those its suite and its lint are
+    /// measured in, so each is measured in the layout it is held in.
+    pub fn plain_dropped<'a>(&self, dirs: &'a BuildDirs, sources: &[std::path::PathBuf]) -> Option<&'a str> {
+        dirs.plain_apart(sources).filter(|_| !self.plain_build)
+    }
+
     /// The suite passes on the pristine tree, so a failure after adding a
     /// test is that test's: the suite can decide the regression criterion.
     pub fn decides_regression(&self) -> bool {
@@ -157,43 +167,29 @@ fn candidates(profile: &BuildProfile, plan: &Plan, variant: Variant) -> Vec<Suit
 /// Decide how the suite runs in this variant's containers by measuring
 /// the candidates on the pristine variant image: the first that passes,
 /// or the first with its failing baseline when none does. Each is
-/// measured in a container laid out as those it would run in: one on the
-/// variant's build without the plain build's own directory, where it has
-/// one (`BuildDirs::plain_apart` over `sources`), one on the plain build
-/// with it.
+/// measured in a container laid out as those it would run in
+/// (`SuitePlan::plain_dropped` over `sources`): one on the variant's
+/// build without the plain build's own directory, where it has one, one
+/// on the plain build with it.
 pub async fn plan(ctx: &LayerContext, profile: &BuildProfile, variant_plan: &Plan, variant: Variant, image: &str, sources: &[std::path::PathBuf]) -> Result<SuitePlan> {
     if profile.test.is_empty() {
         return Ok(SuitePlan::default());
     }
-    let cfg = &ctx.config.patch;
-    let limits = ResourceLimits { memory: cfg.memory.clone(), cpus: cfg.cpus, pids_limit: cfg.pids_limit };
-    let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(image.to_string()), false, "suite-baseline").with_limits(limits);
-    let apart = BuildDirs::of(profile, variant_plan).plain_apart(sources).map(str::to_string);
+    let dirs = BuildDirs::of(profile, variant_plan);
     let timeout = ctx.config.build.test_timeout_secs;
-    // The container the candidate before this one ran in, and whether it keeps the plain build.
-    let mut held: Option<(bool, std::sync::Arc<dyn Sandbox>)> = None;
+    // The container the candidate before this one ran in, and the directory it dropped.
+    let mut held: Option<(Option<&str>, std::sync::Arc<dyn Sandbox>)> = None;
     let mut first: Option<SuitePlan> = None;
     let mut chosen: Option<SuitePlan> = None;
     let mut failed: Option<ngnomes_core::error::Error> = None;
     for mut cand in candidates(profile, variant_plan, variant) {
-        let keep = cand.plain_build || apart.is_none();
-        if held.as_ref().is_none_or(|(k, _)| *k != keep) {
+        let dropped = cand.plain_dropped(&dirs, sources);
+        if held.as_ref().is_none_or(|(d, _)| *d != dropped) {
             if let Some((_, old)) = held.take() {
                 let _ = old.destroy().await;
             }
-            let made: Result<std::sync::Arc<dyn Sandbox>> = async {
-                let sb = ctx.sandboxes.create(&spec).await?;
-                if let (false, Some(dir)) = (keep, apart.as_deref()) {
-                    if let Err(e) = sb.exec(&ngnomes_repro::tools::drop_command(dir), &ExecOptions::timeout(120)).await {
-                        let _ = sb.destroy().await;
-                        return Err(e);
-                    }
-                }
-                Ok(sb)
-            }
-            .await;
-            match made {
-                Ok(sb) => held = Some((keep, sb)),
+            match crate::validate::laid_out(ctx, image, "suite-baseline", dropped).await {
+                Ok(sb) => held = Some((dropped, sb)),
                 Err(e) => {
                     failed = Some(e);
                     break;

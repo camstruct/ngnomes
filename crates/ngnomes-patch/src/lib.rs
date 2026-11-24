@@ -4,7 +4,9 @@
 //! semantics (`semantics`), the project's own guidelines and lint
 //! (`ngnomes_guidelines`) and its test conventions (`testing`); once per
 //! sanitizer variant: how the project's suite runs against the patched
-//! build (`suite`) and what its lint reports on the unpatched tree. Per reproduced cluster: root-cause analysis
+//! build (`suite`) and what its lint reports on the unpatched tree, each
+//! measured in the layout of the variant's patch containers
+//! (`suite::SuitePlan::plain_dropped`). Per reproduced cluster: root-cause analysis
 //! (`rca`), a patch agent in a working container (`tools`, `agent`),
 //! acceptance decided by code on fresh containers (`validate`, `screen`,
 //! `diff`), and a reflection judge that can only reject (`judge`).
@@ -243,14 +245,17 @@ impl Layer for PatchLayer {
             };
             // The lint likewise: what it reports on the unpatched tree in
             // this variant's containers, and whether it works there at all.
+            // Measured in their layout: without the plain build's own
+            // directory where they drop it, so a lint that reads the plain
+            // build (its directory, its compile database) misses its probe
+            // here and is left out, instead of failing every patch.
             let lint = match lints.get(variant.name()) {
                 Some(l) => l.clone(),
                 None => {
                     let l = if guidelines.lint.is_empty() {
                         Default::default()
                     } else {
-                        let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(image.clone()), false, "lint-baseline").with_limits(ngnomes_sandbox::ResourceLimits { memory: cfg.memory.clone(), cpus: cfg.cpus, pids_limit: cfg.pids_limit });
-                        let sb = ctx.sandboxes.create(&spec).await?;
+                        let sb = validate::laid_out(ctx, &image, "lint-baseline", suite.plain_dropped(&settings.dirs, &inventory.sources)).await?;
                         let l = ngnomes_guidelines::lint::plan(sb.as_ref(), &guidelines.lint, lint_timeout_secs, &plan.env).await;
                         let _ = sb.destroy().await;
                         let l = l?;

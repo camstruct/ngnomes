@@ -35,23 +35,32 @@ fn limits(ctx: &LayerContext) -> ResourceLimits {
     ResourceLimits { memory: c.memory.clone(), cpus: c.cpus, pids_limit: c.pids_limit }
 }
 
-/// A container of the cluster's sanitizer image, with the patch layer's
-/// limits and no network, for any of the cluster's patch work: the
-/// working container, a validation, a rename's check. The plain build's
-/// own directory is dropped from it unless the project's suite runs on
-/// the plain build (`ClusterJob::plain_dropped`), so the reproducers, the
-/// suite and a regression command run in one layout before a patch and
-/// after it, and in the same layout the reproduction layer made them in.
-pub(crate) async fn fresh(ctx: &LayerContext, job: &ClusterJob, label: &str) -> Result<std::sync::Arc<dyn Sandbox>> {
-    let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(job.image.clone()), false, format!("patch-{label}")).with_limits(limits(ctx));
+/// A container of a variant's sanitizer image, with the patch layer's
+/// limits and no network, without the directory `dropped` names (the
+/// plain build's own, `SuitePlan::plain_dropped`): the layout of every
+/// container of a variant's patch work, and of those its suite and its
+/// lint are measured in.
+pub(crate) async fn laid_out(ctx: &LayerContext, image: &str, label: impl Into<String>, dropped: Option<&str>) -> Result<std::sync::Arc<dyn Sandbox>> {
+    let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(image.to_string()), false, label).with_limits(limits(ctx));
     let sandbox = ctx.sandboxes.create(&spec).await?;
-    if let Some(plain) = job.plain_dropped() {
+    if let Some(plain) = dropped {
         if let Err(e) = sandbox.exec(&ngnomes_repro::tools::drop_command(plain), &ExecOptions::timeout(120)).await {
             let _ = sandbox.destroy().await;
             return Err(e);
         }
     }
     Ok(sandbox)
+}
+
+/// A container for any of the cluster's patch work: the working
+/// container, a validation, a rename's check. The plain build's own
+/// directory is dropped from it unless the project's suite runs on the
+/// plain build (`ClusterJob::plain_dropped`), so the reproducers, the
+/// suite, the lint and a regression command run in one layout before a
+/// patch and after it, in the layout the suite and the lint were measured
+/// in, and in the one the reproduction layer made the reproducers in.
+pub(crate) async fn fresh(ctx: &LayerContext, job: &ClusterJob, label: &str) -> Result<std::sync::Arc<dyn Sandbox>> {
+    laid_out(ctx, &job.image, format!("patch-{label}"), job.plain_dropped()).await
 }
 
 /// Write changes into a container; `applies` fails when a file's pristine

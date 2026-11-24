@@ -111,13 +111,14 @@ impl ClusterJob {
     }
     /// The plain build's directory the cluster's containers drop: where it
     /// has one of its own (`BuildDirs::plain_apart`) and the project's
-    /// suite does not run on it (`SuitePlan::plain_build`). A reproducer
-    /// or a test linked against that uninstrumented library, however it
-    /// found it (a command that names it, a `find`, a script), runs code
-    /// no patch rebuilt into the sanitized build reaches: a correct patch
-    /// would never silence it, and an unchanged one could pass for one.
+    /// suite does not run on it (`SuitePlan::plain_dropped`, the rule the
+    /// variant's suite and lint were measured by). A reproducer or a test
+    /// linked against that uninstrumented library, however it found it (a
+    /// command that names it, a `find`, a script), runs code no patch
+    /// rebuilt into the sanitized build reaches: a correct patch would
+    /// never silence it, and an unchanged one could pass for one.
     pub fn plain_dropped(&self) -> Option<&str> {
-        self.settings.dirs.plain_apart(&self.inventory.sources).filter(|_| !self.suite.plain_build)
+        self.suite.plain_dropped(&self.settings.dirs, &self.inventory.sources)
     }
     /// A reproducer's link takes the coverage shim.
     pub fn links_shim(&self) -> bool {

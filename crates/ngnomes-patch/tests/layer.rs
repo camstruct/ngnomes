@@ -154,6 +154,8 @@ struct RoutingMock {
     tests: Tests,
     /// The guidelines agent finds a style document and a lint command.
     guidelines: bool,
+    /// The lint command it proposes.
+    lint: &'static str,
     /// The model stops answering at the first request `DownAt` names, and
     /// every call fails after it.
     outage: Option<(AtomicBool, DownAt)>,
@@ -167,13 +169,17 @@ impl RoutingMock {
         Self::with(judge_verdict, Tests::InSuite)
     }
     fn with(judge_verdict: &'static str, tests: Tests) -> Arc<Self> {
-        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict, tests, guidelines: false, outage: None })
+        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict, tests, guidelines: false, lint: "make style", outage: None })
     }
     fn with_guidelines() -> Arc<Self> {
-        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict: "root_cause", tests: Tests::InSuite, guidelines: true, outage: None })
+        Self::with_lint("make style", Tests::InSuite)
+    }
+    /// The guidelines agent proposes `lint`.
+    fn with_lint(lint: &'static str, tests: Tests) -> Arc<Self> {
+        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict: "root_cause", tests, guidelines: true, lint, outage: None })
     }
     fn down_when(tests: Tests, when: DownAt) -> Arc<Self> {
-        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict: "root_cause", tests, guidelines: false, outage: Some((AtomicBool::new(false), when)) })
+        Arc::new(Self { requests: Mutex::new(vec![]), judge_verdict: "root_cause", tests, guidelines: false, lint: "make style", outage: Some((AtomicBool::new(false), when)) })
     }
     fn count(&self, needle: &str) -> usize {
         self.requests.lock().unwrap().iter().filter(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains(needle))).count()
@@ -201,8 +207,8 @@ impl LlmProvider for RoutingMock {
             ChatResponse::calls(vec![ToolCall { id: "s".into(), name: "submit_semantics".into(), arguments: json!({"style": ["4-space indent", "K&R braces"], "error_handling": ["return -1 on error"], "contracts": ["pkt_parse accepts up to 64 bytes"], "fix_examples": []}) }])
         } else if system.contains("ask of a contribution") && self.guidelines {
             match tool_msgs.len() {
-                0 => ChatResponse::calls(vec![ToolCall { id: "l".into(), name: "try_lint".into(), arguments: json!({"name": "style", "command": "make style", "covers": "src/ and test/", "probe_file": "src/pkt.c", "probe_text": "\tint tabbed;"}) }]),
-                _ => ChatResponse::calls(vec![ToolCall { id: "g".into(), name: "submit_guidelines".into(), arguments: json!({"rules": [{"topic": "code_style", "rule": "Never call strcpy; use the bounded copy helpers.", "source": "docs/STYLE.md", "quote": "strcpy is banned in this code base."}], "lint": [{"command": "make style"}]}) }]),
+                0 => ChatResponse::calls(vec![ToolCall { id: "l".into(), name: "try_lint".into(), arguments: json!({"name": "style", "command": self.lint, "covers": "src/ and test/", "probe_file": "src/pkt.c", "probe_text": "\tint tabbed;"}) }]),
+                _ => ChatResponse::calls(vec![ToolCall { id: "g".into(), name: "submit_guidelines".into(), arguments: json!({"rules": [{"topic": "code_style", "rule": "Never call strcpy; use the bounded copy helpers.", "source": "docs/STYLE.md", "quote": "strcpy is banned in this code base."}], "lint": [{"command": self.lint}]}) }]),
             }
         } else if system.contains("write, organise and wire their tests") {
             let suite = |snippet: &str| json!({"suites": [{"name": "make test", "kind": "one C program of test functions", "covers": "src/pkt.c: parsing and lengths", "files": ["test/test_pkt.c"], "dirs": ["test"],
@@ -1133,6 +1139,139 @@ async fn the_working_container_replays_as_the_validations_do() {
     assert!(!cmds.iter().any(|x| x == drop), "{cmds:#?}");
     assert_eq!(every_replay_alone(&cmds), 6, "{cmds:#?}");
     fs::remove_dir_all(&root).ok();
+}
+
+/// What a command `Laid` ran where the plain build was gone is recorded with.
+const WITHOUT_PLAIN: &str = " # without .ngnomes/build";
+
+/// A container of the shared scripted sandbox that knows whether the
+/// plain build's own directory was dropped from it, and answers `make -C`
+/// into that directory as make does once the directory is gone.
+struct Laid {
+    inner: Arc<ScriptedSandbox>,
+    dropped: AtomicBool,
+}
+
+#[async_trait]
+impl ngnomes_sandbox::Sandbox for Laid {
+    fn backend(&self) -> &str {
+        "scripted"
+    }
+    fn workdir(&self) -> &str {
+        "/work"
+    }
+    fn allows_system_changes(&self) -> bool {
+        true
+    }
+    fn fresh(&self) -> bool {
+        false
+    }
+    async fn exec(&self, command: &str, opts: &ngnomes_sandbox::ExecOptions) -> ngnomes_core::error::Result<ngnomes_sandbox::CommandOutput> {
+        if command == "rm -rf -- '.ngnomes/build'" {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+        if command.starts_with("make -C .ngnomes/build ") && self.dropped.load(Ordering::SeqCst) {
+            let mut out = self.inner.exec(&format!("{command}{WITHOUT_PLAIN}"), opts).await?;
+            (out.command, out.exit_code, out.stdout) = (command.to_string(), Some(2), String::new());
+            out.stderr = "make: *** .ngnomes/build: No such file or directory.  Stop.".into();
+            return Ok(out);
+        }
+        self.inner.exec(command, opts).await
+    }
+    async fn read_file(&self, path: &str) -> ngnomes_core::error::Result<Vec<u8>> {
+        self.inner.read_file(path).await
+    }
+    async fn snapshot(&self, tag: &str) -> ngnomes_core::error::Result<Option<String>> {
+        self.inner.snapshot(tag).await
+    }
+    async fn destroy(&self) -> ngnomes_core::error::Result<()> {
+        self.inner.destroy().await
+    }
+}
+
+/// Every container a `Laid` over one scripted sandbox, the specs recorded.
+struct LaidOut {
+    inner: ScriptedProvider,
+}
+
+#[async_trait]
+impl ngnomes_sandbox::SandboxProvider for LaidOut {
+    fn backend(&self) -> ngnomes_core::config::SandboxBackend {
+        self.inner.backend()
+    }
+    async fn create(&self, spec: &ngnomes_sandbox::SandboxSpec) -> ngnomes_core::error::Result<Arc<dyn ngnomes_sandbox::Sandbox>> {
+        self.inner.create(spec).await?;
+        Ok(Arc::new(Laid { inner: self.inner.sandbox.clone(), dropped: AtomicBool::new(false) }))
+    }
+    async fn image_exists(&self, image: &str) -> ngnomes_core::error::Result<bool> {
+        self.inner.image_exists(image).await
+    }
+}
+
+/// The lint is measured in the layout it is held in. Every container of
+/// a cluster's patch work drops the plain build's own directory unless the
+/// suite runs on the plain build, and so does the one each variant's lint
+/// is measured in: a lint that reads the plain build (here `make -C
+/// .ngnomes/build style`; equally a linter given the compile database
+/// Layer 1 writes there) misses its probe there and is left out, with a
+/// note that names it. Measured with the plain build in, it caught its
+/// probe, and then failed on every patched tree, so no patch of the
+/// variant could be accepted. Where the suite runs on the plain build,
+/// every container keeps it, and the lint is measured and held with it.
+#[tokio::test]
+async fn the_lint_is_measured_in_the_layout_it_is_held_in() {
+    use ngnomes_core::domain::BuildVariant;
+    use ngnomes_core::events::{Event, VecSink};
+    const LINT: &str = "make -C .ngnomes/build style";
+    for suite_on_plain in [false, true] {
+        let root = fixture();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("docs/STYLE.md"), "# Style\n\nstrcpy is banned in this code base.\n").unwrap();
+        let store = Arc::new(MemoryStore::new());
+        let mut cfg = Config::default();
+        cfg.pipeline.max_parallel_agents = 1;
+        cfg.patch.max_iterations = 1;
+        let sb = scripted();
+        // Clean on the tree and the probe caught, wherever the plain build is: the guidelines agent's trial and the variant's baseline.
+        sb.on_sequence(LINT, vec![(0, ""), (1, "src/pkt.c:13: tab in indent"), (0, ""), (1, "src/pkt.c:13: tab in indent")]);
+        sb.on(RUN, 0, "");
+        let provider = ScriptedProvider::new(sb.clone());
+        provider.with_image("ngnomes/pkt:abc").with_image("ngnomes/pkt-address-undefined:abc");
+        let laid = Arc::new(LaidOut { inner: provider });
+        let sink = Arc::new(VecSink::default());
+        let mut c = LayerContext::new(Uuid::new_v4(), scope(&root), Arc::new(cfg.clone()), store.clone(), RoutingMock::with_lint(LINT, Tests::Unknown), laid.clone());
+        c.emitter.sink = sink.clone();
+        seed(&root, &store, c.scan, &cfg);
+        // Out of the tree, as Layer 1 writes an autotools build: plain in .ngnomes/build, sanitized in .ngnomes/build-san.
+        // `sh run-tests.sh` names no build directory: that suite runs only on the plain build.
+        let mut p = store.build_profiles().unwrap().remove(0);
+        p.plain.configure = vec!["mkdir -p .ngnomes/build".into(), "cd .ngnomes/build && ../../configure".into()];
+        p.plain.build = vec!["cd .ngnomes/build && make".into()];
+        p.sanitized = Some(BuildVariant { configure: vec!["mkdir -p .ngnomes/build-san".into(), "cd .ngnomes/build-san && ../../configure".into()], build: vec!["cd .ngnomes/build-san && make".into()], env: Default::default() });
+        p.test = if suite_on_plain { vec!["sh run-tests.sh".into()] } else { vec![] };
+        p.test_baseline = None;
+        store.put_build_profile(p).unwrap();
+
+        let report = PatchLayer::new().run(&c).await.unwrap();
+        let g = store.guidelines(c.scan).unwrap().unwrap();
+        assert_eq!(g.lint.iter().map(|l| l.command.as_str()).collect::<Vec<_>>(), vec![LINT], "established on the plain image, whose build it reads");
+        assert!(laid.inner.specs().iter().any(|s| s.label == "lint-baseline"));
+        let patch = &store.patches(c.scan).unwrap()[0];
+        assert!(patch.validation.is_accepted() && report.summary.contains("accepted 1 of 1 patch(es)"), "suite on the plain build {suite_on_plain}: {} / {:?} / {}", report.summary, patch.validation.failures(), patch.notes);
+        let notes: Vec<String> = sink.events().into_iter().filter_map(|e| if let Event::Note { text } = e.event { Some(text) } else { None }).collect();
+        let left_out = format!("lint (address+undefined): `{LINT}` does not detect its probe in this build's containers; not used");
+        let cmds = sb.commands();
+        let without = cmds.iter().filter(|x| x.starts_with(LINT) && x.ends_with(WITHOUT_PLAIN)).count();
+        if suite_on_plain {
+            assert_eq!(patch.validation.lint_clean, Some(true), "held to it where it works: {}", patch.notes);
+            assert!(!notes.contains(&left_out) && without == 0, "{notes:#?} / {cmds:#?}");
+        } else {
+            assert_eq!(patch.validation.lint_clean, None, "no lint holds the patch: {}", patch.notes);
+            assert!(notes.contains(&left_out), "{notes:#?}");
+            assert_eq!(without, 2, "its baseline and its probe, both without the plain build: {cmds:#?}");
+        }
+        fs::remove_dir_all(&root).ok();
+    }
 }
 
 /// A reproducer whose signal comes only sometimes is read by several
