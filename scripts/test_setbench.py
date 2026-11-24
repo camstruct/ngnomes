@@ -143,6 +143,29 @@ class Quotes(unittest.TestCase):
         # Quoted with its escapes written once more, it could be any of them.
         self.assertEqual(setscore.quoted_lines('emit: write_text(out_stream, \\"\\\\n\\");', lines, 1, 3), [])
 
+    def test_a_line_is_found_whole_never_as_the_head_or_tail_of_a_longer_one(self):
+        # A statement written over two lines (11 and 12) whose first line is
+        # the head of line 3: a quote of line 3 quotes neither 11 nor 12.
+        lines = ["int set_name(struct obj *o, const unsigned char *p)", "{", "    o->body.data_len = read_u16(p);", "    p += 2;",
+                 "    skip_padding(&p);", "    check_magic(o, p);", "    log_change(o, 1);", "    note_length(o);", "    validate_body(o);",
+                 "    reset_cursor(o);", "    o->body.data", "        = alloc_body(o);", "    copy_body(o->body.data, p, o->body.count);", "    return 0;", "}"]
+        self.assertEqual(setscore.quoted_lines("set_name: o->body.data_len = read_u16(p);", lines, 1, 15), [3])
+        # The statement quoted whole quotes both of its lines.
+        self.assertEqual(setscore.quoted_lines("set_name: o->body.data = alloc_body(o);", lines, 1, 15), [11, 12])
+        # A line is no tail of a longer one either: `count_bytes(buf, n);` is not in `recount_bytes(buf, n);`.
+        lines = ["void f(void)", "{", "    count_bytes(buf, n);", "}"]
+        self.assertEqual(setscore.quoted_lines("f: recount_bytes(buf, n);", lines, 1, 4), [])
+        self.assertEqual(setscore.quoted_lines("f: if (k) count_bytes(buf, n);", lines, 1, 4), [3])
+
+    def test_a_line_a_quote_runs_on_from_another_with_a_written_line_break_stands_whole(self):
+        # The quote writes `\n` between two lines: the escape's letter is no
+        # part of the second line's first word, as written or with escapes read.
+        lines = ['    flush(out_stream);', '    write_text(out_stream, "\\n");', '    write_text(out_stream, "\\t");']
+        self.assertEqual(setscore.quoted_lines('emit: flush(out_stream);\\nwrite_text(out_stream, "\\n");', lines, 1, 3), [1, 2])
+        # Nor is a line found from the escape's own letter on: `nflush(…)` is not in `\nflush(…)`.
+        lines = ['    nflush(out_stream);', '    write_text(out_stream, "\\t");']
+        self.assertEqual(setscore.quoted_lines('emit: x = 1;\\nflush(out_stream);', lines, 1, 2), [])
+
 
 class InControl(unittest.TestCase):
     def test_a_place_gets_its_own_fix_s_lines_not_every_fix_s_in_the_function(self):

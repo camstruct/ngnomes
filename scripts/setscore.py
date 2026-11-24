@@ -507,14 +507,47 @@ def plain(s):
     return squeeze(s.replace("\\\\", "\\").replace("\\n", " ").replace('\\"', '"').replace("\\t", " "))
 
 
+WORD = re.compile(r"\w")
+# The letters that end an escape a quote may write out (`\n`, `\t`, `\r`).
+ESCAPE_LETTERS = "ntr"
+
+
+def stands_in(line, text):
+    """Whether a line of code stands whole in a quote's text: at an
+    occurrence of it with no word character just before, where the line
+    starts with one, and none just after, where it ends with one. A line
+    is then never found as the head or the tail of a longer one, as
+    `o->body.data` is in `o->body.data_len = n;`, the first line of a
+    statement written over two in the tail of another. The letter of an
+    escape the quote writes out where it runs two lines together
+    (`…;\\nnext(x);`) is no word character there, and a backslash just
+    before is no edge: the line's first letter would then be the
+    escape's."""
+    if not line:
+        return False
+    head, tail = bool(WORD.match(line[0])), bool(WORD.match(line[-1]))
+    at = text.find(line)
+    while at >= 0:
+        end = at + len(line)
+        c = text[at - 1] if at else ""
+        before = (not head or not c or (not WORD.match(c) and c != "\\")
+                  or (c in ESCAPE_LETTERS and at >= 2 and text[at - 2] == "\\"))
+        after = not tail or end == len(text) or not WORD.match(text[end])
+        if before and after:
+            return True
+        at = text.find(line, at + 1)
+    return False
+
+
 def quoted_lines(evidence, lines, lo, hi):
     """The lines of a function (numbered lo..hi in its file) that a piece
-    of evidence quotes: those whose text, spaces aside, stands in it as
-    written, and failing that, escapes aside as well. A line that says
-    little (a brace, `else`, `return x;`) or that the function holds
-    twice names no place and is left out. So does a line that reads as
-    another of the function once escapes are read (`"\\n"` and `"\\t"`
-    both read as a space), unless the quote holds it as written."""
+    of evidence quotes: those whose text, spaces aside, stands whole in it
+    as written (`stands_in`: not as a part of a longer line), and failing
+    that, escapes aside as well. A line that says little (a brace,
+    `else`, `return x;`) or that the function holds twice names no place
+    and is left out. So does a line that reads as another of the function
+    once escapes are read (`"\\n"` and `"\\t"` both read as a space),
+    unless the quote holds it as written."""
     written, read = squeeze(evidence), plain(evidence)
     span = range(lo, min(hi, len(lines)) + 1)
     as_written, as_read = {}, {}
@@ -526,7 +559,7 @@ def quoted_lines(evidence, lines, lo, hi):
         line, reading = squeeze(lines[n - 1]), plain(lines[n - 1])
         if len(as_written[line]) != 1 or len(reading) < 12 or len(re.findall(r"[A-Za-z_]\w*", reading)) < 2:
             continue
-        if line in written or (len(as_read[reading]) == 1 and reading in read):
+        if stands_in(line, written) or (len(as_read[reading]) == 1 and stands_in(reading, read)):
             out.append(n)
     return out
 

@@ -1573,7 +1573,8 @@ The properties that matter have dedicated tests:
   on, whether or not they are cases of the set, and none of one that does not; a
   stacked fix of only what an earlier fix wrote is no case of the tree; on a control
   a case's lines are its own fix's, not a neighbouring fix's; a quote names a line
-  its escapes would confuse with another only as written; the scoreboard credits a
+  its escapes would confuse with another only as written, and a line only whole, never
+  as part of a longer one; the scoreboard credits a
   reproducer only to its own defect; a scan that did not complete is not scored; and
   the reproduction bench lists a case the provider's safeguards refused, or the
   model cut short, apart from those tried.
