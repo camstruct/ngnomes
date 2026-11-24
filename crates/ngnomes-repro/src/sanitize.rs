@@ -125,7 +125,7 @@ impl Variant {
             return Err(format!("the objects reference the gcov runtime ({} __gcov_ or llvm_gcda_ reference(s)): built with --coverage or -fprofile-arcs, they fail every harness link", ev.gcov_refs));
         }
         if ev.extra_checks > 0 {
-            return Err(format!("the objects reference UndefinedBehaviorSanitizer checks beyond the flags given ({} reference(s)): a campaign would stop on reports no replay can show (meson's b_sanitize=undefined, or the project's own -fsanitize=undefined, adds them)", ev.extra_checks));
+            return Err(format!("the objects reference UndefinedBehaviorSanitizer checks beyond the flags given ({} reference(s)): a campaign would stop on reports no replay can show (meson's b_sanitize=undefined, or the project's own -fsanitize=undefined, -fsanitize=integer or -fsanitize=nullability, adds them)", ev.extra_checks));
         }
         match layout_problem {
             Some(p) => Err(p.to_string()),
@@ -681,34 +681,67 @@ const GUIDANCE_PATTERN: &str = "__sanitizer_cov_8bit_counters_init|__sanitizer_c
 /// The fuzzing build's evidence also counts the references to
 /// SanitizerCoverage, to the gcov runtime and to the handlers of the
 /// checks it leaves out (`forbidden`), and lists the libraries it made.
+/// Every count of it is of what the project's objects and libraries
+/// reference (`Symbols::Referenced`).
 fn evidence_command(variant: Variant, forbidden: &[String]) -> String {
-    let standard = standard_evidence_command(variant);
     if variant != Variant::Fuzz {
-        return standard;
+        return standard_evidence_command(variant);
     }
-    let references = |key: &str, pattern: &str| {
-        format!("n=$(find . -path ./.git -prune -o -type f -newer {MARKER} \\( -name '*.o' -o -name '*.so' -o -name '*.so.*' -o -perm -u+x \\) -print 2>/dev/null | grep -v '\\.sh$' | head -300 | xargs -r nm -A 2>/dev/null | grep -c -E '{pattern}'); echo {key}=$n;")
-    };
-    let extra = if forbidden.is_empty() { "echo UBEXTRA=0;".to_string() } else { references("UBEXTRA", &forbidden.join("|")) };
+    let read = Symbols::Referenced;
+    let extra = if forbidden.is_empty() { "echo UBEXTRA=0;".to_string() } else { symbol_count("UBEXTRA", &forbidden.join("|"), read) };
     format!(
-        "{standard}; {} {} {extra} find . -path ./.git -prune -o -type f -newer {MARKER} \\( -name '*.a' -o -name '*.so' -o -name '*.so.*' \\) -print 2>/dev/null | head -{LIBRARIES_LISTED} | while read -r f; do echo \"LIB=${{f#./}}\"; done",
-        references("SANCOV", GUIDANCE_PATTERN),
-        references("GCOVREFS", "__gcov_|llvm_gcda_"),
+        "{}; {} {} {extra} find . -path ./.git -prune -o -type f -newer {MARKER} \\( -name '*.a' -o -name '*.so' -o -name '*.so.*' \\) -print 2>/dev/null | head -{LIBRARIES_LISTED} | while read -r f; do echo \"LIB=${{f#./}}\"; done",
+        evidence_lines(variant, read),
+        symbol_count("SANCOV", GUIDANCE_PATTERN, read),
+        symbol_count("GCOVREFS", "__gcov_|llvm_gcda_", read),
     )
+}
+
+/// Which of a build's symbols its evidence counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Symbols {
+    /// Every symbol of the objects, shared libraries and executables the
+    /// build made: the standard variants'. gcc links its sanitizer runtimes
+    /// as shared libraries, so an executable it links holds the project's
+    /// own references and no definition of the runtime's.
+    Every,
+    /// The undefined symbols of the objects and libraries the build made:
+    /// what the project's code references. clang links its sanitizer
+    /// runtime into every executable it links, and that runtime defines
+    /// every handler and initializer looked for (a handler of every check,
+    /// SanitizerCoverage's initializers, `__asan_init`), whether the
+    /// project's code was compiled to reference them or not. An executable
+    /// is no evidence of the fuzzing build, which a harness links through
+    /// its objects and libraries.
+    Referenced,
+}
+
+/// A shell step that prints `<key>=<count>`: the build's symbols, read as
+/// `read` says, that match `pattern`.
+fn symbol_count(key: &str, pattern: &str, read: Symbols) -> String {
+    let (files, nm) = match read {
+        Symbols::Every => ("\\( -name '*.o' -o -name '*.so' -o -name '*.so.*' -o -perm -u+x \\)", "nm -A"),
+        Symbols::Referenced => ("\\( -name '*.o' -o -name '*.a' -o -name '*.so' -o -name '*.so.*' \\)", "nm -A -u"),
+    };
+    format!("n=$(find . -path ./.git -prune -o -type f -newer {MARKER} {files} -print 2>/dev/null | grep -v '\\.sh$' | head -300 | xargs -r {nm} 2>/dev/null | grep -c -E '{pattern}'); echo {key}=$n;")
 }
 
 /// The evidence of every variant build: objects, sanitizer references,
 /// coverage notes and a gcov that reads them.
 fn standard_evidence_command(variant: Variant) -> String {
+    evidence_lines(variant, Symbols::Every)
+}
+
+fn evidence_lines(variant: Variant, read: Symbols) -> String {
     format!(
         "{EVIDENCE_PREFIX} o=$(find . -path ./.git -prune -o -type f -newer {MARKER} \\( -name '*.o' -o -name '*.a' -o -name '*.so' -o -name '*.so.*' -o -name '*.lo' \\) -print 2>/dev/null | head -5000 | wc -l); echo OBJECTS=$o; \
-         n=$(find . -path ./.git -prune -o -type f -newer {MARKER} \\( -name '*.o' -o -name '*.so' -o -name '*.so.*' -o -perm -u+x \\) -print 2>/dev/null | grep -v '\\.sh$' | head -300 | xargs -r nm -A 2>/dev/null | grep -c -E '{}'); echo SAN=$n; \
+         {} \
          g=$(find . -path ./.git -prune -o -type f -newer {MARKER} -name '*.gcno' -print 2>/dev/null | head -5000 | wc -l); echo GCNO=$g; \
          notes=$(find . -path ./.git -prune -o -type f -newer {MARKER} -name '*.gcno' -exec wc -c {{}} + 2>/dev/null | grep '\\.gcno$' | sort -rn | head -{NOTES_TRIED}); \
          if ! command -v gcov >/dev/null 2>&1; then echo GCOV=no; \
          elif [ -z \"$notes\" ] || [ -n \"$(printf '%s\\n' \"$notes\" | while read -r size note; do if (cd \"$(dirname \"$note\")\" && gcov --json-format --stdout \"$(basename \"$note\")\" 2>/dev/null) | grep -q '\"file\":'; then echo yes; break; fi; done)\" ]; then echo GCOV=yes; \
          else echo GCOV=no; fi",
-        variant.symbol_pattern()
+        symbol_count("SAN", variant.symbol_pattern(), read)
     )
 }
 
@@ -1658,7 +1691,14 @@ mod tests {
         assert!(cmd.contains("echo SANCOV=$n") && cmd.contains("grep -c -E '__gcov_|llvm_gcda_'"), "{cmd}");
         assert!(cmd.contains("grep -c -E '__ubsan_handle_pointer_overflow|__ubsan_handle_function_type_mismatch'"), "{cmd}");
         assert!(evidence_command(Variant::Fuzz, &[]).contains("echo UBEXTRA=0;"));
+        // What the project's code references, never the definitions of the
+        // runtime clang links into every executable.
+        assert_eq!(cmd.matches("xargs -r nm -A -u 2>/dev/null").count(), 4, "SAN, SANCOV, GCOVREFS and UBEXTRA: {cmd}");
+        assert!(!cmd.contains("-perm -u+x") && !cmd.contains("xargs -r nm -A 2>"), "{cmd}");
         assert_eq!(evidence_command(Variant::AddressUndefined, &[]), standard_evidence_command(Variant::AddressUndefined), "the standard variants' evidence is as it was");
+        let standard = standard_evidence_command(Variant::AddressUndefined);
+        assert!(standard.contains("-o -perm -u+x \\) -print 2>/dev/null | grep -v '\\.sh$' | head -300 | xargs -r nm -A 2>/dev/null | grep -c -E '__asan_init|__asan_report|__ubsan_handle|__asan_option'); echo SAN=$n; g=$("), "{standard}");
+        assert!(!standard.contains("nm -A -u"));
     }
 
     /// The fuzzing build's evidence command, run in the shell over a tree
@@ -1677,28 +1717,91 @@ mod tests {
             let Some(p) = host(t) else { return };
             symlink(p, tools.join(t)).unwrap();
         }
-        // Every object references ASan and SanitizerCoverage; one also a left-out check.
+        // Every object and library references ASan and SanitizerCoverage, one
+        // object also a left-out check. The executable is linked with the
+        // runtime, which defines all of them; `nm -u` shows no definition.
         let nm = tools.join("nm");
-        fs::write(&nm, "#!/bin/sh\nfor f in \"$@\"; do [ \"$f\" = -A ] && continue; echo \"$f: U __asan_init\"; echo \"$f: U __sanitizer_cov_8bit_counters_init\"; case \"$f\" in *b.o) echo \"$f: U __ubsan_handle_pointer_overflow_abort\";; esac; done\n").unwrap();
+        fs::write(&nm, "#!/bin/sh\nu=0\nfor f in \"$@\"; do case \"$f\" in -A) continue;; -u) u=1; continue;; esac\n  case \"$f\" in *tool) [ $u = 1 ] || { echo \"$f: 0000000000001000 T __asan_init\"; echo \"$f: 0000000000001010 W __sanitizer_cov_8bit_counters_init\"; echo \"$f: 0000000000001020 T __ubsan_handle_pointer_overflow_abort\"; echo \"$f: 0000000000001030 T __gcov_dump\"; }; continue;; esac\n  echo \"$f: U __asan_init\"; echo \"$f: U __sanitizer_cov_8bit_counters_init\"; case \"$f\" in *b.o) echo \"$f: U __ubsan_handle_pointer_overflow_abort\";; esac\ndone\n").unwrap();
         fs::set_permissions(&nm, fs::Permissions::from_mode(0o755)).unwrap();
         let marker = dir.join("marker");
         fs::write(&marker, "").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        for f in ["lib/a.o", "lib/b.o", "lib/librec.a", "lib/librec.so.1"] {
-            fs::write(tree.join(f), "x").unwrap();
-        }
         let run = |forbidden: &[String]| {
             let cmd = evidence_command(Variant::Fuzz, forbidden).replace(MARKER, marker.to_str().unwrap());
             let out = std::process::Command::new("/bin/sh").arg("-c").arg(&cmd).current_dir(&tree).env("PATH", tools.display().to_string()).output().unwrap();
             parse_evidence(&String::from_utf8_lossy(&out.stdout))
         };
-        let ev = run(&["__ubsan_handle_pointer_overflow".to_string()]);
+        let forbidden = ["__ubsan_handle_pointer_overflow".to_string()];
+        fs::write(tree.join("lib/tool"), "x").unwrap();
+        fs::set_permissions(tree.join("lib/tool"), fs::Permissions::from_mode(0o755)).unwrap();
+        let only_tool = run(&forbidden);
+        assert_eq!((only_tool.sanitizer_symbols, only_tool.guided, only_tool.gcov_refs, only_tool.extra_checks), (0, 0, 0, 0), "the runtime's own definitions are no evidence: {only_tool:?}");
+        for f in ["lib/a.o", "lib/b.o", "lib/librec.a", "lib/librec.so.1"] {
+            fs::write(tree.join(f), "x").unwrap();
+        }
+        let ev = run(&forbidden);
         let _ = fs::remove_dir_all(&dir);
-        assert_eq!((ev.sanitizer_symbols > 0, ev.guided, ev.gcov_refs, ev.extra_checks, ev.gcno_files), (true, 3, 0, 1, 0), "{ev:?}");
+        assert_eq!((ev.sanitizer_symbols, ev.guided, ev.gcov_refs, ev.extra_checks, ev.gcno_files), (5, 4, 0, 1, 0), "{ev:?}");
         let mut libs = ev.libraries.clone();
         libs.sort();
         assert_eq!(libs, vec!["lib/librec.a".to_string(), "lib/librec.so.1".to_string()]);
         assert!(Variant::Fuzz.accepts(&ev, None).unwrap_err().contains("beyond the flags"));
+    }
+
+    /// The fuzzing build's evidence over objects, a library and an
+    /// executable clang built with the fuzzing flags on this machine: the
+    /// executable holds the whole sanitizer runtime, every handler
+    /// included, and still a clean build validates; a build with a check
+    /// left out, coverage or no SanitizerCoverage does not. Skipped where
+    /// clang, its runtimes or binutils are missing.
+    #[test]
+    fn the_fuzzing_evidence_reads_what_clang_built() {
+        use std::fs;
+        use std::process::Command;
+        let has = |c: &str| Command::new("sh").arg("-c").arg(format!("command -v {c} >/dev/null")).status().map(|s| s.success()).unwrap_or(false);
+        if !(has("clang") && has("nm") && has("ar")) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ngnomes-fuzz-clang-{}", uuid::Uuid::new_v4()));
+        let marker = dir.join("marker");
+        let checks: Vec<String> = ["signed-integer-overflow", "shift", "bounds"].iter().map(|c| c.to_string()).collect();
+        let forbidden: Vec<String> = crate::fuzz::extra_handlers(&checks).into_iter().map(String::from).collect();
+        let lib = "#include <stdlib.h>\n#include <string.h>\nint rec_sum(const unsigned char *d, size_t n) { int s = 0; for (size_t i = 0; i < n; i++) s += d[i] << (i % 8); return s; }\nchar *rec_dup(const char *s) { size_t n = strlen(s); char *p = malloc(n + 1); memcpy(p, s, n + 1); return p; }\n";
+        let tool = "#include <stdio.h>\nint rec_sum(const unsigned char *d, unsigned long n);\nint main(int argc, char **argv) { (void)argv; unsigned char b[4] = {1, 2, 3, (unsigned char)argc}; printf(\"%d\\n\", rec_sum(b, 4)); return 0; }\n";
+        // One tree per build: the library, its archive and shared object, a tool linked with it.
+        let build = |name: &str, flags: &str| -> Option<VariantEvidence> {
+            let tree = dir.join(name);
+            fs::create_dir_all(&tree).unwrap();
+            fs::write(tree.join("lib.c"), lib).unwrap();
+            fs::write(tree.join("tool.c"), tool).unwrap();
+            let steps = format!("clang {flags} -c lib.c -o lib.o && ar rcs librec.a lib.o && clang {flags} -fPIC -shared lib.c -o librec.so && clang {flags} tool.c librec.a -o tool");
+            if !Command::new("sh").arg("-c").arg(&steps).current_dir(&tree).output().map(|o| o.status.success()).unwrap_or(false) {
+                return None;
+            }
+            let cmd = evidence_command(Variant::Fuzz, &forbidden).replace(MARKER, marker.to_str().unwrap());
+            let out = Command::new("/bin/sh").arg("-c").arg(&cmd).current_dir(&tree).output().unwrap();
+            Some(parse_evidence(&String::from_utf8_lossy(&out.stdout)))
+        };
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&marker, "").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let Some(clean) = build("clean", &crate::fuzz::project_flags(&checks)) else {
+            let _ = fs::remove_dir_all(&dir);
+            return; // no sanitizer runtime for clang here
+        };
+        let with_extra = build("extra", &format!("{} -fsanitize=pointer-overflow,implicit-conversion", crate::fuzz::project_flags(&checks)));
+        let unguided = build("unguided", "-fsanitize=address -fno-omit-frame-pointer -g -O1");
+        let covered = build("covered", &format!("{} --coverage", crate::fuzz::project_flags(&checks)));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(clean.sanitizer_symbols > 0 && clean.guided > 0, "{clean:?}");
+        assert_eq!((clean.gcov_refs, clean.extra_checks), (0, 0), "the tool's own copy of the runtime defines every handler: {clean:?}");
+        assert_eq!(Variant::Fuzz.accepts(&clean, None), Ok(()));
+        let extra = with_extra.expect("the extra checks build");
+        assert!(extra.extra_checks >= 2, "pointer-overflow and implicit-conversion: {extra:?}");
+        assert_eq!(unguided.map(|e| e.guided), Some(0), "the runtime's SanitizerCoverage definitions are not the project's");
+        if let Some(c) = covered {
+            assert!(c.gcov_refs > 0, "{c:?}");
+        }
     }
 
     #[tokio::test]

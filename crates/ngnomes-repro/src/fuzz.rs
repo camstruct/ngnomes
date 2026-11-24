@@ -121,6 +121,25 @@ pub const UBSAN_HANDLERS: &[(&str, &str)] = &[
     ("float-cast-overflow", "__ubsan_handle_float_cast_overflow"),
 ];
 
+/// The handlers of clang checks outside the `undefined` group that a
+/// project's own options can switch on (`-fsanitize=integer`,
+/// `implicit-conversion`, `nullability`, `alignment`, `cfi`), each a
+/// check's own, as (check, handler). gcc has none of these checks, so a
+/// fuzzing build that references one stops campaigns on reports no replay
+/// can show. They are never probed and never carried. The checks whose
+/// handlers are shared with a carried one cannot be told apart by name and
+/// are not listed: unsigned-integer-overflow (the overflow handlers of
+/// signed-integer-overflow) and the misaligned access (the type-mismatch
+/// handler of null and object-size).
+pub const UNCARRIED_HANDLERS: &[(&str, &str)] = &[
+    ("implicit-conversion", "__ubsan_handle_implicit_conversion"),
+    ("nullability-arg", "__ubsan_handle_nullability_arg"),
+    ("nullability-return", "__ubsan_handle_nullability_return"),
+    ("alignment", "__ubsan_handle_alignment_assumption"),
+    ("cfi", "__ubsan_handle_cfi_check_fail"),
+    ("cfi", "__ubsan_handle_cfi_bad_type"),
+];
+
 /// The probed checks, in the triggers' order.
 pub fn probed_checks() -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
@@ -230,10 +249,12 @@ pub fn harness_flags(checks: &[String]) -> String {
 }
 
 /// The handlers a fuzzing build that carries `checks` must not reference:
-/// those of every probed check it leaves out that has a handler of its own.
+/// those of every probed check it leaves out that has a handler of its
+/// own, and those of the clang checks no fuzzing build carries
+/// (`UNCARRIED_HANDLERS`).
 pub fn extra_handlers(checks: &[String]) -> Vec<&'static str> {
     let carried = known(checks);
-    UBSAN_HANDLERS.iter().filter(|(check, _)| !carried.contains(check)).map(|(_, h)| *h).collect()
+    UBSAN_HANDLERS.iter().filter(|(check, _)| !carried.contains(check)).chain(UNCARRIED_HANDLERS).map(|(_, h)| *h).collect()
 }
 
 #[cfg(test)]
@@ -265,11 +286,18 @@ mod tests {
         assert!(flags.ends_with("-fno-omit-frame-pointer -g -O1") && !flags.contains("coverage"), "{flags}");
         assert!(harness_flags(&probe.checks).starts_with("-fsanitize=address,fuzzer,signed-integer-overflow"));
         assert!(!flags.contains("alignment") && !flags.contains("pointer-overflow") && !flags.contains("function") && !flags.contains("float-cast"));
-        assert_eq!(extra_handlers(&probe.checks), vec!["__ubsan_handle_pointer_overflow", "__ubsan_handle_function_type_mismatch", "__ubsan_handle_float_cast_overflow"]);
+        let uncarried: Vec<&str> = UNCARRIED_HANDLERS.iter().map(|(_, h)| *h).collect();
+        let mut expected = vec!["__ubsan_handle_pointer_overflow", "__ubsan_handle_function_type_mismatch", "__ubsan_handle_float_cast_overflow"];
+        expected.extend(&uncarried);
+        assert_eq!(extra_handlers(&probe.checks), expected, "the left-out checks' handlers, and those of the checks no fuzzing build carries");
+        assert!(uncarried.contains(&"__ubsan_handle_implicit_conversion") && uncarried.contains(&"__ubsan_handle_nullability_arg"));
+        for (_, h) in UNCARRIED_HANDLERS {
+            assert!(!UBSAN_HANDLERS.iter().any(|(_, p)| h.contains(p) || p.contains(h)), "{h} is no probed check's: the evidence matches names as fragments");
+        }
 
         // An empty list: no recovery flag, and every handler is extra.
         assert_eq!(project_flags(&[]), "-fsanitize=address,fuzzer-no-link -fno-omit-frame-pointer -g -O1");
-        assert_eq!(extra_handlers(&[]).len(), UBSAN_HANDLERS.len());
+        assert_eq!(extra_handlers(&[]).len(), UBSAN_HANDLERS.len() + UNCARRIED_HANDLERS.len());
         // A probe cut short, or a line not of the fixed triggers, decides nothing.
         let cut: String = measured().lines().take(3).collect::<Vec<_>>().join("\n");
         let p = parse_ubsan_probe(&format!("{cut}\nNGNOMES-UBSAN made-up shift gcc=1 clang=1\nNGNOMES-UBSAN shift bounds gcc=1 clang=1"));
