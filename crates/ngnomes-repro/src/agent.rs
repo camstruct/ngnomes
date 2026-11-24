@@ -4,8 +4,9 @@
 //! every run's verdict, the last diagnostic) is carried into the next
 //! episode so the agent revises instead of restarting. Early termination
 //! when the file is never reached, and at the provider's second refusal,
-//! which is recorded as such (`Reproducer::refused`). The result is
-//! decided from the runs.
+//! which is recorded as such (`Reproducer::refused`). An iteration with a
+//! matched run is the last, whatever became of a later call in it. The
+//! result is decided from the runs.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -293,7 +294,11 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         }
         let agent = AgentLoop::new(provider, tools.clone(), agent_cfg);
         iterations = i + 1;
-        let run = match agent.run(prompts::SYSTEM, &task).await {
+        let outcome = agent.run(prompts::SYSTEM, &task).await;
+        // A run of this iteration that matched ends the loop, whatever
+        // became of a later call in it: the record is decided from that run.
+        let matched_now = state.lock().unwrap().last_matched.is_some();
+        let run = match outcome {
             Ok(r) => r,
             Err(e) if is_budget(&e) => {
                 note.push_str(&format!("stopped: {e}; "));
@@ -305,14 +310,18 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
                 // the carried summary, which usually passes. The second refusal
                 // ends the cluster.
                 flagged += 1;
-                note.push_str(&format!("iteration {} {}; ", i + 1, Reproducer::REFUSAL_NOTE));
-                if flagged >= Reproducer::REFUSALS_THAT_END {
+                note.push_str(&format!("{}; ", Reproducer::refusal_note(i + 1)));
+                if matched_now || flagged >= Reproducer::REFUSALS_THAT_END {
                     break;
                 }
                 continue;
             }
             Err(ngnomes_core::error::Error::Provider(m)) => {
                 note.push_str(&format!("model unavailable: {m}; "));
+                break;
+            }
+            Err(e) if matched_now => {
+                note.push_str(&format!("iteration {} ended after its match: {e}; ", i + 1));
                 break;
             }
             Err(e) => return Err(e),

@@ -132,22 +132,27 @@ def load(path):
 
 
 # What the reproduction agent notes, after "iteration N", for each
-# iteration the provider's safeguards refused (`Reproducer::REFUSAL_NOTE`).
+# iteration the provider's safeguards refused (`Reproducer::refusal_note`).
 REFUSAL_NOTE = "refused by the provider's safeguards"
+REFUSED_ITERATION = re.compile(r"iteration (\d+) " + re.escape(REFUSAL_NOTE))
 
 
 def was_refused(record):
     """Whether the provider's safeguards ended a reproduction, as
     `Reproducer::was_refused` reads it: its flag, or for a record written
-    before the flag, the notes of its refused iterations (the agent gives
-    up at the second; one is enough when it was every iteration there
-    was). A matched record never is."""
+    before the flag, the notes of its refused iterations. They must name
+    its last iteration, and the refusals must have ended it: the agent
+    gives up at the second, and one is enough when it was every iteration
+    there was. One version of the agent counted refusals again after an
+    answered iteration, so two refusals alone do not say the attempts
+    ended there. A matched record never is refused."""
     if record.get("expected_matched"):
         return False
     if record.get("refused"):
         return True
-    n = (record.get("notes") or "").count(REFUSAL_NOTE)
-    return n >= 2 or (n > 0 and n >= (record.get("iterations") or 0))
+    refused = [int(n) for n in REFUSED_ITERATION.findall(record.get("notes") or "")]
+    last = record.get("iterations") or 0
+    return last in refused and (len(refused) >= 2 or len(refused) >= last)
 
 
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")

@@ -153,7 +153,7 @@ after every layer, so a crash leaves an accurate record.
 | Audit record | `ScanRun`: scope, operator, status, and a `StageRecord` (outcome, summary, tokens) per layer |
 | Usage limits | A provider that reports its allowance exhausted does not fail the layer. Every call to that model holds, one probe goes out per interval, and work continues from the same step once a call succeeds. Holds are per model; held time is excluded from the budgets. A limit is known by what the provider's messages share (an allowance reached, the page that manages it), since a model's own allowance names no reset. Only after a configured maximum wait is it a provider failure, and an attempt it cuts short is recorded as *interrupted*: a reproduction or a patch whose agent the model stopped concluded nothing, and a resumed scan makes it again in the old record's place |
 | Resume | `--resume <scan-id>` skips the layers that succeeded; `--only <layer>` re-runs named layers on the stored inputs. A context layer that runs again replaces what it stored, with the same function ids, so later records still resolve |
-| Checkpoints | Layers also resume inside themselves: briefings and units are cached by content hash, discovery stores each function's points as it finishes and its verdicts every five, reproduction and patching skip clusters that already have a record. A reproduction the model cut short is made again, and so is one the provider's safeguards refused when `reproduction.retry_refused` asks: as the cluster that was stored, with its representative and members, so the new record takes the old one's place |
+| Checkpoints | Layers also resume inside themselves: briefings and units are cached by content hash, discovery stores each function's points as it finishes and its verdicts every five, reproduction and patching skip clusters that already have a record. A stored cluster that concluded nothing is made as it was stored, with its id, representative and members, when any of its members is in the run's intake: one no run reached because the run was stopped first, one the model cut short, and one the provider's safeguards refused when `reproduction.retry_refused` asks. Its new record takes the old one's place. Only candidates no stored cluster holds are clustered; a stored cluster none of whose members is in the intake is left as it is, and the layer's summary counts it |
 
 ### Events and artifacts
 
@@ -708,7 +708,16 @@ flowchart TD
    reaches, unless `reproduction.include_misuse` takes those in.
 2. **Clustering.** Call-site variants of one defect are grouped before any
    container starts. The cheap tier proposes clusters; the representative is the
-   member the others pass through.
+   member the others pass through. A resumed run clusters only what no stored
+   cluster holds. A stored cluster that concluded nothing, because no run reached
+   it, the model cut it short or the provider refused it and the operator asks
+   for it again, is made as it was stored when any of its members is in this
+   run's intake, whether or not its representative is: the run that stored it took
+   it in that way. A record that stands settles its cluster's members, and a
+   member that represents another stored cluster settles that one's members too.
+   Stored clusters overlap where an earlier version clustered afresh on a resume,
+   so a candidate is made in one of them at most: those whose record is to be made
+   again first, then those no run reached, the one stored last first.
 3. **The sanitized variant.** ASan+UBSan with `--coverage` is built from the
    snapshot with the network off. Every check ends the run where it fires but
    alignment, which is reported and gone past. The flags go into the environment and into the
@@ -767,12 +776,17 @@ flowchart TD
 When a provider's safety layer refuses a reproducer transcript, the next iteration
 runs on the strong tier. The second refusal ends the cluster. Its record, like that
 of a cluster whose every iteration was refused, is marked *refused*: nothing was
-concluded about the candidate, so it is not counted as not reproduced. A resumed
-scan keeps it, since made again with the same access it would most likely be
-refused again; `reproduction.retry_refused` makes it again, and the new record
-takes the old one's place. The layer's summary counts the refused clusters and
-says how to make them again, and the index lists them apart. A record written
-before the mark is known by its notes, which name each refused iteration; a
+concluded about the candidate, so it is not counted as not reproduced. A refusal
+that comes after a run of the same iteration matched ends the attempts as any
+match does: the record is decided from that run. A resumed scan keeps a refused
+record, since made again with the same access it would most likely be refused
+again; `reproduction.retry_refused` makes it again, and the new record takes the
+old one's place. The layer's summary counts the refused clusters and says how to
+make them again, and the index lists them apart. A record written before the mark
+is known by its notes, which name each refused iteration: it is refused when they
+name its last iteration and the refusals ended it, the second of them or every
+iteration there was. One version of the agent counted refusals again after an
+answered iteration, so two refusals alone do not say the attempts ended there. A
 matched record is never refused.
 
 **How a run is judged**
@@ -1179,7 +1193,9 @@ The properties that matter have dedicated tests:
   stacked fix of only what an earlier fix wrote is no case of the tree; on a control
   a case's lines are its own fix's, not a neighbouring fix's; a quote names a line
   its escapes would confuse with another only as written; the scoreboard credits a
-  reproducer only to its own defect; and a scan that did not complete is not scored.
+  reproducer only to its own defect; a scan that did not complete is not scored; and
+  the reproduction bench lists a case the provider's safeguards refused apart from
+  those tried.
 
 Benches measure what tests cannot. None is part of `cargo test`; the
 [user guide](user-guide.md#benchmarks-and-debugging) has the options.
@@ -1191,7 +1207,7 @@ Benches measure what tests cannot. None is part of `cargo test`; the
 | `upstream_check` (an example of the patch crate) | Makes "found" a matter of execution. The scan's matched reproducers are first run again on the tree as scanned, in a fresh, network-less container of the sanitizer build: the control. Then each known fix is written into such a container, the tree is rebuilt and they run once more. A reproducer that fires in the control and falls silent under a fix, with the defect's landmark lines shown to run by the coverage dump, reproduced the defect that fix removes. The lines are read where the fix put them: moved by its hunks, and a line it rewrote is the lines it wrote in its place. Silent with the lines unreached, unknown or deleted by the fix is told apart; a run that does not build, or that runs out of time without predicting a hang, could not run; and one that no longer fires in the control counts for nothing. Each run is read for itself, so an image whose build fails with the fix in leaves only its own runs unable to run. No model, and nothing is written to the scan's store |
 | `scripts/selfbench.sh` | Writes cases from a checkout's own recent fixes, by the fix-history pass's rules. No model |
 | `scripts/cvebench.sh` | Writes cases from published records that name fixing commits, each dated by its fix. A case's functions are those whose lines hold a changed line on either side of the fix |
-| `scripts/reprobench.sh` | The same cases through build and reproduction: was a reproducer matched, and by which signal. The fixed tree is the control |
+| `scripts/reprobench.sh` | The same cases through build and reproduction: was a reproducer matched, and by which signal. The fixed tree is the control. A case whose attempts the provider's safeguards ended is listed apart from those tried and not reproduced: nothing was concluded about it |
 
 A generated case says where a fix was, not what the defect was, so such a bench is
 read through the grader and across many cases. Nothing the grader says reaches a

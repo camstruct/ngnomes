@@ -493,13 +493,21 @@ refused again, sometimes after a million tokens. Once the access has
 changed, see what would be made again, then make it:
 
 ```sh
-cargo run -p ngnomes-repro --example refused -- <data-dir> <scan-id>
 printf '[reproduction]\nretry_refused = true\n' > retry.toml
+cargo run -p ngnomes-repro --example refused -- <data-dir> <scan-id> retry.toml
 ngnomes . --resume <scan-id> --config retry.toml --only reproduction --only patch --only report
 ```
 
-Each cluster is made again as it was stored, and its new record takes
-the refused one's place.
+The example reads the configuration as the resume will, so it says what
+that resume would make of each refused cluster. A cluster is made again
+as it was stored, under its representative, when any of its members is
+in the run's intake, and its new record takes the refused one's place.
+One none of whose members is in the intake, because
+`reproduction.only_functions` names none of their functions, say, is
+left as it is, and the layer's summary counts it. The same holds for a
+cluster the model cut short, and for one a stopped run never reached: a
+resume makes it as it was stored and clusters only what no stored
+cluster holds.
 
 ## Output
 
@@ -584,7 +592,7 @@ model.
 | `scripts/bench.sh` | One known defect, given its function: is it found on the commit before the fix, and is the fixed commit left alone. Cheap; a diagnostic | a model |
 | `scripts/selfbench.sh REPO` | Writes bench cases from a checkout's own recent fixing commits | git |
 | `scripts/cvebench.sh RECORDS.json` | Writes bench cases from published records (a CVE list with fixing commits), each dated by its fix | git |
-| `scripts/reprobench.sh` | Single cases through build and reproduction: did a reproducer fire, by which signal | Docker, a model |
+| `scripts/reprobench.sh` | Single cases through build and reproduction: did a reproducer fire, by which signal; a case the provider's safeguards refused is listed apart | Docker, a model |
 | `scripts/trials.sh` | The build layer on four real projects | Docker, a model |
 
 ```sh

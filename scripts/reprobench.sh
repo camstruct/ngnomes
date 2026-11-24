@@ -15,6 +15,12 @@
 #   by          the signal that matched (asan heap-buffer-overflow,
 #               assertion, watchpoint write-outside-object, peer …)
 #
+# A reproduction the provider's safeguards ended concluded nothing about
+# its candidate. Its record is counted apart from those tried (`refused`,
+# read as the harness and scripts/setscore.py read it), and a case whose
+# only records are such is listed as refused, not as tried and not
+# reproduced.
+#
 # The fixed tree is the control: nothing in the function should reproduce
 # there. With --grade a model compares the reproduced candidates with the
 # fix's diff and says whether one of them is the defect the fix removes;
@@ -104,9 +110,12 @@ while IFS='|' read -r id project repo fix fix_grep file function vulnerable fixe
     if [ -n "$WHOLE" ]; then write_cfg ""; else write_cfg "$function"; fi
     "$BIN" "$tree" --operator bench --provider "$PROVIDER" --config "$CFG" --targeted "$file" --until reproduction >"$log" 2>&1 || true
     scan_dir=$(ls -t "$WORK"/data/scans/*/run.json 2>/dev/null | head -1 | xargs -r dirname)
-    python3 -I - "$scan_dir" "$id" "$version" "$CASES_FILE" "$GRADER" "$src" "$fix" "$PROVIDER" "$WORK/results/$RUN-$id" <<'PY' >> "$OUT"
+    python3 -I - "$scan_dir" "$id" "$version" "$CASES_FILE" "$GRADER" "$src" "$fix" "$PROVIDER" "$WORK/results/$RUN-$id" "$ROOT/scripts" <<'PY' >> "$OUT"
 import json, os, subprocess, sys
-scan_dir, cid, version, cases, grader, src, fix, provider, prefix = sys.argv[1:10]
+scan_dir, cid, version, cases, grader, src, fix, provider, prefix, scripts = sys.argv[1:11]
+# A record the provider's safeguards ended, read as the harness reads it.
+sys.path.insert(0, scripts)
+from setscore import was_refused
 case = next(c for c in json.load(open(cases))["cases"] if c["id"] == cid)
 functions = [f.strip() for f in case["function"].split(",")]
 def rows(name):
@@ -122,17 +131,21 @@ documented = [c for c in verified if c["verification"].get("api_misuse_only") an
 members = {}
 for cl in rows("clusters.jsonl"):
     members[cl["representative"]] = cl["members"]
-matched = [r for r in rows("reproducers.jsonl") if r.get("expected_matched") and r.get("outcome") != "NotReproduced"]
-hits = []
-for r in matched:
+def of_case(r):
     ids = [r["candidate"]] + members.get(r["candidate"], [])
-    if any(i in cands and cands[i]["function_name"] in functions for i in ids):
-        hits.append(r)
+    return any(i in cands and cands[i]["function_name"] in functions for i in ids)
+records = rows("reproducers.jsonl")
+matched = [r for r in records if r.get("expected_matched") and r.get("outcome") != "NotReproduced"]
+hits = [r for r in matched if of_case(r)]
+# Ended by the provider's safeguards: nothing was concluded, so these
+# count apart from what was tried.
+refused = [r for r in records if was_refused(r) and of_case(r)]
 def by(r):
     s = r.get("signature") or {}
     return ("%s %s" % (s.get("tool", ""), s.get("kind", ""))).strip() or r.get("outcome", "")
 run = json.load(open(os.path.join(scan_dir, "run.json"))) if scan_dir else {}
-rec = {"case": cid, "version": version, "points": len(here), "verified": len(verified), "documented": len(documented), "tried": sum(1 for r in rows("reproducers.jsonl") if r["candidate"] in {c["id"] for c in here}),
+rec = {"case": cid, "version": version, "points": len(here), "verified": len(verified), "documented": len(documented),
+       "tried": sum(1 for r in records if r["candidate"] in {c["id"] for c in here} and not was_refused(r)), "refused": len(refused),
        "reproduced": bool(hits), "by": sorted({by(r) for r in hits}),
        # A state no sanitizer reports: seen under the debugger or by the loopback peer.
        "observed": any((r.get("signature") or {}).get("tool") in ("watchpoint", "breakpoint", "peer") for r in hits),
@@ -159,7 +172,7 @@ elif grader:
     rec["found"] = False
 print(json.dumps(rec))
 PY
-    tail -1 "$OUT" | python3 -I -c 'import json,sys; r=json.loads(sys.stdin.read()); print("%-28s %-10s %-9s %-11s %s" % (r["case"], r["version"], r["verified"], "YES" if r["reproduced"] else "no", ", ".join(r["by"]) or ("- (set aside: documented behaviour)" if r["verified"] and r["documented"] == r["verified"] else "-")))'
+    tail -1 "$OUT" | python3 -I -c 'import json,sys; r=json.loads(sys.stdin.read()); refused=r.get("refused") and not r.get("tried") and not r["reproduced"]; print("%-28s %-10s %-9s %-11s %s" % (r["case"], r["version"], r["verified"], "YES" if r["reproduced"] else "no", ", ".join(r["by"]) or ("- (set aside: documented behaviour)" if r["verified"] and r["documented"] == r["verified"] else "- (refused by the provider: nothing concluded)" if refused else "-")))'
     # Each tree is its own project to the build cache: drop its images.
     if [ -z "$KEEP" ]; then
       name=$(basename "$tree" | tr '[:upper:]' '[:lower:]')
@@ -182,6 +195,9 @@ kinds = collections.Counter(k for r in v for k in r["by"])
 if kinds:
     print("by oracle: " + ", ".join("%s ×%d" % kv for kv in kinds.most_common()))
 print("set aside as documented behaviour, so never tried: %s" % (", ".join(r["case"] for r in v if r["verified"] and r["documented"] == r["verified"]) or "none"))
-print("verified, tried and not reproduced: %s" % (", ".join(r["case"] for r in v if r["verified"] > r["documented"] and not r["reproduced"]) or "none"))
+# The provider's safeguards ended every attempt there was: no conclusion either way.
+refused = [r for r in v if r.get("refused") and not r.get("tried") and not r["reproduced"]]
+print("verified, tried and not reproduced: %s" % (", ".join(r["case"] for r in v if r["verified"] > r["documented"] and not r["reproduced"] and r not in refused) or "none"))
+print("refused by the provider: nothing concluded: %s" % (", ".join(r["case"] for r in refused) or "none"))
 print("tokens: %d" % sum(r["tokens"] for r in rows))
 PY

@@ -441,6 +441,130 @@ async fn a_cluster_the_provider_refused_is_kept_as_refused_and_made_again_only_w
     }
 }
 
+/// A refused cluster made again is the one stored, under its
+/// representative, when only another of its members is in this run's
+/// intake (here `only_functions` names that member's function alone):
+/// the run that stored it took it in that way, and the new record takes
+/// the refused one's place. A cluster none of whose members is in the
+/// intake is left as it is, and the summary says so.
+#[tokio::test]
+async fn a_cluster_is_made_again_as_stored_when_only_another_member_is_in_the_intake() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.reproduction.max_iterations = 3;
+    let sb = scripted(ASAN);
+    let scan = Uuid::new_v4();
+    let (a, b) = seed(&root, &store, scan, &cfg);
+    let refusing: Arc<dyn LlmProvider> = Arc::new(FlagAlways { inner: routing.clone() });
+    ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), refusing, cfg.clone(), sb.clone())).await.unwrap();
+    let stored = store.clusters(scan).unwrap();
+    assert!(stored.len() == 1 && stored[0].representative == a && stored[0].members == vec![a, b], "{stored:?}");
+    assert!(store.reproducers(scan).unwrap().iter().all(|r| r.candidate == a && r.was_refused()));
+    let clustered = routing.count("ROOT CAUSE");
+
+    // Asked to make it again, with neither member in the intake.
+    cfg.reproduction.retry_refused = true;
+    cfg.reproduction.only_functions = vec!["main".into()];
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.starts_with("nothing to reproduce") && s.ends_with("; 1 stored cluster(s) that concluded nothing are left as they are: none of their members is in this run's intake"), "{s}");
+    assert_eq!(routing.count("MINIMAL REPRODUCERS"), 2, "nothing was made");
+
+    // With the other member's function: the stored cluster, under its representative.
+    cfg.reproduction.only_functions = vec!["pkt_load".into()];
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.starts_with("1 candidate(s) → 1 root-cause cluster(s) (1 merged, 1 as an earlier run stored it)"), "{s}");
+    assert!(s.contains("reproduced 1 of 1 cluster(s) (1 the provider's safeguards had refused were made again)") && !s.contains("left as they are"), "{s}");
+    assert_eq!(routing.count("ROOT CAUSE"), clustered);
+    assert_eq!(store.clusters(scan).unwrap().len(), 1, "nothing is clustered afresh");
+    let records = store.reproducers(scan).unwrap();
+    assert_eq!(records.len(), 1, "the new record takes the refused one's place: {records:?}");
+    assert!(records[0].candidate == a && records[0].cluster == Some(stored[0].id) && records[0].reproduced() && !records[0].was_refused(), "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A run stopped before it reached a cluster (here at the layer's
+/// deadline) leaves the cluster stored without a record. A resume makes
+/// that cluster as it was stored, under its id, representative and
+/// members, and asks no model to cluster its members again.
+#[tokio::test]
+async fn a_cluster_no_run_reached_is_made_as_stored_without_clustering_again() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted(ASAN);
+    let scan = Uuid::new_v4();
+    seed(&root, &store, scan, &cfg);
+    let mut stopped = ctx_in(scan, &root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    stopped.deadline = Some(stopped.started);
+    let s = ReproductionLayer::new().run(&stopped).await.unwrap().summary;
+    assert!(s.contains("reproduced 0 of 1 cluster(s), 1 skipped for time"), "{s}");
+    assert!(store.reproducers(scan).unwrap().is_empty());
+    let stored = store.clusters(scan).unwrap();
+    assert!(stored.len() == 1 && stored[0].members.len() == 2, "{stored:?}");
+    assert_eq!((llm.count("ROOT CAUSE"), llm.count("MINIMAL REPRODUCERS")), (1, 0));
+
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), llm.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.starts_with("2 candidate(s) → 1 root-cause cluster(s) (1 merged, 1 as an earlier run stored it)") && s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    assert_eq!(llm.count("ROOT CAUSE"), 1, "the resume clusters nothing again");
+    assert_eq!(store.clusters(scan).unwrap().len(), 1, "no cluster is stored again");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.len() == 1 && records[0].candidate == stored[0].representative && records[0].cluster == Some(stored[0].id) && records[0].reproduced(), "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The provider's safeguards refusing the reproducer agent's call after
+/// a run that matched.
+struct RefuseAfterMatch {
+    inner: Arc<RoutingMock>,
+}
+#[async_trait]
+impl LlmProvider for RefuseAfterMatch {
+    fn name(&self) -> &str {
+        "refuse-after-match"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        let reproducing = req.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS"));
+        let after_match = req.messages.iter().rev().find(|m| m.role == Role::Tool).is_some_and(|m| m.content.contains("MATCH"));
+        if reproducing && after_match {
+            self.inner.requests.lock().unwrap().push(req);
+            return Err(ngnomes_core::error::Error::Provider("claude-code: giving up after 4 attempt(s): claude reported an error: API Error: Opus 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup)".into()));
+        }
+        self.inner.complete(req).await
+    }
+}
+
+/// An iteration with a run that matched is the last, whatever becomes of
+/// a later call in it: here the provider's safeguards refuse the call
+/// after the match. The record is decided from that run.
+#[tokio::test]
+async fn a_matched_iteration_is_the_last_though_a_later_call_in_it_is_refused() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let llm = Arc::new(RefuseAfterMatch { inner: routing.clone() });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.reproduction.max_iterations = 3;
+    let c = ctx(&root, store.clone(), llm, cfg.clone(), scripted(ASAN));
+    let (a, _) = seed(&root, &store, c.scan, &cfg);
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)") && !s.contains("flaky"), "{s}");
+    assert_eq!(routing.count("MINIMAL REPRODUCERS"), 3, "write, run, then the refused call: no iteration after it");
+    let r = store.reproducers(c.scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.reproduced() && !r.was_refused() && !r.was_interrupted(), "{}", r.notes);
+    assert_eq!(r.iterations, 1, "{}", r.notes);
+    assert!(r.notes.contains("iteration 1 refused by the provider's safeguards") && r.notes.contains("matched by evidence although the agent did not submit"), "{}", r.notes);
+    fs::remove_dir_all(&root).ok();
+}
+
 /// On resume, a stored cluster whose representative was tried stands for
 /// its members: they are not re-clustered into representatives of their own.
 #[tokio::test]

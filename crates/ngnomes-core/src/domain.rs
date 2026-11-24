@@ -1621,12 +1621,30 @@ impl Reproducer {
     }
 
     /// What the reproduction agent notes, after "iteration N", for each
-    /// iteration the provider's safeguards refused. A record written
-    /// before `refused` existed is read by it.
+    /// iteration the provider's safeguards refused (`refusal_note`). A
+    /// record written before `refused` existed is read by it.
     pub const REFUSAL_NOTE: &'static str = "refused by the provider's safeguards";
 
     /// The refusals at which the reproduction agent ends a cluster.
     pub const REFUSALS_THAT_END: u32 = 2;
+
+    /// The note for a refused iteration, numbered from 1, as every
+    /// version of the agent that noted refusals has written it.
+    pub fn refusal_note(iteration: u32) -> String {
+        format!("iteration {iteration} {}", Self::REFUSAL_NOTE)
+    }
+
+    /// The iterations the notes say were refused, in the order noted.
+    pub fn refused_iterations(&self) -> Vec<u32> {
+        self.notes
+            .match_indices(Self::REFUSAL_NOTE)
+            .filter_map(|(at, _)| {
+                let before = self.notes[..at].strip_suffix(' ')?;
+                let number = before.trim_end_matches(|c: char| c.is_ascii_digit());
+                number.ends_with("iteration ").then(|| before[number.len()..].parse().ok()).flatten()
+            })
+            .collect()
+    }
 
     /// Whether refusals ended an attempt of `iterations` iterations,
     /// `refusals` of them refused: the agent ends a cluster at its
@@ -1637,11 +1655,23 @@ impl Reproducer {
     }
 
     /// Ended by the provider's safeguards and not matched: nothing was
-    /// concluded about the candidate. A record written before the flag
-    /// existed is read from its notes, which name each refused iteration.
-    /// A matched record is never refused, whatever its notes say.
+    /// concluded about the candidate. A matched record is never refused,
+    /// whatever its notes say. A record written before the flag existed
+    /// is read from its notes, which name each refused iteration: refused
+    /// when they name its last iteration (`iterations`) and the refusals
+    /// ended it. That holds for every version of the agent: one version
+    /// counted refusals again after an answered iteration, so its record
+    /// can hold two refusals and attempts that went on past them and
+    /// concluded, and such a record's last iteration is not refused.
     pub fn was_refused(&self) -> bool {
-        !self.expected_matched && (self.refused || Self::ended_by_refusals(self.notes.matches(Self::REFUSAL_NOTE).count() as u32, self.iterations))
+        if self.expected_matched {
+            return false;
+        }
+        if self.refused {
+            return true;
+        }
+        let refused = self.refused_iterations();
+        refused.contains(&self.iterations) && Self::ended_by_refusals(refused.len() as u32, self.iterations)
     }
 }
 
@@ -2392,6 +2422,27 @@ mod tests {
         // Unless it was the only iteration there was.
         old.iterations = 1;
         old.notes = refusal(1);
+        assert!(old.was_refused());
+        // The agent of one version counted refusals again after an
+        // answered iteration: two refusals apart, then attempts that went
+        // on and concluded. Its last iteration was answered.
+        old.iterations = 5;
+        old.notes = format!("{}; {}", refusal(1), refusal(3));
+        assert_eq!(old.refused_iterations(), vec![1, 3]);
+        assert!(!old.was_refused(), "two refusals, then attempts that concluded");
+        // Two refusals apart, the second of the last iteration: that one ended it.
+        old.iterations = 4;
+        old.notes = format!("{}; {}", refusal(2), refusal(4));
+        assert!(old.was_refused());
+        // A refusal the notes give without its iteration is none.
+        old.notes = format!("the provider said it was {}; {}", Reproducer::REFUSAL_NOTE, refusal(4));
+        assert_eq!(old.refused_iterations(), vec![4]);
+        assert!(!old.was_refused(), "one refusal in four iterations");
+        // The text every version of the agent wrote.
+        assert_eq!(Reproducer::refusal_note(12), "iteration 12 refused by the provider's safeguards");
+        old.iterations = 12;
+        old.notes = format!("{}; {}", Reproducer::refusal_note(11), Reproducer::refusal_note(12));
+        assert_eq!(old.refused_iterations(), vec![11, 12]);
         assert!(old.was_refused());
         // A matched record is never refused, whatever its notes say.
         let mut matched = Reproducer::new(Uuid::new_v4());
