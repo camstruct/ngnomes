@@ -138,9 +138,23 @@ reproduction's, patched with the patch layer's.
 |---|---|---|---|
 | curl, OpenSSL | dev | dev | tuned on from the start |
 | libXi | dev | dev | the scan of its set, made while it was held out, was read for a week to fix the reproduction layer, and its stored outcomes (which functions held known defects, what the investigations did there) were read for three discovery measurements that decided what to build |
-| glibc | held-out | held-out | a glibc scan was read once, for two decision investigations, and none of the functions they examined holds a known defect of its set |
-| krb5, FFmpeg | held-out | held-out | kept held out for the next reproduction milestone |
-| SSSD, GnuTLS, Wireshark | held-out | held-out | no scan of theirs has been read to change a layer |
+| glibc | held-out | held-out | a glibc scan was read once, for two decision investigations, and none of the functions they examined holds a known defect of its set. The callee-targets change read its ledger, its investigation plan and its tree's function names and bodies, and the arm-differences change read its counts |
+| krb5, FFmpeg | held-out | held-out | kept held out for the next reproduction milestone. No scan of theirs has been read to change a layer, but the arm-differences change was made reading their trees' code |
+| GnuTLS, Wireshark | held-out | held-out | no scan of theirs has been read to change a layer, but the arm-differences change was made reading their trees' code |
+| SSSD | held-out | held-out | no scan of it has been read to change a layer; the arm-differences change read its counts |
+
+Two discovery changes, both off by default, read held-out projects while
+they were made, without their scans: arm differences, whose reading and
+noise rules were measured on all the held-out trees and changed on what
+was read in GnuTLS's, Wireshark's, FFmpeg's and krb5's code (a macro
+replacement cut at a comment, a call through a parameter, a declarator
+read in a body, an arm that tests the value it hands a call), and which
+counted glibc's and SSSD's selections and set files; and callee targets,
+which read glibc's ledger, plan and tree. Neither can be judged on a
+project it read. For arm differences no held-out project is clean
+(glibc and SSSD only by counts, if counts are accepted); for callee
+targets every one is but glibc. The projects stay held out for every
+other change.
 
 A project leaves the held-out half of a layer once its scan is read to
 change that layer, and does not come back: `setbench.sh --generate`
@@ -295,7 +309,14 @@ functions the fix touched (up to twelve, over up to three files), with
 four investigations, six verifications and two second looks. Cheap and
 main tier: Sonnet; strong tier: Opus. The build is skipped, so the fix
 history takes no part. A hash of the case id puts each case in a
-**development** half or a **held-out** half.
+**development** half or a **held-out** half. For scan sets these halves
+are superseded by the split per project ([above](#held-out-per-layer)):
+a project's cases are tuned on or held out together, whatever their
+hashes say. The two curl cases the recent discovery changes were
+designed on, `curl-cve-2026-82209` (callee targets) and
+`curl-cve-2026-92389` (arm differences), are in
+`bench/known.json`'s held-out half, so that half's curl cases hold
+nothing out from those changes.
 
 The rounds below ran on the first version of the cases, whose functions
 were read from the fixes' hunk headers. Git prints there the definition
@@ -646,7 +667,7 @@ once however many such calls it holds:
 | SSSD 79821dc9ab | 234 | 0 | 9,552 | 22 |
 | SSSD 42db412156 | 183 | 0 | 9,551 | 22 |
 | Wireshark | 114 | 1 | 137,264 | 266 |
-| The held-out sets (the trees: one per project) | 1,419 | 13 | 210,257 | 628 |
+| The sets held out when it was measured, libXi's among them (the trees: one per project) | 1,419 | 13 | 210,257 | 628 |
 
 - In curl's TFTP client `tftp_send_first` is selected on `UrlState.upload`:
   `tftp_connect_for_tx` and `tftp_connect_for_rx` are called in the OACK
@@ -1161,12 +1182,14 @@ model input and output for its 26 calls took 129 KiB compressed.
   any scan (the bench skips the build they need).
 - The trigger forecast on a tree other than curl.
 - What a model makes of an arm difference: whether the line makes a pass
-  raise the point and a verifier keep it, on curl's and libXi's instances
-  and on held-out selections, and how many false points it adds. Until
-  then the line is off by default (`discovery.arm_differences`).
+  raise the point and a verifier keep it, on curl's and libXi's instances,
+  on libexpat's two (at 4007706509's and 6890c80750's parents) and on
+  selections of trees no design read, and how many false points it adds.
+  Until then the line is off by default (`discovery.arm_differences`).
 - The callees a decision's rules name, asked about on a scan set: whether
   the seats they take find more than the questions they push out, beyond
-  the one controlled case. Until then they are off by default
-  (`discovery.callee_targets`).
+  the one controlled case, once a test that follows from the class has
+  taken the place of the share of the tree's names chosen on curl's
+  words. Until then they are off by default (`discovery.callee_targets`).
 - The class a report is given by code against a maintainer's reading.
 - The libxml2 patches under the corrected suite rules.

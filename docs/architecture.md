@@ -511,7 +511,10 @@ facts' shape gives up its next seat for it, so the hunters keep two seats in thr
 and the callees its own rules name follow it the same way. It is the function's one
 decision question: a callee whose own target came earlier keeps that place. Which
 callee to ask about is decided by code from names and bodies; what the agent
-concludes there stays its own.
+concludes there stays its own. The share of the tree's names was chosen by reading
+curl's word list, and as a share it lets more words through the larger the tree is:
+it is to be replaced by a test that follows from the class before the seats are
+switched on.
 
 With fewer targets than investigations, the best ones are asked a second time. The
 second run comes after the first and is told what the first examined and reported,
