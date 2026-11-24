@@ -18,8 +18,8 @@
   "scripts/stagebench.sh"
  ],
  "reviewed": {
-  "digest": "a1db643eff091907b3df670c095d3b41ab021bb0e45560501672540fb5e1c839",
-  "commit": "8d77a1fb6860b0ea6ecc89a4a17f66482773baa7",
+  "digest": "c9e09031a125568bfcc15f52753c697d737fbadac480e5c1ae81be1df7a133f9",
+  "commit": "c8707423bc6dd7d3e15a8da4d26e165a628d6ad8",
   "date": "2026-11-23",
   "note": "initial: not yet reviewed"
  }
