@@ -81,11 +81,11 @@ pub fn wanted(target: &Target) -> bool {
     target.place == Place::Path && target.candidate.expected_signal == ExpectedSignal::Hang
 }
 
-/// Programs that start another program, or run a script, rather than
-/// being the program whose stack is wanted.
-const LAUNCHERS: &[&str] = &[
-    "sh", "bash", "dash", "zsh", "ksh", "ash", "env", "exec", "timeout", "time", "nice", "nohup", "stdbuf", "setsid", "xargs", "chrt", "taskset", "ionice", "unbuffer", "script", "make", "gmake", "cmake", "ninja", "meson", "gdb", "lldb", "valgrind", "strace", "ltrace", "python", "python3", "perl",
-];
+/// Programs that run a script or a build rather than being the program
+/// whose stack is wanted, besides the shells and the words that start the
+/// command after them, which the run screen reads too
+/// (`screen::starts_another`).
+const LAUNCHERS: &[&str] = &["script", "make", "gmake", "cmake", "ninja", "meson", "python", "python3", "perl"];
 
 /// Whether the debugger can start a run's program itself: the command is
 /// the program and plain arguments (`observe::direct`), and the program is
@@ -98,7 +98,7 @@ pub fn startable(run: &str) -> std::result::Result<(), String> {
     let program = run.split_whitespace().next().unwrap_or("");
     let base = program.rsplit('/').next().unwrap_or(program);
     let core = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-    if LAUNCHERS.contains(&base) || LAUNCHERS.contains(&core) || base.ends_with(".sh") || base.ends_with(".py") {
+    if crate::screen::starts_another(base) || crate::screen::starts_another(core) || LAUNCHERS.contains(&base) || LAUNCHERS.contains(&core) || base.ends_with(".sh") || base.ends_with(".py") {
         return Err(format!("the run starts `{program}`, which starts another program or runs a script, and the debugger takes the stacks of the program the run starts"));
     }
     Ok(())
@@ -942,6 +942,9 @@ mod tests {
             ("env A=1 .ngnomes-repro/repro", "starts another program"),
             (".ngnomes-repro/run.sh", "runs a script"),
             ("bash2 x", "starts another program"),
+            ("taskset -c 0 .ngnomes-repro/repro", "starts another program"),
+            ("/lib64/ld-linux-x86-64.so.2 .ngnomes-repro/repro", "starts another program"),
+            ("valgrind .ngnomes-repro/repro", "starts another program"),
             (".ngnomes-repro/repro | head", "not a program and plain arguments"),
             ("ASAN_OPTIONS=x .ngnomes-repro/repro", "not a program and plain arguments"),
         ] {

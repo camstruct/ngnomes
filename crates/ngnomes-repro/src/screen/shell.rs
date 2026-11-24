@@ -27,22 +27,68 @@ const WORKDIR: &str = crate::portable::CONTAINER_WORKDIR;
 /// Programs that run the shell text or the script they are given.
 const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "posh"];
 
-/// Words that only start the command after them, each with its options
-/// that take the next word as their argument. `timeout` takes a duration
-/// before the command.
-const PREFIXES: &[(&str, &[&str])] = &[
-    ("exec", &["-a"]),
-    ("env", &["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]),
-    ("time", &["-f", "-o", "--format", "--output"]),
-    ("timeout", &["-s", "-k", "--signal", "--kill-after"]),
-    ("stdbuf", &["-i", "-o", "-e", "--input", "--output", "--error"]),
-    ("setsid", &[]),
-    ("nice", &["-n", "--adjustment"]),
-    ("xargs", &["-I", "-n", "-P", "-d", "-a", "-L", "-s", "-E", "--max-args", "--max-procs", "--delimiter", "--arg-file", "--max-lines", "--max-chars", "--replace"]),
-    ("command", &[]),
-    ("builtin", &[]),
-    ("!", &[]),
+/// A word that only starts the command after it: its options that take
+/// the next word as their argument, and how many words it takes before
+/// the command (a duration, a CPU mask, a priority, an architecture).
+struct Prefix {
+    name: &'static str,
+    takes: &'static [&'static str],
+    before: usize,
+}
+
+const fn prefix(name: &'static str, takes: &'static [&'static str], before: usize) -> Prefix {
+    Prefix { name, takes, before }
+}
+
+/// The words that start the command after them: the shell's own, and the
+/// programs that run a command as it is, under a time bound, a scheduling
+/// policy, a memory placement, a limit, a personality, a tracer or a
+/// debugger. The program they start writes to their own output.
+const PREFIXES: &[Prefix] = &[
+    prefix("exec", &["-a"], 0),
+    prefix("env", &["-u", "-C", "-S", "--unset", "--chdir", "--split-string"], 0),
+    prefix("time", &["-f", "-o", "--format", "--output"], 0),
+    prefix("timeout", &["-s", "-k", "--signal", "--kill-after"], 1),
+    prefix("stdbuf", &["-i", "-o", "-e", "--input", "--output", "--error"], 0),
+    prefix("setsid", &[], 0),
+    prefix("nice", &["-n", "--adjustment"], 0),
+    prefix("nohup", &[], 0),
+    prefix("xargs", &["-I", "-n", "-P", "-d", "-a", "-L", "-s", "-E", "--max-args", "--max-procs", "--delimiter", "--arg-file", "--max-lines", "--max-chars", "--replace"], 0),
+    prefix("command", &[], 0),
+    prefix("builtin", &[], 0),
+    prefix("!", &[], 0),
+    prefix("taskset", &[], 1),
+    prefix("chrt", &["-T", "-P", "-D", "--sched-runtime", "--sched-period", "--sched-deadline"], 1),
+    prefix("ionice", &["-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"], 0),
+    prefix("numactl", &["-i", "-p", "-m", "-N", "-C", "-S", "-f", "-L", "-o", "-M", "-I", "--interleave", "--preferred", "--membind", "--cpunodebind", "--physcpubind", "--shm", "--file", "--length", "--offset", "--shmmode", "--shmid"], 0),
+    prefix("prlimit", &["-p", "-o", "--pid", "--output"], 0),
+    prefix("setarch", &[], 1),
+    prefix("linux32", &[], 0),
+    prefix("linux64", &[], 0),
+    prefix("unbuffer", &[], 0),
+    prefix("strace", &["-o", "-e", "-p", "-s", "-u", "-E", "-a", "-b", "-I", "-O", "-S", "-P", "-X", "-U", "--output"], 0),
+    prefix("ltrace", &["-o", "-e", "-p", "-s", "-u", "-a", "-n", "-A", "-D", "-F", "-l", "-x", "-w", "--output"], 0),
+    prefix("valgrind", &[], 0),
+    prefix("gdb", &["-ex", "-iex", "-x", "-ix", "-eix", "-eiex", "-p", "-c", "-d", "-cd", "-s", "-e", "-se", "-tty", "-D", "--eval-command", "--init-eval-command", "--command", "--init-command", "--pid", "--core", "--directory", "--cd", "--symbols", "--exec", "--tty", "--data-directory"], 0),
+    prefix("lldb", &["-o", "-O", "-s", "-S", "-k", "-K", "-a", "-c", "-p", "-n", "--one-line", "--one-line-before-file", "--source", "--source-before-file", "--arch", "--core", "--attach-pid", "--attach-name"], 0),
 ];
+
+/// The dynamic loader, run as a program (`/lib64/ld-linux-x86-64.so.2 ./r`),
+/// starts the program it is given.
+const LOADER: Prefix = prefix("ld.so", &["--library-path", "--preload", "--audit", "--argv0", "--inhibit-rpath", "--glibc-hwcaps-prepend", "--glibc-hwcaps-mask"], 0);
+
+/// The prefix a command word is, by its name.
+fn prefix_of(word: &str) -> Option<&'static Prefix> {
+    let name = base(word);
+    let loader = name == "ld.so" || name.starts_with("ld-linux") || name.starts_with("ld-musl-") || name.starts_with("ld64.so");
+    PREFIXES.iter().find(|p| p.name == name).or(loader.then_some(&LOADER))
+}
+
+/// Whether a command word starts another program or runs a shell's text:
+/// a shell, or a word that starts the command after it.
+pub(super) fn starts_another(word: &str) -> bool {
+    SHELLS.contains(&base(word)) || prefix_of(word).is_some()
+}
 
 /// A word as the shell reads it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -697,6 +743,9 @@ enum Sink {
     Null,
     /// Another command, as the refusal names it.
     Into(String),
+    /// A pipe that ends in a program of the run: what goes into it is that
+    /// program's input, as the refusal names it should a report go there.
+    Feeds(String),
     /// A file, which another command may read.
     File(String),
 }
@@ -761,15 +810,20 @@ impl Walk<'_> {
     }
 
     /// A pipeline; what `exec` alone leaves the commands after it with.
+    /// A pipeline that ends in a program of the run hands that program its
+    /// input, and its exit status is the program's; one that ends in a
+    /// tool makes the tool's status the run's.
     fn pipeline(&mut self, p: &Pipeline, fds: &Fds) -> Option<Fds> {
         let n = p.nodes.len();
+        let fed = p.nodes.last().is_some_and(|last| self.is_program(last));
         let mut after = None;
         for (k, node) in p.nodes.iter().enumerate() {
             let mut f = fds.clone();
             let piped = k + 1 < n;
             let both = piped && p.both.get(k).copied().unwrap_or(false);
             if piped {
-                f[1] = Sink::Into(format!("a pipe{} to `{}`", if both { " (`|&`, which takes its errors too)" } else { "" }, shown(&p.nodes[k + 1])));
+                let what = format!("a pipe{} to `{}`", if both { " (`|&`, which takes its errors too)" } else { "" }, shown(&p.nodes[k + 1]));
+                f[1] = if fed { Sink::Feeds(what) } else { Sink::Into(what) };
             }
             let exec = self.node(node, f, both);
             if n == 1 {
@@ -787,7 +841,7 @@ impl Walk<'_> {
         }
         match node {
             Node::Simple { words, redirs } => self.simple(words, redirs, fds, both),
-            Node::Compound { lists, words, redirs, looped, .. } => {
+            Node::Compound { kind, lists, words, redirs, looped } => {
                 for w in words {
                     self.expand(w, &fds);
                 }
@@ -795,6 +849,12 @@ impl Walk<'_> {
                 // `|&` hands on the errors after the command's own redirections.
                 if both {
                     f[2] = f[1].clone();
+                }
+                // What its input redirection opens, every command inside it
+                // reads (`while read l; do …; done < F`), a function's body
+                // each time it is called.
+                if let Some((file, program)) = self.read_back(&[], redirs) {
+                    self.found.get_or_insert_with(|| format!("the output of `{program}` goes into `{file}`, which {kind} then reads from its input"));
                 }
                 self.depth += 1;
                 // A loop's second round reads what its first wrote.
@@ -821,7 +881,10 @@ impl Walk<'_> {
         if both {
             f[2] = f[1].clone();
         }
-        self.reads(words, redirs);
+        if let Some((file, program)) = self.read_back(words, redirs) {
+            let reader = words.iter().take(4).map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+            self.found.get_or_insert_with(|| format!("the output of `{program}` goes into `{file}`, which another command, `{}`, then reads", clipped(&reader)));
+        }
         let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
         let Some(k) = command_at(&texts) else {
             // `exec` with nothing to run: its redirections hold for the
@@ -924,6 +987,10 @@ impl Walk<'_> {
     }
 
     /// A program the run starts writes where its descriptors 1 and 2 go.
+    /// A report goes to standard error, so that descriptor goes to the
+    /// run's own output, or nowhere. Its standard output is data: it may
+    /// feed another program of the run, through a pipe that ends in one, or
+    /// go to a file, though never into a tool that the run then ends on.
     fn program(&mut self, program: &str, f: &Fds) {
         for fd in [1, 2] {
             match &f[fd] {
@@ -931,10 +998,24 @@ impl Walk<'_> {
                     self.found.get_or_insert_with(|| format!("the output of `{program}` goes into {what}"));
                     return;
                 }
-                Sink::File(p) => self.written.push((p.clone(), program.to_string())),
-                Sink::Run | Sink::Null => {}
+                Sink::Feeds(what) if fd == 2 => {
+                    self.found.get_or_insert_with(|| format!("the errors of `{program}`, where its report goes, go into {what}"));
+                    return;
+                }
+                Sink::File(p) if fd == 2 => self.written.push((p.clone(), program.to_string())),
+                Sink::Feeds(_) | Sink::File(_) | Sink::Run | Sink::Null => {}
             }
         }
+    }
+
+    /// Whether a command starts a program of the run's (`runs_program`):
+    /// not a tool, a shell, a script, a compound command or a function.
+    fn is_program(&self, node: &Node) -> bool {
+        let Node::Simple { words, .. } = node else { return false };
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        let Some(k) = command_at(&texts) else { return false };
+        let command = texts[k];
+        !SHELLS.contains(&base(command)) && !self.functions.contains_key(command) && runs_program(command, self.built) && self.reproducer_file(command).is_none()
     }
 
     /// The commands a word runs as it is expanded, with the descriptors of
@@ -997,23 +1078,23 @@ impl Walk<'_> {
         f
     }
 
-    /// A command that reads a file a program's output was written to,
-    /// named by a word, a word's value (`--log=F`) or an input redirection.
-    fn reads(&mut self, words: &[Word], redirs: &[Redir]) {
+    /// A file a program's errors were written to that a command reads,
+    /// named by a word, a word's value (`--log=F`) or an input
+    /// redirection, with the program.
+    fn read_back(&self, words: &[Word], redirs: &[Redir]) -> Option<(String, String)> {
         if self.found.is_some() || self.written.is_empty() {
-            return;
+            return None;
         }
         let inputs = redirs.iter().filter(|r| matches!(r.op, "<" | "<>")).map(|r| &r.target);
         for w in words.iter().chain(inputs) {
             for part in std::iter::once(w.text.as_str()).chain(w.text.split_once('=').map(|(_, v)| v)).filter(|p| !p.is_empty()) {
                 let p = normalized(part);
-                if let Some((file, program)) = self.written.iter().find(|(file, _)| glob(&p, file)) {
-                    let reader = words.iter().take(4).map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-                    self.found = Some(format!("the output of `{program}` goes into `{file}`, which another command, `{}`, then reads", clipped(&reader)));
-                    return;
+                if let Some(found) = self.written.iter().find(|(file, _)| glob(&p, file)) {
+                    return Some(found.clone());
                 }
             }
         }
+        None
     }
 }
 
@@ -1043,13 +1124,21 @@ fn command_at(texts: &[&str]) -> Option<usize> {
             k += 1;
         }
         let word = *texts.get(k)?;
-        let Some((name, takes)) = PREFIXES.iter().find(|(p, _)| *p == base(word)) else { return Some(k) };
+        let Some(p) = prefix_of(word) else { return Some(k) };
         k += 1;
-        while let Some(t) = texts.get(k).filter(|t| t.starts_with('-') && t.len() > 1) {
-            k += if takes.contains(t) { 2 } else { 1 };
-        }
-        if *name == "timeout" && texts.get(k).is_some_and(|t| duration(t)) {
-            k += 1;
+        let mut left = p.before;
+        loop {
+            while let Some(t) = texts.get(k).filter(|t| t.starts_with('-') && t.len() > 1) {
+                k += if p.takes.contains(t) { 2 } else { 1 };
+            }
+            // `timeout`'s is a duration; it runs a command named so otherwise.
+            match texts.get(k) {
+                Some(t) if left > 0 && (p.name != "timeout" || duration(t)) => {
+                    k += 1;
+                    left -= 1;
+                }
+                _ => break,
+            }
         }
     }
 }

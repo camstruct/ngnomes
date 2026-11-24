@@ -2666,6 +2666,15 @@ pub const OUTPUT_OWN: &str = "the harness reads the program's output whole, as t
 /// debugger), and a file a program opens and writes itself, are not
 /// followed: the screen keeps the line visible, and the judge's evidence
 /// enforces it.
+/// Whether a command word starts another program, or runs a shell's text,
+/// rather than being the program: a shell, or a word that starts the
+/// command after it (`timeout`, `taskset`, `setarch`, the dynamic loader, a
+/// tracer, a debugger). The run screen reads the program after it, and the
+/// hang sampler does not start such a run under its debugger.
+pub fn starts_another(word: &str) -> bool {
+    shell::starts_another(word)
+}
+
 pub fn output_taken(build: &str, run: &str, files: &[(String, String)]) -> Option<String> {
     let built: Vec<String> = {
         let words: Vec<String> = build.split_whitespace().map(unquoted).collect();
@@ -3516,7 +3525,25 @@ mod tests {
             ("/work/.ngnomes-repro/repro | head", "the output of `/work/.ngnomes-repro/repro`"),
             ("B=.ngnomes/build-asan; $B/tools/rec -V | head", "the output of `$B/tools/rec`"),
             ("cat <<EOF\n$(.ngnomes-repro/repro 2>&1)\nEOF\n", "a command substitution"),
-            ("printf 'x' | .ngnomes-repro/gen | .ngnomes-repro/repro", "the output of `.ngnomes-repro/gen` goes into a pipe to `.ngnomes-repro/repro`"),
+            // Behind a word that starts the command after it.
+            ("taskset -c 0 .ngnomes-repro/repro 2>&1 | head -30", "the output of `.ngnomes-repro/repro` goes into a pipe to `head -30`"),
+            ("setarch x86_64 -R ./.ngnomes-repro/repro 2>&1 | sed s/a/b/", "the output of `./.ngnomes-repro/repro`"),
+            ("chrt -f 10 .ngnomes-repro/repro | head", "the output of `.ngnomes-repro/repro`"),
+            ("ionice -c3 .ngnomes-repro/repro | head", "the output of `.ngnomes-repro/repro`"),
+            ("ionice -c 2 -n 7 .ngnomes-repro/repro | head", "the output of `.ngnomes-repro/repro`"),
+            ("numactl --membind=0 -C 0 .ngnomes-repro/repro | head", "the output of `.ngnomes-repro/repro`"),
+            ("prlimit --as=1000000 .ngnomes-repro/repro | head", "the output of `.ngnomes-repro/repro`"),
+            ("unbuffer -p .ngnomes-repro/repro | head", "the output of `.ngnomes-repro/repro`"),
+            ("strace -o /dev/null -f .ngnomes-repro/repro 2>&1 | head", "the output of `.ngnomes-repro/repro`"),
+            ("nohup .ngnomes-repro/repro | head", "the output of `.ngnomes-repro/repro`"),
+            ("/lib64/ld-linux-x86-64.so.2 --library-path .ngnomes/build-asan .ngnomes-repro/repro | head", "the output of `.ngnomes-repro/repro`"),
+            ("gdb -q -batch -ex run --args .ngnomes-repro/repro 1 2>&1 | head", "the output of `.ngnomes-repro/repro`"),
+            ("valgrind --error-exitcode=1 .ngnomes-repro/repro | head", "the output of `.ngnomes-repro/repro`"),
+            // A program's errors, where its report goes, into another program.
+            (".ngnomes-repro/gen 2>&1 | .ngnomes-repro/repro", "the errors of `.ngnomes-repro/gen`, where its report goes, go into a pipe to `.ngnomes-repro/repro`"),
+            (".ngnomes-repro/gen |& .ngnomes-repro/repro", "the errors of `.ngnomes-repro/gen`"),
+            // A pipeline that ends in a tool makes the tool's exit status the run's.
+            (".ngnomes-repro/gen | .ngnomes-repro/repro | head", "the output of `.ngnomes-repro/gen` goes into a pipe to `.ngnomes-repro/repro`"),
         ] {
             let found = taken(run).unwrap_or_default();
             assert!(found.contains(how), "{run}: {found}");
@@ -3527,6 +3554,14 @@ mod tests {
         assert!(taken("k=1; while [ $k -le 3 ]; do cat .ngnomes-repro/o.txt; ./.ngnomes-repro/repro $k > .ngnomes-repro/o.txt 2>&1; k=$((k+1)); done").is_some_and(|f| f.contains("`cat .ngnomes-repro/o.txt`")), "a loop's next round reads what its first wrote");
         assert!(taken(".ngnomes-repro/repro > o.txt 2>&1; .ngnomes-repro/check < o.txt").is_some_and(|f| f.contains("goes into `o.txt`")), "read by an input redirection");
         assert!(taken("LOG=.ngnomes-repro/l; .ngnomes-repro/repro 2>.ngnomes-repro/l.1; cat .ngnomes-repro/l.*").is_some(), "read through a pattern");
+        // Read through the input redirection of a compound command, or of a function's body.
+        for (run, by) in [
+            (".ngnomes-repro/repro > .ngnomes-repro/o.txt 2>&1; while IFS= read -r l; do case $l in *SUMMARY*) break;; esac; printf '%s\\n' \"$l\"; done < .ngnomes-repro/o.txt", "which a `while` loop then reads from its input"),
+            (".ngnomes-repro/repro 2> e.txt; { head -30; } < e.txt", "which a group then reads from its input"),
+            ("show() { head -30; } < e.txt; .ngnomes-repro/repro 2> e.txt; show", "which a group then reads from its input"),
+        ] {
+            assert!(taken(run).is_some_and(|f| f.contains("goes into `") && f.contains(by)), "{run}: {:?}", taken(run));
+        }
         // An output the build names, outside the tree.
         assert!(output_taken("cc .ngnomes-repro/r.c -o /tmp/r $NGNOMES_LDFLAGS", "/tmp/r | head", &[]).is_some_and(|f| f.contains("`/tmp/r`")));
         for run in [
@@ -3549,6 +3584,12 @@ mod tests {
             "(( n = 3 )); .ngnomes-repro/repro $((n + 1))",
             "/tmp/r | head",
             ".ngnomes-repro/ngnomes_replay-0a1b2c .ngnomes-repro/crash-0a1b2c3d4e5f.hex",
+            // A program's standard output is data, and another program of the run may take it.
+            "printf 'x' | .ngnomes-repro/gen | .ngnomes-repro/repro",
+            ".ngnomes-repro/gen > .ngnomes-repro/in.bin && .ngnomes-repro/repro .ngnomes-repro/in.bin",
+            ".ngnomes-repro/gen | head -c 64 | .ngnomes-repro/repro",
+            ".ngnomes-repro/repro > .ngnomes-repro/out.txt; cat .ngnomes-repro/out.txt",
+            "taskset -c 0 .ngnomes-repro/repro",
         ] {
             assert_eq!(taken(run), None, "{run}");
         }
