@@ -1355,13 +1355,24 @@ fn judge_own(target: &Target, obs: &Observed, sig: &ngnomes_core::domain::CrashS
 /// it ran under, and that call was not to a function whose role is to
 /// release what it is given (a deallocator by the facts), unless the use
 /// ran inside the same call: a harness that closes a handle through the
-/// interface and then uses it has made the use itself.
+/// interface and then uses it has made the use itself. Both stacks are
+/// read to the depth the rule was made for (`OWN_FRAMES`).
 pub(crate) fn release_asked(target: &Target, obs: &Observed, sig: &ngnomes_core::domain::CrashSignature) -> Option<String> {
-    let Some((call, entry)) = outcome::harness_call(&obs.released) else {
+    let kept = |frames: &[String]| frames.len().min(OWN_FRAMES);
+    let (released, used) = (&obs.released[..kept(&obs.released)], &sig.frames[..kept(&sig.frames)]);
+    let Some((call, entry)) = outcome::harness_call(released) else {
         return Some("the stack that released the block does not show the harness's call it ran under, so whether the harness asked for the release cannot be told".into());
     };
-    (target.facts.deallocates(entry) && !sig.frames.iter().any(|f| f == call)).then(|| format!("the block was released when the harness called {entry}(), which releases what it is given, and used after that call returned: the harness made that use itself"))
+    (target.facts.deallocates(entry) && !used.iter().any(|f| f == call)).then(|| format!("the block was released when the harness called {entry}(), which releases what it is given, and used after that call returned: the harness made that use itself"))
 }
+
+/// The in-tree frames of a stack the own-place rule reads for the
+/// harness's call a release and a use ran under: the depth the report's
+/// parse kept when the rule was made. A stack is now read whole for every
+/// other rule; read so here, a harness frame further out than the rule
+/// ever looked would answer who asked for a release it could not tell,
+/// and would let a campaign's input match where the rule refused it.
+pub const OWN_FRAMES: usize = 8;
 
 /// The first misaligned access a run went past that matches the
 /// candidate, with code's verdict on it: one may be the defect itself,
@@ -2654,6 +2665,18 @@ mod tests {
         let within = ["rec_len src/rec.c:40", "rec_write src/rec.c:70", "rec_flush src/rec.c:75", "rec_close src/rec.c:88", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:6"];
         let own_call = freed(&dealloc, "heap-use-after-free", &within, &close);
         assert!(own_call.0 && own_call.1.contains("of a block released in rec_close src/rec.c:80"), "a use inside the release function's own call: {}", own_call.1);
+        // The harness's call is read within the first OWN_FRAMES in-tree
+        // frames of each stack, as the rule was made: past them, the
+        // release stack does not show who asked for the release, and a use
+        // stack does not show that the use ran inside the release's call.
+        let helpers = |at: u32| (0..OWN_FRAMES as u32).map(move |i| format!("rec_step{i} src/rec.c:{}", at + i));
+        let far_release: Vec<String> = std::iter::once("rec_body src/rec.c:16".to_string()).chain(helpers(100)).chain(["rec_parse src/rec.c:20".to_string(), harness.to_string()]).collect();
+        let far_release: Vec<&str> = far_release.iter().map(String::as_str).collect();
+        no(freed(&temporal, "heap-use-after-free", &reader, &far_release), "does not show the harness's call");
+        assert!(freed(&temporal, "heap-use-after-free", &reader, &far_release[..2].iter().copied().chain([harness]).collect::<Vec<_>>()).0, "the same release with the harness's call within reach");
+        let far_use: Vec<String> = std::iter::once("rec_len src/rec.c:40".to_string()).chain(helpers(200)).chain(["rec_close src/rec.c:88".to_string(), close[1].to_string()]).collect();
+        let far_use: Vec<&str> = far_use.iter().map(String::as_str).collect();
+        no(freed(&dealloc, "heap-use-after-free", &far_use, &close), "used after that call returned");
         // A stored record matched by its release stack is judged again by
         // its use: a change that moves the release out of rec_body and
         // leaves the stale read still fires; another use does not.
