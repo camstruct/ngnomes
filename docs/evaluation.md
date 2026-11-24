@@ -138,9 +138,23 @@ reproduction's, patched with the patch layer's.
 |---|---|---|---|
 | curl, OpenSSL | dev | dev | tuned on from the start |
 | libXi | dev | dev | the scan of its set, made while it was held out, was read for a week to fix the reproduction layer, and its stored outcomes (which functions held known defects, what the investigations did there) were read for three discovery measurements that decided what to build |
-| glibc | held-out | held-out | a glibc scan was read once, for two decision investigations, and none of the functions they examined holds a known defect of its set |
-| krb5, FFmpeg | held-out | held-out | kept held out for the next reproduction milestone |
-| SSSD, GnuTLS, Wireshark | held-out | held-out | no scan of theirs has been read to change a layer |
+| glibc | held-out | held-out | a glibc scan was read once, for two decision investigations, and none of the functions they examined holds a known defect of its set. The callee-targets change read its ledger, its investigation plan and its tree's function names and bodies, and the arm-differences change read its counts |
+| krb5, FFmpeg | held-out | held-out | kept held out for the next reproduction milestone. No scan of theirs has been read to change a layer, but the arm-differences change was made reading their trees' code |
+| GnuTLS, Wireshark | held-out | held-out | no scan of theirs has been read to change a layer, but the arm-differences change was made reading their trees' code |
+| SSSD | held-out | held-out | no scan of it has been read to change a layer; the arm-differences change read its counts |
+
+Two discovery changes, both off by default, read held-out projects while
+they were made, without their scans: arm differences, whose reading and
+noise rules were measured on all the held-out trees and changed on what
+was read in GnuTLS's, Wireshark's, FFmpeg's and krb5's code (a macro
+replacement cut at a comment, a call through a parameter, a declarator
+read in a body, an arm that tests the value it hands a call), and which
+counted glibc's and SSSD's selections and set files; and callee targets,
+which read glibc's ledger, plan and tree. Neither can be judged on a
+project it read. For arm differences no held-out project is clean
+(glibc and SSSD only by counts, if counts are accepted); for callee
+targets every one is but glibc. The projects stay held out for every
+other change.
 
 A project leaves the held-out half of a layer once its scan is read to
 change that layer, and does not come back: `setbench.sh --generate`
@@ -295,7 +309,14 @@ functions the fix touched (up to twelve, over up to three files), with
 four investigations, six verifications and two second looks. Cheap and
 main tier: Sonnet; strong tier: Opus. The build is skipped, so the fix
 history takes no part. A hash of the case id puts each case in a
-**development** half or a **held-out** half.
+**development** half or a **held-out** half. For scan sets these halves
+are superseded by the split per project ([above](#held-out-per-layer)):
+a project's cases are tuned on or held out together, whatever their
+hashes say. The two curl cases the recent discovery changes were
+designed on, `curl-cve-2026-82209` (callee targets) and
+`curl-cve-2026-92389` (arm differences), are in
+`bench/known.json`'s held-out half, so that half's curl cases hold
+nothing out from those changes.
 
 The rounds below ran on the first version of the cases, whose functions
 were read from the fixes' hunk headers. Git prints there the definition
@@ -636,7 +657,7 @@ once however many such calls it holds:
 | Tree | Functions in the set's files | With an arm difference | Functions in the tree | With an arm difference |
 |---|---|---|---|---|
 | curl, the stored scan's eight files (tuned on) | 201 | 5 | 5,665 | 49 |
-| libXi a340bc0424, the held-out scan's five files | 56 | 1 | 137 | 1 |
+| libXi a340bc0424, the five files of its scan (dev since it was read) | 56 | 1 | 137 | 1 |
 | FFmpeg fd9a8f25a0 | 210 | 3 | 30,912 | 230 |
 | FFmpeg b21727ae6f | 168 | 2 | 31,156 | 230 |
 | glibc | 109 | 0 | 16,871 | 48 |
@@ -646,7 +667,7 @@ once however many such calls it holds:
 | SSSD 79821dc9ab | 234 | 0 | 9,552 | 22 |
 | SSSD 42db412156 | 183 | 0 | 9,551 | 22 |
 | Wireshark | 114 | 1 | 137,264 | 266 |
-| The held-out sets (the trees: one per project) | 1,419 | 13 | 210,257 | 628 |
+| The sets held out when it was measured, libXi's among them (the trees: one per project) | 1,419 | 13 | 210,257 | 628 |
 
 - In curl's TFTP client `tftp_send_first` is selected on `UrlState.upload`:
   `tftp_connect_for_tx` and `tftp_connect_for_rx` are called in the OACK
@@ -690,9 +711,34 @@ once however many such calls it holds:
   FFmpeg goes from 281 and 283 functions to 230, Wireshark from 258 to
   266. In the sets' files the rules took away one FFmpeg function,
   `ff_get_buffer`, whose `AVERROR` returns were all it had.
-- Each function's prompt shows at most four differences. The block for
-  `tftp_send_first`, its heading and its two lines, is about 880
-  characters, some 220 tokens, in every prompt that shows the function.
+- Each function's prompt showed at most four differences, the first in
+  the order the facts record them (callee by name), and did not say how
+  many it left out. Replayed on dev and trial trees, each whole
+  (`arms_display`, no model; curl's is the tree the change was designed
+  on, and its design measured none of the others), that hid the lines
+  below; every one is shown now, a tested line's text once, up to 40 a
+  function, which none of these reaches:
+
+  | Tree | Functions with a difference | Lines | Hidden by four | Largest function now |
+  |---|---|---|---|---|
+  | cJSON 6d9f244 | 4 | 6 | 0 | `create_patches`, 3 lines, 1,457 characters |
+  | zlib c21cbec | 3 | 6 | 0 | `inflate`, 2 lines, 1,096 characters |
+  | libpng a70313d | 14 | 53 | 18 (34%) | `png_image_read_colormap`, 12 lines, 4,025 characters |
+  | libexpat f1368246 | 4 | 43 | 32 (74%) | `doProlog`, 24 lines, 9,762 characters |
+  | libexpat at 6890c80750's parent | 4 | 44 | 33 (75%) | `doProlog`, 25 lines, 9,778 characters |
+  | libexpat at 4007706509's parent | 3 | 23 | 13 (57%) | `doProlog`, 12 lines, 4,712 characters |
+  | libxml2 2034036d | 81 | 201 | 53 (26%) | `xmlRelaxNGValidateState`, 25 lines, 6,685 characters |
+  | curl, the audit scan's tree (tuned on) | 49 | 91 | 7 (8%) | `http_add_hd`, 7 lines, 2,483 characters |
+  | OpenSSL 6028c0654e | 77 | 233 | 66 (28%) | `run_script_worker`, 34 lines, 9,573 characters |
+
+  In libexpat's history two fixes add the test a sibling arm made: at
+  6890c80750's parent the handler call left unguarded in `doProlog`'s
+  `XML_ROLE_DOCTYPE_CLOSE` arm was the 20th of its 25 lines, and at
+  4007706509's parent the `epilogProcessor` call that ignored a stopped
+  parser was the 2nd of `doContent`'s 9; both are shown now. The block
+  for `tftp_send_first`, its heading and its two lines, is about 1,000
+  characters, some 250 tokens, in every prompt that shows the function;
+  the heading alone is some 650.
 - On Wireshark, the largest held-out tree (137,264 functions in its `.c`
   files), the facts pass took 3% longer with the arm differences: 380 s
   against 370 s, and 558 s against 541 s, each pair run side by side on
@@ -1024,7 +1070,7 @@ into a memory or resource point.
 | Scan | Raw points | Kept: all it absorbed | Kept: as scans run now | Largest survivors stand for (raw points; functions they came from) |
 |---|---|---|---|---|
 | curl, eight files (tuned on) | 2,708 in 201 functions | 840 | 1,209 | 73, 63, 32, 26 (from 11, 8, 4, 2) → 14, 14, 13, 12 (from 1, 1, 2, 1) |
-| libXi, five files (held out) | 1,111 in 56 functions | 189 | 337 | 91, 89, 44, 38 (from 3, 5, 3, 4) → 19, 19, 17, 15 (from 2, 1, 2, 2) |
+| libXi, five files (held out then, dev data since) | 1,111 in 56 functions | 189 | 337 | 91, 89, 44, 38 (from 3, 5, 3, 4) → 19, 19, 17, 15 (from 2, 1, 2, 2) |
 
 - **Likeness chained.** Each point a survivor absorbed added its words
   to what the next was compared with, so a point unlike the first was
@@ -1137,12 +1183,14 @@ model input and output for its 26 calls took 129 KiB compressed.
   any scan (the bench skips the build they need).
 - The trigger forecast on a tree other than curl.
 - What a model makes of an arm difference: whether the line makes a pass
-  raise the point and a verifier keep it, on curl's and libXi's instances
-  and on held-out selections, and how many false points it adds. Until
-  then the line is off by default (`discovery.arm_differences`).
+  raise the point and a verifier keep it, on curl's and libXi's instances,
+  on libexpat's two (at 4007706509's and 6890c80750's parents) and on
+  selections of trees no design read, and how many false points it adds.
+  Until then the line is off by default (`discovery.arm_differences`).
 - The callees a decision's rules name, asked about on a scan set: whether
   the seats they take find more than the questions they push out, beyond
-  the one controlled case. Until then they are off by default
-  (`discovery.callee_targets`).
+  the one controlled case, once a test that follows from the class has
+  taken the place of the share of the tree's names chosen on curl's
+  words. Until then they are off by default (`discovery.callee_targets`).
 - The class a report is given by code against a maintainer's reading.
 - The libxml2 patches under the corrected suite rules.

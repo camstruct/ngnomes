@@ -690,6 +690,15 @@ pub fn family_matches(family: CweFamily, obs: &Observed) -> bool {
     }
 }
 
+/// Whether a report of this tool and kind is one of the family's kinds,
+/// as `family_matches` takes a run's: such a report is placed by any frame
+/// of the candidate's file or path, and one the family leaves out only by
+/// the candidate's own function.
+pub fn family_takes(family: CweFamily, tool: &str, kind: &str) -> bool {
+    let outcome = if tool == "assertion" { ReproOutcome::AssertionFailure } else { ReproOutcome::SanitizerError };
+    family_matches(family, &Observed { outcome, signature: Some(CrashSignature { tool: tool.into(), kind: kind.into(), ..Default::default() }), ..Default::default() })
+}
+
 /// Directory of the agent's own files inside the work dir. Frames there
 /// belong to the driver, never to the target: they prove nothing about the
 /// predicted place, however the driver's functions are named.
@@ -863,6 +872,22 @@ pub fn frame_in(sig: &CrashSignature, functions: &[String]) -> bool {
 /// amalgamated units and `#line` directives make full paths unreliable).
 pub fn frame_in_file(sig: &CrashSignature, file: &str) -> bool {
     sig.frames.iter().filter(|f| !is_driver_frame(f)).any(|f| in_file(f, file))
+}
+
+/// True when the innermost frame a report has in the scanned tree (the
+/// first that is not the driver's) is in the function `function` of
+/// `file`, whose lines are `range`: a frame of that file named so, or,
+/// for a static the compiler inlined into its caller and a symbolizer
+/// named by the caller, at one of the function's lines. A frame further
+/// out, another function of the file, or one on the path is not the
+/// function raising the report.
+pub fn innermost_in(sig: &CrashSignature, function: &str, file: &str, range: (u32, u32)) -> bool {
+    let Some(f) = sig.frames.iter().find(|f| !is_driver_frame(f)) else { return false };
+    if !in_file(f, file) {
+        return false;
+    }
+    let name = f.split_whitespace().next().unwrap_or("");
+    name == function || frame_place(f).is_some_and(|(_, _, line)| range.0 <= line && line <= range.1)
 }
 
 /// The signal was raised by the reproducer itself (an `assert()` in the

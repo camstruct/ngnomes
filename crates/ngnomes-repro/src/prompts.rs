@@ -12,7 +12,7 @@ run_reproducer tells you by code whether the observed signal matches what the ca
 Reachability feedback is hierarchical: file never executed → you are not reaching the code at all (initialisation, wrong API, not linked); function not executed → wrong call, flags or state; landmark lines not executed → the state constraints are not met; lines executed but no signal → the values/boundary are wrong. \
 Rules that the tools enforce: the target's code is used AS BUILT — never copy, patch, wrap with -include/-imacros, or redefine its types/macros; frames inside .ngnomes-repro/ are the driver and never count as the predicted place, whatever you name your functions; an assert() in your own driver only counts for logic-class candidates and only when coverage shows the target function executed — memory-safety candidates must make the target itself fault under the sanitizer. \
 The reproducer is a caller of the project's API and must be one its documentation allows: keep to the documented call order, object lifetimes and argument ranges (check the public headers and the reference documentation when a sequence is unusual). A signal that only appears when the driver breaks a documented rule shows the documented behaviour, not the defect; if the candidate cannot be triggered otherwise, say so and stop. \
-Do not use system(), exec*, fork, sockets, dlopen or network tools; they are refused. Keep the reproducer small and self-explanatory. Never claim success in text; the tools decide.";
+Do not use system(), exec*, fork, sockets, dlopen or network tools; they are refused. Leave the sanitizer and coverage runtimes alone, in sources, commands and scripts alike: no name of their interfaces (__asan_*, __gcov_* and the like), no <sanitizer/…> header, no ASAN_OPTIONS, UBSAN_OPTIONS or other runtime options, and no -fsanitize flag but those $NGNOMES_CFLAGS carries; every run is made with the variant's checks and options, and the harness's shim writes the coverage of every run linked with $NGNOMES_LDFLAGS, one that dies included. Link the project as built: no --defsym, linker script or objcopy. These are refused too. Keep the reproducer small and self-explanatory. Never claim success in text; the tools decide.";
 
 #[allow(clippy::too_many_arguments)]
 pub fn task(c: &VulnerabilityCandidate, function_source: &str, path: &[String], variant: &str, flags: &str, build_note: &str, test_hint: &str, members: usize, prior: &str) -> String {
@@ -90,11 +90,21 @@ pub fn observe_note(kinds: &[&str], debugger: bool) -> String {
 }
 
 /// The report the verified claim predicts, as the task states it: the
-/// verifier named it, and a run that shows it in the predicted place
-/// matches.
+/// verifier named it, and a run that shows it where the judge places it
+/// matches. A kind of the candidate's family is placed by a frame of its
+/// file or its path; one the family leaves out only by the candidate's own
+/// function, where its innermost frame in the project is.
 pub fn predicted_note(c: &VulnerabilityCandidate) -> String {
     let named = c.verification.as_ref().map(|v| v.predicted_report.trim()).unwrap_or_default();
     match ReportKind::named(named) {
+        Some(k) if !crate::outcome::family_takes(c.family, k.tool, k.kind) => format!(
+            "; the verified claim predicts the report `{}` (\"{}\"), which is not one of the {} family's kinds: it reproduces the claim only where {}() itself raises it, its innermost frame in the project being in {}()",
+            k.name(),
+            k.says,
+            c.family.as_str(),
+            c.function_name,
+            c.function_name
+        ),
         Some(k) => format!("; the verified claim predicts the report `{}` (\"{}\"), and that report in the predicted place reproduces it", k.name(), k.says),
         None if named == NO_REPORT => "; the verified claim predicts that no sanitizer reports this defect".to_string(),
         None => String::new(),
@@ -183,6 +193,11 @@ mod tests {
         let mut c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "t".into(), cwe: None, family: CweFamily::Spatial, severity: Severity::Low, primary_location: CodeLocation { file: "src/a.c".into(), line_start: 1, line_end: 2 }, function: None, function_name: "copy".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Unknown, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(Verification { predicted_report: "ubsan misaligned".into(), ..Default::default() }), priority: 1, triage: None, trigger: Default::default(), created_at: 0 };
         let t = task(&c, "", &[], "address+undefined", "", "", "", 1, "");
         assert!(t.contains("expected signal: any triage signal; the verified claim predicts the report `ubsan misaligned` (\"misaligned address\")"), "{t}");
+        // Outside the family the report is placed by the candidate's own function, and the task says so.
+        assert!(t.contains("not one of the spatial family's kinds: it reproduces the claim only where copy() itself raises it"), "{t}");
+        c.verification.as_mut().unwrap().predicted_report = "asan heap-buffer-overflow".into();
+        let t = task(&c, "", &[], "address+undefined", "", "", "", 1, "");
+        assert!(t.contains("`asan heap-buffer-overflow` (\"heap-buffer-overflow on address\"), and that report in the predicted place reproduces it"), "{t}");
         c.verification.as_mut().unwrap().predicted_report = NO_REPORT.into();
         assert!(task(&c, "", &[], "address+undefined", "", "", "", 1, "").contains("predicts that no sanitizer reports this defect"));
         c.verification = None;

@@ -485,6 +485,18 @@ fn report_fits(family: CweFamily, name: &str) -> bool {
     family != CweFamily::Logic || name == "assertion" || name == NO_REPORT
 }
 
+/// The reports the description of `predicted_report` shows as examples
+/// of how a name reads: one of each sanitizer the builds run, so that no
+/// one kind is offered as the answer.
+const PREDICTED_EXAMPLES: &[&str] = &["asan heap-buffer-overflow", "ubsan signed-integer-overflow", "lsan leak", "tsan data-race"];
+
+/// How `predicted_report` is described to the verifier: what a name is,
+/// with each example in its tool's own words.
+fn predicted_report_description() -> String {
+    let examples: Vec<String> = PREDICTED_EXAMPLES.iter().filter_map(|n| ReportKind::named(n)).map(|k| format!("`{}` for \"{}\"", k.name(), k.says)).collect();
+    format!("unless you reject: the report a run shows when the defect happens, as the reproduction stage reads it: the sanitizer and the kind it names ({}), `assertion` for a failed assert(), `none` when nothing reports it", examples.join(", "))
+}
+
 #[async_trait]
 impl Tool for SubmitVerdict {
     fn spec(&self) -> ToolSpec {
@@ -513,9 +525,9 @@ impl Tool for SubmitVerdict {
                 "remaining_cases":{"type":"array","items":{"type":"string"},"description":"required with `rejected`: every case (an input, a setting, a path, a caller) in which the code you quote does NOT prevent what the point describes, including any you judge harmless, unlikely or intended. An empty list says the quoted code prevents it everywhere"},
                 "writers_checked":{"type":"array","description":"for a rejection whose argument involves a struct field the suspicious function does not touch: every function that writes that field, each with the line where it does, copied verbatim",
                     "items":{"type":"object","properties":{"function":{"type":"string"},"quote":{"type":"string","description":"the line of that function that writes the field, verbatim"}},"required":["function","quote"]}},
-                "external_rule":{"type":"string","description":"for a logic point whose rule is stated only outside the tree: the specification and section (e.g. RFC 6265 section 5.2.5)"},
+                "external_rule":{"type":"string","description":"for a logic point whose rule is stated only outside the tree: the specification (an RFC, the C standard, POSIX, a W3C recommendation, …) and its section, named and numbered as the specification itself does"},
                 "observable":{"type":"string","enum":["write-outside-object","access-after-release","input-as-format","credential-at-unnamed-peer"],"description":"set when the defect, if real, shows as one of the states the reproduction stage decides by code without a sanitizer: a write past a struct member or a pool block; a use of a block after the project's own pool took it back; input used as the format of a printf-family call; a credential sent to a host the application never named (the target took the address from a peer's reply). Leave it out otherwise"},
-                "predicted_report":{"type":"string","enum": ReportKind::names(),"description":"unless you reject: the report a run shows when the defect happens, as the reproduction stage reads it: the sanitizer and the kind it names (`ubsan misaligned` is UBSan's \"misaligned address\"), `assertion` for a failed assert(), `none` when nothing reports it"},
+                "predicted_report":{"type":"string","enum": ReportKind::names(),"description": predicted_report_description()},
                 "reasoning":{"type":"string"}},
                 "required":["verdict","reasoning","confidence","attacker_reachable","api_misuse_only"]}),
         }
@@ -1448,6 +1460,39 @@ mod tests {
         apply(&mut p, ngnomes_agent::AgentRun { outcome: AgentOutcome::Finished(memory), transcript: vec![], steps: 3, tool_calls: 2, usage: Default::default() }, "m".into());
         assert_eq!(p.verification.unwrap().predicted_report, "", "nor is one recorded");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The verifier is shown how a report's name reads by one example of
+    /// each sanitizer the builds run, each on the list and in its tool's
+    /// words, so that no one kind is offered as the answer.
+    #[test]
+    fn the_predicted_report_is_described_by_one_example_of_each_tool() {
+        let root = tree();
+        let spec = SubmitVerdict::new(root.clone(), CweFamily::Spatial).spec();
+        std::fs::remove_dir_all(&root).ok();
+        let described = spec.parameters["properties"]["predicted_report"]["description"].as_str().unwrap().to_string();
+        let tools: HashSet<&str> = ngnomes_core::domain::REPORT_KINDS.iter().map(|k| k.tool).filter(|t| *t != "assertion").collect();
+        let shown: Vec<&ReportKind> = PREDICTED_EXAMPLES.iter().map(|n| ReportKind::named(n).unwrap_or_else(|| panic!("{n} is no report on the list"))).collect();
+        assert_eq!(shown.iter().map(|k| k.tool).collect::<HashSet<_>>(), tools, "one example of each tool");
+        assert_eq!(shown.len(), tools.len(), "and no more");
+        for k in shown {
+            assert!(described.contains(&format!("`{}` for \"{}\"", k.name(), k.says)), "{described}");
+        }
+        assert!(described.contains("`assertion`") && described.contains("`none`"), "{described}");
+    }
+
+    /// A rule stated outside the tree is named as its own specification
+    /// numbers it: the verifier is shown several kinds of specification,
+    /// and no one specification or section of one as the form.
+    #[test]
+    fn an_outside_rule_is_described_by_no_one_specification() {
+        let root = tree();
+        let spec = SubmitVerdict::new(root.clone(), CweFamily::Logic).spec();
+        std::fs::remove_dir_all(&root).ok();
+        let external = spec.parameters["properties"]["external_rule"]["description"].as_str().unwrap().to_string();
+        let kinds = ["RFC", "C standard", "POSIX", "W3C"].iter().filter(|k| external.contains(**k)).count();
+        let numbered = external.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit()));
+        assert!(kinds > 1 && !numbered && !external.contains("<number>"), "{external}");
     }
 
     #[tokio::test]

@@ -316,7 +316,7 @@ only_functions = []             # annotate and hunt only functions with these na
 hunts = 12                      # investigations: strong-tier agents that each take one question across functions (0 = none)
 hunt_max_steps = 30             # tool-calling steps per investigation
 hunt_dry_limit = 12             # stop investigating after this many in a row found nothing (0 = never)
-callee_targets = false          # ask next about each callee a decision's rules name, as a decision of its own (off until a bench run shows it pays)
+callee_targets = false          # ask next about each callee a decision's rules name, as a decision of its own (off until a bench run shows it pays, and its names test, fitted to one project's words, is replaced)
 specialists = true              # CWE-family prompts where signals flag a family
 specialists_everywhere = false  # false = every specialist but the logic one runs only where data from outside is in play
 ensemble = 1                    # 2 = run the generalist twice and keep the union
@@ -1051,6 +1051,8 @@ Helpers that call no model, for looking at what the code sees:
 | `cargo run -p ngnomes-analysis --example facts_report -- DIR [FILE]` | the facts of a tree |
 | `cargo run -p ngnomes-discovery --example pairwise_report -- DIR [PREFIX]` | the comparisons and copies an investigation would be handed, the hand-offs, and how many functions are shown definitions of the constants they use |
 | `cargo run -p ngnomes-discovery --example hunt_plan -- DIR SCAN_ID [N] [FUNCTIONS] [CONFIG] [--static]` | the investigations a stored scan would run, from the points it holds (`--static`: from the facts' shape alone), and where named functions fall in the plan |
+| `cargo run --release -p ngnomes-discovery --example arms_display -- DIR [--files A,B,...] [--show NAME] [--before N]` | each function's arm differences as the prompts show them: how many lines, how many the display leaves out, how large the blocks are (`--before N`: what the first N alone would have hidden; `--show NAME`: the block itself) |
+| `cargo run --release -p ngnomes-repro --example rejudge -- DATA_DIR SCAN_ID TREE [--all] [--stand-in \| --stand-in-any] [--pool]` | a stored scan's reproduction runs judged again with the code as it is, the runs whose commands set the runtimes' options or chose the sanitizer's checks marked (`--stand-in`: what a predicted report would turn into matches; `--pool`: every report a prediction could) |
 | `cargo run -p ngnomes-discovery --example policy_report -- DIR` | what the tree's security policy comes to |
 | `cargo run -p ngnomes-discovery --example rank_eval -- DATA_DIR SCAN_ID` | a stored scan's verification queue replayed under two orderings |
 | `cargo run --release -p ngnomes-discovery --example dedup_replay -- DATA_DIR SCAN_ID [FUNCTION]` | a stored scan's raw points, read back from the answers it kept, folded again: how many points dedup keeps, how many raw points its largest survivors stand for and from how many functions |

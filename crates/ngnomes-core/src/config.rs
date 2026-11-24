@@ -518,7 +518,10 @@ pub struct DiscoveryConfig {
     /// Seat, right after a decision the ledger holds to rules, each hunted
     /// callee those rules name (`hunt::at_callees`), as a decision of its
     /// own with those rules first. Off by default until a bench run shows
-    /// it helps on the dev sets and no held-out set gets worse.
+    /// it helps on the dev sets and no held-out set gets worse; before it
+    /// is switched on, its share of the tree's names
+    /// (`rules::NAMING_IN_NAMES`), which was chosen on one project's word
+    /// list, must be replaced by a test that follows from the class.
     pub callee_targets: bool,
     /// Rejections given a second, independent look: the ones that would
     /// matter most if the verifier was wrong. 0 = none.
