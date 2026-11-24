@@ -95,7 +95,7 @@ resumed, inspected while it runs, or re-run one layer at a time.
 
 | Layer | What it does | What you get |
 |---|---|---|
-| inventory | Lists the C/C++ sources and build files in scope, and the CI files and build docs the build agent will read | the scope of the scan |
+| inventory | Lists the C/C++ sources and build files in scope, and the CI files and build docs the build agent will read. Hidden directories other than the CI ones are not in scope, nor is what the `.gitignore` and `.ignore` files leave out, read as git reads them: from the root of your checkout down, none above it | the scope of the scan |
 | build | Learns the build from the tree, proves it by building in a container, records a test baseline, snapshots the container | a build profile and an image, reused by later scans of an unchanged build |
 | context | Parses the tree into functions, types, a call graph and entry points; then the model writes a briefing per file, an annotation per function and a lifespan per shared object | the facts every later layer checks the model against |
 | discovery | Hunts every annotated function, triages the points, investigates a few questions that cross functions where the hunting points, and has a verifier confirm or reject each point with quoted code, most at stake first | `candidates.jsonl`, by priority |
@@ -1016,8 +1016,9 @@ given the paths the base's discovery was given: the set's files when the
 base's inventory holds exactly those, or none when it holds every source
 of the tree and no other, as a scan of the whole tree takes them (read
 from the checkout with git, by the ignore files the inventory's walk
-reads: each directory's `.gitignore` and `.ignore`, not
-`.git/info/exclude` or your own excludes file). The
+reads: each directory's `.gitignore` and `.ignore` from the checkout's
+root down and none above it, not `.git/info/exclude` or your own
+excludes file). The
 record's own scope decides nothing: a later resume without `--targeted`
 rewrites it as a scan of the whole tree, so a scan of five files resumed
 that way reads as one of the whole tree. Any other base, a scan of more

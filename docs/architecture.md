@@ -224,9 +224,26 @@ its next model turn.
 ### Inventory
 
 The scan scope is resolved once into the C/C++ sources and build files the later
-layers consume. Hidden entries and anything in `.gitignore` are skipped, except CI
-workflows, Dockerfiles and build documentation, which are collected as *evidence
-files* for the build agent.
+layers consume. Hidden entries and anything the ignore files leave out are skipped,
+except CI workflows, Dockerfiles and build documentation, which are collected as
+*evidence files* for the build agent.
+
+The ignore files are each directory's `.gitignore` and `.ignore`, read the way git
+reads its own: from the root of the checkout the project is part of, down. That root
+is the nearest directory at or above the project that holds a `.git`, a directory
+or the file a worktree or a submodule has, found without crossing into another file
+system. A project in a subdirectory of a checkout keeps the checkout's rules above
+it. Each rule applies from its own directory, a deeper one before a shallower one,
+and a rule that leaves out a directory leaves out everything under it. No rule above
+the checkout's root applies, so a home directory's `.gitignore` decides nothing for a
+checkout kept under it. A project that is a checkout's root, or is in no checkout,
+reads no rule above itself. So does a project its checkout's rules leave out, such
+as a tree unpacked into a directory the checkout ignores, or a project under a home
+directory kept as a checkout whose `.gitignore` says `*`: git would list none of it,
+and the scan was asked for it. The same holds where the walk from the checkout's
+root cannot get down to the project, because a directory on the way can be passed
+through but not listed. `.git/info/exclude` and the user's excludes file are not
+read.
 
 A targeted scan takes its sources from the selected subtrees and its build files
 and evidence from the whole tree, so the build profile and its cache key are the

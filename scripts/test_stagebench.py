@@ -664,6 +664,35 @@ class Plan(Base):
         self.assertEqual(stagebench.tree_sources(repo.path), [".github/ci.c", "include/x.HPP", "src/a.c", "src/a.h.in", "src/b.hin", "src/e.c", "src/g.c"])
         self.assertIsNone(stagebench.tree_sources(self.at("no-such-checkout")))
 
+    def test_the_rules_above_the_checkout_s_root_leave_out_nothing(self):
+        # The walk reads no ignore file above the checkout's root, and git reads none there either: a `p.c` rule
+        # or a home directory's `*` beside the checkout leaves out none of its sources (inventory.rs,
+        # the_rules_above_a_checkout_s_root_leave_out_nothing).
+        for name, rules in ((".gitignore", "p.c\n*\n"), (".ignore", "k.c\n")):
+            with open(self.at(name), "w") as fh:
+                fh.write(rules)
+        repo = ts.Repo(self.at("proj"))
+        repo.commit({"src/p.c": "", "src/k.c": ""}, "a tree")
+        self.assertEqual(stagebench.tree_sources(repo.path), ["src/k.c", "src/p.c"])
+
+    def test_a_tree_in_a_subdirectory_of_a_checkout_keeps_the_checkout_s_rules_above_it(self):
+        # The tree of inventory.rs's a_subdirectory_of_a_checkout_keeps_the_checkout_s_rules_above_it, tracked, and
+        # the sources the walk takes from it: git reads each directory's file from the checkout's root down,
+        # anchored rules from their own directory, a deeper rule before a shallower one, none above the root.
+        with open(self.at(".gitignore"), "w") as fh:
+            fh.write("a.c\n")
+        repo = ts.Repo(self.at("repo"))
+        repo.commit({".gitignore": "q.c\nr.c\nbuild/\n/lib/proj/src/anchored.c\n", "lib/.ignore": "x.c\n", "lib/proj/src/.gitignore": "!r.c\n",
+                     "lib/proj/src/a.c": "", "lib/proj/src/r.c": "", "lib/proj/src/x.c": "", "anchored.c": "",
+                     "lib/proj/src/q.c": "", "lib/proj/src/anchored.c": "", "lib/proj/build/b.c": ""}, "a tree")
+        # Covered by the checkout's .gitignore files, and tracked all the same.
+        repo.git("add", "-f", "lib/proj/src/q.c", "lib/proj/src/anchored.c", "lib/proj/build/b.c")
+        repo.git("commit", "-q", "-m", "covered, and tracked all the same")
+        self.assertEqual(repo.git("ls-files", "lib/proj").split(), ["lib/proj/build/b.c", "lib/proj/src/.gitignore", "lib/proj/src/a.c", "lib/proj/src/anchored.c",
+                                                                    "lib/proj/src/q.c", "lib/proj/src/r.c", "lib/proj/src/x.c"])
+        self.assertEqual(stagebench.tree_sources(os.path.join(repo.path, "lib", "proj")), ["src/a.c", "src/r.c"])
+        self.assertEqual(stagebench.tree_sources(repo.path), ["anchored.c", "lib/proj/src/a.c", "lib/proj/src/r.c"])
+
     def test_the_extensions_and_the_walked_directories_are_the_inventory_s(self):
         def listed(path, name):
             text = open(os.path.join(HERE, "..", path)).read()
@@ -672,11 +701,13 @@ class Plan(Base):
         self.assertEqual(stagebench.SOURCE_EXTENSIONS, listed("crates/ngnomes-core/src/scope.rs", "SOURCE_EXTENSIONS"))
         self.assertEqual(stagebench.HEADER_EXTENSIONS, listed("crates/ngnomes-core/src/scope.rs", "HEADER_EXTENSIONS"))
         self.assertEqual(stagebench.HIDDEN_WALKED, listed("crates/ngnomes-orchestrator/src/inventory.rs", "HIDDEN_ALLOWLIST"))
-        # The ignore files it reads: a .gitignore and a .ignore in each directory, neither the exclude file nor the user's.
+        # The ignore files it reads: a .gitignore and a .ignore in each directory from the checkout's root down, as
+        # git reads them, none above where it starts, neither the exclude file nor the user's.
         walk = open(os.path.join(HERE, "..", "crates/ngnomes-orchestrator/src/inventory.rs")).read()
-        for setting in (".git_ignore(true)", ".git_global(false)", ".git_exclude(false)"):
+        for setting in (".git_ignore(true)", ".git_global(false)", ".git_exclude(false)", ".parents(false)", "walk(&root, &top, &mut take)"):
             self.assertIn(setting, walk)
         self.assertNotIn(".ignore(false)", walk)
+        self.assertNotIn(".parents(true)", walk)
         self.assertEqual(stagebench.WALK_IGNORE_FILES, (".gitignore", ".ignore"))
 
     def test_a_base_made_of_other_files_than_the_set_s_is_refused(self):

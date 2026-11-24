@@ -473,7 +473,9 @@ def tree_as_set(tree, commit, set_id, data):
 SOURCE_EXTENSIONS = ("c", "cc", "cpp", "cxx", "c++", "h", "hh", "hpp", "hxx", "h++", "inl", "ipp", "tcc")
 HEADER_EXTENSIONS = ("h", "hh", "hpp", "hxx", "h++", "inl")
 HIDDEN_WALKED = (".github", ".gitlab", ".circleci", ".buildkite", ".woodpecker")
-# The ignore files the walk reads in each directory of the tree: the
+# The ignore files the walk reads in each directory from the root of the
+# checkout down, as git reads its per-directory files, and in none above
+# that root (`parents(false)`, walked from the checkout's root): the
 # `ignore` crate's `.ignore` (on unless the walk turns it off) and
 # `.gitignore` (`git_ignore(true)`), without `.git/info/exclude`
 # (`git_exclude(false)`) or the user's excludes file (`git_global(false)`).
@@ -500,12 +502,17 @@ def tree_sources(tree):
     inventory layer walks it: each file git tracks there that the
     checkout's own ignore files do not cover, under no hidden directory
     but the CI ones, read as C or C++. The walk reads the `.gitignore` and
-    the `.ignore` of each directory of the tree (`WALK_IGNORE_FILES`), and
+    the `.ignore` of each directory from the checkout's root down
+    (`WALK_IGNORE_FILES`), as git reads its per-directory files: for a
+    tree that is a subdirectory of the checkout, those of the directories
+    above it up to that root too, and none above the root. It reads
     neither `.git/info/exclude` nor the user's excludes file, so neither
     is read here. Two things the walk also follows are not: a `.ignore`
-    rule that takes back a file a `.gitignore` covers, and the ignore
-    files of the directories above the checkout. A base on a checkout
-    either bears on is refused, never taken for a scan of the whole tree.
+    rule that takes back a file a `.gitignore` covers, and a tree the walk
+    does not get down to from the checkout's root (the checkout's rules
+    leave it out, or a directory on the way cannot be listed), which it
+    takes by the tree's own rules alone. A base on a checkout either bears
+    on is refused, never taken for a scan of the whole tree.
     `tree_as_set` has shown the checkout holds its commit and nothing
     beyond it. None where git cannot list it."""
     ok, tracked = manifest.git(tree, "ls-files", "-z", "--cached")
