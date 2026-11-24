@@ -94,16 +94,57 @@ const TAGS: &[&str] = &["struct", "union", "enum", "class"];
 /// The words the language spells its own types with.
 const BUILTIN: &[&str] = &["void", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "_Bool", "bool", "__int128", "_Complex", "wchar_t", "char8_t", "char16_t", "char32_t"];
 
-/// Types of the C library and of POSIX: a harness includes the system's
-/// headers, and makes these as the project's callers do.
-const LIBRARY: &[&str] = &[
-    "FILE", "DIR", "fpos_t", "va_list", "jmp_buf", "sigjmp_buf", "size_t", "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t", "max_align_t", "off_t", "off64_t", "time_t", "clock_t", "wint_t", "wctype_t", "mbstate_t", "locale_t", "div_t", "ldiv_t", "lldiv_t",
-    "int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t", "intmax_t", "uintmax_t", "int_least8_t", "uint_least8_t", "int_fast8_t", "uint_fast8_t", "u_char", "u_int8_t",
-    "mode_t", "pid_t", "uid_t", "gid_t", "dev_t", "ino_t", "nlink_t", "blksize_t", "blkcnt_t", "suseconds_t", "useconds_t", "socklen_t", "sa_family_t", "in_addr_t", "in_port_t", "nfds_t", "fd_set", "sigset_t", "siginfo_t", "stack_t", "iconv_t", "regex_t", "regmatch_t", "glob_t", "wordexp_t", "sem_t", "fenv_t", "fexcept_t",
-    "pthread_t", "pthread_attr_t", "pthread_mutex_t", "pthread_mutexattr_t", "pthread_cond_t", "pthread_condattr_t", "pthread_once_t", "pthread_key_t", "pthread_rwlock_t", "pthread_rwlockattr_t", "pthread_spinlock_t", "pthread_barrier_t",
-    "tm", "timeval", "timespec", "timezone", "itimerval", "tms", "stat", "statvfs", "rlimit", "rusage", "utsname", "termios", "passwd", "group", "lconv", "dirent", "iovec", "pollfd", "sigaction", "sched_param",
-    "sockaddr", "sockaddr_in", "sockaddr_in6", "sockaddr_storage", "sockaddr_un", "in_addr", "in6_addr", "addrinfo", "hostent", "servent", "protoent", "msghdr", "cmsghdr", "linger",
+/// Types of the C library (C17 and C23, by header): a harness includes
+/// the system's headers, and makes these as the project's callers do.
+const C_LIBRARY: &[&str] = &[
+    // <stddef.h>, <stdio.h>, <stdlib.h>, <stdarg.h>, <setjmp.h>, <signal.h>, <time.h>
+    "size_t", "ptrdiff_t", "max_align_t", "nullptr_t", "FILE", "fpos_t", "div_t", "ldiv_t", "lldiv_t", "va_list", "jmp_buf", "sig_atomic_t", "time_t", "clock_t", "tm", "timespec",
+    // <wchar.h>, <wctype.h>, <uchar.h>, <locale.h>, <math.h>, <fenv.h>, <inttypes.h>
+    "wint_t", "mbstate_t", "wctype_t", "wctrans_t", "lconv", "float_t", "double_t", "fenv_t", "fexcept_t", "imaxdiv_t",
+    // <stdint.h>
+    "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+    "int_least8_t", "int_least16_t", "int_least32_t", "int_least64_t", "uint_least8_t", "uint_least16_t", "uint_least32_t", "uint_least64_t",
+    "int_fast8_t", "int_fast16_t", "int_fast32_t", "int_fast64_t", "uint_fast8_t", "uint_fast16_t", "uint_fast32_t", "uint_fast64_t",
+    "intptr_t", "uintptr_t", "intmax_t", "uintmax_t",
+    // <threads.h>
+    "thrd_t", "mtx_t", "cnd_t", "tss_t", "once_flag", "thrd_start_t", "tss_dtor_t",
+    // <stdatomic.h>
+    "atomic_flag", "memory_order", "atomic_bool", "atomic_char", "atomic_schar", "atomic_uchar", "atomic_short", "atomic_ushort", "atomic_int", "atomic_uint", "atomic_long", "atomic_ulong", "atomic_llong", "atomic_ullong",
+    "atomic_char8_t", "atomic_char16_t", "atomic_char32_t", "atomic_wchar_t",
+    "atomic_int_least8_t", "atomic_uint_least8_t", "atomic_int_least16_t", "atomic_uint_least16_t", "atomic_int_least32_t", "atomic_uint_least32_t", "atomic_int_least64_t", "atomic_uint_least64_t",
+    "atomic_int_fast8_t", "atomic_uint_fast8_t", "atomic_int_fast16_t", "atomic_uint_fast16_t", "atomic_int_fast32_t", "atomic_uint_fast32_t", "atomic_int_fast64_t", "atomic_uint_fast64_t",
+    "atomic_intptr_t", "atomic_uintptr_t", "atomic_size_t", "atomic_ptrdiff_t", "atomic_intmax_t", "atomic_uintmax_t",
 ];
+
+/// Types of POSIX (2024, by header), the C library's aside.
+const POSIX: &[&str] = &[
+    // <sys/types.h>
+    "blkcnt_t", "blksize_t", "clockid_t", "dev_t", "fsblkcnt_t", "fsfilcnt_t", "gid_t", "id_t", "ino_t", "key_t", "mode_t", "nlink_t", "off_t", "pid_t", "reclen_t", "ssize_t", "suseconds_t", "timer_t", "uid_t",
+    "pthread_t", "pthread_attr_t", "pthread_barrier_t", "pthread_barrierattr_t", "pthread_cond_t", "pthread_condattr_t", "pthread_key_t", "pthread_mutex_t", "pthread_mutexattr_t", "pthread_once_t", "pthread_rwlock_t", "pthread_rwlockattr_t", "pthread_spinlock_t",
+    // sockets, addresses and polling
+    "socklen_t", "sa_family_t", "in_addr_t", "in_port_t", "nfds_t", "fd_set", "sockaddr", "sockaddr_in", "sockaddr_in6", "sockaddr_storage", "sockaddr_un", "in_addr", "in6_addr", "ipv6_mreq", "addrinfo", "hostent", "netent", "servent", "protoent", "msghdr", "cmsghdr", "linger", "iovec", "pollfd", "if_nameindex",
+    // signals and contexts
+    "sigset_t", "siginfo_t", "stack_t", "sigaction", "sigval", "sigevent", "ucontext_t", "mcontext_t", "idtype_t",
+    // files, users, terminals and time
+    "DIR", "dirent", "stat", "statvfs", "FTW", "utimbuf", "timeval", "itimerval", "itimerspec", "tms", "rlimit", "rusage", "rlim_t", "utsname", "termios", "cc_t", "speed_t", "tcflag_t", "passwd", "group", "utmpx",
+    // the rest of the library: conversions, patterns, catalogs, tables, semaphores, queues, inter-process objects, spawning, scheduling, loading
+    "locale_t", "iconv_t", "regex_t", "regmatch_t", "regoff_t", "glob_t", "wordexp_t", "nl_catd", "nl_item", "ENTRY", "ACTION", "VISIT", "DBM", "datum", "sem_t", "mqd_t", "mq_attr", "aiocb",
+    "ipc_perm", "msqid_ds", "msgqnum_t", "msglen_t", "sembuf", "semid_ds", "shmid_ds", "shmatt_t", "posix_spawnattr_t", "posix_spawn_file_actions_t", "posix_typed_mem_info", "sched_param", "Dl_info_t",
+];
+
+/// Types the BSD and GNU C libraries add to the standard headers, which
+/// the distributions' images ship: the BSD `u_*` names, the large-file
+/// twins, and glibc's own.
+const EXTENSIONS: &[&str] = &[
+    "u_char", "u_short", "u_int", "u_long", "u_int8_t", "u_int16_t", "u_int32_t", "u_int64_t", "quad_t", "u_quad_t", "caddr_t", "daddr_t", "loff_t", "register_t", "ushort", "uint", "ulong",
+    "off64_t", "ino64_t", "blkcnt64_t", "fsblkcnt64_t", "fsfilcnt64_t", "fpos64_t", "rlim64_t", "stat64", "statvfs64", "dirent64",
+    "timezone", "cpu_set_t", "sighandler_t", "error_t", "cookie_io_functions_t", "Dl_info",
+];
+
+/// Whether a type is the C library's, POSIX's or one of the extensions'.
+fn library(name: &str) -> bool {
+    C_LIBRARY.contains(&name) || POSIX.contains(&name) || EXTENSIONS.contains(&name)
+}
 
 /// An identifier C keeps for the implementation (C11 7.1.3): a type spelled
 /// so is the compiler's or the C library's.
@@ -283,7 +324,7 @@ impl Interface {
                 return None;
             }
             let base = s.base?;
-            let made = BUILTIN.contains(&base.as_str()) || LIBRARY.contains(&base.as_str()) || reserved(&base) || declared.contains(base.as_str()) || produced.contains(&base) || allocated.contains(base.as_str());
+            let made = BUILTIN.contains(&base.as_str()) || library(&base) || reserved(&base) || declared.contains(base.as_str()) || produced.contains(&base) || allocated.contains(base.as_str());
             (!made).then_some(base)
         };
         let mut callable: HashSet<Uuid> = HashSet::new();
@@ -461,7 +502,9 @@ mod tests {
 
     #[test]
     fn parameters_a_harness_makes_never_block() {
-        for text in ["Link **out", "int (*cb)(Link *l, void *arg)", "FILE *fp", "struct tm *when", "struct link *l", "const blob_t *b", "__u32 *word", "_Opaque *o", "void *ctx", "unsigned char *buf", "char *name", "va_list ap", "size_t *len", "Link l", "uint8_t *data", "Link *ls[]", "..."] {
+        for text in ["Link **out", "int (*cb)(Link *l, void *arg)", "FILE *fp", "struct tm *when", "struct link *l", "const blob_t *b", "__u32 *word", "_Opaque *o", "void *ctx", "unsigned char *buf", "char *name", "va_list ap", "size_t *len", "Link l", "uint8_t *data", "Link *ls[]", "...",
+            // Every type of the standard headers, POSIX's and the C libraries' extensions.
+            "uint_least32_t *out", "int_fast16_t *n", "sig_atomic_t *flag", "wctrans_t *t", "imaxdiv_t *q", "double_t *x", "mtx_t *lock", "atomic_int *count", "clockid_t *clock", "timer_t *timer", "key_t *key", "pthread_barrierattr_t *a", "posix_spawnattr_t *a", "cc_t *c", "u_int32_t *w", "off64_t *at", "cpu_set_t *set"] {
             let f = function("src/a.c", "api", &format!("int api({text})"), &[text], Some(EntryKind::PublicApi));
             let g = graph(vec![f.clone()], vec![], Some(vec![]));
             let i = Interface::of(&g);

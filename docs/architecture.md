@@ -975,7 +975,10 @@ and the operator's `entry:` hints, those of them in the build. It makes what it
 passes: bytes, sizes, structs the headers define, an object the interface hands out,
 NULL for a struct the tree keeps to itself. It cannot make a pointer to a type no
 code of the tree makes: a `T *`, neither const nor a function pointer nor written
-with a `struct` keyword, whose `T` is not a builtin or a C library or POSIX type,
+with a `struct` keyword, whose `T` is not a builtin, a type the C library's or
+POSIX's headers declare (every one of them, `<stdint.h>`'s least and fast widths,
+`<threads.h>`, `<stdatomic.h>` and `<sys/types.h>` among them) or one the BSD and
+GNU C libraries add to those headers (`u_int32_t`, `off64_t`, `cpu_set_t`),
 not a name C reserves, not a name the tree declares (a struct record, an alias of
 one, a typedef name, a tag a typedef names, an object-like macro), not one an
 interface function hands out (a `T *` it returns, a `T **` it writes) and not one
