@@ -21,6 +21,7 @@ pub mod agent;
 pub mod approach;
 pub mod cluster;
 pub mod coverage;
+pub mod fuzz;
 pub mod ledger;
 pub mod observe;
 pub mod outcome;

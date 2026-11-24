@@ -8,6 +8,11 @@
 //! only accepted after an identical validated proposal. The result is
 //! committed as `ngnomes/<name>-<variant>:<hash>` and recorded on the
 //! profile so later scans reuse it.
+//!
+//! The fuzzing build (`Variant::Fuzz`) is made the same way, for fuzzing
+//! campaigns only: from the address variant's commands, with clang, the
+//! fuzzing flags and no coverage, from unconfigured build directories,
+//! and held to evidence of its own (`Variant::accepts`).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -32,6 +37,11 @@ pub enum Variant {
     AddressUndefined,
     /// TSan: concurrency. Cannot be linked together with ASan.
     Thread,
+    /// The project built with clang for fuzzing campaigns: ASan,
+    /// SanitizerCoverage and the UBSan checks both compilers report, no
+    /// coverage. Made from the address variant's commands; no cluster runs
+    /// in it, and `for_family` never returns it.
+    Fuzz,
 }
 
 impl Variant {
@@ -39,6 +49,7 @@ impl Variant {
         match name {
             "address+undefined" => Some(Variant::AddressUndefined),
             "thread" => Some(Variant::Thread),
+            "fuzz" => Some(Variant::Fuzz),
             _ => None,
         }
     }
@@ -46,6 +57,7 @@ impl Variant {
         match self {
             Variant::AddressUndefined => "address+undefined",
             Variant::Thread => "thread",
+            Variant::Fuzz => "fuzz",
         }
     }
     pub fn for_family(family: CweFamily) -> Variant {
@@ -54,7 +66,9 @@ impl Variant {
             _ => Variant::AddressUndefined,
         }
     }
-    /// Compiler and linker flags.
+    /// Compiler and linker flags. The fuzzing build's are given here
+    /// without UndefinedBehaviorSanitizer checks, which the toolchain's
+    /// probe decides for a profile: `wanted_flags` has them.
     pub fn flags(&self, coverage: bool) -> String {
         let san = match self {
             // Every check but alignment ends the run. Code that reads a
@@ -64,6 +78,7 @@ impl Variant {
             // shows when it is the defect.
             Variant::AddressUndefined => "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fsanitize-recover=alignment",
             Variant::Thread => "-fsanitize=thread",
+            Variant::Fuzz => return crate::fuzz::project_flags(&[]),
         };
         let mut s = format!("{san} -fno-omit-frame-pointer -g -O1");
         if coverage {
@@ -79,15 +94,49 @@ impl Variant {
     /// Symbols whose presence proves the instrumentation is in.
     pub fn symbol_pattern(&self) -> &'static str {
         match self {
-            Variant::AddressUndefined => "__asan_init|__asan_report|__ubsan_handle|__asan_option",
+            Variant::AddressUndefined | Variant::Fuzz => "__asan_init|__asan_report|__ubsan_handle|__asan_option",
             Variant::Thread => "__tsan_init|__tsan_read|__tsan_write|__tsan_func",
+        }
+    }
+    /// Whether a build's evidence makes it this variant's build, and if
+    /// not, why not. The standard variants need their sanitizer in the
+    /// objects; whether coverage is wanted of them is decided beside this.
+    /// The fuzzing build needs AddressSanitizer and SanitizerCoverage, and
+    /// no gcov coverage (no notes, and no reference to its runtime, which
+    /// fails every harness link without `--coverage`), no
+    /// UndefinedBehaviorSanitizer check beyond those the probe gave it
+    /// (a campaign would stop on reports no replay shows), and the
+    /// sanitized build's layout (`layout_problem` says what is wrong
+    /// with it).
+    pub fn accepts(&self, ev: &VariantEvidence, layout_problem: Option<&str>) -> std::result::Result<(), String> {
+        if *self != Variant::Fuzz {
+            return if ev.sanitizer_symbols > 0 { Ok(()) } else { Err("either a step failed or nothing was compiled with the sanitizer flags".into()) };
+        }
+        if ev.sanitizer_symbols == 0 {
+            return Err("nothing was compiled with AddressSanitizer: a step failed, or the flags did not reach the compiler".into());
+        }
+        if ev.guided == 0 {
+            return Err("the objects carry no SanitizerCoverage (no __sanitizer_cov_* reference): -fsanitize=fuzzer-no-link did not reach the compiler, or the compiler was not clang".into());
+        }
+        if ev.gcno_files > 0 {
+            return Err(format!("the build wrote {} gcov coverage note(s) (.gcno): --coverage or -ftest-coverage reached the compiler", ev.gcno_files));
+        }
+        if ev.gcov_refs > 0 {
+            return Err(format!("the objects reference the gcov runtime ({} __gcov_ or llvm_gcda_ reference(s)): built with --coverage or -fprofile-arcs, they fail every harness link", ev.gcov_refs));
+        }
+        if ev.extra_checks > 0 {
+            return Err(format!("the objects reference UndefinedBehaviorSanitizer checks beyond the flags given ({} reference(s)): a campaign would stop on reports no replay can show (meson's b_sanitize=undefined, or the project's own -fsanitize=undefined, adds them)", ev.extra_checks));
+        }
+        match layout_problem {
+            Some(p) => Err(p.to_string()),
+            None => Ok(()),
         }
     }
     /// Run-time options for reproducer executions.
     pub fn runtime_env(&self) -> BTreeMap<String, String> {
         let mut env = BTreeMap::new();
         match self {
-            Variant::AddressUndefined => {
+            Variant::AddressUndefined | Variant::Fuzz => {
                 env.insert("ASAN_OPTIONS".into(), "detect_leaks=1:abort_on_error=0:handle_abort=1:symbolize=1:allocator_may_return_null=1:detect_stack_use_after_return=1:print_stacktrace=1".into());
                 // The build decides which checks end a run: halting on
                 // every error would make the alignment check fatal again.
@@ -111,13 +160,32 @@ pub struct Plan {
     pub env: BTreeMap<String, String>,
 }
 
+/// The flags a variant asks for today: its own, and for the fuzzing build
+/// the UndefinedBehaviorSanitizer checks the toolchain's probe recorded
+/// on the profile. Coverage is never part of the fuzzing build's.
+pub fn wanted_flags(profile: &BuildProfile, variant: Variant, coverage: bool) -> String {
+    match variant {
+        Variant::Fuzz => crate::fuzz::project_flags(&fuzz_checks(profile)),
+        _ => variant.flags(coverage),
+    }
+}
+
+/// The checks the fuzzing build carries, as the probe recorded them.
+fn fuzz_checks(profile: &BuildProfile) -> Vec<String> {
+    profile.fuzz.as_ref().map(|t| t.checks.clone()).unwrap_or_default()
+}
+
 /// Derive the variant's commands from the profile: the declared sanitized
 /// variant when it exists (ASan/UBSan only), otherwise the plain build with
 /// the flags in `CFLAGS`/`CXXFLAGS`/`LDFLAGS`. Flags are also injected into
 /// explicit `-DCMAKE_C_FLAGS=` arguments, in a build command as in a
 /// configure command, which CMake would otherwise let shadow the
-/// environment.
+/// environment. The fuzzing build is derived from the address variant
+/// (`fuzz_plan`).
 pub fn plan(profile: &BuildProfile, variant: Variant, coverage: bool) -> Plan {
+    if variant == Variant::Fuzz {
+        return fuzz_plan(profile);
+    }
     // A variant that was validated (and possibly repaired by the agent)
     // keeps its exact commands: the thread variant of a CMake tree builds
     // into its own directory, which the plain build would never touch.
@@ -150,6 +218,158 @@ pub fn plan(profile: &BuildProfile, variant: Variant, coverage: bool) -> Plan {
     Plan { configure, build, env }
 }
 
+/// The fuzzing build's commands: its own validated ones when recorded,
+/// otherwise those of the validated address variant, else the declared
+/// sanitized build, else the plain one, so that the fuzzing build lays out
+/// its libraries where the build every replay runs against has them.
+/// Either way they are brought to the fuzzing flags of today
+/// (`for_fuzzing`), and the environment names clang unless it already
+/// names a clang.
+fn fuzz_plan(profile: &BuildProfile) -> Plan {
+    let flags = wanted_flags(profile, Variant::Fuzz, false);
+    let declared = |v: &&BuildVariant| !v.build.is_empty() || !v.configure.is_empty();
+    let base = profile
+        .variants
+        .get(Variant::Fuzz.name())
+        .filter(declared)
+        .or_else(|| profile.variants.get(Variant::AddressUndefined.name()).filter(declared))
+        .or_else(|| profile.sanitized.as_ref().filter(declared))
+        .unwrap_or(&profile.plain);
+    let mut env = profile.plain.env.clone();
+    env.extend(base.env.clone());
+    for (key, value) in env.iter_mut() {
+        if value.split_whitespace().any(sanitizer_or_coverage) {
+            *value = retarget_value(value, &sanitizer_or_coverage, "");
+        }
+        if FLAG_VARIABLES.contains(&key.as_str()) {
+            *value = merge_flags(value, &flags);
+        }
+    }
+    for key in FLAG_VARIABLES {
+        env.entry(key.to_string()).or_insert_with(|| flags.clone());
+    }
+    for (key, clang) in [("CC", "clang"), ("CXX", "clang++")] {
+        if !env.get(key).is_some_and(|c| c.contains("clang")) {
+            env.insert(key.into(), clang.into());
+        }
+    }
+    let configure = base.configure.iter().map(|c| for_fuzzing(c, &flags)).collect();
+    let build = base.build.iter().map(|c| for_fuzzing(c, &flags)).collect();
+    Plan { configure, build, env }
+}
+
+/// The words of a flags value the fuzzing build takes out: sanitizer
+/// selection and recovery, and either compiler's coverage. Its own come
+/// back with the fuzzing flags.
+fn sanitizer_or_coverage(word: &str) -> bool {
+    word.starts_with("-fsanitize") || word.starts_with("-fno-sanitize") || word.starts_with("-fprofile-") || matches!(word, "--coverage" | "-ftest-coverage" | "-fcoverage-mapping" | "-lgcov")
+}
+
+/// A flags value without the words `drop` names, with `add` merged in. A
+/// word `add` itself has stays where it is, so a value already brought
+/// to `add` comes back unchanged.
+fn retarget_value(value: &str, drop: &dyn Fn(&str) -> bool, add: &str) -> String {
+    let added: Vec<&str> = add.split_whitespace().collect();
+    let kept: Vec<&str> = value.split_whitespace().filter(|w| !drop(w) || added.contains(w)).collect();
+    merge_flags(&kept.join(" "), add)
+}
+
+/// `cmd` brought from one build's flags to another's: every flags argument
+/// it carries (`CFLAGS=…`, `CXXFLAGS=…`, `LDFLAGS=…`, `-DCMAKE_C_FLAGS=…`,
+/// `-DCMAKE_CXX_FLAGS=…`, typed or not) loses the words `drop` names and
+/// gains `add`, and CMake's per-configuration and linker flags lose them
+/// too. The arguments are read as `inject_assignment_flags` and
+/// `inject_cmake_flags` read them.
+pub fn retarget_flags(cmd: &str, drop: &dyn Fn(&str) -> bool, add: &str) -> String {
+    let cmd = rewrite_cmake(cmd, &CMAKE_FLAG_KEYS, |v| retarget_value(v, drop, add));
+    let cmd = rewrite_cmake(&cmd, &CMAKE_OTHER_FLAG_KEYS, |v| if v.split_whitespace().any(drop) { retarget_value(v, drop, "") } else { v.to_string() });
+    rewrite_assignments(&cmd, &FLAG_VARIABLES, |v| retarget_value(v, drop, add))
+}
+
+/// CMake's other flag variables: per configuration, and the linker's.
+const CMAKE_OTHER_FLAG_KEYS: [&str; 11] = [
+    "-DCMAKE_C_FLAGS_DEBUG=",
+    "-DCMAKE_C_FLAGS_RELEASE=",
+    "-DCMAKE_C_FLAGS_RELWITHDEBINFO=",
+    "-DCMAKE_C_FLAGS_MINSIZEREL=",
+    "-DCMAKE_CXX_FLAGS_DEBUG=",
+    "-DCMAKE_CXX_FLAGS_RELEASE=",
+    "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=",
+    "-DCMAKE_CXX_FLAGS_MINSIZEREL=",
+    "-DCMAKE_EXE_LINKER_FLAGS=",
+    "-DCMAKE_SHARED_LINKER_FLAGS=",
+    "-DCMAKE_MODULE_LINKER_FLAGS=",
+];
+
+/// The arguments that name CMake's compilers.
+const CMAKE_C_COMPILER_KEYS: [&str; 3] = ["-DCMAKE_C_COMPILER=", "-DCMAKE_C_COMPILER:FILEPATH=", "-DCMAKE_C_COMPILER:STRING="];
+const CMAKE_CXX_COMPILER_KEYS: [&str; 3] = ["-DCMAKE_CXX_COMPILER=", "-DCMAKE_CXX_COMPILER:FILEPATH=", "-DCMAKE_CXX_COMPILER:STRING="];
+
+/// Switches that turn a build system's own coverage on.
+const COVERAGE_SWITCHES: [&str; 3] = ["--enable-code-coverage", "--enable-coverage", "--enable-gcov"];
+
+/// A command of the address variant (or the plain build) as the fuzzing
+/// build runs it: its flags arguments retargeted to `flags`, meson's
+/// sanitizer and coverage options off (`-Db_sanitize=none`,
+/// `-Db_coverage=false`), the build systems' coverage switches dropped,
+/// and the compilers it names clang and clang++.
+fn for_fuzzing(cmd: &str, flags: &str) -> String {
+    let mut c = retarget_flags(cmd, &sanitizer_or_coverage, flags);
+    c = rewrite_cmake(&c, &["-Db_sanitize="], |_| "none".into());
+    c = rewrite_cmake(&c, &["-Db_coverage="], |_| "false".into());
+    for switch in COVERAGE_SWITCHES {
+        c = remove_word(&c, switch);
+    }
+    c = rewrite_cmake(&c, &CMAKE_C_COMPILER_KEYS, |_| "clang".into());
+    c = rewrite_cmake(&c, &CMAKE_CXX_COMPILER_KEYS, |_| "clang++".into());
+    c = rewrite_assignments(&c, &["CC"], |_| "clang".into());
+    rewrite_assignments(&c, &["CXX"], |_| "clang++".into())
+}
+
+/// `cmd` without each whole word `word` (and the blank before it).
+fn remove_word(cmd: &str, word: &str) -> String {
+    let mut out = String::with_capacity(cmd.len());
+    let mut rest = cmd;
+    while let Some(i) = rest.find(word) {
+        let before = rest[..i].chars().next_back();
+        let after = rest[i + word.len()..].chars().next();
+        let whole = before.is_none_or(char::is_whitespace) && after.is_none_or(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|' | ')'));
+        if whole {
+            out.push_str(rest[..i].trim_end_matches([' ', '\t']));
+            rest = &rest[i + word.len()..];
+        } else {
+            out.push_str(&rest[..i + word.len()]);
+            rest = &rest[i + word.len()..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Where the fuzzing build's directory stands to the sanitized build's.
+/// The same place, or both in the tree: a harness links what the replay
+/// links, as written. Both out of the tree in different places: what the
+/// replay links from the sanitized build's directory, the campaign links
+/// from the fuzzing build's (`Some((sanitized, fuzzing))`). One in the
+/// tree and one out of it: the same libraries do not exist at both
+/// places, and the build does not validate.
+pub fn fuzz_layout(sanitized: Option<&str>, fuzzing: Option<&str>) -> std::result::Result<Option<(String, String)>, String> {
+    match (sanitized, fuzzing) {
+        (None, None) => Ok(None),
+        (Some(a), Some(b)) if a == b => Ok(None),
+        (Some(a), Some(b)) => Ok(Some((a.to_string(), b.to_string()))),
+        (Some(a), None) => Err(format!("the sanitized build is in {a} and the fuzzing build in the tree: a harness must find the libraries the replay links at the same places; build into a directory of its own, out of the tree, as the sanitized build does")),
+        (None, Some(b)) => Err(format!("the sanitized build is in the tree and the fuzzing build in {b}: a harness must find the libraries the replay links at the same places; build in the tree, as the sanitized build does")),
+    }
+}
+
+/// The build directory a plan's commands name, if out of the tree.
+fn plan_dir(plan: &Plan) -> Option<String> {
+    let mut cmds = plan.configure.clone();
+    cmds.extend(plan.build.clone());
+    build_dir(&cmds)
+}
+
 /// A command with `flags` written into the flag arguments it carries,
 /// `-DCMAKE_C_FLAGS=…` and `CFLAGS=…` alike. A build command is read as a
 /// configure command is: a CMake configure may sit in a variant's build
@@ -162,7 +382,7 @@ fn with_flags(cmd: &str, flags: &str) -> String {
 /// The flag variables a command can set for the compiler and the linker.
 const FLAG_VARIABLES: [&str; 3] = ["CFLAGS", "CXXFLAGS", "LDFLAGS"];
 
-/// One `NAME=value` argument of a command for a flag variable.
+/// One `NAME=value` argument of a command for a variable.
 struct Assignment {
     name: &'static str,
     /// Where the value is in the command, quotes excluded.
@@ -183,13 +403,18 @@ struct Assignment {
 /// shell. A command left unchanged by this is sent to repair when its
 /// build lacks the flags.
 fn flag_assignments(cmd: &str) -> Vec<Assignment> {
+    assignments(cmd, &FLAG_VARIABLES)
+}
+
+/// `flag_assignments` for any of `names`, read by the same rules.
+fn assignments(cmd: &str, names: &[&'static str]) -> Vec<Assignment> {
     let b = cmd.as_bytes();
     let ends_word = |j: usize| j >= b.len() || b[j].is_ascii_whitespace() || matches!(b[j], b';' | b'&' | b'|' | b')');
     let mut out = Vec::new();
     let (mut i, mut word_start) = (0usize, true);
     while i < b.len() {
         if word_start && !b[i].is_ascii_whitespace() {
-            if let Some(name) = FLAG_VARIABLES.iter().copied().find(|n| cmd[i..].starts_with(&format!("{n}="))) {
+            if let Some(name) = names.iter().copied().find(|n| cmd[i..].starts_with(&format!("{n}="))) {
                 let v = i + name.len() + 1;
                 let parsed = match b.get(v) {
                     Some(b'\'') => cmd[v + 1..].find('\'').map(|e| (v + 1, v + 1 + e, true)).filter(|(_, e, _)| ends_word(e + 1)),
@@ -243,11 +468,18 @@ fn flag_assignments(cmd: &str) -> Vec<Assignment> {
 /// no coverage. A value that takes the environment's own (`"$CFLAGS"`)
 /// already has them and is left as it is.
 pub fn inject_assignment_flags(cmd: &str, flags: &str) -> String {
+    rewrite_assignments(cmd, &FLAG_VARIABLES, |v| merge_flags(v, flags))
+}
+
+/// Every `NAME=value` argument of `cmd` for one of `names` (read as
+/// `flag_assignments` reads them), its value replaced by `f(value)`;
+/// a bare value that gains a blank is quoted.
+fn rewrite_assignments(cmd: &str, names: &[&'static str], f: impl Fn(&str) -> String) -> String {
     let mut out = cmd.to_string();
     // From the last to the first, so earlier positions stay valid.
-    for a in flag_assignments(cmd).into_iter().rev() {
-        let merged = merge_flags(&a.value, flags);
-        let replacement = if !a.quoted && merged.contains(' ') { format!("'{merged}'") } else { merged };
+    for a in assignments(cmd, names).into_iter().rev() {
+        let value = f(&a.value);
+        let replacement = if !a.quoted && value.contains(' ') { format!("'{value}'") } else { value };
         out.replace_range(a.start..a.end, &replacement);
     }
     out
@@ -367,8 +599,15 @@ fn cmake_flag_values(cmd: &str) -> Vec<String> {
 /// Append `flags` inside `-DCMAKE_C_FLAGS=…` / `-DCMAKE_CXX_FLAGS=…`
 /// arguments (quoted or bare).
 pub fn inject_cmake_flags(cmd: &str, flags: &str) -> String {
+    rewrite_cmake(cmd, &CMAKE_FLAG_KEYS, |v| merge_flags(v, flags))
+}
+
+/// Every `-D…=value` argument of `cmd` that begins with one of `keys`,
+/// its value (quoted or bare) replaced by `f(value)`; a bare value that
+/// gains a blank is quoted.
+fn rewrite_cmake(cmd: &str, keys: &[&str], f: impl Fn(&str) -> String) -> String {
     let mut out = cmd.to_string();
-    for key in CMAKE_FLAG_KEYS {
+    for key in keys {
         let mut from = 0;
         while let Some(i) = out[from..].find(key) {
             let start = from + i + key.len();
@@ -378,7 +617,7 @@ pub fn inject_cmake_flags(cmd: &str, flags: &str) -> String {
                 _ => (start + bare_value_end(rest), false),
             };
             let value = if quoted { &out[start + 1..value_end] } else { &out[start..value_end] };
-            let merged = merge_flags(value, flags);
+            let merged = f(value);
             let replacement = if quoted { merged } else if merged.contains(' ') { format!("\"{merged}\"") } else { merged };
             let (vs, ve) = if quoted { (start + 1, value_end) } else { (start, value_end) };
             out.replace_range(vs..ve, &replacement);
@@ -395,6 +634,17 @@ pub struct VariantEvidence {
     pub sanitizer_symbols: u32,
     pub gcno_files: u32,
     pub gcov_available: bool,
+    /// The fuzzing build's: references to SanitizerCoverage's
+    /// initializers, which libFuzzer steers by.
+    pub guided: u32,
+    /// References to the gcov runtime (`__gcov_*`, `llvm_gcda_*`).
+    pub gcov_refs: u32,
+    /// References to the handler of an UndefinedBehaviorSanitizer check
+    /// the fuzzing build leaves out.
+    pub extra_checks: u32,
+    /// Libraries the build made (at most `LIBRARIES_LISTED`), relative to
+    /// the work dir.
+    pub libraries: Vec<String>,
 }
 
 impl VariantEvidence {
@@ -411,6 +661,13 @@ const MARKER: &str = "/tmp/.ngnomes-variant-marker";
 /// Coverage notes gcov is tried on, the largest first.
 const NOTES_TRIED: usize = 20;
 
+/// Libraries of a fuzzing build listed in its evidence.
+pub const LIBRARIES_LISTED: usize = 24;
+
+/// SanitizerCoverage's initializers: an object that references one is
+/// instrumented for coverage-guided fuzzing.
+const GUIDANCE_PATTERN: &str = "__sanitizer_cov_8bit_counters_init|__sanitizer_cov_pcs_init|__sanitizer_cov_trace_pc_guard_init";
+
 /// What the build left, by code. A gcov counts only when it reads a
 /// coverage note the build wrote: GCC's gcov reads clang's notes (or
 /// another gcc's) as a list of no files, and `llvm-cov gcov` writes no
@@ -420,7 +677,29 @@ const NOTES_TRIED: usize = 20;
 /// notes are tried, a note with functions being larger than one without,
 /// and one that names a file is enough. With no note at all, a gcov that
 /// is there counts.
-fn evidence_command(variant: Variant) -> String {
+///
+/// The fuzzing build's evidence also counts the references to
+/// SanitizerCoverage, to the gcov runtime and to the handlers of the
+/// checks it leaves out (`forbidden`), and lists the libraries it made.
+fn evidence_command(variant: Variant, forbidden: &[String]) -> String {
+    let standard = standard_evidence_command(variant);
+    if variant != Variant::Fuzz {
+        return standard;
+    }
+    let references = |key: &str, pattern: &str| {
+        format!("n=$(find . -path ./.git -prune -o -type f -newer {MARKER} \\( -name '*.o' -o -name '*.so' -o -name '*.so.*' -o -perm -u+x \\) -print 2>/dev/null | grep -v '\\.sh$' | head -300 | xargs -r nm -A 2>/dev/null | grep -c -E '{pattern}'); echo {key}=$n;")
+    };
+    let extra = if forbidden.is_empty() { "echo UBEXTRA=0;".to_string() } else { references("UBEXTRA", &forbidden.join("|")) };
+    format!(
+        "{standard}; {} {} {extra} find . -path ./.git -prune -o -type f -newer {MARKER} \\( -name '*.a' -o -name '*.so' -o -name '*.so.*' \\) -print 2>/dev/null | head -{LIBRARIES_LISTED} | while read -r f; do echo \"LIB=${{f#./}}\"; done",
+        references("SANCOV", GUIDANCE_PATTERN),
+        references("GCOVREFS", "__gcov_|llvm_gcda_"),
+    )
+}
+
+/// The evidence of every variant build: objects, sanitizer references,
+/// coverage notes and a gcov that reads them.
+fn standard_evidence_command(variant: Variant) -> String {
     format!(
         "{EVIDENCE_PREFIX} o=$(find . -path ./.git -prune -o -type f -newer {MARKER} \\( -name '*.o' -o -name '*.a' -o -name '*.so' -o -name '*.so.*' -o -name '*.lo' \\) -print 2>/dev/null | head -5000 | wc -l); echo OBJECTS=$o; \
          n=$(find . -path ./.git -prune -o -type f -newer {MARKER} \\( -name '*.o' -o -name '*.so' -o -name '*.so.*' -o -perm -u+x \\) -print 2>/dev/null | grep -v '\\.sh$' | head -300 | xargs -r nm -A 2>/dev/null | grep -c -E '{}'); echo SAN=$n; \
@@ -445,18 +724,38 @@ pub fn parse_evidence(stdout: &str) -> VariantEvidence {
             ev.gcno_files = v.trim().parse().unwrap_or(0);
         } else if let Some(v) = l.strip_prefix("GCOV=") {
             ev.gcov_available = v.trim() == "yes";
+        } else if let Some(v) = l.strip_prefix("SANCOV=") {
+            ev.guided = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = l.strip_prefix("GCOVREFS=") {
+            ev.gcov_refs = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = l.strip_prefix("UBEXTRA=") {
+            // Unread, it counts against the build: the check is what keeps
+            // a campaign from stopping on reports no replay shows.
+            ev.extra_checks = v.trim().parse().unwrap_or(1);
+        } else if let Some(v) = l.strip_prefix("LIB=").map(str::trim).filter(|v| !v.is_empty()) {
+            if ev.libraries.len() < LIBRARIES_LISTED {
+                ev.libraries.push(v.to_string());
+            }
         }
     }
     ev
 }
 
+/// What the fuzzing build removes before it configures: a configured
+/// CMake directory keeps its compiler (CMake loads the one recorded under
+/// `CMakeFiles/` again), and so does a meson build directory.
+const UNCONFIGURE: &str = "find . -path ./.git -prune -o -type f -name CMakeCache.txt -print 2>/dev/null | while read -r f; do rm -rf \"$f\" \"$(dirname \"$f\")/CMakeFiles\"; done; find . -path ./.git -prune -o -type d -name meson-private -print 2>/dev/null | while read -r m; do d=$(dirname \"$m\"); [ \"$d\" = . ] || rm -rf \"$d\"; done";
+
 /// Run a plan in the sandbox and collect evidence. Sources are touched
 /// first so an in-tree build from the snapshot recompiles everything with
-/// the new flags instead of reusing the plain objects.
-pub async fn execute(sandbox: &dyn Sandbox, plan: &Plan, variant: Variant, timeout_secs: u64) -> Result<(bool, VariantEvidence, String)> {
+/// the new flags instead of reusing the plain objects; the fuzzing build
+/// also starts from unconfigured build directories, and its evidence
+/// counts references to the handlers in `forbidden`.
+pub async fn execute(sandbox: &dyn Sandbox, plan: &Plan, variant: Variant, timeout_secs: u64, forbidden: &[String]) -> Result<(bool, VariantEvidence, String)> {
     let opts = ExecOptions::timeout(timeout_secs).with_env(plan.env.clone());
+    let unconfigure = if variant == Variant::Fuzz { format!("{UNCONFIGURE}; ") } else { String::new() };
     let prep = format!(
-        "{EVIDENCE_PREFIX} find . -path ./.git -prune -o -type f \\( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' \\) -exec touch {{}} + 2>/dev/null; find . -name '*.gcno' -delete 2>/dev/null; find . -name '*.gcda' -delete 2>/dev/null; touch {MARKER}"
+        "{EVIDENCE_PREFIX} {unconfigure}find . -path ./.git -prune -o -type f \\( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' \\) -exec touch {{}} + 2>/dev/null; find . -name '*.gcno' -delete 2>/dev/null; find . -name '*.gcda' -delete 2>/dev/null; touch {MARKER}"
     );
     sandbox.exec(&prep, &ExecOptions::timeout(300)).await?;
     let mut log = String::new();
@@ -467,9 +766,13 @@ pub async fn execute(sandbox: &dyn Sandbox, plan: &Plan, variant: Variant, timeo
             return Ok((false, VariantEvidence::default(), log));
         }
     }
-    let ev = sandbox.exec(&evidence_command(variant), &ExecOptions::timeout(600)).await?;
+    let ev = sandbox.exec(&evidence_command(variant, forbidden), &ExecOptions::timeout(600).capturing(64 << 10)).await?;
     let evidence = parse_evidence(&ev.stdout);
-    log.push_str(&format!("[evidence] objects={} sanitizer_symbols={} gcno={} gcov={}\n", evidence.objects, evidence.sanitizer_symbols, evidence.gcno_files, evidence.gcov_available));
+    log.push_str(&format!("[evidence] objects={} sanitizer_symbols={} gcno={} gcov={}", evidence.objects, evidence.sanitizer_symbols, evidence.gcno_files, evidence.gcov_available));
+    if variant == Variant::Fuzz {
+        log.push_str(&format!(" coverage_guidance={} gcov_references={} extra_ubsan_checks={} libraries={}", evidence.guided, evidence.gcov_refs, evidence.extra_checks, evidence.libraries.len()));
+    }
+    log.push('\n');
     Ok((evidence.instrumented(), evidence, log))
 }
 
@@ -519,6 +822,35 @@ struct Validate {
     /// Coverage is wanted: a proposal must leave coverage notes wherever
     /// its build has a gcov to read them with.
     coverage: bool,
+    /// The fuzzing build's own rules, for that variant.
+    fuzz: Option<FuzzRules>,
+}
+
+/// What a fuzzing build is held to beside its variant's evidence: the
+/// sanitized build's directory, whose layout it keeps, and the handlers
+/// of the checks it leaves out.
+#[derive(Debug, Clone, Default)]
+struct FuzzRules {
+    sanitized_dir: Option<String>,
+    forbidden: Vec<String>,
+}
+
+impl FuzzRules {
+    fn of(profile: &BuildProfile, coverage: bool) -> Self {
+        let standard = plan(profile, Variant::AddressUndefined, coverage);
+        FuzzRules { sanitized_dir: BuildDirs::of(profile, &standard).sanitized, forbidden: crate::fuzz::extra_handlers(&fuzz_checks(profile)).into_iter().map(String::from).collect() }
+    }
+}
+
+/// Whether a proposal's build is the variant's, and if not, why not.
+fn verdict(variant: Variant, rules: Option<&FuzzRules>, proposal: &Plan, ev: &VariantEvidence) -> std::result::Result<(), String> {
+    match rules {
+        Some(r) => {
+            let layout = fuzz_layout(r.sanitized_dir.as_deref(), plan_dir(proposal).as_deref()).err();
+            Variant::Fuzz.accepts(ev, layout.as_deref())
+        }
+        None => variant.accepts(ev, None),
+    }
 }
 
 /// A build with the sanitizer that lacks the coverage notes it could have:
@@ -536,7 +868,12 @@ fn plan_schema() -> Value {
 #[async_trait]
 impl Tool for Validate {
     fn spec(&self) -> ToolSpec {
-        ToolSpec { name: "validate_variant".into(), description: "Execute a sanitizer build proposal (configure then build, with env) and check the evidence: objects must contain the sanitizer runtime symbols and, for coverage, .gcno notes must exist. A proposal must validate before it can be submitted.".into(), parameters: plan_schema() }
+        let description = if self.fuzz.is_some() {
+            "Execute a fuzzing build proposal (configure then build, with env) and check the evidence: objects must reference the AddressSanitizer runtime and SanitizerCoverage (__sanitizer_cov_* symbols), and carry no gcov coverage (no .gcno notes, no __gcov_ or llvm_gcda_ references) and no UndefinedBehaviorSanitizer check beyond the flags given; the build directory must stand where the sanitized build's does. A proposal must validate before it can be submitted."
+        } else {
+            "Execute a sanitizer build proposal (configure then build, with env) and check the evidence: objects must contain the sanitizer runtime symbols and, for coverage, .gcno notes must exist. A proposal must validate before it can be submitted."
+        };
+        ToolSpec { name: "validate_variant".into(), description: description.into(), parameters: plan_schema() }
     }
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let plan: Plan = match serde_json::from_value(args) {
@@ -544,20 +881,29 @@ impl Tool for Validate {
             Err(e) => return Ok(ToolResult::error(format!("proposal does not match the schema: {e}"))),
         };
         self.state.lock().unwrap().changed_since_validated = true;
-        let (instrumented, ev, log) = execute(self.sandbox.as_ref(), &plan, self.variant, self.timeout).await?;
+        let forbidden = self.fuzz.as_ref().map(|r| r.forbidden.clone()).unwrap_or_default();
+        let (instrumented, ev, log) = execute(self.sandbox.as_ref(), &plan, self.variant, self.timeout, &forbidden).await?;
         // Each proposal is judged by its own evidence.
-        let ok = instrumented && !lacks_coverage(self.coverage, &ev);
+        let judged = verdict(self.variant, self.fuzz.as_ref(), &plan, &ev);
+        let ok = judged.is_ok() && !lacks_coverage(self.coverage, &ev);
         let mut st = self.state.lock().unwrap();
         st.attempts += 1;
         st.last_log = log.clone();
-        if instrumented && !ok {
+        // Kept without coverage only where coverage is wanted.
+        if instrumented && !ok && self.coverage {
             st.uncovered = Some(plan.clone());
         }
         if ok {
             st.changed_since_validated = false;
             st.validated = Some(plan);
             st.evidence = ev.clone();
+            if self.fuzz.is_some() {
+                let made = ev.libraries.len();
+                return Ok(ToolResult::text(format!("VALIDATED: {} object(s), {} sanitizer and {} coverage-guidance symbol reference(s), no gcov coverage, no UndefinedBehaviorSanitizer check beyond the flags, {made} librar{} made. Submit this exact proposal.\n{}", ev.objects, ev.sanitizer_symbols, ev.guided, if made == 1 { "y" } else { "ies" }, ngnomes_agent::truncate(&log, 6000))));
+            }
             Ok(ToolResult::text(format!("VALIDATED: {} object(s), {} sanitizer symbol reference(s), {} coverage note(s), gcov {}. Submit this exact proposal.\n{}", ev.objects, ev.sanitizer_symbols, ev.gcno_files, if ev.gcov_available { "available" } else { "MISSING" }, ngnomes_agent::truncate(&log, 6000))))
+        } else if let (Some(_), Err(why)) = (&self.fuzz, &judged) {
+            Ok(ToolResult::text(format!("NOT VALIDATED ({} object(s), {} sanitizer and {} coverage-guidance symbol reference(s)): {why}.\n{}", ev.objects, ev.sanitizer_symbols, ev.guided, ngnomes_agent::truncate(&log, 12000))))
         } else {
             let why = if instrumented { "the objects carry the sanitizer but no coverage notes (.gcno): the coverage flag did not reach the compiler (an argument such as CFLAGS=… on a configure or make command takes the place of the environment's)" } else { "either a step failed or nothing was compiled with the sanitizer flags" };
             Ok(ToolResult::text(format!("NOT VALIDATED ({} object(s), {} sanitizer symbol reference(s), {} coverage note(s)): {why}.\n{}", ev.objects, ev.sanitizer_symbols, ev.gcno_files, ngnomes_agent::truncate(&log, 12000))))
@@ -590,6 +936,25 @@ impl Tool for Submit {
 const REPAIR_SYSTEM: &str = "You repair a C/C++ build configuration so the project compiles with sanitizer instrumentation and gcov coverage inside a disposable container that already holds a working plain build. \
 Goal: a configure+build proposal whose objects reference the sanitizer runtime (ASan/UBSan or TSan) and carry .gcno coverage notes. Typical fixes: pass the flags through the build system's own variables (CMAKE_C_FLAGS, CFLAGS/LDFLAGS for autotools and make, -Db_sanitize for meson), use a separate build directory, drop -Werror, disable shared libs if the sanitizer runtime cannot be linked into them, make sure the link step gets the same flags. \
 Never install packages (no network). Validate with validate_variant, then submit the identical proposal with submit_variant. Do not claim success without validation.";
+
+/// The repair system text of the fuzzing build. The standard text's goal
+/// is gcov coverage, which would steer a repair to `--coverage` and break
+/// every harness link. `flags` are the fuzzing build's; `standard` is the
+/// address variant's plan, whose directory and library layout the
+/// fuzzing build keeps.
+pub fn fuzz_repair_system(flags: &str, standard: &Plan) -> String {
+    format!(
+        "You repair a C/C++ build configuration so the project compiles with clang for fuzzing, inside a disposable container that already holds a working plain build. \
+Goal: a configure+build proposal whose objects reference the AddressSanitizer runtime and SanitizerCoverage (__sanitizer_cov_* symbols) and carry no gcov coverage: no .gcno notes, no --coverage, -fprofile-arcs or -ftest-coverage. \
+The flags are `{flags}`, for clang only (CC=clang, CXX=clang++); gcc does not accept -fsanitize=fuzzer-no-link. \
+A configured CMake or meson directory keeps its compiler: configure a fresh one, or remove CMakeCache.txt and CMakeFiles/ (meson: setup --wipe). \
+clang leaves the sanitizer runtime out of shared libraries, so a link with -Wl,--no-undefined, -Wl,-z,defs or meson's default b_lundef fails on __asan_ symbols: drop that option (meson: -Db_lundef=false) or build static libraries. \
+Add no UndefinedBehaviorSanitizer checks beyond the flags given (meson's b_sanitize=undefined adds them). \
+Keep the build directory and library layout of the address+undefined variant, which validated with: configure {:?}, build {:?}, env {:?}. \
+Never install packages (no network). Validate with validate_variant, then submit the identical proposal with submit_variant. Do not claim success without validation.",
+        standard.configure, standard.build, standard.env
+    )
+}
 
 /// Flags of `wanted` that the recorded variant was not built with, read
 /// from its commands.
@@ -651,9 +1016,19 @@ pub fn image_has_coverage(profile: &BuildProfile, variant: Variant) -> bool {
 /// Ensure the variant image exists for this profile: reuse, else build and
 /// validate (repairing with a short agent if needed), snapshot, record on
 /// the profile. `Ok(None)` means it could not be produced; the note says why.
+///
+/// The fuzzing build wants no coverage, is held to its own evidence
+/// (`Variant::accepts`) and its repair to its own text, and a build of it
+/// that does not validate is recorded on the profile's `fuzz` and not
+/// tried again for the profile, unless the repair could not run (the
+/// provider, or the scan's token budget, stopped it).
 pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, variant: Variant) -> Result<(Option<String>, VariantEvidence, String)> {
     let cfg = &ctx.config.reproduction;
-    let wanted = variant.flags(cfg.coverage);
+    let coverage = cfg.coverage && variant != Variant::Fuzz;
+    if let (Variant::Fuzz, Some(failed)) = (variant, profile.fuzz.as_ref().and_then(|t| t.build_failed.clone())) {
+        return Ok((None, VariantEvidence::default(), format!("the fuzzing build did not validate for this profile before, and is not tried again until a build file changes:\n{failed}")));
+    }
+    let wanted = wanted_flags(profile, variant, coverage);
     // An image made for other flags than this variant asks for today is
     // not this variant's image.
     let missing = stale_flags(profile, variant, &wanted);
@@ -664,24 +1039,32 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
         if ctx.sandboxes.image_exists(img).await? {
             // What its build showed, where it was recorded; an image recorded
             // before that was kept is taken to have what was asked for.
-            let covered = cfg.coverage && image_has_coverage(profile, variant);
-            let note = if cfg.coverage && !covered { format!("reused {img}; WITHOUT COVERAGE: no run in this variant can say what it reached") } else { format!("reused {img}") };
-            return Ok((Some(img.clone()), VariantEvidence { sanitizer_symbols: 1, gcno_files: u32::from(covered), gcov_available: covered, objects: 0 }, note));
+            let covered = coverage && image_has_coverage(profile, variant);
+            let note = if coverage && !covered { format!("reused {img}; WITHOUT COVERAGE: no run in this variant can say what it reached") } else { format!("reused {img}") };
+            let libraries = if variant == Variant::Fuzz { profile.fuzz.as_ref().map(|t| t.libraries.clone()).unwrap_or_default() } else { Vec::new() };
+            return Ok((Some(img.clone()), VariantEvidence { sanitizer_symbols: 1, gcno_files: u32::from(covered), gcov_available: covered, guided: u32::from(variant == Variant::Fuzz), libraries, ..Default::default() }, note));
         }
     }
     let Some(base) = profile.image.clone() else {
         return Ok((None, VariantEvidence::default(), "the build profile has no snapshot image (host backend or snapshot disabled); reproduction needs the Docker backend".into()));
     };
+    let rules = (variant == Variant::Fuzz).then(|| FuzzRules::of(profile, cfg.coverage));
+    let forbidden = rules.as_ref().map(|r| r.forbidden.clone()).unwrap_or_default();
+    let judge = |p: &Plan, ev: &VariantEvidence| verdict(variant, rules.as_ref(), p, ev);
     let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(base), false, format!("{}-{}", profile.key.name, variant.name().replace('+', "-")));
     let mut sandbox = ctx.sandboxes.create(&spec).await?;
-    let first = plan(profile, variant, cfg.coverage);
-    let (instrumented, mut evidence, mut log) = execute(sandbox.as_ref(), &first, variant, cfg.sanitizer_build_timeout_secs).await?;
+    let first = plan(profile, variant, coverage);
+    let (_, mut evidence, mut log) = execute(sandbox.as_ref(), &first, variant, cfg.sanitizer_build_timeout_secs, &forbidden).await?;
+    let first_verdict = judge(&first, &evidence);
     // Coverage is what tells every run what it reached: a build without
     // its notes is repaired like a failed one, where the image has a gcov.
-    let without_coverage = instrumented && lacks_coverage(cfg.coverage, &evidence);
-    let mut ok = instrumented && !without_coverage;
+    let without_coverage = first_verdict.is_ok() && lacks_coverage(coverage, &evidence);
+    let mut ok = first_verdict.is_ok() && !without_coverage;
     let mut final_plan = first.clone();
     let mut agent_steps = 0;
+    // Whether a repair ran to an end of its own: its last step, its
+    // submission, or the cluster's own token cap.
+    let mut repair_concluded = true;
     // A build with the sanitizer and no coverage still serves, when nothing
     // better validates: runs say what they found, not what they reached.
     let mut uncovered = without_coverage.then(|| first.clone());
@@ -690,26 +1073,33 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
         let state: Arc<Mutex<State>> = Arc::default();
         let tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(Run { sandbox: Arc::clone(&sandbox), timeout: cfg.sanitizer_build_timeout_secs, state: Arc::clone(&state) }),
-            Arc::new(Validate { sandbox: Arc::clone(&sandbox), variant, timeout: cfg.sanitizer_build_timeout_secs, state: Arc::clone(&state), coverage: cfg.coverage }),
+            Arc::new(Validate { sandbox: Arc::clone(&sandbox), variant, timeout: cfg.sanitizer_build_timeout_secs, state: Arc::clone(&state), coverage, fuzz: rules.clone() }),
             Arc::new(Submit { state: Arc::clone(&state) }),
         ];
         let llm: Arc<dyn ngnomes_llm::LlmProvider> = Arc::new(LedgeredLlm::new(ctx.clone(), Tier::Main, cfg.max_tokens_per_cluster));
-        let agent = AgentLoop::new(llm, tools, AgentConfig { max_steps: cfg.sanitizer_max_agent_steps, ..AgentConfig::default() }.nudged(2).labelled(format!("repair sanitizer build: {}", variant.name())).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
+        let label = if variant == Variant::Fuzz { "repair fuzzing build".to_string() } else { format!("repair sanitizer build: {}", variant.name()) };
+        let agent = AgentLoop::new(llm, tools, AgentConfig { max_steps: cfg.sanitizer_max_agent_steps, ..AgentConfig::default() }.nudged(2).labelled(label).observed(ctx.agent_observer()).steered(ctx.agent_steering()));
+        let failed = match &first_verdict {
+            Err(why) if variant == Variant::Fuzz => format!("The derived proposal did not validate: {why}."),
+            _ if without_coverage => "The derived proposal built with the sanitizer, but its objects carry no coverage notes (.gcno): the coverage flag did not reach the compiler.".to_string(),
+            _ => "The derived proposal failed:".to_string(),
+        };
         let task = format!(
             "Project: {} (build system {}). Container holds the validated plain build (snapshot {}).\nVariant wanted: {} with flags `{}`.\n{}\nconfigure: {:?}\nbuild: {:?}\nenv: {:?}\n\nOutput (tail):\n{}\n\nProfile notes: {}\nFix the proposal and validate it.",
             profile.key.name,
             profile.build_system,
             profile.image.as_deref().unwrap_or("-"),
             variant.name(),
-            variant.flags(cfg.coverage),
-            if without_coverage { "The derived proposal built with the sanitizer, but its objects carry no coverage notes (.gcno): the coverage flag did not reach the compiler." } else { "The derived proposal failed:" },
+            wanted,
+            failed,
             first.configure,
             first.build,
             first.env,
             ngnomes_agent::truncate(&log, 8000),
             profile.notes
         );
-        match agent.run(REPAIR_SYSTEM, &task).await {
+        let system = if variant == Variant::Fuzz { fuzz_repair_system(&wanted, &plan(profile, Variant::AddressUndefined, cfg.coverage)) } else { REPAIR_SYSTEM.to_string() };
+        match agent.run(&system, &task).await {
             Ok(run) => {
                 agent_steps = run.steps;
                 if let AgentOutcome::Finished(v) = run.outcome {
@@ -723,7 +1113,10 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
                     }
                 }
             }
-            Err(e) => log.push_str(&format!("\nrepair agent unavailable: {e}")),
+            Err(e) => {
+                repair_concluded = ngnomes_orchestrator::llm::is_task_cap(&e);
+                log.push_str(&format!("\nrepair agent unavailable: {e}"));
+            }
         }
         if uncovered.is_none() {
             uncovered = state.lock().unwrap().uncovered.clone();
@@ -739,18 +1132,18 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
     // it does not validate.
     if ok && changed_after_validation {
         let fresh = ctx.sandboxes.create(&spec).await?;
-        let (instrumented, ev, fresh_log) = execute(fresh.as_ref(), &final_plan, variant, cfg.sanitizer_build_timeout_secs).await?;
-        if instrumented && !lacks_coverage(cfg.coverage, &ev) {
+        let (instrumented, ev, fresh_log) = execute(fresh.as_ref(), &final_plan, variant, cfg.sanitizer_build_timeout_secs, &forbidden).await?;
+        if judge(&final_plan, &ev).is_ok() && !lacks_coverage(coverage, &ev) {
             let _ = sandbox.destroy().await;
             (sandbox, evidence, log) = (fresh, ev, fresh_log);
         } else {
             let _ = fresh.destroy().await;
-            let (again, ev, again_log) = execute(sandbox.as_ref(), &final_plan, variant, cfg.sanitizer_build_timeout_secs).await?;
-            if again && !lacks_coverage(cfg.coverage, &ev) {
+            let (again, ev, again_log) = execute(sandbox.as_ref(), &final_plan, variant, cfg.sanitizer_build_timeout_secs, &forbidden).await?;
+            if judge(&final_plan, &ev).is_ok() && !lacks_coverage(coverage, &ev) {
                 (evidence, log) = (ev, again_log);
             } else {
                 (ok, log) = (false, again_log);
-                if uncovered.is_none() && (instrumented || again) {
+                if coverage && uncovered.is_none() && (instrumented || again) {
                     uncovered = Some(final_plan.clone());
                 }
             }
@@ -763,7 +1156,7 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
     if let (false, Some(fallback)) = (ok, uncovered) {
         let _ = sandbox.destroy().await;
         sandbox = ctx.sandboxes.create(&spec).await?;
-        let (again, ev, again_log) = execute(sandbox.as_ref(), &fallback, variant, cfg.sanitizer_build_timeout_secs).await?;
+        let (again, ev, again_log) = execute(sandbox.as_ref(), &fallback, variant, cfg.sanitizer_build_timeout_secs, &forbidden).await?;
         if again {
             (ok, evidence, log, final_plan, coverage_lost) = (true, ev, again_log, fallback, true);
         } else {
@@ -772,7 +1165,12 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
     }
     if !ok {
         let _ = sandbox.destroy().await;
-        return Ok((None, evidence, format!("sanitizer variant `{}` did not validate ({agent_steps} repair step(s)); last output:\n{}", variant.name(), ngnomes_agent::truncate(&log, 4000))));
+        let note = format!("sanitizer variant `{}` did not validate ({agent_steps} repair step(s)); last output:\n{}", variant.name(), ngnomes_agent::truncate(&log, 4000));
+        if variant == Variant::Fuzz && repair_concluded {
+            profile.fuzz.get_or_insert_with(Default::default).build_failed = Some(note.clone());
+            ctx.store.put_build_profile(profile.clone())?;
+        }
+        return Ok((None, evidence, note));
     }
     let tag = image_tag(profile, variant);
     let image = match sandbox.snapshot(&tag).await {
@@ -794,10 +1192,20 @@ pub async fn ensure_image(ctx: &LayerContext, profile: &mut BuildProfile, varian
     if variant == Variant::AddressUndefined && profile.sanitized.as_ref().map(|s| s.build.is_empty() && s.configure.is_empty()).unwrap_or(true) {
         profile.sanitized = Some(BuildVariant { configure: final_plan.configure.clone(), build: final_plan.build.clone(), env: final_plan.env.clone() });
     }
+    let repaired = if agent_steps > 0 { format!(", repaired in {agent_steps} step(s)") } else { String::new() };
+    if variant == Variant::Fuzz {
+        let toolchain = profile.fuzz.get_or_insert_with(Default::default);
+        toolchain.libraries = evidence.libraries.clone();
+        toolchain.build_failed = None;
+        ctx.store.put_build_profile(profile.clone())?;
+        let made = evidence.libraries.len();
+        let note = format!("built {tag} ({} sanitizer and {} coverage-guidance symbol reference(s), {made} librar{}{repaired})", evidence.sanitizer_symbols, evidence.guided, if made == 1 { "y" } else { "ies" });
+        return Ok((Some(image), evidence, note));
+    }
     ctx.store.put_build_profile(profile.clone())?;
-    let note = format!("built {} ({} sanitizer symbol reference(s), {} coverage note(s){})", tag, evidence.sanitizer_symbols, evidence.gcno_files, if agent_steps > 0 { format!(", repaired in {agent_steps} step(s)") } else { String::new() });
+    let note = format!("built {} ({} sanitizer symbol reference(s), {} coverage note(s){repaired})", tag, evidence.sanitizer_symbols, evidence.gcno_files);
     // The note says what the final build's own evidence shows.
-    let note = if !cfg.coverage || evidence.coverage() {
+    let note = if !coverage || evidence.coverage() {
         note
     } else if !evidence.gcov_available {
         format!("{note}; WITHOUT COVERAGE: the image has no gcov that reads its coverage notes, and no run in this variant can say what it reached")
@@ -1085,7 +1493,7 @@ mod tests {
         let calls = dir.join("calls");
         let reads_code = stand_in("code", "gcov", &format!("echo \"$3\" >> {}; if grep -q function \"$3\"; then echo '{{\"files\": [{{\"file\": \"src/z.c\"}}]}}'; else echo '{{\"files\": []}}'; fi", calls.display()));
         let marker = dir.join("marker");
-        let cmd = evidence_command(Variant::AddressUndefined).replace(MARKER, marker.to_str().unwrap());
+        let cmd = evidence_command(Variant::AddressUndefined, &[]).replace(MARKER, marker.to_str().unwrap());
         let gcov_with = |extra: Option<&Path>| -> bool {
             let path = match extra {
                 Some(e) => format!("{}:{}", e.display(), tools.display()),
@@ -1136,11 +1544,285 @@ mod tests {
     fn evidence_parses_and_decides() {
         let ev = parse_evidence("OBJECTS=12\nSAN=40\nGCNO=12\nGCOV=yes\n");
         assert!(ev.instrumented() && ev.coverage());
-        assert_eq!(ev, VariantEvidence { objects: 12, sanitizer_symbols: 40, gcno_files: 12, gcov_available: true });
+        assert_eq!(ev, VariantEvidence { objects: 12, sanitizer_symbols: 40, gcno_files: 12, gcov_available: true, ..Default::default() });
         let ev = parse_evidence("OBJECTS=12\nSAN=0\nGCNO=12\nGCOV=no\n");
         assert!(!ev.instrumented() && !ev.coverage());
-        assert!(evidence_command(Variant::Thread).contains("__tsan_init"));
+        assert!(evidence_command(Variant::Thread, &[]).contains("__tsan_init"));
         assert_eq!(image_tag(&profile(), Variant::AddressUndefined), "ngnomes/zlib-address-undefined:abcdef012345");
+    }
+
+    /// A profile whose address variant validated with its flags in a CMake
+    /// argument and a make assignment, coverage on, gcc named, meson's
+    /// sanitizer and coverage options and autotools' coverage switch; the
+    /// probe gave the fuzzing build two checks.
+    fn address_profile() -> BuildProfile {
+        let mut p = profile();
+        let asan = Variant::AddressUndefined.flags(true);
+        p.variants.insert(
+            "address+undefined".into(),
+            BuildVariant {
+                configure: vec![
+                    format!("cmake -S . -B .ngnomes/build-asan -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER:FILEPATH=/usr/bin/g++ -DCMAKE_C_FLAGS=\"-O0 {asan}\" -DCMAKE_EXE_LINKER_FLAGS=--coverage"),
+                    "meson setup .ngnomes/mbuild -Db_sanitize=address,undefined -Db_coverage=true".into(),
+                ],
+                build: vec![format!("make -C .ngnomes/build-asan CC=gcc CFLAGS='-O0 {asan}' -j8"), "./configure --enable-code-coverage --prefix=/usr".into()],
+                env: [("CFLAGS", asan.as_str()), ("LDFLAGS", asan.as_str()), ("CC", "gcc"), ("ASAN_OPTIONS", "detect_leaks=0")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            },
+        );
+        p.fuzz = Some(ngnomes_core::domain::FuzzToolchain { ready: true, checks: vec!["shift".into(), "bounds".into()], ..Default::default() });
+        p
+    }
+
+    #[test]
+    fn the_fuzzing_plan_is_derived_from_the_address_variant() {
+        let p = address_profile();
+        let fuzz = crate::fuzz::project_flags(&["shift".into(), "bounds".into()]);
+        assert_eq!(wanted_flags(&p, Variant::Fuzz, true), fuzz, "coverage is never the fuzzing build's");
+        assert_eq!(wanted_flags(&p, Variant::AddressUndefined, true), Variant::AddressUndefined.flags(true));
+        let pl = plan(&p, Variant::Fuzz, true);
+        let all = format!("{}\n{}", pl.configure.join("\n"), pl.build.join("\n"));
+        for gone in ["--coverage", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fsanitize-recover=alignment", "gcc", "/usr/bin/g++", "--enable-code-coverage", "b_sanitize=address", "b_coverage=true"] {
+            assert!(!all.contains(gone), "{gone}: {all}");
+        }
+        let kept = "-O0 -fno-omit-frame-pointer -g -O1 -fsanitize=address,fuzzer-no-link,shift,bounds -fno-sanitize-recover=shift,bounds";
+        assert_eq!(pl.configure[0], format!("cmake -S . -B .ngnomes/build-asan -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER:FILEPATH=clang++ -DCMAKE_C_FLAGS=\"{kept}\" -DCMAKE_EXE_LINKER_FLAGS="));
+        assert_eq!(pl.configure[1], "meson setup .ngnomes/mbuild -Db_sanitize=none -Db_coverage=false");
+        assert_eq!(pl.build[0], format!("make -C .ngnomes/build-asan CC=clang CFLAGS='{kept}' -j8"));
+        assert_eq!(pl.build[1], "./configure --prefix=/usr");
+        assert_eq!(pl.env["CFLAGS"], format!("-fno-omit-frame-pointer -g -O1 -fsanitize=address,fuzzer-no-link,shift,bounds -fno-sanitize-recover=shift,bounds"));
+        assert_eq!(pl.env["CXXFLAGS"], fuzz, "every flag variable carries the fuzzing flags");
+        assert_eq!((pl.env["CC"].as_str(), pl.env["CXX"].as_str(), pl.env["ASAN_OPTIONS"].as_str()), ("clang", "clang++", "detect_leaks=0"));
+        assert_eq!(image_tag(&p, Variant::Fuzz), "ngnomes/zlib-fuzz:abcdef012345");
+        assert_eq!(BuildDirs::of(&p, &pl).sanitized.as_deref(), Some(".ngnomes/build-asan"), "the address variant's layout");
+
+        // Its own validated commands are kept, brought to today's checks; a clang already named stays.
+        let mut own = p.clone();
+        own.variants.insert("fuzz".into(), BuildVariant { configure: vec!["cmake -S . -B .ngnomes/build-fuzz -DCMAKE_C_FLAGS='-fsanitize=address,fuzzer-no-link,shift -fno-sanitize-recover=shift'".into()], build: vec!["cmake --build .ngnomes/build-fuzz".into()], env: [("CC".to_string(), "clang-18".to_string())].into() });
+        let r = plan(&own, Variant::Fuzz, false);
+        assert_eq!(r.configure[0], format!("cmake -S . -B .ngnomes/build-fuzz -DCMAKE_C_FLAGS='{fuzz}'"));
+        assert_eq!(r.build, vec!["cmake --build .ngnomes/build-fuzz".to_string()]);
+        assert_eq!(r.env["CC"], "clang-18");
+        assert_eq!(plan(&BuildProfile { variants: [("fuzz".to_string(), BuildVariant { configure: r.configure.clone(), build: r.build.clone(), env: r.env.clone() })].into(), ..own.clone() }, Variant::Fuzz, false).configure, r.configure, "a current command is left as it is");
+
+        // Without an address variant: the declared sanitized build, else the plain one.
+        let mut declared = profile();
+        declared.fuzz = p.fuzz.clone();
+        declared.sanitized = Some(BuildVariant { configure: vec!["cmake -B san -DCMAKE_C_FLAGS=-fsanitize=undefined".into()], build: vec!["cmake --build san".into()], env: BTreeMap::new() });
+        assert_eq!(plan(&declared, Variant::Fuzz, true).configure, vec![format!("cmake -B san -DCMAKE_C_FLAGS=\"{fuzz}\"")], "the project's own -fsanitize=undefined goes too");
+        declared.sanitized = None;
+        let d = plan(&declared, Variant::Fuzz, true);
+        assert_eq!((d.configure.clone(), d.build.clone()), (vec!["./configure".to_string()], vec!["make -j4".to_string()]));
+        assert_eq!(d.env["CFLAGS"], format!("-O0 {fuzz}"));
+
+        assert_eq!(Variant::from_name("fuzz"), Some(Variant::Fuzz));
+        assert_eq!(Variant::Fuzz.flags(true), crate::fuzz::project_flags(&[]), "without the profile, no checks and no coverage");
+        for family in [CweFamily::Spatial, CweFamily::Temporal, CweFamily::Concurrency, CweFamily::Logic, CweFamily::Input, CweFamily::Resource] {
+            assert_ne!(Variant::for_family(family), Variant::Fuzz, "no cluster runs in the fuzzing build");
+        }
+        // Per-configuration and linker flags lose the words too; nothing is added to them.
+        let r = retarget_flags("cmake -B b -DCMAKE_C_FLAGS_DEBUG='-g --coverage' -DCMAKE_SHARED_LINKER_FLAGS=-lgcov -DCMAKE_C_FLAGS_RELEASE=-O2", &sanitizer_or_coverage, "-X");
+        assert_eq!(r, "cmake -B b -DCMAKE_C_FLAGS_DEBUG='-g' -DCMAKE_SHARED_LINKER_FLAGS= -DCMAKE_C_FLAGS_RELEASE=-O2");
+        assert_eq!(remove_word("./configure --enable-gcov --prefix=/usr && make", "--enable-gcov"), "./configure --prefix=/usr && make");
+        assert_eq!(remove_word("./configure --enable-gcovr", "--enable-gcov"), "./configure --enable-gcovr", "only the whole word");
+    }
+
+    #[test]
+    fn fuzzing_evidence() {
+        let clean = parse_evidence("OBJECTS=12\nSAN=40\nSANCOV=24\nGCNO=0\nGCOVREFS=0\nUBEXTRA=0\nGCOV=no\nLIB=.ngnomes/build-asan/librec.a\nLIB=.ngnomes/build-asan/librec.so.1\n");
+        assert_eq!((clean.guided, clean.gcov_refs, clean.extra_checks), (24, 0, 0));
+        assert_eq!(clean.libraries, vec![".ngnomes/build-asan/librec.a".to_string(), ".ngnomes/build-asan/librec.so.1".to_string()]);
+        assert_eq!(Variant::Fuzz.accepts(&clean, None), Ok(()));
+        let why = |ev: VariantEvidence| Variant::Fuzz.accepts(&ev, None).unwrap_err();
+        assert!(why(VariantEvidence { sanitizer_symbols: 0, ..clean.clone() }).contains("AddressSanitizer"));
+        assert!(why(VariantEvidence { guided: 0, ..clean.clone() }).contains("SanitizerCoverage"));
+        assert!(why(VariantEvidence { gcno_files: 3, ..clean.clone() }).contains(".gcno"));
+        assert!(why(VariantEvidence { gcov_refs: 5, ..clean.clone() }).contains("gcov runtime"));
+        assert!(why(VariantEvidence { extra_checks: 2, ..clean.clone() }).contains("beyond the flags"));
+        assert!(parse_evidence("SAN=1\nSANCOV=1\nUBEXTRA=?\n").extra_checks > 0, "an unread count counts against the build");
+        // The layout: the same place or both in the tree as written, both out of it mapped, one of each refused.
+        assert_eq!(fuzz_layout(Some(".ngnomes/build-asan"), Some(".ngnomes/build-asan")), Ok(None));
+        assert_eq!(fuzz_layout(None, None), Ok(None));
+        assert_eq!(fuzz_layout(Some(".ngnomes/build-asan"), Some(".ngnomes/build-fuzz")), Ok(Some((".ngnomes/build-asan".into(), ".ngnomes/build-fuzz".into()))));
+        let in_tree = fuzz_layout(Some(".ngnomes/build-asan"), None).unwrap_err();
+        assert!(Variant::Fuzz.accepts(&clean, Some(&in_tree)).unwrap_err().contains("in the tree"));
+        assert!(fuzz_layout(None, Some(".ngnomes/build-fuzz")).is_err());
+        let rules = FuzzRules { sanitized_dir: Some(".ngnomes/build-asan".into()), forbidden: vec![] };
+        let in_tree_plan = Plan { build: vec!["make -j8".into()], ..Default::default() };
+        assert!(verdict(Variant::Fuzz, Some(&rules), &in_tree_plan, &clean).is_err(), "a proposal is judged by its own layout");
+        assert!(verdict(Variant::Fuzz, Some(&rules), &Plan { build: vec!["make -C .ngnomes/build-asan".into()], ..Default::default() }, &clean).is_ok());
+        // The standard variants keep their test.
+        assert_eq!(Variant::AddressUndefined.accepts(&VariantEvidence { guided: 0, gcov_refs: 9, extra_checks: 9, ..clean.clone() }, None), Ok(()));
+        assert!(Variant::Thread.accepts(&VariantEvidence::default(), None).is_err());
+        // What the evidence command asks.
+        let cmd = evidence_command(Variant::Fuzz, &["__ubsan_handle_pointer_overflow".into(), "__ubsan_handle_function_type_mismatch".into()]);
+        assert!(cmd.contains("echo SANCOV=$n") && cmd.contains("grep -c -E '__gcov_|llvm_gcda_'"), "{cmd}");
+        assert!(cmd.contains("grep -c -E '__ubsan_handle_pointer_overflow|__ubsan_handle_function_type_mismatch'"), "{cmd}");
+        assert!(evidence_command(Variant::Fuzz, &[]).contains("echo UBEXTRA=0;"));
+        assert_eq!(evidence_command(Variant::AddressUndefined, &[]), standard_evidence_command(Variant::AddressUndefined), "the standard variants' evidence is as it was");
+    }
+
+    /// The fuzzing build's evidence command, run in the shell over a tree
+    /// with a stand-in `nm`: what it prints is what the parser reads.
+    #[test]
+    fn the_fuzzing_evidence_command_runs_in_a_shell() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::path::Path;
+        let dir = std::env::temp_dir().join(format!("ngnomes-fuzz-evidence-{}", uuid::Uuid::new_v4()));
+        let (tree, tools) = (dir.join("tree"), dir.join("tools"));
+        fs::create_dir_all(tree.join("lib")).unwrap();
+        fs::create_dir_all(&tools).unwrap();
+        let host = |t: &str| ["/usr/bin", "/bin"].iter().map(|d| Path::new(d).join(t)).find(|p| p.exists());
+        for t in ["wc", "head", "grep", "xargs", "dirname", "basename", "sort", "find"] {
+            let Some(p) = host(t) else { return };
+            symlink(p, tools.join(t)).unwrap();
+        }
+        // Every object references ASan and SanitizerCoverage; one also a left-out check.
+        let nm = tools.join("nm");
+        fs::write(&nm, "#!/bin/sh\nfor f in \"$@\"; do [ \"$f\" = -A ] && continue; echo \"$f: U __asan_init\"; echo \"$f: U __sanitizer_cov_8bit_counters_init\"; case \"$f\" in *b.o) echo \"$f: U __ubsan_handle_pointer_overflow_abort\";; esac; done\n").unwrap();
+        fs::set_permissions(&nm, fs::Permissions::from_mode(0o755)).unwrap();
+        let marker = dir.join("marker");
+        fs::write(&marker, "").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        for f in ["lib/a.o", "lib/b.o", "lib/librec.a", "lib/librec.so.1"] {
+            fs::write(tree.join(f), "x").unwrap();
+        }
+        let run = |forbidden: &[String]| {
+            let cmd = evidence_command(Variant::Fuzz, forbidden).replace(MARKER, marker.to_str().unwrap());
+            let out = std::process::Command::new("/bin/sh").arg("-c").arg(&cmd).current_dir(&tree).env("PATH", tools.display().to_string()).output().unwrap();
+            parse_evidence(&String::from_utf8_lossy(&out.stdout))
+        };
+        let ev = run(&["__ubsan_handle_pointer_overflow".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!((ev.sanitizer_symbols > 0, ev.guided, ev.gcov_refs, ev.extra_checks, ev.gcno_files), (true, 3, 0, 1, 0), "{ev:?}");
+        let mut libs = ev.libraries.clone();
+        libs.sort();
+        assert_eq!(libs, vec!["lib/librec.a".to_string(), "lib/librec.so.1".to_string()]);
+        assert!(Variant::Fuzz.accepts(&ev, None).unwrap_err().contains("beyond the flags"));
+    }
+
+    #[tokio::test]
+    async fn the_fuzzing_build_starts_without_configured_compilers() {
+        let sb = ngnomes_sandbox::ScriptedSandbox::new();
+        let pl = plan(&address_profile(), Variant::Fuzz, false);
+        execute(&sb, &pl, Variant::Fuzz, 60, &[]).await.unwrap();
+        let cmds = sb.commands();
+        assert!(cmds[0].contains("CMakeCache.txt") && cmds[0].contains("CMakeFiles") && cmds[0].contains("meson-private"), "{}", cmds[0]);
+        assert_eq!(cmds[1], pl.configure[0], "before the configure step");
+        let standard = ngnomes_sandbox::ScriptedSandbox::new();
+        execute(&standard, &plan(&profile(), Variant::AddressUndefined, true), Variant::AddressUndefined, 60, &[]).await.unwrap();
+        assert!(!standard.commands()[0].contains("CMakeCache.txt"), "the standard variants keep their preparation");
+
+        // In a shell: the configured directories go, everything else stays.
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("ngnomes-unconfigure-{}", uuid::Uuid::new_v4()));
+        for d in ["build/CMakeFiles/3.28", "sub/b/CMakeFiles", "mb/meson-private", "src", ".git"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        for f in ["build/CMakeCache.txt", "build/CMakeFiles/3.28/CMakeCCompiler.cmake", "build/librec.a", "sub/b/CMakeCache.txt", "mb/meson-private/coredata.dat", "mb/build.ninja", "src/a.c", ".git/CMakeCache.txt"] {
+            fs::write(dir.join(f), "x").unwrap();
+        }
+        let out = std::process::Command::new("/bin/sh").arg("-c").arg(UNCONFIGURE).current_dir(&dir).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let exists = |p: &str| dir.join(p).exists();
+        let gone = ["build/CMakeCache.txt", "build/CMakeFiles", "sub/b/CMakeCache.txt", "sub/b/CMakeFiles", "mb"].iter().filter(|p| exists(p)).count();
+        let kept = ["build/librec.a", "src/a.c", ".git/CMakeCache.txt", "sub/b"].iter().filter(|p| exists(p)).count();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!((gone, kept), (0, 4));
+    }
+
+    #[test]
+    fn the_fuzz_repair_agent_has_its_own_text() {
+        let p = address_profile();
+        let standard = plan(&p, Variant::AddressUndefined, true);
+        let flags = wanted_flags(&p, Variant::Fuzz, true);
+        let text = fuzz_repair_system(&flags, &standard);
+        assert!(text.contains("carry no gcov coverage") && !text.contains("carry .gcno coverage notes"), "no gcov goal: {text}");
+        assert!(text.contains("clang leaves the sanitizer runtime out of shared libraries") && text.contains("-Wl,--no-undefined") && text.contains("b_lundef"));
+        assert!(text.contains(&format!("{:?}", standard.configure)) && text.contains(&format!("{:?}", standard.build)), "the layout commands are quoted");
+        assert!(text.contains(&format!("`{flags}`")));
+        assert!(REPAIR_SYSTEM.contains("carry .gcno coverage notes"), "the standard variants' text is unchanged");
+    }
+
+    use ngnomes_store::Store as _;
+
+    fn context(llm: Arc<dyn ngnomes_llm::LlmProvider>, sandboxes: Arc<ngnomes_sandbox::ScriptedProvider>) -> (LayerContext, Arc<ngnomes_store::MemoryStore>) {
+        let store = Arc::new(ngnomes_store::MemoryStore::new());
+        let scope = ngnomes_core::scope::ScanScope { root: std::env::temp_dir(), kind: ngnomes_core::scope::ScanKind::Full, operator: "t".into() };
+        (LayerContext::new(uuid::Uuid::new_v4(), scope, Arc::new(ngnomes_core::config::Config::default()), store.clone(), llm, sandboxes), store)
+    }
+
+    const CLEAN_FUZZ_EVIDENCE: &str = "OBJECTS=3\nSAN=9\nSANCOV=4\nGCNO=0\nGCOVREFS=0\nUBEXTRA=0\nGCOV=no\nLIB=.ngnomes/build-asan/librec.a\n";
+
+    /// The fuzzing image is built from the plain snapshot, recorded like
+    /// the other variants' (without coverage), reused while it is current,
+    /// and built again when the probe's check list changes.
+    #[tokio::test]
+    async fn a_fuzzing_image_is_built_recorded_and_reused() {
+        let sb = Arc::new(ngnomes_sandbox::ScriptedSandbox::new());
+        sb.on_stdout("nm -A", CLEAN_FUZZ_EVIDENCE);
+        let provider = Arc::new(ngnomes_sandbox::ScriptedProvider::new(sb.clone()));
+        let llm = Arc::new(ngnomes_llm::MockProvider::new());
+        let (c, store) = context(llm.clone(), provider.clone());
+        let mut p = address_profile();
+        p.image = Some("ngnomes/zlib:abcdef012345".into());
+        let (img, ev, note) = ensure_image(&c, &mut p, Variant::Fuzz).await.unwrap();
+        assert_eq!(img.as_deref(), Some("ngnomes/zlib-fuzz:abcdef012345"), "{note}");
+        assert!(note.contains("coverage-guidance") && !note.contains("WITHOUT COVERAGE"), "{note}");
+        assert_eq!((ev.guided, llm.call_count()), (4, 0), "validated as derived: no repair");
+        let spec = &provider.specs()[0];
+        assert_eq!((spec.label.as_str(), spec.network, spec.image.as_deref()), ("zlib-fuzz", false, Some("ngnomes/zlib:abcdef012345")));
+        assert_eq!(p.sanitized_images["fuzz"], "ngnomes/zlib-fuzz:abcdef012345");
+        assert_eq!(p.image_coverage.get("fuzz"), Some(&false));
+        assert_eq!(p.image_flags["fuzz"], wanted_flags(&p, Variant::Fuzz, true));
+        assert_eq!(p.variants["fuzz"].env["CC"], "clang");
+        assert_eq!(p.fuzz.as_ref().map(|t| t.libraries.clone()), Some(vec![".ngnomes/build-asan/librec.a".to_string()]));
+        assert_eq!(store.build_profiles().unwrap().pop().and_then(|s| s.sanitized_images.get("fuzz").cloned()).as_deref(), Some("ngnomes/zlib-fuzz:abcdef012345"));
+        // The next scan reuses it.
+        let (again, _, note) = ensure_image(&c, &mut p, Variant::Fuzz).await.unwrap();
+        assert_eq!((again, provider.specs().len()), (img.clone(), 1), "{note}");
+        assert!(note.starts_with("reused"));
+        // A probe that gives other checks makes another fuzzing build.
+        p.fuzz.as_mut().unwrap().checks.push("null".into());
+        let (rebuilt, _, _) = ensure_image(&c, &mut p, Variant::Fuzz).await.unwrap();
+        assert_eq!((rebuilt, provider.specs().len()), (img, 2));
+        assert!(p.image_flags["fuzz"].contains("shift,bounds,null"));
+    }
+
+    /// A fuzzing build that does not validate goes to a repair with its own
+    /// text; when the repair ran to its end, the failure is recorded and the
+    /// build is not tried again for the profile. A repair the provider
+    /// stopped concludes nothing, and the next scan tries again.
+    #[tokio::test]
+    async fn a_fuzzing_build_that_does_not_validate_is_recorded_once_its_repair_ran() {
+        let sb = Arc::new(ngnomes_sandbox::ScriptedSandbox::new());
+        sb.on_stdout("nm -A", "OBJECTS=3\nSAN=9\nSANCOV=0\nGCNO=0\nGCOVREFS=0\nUBEXTRA=0\nGCOV=no\n");
+        let provider = Arc::new(ngnomes_sandbox::ScriptedProvider::new(sb.clone()));
+        let llm = Arc::new(ngnomes_llm::MockProvider::always("clang cannot build this tree"));
+        let (c, store) = context(llm.clone(), provider.clone());
+        let mut p = address_profile();
+        p.image = Some("ngnomes/zlib:abcdef012345".into());
+        let (img, _, note) = ensure_image(&c, &mut p, Variant::Fuzz).await.unwrap();
+        assert!(img.is_none() && note.contains("did not validate"), "{note}");
+        let req = &llm.requests()[0];
+        assert!(req.messages[0].content.contains("compiles with clang for fuzzing"), "its own system text");
+        assert!(req.messages[1].content.contains("The derived proposal did not validate: the objects carry no SanitizerCoverage"), "{}", req.messages[1].content);
+        assert!(req.tools.iter().any(|t| t.name == "validate_variant" && t.description.contains("SanitizerCoverage")));
+        assert!(p.fuzz.as_ref().and_then(|t| t.build_failed.as_ref()).is_some_and(|f| f.contains("did not validate")));
+        assert!(store.build_profiles().unwrap().pop().and_then(|s| s.fuzz).and_then(|t| t.build_failed).is_some(), "stored");
+        let containers = provider.specs().len();
+        let (img, _, note) = ensure_image(&c, &mut p, Variant::Fuzz).await.unwrap();
+        assert!(img.is_none() && note.contains("is not tried again"), "{note}");
+        assert_eq!(provider.specs().len(), containers, "no container for a recorded failure");
+
+        let stopped = Arc::new(ngnomes_llm::MockProvider::new());
+        stopped.fail_with("overloaded");
+        let (c2, _) = context(stopped, provider.clone());
+        let mut q = address_profile();
+        q.image = Some("ngnomes/zlib:abcdef012345".into());
+        let (img, _, note) = ensure_image(&c2, &mut q, Variant::Fuzz).await.unwrap();
+        assert!(img.is_none() && note.contains("repair agent unavailable"), "{note}");
+        assert!(q.fuzz.as_ref().is_some_and(|t| t.build_failed.is_none()), "nothing concluded, nothing recorded");
     }
 
     #[tokio::test]
@@ -1148,7 +1830,7 @@ mod tests {
         let sb = ngnomes_sandbox::ScriptedSandbox::new();
         sb.on_stdout("nm -A", "OBJECTS=3\nSAN=9\nGCNO=3\nGCOV=yes\n");
         let pl = plan(&profile(), Variant::AddressUndefined, true);
-        let (ok, ev, log) = execute(&sb, &pl, Variant::AddressUndefined, 60).await.unwrap();
+        let (ok, ev, log) = execute(&sb, &pl, Variant::AddressUndefined, 60, &[]).await.unwrap();
         assert!(ok, "{log}");
         assert_eq!(ev.sanitizer_symbols, 9);
         let cmds = sb.commands();
@@ -1157,7 +1839,7 @@ mod tests {
         assert_eq!(cmds[2], "make -j4");
         let sb2 = ngnomes_sandbox::ScriptedSandbox::new();
         sb2.on("make", 2, "cc: error: unrecognized option --coverage");
-        let (ok, _, log) = execute(&sb2, &pl, Variant::AddressUndefined, 60).await.unwrap();
+        let (ok, _, log) = execute(&sb2, &pl, Variant::AddressUndefined, 60, &[]).await.unwrap();
         assert!(!ok && log.contains("unrecognized option"));
     }
 }
