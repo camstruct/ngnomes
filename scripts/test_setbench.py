@@ -58,6 +58,13 @@ def jsonl(path, records):
             fh.write(json.dumps(r) + "\n")
 
 
+# A validation the patch layer accepts (PatchValidation::is_accepted): it
+# applies, compiles, silences the reproducers with no new signal and passes
+# the suite; no judge, regression test or lint was required.
+ACCEPTED = {"applies": True, "compiles": True, "repro_mitigated": True, "tests_pass": True, "landmarks_still_reached": True, "no_new_signal": True,
+            "regression_test_required": False, "circumvention_flags": [], "lint_clean": None, "judge": None}
+
+
 class Scratch(unittest.TestCase):
     def setUp(self):
         # The scripts read their records with a bare open(): not what is tested here.
@@ -152,6 +159,27 @@ class InControl(unittest.TestCase):
         got = setscore.in_control(place, [(9, 0, 10, 5), (10, 1, 15, 1)])
         self.assertEqual(got["changed"], [15])
         self.assertEqual(got["lines"], [15, 45])
+        # And one inserted just after its last line.
+        place = {"file": "lib/a.c", "function": "f", "lines": [10, 20], "changed": [15]}
+        got = setscore.in_control(place, [(15, 1, 15, 1), (20, 0, 21, 8)])
+        self.assertEqual((got["changed"], got["lines"]), ([15], [10, 20]))
+
+    def test_a_hunk_git_merged_with_the_case_s_across_a_blank_line_is_the_case_s(self):
+        # The set's tree: line 5 is code, 6 is blank, 7 is code. Another fix
+        # rewrites line 5; the case puts lines after the blank line 6. Git's
+        # -U0 diff aligned the blank line with a later one, and shows the two
+        # as one rewrite of line 5.
+        old = ["int a;", "int b;", "int c;", "int d;", "x = 1;", "", "y = 2;", "return y;"]
+        blank = lambda n: 1 <= n <= len(old) and not old[n - 1].strip()
+        place = {"file": "lib/a.c", "function": "f", "lines": [1, 8], "changed": [6, 7]}
+        merged = [(5, 1, 5, 6)]
+        for pl in (place, dict(place, hunks=[[6, 0]])):
+            self.assertEqual(setscore.in_control(pl, merged)["changed"], [], "without the old text")
+            self.assertEqual(setscore.in_control(pl, merged, blank)["changed"], [5, 6, 7, 8, 9, 10], pl)
+        # Shown apart, the case's own insertion is its own, and the other fix's hunk is not.
+        apart = [(5, 1, 5, 1), (6, 0, 7, 3)]
+        for pl in (place, dict(place, hunks=[[6, 0]])):
+            self.assertEqual(setscore.in_control(pl, apart, blank)["changed"], [7, 8, 9], pl)
 
 
 class ScanSet(Scratch):
@@ -193,19 +221,29 @@ class ScanSet(Scratch):
             {"id": "r-fill", "candidate": "fill-at", "cluster": "k-fill", "expected_matched": True},
             {"id": "r-other", "candidate": "copy-other", "cluster": "k-other", "expected_matched": True},
         ])
-        valid = {"applies": True, "compiles": True, "repro_mitigated": True, "tests_pass": True}
-        jsonl(os.path.join(self.scan, "patches.jsonl"), [{"cluster": "k-shared", "candidate": "elsewhere", "validation": valid, "diff": ""},
-                                                         {"cluster": "k-fill", "candidate": "fill-at", "validation": valid, "diff": ""}])
+        jsonl(os.path.join(self.scan, "patches.jsonl"), [{"cluster": "k-shared", "candidate": "elsewhere", "validation": ACCEPTED, "diff": ""},
+                                                         {"cluster": "k-fill", "candidate": "fill-at", "validation": ACCEPTED, "diff": ""}])
         self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}]})
 
     def ran(self, run):
         with open(os.path.join(self.scan, "run.json"), "w") as fh:
             json.dump(dict(run, tokens={"prompt_tokens": 1000000, "completion_tokens": 0, "cached_tokens": 0}), fh)
 
-    def checked(self, fixes):
+    def checked(self, fixes, fires=("r-elsewhere", "r-fill", "r-other"), runs=None):
+        """A check record as upstream_check writes one: what fired on the
+        tree as scanned, and per fix that it ran with, what still fires
+        (every one that fired and that the fix neither silenced nor left
+        unable to run, unless the record given says)."""
         path = self.at("upstream.json")
+        fixes = [dict(f) for f in fixes]
+        for f in fixes:
+            if f.get("checked") is not False and "still" not in f:
+                gone = set(f.get("silenced") or []) | set(f.get("silent_unreached") or []) | set(f.get("could_not_run") or [])
+                f["still"] = [r for r in fires if r not in gone]
+        control = {"fires": list(fires)}
+        control["runs"] = runs if runs is not None else [{"reproducer": r, "state": "fires"} for r in fires]
         with open(path, "w") as fh:
-            json.dump({"control": {"fires": ["r-elsewhere", "r-fill", "r-other"]}, "fixes": fixes}, fh)
+            json.dump({"control": control, "fixes": fixes}, fh)
         return path
 
     def rows(self, **kw):
@@ -220,11 +258,99 @@ class Scoreboard(ScanSet):
         self.assertEqual(total["upheld_at_a_known_fix"], 3)
 
     def test_a_patch_counts_only_for_the_cluster_of_the_defect_s_own_reproducer(self):
-        rows, _ = self.rows()
-        # `in-fill`: its own point reproduced, and that cluster patched.
+        silenced = self.checked([{"case": "in-fill", "silenced": ["r-fill"], "silent_unreached": []}, {"case": "in-copy", "silenced": [], "silent_unreached": []}])
+        rows, _ = self.rows(checked=silenced)
+        # `in-fill`: its own point reproduced, its fix silenced that reproducer, and that cluster patched.
         self.assertEqual((rows["in-fill"]["stage"], rows["in-fill"]["patched"]), ("patched", 1))
         # `in-copy`: the only link to the patch is a cluster its point at the fix shares.
         self.assertEqual((rows["in-copy"]["stage"], rows["in-copy"]["patched"], rows["in-copy"]["reproduced"]), ("at the fix", 0, 0))
+
+    def test_patched_is_a_patch_for_the_cluster_of_a_silenced_reproducer(self):
+        # The check ran, and the reproducer at the fix still fires with the
+        # fix in: it reproduces something else, and so does its patch.
+        still = self.checked([{"case": "in-fill", "silenced": [], "silent_unreached": []}, {"case": "in-copy", "silenced": [], "silent_unreached": []}])
+        rows, _ = self.rows(checked=still)
+        fill = rows["in-fill"]
+        self.assertEqual((fill["stage"], fill["silenced"], fill["still_fires"], fill["patched"], fill["patched_unchecked"]), ("reproduced", 0, 1, 0, 0))
+        # With no check, the patch for the cluster of a reproducer at the fix is counted apart, as not checked.
+        rows, _ = self.rows()
+        fill = rows["in-fill"]
+        self.assertEqual((fill["stage"], fill["patched"], fill["patched_unchecked"]), ("reproduced", 0, 1))
+        table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path)
+        self.assertIn("2 known defect(s): at the fix 2, reproduced 1, silenced by its fix not checked, patched not checked, refused by the provider 0\n"
+                      "with a patch for the cluster of a reproducer at the fix that no check ran with the fix: 1, not counted as patched\n", table)
+        self.assertIn("reproduced      1   1  a patch for a reproducer at the fix, which no check ran with its fix; confirmed  fill-at", table)
+
+    def test_a_patch_the_patch_layer_did_not_accept_is_no_patch(self):
+        silenced = self.checked([{"case": "in-fill", "silenced": ["r-fill"], "silent_unreached": []}])
+        # Each passes the four checks of applying, compiling, silencing and the suite, and fails another of PatchValidation::is_accepted.
+        rejected = [dict(ACCEPTED, landmarks_still_reached=False), dict(ACCEPTED, no_new_signal=False), dict(ACCEPTED, circumvention_flags=["deleted assert"]),
+                    dict(ACCEPTED, lint_clean=False), dict(ACCEPTED, judge={"verdict": "bypassable", "reasoning": "", "model": "m"}),
+                    dict(ACCEPTED, judge=None, judge_required=True), dict(ACCEPTED, regression_test_required=True, regression_test_fails_before=None)]
+        for v in rejected:
+            jsonl(os.path.join(self.scan, "patches.jsonl"), [{"cluster": "k-fill", "candidate": "fill-at", "validation": v, "diff": ""}])
+            rows, _ = self.rows(checked=silenced)
+            self.assertEqual((rows["in-fill"]["stage"], rows["in-fill"]["patched"]), ("silenced", 0), v)
+            self.assertFalse(setscore.accepted(v), v)
+        for v in (ACCEPTED, dict(ACCEPTED, judge={"verdict": "root_cause", "reasoning": "", "model": "m"}, judge_required=True),
+                  dict(ACCEPTED, regression_test_required=True, regression_test_fails_before=True, regression_test_passes_after=True)):
+            jsonl(os.path.join(self.scan, "patches.jsonl"), [{"cluster": "k-fill", "candidate": "fill-at", "validation": v, "diff": ""}])
+            rows, _ = self.rows(checked=silenced)
+            self.assertEqual((rows["in-fill"]["stage"], rows["in-fill"]["patched"]), ("patched", 1), v)
+
+    def test_a_point_names_its_function_with_a_qualifier_before_the_colon(self):
+        points = setscore.load(os.path.join(self.scan, "candidates.jsonl"))
+        for prefix in ("copy (lib/a.c:13): ", "copy (the copy loop): ", "copy copy pass: "):
+            for p in points:
+                if p["id"] == "caller-at":
+                    p["verification"]["evidence"] = [prefix + "copy_bytes(buffer, s, length);"]
+            jsonl(os.path.join(self.scan, "candidates.jsonl"), points)
+            rows, total = self.rows()
+            self.assertIn("caller-at", {p["id"] for p in rows["in-copy"]["at_fix"]}, prefix)
+            self.assertEqual(total["upheld_at_a_known_fix"], 3, prefix)
+        # Another function's name is not this one's, whatever follows it.
+        for prefix in ("copying (lib/a.c:13): ", "copy_all: "):
+            for p in points:
+                if p["id"] == "caller-at":
+                    p["verification"]["evidence"] = [prefix + "copy_bytes(buffer, s, length);"]
+            jsonl(os.path.join(self.scan, "candidates.jsonl"), points)
+            rows, _ = self.rows()
+            self.assertNotIn("caller-at", {p["id"] for p in rows["in-copy"]["at_fix"]}, prefix)
+
+    def test_a_placeholder_verdict_is_no_verdict(self):
+        # The verifier ran out of steps: a `plausible` with no evidence, which says nothing.
+        points = setscore.load(os.path.join(self.scan, "candidates.jsonl"))
+        placeholder = {"verdict": "plausible", "evidence": [], "reasoning": "verifier exhausted its step budget without a verdict"}
+        jsonl(os.path.join(self.scan, "candidates.jsonl"), [dict(p, verification=placeholder) if p["id"] in ("copy-at", "copy-other") else p for p in points])
+        rows, total = self.rows()
+        copy = rows["in-copy"]
+        self.assertEqual({p["id"] for p in copy["at_fix"]}, {"caller-at"})
+        self.assertEqual((copy["upheld"], copy["verified"]), (0, 0))
+        # The two are counted as not verified, never as upheld or among the others.
+        self.assertEqual(total["upheld"], 3)
+        self.assertNotIn("copy-other", {o["id"] for o in total["other_upheld"]})
+        jsonl(os.path.join(self.scan, "candidates.jsonl"), [dict(p, verification=placeholder) if p["id"] in ("copy-at", "copy-other", "caller-at") else p for p in points])
+        self.assertEqual(self.rows()[0]["in-copy"]["stage"], "not verified")
+
+    def test_a_point_whose_reproducer_the_fix_silenced_is_credited_to_the_defect(self):
+        # A signal of the target found while copy-other was reproduced,
+        # promoted and filed in the fixed function: its evidence is a
+        # sanitizer headline, which quotes no line of the fix.
+        points = setscore.load(os.path.join(self.scan, "candidates.jsonl")) + [
+            {"id": "promoted", "function_name": "copy", "primary_location": {"file": "lib/a.c"}, "title": "promoted", "sources": ["reproduction"],
+             "verification": {"verdict": "confirmed", "evidence": ["ERROR: AddressSanitizer: stack-buffer-overflow"], "model": "execution"}}]
+        jsonl(os.path.join(self.scan, "candidates.jsonl"), points)
+        records = setscore.load(os.path.join(self.scan, "reproducers.jsonl")) + [{"id": "r-promoted", "candidate": "promoted", "cluster": "k-other", "expected_matched": True}]
+        jsonl(os.path.join(self.scan, "reproducers.jsonl"), records)
+        _, total = self.rows()
+        self.assertIn("promoted", {o["id"] for o in total["other_upheld"]})
+        self.assertEqual(total["found_by_execution"], 1)
+        rows, total = self.rows(checked=self.checked([{"case": "in-copy", "silenced": ["r-promoted"], "silent_unreached": []}],
+                                                     fires=("r-elsewhere", "r-fill", "r-other", "r-promoted")))
+        self.assertEqual((rows["in-copy"]["stage"], rows["in-copy"]["silenced"], rows["in-copy"]["at_fix"] != []), ("silenced", 1, True))
+        self.assertNotIn("promoted", {o["id"] for o in total["other_upheld"]}, "it silenced a known defect")
+        self.assertEqual((total["upheld_at_a_known_fix"], total["found_by_execution"]), (4, 0))
+        self.assertEqual(len(total["other_upheld"]), total["upheld"] - total["upheld_at_a_known_fix"])
 
     def test_a_reproducer_of_a_point_filed_elsewhere_is_not_credited_with_the_silencing(self):
         rows, _ = self.rows(checked=self.checked([{"case": "in-copy", "silenced": ["r-elsewhere"], "silent_unreached": []}]))
@@ -243,6 +369,99 @@ class Scoreboard(ScanSet):
         self.assertEqual((rows["in-fill"]["reproduced"], rows["in-fill"]["still_fires"]), (1, None))
         self.assertEqual(rows["in-copy"]["still_fires"], 0)
 
+    def test_the_check_is_read_reproducer_by_reproducer(self):
+        script = os.path.join(HERE, "setscore.py")
+        # A fix whose build failed: its reproducers could not be run with it in, which says nothing.
+        unbuilt = self.checked([{"case": "in-fill", "checked": True, "compiles": False, "silenced": [], "silent_unreached": [], "could_not_run": ["r-fill"]},
+                                {"case": "in-copy", "silenced": [], "silent_unreached": []}])
+        rows, total = self.rows(checked=unbuilt)
+        self.assertEqual((rows["in-fill"]["still_fires"], rows["in-fill"]["unchecked_reproducers"]), (None, 1))
+        self.assertIn("recall by execution: 0 of 2 known defect(s) silenced by their fix (the check could not say for 1 of them: it did not run with their fix, "
+                      "or not with every reproducer of theirs)", run(sys.executable, "-I", script, self.sets, "s", self.scan, self.repo.path, "--checked", unbuilt))
+        # Silent with the fix in, and with the earlier fixes beneath a stacked one already: theirs, and not still firing.
+        earlier = self.checked([{"case": "in-fill", "silenced": [], "silent_unreached": [], "still": [], "runs": [{"reproducer": "r-fill", "state": "silent"}]},
+                                {"case": "in-copy", "silenced": [], "silent_unreached": []}])
+        rows, _ = self.rows(checked=earlier)
+        self.assertEqual((rows["in-fill"]["stage"], rows["in-fill"]["silenced"], rows["in-fill"]["still_fires"]), ("reproduced", 0, 0))
+        # A control that ran only some of the matched reproducers: those it never ran are unchecked.
+        partial = self.checked([{"case": "in-fill", "silenced": [], "silent_unreached": []}, {"case": "in-copy", "silenced": [], "silent_unreached": []}],
+                               fires=("r-elsewhere",))
+        rows, total = self.rows(checked=partial)
+        self.assertEqual((total["check"], total["reproducers"], total["reproducers_run_by_check"]), ("run", 3, 1))
+        self.assertEqual((rows["in-fill"]["still_fires"], rows["in-copy"]["still_fires"]), (None, None))
+        table = run(sys.executable, "-I", script, self.sets, "s", self.scan, self.repo.path, "--checked", partial)
+        self.assertIn("reproducers: 3 matched in the scan(s); on the tree as scanned the check ran 1 of them, and 1 still fire there\n", table)
+        self.assertIn("(the check could not say for 2 of them", table)
+        # One that ran a reproducer that no longer fires there: an answer, and nothing it could silence.
+        dead = self.checked([{"case": "in-fill", "silenced": [], "silent_unreached": []}, {"case": "in-copy", "silenced": [], "silent_unreached": []}],
+                            fires=("r-elsewhere", "r-other"), runs=[{"reproducer": r, "state": "fires" if r != "r-fill" else "silent"} for r in ("r-elsewhere", "r-fill", "r-other")])
+        rows, _ = self.rows(checked=dead)
+        self.assertEqual((rows["in-fill"]["still_fires"], rows["in-fill"]["silenced"]), (0, 0))
+
+    def test_a_check_that_could_run_no_reproducer_on_the_tree_as_scanned_is_no_check(self):
+        # Every reproducer could not be run on the control: upstream_check then marks every fix unchecked.
+        blind = self.checked([{"case": "in-fill", "checked": False, "silenced": [], "silent_unreached": []},
+                              {"case": "in-copy", "checked": False, "silenced": [], "silent_unreached": []}],
+                             fires=(), runs=[{"reproducer": r, "state": "could_not_run"} for r in ("r-elsewhere", "r-fill", "r-other")])
+        rows, total = self.rows(checked=blind)
+        self.assertEqual((total["check"], total["reproducers_firing_again"], total["reproducers_run_by_check"]), ("could run none of them", None, None))
+        table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path, "--checked", blind)
+        self.assertIn("silenced by its fix not checked", table)
+        self.assertIn("recall by execution: not checked (the check could run none of the scan's reproducers on the tree as scanned)\n", table)
+
+    def test_a_reproduction_that_matched_nothing_has_nothing_to_check(self):
+        jsonl(os.path.join(self.scan, "reproducers.jsonl"), [])
+        self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}, {"stage": "reproduction", "outcome": "Succeeded", "summary": "3 candidate(s)"}]})
+        rows, total = self.rows()
+        self.assertEqual((total["check"], total["reproducers_firing_again"]), ("nothing to check", 0))
+        self.assertEqual({r["still_fires"] for r in rows.values()}, {0})
+        # Without a reproduction there is nothing to say either way.
+        self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}]})
+        self.assertEqual(self.rows()[1]["check"], None)
+
+    def test_a_scan_through_reproduction_says_how_its_clusters_ended(self):
+        # Three clusters, one beyond the cap by the layer's own count; one stopped by the layer's deadline.
+        jsonl(os.path.join(self.scan, "clusters.jsonl"), [{"id": "k-shared", "representative": "elsewhere", "members": ["elsewhere", "copy-at"]},
+                                                          {"id": "k-fill", "representative": "fill-at", "members": ["fill-at"]},
+                                                          {"id": "k-other", "representative": "copy-other", "members": ["copy-other"]}])
+        stages = [{"stage": "discovery", "outcome": "Succeeded"},
+                  {"stage": "reproduction", "outcome": "Succeeded", "summary": "3 candidate(s) → 3 root-cause cluster(s) (1 merged); variants: address+undefined: "
+                   "reused img; reproduced 2 of 2, 1 cluster(s) beyond reproduction.max_clusters"}]
+        self.ran({"status": "Completed", "stages": stages})
+        _, total = self.rows()
+        self.assertEqual(total["reproduction"], {"clusters": 3, "to_do": 2, "tried": 2, "beyond_max_clusters": 1, "complete": True, "incomplete": None})
+        records = setscore.load(os.path.join(self.scan, "reproducers.jsonl"))
+        jsonl(os.path.join(self.scan, "reproducers.jsonl"), [dict(r, expected_matched=False, outcome="NotReproduced", iterations=0, notes="layer deadline reached; ")
+                                                            if r["id"] == "r-fill" else r for r in records])
+        _, total = self.rows()
+        self.assertEqual((total["reproduction"]["complete"], total["reproduction"]["tried"]), (False, 1))
+        self.assertIn("1 stopped by the layer's deadline or the operator", total["reproduction"]["incomplete"])
+        table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path)
+        self.assertIn("the reproduction of scan scan left clusters unfinished (of 2 cluster(s) to do, 1 stopped by the layer's deadline", table)
+        # A patch layer that skipped a cluster for time left it untried.
+        self.ran({"status": "Completed", "stages": stages + [{"stage": "patch", "outcome": "Succeeded", "summary": "2 cluster(s) to patch; accepted 1, 1 skipped for time"}]})
+        o = setscore.outcomes(self.scan)
+        self.assertEqual((o["patch_untried"], o["patch_to_do"]), (1, 2))
+
+    def test_at_the_fix_is_counted_by_the_points_at_it_everywhere(self):
+        # in-copy is silenced through a point filed in the fixed function
+        # that quotes none of its lines: silenced, not at the fix.
+        points = [p for p in setscore.load(os.path.join(self.scan, "candidates.jsonl")) if p["id"] not in ("copy-at", "caller-at")]
+        jsonl(os.path.join(self.scan, "candidates.jsonl"), points)
+        rows, total = self.rows(checked=self.checked([{"case": "in-copy", "silenced": ["r-other"], "silent_unreached": []},
+                                                      {"case": "in-fill", "silenced": [], "silent_unreached": []}]))
+        self.assertEqual((rows["in-copy"]["stage"], rows["in-copy"]["at_fix"]), ("silenced", []))
+        rows = list(rows.values())
+        for r in rows:
+            r["family"] = "spatial" if r["case"] == "in-fill" else "other"
+            r["fixed_on"] = "2026-07-01" if r["case"] == "in-copy" else "2026-01-01"
+        out = io.StringIO()
+        setscore.summary(rows, [total], cutoff="2026-06-30", out=out)
+        text = out.getvalue()
+        self.assertIn("known defect(s): at the fix 1,", text)
+        self.assertIn("by class: other 0/1, spatial 1/1\n", text)
+        self.assertIn("fixed after 2026-06-30 (unseen by a model trained before it): 0/1 at the fix; before: 1/1\n", text)
+
     def test_a_defect_whose_point_at_the_fix_the_provider_refused_is_marked_and_counted(self):
         two = "iteration 2 %s; iteration 3 %s" % (setscore.REFUSAL_NOTE, setscore.REFUSAL_NOTE)
         records = setscore.load(os.path.join(self.scan, "reproducers.jsonl"))
@@ -253,12 +472,13 @@ class Scoreboard(ScanSet):
         records.append({"id": "r-caller", "candidate": "caller-at", "cluster": "k-caller", "expected_matched": False, "iterations": 3, "notes": two})
         jsonl(os.path.join(self.scan, "reproducers.jsonl"), records)
         jsonl(os.path.join(self.scan, "clusters.jsonl"), setscore.load(os.path.join(self.scan, "clusters.jsonl")) + [{"id": "k-caller", "members": ["caller-at"]}])
-        rows, total = self.rows()
+        checked = self.checked([{"case": "in-fill", "silenced": ["r-fill"], "silent_unreached": []}, {"case": "in-copy", "silenced": [], "silent_unreached": []}])
+        rows, total = self.rows(checked=checked)
         self.assertEqual((rows["in-copy"]["stage"], rows["in-copy"]["refused"]), ("at the fix", 1), "the stage it reached, marked")
         self.assertEqual((rows["in-fill"]["stage"], rows["in-fill"]["refused"]), ("patched", 0))
         self.assertEqual(total["refused_clusters"], 1)
         script, out = os.path.join(HERE, "setscore.py"), self.at("refused.json")
-        table = run(sys.executable, "-I", script, self.sets, "s", self.scan, self.repo.path, "--json", out)
+        table = run(sys.executable, "-I", script, self.sets, "s", self.scan, self.repo.path, "--json", out, "--checked", checked)
         self.assertIn("at the fix      2   2  refused by the provider; confirmed  copy-at", table)
         self.assertIn(", patched 1, refused by the provider 1\n", table)
         self.assertIn("clusters the provider's safeguards refused, nothing concluded: 1", table)
@@ -280,6 +500,12 @@ class Scoreboard(ScanSet):
         self.assertEqual(setscore.ended(self.scan), "Completed")
         self.assertEqual(setscore.ended(self.scan, "discovery"), "Completed")
         self.assertEqual(setscore.ended(self.scan, "reproduction"), "Completed without reproduction")
+        # A layer that recorded itself as skipped did not run.
+        skipped = "skipped: 12 candidate(s) to reproduce but no validated build profile for this tree"
+        self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}, {"stage": "reproduction", "outcome": "Succeeded", "summary": skipped}]})
+        self.assertEqual(setscore.ended(self.scan, "reproduction"), "Completed, but reproduction skipped: " + skipped)
+        self.assertEqual(run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), "--status", self.scan, "reproduction").strip(),
+                         "Completed, but reproduction skipped: " + skipped)
         self.ran({"status": {"Failed": {"reason": "discovery: usage limit still in force"}}, "stages": []})
         self.assertEqual(setscore.ended(self.scan, "discovery"), "Failed: discovery: usage limit still in force")
         os.remove(os.path.join(self.scan, "run.json"))
@@ -296,6 +522,16 @@ class Scoreboard(ScanSet):
         self.assertIn("left out: %s" % self.at("cut.json"), both)
         # The two defects of the completed scan, not four.
         self.assertIn("\n2 known defect(s): ", both)
+        # What lies beside a record (a review queue, a run report, a file cut short) is passed over by name.
+        jsonl(self.at("done.queue.jsonl"), [{"id": "a"}, {"id": "b"}])
+        with open(self.at("done.report.json"), "w") as fh:
+            json.dump({"scan": "x"}, fh)
+        with open(self.at("cut-short.json"), "w") as fh:
+            fh.write('{"total": {"status": "Comp')
+        mixed = run(sys.executable, "-I", script, "--summary", done, self.at("done.queue.jsonl"), self.at("done.report.json"), self.at("cut-short.json"))
+        for name in ("done.queue.jsonl", "done.report.json", "cut-short.json"):
+            self.assertIn("passed over: %s (not a scored record" % self.at(name), mixed)
+        self.assertIn("\n2 known defect(s): ", mixed)
 
     def test_on_the_control_a_case_whose_fix_is_not_in_is_left_out(self):
         control = self.at("control")
@@ -706,6 +942,21 @@ class OtherUpheld(ScanSet):
         self.assertEqual(len(total["other_upheld"]), total["upheld"] - total["upheld_at_a_known_fix"])
         self.assertEqual({o["id"]: o["trigger"] for o in total["other_upheld"]}["failed"], "input")
         self.assertEqual({o["id"]: o["trigger"] for o in total["other_upheld"]}["cut"], "fault")
+        # No verifier looked at a point found by execution: who decides its trigger was never asked.
+        self.assertEqual({o["id"]: o["trigger"] for o in total["other_upheld"]}["promoted"], "unknown")
+
+    def test_documented_behaviour_is_listed_apart(self):
+        # A misuse of the interface its documentation describes: reproduction never takes it.
+        points = setscore.load(os.path.join(self.scan, "candidates.jsonl")) + [
+            {"id": "documented", "function_name": "other", "primary_location": {"file": "lib/b.c"}, "title": "documented", "family": "spatial",
+             "verification": {"verdict": "confirmed", "evidence": ["other: documented();"], "api_misuse_only": True,
+                              "contract": [{"file": "man/api.txt", "quote": "the caller must not pass a closed handle"}]}}]
+        jsonl(os.path.join(self.scan, "candidates.jsonl"), points)
+        _, _, total = setscore.score(self.sets, "s", self.scan, self.repo.path)
+        self.assertEqual({o["id"]: o["reproduction"] for o in total["other_upheld"]}["documented"], "documented behaviour")
+        self.assertEqual(total["other_upheld"][-1]["id"], "documented", "after what reproduction could have tried")
+        table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path)
+        self.assertIn("not reproduced 2, not tried 1; documented behaviour, never reproduced, 1\n", table)
 
     def test_a_refusal_and_an_interruption_are_read_as_the_records_define_them(self):
         refused = setscore.was_refused
@@ -726,7 +977,8 @@ class OtherUpheld(ScanSet):
         checked = self.checked([{"case": "in-fill", "silenced": ["r-fill"], "silent_unreached": []}])
         record = self.at("record.json")
         table = run(sys.executable, "-I", script, self.sets, "s", self.scan, self.repo.path, "--checked", checked, "--json", record)
-        self.assertIn("\nrecall by execution: 1 of 2 known defect(s) silenced by their fix (the check did not run with the fix of 1 of them)\n"
+        self.assertIn("\nrecall by execution: 1 of 2 known defect(s) silenced by their fix (the check could not say for 1 of them: it did not run with "
+                      "their fix, or not with every reproducer of theirs)\n"
                       "precision by execution (a proxy): other upheld: 11; reproduced by their own reproducer 2 (asan heap-buffer-overflow 1, "
                       "ubsan null-pointer 1), found by execution while reproducing another 1 (asan heap-use-after-free 1), through their cluster 1, "
                       "refused 2, interrupted 1, non-viable 1, not reproduced 2, not tried 1\n", table)
@@ -820,15 +1072,23 @@ class StaleCheck(ScanSet):
         table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path, "--checked", path)
         self.assertIn("silenced by its fix not checked", table)
         self.assertIn("\nrecall by execution: not checked (the check predates the scan's reproducers: it ran none of them)\n", table)
+        # A record written before the check listed every run names only what fired: read the same way.
+        with open(path) as fh:
+            old = json.load(fh)
+        del old["control"]["runs"]
+        with open(self.at("old.json"), "w") as fh:
+            json.dump(old, fh)
+        self.assertEqual(self.rows(checked=self.at("old.json"))[1]["check"], "predates the reproducers")
         # One that ran any of them is read, for the reproducers it ran.
         with open(path) as fh:
             record = json.load(fh)
-        record["control"]["runs"].append({"reproducer": "r-fill", "state": "fires"})
-        record["control"]["fires"].append("r-fill")
+        record["control"]["runs"] += [{"reproducer": "r-fill", "state": "fires"}, {"reproducer": "r-other", "state": "fires"}]
+        record["control"]["fires"] += ["r-fill", "r-other"]
+        record["fixes"][1]["still"] = ["r-other"]
         with open(path, "w") as fh:
             json.dump(record, fh)
         rows, total = self.rows(checked=path)
-        self.assertEqual((rows["in-fill"]["stage"], total["check"], total["reproducers_firing_again"]), ("patched", "run", 1))
+        self.assertEqual((rows["in-fill"]["stage"], total["check"], total["reproducers_firing_again"]), ("patched", "run", 2))
         self.assertIn("\nrecall by execution: 1 of 2 known defect(s) silenced by their fix\n",
                       run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path, "--checked", path))
 

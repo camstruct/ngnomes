@@ -46,6 +46,11 @@ Nothing here knows any project.
 import json, math, os, re, sys, time
 from collections import Counter
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# The scoreboard's rules for a refused reproduction and an accepted patch:
+# one rule each, so the run report and the score read a record alike.
+import setscore  # noqa: E402
+
 # --- what the harness writes, read here as data ------------------------------
 
 # crates/ngnomes-orchestrator/src/layer.rs (complete_holding_on_usage_limit):
@@ -58,13 +63,12 @@ LIFTED = re.compile(r"usage limit lifted for (?P<model>.+?) after (?P<secs>\d+)s
 # layer.rs: a cluster's own cap, and the scan's budget.
 TASK_CAP, SCAN_BUDGET = "token cap reached", "token budget exhausted"
 CAP_OF = re.compile(r"token cap reached \((\d+) of (\d+)")
-# crates/ngnomes-core/src/domain.rs (Reproducer::REFUSAL_NOTE, was_interrupted)
-# and crates/ngnomes-repro/src/agent.rs: what the reproduction agent notes
-# for an iteration the provider's safeguards refused, for a model that
-# stopped answering, and for a cluster it stopped.
-REFUSED_NOTE, UNAVAILABLE = "refused by the provider's safeguards", "model unavailable:"
-REFUSALS_THAT_END = 2
-STOPPED = ("skipped by the operator", "layer deadline reached")
+# crates/ngnomes-core/src/domain.rs (Reproducer::was_interrupted) and
+# crates/ngnomes-repro/src/agent.rs: what the reproduction agent notes for
+# a model that stopped answering and for a cluster it stopped, as the
+# scoreboard reads them. A refusal is read by the scoreboard's rule (`refused`).
+UNAVAILABLE = setscore.UNAVAILABLE_NOTE
+STOPPED = setscore.STOPPED_NOTES
 # crates/ngnomes-repro/src/lib.rs: the record of a signal nobody predicted.
 PROMOTED = "promoted from an unexpected signal"
 # crates/ngnomes-repro/src/sanitize.rs: a variant image whose runs cannot say what they reached.
@@ -571,24 +575,17 @@ def interrupted(r):
 
 
 def refused(r):
-    """Reproducer::was_refused: never a matched record; else its flag, or for
-    a record written before the flag, the notes of its refused iterations:
-    the agent ends a cluster at the second, and one is enough when it was
-    every iteration there was (Reproducer::ended_by_refusals)."""
-    if r.get("expected_matched"):
-        return False
-    n = (r.get("notes") or "").count(REFUSED_NOTE)
-    return bool(r.get("refused")) or n >= REFUSALS_THAT_END or (n > 0 and n >= (r.get("iterations") or 0))
+    """Reproducer::was_refused, as the scoreboard reads it (setscore.was_refused):
+    never a matched record; else its flag, or for a record written before
+    the flag, the notes of its refused iterations: the agent ends a
+    cluster at the second, and one is enough when it was every iteration
+    there was (Reproducer::ended_by_refusals)."""
+    return setscore.was_refused(r)
 
 
 def accepted(v):
-    """PatchValidation::is_accepted."""
-    fb, pa = v.get("regression_test_fails_before"), v.get("regression_test_passes_after")
-    regression = (fb is True and pa is True) if v.get("regression_test_required") else (pa is not False and fb is not False)
-    judge = v.get("judge")
-    judged = judge.get("verdict") == "root_cause" if isinstance(judge, dict) else not v.get("judge_required")
-    return bool(v.get("applies") and v.get("compiles") and v.get("repro_mitigated") and v.get("tests_pass") and v.get("landmarks_still_reached") is not False
-                and v.get("no_new_signal") and not v.get("circumvention_flags") and v.get("lint_clean") is not False and judged and regression)
+    """PatchValidation::is_accepted, as the scoreboard reads it (setscore.accepted)."""
+    return setscore.accepted(v)
 
 
 def failures(v):

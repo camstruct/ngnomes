@@ -35,12 +35,14 @@ def read(path):
         return fh.read()
 
 
-def bench_root(path, paths, reviewed):
-    """A checkout of its own holding copies of the bench's scripts and a
-    list of measured paths, reviewed at its one commit or never: the
-    guard of the real checkout is not what such a test is about."""
+def bench_root(path, paths, reviewed, extra=None):
+    """A checkout of its own holding copies of the bench's scripts, the
+    files `extra` names, and a list of measured paths, reviewed at its one
+    commit or never: the guard of the real checkout is not what such a
+    test is about."""
     repo = bench.Repo(path)
     files = {"scripts/" + n: read(os.path.join(HERE, n)) for n in ("setbench.sh", "setscore.py", "casegen.py", "measured.py", "ledger.py")}
+    files.update(extra or {})
     files["bench/measured.json"] = json.dumps({"paths": paths})
     repo.commit(files, "the bench")
     if reviewed:
@@ -192,6 +194,10 @@ class Guarded(bench.Scratch):
             paths = json.load(fh)["paths"]
         self.assertIn("scripts/measured.py", paths)
         self.assertNotIn("scripts/ledger.py", paths, "the ledger decides nothing")
+        # What decides whether a reproducer fires, is silent or could not run under a fix: the check's own code and what it runs through.
+        for path in ("crates/ngnomes-patch/src/upstream.rs", "crates/ngnomes-patch/src/tools.rs", "crates/ngnomes-repro/src/tools.rs",
+                     "crates/ngnomes-repro/src/outcome.rs", "crates/ngnomes-core/src/domain.rs"):
+            self.assertIn(path, paths)
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root reads a file whatever its mode")
     def test_a_listed_path_that_cannot_be_read_is_named(self):
@@ -241,6 +247,16 @@ class Guarded(bench.Scratch):
         self.assertEqual(said[1:5], lines)
         self.assertEqual(said[5:], ["measurement code: at the end of the run, changed since its start:", "  changed: bench/sets.json"])
 
+    def test_with_no_list_to_hold_a_run_to_no_run_starts(self):
+        record = self.at("run.measured")
+        for text in ('{\n<<<<<<< HEAD\n "paths": []\n=======\n}\n', json.dumps({"paths": []})):
+            write(os.path.join(self.root, "bench", "measured.json"), text)
+            for extra in ((), ("--unreviewed",)):
+                r = self.guard("gate", *extra, "--record", record)
+                self.assertEqual(r.returncode, 1, (text, extra))
+                self.assertIn("there is no list of measured paths to hold it to", r.stderr)
+                self.assertNotIn("goes ahead", r.stdout + r.stderr)
+
     def test_a_run_started_unreviewed_goes_ahead_on_code_changed_during_it_and_says_so(self):
         record = self.at("run.measured")
         self.assertEqual(self.guard("gate", "--unreviewed", "--record", record).returncode, 0)
@@ -265,7 +281,6 @@ class GuardedRun(bench.ScanSet):
     def setUp(self):
         super().setUp()
         self.root = self.at("root")
-        bench_root(self.root, ["scripts/setscore.py", "scripts/setbench.sh"], reviewed=True)
         self.scanner = self.at("scanner")
         write(self.scanner, bench.SCANNER)
         os.chmod(self.scanner, os.stat(self.scanner).st_mode | stat.S_IXUSR)
@@ -275,8 +290,21 @@ class GuardedRun(bench.ScanSet):
         with open(self.sets) as fh:
             sets = json.load(fh)
         sets["sets"][0]["repo"] = self.repo.path
-        with open(self.sets, "w") as fh:
-            json.dump(sets, fh)
+        # The sets file the run reads is a measured path of the checkout, as bench/sets.json is.
+        self.repo_root = bench_root(self.root, ["bench/sets.json", "scripts/setscore.py", "scripts/setbench.sh"], reviewed=True,
+                                    extra={"bench/sets.json": json.dumps(sets)})
+        self.sets = os.path.join(self.root, "bench", "sets.json")
+
+    def pinned_check(self):
+        """A stand-in upstream check pinned at the checkout's reviewed commit (scripts/pin.sh)."""
+        path = self.at("pins", "upstream_check")
+        write(path, "#!/bin/sh\nexit 0\n")
+        os.chmod(path, 0o755)
+        with open(path, "rb") as fh:
+            digest = __import__("hashlib").sha256(fh.read()).hexdigest()
+        head = self.repo_root.git("rev-parse", "HEAD").strip()
+        write(os.path.join(os.path.dirname(path), "pin.json"), json.dumps({"name": "p", "commit": head, "dirty": False, "binaries": {"upstream_check": digest}}))
+        return path
 
     def setbench(self, *args, env=None, scanner=True):
         given = dict(env if env is not None and "PATH" in env else os.environ, NGNOMES_PROVIDER="none",
@@ -339,8 +367,21 @@ class GuardedRun(bench.ScanSet):
         r = self.setbench("--score", self.scan)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("2 known defect(s)", r.stdout)
-        self.assertNotIn("measurement code:", r.stdout + r.stderr)
         self.assertNotIn("refusing", r.stdout + r.stderr)
+        # Whether the code that scored it is as reviewed is said under the
+        # scoreboard, and in the record, which a comparison reads.
+        self.assertIn("\nmeasurement code: changed since its review (", r.stdout)
+        self.assertIn("  changed: scripts/setscore.py", r.stdout)
+        self.assertIn("which no review held when it scored them", r.stdout)
+        results = os.path.join(self.work, "results")
+        record = next(f for f in os.listdir(results) if f.endswith("-s.json"))
+        with open(os.path.join(results, record)) as fh:
+            self.assertIs(json.load(fh)["total"]["reviewed"], False)
+        # Scored on the reviewed code, it says so.
+        self.repo_root.git("checkout", "-q", "--", "scripts/setscore.py")
+        r = self.setbench("--score", self.scan)
+        self.assertIn("\nmeasurement code: as reviewed (", r.stdout)
+        self.assertNotIn("which no review held", r.stdout)
 
     def editing(self):
         """A scanner that changes the bench's own scoring code while it scans."""
@@ -385,10 +426,65 @@ class GuardedRun(bench.ScanSet):
         results = os.path.join(self.work, "results")
         record = next(f for f in os.listdir(results) if f.endswith("-s.json"))
         with open(os.path.join(results, record)) as fh:
-            self.assertEqual(json.load(fh)["total"]["measured"], measured.digest(self.root, {"paths": ["scripts/setscore.py", "scripts/setbench.sh"]}))
+            self.assertEqual(json.load(fh)["total"]["measured"], measured.digest(self.root, {"paths": ["bench/sets.json", "scripts/setscore.py", "scripts/setbench.sh"]}))
+
+    def test_the_sets_file_a_run_reads_is_held_to_the_review(self):
+        outside = self.at("elsewhere", "sets.json")
+        write(outside, read(self.sets))
+        # A copy of a listed path as reviewed is as reviewed.
+        r = self.setbench("--file", outside)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("measurement code: %s, which the run reads, holds a listed path's contents as reviewed" % outside, r.stdout)
+        # Another one is not, unless the run is told.
+        sets = json.loads(read(outside))
+        sets["sets"][0]["cases"][0]["places"][0]["changed"] = [1]
+        write(outside, json.dumps(sets))
+        r = self.setbench("--file", outside)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("%s, which the run reads, is not what the review read" % outside, r.stderr)
+        # Edited during the run: the score that would read it is refused.
+        write(outside, read(self.sets))
+        edits = self.at("editing-scanner")
+        write(edits, "#!/bin/sh\nprintf ' ' >> '%s'\nexec '%s' \"$@\"\n" % (outside, self.scanner))
+        os.chmod(edits, 0o755)
+        r = self.setbench("--file", outside, env={"NGNOMES_BIN": edits})
+        self.assertIn("  changed: %s\nrefusing scoring s" % outside, r.stderr)
+
+    def test_a_pinned_check_is_held_to_the_review(self):
+        # Beyond discovery, the check given decides `silenced`: one with no pin is not the reviewed code.
+        unpinned = self.at("loose", "upstream_check")
+        write(unpinned, "#!/bin/sh\nexit 0\n")
+        os.chmod(unpinned, 0o755)
+        r = self.setbench("--until", "reproduction", env={"NGNOMES_UPSTREAM_CHECK": unpinned})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("the upstream check %s has no pin that lists it" % unpinned, r.stderr)
+        self.assertFalse(self.scanned())
+        r = self.setbench("--until", "reproduction", env={"NGNOMES_UPSTREAM_CHECK": self.pinned_check()})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("from the reviewed code", r.stdout)
+
+    def test_the_binaries_built_are_taken_from_the_target_directory_cargo_names(self):
+        # A stale scanner in the checkout's target/, and a cargo that builds elsewhere.
+        stale = os.path.join(self.root, "target", "release", "ngnomes")
+        write(stale, "#!/bin/sh\necho 'scanner: STALE' >&2\nexit 1\n")
+        os.chmod(stale, 0o755)
+        built = self.at("cargo-target")
+        tools = self.at("tools")
+        write(os.path.join(tools, "cargo"), "#!/bin/sh\nif [ \"$1\" = metadata ]; then printf '{\"target_directory\": \"%s\"}\\n'; exit 0; fi\n"
+              "mkdir -p '%s/release' && cp '%s' '%s/release/ngnomes'\n" % (built, built, self.scanner, built))
+        os.chmod(os.path.join(tools, "cargo"), 0o755)
+        # The manifest beside the record names the binary that ran; manifest.py is no path this checkout measures.
+        write(os.path.join(self.root, "scripts", "manifest.py"), read(os.path.join(HERE, "manifest.py")))
+        r = self.setbench(env=dict(os.environ, PATH=tools + os.pathsep + os.environ["PATH"], NGNOMES_UPSTREAM_CHECK=""), scanner=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.scanned(), "the scanner cargo built ran")
+        results = os.path.join(self.work, "results")
+        made = next((f for f in os.listdir(results) if f.endswith("-s.manifest.json")), None)
+        self.assertIsNotNone(made, r.stderr + str(os.listdir(results)))
+        self.assertEqual(json.loads(read(os.path.join(results, made)))["binaries"]["ngnomes"]["path"], os.path.join(built, "release", "ngnomes"))
 
     def test_a_limit_on_reproduction_read_from_changed_code_is_refused(self):
-        r = self.setbench("--until", "reproduction", env=self.editing())
+        r = self.setbench("--until", "reproduction", env=dict(self.editing(), NGNOMES_UPSTREAM_CHECK=self.pinned_check()))
         self.assertIn("refusing limiting the reproduction of s", r.stderr)
         with open(os.path.join(self.work, "data", "scans", "00000000-0000-4000-8000-000000000001", "calls.jsonl")) as fh:
             self.assertEqual(len(fh.readlines()), 1, "the scan was not resumed past discovery")

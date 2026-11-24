@@ -6,9 +6,11 @@
 # and again over days. A binary taken from target/ is whatever the tree
 # held at the last build; a pinned one stays as it was built, and the
 # pin.json beside it says what that was: the commit, whether the tree
-# differed from it and, when it did, the sha256 of `git diff HEAD` and of
-# the files git does not track and does not ignore (names and contents,
-# listed), the time, and each binary's sha256. A file git does not track
+# differed from it and, when it did, the sha256 of `git diff HEAD` with the
+# tracked paths it changes (`changed`) and the files git does not track
+# and does not ignore (names and contents, listed), the time, and each
+# binary's sha256. scripts/measured.py holds a pinned upstream check to
+# the review by those: its commit's measured code, and none of it changed. A file git does not track
 # can be compiled (a new module, an example, a build script), so it makes
 # the tree differ; a nested repository (another checkout under the tree)
 # does not, since Cargo builds the workspace's members. scripts/manifest.py
@@ -54,6 +56,7 @@ others = sorted(n for n in git("ls-files", "--others", "--exclude-standard", "-z
 state = {"commit": git("rev-parse", "HEAD").decode().strip(), "dirty": bool(diff or others)}
 if diff:
     state["diff_sha256"] = hashlib.sha256(diff).hexdigest()
+    state["changed"] = sorted(n.decode("utf-8", "replace") for n in git("diff", "HEAD", "--name-only", "--no-renames", "-z").split(b"\0") if n)
 if others:
     h = hashlib.sha256()
     for name in others:
@@ -93,7 +96,7 @@ def sha(path):
             h.update(chunk)
     return h.hexdigest()
 pin = {"name": name, "commit": state["commit"], "dirty": state["dirty"]}
-for k in ("diff_sha256", "untracked", "untracked_sha256"):
+for k in ("diff_sha256", "changed", "untracked", "untracked_sha256"):
     if k in state:
         pin[k] = state[k]
 pin["time"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

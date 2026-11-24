@@ -685,6 +685,17 @@ class Reproduction(Scratch):
 
 
 class Patching(Scratch):
+    def test_the_rules_for_a_refusal_and_an_accepted_patch_are_the_scoreboard_s(self):
+        # One rule each: the run report reads a record as the score does.
+        import setscore
+        was = setscore.was_refused, setscore.accepted
+        try:
+            setscore.was_refused = lambda r: "the scoreboard's refusal"
+            setscore.accepted = lambda v: "the scoreboard's acceptance"
+            self.assertEqual((runreport.refused({}), runreport.accepted({})), ("the scoreboard's refusal", "the scoreboard's acceptance"))
+        finally:
+            setscore.was_refused, setscore.accepted = was
+
     def test_accepted_not_accepted_interrupted_and_the_failing_criteria(self):
         sc = self.scan
         sc.start(T0)

@@ -33,8 +33,11 @@ factor it tests (scripts/compare.py).
   set           the set's id, commit and the hash of its own entry, which
                 is all the scoring reads; the set file's path and hash
   tree          the tree's commit and whether its files differ from it,
-                untracked ones included since a scan reads them, with the
-                hash of the difference
+                untracked ones included since a scan reads them, and ignored
+                ones since the sandbox copies the whole tree into every
+                container (a configure run on the host leaves them), with
+                the hash of the difference; a data directory inside the
+                tree is no part of it
   base          for a run on a stored scan's discovery output: that scan's
                 id, the hash of the candidates discovery left (complete
                 lines, without the ones a later layer promoted from a
@@ -48,15 +51,17 @@ factor it tests (scripts/compare.py).
 
 A stored scan's stage records through discovery are those up to its
 last discovery record, which must have succeeded; a scan whose
-discovery ran again after a later layer, or that is running one of the
-layers through discovery now, is refused as a base.
+discovery ran again after a later layer, one whose inventory, build or
+context layer ran again after its discovery, or one that is running one
+of the layers through discovery now, is refused as a base.
 
 `observe`, after the run and after its record was scored, adds
 `observed`: the run's scan id, the layers its scan record holds, the
 models its model calls named, per layer and tier, its build profile
 (found in the data directory by the tree's name and the key its build
-stage recorded) with the sanitizer images the profile maps, each with
-the id Docker gives it, and what the patch layer read (`patch_inputs`:
+stage recorded) with the sanitizer images of the variants its
+reproduction took (as its stage records name them), each with the id
+Docker gives it after the run, and what the patch layer read (`patch_inputs`:
 the hash of the semantics, test conventions and guidelines the scan
 holds, which the data directory caches by tree). It also takes the
 measurement code's digest again (`measurement`), since the record was
@@ -226,6 +231,11 @@ def discovery_of(scan_dir):
     later = [s.get("stage") for s in stages if s.get("stage") not in THROUGH_DISCOVERY]
     if later:
         raise Refused("scan %s ran its discovery again after its %s layer: what discovery left cannot be told apart from what that layer wrote" % (run.get("id"), later[0]))
+    # A layer before discovery that ran again after it rewrote what discovery read (the facts, the units, the inventory).
+    again = [s.get("stage") for s in every[found[-1] + 1:] if s.get("stage") in THROUGH_DISCOVERY]
+    if again:
+        raise Refused("scan %s ran its %s layer again after its discovery: the facts and context a clone copies are not those its discovery read" % (
+            run.get("id"), again[0]))
     layer = running_layer(scan_dir, run)
     if layer in THROUGH_DISCOVERY:
         raise Refused("scan %s is running its %s layer: its discovery output is not final" % (run.get("id"), layer))
@@ -332,32 +342,55 @@ def set_record(sets_file, set_id):
             "file": {"path": os.path.abspath(sets_file), "sha256": sha256_file(sets_file)}}
 
 
-def tree_record(tree):
+def outside(tree, data):
+    """The pathspec that leaves a data directory inside the tree out of
+    what git is asked about the tree: a scan's own store is no change to
+    the tree it scans. Empty where the data directory is elsewhere."""
+    if not data:
+        return []
+    rel = os.path.relpath(os.path.realpath(data), os.path.realpath(tree))
+    if rel == "." or rel.startswith(".."):
+        return []
+    return ["--", ".", ":(exclude)%s" % rel]
+
+
+def tree_changes(tree, data=None):
+    """What a checkout holds beyond its commit, as `git status` lists it:
+    changed files, files git does not track, and files it ignores, since a
+    configure or a build run in the tree leaves those (a generated header,
+    a Makefile, objects) and the sandbox copies the whole tree into every
+    container. A data directory inside the tree is left out."""
+    _, status = git(tree, "status", "--porcelain", "--ignored", *outside(tree, data))
+    return [l for l in status.decode("utf-8", "replace").splitlines() if l.strip()]
+
+
+def tree_record(tree, data=None):
     ok, head = git(tree, "rev-parse", "HEAD")
     if not ok:
         raise Refused("%s is not a git checkout" % tree)
-    _, status = git(tree, "status", "--porcelain")
-    rec = {"path": os.path.abspath(tree), "commit": head.decode().strip(), "dirty": bool(status.strip())}
+    rec = {"path": os.path.abspath(tree), "commit": head.decode().strip(), "dirty": bool(tree_changes(tree, data))}
     if rec["dirty"]:
-        rec["diff_sha256"] = difference(tree)
+        rec["diff_sha256"] = difference(tree, data)
     return rec
 
 
-def difference(tree):
+def difference(tree, data=None):
     """The hash of what a checkout holds beyond its commit: the diff of
-    its tracked files from HEAD, and each file git does not track and does
-    not ignore, by name and content."""
+    its tracked files from HEAD, each file git does not track and does not
+    ignore, and each file it ignores, by name and content; a data
+    directory inside the tree left out."""
     h = hashlib.sha256()
     _, diff = git(tree, "diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv")
     h.update(diff)
-    _, others = git(tree, "ls-files", "--others", "--exclude-standard", "-z")
-    for name in sorted(n for n in others.split(b"\0") if n):
-        h.update(b"\0untracked\0" + name + b"\0")
-        try:
-            with open(os.path.join(tree.encode(), name), "rb") as fh:
-                h.update(fh.read())
-        except OSError:
-            h.update(b"(unreadable)")
+    for kind, extra in ((b"untracked", ()), (b"ignored", ("--ignored",))):
+        _, others = git(tree, "ls-files", "--others", *extra, "--exclude-standard", "-z", *outside(tree, data))
+        for name in sorted(n for n in others.split(b"\0") if n):
+            h.update(b"\0" + kind + b"\0" + name + b"\0")
+            try:
+                with open(os.path.join(tree.encode(), name), "rb") as fh:
+                    h.update(fh.read())
+            except OSError:
+                h.update(b"(unreadable)")
     return h.hexdigest()
 
 
@@ -410,7 +443,8 @@ def make(out, bin_path, check, cfg, tree, sets=None, base=None, label="", option
         "models": models_of(parsed),
         "options": dict(options or {}),
         "set": set_record(*sets) if sets else None,
-        "tree": tree_record(tree),
+        # The scan's store, the tree's .ngnomes unless the configuration names one, is no change to the tree.
+        "tree": tree_record(tree, (parsed or {}).get("data_dir") or os.path.join(tree, ".ngnomes")),
         "base": base_record(base) if base else None,
         "measurement": measurement_digest(),
         "host": host_record(parsed),
@@ -461,6 +495,28 @@ def profile_of(scan_dir, run):
     return pick[0] if len(pick) == 1 else None
 
 
+# How the reproduction layer names the sanitizer images it took (crates/ngnomes-repro/src/lib.rs):
+# "variants: address+undefined: built TAG (…) | thread: reused TAG".
+VARIANT_USED = re.compile(r"(?:^|\| )([A-Za-z0-9+_-]+): (?:built|reused) (\S+)")
+
+
+def used_variants(run):
+    """The sanitizer variants a scan's reproduction took an image of, as its
+    stage records name them: the patch layer patches only clusters a
+    reproduction reproduced, in their images."""
+    used = set()
+    for s in run.get("stages") or []:
+        if s.get("stage") != "reproduction":
+            continue
+        text = str(s.get("summary") or "")
+        at = text.find("variants: ")
+        if at < 0:
+            continue
+        part = text[at + len("variants: "):].split(";")[0]
+        used.update(m.group(1) for m in VARIANT_USED.finditer(part))
+    return used
+
+
 def observe(scan_dir, path):
     if not os.path.exists(path):
         raise Refused("no manifest at %s to add to: it is made before the run" % path)
@@ -468,8 +524,14 @@ def observe(scan_dir, path):
     run_path = os.path.join(scan_dir, "run.json")
     run = load_json(run_path) if os.path.exists(run_path) else {}
     profile = profile_of(scan_dir, run)
+    # The images of the variants the run used, each by the id it has after
+    # the run: an image the profile maps and the run never took may be
+    # rebuilt by a later run under the same tag, which says nothing of this one.
+    used = used_variants(run)
     images = {}
     for variant, tag in sorted(((profile or {}).get("sanitized_images") or {}).items()):
+        if variant not in used:
+            continue
         images[variant] = {"tag": tag, "id": answer([docker(), "image", "inspect", "--format", "{{.Id}}", tag]),
                            "coverage": ((profile or {}).get("image_coverage") or {}).get(variant)}
     layers = []

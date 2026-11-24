@@ -37,10 +37,13 @@
 #   --split     the sets of one half, by the split of the layer --layer
 #               names (discovery unless given).
 #   --unreviewed  runs on measurement code changed since its review
-#               (bench/measured.json, scripts/measured.py), and the run's
-#               output says so. Without it such a run is refused before
-#               anything is built or scanned; --generate and --score never
-#               are. A run reads that code as it started on it: each set's
+#               (bench/measured.json, scripts/measured.py: the scripts, the
+#               sets file read and, beyond discovery, a pinned upstream
+#               check given), and the run's output says so. Without it such
+#               a run is refused before anything is built or scanned;
+#               --generate and --score never are (--score says under its
+#               scoreboard whether the code is as reviewed). A run reads
+#               that code as it started on it: each set's
 #               scan and control, each limit on reproduction, upstream
 #               check and score checks it again, and one that would read it
 #               changed is refused unless the run started with
@@ -84,7 +87,8 @@
 # NGNOMES_UPSTREAM_CHECK pin the three binaries a run uses, so that what
 # is measured does not depend on what the tree looks like when it ends
 # (scripts/pin.sh builds a set of them and says what they were built from);
-# one not pinned is built from the tree before the scan starts.
+# one not pinned is built from the tree before the scan starts, and taken
+# from the target directory Cargo reports (`cargo metadata`).
 # Output: <workdir>/results/<run>-<set>.json per scan and a scoreboard;
 # beside each record its manifest (scripts/manifest.py), what the scan was
 # made of and, once the record is scored, what it used, which
@@ -147,16 +151,30 @@ if [ -z "$SCORE" ]; then
   case "$LAYER" in discovery|reproduction|patch) ;; *) echo "--layer is discovery, reproduction or patch, not $LAYER" >&2; exit 2 ;; esac
   # The code that decides a score is reviewed before a run is paid for: a
   # run starts on it as reviewed, or with --unreviewed, and says which,
-  # before anything is built or scanned. Each later step that reads that
-  # code checks it again (unchanged, below).
-  python3 -I "$ROOT/scripts/measured.py" gate ${UNREVIEWED:+--unreviewed} --record "$WORK/results/$RUN.measured" || exit 2
+  # before anything is built or scanned. That code includes the sets file
+  # read and, beyond discovery, a pinned upstream check given; one built
+  # here is built from the code the gate read. Each later step that reads
+  # that code checks it again (unchanged, below).
+  PINNED_CHECK=""
+  [ "$UNTIL" = discovery ] || PINNED_CHECK="${NGNOMES_UPSTREAM_CHECK:-}"
+  python3 -I "$ROOT/scripts/measured.py" gate ${UNREVIEWED:+--unreviewed} --record "$WORK/results/$RUN.measured" --also "$FILE" \
+    ${PINNED_CHECK:+--check "$PINNED_CHECK"} || exit 2
 fi
+# Where Cargo puts what it builds, as it says: not always ROOT/target
+# (CARGO_TARGET_DIR, a build.target-dir). Asked once something is built.
+TARGET=""
+target_dir() {
+  [ -n "$TARGET" ] || TARGET="$(cargo metadata -q --format-version 1 --no-deps --manifest-path "$ROOT/Cargo.toml" | python3 -I -c 'import json, sys
+print(json.load(sys.stdin)["target_directory"])')"
+  [ -n "$TARGET" ] || { echo "cargo metadata did not name the target directory" >&2; exit 1; }
+}
 GRADER=""
 if [ -n "$GRADE" ] && [ -n "${NGNOMES_GRADER:-}" ]; then
   GRADER="$NGNOMES_GRADER"
 elif [ -n "$GRADE" ]; then
   cargo build -q --manifest-path "$ROOT/Cargo.toml" -p ngnomes-discovery --example grade
-  GRADER="$ROOT/target/debug/examples/grade"
+  target_dir
+  GRADER="$TARGET/debug/examples/grade"
 fi
 
 # $1 = set id, $2 = scan dir, $3 = control tree or empty, $4 = the record of
@@ -249,6 +267,9 @@ print(s["discovery"] if len(set(s.values())) == 1 else ", ".join("%s %s" % kv fo
 if [ -n "$SCORE" ]; then
   [ -n "$SETS" ] || { echo "--score needs --sets ID: the set the scan was made of" >&2; exit 2; }
   score "$SETS" "$SCORE" "" ""
+  # Scoring a stored scan is never refused; whether the code that scored it
+  # is as reviewed is said under the scoreboard.
+  python3 -I "$ROOT/scripts/measured.py" status || true
   exit 0
 fi
 
@@ -257,7 +278,8 @@ if [ -n "${NGNOMES_BIN:-}" ]; then
   BIN="$NGNOMES_BIN"
 else
   cargo build -q --release --manifest-path "$ROOT/Cargo.toml" -p ngnomes-cli
-  BIN="$ROOT/target/release/ngnomes"
+  target_dir
+  BIN="$TARGET/release/ngnomes"
 fi
 # The upstream check decides `silenced`: NGNOMES_UPSTREAM_CHECK pins it, else
 # it is built now, beside the scanner, so that the manifest names the binary
@@ -265,7 +287,8 @@ fi
 CHECK="${NGNOMES_UPSTREAM_CHECK:-}"
 if [ -z "$CHECK" ] && [ "$UNTIL" != discovery ]; then
   cargo build -q --release --manifest-path "$ROOT/Cargo.toml" -p ngnomes-patch --example upstream_check
-  CHECK="$ROOT/target/release/examples/upstream_check"
+  target_dir
+  CHECK="$TARGET/release/examples/upstream_check"
 fi
 CFG="$WORK/setbench.toml"
 # $1 = the functions reproduction is limited to, as a JSON list, or empty:

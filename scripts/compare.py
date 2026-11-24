@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Two arms of bench runs compared, one factor at a time.
 
-  compare.py [--factor PATH]… [--allow-host] [--level P] A.json… -- B.json…
+  compare.py [--factor PATH]… [--allow-host] [--unreviewed] [--level P] A.json… -- B.json…
 
 Each argument is a scored record (setscore.py --json, as setbench.sh and
 stagebench.sh write them) with its manifest beside it (A.manifest.json
@@ -13,12 +13,27 @@ a difference between two runs that changed several things at once
 credits none of them. So the comparison refuses (exit 2, naming the
 fields):
 
-  - a record without a manifest, or with one not observed after its run;
+  - a record or a manifest that cannot be read whole, a record without a
+    manifest, or with one not observed after its run;
   - a record given twice, two records of one scan, and a manifest that
     is of another scan than its record;
   - a manifest whose binaries changed during the run, or whose
-    measurement code's digest differs after the run from before it;
-  - a staged record whose run left clusters untried or cut short;
+    measurement code's digest differs after the run from before it, and
+    a record scored by other measurement code than its manifest observed
+    (scored again since), or scored before records named that code;
+  - a record scored on measurement code no review holds (it was not as
+    reviewed when it was scored, and it is not the code this checkout's
+    review holds), unless --unreviewed, which the output then says;
+  - a staged repeat's record without what its staged layers did (its
+    manifest names a base, and the record has no `staged` block);
+  - a record of a run that left clusters untried, cut short or stopped
+    before they concluded (a staged run's `staged.complete`, a scan's
+    `reproduction.complete`, both setscore.py's `outcomes`), or one that
+    ran reproduction and says nothing of how it ended;
+  - a record of a run that reproduced whose reproducers were not run with
+    the fixes in (no check, a check made before its reproducers, or one
+    that could run none of them): one such record would turn the whole
+    comparison from `silenced` to the place of the fix;
   - any field in which two manifests of one arm differ;
   - any field in which a manifest of one arm differs from one of the
     other outside the named factors. A factor is a manifest path
@@ -36,9 +51,12 @@ from always differ and are not weighed; the host's versions are, unless
 --allow-host, and the output names each one it let differ. A field read
 from others may differ where what it is read from differs and that
 difference is allowed: a binary's pin with the binary's hash, the
-configuration's text with the configuration, the models per layer with
-the settings that name them, the models a run called with the models it
-was given, the layers it ran with the bench's options, its build profile
+configuration's text with the configuration (a location among the
+settings explains the text and nothing read from a table), the models
+per layer with the settings that name them, the models a run called with
+the models it was given, the layers it ran with the bench's options,
+what the patch layer read with its settings, the tree and the bench's
+options (a run without the patch layer reads nothing), its build profile
 with the sandbox settings and the tree, its images with those and
 reproduction's coverage setting. The configuration the scanner prints
 may differ with the scanner (a field it added, a default it changed)
@@ -49,11 +67,16 @@ two names is.
 A record of a scan that did not complete is left out, by name, and so
 is an argument named as what lies beside a record (X.manifest.json, a
 run report's X.report.json), as a glob of a run's results gives them.
+When every run of one arm was made before every run of the other, the
+output says so: whatever drifted between the two blocks is read as the
+factor's, so alternate the arms' runs.
 
 Then, per metric (known defects at the fix, reproduced, silenced by the
 fix, patched, and refused by the provider: held at the fix by a cluster
 its safeguards refused; the clusters a staged run reproduced; the
-clusters the safeguards refused; other upheld points; the tokens and
+clusters the safeguards refused; other upheld points, those a verifier
+upheld at no known fix; found by execution, the points a reproducer's
+signal raised, counted apart and with no direction; the tokens and
 fresh tokens per defect reached, those of the layers a staged run ran
 where it says), each arm's values, mean and range, the p of a
 two-sided exact permutation test of B's rank sum
@@ -61,25 +84,34 @@ two-sided exact permutation test of B's rank sum
 ties sharing ranks), and a verdict: "B better" or "B worse" only when
 each arm has two records or more and p is at most the level (--level,
 default 0.05), else "no difference shown", with why. When nothing
-differs, a metric shows a difference at most that often; how small p
-can be at all is fixed by the arms' sizes, 2/C(a+b, a) for values that
-do not tie: 0.33 at two records an arm, 0.10 at three, 0.029 at four,
-so at the default level four records an arm are the fewest that can
-show one. Each metric is tested on its own, so some one of several
-shows a difference by chance more often than one does: the headline is
-`silenced by its fix` where every record was checked, else `known
-defects at the fix`.
+differs, a metric shows a difference at most that often. How small p
+can be is fixed by the arms' sizes and the values' ties: 2/C(a+b, a)
+for values that do not tie (0.33 at two records an arm, 0.10 at three,
+0.029 at four, 0.036 at three against five), and with arms of unequal
+sizes ties can bring it down to 1/C(a+b, a); a verdict that shows no
+difference says when the values it was given could not have shown one.
+At the default level four records an arm are the fewest of equal arms
+that can show a difference. Each metric is tested on its own, so some
+one of several shows a difference by chance more often than one does:
+the headline is `silenced by its fix` where every record was checked,
+else `known defects at the fix`.
 
 A defect is reached when its fix silenced a reproducer of it, where
 every record was checked that way, else when an upheld point is at its
-fix, and the output says which. Both counts of refusals are the
+fix, and the output says which. Silenced and patched (a patch for the
+cluster of a silenced reproducer, which no check means none) are
+counted over the defects the check spoke for in every record (setscore's
+`still_fires`, or a silenced reproducer): a defect whose fix did not
+build, or whose reproducers the check did not run, in some record is
+left out of both everywhere, and named. Both counts of refusals are the
 scoreboard's, by its rule for a refused record (setscore.py's `refused`
 per defect and `refused_clusters`), for a staged run and a scan alike; a
 record scored before the scoreboard counted them has none. Per known
-defect: how many records of each arm reached each stage. Nothing here
-knows any project.
+defect: how many records of each arm reached each stage, silenced and
+patched of the records whose check spoke for it. Nothing here knows any
+project.
 """
-import itertools, math, os, random, re, sys
+import itertools, json, math, os, random, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -100,8 +132,9 @@ SOURCES = [
     # A build profile is keyed by the tree's build files and the sandbox; its images are built with reproduction's coverage.
     ("observed.profile", ("config.sandbox", "tree", "binaries.ngnomes.sha256")),
     ("observed.images", ("config.sandbox", "config.reproduction.coverage", "tree", "observed.profile", "binaries.ngnomes.sha256")),
-    # What the patch layer mined of the tree: with the scanner, the settings it mines with and the tree.
-    ("observed.patch_inputs", ("config.patch", "config.guidelines", "config.llm", "tree", "binaries.ngnomes.sha256")),
+    # What the patch layer mined of the tree: with the scanner, the settings it mines with, the tree, and the
+    # layers the bench ran (a run without the patch layer mines nothing).
+    ("observed.patch_inputs", ("config.patch", "config.guidelines", "config.llm", "tree", "binaries.ngnomes.sha256", "options")),
     ("observed.measurement", ("measurement",)),
 ]
 # What a run happened to call: present in one manifest and absent in the other is no difference.
@@ -145,22 +178,30 @@ def sources_of(path, a, b):
     return next((list(s) for p, s in SOURCES if under(path, p)), [])
 
 
+# What a setting that is never weighed (a location) may explain: the
+# configuration's text, which holds it. A field read from a table of the
+# configuration (the models, what the patch layer mined) is not explained
+# by where a key file lies.
+TEXT_OF_CONFIG = ("config_text", "config_sha256")
+
+
 def unexplained(a, b, factors=(), allow_host=False):
     """The fields in which two manifests differ that nothing named
     explains: [(path, value in a, value in b)]. A setting that is never
     weighed (a location) explains the configuration's text, as a named
-    factor does."""
+    factor does, and nothing else."""
     every = manifest.differing(a, b)
     rows = [(k, x, y) for k, x, y in every if not manifest.ignored(k)]
     loose = {k for k, x, y in rows if any(under(k, p) for p in PARTIAL) and (x is ABSENT or y is ABSENT)}
-    explained = {k for k, _, _ in every if manifest.ignored(k) and under(k, "config")}
-    explained |= {k for k, _, _ in rows if any(covers(f, k) for f in factors) or (allow_host and under(k, "host"))}
+    located = {k for k, _, _ in every if manifest.ignored(k) and under(k, "config")}
+    explained = {k for k, _, _ in rows if any(covers(f, k) for f in factors) or (allow_host and under(k, "host"))}
     pending = {k for k, _, _ in rows} - explained - loose
     grew = True
     while grew:
         grew = False
         for k in sorted(pending):
-            if any(under(q, s) for s in sources_of(k, a, b) for q in explained):
+            by = explained | (located if k in TEXT_OF_CONFIG else set())
+            if any(under(q, s) for s in sources_of(k, a, b) for q in by):
                 explained.add(k)
                 pending.discard(k)
                 grew = True
@@ -176,6 +217,13 @@ def manifest_of(record):
 
 def checked(total):
     return total.get("reproducers_firing_again") is not None
+
+
+def row_checked(row):
+    """Whether the check spoke for a defect in a record: it silenced a
+    reproducer of the defect's own points, or said what the fix did to
+    every one of them (`still_fires` is then a count; setscore.py)."""
+    return bool(row.get("silenced")) or row.get("still_fires") is not None
 
 
 def spent(total, fresh):
@@ -203,12 +251,35 @@ def refused_defects(rows):
     return sum(1 for r in rows if r["refused"])
 
 
-def metrics(by_silence):
-    """(name, value of a record, whether more is better). A defect is
-    reached when its fix silenced a reproducer of it (`by_silence`, when
-    every record was checked), else when an upheld point is at its fix."""
+def found_by_execution(total):
+    """Of the points upheld at no known fix, those found by execution: a
+    signal of the target that a reproducer raised, promoted to a point no
+    verifier upheld (setscore.py's `found_by_execution`; for a record
+    scored before it, read from its proxy). None where neither is there."""
+    if "found_by_execution" in total:
+        return total["found_by_execution"]
+    if "other_upheld" in total:
+        return sum(1 for o in total["other_upheld"] if o.get("reproduction") == "found by execution")
+    return None
+
+
+def other_upheld(total):
+    """The upheld points at no known fix that a verifier upheld: those
+    found by execution are counted apart, since an arm that finds more of
+    them by execution has not reported more."""
+    return total["upheld"] - total["upheld_at_a_known_fix"] - (found_by_execution(total) or 0)
+
+
+def metrics(by_silence, common=None):
+    """(name, value of a record, whether more is better; None: no
+    direction). A defect is reached when its fix silenced a reproducer of
+    it (`by_silence`, when every record was checked), else when an upheld
+    point is at its fix. Silenced and patched are counted over `common`,
+    the defects the check spoke for in every record (all, where None)."""
+    counted = lambda r: common is None or r["case"] in common
+
     def reached(rows):
-        return sum(1 for r in rows if (r["silenced"] if by_silence else r["at_fix"]))
+        return sum(1 for r in rows if (r["silenced"] and counted(r) if by_silence else r["at_fix"]))
 
     def per_defect(fresh):
         return lambda rows, t: spent(t, fresh) / 1e6 / reached(rows) if reached(rows) else math.inf
@@ -216,24 +287,27 @@ def metrics(by_silence):
     return [
         ("known defects at the fix", lambda rows, t: sum(1 for r in rows if r["at_fix"]), True),
         ("reproduced", lambda rows, t: sum(1 for r in rows if r["reproduced"] or r["silenced"]), True),
-        ("silenced by its fix", lambda rows, t: sum(1 for r in rows if r["silenced"]) if checked(t) else None, True),
-        ("patched", lambda rows, t: sum(1 for r in rows if r["patched"]), True),
+        ("silenced by its fix", lambda rows, t: sum(1 for r in rows if r["silenced"] and counted(r)) if checked(t) else None, True),
+        # A patch for the cluster of a silenced reproducer: no check, no patched.
+        ("patched", lambda rows, t: sum(1 for r in rows if r["patched"] and counted(r)) if checked(t) else None, True),
         ("refused by the provider", lambda rows, t: refused_defects(rows), False),
         ("clusters reproduced", lambda rows, t: (t.get("staged") or {}).get("clusters_reproduced"), True),
         ("clusters refused", lambda rows, t: refused_clusters(t), False),
-        ("other upheld points", lambda rows, t: t["upheld"] - t["upheld_at_a_known_fix"], False),
+        ("other upheld points", lambda rows, t: other_upheld(t), False),
+        ("found by execution", lambda rows, t: found_by_execution(t), None),
         ("M tokens per defect reached", per_defect(False), False),
         ("M fresh tokens per defect reached", per_defect(True), False),
     ]
 
 
-# Per known defect: whether a record's row reached each stage.
+# Per known defect: whether a record's row reached each stage, and of which
+# records' rows it is asked (silenced and patched only where the check spoke).
 STAGES = [
-    ("raised", lambda r: r["stage"] != "never raised"),
-    ("at the fix", lambda r: bool(r["at_fix"])),
-    ("reproduced", lambda r: bool(r["reproduced"] or r["silenced"])),
-    ("silenced", lambda r: bool(r["silenced"])),
-    ("patched", lambda r: bool(r["patched"])),
+    ("raised", lambda r: r["stage"] != "never raised", lambda r: True),
+    ("at the fix", lambda r: bool(r["at_fix"]), lambda r: True),
+    ("reproduced", lambda r: bool(r["reproduced"] or r["silenced"]), lambda r: True),
+    ("silenced", lambda r: bool(r["silenced"]), row_checked),
+    ("patched", lambda r: bool(r["patched"]), row_checked),
 ]
 
 
@@ -263,21 +337,29 @@ def permutation_p(a, b):
     observed; whether every deal was counted (else EXACT_DEALS random
     ones were, with a fixed seed); and whether B's ranks lie above their
     mean."""
+    p, exact, up, _ = dealt(a, b)
+    return p, exact, up
+
+
+def dealt(a, b):
+    """permutation_p, and the smallest p any deal of these very values
+    gives (the share of the deals that lie farthest from the mean), which
+    ties can make smaller or larger than for values that do not tie; None
+    where the deals were sampled."""
     values = list(a) + list(b)
     r = ranks(values)
     n, k = len(values), len(b)
     mean = k * (n + 1) / 2.0
     seen = sum(r[len(a):]) - mean
-
-    def far(idx):
-        return abs(sum(r[i] for i in idx) - mean) >= abs(seen) - 1e-9
-
     deals = math.comb(n, k)
     if deals <= EXACT_DEALS:
-        return sum(1 for idx in itertools.combinations(range(n), k) if far(idx)) / deals, True, seen > 0
+        far = [abs(sum(r[i] for i in idx) - mean) for idx in itertools.combinations(range(n), k)]
+        top = max(far)
+        return (sum(1 for d in far if d >= abs(seen) - 1e-9) / deals, True, seen > 0,
+                sum(1 for d in far if d >= top - 1e-9) / deals)
     rng = random.Random(0)
-    hits = sum(1 for _ in range(EXACT_DEALS) if far(rng.sample(range(n), k)))
-    return (hits + 1) / (EXACT_DEALS + 1), False, seen > 0
+    hits = sum(1 for _ in range(EXACT_DEALS) if abs(sum(r[i] for i in rng.sample(range(n), k)) - mean) >= abs(seen) - 1e-9)
+    return (hits + 1) / (EXACT_DEALS + 1), False, seen > 0, None
 
 
 def least_p(na, nb):
@@ -287,24 +369,35 @@ def least_p(na, nb):
     return 2.0 / math.comb(na + nb, nb)
 
 
+def floor_p(na, nb):
+    """How small p can be with arms of these sizes at all: with arms of
+    unequal sizes, ties can leave one of those two deals alone at the
+    extreme (too few low values for the smaller arm to take them all), so
+    it is 1/C(a+b, a); with equal arms the mirror of a deal is a deal."""
+    return (2.0 if na == nb else 1.0) / math.comb(na + nb, nb)
+
+
 def verdict(a, b, higher, level=LEVEL):
     """B against A on one metric. A difference is shown only where each
     arm has two values or more and the permutation test's p is at most
     `level`: two runs of one way of running differ, so one value says
     nothing of its spread, and ranges that do not meet are what values of
-    one way of running show often when there are few."""
+    one way of running show often when there are few. A metric with no
+    direction (`higher` None) says only that the arms differ."""
     a, b = [x for x in a if x is not None], [x for x in b if x is not None]
     if not a or not b:
         return "not measured"
     few = [n for n, v in (("A", a), ("B", b)) if len(v) < 2]
     if few:
         return "no difference shown (%s: no spread)" % ("one record in each arm" if len(few) == 2 else "one record in " + few[0])
-    p, exact, up = permutation_p(a, b)
+    p, exact, up, least = dealt(a, b)
     said = "p %s %.3f" % ("=" if exact else "≈", p)
     if p <= level:
+        if higher is None:
+            return "the arms differ, neither better (%s)" % said
         return "%s (%s)" % ("B better" if up == higher else "B worse", said)
-    if least_p(len(a), len(b)) > level:
-        return "no difference shown (%s; %d and %d records cannot show less than %.3f)" % (said, len(a), len(b), least_p(len(a), len(b)))
+    if least is not None and least > level:
+        return "no difference shown (%s; these values in %d and %d records cannot show less than %.3f)" % (said, len(a), len(b), least)
     return "no difference shown (%s)" % said
 
 
@@ -333,13 +426,49 @@ def pairs(items):
     return [(items[i], items[j]) for i in range(len(items)) for j in range(i + 1, len(items))]
 
 
+def reviewed_digest():
+    """The digest of the measurement code as this checkout's review holds
+    it (bench/measured.json's marker, when its commit holds those
+    contents: scripts/measured.py), or None where there is none."""
+    try:
+        import measured
+        root = os.path.dirname(HERE)
+        with open(os.path.join(root, "bench", "measured.json")) as fh:
+            data = json.load(fh)
+        mark = data.get("reviewed") or {}
+        if mark.get("digest") and measured.digest_at(root, mark.get("commit"), measured.listed(data)) == mark["digest"]:
+            return mark["digest"]
+    except (Exception, SystemExit):
+        pass
+    return None
+
+
+def on_reviewed_code(total, reviewed):
+    """Whether a record was scored on measurement code a review holds: its
+    review held when it was scored (`reviewed`), or the code that scored it
+    (`measured`) is the code this checkout's review holds."""
+    return total.get("reviewed") is True or (bool(total.get("measured")) and total.get("measured") == reviewed)
+
+
+def ran_reproduction(man):
+    """Whether the run behind a manifest ran reproduction: its scan record
+    holds the layer."""
+    return "reproduction" in ((man.get("observed") or {}).get("layers") or [])
+
+
 def own_refusals(name, path, rec, man):
     """What refuses one record by itself: its manifest speaks of another
-    scan, its binaries changed while it ran, its measurement code changed
-    before it was scored, or its staged run left clusters untried."""
+    scan; its binaries changed while it ran; its measurement code changed
+    before it was scored, or it was scored by other code than the code its
+    manifest observed (or scored before records named it); it is a staged
+    repeat's record without what its staged layers did; its run left
+    clusters untried or cut short, or ran reproduction with no word of how
+    it ended; or its reproduction ran and its reproducers were not run with
+    the fixes in."""
     out = []
+    total = rec["total"]
     seen = man["observed"].get("scan")
-    scan = rec["total"].get("scan")
+    scan = total.get("scan")
     if scan and seen and scan != seen:
         out.append("%s: the manifest beside %s is of scan %s, the record of scan %s" % (name, path, seen, scan))
     changed = man["observed"].get("binaries_changed") or []
@@ -348,9 +477,29 @@ def own_refusals(name, path, rec, man):
     if "measurement" in man["observed"] and man["observed"]["measurement"] != man.get("measurement"):
         out.append("%s: the measurement code changed between the start of %s and its scoring (%s | %s)" % (
             name, path, manifest.shown(man.get("measurement"), 24), manifest.shown(man["observed"]["measurement"], 24)))
-    staged = rec["total"].get("staged") or {}
-    if staged.get("complete") is False:
-        out.append("%s: %s is of a run that left clusters untried or cut short (%s)" % (name, path, staged.get("incomplete") or "see its staged counts"))
+    if "measured" not in total:
+        out.append("%s: %s does not name the measurement code that scored it (scored before records did): score it again" % (name, path))
+    elif "measurement" in man["observed"] and total["measured"] != man["observed"]["measurement"]:
+        out.append("%s: %s was scored by measurement code %s, not the code its manifest observed (%s): scored again since. Observe the manifest "
+                   "again (manifest.py observe) once it is scored by the code its run started on" % (
+                       name, path, manifest.shown(total["measured"], 24), manifest.shown(man["observed"]["measurement"], 24)))
+    staged = total.get("staged")
+    if man.get("base") and not staged:
+        out.append("%s: %s is a staged repeat's record without what its staged layers did (stagebench.py annotate): its tokens would be read as the "
+                   "whole clone's, the base's discovery included, and how its clusters ended is not known" % (name, path))
+    if staged:
+        if staged.get("complete") is not True:
+            out.append("%s: %s is of a run that left clusters untried or cut short (%s)" % (name, path, staged.get("incomplete") or "see its staged counts"))
+    elif ran_reproduction(man):
+        ended = total.get("reproduction")
+        if not isinstance(ended, dict):
+            out.append("%s: %s ran reproduction and does not say how its clusters ended (scored before records did): score it again" % (name, path))
+        elif ended.get("complete") is not True:
+            out.append("%s: %s is of a run that left clusters untried or cut short (%s)" % (name, path, ended.get("incomplete") or "see its counts"))
+    if (staged or ran_reproduction(man)) and not checked(total):
+        out.append("%s: the reproducers of %s were not run with the fixes in (check: %s): every record of a run that reproduced is checked, or "
+                   "the comparison would read some by the fix and some by place. Run upstream_check, score it again with --checked and, for a "
+                   "staged repeat, annotate it" % (name, path, total.get("check") or "none"))
     return out
 
 
@@ -387,10 +536,41 @@ def host_allowed(arms):
     return {k: v for k, v in values.items() if len({manifest.shown(x) for _, x in v}) > 1}
 
 
-def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LEVEL):
+def readable(path, what):
+    """A JSON object read from a file, or (None, why it cannot be read)."""
+    try:
+        value = manifest.load_json(path)
+    except OSError as e:
+        return None, "%s %s cannot be read (%s)" % (what, path, e.strerror or e)
+    except ValueError as e:
+        return None, "%s %s is not whole JSON (%s): it was cut short or written over" % (what, path, str(e).splitlines()[0][:80])
+    if not isinstance(value, dict):
+        return None, "%s %s is not a JSON object" % (what, path)
+    return value, None
+
+
+def defects_spoken_for(records):
+    """The known defects the check spoke for in every record (setscore's
+    `still_fires`, or a silenced reproducer), and those it did not in some,
+    each with the number of records it did not."""
+    cases, missing = [], {}
+    for rec in records:
+        for row in rec["rows"]:
+            if row["case"] not in cases:
+                cases.append(row["case"])
+    for rec in records:
+        mine = {row["case"]: row for row in rec["rows"]}
+        for case in cases:
+            if case not in mine or not row_checked(mine[case]):
+                missing[case] = missing.get(case, 0) + 1
+    return {c for c in cases if c not in missing}, missing
+
+
+def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LEVEL, unreviewed=False):
     """Prints the comparison; returns its exit status."""
     w = out.write
     refusals, arms, given, scans = [], [], {}, {}
+    reviewed = reviewed_digest()
     for name, paths in (("A", arm_a), ("B", arm_b)):
         kept = []
         for path in paths:
@@ -403,8 +583,11 @@ def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LE
                 refusals.append("%s: %s is given twice (also in %s): one run counted twice shows a spread it does not have" % (name, path, given[real]))
                 continue
             given[real] = name
-            rec = manifest.load_json(path)
-            if "total" not in rec or "rows" not in rec:
+            rec, why = readable(path, "the record")
+            if why:
+                refusals.append("%s: %s" % (name, why))
+                continue
+            if not isinstance(rec.get("total"), dict) or not isinstance(rec.get("rows"), list):
                 refusals.append("%s: %s is not a scored record (setscore.py --json)" % (name, path))
                 continue
             status = rec["total"].get("status")
@@ -415,11 +598,17 @@ def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LE
             if not os.path.exists(mpath):
                 refusals.append("%s: no manifest beside %s (%s)" % (name, path, mpath))
                 continue
-            man = manifest.load_json(mpath)
+            man, why = readable(mpath, "the manifest")
+            if why:
+                refusals.append("%s: %s" % (name, why))
+                continue
             if not isinstance(man.get("observed"), dict):
                 refusals.append("%s: %s was not observed after its run (manifest.py observe)" % (name, mpath))
                 continue
             refusals += own_refusals(name, path, rec, man)
+            if not unreviewed and not on_reviewed_code(rec["total"], reviewed):
+                refusals.append("%s: %s was scored by measurement code no review holds (%s): read and mark the code (measured.py), or "
+                                "--unreviewed compares it all the same and says so" % (name, path, manifest.shown(rec["total"].get("measured"), 16)))
             scan = man["observed"].get("scan") or rec["total"].get("scan")
             if scan and scan in scans:
                 refusals.append("%s: %s and %s are records of one scan, %s" % (name, scans[scan], path, scan))
@@ -455,17 +644,37 @@ def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LE
         w("no factor named: the arms are runs of one way of running, and any difference between them is spread\n")
     for k, values in sorted(host_allowed(arms).items()):
         w("allowed to differ (--allow-host): %s: %s\n" % (k, "; ".join("%s %s" % (n, manifest.shown(v, 24)) for n, v in values)))
+    loose = [p for p, r, _ in a + b if not on_reviewed_code(r["total"], reviewed)]
+    if loose:
+        w("measurement code: %d record(s) scored on code no review holds, compared all the same (--unreviewed): what they show rests on code "
+          "nobody reviewed\n" % len(loose))
+    # Runs made in two blocks, one arm after the other: what drifts with time is credited to the factor.
+    made = [[m.get("made_at") for _, _, m in arm] for arm in (a, b)]
+    if all(made[0]) and all(made[1]) and (max(made[0]) < min(made[1]) or max(made[1]) < min(made[0])):
+        first = "A" if max(made[0]) < min(made[1]) else "B"
+        w("note: every run of %s was made before every run of %s: whatever drifted between the two (the provider, its models, the host) is read "
+          "as the factor's; alternate the arms' runs\n" % (first, "B" if first == "A" else "A"))
     by_silence = all(checked(r["total"]) for _, r, _ in a + b)
     unchecked = sum(1 for _, r, _ in a + b if not checked(r["total"]))
     w("a defect is reached when %s\n" % ("its fix silenced a reproducer of it: every record was checked" if by_silence else
                                          "an upheld point is at its fix: %d record(s) were not checked against the fixes" % unchecked))
-    least = least_p(len(a), len(b))
-    w("a difference is shown where p ≤ %g; with %d and %d record(s) p is never below %.3f%s\n" % (
-        level, len(a), len(b), least, ", so none can be shown" if least > level else ""))
+    common = None
+    if by_silence:
+        common, missing = defects_spoken_for([r for _, r, _ in a + b])
+        if missing:
+            w("silenced and patched are counted over the %d defect(s) the check spoke for in every record; left out, where it could not say in some: %s\n" % (
+                len(common), ", ".join("%s (%d record(s))" % kv for kv in sorted(missing.items()))))
+    least, floor = least_p(len(a), len(b)), floor_p(len(a), len(b))
+    if floor == least:
+        w("a difference is shown where p ≤ %g; with %d and %d record(s) p is never below %.3f%s\n" % (
+            level, len(a), len(b), least, ", so none can be shown" if least > level else ""))
+    else:
+        w("a difference is shown where p ≤ %g; with %d and %d record(s) p is never below %.3f (%.3f for values that do not tie)%s\n" % (
+            level, len(a), len(b), floor, least, ", so none can be shown" if floor > level else ""))
 
     w("\n%-34s %-24s %-24s %s\n" % ("metric", "A mean [range]", "B mean [range]", "verdict"))
     values = []
-    for name, of, higher in metrics(by_silence):
+    for name, of, higher in metrics(by_silence, common):
         va = [of(r["rows"], r["total"]) for _, r, _ in a]
         vb = [of(r["rows"], r["total"]) for _, r, _ in b]
         if all(v is None for v in va + vb):
@@ -474,6 +683,9 @@ def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LE
         values.append((name, va, vb))
     w("each metric is tested on its own: when nothing differs, one shows a difference at most %g of the time and some one of %d more often;"
       " the headline is `%s`\n" % (level, len(values), "silenced by its fix" if by_silence else "known defects at the fix"))
+    if any(name == "found by execution" for name, _, _ in values):
+        w("found by execution: points a reproducer's signal raised and no verifier upheld, counted apart from the other upheld points and with no "
+          "direction\n")
     w("\nper record:\n")
     for name, va, vb in values:
         w("  %-32s A %s | B %s\n" % (name, " ".join(number(v) for v in va), " ".join(number(v) for v in vb)))
@@ -484,19 +696,19 @@ def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LE
         w("%s shows nothing about spread: two runs of one way of running differ, so a difference is shown only where each arm has two records "
           "or more\n" % ("one record in each arm" if len(few) == 2 else "one record in " + few[0]))
 
-    w("\nper known defect, records that reached each stage (A | B):\n")
+    w("\nper known defect, records that reached each stage (A | B; silenced and patched of the records whose check spoke for it):\n")
     cases = []
     for _, r, _ in a + b:
         for row in r["rows"]:
             if row["case"] not in cases:
                 cases.append(row["case"])
-    w("  %-28s %s\n" % ("case", "  ".join("%-11s" % s for s, _ in STAGES)))
+    w("  %-28s %s\n" % ("case", "  ".join("%-11s" % s for s, _, _ in STAGES)))
     for case in cases:
         cells = []
-        for _, test in STAGES:
+        for _, test, asked in STAGES:
             counts = []
             for arm in (a, b):
-                rows = [row for _, r, _ in arm for row in r["rows"] if row["case"] == case]
+                rows = [row for _, r, _ in arm for row in r["rows"] if row["case"] == case and asked(row)]
                 counts.append("%d/%d" % (sum(1 for row in rows if test(row)), len(rows)))
             cells.append("%-11s" % " | ".join(counts))
         w("  %-28s %s\n" % (case[:28], "  ".join(cells)))
@@ -504,14 +716,16 @@ def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LE
 
 
 def main(argv):
-    usage = "usage: compare.py [--factor PATH]… [--allow-host] [--level P] A.json… -- B.json…"
-    factors, allow_host, level, i = [], False, LEVEL, 0
+    usage = "usage: compare.py [--factor PATH]… [--allow-host] [--unreviewed] [--level P] A.json… -- B.json…"
+    factors, allow_host, unreviewed, level, i = [], False, False, LEVEL, 0
     while i < len(argv) and argv[i].startswith("--") and argv[i] != "--":
         if argv[i] == "--factor" and i + 1 < len(argv):
             factors += [f for f in argv[i + 1].split(",") if f]
             i += 2
         elif argv[i] == "--allow-host":
             allow_host, i = True, i + 1
+        elif argv[i] == "--unreviewed":
+            unreviewed, i = True, i + 1
         elif argv[i] == "--level" and i + 1 < len(argv):
             try:
                 level = float(argv[i + 1])
@@ -533,7 +747,7 @@ def main(argv):
         if not os.path.exists(path):
             sys.stderr.write("compare: no record %s\n" % path)
             return 2
-    return compare(arm_a, arm_b, factors, allow_host, level=level)
+    return compare(arm_a, arm_b, factors, allow_host, level=level, unreviewed=unreviewed)
 
 
 if __name__ == "__main__":

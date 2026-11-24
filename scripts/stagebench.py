@@ -2,7 +2,9 @@
 """The parts of scripts/stagebench.sh that are better done in Python.
 
   stagebench.py plan --base SCAN_DIR --set ID --file SETS.json --bin BIN --config CFG --repeats N
-                     --label TEXT --seed credited|at-fix [--with-patch] [--replace] [--yes] --work DIR --out PLAN.json
+                     --label TEXT --seed credited|at-fix [--with-patch] [--replace] [--yes] --work DIR --out PENDING.json
+  stagebench.py commit PENDING.json PLAN.json
+  stagebench.py discard PENDING.json
   stagebench.py clone PLAN.json I
   stagebench.py ran PLAN.json I
   stagebench.py annotate PLAN.json I
@@ -13,14 +15,20 @@
 
 `plan` checks what a staged run is given and writes what every repeat
 needs: the tree (the base's scope root, which must be at the set's
-commit with nothing changed), the paths the scan is resumed as targeted
-at, the functions reproduction is limited to, the run's configuration,
-an id per repeat, and the cost, estimated from the base's own
-reproduction and confirmed with --yes past a threshold
-(NGNOMES_STAGE_CONFIRM_TOKENS, default 5 M tokens for the whole run) or
-where the scan's token cap would likely stop a repeat. Nothing is
-written before every check has passed: not the run's configuration, and
-nothing in the data directory.
+commit with nothing beyond it: no change, no file git does not track and
+none it ignores, a data directory inside the tree aside), the paths the
+scan is resumed as targeted at, the functions reproduction is limited
+to, the run's configuration, an id per repeat, and the cost, estimated
+from the base's own reproduction and confirmed with --yes past a
+threshold (NGNOMES_STAGE_CONFIRM_TOKENS, default 5 M tokens for the
+whole run) or where the scan's token cap would likely stop a repeat.
+What it writes is pending: the plan as PENDING.json, the run's
+configuration aside, and nothing in the data directory. `commit` makes
+a pending plan the run's, once the gate on the measurement code has let
+the run start: the configuration moved into place, the repeats of the
+label's earlier run beyond those made now removed (--replace), the plan
+written. `discard` removes a pending plan the gate refused, so a refused
+run leaves an earlier run of the label as it was.
 
 The functions come from the scoreboard of the base's discovery output
 alone, as setbench.sh reads it when discovery ends: `credited`, every
@@ -37,27 +45,33 @@ names, else none.
 
 The repeats share the data directory's build profile, sanitizer images
 and the patch layer's caches (semantics, test conventions and
-guidelines, by tree) with the base and with each other: `plan`, and
-`clone` before each repeat, refuse while the base or another clone of
-it is being run (its record says Running and a process resumes it, its
-events were written within the hour, or `ps` cannot say).
+guidelines, by tree) with the base, with each other and with any other
+scan of the same tree: `plan`, and `clone` before each repeat, refuse
+while the base, another clone of it or another scan of its tree (the
+same checkout, or one of the same name) is being run (its record says
+Running and a process resumes it, its events were written within the
+hour, or `ps` cannot say). Before each repeat `clone` checks the tree
+again as `plan` did: setbench.sh makes a set's tree again when it starts
+the set.
 
 `clone` makes repeat I's scan: a copy of the base as it stood when its
 discovery ended (below). `ran` says how repeat I's run ended:
-`Completed` only when every layer it was to run succeeded, reproduction
-did not skip, and every cluster it was to do was tried to the end: none
-left without a record (failed, skipped for time or for want of a
-sanitizer image), none cut short by the model, none stopped by the
-scan's token budget, and with the patch layer none of its clusters
-untried or cut short. Clusters beyond `reproduction.max_clusters` are
-not to do. `annotate` adds to repeat I's scored record what the layers
-run spent (and what the base's discovery had spent, which the record's
-own total includes) and how their clusters ended. `summary` prints that
-for every scored repeat. `field` prints values of a plan, one a line,
-then a line `.`, so an empty last value is read as one; `lines` the
-items of a list and `records` the scored records, one a line, each after
-a `+`, then a line `.`: a list the shell reads is whole, or it is not
-read.
+`Completed` only when every layer it was to run succeeded and did not
+skip, and every cluster it was to do was tried to the end, as
+setscore.py's `outcomes` reads it: none left without a record (failed,
+skipped for time or for want of a sanitizer image), none cut short by
+the model, none stopped by the scan's token budget, by the layer's
+deadline or by the operator, and with the patch layer none of its
+clusters untried or cut short (a patch is accepted as the patch layer
+accepts one, PatchValidation::is_accepted). Clusters beyond
+`reproduction.max_clusters` are not to do. `annotate` adds to repeat I's
+scored record what the layers run spent (and what the base's discovery
+had spent, which the record's own total includes) and how their
+clusters ended. `summary` prints that for every scored repeat. `field`
+prints values of a plan, one a line, then a line `.`, so an empty last
+value is read as one; `lines` the items of a list and `records` the
+scored records, one a line, each after a `+`, then a line `.`: a list
+the shell reads is whole, or it is not read.
 
 A clone holds the base's records through discovery and nothing a later
 layer wrote. Copied: every file of the base but those below. The
@@ -96,17 +110,23 @@ REWRITTEN = ("run.json", "candidates.jsonl", "artifacts.jsonl", "artifacts", "cl
 KNOWN = ("inventory.json", "functions.jsonl", "types.jsonl", "call_edges.jsonl", "objects.jsonl", "subsystems.jsonl", "units.jsonl",
          "function_units.jsonl", "edges.jsonl", "api_roles.json", "project_rules.json", "fix_patterns.json")
 CONFIRM_TOKENS = 5_000_000
-# What the reproduction agent notes when the scan's token budget stopped it
-# (`is_budget`); a cluster's own cap ("cluster token cap reached") ends an
-# attempt the configuration bounds, which is a try like any other.
-SCAN_BUDGET_NOTE = "stopped: token budget exhausted"
-# What the agent notes when the model stopped answering (`Reproducer::was_interrupted`, `Patch::was_interrupted`).
-UNAVAILABLE_NOTE = "model unavailable:"
+# What the agents note when the scan's token budget, the model, the layer's
+# deadline or the operator stopped them: the scoreboard's words.
+SCAN_BUDGET_NOTE = setscore.SCAN_BUDGET_NOTE
+UNAVAILABLE_NOTE = setscore.UNAVAILABLE_NOTE
 # A scan whose record says Running and whose events are older than this, with no process resuming it, is taken as stopped.
 STALE_SECS = 3600
-# One rule for what a refusal is: the scoreboard's (`Reproducer::was_refused`
-# as setscore.py reads a record), which counts a scoreboard's refused clusters.
+# One rule for each of what a refusal is, what a cut-short attempt is,
+# what an accepted patch is and how a scan's clusters ended: the
+# scoreboard's (setscore.py), so a staged run and a scan are read alike.
 was_refused = setscore.was_refused
+reproduced = setscore.reproduced
+cut_short = setscore.was_interrupted
+budget_stopped = setscore.budget_stopped
+stopped_early = setscore.stopped_early
+patch_cut_short = setscore.patch_cut_short
+outcomes = setscore.outcomes
+unfinished = setscore.unfinished
 
 
 # --- the run's configuration
@@ -383,25 +403,62 @@ def running(scan_dir):
         return False
 
 
+def tree_of(scan_dir):
+    """The tree a stored scan is of: its record's scope root, or None."""
+    try:
+        return str((manifest.load_json(os.path.join(scan_dir, "run.json")).get("scope") or {}).get("root") or "") or None
+    except (OSError, ValueError):
+        return None
+
+
+def same_tree(a, b):
+    """Whether two scans' trees share a build profile and its images: the
+    same checkout, or one of the same name (the profile is found by it)."""
+    if not a or not b:
+        return False
+    return os.path.realpath(a) == os.path.realpath(b) or os.path.basename(a.rstrip("/")) == os.path.basename(b.rstrip("/"))
+
+
 def alone(base, base_id, scans, but_label=None):
-    """Refused while the base or a clone of it is being run: they share
-    the data directory's build profile, sanitizer images and caches, and
-    a run with another binary or other flags rebuilds the images under
-    the same names. The clones of `but_label` are this run's own, run one
-    after another by it, and are not looked at."""
+    """Refused while the base, a clone of it or any other scan of its tree
+    in the data directory is being run: they share the data directory's
+    build profile, sanitizer images and caches, and a run with another
+    binary or other flags rebuilds the images under the same names. The
+    clones of `but_label` are this run's own, run one after another by
+    it, and are not looked at."""
     why = "the repeats share its build profile, sanitizer images and the patch layer's caches; start the staged run once it has ended"
     if running(base):
         raise Refused("scan %s, the base, is being run: %s" % (base_id, why))
+    tree = tree_of(base)
     for sid in sorted(os.listdir(scans)):
-        mark = os.path.join(scans, sid, "clone.json")
-        if sid == base_id or not os.path.isfile(mark):
+        other = os.path.join(scans, sid)
+        if sid == base_id or not os.path.isdir(other) or not running(other):
             continue
-        try:
-            made = manifest.load_json(mark)
-        except (OSError, ValueError):
-            continue
-        if made.get("base") == base_id and (but_label is None or made.get("label") != but_label) and running(os.path.join(scans, sid)):
-            raise Refused("scan %s, a clone of the base (label %s), is being run: %s" % (sid, made.get("label"), why))
+        mark = os.path.join(other, "clone.json")
+        made = None
+        if os.path.isfile(mark):
+            try:
+                made = manifest.load_json(mark)
+            except (OSError, ValueError):
+                made = None
+        if made and made.get("base") == base_id:
+            if but_label is None or made.get("label") != but_label:
+                raise Refused("scan %s, a clone of the base (label %s), is being run: %s" % (sid, made.get("label"), why))
+        elif same_tree(tree_of(other), tree):
+            raise Refused("scan %s, another scan of the base's tree, is being run: %s" % (sid, why))
+
+
+def tree_as_set(tree, commit, set_id, data):
+    """Refused unless the tree is at the set's commit with nothing beyond
+    it: no change, no file git does not track, and none it ignores (a
+    configure or a build run in the tree, which the sandbox would copy
+    into every container), the data directory aside."""
+    ok, head = manifest.git(tree, "rev-parse", "HEAD")
+    if not ok or head.decode().strip() != commit:
+        raise Refused("the base's tree %s is not at %s's commit %s" % (tree, set_id, str(commit)[:10]))
+    changes = manifest.tree_changes(tree, data)
+    if changes:
+        raise Refused("the base's tree %s differs from %s's commit: %s%s" % (tree, set_id, changes[0], " (and %d more)" % (len(changes) - 1) if len(changes) > 1 else ""))
 
 
 def targets_of(base, run, st):
@@ -465,12 +522,7 @@ def plan(base, set_id, sets_file, bin_path, cfg, repeats, label, seed, with_patc
     tree = str(scope.get("root") or "")
     if not os.path.isdir(tree):
         raise Refused("the base's tree %s is missing" % (tree or "(none recorded)"))
-    ok, head = manifest.git(tree, "rev-parse", "HEAD")
-    if not ok or head.decode().strip() != st.get("commit"):
-        raise Refused("the base's tree %s is not at %s's commit %s" % (tree, set_id, str(st.get("commit"))[:10]))
-    _, status = manifest.git(tree, "status", "--porcelain")
-    if status.strip():
-        raise Refused("the base's tree %s differs from %s's commit: %s" % (tree, set_id, status.decode("utf-8", "replace").strip().splitlines()[0]))
+    tree_as_set(tree, st.get("commit"), set_id, data)
     targets, whence = targets_of(base, run, st)
     src = os.path.join(os.path.abspath(work), "src", st["project"])
     if not os.path.isdir(os.path.join(src, ".git")):
@@ -542,7 +594,11 @@ def plan(base, set_id, sets_file, bin_path, cfg, repeats, label, seed, with_patc
             raise Refused(bound)
         if bound:
             print("warning: " + bound, flush=True)
-        limit = int(os.environ.get("NGNOMES_STAGE_CONFIRM_TOKENS") or CONFIRM_TOKENS)
+        given_limit = os.environ.get("NGNOMES_STAGE_CONFIRM_TOKENS")
+        try:
+            limit = int(given_limit) if given_limit else CONFIRM_TOKENS
+        except ValueError:
+            raise Refused("NGNOMES_STAGE_CONFIRM_TOKENS is a number of tokens, written in digits (5000000), not %r" % given_limit)
         why = ["no estimate"] if est is None else ["past the threshold"] if est["per_repeat_tokens"] * repeats > limit else []
         why += ["the cap will likely stop a repeat"] if bound else []
         if why and not yes:
@@ -550,18 +606,51 @@ def plan(base, set_id, sets_file, bin_path, cfg, repeats, label, seed, with_patc
     except BaseException:
         os.remove(aside)
         raise
-    os.replace(aside, runcfg)
-    for stem in stale:
+    rcfg, pcfg = effective.get("reproduction") or {}, effective.get("patch") or {}
+    # A pending plan: the configuration stays aside and the earlier run's
+    # repeats stay where they are until `commit`, which the shell calls
+    # only once the gate on the measurement code has let the run start.
+    record = {"label": label, "base": base, "base_id": str(base_id), "data": data, "set": set_id, "commit": st.get("commit"), "file": os.path.abspath(sets_file),
+              "tree": tree, "src": src, "runcfg": runcfg, "functions": functions, "seed": seed, "layers": layers, "kept": len(stages), "replace": bool(replace),
+              "targets": targets, "targets_option": json.dumps(targets), "base_tokens": spent, "max_clusters": rcfg.get("max_clusters"),
+              "patch_max_clusters": pcfg.get("max_clusters"), "estimate": est, "repeats": repeat, "pending": {"runcfg": aside, "stale": stale}}
+    try:
+        manifest.write_json(out, record)
+    except BaseException:
+        os.remove(aside)
+        raise
+
+
+def commit(pending, out):
+    """A pending plan made the run's: its configuration moved into place,
+    the repeats of the label's earlier run beyond those made now removed,
+    and the plan written as `out`."""
+    p = manifest.load_json(pending)
+    held = p.pop("pending", None)
+    if not held:
+        raise Refused("%s is not a pending plan (stagebench.py plan)" % pending)
+    os.replace(held["runcfg"], p["runcfg"])
+    for stem in held.get("stale") or []:
         for ext in (".json", ".manifest.json", ".log", ".report.txt"):
             if os.path.exists(stem + ext):
                 os.remove(stem + ext)
-        print("removed: %s, a repeat of the label's earlier run beyond the %d made now" % (stem + ".json", repeats))
-    rcfg, pcfg = effective.get("reproduction") or {}, effective.get("patch") or {}
-    record = {"label": label, "base": base, "base_id": str(base_id), "data": data, "set": set_id, "file": os.path.abspath(sets_file), "tree": tree,
-              "src": src, "runcfg": runcfg, "functions": functions, "seed": seed, "layers": layers, "kept": len(stages), "replace": bool(replace),
-              "targets": targets, "targets_option": json.dumps(targets), "base_tokens": spent, "max_clusters": rcfg.get("max_clusters"),
-              "patch_max_clusters": pcfg.get("max_clusters"), "estimate": est, "repeats": repeat}
-    manifest.write_json(out, record)
+        print("removed: %s, a repeat of the label's earlier run beyond the %d made now" % (stem + ".json", len(p["repeats"])))
+    manifest.write_json(out, p)
+    if os.path.abspath(pending) != os.path.abspath(out):
+        os.remove(pending)
+
+
+def discard(pending):
+    """A pending plan the run will not take: its configuration and itself
+    removed, and nothing of an earlier run of the label touched."""
+    try:
+        p = manifest.load_json(pending)
+    except (OSError, ValueError):
+        return
+    aside = (p.get("pending") or {}).get("runcfg")
+    for path in (aside, pending):
+        if path and os.path.exists(path):
+            os.remove(path)
 
 
 # --- a repeat's scan
@@ -651,114 +740,30 @@ def matched(r):
     return bool(r.get("expected_matched")) and not r.get("non_viable")
 
 
-def reproduced(r):
-    """`Reproducer::reproduced`: the predicted signal in the predicted place."""
-    return bool(r.get("expected_matched")) and r.get("outcome") != "NotReproduced"
-
-
-def cut_short(r):
-    """`Reproducer::was_interrupted`: the model stopped answering, and nothing was concluded."""
-    return not reproduced(r) and (bool(r.get("interrupted")) or UNAVAILABLE_NOTE in str(r.get("notes") or ""))
-
-
-def budget_stopped(r):
-    """Stopped by the scan's token budget before it concluded."""
-    return not reproduced(r) and not cut_short(r) and SCAN_BUDGET_NOTE in str(r.get("notes") or "")
-
-
 def accepted(patch):
-    return all((patch.get("validation") or {}).get(k) for k in ("applies", "compiles", "repro_mitigated", "tests_pass"))
-
-
-def patch_cut_short(patch):
-    """`Patch::was_interrupted`: not accepted, and the model or a token budget stopped it."""
-    return not accepted(patch) and (bool(patch.get("interrupted")) or UNAVAILABLE_NOTE in str(patch.get("notes") or ""))
-
-
-def outcomes(scan_dir, max_clusters=None, patch=False, patch_max=None):
-    """How a repeat's clusters ended, from its records (the clone started
-    with none). The clusters to do are the first `max_clusters` the
-    layer formed, as it takes them; each is tried when it has a record of
-    its own (its representative's) that concluded: not cut short by the
-    model and not stopped by the scan's token budget. A cluster with no
-    record failed or was skipped (for time, or with no sanitizer image).
-    With `patch`, the patch layer's clusters to do are the first
-    `patch_max` of those whose own reproducer reproduced, each tried when
-    its patch record was not cut short."""
-    clusters = [c for c in records(scan_dir, "clusters.jsonl") if c.get("id")]
-    representative = {c["id"]: c.get("representative") for c in clusters}
-    own = {}
-    for r in records(scan_dir, "reproducers.jsonl"):
-        if r.get("cluster") in representative and r.get("candidate") == representative[r["cluster"]]:
-            own[r["cluster"]] = r
-    ids = [c["id"] for c in clusters]
-    todo = ids[:max(1, int(max_clusters))] if max_clusters is not None else ids
-    out = {"clusters": len(ids), "to_do": len(todo), "beyond_max_clusters": len(ids) - len(todo),
-           "untried": [], "cut_short": [], "stopped_by_budget": [], "reproduced": [], "refused": []}
-    for cid in todo:
-        r = own.get(cid)
-        if r is None:
-            out["untried"].append(cid)
-        elif cut_short(r):
-            out["cut_short"].append(cid)
-        elif budget_stopped(r):
-            out["stopped_by_budget"].append(cid)
-        else:
-            if matched(r):
-                out["reproduced"].append(cid)
-            if was_refused(r):
-                out["refused"].append(cid)
-    out["tried"] = len(todo) - len(out["untried"]) - len(out["cut_short"]) - len(out["stopped_by_budget"])
-    if patch:
-        patches = {pr.get("cluster"): pr for pr in records(scan_dir, "patches.jsonl") if pr.get("cluster")}
-        ready = [cid for cid in ids if cid in own and reproduced(own[cid])]
-        ptodo = ready[:max(1, int(patch_max))] if patch_max is not None else ready
-        out["patch_to_do"] = len(ptodo)
-        out["patch_untried"] = [cid for cid in ptodo if cid not in patches]
-        out["patch_cut_short"] = [cid for cid in ptodo if cid in patches and patch_cut_short(patches[cid])]
-    return out
-
-
-def unfinished(o):
-    """What a repeat left undone, in words, or "" when nothing was."""
-    parts = []
-    if o["untried"]:
-        parts.append("%d not tried (failed, skipped for time or for want of a sanitizer image: the log's notes say which)" % len(o["untried"]))
-    if o["cut_short"]:
-        parts.append("%d cut short by the model (a resumed scan tries them again)" % len(o["cut_short"]))
-    if o["stopped_by_budget"]:
-        parts.append("%d stopped by the scan's token budget (pipeline.max_tokens_per_scan)" % len(o["stopped_by_budget"]))
-    said = "of %d cluster(s) to do, %s" % (o["to_do"], ", ".join(parts)) if parts else ""
-    patch = []
-    if o.get("patch_untried"):
-        patch.append("%d not tried" % len(o["patch_untried"]))
-    if o.get("patch_cut_short"):
-        patch.append("%d cut short by the model or a token budget" % len(o["patch_cut_short"]))
-    if patch:
-        said += ("; " if said else "") + "of %d cluster(s) to patch, %s" % (o["patch_to_do"], ", ".join(patch))
-    return said
+    """The patch layer accepted the patch (PatchValidation::is_accepted, as setscore.py reads it)."""
+    return setscore.accepted(patch.get("validation"))
 
 
 def outcomes_of(p, i):
+    """How repeat I's clusters ended (setscore.outcomes), with the run's own
+    limits: the clone started with no cluster, so every record is the run's."""
     rep = p["repeats"][str(i)]
     return outcomes(rep["dir"], p.get("max_clusters"), "patch" in p["layers"], p.get("patch_max_clusters"))
 
 
 def ran(p, i):
     """`Completed` only when the repeat is a measurement: every layer it
-    was to run succeeded and did not skip, and every cluster it was to do
-    was tried to the end. A cluster cut short or never tried would read
-    as tried and not reproduced, and compare.py would credit the factor
-    with clusters that never ran."""
+    was to run succeeded and did not skip (setscore.ended), and every
+    cluster it was to do was tried to the end. A cluster cut short, stopped
+    before it concluded or never tried would read as tried and not
+    reproduced, and compare.py would credit the factor with clusters that
+    never ran."""
     rep = p["repeats"][str(i)]
     for layer in p["layers"]:
         how = setscore.ended(rep["dir"], layer)
         if how != "Completed":
             return how
-    run = manifest.load_json(os.path.join(rep["dir"], "run.json"))
-    for s in (run.get("stages") or [])[p["kept"]:]:
-        if s.get("stage") in ("reproduction", "patch") and str(s.get("summary") or "").startswith("skipped"):
-            return "Completed, but %s skipped: %s" % (s["stage"], s["summary"])
     left = unfinished(outcomes_of(p, i))
     return "Completed, but %s" % left if left else "Completed"
 
@@ -870,10 +875,17 @@ def main(argv):
                 raise Refused("--repeats takes a number")
             plan(vals["--base"], vals["--set"], vals["--file"], vals["--bin"], vals["--config"], repeats, vals["--label"], vals["--seed"],
                  flags["--with-patch"], flags["--replace"], flags["--yes"], vals["--work"], vals["--out"])
+        elif mode == "commit" and len(rest) == 2:
+            commit(rest[0], rest[1])
+        elif mode == "discard" and len(rest) == 1:
+            discard(rest[0])
         elif mode in ("clone", "ran", "annotate") and len(rest) == 2:
             p, i = manifest.load_json(rest[0]), int(rest[1])
             if mode == "clone":
                 rep = p["repeats"][str(i)]
+                # Hours into a run the tree may have been made again (setbench.sh does, for a set it starts) or changed by hand.
+                if p.get("commit"):
+                    tree_as_set(p["tree"], p["commit"], p["set"], p["data"])
                 for name in clone(p["base"], p["data"], rep["id"], p["label"], i, p["replace"]):
                     print("copied from the base, not a record the store is known to write through discovery: %s" % name)
             elif mode == "ran":

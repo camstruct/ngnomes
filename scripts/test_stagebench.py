@@ -86,7 +86,9 @@ def reproduced(rid, candidate, cid):
     return record(rid, candidate, cid, expected_matched=True, outcome="SanitizerError")
 
 
-ACCEPTED = {"applies": True, "compiles": True, "repro_mitigated": True, "tests_pass": True}
+ACCEPTED = ts.ACCEPTED
+# How the reproduction layer names the sanitizer image it took.
+VARIANTS = "variants: address+undefined: reused img-address:0123456789ab"
 
 # A stand-in for the scanner. It prints the configuration it is given as
 # its effective one; resumed, it records what it was given and writes the
@@ -138,7 +140,8 @@ put("events.jsonl", [{"seq": 0, "scan": sid, "layer": "", "event": "scan_started
 run = json.load(open(os.path.join(scan, "run.json")))
 for layer in [a[i + 1] for i, x in enumerate(a) if x == "--only"]:
     run["stages"].append({"stage": layer, "started_at": 1900000000, "finished_at": 1900003600, "outcome": {"Failed": o["fail"]} if o.get("fail") else "Succeeded",
-                          "summary": o.get("summary", "%d cluster(s)" % len(o.get("clusters", []))), "agent_tasks": 1, "tokens": used})
+                          "summary": o.get("summary", "%d cluster(s); variants: address+undefined: reused img-address:0123456789ab" % len(o.get("clusters", []))),
+                          "agent_tasks": 1, "tokens": used})
     for k in used:
         run["tokens"][k] += used[k]
 run["status"] = {"Failed": {"reason": o["fail"]}} if o.get("fail") else "Completed"
@@ -235,7 +238,8 @@ class Base(ts.Scratch):
                        {"stage": "build", "started_at": self.T, "finished_at": self.T + 10, "outcome": "Succeeded", "summary": "validated (make, key 0123456789ab), image img", "agent_tasks": 1, "tokens": tokens(100)},
                        {"stage": "context", "started_at": self.T + 10, "finished_at": self.T + 20, "outcome": "Succeeded", "summary": "facts", "agent_tasks": 2, "tokens": tokens(1000)},
                        {"stage": "discovery", "started_at": self.T + 20, "finished_at": cut, "outcome": "Succeeded", "summary": "points", "agent_tasks": 3, "tokens": tokens(5000)}]
-        self.later = [{"stage": "reproduction", "started_at": cut, "finished_at": cut + 3600, "outcome": "Succeeded", "summary": "1 cluster(s)", "agent_tasks": 1, "tokens": tokens(2000)},
+        self.later = [{"stage": "reproduction", "started_at": cut, "finished_at": cut + 3600, "outcome": "Succeeded", "summary": "1 cluster(s); " + VARIANTS,
+                       "agent_tasks": 1, "tokens": tokens(2000)},
                       {"stage": "patch", "started_at": cut + 3600, "finished_at": cut + 3700, "outcome": "Succeeded", "summary": "", "agent_tasks": 1, "tokens": tokens(0)}]
         self.ran_after(self.later)
         os.makedirs(os.path.join(self.data, "profiles"))
@@ -272,14 +276,22 @@ class Base(ts.Scratch):
         write_json(self.file("run.json"), {"id": self.BASE, "scope": scope, "status": status, "stages": stages, "tokens": total,
                                            "started_at": self.T, "finished_at": self.T + 3700})
 
-    def plan(self, *extra, label="t", seed="credited", repeats=1, env=None):
-        """stagebench.py plan, as stagebench.sh calls it, with the stand-in scanner."""
+    def plan(self, *extra, label="t", seed="credited", repeats=1, env=None, commit=True):
+        """stagebench.py plan, as stagebench.sh calls it, with the stand-in
+        scanner; then, as the shell does once its gate lets the run start,
+        commit (unless told not to): the plan returned is the run's."""
         bins = self.stand_ins()
-        out = self.at("plan-%s.json" % label)
+        out, pending = self.at("plan-%s.json" % label), self.at(".plan-%s.json.pending" % label)
         r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "stagebench.py"), "plan", "--base", self.base, "--set", "s", "--file", self.sets,
                             "--bin", bins["scanner"], "--config", self.cfg, "--repeats", str(repeats), "--label", label, "--seed", seed,
-                            "--work", self.work, "--out", out, *extra], capture_output=True, text=True, env=dict(os.environ, **(env or {})))
-        return r, (json.load(open(out)) if r.returncode == 0 else None)
+                            "--work", self.work, "--out", pending, *extra], capture_output=True, text=True, env=dict(os.environ, **(env or {})))
+        if r.returncode != 0:
+            return r, None
+        if not commit:
+            return r, json.load(open(pending))
+        done = subprocess.run([sys.executable, "-I", os.path.join(HERE, "stagebench.py"), "commit", pending, out], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return subprocess.CompletedProcess(r.args, 0, r.stdout + done.stdout, r.stderr + done.stderr), json.load(open(out))
 
     def stand_ins(self):
         d = self.at("bin")
@@ -368,6 +380,11 @@ class Clone(Base):
                         dict(self.stages[3])])
         with self.assertRaisesRegex(manifest.Refused, "again after its reproduction layer"):
             self.clone()
+        # The context layer ran again after discovery: the facts and units a clone copies are not those discovery read.
+        self.ran_after(self.later + [dict(self.stages[2], started_at=self.T + 9000, finished_at=self.T + 9100)])
+        with self.assertRaisesRegex(manifest.Refused, "ran its context layer again after its discovery"):
+            self.clone()
+        self.ran_after(self.later)
         # Running, with discovery started again more than a megabyte of events ago.
         self.ran_after([], status="Running")
         ts.jsonl(self.file("events.jsonl"), [{"seq": 0, "layer": "discovery", "event": "layer_started"}] +
@@ -424,6 +441,31 @@ class Alone(Base):
         stagebench.clone(self.base, self.data, os.path.basename(mine), "t", 1)
         write_json(os.path.join(mine, "run.json"), dict(json.load(open(os.path.join(mine, "run.json"))), status="Running"))
         stagebench.clone(self.base, self.data, "66666666-6666-4666-8666-666666666666", "t", 2)
+
+    def test_no_repeat_starts_while_another_scan_of_the_tree_is_being_run(self):
+        # Not a clone: a scan of the same tree, as a setbench run of the base's set makes one.
+        other = os.path.join(self.data, "scans", "77777777-7777-4777-8777-777777777777")
+        os.makedirs(other)
+        write_json(os.path.join(other, "run.json"), {"id": os.path.basename(other), "status": "Running", "scope": {"root": self.tree}, "stages": []})
+        ts.jsonl(os.path.join(other, "events.jsonl"), [{"seq": 0, "event": "scan_started"}])
+        r, _ = self.plan()
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("scan %s, another scan of the base's tree, is being run" % os.path.basename(other), r.stderr)
+        with self.assertRaisesRegex(manifest.Refused, "another scan of the base's tree"):
+            stagebench.clone(self.base, self.data, "44444444-4444-4444-8444-444444444444", "t", 1)
+        # A scan of another tree is not in the way.
+        write_json(os.path.join(other, "run.json"), {"id": os.path.basename(other), "status": "Running", "scope": {"root": self.at("another")}, "stages": []})
+        self.assertEqual(self.plan()[0].returncode, 0)
+
+    def test_a_repeat_is_not_made_on_a_tree_that_changed_since_the_plan(self):
+        r, p = self.plan()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(self.tree, "lib", "a.c"), "a") as fh:
+            fh.write("/* made again by hand */\n")
+        clone = subprocess.run([sys.executable, "-I", os.path.join(HERE, "stagebench.py"), "clone", self.at("plan-t.json"), "1"], capture_output=True, text=True)
+        self.assertEqual(clone.returncode, 2)
+        self.assertIn("differs from s's commit", clone.stderr)
+        self.assertFalse(os.path.isdir(p["repeats"]["1"]["dir"]))
 
     def test_a_resume_is_told_from_a_command_line_that_only_mentions_the_scan(self):
         self.assertFalse(stagebench.resumed_now(self.BASE))
@@ -560,8 +602,17 @@ class Plan(Base):
         r, _ = self.plan(repeats=2)
         self.assertEqual(r.returncode, 2)
         self.assertIn(os.path.join(results, "t-3.json"), r.stderr)
+        # A plan is pending until the gate lets the run start: nothing of the earlier run is touched.
+        before = snapshot(results)
+        r, pending = self.plan("--replace", repeats=2, commit=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual({k: v for k, v in snapshot(results).items() if not k.startswith(".")}, before)
+        self.assertTrue(os.path.exists(pending["pending"]["runcfg"]))
+        ts.run(sys.executable, "-I", os.path.join(HERE, "stagebench.py"), "discard", self.at(".plan-t.json.pending"))
+        self.assertEqual(snapshot(results), before, "a discarded plan leaves nothing")
         r, _ = self.plan("--replace", repeats=2)
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("removed: %s" % os.path.join(results, "t-3.json"), r.stdout)
         self.assertEqual(sorted(f for f in os.listdir(results) if f.startswith("t-")), ["t-1.json", "t-1.log", "t-1.manifest.json", "t-2.json", "t-2.log", "t-2.manifest.json"])
 
     def test_the_base_s_tree_must_be_its_set_s_commit_as_it_is(self):
@@ -577,6 +628,40 @@ class Plan(Base):
         shutil.rmtree(self.tree)
         r, _ = self.plan()
         self.assertIn("tree %s is missing" % self.tree, r.stderr)
+
+    def test_files_git_ignores_in_the_tree_are_a_change_too(self):
+        # A configure run on the host: the sandbox copies these into every container.
+        with open(os.path.join(self.tree, ".gitignore"), "w") as fh:
+            fh.write("config.h\n.libs/\n")
+        ts.run("git", "-C", self.tree, "add", ".gitignore")
+        ts.run("git", "-C", self.tree, "commit", "-q", "-m", "ignore", "--allow-empty")
+        self.repo.git("checkout", "-q", "-B", "ignored", ts.run("git", "-C", self.tree, "rev-parse", "HEAD").strip())
+        commit = ts.run("git", "-C", self.tree, "rev-parse", "HEAD").strip()
+        sets = json.load(open(self.sets))
+        sets["sets"][0]["commit"] = commit
+        write_json(self.sets, sets)
+        self.assertEqual(self.plan(label="clean")[0].returncode, 0)
+        with open(os.path.join(self.tree, "config.h"), "w") as fh:
+            fh.write("#define HAVE_X 1\n")
+        self.assertEqual(ts.run("git", "-C", self.tree, "status", "--porcelain"), "", "git status alone does not show it")
+        r, _ = self.plan(label="dirty")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("differs from s's commit: !! config.h", r.stderr)
+        self.assertTrue(manifest.tree_record(self.tree)["dirty"])
+        # A data directory inside the tree is the scan's store, no change to it.
+        os.remove(os.path.join(self.tree, "config.h"))
+        os.makedirs(os.path.join(self.tree, ".ngnomes", "data", "scans"))
+        with open(os.path.join(self.tree, ".ngnomes", "data", "scans", "x"), "w") as fh:
+            fh.write("{}")
+        self.assertFalse(manifest.tree_record(self.tree, os.path.join(self.tree, ".ngnomes", "data"))["dirty"])
+        self.assertTrue(manifest.tree_record(self.tree)["dirty"])
+
+    def test_the_cost_threshold_is_a_number_or_a_refusal(self):
+        r, _ = self.plan(env={"NGNOMES_STAGE_CONFIRM_TOKENS": "5e6"})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("NGNOMES_STAGE_CONFIRM_TOKENS is a number of tokens, written in digits", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual([f for f in os.listdir(self.results("")) if not f.startswith("t")], [], "nothing is left aside")
 
 
 # What the stand-in scanner writes in each repeat: the point at the fix of
@@ -650,10 +735,10 @@ class Staged(Base):
         self.assertEqual(self.stage(TWO_REPEATS, label="b", config=other, silences=silences).returncode, 0)
         arm = lambda label: [self.results("%s-%d.json" % (label, i)) for i in (1, 2)]
         out = io.StringIO()
-        self.assertEqual(compare.compare(arm("a"), arm("b"), out=out), 2)
+        self.assertEqual(compare.compare(arm("a"), arm("b"), out=out, unreviewed=True), 2)
         self.assertIn("between the arms, outside the factors, config.reproduction.model: A model-a | B model-b", out.getvalue())
         out = io.StringIO()
-        self.assertEqual(compare.compare(arm("a"), arm("b"), ["config.reproduction.model"], out=out), 0, out.getvalue())
+        self.assertEqual(compare.compare(arm("a"), arm("b"), ["config.reproduction.model"], out=out, unreviewed=True), 0, out.getvalue())
         self.assertIn("factor config.reproduction.model: config.reproduction.model A model-a | B model-b", out.getvalue())
         self.assertIn("every record was checked", out.getvalue())
         self.assertRegex(out.getvalue(), r"in-fill +2/2 \| 2/2 +2/2 \| 2/2 +1/2 \| 1/2 +1/2 \| 1/2 +0/2 \| 0/2")
@@ -706,13 +791,35 @@ class Staged(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         staged = json.load(open(self.results("one-1.json")))["total"]["staged"]
         self.assertEqual((staged["clusters_to_do"], staged["beyond_max_clusters"], staged["complete"]), (1, 1, True))
+        # The layer took the second cluster the store lists: the one beyond the cap is the first, which has no record.
+        r = self.stage([{"clusters": CLUSTERS, "reproducers": [reproduced("r-copy", "copy-other", "k-copy")]}], label="two", config=one)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        staged = json.load(open(self.results("two-1.json")))["total"]["staged"]
+        self.assertEqual((staged["clusters_to_do"], staged["clusters_tried"], staged["complete"]), (1, 1, True))
+
+    def test_a_cluster_the_layer_s_deadline_or_the_operator_stopped_is_not_tried(self):
+        fill = reproduced("r-fill", "fill-at", "k-fill")
+        r = self.stage([
+            # Stopped at an iteration's start, before the first: no attempt.
+            {"clusters": CLUSTERS, "reproducers": [fill, record("r-copy", "copy-other", "k-copy", iterations=0, notes="layer deadline reached; ")]},
+            {"clusters": CLUSTERS, "reproducers": [fill, record("r-copy", "copy-other", "k-copy", iterations=2, notes="skipped by the operator; ")]},
+        ], label="dl")
+        for i in (1, 2):
+            self.assertIn("dl-%d: not scored, the run ended Completed, but of 2 cluster(s) to do, 1 stopped by the layer's deadline or the operator" % i, r.stderr)
+        self.assertFalse(os.path.exists(self.results("dl-1.json")))
+        # A patch the agent validated and a stop kept from the judge: not accepted, and cut short.
+        unreviewed = {"cluster": "k-fill", "candidate": "fill-at", "validation": dict(ACCEPTED, judge=None, judge_required=True), "diff": "", "interrupted": True}
+        self.assertFalse(stagebench.accepted(unreviewed))
+        self.assertTrue(stagebench.patch_cut_short(unreviewed))
+        self.assertTrue(stagebench.patch_cut_short({"validation": {}, "notes": "layer deadline reached"}))
+        self.assertFalse(stagebench.patch_cut_short({"validation": ACCEPTED, "interrupted": True}), "an accepted patch was not cut short")
 
     def test_with_the_patch_layer_both_layers_run(self):
         patches = [{"cluster": "k-fill", "candidate": "fill-at", "validation": ACCEPTED, "diff": ""},
                    {"cluster": "k-copy", "candidate": "copy-other", "validation": {}, "diff": "", "notes": "no patch passed its validation"}]
         cut = [patches[0], {"cluster": "k-copy", "candidate": "copy-other", "validation": {}, "diff": "", "interrupted": True}]
         r = self.stage([dict(TWO_REPEATS[0], patches=patches), dict(TWO_REPEATS[0], patches=cut)], "--with-patch", label="p")
-        self.assertIn("p-2: not scored, the run ended Completed, but of 2 cluster(s) to patch, 1 cut short by the model or a token budget", r.stderr)
+        self.assertIn("p-2: not scored, the run ended Completed, but of 2 cluster(s) to patch, 1 cut short by the model, a token budget, the layer's deadline or the operator", r.stderr)
         p = self.staged_plan("p")
         rep = p["repeats"]["1"]
         argv = read_lines(os.path.join(rep["dir"], "calls.jsonl"))[0]["argv"]
@@ -763,16 +870,26 @@ class GuardedStage(Base):
         super().setUp()
         self.root = self.at("root")
         files = {"scripts/" + n: open(os.path.join(HERE, n)).read() for n in self.SCRIPTS}
-        files["bench/measured.json"] = json.dumps({"paths": ["scripts/setscore.py", "scripts/stagebench.py", "scripts/stagebench.sh"]})
-        ts.Repo(self.root).commit(files, "the bench")
+        # The sets file the run reads is a measured path, as bench/sets.json is.
+        files["bench/sets.json"] = open(self.sets).read()
+        files["bench/measured.json"] = json.dumps({"paths": ["bench/sets.json", "scripts/setscore.py", "scripts/stagebench.py", "scripts/stagebench.sh"]})
+        self.head = ts.Repo(self.root).commit(files, "the bench")
+        self.sets = os.path.join(self.root, "bench", "sets.json")
         r = subprocess.run([sys.executable, "-I", self.script("measured.py"), "mark", "--note", "read by a test"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
+        # The upstream check, pinned at the reviewed commit (scripts/pin.sh).
+        self.pin(self.head)
+
+    def pin(self, commit, **fields):
+        check = self.stand_ins()["check"]
+        write_json(os.path.join(os.path.dirname(check), "pin.json"), dict({"name": "reviewed", "commit": commit, "dirty": False, "time": "t",
+                                                                          "binaries": {"upstream_check": sha256(check)}}, **fields))
 
     def script(self, name):
         return os.path.join(self.root, "scripts", name)
 
-    def guarded(self, outcomes, **kw):
-        return self.stage(outcomes, script=self.script("stagebench.sh"), **kw)
+    def guarded(self, outcomes, *extra, **kw):
+        return self.stage(outcomes, *extra, script=self.script("stagebench.sh"), **kw)
 
     def said(self, label="t"):
         """What the guard said in the run, kept beside its records."""
@@ -791,9 +908,12 @@ class GuardedStage(Base):
         # After the plan's estimate, before the first repeat.
         self.assertLess(out.index("staged: t, 1 repeat(s)"), out.index("measurement code: as reviewed ("))
         self.assertLess(out.index("measurement code: as reviewed ("), out.index("== t, repeat 1 of 1"))
-        end = out.rstrip().splitlines()[-2:]
+        end = out.rstrip().splitlines()[-3:]
         self.assertTrue(end[0].startswith("measurement code: as reviewed ("), out)
-        self.assertEqual(end[1], "measurement code: at the end of the run, as at its start")
+        # The check that decides `silenced`, held to the review by its pin.
+        self.assertEqual(end[1], "measurement code: the upstream check %s (pin reviewed) was built at %s from the reviewed code" % (
+            self.stand_ins()["check"], self.head[:10]))
+        self.assertEqual(end[2], "measurement code: at the end of the run, as at its start")
         self.assertTrue(os.path.exists(self.results("t-1.json")))
         self.assertIn("measurement code: as reviewed", self.said())
 
@@ -804,13 +924,77 @@ class GuardedStage(Base):
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("  changed: scripts/setscore.py", r.stderr)
         self.assertIn("refusing to start a measured run", r.stderr)
-        self.assertFalse(os.path.isdir(self.staged_plan("t")["repeats"]["1"]["dir"]), "no repeat was made")
+        self.assertFalse(os.path.isdir(os.path.join(self.data, "scans", str(uuid.uuid5(uuid.UUID(self.BASE), "t/1")))), "no repeat was made")
+        self.assertEqual(sorted(os.listdir(self.results(""))), [], "and nothing of the run is left: no plan, no configuration, no record of the gate")
         r = self.guarded(TWO_REPEATS[:1])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("  changed: scripts/setscore.py\nmeasurement code: UNREVIEWED, and this run goes ahead (--unreviewed)", r.stdout)
+        self.assertIn("  changed: scripts/setscore.py\n", r.stdout)
+        self.assertIn("\nmeasurement code: UNREVIEWED, and this run goes ahead (--unreviewed)", r.stdout)
         self.assertTrue(os.path.exists(self.results("t-1.json")))
         self.assertTrue(r.stdout.rstrip().endswith("measurement code: at the end of the run, as at its start"), r.stdout[-300:])
         self.assertIn("UNREVIEWED", self.said())
+
+    def test_a_refused_run_leaves_the_earlier_run_of_its_label_as_it_was(self):
+        r = self.guarded(TWO_REPEATS + TWO_REPEATS[:1], unreviewed=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(os.path.exists(self.results("t-3.json")))
+        before = snapshot(self.results(""))
+        with open(self.script("setscore.py"), "a") as fh:
+            fh.write("# changed after the review\n")
+        r = self.guarded(TWO_REPEATS, "--replace", unreviewed=False)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("refusing to start a measured run", r.stderr)
+        self.assertNotIn("removed:", r.stdout)
+        self.assertEqual(snapshot(self.results("")), before, "its plan, configuration, record of the gate and three repeats as they were")
+
+    def test_a_check_not_built_from_the_reviewed_code_is_not_as_reviewed(self):
+        repo = ts.Repo.__new__(ts.Repo)
+        repo.path, repo.clock = self.root, 1800000000
+        with open(self.script("setscore.py"), "a") as fh:
+            fh.write("# a change\n")
+        other = repo.commit({}, "a change to the scoring")
+        ts.run("git", "-C", self.root, "checkout", "-q", self.head, "--", "scripts/setscore.py")
+        repo.commit({}, "the change taken back")
+        self.assertTrue(ts.run(sys.executable, "-I", self.script("measured.py"), "status").startswith("measurement code: as reviewed ("))
+        for pin, said in (({"commit": other}, "whose measured code is not the reviewed:\n  differs from the review: scripts/setscore.py"),
+                          ({"commit": "0" * 40}, "which this repository does not hold"),
+                          ({"commit": self.head, "dirty": True, "diff_sha256": "d", "changed": ["scripts/setscore.py"]},
+                           "was built from a tree whose measured paths differed from its commit"),
+                          ({"commit": self.head, "dirty": True, "diff_sha256": "d"}, "in files its pin does not name"),
+                          ({"commit": self.head, "binaries": {"upstream_check": "not its hash"}}, "has no pin that lists it")):
+            self.pin(**pin)
+            r = self.guarded(TWO_REPEATS[:1], unreviewed=False, label="c")
+            self.assertEqual(r.returncode, 2, pin)
+            self.assertIn(said, r.stderr, pin)
+            self.assertIn("refusing to start a measured run", r.stderr, pin)
+        # Dirty only in a path the review does not hold: as reviewed.
+        self.pin(self.head, dirty=True, diff_sha256="d", changed=["crates/other.rs"])
+        r = self.guarded(TWO_REPEATS[:1], unreviewed=False, label="c")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("was built at %s from the reviewed code" % self.head[:10], r.stdout)
+        # A check replaced during the run is the run's no longer.
+        swap = executable(self.at("swapping-scanner"), "#!/bin/sh\ncase \" $* \" in *\" --print-config \"*) ;; *) printf '# rebuilt\\n' >> '%s' ;; esac\n"
+                          "exec '%s' \"$@\"\n" % (self.stand_ins()["check"], self.stand_ins()["scanner"]))
+        r = self.guarded(TWO_REPEATS[:1], unreviewed=False, label="d", scanner=swap)
+        self.assertIn("  changed: the upstream check %s" % self.stand_ins()["check"], r.stderr)
+        self.assertIn("refusing the upstream check of d-1", r.stderr)
+
+    def test_a_sets_file_the_review_did_not_read_is_not_as_reviewed(self):
+        outside = self.at("elsewhere", "sets.json")
+        os.makedirs(os.path.dirname(outside))
+        shutil.copy(self.sets, outside)
+        # A copy of a listed path as reviewed is as reviewed.
+        r = self.stage(TWO_REPEATS[:1], "--file", outside, script=self.script("stagebench.sh"), unreviewed=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("measurement code: %s, which the run reads, holds a listed path's contents as reviewed" % outside, r.stdout)
+        # Another one is not.
+        with open(outside) as fh:
+            sets = json.load(fh)
+        sets["sets"][0]["cases"][0]["places"][0]["changed"] = [5]
+        write_json(outside, sets)
+        r = self.stage(TWO_REPEATS[:1], "--file", outside, "--replace", script=self.script("stagebench.sh"), unreviewed=False)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("is not what the review read", r.stderr)
 
     def test_a_check_a_score_and_a_repeat_on_code_changed_during_the_run_are_refused(self):
         r = self.guarded(TWO_REPEATS, unreviewed=False, scanner=self.editing())
@@ -846,24 +1030,34 @@ class GuardedStage(Base):
 # --- compare.py on records made here
 
 
-def scored(stages, upheld=5, at_known=2, tokens=10_000_000, checked=True, staged=None, status="Completed", refused=None, held=()):
-    """A scored record whose defects reached the stages given, in order.
-    With `refused`, the scoreboard's counts of refusals, as setscore.py
-    writes them: the refused clusters, and on each row the points at the
-    fix in one (1 for the defects `held` names, by position); without it,
-    a record scored before the scoreboard counted them."""
+def scored(stages, upheld=5, at_known=2, tokens=10_000_000, checked=True, staged=None, status="Completed", refused=None, held=(), measured="d1",
+           reviewed=True, unchecked=(), found=None):
+    """A scored record whose defects reached the stages given, in order, as
+    setscore.py writes one for a staged repeat: checked against the fixes
+    (the check spoke for every defect but those `unchecked` names, by
+    position), complete, scored by measurement code `measured` whose review
+    held (`reviewed`). `staged` False writes a record of no staged run.
+    With `refused`, the scoreboard's counts of refusals: the refused
+    clusters, and on each row the points at the fix in one (1 for the
+    defects `held` names, by position); without it, a record scored before
+    the scoreboard counted them. `found`: the points found by execution."""
     rows = []
     for n, stage in enumerate(stages):
         rows.append({"case": "case-%d" % n, "stage": stage, "at_fix": [{"id": "p%d" % n}] if stage in ("at the fix", "reproduced", "silenced", "patched") else [],
-                     "reproduced": int(stage in ("reproduced", "silenced", "patched")), "silenced": int(stage in ("silenced", "patched")), "patched": int(stage == "patched")})
+                     "reproduced": int(stage in ("reproduced", "silenced", "patched")), "silenced": int(stage in ("silenced", "patched")), "patched": int(stage == "patched"),
+                     "still_fires": 0 if checked and n not in unchecked else None})
         if refused is not None:
             rows[-1]["refused"] = int(n in held)
     total = {"status": status, "upheld": upheld, "upheld_at_a_known_fix": at_known, "tokens": tokens, "fresh_tokens": tokens // 2,
-             "reproducers_firing_again": 0 if checked else None}
-    if staged is not None:
+             "reproducers_firing_again": 0 if checked else None, "check": "run" if checked else None, "measured": measured, "reviewed": reviewed}
+    if staged is None:
+        staged = {"tokens": tokens, "fresh_tokens": tokens // 2, "complete": True}
+    if staged:
         total["staged"] = staged
     if refused is not None:
         total["refused_clusters"] = refused
+    if found is not None:
+        total["found_by_execution"] = found
     return {"total": total, "rows": rows}
 
 
@@ -930,7 +1124,7 @@ class Compare(ts.Scratch):
         b = self.arm("b", [scored(["silenced", "silenced"]), scored(["silenced", "silenced"])], [MANIFEST] * 2)
         status, text = self.compared(a, b)
         self.assertEqual(status, 0, text)
-        self.assertTrue(self.line(text, "silenced by its fix").endswith("no difference shown (p = 1.000; 2 and 2 records cannot show less than 0.333)"), text)
+        self.assertTrue(self.line(text, "silenced by its fix").endswith("no difference shown (p = 1.000; these values in 2 and 2 records cannot show less than 1.000)"), text)
         self.assertIn("no factor named", text)
         self.assertIn("with 2 and 2 record(s) p is never below 0.333, so none can be shown", text)
 
@@ -950,7 +1144,7 @@ class Compare(ts.Scratch):
         # Three an arm, as far apart: p = 2/20, which the default level does not admit.
         a, b = self.arm("c", [low, some, low], [MANIFEST] * 3), self.arm("d", [high] * 3, [MANIFEST] * 3)
         _, text = self.compared(a, b)
-        self.assertTrue(self.line(text, "silenced by its fix").endswith("no difference shown (p = 0.100; 3 and 3 records cannot show less than 0.100)"), text)
+        self.assertTrue(self.line(text, "silenced by its fix").endswith("no difference shown (p = 0.100; these values in 3 and 3 records cannot show less than 0.100)"), text)
         _, text = self.compared(a, b, level=0.1)
         self.assertTrue(self.line(text, "silenced by its fix").endswith("B better (p = 0.100)"), text)
 
@@ -1060,7 +1254,7 @@ class Compare(ts.Scratch):
         status, text = self.compared(a, b, ["binaries.ngnomes"])
         self.assertEqual(status, 0, text)
         # The scoring code itself, by its digest: only when named.
-        b = self.arm("d", [scored(["silenced"])] * 2, [changed(MANIFEST, measurement="d2", observed__measurement="d2")] * 2)
+        b = self.arm("d", [scored(["silenced"], measured="d2")] * 2, [changed(MANIFEST, measurement="d2", observed__measurement="d2")] * 2)
         self.assertEqual(self.compared(a, b)[0], 2)
         status, text = self.compared(a, b, ["measurement"])
         self.assertEqual(status, 0, text)
@@ -1141,9 +1335,11 @@ class Compare(ts.Scratch):
         self.assertEqual(status, 0, text)
 
     def test_discovery_runs_compare_by_the_place_of_the_fix(self):
-        disc = changed(MANIFEST, base=None, options={"until": "discovery", "reproduce_all": "no"}, observed__images={})
-        a = self.arm("a", [scored(["at the fix", "rejected"], checked=False), scored(["at the fix", "never raised"], checked=False)] * 2, [disc] * 4)
-        b = self.arm("b", [scored(["at the fix", "at the fix"], checked=False)] * 4, [disc] * 4)
+        disc = changed(MANIFEST, base=None, options={"until": "discovery", "reproduce_all": "no"}, observed__images={},
+                       observed__layers=["inventory", "build", "context", "discovery"])
+        a = self.arm("a", [scored(["at the fix", "rejected"], checked=False, staged=False), scored(["at the fix", "never raised"], checked=False, staged=False)] * 2,
+                     [disc] * 4)
+        b = self.arm("b", [scored(["at the fix", "at the fix"], checked=False, staged=False)] * 4, [disc] * 4)
         status, text = self.compared(a, b)
         self.assertEqual(status, 0, text)
         self.assertIn("a defect is reached when an upheld point is at its fix: 8 record(s) were not checked", text)
@@ -1158,7 +1354,7 @@ class Compare(ts.Scratch):
         b = self.arm("b", [scored(["silenced"], staged=dict(staged, clusters_refused=0), refused=0)] * 4, [MANIFEST] * 4)
         status, text = self.compared(a, b)
         self.assertEqual(status, 0, text)
-        self.assertRegex(self.line(text, "M tokens per defect reached"), r"2 \[2–2\] +2 \[2–2\] +no difference shown \(p = 1\.000\)")
+        self.assertRegex(self.line(text, "M tokens per defect reached"), r"2 \[2–2\] +2 \[2–2\] +no difference shown \(p = 1\.000; ")
         self.assertRegex(self.line(text, "clusters refused"), r"1 \[1–1\] +0 \[0–0\] +B better \(p = 0\.029\)$")
         self.assertIn("tokens are those of the layers each staged run ran", text)
 
@@ -1185,6 +1381,146 @@ class Compare(ts.Scratch):
         self.assertEqual(status, 0, text)
         self.assertNotIn("clusters refused", text)
         self.assertNotIn("refused by the provider", text)
+
+    def test_arms_with_and_without_the_patch_layer_differ_by_their_layers(self):
+        # Without the patch layer a clone holds no mined inputs; with it, what the patch layer wrote.
+        mined = {"semantics": "s1", "test_conventions": "t1", "guidelines": "g1"}
+        without = changed(MANIFEST, observed__patch_inputs={})
+        with_patch = changed(MANIFEST, options={"layers": "reproduction,patch"}, observed__patch_inputs=mined,
+                             observed__layers=["discovery", "reproduction", "patch"])
+        a = self.arm("a", [scored(["silenced"])] * 2, [without] * 2)
+        b = self.arm("b", [scored(["patched"])] * 2, [with_patch] * 2)
+        status, text = self.compared(a, b, ["options.layers"])
+        self.assertEqual(status, 0, text)
+        self.assertIn("factor options.layers: options.layers A reproduction | B reproduction,patch", text)
+        # What the patch layer read still differs only with what it is read from.
+        b = self.arm("c", [scored(["patched"])] * 2, [changed(MANIFEST, observed__patch_inputs=mined)] * 2)
+        status, text = self.compared(a, b, ["config.reproduction.model"])
+        self.assertEqual(status, 2)
+        self.assertIn("observed.patch_inputs", text)
+
+    def test_a_location_explains_the_configuration_s_text_and_nothing_read_from_a_table(self):
+        mine, other = (changed(MANIFEST, config__llm__api_key_file=k, config_text="the text " + k, config_sha256=k) for k in ("/keys/mine", "/keys/other"))
+        a = self.arm("a", [scored(["silenced"])] * 2, [changed(mine, observed__patch_inputs={"semantics": "s1"})] * 2)
+        b = self.arm("b", [scored(["silenced"])] * 2, [changed(other, observed__patch_inputs={"semantics": "s2"})] * 2)
+        status, text = self.compared(a, b)
+        self.assertEqual(status, 2, text)
+        self.assertIn("between the arms, outside the factors, observed.patch_inputs.semantics: A s1 | B s2", text)
+        # The text alone, with the key's place in it, is no difference.
+        a = self.arm("c", [scored(["silenced"])] * 2, [mine] * 2)
+        b = self.arm("d", [scored(["silenced"])] * 2, [other] * 2)
+        self.assertEqual(self.compared(a, b)[0], 0)
+
+    def test_a_record_is_held_to_the_code_its_manifest_observed(self):
+        a = self.arm("a", [scored(["silenced"])] * 2, [MANIFEST] * 2)
+        # Scored again in place by other code after its manifest was observed.
+        b = self.arm("b", [scored(["silenced"]), scored(["silenced"], measured="d9")], [MANIFEST] * 2)
+        status, text = self.compared(a, b)
+        self.assertEqual(status, 2)
+        self.assertIn("B: %s was scored by measurement code d9, not the code its manifest observed (d1)" % b[1], text)
+        # A record scored before records named the code.
+        old = scored(["silenced"])
+        del old["total"]["measured"]
+        b = self.arm("c", [scored(["silenced"]), old], [MANIFEST] * 2)
+        status, text = self.compared(a, b)
+        self.assertEqual(status, 2)
+        self.assertIn("does not name the measurement code that scored it", text)
+
+    def test_a_record_scored_on_code_no_review_holds_is_compared_only_when_told(self):
+        a = self.arm("a", [scored(["silenced"], reviewed=False)] * 2, [MANIFEST] * 2)
+        b = self.arm("b", [scored(["silenced"])] * 2, [MANIFEST] * 2)
+        status, text = self.compared(a, b)
+        self.assertEqual(status, 2)
+        self.assertIn("A: %s was scored by measurement code no review holds (d1)" % a[0], text)
+        out = io.StringIO()
+        self.assertEqual(compare.compare(a, b, out=out, unreviewed=True), 0, out.getvalue())
+        self.assertIn("measurement code: 2 record(s) scored on code no review holds, compared all the same (--unreviewed)", out.getvalue())
+        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "compare.py"), "--unreviewed", *a, "--", *b], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # Scored before the review, on the code it holds: as reviewed.
+        was = compare.reviewed_digest
+        compare.reviewed_digest = lambda: "d1"
+        try:
+            self.assertEqual(self.compared(a, b)[0], 0)
+        finally:
+            compare.reviewed_digest = was
+
+    def test_a_staged_record_is_measured_only_when_checked_and_complete(self):
+        good = [scored(["silenced"])] * 2
+        # Its upstream check did not run: the headline would turn to the place of the fix.
+        unchecked = self.arm("a", [scored(["silenced"]), scored(["at the fix"], checked=False)], [MANIFEST] * 2)
+        status, text = self.compared(unchecked, self.arm("b", good, [MANIFEST] * 2))
+        self.assertEqual(status, 2)
+        self.assertIn("A: the reproducers of %s were not run with the fixes in (check: none)" % unchecked[1], text)
+        # Scored by hand without what its staged layers did.
+        bare = scored(["silenced"], staged=False)
+        status, text = self.compared(self.arm("c", [scored(["silenced"]), bare], [MANIFEST] * 2), self.arm("d", good, [MANIFEST] * 2))
+        self.assertEqual(status, 2)
+        self.assertIn("is a staged repeat's record without what its staged layers did", text)
+        # A scan through reproduction, no staged run: complete by its own record, else refused.
+        scan = changed(MANIFEST, base=None)
+        complete = dict(scored(["silenced"], staged=False))
+        complete["total"] = dict(complete["total"], reproduction={"complete": True})
+        cut = dict(complete, total=dict(complete["total"], reproduction={"complete": False, "incomplete": "of 9 cluster(s) to do, 3 cut short by the model"}))
+        silent = dict(complete, total={k: v for k, v in complete["total"].items() if k != "reproduction"})
+        status, text = self.compared(self.arm("e", [complete] * 2, [scan] * 2), self.arm("f", [complete] * 2, [scan] * 2))
+        self.assertEqual(status, 0, text)
+        status, text = self.compared(self.arm("g", [complete, cut], [scan] * 2), self.arm("h", [complete, silent], [scan] * 2))
+        self.assertEqual(status, 2)
+        self.assertIn("is of a run that left clusters untried or cut short (of 9 cluster(s) to do, 3 cut short by the model)", text)
+        self.assertIn("ran reproduction and does not say how its clusters ended", text)
+
+    def test_silenced_is_counted_over_the_defects_the_check_spoke_for_in_every_record(self):
+        # case-1's fix did not build in one record of B: unknown there, and left out of silenced everywhere.
+        a = self.arm("a", [scored(["silenced", "at the fix"])] * 4, [MANIFEST] * 4)
+        b = self.arm("b", [scored(["silenced", "silenced"])] * 3 + [scored(["silenced", "reproduced"], unchecked=[1])], [MANIFEST] * 4)
+        status, text = self.compared(a, b)
+        self.assertEqual(status, 0, text)
+        self.assertIn("silenced and patched are counted over the 1 defect(s) the check spoke for in every record; left out, where it could not say in "
+                      "some: case-1 (1 record(s))", text)
+        self.assertRegex(self.line(text, "silenced by its fix"), r"1 \[1–1\] +1 \[1–1\] +no difference shown")
+        # Per defect, silenced of the records whose check spoke for it.
+        self.assertRegex(text, r"case-1 +4/4 \| 4/4 +4/4 \| 4/4 +0/4 \| 4/4 +0/4 \| 3/3 +0/4 \| 0/3")
+
+    def test_points_found_by_execution_are_counted_apart_with_no_direction(self):
+        a = self.arm("a", [scored(["silenced"], upheld=10, at_known=2, found=0)] * 4, [MANIFEST] * 4)
+        b = self.arm("b", [scored(["silenced"], upheld=13, at_known=2, found=3)] * 4, [MANIFEST] * 4)
+        status, text = self.compared(a, b)
+        self.assertEqual(status, 0, text)
+        self.assertRegex(self.line(text, "other upheld points"), r"8 \[8–8\] +8 \[8–8\] +no difference shown")
+        self.assertRegex(self.line(text, "found by execution"), r"0 \[0–0\] +3 \[3–3\] +the arms differ, neither better \(p = 0\.029\)$")
+
+    def test_how_small_p_can_be_is_said_with_the_ties_in_view(self):
+        # Three records against four: 2/C(7,3) without ties, but tied values can go lower.
+        a = self.arm("a", [scored(["silenced"] * 3 + ["at the fix"] * 2)] * 3, [MANIFEST] * 3)
+        b = self.arm("b", [scored(["silenced"] * 5)] * 4, [MANIFEST] * 4)
+        status, text = self.compared(a, b)
+        self.assertEqual(status, 0, text)
+        self.assertIn("with 3 and 4 record(s) p is never below 0.029 (0.057 for values that do not tie)\n", text)
+        self.assertNotIn("so none can be shown", text)
+        self.assertRegex(self.line(text, "silenced by its fix"), r"B better \(p = 0\.029\)$")
+        self.assertEqual(compare.verdict([0, 0], [1] * 6, True), "B better (p = 0.036)")
+        self.assertTrue(compare.verdict([0, 0, 1], [1] * 3, True).endswith("cannot show less than 0.400)"))
+
+    def test_arms_run_one_after_the_other_are_named_as_such(self):
+        early = [changed(MANIFEST, made_at="2026-11-%02dT00:00:00Z" % d) for d in (1, 2)]
+        late = [changed(MANIFEST, made_at="2026-11-%02dT00:00:00Z" % d) for d in (3, 4)]
+        _, text = self.compared(self.arm("a", [scored(["silenced"])] * 2, early), self.arm("b", [scored(["silenced"])] * 2, late))
+        self.assertIn("note: every run of A was made before every run of B", text)
+        _, text = self.compared(self.arm("c", [scored(["silenced"])] * 2, [early[0], late[0]]), self.arm("d", [scored(["silenced"])] * 2, [early[1], late[1]]))
+        self.assertNotIn("was made before every run", text)
+
+    def test_a_record_or_manifest_cut_short_is_refused_by_name(self):
+        a = self.arm("a", [scored(["silenced"])] * 2, [MANIFEST] * 2)
+        b = self.arm("b", [scored(["silenced"])] * 2, [MANIFEST] * 2)
+        with open(compare.manifest_of(b[1])) as fh:
+            text = fh.read()
+        with open(compare.manifest_of(b[1]), "w") as fh:
+            fh.write(text[:300])
+        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "compare.py"), *a, "--", *b], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("B: the manifest %s is not whole JSON" % compare.manifest_of(b[1]), r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
 
     def test_the_command_line(self):
         a = self.arm("a", [scored(["silenced"])], [MANIFEST])
@@ -1294,6 +1630,24 @@ class Manifest(Base):
         # What the patch layer read, as the scan holds it; the data directory caches it by tree.
         self.assertEqual(seen["patch_inputs"], {k: sha256(self.file(k + ".json")) for k in ("semantics", "test_conventions", "guidelines")})
         self.assertEqual((seen["measurement"], seen["binaries_changed"]), (made["measurement"], []))
+
+    def test_observe_records_the_images_of_the_variants_the_run_took(self):
+        # The profile maps two images; the run's reproduction took one.
+        profile = os.path.join(self.data, "profiles", "0123456789ab" + "cd" * 26 + ".json")
+        p = json.load(open(profile))
+        p["sanitized_images"]["thread"] = "img-thread:0123456789ab"
+        write_json(profile, p)
+        out = self.at("m.manifest.json")
+        self.make(out)
+        docker = executable(self.at("docker"), '#!/bin/sh\n[ "$1 $2" = "image inspect" ] && echo "sha256:$5"\n')
+        r = self.observe(out, env={"NGNOMES_DOCKER": docker})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        seen = json.load(open(out))["observed"]
+        self.assertEqual(sorted(seen["images"]), ["address+undefined"], "an image the run never took says nothing of it")
+        # One whose image another run rebuilt under the same tag is no difference between two runs that did not take it.
+        self.ran_after([dict(self.later[0], summary="1 cluster(s); variants: address+undefined: reused img-address:0123456789ab | thread: built img-thread:0123456789ab (12 sanitizer symbol reference(s), 3 coverage note(s))")])
+        self.observe(out, env={"NGNOMES_DOCKER": docker})
+        self.assertEqual(sorted(json.load(open(out))["observed"]["images"]), ["address+undefined", "thread"])
 
     def test_observe_names_a_binary_rebuilt_during_the_run_and_takes_the_digest_again(self):
         out = self.at("m.manifest.json")

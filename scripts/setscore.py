@@ -14,14 +14,18 @@ files and nothing else. This reads what it stored and says, per defect,
 the last of these stages it reached:
 
   never raised     no point in a function the fix changes
-  not verified     points there, at least one never given a verifier
+  not verified     points there, at least one never given a verifier (a
+                   placeholder verdict, no evidence and the verifier's
+                   own words, Verification::unassessed, is none)
   rejected         every point there was given a verifier and none upheld
   elsewhere        a point there was upheld, but no upheld point quotes
                    code within N lines of a line the fix changes
   at the fix       an upheld point (confirmed or plausible, in any
-                   function) quotes such code: its evidence holds a line
-                   of the fixed function that stands within N lines of a
-                   changed one
+                   function) quotes such code: its evidence names the
+                   fixed function (`NAME:`, or the name and a qualifier
+                   before the colon, `NAME (file.c:12):`; a point filed in
+                   the function itself need not) and holds a line of it
+                   that stands within N lines of a changed one
   reproduced       a reproducer matched for a point at the fix (its own
                    candidate, not another member of its cluster: a cluster
                    is a claim of one root cause, and the stage below is
@@ -36,10 +40,30 @@ the last of these stages it reached:
                    reproducer of any other point counts for nothing
                    here, so a reproduction limited to these points
                    (--only-functions) leaves out nothing that could be
-                   credited
-  patched          a validated patch exists for the cluster of one of
-                   those reproducers; `overlap` says whether it changes a
-                   function the fix changes
+                   credited. It does not need a point at the fix: one
+                   filed in the fixed function can be silenced
+  patched          a patch the patch layer accepted
+                   (PatchValidation::is_accepted: every criterion, the
+                   judge's included) exists for the cluster of one of
+                   those silenced reproducers; `overlap` says whether it
+                   changes a function the fix changes. Where the check
+                   could not speak for the defect, a patch for the
+                   cluster of a reproducer at the fix that it did not
+                   answer for is counted apart (`patched_unchecked`), and
+                   the defect stays where it was
+
+The check is read reproducer by reproducer. On the tree as scanned a
+reproducer fires, is silent (it no longer fires, so nothing can silence
+it) or could not run, and one the check did not run is unchecked. With a
+fix in, one that fires there is silenced, still fires, is silent with a
+stacked fix's earlier fixes already (theirs, not this fix's), or could
+not be run (it did not build, the build with the fix failed): unchecked.
+A fix the check did not run (`checked: false`) leaves every reproducer
+of its defect unchecked. A defect the check spoke for has `still_fires`,
+the reproducers at its fix that still fire; one with a reproducer of its
+own left unchecked and none silenced has none, and the recall line
+counts it apart. A defect with no reproducer of its own has nothing a
+check could silence.
 
 "At the fix" is a statement about place, not about meaning: two defects
 in the same few lines are told apart only by `silenced`, or by a reader.
@@ -52,9 +76,15 @@ safeguards refused to reproduce stays at the stage it reached, marked
 "refused by the provider": nothing was concluded about it, and the
 count of such defects is printed beside the others.
 
-Beside the cases: what else the scan upheld (points at no known fix),
-and what the scan cost, per defect it reached. A scan that did not
-complete is scored as it stands, and the table says how it ended.
+Beside the cases: what else the scan upheld (points at no known fix: a
+point at a fix, or one whose reproducer a known fix silenced, is that
+defect's), and what the scan cost, per defect it reached. `at the fix`
+is counted by whether a point stands at the fix, in every line of the
+summary. A scan that did not complete is scored as it stands, and the
+table says how it ended. For a scan that ran reproduction the record
+says how its clusters ended (`reproduction`, by `outcomes`): one that
+left clusters untried, cut short, or stopped before they concluded is
+said to be so, since they read as tried and not reproduced.
 
 Recall is measured by execution (`silenced`); whether the other upheld
 points are real is not, so beside it stands a proxy by execution: how
@@ -62,7 +92,8 @@ each such point's reproduction ended. A reproducer of its own matched
 (with the signal it gave); the point was itself found by execution, a
 signal of the target raised while another point was reproduced, which
 the reproduction layer promotes to a candidate confirmed by its run and
-no verifier ever upheld; only its cluster's reproducer matched, made for
+no verifier ever upheld (its trigger reads unknown: nobody asked who
+decides it); only its cluster's reproducer matched, made for
 another member or the representative, which is a claim of one root
 cause and no more (a promoted record is filed under the cluster it was
 found in, but its candidate is no member, so it reproduces none of
@@ -70,22 +101,28 @@ them); the attempt concluded without a match; it never reached the
 candidate's file (`non-viable`), the provider's safeguards ended it
 (`refused`, as Reproducer::was_refused reads a record) or the model cut
 it short (`interrupted`, Reproducer::was_interrupted), and none of these
-concluded anything; or no attempt was made, as for most of them when
-reproduction was limited to what the scoreboard credits. The --json
-record carries it per point (`other_upheld`), and --review-queue writes
-those points, with the lines their verdicts quote, for a reader to
-judge. Judgments of readers and maintainers are kept in
-bench/ledger.json (scripts/ledger.py; --ledger names another file);
-where it holds judgments of the set's project, the points that stand
-where a judged point stood, in its class, are listed beside the proxy:
-as matches, never as decisions. A ledger that cannot be read is named
-there and changes nothing else.
+concluded anything; no attempt was made, as for most of them when
+reproduction was limited to what the scoreboard credits; or it is
+documented behaviour, a misuse of the interface its documentation
+describes, which reproduction never takes. The --json record carries it
+per point (`other_upheld`) and counts those found by execution
+(`found_by_execution`), and --review-queue writes those points, with the
+lines their verdicts quote, for a reader to judge. Judgments of readers
+and maintainers are kept in bench/ledger.json (scripts/ledger.py;
+--ledger names another file); where it holds judgments of the set's
+project, the points that stand where a judged point stood, in its
+class, are listed beside the proxy: as matches, never as decisions. A
+ledger that cannot be read is named there and changes nothing else.
 
 A check record (--checked) that ran none of the scan's matched
 reproducers was made before them, as when a resume replaced them: it is
-read as no check. The --json record carries the digest of the
-measurement code that scored it (scripts/measured.py digest), and
---summary says when its records were scored by different code.
+read as no check, and so is one that could run none of them on the tree
+as scanned. A scan whose reproduction matched nothing has nothing to
+check. The --json record, written aside and moved into place, carries
+the digest of the measurement code that scored it (scripts/measured.py
+digest) and whether its review held then (`reviewed`), and the
+scoreboard and --summary say when its records were scored by different
+code or by code no review held.
 
 A set is dev or held-out per layer (`splits`: a project whose scans
 were read to change a layer is dev data for that layer), so "by half"
@@ -113,9 +150,11 @@ the points upheld at a fix. setbench.sh writes them to
 
 --summary adds up the records several runs wrote with --json, leaving
 out, by name, a scan that did not complete; a file given that is no
-scored record (a run report beside one) is passed over. --status prints
-how a scan ended: `Completed` only when it completed, and with LAYER
-only when it also ran that layer. Nothing here knows any project.
+scored record (a run report or a review queue beside one, a file cut
+short) is passed over, by name. --status prints how a scan ended:
+`Completed` only when it completed, and with LAYER only when it also ran
+that layer and did not skip it (a layer that could not run records
+itself as `skipped: …`). Nothing here knows any project.
 """
 import json, os, re, subprocess, sys
 
@@ -132,8 +171,62 @@ BY_LAYER = (("at the fix", "discovery", lambda r: bool(r["at_fix"])),
             ("patched", "patch", lambda r: bool(r["patched"])))
 # How the reproduction of a point upheld at no known fix ended, what
 # shows most first; the first three with the signal a matched run gave.
-REPRODUCTION = ("own reproducer", "found by execution", "through its cluster", "not reproduced", "non-viable", "refused", "interrupted", "not tried")
+# Documented behaviour (a misuse its documentation describes) is never
+# reproduced, so it says nothing of the reproduction limit.
+REPRODUCTION = ("own reproducer", "found by execution", "through its cluster", "not reproduced", "non-viable", "refused", "interrupted", "not tried",
+                "documented behaviour")
 SIGNALLED = REPRODUCTION[:3]
+# What the reproduction and patch agents note (crates/ngnomes-repro/src/agent.rs,
+# crates/ngnomes-patch/src/agent.rs, crates/ngnomes-orchestrator/src/llm.rs):
+# the model stopped answering; the scan's token budget stopped the agent;
+# the layer's deadline or the operator stopped the cluster before it
+# concluded. A cluster's own cap ("cluster token cap reached") ends an
+# attempt the configuration bounds, which is a try like any other.
+UNAVAILABLE_NOTE = "model unavailable:"
+SCAN_BUDGET_NOTE = "stopped: token budget exhausted"
+STOPPED_NOTES = ("layer deadline reached", "skipped by the operator")
+# The layers' own counts of the clusters they left without a record
+# (crates/ngnomes-repro/src/lib.rs, crates/ngnomes-patch/src/lib.rs).
+LEFT_COUNTS = re.compile(r"(\d+) (?:skipped for time|failed \(see notes\)|skipped \(no sanitizer (?:variant|image)\))")
+BEYOND = re.compile(r"(\d+) cluster\(s\) beyond reproduction\.max_clusters")
+
+
+def accepted(validation):
+    """PatchValidation::is_accepted: every criterion holds. It applies,
+    compiles, silences the reproducers with their landmark lines still
+    reached (or no coverage to say) and no new signal, passes the suite,
+    trips no screen, leaves the project's lint as it was, was judged a
+    root-cause fix (or no judge was required), and has the regression
+    test its conventions call for."""
+    v = validation or {}
+    fb, pa = v.get("regression_test_fails_before"), v.get("regression_test_passes_after")
+    regression = (fb is True and pa is True) if v.get("regression_test_required") else (pa is not False and fb is not False)
+    judge = v.get("judge")
+    judged = judge.get("verdict") == "root_cause" if isinstance(judge, dict) else not v.get("judge_required")
+    return bool(v.get("applies") and v.get("compiles") and v.get("repro_mitigated") and v.get("tests_pass") and v.get("landmarks_still_reached") is not False
+                and v.get("no_new_signal") and not v.get("circumvention_flags") and v.get("lint_clean") is not False and judged and regression)
+
+
+def unassessed(v):
+    """Verification::unassessed: the verifier ran out of steps or answered
+    in prose, and the record holds a placeholder verdict that says nothing
+    about the point."""
+    return not (v or {}).get("evidence") and str((v or {}).get("reasoning") or "").startswith("verifier ")
+
+
+def verdict_of(p):
+    """A point's verdict as the scoreboard reads it: none for a
+    placeholder, which no verifier reached."""
+    v = p.get("verification") or {}
+    return None if unassessed(v) else v.get("verdict")
+
+
+def names(line, function):
+    """Whether an evidence line names `function` by its prefix, as a
+    verifier writes the function a quote is of: the name and a colon
+    (`fill:`), or the name and a qualifier up to the first colon
+    (`fill (lib/a.c:12):`, `fill (a caller):`, `fill copy pass:`)."""
+    return re.match(r"\s*%s\b[^:\n]{0,80}:" % re.escape(function), line) is not None
 
 
 def splits_of(st, data=None):
@@ -165,12 +258,38 @@ def half(row, layer):
     return (row.get("splits") or {}).get(layer) or row.get("split") or "other"
 
 
+def reproduced(r):
+    """Reproducer::reproduced: the predicted signal in the predicted place."""
+    return bool(r.get("expected_matched")) and r.get("outcome") != "NotReproduced"
+
+
 def was_interrupted(r):
     """Reproducer::was_interrupted: cut short by the model and not
     reproduced (the predicted signal in the predicted place). A record
     written before the flag says so in its notes."""
-    reproduced = r.get("expected_matched") and r.get("outcome") != "NotReproduced"
-    return not reproduced and (bool(r.get("interrupted")) or "model unavailable:" in (r.get("notes") or ""))
+    return not reproduced(r) and (bool(r.get("interrupted")) or UNAVAILABLE_NOTE in (r.get("notes") or ""))
+
+
+def budget_stopped(r):
+    """Stopped by the scan's token budget before it concluded."""
+    return not reproduced(r) and not was_interrupted(r) and SCAN_BUDGET_NOTE in str(r.get("notes") or "")
+
+
+def stopped_early(r):
+    """Stopped by the layer's deadline or by the operator before it
+    concluded: the agent breaks at an iteration's start, possibly before
+    the first, and the record says so in its notes."""
+    notes = str(r.get("notes") or "")
+    return not reproduced(r) and not was_interrupted(r) and not budget_stopped(r) and any(n in notes for n in STOPPED_NOTES)
+
+
+def patch_cut_short(patch):
+    """Patch::was_interrupted, and a stop that concluded nothing: not
+    accepted, and the model stopped answering, a stop left edits the
+    judge never saw (`interrupted`), or the layer's deadline or the
+    operator stopped the cluster."""
+    notes = str(patch.get("notes") or "")
+    return not accepted(patch.get("validation")) and (bool(patch.get("interrupted")) or UNAVAILABLE_NOTE in notes or any(n in notes for n in STOPPED_NOTES))
 
 
 def signal(r):
@@ -185,9 +304,11 @@ def signal(r):
 
 def trigger_of(p):
     """Verification::trigger: who decides the trigger, as the verifier
-    found it. A rejection and a placeholder verdict say nothing."""
+    found it. A rejection and a placeholder verdict say nothing, and
+    neither does the verdict of a point found by execution, which no
+    verifier looked at (Candidate::decided_by passes it over too)."""
     v = p.get("verification") or {}
-    if v.get("verdict") in (None, "rejected") or (not v.get("evidence") and (v.get("reasoning") or "").startswith("verifier ")):
+    if v.get("verdict") in (None, "rejected") or unassessed(v) or by_execution(p):
         return "unknown"
     if v.get("fault_only"):
         return "fault"
@@ -231,8 +352,13 @@ def reproduction_of(p, records, clusters_of, members_of):
     an attempt it took part in concluded, before what concluded nothing:
     no match, then never reaching the file, a refusal, an interruption.
     With no record, no attempt was made: no cluster holds the point, or
-    none of its clusters has a record."""
+    none of its clusters has a record. A misuse of the interface its
+    documentation describes (a contract quoted) is documented behaviour,
+    which reproduction never takes (`Verification::documented_misuse`)."""
     point = p["id"]
+    v = p.get("verification") or {}
+    if v.get("api_misuse_only") and v.get("contract"):
+        return "documented behaviour", None
     mine = [r for r in records if r.get("candidate") == point]
     theirs = [r for r in records if r.get("candidate") != point and r.get("cluster") in clusters_of.get(point, ())
               and r.get("candidate") in members_of.get(r.get("cluster"), ())]
@@ -270,19 +396,29 @@ def measured_digest():
     """The digest of the code that decides a score as this scoring reads
     it (scripts/measured.py digest, over bench/measured.json's paths), or
     None where the checkout has neither, or they cannot be read."""
+    return measured_state()[0]
+
+
+def measured_state():
+    """(digest, reviewed): the digest of the code that decides a score as
+    this scoring reads it, and whether the review in bench/measured.json
+    holds for it (scripts/measured.py status); (None, None) where the
+    checkout has neither, or they cannot be read."""
     root = os.path.dirname(HERE)
     code, listing = os.path.join(HERE, "measured.py"), os.path.join(root, "bench", "measured.json")
     if not (os.path.exists(code) and os.path.exists(listing)):
-        return None
+        return None, None
     try:
         import importlib.util
         spec = importlib.util.spec_from_file_location("ngnomes_bench_measured", code)
         measured = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(measured)
         with open(listing) as fh:
-            return measured.digest(root, json.load(fh))
+            digest = measured.digest(root, json.load(fh))
+        ok, _ = measured.status(root, listing)
+        return digest, bool(ok)
     except (Exception, SystemExit):
-        return None
+        return None, None
 
 
 def git(repo, *args):
@@ -370,7 +506,23 @@ def meets(x, y):
     return s - 1 <= p <= s + n - 1
 
 
-def in_control(pl, hunks):
+def widened(a, b, blank):
+    """The old side of a hunk, (start, count), with the blank lines of the
+    old text on either side of it taken in: git's -U0 diff may align a
+    blank line with another one and so carry a change next to it into a
+    neighbouring hunk. None where no blank line borders it."""
+    first, last = (a, a + b - 1) if b else (a + 1, a)
+    lo, hi = first, last
+    while lo > 1 and blank(lo - 1):
+        lo -= 1
+    while blank(hi + 1):
+        hi += 1
+    if (lo, hi) == (first, last):
+        return None
+    return lo, hi - lo + 1
+
+
+def in_control(pl, hunks, blank=None):
     """A place of the set's tree in its control: the function's lines
     once the fixes are in, and the lines the case's own fix wrote there
     (for lines it only removed, the two lines that now meet). `hunks` is
@@ -381,22 +533,35 @@ def in_control(pl, hunks):
     the lines its fix changes, and a hunk is the case's when its own
     lines hold one of them (an insertion, the two lines it goes
     between). Another fix's hunk in the same function is not the case's;
-    one that git merged with the case's own comes whole."""
+    one that git merged with the case's own comes whole, and so does one
+    that only blank lines of the set's tree stand between and the case's
+    own change, where no hunk meets that change itself (`blank(n)`: line
+    n of the set's tree is blank; git merges across them). An insertion
+    after the function's last line is outside it."""
     lo, hi = pl["lines"]
     end = lambda a, b: a + b - 1 if b else a
+    inside = lambda a, b: not (end(a, b) < lo or (a > hi if b else a >= hi))
     own = pl.get("hunks")
+    found = [h for h in hunks if inside(h[0], h[1])]
+    if own is not None:
+        targets = [(h[0], h[1]) for h in own]
+        hits = lambda x, t: meets(x, t)
+    else:
+        targets = list(pl["changed"])
+        hits = lambda x, n: x[0] <= n <= (x[0] + x[1] - 1 if x[1] else x[0] + 1)
+    mine = {i for i, h in enumerate(found) if any(hits((h[0], h[1]), t) for t in targets)}
+    if blank is not None:
+        for t in targets:
+            if any(hits((h[0], h[1]), t) for h in found):
+                continue
+            wide = [i for i, h in enumerate(found) if i not in mine and widened(h[0], h[1], blank) and hits(widened(h[0], h[1], blank), t)]
+            mine.update(wide)
     changed = []
-    for a, b, c, d in hunks:
-        if end(a, b) < lo or a > hi:
-            continue
-        if own is not None:
-            mine = any(meets((a, b), (h[0], h[1])) for h in own)
-        else:
-            mine = any(a <= n <= (a + b - 1 if b else a + 1) for n in pl["changed"])
-        if mine:
+    for i, (a, b, c, d) in enumerate(found):
+        if i in mine:
             changed += list(range(c, c + d)) if d else [c, c + 1]
     return {"file": pl["file"], "function": pl["function"], "changed": changed,
-            "lines": [lo + sum(d - b for a, b, c, d in hunks if end(a, b) < lo), hi + sum(d - b for a, b, c, d in hunks if a <= hi)]}
+            "lines": [lo + sum(d - b for a, b, c, d in hunks if end(a, b) < lo), hi + sum(d - b for a, b, c, d in hunks if (a <= hi if b else a < hi))]}
 
 
 def in_words(status):
@@ -409,16 +574,185 @@ def in_words(status):
     return status or "unrecorded"
 
 
+def skipped(stage):
+    """Whether a layer's record says it did not run: it succeeded with
+    nothing done, `skipped: …` (no validated build, no Docker sandbox,
+    the build layer disabled)."""
+    return str(stage.get("summary") or "").startswith("skipped")
+
+
+def ran_layer(run, layer):
+    """Whether a scan's record holds a run of `layer` that succeeded and
+    did not skip."""
+    return any(s.get("stage") == layer and s.get("outcome") == "Succeeded" and not skipped(s) for s in run.get("stages") or [])
+
+
 def ended(scan_dir, layer=None):
     """How a scan ended, in words. `Completed` only when it completed and,
-    with `layer`, ran that layer to the end: a scan resumed in steps is
-    complete after each of them."""
+    with `layer`, ran that layer to the end, not skipping it: a scan
+    resumed in steps is complete after each of them."""
     path = os.path.join(scan_dir, "run.json")
     run = json.load(open(path)) if os.path.exists(path) else {}
     words = in_words(run.get("status"))
-    if words == "Completed" and layer and not any(s.get("stage") == layer and s.get("outcome") == "Succeeded" for s in run.get("stages") or []):
-        return "Completed without %s" % layer
+    if words == "Completed" and layer and not ran_layer(run, layer):
+        skip = next((s for s in run.get("stages") or [] if s.get("stage") == layer and s.get("outcome") == "Succeeded"), None)
+        return "Completed, but %s skipped: %s" % (layer, skip.get("summary")) if skip else "Completed without %s" % layer
     return words
+
+
+def outcomes(scan_dir, max_clusters=None, patch=None, patch_max=None):
+    """How a scan's clusters ended, from its records, for a scan whose
+    reproduction ran once on candidates no earlier reproduction had
+    clustered (a staged repeat, a scan run straight through). The
+    clusters to do are all but those beyond `reproduction.max_clusters`
+    (`max_clusters`, else the count the layer's own record gives). A
+    cluster is tried when its representative's record concluded: not cut
+    short by the model, not stopped by the scan's token budget, by the
+    layer's deadline or by the operator; one to do with no record failed
+    or was skipped (for time, or with no sanitizer image). Which clusters
+    were beyond the cap is not read from the store's order, which is not
+    the order the layer took them in: the clusters with no record, less
+    those beyond it, were not tried. With `patch` (by default: when the
+    scan ran its patch layer), the patch layer's clusters to do are those
+    whose representative's reproducer reproduced, the first `patch_max`
+    in the store's order (else every one, less those the layer's record
+    counts as skipped or failed), each tried when its patch record was
+    not cut short."""
+    path = os.path.join(scan_dir, "run.json")
+    try:
+        run = json.load(open(path)) if os.path.exists(path) else {}
+    except ValueError:
+        run = {}
+    stages = run.get("stages") or []
+    clusters = [c for c in lines_of_file(os.path.join(scan_dir, "clusters.jsonl")) if c.get("id")]
+    representative = {c["id"]: c.get("representative") for c in clusters}
+    own = {}
+    for r in lines_of_file(os.path.join(scan_dir, "reproducers.jsonl")):
+        if r.get("cluster") in representative and r.get("candidate") == representative[r["cluster"]]:
+            own[r["cluster"]] = r
+    ids = [c["id"] for c in clusters]
+    if max_clusters is not None:
+        beyond = max(0, len(ids) - max(1, int(max_clusters)))
+    else:
+        last = [s for s in stages if s.get("stage") == "reproduction" and s.get("outcome") == "Succeeded" and not skipped(s)][-1:]
+        m = BEYOND.search(str(last[0].get("summary") or "")) if last else None
+        beyond = min(len(ids), int(m.group(1))) if m else 0
+    out = {"clusters": len(ids), "to_do": len(ids) - beyond, "beyond_max_clusters": beyond, "cut_short": [], "stopped_by_budget": [], "stopped": [],
+           "reproduced": [], "refused": []}
+    out["untried"] = max(0, sum(1 for cid in ids if cid not in own) - beyond)
+    for cid in ids:
+        r = own.get(cid)
+        if r is None:
+            continue
+        if was_interrupted(r):
+            out["cut_short"].append(cid)
+        elif budget_stopped(r):
+            out["stopped_by_budget"].append(cid)
+        elif stopped_early(r):
+            out["stopped"].append(cid)
+        else:
+            if r.get("expected_matched") and not r.get("non_viable"):
+                out["reproduced"].append(cid)
+            if was_refused(r):
+                out["refused"].append(cid)
+    out["tried"] = out["to_do"] - out["untried"] - len(out["cut_short"]) - len(out["stopped_by_budget"]) - len(out["stopped"])
+    if patch is None:
+        patch = ran_layer(run, "patch")
+    if patch:
+        patches = {pr.get("cluster"): pr for pr in lines_of_file(os.path.join(scan_dir, "patches.jsonl")) if pr.get("cluster")}
+        ready = [cid for cid in ids if cid in own and reproduced(own[cid])]
+        if patch_max is not None:
+            todo = ready[:max(1, int(patch_max))]
+            untried = sum(1 for cid in todo if cid not in patches)
+        else:
+            todo = ready
+            last = [s for s in stages if s.get("stage") == "patch" and s.get("outcome") == "Succeeded" and not skipped(s)][-1:]
+            untried = sum(int(n) for n in LEFT_COUNTS.findall(str(last[0].get("summary") or ""))) if last else 0
+        out["patch_to_do"] = len(todo)
+        out["patch_untried"] = untried
+        out["patch_cut_short"] = [cid for cid in todo if cid in patches and patch_cut_short(patches[cid])]
+    return out
+
+
+def unfinished(o):
+    """What a scan's reproduction (and patching) left undone, in words, or
+    "" when nothing was."""
+    parts = []
+    if o["untried"]:
+        parts.append("%d not tried (failed, skipped for time or for want of a sanitizer image: the log's notes say which)" % o["untried"])
+    if o["cut_short"]:
+        parts.append("%d cut short by the model (a resumed scan tries them again)" % len(o["cut_short"]))
+    if o["stopped_by_budget"]:
+        parts.append("%d stopped by the scan's token budget (pipeline.max_tokens_per_scan)" % len(o["stopped_by_budget"]))
+    if o.get("stopped"):
+        parts.append("%d stopped by the layer's deadline or the operator before they concluded" % len(o["stopped"]))
+    said = "of %d cluster(s) to do, %s" % (o["to_do"], ", ".join(parts)) if parts else ""
+    patch = []
+    if o.get("patch_untried"):
+        patch.append("%d not tried" % o["patch_untried"])
+    if o.get("patch_cut_short"):
+        patch.append("%d cut short by the model, a token budget, the layer's deadline or the operator" % len(o["patch_cut_short"]))
+    if patch:
+        said += ("; " if said else "") + "of %d cluster(s) to patch, %s" % (o["patch_to_do"], ", ".join(patch))
+    return said
+
+
+def lines_of_file(path):
+    """The complete records of one of a scan's line files: a last line
+    still being written, or one that does not parse, is left out."""
+    if not os.path.exists(path):
+        return []
+    out = []
+    with open(path, "rb") as fh:
+        parts = fh.read().split(b"\n")
+    for part in parts[:-1]:
+        if part.strip():
+            try:
+                out.append(json.loads(part))
+            except ValueError:
+                continue
+    return out
+
+
+def read_check(record, matched):
+    """What a check record (`upstream_check`) says of each of the scan's
+    matched reproducers, per fix: `state` is each reproducer's state on
+    the tree as scanned as the check ran it (`fires`, `silent`,
+    `could_not_run`; absent where the check never ran it), and
+    `answers[case][id]` what the case's fix did to one that fires there:
+    `silenced` (silent with the fix in, its lines reached or not),
+    `still` (it fires with the fix in as well), `earlier` (silent with the
+    fix in, and silent already with the earlier fixes beneath a stacked
+    one, so it is theirs), `unrun` (it could not be run with the fix in:
+    it did not build, ran out of time, or the build with the fix failed).
+    `run_with` holds the cases whose fix the check ran: one that says
+    `checked: false` (the fix did not apply, or nothing fired to check)
+    has none; `seen` the reproducers the record names at all. A record
+    written before the check listed every run of the control names only
+    what fired, and every other reproducer it ran did not."""
+    ctl = record.get("control") or {}
+    seen = {r.get("reproducer") for r in ctl.get("runs") or [] if r.get("reproducer")} | set(ctl.get("fires") or [])
+    if "runs" in ctl:
+        state = {r.get("reproducer"): r.get("state") for r in ctl.get("runs") or [] if r.get("reproducer")}
+    else:
+        state = {r["id"]: "silent" for r in matched}
+    for rid in ctl.get("fires") or []:
+        state[rid] = "fires"
+    rank = {"silenced": 0, "still": 1, "earlier": 2, "unrun": 3}
+    answers, run_with = {}, set()
+    for rec in record.get("fixes") or []:
+        case = rec.get("case")
+        mine = answers.setdefault(case, {})
+        if rec.get("checked") is False:
+            continue
+        run_with.add(case)
+        said = [("silenced", rec.get("silenced")), ("silenced", rec.get("silent_unreached")), ("still", rec.get("still")), ("unrun", rec.get("could_not_run")),
+                ("earlier", [r.get("reproducer") for r in rec.get("runs") or [] if r.get("state") == "silent"])]
+        for kind, ids in said:
+            for rid in ids or []:
+                if rid and (rid not in mine or rank[kind] < rank[mine[rid]]):
+                    mine[rid] = kind
+    return state, answers, run_with, seen
 
 
 def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=None, control_record=None, ledger=LEDGER):
@@ -431,13 +765,19 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
         fixed = set(json.load(open(control_record)).get("fixed") or [])
         left_out = [c["id"] for c in st["cases"] if c["id"] not in fixed]
         st["cases"] = [c for c in st["cases"] if c["id"] in fixed]
-        # The control's own text and line numbers.
-        hunks = {}
+        # The control's own text and line numbers; the set's tree is its HEAD.
+        hunks, before = {}, {}
         for path in st["files"]:
             found = (HUNK.match(l) for l in git(control, "diff", "--no-renames", "-U0", "HEAD", "--", path).split("\n"))
             hunks[path] = [(int(m.group(1)), int(m.group(2)) if m.group(2) is not None else 1, int(m.group(3)), int(m.group(4)) if m.group(4) is not None else 1) for m in found if m]
+            before[path] = git(control, "show", "HEAD:%s" % path).split("\n")
+
+        def blank_in(path):
+            old = before.get(path) or []
+            return lambda n: 1 <= n <= len(old) and not old[n - 1].strip()
+
         for case in st["cases"]:
-            case["places"] = [in_control(pl, hunks.get(pl["file"], [])) for pl in case.get("places") or []]
+            case["places"] = [in_control(pl, hunks.get(pl["file"], []), blank_in(pl["file"])) for pl in case.get("places") or []]
     points = load(os.path.join(scan_dir, "candidates.jsonl"))
     by_id = {p["id"]: p for p in points}
     records = load(os.path.join(scan_dir, "reproducers.jsonl"))
@@ -448,27 +788,39 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
     refused = [r for r in records if was_refused(r)]
     refused_clusters = {r.get("cluster") for r in refused if r.get("cluster")}
     in_refused = {r.get("candidate") for r in refused} | {m for cl in clusters if cl.get("id") in refused_clusters for m in cl.get("members") or []}
-    patches = [p for p in load(os.path.join(scan_dir, "patches.jsonl")) if all((p.get("validation") or {}).get(k) for k in ("applies", "compiles", "repro_mitigated", "tests_pass"))]
-    silenced, unreached = {}, {}
+    # A patch counts when the patch layer accepted it (PatchValidation::is_accepted).
+    patches = [p for p in load(os.path.join(scan_dir, "patches.jsonl")) if accepted(p.get("validation"))]
+    run = json.load(open(os.path.join(scan_dir, "run.json"))) if os.path.exists(os.path.join(scan_dir, "run.json")) else {}
     record = json.load(open(checked)) if checked and os.path.exists(checked) else {}
+    state, answers, run_with, seen = read_check(record, matched) if record else ({}, {}, set(), set())
     # A check that ran none of the scan's matched reproducers was made
-    # before them (a resume replaced them): it checked nothing of this scan.
-    ctl = record.get("control") or {}
-    ran_by_check = {r.get("reproducer") for r in ctl.get("runs") or []} | set(ctl.get("fires") or [])
-    stale = bool(record) and bool(matched) and not any(r["id"] in ran_by_check for r in matched)
-    if stale:
-        record = {}
+    # before them (a resume replaced them): it checked nothing of this
+    # scan. One that could run none of those it was given on the tree as
+    # scanned says nothing either.
+    listed = [r for r in matched if r["id"] in seen]
+    stale = bool(record) and bool(matched) and not listed
+    blind = bool(record) and bool(matched) and bool(listed) and not any(state.get(r["id"]) in ("fires", "silent") for r in listed)
+    check = "predates the reproducers" if stale else "could run none of them" if blind else "run" if record else None
+    if stale or blind:
+        record, state, answers, run_with = {}, {}, {}, set()
+    # A scan whose reproduction ran and matched nothing has nothing a check could silence.
+    if check is None and not matched and ran_layer(run, "reproduction"):
+        check = "nothing to check"
+    usable = check in ("run", "nothing to check")
     # A reproducer that no longer fires on the scanned tree itself counts for nothing.
-    live = set((record.get("control") or {}).get("fires") or [])
-    # The cases whose fix the reproducers were run with: a record that
-    # says `checked: false` (the fix did not apply to the set's tree, or
-    # nothing fired to check) says nothing of what still fires.
-    ran = set()
-    for rec in record.get("fixes") or []:
-        silenced.setdefault(rec["case"], []).extend(rec.get("silenced") or [])
-        unreached.setdefault(rec["case"], []).extend(rec.get("silent_unreached") or [])
-        if rec.get("checked") is not False:
-            ran.add(rec["case"])
+    live = {rid for rid, s in state.items() if s == "fires"}
+
+    def answer(rid, case):
+        """What the check says the case's fix did to one reproducer:
+        silenced, still, earlier, dead (it no longer fires on the tree as
+        scanned, so nothing can silence it) or unrun."""
+        s = state.get(rid)
+        if s == "silent":
+            return "dead"
+        if s != "fires" or case not in run_with:
+            return "unrun"
+        return answers.get(case, {}).get(rid, "unrun")
+
     texts = {}
 
     def lines_of(path):
@@ -480,21 +832,19 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
             texts[path] = text.split("\n")
         return texts[path]
 
-    def verdict(p):
-        return (p.get("verification") or {}).get("verdict")
-
+    verdict = verdict_of
     upheld = [p for p in points if verdict(p) in UPHELD]
     attributed, rows = set(), []
     for case in st["cases"]:
         places = case.get("places") or []
-        names = {(pl["file"], pl["function"]) for pl in places}
-        there = [p for p in points if (p.get("primary_location", {}).get("file"), p.get("function_name")) in names]
+        names_of = {(pl["file"], pl["function"]) for pl in places}
+        there = [p for p in points if (p.get("primary_location", {}).get("file"), p.get("function_name")) in names_of]
         at_fix = []
         for p in upheld:
             evidence = (p.get("verification") or {}).get("evidence") or []
             for pl in places:
                 own = p.get("function_name") == pl["function"] and p.get("primary_location", {}).get("file") == pl["file"]
-                said = [e for e in evidence if e.lstrip().startswith(pl["function"] + ":") or (own and not re.match(r"\s*[A-Za-z_]\w*:\s", e))]
+                said = [e for e in evidence if names(e, pl["function"]) or (own and not re.match(r"\s*[A-Za-z_]\w*:\s", e))]
                 quoted = sorted({n for e in said for n in quoted_lines(e, lines_of(pl["file"]), pl["lines"][0], pl["lines"][1])})
                 if pl["changed"] and near(quoted, pl["changed"], window):
                     at_fix.append(p)
@@ -505,13 +855,25 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
         # fix changes. Only a reproducer of one of them is credited, as in
         # `reproduced` not through another member of its cluster.
         own = ids | {p["id"] for p in there}
-        quiet = [r for r in matched if r.get("candidate") in own and (r["id"] in silenced.get(case["id"], []) or r["id"] in unreached.get(case["id"], []))]
-        repro_clusters = {r.get("cluster") for r in (quiet or repro) if r.get("cluster")}
-        mine = [p for p in patches if p.get("cluster") in repro_clusters]
+        mine_matched = [r for r in matched if r.get("candidate") in own]
+        told = {r["id"]: answer(r["id"], case["id"]) for r in mine_matched} if usable else {}
+        quiet = [r for r in mine_matched if told.get(r["id"]) == "silenced"]
+        unrun = [r for r in mine_matched if told.get(r["id"]) == "unrun"]
+        # The check speaks for the defect when it silenced a reproducer of
+        # it, or said what the fix did to every one of them.
+        spoke = usable and (bool(quiet) or not unrun)
+        # `patched` is a patch for the cluster of a silenced reproducer.
+        # Where the check could not speak for the defect, a patch for the
+        # cluster of a reproducer at the fix that it did not answer for is
+        # counted apart, as not checked.
+        quiet_clusters = {r.get("cluster") for r in quiet if r.get("cluster")}
+        mine = [p for p in patches if p.get("cluster") in quiet_clusters]
+        open_clusters = set() if spoke else {r.get("cluster") for r in repro if r.get("cluster") and (not usable or told.get(r["id"]) == "unrun")}
+        loose = [p for p in patches if p.get("cluster") in open_clusters]
         # A patch overlaps the fix when one of its hunks, numbered in the
         # scanned tree, lies in a function the fix changes.
         overlap = False
-        for p in mine:
+        for p in mine or loose:
             path = None
             for line in p.get("diff", "").split("\n"):
                 if line.startswith("+++ "):
@@ -536,7 +898,9 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
             stage = "not verified"
         else:
             stage = "rejected"
-        attributed |= ids
+        # The points credited to the defect: those at its fix, and the
+        # upheld ones whose reproducer its fix silenced, wherever filed.
+        attributed |= ids | {r.get("candidate") for r in quiet if verdict(by_id.get(r.get("candidate")) or {}) in UPHELD}
         best = sorted(at_fix, key=lambda p: (verdict(p) != "confirmed", -p.get("priority", 0)))
         # Held at the fix by a refusal: no point there reproduced, and one sits in a refused cluster.
         refusals = sum(1 for p in at_fix if p["id"] in in_refused) if stage == "at the fix" else 0
@@ -544,11 +908,15 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
                      "fixed_on": case.get("fixed_on"), "placed": bool(places), "stage": stage, "refused": refusals, "raised": len(there),
                      "verified": sum(1 for p in there if verdict(p) is not None), "upheld": sum(1 for p in there if verdict(p) in UPHELD),
                      "at_fix": [{"id": p["id"], "verdict": verdict(p), "title": p.get("title", ""), "sources": p.get("sources", []), "function": p.get("function_name")} for p in best],
-                     "reproduced": len(repro), "silenced": len(quiet), "still_fires": sum(1 for r in repro if r not in quiet) if case["id"] in ran else None,
-                     "patched": len(mine), "patch_overlaps_fix": overlap if mine else None})
-    run = json.load(open(os.path.join(scan_dir, "run.json"))) if os.path.exists(os.path.join(scan_dir, "run.json")) else {}
+                     "reproduced": len(repro), "silenced": len(quiet),
+                     "still_fires": sum(1 for r in repro if told.get(r["id"]) == "still") if spoke else None,
+                     "unchecked_reproducers": len(unrun) if usable else len(mine_matched),
+                     "patched": len(mine), "patched_unchecked": len(loose), "patch_overlaps_fix": overlap if mine or loose else None})
     tok = run.get("tokens") or {}
-    total = {"set": set_id, "control": bool(control), "reproducers": len(matched), "refused_clusters": len(refused), "reproducers_firing_again": len([r for r in matched if r["id"] in live]) if record else None, "scan": os.path.basename(scan_dir.rstrip("/")), "points": len(points), "verdicts": sum(1 for p in points if verdict(p)),
+    total = {"set": set_id, "control": bool(control), "reproducers": len(matched), "refused_clusters": len(refused),
+             "reproducers_run_by_check": sum(1 for r in matched if state.get(r["id"]) in ("fires", "silent")) if usable else None,
+             "reproducers_firing_again": len([r for r in matched if r["id"] in live]) if usable else None,
+             "scan": os.path.basename(scan_dir.rstrip("/")), "points": len(points), "verdicts": sum(1 for p in points if verdict(p)),
              "upheld": len(upheld), "confirmed": sum(1 for p in upheld if verdict(p) == "confirmed"), "upheld_at_a_known_fix": len(attributed),
              "tokens": tok.get("prompt_tokens", 0) + tok.get("completion_tokens", 0),
              "fresh_tokens": tok.get("prompt_tokens", 0) - tok.get("cached_tokens", 0) + tok.get("completion_tokens", 0), "status": run.get("status")}
@@ -559,8 +927,16 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
     for r in rows:
         r["splits"] = splits
     # What the check said of this scan's reproducers: run, run before them
-    # (read as no check), or never made.
-    total["check"] = "predates the reproducers" if stale else "run" if record else None
+    # or able to run none of them (each read as no check), nothing to check
+    # (the reproduction matched nothing), or never made.
+    total["check"] = check
+    # How the reproduction (and patching) ended, for a scan that ran it:
+    # one that left clusters untried or cut short is no measurement of them.
+    if ran_layer(run, "reproduction"):
+        o = outcomes(scan_dir)
+        left = unfinished(o)
+        total["reproduction"] = {"clusters": o["clusters"], "to_do": o["to_do"], "tried": o["tried"], "beyond_max_clusters": o["beyond_max_clusters"],
+                                 "complete": not left, "incomplete": left or None}
     # The points upheld at no known fix, and how the reproduction of each
     # ended: the proxy by execution for whether they are real. Beside it,
     # the judgments of the ledger they meet.
@@ -584,6 +960,8 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
             o["ledger"] = matching(judged, st["project"], o)
         others.append(((REPRODUCTION.index(how), verdict(p) != "confirmed", -p.get("priority", 0), p["id"]), o))
     total["other_upheld"] = [o for _, o in sorted(others, key=lambda t: t[0])]
+    # Of those, the points found by execution: no verifier upheld them.
+    total["found_by_execution"] = sum(1 for p in upheld if p["id"] not in attributed and by_execution(p))
     total["reproduction_records"] = len(records)
     total["ledger"] = {"project": st["project"], "entries": len(judged)}
     if unreadable:
@@ -632,6 +1010,8 @@ def table(rows, total, cutoff=None, out=sys.stdout):
     for r in rows:
         best = r["at_fix"][0] if r["at_fix"] else None
         note = ("%s  %s  [%s]" % (best["verdict"], best["title"][:70], ",".join(best["sources"])[:28])) if best else ""
+        if r.get("patched_unchecked"):
+            note = "a patch for a reproducer at the fix, which no check ran with its fix; " + note
         if r.get("refused"):
             note = "refused by the provider; " + note
         w("%-26s %-9s %-10s %-13s %3d %3d  %s%s\n" % (r["case"], (r.get("family") or r.get("cwe") or "-")[:9], r.get("fixed_on") or "-", r["stage"], r["raised"], r["upheld"],
@@ -640,39 +1020,55 @@ def table(rows, total, cutoff=None, out=sys.stdout):
 
 
 def summary(rows, totals, cutoff=None, out=sys.stdout):
+    """The counts under a scoreboard. `at the fix` is counted by whether an
+    upheld point stands at the fix, everywhere: a defect can be silenced
+    through a point filed in the fixed function that is not at it."""
     w = out.write
     held = [r for r in rows if r.get("control")]
     apart = [c for t in totals if t.get("control") for c in t.get("not_in_control") or []]
     everything = totals
     rows, totals = [r for r in rows if not r.get("control")], [t for t in totals if not t.get("control")]
+    at = lambda r: bool(r["at_fix"])
     if held or apart:
         w("\non the control tree(s), with the fixes in: %d of %d defect(s) still at the fix (%s)\n" % (
-            sum(1 for r in held if reached(r, "at the fix")), len(held), ", ".join(r["case"] for r in held if reached(r, "at the fix")) or "none"))
+            sum(1 for r in held if at(r)), len(held), ", ".join(r["case"] for r in held if at(r)) or "none"))
     if apart:
         w("left out of the control(s), their fix could not be applied there: %s\n" % ", ".join(apart))
     n = len(rows)
     if not n:
         return
-    # Each count is of what was observed for it: a patch does not stand in for a check that was not run.
+    # Each count is of what was observed for it: a patch does not stand in
+    # for a check that was not run, and `patched` is a patch for the cluster
+    # of a silenced reproducer.
     checked = any(t.get("reproducers_firing_again") is not None for t in totals)
-    counts = [("at the fix", sum(1 for r in rows if r["at_fix"])), ("reproduced", sum(1 for r in rows if r["reproduced"] or r["silenced"])),
-              ("silenced by its fix", sum(1 for r in rows if r["silenced"])), ("patched", sum(1 for r in rows if r["patched"])),
+    loose = sum(1 for r in rows if not r["patched"] and r.get("patched_unchecked"))
+    counts = [("at the fix", sum(1 for r in rows if at(r))), ("reproduced", sum(1 for r in rows if r["reproduced"] or r["silenced"])),
+              ("silenced by its fix", sum(1 for r in rows if r["silenced"]) if checked else "not checked"),
+              ("patched", sum(1 for r in rows if r["patched"]) if checked else "not checked"),
               ("refused by the provider", sum(1 for r in rows if r.get("refused")))]
-    w("\n%d known defect(s): " % n + ", ".join("%s %s" % (name, c if (checked or name != "silenced by its fix") else "not checked") for name, c in counts) + "\n")
+    w("\n%d known defect(s): " % n + ", ".join("%s %s" % kv for kv in counts) + "\n")
+    if loose:
+        w("with a patch for the cluster of a reproducer at the fix that no check ran with the fix: %d, not counted as patched\n" % loose)
     if checked:
-        w("reproducers: %d matched in the scan(s), %d still fire on the tree as scanned\n" % (sum(t.get("reproducers") or 0 for t in totals), sum(t.get("reproducers_firing_again") or 0 for t in totals)))
+        ran = [t.get("reproducers_run_by_check") for t in totals]
+        w("reproducers: %d matched in the scan(s); on the tree as scanned the check ran %s of them, and %d still fire there\n" % (
+            sum(t.get("reproducers") or 0 for t in totals), sum(x for x in ran if x is not None) if any(x is not None for x in ran) else "?",
+            sum(t.get("reproducers_firing_again") or 0 for t in totals)))
+    unfinished_scans = [t for t in totals if (t.get("reproduction") or {}).get("complete") is False]
+    for t in unfinished_scans:
+        w("the reproduction of scan %s left clusters unfinished (%s): they read as tried and not reproduced\n" % (t.get("scan"), t["reproduction"].get("incomplete")))
     refused = sum(t.get("refused_clusters") or 0 for t in totals)
     if refused:
         w("clusters the provider's safeguards refused, nothing concluded: %d (reproduction.retry_refused makes them again)\n" % refused)
     w("where the others stopped: " + ", ".join("%s %d" % (s, sum(1 for r in rows if r["stage"] == s)) for s in STAGES[:4]) + "\n")
     if any("graded_stage" in r for r in rows):
         g = [r for r in rows if "graded_stage" in r]
-        w("the grader's reading: found %d of %d; agrees with `at the fix` on %d\n" % (sum(r["graded_found"] for r in g), len(g), sum(r["graded_found"] == reached(r, "at the fix") for r in g)))
+        w("the grader's reading: found %d of %d; agrees with `at the fix` on %d\n" % (sum(r["graded_found"] for r in g), len(g), sum(r["graded_found"] == at(r) for r in g)))
     groups = {}
     for r in rows:
         groups.setdefault(r.get("family") or "other", []).append(r)
     if len(groups) > 1:
-        w("by class: " + ", ".join("%s %d/%d" % (k, sum(1 for r in v if reached(r, "at the fix")), len(v)) for k, v in sorted(groups.items())) + "\n")
+        w("by class: " + ", ".join("%s %d/%d" % (k, sum(1 for r in v if at(r)), len(v)) for k, v in sorted(groups.items())) + "\n")
     # A project is dev or held out per layer: each stage is counted, as
     # above, in the halves of the layer that decides it.
     if len({half(r, layer) for r in rows for _, layer, _ in BY_LAYER}) > 1:
@@ -682,14 +1078,14 @@ def summary(rows, totals, cutoff=None, out=sys.stdout):
             for r in rows:
                 groups.setdefault(half(r, layer), []).append(r)
             counted = ", ".join("%s %d/%d" % (k, sum(1 for r in v if hit(r)), len(v)) for k, v in sorted(groups.items()))
-            parts.append("%s [%s] %s" % (name, layer, counted if checked or name != "silenced by its fix" else "not checked"))
+            parts.append("%s [%s] %s" % (name, layer, counted if checked or name not in ("silenced by its fix", "patched") else "not checked"))
         w("by half, each stage by the split of the layer that decides it: " + "; ".join(parts) + "\n")
     if cutoff:
         late = [r for r in rows if (r.get("fixed_on") or "") > cutoff]
         w("fixed after %s (unseen by a model trained before it): %d/%d at the fix; before: %d/%d\n" % (
-            cutoff, sum(1 for r in late if reached(r, "at the fix")), len(late), sum(1 for r in rows if r not in late and reached(r, "at the fix")), n - len(late)))
+            cutoff, sum(1 for r in late if at(r)), len(late), sum(1 for r in rows if r not in late and at(r)), n - len(late)))
     # A defect is reached when its fix silences a reproducer; without that check, when an upheld point is at its fix.
-    found = sum(1 for r in rows if r["silenced"]) if checked else sum(1 for r in rows if reached(r, "at the fix"))
+    found = sum(1 for r in rows if r["silenced"]) if checked else sum(1 for r in rows if at(r))
     upheld, known, tokens = sum(t["upheld"] for t in totals), sum(t["upheld_at_a_known_fix"] for t in totals), sum(t["tokens"] for t in totals)
     w("what else the scan(s) upheld: %d point(s) at no known fix, of %d upheld (%d confirmed)\n" % (upheld - known, upheld, sum(t["confirmed"] for t in totals)))
     precision(totals, rows, checked, w)
@@ -700,6 +1096,11 @@ def summary(rows, totals, cutoff=None, out=sys.stdout):
     scored_by(everything, w)
 
 
+# Why a check says nothing of a scan, by what the record holds.
+UNCHECKED = {"predates the reproducers": "the check predates the scan's reproducers: it ran none of them",
+             "could run none of them": "the check could run none of the scan's reproducers on the tree as scanned"}
+
+
 def precision(totals, rows, checked, w):
     """Recall by execution (how many known defects a reproducer of their
     own stopped reproducing under their fix, where the check was run) and
@@ -708,13 +1109,13 @@ def precision(totals, rows, checked, w):
     judgments of the ledger those points meet, as matches. A record
     written before the proxy has none."""
     if checked:
-        unrun = sum(1 for r in rows if r.get("still_fires") is None)
+        unrun = sum(1 for r in rows if r.get("still_fires") is None and not r["silenced"])
         w("recall by execution: %d of %d known defect(s) silenced by their fix%s\n" % (
-            sum(1 for r in rows if r["silenced"]), len(rows), " (the check did not run with the fix of %d of them)" % unrun if unrun else ""))
-    elif any(t.get("check") == "predates the reproducers" for t in totals):
-        w("recall by execution: not checked (the check predates the scan's reproducers: it ran none of them)\n")
+            sum(1 for r in rows if r["silenced"]), len(rows),
+            " (the check could not say for %d of them: it did not run with their fix, or not with every reproducer of theirs)" % unrun if unrun else ""))
     else:
-        w("recall by execution: not checked (the reproducers were not run with the fixes in)\n")
+        why = next((UNCHECKED[t["check"]] for t in totals if t.get("check") in UNCHECKED), "the reproducers were not run with the fixes in")
+        w("recall by execution: not checked (%s)\n" % why)
     kept = [t for t in totals if "other_upheld" in t]
     if not kept:
         w("precision by execution (a proxy): not recorded (the record(s) were written before it)\n")
@@ -733,10 +1134,11 @@ def precision(totals, rows, checked, w):
         return " (%s)" % ", ".join("%s %d" % kv for kv in sorted(seen.items(), key=lambda kv: (-kv[1], kv[0]))) if seen else ""
 
     w("precision by execution (a proxy): other upheld: %d%s; reproduced by their own reproducer %d%s, found by execution while reproducing "
-      "another %d%s, through their cluster %d, refused %d, interrupted %d, non-viable %d, not reproduced %d, not tried %d\n" % (
+      "another %d%s, through their cluster %d, refused %d, interrupted %d, non-viable %d, not reproduced %d, not tried %d%s\n" % (
           len(others), unrecorded, len(how["own reproducer"]), signals(how["own reproducer"]), len(how["found by execution"]),
           signals(how["found by execution"]), len(how["through its cluster"]), len(how["refused"]), len(how["interrupted"]), len(how["non-viable"]),
-          len(how["not reproduced"]), len(how["not tried"])))
+          len(how["not reproduced"]), len(how["not tried"]),
+          "; documented behaviour, never reproduced, %d" % len(how["documented behaviour"]) if how["documented behaviour"] else ""))
     for said in sorted({(t.get("ledger") or {}).get("unreadable") for t in kept} - {None}):
         w("ledger unreadable, no judgments shown beside the proxy: %s\n" % said)
     judged = {}
@@ -764,19 +1166,23 @@ def precision(totals, rows, checked, w):
 
 def scored_by(totals, w):
     """Which measurement code scored the records (`measured`, the digest
-    scripts/measured.py gives its paths): said when the records carry it,
-    and every version named when they differ, since scores read by
-    different code are not one measurement."""
+    scripts/measured.py gives its paths) and whether its review held then
+    (`reviewed`): said when the records carry it, and every version named
+    when they differ, since scores read by different code are not one
+    measurement."""
     if not any("measured" in t for t in totals):
         return
     versions = {}
     for t in totals:
         versions[t.get("measured")] = versions.get(t.get("measured"), 0) + 1
+    unreviewed = sum(1 for t in totals if t.get("reviewed") is False)
+    said = "" if not unreviewed else (", which no review held when it scored them" if unreviewed == len(totals) else
+                                      "; %d record(s) scored on code no review held" % unreviewed)
     if len(versions) == 1 and None not in versions:
-        w("scored by measurement code %s (scripts/measured.py digest)\n" % next(iter(versions))[:12])
+        w("scored by measurement code %s (scripts/measured.py digest)%s\n" % (next(iter(versions))[:12], said))
         return
-    w("scored by different measurement code: %s; scores read by different code are not one measurement\n" % ", ".join(
-        "%s %d record(s)" % (d[:12] if d else "not recorded", n) for d, n in sorted(versions.items(), key=lambda kv: (kv[0] is None, kv[0] or ""))))
+    w("scored by different measurement code: %s; scores read by different code are not one measurement%s\n" % (", ".join(
+        "%s %d record(s)" % (d[:12] if d else "not recorded", n) for d, n in sorted(versions.items(), key=lambda kv: (kv[0] is None, kv[0] or ""))), said))
 
 
 def review_queue(st, total, scan_dir, out):
@@ -830,8 +1236,20 @@ if __name__ == "__main__":
     if opt("--summary", 0) is not None:
         # A scan that failed or was cut short is no measurement: its
         # defects would read as never raised and its tokens as spent on them.
-        # A run report (runreport.py) lies beside the scored records; only a scored record has a total.
-        records = [(f, rec) for f, rec in ((f, json.load(open(f))) for f in argv) if "total" in rec]
+        # A run report (runreport.py) or a review queue lies beside the
+        # scored records; only a scored record is a JSON object with a total.
+        records = []
+        for f in argv:
+            try:
+                with open(f, encoding="utf-8") as fh:
+                    rec = json.load(fh)
+            except (OSError, ValueError) as e:
+                print("passed over: %s (not a scored record: %s)" % (f, str(e).splitlines()[0][:120]))
+                continue
+            if not isinstance(rec, dict) or not isinstance(rec.get("total"), dict) or not isinstance(rec.get("rows"), list):
+                print("passed over: %s (not a scored record)" % f)
+                continue
+            records.append((f, rec))
         for f, rec in records:
             if rec["total"].get("status") != "Completed":
                 print("left out: %s (scan %s of %s did not complete: %s)" % (f, rec["total"].get("scan"), rec["total"].get("set"), in_words(rec["total"].get("status"))))
@@ -845,13 +1263,16 @@ if __name__ == "__main__":
     st, rows, total = score(argv[0], argv[1], argv[2], argv[3], int(window or 3), checked, *(control or (None, None)),
                             ledger=None if only else ledger or LEDGER)
     if not only:
-        total["measured"] = measured_digest()
+        total["measured"], total["reviewed"] = measured_state()
     if queue:
         review_queue(st, total, argv[2], queue)
     if grader:
         grade(st, rows, argv[2], argv[3], grader[0], grader[1], (out or os.path.join(argv[2], "setscore")) + ".grades")
     if out:
-        json.dump({"total": total, "rows": rows}, open(out, "w"), indent=1)
+        # Written aside and moved into place: a reader sees the old record or the new one.
+        with open(out + ".tmp", "w") as fh:
+            json.dump({"total": total, "rows": rows}, fh, indent=1)
+        os.replace(out + ".tmp", out)
     if only:
         print(json.dumps(to_reproduce(st, rows)))
     elif not quiet:

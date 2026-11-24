@@ -171,6 +171,7 @@ code from the scan's records:
 | non-viable | the attempt never reached the candidate's file: nothing was concluded |
 | not reproduced | an attempt concluded without a match |
 | not tried | no attempt was made |
+| documented behaviour | a misuse of the interface its documentation describes, which reproduction never takes: it says nothing of the reproduction's limit |
 
 A record ends as the reproduction layer counts it: matched, else
 non-viable, interrupted, refused, or not reproduced. How much the
@@ -181,14 +182,26 @@ reproducer, and 11 of 41 points stood among those reproduced through
 their cluster only by a promoted record. Read as above, of its 197 other
 upheld points 67 were reproduced by their own reproducer, 27 were found
 by execution, 30 through their cluster, 71 did not reproduce and 2
-never reached their file.
+never reached their file. A point whose reproducer a known fix silenced
+is that defect's, wherever it was filed, and is no other upheld point:
+a point found by execution quotes a sanitizer's headline, never a line
+of the fix, and on the stored libXi scan all six of its were filed in
+functions the set's fixes change.
 
-Recall by execution is read from the check's record (`upstream_check`).
-A record that ran none of the scan's matched reproducers was made before
-them, as when a resumed reproduction replaced them, and is read as no
-check: on the stored libXi scan the check was made on 17 November,
-before its reproduction was resumed, and names none of the reproducers
-the scan has matched since.
+Recall by execution is read from the check's record (`upstream_check`),
+reproducer by reproducer. A record that ran none of the scan's matched
+reproducers was made before them, as when a resumed reproduction
+replaced them, and is read as no check: on the stored libXi scan the
+check was made on 17 November, before its reproduction was resumed, and
+names none of the reproducers the scan has matched since. One that
+could run none of them on the tree as scanned says nothing either. A
+reproducer the check never ran, or could not run with a fix in (it did
+not build, the build with the fix failed), is unchecked for that fix,
+and a defect whose own reproducers the check did not all answer for,
+none of them silenced, is counted apart: the stored libXi check could
+not build three of the eighteen fixes, which use names the scanned tree
+does not declare. One silent with a stacked fix's earlier fixes alone is
+theirs: it neither still fires nor is silenced by the fix above them.
 
 It is a proxy: a point that reproduced may still be a defect nobody will
 fix, and one that did not may be real. A run limited to what the
@@ -213,7 +226,8 @@ whose line held an escape was never at the fix, which moved the curl set
 from 8 to 9 of 13 and libXi's from 15 to 16 of 18; and the check counted
 a run that ran out of time without predicting a hang as silenced. So the
 paths whose code or data decides what a run shows (the generator, the
-scoreboard, the bench scripts, the check and the files of sets and
+scoreboard, the bench scripts, the check and the pipeline code it runs
+through to decide whether a reproducer fires, the files of sets and
 cases, and the guard itself) are listed in `bench/measured.json` with
 the digest of their contents at their last review, and a measured run
 starts only while they are as reviewed: `setbench.sh` asks before it
@@ -222,25 +236,31 @@ before its first repeat. `scripts/measured.py status` lists what
 changed since the reviewed commit, and holds a review only while its
 commit holds the contents it names, so a digest pasted into an old
 review reviews nothing; `mark` records a review once those changes have
-been read.
+been read. The check a run is handed and the sets file it reads are held
+to the same review: a pinned check whose commit holds other measured
+code than the review read, an unpinned one, and a sets file that is no
+listed path and holds none's contents are not as reviewed.
 
 A run lasts hours or days on a checkout that work goes on in, and the
 scoreboard, the generator and the check run from it as each scan ends.
-So the gate keeps what the run started on, path by path, beside the
-run's records (`<run>.measured`), and every later step that reads that
-code asks again (`measured.py since`): each set's scan and its control,
-the limit set on its reproduction, the upstream check and the score,
-and in a staged run each repeat, its check and its score. A step that
-would read code changed during the run is refused, and the scan it
-belongs to stays, to be scored or resumed by hand once the change is
-read. Each record carries the digest of the code that scored it, and a
-summary of records scored by different code says so.
+So the gate keeps what the run started on, path by path, with the sets
+file and the check's binary, beside the run's records
+(`<run>.measured`), and every later step that reads that code asks
+again (`measured.py since`): each set's scan and its control, the limit
+set on its reproduction, the upstream check and the score, and in a
+staged run each repeat, its check and its score. A step that would read
+code changed during the run is refused, and the scan it belongs to
+stays, to be scored or resumed by hand once the change is read. Each
+record carries the digest of the code that scored it and whether the
+review held for it then; a summary of records scored by different code
+says so, and a comparison refuses a record whose code no review holds,
+or one scored again by other code than its manifest observed.
 
 `--unreviewed` runs anyway, on code changed before the run or during it,
 and the run's output says so at its start, at each step that went
 ahead, and again under its scoreboard, with whether the code at the end
 was the code the run started on. Scoring a stored scan again is never
-refused.
+refused, and says under its scoreboard whether the code is as reviewed.
 
 ### One factor at a time: the protocol
 
@@ -257,19 +277,27 @@ running is made under three more rules:
   every run of every arm starts from the same candidates, limited to the
   same functions. A change to reproduction is then not also measured
   against what discovery happened to find. A run that left a cluster
-  untried, cut short by the model or stopped by the scan's token budget
-  is not a measurement and is not scored.
+  untried, cut short by the model, stopped by the scan's token budget or
+  stopped by the layer's deadline is not a measurement and is not
+  scored, and a comparison refuses any record of a run through
+  reproduction that does not say it tried every cluster to the end.
 - **Each arm is repeated, and a difference is tested against the
   spread.** For each metric, an exact permutation test of the two arms'
   rank sums gives the chance of a difference at least as large when
   nothing differs, and a difference counts only where that chance is at
-  most 0.05. The smallest chance arms of a given size can show is that
-  of every value of one arm lying above every value of the other,
-  2/C(a+b, a): one in three at two runs an arm, one in ten at three, one
-  in 35 at four. Four runs an arm are therefore the fewest that can show
-  a difference, and the staged bench makes four. Each metric is tested
-  on its own; the headline is the count of defects whose fix silenced a
-  reproducer.
+  most 0.05. The smallest chance arms of a given size can show, for
+  values that do not tie, is that of every value of one arm lying above
+  every value of the other, 2/C(a+b, a): one in three at two runs an
+  arm, one in ten at three, one in 35 at four (and at three against
+  five). Four runs an arm are therefore the fewest of equal arms that can
+  show a difference, and the staged bench makes four. Each metric is
+  tested on its own; the headline is the count of defects whose fix
+  silenced a reproducer, over the defects the check spoke for in every
+  run. The test holds its level only when the runs of the two arms could
+  have come in any order: run one after the other in two blocks, any
+  drift between them (the provider, its models) is credited to the
+  factor, so the arms' runs are taken in turn, and `compare.py` says when
+  they were not.
 - **One factor per comparison.** Every result carries a manifest of what
   produced it: the binaries by hash and the commit they were built from
   (`pin.sh`, which counts files git does not track as changes), the
@@ -277,13 +305,15 @@ running is made under three more rules:
   the models it named and those the run's calls named (with the
   claude-code provider the name a call asked for, so a configuration
   that is compared names its models by their full id), the set, the
-  tree, the base scan, the digest of the measurement code before the
-  run and again once the record is scored, and the Docker and claude CLI
-  versions. `compare.py` refuses two arms that differ anywhere but the
-  factor named, an arm whose own runs differ at all, and a run whose
-  binaries or measurement code changed while it ran. The upstream check
-  is measurement code: both arms are checked with one binary unless the
-  comparison names the check as its factor.
+  tree, files git ignores included, the base scan, the digest of the
+  measurement code before the run and again once the record is scored,
+  the sanitizer images its reproduction took, and the Docker and claude
+  CLI versions. `compare.py` refuses two arms that differ anywhere but
+  the factor named, an arm whose own runs differ at all, and a run whose
+  binaries or measurement code changed while it ran or that was scored
+  by other code since. The upstream check is measurement code: both arms
+  are checked with one binary, held to the review, unless the comparison
+  names the check as its factor.
 
 Each repeat that completes is checked against the upstream fixes, so
 "found" keeps its meaning: a reproducer that the fix silences.

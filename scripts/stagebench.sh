@@ -34,7 +34,10 @@
 #               hours does not depend on what the tree looks like later.
 #               The check decides `silenced`: give every arm of a
 #               comparison the same one, unless the check is what is
-#               compared (compare.py treats it as measurement code)
+#               compared (compare.py treats it as measurement code). It is
+#               held to the review as the scripts are: a check whose pin
+#               names a commit with other measured code than the review's,
+#               or one with no pin, is not as reviewed
 #   --config    the configuration of the runs. Its data directory is made
 #               the base's, and reproduction is limited to the seed's
 #               functions (`reproduction.only_functions`, written into its
@@ -51,16 +54,19 @@
 #               those of the points upheld at a fix); `at-fix` only the
 #               functions of the points the base upheld at a known fix
 #   --with-patch    run the patch layer as well
-#   --replace   make the repeats of a label that was run before again
+#   --replace   make the repeats of a label that was run before again;
+#               nothing of the earlier run is touched before the gate lets
+#               the run start
 #   --yes       run when the estimated cost is past the threshold
 #               (NGNOMES_STAGE_CONFIRM_TOKENS, default 5 M tokens for the
 #               whole run) or cannot be estimated, or when the scan's token
 #               cap (pipeline.max_tokens_per_scan, counted from the base's
 #               discovery on) would likely stop a repeat
 #   --unreviewed  runs on measurement code changed since its review
-#               (bench/measured.json, scripts/measured.py), and the run's
-#               output says so. Without it such a run is refused once the
-#               plan is made, before the first repeat. A run reads that
+#               (bench/measured.json, scripts/measured.py: the scripts, the
+#               check given and the sets file read), and the run's output
+#               says so. Without it such a run is refused once the plan is
+#               made, before the first repeat. A run reads that
 #               code as it started on it: each repeat, upstream check and
 #               score checks it again, and one that would read it changed
 #               is refused unless the run started with --unreviewed. What
@@ -142,16 +148,27 @@ project="$(set_field project)"
 [ -d "$WORK/src/$project/.git" ] || git clone -q "$(set_field repo)" "$WORK/src/$project"
 
 PLAN="$WORK/results/$LABEL.plan.json"
-# Checks everything, prints the estimated cost and writes the plan; refuses (exit 2) past the threshold without --yes.
+PENDING="$WORK/results/.$LABEL.plan.json.pending"
+MEASURED="$WORK/results/$LABEL.measured"
+# Checks everything, prints the estimated cost and writes a pending plan;
+# refuses (exit 2) past the threshold without --yes.
 # shellcheck disable=SC2086
 python3 -I "$PY" plan --base "$BASE" --set "$SET" --file "$FILE" --bin "$BIN" --config "$CFG" --repeats "$REPEATS" --label "$LABEL" \
-  --seed "$SEED" ${PATCH:+--with-patch} ${REPLACE:+--replace} ${YES:+--yes} --work "$WORK" --out "$PLAN"
+  --seed "$SEED" ${PATCH:+--with-patch} ${REPLACE:+--replace} ${YES:+--yes} --work "$WORK" --out "$PENDING"
 # The code that decides a score is reviewed before a run is paid for: the
 # run starts on it as reviewed, or with --unreviewed, and says which, before
-# the first repeat. After the plan, whose refusals leave an earlier run of
-# the label as it was: the gate's record takes the place of that run's.
-MEASURED="$WORK/results/$LABEL.measured"
-python3 -I "$ROOT/scripts/measured.py" gate ${UNREVIEWED:+--unreviewed} --record "$MEASURED" || exit 2
+# the first repeat. That code includes the upstream check given and the sets
+# file read. The gate's record is written aside, and only once it lets the
+# run start is the plan made the run's (its configuration moved into place,
+# an earlier run's repeats beyond these removed) and the record put in the
+# place of that run's: a refused run leaves an earlier run of the label as
+# it was.
+if ! python3 -I "$ROOT/scripts/measured.py" gate ${UNREVIEWED:+--unreviewed} --record "$MEASURED.pending" --check "$CHECK" --also "$FILE"; then
+  python3 -I "$PY" discard "$PENDING"; rm -f "$MEASURED.pending"
+  exit 2
+fi
+mv "$MEASURED.pending" "$MEASURED"
+python3 -I "$PY" commit "$PENDING" "$PLAN"
 # $1 = a step of the run that reads the code which decides a score: refused
 # when that code changed since the gate let the run start, unless the run
 # started with --unreviewed. Either way the run's record of the gate says
