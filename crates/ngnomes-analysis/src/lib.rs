@@ -38,6 +38,9 @@ pub struct Facts {
     pub objects: Vec<SharedObject>,
     /// `typedef struct foo foo_t` style aliases, alias → underlying name.
     pub typedef_aliases: std::collections::HashMap<String, String>,
+    /// Every name the tree's typedefs declare, one per declarator, in the
+    /// order the files are read: the type names the tree gives itself.
+    pub typedefs: Vec<ngnomes_core::domain::TypedefRecord>,
     /// Files that failed to read or parse, with the reason.
     pub problems: Vec<(PathBuf, String)>,
     pub files_parsed: usize,

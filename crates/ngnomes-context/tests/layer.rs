@@ -111,6 +111,8 @@ async fn full_layer_with_a_model_then_cached_rescan() {
     assert_eq!(fns.iter().filter(|f| f.entry.is_some()).count(), 4, "pkt_parse, pkt_new (public), main, orphan (hint)");
     assert!(fns.iter().find(|f| f.name == "lonely").unwrap().reachable, "hint made orphan an entry so lonely is reachable");
     assert_eq!(store.types(c.scan).unwrap().len(), 1);
+    let typedefs = store.typedefs(c.scan).unwrap().expect("recorded");
+    assert_eq!(typedefs.iter().map(|t| (t.name.as_str(), t.target.as_str())).collect::<Vec<_>>(), vec![("pkt_t", "struct pkt")]);
 
     // Briefings carry discrepancies for calls the facts do not have.
     let units = store.units(c.scan).unwrap();

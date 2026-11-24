@@ -1,0 +1,40 @@
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 2716
+INFO: Loaded 1 modules   (6 inline 8-bit counters): 6 [0x55a436f89c68, 0x55a436f89c6e), 
+INFO: Loaded 1 PC tables (6 PCs): 6 [0x55a436f89c70,0x55a436f89cd0), 
+INFO:        0 files found in /fuzz/corpus
+INFO:        0 files found in /fuzz/seeds
+INFO: A corpus is not provided, starting from an empty corpus
+#2	INITED cov: 3 ft: 4 corp: 1/1b exec/s: 0 rss: 44Mb
+#62	NEW    cov: 4 ft: 5 corp: 2/5b lim: 4 exec/s: 0 rss: 44Mb L: 4/4 MS: 5 InsertByte-CopyPart-CopyPart-InsertByte-CrossOver-
+==3824869== ERROR: libFuzzer: deadly signal
+    #0 0x55a436ee9d36 in __sanitizer_print_stack_trace ??:?
+    #1 0x55a436d8ed9d in fuzzer::PrintStackTrace() fuzzer.o:?
+    #2 0x55a436d6de7d in fuzzer::Fuzzer::CrashCallback() fuzzer.o:?
+    #3 0x7f8f17e44e6f in __sigaction ??:?
+    #4 0x55a436f23ab9 in misc_parse /work/misc.c:31
+    #5 0x55a436f238eb in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-misc.c:7
+    #6 0x55a436d6fca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #7 0x55a436d6f1a9 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) fuzzer.o:?
+    #8 0x55a436d712d5 in fuzzer::Fuzzer::MutateAndTestOne() fuzzer.o:?
+    #9 0x55a436d726e5 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) fuzzer.o:?
+    #10 0x55a436d5dc4b in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #11 0x55a436d8f947 in main ??:?
+    #12 0x7f8f17e27d0d in __libc_init_first ??:?
+    #13 0x7f8f17e27e4a in __libc_start_main ??:?
+    #14 0x55a436d4f4d4 in _start ??:?
+
+NOTE: libFuzzer has rudimentary signal handlers.
+      Combine libFuzzer with AddressSanitizer or similar for better crash reports.
+SUMMARY: libFuzzer: deadly signal
+MS: 1 CMP- DE: "TRAP"-; base unit: 58b98954e72f99c59e1ba2d1518de8ff5165e8e8
+0x54,0x52,0x41,0x50,
+TRAP
+artifact_prefix='/fuzz/artifacts/'; Test unit written to /fuzz/artifacts/crash-dd4b4f12273c4ab40df8ce30c0fcc9b9d0a9fe56
+Base64: VFJBUA==
+stat::number_of_executed_units: 918
+stat::average_exec_per_sec:     0
+stat::new_units_added:          1
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              45
+NGNOMES-FUZZ-EXIT 77

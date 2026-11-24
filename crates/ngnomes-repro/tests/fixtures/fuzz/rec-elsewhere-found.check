@@ -1,0 +1,19 @@
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 4188085134
+INFO: Loaded 1 modules   (45 inline 8-bit counters): 45 [0x55a8684d1d48, 0x55a8684d1d75), 
+INFO: Loaded 1 PC tables (45 PCs): 45 [0x55a8684d1d78,0x55a8684d2048), 
+.ngnomes-repro/fuzzer-rec: Running 1 inputs 1 time(s) each.
+Running: /fuzz/artifacts/crash-20026dc165c030fe3a5d9609a6e61ab26210cbc1
+src/rec.c:40:11: runtime error: signed integer overflow: 2147483647 + 88 cannot be represented in type 'int'
+    #0 0x55a86846af83 in rec_parse /work/src/rec.c:40
+    #1 0x55a86846a8fa in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-9dc1a4fc.c:6
+    #2 0x55a8682b6ca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #3 0x55a86829e6d5 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) fuzzer.o:?
+    #4 0x55a8682a4d53 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #5 0x55a8682d6947 in main ??:?
+    #6 0x7fbe7ee27d0d in __libc_init_first ??:?
+    #7 0x7fbe7ee27e4a in __libc_start_main ??:?
+    #8 0x55a8682964d4 in _start ??:?
+
+SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior src/rec.c:40:11 
+NGNOMES-FUZZ-EXIT 23

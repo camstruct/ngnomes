@@ -1,0 +1,45 @@
+NGNOMES-FUZZ-HEAD
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 2716
+INFO: Loaded 1 modules   (6 inline 8-bit counters): 6 [0x56416b7bac68, 0x56416b7bac6e), 
+INFO: Loaded 1 PC tables (6 PCs): 6 [0x56416b7bac70,0x56416b7bacd0), 
+INFO:        0 files found in /fuzz/corpus
+INFO:        0 files found in /fuzz/seeds
+INFO: A corpus is not provided, starting from an empty corpus
+NGNOMES-FUZZ-REPORT
+=================================================================
+==3824897==ERROR: AddressSanitizer: ABRT on unknown address 0x03e8003a5d01 (pc 0x7f30a2caeb8b bp 0x000000000006 sp 0x7ffe51a356a0 T0)
+    #0 0x7f30a2caeb8b in pthread_kill ??:?
+    #1 0x7f30a2c44d47 in gsignal ??:?
+    #2 0x7f30a2c257c0 in abort ??:?
+    #3 0x56416b754ac3 in misc_parse /work/misc.c:34
+    #4 0x56416b7548eb in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-misc.c:7
+    #5 0x56416b5a0ca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #6 0x56416b5a01a9 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) fuzzer.o:?
+    #7 0x56416b5a22d5 in fuzzer::Fuzzer::MutateAndTestOne() fuzzer.o:?
+    #8 0x56416b5a36e5 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) fuzzer.o:?
+    #9 0x56416b58ec4b in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #10 0x56416b5c0947 in main ??:?
+    #11 0x7f30a2c27d0d in __libc_init_first ??:?
+    #12 0x7f30a2c27e4a in __libc_start_main ??:?
+    #13 0x56416b5804d4 in _start ??:?
+
+==3824897==Register values:
+rax = 0x0000000000000000  rbx = 0x00000000003a5d01  rcx = 0x00007f30a2caeb8b  rdx = 0x0000000000000006  
+rdi = 0x00000000003a5d01  rsi = 0x00000000003a5d01  rbp = 0x0000000000000006  rsp = 0x00007ffe51a356a0  
+ r8 = 0x0000000000000016   r9 = 0x00007fffffffff01  r10 = 0x00007fffffffff01  r11 = 0x0000000000000246  
+r12 = 0x000056416b7bb200  r13 = 0x000056416b5d6c60  r14 = 0x0000000000000000  r15 = 0x0000000000000006  
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT ??:? in pthread_kill
+==3824897==ABORTING
+stat::number_of_executed_units: 977
+stat::average_exec_per_sec:     0
+stat::new_units_added:          1
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              43
+NGNOMES-FUZZ-EXIT 23
+NGNOMES-FUZZ-STATUS
+#2	INITED cov: 3 ft: 4 corp: 1/1b exec/s: 0 rss: 41Mb
+#62	NEW    cov: 4 ft: 5 corp: 2/5b lim: 4 exec/s: 0 rss: 41Mb L: 4/4
+NGNOMES-FUZZ-ARTIFACTS
+crash-a4b8be3ff24dc9b639c0bd19395c96019bb6d104 6

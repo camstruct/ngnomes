@@ -208,7 +208,8 @@ pub struct ReproResults {
     pub unbuilt: Vec<String>,
     /// Signals raised in functions the patch did not touch: a further
     /// defect further along the path, not this patch's doing. Promoted to
-    /// candidates by validation.
+    /// candidates by validation. A replay of a campaign's input adds none:
+    /// such a signal does not count against the patch, and is no finding.
     pub further: Vec<(RunRecord, ngnomes_repro::outcome::Observed)>,
 }
 
@@ -806,7 +807,10 @@ async fn run_each(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, 
         }
         // A signal the target raised in a function the patch did not touch
         // (and not the defect's own) is a further defect along the path,
-        // not this patch's fault: it becomes a candidate instead.
+        // not this patch's fault: it becomes a candidate instead. Not for
+        // a replay of an input a fuzzing campaign found: the search aimed
+        // at no defect, and what else its input runs into is no finding.
+        let campaign = r.repro.found_by_campaign();
         let mut elsewhere: Option<String> = None;
         if new_signal && wrote.is_none() {
             if let Some(o) = obs.as_ref() {
@@ -826,14 +830,18 @@ async fn run_each(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, 
                         if ngnomes_repro::outcome::leak_through(&o.leaks, &own) == Some(false) && !lost_by_taken(&taken, &o.leaks, &job.functions, diff) {
                             new_signal = false;
                             elsewhere = Some(ngnomes_repro::outcome::leak_site(&o.leaks).unwrap_or_else(|| "the driver".into()));
-                            res.further.push((record.clone(), o.clone()));
+                            if !campaign {
+                                res.further.push((record.clone(), o.clone()));
+                            }
                         }
                     } else if let Some(func) = signal_function(sig) {
                         let frame = sig.frames.iter().find(|f| !f.starts_with("? ") && !ngnomes_repro::outcome::is_driver_frame(f));
                         if !ngnomes_repro::outcome::driver_raised(sig) && func != job.candidate.function_name && !frame.is_some_and(|f| in_patch(f, &changed, &lines)) {
                             new_signal = false;
                             elsewhere = Some(func);
-                            res.further.push((record.clone(), o.clone()));
+                            if !campaign {
+                                res.further.push((record.clone(), o.clone()));
+                            }
                         }
                     }
                 }
@@ -841,7 +849,14 @@ async fn run_each(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, 
         }
         // Whether validation will make a candidate of the further signal:
         // the report must not promise a record that is never written.
-        let recorded = elsewhere.is_some() && obs.as_ref().is_some_and(|o| ngnomes_repro::promote(&job.functions, &job.candidate, &record, o).is_some());
+        let recorded = elsewhere.is_some() && !campaign && obs.as_ref().is_some_and(|o| ngnomes_repro::promote(&job.functions, &job.candidate, &record, o).is_some());
+        let kept = if recorded {
+            "is recorded as a new candidate"
+        } else if campaign {
+            "is not recorded: the input was found by a fuzzing campaign, which reproduces and does not discover,"
+        } else {
+            "is of a kind that is not recorded (a leak or the driver's own check)"
+        };
         // No executions = the build failed; 126/127 = the binary is not
         // there or not runnable. Neither is "silent".
         let build_failed = record.executions == 0 || matches!(record.exit_code, Some(126) | Some(127)) || unobserved;
@@ -850,7 +865,7 @@ async fn run_each(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, 
             "reproducer {} ({}): {}{}{}{}\n",
             i + 1,
             r.target.candidate.title,
-            if unobserved { "COULD NOT OBSERVE — this defect shows only as a state watched under the debugger, and the watch could not be made on this tree; the output below says why".to_string() } else if build_failed { format!("COULD NOT RUN (exit {:?}) — the reproducer did not build or its binary is missing on this tree; the output below says why (a signature it calls may have changed)", record.exit_code) } else if still { "STILL FIRES".to_string() } else if let Some(sig) = wrote { format!("silent on the predicted signal but shows a NEW signal: a misaligned access on a line the patch wrote ({}): {}", sig.frames.iter().find(|f| !ngnomes_repro::outcome::is_driver_frame(f)).and_then(|f| f.split_once(' ')).map(|(_, at)| at).unwrap_or("?"), sig.headline) } else if new_signal { format!("silent on the predicted signal but shows a NEW signal: {}", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else if let Some(func) = &elsewhere { format!("silent on the predicted signal; a further signal in {func}(), which the patch does not touch, {} and does not count against this patch ({})", if recorded { "is recorded as a new candidate" } else { "is of a kind that is not recorded (a leak or the driver's own check)" }, obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else if let Some(at) = &went_past { format!("silent on the predicted signal; a misaligned access at {at}, which the build lets a run go past and which is not on a line the patch wrote, does not count against it") } else { "silent".to_string() },
+            if unobserved { "COULD NOT OBSERVE — this defect shows only as a state watched under the debugger, and the watch could not be made on this tree; the output below says why".to_string() } else if build_failed { format!("COULD NOT RUN (exit {:?}) — the reproducer did not build or its binary is missing on this tree; the output below says why (a signature it calls may have changed)", record.exit_code) } else if still { "STILL FIRES".to_string() } else if let Some(sig) = wrote { format!("silent on the predicted signal but shows a NEW signal: a misaligned access on a line the patch wrote ({}): {}", sig.frames.iter().find(|f| !ngnomes_repro::outcome::is_driver_frame(f)).and_then(|f| f.split_once(' ')).map(|(_, at)| at).unwrap_or("?"), sig.headline) } else if new_signal { format!("silent on the predicted signal but shows a NEW signal: {}", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else if let Some(func) = &elsewhere { format!("silent on the predicted signal; a further signal in {func}(), which the patch does not touch, {kept} and does not count against this patch ({})", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else if let Some(at) = &went_past { format!("silent on the predicted signal; a misaligned access at {at}, which the build lets a run go past and which is not on a line the patch wrote, does not count against it") } else { "silent".to_string() },
             match landmarks { Some(true) => "; landmark lines still execute", Some(false) => "; WARNING: the landmark lines no longer execute — the path was made unreachable, not fixed", None => "; coverage unknown" },
             if build_failed { String::new() } else { format!(" (exit {:?})", record.exit_code) },
             ""
@@ -1519,7 +1534,7 @@ mod tests {
             j.candidate.function_name = "item_destroy".into();
             j.functions = Arc::new(functions.clone());
             let cand = j.candidate.clone();
-            let target = Arc::new(Target { candidate: cand.clone(), file: "src/item.c".into(), function: "item_destroy".into(), range: (14, 17), landmark_lines: vec![], scope_functions: vec!["item_destroy".into()], variant: Variant::AddressUndefined, facts: Default::default() });
+            let target = Arc::new(Target { candidate: cand.clone(), file: "src/item.c".into(), function: "item_destroy".into(), range: (14, 17), landmark_lines: vec![], scope_functions: vec!["item_destroy".into()], place: Default::default(), record_use: None, variant: Variant::AddressUndefined, facts: Default::default() });
             let mut repro = Reproducer::new(cand.id);
             repro.outcome = ReproOutcome::SanitizerError;
             j.reproducers = vec![ReproInfo { repro, files: vec![], report: report.into(), build: String::new(), run: "./.ngnomes-repro/repro".into(), target, observe: None, peer: None }];
@@ -1658,7 +1673,7 @@ mod tests {
         let base = job(None);
         let mut j = (*base).clone();
         let cand = j.candidate.clone();
-        let target = Arc::new(Target { candidate: cand.clone(), file: "src/a.c".into(), function: "f".into(), range: (1, 2), landmark_lines: vec![], scope_functions: vec!["f".into()], variant: Variant::AddressUndefined, facts: Default::default() });
+        let target = Arc::new(Target { candidate: cand.clone(), file: "src/a.c".into(), function: "f".into(), range: (1, 2), landmark_lines: vec![], scope_functions: vec!["f".into()], place: Default::default(), record_use: None, variant: Variant::AddressUndefined, facts: Default::default() });
         let mut repro = Reproducer::new(cand.id);
         repro.outcome = ReproOutcome::SanitizerError;
         j.reproducers = vec![ReproInfo { repro, files: vec![], report: String::new(), build: String::new(), run: "./.ngnomes-repro/repro".into(), target, observe: None, peer: None }];
@@ -1688,7 +1703,7 @@ mod tests {
             let base = job(None);
             let mut j = (*base).clone();
             let cand = j.candidate.clone();
-            let target = Arc::new(Target { candidate: cand.clone(), file: "src/a.c".into(), function: "f".into(), range: (1, 2), landmark_lines: vec![], scope_functions: vec!["f".into()], variant: Variant::AddressUndefined, facts: Default::default() });
+            let target = Arc::new(Target { candidate: cand.clone(), file: "src/a.c".into(), function: "f".into(), range: (1, 2), landmark_lines: vec![], scope_functions: vec!["f".into()], place: Default::default(), record_use: None, variant: Variant::AddressUndefined, facts: Default::default() });
             let mut repro = Reproducer::new(cand.id);
             repro.outcome = ReproOutcome::AssertionFailure;
             j.reproducers = vec![ReproInfo { repro, files: vec![], report: String::new(), build: String::new(), run: run.into(), target, observe: Some(plan.clone()), peer: None }];

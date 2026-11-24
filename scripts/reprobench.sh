@@ -14,6 +14,35 @@
 #   reproduced  a reproducer matched for a candidate in that function
 #   by          the signal that matched (asan heap-buffer-overflow,
 #               assertion, watchpoint write-outside-object, peer …)
+#   fuzzed      the match replays an input a fuzzing campaign found
+#
+# Each record also carries the reproduction's own cost for the case's
+# clusters: `repro_tokens` (fresh tokens of the reproduction agents),
+# `wall_secs`, and the fuzzing `campaigns` and `fuzz_secs`. What the layer
+# spends once, in no cluster's record, is beside it: `layer_secs` and
+# `layer_tokens` are the whole reproduction layer's (its sanitizer builds,
+# clustering and every cluster), and `fuzz_setup_secs` and
+# `fuzz_setup_tokens` the fuzzing toolchain's probes and install and the
+# fuzzing build with its repair. `tokens` is the whole scan's.
+#
+# With --fuzz on, reproduction may run bounded fuzzing campaigns
+# (`reproduction.fuzz.enabled`). A run with --fuzz off beside one with
+# --fuzz on, the model pinned, on cases of byte parsers, is a dev check of
+# what campaigns do and cost. Whether fuzzing stays is decided on
+# capstone's set (cases from its own fix history), held out for every layer: scripts/stagebench.sh on one base, a
+# configuration with reproduction.fuzz.enabled = true against the same
+# without, four repeats an arm, compared by
+# `scripts/compare.py --factor config.reproduction.fuzz.enabled` (this
+# script writes no manifest, so compare.py takes none of its records).
+#
+# A record counts for a case when its candidate, or a member of the
+# cluster it was made for, is in the case's function: a cluster's
+# reproducer stands for its members. A reproduction the provider's
+# safeguards ended, or one the model cut short, concluded nothing about
+# its candidate. Such records are counted apart from those tried
+# (`refused`, `cut`, read as the harness and scripts/setscore.py read
+# them), and a case whose only records are such is listed as refused or
+# cut short, not as tried and not reproduced.
 #
 # The fixed tree is the control: nothing in the function should reproduce
 # there. With --grade a model compares the reproduced candidates with the
@@ -23,7 +52,7 @@
 # Usage:  NGNOMES_PROVIDER=claude-code scripts/reprobench.sh [--cases id,id] [--file cases.json]
 #                                                            [--versions vulnerable,fixed] [--whole-file]
 #                                                            [--max-verified N] [--max-clusters N]
-#                                                            [--grade] [--keep-images] [workdir]
+#                                                            [--grade] [--keep-images] [--fuzz on|off] [workdir]
 #         By default each scan hunts only the case's function(s); --whole-file
 #         hunts their file. Case files come from bench/cases.json or
 #         scripts/selfbench.sh.
@@ -34,7 +63,7 @@
 # Output: <workdir>/results/<run>.jsonl and a summary.
 set -eu
 
-CASES=""; CASES_FILE=""; VERSIONS="vulnerable fixed"; WHOLE=""; MAXV=6; MAXC=3; GRADE=""; KEEP=""; WORK="${XDG_CACHE_HOME:-$HOME/.cache}/ngnomes-reprobench"
+CASES=""; CASES_FILE=""; VERSIONS="vulnerable fixed"; WHOLE=""; MAXV=6; MAXC=3; GRADE=""; KEEP=""; FUZZ=""; WORK="${XDG_CACHE_HOME:-$HOME/.cache}/ngnomes-reprobench"
 while [ $# -gt 0 ]; do
   case "$1" in
     --cases) CASES="$2"; shift 2 ;;
@@ -45,6 +74,13 @@ while [ $# -gt 0 ]; do
     --max-clusters) MAXC="$2"; shift 2 ;;
     --grade) GRADE=1; shift ;;
     --keep-images) KEEP=1; shift ;;
+    --fuzz)
+      case "$2" in
+        on) FUZZ=1 ;;
+        off) FUZZ="" ;;
+        *) echo "--fuzz takes on or off" >&2; exit 2 ;;
+      esac
+      shift 2 ;;
     *) WORK="$1"; shift ;;
   esac
 done
@@ -72,6 +108,7 @@ write_cfg() {
     printf 'data_dir = "%s/data"\n[llm]\nprovider = "%s"\n' "$WORK" "$PROVIDER"
     printf '[discovery]\ncorpus_examples = 0\nmax_points_verified = %s\n' "$MAXV"
     printf '[reproduction]\nmax_clusters = %s\n' "$MAXC"
+    [ -z "$FUZZ" ] || printf '[reproduction.fuzz]\nenabled = true\n'
     printf '[context]\n'
     [ -z "$1" ] || printf 'only_functions = [%s]\n' "$(printf '%s' "$1" | sed 's/[^,][^,]*/"&"/g')"
   } > "$CFG"
@@ -104,9 +141,12 @@ while IFS='|' read -r id project repo fix fix_grep file function vulnerable fixe
     if [ -n "$WHOLE" ]; then write_cfg ""; else write_cfg "$function"; fi
     "$BIN" "$tree" --operator bench --provider "$PROVIDER" --config "$CFG" --targeted "$file" --until reproduction >"$log" 2>&1 || true
     scan_dir=$(ls -t "$WORK"/data/scans/*/run.json 2>/dev/null | head -1 | xargs -r dirname)
-    python3 -I - "$scan_dir" "$id" "$version" "$CASES_FILE" "$GRADER" "$src" "$fix" "$PROVIDER" "$WORK/results/$RUN-$id" <<'PY' >> "$OUT"
+    python3 -I - "$scan_dir" "$id" "$version" "$CASES_FILE" "$GRADER" "$src" "$fix" "$PROVIDER" "$WORK/results/$RUN-$id" "$ROOT/scripts" <<'PY' >> "$OUT"
 import json, os, subprocess, sys
-scan_dir, cid, version, cases, grader, src, fix, provider, prefix = sys.argv[1:10]
+scan_dir, cid, version, cases, grader, src, fix, provider, prefix, scripts = sys.argv[1:11]
+# Records that concluded nothing, read as the harness reads them.
+sys.path.insert(0, scripts)
+from setscore import was_interrupted, was_refused
 case = next(c for c in json.load(open(cases))["cases"] if c["id"] == cid)
 functions = [f.strip() for f in case["function"].split(",")]
 def rows(name):
@@ -118,25 +158,59 @@ verified = [c for c in here if (c.get("verification") or {}).get("verdict") in (
 # Confirmed, but its trigger breaks a rule the project's documentation
 # states: the pipeline sets such a point aside and never reproduces it.
 documented = [c for c in verified if c["verification"].get("api_misuse_only") and c["verification"].get("contract")]
-# A cluster's reproducer stands for its members.
-members = {}
-for cl in rows("clusters.jsonl"):
-    members[cl["representative"]] = cl["members"]
-matched = [r for r in rows("reproducers.jsonl") if r.get("expected_matched") and r.get("outcome") != "NotReproduced"]
-hits = []
-for r in matched:
-    ids = [r["candidate"]] + members.get(r["candidate"], [])
-    if any(i in cands and cands[i]["function_name"] in functions for i in ids):
-        hits.append(r)
+# A cluster's reproducer stands for its members: those of the cluster the
+# record was made for, whose representative it is, else of the last one
+# stored with its candidate as representative. A record promoted from an
+# unexpected signal stands for its own candidate alone.
+clusters = rows("clusters.jsonl")
+by_id = {cl["id"]: cl for cl in clusters}
+members = {cl["representative"]: cl["members"] for cl in clusters}
+def of_case(r):
+    own = by_id.get(r.get("cluster"))
+    ids = [r["candidate"]] + (own["members"] if own and own["representative"] == r["candidate"] else members.get(r["candidate"], []))
+    return any(i in cands and cands[i]["function_name"] in functions for i in ids)
+records = [r for r in rows("reproducers.jsonl") if of_case(r)]
+hits = [r for r in records if r.get("expected_matched") and r.get("outcome") != "NotReproduced"]
+# Ended by the provider's safeguards, or cut short by the model: nothing
+# was concluded, so these count apart from what was tried.
+refused = [r for r in records if was_refused(r)]
+cut = [r for r in records if was_interrupted(r) and not was_refused(r)]
 def by(r):
     s = r.get("signature") or {}
     return ("%s %s" % (s.get("tool", ""), s.get("kind", ""))).strip() or r.get("outcome", "")
+def matched_run(r):
+    # The run a replay of the record repeats, as Reproducer::matched_run picks it.
+    runs = [x for x in r.get("runs", []) if x.get("matched_expected")]
+    built = [x for x in runs if (x.get("build_command") or "").strip()]
+    return (built or runs or [None])[-1]
+def fuzzed(r):
+    m = matched_run(r)
+    return m is not None and m.get("campaign") is not None
+# The case's records, reproduced or not: what reproducing them cost.
+ours = records
+campaigns = [c for r in ours for c in r.get("fuzz", [])]
 run = json.load(open(os.path.join(scan_dir, "run.json"))) if scan_dir else {}
-rec = {"case": cid, "version": version, "points": len(here), "verified": len(verified), "documented": len(documented), "tried": sum(1 for r in rows("reproducers.jsonl") if r["candidate"] in {c["id"] for c in here}),
+# What the reproduction layer spent once: its own record, and the fuzzing
+# setup its summary states.
+import re
+layer = next((s for s in run.get("stages", []) if s.get("stage") == "reproduction"), {})
+fresh = lambda t: max(t.get("prompt_tokens", 0) - t.get("cached_tokens", 0), 0) + t.get("completion_tokens", 0)
+setup = re.search(r"fuzzing's setup took (\d+) s and (\d+) fresh token", layer.get("summary", ""))
+rec = {"case": cid, "version": version, "points": len(here), "verified": len(verified), "documented": len(documented),
+       "tried": sum(1 for r in records if not was_refused(r) and not was_interrupted(r)), "refused": len(refused), "cut": len(cut),
        "reproduced": bool(hits), "by": sorted({by(r) for r in hits}),
        # A state no sanitizer reports: seen under the debugger or by the loopback peer.
        "observed": any((r.get("signature") or {}).get("tool") in ("watchpoint", "breakpoint", "peer") for r in hits),
        "peer": any(r.get("peer") for r in hits),
+       "fuzzed": any(fuzzed(r) for r in hits),
+       "campaigns": len(campaigns),
+       "fuzz_secs": sum(c.get("seconds_run", 0) for c in campaigns),
+       "repro_tokens": sum(r.get("tokens", 0) for r in ours),
+       "wall_secs": sum(r.get("wall_secs", 0) for r in ours),
+       "layer_secs": max(layer.get("finished_at", 0) - layer.get("started_at", 0), 0),
+       "layer_tokens": fresh(layer.get("tokens", {})),
+       "fuzz_setup_secs": int(setup.group(1)) if setup else 0,
+       "fuzz_setup_tokens": int(setup.group(2)) if setup else 0,
        "titles": [cands[r["candidate"]]["title"] for r in hits if r["candidate"] in cands],
        "scan": os.path.basename(scan_dir) if scan_dir else None,
        "tokens": run.get("tokens", {}).get("prompt_tokens", 0) + run.get("tokens", {}).get("completion_tokens", 0),
@@ -159,11 +233,11 @@ elif grader:
     rec["found"] = False
 print(json.dumps(rec))
 PY
-    tail -1 "$OUT" | python3 -I -c 'import json,sys; r=json.loads(sys.stdin.read()); print("%-28s %-10s %-9s %-11s %s" % (r["case"], r["version"], r["verified"], "YES" if r["reproduced"] else "no", ", ".join(r["by"]) or ("- (set aside: documented behaviour)" if r["verified"] and r["documented"] == r["verified"] else "-")))'
+    tail -1 "$OUT" | python3 -I -c 'import json,sys; r=json.loads(sys.stdin.read()); idle=not r.get("tried") and not r["reproduced"]; print("%-28s %-10s %-9s %-11s %s%s" % (r["case"], r["version"], r["verified"], "YES" if r["reproduced"] else "no", ", ".join(r["by"]) or ("- (set aside: documented behaviour)" if r["verified"] and r["documented"] == r["verified"] else "- (refused by the provider: nothing concluded)" if idle and r.get("refused") else "- (cut short by the model: nothing concluded)" if idle and r.get("cut") else "-"), " (fuzzed)" if r.get("fuzzed") else ""))'
     # Each tree is its own project to the build cache: drop its images.
     if [ -z "$KEEP" ]; then
       name=$(basename "$tree" | tr '[:upper:]' '[:lower:]')
-      docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E "^ngnomes/${name}(-address-undefined|-thread)?:" | xargs -r docker rmi >/dev/null 2>&1 || true
+      docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E "^ngnomes/${name}(-address-undefined|-thread|-fuzz)?:" | xargs -r docker rmi >/dev/null 2>&1 || true
     fi
   done
 done < "$WORK/cases.tsv"
@@ -182,6 +256,15 @@ kinds = collections.Counter(k for r in v for k in r["by"])
 if kinds:
     print("by oracle: " + ", ".join("%s ×%d" % kv for kv in kinds.most_common()))
 print("set aside as documented behaviour, so never tried: %s" % (", ".join(r["case"] for r in v if r["verified"] and r["documented"] == r["verified"]) or "none"))
-print("verified, tried and not reproduced: %s" % (", ".join(r["case"] for r in v if r["verified"] > r["documented"] and not r["reproduced"]) or "none"))
-print("tokens: %d" % sum(r["tokens"] for r in rows))
+# Every attempt there was ended by the provider's safeguards, or cut short
+# by the model: no conclusion either way.
+idle = [r for r in v if not r.get("tried") and not r["reproduced"]]
+refused = [r for r in idle if r.get("refused")]
+cut = [r for r in idle if r.get("cut") and r not in refused]
+print("verified, tried and not reproduced: %s" % (", ".join(r["case"] for r in v if r["verified"] > r["documented"] and not r["reproduced"] and r not in refused and r not in cut) or "none"))
+print("refused by the provider: nothing concluded: %s" % (", ".join(r["case"] for r in refused) or "none"))
+print("cut short by the model: nothing concluded: %s" % (", ".join(r["case"] for r in cut) or "none"))
+print("tokens: %d (reproduction: %d fresh, %d s of wall time in the clusters; the whole layer %d fresh, %d s)" % (sum(r["tokens"] for r in rows), sum(r.get("repro_tokens", 0) for r in rows), sum(r.get("wall_secs", 0) for r in rows), sum(r.get("layer_tokens", 0) for r in rows), sum(r.get("layer_secs", 0) for r in rows)))
+if any(r.get("campaigns") or r.get("fuzz_setup_secs") for r in rows):
+    print("fuzzing: %d campaign(s), %d s; its setup %d s and %d fresh token(s); the match replays a campaign's input on %d/%d reproduced vulnerable tree(s)" % (sum(r.get("campaigns", 0) for r in rows), sum(r.get("fuzz_secs", 0) for r in rows), sum(r.get("fuzz_setup_secs", 0) for r in rows), sum(r.get("fuzz_setup_tokens", 0) for r in rows), sum(bool(r.get("fuzzed")) for r in v if r["reproduced"]), sum(r["reproduced"] for r in v)))
 PY

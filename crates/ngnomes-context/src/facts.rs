@@ -183,6 +183,9 @@ pub async fn run(ctx: &LayerContext, inventory: &SourceInventory) -> Result<(Fac
     for t in &facts.types {
         ctx.store.put_type(ctx.scan, t.clone())?;
     }
+    // Written whole, and when there are none: facts without the file were
+    // made before typedef names were recorded.
+    ctx.store.put_typedefs(ctx.scan, facts.typedefs.clone())?;
     for e in &facts.call_edges {
         ctx.store.put_call_edge(ctx.scan, e.clone())?;
     }

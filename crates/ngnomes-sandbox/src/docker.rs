@@ -113,7 +113,13 @@ pub fn create_args(cfg: &SandboxConfig, spec: &SandboxSpec, name: &str) -> Vec<S
         a.push("--pids-limit".into());
         a.push(pids.to_string());
     }
-    if cfg.mount == MountMode::Bind {
+    // Scratch space in memory: bounded by its size and by the memory
+    // limit its pages count against, and nothing in it can be executed.
+    for (path, size) in &spec.scratch {
+        a.push("--tmpfs".into());
+        a.push(format!("{path}:rw,nosuid,nodev,noexec,size={size}"));
+    }
+    if cfg.mount == MountMode::Bind && spec.tree {
         a.push("-v".into());
         a.push(format!("{}:{}", spec.project_root.display(), cfg.workdir));
     }
@@ -121,6 +127,12 @@ pub fn create_args(cfg: &SandboxConfig, spec: &SandboxSpec, name: &str) -> Vec<S
     a.push("sleep".into());
     a.push("infinity".into());
     a
+}
+
+/// Whether `create` copies the project into the container: in copy mode,
+/// for a spec that holds the tree.
+pub fn copies_tree(cfg: &SandboxConfig, spec: &SandboxSpec) -> bool {
+    cfg.mount == MountMode::Copy && spec.tree
 }
 
 /// Arguments for `docker exec` — pure.
@@ -313,6 +325,9 @@ impl SandboxProvider for DockerProvider {
     }
 
     async fn create(&self, spec: &SandboxSpec) -> Result<Arc<dyn Sandbox>> {
+        if let Some(problem) = spec.scratch_problem() {
+            return Err(Error::Other(problem));
+        }
         Self::check_available().await?;
         let name = format!(
             "ngnomes-{}-{}",
@@ -327,8 +342,9 @@ impl SandboxProvider for DockerProvider {
             name: name.clone(),
             workdir: self.cfg.workdir.clone(),
             // A copied-in tree built from the base image has no prior output;
-            // a reused snapshot or a bind mount may.
-            fresh: self.cfg.mount == MountMode::Copy && spec.image.is_none(),
+            // a reused snapshot or a bind mount may, and a container without
+            // the tree has no copy at all.
+            fresh: self.cfg.mount == MountMode::Copy && spec.image.is_none() && spec.tree,
             destroyed: AtomicBool::new(false),
         };
 
@@ -338,11 +354,14 @@ impl SandboxProvider for DockerProvider {
             return Err(Error::Other(format!("docker start failed: {}", start.stderr.trim())));
         }
 
-        if self.cfg.mount == MountMode::Copy {
-            let src = format!("{}/.", spec.project_root.display());
-            let dst = format!("{name}:{}", self.cfg.workdir);
+        if self.cfg.mount == MountMode::Copy || !spec.tree {
+            // The work dir exists either way: commands run in it.
             let mkdir = ExecOptions::timeout(60).in_dir("/");
             let _ = sb.exec(&format!("mkdir -p {}", self.cfg.workdir), &mkdir).await?;
+        }
+        if copies_tree(&self.cfg, spec) {
+            let src = format!("{}/.", spec.project_root.display());
+            let dst = format!("{name}:{}", self.cfg.workdir);
             let cp = docker(&["cp".to_string(), src, dst], Duration::from_secs(60 * 60)).await?;
             if !cp.success() {
                 let _ = sb.destroy().await;
@@ -395,6 +414,29 @@ mod tests {
         let sp = spec().with_limits(crate::ResourceLimits { memory: "1g".into(), cpus: 1.0, pids_limit: 256 });
         let s = create_args(&SandboxConfig::default(), &sp, "n").join(" ");
         assert!(s.contains("--memory 1g") && s.contains("--cpus 1") && s.contains("--pids-limit 256"), "{s}");
+    }
+
+    /// Scratch space is a size-capped tmpfs nothing in can be executed,
+    /// and a container without the tree is never given one: no copy, no
+    /// bind mount.
+    #[test]
+    fn tmpfs_and_treeless_containers() {
+        let cfg = SandboxConfig::default();
+        let sp = spec().with_scratch("/fuzz", "256m").with_scratch("/tmp", "64m");
+        assert_eq!(sp.scratch_problem(), None);
+        let s = create_args(&cfg, &sp, "n").join(" ");
+        assert!(s.contains("--tmpfs /fuzz:rw,nosuid,nodev,noexec,size=256m --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m"), "{s}");
+        assert!(!create_args(&cfg, &spec(), "n").join(" ").contains("--tmpfs"), "none unless asked for");
+        assert!(copies_tree(&cfg, &spec()));
+        assert!(!copies_tree(&cfg, &spec().without_tree()), "copy mode: a container without the tree is never copied into");
+        let bind = SandboxConfig { mount: MountMode::Bind, ..SandboxConfig::default() };
+        assert!(create_args(&bind, &spec(), "n").join(" ").contains("-v /src/foo:/work"));
+        assert!(!create_args(&bind, &spec().without_tree(), "n").join(" ").contains(" -v "), "bind mode: nor bound");
+        assert!(!copies_tree(&bind, &spec()));
+        for (path, size) in [("fuzz", "256m"), ("/fuzz:x", "1m"), ("/fuzz,ro", "1m"), ("/a/../etc", "1m"), ("/", "1m"), ("/fuzz", ""), ("/fuzz", "1t"), ("/fuzz", "m"), ("/fuzz", "64mm"), ("/fuzz", "1,uid=0")] {
+            assert!(spec().with_scratch(path, size).scratch_problem().is_some(), "{path} {size}");
+        }
+        assert_eq!(spec().with_scratch("/fuzz", "1024").scratch_problem(), None);
     }
 
     #[test]

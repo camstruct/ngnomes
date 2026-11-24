@@ -1,0 +1,66 @@
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 4187753899
+INFO: Loaded 1 modules   (45 inline 8-bit counters): 45 [0x559ff3d4ad48, 0x559ff3d4ad75), 
+INFO: Loaded 1 PC tables (45 PCs): 45 [0x559ff3d4ad78,0x559ff3d4b048), 
+.ngnomes-repro/fuzzer-rec: Running 1 inputs 1 time(s) each.
+Running: /fuzz/min/minimized-from-a0b38ea226dd9d63609d7a7af658890ed0e4d64f
+=================================================================
+==3816641==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x7c0bcabe00d1 at pc 0x559ff3c9b008 bp 0x7ffd7d4c12f0 sp 0x7ffd7d4c0ab0
+WRITE of size 2 at 0x7c0bcabe00d1 thread T0
+    #0 0x559ff3c9b007 in __asan_memcpy ??:?
+    #1 0x559ff3ce3d55 in rec_parse /work/src/rec.c:14
+    #2 0x559ff3ce38fa in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-9dc1a4fc.c:6
+    #3 0x559ff3b2fca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #4 0x559ff3b176d5 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) fuzzer.o:?
+    #5 0x559ff3b1dd53 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #6 0x559ff3b4f947 in main ??:?
+    #7 0x7febcb827d0d in __libc_init_first ??:?
+    #8 0x7febcb827e4a in __libc_start_main ??:?
+    #9 0x559ff3b0f4d4 in _start ??:?
+
+0x7c0bcabe00d1 is located 0 bytes after 1-byte region [0x7c0bcabe00d0,0x7c0bcabe00d1)
+allocated by thread T0 here:
+    #0 0x559ff3c9e2e4 in malloc ??:?
+    #1 0x559ff3ce3d06 in rec_parse /work/src/rec.c:9
+    #2 0x559ff3ce38fa in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-9dc1a4fc.c:6
+    #3 0x559ff3b2fca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #4 0x559ff3b176d5 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) fuzzer.o:?
+    #5 0x559ff3b1dd53 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #6 0x559ff3b4f947 in main ??:?
+    #7 0x7febcb827d0d in __libc_init_first ??:?
+    #8 0x7ffd7d4c2d3c  (<unknown module>)
+
+SUMMARY: AddressSanitizer: heap-buffer-overflow ??:? in __asan_memcpy
+Shadow bytes around the buggy address:
+  0x7c0bcabdfe00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x7c0bcabdfe80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x7c0bcabdff00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x7c0bcabdff80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x7c0bcabe0000: fa fa 00 00 fa fa 00 fa fa fa 00 fa fa fa 00 fa
+=>0x7c0bcabe0080: fa fa 07 fa fa fa 07 fa fa fa[01]fa fa fa fa fa
+  0x7c0bcabe0100: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7c0bcabe0180: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7c0bcabe0200: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7c0bcabe0280: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7c0bcabe0300: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==3816641==ABORTING
+NGNOMES-FUZZ-EXIT 23

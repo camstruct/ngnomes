@@ -29,6 +29,12 @@ pub struct Observed {
     /// The report of each access in `recovered`, in the same order: from
     /// its first line to the next report's.
     pub recovered_reports: Vec<String>,
+    /// The in-tree frames of the stack AddressSanitizer says released the
+    /// block its report is about (`freed by thread T… here:`), innermost
+    /// first, read from the whole output: a use after release faults in
+    /// whichever function next uses the stale pointer, and that stack says
+    /// where the block went back.
+    pub released: Vec<String>,
     /// The other signal of a matched run: the report that ended it, when
     /// what the candidate matched was a misaligned access the run went
     /// past before it, or the misaligned access it went past, when what
@@ -88,6 +94,9 @@ fn parse_signal(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
     let assertion = text.lines().find(|l| is_assertion(l));
     let (primary, recovered) = parse_sanitizer(&text, tree_markers);
     let mut observed = parse_primary(out, &text, assertion, primary);
+    if let Some(sig) = observed.signature.as_ref().filter(|s| s.tool == "asan") {
+        observed.released = release_stack(&text, &sig.headline, tree_markers);
+    }
     let (mut recovered, mut reports): (Vec<CrashSignature>, Vec<String>) = recovered.into_iter().unzip();
     // Nothing ended the run but the misaligned accesses it went past: the
     // first of them is what it showed.
@@ -155,7 +164,7 @@ fn assertion_frame(line: &str) -> Option<String> {
         let inner = rest.rsplit('(').next()?.trim_end_matches(')').trim_end_matches('.');
         let mut parts = inner.split(':').map(str::trim);
         let (file, func, ln) = (parts.next()?, parts.next()?, parts.next()?);
-        return Some(format!("{func} {file}:{ln}"));
+        return Some(format!("{} {file}:{ln}", function_name(func)));
     }
     let before = l.split("Assertion").next()?;
     let mut parts: Vec<&str> = before.split(':').map(str::trim).filter(|p| !p.is_empty()).collect();
@@ -166,7 +175,8 @@ fn assertion_frame(line: &str) -> Option<String> {
     let ln = parts.pop()?;
     let file = parts.pop()?;
     ln.parse::<u32>().ok()?;
-    Some(format!("{func} {file}:{ln}"))
+    // glibc names a C++ function as `int parse(const char*)`.
+    Some(format!("{} {file}:{ln}", function_name(func)))
 }
 
 fn signal_from_exit(code: Option<i32>, text: &str) -> Option<CrashSignature> {
@@ -284,6 +294,26 @@ fn parse_sanitizer(text: &str, tree_markers: &[&str]) -> (Option<CrashSignature>
     (summary_signature(&lines, tree_markers), recovered)
 }
 
+/// The in-tree frames of the stack AddressSanitizer says released the
+/// block of the report whose first line is `head`: its `freed by thread
+/// T… here:` section, before the report's closing line or the next
+/// report. None where the report has no such section, or its first line
+/// was not kept.
+fn release_stack(text: &str, head: &str, tree_markers: &[&str]) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(start) = lines.iter().position(|l| l.trim() == head) else { return Vec::new() };
+    for (k, raw) in lines.iter().enumerate().skip(start + 1) {
+        let l = raw.trim();
+        if l.starts_with("SUMMARY:") || headline(l).is_some() {
+            break;
+        }
+        if l.strip_prefix("freed by thread T").is_some_and(|r| r.ends_with("here:")) {
+            return frames_after(&lines[k..], tree_markers, 1);
+        }
+    }
+    Vec::new()
+}
+
 /// The line `ngnomes_sandbox::tail` puts where it dropped the start of a stream.
 fn cut_marker(l: &str) -> bool {
     l.strip_prefix("…[").and_then(|r| r.strip_suffix(" bytes truncated]")).map(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).unwrap_or(false)
@@ -321,8 +351,8 @@ fn summary_signature(lines: &[&str], tree_markers: &[&str]) -> Option<CrashSigna
         let frames = match rest.rsplit_once(" in ") {
             Some((before, function)) => {
                 let loc = before.split_whitespace().last().unwrap_or("");
-                let function = function.split_whitespace().next().unwrap_or("");
-                frame(&format!("#0 0x0 in {function} {loc}"), tree_markers).into_iter().collect()
+                // A C++ function keeps its parameters, blanks and all.
+                frame(&format!("#0 0x0 in {} {loc}", function.trim()), tree_markers).into_iter().collect()
             }
             None => Vec::new(),
         };
@@ -483,19 +513,16 @@ fn is_frame_line(l: &str) -> bool {
 
 fn frame(l: &str, tree_markers: &[&str]) -> Option<String> {
     // `#0 0x55e4 in inflate /work/inflate.c:1234:9`, `… in inflate (/work/libz.so+0x1234)`,
-    // or ThreadSanitizer's `#0 inflate /work/inflate.c:1234 (libz.so+0x1234) (BuildId: …)`.
+    // ThreadSanitizer's `#0 inflate /work/inflate.c:1234 (libz.so+0x1234) (BuildId: …)`,
+    // or a C++ function with its parameters, `… in parse(unsigned char const*, unsigned long) /work/p.cc:7:44`.
     let rest = match l.split_once(" in ") {
         Some((_, rest)) => rest.trim(),
         None => l.split_once(' ')?.1.trim(),
     };
-    let mut parts = rest.splitn(2, ' ');
-    let func = parts.next()?.trim();
-    let loc = parts.next()?.trim();
-    if loc.starts_with('(') {
-        return None; // unsymbolised library frame
-    }
-    // Drop a trailing `(module+0x…) (BuildId: …)`.
-    let loc = loc.split(" (").next().unwrap_or(loc).trim();
+    // An unsymbolised library frame names no location.
+    let (func, loc) = split_location(rest)?;
+    let func = function_name(func);
+    let func = func.as_str();
     // The path without its `:line[:column]`.
     let path = {
         let mut p = loc;
@@ -508,19 +535,7 @@ fn frame(l: &str, tree_markers: &[&str]) -> Option<String> {
         }
         p
     };
-    // A source file of the tree, however the build spelled its path: the
-    // path itself, or the path at the end of a longer one at a directory
-    // boundary. A file at the top of the tree has a name too common for
-    // that: it is only met behind `./` and `../` steps or the work dir.
-    let names_file = |m: &str| {
-        if path == m {
-            return true;
-        }
-        let Some(before) = path.strip_suffix(m).and_then(|b| b.strip_suffix('/')) else { return false };
-        m.contains('/') || before.split('/').all(|step| step.is_empty() || step == "." || step == "..") || before == "/work"
-    };
-    let tree_file = tree_markers.iter().copied().filter(|m| !m.is_empty() && ngnomes_core::scope::source_extension(std::path::Path::new(m)).is_some()).find(|m| names_file(m));
-    let in_tree = tree_markers.is_empty() || tree_file.is_some() || tree_markers.iter().any(|m| !m.is_empty() && ngnomes_core::scope::source_extension(std::path::Path::new(m)).is_none() && loc.contains(m));
+    let (tree_file, in_tree) = placed(path, tree_markers);
     if !in_tree {
         return None;
     }
@@ -543,6 +558,322 @@ fn frame(l: &str, tree_markers: &[&str]) -> Option<String> {
     }
     let loc = segs.join(":");
     Some(format!("{} {}", func, strip_workdir(&loc)))
+}
+
+/// A frame's text after `in` as its function and its location, once the
+/// `(module+0x…)` and `(BuildId: …)` that may follow the location are
+/// dropped. A C name is the first word, and the location the rest. A
+/// demangled C++ name keeps its parameter list, blanks and all
+/// (`parse(unsigned char const*, unsigned long)`): the location is then
+/// the last word outside parentheses. `None` for a frame that names no
+/// location: an unsymbolised one (`inflate (/work/libz.so+0x1234)`), or
+/// one whose last word is no path (`<null>`, the `const` of a method).
+fn split_location(rest: &str) -> Option<(&str, &str)> {
+    let mut body = rest.trim_end();
+    while body.ends_with(')') {
+        let Some(open) = matching_open(body) else { break };
+        if open == 0 || !body[..open].ends_with(char::is_whitespace) {
+            break;
+        }
+        body = body[..open].trim_end();
+    }
+    let at = if body.contains('(') {
+        let mut depth = 0i32;
+        let (mut outside, mut last) = (None, None);
+        for (i, c) in body.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                c if c.is_whitespace() => {
+                    last = Some(i);
+                    if depth == 0 {
+                        outside = Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Parentheses that do not balance (a name cut short) leave the last blank.
+        if depth == 0 { outside } else { last }?
+    } else {
+        body.find(char::is_whitespace)?
+    };
+    let (func, loc) = (body[..at].trim(), body[at..].trim());
+    (!func.is_empty() && loc.contains([':', '/', '.']) && !loc.starts_with('(')).then_some((func, loc))
+}
+
+/// Where the `(` is that closes with the `)` ending `s`.
+fn matching_open(s: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, c) in s.char_indices().rev() {
+        match c {
+            ')' => depth += 1,
+            '(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The function a frame names, as one word: a demangled C++ name without
+/// its parameter list and the qualifiers after it (`const`, `&&`), the
+/// return type a template's name carries, an anonymous namespace, and the
+/// blanks left in template arguments. `rec_body(unsigned char const*,
+/// unsigned long)` is `rec_body`, `int read<int>(unsigned char const*&)`
+/// is `read<int>`; a C name is itself. Frames are two words, the function
+/// and the place, wherever they are read.
+fn function_name(func: &str) -> String {
+    if !func.contains(|c: char| c.is_whitespace() || c == '(') {
+        return func.to_string();
+    }
+    let without = func.replace("(anonymous namespace)::", "");
+    let mut s = without.trim();
+    loop {
+        let before = s;
+        for q in ["const", "volatile", "noexcept", "&&", "&"] {
+            if let Some(rest) = s.strip_suffix(q).filter(|r| r.ends_with(|c: char| c.is_whitespace() || c == ')')) {
+                s = rest.trim_end();
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    if s.ends_with(')') {
+        if let Some(open) = matching_open(s).filter(|o| *o > 0) {
+            s = s[..open].trim_end();
+        }
+    }
+    let (mut depth, mut start) = (0i32, 0);
+    for (i, c) in s.char_indices() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            c if c.is_whitespace() && depth == 0 => start = i + c.len_utf8(),
+            _ => {}
+        }
+    }
+    s[start..].chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// The tree's source file a path names, however the build spelled it, and
+/// whether the path is the project's at all. A source file of the tree is
+/// met as the path itself, or at the end of a longer one at a directory
+/// boundary; a file at the top of the tree has a name too common for that,
+/// and is only met behind `./` and `../` steps or the work dir. Any other
+/// marker (the work dir, the reproducer's directory) places a path that
+/// holds it. With no markers at all, every path is the project's.
+fn placed<'m>(path: &str, tree_markers: &[&'m str]) -> (Option<&'m str>, bool) {
+    let names_file = |m: &str| {
+        if path == m {
+            return true;
+        }
+        let Some(before) = path.strip_suffix(m).and_then(|b| b.strip_suffix('/')) else { return false };
+        m.contains('/') || before.split('/').all(|step| step.is_empty() || step == "." || step == "..") || before == "/work"
+    };
+    let source = |m: &str| ngnomes_core::scope::source_extension(std::path::Path::new(m)).is_some();
+    let tree_file = tree_markers.iter().copied().filter(|m| !m.is_empty() && source(m)).find(|m| names_file(m));
+    let in_tree = tree_markers.is_empty() || tree_file.is_some() || tree_markers.iter().any(|m| !m.is_empty() && !source(m) && path.contains(m));
+    (tree_file, in_tree)
+}
+
+/// A path as a build or a tool spelled it (`../../src/a.c`, `/work/src/a.c`)
+/// as the tree names it (`src/a.c`), matched the way report frames are;
+/// `None` for a path outside the tree. Coverage listings name files the
+/// way frames do.
+pub fn tree_path(path: &str, tree_markers: &[&str]) -> Option<String> {
+    match placed(path, tree_markers) {
+        (Some(file), _) => Some(file.to_string()),
+        (None, true) => Some(strip_workdir(path)),
+        (None, false) => None,
+    }
+}
+
+/// The in-tree frames of the first stack trace in `text`, innermost
+/// first, as signatures hold them (`function file:line`): a stack a
+/// report's headline does not introduce, such as libFuzzer's own after
+/// a deadly signal or a timeout.
+pub fn frames(text: &str, tree_markers: &[&str]) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(first) = lines.iter().position(|l| is_frame_line(l.trim())) else { return Vec::new() };
+    let mut stack = vec![""];
+    stack.extend(&lines[first..]);
+    frames_after(&stack, tree_markers, 1)
+}
+
+/// A fault on the zero page: the address of a SEGV is below 4096, or
+/// AddressSanitizer says it points there. That is a NULL dereference
+/// (CWE-476), whatever member was read: not an overflow and not a use
+/// after free.
+pub fn zero_page(sig: &CrashSignature, report: &str) -> bool {
+    if sig.kind != "SEGV" {
+        return false;
+    }
+    if report.contains("address points to the zero page") {
+        return true;
+    }
+    // `SEGV on unknown address 0x000000000010 (pc 0x… bp 0x… sp 0x… T0)`.
+    let Some(rest) = sig.headline.split("on unknown address").nth(1) else { return false };
+    let word = rest.split_whitespace().next().unwrap_or("");
+    word.strip_prefix("0x").and_then(|h| u64::from_str_radix(h, 16).ok()).is_some_and(|a| a < 4096)
+}
+
+/// The candidate's place, as `at_candidate` reads it.
+#[derive(Debug, Clone, Copy)]
+pub struct Spot<'a> {
+    pub function: &'a str,
+    pub file: &'a str,
+    /// The function's lines in its file.
+    pub range: (u32, u32),
+}
+
+/// How many calls below the candidate's frame a fault may lie and still
+/// be placed at the candidate: in a function it called, or in one that
+/// function called.
+pub const BELOW_CALLS: usize = 2;
+
+/// Where a report's innermost frame in the project is, against a
+/// candidate's place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Innermost {
+    /// No frame in the project.
+    Nowhere,
+    /// The reproducer's own code is innermost: the driver or the harness
+    /// raised it.
+    Driver(String),
+    /// The candidate's function, by its name or by a line of its range.
+    Candidate(String),
+    /// A function at most `BELOW_CALLS` calls below the candidate on the
+    /// same kept stack, with no harness frame between them (`at` is the
+    /// candidate's frame).
+    Below { frame: String, at: String },
+    /// Any other function.
+    Elsewhere(String),
+}
+
+impl Innermost {
+    /// The report is at the candidate's place.
+    pub fn at_candidate(&self) -> bool {
+        matches!(self, Innermost::Candidate(_) | Innermost::Below { .. })
+    }
+    /// The innermost frame, whatever it is.
+    pub fn frame(&self) -> Option<&str> {
+        match self {
+            Innermost::Nowhere => None,
+            Innermost::Driver(f) | Innermost::Candidate(f) | Innermost::Elsewhere(f) => Some(f),
+            Innermost::Below { frame, .. } => Some(frame),
+        }
+    }
+}
+
+/// The function a frame names, without the parameter list a C++ frame
+/// carries.
+pub fn frame_function(frame: &str) -> &str {
+    let name = frame.split_whitespace().next().unwrap_or("");
+    name.split('(').next().unwrap_or(name)
+}
+
+/// The file and the line a frame lies at: its last word.
+fn frame_line(frame: &str) -> Option<(&str, u32)> {
+    let loc = frame.split_whitespace().skip(1).last()?;
+    let (file, line) = loc.rsplit_once(':')?;
+    Some((file, line.parse().ok()?))
+}
+
+/// Whether two frames lie at one line of one file, however each spelled the path.
+fn same_line(a: &str, b: &str) -> bool {
+    match (frame_line(a), frame_line(b)) {
+        (Some((fa, la)), Some((fb, lb))) => la == lb && same_file(fa, fb),
+        _ => false,
+    }
+}
+
+/// Whether two paths name one file: the same path, or one the end of the
+/// other at a directory boundary.
+fn same_file(a: &str, b: &str) -> bool {
+    a == b || a.strip_suffix(b).is_some_and(|r| r.ends_with('/')) || b.strip_suffix(a).is_some_and(|r| r.ends_with('/'))
+}
+
+/// Whether a frame is the candidate's: it names the candidate's function,
+/// or lies in its file at a line of its range. A static function a
+/// symbolizer folds into its caller keeps its own lines.
+fn is_spot(frame: &str, spot: &Spot) -> bool {
+    frame_function(frame) == spot.function || frame_line(frame).is_some_and(|(file, line)| same_file(file, spot.file) && (spot.range.0..=spot.range.1).contains(&line))
+}
+
+/// Whether the candidate's function was running when the report was made:
+/// a frame of its kept stack is the candidate's, by name or by a line of
+/// its range.
+pub fn ran_in(sig: &CrashSignature, spot: &Spot) -> bool {
+    sig.frames.iter().any(|f| !is_driver_frame(f) && is_spot(f, spot))
+}
+
+/// Where the innermost frame of a report in the project lies, against a
+/// candidate: the candidate's own function (by name, or by a line of its
+/// range in its file), a function at most `BELOW_CALLS` calls below the
+/// candidate's nearest frame on the same kept stack, or elsewhere. The
+/// depth is the run's own: a call through a pointer counts as any call
+/// does, and a function the candidate reaches deeper does not, by whatever
+/// name, since below a function on every path (an entry, a dispatcher, a
+/// recursive descent) lies everything a search can run into. A harness
+/// frame between the two means the harness's own code made the call. A
+/// driver frame innermost means the reproducer raised the report. UBSan's
+/// `? file:line` frame is the report's own place: the stack's frame at
+/// that line names its function, and without one it is decided by its
+/// line alone. An ancestor on the path does not count, nor a function the
+/// candidate's text names on its own, nor the file alone.
+pub fn at_candidate(sig: &CrashSignature, spot: &Spot) -> Innermost {
+    let Some(first) = sig.frames.first() else { return Innermost::Nowhere };
+    if is_driver_frame(first) {
+        return Innermost::Driver(first.clone());
+    }
+    let mut project: Vec<usize> = (0..sig.frames.len()).filter(|&k| !is_driver_frame(&sig.frames[k])).collect();
+    // UBSan's line names its file as the compiler was given it
+    // (`../../src/a.c`), the stack's frames as the tree does.
+    if project.len() > 1 && frame_function(&sig.frames[project[0]]) == "?" && same_line(&sig.frames[project[0]], &sig.frames[project[1]]) {
+        project.remove(0);
+    }
+    let i = project[0];
+    let inner = &sig.frames[i];
+    if is_spot(inner, spot) {
+        return Innermost::Candidate(inner.clone());
+    }
+    if frame_function(inner) == "?" {
+        return Innermost::Elsewhere(inner.clone());
+    }
+    for k in i + 1..sig.frames.len().min(i + 1 + BELOW_CALLS) {
+        let f = &sig.frames[k];
+        if is_driver_frame(f) {
+            break;
+        }
+        if is_spot(f, spot) {
+            return Innermost::Below { frame: inner.clone(), at: f.clone() };
+        }
+    }
+    Innermost::Elsewhere(inner.clone())
+}
+
+/// Where the stack that released a block lies against a candidate, read
+/// as `at_candidate` reads a report's own stack: a use after release
+/// faults wherever the stale pointer is next used, and the defect of a
+/// release made too early is where the release was made.
+pub fn released_at(obs: &Observed, spot: &Spot) -> Innermost {
+    at_candidate(&CrashSignature { frames: obs.released.clone(), ..Default::default() }, spot)
+}
+
+/// The call of the harness's that a stack ran under: the nearest harness
+/// frame above the stack's innermost frame in the project, and the
+/// function of the frame right below it, the one the harness called.
+/// None where the kept stack shows no harness frame above it.
+pub fn harness_call(frames: &[String]) -> Option<(&str, &str)> {
+    let first = frames.iter().position(|f| !is_driver_frame(f))?;
+    let k = (first + 1..frames.len()).find(|&k| is_driver_frame(&frames[k]))?;
+    Some((frames[k].as_str(), frame_function(&frames[k - 1])))
 }
 
 fn strip_workdir(loc: &str) -> String {
@@ -690,14 +1021,24 @@ pub fn family_matches(family: CweFamily, obs: &Observed) -> bool {
     }
 }
 
+/// Whether a report of this tool and kind is one of the family's kinds,
+/// as `family_matches` takes a run's: such a report is placed by any frame
+/// of the candidate's file or path, and one the family leaves out only by
+/// the candidate's own function.
+pub fn family_takes(family: CweFamily, tool: &str, kind: &str) -> bool {
+    let outcome = if tool == "assertion" { ReproOutcome::AssertionFailure } else { ReproOutcome::SanitizerError };
+    family_matches(family, &Observed { outcome, signature: Some(CrashSignature { tool: tool.into(), kind: kind.into(), ..Default::default() }), ..Default::default() })
+}
+
 /// Directory of the agent's own files inside the work dir. Frames there
 /// belong to the driver, never to the target: they prove nothing about the
 /// predicted place, however the driver's functions are named.
 pub const DRIVER_DIR: &str = ".ngnomes-repro";
 
 /// Is this frame (`function file:line`) inside the reproducer's own files?
+/// The place is the frame's last word, whatever words the function took.
 pub fn is_driver_frame(frame: &str) -> bool {
-    frame.split_whitespace().nth(1).map(|loc| loc.contains(DRIVER_DIR)).unwrap_or(false)
+    frame.split_whitespace().skip(1).last().is_some_and(|loc| loc.contains(DRIVER_DIR))
 }
 
 /// The two accesses of a data-race report: for each access stack, its
@@ -863,6 +1204,22 @@ pub fn frame_in(sig: &CrashSignature, functions: &[String]) -> bool {
 /// amalgamated units and `#line` directives make full paths unreliable).
 pub fn frame_in_file(sig: &CrashSignature, file: &str) -> bool {
     sig.frames.iter().filter(|f| !is_driver_frame(f)).any(|f| in_file(f, file))
+}
+
+/// True when the innermost frame a report has in the scanned tree (the
+/// first that is not the driver's) is in the function `function` of
+/// `file`, whose lines are `range`: a frame of that file named so, or,
+/// for a static the compiler inlined into its caller and a symbolizer
+/// named by the caller, at one of the function's lines. A frame further
+/// out, another function of the file, or one on the path is not the
+/// function raising the report.
+pub fn innermost_in(sig: &CrashSignature, function: &str, file: &str, range: (u32, u32)) -> bool {
+    let Some(f) = sig.frames.iter().find(|f| !is_driver_frame(f)) else { return false };
+    if !in_file(f, file) {
+        return false;
+    }
+    let name = f.split_whitespace().next().unwrap_or("");
+    name == function || frame_place(f).is_some_and(|(_, _, line)| range.0 <= line && line <= range.1)
 }
 
 /// The signal was raised by the reproducer itself (an `assert()` in the
@@ -1082,6 +1439,39 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert!(family_matches(CweFamily::Pointer, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(uaf), report: String::new(), ..Default::default() }), "dangling pointers are in the pointer family");
     }
 
+    /// A use after free's report names the stack that released the block,
+    /// apart from the use's own: kept with the run, the use's frames still
+    /// alone in the signature. A report without the section, a report of
+    /// another tool, and a later report's section give none.
+    #[test]
+    fn the_release_stack_of_a_use_after_free() {
+        let markers = ["/work", ".ngnomes-repro", "src/rec.c"];
+        let report = "=================================================================\n==71==ERROR: AddressSanitizer: heap-use-after-free on address 0x502000000018 at pc 0x55 bp 0x7f sp 0x7f\nREAD of size 4 at 0x502000000018 thread T0\n    #0 0x55 in rec_read /work/src/rec.c:60:12\n    #1 0x56 in rec_next /work/src/rec.c:30:5\n    #2 0x57 in main /work/.ngnomes-repro/ngnomes_replay.c:107:3\n\n0x502000000018 is located 8 bytes inside of 16-byte region [0x502000000010,0x502000000020)\nfreed by thread T0 here:\n    #0 0x7f1 in free ../../../../src/libsanitizer/asan/asan_malloc_linux.cpp:52\n    #1 0x58 in rec_free /work/src/rec.c:80:3\n    #2 0x59 in rec_body /work/src/rec.c:16:7\n    #3 0x5a in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-1c9e04aa.c:6:3\n\npreviously allocated by thread T0 here:\n    #0 0x7f2 in malloc ../../../../src/libsanitizer/asan/asan_malloc_linux.cpp:69\n    #1 0x5b in rec_new /work/src/rec.c:70:9\n\nSUMMARY: AddressSanitizer: heap-use-after-free /work/src/rec.c:60:12 in rec_read\n";
+        let o = parse(&out(Some(1), report, false), &markers);
+        assert_eq!(o.signature.as_ref().unwrap().frames, vec!["rec_read src/rec.c:60", "rec_next src/rec.c:30", "main .ngnomes-repro/ngnomes_replay.c:107"]);
+        assert_eq!(o.released, vec!["rec_free src/rec.c:80", "rec_body src/rec.c:16", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:6"]);
+        let spot = Spot { function: "rec_body", file: "src/rec.c", range: (6, 18) };
+        assert_eq!(at_candidate(o.signature.as_ref().unwrap(), &spot), Innermost::Elsewhere("rec_read src/rec.c:60".into()));
+        assert_eq!(released_at(&o, &spot), Innermost::Below { frame: "rec_free src/rec.c:80".into(), at: "rec_body src/rec.c:16".into() }, "released in what rec_body called");
+        assert_eq!(released_at(&o, &Spot { function: "rec_parse", file: "src/rec.c", range: (20, 30) }), Innermost::Elsewhere("rec_free src/rec.c:80".into()));
+        // The harness's call each stack ran under: the release in rec_body, the use under code's main.
+        assert_eq!(harness_call(&o.released), Some(("LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:6", "rec_body")));
+        assert_eq!(harness_call(&o.signature.as_ref().unwrap().frames), Some(("main .ngnomes-repro/ngnomes_replay.c:107", "rec_next")));
+        assert_eq!(harness_call(&o.released[..2]), None, "a stack cut before the harness");
+        // A thread named in the section's line; the double free's first release.
+        let named = report.replace("freed by thread T0 here:", "freed by thread T1 (worker) here:");
+        assert_eq!(parse(&out(Some(1), &named, false), &markers).released.len(), 3);
+        let double = report.replace("heap-use-after-free on address 0x502000000018 at pc 0x55 bp 0x7f sp 0x7f\nREAD of size 4 at 0x502000000018 thread T0", "attempting double-free on 0x502000000010 in thread T0:");
+        let d = parse(&out(Some(1), &double, false), &markers);
+        assert_eq!((d.signature.unwrap().kind.as_str(), d.released.len()), ("double-free", 3));
+        // No section, another tool, or a section that belongs to a later report.
+        assert!(parse(&out(Some(1), ASAN, false), &markers).released.is_empty());
+        let ub = "src/rec.c:12:5: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'\n    #0 0x55 in rec_body /work/src/rec.c:12:5\n\nfreed by thread T0 here:\n    #1 0x58 in rec_free /work/src/rec.c:80:3\n";
+        assert!(parse(&out(Some(1), ub, false), &markers).released.is_empty());
+        let later = format!("{ASAN}\n{report}");
+        assert!(parse(&out(Some(1), &later, false), &markers).released.is_empty(), "the first report's own section only");
+    }
+
     #[test]
     fn tsan_and_uaf_kinds() {
         let t = parse(&out(Some(66), "WARNING: ThreadSanitizer: data race (pid=1)\n  Write of size 8 at 0x7b by thread T1:\n    #0 0x1 in writer /work/r.c:10:3\n", false), &["/work/"]);
@@ -1146,6 +1536,119 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         // Without the tree's files, as runs were judged before: only the driver's frame is left.
         let old = parse(&out(Some(1), report, false), &["/work", ".ngnomes-repro"]);
         assert!(driver_raised(old.signature.as_ref().unwrap()));
+    }
+
+    /// A path is named as the tree names it, the way frames are; a stack
+    /// no headline introduces is read the same way; a SEGV is on the zero
+    /// page by its address or AddressSanitizer's hint.
+    #[test]
+    fn paths_stacks_and_the_zero_page_are_read_as_frames_are() {
+        let markers = ["/work", ".ngnomes-repro", "src/rec.c", "rec.c"];
+        assert_eq!(tree_path("/work/src/rec.c", &markers).as_deref(), Some("src/rec.c"));
+        assert_eq!(tree_path("../../src/rec.c", &markers).as_deref(), Some("src/rec.c"), "a build outside the tree");
+        assert_eq!(tree_path("/work/test/other.c", &markers).as_deref(), Some("test/other.c"), "in the work dir");
+        assert_eq!(tree_path("/usr/include/x86_64-linux-gnu/bits/string_fortified.h", &markers), None);
+        assert_eq!(tree_path("/usr/src/debug/other/rec.c", &markers), None, "a top-level file's name met elsewhere");
+        // libFuzzer's own stack after a deadly signal: the runtime's and libFuzzer's frames are not the tree's.
+        let deadly = "==9== ERROR: libFuzzer: deadly signal\n    #0 0x55 in __sanitizer_print_stack_trace /usr/src/debug/llvm/compiler-rt/lib/asan/asan_stack.cpp:87:3\n    #1 0x56 in fuzzer::PrintStackTrace() /usr/src/debug/llvm/compiler-rt/lib/fuzzer/FuzzerUtil.cpp:210:5\n    #2 0x57 in rec_check /work/src/rec.c:30:5\n    #3 0x58 in rec_parse /work/src/rec.c:41:12\n    #4 0x59 in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-1c9e04aa.c:6:3\n\nNOTE: libFuzzer has rudimentary signal handlers.\n";
+        assert_eq!(frames(deadly, &markers), vec!["rec_check src/rec.c:30", "rec_parse src/rec.c:41", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:6"]);
+        assert!(frames("no stack here\n", &markers).is_empty());
+        let segv = |address: &str| CrashSignature { tool: "asan".into(), kind: "SEGV".into(), headline: format!("==7==ERROR: AddressSanitizer: SEGV on unknown address {address} (pc 0x55 bp 0x7f sp 0x7f T0)"), ..Default::default() };
+        assert!(zero_page(&segv("0x000000000010"), ""), "a member read through NULL");
+        assert!(!zero_page(&segv("0x602000040000"), ""), "a wild address");
+        assert!(zero_page(&segv("0x602000040000"), "==7==Hint: address points to the zero page.\n"));
+        assert!(!zero_page(&CrashSignature { kind: "heap-buffer-overflow".into(), headline: "on unknown address 0x0".into(), ..Default::default() }, ""));
+        let parsed = parse(&out(Some(1), "==7==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000008 (pc 0x1 bp 0x2 sp 0x3 T0)\n==7==The signal is caused by a READ memory access.\n==7==Hint: address points to the zero page.\n    #0 0x1 in rec_name /work/src/rec.c:9:5\n", false), &markers);
+        assert!(zero_page(parsed.signature.as_ref().unwrap(), &parsed.report));
+    }
+
+    /// The innermost frame in the project decides: the candidate's own
+    /// function, by name or by a line of its range, or a function at most
+    /// two calls below it on the same stack. UBSan's own place is named by
+    /// the stack's frame at the same line.
+    #[test]
+    fn the_innermost_frame_is_placed_against_the_candidate() {
+        let spot = Spot { function: "rec_body", file: "src/rec.c", range: (6, 18) };
+        let at = |frames: &[&str]| at_candidate(&CrashSignature { tool: "asan".into(), kind: "heap-buffer-overflow".into(), frames: frames.iter().map(|f| f.to_string()).collect(), headline: String::new() }, &spot);
+        assert_eq!(at(&["rec_body src/rec.c:14", "rec_parse src/rec.c:21"]), Innermost::Candidate("rec_body src/rec.c:14".into()));
+        assert!(at(&["rec_parse src/rec.c:14", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1.c:5"]).at_candidate(), "a static folded into its caller keeps its lines");
+        assert!(at(&["rec_parse ../../src/rec.c:14"]).at_candidate(), "the file at a directory boundary");
+        assert_eq!(at(&["rec_parse src/rec.c:21"]), Innermost::Elsewhere("rec_parse src/rec.c:21".into()), "the caller, on its own line");
+        assert_eq!(at(&["rec_parse lib/rec.c:14"]), Innermost::Elsewhere("rec_parse lib/rec.c:14".into()), "another file's line 14");
+        // In what it called, or in what that called, by whatever name: a call through a pointer is a call.
+        assert_eq!(at(&["rec_len src/rec.c:40", "rec_body src/rec.c:12"]), Innermost::Below { frame: "rec_len src/rec.c:40".into(), at: "rec_body src/rec.c:12".into() });
+        let harness = "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1.c:5";
+        assert_eq!(at(&["rec_other src/rec.c:52", "rec_copy src/rec.c:70", "rec_body src/rec.c:12", "rec_parse src/rec.c:21", harness]), Innermost::Below { frame: "rec_other src/rec.c:52".into(), at: "rec_body src/rec.c:12".into() });
+        assert!(at(&["rec_other src/rec.c:52", "rec_copy src/rec.c:70", "rec_body src/rec.c:12", harness]).at_candidate(), "where the harness called it itself, the same");
+        assert!(at(&["? src/rec.c:52", "rec_other src/rec.c:52", "rec_copy src/rec.c:70", "rec_body src/rec.c:12", "rec_parse src/rec.c:21", harness]).at_candidate());
+        assert!(!at(&["rec_len src/rec.c:40", "rec_other src/rec.c:52"]).at_candidate(), "a callee without the candidate on the stack");
+        // Three calls down is no longer the candidate's, wherever the
+        // harness came in: below a function on every path (a dispatcher, a
+        // recursive descent) lies everything a search runs into.
+        assert_eq!(at(&["rec_hex src/rec.c:90", "rec_utf16 src/rec.c:80", "rec_string src/rec.c:70", "rec_body src/rec.c:12", "rec_parse src/rec.c:21", harness]), Innermost::Elsewhere("rec_hex src/rec.c:90".into()));
+        assert!(!at(&["rec_hex src/rec.c:90", "rec_utf16 src/rec.c:80", "rec_string src/rec.c:70", "rec_body src/rec.c:12", harness]).at_candidate());
+        // A recursion is placed by the candidate's nearest frame.
+        assert!(at(&["rec_other src/rec.c:52", "rec_body src/rec.c:12", "rec_parse src/rec.c:21", "rec_body src/rec.c:30", harness]).at_candidate());
+        assert!(!at(&["rec_hex src/rec.c:90", "rec_utf16 src/rec.c:80", "rec_string src/rec.c:70", "rec_body src/rec.c:12", "rec_string src/rec.c:71", "rec_body src/rec.c:12", harness]).at_candidate());
+        // A call the harness's own code made, from a callback the candidate called, is the harness's.
+        assert!(!at(&["rec_other src/rec.c:52", "rec_cb .ngnomes-repro/fuzz-1.c:3", "rec_body src/rec.c:12", "rec_parse src/rec.c:21", harness]).at_candidate(), "called from the harness's callback");
+        assert!(at(&["rec_other src/rec.c:52", "rec_body src/rec.c:12", "rec_cb .ngnomes-repro/fuzz-1.c:3", "rec_parse src/rec.c:21", harness]).at_candidate(), "the candidate called from the harness's callback");
+        assert_eq!(at(&["LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1.c:9", "rec_body src/rec.c:12"]), Innermost::Driver("LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1.c:9".into()));
+        assert_eq!(at(&[]), Innermost::Nowhere);
+        // A driver function named after the candidate is still the driver's, up the stack too.
+        assert!(!at(&["rec_len src/rec.c:40", "rec_body .ngnomes-repro/fuzz-1.c:3"]).at_candidate());
+        // UBSan's place: named by the stack's frame at its line, decided by its line without one.
+        assert!(at(&["? src/rec.c:40", "rec_len src/rec.c:40", "rec_body src/rec.c:12"]).at_candidate());
+        assert!(at(&["? src/rec.c:12"]).at_candidate());
+        assert!(!at(&["? src/rec.c:40"]).at_candidate());
+        // A build outside the tree gave the compiler `../../src/rec.c`, which UBSan's line keeps.
+        assert_eq!(at(&["? ../../src/rec.c:40", "rec_len src/rec.c:40", "rec_body src/rec.c:12"]), Innermost::Below { frame: "rec_len src/rec.c:40".into(), at: "rec_body src/rec.c:12".into() });
+        assert!(!at(&["? ../../src/rec.c:40", "rec_len src/rec.c:41", "rec_body src/rec.c:12"]).at_candidate(), "another line: the `?` frame is the report's own place");
+    }
+
+    /// A recursion through the candidate at one call site repeats a frame
+    /// word for word, and the kept stack holds it once: the depth is still
+    /// counted from the candidate's nearest frame, so a fault four calls
+    /// down stays another function's.
+    #[test]
+    fn a_recursion_at_one_line_is_counted_from_its_nearest_frame() {
+        let markers = ["/work", ".ngnomes-repro", "src/rec.c"];
+        let report = |frames: &[&str]| {
+            let lines: Vec<String> = frames.iter().enumerate().map(|(k, f)| format!("    #{k} 0x{k}1 in {f}")).collect();
+            format!("==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nREAD of size 1 at 0x6020 thread T0\n{}\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow\n", lines.join("\n"))
+        };
+        let spot = Spot { function: "rec_body", file: "src/rec.c", range: (6, 18) };
+        let deep = parse(&out(Some(1), &report(&["rec_deep3 /work/src/rec.c:93:5", "rec_deep2 /work/src/rec.c:85:5", "rec_deep1 /work/src/rec.c:77:5", "rec_helper /work/src/rec.c:31:5", "rec_body /work/src/rec.c:12:5", "rec_helper /work/src/rec.c:30:5", "rec_body /work/src/rec.c:12:5", "LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-1.c:5:3"]), false), &markers).signature.unwrap();
+        assert_eq!(deep.frames.iter().filter(|f| f.starts_with("rec_body ")).count(), 1, "{:?}", deep.frames);
+        assert_eq!(at_candidate(&deep, &spot), Innermost::Elsewhere("rec_deep3 src/rec.c:93".into()));
+        let near = parse(&out(Some(1), &report(&["rec_len /work/src/rec.c:40:5", "rec_body /work/src/rec.c:12:5", "rec_helper /work/src/rec.c:30:5", "rec_body /work/src/rec.c:12:5", "LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-1.c:5:3"]), false), &markers).signature.unwrap();
+        assert!(at_candidate(&near, &spot).at_candidate(), "{:?}", near.frames);
+    }
+
+    /// A demangled C++ name keeps its parameter list, blanks and all: a
+    /// frame is the function without it, and the place, its last word. A
+    /// harness function named like the candidate is the harness's.
+    #[test]
+    fn a_cplusplus_frame_is_its_function_and_its_place() {
+        let markers = ["/work", ".ngnomes-repro", "src/rec.cc"];
+        let report = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nREAD of size 1 at 0x6020 thread T0\n    #0 0x55 in rec_body(unsigned char const*, unsigned long) /work/.ngnomes-repro/fuzz-1c9e04aa.cc:7:44\n    #1 0x56 in Rec::parse(unsigned char const*, unsigned long) const /work/src/rec.cc:14:5\n    #2 0x57 in int read<int>(unsigned char const*&) /work/src/rec.cc:30:3\n    #3 0x58 in (anonymous namespace)::helper(int) /work/src/rec.cc:40:1\n    #4 0x59 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?\n    #5 0x5a in foo(int, char) (/work/librec.so+0x12)\n    #6 0x5b in fuzzer::GlobalEnv::secondsSinceProcessStartUp() const fuzzer.o:?\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow /work/.ngnomes-repro/fuzz-1c9e04aa.cc:7:44 in rec_body(unsigned char const*, unsigned long)\n";
+        let sig = parse(&out(Some(1), report, false), &markers).signature.unwrap();
+        assert_eq!(sig.frames, vec!["rec_body .ngnomes-repro/fuzz-1c9e04aa.cc:7", "Rec::parse src/rec.cc:14", "read<int> src/rec.cc:30", "helper src/rec.cc:40"]);
+        let spot = Spot { function: "rec_body", file: "src/rec.cc", range: (6, 18) };
+        assert_eq!(at_candidate(&sig, &spot), Innermost::Driver("rec_body .ngnomes-repro/fuzz-1c9e04aa.cc:7".into()), "the harness's own function");
+        assert!(driver_raised(&sig));
+        assert!(is_driver_frame("rec_body(unsigned char const*, unsigned long) .ngnomes-repro/fuzz.cc:7"), "the place is the last word");
+        // A cut report's closing line, ThreadSanitizer's frame and glibc's assertion name C++ functions the same way.
+        assert_eq!(summary_signature(&["SUMMARY: AddressSanitizer: heap-buffer-overflow /work/src/rec.cc:14:5 in Rec::parse(unsigned char const*, unsigned long) const"], &markers).unwrap().frames, vec!["Rec::parse src/rec.cc:14"]);
+        assert_eq!(frame("#0 Rec::touch(int) /work/src/rec.cc:3 (a.out+0x1) (BuildId: 8c)", &markers).as_deref(), Some("Rec::touch src/rec.cc:3"));
+        assert_eq!(frame("#0 0x1 in Rec::operator()(int) const /work/src/rec.cc:5:2", &markers).as_deref(), Some("Rec::operator() src/rec.cc:5"));
+        assert_eq!(frame("#0 pthread_mutex_lock <null> (libtsan.so.2+0x5)", &[]), None);
+        let asserted = parse(&out(Some(134), "t: src/rec.cc:9: int parse(const char*): Assertion `n > 0' failed.\n", false), &[]);
+        assert_eq!(asserted.signature.unwrap().frames, vec!["parse src/rec.cc:9"]);
+        // A C frame reads as it always did, a path with a blank in it too.
+        assert_eq!(frame("#1 0x55e5a in main /work/.ngnomes-repro/repro.c:20:5", &["/work/"]).as_deref(), Some("main .ngnomes-repro/repro.c:20"));
+        assert_eq!(frame("#1 0x55e5a in parse /work/my src/a.c:20:5", &["/work/"]).as_deref(), Some("parse my src/a.c:20"));
+        assert_eq!(function_name("std::vector<int, std::allocator<int> >::push_back(int&&)"), "std::vector<int,std::allocator<int>>::push_back");
     }
 
     /// A leak is the change's when a block nothing points at any more was

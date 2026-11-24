@@ -95,6 +95,9 @@ pub struct Facts {
     wholes: HashMap<String, HashSet<(u32, String)>>,
     /// Functions with a memory role, each with the functions it calls.
     memory: HashMap<String, HashSet<String>>,
+    /// Functions whose role is to release the object they are given: the
+    /// pointer dangles once they return.
+    deallocators: HashSet<String>,
     /// Functions that take a format themselves: variadic, or given a
     /// `va_list`, or declared with a format attribute.
     forwarders: HashSet<String>,
@@ -133,7 +136,19 @@ impl Facts {
         }
         out.forwarders = graph.functions.iter().filter(|f| takes_format(&f.signature)).map(|f| f.name.clone()).collect();
         out.memory = graph.roles.keys().map(|name| (name.clone(), graph.find(name).map(|f| f.calls.iter().cloned().collect()).unwrap_or_default())).collect();
+        out.deallocators = graph.roles.iter().filter(|(_, roles)| roles.iter().any(|r| r.kind == RoleKind::Deallocator)).map(|(name, _)| name.clone()).collect();
         out
+    }
+
+    /// Does `function` release the object it is given, by its role?
+    pub fn deallocates(&self, function: &str) -> bool {
+        self.deallocators.contains(function)
+    }
+
+    /// For tests: `function` releases the object it is given.
+    pub fn with_deallocator(mut self, function: &str) -> Self {
+        self.deallocators.insert(function.to_string());
+        self
     }
 
     /// For tests: `function` writes `field`.
@@ -1049,7 +1064,7 @@ mod tests {
 
     fn target(function: &str, file: &str, facts: Facts) -> Target {
         let candidate = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "t".into(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: file.into(), line_start: 1, line_end: 9 }, function: None, function_name: function.into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, triage: None, trigger: Default::default(), created_at: now() };
-        Target { candidate, file: file.into(), function: function.into(), range: (1, 9), landmark_lines: vec![], scope_functions: vec![function.into(), "fill".into()], variant: Variant::AddressUndefined, facts: Arc::new(facts) }
+        Target { candidate, file: file.into(), function: function.into(), range: (1, 9), landmark_lines: vec![], scope_functions: vec![function.into(), "fill".into()], place: Default::default(), record_use: None, variant: Variant::AddressUndefined, facts: Arc::new(facts) }
     }
 
     fn field_plan() -> Plan {
@@ -1411,5 +1426,19 @@ mod tests {
         let bad = StatePrediction::AccessAfterRelease { at: "f".into(), release: "r".into(), object: "*(char **)p".into(), allocator: "a".into(), size: vec![] };
         assert!(spec(&bad, "").is_err());
         assert_eq!(kinds(CweFamily::Temporal), vec!["access-after-release"]);
+    }
+
+    /// The facts name the functions whose role is to release what they
+    /// are given; a function that releases what its argument owns, or
+    /// hands out an object, is none of them.
+    #[test]
+    fn the_deallocators_are_read_from_the_roles() {
+        use ngnomes_core::domain::{ApiRole, RoleSource};
+        let role = |name: &str, kind| ApiRole { name: name.into(), function: None, kind, param: Some("r".into()), may_return_null: false, source: RoleSource::Model, note: String::new() };
+        let mut g = Graph::of(vec![], vec![]);
+        g.set_roles(vec![role("rec_close", RoleKind::Deallocator), role("rec_reset", RoleKind::Clears), role("rec_open", RoleKind::Allocator)]);
+        let facts = Facts::of(&g);
+        assert!(facts.deallocates("rec_close"));
+        assert!(!facts.deallocates("rec_reset") && !facts.deallocates("rec_open") && !facts.deallocates("rec_count"));
     }
 }

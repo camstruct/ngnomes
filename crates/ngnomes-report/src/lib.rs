@@ -22,7 +22,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use async_trait::async_trait;
-use ngnomes_core::config::{PipelineConfig, Tier};
+use ngnomes_core::config::{PipelineConfig, ReproductionConfig, Tier};
 use ngnomes_core::domain::{DefectCluster, DisclosureReport, Patch, ReportClass, Reproducer, Verdict, VulnerabilityCandidate};
 use ngnomes_core::error::{Error, Result};
 use ngnomes_llm::{ChatMessage, ChatRequest};
@@ -153,7 +153,8 @@ impl Layer for ReportLayer {
 
     async fn run(&self, ctx: &LayerContext) -> Result<LayerReport> {
         let cfg = ctx.config.report.clone();
-        let candidates: HashMap<Uuid, VulnerabilityCandidate> = ctx.store.candidates(ctx.scan)?.into_iter().map(|c| (c.id, c)).collect();
+        let listed: Vec<VulnerabilityCandidate> = ctx.store.candidates(ctx.scan)?;
+        let candidates: HashMap<Uuid, VulnerabilityCandidate> = listed.iter().map(|c| (c.id, c.clone())).collect();
         let clusters: Vec<DefectCluster> = ctx.store.clusters(ctx.scan)?;
         let reproducers: Vec<Reproducer> = ctx.store.reproducers(ctx.scan)?;
         let patches: Vec<Patch> = ctx.store.patches(ctx.scan)?;
@@ -199,17 +200,26 @@ impl Layer for ReportLayer {
         let reported_candidates: BTreeSet<Uuid> = clusters.iter().filter(|cl| reproducers.iter().any(|r| r.cluster == Some(cl.id) && r.reproduced())).flat_map(|cl| cl.members.iter().copied()).collect();
         // Clusters whose reproduction the provider's safeguards ended:
         // nothing was concluded about them, so they are listed apart, with
-        // their members, and not as candidates that did not reproduce.
-        let refused: Vec<(&Reproducer, &VulnerabilityCandidate, Vec<Uuid>)> = reproducers
+        // their members, and not as candidates that did not reproduce. The
+        // index says how to make them again, so it lists those a resume
+        // asked to would make again (`cluster::Plan::fate`): not one whose
+        // candidate reproduction no longer takes in, nor one another record
+        // of its candidate stands for.
+        let retry = ngnomes_repro::cluster::plan(&listed, &reproducers, &clusters, &ReproductionConfig { retry_refused: true, ..ctx.config.reproduction.clone() });
+        let refused: Vec<(&Reproducer, &VulnerabilityCandidate, Vec<Uuid>, bool)> = reproducers
             .iter()
             .filter(|r| r.was_refused() && !reported_candidates.contains(&r.candidate))
             .filter_map(|r| {
+                let fate = retry.fate(r);
+                if matches!(fate, ngnomes_repro::cluster::Fate::Dropped | ngnomes_repro::cluster::Fate::Stands) {
+                    return None;
+                }
                 let c = candidates.get(&r.candidate)?;
                 let members = clusters.iter().find(|cl| Some(cl.id) == r.cluster).map(|cl| cl.members.clone()).unwrap_or_else(|| vec![c.id]);
-                Some((r, c, members))
+                Some((r, c, members, fate == ngnomes_repro::cluster::Fate::Left))
             })
             .collect();
-        let in_refused: BTreeSet<Uuid> = refused.iter().flat_map(|(_, c, members)| members.iter().copied().chain([c.id])).collect();
+        let in_refused: BTreeSet<Uuid> = refused.iter().flat_map(|(_, c, members, _)| members.iter().copied().chain([c.id])).collect();
         // What reproduction left out on purpose is listed apart from what it did not get to.
         let left_out = |c: &VulnerabilityCandidate| c.misuse_only() && !ctx.config.reproduction.include_misuse;
         let mut unverified: Vec<VulnerabilityCandidate> = candidates.values().filter(|c| c.verdict() == Some(Verdict::Confirmed) && !c.documented_misuse() && !left_out(c) && !reported_candidates.contains(&c.id) && !in_refused.contains(&c.id) && !c.sources.iter().any(|s| s == "reproduction")).cloned().collect();
@@ -292,9 +302,14 @@ impl Layer for ReportLayer {
                         texts.push((path.clone(), String::from_utf8_lossy(&b).into_owned()));
                     }
                 }
+                // A replay of a campaign's input is read as Layer 4 reads
+                // it: from the files its commands name, and its own cap.
+                if r.found_by_campaign() {
+                    let replay = r.matched_run().map(|m| (m.build_command.clone(), m.run_command.clone())).unwrap_or_default();
+                    texts.retain(|(p, _)| ngnomes_repro::fuzz::in_replay(p, &replay.0, &replay.1));
+                }
                 if r.allocation_failure_injected.is_none() {
-                    let (b, run) = build_and_run_of(&r.build_and_run);
-                    r.allocation_failure_injected = ngnomes_repro::screen::allocation_failure_injection(texts.iter().map(|(_, t)| t.as_str()), &b, &run);
+                    r.allocation_failure_injected = injection_of(&r, &texts);
                 }
                 if r.approach.is_none() && !texts.is_empty() {
                     let root = ctx.scope.root.clone();
@@ -396,11 +411,27 @@ impl Layer for ReportLayer {
             // reproducer sources (artifacts in `files` order)
             let srcs: Vec<&String> = r.artifacts.iter().filter(|id| artifacts_meta.get(*id).map(|k| k == "reproducer-source").unwrap_or(false)).collect();
             let flags = ngnomes_repro::portable::flags_for(&r.sanitizer);
+            // A replay of an input a fuzzing campaign found ships what it is
+            // made of, the files its commands name, and the input's bytes as
+            // a raw file beside the hex file the replay reads.
+            let replay = r.matched_run().filter(|m| m.campaign.is_some()).map(|m| (m.build_command.clone(), m.run_command.clone()));
+            let input = replayed_input(&r);
+            let mut fuzz_input: Option<(String, usize)> = None;
             for (path, id) in r.files.iter().zip(srcs.iter()) {
+                if replay.as_ref().is_some_and(|(build, run)| !ngnomes_repro::fuzz::in_replay(path, build, run)) {
+                    continue;
+                }
                 if let Some(b) = ctx.store.artifact_bytes(ctx.scan, id)? {
                     let name = path.rsplit('/').next().unwrap_or(path);
                     write_dir(&dir.join("reproducer"), name, &portable_source(&b, &c, &r, &flags))?;
                     copied.push((*id).clone());
+                    if input.as_deref() == Some(path.as_str()) {
+                        if let Ok(raw) = ngnomes_repro::fuzz::unhex(&String::from_utf8_lossy(&b)) {
+                            let bin = bin_name(path);
+                            write_dir(&dir.join("reproducer"), &bin, &raw)?;
+                            fuzz_input = Some((bin, raw.len()));
+                        }
+                    }
                 }
             }
             for id in &r.artifacts {
@@ -481,7 +512,7 @@ impl Layer for ReportLayer {
                 })
                 .collect();
             let sanitized_build = profile.as_ref().map(|pr| sanitized_build_commands(pr, &r.sanitizer)).unwrap_or_default();
-            let md = markdown::report_markdown(&markdown::Facts { report: &rep, candidate: &c, reproducer: Some(&r), patch: p.as_ref(), operator: &credit, disclosure_days: cfg.disclosure_days, sanitized_build, cluster_members: cl.members.len(), guidance, project_rules: &report_rules });
+            let md = markdown::report_markdown(&markdown::Facts { report: &rep, candidate: &c, reproducer: Some(&r), patch: p.as_ref(), operator: &credit, disclosure_days: cfg.disclosure_days, sanitized_build, cluster_members: cl.members.len(), guidance, project_rules: &report_rules, fuzz_input });
             write_dir(&dir, "REPORT.md", md.as_bytes())?;
             let record_json = serde_json::json!({ "report": &rep, "candidate": &c, "cluster": &cl, "reproducer": &r, "patch": &p });
             write_dir(&dir, "report.json", serde_json::to_string_pretty(&record_json)?.as_bytes())?;
@@ -514,10 +545,10 @@ impl Layer for ReportLayer {
         let stored_at: HashMap<String, (String, String)> = if refused.is_empty() { HashMap::new() } else { ctx.store.artifacts(ctx.scan)?.into_iter().map(|a| (a.id, (a.kind, a.path.to_string_lossy().into_owned()))).collect() };
         let mut refused_rows: Vec<markdown::Refused> = refused
             .iter()
-            .map(|(r, c, members)| {
+            .map(|(r, c, members, narrowed_out)| {
                 let sources = r.artifacts.iter().filter_map(|id| stored_at.get(id).filter(|(kind, _)| kind == "reproducer-source").map(|(_, path)| path.clone()));
                 let files = r.files.iter().zip(sources).map(|(name, path)| (name.rsplit('/').next().unwrap_or(name).to_string(), path)).collect();
-                markdown::Refused { candidate: (*c).clone(), others: members.iter().filter(|m| **m != c.id).count(), files }
+                markdown::Refused { candidate: (*c).clone(), others: members.iter().filter(|m| **m != c.id).count(), files, narrowed_out: *narrowed_out }
             })
             .collect();
         refused_rows.sort_by(|a, b| b.candidate.priority.cmp(&a.candidate.priority).then_with(|| a.candidate.title.cmp(&b.candidate.title)));
@@ -551,6 +582,20 @@ impl Layer for ReportLayer {
         }
         Ok(LayerReport::new(summary).with_tasks(written.len() as u32))
     }
+}
+
+/// The hex file of the input a fuzzing campaign found that a record's
+/// matched run replays, as its run command names it.
+pub fn replayed_input(r: &Reproducer) -> Option<String> {
+    let run = r.matched_run().filter(|m| m.campaign.is_some())?;
+    run.run_command.split_whitespace().find(|w| w.ends_with(".hex") && r.files.iter().any(|f| f == w)).map(str::to_string)
+}
+
+/// The name a report ships a replayed input's raw bytes under: its hex
+/// file's, `crash-<sha12>.bin`.
+pub fn bin_name(hex: &str) -> String {
+    let base = hex.rsplit('/').next().unwrap_or(hex);
+    format!("{}.bin", base.strip_suffix(".hex").unwrap_or(base))
 }
 
 /// The sanitized build the reproducer ran against, as commands a reader can
@@ -617,6 +662,23 @@ fn strip_header(text: &str, shell: bool) -> &str {
     }
 }
 
+/// The allocation failure a stored record's reproduction injects, read
+/// as Layer 4 reads it: a replay of a campaign's input from the files its
+/// commands name and the requests its own cap refused (`texts` are the
+/// record's files as (path, content)), any other record from the run it
+/// is made of with the record's files, and from the build and run its
+/// text records where no run carries commands.
+pub fn injection_of(r: &ngnomes_core::domain::Reproducer, texts: &[(String, String)]) -> Option<String> {
+    if r.found_by_campaign() {
+        return ngnomes_repro::fuzz::replay_injection(r, texts.iter().map(|(p, t)| (p.as_str(), t.as_str())));
+    }
+    let sources: Vec<&str> = texts.iter().map(|(_, t)| t.as_str()).collect();
+    ngnomes_repro::screen::matched_injection(&r.runs, |_| sources.clone()).or_else(|| {
+        let (b, run) = build_and_run_of(&r.build_and_run);
+        ngnomes_repro::screen::allocation_failure_injection(sources.iter().copied(), &b, &run)
+    })
+}
+
 /// The build and run commands of a stored `build_and_run` text.
 pub fn build_and_run_of(text: &str) -> (String, String) {
     let mut b = String::new();
@@ -629,6 +691,35 @@ pub fn build_and_run_of(text: &str) -> (String, String) {
         }
     }
     (b, r)
+}
+
+#[cfg(test)]
+mod injection_tests {
+    use super::injection_of;
+    use ngnomes_core::domain::{Reproducer, RunRecord};
+
+    /// A stored record is read as Layer 4 reads it: the run it is made of,
+    /// with the record's files, and the build and run its text records
+    /// only where no run carries commands.
+    #[test]
+    fn a_stored_records_injection_is_read_from_the_run_it_is_made_of() {
+        let mut r = Reproducer::new(uuid::Uuid::new_v4());
+        r.expected_matched = true;
+        let run = |build: &str| RunRecord { build_command: build.into(), run_command: "./r".into(), matched_expected: true, ..Default::default() };
+        r.runs = vec![run("cc r.c -Wl,--wrap=malloc -o r"), run("")];
+        r.build_and_run = "Build: (nothing to build)\nRun:   ./r\nExecutions: 1".into();
+        let texts = vec![(".ngnomes-repro/r.c".to_string(), "int main(void){return 0;}".to_string())];
+        assert_eq!(injection_of(&r, &texts).as_deref(), Some("--wrap=malloc"), "the confirmation's empty build hides nothing");
+        r.runs = vec![run("cc r.c -o r"), run("")];
+        assert_eq!(injection_of(&r, &texts), None);
+        // An earlier matched build that wrapped the allocator, built again without the wrap.
+        r.runs = vec![run("cc r.c -Wl,--wrap=malloc -o r"), run("cc r.c -o r"), run("")];
+        r.build_and_run = "Build: cc r.c -o r\nRun:   ./r\nExecutions: 1".into();
+        assert_eq!(injection_of(&r, &texts), None, "not the run the record is made of");
+        r.runs.clear();
+        r.build_and_run = "Build: cc r.c -Wl,--wrap=realloc -o r\nRun:   ./r\nExecutions: 1".into();
+        assert_eq!(injection_of(&r, &texts).as_deref(), Some("--wrap=malloc"), "a record without runs, by its text");
+    }
 }
 
 #[cfg(test)]

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Tests of the scan-set bench, on small trees made here: casegen.py's
-sets and controls, setscore.py's scoreboard, and setbench.sh's run with a
-stand-in for the scanner. No model, no Docker, no network; git and a
-POSIX shell.
+"""Tests of the benches' scripts, on small trees made here: casegen.py's
+sets and controls, setscore.py's scoreboard, and the runs of setbench.sh
+and reprobench.sh with a stand-in for the scanner. No model, no Docker,
+no network; git and a POSIX shell.
 
   python3 -I scripts/test_setbench.py
 """
@@ -640,6 +640,20 @@ class Scoreboard(ScanSet):
         self.assertFalse(setscore.was_refused({"refused": True, "expected_matched": True}))
         self.assertFalse(setscore.was_refused({"iterations": 6, "notes": refusal(4)}), "one refusal among answered attempts")
         self.assertTrue(setscore.was_refused({"iterations": 1, "notes": refusal(1)}), "every iteration there was")
+
+    def test_a_record_written_before_the_flag_is_refused_only_where_the_refusals_ended_it(self):
+        # As `Reproducer::was_refused` reads it: the notes name the last
+        # iteration, and the refusals ended the attempt.
+        refusal = lambda n: "iteration %d %s" % (n, setscore.REFUSAL_NOTE)
+        both = lambda a, b: "%s; %s" % (refusal(a), refusal(b))
+        self.assertTrue(setscore.was_refused({"iterations": 4, "notes": both(3, 4)}), "the second refusal ends it")
+        # The agent of one version counted refusals again after an answered
+        # iteration: two refusals apart, then attempts that went on and concluded.
+        self.assertFalse(setscore.was_refused({"iterations": 5, "notes": both(1, 3)}), "two refusals, then attempts that concluded")
+        self.assertTrue(setscore.was_refused({"iterations": 4, "notes": both(2, 4)}), "the second, of the last iteration, ended it")
+        self.assertFalse(setscore.was_refused({"iterations": 4, "notes": "the provider said it was %s; %s" % (setscore.REFUSAL_NOTE, refusal(4))}),
+                         "a refusal the notes give without its iteration is none")
+        self.assertTrue(setscore.was_refused({"iterations": 12, "notes": both(11, 12) + "; nothing was concluded about the defect"}))
 
     def test_reproduction_must_cover_the_fixed_functions_and_those_of_the_points_at_a_fix(self):
         st, rows, _ = setscore.score(self.sets, "s", self.scan, self.repo.path)
@@ -1608,6 +1622,79 @@ class SplitsAgree(ScanSet):
         with open(self.sets, "w") as fh:
             json.dump(data, fh)
         self.assertEqual(self.rows()[0]["in-fill"]["splits"], {"discovery": "held-out", "reproduction": "dev", "patch": "held-out"})
+
+
+# reprobench.sh's run, with a stand-in for the scanner: each scan it is
+# asked for stores the records it is handed.
+REPRO_SCANNER = r'''#!/usr/bin/env python3
+import json, os, shutil, sys
+a = sys.argv[1:]
+cfg = open(a[a.index("--config") + 1]).read()
+data = next(l.split("=", 1)[1].strip().strip('"') for l in cfg.splitlines() if l.startswith("data_dir"))
+os.makedirs(os.path.join(data, "scans"), exist_ok=True)
+scan = os.path.join(data, "scans", "00000000-0000-4000-8000-%012d" % (len(os.listdir(os.path.join(data, "scans"))) + 1))
+os.makedirs(scan)
+for name in ("candidates.jsonl", "clusters.jsonl", "reproducers.jsonl"):
+    shutil.copy(os.path.join(os.environ["SCANNER_RECORDS"], name), os.path.join(scan, name))
+json.dump({"status": "Completed", "stages": [], "tokens": {"prompt_tokens": 5, "completion_tokens": 0, "cached_tokens": 0}}, open(os.path.join(scan, "run.json"), "w"))
+'''
+
+
+class ReproBench(Scratch):
+    def test_a_case_whose_attempts_concluded_nothing_is_counted_apart_from_those_tried(self):
+        repo = Repo(self.at("repo"))
+        repo.commit({"lib/a.c": SOURCE}, "the tree")
+        fix = repo.commit({"lib/a.c": SOURCE.replace("    copy_bytes(buffer, s, length);\n", "    if (length > sizeof buffer)\n        return -1;\n    copy_bytes(buffer, s, length);\n")}, "Bound the copy")
+        cases = self.at("cases.json")
+        with open(cases, "w") as fh:
+            json.dump({"cases": [{"id": "in-%s" % f, "project": "p", "repo": repo.path, "fix": fix, "file": "lib/a.c", "function": f} for f in ("copy", "fill", "scan")]}, fh)
+        records = self.at("records")
+        os.makedirs(records)
+
+        def point(pid, function):
+            return {"id": pid, "function_name": function, "primary_location": {"file": "lib/a.c"}, "title": pid, "verification": {"verdict": "confirmed", "evidence": []}}
+
+        jsonl(os.path.join(records, "candidates.jsonl"), [point("copy-at", "copy"), point("fill-at", "fill"), point("fill-too", "fill"), point("move-at", "move"), point("scan-at", "scan")])
+        jsonl(os.path.join(records, "clusters.jsonl"), [{"id": "k-copy", "representative": "copy-at", "members": ["copy-at"]},
+                                                        {"id": "k-fill", "representative": "fill-at", "members": ["fill-at"]},
+                                                        {"id": "k-move", "representative": "move-at", "members": ["move-at", "fill-too"]},
+                                                        {"id": "k-scan", "representative": "scan-at", "members": ["scan-at"]}])
+        # `copy-at`: the provider's safeguards ended it, a record written
+        # before the flag. `fill-at`: refused too, but `fill-too`, in the
+        # same function, was tried as a member of `move-at`'s cluster, and
+        # it did not reproduce. `scan-at`: the model cut it short.
+        jsonl(os.path.join(records, "reproducers.jsonl"), [
+            {"id": "r-copy", "candidate": "copy-at", "cluster": "k-copy", "expected_matched": False, "outcome": "NotReproduced", "iterations": 3, "notes": refusals(2, 3)},
+            {"id": "r-fill", "candidate": "fill-at", "cluster": "k-fill", "expected_matched": False, "outcome": "NotReproduced", "iterations": 3, "refused": True, "notes": refusals(2, 3)},
+            {"id": "r-move", "candidate": "move-at", "cluster": "k-move", "expected_matched": False, "outcome": "NotReproduced", "iterations": 5, "notes": ""},
+            {"id": "r-scan", "candidate": "scan-at", "cluster": "k-scan", "expected_matched": False, "outcome": "NotReproduced", "iterations": 2, "interrupted": True, "notes": "model unavailable: the session ended"}])
+        scanner = self.at("scanner")
+        with open(scanner, "w") as fh:
+            fh.write(REPRO_SCANNER)
+        os.chmod(scanner, os.stat(scanner).st_mode | stat.S_IXUSR)
+        work = self.at("work")
+        os.makedirs(os.path.join(work, "src"))
+        os.symlink(repo.path, os.path.join(work, "src", "p"))
+        r = subprocess.run(["sh", os.path.join(HERE, "reprobench.sh"), "--file", cases, "--versions", "vulnerable", "--keep-images", work],
+                           capture_output=True, text=True, env=dict(os.environ, NGNOMES_BIN=scanner, NGNOMES_PROVIDER="none", SCANNER_RECORDS=records))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        self.assertRegex(out, r"in-copy +vulnerable +1 +no +- \(refused by the provider: nothing concluded\)\n")
+        self.assertRegex(out, r"in-fill +vulnerable +2 +no +-\n")
+        self.assertRegex(out, r"in-scan +vulnerable +1 +no +- \(cut short by the model: nothing concluded\)\n")
+        self.assertIn("verified, tried and not reproduced: in-fill\n", out)
+        self.assertIn("refused by the provider: nothing concluded: in-copy\n", out)
+        self.assertIn("cut short by the model: nothing concluded: in-scan\n", out)
+        results = [f for f in os.listdir(os.path.join(work, "results")) if f.endswith(".jsonl")]
+        rows = {row["case"]: row for row in setscore.load(os.path.join(work, "results", results[0]))}
+        self.assertEqual({c: (row["tried"], row["refused"], row["cut"]) for c, row in rows.items()}, {"in-copy": (0, 1, 0), "in-fill": (1, 1, 0), "in-scan": (0, 0, 1)})
+
+    def test_a_record_cut_short_is_known_by_its_flag_or_its_notes(self):
+        self.assertTrue(setscore.was_interrupted({"interrupted": True, "outcome": "NotReproduced"}))
+        self.assertTrue(setscore.was_interrupted({"notes": "model unavailable: claude-code exited", "outcome": "NotReproduced"}))
+        self.assertFalse(setscore.was_interrupted({"notes": "", "outcome": "NotReproduced", "iterations": 5}))
+        # Reproduced before the model stopped answering: the match stands.
+        self.assertFalse(setscore.was_interrupted({"interrupted": True, "expected_matched": True, "outcome": "SanitizerError"}))
 
 
 if __name__ == "__main__":

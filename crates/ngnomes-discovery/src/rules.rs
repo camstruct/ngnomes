@@ -317,7 +317,11 @@ pub fn chunks(text: &str) -> Vec<String> {
 pub const NAMING_IN_RULES: f64 = 0.05;
 /// Share of the tree's function names that may carry such a word (at
 /// least one name always may): a library prefix, or a verb such as
-/// parse or cleanup, is in many names and names none of them.
+/// parse or cleanup, is in many names and names none of them. The value
+/// was chosen by reading one tuned-on project's word list, and as a share
+/// it lets more words through the larger a tree is; it must be replaced,
+/// by a test that does not grow with the tree and follows from the class,
+/// before `discovery.callee_targets` is switched on.
 pub const NAMING_IN_NAMES: f64 = 0.005;
 /// Words a named function's body must share with the rule, as `plan`
 /// asks of a function whose name shares nothing with a rule.

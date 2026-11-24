@@ -1,5 +1,6 @@
-//! Entry points for C/C++ projects: no fuzzer is ever run, but fuzz
-//! harnesses are read as entry information like any other program.
+//! Entry points for C/C++ projects. Fuzz harnesses are read as entry
+//! information like any other program; the analysis runs none of them
+//! (Layer 4 may run one as a reproduction's `harness_file`).
 
 use std::path::{Path, PathBuf};
 

@@ -1,0 +1,39 @@
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 2716
+INFO: Loaded 1 modules   (9 inline 8-bit counters): 9 [0x55e9929c5c68, 0x55e9929c5c71), 
+INFO: Loaded 1 PC tables (9 PCs): 9 [0x55e9929c5c78,0x55e9929c5d08), 
+INFO:        0 files found in /fuzz/corpus
+INFO:        0 files found in /fuzz/seeds
+INFO: A corpus is not provided, starting from an empty corpus
+#2	INITED cov: 3 ft: 4 corp: 1/1b exec/s: 0 rss: 32Mb
+#62	NEW    cov: 4 ft: 5 corp: 2/5b lim: 4 exec/s: 0 rss: 32Mb L: 4/4 MS: 5 InsertByte-CopyPart-CopyPart-InsertByte-CrossOver-
+#2492	NEW    cov: 7 ft: 8 corp: 3/27b lim: 25 exec/s: 0 rss: 1057Mb L: 22/22 MS: 5 InsertRepeatedBytes-InsertRepeatedBytes-CrossOver-ShuffleBytes-CMP- DE: "OOM!"-
+==3824532== ERROR: libFuzzer: out-of-memory (used: 1712Mb; limit: 512Mb)
+   To change the out-of-memory limit use -rss_limit_mb=<N>
+
+Live Heap Allocations: 1836405572 bytes in 103 chunks; quarantined: 93751 bytes in 2603 chunks; 27497 other chunks; total chunks: 30203; showing top 95% (at most 8 unique contexts)
+1811939328 byte(s) (98%) in 27 allocation(s)
+    #0 0x55e99291a2e4 in malloc ??:?
+    #1 0x55e99295fab9 in misc_parse /work/misc.c:19
+    #2 0x55e99295f8eb in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-misc.c:7
+    #3 0x55e9927abca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #4 0x55e9927ab1a9 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) fuzzer.o:?
+    #5 0x55e9927ad2d5 in fuzzer::Fuzzer::MutateAndTestOne() fuzzer.o:?
+    #6 0x55e9927ae6e5 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) fuzzer.o:?
+    #7 0x55e992799c4b in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #8 0x55e9927cb947 in main ??:?
+    #9 0x7f8b4e027d0d in __libc_init_first ??:?
+    #10 0x7ffd80702cbd  (<unknown module>)
+
+MS: 1 ChangeByte-; base unit: a1e285c1cba21a8c09131c37a1ad8d70e4bc029d
+0x4f,0x4f,0x4d,0x21,0xff,0xff,0xa,0xc,0xc,0xc,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xb,
+OOM!\377\377\012\014\014\014\377\377\377\377\377\377\377\377\377\377\377\013
+artifact_prefix='/fuzz/artifacts/'; Test unit written to /fuzz/artifacts/oom-e130708068dc15a35128f7c96fa8a362d486b5f7
+Base64: T09NIf//CgwMDP//////////////Cw==
+SUMMARY: libFuzzer: out-of-memory
+stat::number_of_executed_units: 2493
+stat::average_exec_per_sec:     2493
+stat::new_units_added:          2
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              1944
+NGNOMES-FUZZ-EXIT 71

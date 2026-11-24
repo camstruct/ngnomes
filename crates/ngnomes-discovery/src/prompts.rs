@@ -113,10 +113,11 @@ pub fn rule_check_system() -> String {
 /// Over a function's arm differences, wherever the function is shown with
 /// its facts: the calls one arm of a dispatch makes under a test of a
 /// struct member and a sibling arm makes without one. Code found them, and
-/// arms often mean to differ; the question is the class's (CWE-841): a
+/// most arms are meant to differ; the question is the class's (CWE-841): a
 /// handler chosen by a value someone else sends, run without a check of
-/// this side's own state.
-pub const ARM_DIFFERENCES_HEADING: &str = "calls one arm of a dispatch makes under a test of a struct member and a sibling arm makes without one (found by code; arms often mean to differ. Where these do not, the arm without the test acts on the value dispatched on, which a peer or a caller may choose, without checking this side's own state: what it asked for, its mode, its role. Does that arm need the test, and what does the call then send or accept? The tested line is the code that enforces the rule on a sibling path, and may be quoted as such)";
+/// this side's own state. Only where the arms are meant to agree is the
+/// tested line a rule the other arm breaks.
+pub const ARM_DIFFERENCES_HEADING: &str = "calls one arm of a dispatch makes under a test of a struct member and a sibling arm makes without one (found by code; most are meant to differ, each arm handling its own case. Where two arms are meant to agree, the arm without the test acts on the value dispatched on, which a peer or a caller may choose, without checking this side's own state: what it asked for, its mode, its role. Does that arm need the test, and what does the call then send or accept? Only where the arms are meant to agree is the tested line the code that enforces the rule on a sibling path, to be quoted as such; where they are meant to differ, it is no rule of the other arm)";
 
 /// Arms named on each side of one arm difference.
 const ARMS_NAMED: usize = 3;

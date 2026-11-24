@@ -60,44 +60,117 @@ async fn test_baseline(sandbox: &dyn Sandbox, profile: &BuildProfile, timeout_se
     run_tests(sandbox, &profile.test, &profile.plain.env, timeout_secs).await.map(Some)
 }
 
-/// Install a tool the harness itself needs into the build container, so
-/// the snapshot can run it with the network off. Done by code, not the
-/// agent: it is a harness need, not a project dependency.
-async fn ensure_tool(sandbox: &dyn Sandbox, profile: &mut BuildProfile, tool: &str, purpose: &str) -> bool {
-    let opts = ExecOptions::timeout(600);
-    if sandbox.exec(&format!("command -v {tool} >/dev/null 2>&1"), &opts).await.map(|o| o.success()).unwrap_or(false) {
-        return true;
+/// Something the harness itself needs, installed into an image by fixed
+/// text: run by code, never by an agent, as a harness need and not a
+/// project dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Install {
+    /// What is installed, as the notes name it.
+    pub name: String,
+    /// The fixed shell text that installs it, the only command run for it.
+    pub script: String,
+    /// What the harness needs it for, as the notes say.
+    pub purpose: String,
+    /// A line the script prints when it ran to its end without installing
+    /// all it was for (a package the distribution may not have): what is
+    /// there then decides, not the script.
+    pub incomplete: Option<String>,
+}
+
+impl Install {
+    /// A package named like the tool, by the image's own package manager.
+    pub fn tool(tool: &str, purpose: &str) -> Self {
+        let script = format!(
+            "(command -v apt-get >/dev/null 2>&1 && apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends {tool}) \
+             || (command -v apk >/dev/null 2>&1 && apk add --no-cache {tool}) \
+             || (command -v dnf >/dev/null 2>&1 && dnf install -y {tool})"
+        );
+        Self { name: tool.into(), script, purpose: purpose.into(), incomplete: None }
     }
-    let install = format!(
-        "(command -v apt-get >/dev/null 2>&1 && apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends {tool}) \
-         || (command -v apk >/dev/null 2>&1 && apk add --no-cache {tool}) \
-         || (command -v dnf >/dev/null 2>&1 && dnf install -y {tool})"
-    );
-    match sandbox.exec(&install, &opts).await {
-        Ok(o) if o.success() => {
-            profile.notes.push_str(&format!("\n{tool} installed into the image for {purpose}"));
-            true
-        }
-        Ok(o) => {
-            profile.notes.push_str(&format!("\n{tool} could not be installed for {purpose} (exit {:?})", o.exit_code));
-            false
-        }
-        Err(e) => {
-            profile.notes.push_str(&format!("\n{tool} could not be installed for {purpose}: {e}"));
-            false
+}
+
+/// Installs of one thing tried for a profile before its failure is final.
+pub const MAX_INSTALL_ATTEMPTS: u32 = 3;
+
+/// What became of an install into an image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallOutcome {
+    /// Nothing was tried: the configuration rules out what it takes
+    /// (another backend, no network, no snapshots). Nothing is recorded,
+    /// and a later scan tries again.
+    NotTried(String),
+    /// The script ran to its end, and the image holds what it installed.
+    Installed {
+        /// The script said it could not install all it was for.
+        incomplete: bool,
+    },
+    /// The script did not run to its end (a mirror, a proxy, a time
+    /// limit), or the image could not be committed with what it did.
+    Failed(String),
+}
+
+impl InstallOutcome {
+    pub fn installed(&self) -> bool {
+        matches!(self, InstallOutcome::Installed { .. })
+    }
+    /// An install was attempted, whatever came of it.
+    pub fn tried(&self) -> bool {
+        !matches!(self, InstallOutcome::NotTried(_))
+    }
+    /// Whether what the install was for is out of the profile's reach for
+    /// good, given whether it `works` after this outcome (the caller's
+    /// probe says) and the `attempts` tried so far, this one included. It
+    /// is when an install ran to its end, said nothing was missing, and
+    /// what it installed does not work (a C library or a distribution the
+    /// package does not serve), or when the attempts allowed are spent. An
+    /// install that did not run to its end, or said it could not install
+    /// everything, is tried again on a later scan.
+    pub fn is_final(&self, works: bool, attempts: u32) -> bool {
+        match self {
+            _ if works => false,
+            InstallOutcome::NotTried(_) => false,
+            InstallOutcome::Installed { incomplete: false } => true,
+            _ => attempts >= MAX_INSTALL_ATTEMPTS,
         }
     }
 }
 
+/// Run an install's fixed script in a container that may change its
+/// system, and note on the profile what came of it. Whether what was
+/// installed works is for the caller to find out.
+pub async fn ensure_install(sandbox: &dyn Sandbox, profile: &mut BuildProfile, install: &Install) -> InstallOutcome {
+    let (name, purpose) = (&install.name, &install.purpose);
+    match sandbox.exec(&install.script, &ExecOptions::timeout(600)).await {
+        Ok(o) if o.success() => {
+            let incomplete = install.incomplete.as_deref().is_some_and(|m| o.stdout.contains(m) || o.stderr.contains(m));
+            let missing = if incomplete { " (it said not everything was found; what is there decides)" } else { "" };
+            profile.notes.push_str(&format!("\n{name} installed into the image for {purpose}{missing}"));
+            InstallOutcome::Installed { incomplete }
+        }
+        Ok(o) => {
+            profile.notes.push_str(&format!("\n{name} could not be installed for {purpose} (exit {:?})", o.exit_code));
+            InstallOutcome::Failed(format!("the install exited {:?}: {}", o.exit_code, ngnomes_agent::truncate(o.stderr.trim(), 400)))
+        }
+        Err(e) => {
+            profile.notes.push_str(&format!("\n{name} could not be installed for {purpose}: {e}"));
+            InstallOutcome::Failed(e.to_string())
+        }
+    }
+}
+
+/// Install a tool the harness itself needs into the build container, so
+/// the snapshot can run it with the network off.
+async fn ensure_tool(sandbox: &dyn Sandbox, profile: &mut BuildProfile, tool: &str, purpose: &str) -> bool {
+    if sandbox.exec(&format!("command -v {tool} >/dev/null 2>&1"), &ExecOptions::timeout(600)).await.map(|o| o.success()).unwrap_or(false) {
+        return true;
+    }
+    ensure_install(sandbox, profile, &Install::tool(tool, purpose)).await.installed()
+}
+
 /// Give the snapshot of an already validated profile a tool the harness
 /// has come to need since the image was made (`git` for the history
-/// passes). The build is not repeated: a container is started from the
-/// snapshot with the network on, the tool is installed by the same fixed
-/// command the build layer uses, and the container is committed back
-/// under the image's own name. Only that command runs in it; no agent
-/// and nothing of the project. Returns whether the image has the tool
-/// now. Nothing is attempted where the operator's configuration rules
-/// out what it takes: another backend, no network, no snapshots.
+/// passes). Returns whether the image has the tool now; see
+/// [`backfill_install`].
 pub async fn backfill_tool(ctx: &LayerContext, profile: &BuildProfile, tool: &str, purpose: &str) -> Result<bool> {
     let Some(image) = profile.image.clone() else { return Ok(false) };
     backfill_image(ctx, profile, &image, tool, purpose).await
@@ -106,31 +179,46 @@ pub async fn backfill_tool(ctx: &LayerContext, profile: &BuildProfile, tool: &st
 /// `backfill_tool` for any image made from the profile's snapshot: a
 /// sanitizer variant's image needs the debugger the state observer runs.
 pub async fn backfill_image(ctx: &LayerContext, profile: &BuildProfile, image: &str, tool: &str, purpose: &str) -> Result<bool> {
+    let mut updated = profile.clone();
+    Ok(backfill_install(ctx, &mut updated, image, &Install::tool(tool, purpose)).await?.installed())
+}
+
+/// Install into an image something the harness has come to need since
+/// the image was made. The build is not repeated: a container is started
+/// from the image with the network on and without the tree, the install's
+/// fixed script runs in it and nothing else (no agent, nothing of the
+/// project), and the container is committed back under the image's own
+/// name, so the image gains the installed packages and nothing more.
+/// Nothing is attempted where the operator's configuration rules out
+/// what it takes: another backend, no network, no snapshots. What came
+/// of it is noted on the profile, which is stored.
+pub async fn backfill_install(ctx: &LayerContext, profile: &mut BuildProfile, image: &str, install: &Install) -> Result<InstallOutcome> {
     let cfg = &ctx.config.sandbox;
-    let image = image.to_string();
-    if ctx.sandboxes.backend() != SandboxBackend::Docker || !cfg.network || !cfg.snapshot {
-        return Ok(false);
+    if ctx.sandboxes.backend() != SandboxBackend::Docker {
+        return Ok(InstallOutcome::NotTried("only the Docker backend can install into an image".into()));
     }
-    let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(image.clone()), true, "tool-backfill");
+    if !cfg.network || !cfg.snapshot {
+        return Ok(InstallOutcome::NotTried(format!("an install into the image needs sandbox.network and sandbox.snapshot ({})", if cfg.network { "snapshots are off" } else { "the network is off" })));
+    }
+    let spec = SandboxSpec::new(ctx.scope.root.clone(), Some(image.to_string()), true, "tool-backfill").without_tree();
     let sandbox = ctx.sandboxes.create(&spec).await?;
     if !sandbox.allows_system_changes() {
         let _ = sandbox.destroy().await;
-        return Ok(false);
+        return Ok(InstallOutcome::NotTried("the sandbox does not allow installing packages".into()));
     }
-    let mut updated = profile.clone();
-    let mut ok = ensure_tool(sandbox.as_ref(), &mut updated, tool, purpose).await;
-    if ok {
-        match sandbox.snapshot(&image).await {
-            Ok(_) => ctx.note(format!("{tool} installed into the build image {image} for {purpose}")),
+    let mut outcome = ensure_install(sandbox.as_ref(), profile, install).await;
+    if outcome.installed() {
+        match sandbox.snapshot(image).await {
+            Ok(_) => ctx.note(format!("{} installed into the build image {image} for {}", install.name, install.purpose)),
             Err(e) => {
-                updated.notes.push_str(&format!("\nthe image could not be committed with {tool}: {e}"));
-                ok = false;
+                profile.notes.push_str(&format!("\nthe image could not be committed with {}: {e}", install.name));
+                outcome = InstallOutcome::Failed(format!("the image could not be committed: {e}"));
             }
         }
     }
     let _ = sandbox.destroy().await;
-    ctx.store.put_build_profile(updated)?;
-    Ok(ok)
+    ctx.store.put_build_profile(profile.clone())?;
+    Ok(outcome)
 }
 
 /// Start a container from the profile's snapshot image, read its compile
@@ -423,15 +511,15 @@ mod tests {
         let image = profile.image.clone().expect("snapshot");
         let before = sb.commands().len();
 
-        // The image lacks the tool: one networked container, the fixed
-        // install command, a commit under the same name.
+        // The image lacks the tool: one networked container without the
+        // tree, the fixed install command alone, a commit under the same name.
         sb.on("command -v git", 1, "");
         assert!(backfill_tool(&c, &profile, "git", "the history passes").await.unwrap());
         let cmds: Vec<String> = sb.commands()[before..].to_vec();
-        assert_eq!(cmds.len(), 2, "{cmds:?}");
-        assert!(cmds[1].contains("--no-install-recommends git"), "{cmds:?}");
+        assert_eq!(cmds, vec![Install::tool("git", "the history passes").script], "only the install runs");
+        assert!(cmds[0].contains("--no-install-recommends git"), "{cmds:?}");
         let spec = provider.specs().pop().unwrap();
-        assert_eq!((spec.image.as_deref(), spec.network, spec.label.as_str()), (Some(image.as_str()), true, "tool-backfill"));
+        assert_eq!((spec.image.as_deref(), spec.network, spec.label.as_str(), spec.tree), (Some(image.as_str()), true, "tool-backfill", false));
         assert_eq!(sb.snapshots().last().map(String::as_str), Some(image.as_str()));
         let stored = store.build_profiles().unwrap().pop().unwrap();
         assert!(stored.notes.contains("git installed into the image for the history passes"), "{}", stored.notes);
@@ -446,6 +534,96 @@ mod tests {
         assert_eq!(provider.specs().len(), specs);
         // No image, nothing to do.
         assert!(!backfill_tool(&c, &BuildProfile { image: None, ..profile.clone() }, "git", "x").await.unwrap());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// A fixed install of something the harness needs, as a fuzzing
+    /// toolchain is: its own text and a line it prints when the
+    /// distribution lacked a package.
+    fn runtime_install() -> Install {
+        Install { name: "the fuzzing runtime".into(), script: "apt-get install -y -qq libfuzz-rt || echo RT-PACKAGE-MISSING".into(), purpose: "fuzzing campaigns".into(), incomplete: Some("RT-PACKAGE-MISSING".into()) }
+    }
+
+    /// The one container with network an install adds: it starts from the
+    /// image without the tree, runs the install's text and nothing else,
+    /// and is committed under the image's own tag.
+    #[tokio::test]
+    async fn an_install_runs_alone_with_network_and_without_the_tree() {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let sb = Arc::new(ScriptedSandbox::new());
+        let provider = Arc::new(ScriptedProvider::new(sb.clone()));
+        let c = ctx(&root, store.clone(), provider.clone(), submitting_llm());
+        let mut profile = BuildProfile::empty(ProjectKey { name: "rec".into(), content_hash: "0123456789abcdef0123".into() });
+        let image = "ngnomes/rec:0123456789ab";
+        profile.image = Some(image.into());
+        let outcome = backfill_install(&c, &mut profile, image, &runtime_install()).await.unwrap();
+        assert_eq!(outcome, InstallOutcome::Installed { incomplete: false });
+        let specs = provider.specs();
+        assert_eq!(specs.iter().filter(|s| s.network).count(), 1, "exactly one container has network");
+        assert_eq!((specs[0].label.as_str(), specs[0].tree, specs[0].image.as_deref()), ("tool-backfill", false, Some(image)));
+        assert_eq!(sb.commands(), vec![runtime_install().script], "its only command is the install text");
+        assert_eq!(sb.snapshots(), vec![image.to_string()], "committed under the image's own tag");
+        assert!(sb.is_destroyed());
+        assert!(profile.notes.contains("the fuzzing runtime installed into the image for fuzzing campaigns"), "{}", profile.notes);
+        assert_eq!(store.build_profiles().unwrap().pop().map(|p| p.notes), Some(profile.notes.clone()), "the profile is stored with its note");
+
+        // What the configuration rules out is not tried, and nothing is recorded.
+        for (backend, network, snapshot) in [(SandboxBackend::Host, true, true), (SandboxBackend::Docker, false, true), (SandboxBackend::Docker, true, false)] {
+            let mut cfg = Config::default();
+            (cfg.sandbox.backend, cfg.sandbox.network, cfg.sandbox.snapshot) = (backend, network, snapshot);
+            let sandboxes: Arc<dyn ngnomes_sandbox::SandboxProvider> = if backend == SandboxBackend::Host { Arc::new(HostProvider) } else { provider.clone() };
+            let ruled_out = LayerContext { config: Arc::new(cfg), sandboxes, ..c.clone() };
+            let before = provider.specs().len();
+            let outcome = backfill_install(&ruled_out, &mut profile.clone(), image, &runtime_install()).await.unwrap();
+            assert!(!outcome.tried(), "{outcome:?}");
+            assert!(!outcome.is_final(false, MAX_INSTALL_ATTEMPTS), "nothing tried is never final");
+            assert_eq!(provider.specs().len(), before, "no container");
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// An install failure is final only when the install ran to its end,
+    /// said nothing was missing, and what it installed still does not
+    /// work, or when the attempts allowed are spent. A mirror or a proxy
+    /// that failed is tried again on a later scan.
+    #[tokio::test]
+    async fn an_install_failure_is_final_only_when_it_ran_to_its_end() {
+        let root = fixture();
+        let image = "ngnomes/rec:0123456789ab";
+        let attempt = |sb: Arc<ScriptedSandbox>| {
+            let root = root.clone();
+            async move {
+                let provider = Arc::new(ScriptedProvider::new(sb.clone()));
+                let c = ctx(&root, Arc::new(MemoryStore::new()), provider, submitting_llm());
+                let mut profile = BuildProfile::empty(ProjectKey { name: "rec".into(), content_hash: "0123456789abcdef0123".into() });
+                let outcome = backfill_install(&c, &mut profile, image, &runtime_install()).await.unwrap();
+                (outcome, sb.snapshots())
+            }
+        };
+        // Exit 1 (the mirror failed): not committed, not final.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on("libfuzz-rt", 1, "E: Failed to fetch http://archive.example/x 503");
+        let (failed, snapshots) = attempt(sb).await;
+        assert!(matches!(failed, InstallOutcome::Failed(ref why) if why.contains("503")), "{failed:?}");
+        assert!(snapshots.is_empty(), "nothing is committed");
+        assert!(failed.tried() && !failed.is_final(false, 1) && !failed.is_final(false, 2));
+        // Exit 0, but the distribution lacked the package: what is there decides, and its failure is not final.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on_stdout("libfuzz-rt", "RT-PACKAGE-MISSING\n");
+        let (missing, snapshots) = attempt(sb).await;
+        assert_eq!(missing, InstallOutcome::Installed { incomplete: true });
+        assert_eq!(snapshots, vec![image.to_string()]);
+        assert!(!missing.is_final(false, 1));
+        assert!(!missing.is_final(true, 1));
+        // Exit 0 and nothing missing, yet the probe that follows fails: final.
+        let sb = Arc::new(ScriptedSandbox::new());
+        let (complete, _) = attempt(sb).await;
+        assert_eq!(complete, InstallOutcome::Installed { incomplete: false });
+        assert!(complete.is_final(false, 1));
+        assert!(!complete.is_final(true, 1), "a probe that passes ends nothing");
+        // The third attempt that fails is final, whatever failed.
+        assert!(failed.is_final(false, MAX_INSTALL_ATTEMPTS) && missing.is_final(false, MAX_INSTALL_ATTEMPTS));
         fs::remove_dir_all(&root).ok();
     }
 

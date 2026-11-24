@@ -1,0 +1,3 @@
+CRASH_MIN: '/fuzz/min/minimized-from-c6488f7e264dc42596139275712927d7680bfad2' (83 bytes) caused a crash. Will try to minimize it further
+CRASH_MIN: '/fuzz/min/minimized-from-e2c1e1cfb39143b7a8f63dc164892bcd07ef7756' (77 bytes) caused a crash. Will try to minimize it further
+CRASH_MIN: '/fuzz/min/minimized-from-6e61216f58fc21552668588f19849688e9ab0922' (60 bytes) caused a crash. Will try to minimize it further

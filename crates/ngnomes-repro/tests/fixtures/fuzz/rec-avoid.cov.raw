@@ -1,0 +1,43 @@
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 4189502594
+INFO: Loaded 1 modules   (49 inline 8-bit counters): 49 [0x55b3591d1d68, 0x55b3591d1d99), 
+INFO: Loaded 1 PC tables (49 PCs): 49 [0x55b3591d1da0,0x55b3591d20b0), 
+INFO:        5 files found in /fuzz/corpus
+INFO:        1 files found in /fuzz/seeds
+INFO: -max_len is not provided; libFuzzer will not generate inputs larger than 4096 bytes
+INFO: seed corpus: files: 6 min: 1b max: 7b total: 26b rss: 41Mb
+#7	INITED cov: 13 ft: 14 corp: 5/25b exec/s: 0 rss: 41Mb
+#7	DONE   cov: 13 ft: 14 corp: 5/25b lim: 7 exec/s: 0 rss: 41Mb
+Done 7 runs in 0 second(s)
+COVERAGE:
+COVERED_FUNC: hits: 5 edges: 2/5 LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-05aeea93.c:6
+  UNCOVERED_PC: /work/.ngnomes-repro/fuzz-05aeea93.c:7
+  UNCOVERED_PC: /work/.ngnomes-repro/fuzz-05aeea93.c:7
+  UNCOVERED_PC: /work/.ngnomes-repro/fuzz-05aeea93.c:7
+UNCOVERED_FUNC: hits: 0 edges: 0/6 rec_other /work/src/rec.c:37
+COVERED_FUNC: hits: 5 edges: 8/25 rec_parse /work/src/rec.c:46
+  UNCOVERED_PC: /work/src/rec.c:47
+  UNCOVERED_PC: /work/src/rec.c:47
+  UNCOVERED_PC: /work/src/rec.c:38
+  UNCOVERED_PC: /work/src/rec.c:40
+  UNCOVERED_PC: /work/src/rec.c:40
+  UNCOVERED_PC: /work/src/rec.c:49
+  UNCOVERED_PC: /work/src/rec.c:22
+  UNCOVERED_PC: /work/src/rec.c:25
+  UNCOVERED_PC: /work/src/rec.c:25
+  UNCOVERED_PC: /work/src/rec.c:26
+  UNCOVERED_PC: /work/src/rec.c:28
+  UNCOVERED_PC: /work/src/rec.c:28
+  UNCOVERED_PC: /work/src/rec.c:30
+  UNCOVERED_PC: /work/src/rec.c:30
+  UNCOVERED_PC: /work/src/rec.c:30
+  UNCOVERED_PC: /work/src/rec.c:30
+  UNCOVERED_PC: /work/src/rec.c:10
+UNCOVERED_FUNC: hits: 0 edges: 0/4 rec_unused /work/src/rec.c:56
+COVERED_FUNC: hits: 5 edges: 3/9 rec_legacy_parse /work/src/legacy/rec.c:11
+  UNCOVERED_PC: /work/src/legacy/rec.c:12
+  UNCOVERED_PC: /work/src/legacy/rec.c:6
+  UNCOVERED_PC: /work/src/legacy/rec.c:6
+  UNCOVERED_PC: /work/src/legacy/rec.c:6
+  UNCOVERED_PC: /work/src/legacy/rec.c:7
+  UNCOVERED_PC: /work/src/legacy/rec.c:7

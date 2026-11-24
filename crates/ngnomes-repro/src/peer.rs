@@ -107,7 +107,7 @@ fn unhex(text: &str) -> Vec<u8> {
 pub const MOST_BYTES: usize = 60_000;
 
 /// How a script writes bytes, for every message that refuses one.
-pub const HEX_FORM: &str = "two hex digits per byte; spaces and line breaks may stand between bytes, never inside one; `00*24` writes 24 bytes of 00";
+pub const HEX_FORM: &str = "two hex digits per byte; spaces and line breaks may stand between bytes, never inside one; `00*100` writes 100 bytes of 00";
 
 /// Whether a character only separates groups of bytes in a script's hex:
 /// whitespace of any kind, and the zero-width characters editors leave.
@@ -202,7 +202,7 @@ pub fn hex_bytes(text: &str) -> std::result::Result<Vec<u8>, String> {
             let n = count.parse::<usize>().ok().filter(|n| (1..=MOST_BYTES).contains(n) && count.bytes().all(|d| d.is_ascii_digit()));
             match (b, n) {
                 (Some(b), Some(n)) => out.extend(std::iter::repeat_n(b, n)),
-                _ => return Err(format!("group {group} (`{}`, at {}) is no repeat: a repeat is one byte of two hex digits and a count from 1 to {MOST_BYTES}, as `00*24`", quoted(g), place(&chars, start))),
+                _ => return Err(format!("group {group} (`{}`, at {}) is no repeat: a repeat is one byte of two hex digits and a count from 1 to {MOST_BYTES}, as `00*100`", quoted(g), place(&chars, start))),
             }
         } else if let Some(j) = g.iter().position(|c| !c.is_ascii_hexdigit()) {
             return Err(format!("{} at {} (in group {group}, `{}`) is not a hex digit", named(g[j]), place(&chars, start + j), quoted(g)));

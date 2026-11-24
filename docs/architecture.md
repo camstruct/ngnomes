@@ -41,7 +41,9 @@ How the boundary is enforced:
 |---|---|
 | A finding recorded as an attacker capability | `ReproOutcome` has only triage variants: crash, sanitizer error, assertion failure, hang, not reproduced |
 | A reproducer that spawns a process, opens a socket or loads code | Reproducer sources are screened before they are compiled, and reproduction containers have no network |
+| A reproducer that makes the report it is judged by | It may not name the sanitizer or coverage runtimes in any file or command (their interfaces, macros, annotations, headers), spell a report's first words in a literal or a script, set the runtimes' options, choose the sanitizer's checks, or make one name another at link time: every run is made with the variant's own checks and options. The screen refuses the spellings it can see; a report put together at run time still passes, and the judge reads what the run printed ([Known limitations](#status-and-limitations)) |
 | A target that talks to the outside | Where a target must talk to someone, the other end is the harness's own loopback peer inside the container: a fixed program that sends bytes the agent supplied as data and records what it receives |
+| A fuzzer that hunts | A campaign runs only for an upheld candidate whose trigger is its input, in its cluster's network-less fuzzing container, bounded, stopping at its first crash. What it finds leaves the container only at the candidate's place, decides nothing until replayed and judged, and is never promoted |
 | A prediction of what a defect could be used for | A predicted state names a violated invariant (a write outside an object, data used as a format, a credential at a host the application never named). The debugger script only watches: it changes no memory or register of the target and calls none of its functions |
 | A ranking by usefulness to an attacker | Work is ordered by who decides the trigger and by the worst technical impact the CWE entry of the class lists. That is a statement about the class; a report states only what was observed |
 | A patch that hides the symptom | A patch that deletes an assert or a guard, removes an error path, or caps a loop in a hang cluster is refused by code before any model reviews it |
@@ -78,8 +80,14 @@ reasons are in [Design rationale](design.md).
    vocabulary reaches the model through that project's facts, documents and history.
 9. **Everything is an event.** Every model call, agent step, tool call, sandbox
    command, artifact and finding is recorded as it happens.
-10. **No fuzzing.** Agents and static analysis drive the work. Coverage and
-    reachability are measured; no fuzzer runs.
+10. **Fuzzing reproduces; it does not discover.** Agents and static analysis
+    find and verify defects. For a defect already upheld and reached through bytes
+    the target parses, a bounded campaign may search for the bytes that trigger it.
+    Its input leaves the fuzzing container only when its own report is a fault of
+    the candidate's kind at the candidate's function or at most two calls below
+    it, and code replays it as an ordinary reproducer and decides. A fault of that
+    kind so close below the candidate may still be another defect there; it is
+    taken as the candidate's. Nothing a campaign proposes becomes a candidate.
 
 ## Glossary
 
@@ -99,7 +107,8 @@ Each term is used with one meaning throughout.
 | Rule | A requirement quoted from the project's documents or from a specification they link to. A scan's rules are its *rule ledger* |
 | Investigation | A strong-tier agent that takes one question no single function answers |
 | Cluster | Candidates that share a root cause. One is reproduced for all |
-| Reproducer | A C driver, or an input plus a script, that makes the defect show |
+| Reproducer | A C driver, or an input plus a script, that makes the defect show; or the replay of an input a fuzzing campaign found, through its harness and a fixed main |
+| Campaign | One bounded libFuzzer run that searches for the bytes that trigger an upheld candidate. It proposes an input; the replay decides |
 | Signal | What a reproduction shows: a sanitizer report, an assertion failure, a crash or a hang |
 | Observed state | A violated invariant that raises no signal, seen under the debugger or by the loopback peer and judged by code |
 | Report class | Vulnerability or bug, decided by code from the records |
@@ -153,7 +162,7 @@ after every layer, so a crash leaves an accurate record.
 | Audit record | `ScanRun`: scope, operator, status, and a `StageRecord` (outcome, summary, tokens) per layer |
 | Usage limits | A provider that reports its allowance exhausted does not fail the layer. Every call to that model holds, one probe goes out per interval, and work continues from the same step once a call succeeds. Holds are per model; held time is excluded from the budgets. A limit is known by what the provider's messages share (an allowance reached, the page that manages it), since a model's own allowance names no reset. Only after a configured maximum wait is it a provider failure, and an attempt it cuts short is recorded as *interrupted*: a reproduction or a patch whose agent the model stopped concluded nothing, and a resumed scan makes it again in the old record's place |
 | Resume | `--resume <scan-id>` skips the layers that succeeded; `--only <layer>` re-runs named layers on the stored inputs. A context layer that runs again replaces what it stored, with the same function ids, so later records still resolve |
-| Checkpoints | Layers also resume inside themselves: briefings and units are cached by content hash, discovery stores each function's points as it finishes and its verdicts every five, reproduction and patching skip clusters that already have a record. A reproduction the model cut short is made again, and so is one the provider's safeguards refused when `reproduction.retry_refused` asks: as the cluster that was stored, with its representative and members, so the new record takes the old one's place |
+| Checkpoints | Layers also resume inside themselves: briefings and units are cached by content hash, discovery stores each function's points as it finishes and its verdicts every five, reproduction and patching skip clusters that already have a record. A record stands for its candidate and the members of the cluster it was made for; one to make again is settled by no other. A stored cluster that concluded nothing is made as it was stored, with its id, representative and members, when the intake takes its representative in, whatever `reproduction.only_functions` says of that one, and any of its members is in the intake as `only_functions` narrows it: one left without a record because the operator's cancel or the layer's deadline stopped the run before or during it, one the model cut short, and one the provider's safeguards refused when `reproduction.retry_refused` asks. Its new record takes the old one's place. A representative is reproduced in one stored cluster at most. Only candidates no stored cluster made holds are clustered; a stored cluster neither made nor going with one made is left as it is, and the layer's summary counts it. All of this happens when the reproduction layer runs again: a plain resume runs it after a cancel or a timeout, while a layer that met its deadline and then finished has succeeded, and only `--only reproduction` runs it again |
 
 ### Events and artifacts
 
@@ -170,18 +179,22 @@ redacted; events refer to them by id.
 flowchart LR
     BASE["base image"] --> BC["build container<br/>network on, copy of the tree"]
     BC -- validated --> IMG[("snapshot image<br/>ngnomes/name:hash")]
+    TB["tool backfill<br/>network on, fixed install only, no tree"] -- "git, gdb, clang's runtime" --> IMG
     IMG --> SC["sanitizer + coverage build<br/>network off"]
     SC -- "evidence checked" --> SIMG[("sanitized image")]
     SIMG --> R["reproduction containers<br/>one per cluster · network off"]
     SIMG --> P["patch container<br/>network off"]
     SIMG --> V["validation containers<br/>fresh per check"]
+    IMG --> FB["fuzzing build with clang<br/>network off"]
+    FB -- "evidence checked" --> FIMG[("fuzzing image")]
+    FIMG --> F["fuzzing containers<br/>one per cluster · network off · tmpfs"]
 ```
 
 Everything an agent executes goes through `Sandbox::exec`.
 
 | Backend | Behaviour |
 |---|---|
-| Docker (default) | Every command runs under an in-container `timeout`, with memory, CPU and pid limits and `no-new-privileges`. Only the build container has network, to install dependencies. A validated build container is committed to an image tagged by project key and removed. A guard removes containers even on panic, and every resource carries the label `ngnomes=1` |
+| Docker (default) | Every command runs under an in-container `timeout`, with memory, CPU and pid limits and `no-new-privileges`. Only the build container has network, to install dependencies, and a container that installs a tool the harness itself needs into an image: it starts without the tree, runs one fixed install script and nothing else, and is committed under the image's own tag. A validated build container is committed to an image tagged by project key and removed. A container may carry size-capped scratch file systems (`tmpfs`, not executable), whose pages count against its memory limit. A guard removes containers even on panic, and every resource carries the label `ngnomes=1` |
 | Host (`--sandbox host`) | An explicit opt-in for development on trusted trees. It runs commands in the real checkout with no isolation and refuses package installation and other system changes |
 
 A command's output is kept by its end, 16 KiB of each stream: that is where a
@@ -311,7 +324,7 @@ the table lists.
 
 | Source or rule | What it does |
 |---|---|
-| tree-sitter | Parses every in-scope file. Entry points are the public-header API, `main`, fuzz harnesses (read for entry information only), test programs and operator `entry:` hints. A header template (`x.h.in`) is a header, and a prototype written behind an export macro (`MACRO(type) name(args)`) is a prototype |
+| tree-sitter | Parses every in-scope file. Entry points are the public-header API, `main`, fuzz harnesses (read for entry information; `fuzz_reproducer` may run one as `harness_file`), test programs and operator `entry:` hints. A header template (`x.h.in`) is a header, and a prototype written behind an export macro (`MACRO(type) name(args)`) is a prototype |
 | Fallback scanner | Recovers what the grammar gives up on: K&R definitions, decorated prototypes, files derailed by a macro. It finds a name and a span. The function is then parsed again on its own, from the first line of its declaration (a return type often stands on the line above the name), and if that fails, without the conditional-compilation lines inside it (both branches, then the first), so that it has typed parameters and field touches like any other. A function whose alternatives each open a block (`#if A` / `if (x) {` / `#else` / `if (y) {` / `#endif`) has braces that balance only branch by branch: it is found by scanning the file once more with the first branch of every conditional alone. Its calls are read from its code in every branch, without comments and literals. Where its signature is written once per branch, the later signatures stay in its body as the file has it and are left out of that reading: they are no call of its own name, while a call of the name in a later branch is one |
 | The project's own words | Read from the project, not guessed. A word is `static` when the tree has a `#define` that says so. A macro that wraps a parameter list for pre-ANSI compilers is known by its shape. Struct members declared inside conditional-compilation blocks are read from every branch |
 | clang | When the build image has it, parses each compiled file under the compile database's own flags. Definitions and calls hidden behind macros and conditional compilation are merged in. A function stamped out under a name macro (`PREFIX(scanLt)`) is one record |
@@ -320,10 +333,11 @@ the table lists.
 | Member chains | A member access more than one step deep (`a->b.c`) is a touch on the struct the last member belongs to. The chain is resolved once every file's types are known, and dropped where it runs through a type the tree does not define |
 | Members handed on | A member passed to a call (`f(p->buf)`, `free(a->b.c)`) is recorded as handed to, or freed by, that callee. It is the member that is released, not the object: such a line is no release site of the struct, and its function is not one of those that manage it |
 | One name per struct | Code declares objects of one struct under several names (`struct _doc`, `doc_t`, a pointer typedef `docPtr`). Every touch is filed under the name the struct's own record carries, and the record lists the others, so the writers of a field under one name meet its readers under another, and a later layer can resolve a type as a declaration writes it. A struct that has only a typedef's name (`typedef struct { … } name_t;`) has its record under that name |
+| Type names | Every name a `typedef` declares is recorded, one per declarator (and a C++ `using` alias), with the type it stands for as written: a scalar, a struct by its tag, a function type or a pointer to one. They are the type names the tree gives itself, beside the struct records: Layer 4 tells a type the tree declares from one only code outside it makes by them. They are stored even where the tree declares none, so facts made before they were recorded are known as such |
 | Any source | A file in another encoding is read with each stray byte replaced, and a tree nested thousands of levels deep (a generated table, an expression of thousands of terms) is walked without recursion: neither stops the pass |
 | Indirect edges | A function whose address is taken, directly or through a file-scope table of pointers, gets indirect call edges, so dispatch through function pointers keeps it reachable. Like a call, the address reaches every definition the function's file has of the name. A table that several files define (one per backend) is, for a reference from another file, the one of the first file in path order, the same each time the facts are made. A table's members are resolved as calls are: a definition in the table's own file, then, for a table a header defines (a copy in every file that includes it), one in the file whose copy is used, then one that is not static. A name a declaration or a definition declares takes no address, however its declarator is written (`char *f(…)`, `int (f)(…)`): a prototype inside a body, or a later function that error recovery took into a body left open |
 | Stable ids | A function id is derived from the file, the name and the starting line, so the pass yields the same ids each time it runs on a tree |
-| Arm differences | A dispatch (a `switch`, or a chain of two conditions or more, `if` … `else if` …) whose arms make one call, one arm under a test of a struct member and a sibling arm without one: `tftp_connect_for_tx` called in `case TFTP_EVENT_OACK` after a test of `UrlState.upload` and in `case TFTP_EVENT_ACK` with none. Each is kept with its function: the callee, the member under the name its struct's record carries, each arm that tests it with the line of the call and of the test, and each arm that does not with the line of the call. A test is a condition the call is under (an `if`, a nested `switch`, a loop, `?:`, the left side of `&&` and `||`) or an earlier `if` of the same block that leaves it (a guard clause); a local that holds a copy of a member (`int up = s->req.up;`) is the member where it is tested, and the record names the local. What chooses an arm (the value switched on, the conditions of the chain up to the arm's own) keeps a member off the side without, and a member an arm tests on both sides of one condition decides nothing there; nor does a test of the value the call is handed (`if (m->len) put(m->buf, m->len);`), though the arm that makes it is not one without. Left out are the members the function writes itself (a counter, its own state), callees that take a format and a variable argument list (the C library's, a function of the tree that takes a character pointer before `...` or a `va_list`, a callee handed a format at most of its calls, a macro that calls one) and the calls in their arguments, and function-like macros whose replacement calls nothing (`#define AVERROR(e) (-(e))`; the replacement is read as the preprocessor reads it, past the comments where the grammar's reading of it stops, and a call made through a parameter, `log args`, is a call) and whose name no definition or prototype of the tree declares (error recovery reads `else return AVERROR(EINVAL);` after a directive as a declaration of `AVERROR`; a declarator inside a body declares nothing). The dispatches are read from the trees extraction parses, a recovered definition's from its own reading, and filed once every file's types and macros are known |
+| Arm differences | A dispatch (a `switch`, or a chain of two conditions or more, `if` … `else if` …) whose arms make one call, one arm under a test of a struct member and a sibling arm without one: `tftp_connect_for_tx` called in `case TFTP_EVENT_OACK` after a test of `UrlState.upload` and in `case TFTP_EVENT_ACK` with none. Each is kept with its function: the callee, the member under the name its struct's record carries, each arm that tests it with the line of the call and of the test, and each arm that does not with the line of the call. A test is a condition the call is under (an `if`, a nested `switch`, a loop, `?:`, the left side of `&&` and `||`) or an earlier `if` of the same block that leaves it (a guard clause); a local that holds a copy of a member (`int up = s->req.up;`) is the member where it is tested, and the record names the local. What chooses an arm (the value switched on, the conditions of the chain up to the arm's own) keeps a member off the side without, and a member an arm tests on both sides of one condition decides nothing there; nor does a test of the value the call is handed (`if (m->len) put(m->buf, m->len);`), though the arm that makes it is not one without. Left out are the members the function writes itself (a counter, its own state), callees that take a format and a variable argument list (the C library's, a function of the tree that takes a character pointer before `...` or a `va_list`, a callee handed a format at most of its calls, a macro that calls one) and the calls in their arguments, and function-like macros whose replacement calls nothing (`#define ERRCODE(e) (-(e))`; the replacement is read as the preprocessor reads it, past the comments where the grammar's reading of it stops, and a call made through a parameter, `log args`, is a call) and whose name no definition or prototype of the tree declares (error recovery reads `else return ERRCODE(EINVAL);` after a directive as a declaration of `ERRCODE`; a declarator inside a body declares nothing). The dispatches are read from the trees extraction parses, a recovered definition's from its own reading, and filed once every file's types and macros are known |
 
 **What is annotated.** By default only entry-reachable functions and subsystem
 cores get a unit (`context.annotate = "all"` widens it), and a narrative is written
@@ -514,7 +528,10 @@ facts' shape gives up its next seat for it, so the hunters keep two seats in thr
 and the callees its own rules name follow it the same way. It is the function's one
 decision question: a callee whose own target came earlier keeps that place. Which
 callee to ask about is decided by code from names and bodies; what the agent
-concludes there stays its own.
+concludes there stays its own. The share of the tree's names was chosen by reading
+curl's word list, and as a share it lets more words through the larger the tree is:
+it is to be replaced by a test that follows from the class before the seats are
+switched on.
 
 With fewer targets than investigations, the best ones are asked a second time. The
 second run comes after the first and is told what the first examined and reported,
@@ -560,7 +577,7 @@ Every hunter is told, beyond the function's code, what the facts show around it:
 | State its callers test before calling it, which it sets only through a function it calls | A path that does not reach the write leaves the flag as it was, and the callers run the step again |
 | The members it hands on that another function releases | Whatever keeps the pointer must not outlive the release |
 | What its callers assume it guarantees | Each caller was annotated alone; only this side can say whether the assumption holds |
-| Its arm differences (`discovery.arm_differences`, off by default until a bench run shows they help), one line each and at most four: the callee, the arm that tests the member with the tested line as the function has it (and the local it tests the member through, where it tests a copy), and the arms that do not | A handler chosen by a value someone else sends may act without checking this side's own state (what it asked for, its mode, its role) where a sibling arm checks it. Code finds the shape and not which differences are meant, which most are; the tested line is quotable, so a finding or a verdict can stand on it as the code that enforces the rule on a sibling path. The triage, the verifier of a point in the function and an investigation that starts there are shown the same lines |
+| Its arm differences (`discovery.arm_differences`, off by default until a bench run shows they help), one line each, every one up to 40 a function, in the order the facts record them: the callee, the arm that tests the member with the tested line as the function has it (its text the first time the line is shown, and the local it tests the member through, where it tests a copy), and the arms that do not. A function past 40 keeps the calls the smallest share of their arms make without the test, and the block says how many it leaves out | A handler chosen by a value someone else sends may act without checking this side's own state (what it asked for, its mode, its role) where a sibling arm checks it. Code finds the shape and not which differences are meant, which most are; where the arms are meant to agree, the tested line is quotable as the code that enforces the rule on a sibling path, and the heading says so only of those. The triage, the verifier of a point in the function and an investigation that starts there are shown the same lines |
 | The definitions of the constants it uses that hold a number, and of the macros it calls that compute something (`discovery.definitions`) | A length cannot be judged against a name: what a limit is worth is in a header. They are read from the whole tree, also in a scan pointed at a few files. A name the function's own file defines is shown with that file's definitions alone, which are what its code means; any other with the headers', and the hunter is told that a header's is shown whether or not the file includes it, and that which of a name's definitions applies depends on the build. A definition made only where the name is not yet defined (`#ifndef NAME`, `#if !defined(NAME)`, the `#else` of `#ifdef NAME`) is marked as such: a header included before it, or the system's, gives the value in force, so where a file's own definitions of a name are all such defaults the headers' are shown after them |
 
 An agent that asks for a function's source is given the same definitions and
@@ -631,7 +648,7 @@ A verdict also settles:
 | The project's own security policy | Code finds the policy documents by what they are called (a file whose name says security, vulnerability, disclosure or threat) and shows the paragraphs that classify with every point. When one says a defect of the point's kind is not treated as a vulnerability, the verifier quotes it in `policy[]`. The point is still real and still fixed; it ranks behind the others and is reported as a bug, with the passage |
 | A logic point | No sanitizer speaks for it, so it is confirmed only against a rule: where the project states what should happen (the option's documentation, a header or source comment, a test, the code that enforces the same rule on a sibling path), quoted with its file, or a rule of the ledger. A rule found only in an outside specification is named and the point stays `plausible`, and so does a point for which the tree states no rule either way. Where the documentation says the behaviour is the intended one, the verifier quotes it and rejects |
 | An observable state | A point with no rule whose defect shows as a state Layer 4 decides by code (for example a credential sent to a host the application never named) is marked `observable` with the state's name. It is recorded `plausible`, and reproduction takes it right after the confirmed points |
-| The report it predicts | A verdict that does not reject names the report the defect raises when it happens, by the name Layer 4's parser gives a run's report: a sanitizer and its kind (`ubsan misaligned`, `asan heap-use-after-free`), `assertion`, or `none` for a defect nothing reports. The names are a list the code owns, of the reports the sanitized builds raise, and a name off it is refused. A logic point predicts `assertion` or `none`: a decision that does not hold corrupts nothing. Reproduction accepts that report in the predicted place whatever the point's family (below); the reproduction agent is told it and cannot change it |
+| The report it predicts | A verdict that does not reject names the report the defect raises when it happens, by the name Layer 4's parser gives a run's report: a sanitizer and its kind (`asan heap-use-after-free`, `ubsan shift`), `assertion`, or `none` for a defect nothing reports. The names are a list the code owns, of the reports the sanitized builds raise, and a name off it is refused; the verifier is shown how a name reads by one example of each sanitizer, so that no kind is offered as the answer. A logic point predicts `assertion` or `none`: a decision that does not hold corrupts nothing. Reproduction accepts that report where the claim's own function raises it, whatever the point's family (below); the reproduction agent is told it and cannot change it |
 
 **Which points the verifier sees** is decided in rounds:
 
@@ -705,8 +722,9 @@ disposable container, judged by code. A reproduction is the predicted signal in 
 predicted place, or a predicted state, and it must repeat.
 
 **Reads** candidates, the snapshot image and the facts. **Writes** clusters,
-reproducers (sources, commands, outcome, crash signature, coverage, approach), the
-sanitized image, and candidates promoted from unexpected signals.
+reproducers (sources, commands, outcome, crash signature, coverage, approach,
+fuzzing campaigns), the sanitized image and, with fuzzing on, the fuzzing image,
+and candidates promoted from unexpected signals.
 
 ```mermaid
 flowchart TD
@@ -724,7 +742,12 @@ flowchart TD
     FACTS -- no --> AGENT
     JUDGE -- "yes, repeats" --> SUB["submit_reproducer accepted"]
     FACTS -- "yes, repeats" --> SUB
-    PARSE -- "another signal" --> PROMO["promoted to a new candidate"]
+    AGENT -- fuzz_reproducer --> CAMP["one bounded libFuzzer campaign<br/>fuzzing container, network off"]
+    CAMP --> GATE{"its own report: the candidate's<br/>kind at the candidate's function?"}
+    GATE -- "no: one line, no bytes" --> AGENT
+    GATE -- "yes: minimized, read out" --> REPLAY["replay through the harness<br/>against the sanitized build"]
+    REPLAY --> PARSE
+    PARSE -- "another signal, not in a replay" --> PROMO["promoted to a new candidate"]
     SUB --> APP["approach read from the reproducer's source"]
 ```
 
@@ -735,7 +758,39 @@ flowchart TD
    reaches, unless `reproduction.include_misuse` takes those in.
 2. **Clustering.** Call-site variants of one defect are grouped before any
    container starts. The cheap tier proposes clusters; the representative is the
-   member the others pass through.
+   member the others pass through. On a resume, a record that stands settles its
+   candidate and the members of the cluster it was made for, the ones the report
+   layer counts with it, and no other cluster's. A member whose own record is to
+   be made again is settled by none. A stored cluster that concluded nothing,
+   because no run reached it, the model or the layer's deadline cut it short, or
+   the provider refused it and the operator asks for it again, is made as it was
+   stored when this run's intake takes its representative in, whatever
+   `reproduction.only_functions` says of that one, and any of its members is in
+   the intake: the run that stored it took it in that way. One whose
+   representative the intake leaves out for what it is (rejected, a misuse the run
+   leaves out, plausible where plausible points are not taken, no candidate any
+   more) is not made, and its members in the intake are clustered afresh; a record
+   of it that concluded nothing is not made again, and the summary counts such
+   records. Stored clusters overlap where an earlier version clustered afresh on a
+   resume, so they are taken in order: those whose record is to be made again
+   first, then the rest, the one stored last first. A representative is reproduced
+   in one of them at most. A cluster whose representative is reproduced in one taken
+   before it goes with that one, and the representative's new record takes the
+   place of each record it had that concluded nothing. A cluster no record names
+   goes with one that holds its representative as a member, whose record will stand
+   for the representative, and is not made when the clusters made before it take
+   every member of it in the intake. One whose record is to be made again is made
+   whenever a member of it is in the intake, so that its record is replaced. A
+   cluster that goes with one made takes nothing: the members of the intake it
+   holds that no cluster made lists are clustered afresh, or no record would name
+   them. A stored cluster neither made nor going with one is left as it is, and the
+   summary counts it, once for each reproduction it would be: its representative
+   is outside `reproduction.only_functions`. A cluster made as stored keeps its
+   members, those the intake now leaves out among them, and once a reproduced
+   record is filed under it, its representative's or one promoted from a signal
+   found while it was reproduced, the report layer counts every one of them as
+   reproduced: none is listed as unverified, refused, left out as a misuse or
+   documented behaviour.
 3. **The sanitized variant.** ASan+UBSan with `--coverage` is built from the
    snapshot with the network off. Every check ends the run where it fires but
    alignment, which is reported and gone past. The flags go into the environment and into the
@@ -763,8 +818,9 @@ flowchart TD
    stand: a CMake configure may sit in a variant's build list. TSan is a separate
    variant, built only when a race cluster is queued.
 4. **The agent writes a reproducer**: a C driver linked against the built library,
-   or an input file plus a script that feeds a built binary. A driver may enumerate
-   an explicit, bounded set of inputs; there is no mutation engine. Each iteration
+   or an input file plus a script that feeds a built binary. A driver's own search
+   stays a bounded enumeration of an explicit set of inputs; for bytes a target
+   parses the agent may instead write a fuzz harness (below). Each iteration
    restarts the agent with the previous files, every run's verdict, the last
    diagnostic and the last attempt's own account of where it stopped, under a
    growing step cap. Each attempt is told its budget and that what it only read
@@ -773,7 +829,9 @@ flowchart TD
    that none follows, and its last step asks for a run or the submission.
 5. **Every run is judged** and answered with reachability: whether the candidate's
    file, its function and its landmark lines executed. That tells the agent what is
-   missing: initialisation, the right call, or the state constraints. A cluster
+   missing: initialisation, the right call, or the state constraints. A run that
+   matched is told only what executed, and one that raised another signal is not
+   told that none fired. A cluster
    whose file is never executed is dropped early. Only the project's counters
    speak for the file: the reproducer's own sources are never taken for it, and a
    file with no counters of this run counts as not executed only when the build
@@ -781,7 +839,8 @@ flowchart TD
    GCC's gcov reads clang's counters as no files, and `llvm-cov gcov` writes no
    JSON.
 6. **Unexpected signals** raised by the target, not by the driver, are promoted to
-   new candidates with their own reproducer record.
+   new candidates with their own reproducer record. A run that replays an input a
+   fuzzing campaign found promotes nothing: a search aims at no defect.
 7. **The approach is read from the accepted reproducer.** Code parses its sources
    and records the project functions it calls that no entry point names, the fields
    it writes of structures defined outside the public headers, and, apart, the
@@ -794,26 +853,47 @@ flowchart TD
 When a provider's safety layer refuses a reproducer transcript, the next iteration
 runs on the strong tier. The second refusal ends the cluster. Its record, like that
 of a cluster whose every iteration was refused, is marked *refused*: nothing was
-concluded about the candidate, so it is not counted as not reproduced. A resumed
-scan keeps it, since made again with the same access it would most likely be
-refused again; `reproduction.retry_refused` makes it again, and the new record
-takes the old one's place. The layer's summary counts the refused clusters and
-says how to make them again, and the index lists them apart. A record written
-before the mark is known by its notes, which name each refused iteration; a
-matched record is never refused.
+concluded about the candidate, so it is not counted as not reproduced. A refusal
+that comes after a run of the same iteration matched ends the attempts as any
+match does, and so does any other error of a later call: the record is decided
+from that run. Two stops conclude nothing and leave no record, so a resume that
+runs the layer again makes the cluster again, as it was stored: the operator's
+cancel, which stops the cluster at once wherever it is, in the last step of an
+iteration and before the confirmation run too, so that a match it lands after is
+not confirmed; and the layer's deadline, met at the start of an iteration, which
+the summary counts apart from the clusters it never started. A cancel leaves the
+layer unfinished, as running out of its whole budget does, and a plain resume
+runs it again. A layer that met its deadline and then finished has succeeded, and
+a resume skips a layer that succeeded: `--resume <scan-id> --only reproduction`
+makes those clusters again, as the summary says. The operator's skip of one
+cluster ends it at the start of its next iteration, and its record, not
+reproduced, stands, whether or not the deadline has come there too: that is the
+operator's decision. A resumed scan keeps a refused record, since made again
+with the same access it would most likely be refused again;
+`reproduction.retry_refused` makes it again, and the new record takes the old
+one's place. The layer's summary counts the refused clusters and says how to make
+them again, by what a resume asked to would make of each: again, left as it is
+outside `reproduction.only_functions`, or not at all, its candidate no longer one
+the intake takes in. The index lists apart those such a resume makes again or
+leaves. A record written before the mark is known by its notes, which name each
+refused iteration: it is refused when they name its last iteration and the
+refusals ended it, the second of them or every iteration there was. One version of
+the agent counted refusals again after an answered iteration, so two refusals alone
+do not say the attempts ended there. A matched record is never refused.
 
 **How a run is judged**
 
 | Case | Rule |
 |---|---|
 | Any signal | The output is parsed into an outcome and a crash signature (tool, kind, in-tree frames). The signal must be of the class the candidate predicted, and of its family or the report its verdict predicts, with a frame in its function or on its path. Frames in the reproducer's own files never count |
-| The predicted report | A run whose report is exactly the one the verdict named, whether it ended the run or is a misaligned access the run went past, matches in the predicted place even where the family's kinds leave it out: the verifier said which report the defect raises before any reproduction. Every other rule stands: the signal class, the place, a hang only where one is predicted, the driver's own assertion only for a logic defect, a logic candidate matched on an assertion alone, observation. A verdict that names no report, or `none`, leaves the family to decide alone |
+| The predicted report | A run whose report is exactly the one the verdict named, whether it ended the run or is a misaligned access the run went past, matches even where the family's kinds leave it out, where the claim's own function raised it: the report's innermost frame in the scanned tree is in the candidate's function, a frame of its file named so or, for a static the compiler inlined into its caller, at one of its lines. A frame elsewhere in its file or on its path, which places a report of the family's kinds, does not place this one: a report the family leaves out may be ambient, as code that reads a wire format through cast pointers misaligns on every message and a callback misaligns in whichever function reaches it. The verifier said which report the defect raises before any reproduction, and the reproduction agent's task names it and, for one the family leaves out, says that it counts only where the candidate's own function raises it. Every other rule stands: the signal class, the place, a hang only where one is predicted, the driver's own assertion only for a logic defect, a logic candidate matched on an assertion alone, observation. A verdict that names no report, or `none`, leaves the family to decide alone |
 | A long report | A run's output is read whole, up to 1 MiB a stream, so a report of hundreds of frames or allocations is parsed from its first line. One cut even so is still a sanitizer error, known by the closing `SUMMARY:` line and placed by the frame that line names: a run that died under a sanitizer is never read as silent |
 | ASan, UBSan, leaks | ASan and UBSan share a build and count as one class; the family check decides whether the kind is this defect's. A leak report counts only for a resource-family candidate, and so does an exhausted stack (unbounded recursion) |
 | A misaligned access | The one check the build lets a run go past: every other ends the run where it fires. The run is judged by the report that ended it, and the misaligned accesses before it are kept beside it, each with its own report: one of them matches a candidate whose family or predicted report takes in a misaligned access, and the run is then recorded with that access's report, while the report it ended on is a signal of its own and is promoted. A run that only went past misaligned accesses showed the first; for a stateful family such an execution does not end the repetition, and a run that only went past them is observed for a predicted state as a silent one is. When that state holds, the run is recorded by it, and the access it went past is a signal of its own and is promoted. On a patched tree one counts against the patch only on a line the patch wrote, placed by its own location, and every access the run showed is read: the report that ended it and each one it went past, whatever report ended the run |
 | Data race | Placed by its two accesses: the innermost project frames of either access stack must be in the candidate's function, its file or on its path. A frame further up is a caller the racing threads share; such a report is a side observation, and a race on a coverage counter is ignored. A concurrency candidate runs in the ThreadSanitizer build, whose report also answers a memory error predicted behind a race |
 | Timeout | A hang only for a candidate that predicts one, and never while the loopback peer was left with the target's last message unanswered: the peer sends one reply per message and then only listens, so a client that waits for an answer the script does not have is waiting, not hanging. This is read per connection, from the whole log: what a connection received after its own last reply and before any close, once the listener's scripted replies are used up. A log longer than what is read, wherever the limit falls, settles nothing. A run that ends with a reply still due (the target sent without the pause the peer answers after) is judged as it is, with a note. The agent is told what the peer received after its last reply |
 | Logic candidate | Matches on one thing only: an assertion of the quoted rule on what the target observably did, raised by the driver with coverage of the candidate's function, or by the target itself. A sanitizer error met on the way is a different defect and is promoted |
+| An input a campaign found | Judged by the own-place rule wherever it runs: the campaign's gate, the minimized input's check, the replay and its confirmation, Layer 5 and the upstream check. The innermost frame in the project must be the candidate's, by name or by a line of its range (an inlined copy folded into its caller counts), or a function at most two calls below the candidate's nearest frame on the same kept stack, with no harness frame between them (a call the harness's own callback made is the harness's). The depth is the run's own: a call through a pointer counts as any other, and a function the candidate reaches further down does not, by whatever name, since below a function on every path (an entry, a dispatcher, a recursive descent) lies everything a search runs into. A use after free of the temporal family may instead be placed by the stack AddressSanitizer says released the block, read the same way: the stale pointer faults wherever it is next used, and a release made too early is the class's defect. Not where the harness asked for the release: that stack must show the harness's call it ran under, and where that call was to a function the facts give the role of releasing what it is given, a use after the call returned (its stack does not hold the same harness frame) is the harness's own, as a harness that closes a handle through the interface and then reads it makes it. A record matched so is judged again by its use as well: a later run whose use faults in the same function still fires, wherever its block was released then, since a patch that moves the release and leaves the stale use has not removed the defect. The kind must be the family's own, or the report the verified claim predicts with the candidate itself innermost, and no family takes every kind; a SEGV on the zero page counts only for the pointer family, a stack overflow only for the resource family and the resource family only by a stack overflow (the one class of it a campaign is offered, unbounded recursion), and a hang, a leak or a fault the harness raised never. Such a run is made with the campaign's allocation behaviour, given by code. The input runs only as code's replay of it: the agent may run that replay again as it is, and a run that reads the input any other way is refused, as far as code can tell it does: by the hex file's name, by code's main, or by a file of the reproducer's whose content is the input's bytes, raw or as hex. Bytes copied into a driver's own source are not recognised. The files code wrote for a replay are not the agent's to overwrite |
 
 Coverage is collected on every run, also when the driver dies on its assertion or
 the sanitizer aborts. A file is reported as not executed only if the dump can tell,
@@ -823,7 +903,7 @@ and as unknown otherwise.
 server: a reply it parses, a redirect it follows, something it sends. Both run
 tools take a `peer` script: a greeting and a list of replies, as text or as bytes
 in hex. Hex is written as a dump is: spaces and line breaks may stand between
-bytes, never inside one, and `00*24` writes 24 bytes of 00, so that long runs of
+bytes, never inside one, and `00*100` writes 100 bytes of 00, so that long runs of
 padding need not be counted out digit by digit. The script is kept as the plain
 hex of the bytes it gives (a run of eight or more equal bytes as a repeat), which
 the record and every replay hold. A script the peer cannot send is refused, as is
@@ -869,6 +949,208 @@ object optimised out, no hardware watchpoint) is recorded as *unobserved*, which
 neither a match nor silence. Code installs the debugger into the variant image when
 it is missing.
 
+**Fuzzing** serves a defect reached through bytes the target parses, whose exact
+input a reproducer would otherwise have to reason out. It is off unless
+`reproduction.fuzz.enabled` is set. The agent writes a libFuzzer harness, or names
+one the project ships; code builds it against the project compiled for fuzzing, runs
+one bounded campaign, and replays an input it found as an ordinary run. The fuzzer
+proposes inputs; code decides.
+
+*Who is offered it.* Code decides (`fuzz::fits`): a candidate of the spatial,
+temporal, pointer, integer or arithmetic family, or of the resource family's
+unbounded recursion (CWE-674), which shows as the stack overflow AddressSanitizer
+reports, whatever the point says it shows as; that predicts no hang, race,
+uninitialised read or assertion; that a pass raised, not a signal a reproduction
+ran into, whose trigger nobody was asked about; whose trigger the input decides, or
+nobody established; and that the verifier did not find reachable only by misuse.
+A candidate the verifier left to an observed state fits only where its claim
+predicts a report of AddressSanitizer or UndefinedBehaviorSanitizer as well, since
+a campaign stops only on a report: by the report the verdict predicts where it
+named one (`none` keeps it out), else by the point's expected signal. A campaign
+that varies an input's lengths may push such a write past the object, where
+AddressSanitizer would stop it; how often it does is not measured. Concurrency, logic and
+input-family defects are not fuzzed: their oracles are ThreadSanitizer, a quoted
+rule and the observer.
+
+A candidate whose class fits is offered a campaign only where a harness can get to
+it (`fuzz::offered`, by `interface::Interface` from the facts). A harness uses only
+the interface: the functions a public header declares, the project's fuzz harnesses
+and the operator's `entry:` hints, those of them in the build. It makes what it
+passes: bytes, sizes, structs the headers define, an object the interface hands out,
+NULL for a struct the tree keeps to itself. It cannot make a pointer to a type no
+code of the tree makes: a `T *`, neither const nor a function pointer nor written
+with a `struct` keyword, whose `T` is not a builtin, a type the C library's or
+POSIX's headers declare (every one of them, `<stdint.h>`'s least and fast widths,
+`<threads.h>`, `<stdatomic.h>` and `<sys/types.h>` among them) or one the BSD and
+GNU C libraries add to those headers (`u_int32_t`, `off64_t`, `cpu_set_t`),
+not a name C reserves, not a name the tree declares (a struct record, an alias of
+one, a typedef name, a tag a typedef names, an object-like macro), not one an
+interface function hands out (a `T *` it returns, a `T **` it writes) and not one
+the tree allocates itself. That is a handle of a library below, which the
+application that opens it makes, as a display connection is made by the windowing
+library's open call. An interface function that takes one is not callable from a
+harness. The candidate is refused where the facts reach its function from the
+interface, over every resolved call and address taken, and every interface function
+that reaches it takes such a pointer; the layer's summary counts the clusters
+refused so and names the types. Where the facts say nothing (the function is not in
+them, no interface function reaches it, or they were made before typedef names were
+recorded, which the summary says) the class decides alone. A tree where every
+candidate that fits is refused sets nothing of fuzzing up.
+
+What the facts cannot see is a library that opens its own connection behind a
+handle a harness can make: the interface reaches the function, and no input of a
+harness does. The campaigns show it. A campaign that ran inputs through instrumented
+code (it found nothing, ended on a crash elsewhere, or on an input over its time or
+its memory) and whose coverage pass found the function's own line unreached is a
+miss, unless the input it ended on was running in the function, by the sanitizer's
+report or, where none reported (a hang, the memory limit, a trap only libFuzzer
+catches), by libFuzzer's own stack, which the campaign's record keeps: the pass
+reads the corpus, which never holds that input. An unknown or inlined reach is no miss, nor is
+a campaign that did not run the project. The first miss's answer says that a second
+withdraws the tool; after the second, a call runs nothing and says why, and the next
+attempt is told.
+
+*The toolchain and the fuzzing image*, once per layer run:
+
+- A fixed probe, in a container of the build snapshot without the tree or the
+  network, checks that clang builds and runs a libFuzzer harness under
+  AddressSanitizer, and finds a symbolizer (`llvm-symbolizer`, else `addr2line`).
+- Where it fails, clang and its runtime package are installed by a fixed script in a
+  container with the network and without the tree, committed under the snapshot's
+  own tag, and the probe runs again. An install that ran to its end and still leaves
+  no working toolchain is final for the profile, and so are three failed attempts.
+  An install that could not be tried (another backend, no network, no snapshots) is
+  not recorded, and the next scan probes again.
+- A second fixed probe compiles one trigger per UndefinedBehaviorSanitizer check with
+  gcc and the standard build's flags, and with clang and that check alone. The
+  fuzzing build carries only the checks both compilers report: a check only clang
+  reports would stop a campaign on a report no replay can show, and one only gcc
+  reports is the campaign's blind spot and is recorded as such. Alignment is never
+  carried. On Ubuntu 24.04's gcc 13.3 and clang 18.1.3, as on gcc 16 and clang 23,
+  it carries twelve checks, leaves `pointer-overflow` out (clang alone reports one
+  on a null base) and finds `function` and `float-cast-overflow` clang's alone.
+- The fuzzing build is a third sanitizer variant, made from the address variant's
+  validated commands: clang, AddressSanitizer, SanitizerCoverage without libFuzzer's
+  main, the carried checks, no coverage, configured from scratch (a configured CMake
+  or meson directory keeps its compiler). It keeps the sanitized build's directory
+  layout, has a repair text of its own, and is held to its own evidence. A build that
+  does not validate is recorded and not tried again until a build file changes.
+
+Where campaigns cannot run, a candidate that fits is told so in one line, and
+reproduction runs as it does without fuzzing.
+
+*The harness* is one C or C++ file that defines `LLVMFuzzerTestOneInput` and nothing
+else of libFuzzer's, screened on the host before anything runs:
+
+- every harness: no `main`, no libFuzzer header (gcc compiles it for the replay), no
+  quoted include of a source file or of the reproducer's files, no sanitizer or
+  coverage runtime identifier, no report headline in a literal, and the source
+  screen's rules;
+- a model-written harness also names no denied function, ends no run, jumps nowhere,
+  installs no signal handler, creates no file, contains no assembler, reaches neither
+  libFuzzer's argument list nor what finds it, runs no code outside its functions,
+  defines nothing before its includes but the C library's feature tests, and copies
+  no project source. So a campaign ends only on a sanitizer report or one of
+  libFuzzer's own ends;
+- every harness reaches the project through its interface only: by the reading that
+  gives a reproducer's approach, extended to field reads, it calls nothing it reached
+  past the public headers for and touches no field of a structure defined outside
+  them;
+- a harness the project ships is copied by code byte for byte. Its libFuzzer hooks
+  are renamed in both builds, so its initializer is called by code's own with an
+  argument list libFuzzer never parses and cannot change the campaign's options. Its
+  support sources come from its own directory and are copied the same way. One kept
+  for several engines may name a `main` for another engine, inside a conditional
+  group only: the object each build compiles of it decides. A fixed command
+  compiles the source alone as the fuzzing build does, and as the replay's compiler
+  does, and lists the object's symbols; one that defines `main` (or cannot be read)
+  stops the campaign, or the replay, with that reason, before anything is linked.
+
+`link` is split into words of a fixed grammar: include and library paths, system
+libraries, `-pthread`, a language standard other than strict C90 (which has no `//`
+comment, so a harness would compile other than the screen read it, the words a
+run's command is refused for too), the linker's run path and grouping
+options, the defines the compile database records for the project's sources, and
+build outputs. Every word is of `[A-Za-z0-9_./+=,-]`, so no shell is in it. The tree's files are named by paths relative to it; an absolute path is taken only for an include or library directory of the system's (`/usr/include`, `/usr/lib`, `/usr/lib64` and their `/usr/local` twins), a path that begins with `=`, which the compilers and the linker read under the sysroot, is no relative path, and a refusal of one or of `$PWD` says so. A path at
+or under the sanitized build's directory is mapped to the fuzzing build's for the
+campaign. Seeds are tree paths or globs, expanded on the host through the file
+confinement, or the agent's own files; the dictionary is escaped by code. Code writes
+both as data.
+
+*The campaign* runs in the cluster's fuzzing container: the fuzzing image, no
+network, `reproduction.fuzz.memory`, the reproduction's CPU and process limits, and
+`/fuzz` and `/tmp` as size-capped tmpfs. The container is made at the cluster's first
+campaign and kept for it, so the corpus carries over, and a fixed kill step before
+and after every call leaves no process of a harness or a fuzzer behind. Only code's
+commands run there. A campaign is one process, run from the work dir with code's
+seed, leaks not looked for and the target's own output silenced, and it stops at its
+first crash. A layer-wide semaphore holds `reproduction.fuzz.parallel` slots.
+
+| Bound | Default | Enforced by |
+|---|---|---|
+| One campaign | 120 s; at most 600 s asked | `-max_total_time`, an inner timeout, the exec's own |
+| Per cluster | 600 s of builds, campaigns, coverage passes and minimizations | the tool's accounting of wall time |
+| The layer | no campaign within a minute of 95 % of the deadline, held time left out; one under 10 s is refused | the layer's clock |
+| At once | 2 campaigns across the layer | the slots |
+| Input length | 4,096 bytes; at most 65,536 | `-max_len` |
+| One input | 10 s | `-timeout` |
+| One allocation | requests over 256 MB fail, as in the replay | ASan's `max_allocation_size_mb` |
+| Memory | the container 2 GB, libFuzzer 1,536 MB | `--memory`, `-rss_limit_mb` |
+| Disk | `/fuzz` 256 MB, `/tmp` 64 MB, one file and the log 64 MiB | tmpfs, `ulimit -f`, `head -c` |
+| Seeds, dictionary | 64 files and 4 MiB; 256 entries of 64 bytes | the tool |
+| Network | none | `--network none` |
+
+*Reading a campaign* is one fixed awk program that drops the input before anything
+else is read of a line. libFuzzer prints a crashing input as hex, as escaped text and
+as Base64, and the escaped text can spell any line of the log. What is read back is
+the INFO lines, the report after the last status line and the last status lines,
+never the input's bytes. The end is decided from the exit status and the artifacts
+first, the text second: the fuzzer did not start; the harness or the project broke
+the run (a seed that is not code's, fork or job lines, an exit, a write to the
+input); a crash, a timeout, memory; nothing instrumented; killed; nothing found.
+Output it does not understand ends as killed or nothing found, never as a crash.
+
+*The gate.* A crash's own report is judged by the own-place rule before any byte of
+its input leaves the container, and passing it is the only way one does. A crash
+elsewhere is answered in one line and kept on the campaign by its signature and the
+input's size; a fault in the harness is named as the harness's; a timeout or memory
+is never replayed. A campaign that did not end at the candidate is followed by a
+coverage pass over its corpus, which says how far it got in the candidate's function,
+read by file and line range whatever function heads a line: reached, with its edges;
+inlined into its caller and reached; never reached, only on the function's own line;
+or unknown.
+
+*Minimization* shrinks an input that passed, under an inner timeout, with dedup
+tokens, so a shorter input that crashes with another stack ends it. The result is
+kept only if it passes the gate again run alone in the fuzzing build; otherwise the
+input as found is replayed.
+
+*The replay.* The input's bytes, at most 64 KiB, become a hex file written by code,
+and code's fixed main reads it, copies it into a block of exactly its size and calls
+the harness once. The harness, the main and the hex file become reproducer files.
+The replay builds them with the standard build's compiler and the reproducers' flags
+against the sanitized build. It is an ordinary run judged by the own-place rule, and
+it runs with the campaign's allocation behaviour (leaks not looked for, a request
+over 256 MB failing and returning NULL), which code gives every run judged by that
+rule, in every layer, rather than writing it into the command: no command sets a
+runtime option. A request the cap refused in the replay, one the default allocator
+would have granted, is recorded on the run, and the record then injects an
+allocation failure: the code went on with a failed allocation, so its report is a
+bug. When the minimized input does not show the fault there, the input as found is
+replayed the same way. `submit_reproducer` takes the replay as it takes any matched run, and the
+confirmation repeats it under the same rule.
+
+*Records.* Every campaign is kept on the reproducer record: its harness, build,
+bounds and seed, what libFuzzer counted, how far it got, how it ended, and what it
+found, without the bytes unless they were replayed. A run that replays a campaign's
+input names it, and a request its allocation cap refused. The record also keeps the
+cluster's fresh tokens, those of both its providers (an iteration after a refusal by
+the provider's safeguards runs on the strong tier), and its wall time, for comparing
+scans with and without fuzzing; the layer's summary sums the same tokens as `agent
+tokens`. What the layer spends once,
+the toolchain's probes and install and the fuzzing build with its repair, is in no
+cluster's record, and the layer's summary states it.
+
 **Decided by code**
 
 | What | The rule |
@@ -876,11 +1158,18 @@ it is missing.
 | A match | The reproduction agent's word plays no part. `submit_reproducer` is accepted only after a matched run, with the files that run built and ran, and a match must repeat once or is marked flaky. The confirmation is made as a replay will make it: the reproducer directory emptied (the coverage shim aside), the matched run's files written back, its build and run commands alone run, with as many executions as the match was allowed. A record whose files and commands do not build or run its driver there (its run executed a binary an earlier build of the session left, or a file a command wrote) is marked `not_self_contained`, not flaky: its signal was never tried again. The report says so and does not lower the severity for it, and the patch layer and the upstream check, which cannot replay it, read it as a reproducer that could not run. The record keeps the executions each run was allowed (`repeat`). The report a match stands on is one of the family's kinds or the one the verdict named before reproduction, never one the agent names |
 | Clusters | A merge is accepted only when the members share a function on their paths or a mutated object |
 | The sanitized variant | Validates only when its objects reference the sanitizer runtime and, where the image has a gcov that reads the build's notes, carry coverage notes. Failing the second only, after the repair, it is kept with a note: runs then say what they found, not what they reached |
-| The screen | Reproducer sources may not spawn processes, open sockets, load code dynamically or copy the project's sources. The plain, uninstrumented build is not in a reproduction's container where it has a directory of its own (`BuildDirs::plain_apart`: apart from the sanitized build's, inside the tree, holding none of its sources; a directory the commands make and `cd` into counts as a build's, as an autotools build out of the tree is written), so a reproducer cannot link it however it looks for a library, and a command that names it is refused: the sanitizer would not see the project's code, and a patch or a fix rebuilt into the sanitized build would never reach it |
+| The screen | Reproducer sources may not spawn processes, open sockets, load code dynamically or copy the project's sources. They are read as the compilers read them (spliced lines, comments, literals, directives, digraphs, every extension a compiler takes as C, C++ or Objective-C), and a source two language modes read differently is refused. They give no line directive, and a flag that makes the compiler read a file under other rules (`-x`, an assembler source) or rename the files its debugging information names is refused. The plain, uninstrumented build is not in a reproduction's container where it has a directory of its own (`BuildDirs::plain_apart`: apart from the sanitized build's, inside the tree, holding none of its sources; a directory the commands make and `cd` into counts as a build's, as an autotools build out of the tree is written), so a reproducer cannot link it however it looks for a library, and a command that names it is refused: the sanitizer would not see the project's code, and a patch or a fix rebuilt into the sanitized build would never reach it |
+| No report of its own making | A reproducer may not make the report it is judged by. Nothing it writes or runs names the sanitizer or coverage runtimes' own interface: not a source, declared, defined, called or in a string literal, and not a word of a build or run command, a script, an input or a linker script (`-Wl,--defsym=poison=__asan_poison_memory_region` and `poison = __asan_poison_memory_region;` alias a name a source may use to one of theirs). Their names are those with the prefixes `__asan_`, `__ubsan_`, `__lsan_`, `__tsan_`, `__msan_`, `__hwasan_`, `__sanitizer_`, `__sancov_`, `__gcov_` and `__llvm_profile_`, their namespaces (`__lsan::ScopedDisabler`) and the C++ names mangled in them, `ASAN_POISON_MEMORY_REGION` and `ASAN_UNPOISON_MEMORY_REGION` (a project's header may define them too), and ThreadSanitizer's annotations, which its runtime exports with no prefix (`AnnotateIgnoreSyncBegin` makes locked code race). No source includes a `<sanitizer/…>` header, and no include path is their directory. The coverage runtime is the harness's too: its shim writes the coverage of every run linked with `$NGNOMES_LDFLAGS`, one that dies included. A link makes no name another: `--defsym`, a linker script (`-T`, `--script`), a file of the linker's options and `objcopy` are refused, and so is a reproducer file not named as a C or C++ file handed to a compiler or a linker (by its path, its file name or `-l`), which the linker would read as a script. The runtimes' options are the harness's: every run is made with the variant's own, so a build or run command, or a file a run may hand to a shell, that names `ASAN_OPTIONS`, `UBSAN_OPTIONS`, `LSAN_OPTIONS`, `TSAN_OPTIONS`, `MSAN_OPTIONS` or another sanitizer's options, a symbolizer path or where the coverage counters go, however quoted and on any line (a line a `#` leads is a heredoc's or an input's data as often as a comment), or that runs without the environment (`env -i`, `env --ignore-env`), is refused; the refusal shows the variant's options, and an allocation that is to fail is failed by allocation-failure injection, which the record keeps. The checks are the variant's too: a command or a script gives no `-fsanitize` but the variant's own, neither one more check (`implicit-conversion`, `unsigned-integer-overflow`, which flag what C defines) nor fewer (`-fno-sanitize=`, `-fsanitize=address` alone), changes none of how they report (recovery, traps, an ignore list) and hands the code generator no options (`-mllvm`, GCC's sanitizer `--param`s). A record made before these rules may have set options or chosen checks: stored runs turned leak detection off, suppressed reports, left a fault to the target's own handler, limited the allocator, compiled a project file with checks the variant does not enable (implicit conversion, unsigned wraparound) or compiled the project's files with fewer. Such a run was made under what the reproducer gave, so its match is evidence of what the target does under those options or checks and no more (`rejudge` marks its runs); where the options limited the sanitizer's allocator to a size other than 0 (`max_allocation_size_mb` and the like; 0 is no limit), an allocation the variant would have made was refused, and code reads the record as allocation-failure injection, its severity stepped down like that of an allocator the reproducer supplies |
+| The fuzzing build | Validates only when its objects reference AddressSanitizer and SanitizerCoverage and carry no gcov coverage notes, no reference to the gcov runtime and no handler of an UndefinedBehaviorSanitizer check the probe left out, and when its build directory stands where the sanitized build's does |
+| A campaign's checks | The UndefinedBehaviorSanitizer checks both compilers reported on the probe's triggers, measured per toolchain |
+| What leaves a fuzzing container | An input whose campaign's own report passes the own-place rule, and nothing else. A minimized input only when it passes again on its own |
+| Nothing a campaign proposes is promoted | A run that replays a campaign's input shows no unexpected signal, and a crash a campaign met elsewhere is kept on the campaign only |
+| A replay's options and its allocation failure | A replay of a campaign's input is made with the variant's options and the campaign's allocation behaviour (leaks not looked for, a request over 256 MB failing), which code gives every run judged by the own-place rule and no command sets. A request the replay's cap refused, read from the sanitizer's warning, is recorded on the run when the default allocator would have granted it, and makes the record one that injects an allocation failure |
 | What can be observed | A release function must have a releasing role in the facts and must never reach `free()`: a block that can go back to the C library is AddressSanitizer's to watch. A release prediction names the release function, the pointer it is given, the project function that hands such blocks out again, and the function that uses the stale pointer. A watched object is named as a member expression (`ctx->name`; only `->`, `.` and a numeric index) or as the project function that returns the block, with its size parameter |
 
 **Settings that matter:** `reproduction.max_clusters`, `include_plausible`,
-`include_misuse`, `max_iterations`, `observe`, `run_timeout_secs`, `retry_refused`.
+`include_misuse`, `max_iterations`, `observe`, `run_timeout_secs`, `retry_refused`,
+`fuzz.enabled`, `fuzz.campaign_secs`.
 
 ### Layer 5 · Patch
 
@@ -971,7 +1260,10 @@ A reproduction that rests on an observed state is replayed by observing again, w
 the peer started again where there was one. A replay that could not be observed
 counts as a reproducer that could not run, never as silence, and so does a record
 whose files and commands do not rebuild its reproducer (`not_self_contained`): it is
-not run, and before any edit the cluster ends with that reason.
+not run, and before any edit the cluster ends with that reason. A reproducer that
+replays an input a fuzzing campaign found is judged by the own-place rule, as in
+Layer 4: the record says which rule it was matched under, and every layer places it
+by that rule.
 
 **The seven criteria**
 
@@ -980,7 +1272,7 @@ not run, and before any edit the cluster ends with that reason.
 | 1 | The diff applies to an untouched tree | |
 | 2 | The tree builds | With the exact commands the reproducer's sanitizer variant validated under; each reproducer is recompiled from its recorded build command and linked as Layer 4 linked it: the coverage shim goes in only where the image has coverage and the shim compiles, since what it pulls in exists only in the coverage runtime |
 | 3 | The project's lint reports nothing new | By comparison with the unpatched tree: lines are compared without their numbers, and counted. Applies when a lint was seen to work; otherwise the record says there was none |
-| 4 | Every reproducer is silent, its landmark lines still execute, and no new signal appears | A reproducer whose landmark lines no longer execute was not fixed: its path was deleted. Whether they execute is read from the coverage dump alone: a signal's frame in the function shows that the function ran, not which of its lines did, so without a dump it is unknown. A new signal is the patch's when it is raised in a function the patch changed (one that holds a line the patch removed, or two lines it added something between), on a line the patch wrote, or in the defect's own function; raised elsewhere, it is a further defect along the path and becomes a candidate. A leak is placed by who lost the block, not by the frame that allocated it: it is the patch's when a block nothing points at any more (LeakSanitizer's *direct* leak) was allocated while the patched code ran; when no block is direct (a cycle, a list) and every block was; or when the patch takes away a call to `free`, `realloc` or a releasing function, and a direct block the project allocated leaked. Calls are read whole across their lines, without comments and literals. A release rewritten as another that frees the same pointer is not taken away: a `free` or `realloc` is put back by one of the C library's releases or a deallocator, never by a function that clears, which leaves its argument valid; a releasing function only by itself or by one the facts show calling it, since a bare `free` in its place frees less. The second free of a double free is taken away like any other: the line also ran for objects it freed once, and clearing the pointer after the first free is the fix that takes nothing away. Where the facts have the removed call's touch, the block is tied to the functions that write the released member and to the lines where a function touches it otherwise (its address handed to a helper that sets it); a frame's line is numbered on the patched tree and is read back through the diff to the tree the facts were taken from, and a line the patch wrote touches nothing. The records are read from the whole run, not from the excerpt a report keeps. Blocks that hang on a handle the driver never released are the driver's, and a leak report whose first lines the sandbox cut away settles nothing and counts; a cut before the report begins, or in the other stream, leaves it whole |
+| 4 | Every reproducer is silent, its landmark lines still execute, and no new signal appears | A reproducer whose landmark lines no longer execute was not fixed: its path was deleted. Whether they execute is read from the coverage dump alone: a signal's frame in the function shows that the function ran, not which of its lines did, so without a dump it is unknown. A new signal is the patch's when it is raised in a function the patch changed (one that holds a line the patch removed, or two lines it added something between), on a line the patch wrote, or in the defect's own function; raised elsewhere, it is a further defect along the path and becomes a candidate, unless the reproducer replays an input a fuzzing campaign found, whose other signals are no finding. A leak is placed by who lost the block, not by the frame that allocated it: it is the patch's when a block nothing points at any more (LeakSanitizer's *direct* leak) was allocated while the patched code ran; when no block is direct (a cycle, a list) and every block was; or when the patch takes away a call to `free`, `realloc` or a releasing function, and a direct block the project allocated leaked. Calls are read whole across their lines, without comments and literals. A release rewritten as another that frees the same pointer is not taken away: a `free` or `realloc` is put back by one of the C library's releases or a deallocator, never by a function that clears, which leaves its argument valid; a releasing function only by itself or by one the facts show calling it, since a bare `free` in its place frees less. The second free of a double free is taken away like any other: the line also ran for objects it freed once, and clearing the pointer after the first free is the fix that takes nothing away. Where the facts have the removed call's touch, the block is tied to the functions that write the released member and to the lines where a function touches it otherwise (its address handed to a helper that sets it); a frame's line is numbered on the patched tree and is read back through the diff to the tree the facts were taken from, and a line the patch wrote touches nothing. The records are read from the whole run, not from the excerpt a report keeps. Blocks that hang on a handle the driver never released are the driver's, and a leak report whose first lines the sandbox cut away settles nothing and counts; a cut before the report begins, or in the other stream, leaves it whole |
 | 5 | The project's suite fails nothing beyond its baseline | |
 | 6 | The regression test fails before the patch and passes after | Decided by the project's own test command where there is a usable suite |
 | 7 | The screen passes | No deleted assert or guard, no removed error path, no hang cap, no altered existing test, no file outside scope |
@@ -991,9 +1283,9 @@ not run, and before any edit the cluster ends with that reason.
 |---|---|
 | Acceptance | `submit_patch` is accepted only after a passing validation of the identical diff |
 | The screen | Knows what it refuses by shape: a deleted call named `*assert*`, a deleted `if`, a deleted jump to a label or return of an error status; a loop cap in a hang cluster |
-| What the agent may touch | Existing test lines may not be changed or removed: the project's tests are the specification the fix is held to. Build files stay closed, except that a file the conventions name as the place test files are listed may gain the name of a test file the patch creates, and no build flags. A new test file passes the reproducers' source screen |
+| What the agent may touch | Existing test lines may not be changed or removed: the project's tests are the specification the fix is held to. Build files stay closed, except that a file the conventions name as the place test files are listed may gain the name of a test file the patch creates, and no build flags. A new test file is held to the reproducers' rules on calls: it spawns no process, opens no socket and loads no code |
 | The regression test | With the patch's test changes alone applied to an unpatched tree the suite must fail, and on the patched tree it must pass. A standalone driver is accepted only when the project has no usable suite, or after a test in the suite was validated and the suite still passed on the unpatched tree, which shows the suite cannot detect that defect. The record and the advisory say which kind of test it is |
-| A signal elsewhere | A signal the patched tree raises in a function the diff does not touch is a further defect along the path: it is promoted to a candidate and does not fail the patch. A signal inside the patched functions does |
+| A signal elsewhere | A signal the patched tree raises in a function the diff does not touch is a further defect along the path: it is promoted to a candidate and does not fail the patch. A signal inside the patched functions does. In the replay of an input a fuzzing campaign found, a signal elsewhere does not fail the patch either and is not promoted: the search aimed at no defect, and the report line says so |
 | The containers | Every container of a cluster's patch work (the working one, both of a validation's, a rename's check) is made from the variant's image with the patch layer's limits and no network, and drops the plain build's own directory (`BuildDirs::plain_apart`) unless the chosen suite runs on the plain build, which it then needs. The variant's suite and its lint are measured in the same layout: a lint that reads the plain build (its directory, the compile database Layer 1 writes there) misses its probe where the directory is dropped and is left out, with a note that names it, rather than measured where it works and then failing every patched tree. A reproducer is replayed alone, from an emptied reproducer directory; afterwards the directory holds every reproducer's files again and nothing a replay built, so a regression command finds there on the patched tree what it finds on the unpatched one |
 | Records that are refused | A root-cause analysis that names a function the facts lack. A test-conventions record with a path that does not exist or a quoted test that is not in its file. A guideline whose quote is not in its document. A lint command that does not report a violation code planted as a probe, measured again on each variant's image in the layout of its patch containers |
 | File names | A patch container refuses a new file whose name another patch of the scan already uses. When stored patches collide, the later one gets free names (`patch.resolve_collisions`): a numbered name is renumbered by code and only what a rename can break is checked again; otherwise the agent writes the patch again |
@@ -1043,7 +1335,13 @@ flowchart TD
 3. **The proof of concept is written for a reader outside the harness**: the
    sanitized build's configure and build commands with the flags spelled out, and
    the reproducer's build and run commands with the harness variables expanded,
-   coverage dropped and container paths made relative to the project root.
+   coverage dropped and container paths made relative to the project root. A
+   reproducer that replays an input a fuzzing campaign found says so, written by
+   code: the harness, the campaign's time and executions, the build it ran
+   against, the input's size as found and as replayed, and what the replay main
+   does. Its run is shown with the allocator options code gave it, which a shell
+   outside the harness does not have. The advisory ships the files the replay's
+   commands name, and the input as raw bytes beside the hex file the replay reads.
 4. **Identity and duplicates.** The report records the git commit, the tree hash,
    the file and the function. Duplicate hints come from the tree's CHANGELOG, NEWS
    and reflog; a GitHub and NVD query is opt-in (`report.check_upstream`).
@@ -1052,7 +1350,18 @@ flowchart TD
    dropped), then the clusters whose reproduction the provider's safeguards
    refused, apart from the unverified ones since nothing was concluded about them:
    each with its candidate's verdict, the size of its cluster and where the store
-   keeps its last reproducer files. Then what was set aside on purpose: documented
+   keeps its last reproducer files. The index says how to make them again, so it
+   lists those a resume asked to would make again or leave as they are, by the
+   reproduction layer's own plan, and says how many have their representative
+   outside the scan's `reproduction.only_functions`; one whose candidate the intake
+   no longer takes in is not listed there. A candidate counts as reproduced when
+   it is a member of a cluster a reproduced record is filed under: the
+   representative's own, or one promoted from a signal found while the cluster was
+   reproduced, which names the cluster though its candidate is no member. Such a
+   candidate is left out of the unverified and refused lists and of what was set
+   aside, while an advisory is written only for a cluster whose representative's
+   own record reproduced: the members of a cluster only a promoted record
+   reproduced are in neither. Then what was set aside on purpose: documented
    behaviour with its rule, and misuse of the interface with the verifier's reason.
 6. **Reports persist across runs.** A report is kept while it still describes its
    cluster's reproducer and patch. When either was replaced, the report is written
@@ -1067,7 +1376,7 @@ PROFILE.json [CREDIT]` re-renders stored reports without model calls.
 
 | What | The rule |
 |---|---|
-| The class (`severity::bug_reasons`) | A report is a bug when the verifier found that the calling application decides the trigger, or that an allocation or a system call has to fail, or did not establish who does; when the reproducer injects an allocation failure; when the reproducer calls a function that is not part of the interface or sets a field of a structure the project keeps to itself; when what was observed is a leak; or when the verifier quoted the project's security policy. Each reason is listed, and a policy passage is printed as the project wrote it. A bug report is not embargoed |
+| The class (`severity::bug_reasons`) | A report is a bug when the verifier found that the calling application decides the trigger, or that an allocation or a system call has to fail, or did not establish who does; when the reproducer injects an allocation failure (read from the run the record is made of, the last matched run that built, with the files it built and ran: a confirmation that reused its binary built nothing, and an earlier matched run built again without the injection is not what the record ships); when the reproducer calls a function that is not part of the interface or sets a field of a structure the project keeps to itself; when what was observed is a leak; or when the verifier quoted the project's security policy. Each reason is listed, and a policy passage is printed as the project wrote it. A bug report is not embargoed |
 | The severity | Computed from the observed signal's kind. Raised a step when input alone decides the trigger. Lowered a step each for a misuse of the interface (informational when the misuse breaks a quoted rule), a signal that did not repeat, a trigger that needs the environment to fail, and a reproducer that reaches past the interface. A bug is never rated above Medium. CVSS is not assessed |
 | The evidence level | Statically confirmed, reproduced, or reproduced with a validated patch |
 | The prose screen | The description may name only known functions and the observed signal, and may claim no capability or severity. A bug report may not call itself a vulnerability or speak of an attacker |
@@ -1191,6 +1500,12 @@ carries its own `.gitignore`:
         REPORT.md · report.json · fix.patch · reproducer/ · tests/ · evidence/
 ```
 
+Artifacts are typed by kind: a build log, a run log, a sanitizer report, coverage, a
+reproducer source, a transcript, and for a fuzzing campaign `fuzz-log` (what was
+read of the campaign, which holds none of its input's bytes), `fuzz-input` and
+`fuzz-minimized` (the bytes of an input that passed the gate, as found and as
+shrunk).
+
 Records are appended one line at a time. A record that takes another's place (a
 retried reproduction, a patch made again) is written by reading the file,
 changing it and moving a new file over it, all under the store's one write lock:
@@ -1214,6 +1529,18 @@ The properties that matter have dedicated tests:
   seven patch criteria run on a scripted sandbox.
 - The quote checks of findings, verdicts, overturns and rules; the report screens
   and the class rules; config precedence, redaction, and the UI's state folding.
+- Fuzzing: the campaign's reading, ends, gate, minimization and coverage pass on
+  real libFuzzer logs (`crates/ngnomes-repro/tests/fixtures/fuzz/`, written by its
+  `gen.sh` from runs on a small fixture project), and the tool's flow on routed
+  scripted containers. The live tests in `crates/ngnomes-repro/tests/fuzz_live.rs`
+  run a real campaign on that project and judge its replay, then replay the record
+  in a fresh container and on the fixed tree; make the fuzzing build through
+  `fuzz::ensure` and read its evidence from real objects; run the
+  UndefinedBehaviorSanitizer probe in the image; and show that a project harness's
+  initializer changes nothing of a campaign. They run when `NGNOMES_LIVE_FUZZ_IMAGE` names an image
+  with cc, gcov, clang and libFuzzer's runtime and a Docker daemon answers, and
+  remove what they make. The toolchain's install into an image also needs
+  `NGNOMES_LIVE_TOOLCHAIN=1` and the network.
 - **Nothing in code names a project.** `crates/ngnomes-cli/tests/agnostic.rs` reads
   every source file, outside tests and comments, for the names and symbol prefixes
   of the projects nGnomes has been run on or measured against, and fails when one
@@ -1226,7 +1553,9 @@ The properties that matter have dedicated tests:
   stacked fix of only what an earlier fix wrote is no case of the tree; on a control
   a case's lines are its own fix's, not a neighbouring fix's; a quote names a line
   its escapes would confuse with another only as written; the scoreboard credits a
-  reproducer only to its own defect; and a scan that did not complete is not scored.
+  reproducer only to its own defect; a scan that did not complete is not scored; and
+  the reproduction bench lists a case the provider's safeguards refused, or the
+  model cut short, apart from those tried.
 - What keeps a measurement honest (`scripts/test_measured.py`, run the same way): a
   run does not start on score-deciding code changed since its review unless told,
   and then says so, a step of a run does not read that code changed during the run,
@@ -1248,7 +1577,7 @@ Benches measure what tests cannot. None is part of `cargo test`; the
 | `upstream_check` (an example of the patch crate) | Makes "found" a matter of execution. The scan's matched reproducers are first run again on the tree as scanned, in a fresh, network-less container of the sanitizer build with the reproduction layer's limits: the control. Then each known fix is written into such a container, the tree is rebuilt and the reproducers that fired run once more. Each replay is made as the reproduction was: without the plain build where it has a directory of its own, from an emptied reproducer directory holding the record's own files alone, with as many executions as its match needed. A reproducer is replayed three times: on the tree as scanned it fires only if it fires every time (otherwise it is intermittent, and so is a record the reproduction layer marked flaky; one whose record does not rebuild its reproducer could not run, and neither is run), and with a fix in a silent one is replayed until it fires or has been silent three times. One that fires in the control and stays silent under a fix, with the defect's landmark lines shown to run by the coverage dump, reproduced the defect that fix removes. The lines are read where the fix put them: moved by its hunks, and a line it rewrote is the lines it wrote in its place. Silent with the lines unreached, unknown or deleted by the fix is told apart; a run that does not build, or that runs out of time without predicting a hang, could not run; and one that no longer fires in the control counts for nothing. A stacked fix is read with the earlier fixes beneath it in: only a reproducer that still fires then counts for it. Each run is read for itself, so an image whose build fails with the fix in leaves only its own runs unable to run. The check refuses a tree other than the one the scan read: another root than the one it recorded, a source its inventory lists that is missing, or a tree that does not hold what the scan read, by the digest the inventory recorded of every source of the tree, whatever the scan targeted (the facts were read from the whole tree, and every container copies it), with no source added or gone; or, in an inventory written before those were kept, by the body of every function the scan's facts recorded, read again from the tree, and the listed sources' sizes. It says which comparison it made, and refuses a scan with neither digests nor facts. It writes its record after the control and after each fix, and records a fix whose check failed in the sandbox as unchecked, with the error. No model, and nothing is written to the scan's store |
 | `scripts/selfbench.sh` | Writes cases from a checkout's own recent fixes, by the fix-history pass's rules. No model |
 | `scripts/cvebench.sh` | Writes cases from published records that name fixing commits, each dated by its fix. A case's functions are those whose lines hold a changed line on either side of the fix |
-| `scripts/reprobench.sh` | The same cases through build and reproduction: was a reproducer matched, and by which signal. The fixed tree is the control |
+| `scripts/reprobench.sh` | The same cases through build and reproduction: was a reproducer matched, and by which signal. The fixed tree is the control. A record counts for a case through the members of the cluster it was made for. A case whose attempts the provider's safeguards ended, or the model cut short, is listed apart from those tried and not reproduced: nothing was concluded about it. With `--fuzz on` campaigns run, and each record says whether the match replays a campaign's input and what reproducing the case cost: fresh tokens, wall time and campaigns of its clusters, and beside them what the layer spent once, the whole layer's and fuzzing's setup |
 | `scripts/measured.py` | Not a bench: the guard on the code that decides a score. `bench/measured.json` lists the paths whose code or data decides what a run shows, itself among them, and names the upstream check, whose code is every file it is built from (its crate and every crate of the workspace that one depends on, their manifests and all under their `src/`, the workspace's manifest and lock file), with the digest of both at their last review; a script that starts a measured run asks it first, with the upstream check it runs (held to the review by the commit its pin names, or, built from the checkout, by the checkout's code) and the sets file it reads, and a run starts only while all of them are as reviewed, or with `--unreviewed`, which the run's output then says. A run that runs no check is not held to the check's code. Each later step that reads them asks again, and one that would read them changed during the run is refused unless the run started `--unreviewed`. A run's scored record carries its gate's verdict on the code, the check and the sets file, and a comparison refuses one held to no review unless told: not by its gate, nor, against the checkout's review, by the code that scored it, the check its manifest names and the sets file it read. What the check's code compiles in (the observer's script, the loopback peer's source) and the sandbox that runs a replayed reproducer's commands are files of that closure, under the `src/` of crates the check is built from |
 | `scripts/ledger.py` | Not a bench: the judgments of readers and maintainers on points scans upheld (`bench/ledger.json`). The scoreboard lists the ones a scan's points meet, by project, file, function and family, beside its proxy for precision; a match decides nothing |
 
@@ -1292,7 +1621,9 @@ signals and the verifier do that job today).
 | Fix history | Needs a build image. The benches skip the build and so run without it |
 | Field flows | Cover accesses through a typed variable (`p->len`, `a->b.c`). A write through an alias or a cast is not seen |
 | Arm differences | Seen only where some arm makes the test: a check missing from every arm, a dispatch through a table of function pointers, and a check of a parameter or a local (a length the caller passed) are not. A local has the type of its first declaration in the function, so where two blocks declare one name with different types a member can be filed under the other's struct. Most differences are meant; which are not is left to the hunters that read the line |
-| Trigger values | No fuzzer means concrete triggering values must come from reasoning and bounded enumeration. Defects that need precise timing or multi-process state are the hardest class |
+| Trigger values | Where no campaign fits or runs, concrete triggering values come from reasoning and bounded enumeration. Defects that need precise timing or multi-process state are the hardest class |
+| Fuzzing | Off by default. A campaign stops at its first crash, and the next gets past another function's crash only with a harness or seeds that avoid it. It fits only the families whose defects show as a fault, and only where the input decides the trigger. The facts refuse it only a candidate behind a handle no code of the tree makes; they cannot see a library that opens its own connection behind a handle a harness makes, which two campaigns that never get in withdraw it from. The interface rule fails open where the facts have gaps: a definition a macro stamps out or a generated source the facts lack, a name two definitions share, a tree typedef of a pointer to an outside type (it reads types as written, not through typedefs). The other way, it fails closed where the tree declares a type only where the facts do not read it, in a header generated at build time or a template header the parser does not read whole: the type reads as one only code outside the tree makes, and the interface functions that take a pointer to it are refused (measured: 0.08% of OpenSSL's functions are put out of reach so). A helper library's handle (an allocation library's context) that the tree never allocates for itself counts as one only code outside the tree makes too, though a harness could make it; no such tree has been measured. It is blind to the UndefinedBehaviorSanitizer checks the probe left out, to the C++-only checks, to defects that need an allocation over 256 MB, and to leaks, hangs and states. A build that will not take clang gets no campaigns. The gate places a fault at its function: a fault more than two calls below the candidate (a use after release or a double free the candidate's defect leaves to a later caller, deep in it, among them), a candidate beyond the eight frames in the project a stack keeps, and a use after release a family other than the temporal one predicts, faulting in a reader the candidate does not call, are reproduced by a driver, not a campaign. The other way, a fault of the candidate's kind at most two calls below it is taken as the candidate's, though it may be another defect in what the candidate calls. A release the harness asked for is known by the facts' roles: where they give the function the harness called no deallocating role (a tree whose roles were not mined, a destructor they missed), a harness that closes a handle and then uses it reads as the candidate's use after free; where they give it one, a defect of that release (a block another object still holds, freed with its owner) is a driver's to reproduce. clang and gcc can differ beyond the probed checks (optimisation, stack frame sizes, uninitialised memory, state kept between inputs), so an input found at the candidate may not replay. A harness can still misuse the interface or steer inputs with a predicate over public fields; the advisory ships the harness and says a campaign found the input |
+| Reports a reproducer prints | The screen refuses a report's words where a literal, a script or a stringified name spells them. A report a reproducer puts together at run time from pieces it cannot read as one (characters by their codes, words joined by a format) passes it, and the judge reads a report wherever the run printed it, whatever the exit status: code does not check that the report's innermost line ran. The reproducer's source ships with the advisory, and its reader is the check |
 | Writes inside owned memory | Seen only when contiguous with the object's edge and changing the bytes there. Where one function both overruns a member and assigns the neighbouring member, the facts cannot tell the two writes apart and nothing is reported |
 | Releases into a pool | An access after the project's own release is seen only in the first eight bytes of what the prediction points at, and only for a release function that never reaches `free()`. A double release into a pool, an out-of-bounds read inside a pool or a struct, and uninitialised reads (there is no MemorySanitizer variant) have no oracle |
 | Credentials | A credential at an unnamed host is decided on the wire. Code cannot see whether the reproducer switched on an option that is documented to forward credentials; the verifier and the reader of the advisory are the check. Only the credential carriers listed in Layer 4 are recognised |

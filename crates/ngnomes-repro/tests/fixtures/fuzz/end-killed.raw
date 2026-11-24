@@ -1,0 +1,17 @@
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 2716
+INFO: Loaded 1 modules   (10 inline 8-bit counters): 10 [0x56239a53cc78, 0x56239a53cc82), 
+INFO: Loaded 1 PC tables (10 PCs): 10 [0x56239a53cc88,0x56239a53cd28), 
+INFO:        0 files found in /fuzz/corpus
+INFO:        0 files found in /fuzz/seeds
+INFO: A corpus is not provided, starting from an empty corpus
+#2	INITED cov: 3 ft: 4 corp: 1/1b exec/s: 0 rss: 44Mb
+#5	NEW    cov: 4 ft: 5 corp: 2/3b lim: 4 exec/s: 0 rss: 44Mb L: 2/2 MS: 3 ChangeBit-ChangeBit-CrossOver-
+#2011	NEW    cov: 8 ft: 9 corp: 3/5b lim: 21 exec/s: 0 rss: 44Mb L: 2/2 MS: 1 InsertByte-
+#2017	NEW    cov: 8 ft: 11 corp: 4/17b lim: 21 exec/s: 0 rss: 44Mb L: 12/12 MS: 1 InsertRepeatedBytes-
+#2029	NEW    cov: 8 ft: 13 corp: 5/20b lim: 21 exec/s: 0 rss: 44Mb L: 3/12 MS: 2 ShuffleBytes-InsertByte-
+#2034	NEW    cov: 8 ft: 15 corp: 6/24b lim: 21 exec/s: 0 rss: 44Mb L: 4/12 MS: 5 ChangeByte-InsertByte-ChangeByte-InsertByte-CrossOver-
+#2035	NEW    cov: 8 ft: 17 corp: 7/30b lim: 21 exec/s: 0 rss: 44Mb L: 6/12 MS: 1 CMP- DE: "\000\000"-
+#2096	REDUCE cov: 8 ft: 17 corp: 7/27b lim: 21 exec/s: 0 rss: 44Mb L: 9/9 MS: 1 EraseBytes-
+#2122	REDUCE cov: 8 ft: 17 corp: 7/26b lim: 21 exec/s: 0 rss: 44Mb L: 5/9 MS: 1 EraseBytes-
+NGNOMES-FUZZ-EXIT 137

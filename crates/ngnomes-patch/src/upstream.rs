@@ -195,7 +195,10 @@ pub async fn replays(ctx: &LayerContext) -> Result<Vec<Arc<ClusterJob>>> {
         for r in mine {
             let Some((build, run)) = crate::commands(&r) else { continue };
             let cand = candidates.get(&r.candidate).cloned().unwrap_or_else(|| rep.clone());
-            let target = Arc::new(ngnomes_repro::agent::target_for(&graph, &sources, &cand, variant));
+            // "Still fires" and "silenced" mean what they mean in Layer 4
+            // and the patch layer: a replay of a campaign's input is placed
+            // by the own-place rule.
+            let target = Arc::new(ngnomes_repro::agent::target_for(&graph, &sources, &cand, variant).for_record(&r));
             let observe = r.observation.as_ref().map(ngnomes_repro::observe::Plan::of);
             infos.push(ReproInfo { files: crate::reproducer_files(ctx, &kinds, &r), report: crate::sanitizer_report(ctx, &kinds, &r), peer: r.peer.clone(), repro: r, build, run, target, observe });
         }

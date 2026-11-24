@@ -1,0 +1,81 @@
+NGNOMES-FUZZ-HEAD
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 2716
+INFO: Loaded 2 modules   (9604 inline 8-bit counters): 9603 [0x7f050dbd77b8, 0x7f050dbd9d3b), 1 [0x561eeea89c40, 0x561eeea89c41), 
+INFO: Loaded 2 PC tables (9604 PCs): 9603 [0x7f050dbd9d40,0x7f050dbff570), 1 [0x561eeea89c48,0x561eeea89c58), 
+INFO:        0 files found in /fuzz/corpus
+INFO:        0 files found in /fuzz/seeds
+INFO: A corpus is not provided, starting from an empty corpus
+NGNOMES-FUZZ-REPORT
+=================================================================
+==3818274==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x7b250ce039f3 at pc 0x561eee9daea4 bp 0x7ffdb38eda80 sp 0x7ffdb38ed240
+READ of size 9 at 0x7b250ce039f3 thread T0
+    #0 0x561eee9daea3 in __asan_memcpy ??:?
+    #1 0x7f050db8b52e in big_f777 /work/big/big7.c:84
+    #2 0x561eeea238fb in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-big.c:6
+    #3 0x561eee86fcb5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #4 0x561eee86f1b9 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) fuzzer.o:?
+    #5 0x561eee8712e5 in fuzzer::Fuzzer::MutateAndTestOne() fuzzer.o:?
+    #6 0x561eee8726f5 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) fuzzer.o:?
+    #7 0x561eee85dc5b in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #8 0x561eee88f957 in main ??:?
+    #9 0x7f050d627d0d in __libc_init_first ??:?
+    #10 0x7f050d627e4a in __libc_start_main ??:?
+    #11 0x561eee84f4e4 in _start ??:?
+
+0x7b250ce039f3 is located 0 bytes after 3-byte region [0x7b250ce039f0,0x7b250ce039f3)
+allocated by thread T0 here:
+    #0 0x561eee9de2f4 in malloc ??:?
+    #1 0x561eee88fafc in std::__Fuzzer::__impl_ref<&(operator new(unsigned long))>::__impl_[abi:nqn230104](unsigned long) fuzzer.o:?
+    #2 0x561eee86f1b9 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) fuzzer.o:?
+    #3 0x561eee8712e5 in fuzzer::Fuzzer::MutateAndTestOne() fuzzer.o:?
+    #4 0x561eee8726f5 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) fuzzer.o:?
+    #5 0x561eee85dc5b in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #6 0x561eee88f957 in main ??:?
+    #7 0x7f050d627d0d in __libc_init_first ??:?
+    #8 0x7ffdb38efccf  (<unknown module>)
+
+SUMMARY: AddressSanitizer: heap-buffer-overflow ??:? in __asan_memcpy
+Shadow bytes around the buggy address:
+  0x7b250ce03700: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7b250ce03780: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7b250ce03800: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7b250ce03880: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7b250ce03900: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+=>0x7b250ce03980: fa fa fa fa fa fa fa fa fa fa 00 fa fa fa[03]fa
+  0x7b250ce03a00: fa fa fd fa fa fa fd fa fa fa fd fd fa fa fd fd
+  0x7b250ce03a80: fa fa fd fa fa fa fd fa fa fa fd fa fa fa fd fa
+  0x7b250ce03b00: fa fa fd fa fa fa fd fa fa fa fd fa fa fa fd fa
+  0x7b250ce03b80: fa fa fd fa fa fa fd fa fa fa fd fa fa fa fd fa
+  0x7b250ce03c00: fa fa fd fa fa fa fd fa fa fa fd fa fa fa fd fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==3818274==ABORTING
+stat::number_of_executed_units: 4580809
+stat::average_exec_per_sec:     157958
+stat::new_units_added:          5604
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              880
+NGNOMES-FUZZ-EXIT 23
+NGNOMES-FUZZ-STATUS
+#3878356	REDUCE cov: 7202 ft: 14397 corp: 5112/21Kb lim: 64 exec/s: 155134 rss: 880Mb L: 6/6
+#4194304	pulse  cov: 7202 ft: 14397 corp: 5112/21Kb lim: 64 exec/s: 155344 rss: 880Mb
+NGNOMES-FUZZ-ARTIFACTS
+crash-d3134cb66a8495106f9cf76e567bf65a3a4542f1 3

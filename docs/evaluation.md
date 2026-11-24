@@ -148,9 +148,31 @@ reproduction's, patched with the patch layer's.
 |---|---|---|---|
 | curl, OpenSSL | dev | dev | tuned on from the start |
 | libXi | dev | dev | the scan of its set, made while it was held out, was read for a week to fix the reproduction layer, and its stored outcomes (which functions held known defects, what the investigations did there) were read for three discovery measurements that decided what to build |
-| glibc | held-out | held-out | a glibc scan was read once, for two decision investigations, and none of the functions they examined holds a known defect of its set |
-| krb5, FFmpeg | held-out | held-out | kept held out for the next reproduction milestone |
-| SSSD, GnuTLS, Wireshark | held-out | held-out | no scan of theirs has been read to change a layer |
+| glibc | held-out | held-out | a glibc scan was read once, for two decision investigations, and none of the functions they examined holds a known defect of its set. The callee-targets change read its ledger, its investigation plan and its tree's function names and bodies, and the arm-differences change read its counts. Before the rule for who is offered a fuzzing campaign was chosen, its alternatives were checked on facts made from one of its CVE trees, at the function its fix changes |
+| krb5 | held-out | held-out | the next reproduction milestone. Its set is mostly missing releases and unbounded allocations in RPC, XDR and administration code (CWE-772, CWE-770), which a fuzzing campaign, run with leak detection off, cannot match, so fuzzing is not decided on it. No scan of it has been read to change a layer, but the arm-differences change was made reading its tree's code |
+| capstone | held-out | held-out | the project the fuzzing comparison is decided on, with cases from its own fix history (`selfbench.sh`). A disassembler: its interface hands it the bytes to decode (`cs_disasm` takes a buffer and its length, through a handle `cs_open` makes). No design, audit or measurement has read its code or outcomes |
+| FFmpeg | held-out | held-out | kept held out past the next reproduction milestone. No scan of it has been read to change a layer, but the arm-differences change was made reading its tree's code, and before the rule for who is offered a fuzzing campaign was chosen, its alternatives were checked on facts made from two of its CVE trees, at the functions their fixes change |
+| GnuTLS, Wireshark | held-out | held-out | no scan of theirs has been read to change a layer, but the arm-differences change was made reading their trees' code |
+| SSSD | held-out | held-out | no scan of it has been read to change a layer; the arm-differences change read its counts |
+
+Two discovery changes, both off by default, read held-out projects while
+they were made, without their scans: arm differences, whose reading and
+noise rules were measured on all the held-out trees and changed on what
+was read in GnuTLS's, Wireshark's, FFmpeg's and krb5's code (a macro
+replacement cut at a comment, a call through a parameter, a declarator
+read in a body, an arm that tests the value it hands a call), and which
+counted glibc's and SSSD's selections and set files; and callee targets,
+which read glibc's ledger, plan and tree. Neither can be judged on a
+project it read. For arm differences no held-out project is clean
+(glibc and SSSD only by counts, if counts are accepted); for callee
+targets every one is but glibc. One reproduction change read held-out
+projects in the same way: who is offered a fuzzing campaign, whose
+alternatives (reach from the interface functions that take bytes, over
+every edge, without tables, or by direct calls only) were checked on
+facts made from two FFmpeg CVE trees and a glibc one, at the functions
+their fixes change, before the interface rule was chosen. It cannot be
+judged on FFmpeg or glibc; capstone, on which fuzzing is decided,
+and krb5 were not read. The projects stay held out for every other change.
 
 A project leaves the held-out half of a layer once its scan is read to
 change that layer, and does not come back: `setbench.sh --generate`
@@ -365,7 +387,14 @@ functions the fix touched (up to twelve, over up to three files), with
 four investigations, six verifications and two second looks. Cheap and
 main tier: Sonnet; strong tier: Opus. The build is skipped, so the fix
 history takes no part. A hash of the case id puts each case in a
-**development** half or a **held-out** half.
+**development** half or a **held-out** half. For scan sets these halves
+are superseded by the split per project ([above](#held-out-per-layer)):
+a project's cases are tuned on or held out together, whatever their
+hashes say. The two curl cases the recent discovery changes were
+designed on, `curl-cve-2026-82209` (callee targets) and
+`curl-cve-2026-92389` (arm differences), are in
+`bench/known.json`'s held-out half, so that half's curl cases hold
+nothing out from those changes.
 
 The rounds below ran on the first version of the cases, whose functions
 were read from the fixes' hunk headers. Git prints there the definition
@@ -711,7 +740,7 @@ once however many such calls it holds:
 | Tree | Functions in the set's files | With an arm difference | Functions in the tree | With an arm difference |
 |---|---|---|---|---|
 | curl, the stored scan's eight files (tuned on) | 201 | 5 | 5,665 | 49 |
-| libXi a340bc0424, the held-out scan's five files | 56 | 1 | 137 | 1 |
+| libXi a340bc0424, the five files of its scan (dev since it was read) | 56 | 1 | 137 | 1 |
 | FFmpeg fd9a8f25a0 | 210 | 3 | 30,912 | 230 |
 | FFmpeg b21727ae6f | 168 | 2 | 31,156 | 230 |
 | glibc | 109 | 0 | 16,871 | 48 |
@@ -721,7 +750,7 @@ once however many such calls it holds:
 | SSSD 79821dc9ab | 234 | 0 | 9,552 | 22 |
 | SSSD 42db412156 | 183 | 0 | 9,551 | 22 |
 | Wireshark | 114 | 1 | 137,264 | 266 |
-| The held-out sets (the trees: one per project) | 1,419 | 13 | 210,257 | 628 |
+| The sets held out when it was measured, libXi's among them (the trees: one per project) | 1,419 | 13 | 210,257 | 628 |
 
 - In curl's TFTP client `tftp_send_first` is selected on `UrlState.upload`:
   `tftp_connect_for_tx` and `tftp_connect_for_rx` are called in the OACK
@@ -765,9 +794,34 @@ once however many such calls it holds:
   FFmpeg goes from 281 and 283 functions to 230, Wireshark from 258 to
   266. In the sets' files the rules took away one FFmpeg function,
   `ff_get_buffer`, whose `AVERROR` returns were all it had.
-- Each function's prompt shows at most four differences. The block for
-  `tftp_send_first`, its heading and its two lines, is about 880
-  characters, some 220 tokens, in every prompt that shows the function.
+- Each function's prompt showed at most four differences, the first in
+  the order the facts record them (callee by name), and did not say how
+  many it left out. Replayed on dev and trial trees, each whole
+  (`arms_display`, no model; curl's is the tree the change was designed
+  on, and its design measured none of the others), that hid the lines
+  below; every one is shown now, a tested line's text once, up to 40 a
+  function, which none of these reaches:
+
+  | Tree | Functions with a difference | Lines | Hidden by four | Largest function now |
+  |---|---|---|---|---|
+  | cJSON 6d9f244 | 4 | 6 | 0 | `create_patches`, 3 lines, 1,457 characters |
+  | zlib c21cbec | 3 | 6 | 0 | `inflate`, 2 lines, 1,096 characters |
+  | libpng a70313d | 14 | 53 | 18 (34%) | `png_image_read_colormap`, 12 lines, 4,025 characters |
+  | libexpat f1368246 | 4 | 43 | 32 (74%) | `doProlog`, 24 lines, 9,762 characters |
+  | libexpat at 6890c80750's parent | 4 | 44 | 33 (75%) | `doProlog`, 25 lines, 9,778 characters |
+  | libexpat at 4007706509's parent | 3 | 23 | 13 (57%) | `doProlog`, 12 lines, 4,712 characters |
+  | libxml2 2034036d | 81 | 201 | 53 (26%) | `xmlRelaxNGValidateState`, 25 lines, 6,685 characters |
+  | curl, the audit scan's tree (tuned on) | 49 | 91 | 7 (8%) | `http_add_hd`, 7 lines, 2,483 characters |
+  | OpenSSL 6028c0654e | 77 | 233 | 66 (28%) | `run_script_worker`, 34 lines, 9,573 characters |
+
+  In libexpat's history two fixes add the test a sibling arm made: at
+  6890c80750's parent the handler call left unguarded in `doProlog`'s
+  `XML_ROLE_DOCTYPE_CLOSE` arm was the 20th of its 25 lines, and at
+  4007706509's parent the `epilogProcessor` call that ignored a stopped
+  parser was the 2nd of `doContent`'s 9; both are shown now. The block
+  for `tftp_send_first`, its heading and its two lines, is about 1,000
+  characters, some 250 tokens, in every prompt that shows the function;
+  the heading alone is some 650.
 - On Wireshark, the largest held-out tree (137,264 functions in its `.c`
   files), the facts pass took 3% longer with the arm differences: 380 s
   against 370 s, and 558 s against 541 s, each pair run side by side on
@@ -1099,7 +1153,7 @@ into a memory or resource point.
 | Scan | Raw points | Kept: all it absorbed | Kept: as scans run now | Largest survivors stand for (raw points; functions they came from) |
 |---|---|---|---|---|
 | curl, eight files (tuned on) | 2,708 in 201 functions | 840 | 1,209 | 73, 63, 32, 26 (from 11, 8, 4, 2) → 14, 14, 13, 12 (from 1, 1, 2, 1) |
-| libXi, five files (held out) | 1,111 in 56 functions | 189 | 337 | 91, 89, 44, 38 (from 3, 5, 3, 4) → 19, 19, 17, 15 (from 2, 1, 2, 2) |
+| libXi, five files (held out then, dev data since) | 1,111 in 56 functions | 189 | 337 | 91, 89, 44, 38 (from 3, 5, 3, 4) → 19, 19, 17, 15 (from 2, 1, 2, 2) |
 
 - **Likeness chained.** Each point a survivor absorbed added its words
   to what the next was compared with, so a point unlike the first was
@@ -1189,14 +1243,89 @@ SMTP command construction) were reproduced by a driver assertion with
 the peer sending scripted replies: 5 model calls and 135 k tokens once
 three obstacles in the reproduction tools were removed.
 
+**Who is offered a campaign, and where its fault counts.** The rules
+were replayed by code, no model, on 18 stored scans: the libexpat,
+libxml2, curl, cJSON and zlib trials, a curl bench scan, eleven OpenSSL
+CVE scans and libXi's set.
+
+- Of 740 upheld points, 116 fit. Offering a campaign to a point the
+  verifier left to an observed state where it also predicts a
+  sanitizer's report lets in 18 the observed state alone would keep
+  out: five points of the OpenSSL scans, among them those at the fixes
+  of CVE-2025-9230, CVE-2025-11187 and CVE-2025-15467, and thirteen of
+  libXi's. Refusing the signals a reproduction ran into keeps out 39, 26
+  of them libxml2's. Taking the resource family by its
+  unbounded-recursion entry lets in no upheld point: none of the entry's
+  upheld points predicts asan, and thirteen unverified ones do.
+- Of the 199 matched driver reproductions, the own-place rule accepts
+  128: 122 by the fault's own stack, at most two calls below the
+  candidate on the run's stack, and six more by the stack that released
+  the block, uses of a block the candidate released before a later user
+  read it, each released inside a call the driver made to a function
+  that ends nothing it is given. A seventh the release stack would place
+  is one the driver asked for: released by its call of the parser's own
+  free function and used by its next call, it is left to a driver (that
+  scan's facts were made before roles were mined, so the replay takes
+  the free function's role from its code). By the facts' callees to
+  depth two, matched by name at any depth below the candidate, the rule
+  would accept 125. Two calls on the stack take one fault those did not,
+  in a function the candidate called through a pointer the facts do not
+  resolve, and leave out four they took, whose fault lies three to seven
+  calls down: a data race of a concurrency point, which is never offered
+  a campaign, and three uses after free the candidate's defect left to a
+  later call, the seventh above among them. Each accepted reproduction
+  is the candidate's own defect. Of the points that fit by class, 59 are
+  accepted either way: a use after free the candidate's defect leaves to
+  its second call, seven calls below it, is left out, and one whose
+  block the candidate released is taken in by the release stack.
+- Asked where a harness can get to them (`fuzz_offers`, on facts made
+  again from each tree), the 693 upheld points that are not signals a
+  reproduction ran into split by tree. In libXi's (dev data: read to
+  make the rule) 83 of the 89 interface functions take a pointer to a
+  type the tree never declares, 82 of them a `Display *`, and 179 of its
+  183 points are refused, all 71 that fit among them; the 4 left are in
+  its release function, which the caller triggers. In the other 17 scans
+  none of 510 is refused, and the 45 that fit stay offered, the points at
+  the fixes of nine byte-triggered OpenSSL memory CVEs among them. Two of those 45 are
+  offered because the facts say nothing of them: a converter libexpat
+  stamps out by macro, which the facts lack, and a replacement of
+  `getenv` built only on VMS, which no interface function reaches. Of
+  every function, 95.7% of libXi's are out of reach, 0.08% of OpenSSL's
+  (types declared in its template headers) and none of the other trees'.
+  On each scan's own facts, with the tree's typedef names read beside
+  them, the same points are refused.
+
 **Observability.** Event emission took 5 ms of a 181-second run; full
 model input and output for its 26 calls took 129 KiB compressed.
 
 ## Not yet measured
 
-- The held-out scan sets (krb5's and FFmpeg's are kept for the next
-  reproduction milestone), and libXi's reproduction again under the
+- The held-out scan sets (krb5's is the next reproduction milestone,
+  FFmpeg's stays held out), and libXi's reproduction again under the
   fixes it led to, now on dev data.
+- Fuzzing against no fuzzing, on capstone's set: four repeats an arm,
+  the fewest `compare.py` can tell apart. krb5's set, the next
+  reproduction milestone, is mostly leaks a campaign cannot match, and
+  FFmpeg's and glibc's CVE trees were read to choose who is offered a
+  campaign. Until then fuzzing is off by default
+  (`reproduction.fuzz.enabled`). Off, fuzzing runs no campaign and adds
+  no tool, prompt text, install or image, but the version that carries
+  it reproduces otherwise than the one before it in ways no set has
+  measured: the screen reads a driver's sources as the compilers read
+  them in every mode and holds a run's commands to the rules of the
+  compilers they run, line directives and flags that rename the files a
+  report names among what it refuses; a run's reachability tells a run
+  that matched, or raised another signal, nothing to change; an injected
+  allocation failure is read from the run the record is made of, where a
+  confirmation that reused its binary used to hide it; each record keeps
+  its cluster's fresh tokens, of both tiers, and its wall time, and the
+  layer's summary counts the strong tier's tokens too, which it left
+  out; a layer's clock leaves out only the time held during it; the
+  harness's installs into an image (gdb for the observer, git for the
+  fix history) run in a container without the tree; and the facts
+  record the tree's typedef names. Both arms of the comparison run this
+  version, so it sees none of these; a comparison with a scan of the
+  version before does.
 - The proxy for precision on a run whose reproduction covers what it
   upheld (`--reproduce-all`), and the ledger's first judgments.
 - A scan set run through reproduction and patching: which known defects
@@ -1212,12 +1341,14 @@ model input and output for its 26 calls took 129 KiB compressed.
   any scan (the bench skips the build they need).
 - The trigger forecast on a tree other than curl.
 - What a model makes of an arm difference: whether the line makes a pass
-  raise the point and a verifier keep it, on curl's and libXi's instances
-  and on held-out selections, and how many false points it adds. Until
-  then the line is off by default (`discovery.arm_differences`).
+  raise the point and a verifier keep it, on curl's and libXi's instances,
+  on libexpat's two (at 4007706509's and 6890c80750's parents) and on
+  selections of trees no design read, and how many false points it adds.
+  Until then the line is off by default (`discovery.arm_differences`).
 - The callees a decision's rules name, asked about on a scan set: whether
   the seats they take find more than the questions they push out, beyond
-  the one controlled case. Until then they are off by default
-  (`discovery.callee_targets`).
+  the one controlled case, once a test that follows from the class has
+  taken the place of the share of the tree's names chosen on curl's
+  words. Until then they are off by default (`discovery.callee_targets`).
 - The class a report is given by code against a maintainer's reading.
 - The libxml2 patches under the corrected suite rules.

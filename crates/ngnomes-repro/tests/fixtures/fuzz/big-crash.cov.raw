@@ -1,0 +1,3617 @@
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 4233739523
+INFO: Loaded 2 modules   (9604 inline 8-bit counters): 9603 [0x7f96bd1d77b8, 0x7f96bd1d9d3b), 1 [0x55da12f73c40, 0x55da12f73c41), 
+INFO: Loaded 2 PC tables (9604 PCs): 9603 [0x7f96bd1d9d40,0x7f96bd1ff570), 1 [0x55da12f73c48,0x55da12f73c58), 
+INFO:     5111 files found in /fuzz/corpus
+INFO:        0 files found in /fuzz/seeds
+INFO: -max_len is not provided; libFuzzer will not generate inputs larger than 4096 bytes
+INFO: seed corpus: files: 5111 min: 2b max: 6b total: 22213b rss: 49Mb
+#5112	INITED cov: 7201 ft: 14396 corp: 5111/21Kb exec/s: 0 rss: 117Mb
+#5112	DONE   cov: 7201 ft: 14396 corp: 5111/21Kb lim: 6 exec/s: 0 rss: 117Mb
+Done 5112 runs in 0 second(s)
+COVERAGE:
+COVERED_FUNC: hits: 4 edges: 5/7 big_f0 /work/big/big0.c:4
+  UNCOVERED_PC: /work/big/big0.c:4
+  UNCOVERED_PC: /work/big/big0.c:4
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1 /work/big/big0.c:5
+  UNCOVERED_PC: /work/big/big0.c:5
+  UNCOVERED_PC: /work/big/big0.c:5
+COVERED_FUNC: hits: 5 edges: 5/7 big_f2 /work/big/big0.c:6
+  UNCOVERED_PC: /work/big/big0.c:6
+  UNCOVERED_PC: /work/big/big0.c:6
+COVERED_FUNC: hits: 4 edges: 5/7 big_f3 /work/big/big0.c:7
+  UNCOVERED_PC: /work/big/big0.c:7
+  UNCOVERED_PC: /work/big/big0.c:7
+COVERED_FUNC: hits: 4 edges: 5/7 big_f4 /work/big/big0.c:8
+  UNCOVERED_PC: /work/big/big0.c:8
+  UNCOVERED_PC: /work/big/big0.c:8
+COVERED_FUNC: hits: 4 edges: 5/7 big_f5 /work/big/big0.c:9
+  UNCOVERED_PC: /work/big/big0.c:9
+  UNCOVERED_PC: /work/big/big0.c:9
+COVERED_FUNC: hits: 4 edges: 5/7 big_f6 /work/big/big0.c:10
+  UNCOVERED_PC: /work/big/big0.c:10
+  UNCOVERED_PC: /work/big/big0.c:10
+COVERED_FUNC: hits: 4 edges: 5/7 big_f7 /work/big/big0.c:11
+  UNCOVERED_PC: /work/big/big0.c:11
+  UNCOVERED_PC: /work/big/big0.c:11
+COVERED_FUNC: hits: 5 edges: 5/7 big_f8 /work/big/big0.c:12
+  UNCOVERED_PC: /work/big/big0.c:12
+  UNCOVERED_PC: /work/big/big0.c:12
+COVERED_FUNC: hits: 4 edges: 5/7 big_f9 /work/big/big0.c:13
+  UNCOVERED_PC: /work/big/big0.c:13
+  UNCOVERED_PC: /work/big/big0.c:13
+COVERED_FUNC: hits: 5 edges: 5/7 big_f10 /work/big/big0.c:14
+  UNCOVERED_PC: /work/big/big0.c:14
+  UNCOVERED_PC: /work/big/big0.c:14
+COVERED_FUNC: hits: 5 edges: 5/7 big_f11 /work/big/big0.c:15
+  UNCOVERED_PC: /work/big/big0.c:15
+  UNCOVERED_PC: /work/big/big0.c:15
+COVERED_FUNC: hits: 4 edges: 5/7 big_f12 /work/big/big0.c:16
+  UNCOVERED_PC: /work/big/big0.c:16
+  UNCOVERED_PC: /work/big/big0.c:16
+COVERED_FUNC: hits: 4 edges: 5/7 big_f13 /work/big/big0.c:17
+  UNCOVERED_PC: /work/big/big0.c:17
+  UNCOVERED_PC: /work/big/big0.c:17
+COVERED_FUNC: hits: 4 edges: 5/7 big_f14 /work/big/big0.c:18
+  UNCOVERED_PC: /work/big/big0.c:18
+  UNCOVERED_PC: /work/big/big0.c:18
+COVERED_FUNC: hits: 4 edges: 5/7 big_f15 /work/big/big0.c:19
+  UNCOVERED_PC: /work/big/big0.c:19
+  UNCOVERED_PC: /work/big/big0.c:19
+COVERED_FUNC: hits: 4 edges: 5/7 big_f16 /work/big/big0.c:20
+  UNCOVERED_PC: /work/big/big0.c:20
+  UNCOVERED_PC: /work/big/big0.c:20
+COVERED_FUNC: hits: 4 edges: 5/7 big_f17 /work/big/big0.c:21
+  UNCOVERED_PC: /work/big/big0.c:21
+  UNCOVERED_PC: /work/big/big0.c:21
+COVERED_FUNC: hits: 5 edges: 5/7 big_f18 /work/big/big0.c:22
+  UNCOVERED_PC: /work/big/big0.c:22
+  UNCOVERED_PC: /work/big/big0.c:22
+COVERED_FUNC: hits: 4 edges: 5/7 big_f19 /work/big/big0.c:23
+  UNCOVERED_PC: /work/big/big0.c:23
+  UNCOVERED_PC: /work/big/big0.c:23
+COVERED_FUNC: hits: 5 edges: 5/7 big_f20 /work/big/big0.c:24
+  UNCOVERED_PC: /work/big/big0.c:24
+  UNCOVERED_PC: /work/big/big0.c:24
+COVERED_FUNC: hits: 4 edges: 5/7 big_f21 /work/big/big0.c:25
+  UNCOVERED_PC: /work/big/big0.c:25
+  UNCOVERED_PC: /work/big/big0.c:25
+COVERED_FUNC: hits: 5 edges: 5/7 big_f22 /work/big/big0.c:26
+  UNCOVERED_PC: /work/big/big0.c:26
+  UNCOVERED_PC: /work/big/big0.c:26
+COVERED_FUNC: hits: 5 edges: 5/7 big_f23 /work/big/big0.c:27
+  UNCOVERED_PC: /work/big/big0.c:27
+  UNCOVERED_PC: /work/big/big0.c:27
+COVERED_FUNC: hits: 5 edges: 5/7 big_f24 /work/big/big0.c:28
+  UNCOVERED_PC: /work/big/big0.c:28
+  UNCOVERED_PC: /work/big/big0.c:28
+COVERED_FUNC: hits: 4 edges: 5/7 big_f25 /work/big/big0.c:29
+  UNCOVERED_PC: /work/big/big0.c:29
+  UNCOVERED_PC: /work/big/big0.c:29
+COVERED_FUNC: hits: 4 edges: 5/7 big_f26 /work/big/big0.c:30
+  UNCOVERED_PC: /work/big/big0.c:30
+  UNCOVERED_PC: /work/big/big0.c:30
+COVERED_FUNC: hits: 4 edges: 5/7 big_f27 /work/big/big0.c:31
+  UNCOVERED_PC: /work/big/big0.c:31
+  UNCOVERED_PC: /work/big/big0.c:31
+COVERED_FUNC: hits: 5 edges: 5/7 big_f28 /work/big/big0.c:32
+  UNCOVERED_PC: /work/big/big0.c:32
+  UNCOVERED_PC: /work/big/big0.c:32
+COVERED_FUNC: hits: 4 edges: 5/7 big_f29 /work/big/big0.c:33
+  UNCOVERED_PC: /work/big/big0.c:33
+  UNCOVERED_PC: /work/big/big0.c:33
+COVERED_FUNC: hits: 4 edges: 5/7 big_f30 /work/big/big0.c:34
+  UNCOVERED_PC: /work/big/big0.c:34
+  UNCOVERED_PC: /work/big/big0.c:34
+COVERED_FUNC: hits: 5 edges: 5/7 big_f31 /work/big/big0.c:35
+  UNCOVERED_PC: /work/big/big0.c:35
+  UNCOVERED_PC: /work/big/big0.c:35
+COVERED_FUNC: hits: 4 edges: 5/7 big_f32 /work/big/big0.c:36
+  UNCOVERED_PC: /work/big/big0.c:36
+  UNCOVERED_PC: /work/big/big0.c:36
+COVERED_FUNC: hits: 4 edges: 5/7 big_f33 /work/big/big0.c:37
+  UNCOVERED_PC: /work/big/big0.c:37
+  UNCOVERED_PC: /work/big/big0.c:37
+COVERED_FUNC: hits: 4 edges: 5/7 big_f34 /work/big/big0.c:38
+  UNCOVERED_PC: /work/big/big0.c:38
+  UNCOVERED_PC: /work/big/big0.c:38
+COVERED_FUNC: hits: 4 edges: 5/7 big_f35 /work/big/big0.c:39
+  UNCOVERED_PC: /work/big/big0.c:39
+  UNCOVERED_PC: /work/big/big0.c:39
+COVERED_FUNC: hits: 4 edges: 5/7 big_f36 /work/big/big0.c:40
+  UNCOVERED_PC: /work/big/big0.c:40
+  UNCOVERED_PC: /work/big/big0.c:40
+COVERED_FUNC: hits: 4 edges: 5/7 big_f37 /work/big/big0.c:41
+  UNCOVERED_PC: /work/big/big0.c:41
+  UNCOVERED_PC: /work/big/big0.c:41
+COVERED_FUNC: hits: 4 edges: 5/7 big_f38 /work/big/big0.c:42
+  UNCOVERED_PC: /work/big/big0.c:42
+  UNCOVERED_PC: /work/big/big0.c:42
+COVERED_FUNC: hits: 4 edges: 5/7 big_f39 /work/big/big0.c:43
+  UNCOVERED_PC: /work/big/big0.c:43
+  UNCOVERED_PC: /work/big/big0.c:43
+COVERED_FUNC: hits: 4 edges: 5/7 big_f40 /work/big/big0.c:44
+  UNCOVERED_PC: /work/big/big0.c:44
+  UNCOVERED_PC: /work/big/big0.c:44
+COVERED_FUNC: hits: 4 edges: 5/7 big_f41 /work/big/big0.c:45
+  UNCOVERED_PC: /work/big/big0.c:45
+  UNCOVERED_PC: /work/big/big0.c:45
+COVERED_FUNC: hits: 4 edges: 5/7 big_f42 /work/big/big0.c:46
+  UNCOVERED_PC: /work/big/big0.c:46
+  UNCOVERED_PC: /work/big/big0.c:46
+COVERED_FUNC: hits: 4 edges: 5/7 big_f43 /work/big/big0.c:47
+  UNCOVERED_PC: /work/big/big0.c:47
+  UNCOVERED_PC: /work/big/big0.c:47
+COVERED_FUNC: hits: 4 edges: 5/7 big_f44 /work/big/big0.c:48
+  UNCOVERED_PC: /work/big/big0.c:48
+  UNCOVERED_PC: /work/big/big0.c:48
+COVERED_FUNC: hits: 4 edges: 5/7 big_f45 /work/big/big0.c:49
+  UNCOVERED_PC: /work/big/big0.c:49
+  UNCOVERED_PC: /work/big/big0.c:49
+COVERED_FUNC: hits: 5 edges: 5/7 big_f46 /work/big/big0.c:50
+  UNCOVERED_PC: /work/big/big0.c:50
+  UNCOVERED_PC: /work/big/big0.c:50
+COVERED_FUNC: hits: 4 edges: 5/7 big_f47 /work/big/big0.c:51
+  UNCOVERED_PC: /work/big/big0.c:51
+  UNCOVERED_PC: /work/big/big0.c:51
+COVERED_FUNC: hits: 4 edges: 5/7 big_f48 /work/big/big0.c:52
+  UNCOVERED_PC: /work/big/big0.c:52
+  UNCOVERED_PC: /work/big/big0.c:52
+COVERED_FUNC: hits: 4 edges: 5/7 big_f49 /work/big/big0.c:53
+  UNCOVERED_PC: /work/big/big0.c:53
+  UNCOVERED_PC: /work/big/big0.c:53
+COVERED_FUNC: hits: 4 edges: 5/7 big_f50 /work/big/big0.c:54
+  UNCOVERED_PC: /work/big/big0.c:54
+  UNCOVERED_PC: /work/big/big0.c:54
+COVERED_FUNC: hits: 4 edges: 5/7 big_f51 /work/big/big0.c:55
+  UNCOVERED_PC: /work/big/big0.c:55
+  UNCOVERED_PC: /work/big/big0.c:55
+COVERED_FUNC: hits: 4 edges: 5/7 big_f52 /work/big/big0.c:56
+  UNCOVERED_PC: /work/big/big0.c:56
+  UNCOVERED_PC: /work/big/big0.c:56
+COVERED_FUNC: hits: 4 edges: 5/7 big_f53 /work/big/big0.c:57
+  UNCOVERED_PC: /work/big/big0.c:57
+  UNCOVERED_PC: /work/big/big0.c:57
+COVERED_FUNC: hits: 4 edges: 5/7 big_f54 /work/big/big0.c:58
+  UNCOVERED_PC: /work/big/big0.c:58
+  UNCOVERED_PC: /work/big/big0.c:58
+COVERED_FUNC: hits: 4 edges: 5/7 big_f55 /work/big/big0.c:59
+  UNCOVERED_PC: /work/big/big0.c:59
+  UNCOVERED_PC: /work/big/big0.c:59
+COVERED_FUNC: hits: 4 edges: 5/7 big_f56 /work/big/big0.c:60
+  UNCOVERED_PC: /work/big/big0.c:60
+  UNCOVERED_PC: /work/big/big0.c:60
+COVERED_FUNC: hits: 4 edges: 5/7 big_f57 /work/big/big0.c:61
+  UNCOVERED_PC: /work/big/big0.c:61
+  UNCOVERED_PC: /work/big/big0.c:61
+COVERED_FUNC: hits: 4 edges: 5/7 big_f58 /work/big/big0.c:62
+  UNCOVERED_PC: /work/big/big0.c:62
+  UNCOVERED_PC: /work/big/big0.c:62
+COVERED_FUNC: hits: 4 edges: 5/7 big_f59 /work/big/big0.c:63
+  UNCOVERED_PC: /work/big/big0.c:63
+  UNCOVERED_PC: /work/big/big0.c:63
+COVERED_FUNC: hits: 5 edges: 5/7 big_f60 /work/big/big0.c:64
+  UNCOVERED_PC: /work/big/big0.c:64
+  UNCOVERED_PC: /work/big/big0.c:64
+COVERED_FUNC: hits: 5 edges: 5/7 big_f61 /work/big/big0.c:65
+  UNCOVERED_PC: /work/big/big0.c:65
+  UNCOVERED_PC: /work/big/big0.c:65
+COVERED_FUNC: hits: 5 edges: 5/7 big_f62 /work/big/big0.c:66
+  UNCOVERED_PC: /work/big/big0.c:66
+  UNCOVERED_PC: /work/big/big0.c:66
+COVERED_FUNC: hits: 5 edges: 5/7 big_f63 /work/big/big0.c:67
+  UNCOVERED_PC: /work/big/big0.c:67
+  UNCOVERED_PC: /work/big/big0.c:67
+COVERED_FUNC: hits: 4 edges: 5/7 big_f64 /work/big/big0.c:68
+  UNCOVERED_PC: /work/big/big0.c:68
+  UNCOVERED_PC: /work/big/big0.c:68
+COVERED_FUNC: hits: 4 edges: 5/7 big_f65 /work/big/big0.c:69
+  UNCOVERED_PC: /work/big/big0.c:69
+  UNCOVERED_PC: /work/big/big0.c:69
+COVERED_FUNC: hits: 4 edges: 5/7 big_f66 /work/big/big0.c:70
+  UNCOVERED_PC: /work/big/big0.c:70
+  UNCOVERED_PC: /work/big/big0.c:70
+COVERED_FUNC: hits: 4 edges: 5/7 big_f67 /work/big/big0.c:71
+  UNCOVERED_PC: /work/big/big0.c:71
+  UNCOVERED_PC: /work/big/big0.c:71
+COVERED_FUNC: hits: 5 edges: 5/7 big_f68 /work/big/big0.c:72
+  UNCOVERED_PC: /work/big/big0.c:72
+  UNCOVERED_PC: /work/big/big0.c:72
+COVERED_FUNC: hits: 5 edges: 5/7 big_f69 /work/big/big0.c:73
+  UNCOVERED_PC: /work/big/big0.c:73
+  UNCOVERED_PC: /work/big/big0.c:73
+COVERED_FUNC: hits: 4 edges: 5/7 big_f70 /work/big/big0.c:74
+  UNCOVERED_PC: /work/big/big0.c:74
+  UNCOVERED_PC: /work/big/big0.c:74
+COVERED_FUNC: hits: 4 edges: 5/7 big_f71 /work/big/big0.c:75
+  UNCOVERED_PC: /work/big/big0.c:75
+  UNCOVERED_PC: /work/big/big0.c:75
+COVERED_FUNC: hits: 4 edges: 5/7 big_f72 /work/big/big0.c:76
+  UNCOVERED_PC: /work/big/big0.c:76
+  UNCOVERED_PC: /work/big/big0.c:76
+COVERED_FUNC: hits: 5 edges: 5/7 big_f73 /work/big/big0.c:77
+  UNCOVERED_PC: /work/big/big0.c:77
+  UNCOVERED_PC: /work/big/big0.c:77
+COVERED_FUNC: hits: 5 edges: 5/7 big_f74 /work/big/big0.c:78
+  UNCOVERED_PC: /work/big/big0.c:78
+  UNCOVERED_PC: /work/big/big0.c:78
+COVERED_FUNC: hits: 4 edges: 5/7 big_f75 /work/big/big0.c:79
+  UNCOVERED_PC: /work/big/big0.c:79
+  UNCOVERED_PC: /work/big/big0.c:79
+COVERED_FUNC: hits: 4 edges: 5/7 big_f76 /work/big/big0.c:80
+  UNCOVERED_PC: /work/big/big0.c:80
+  UNCOVERED_PC: /work/big/big0.c:80
+COVERED_FUNC: hits: 4 edges: 5/7 big_f77 /work/big/big0.c:81
+  UNCOVERED_PC: /work/big/big0.c:81
+  UNCOVERED_PC: /work/big/big0.c:81
+COVERED_FUNC: hits: 5 edges: 5/7 big_f78 /work/big/big0.c:82
+  UNCOVERED_PC: /work/big/big0.c:82
+  UNCOVERED_PC: /work/big/big0.c:82
+COVERED_FUNC: hits: 4 edges: 5/7 big_f79 /work/big/big0.c:83
+  UNCOVERED_PC: /work/big/big0.c:83
+  UNCOVERED_PC: /work/big/big0.c:83
+COVERED_FUNC: hits: 4 edges: 5/7 big_f80 /work/big/big0.c:84
+  UNCOVERED_PC: /work/big/big0.c:84
+  UNCOVERED_PC: /work/big/big0.c:84
+COVERED_FUNC: hits: 5 edges: 5/7 big_f81 /work/big/big0.c:85
+  UNCOVERED_PC: /work/big/big0.c:85
+  UNCOVERED_PC: /work/big/big0.c:85
+COVERED_FUNC: hits: 4 edges: 5/7 big_f82 /work/big/big0.c:86
+  UNCOVERED_PC: /work/big/big0.c:86
+  UNCOVERED_PC: /work/big/big0.c:86
+COVERED_FUNC: hits: 4 edges: 5/7 big_f83 /work/big/big0.c:87
+  UNCOVERED_PC: /work/big/big0.c:87
+  UNCOVERED_PC: /work/big/big0.c:87
+COVERED_FUNC: hits: 5 edges: 5/7 big_f84 /work/big/big0.c:88
+  UNCOVERED_PC: /work/big/big0.c:88
+  UNCOVERED_PC: /work/big/big0.c:88
+COVERED_FUNC: hits: 4 edges: 5/7 big_f85 /work/big/big0.c:89
+  UNCOVERED_PC: /work/big/big0.c:89
+  UNCOVERED_PC: /work/big/big0.c:89
+COVERED_FUNC: hits: 4 edges: 5/7 big_f86 /work/big/big0.c:90
+  UNCOVERED_PC: /work/big/big0.c:90
+  UNCOVERED_PC: /work/big/big0.c:90
+COVERED_FUNC: hits: 4 edges: 5/7 big_f87 /work/big/big0.c:91
+  UNCOVERED_PC: /work/big/big0.c:91
+  UNCOVERED_PC: /work/big/big0.c:91
+COVERED_FUNC: hits: 4 edges: 5/7 big_f88 /work/big/big0.c:92
+  UNCOVERED_PC: /work/big/big0.c:92
+  UNCOVERED_PC: /work/big/big0.c:92
+COVERED_FUNC: hits: 5 edges: 5/7 big_f89 /work/big/big0.c:93
+  UNCOVERED_PC: /work/big/big0.c:93
+  UNCOVERED_PC: /work/big/big0.c:93
+COVERED_FUNC: hits: 4 edges: 5/7 big_f90 /work/big/big0.c:94
+  UNCOVERED_PC: /work/big/big0.c:94
+  UNCOVERED_PC: /work/big/big0.c:94
+COVERED_FUNC: hits: 4 edges: 5/7 big_f91 /work/big/big0.c:95
+  UNCOVERED_PC: /work/big/big0.c:95
+  UNCOVERED_PC: /work/big/big0.c:95
+COVERED_FUNC: hits: 5 edges: 5/7 big_f92 /work/big/big0.c:96
+  UNCOVERED_PC: /work/big/big0.c:96
+  UNCOVERED_PC: /work/big/big0.c:96
+COVERED_FUNC: hits: 4 edges: 5/7 big_f93 /work/big/big0.c:97
+  UNCOVERED_PC: /work/big/big0.c:97
+  UNCOVERED_PC: /work/big/big0.c:97
+COVERED_FUNC: hits: 5 edges: 5/7 big_f94 /work/big/big0.c:98
+  UNCOVERED_PC: /work/big/big0.c:98
+  UNCOVERED_PC: /work/big/big0.c:98
+COVERED_FUNC: hits: 4 edges: 5/7 big_f95 /work/big/big0.c:99
+  UNCOVERED_PC: /work/big/big0.c:99
+  UNCOVERED_PC: /work/big/big0.c:99
+COVERED_FUNC: hits: 5 edges: 5/7 big_f96 /work/big/big0.c:100
+  UNCOVERED_PC: /work/big/big0.c:100
+  UNCOVERED_PC: /work/big/big0.c:100
+COVERED_FUNC: hits: 4 edges: 5/7 big_f97 /work/big/big0.c:101
+  UNCOVERED_PC: /work/big/big0.c:101
+  UNCOVERED_PC: /work/big/big0.c:101
+COVERED_FUNC: hits: 4 edges: 5/7 big_f98 /work/big/big0.c:102
+  UNCOVERED_PC: /work/big/big0.c:102
+  UNCOVERED_PC: /work/big/big0.c:102
+COVERED_FUNC: hits: 4 edges: 5/7 big_f99 /work/big/big0.c:103
+  UNCOVERED_PC: /work/big/big0.c:103
+  UNCOVERED_PC: /work/big/big0.c:103
+COVERED_FUNC: hits: 5111 edges: 1202/1204 big_dispatch /work/big/big0.c:104
+  UNCOVERED_PC: /work/big/big0.c:105
+  UNCOVERED_PC: /work/big/big0.c:106
+COVERED_FUNC: hits: 5 edges: 5/7 big_f100 /work/big/big1.c:4
+  UNCOVERED_PC: /work/big/big1.c:4
+  UNCOVERED_PC: /work/big/big1.c:4
+COVERED_FUNC: hits: 4 edges: 5/7 big_f101 /work/big/big1.c:5
+  UNCOVERED_PC: /work/big/big1.c:5
+  UNCOVERED_PC: /work/big/big1.c:5
+COVERED_FUNC: hits: 4 edges: 5/7 big_f102 /work/big/big1.c:6
+  UNCOVERED_PC: /work/big/big1.c:6
+  UNCOVERED_PC: /work/big/big1.c:6
+COVERED_FUNC: hits: 5 edges: 5/7 big_f103 /work/big/big1.c:7
+  UNCOVERED_PC: /work/big/big1.c:7
+  UNCOVERED_PC: /work/big/big1.c:7
+COVERED_FUNC: hits: 4 edges: 5/7 big_f104 /work/big/big1.c:8
+  UNCOVERED_PC: /work/big/big1.c:8
+  UNCOVERED_PC: /work/big/big1.c:8
+COVERED_FUNC: hits: 4 edges: 5/7 big_f105 /work/big/big1.c:9
+  UNCOVERED_PC: /work/big/big1.c:9
+  UNCOVERED_PC: /work/big/big1.c:9
+COVERED_FUNC: hits: 4 edges: 5/7 big_f106 /work/big/big1.c:10
+  UNCOVERED_PC: /work/big/big1.c:10
+  UNCOVERED_PC: /work/big/big1.c:10
+COVERED_FUNC: hits: 4 edges: 5/7 big_f107 /work/big/big1.c:11
+  UNCOVERED_PC: /work/big/big1.c:11
+  UNCOVERED_PC: /work/big/big1.c:11
+COVERED_FUNC: hits: 5 edges: 5/7 big_f108 /work/big/big1.c:12
+  UNCOVERED_PC: /work/big/big1.c:12
+  UNCOVERED_PC: /work/big/big1.c:12
+COVERED_FUNC: hits: 4 edges: 5/7 big_f109 /work/big/big1.c:13
+  UNCOVERED_PC: /work/big/big1.c:13
+  UNCOVERED_PC: /work/big/big1.c:13
+COVERED_FUNC: hits: 4 edges: 5/7 big_f110 /work/big/big1.c:14
+  UNCOVERED_PC: /work/big/big1.c:14
+  UNCOVERED_PC: /work/big/big1.c:14
+COVERED_FUNC: hits: 4 edges: 5/7 big_f111 /work/big/big1.c:15
+  UNCOVERED_PC: /work/big/big1.c:15
+  UNCOVERED_PC: /work/big/big1.c:15
+COVERED_FUNC: hits: 4 edges: 5/7 big_f112 /work/big/big1.c:16
+  UNCOVERED_PC: /work/big/big1.c:16
+  UNCOVERED_PC: /work/big/big1.c:16
+COVERED_FUNC: hits: 4 edges: 5/7 big_f113 /work/big/big1.c:17
+  UNCOVERED_PC: /work/big/big1.c:17
+  UNCOVERED_PC: /work/big/big1.c:17
+COVERED_FUNC: hits: 4 edges: 5/7 big_f114 /work/big/big1.c:18
+  UNCOVERED_PC: /work/big/big1.c:18
+  UNCOVERED_PC: /work/big/big1.c:18
+COVERED_FUNC: hits: 4 edges: 5/7 big_f115 /work/big/big1.c:19
+  UNCOVERED_PC: /work/big/big1.c:19
+  UNCOVERED_PC: /work/big/big1.c:19
+COVERED_FUNC: hits: 4 edges: 5/7 big_f116 /work/big/big1.c:20
+  UNCOVERED_PC: /work/big/big1.c:20
+  UNCOVERED_PC: /work/big/big1.c:20
+COVERED_FUNC: hits: 4 edges: 5/7 big_f117 /work/big/big1.c:21
+  UNCOVERED_PC: /work/big/big1.c:21
+  UNCOVERED_PC: /work/big/big1.c:21
+COVERED_FUNC: hits: 4 edges: 5/7 big_f118 /work/big/big1.c:22
+  UNCOVERED_PC: /work/big/big1.c:22
+  UNCOVERED_PC: /work/big/big1.c:22
+COVERED_FUNC: hits: 5 edges: 5/7 big_f119 /work/big/big1.c:23
+  UNCOVERED_PC: /work/big/big1.c:23
+  UNCOVERED_PC: /work/big/big1.c:23
+COVERED_FUNC: hits: 5 edges: 5/7 big_f120 /work/big/big1.c:24
+  UNCOVERED_PC: /work/big/big1.c:24
+  UNCOVERED_PC: /work/big/big1.c:24
+COVERED_FUNC: hits: 5 edges: 5/7 big_f121 /work/big/big1.c:25
+  UNCOVERED_PC: /work/big/big1.c:25
+  UNCOVERED_PC: /work/big/big1.c:25
+COVERED_FUNC: hits: 4 edges: 5/7 big_f122 /work/big/big1.c:26
+  UNCOVERED_PC: /work/big/big1.c:26
+  UNCOVERED_PC: /work/big/big1.c:26
+COVERED_FUNC: hits: 5 edges: 5/7 big_f123 /work/big/big1.c:27
+  UNCOVERED_PC: /work/big/big1.c:27
+  UNCOVERED_PC: /work/big/big1.c:27
+COVERED_FUNC: hits: 4 edges: 5/7 big_f124 /work/big/big1.c:28
+  UNCOVERED_PC: /work/big/big1.c:28
+  UNCOVERED_PC: /work/big/big1.c:28
+COVERED_FUNC: hits: 4 edges: 5/7 big_f125 /work/big/big1.c:29
+  UNCOVERED_PC: /work/big/big1.c:29
+  UNCOVERED_PC: /work/big/big1.c:29
+COVERED_FUNC: hits: 5 edges: 5/7 big_f126 /work/big/big1.c:30
+  UNCOVERED_PC: /work/big/big1.c:30
+  UNCOVERED_PC: /work/big/big1.c:30
+COVERED_FUNC: hits: 4 edges: 5/7 big_f127 /work/big/big1.c:31
+  UNCOVERED_PC: /work/big/big1.c:31
+  UNCOVERED_PC: /work/big/big1.c:31
+COVERED_FUNC: hits: 4 edges: 5/7 big_f128 /work/big/big1.c:32
+  UNCOVERED_PC: /work/big/big1.c:32
+  UNCOVERED_PC: /work/big/big1.c:32
+COVERED_FUNC: hits: 5 edges: 5/7 big_f129 /work/big/big1.c:33
+  UNCOVERED_PC: /work/big/big1.c:33
+  UNCOVERED_PC: /work/big/big1.c:33
+COVERED_FUNC: hits: 4 edges: 5/7 big_f130 /work/big/big1.c:34
+  UNCOVERED_PC: /work/big/big1.c:34
+  UNCOVERED_PC: /work/big/big1.c:34
+COVERED_FUNC: hits: 4 edges: 5/7 big_f131 /work/big/big1.c:35
+  UNCOVERED_PC: /work/big/big1.c:35
+  UNCOVERED_PC: /work/big/big1.c:35
+COVERED_FUNC: hits: 4 edges: 5/7 big_f132 /work/big/big1.c:36
+  UNCOVERED_PC: /work/big/big1.c:36
+  UNCOVERED_PC: /work/big/big1.c:36
+COVERED_FUNC: hits: 4 edges: 5/7 big_f133 /work/big/big1.c:37
+  UNCOVERED_PC: /work/big/big1.c:37
+  UNCOVERED_PC: /work/big/big1.c:37
+COVERED_FUNC: hits: 4 edges: 5/7 big_f134 /work/big/big1.c:38
+  UNCOVERED_PC: /work/big/big1.c:38
+  UNCOVERED_PC: /work/big/big1.c:38
+COVERED_FUNC: hits: 4 edges: 5/7 big_f135 /work/big/big1.c:39
+  UNCOVERED_PC: /work/big/big1.c:39
+  UNCOVERED_PC: /work/big/big1.c:39
+COVERED_FUNC: hits: 4 edges: 5/7 big_f136 /work/big/big1.c:40
+  UNCOVERED_PC: /work/big/big1.c:40
+  UNCOVERED_PC: /work/big/big1.c:40
+COVERED_FUNC: hits: 4 edges: 5/7 big_f137 /work/big/big1.c:41
+  UNCOVERED_PC: /work/big/big1.c:41
+  UNCOVERED_PC: /work/big/big1.c:41
+COVERED_FUNC: hits: 4 edges: 5/7 big_f138 /work/big/big1.c:42
+  UNCOVERED_PC: /work/big/big1.c:42
+  UNCOVERED_PC: /work/big/big1.c:42
+COVERED_FUNC: hits: 4 edges: 5/7 big_f139 /work/big/big1.c:43
+  UNCOVERED_PC: /work/big/big1.c:43
+  UNCOVERED_PC: /work/big/big1.c:43
+COVERED_FUNC: hits: 5 edges: 5/7 big_f140 /work/big/big1.c:44
+  UNCOVERED_PC: /work/big/big1.c:44
+  UNCOVERED_PC: /work/big/big1.c:44
+COVERED_FUNC: hits: 4 edges: 5/7 big_f141 /work/big/big1.c:45
+  UNCOVERED_PC: /work/big/big1.c:45
+  UNCOVERED_PC: /work/big/big1.c:45
+COVERED_FUNC: hits: 4 edges: 5/7 big_f142 /work/big/big1.c:46
+  UNCOVERED_PC: /work/big/big1.c:46
+  UNCOVERED_PC: /work/big/big1.c:46
+COVERED_FUNC: hits: 5 edges: 5/7 big_f143 /work/big/big1.c:47
+  UNCOVERED_PC: /work/big/big1.c:47
+  UNCOVERED_PC: /work/big/big1.c:47
+COVERED_FUNC: hits: 4 edges: 5/7 big_f144 /work/big/big1.c:48
+  UNCOVERED_PC: /work/big/big1.c:48
+  UNCOVERED_PC: /work/big/big1.c:48
+COVERED_FUNC: hits: 4 edges: 5/7 big_f145 /work/big/big1.c:49
+  UNCOVERED_PC: /work/big/big1.c:49
+  UNCOVERED_PC: /work/big/big1.c:49
+COVERED_FUNC: hits: 4 edges: 5/7 big_f146 /work/big/big1.c:50
+  UNCOVERED_PC: /work/big/big1.c:50
+  UNCOVERED_PC: /work/big/big1.c:50
+COVERED_FUNC: hits: 4 edges: 5/7 big_f147 /work/big/big1.c:51
+  UNCOVERED_PC: /work/big/big1.c:51
+  UNCOVERED_PC: /work/big/big1.c:51
+COVERED_FUNC: hits: 4 edges: 5/7 big_f148 /work/big/big1.c:52
+  UNCOVERED_PC: /work/big/big1.c:52
+  UNCOVERED_PC: /work/big/big1.c:52
+COVERED_FUNC: hits: 4 edges: 5/7 big_f149 /work/big/big1.c:53
+  UNCOVERED_PC: /work/big/big1.c:53
+  UNCOVERED_PC: /work/big/big1.c:53
+COVERED_FUNC: hits: 5 edges: 5/7 big_f150 /work/big/big1.c:54
+  UNCOVERED_PC: /work/big/big1.c:54
+  UNCOVERED_PC: /work/big/big1.c:54
+COVERED_FUNC: hits: 4 edges: 5/7 big_f151 /work/big/big1.c:55
+  UNCOVERED_PC: /work/big/big1.c:55
+  UNCOVERED_PC: /work/big/big1.c:55
+COVERED_FUNC: hits: 4 edges: 5/7 big_f152 /work/big/big1.c:56
+  UNCOVERED_PC: /work/big/big1.c:56
+  UNCOVERED_PC: /work/big/big1.c:56
+COVERED_FUNC: hits: 4 edges: 5/7 big_f153 /work/big/big1.c:57
+  UNCOVERED_PC: /work/big/big1.c:57
+  UNCOVERED_PC: /work/big/big1.c:57
+COVERED_FUNC: hits: 4 edges: 5/7 big_f154 /work/big/big1.c:58
+  UNCOVERED_PC: /work/big/big1.c:58
+  UNCOVERED_PC: /work/big/big1.c:58
+COVERED_FUNC: hits: 4 edges: 5/7 big_f155 /work/big/big1.c:59
+  UNCOVERED_PC: /work/big/big1.c:59
+  UNCOVERED_PC: /work/big/big1.c:59
+COVERED_FUNC: hits: 4 edges: 5/7 big_f156 /work/big/big1.c:60
+  UNCOVERED_PC: /work/big/big1.c:60
+  UNCOVERED_PC: /work/big/big1.c:60
+COVERED_FUNC: hits: 5 edges: 5/7 big_f157 /work/big/big1.c:61
+  UNCOVERED_PC: /work/big/big1.c:61
+  UNCOVERED_PC: /work/big/big1.c:61
+COVERED_FUNC: hits: 4 edges: 5/7 big_f158 /work/big/big1.c:62
+  UNCOVERED_PC: /work/big/big1.c:62
+  UNCOVERED_PC: /work/big/big1.c:62
+COVERED_FUNC: hits: 5 edges: 5/7 big_f159 /work/big/big1.c:63
+  UNCOVERED_PC: /work/big/big1.c:63
+  UNCOVERED_PC: /work/big/big1.c:63
+COVERED_FUNC: hits: 4 edges: 5/7 big_f160 /work/big/big1.c:64
+  UNCOVERED_PC: /work/big/big1.c:64
+  UNCOVERED_PC: /work/big/big1.c:64
+COVERED_FUNC: hits: 4 edges: 5/7 big_f161 /work/big/big1.c:65
+  UNCOVERED_PC: /work/big/big1.c:65
+  UNCOVERED_PC: /work/big/big1.c:65
+COVERED_FUNC: hits: 4 edges: 5/7 big_f162 /work/big/big1.c:66
+  UNCOVERED_PC: /work/big/big1.c:66
+  UNCOVERED_PC: /work/big/big1.c:66
+COVERED_FUNC: hits: 4 edges: 5/7 big_f163 /work/big/big1.c:67
+  UNCOVERED_PC: /work/big/big1.c:67
+  UNCOVERED_PC: /work/big/big1.c:67
+COVERED_FUNC: hits: 4 edges: 5/7 big_f164 /work/big/big1.c:68
+  UNCOVERED_PC: /work/big/big1.c:68
+  UNCOVERED_PC: /work/big/big1.c:68
+COVERED_FUNC: hits: 4 edges: 5/7 big_f165 /work/big/big1.c:69
+  UNCOVERED_PC: /work/big/big1.c:69
+  UNCOVERED_PC: /work/big/big1.c:69
+COVERED_FUNC: hits: 5 edges: 5/7 big_f166 /work/big/big1.c:70
+  UNCOVERED_PC: /work/big/big1.c:70
+  UNCOVERED_PC: /work/big/big1.c:70
+COVERED_FUNC: hits: 4 edges: 5/7 big_f167 /work/big/big1.c:71
+  UNCOVERED_PC: /work/big/big1.c:71
+  UNCOVERED_PC: /work/big/big1.c:71
+COVERED_FUNC: hits: 4 edges: 5/7 big_f168 /work/big/big1.c:72
+  UNCOVERED_PC: /work/big/big1.c:72
+  UNCOVERED_PC: /work/big/big1.c:72
+COVERED_FUNC: hits: 4 edges: 5/7 big_f169 /work/big/big1.c:73
+  UNCOVERED_PC: /work/big/big1.c:73
+  UNCOVERED_PC: /work/big/big1.c:73
+COVERED_FUNC: hits: 5 edges: 5/7 big_f170 /work/big/big1.c:74
+  UNCOVERED_PC: /work/big/big1.c:74
+  UNCOVERED_PC: /work/big/big1.c:74
+COVERED_FUNC: hits: 5 edges: 5/7 big_f171 /work/big/big1.c:75
+  UNCOVERED_PC: /work/big/big1.c:75
+  UNCOVERED_PC: /work/big/big1.c:75
+COVERED_FUNC: hits: 5 edges: 5/7 big_f172 /work/big/big1.c:76
+  UNCOVERED_PC: /work/big/big1.c:76
+  UNCOVERED_PC: /work/big/big1.c:76
+COVERED_FUNC: hits: 5 edges: 5/7 big_f173 /work/big/big1.c:77
+  UNCOVERED_PC: /work/big/big1.c:77
+  UNCOVERED_PC: /work/big/big1.c:77
+COVERED_FUNC: hits: 4 edges: 5/7 big_f174 /work/big/big1.c:78
+  UNCOVERED_PC: /work/big/big1.c:78
+  UNCOVERED_PC: /work/big/big1.c:78
+COVERED_FUNC: hits: 4 edges: 5/7 big_f175 /work/big/big1.c:79
+  UNCOVERED_PC: /work/big/big1.c:79
+  UNCOVERED_PC: /work/big/big1.c:79
+COVERED_FUNC: hits: 4 edges: 5/7 big_f176 /work/big/big1.c:80
+  UNCOVERED_PC: /work/big/big1.c:80
+  UNCOVERED_PC: /work/big/big1.c:80
+COVERED_FUNC: hits: 4 edges: 5/7 big_f177 /work/big/big1.c:81
+  UNCOVERED_PC: /work/big/big1.c:81
+  UNCOVERED_PC: /work/big/big1.c:81
+COVERED_FUNC: hits: 4 edges: 5/7 big_f178 /work/big/big1.c:82
+  UNCOVERED_PC: /work/big/big1.c:82
+  UNCOVERED_PC: /work/big/big1.c:82
+COVERED_FUNC: hits: 4 edges: 5/7 big_f179 /work/big/big1.c:83
+  UNCOVERED_PC: /work/big/big1.c:83
+  UNCOVERED_PC: /work/big/big1.c:83
+COVERED_FUNC: hits: 4 edges: 5/7 big_f180 /work/big/big1.c:84
+  UNCOVERED_PC: /work/big/big1.c:84
+  UNCOVERED_PC: /work/big/big1.c:84
+COVERED_FUNC: hits: 5 edges: 5/7 big_f181 /work/big/big1.c:85
+  UNCOVERED_PC: /work/big/big1.c:85
+  UNCOVERED_PC: /work/big/big1.c:85
+COVERED_FUNC: hits: 4 edges: 5/7 big_f182 /work/big/big1.c:86
+  UNCOVERED_PC: /work/big/big1.c:86
+  UNCOVERED_PC: /work/big/big1.c:86
+COVERED_FUNC: hits: 5 edges: 5/7 big_f183 /work/big/big1.c:87
+  UNCOVERED_PC: /work/big/big1.c:87
+  UNCOVERED_PC: /work/big/big1.c:87
+COVERED_FUNC: hits: 4 edges: 5/7 big_f184 /work/big/big1.c:88
+  UNCOVERED_PC: /work/big/big1.c:88
+  UNCOVERED_PC: /work/big/big1.c:88
+COVERED_FUNC: hits: 4 edges: 5/7 big_f185 /work/big/big1.c:89
+  UNCOVERED_PC: /work/big/big1.c:89
+  UNCOVERED_PC: /work/big/big1.c:89
+COVERED_FUNC: hits: 4 edges: 5/7 big_f186 /work/big/big1.c:90
+  UNCOVERED_PC: /work/big/big1.c:90
+  UNCOVERED_PC: /work/big/big1.c:90
+COVERED_FUNC: hits: 4 edges: 5/7 big_f187 /work/big/big1.c:91
+  UNCOVERED_PC: /work/big/big1.c:91
+  UNCOVERED_PC: /work/big/big1.c:91
+COVERED_FUNC: hits: 5 edges: 5/7 big_f188 /work/big/big1.c:92
+  UNCOVERED_PC: /work/big/big1.c:92
+  UNCOVERED_PC: /work/big/big1.c:92
+COVERED_FUNC: hits: 4 edges: 5/7 big_f189 /work/big/big1.c:93
+  UNCOVERED_PC: /work/big/big1.c:93
+  UNCOVERED_PC: /work/big/big1.c:93
+COVERED_FUNC: hits: 4 edges: 5/7 big_f190 /work/big/big1.c:94
+  UNCOVERED_PC: /work/big/big1.c:94
+  UNCOVERED_PC: /work/big/big1.c:94
+COVERED_FUNC: hits: 4 edges: 5/7 big_f191 /work/big/big1.c:95
+  UNCOVERED_PC: /work/big/big1.c:95
+  UNCOVERED_PC: /work/big/big1.c:95
+COVERED_FUNC: hits: 4 edges: 5/7 big_f192 /work/big/big1.c:96
+  UNCOVERED_PC: /work/big/big1.c:96
+  UNCOVERED_PC: /work/big/big1.c:96
+COVERED_FUNC: hits: 4 edges: 5/7 big_f193 /work/big/big1.c:97
+  UNCOVERED_PC: /work/big/big1.c:97
+  UNCOVERED_PC: /work/big/big1.c:97
+COVERED_FUNC: hits: 4 edges: 5/7 big_f194 /work/big/big1.c:98
+  UNCOVERED_PC: /work/big/big1.c:98
+  UNCOVERED_PC: /work/big/big1.c:98
+COVERED_FUNC: hits: 4 edges: 5/7 big_f195 /work/big/big1.c:99
+  UNCOVERED_PC: /work/big/big1.c:99
+  UNCOVERED_PC: /work/big/big1.c:99
+COVERED_FUNC: hits: 4 edges: 5/7 big_f196 /work/big/big1.c:100
+  UNCOVERED_PC: /work/big/big1.c:100
+  UNCOVERED_PC: /work/big/big1.c:100
+COVERED_FUNC: hits: 4 edges: 5/7 big_f197 /work/big/big1.c:101
+  UNCOVERED_PC: /work/big/big1.c:101
+  UNCOVERED_PC: /work/big/big1.c:101
+COVERED_FUNC: hits: 4 edges: 5/7 big_f198 /work/big/big1.c:102
+  UNCOVERED_PC: /work/big/big1.c:102
+  UNCOVERED_PC: /work/big/big1.c:102
+COVERED_FUNC: hits: 4 edges: 5/7 big_f199 /work/big/big1.c:103
+  UNCOVERED_PC: /work/big/big1.c:103
+  UNCOVERED_PC: /work/big/big1.c:103
+COVERED_FUNC: hits: 4 edges: 5/7 big_f200 /work/big/big2.c:4
+  UNCOVERED_PC: /work/big/big2.c:4
+  UNCOVERED_PC: /work/big/big2.c:4
+COVERED_FUNC: hits: 4 edges: 5/7 big_f201 /work/big/big2.c:5
+  UNCOVERED_PC: /work/big/big2.c:5
+  UNCOVERED_PC: /work/big/big2.c:5
+COVERED_FUNC: hits: 4 edges: 5/7 big_f202 /work/big/big2.c:6
+  UNCOVERED_PC: /work/big/big2.c:6
+  UNCOVERED_PC: /work/big/big2.c:6
+COVERED_FUNC: hits: 4 edges: 5/7 big_f203 /work/big/big2.c:7
+  UNCOVERED_PC: /work/big/big2.c:7
+  UNCOVERED_PC: /work/big/big2.c:7
+COVERED_FUNC: hits: 5 edges: 5/7 big_f204 /work/big/big2.c:8
+  UNCOVERED_PC: /work/big/big2.c:8
+  UNCOVERED_PC: /work/big/big2.c:8
+COVERED_FUNC: hits: 5 edges: 5/7 big_f205 /work/big/big2.c:9
+  UNCOVERED_PC: /work/big/big2.c:9
+  UNCOVERED_PC: /work/big/big2.c:9
+COVERED_FUNC: hits: 5 edges: 5/7 big_f206 /work/big/big2.c:10
+  UNCOVERED_PC: /work/big/big2.c:10
+  UNCOVERED_PC: /work/big/big2.c:10
+COVERED_FUNC: hits: 4 edges: 5/7 big_f207 /work/big/big2.c:11
+  UNCOVERED_PC: /work/big/big2.c:11
+  UNCOVERED_PC: /work/big/big2.c:11
+COVERED_FUNC: hits: 4 edges: 5/7 big_f208 /work/big/big2.c:12
+  UNCOVERED_PC: /work/big/big2.c:12
+  UNCOVERED_PC: /work/big/big2.c:12
+COVERED_FUNC: hits: 4 edges: 5/7 big_f209 /work/big/big2.c:13
+  UNCOVERED_PC: /work/big/big2.c:13
+  UNCOVERED_PC: /work/big/big2.c:13
+COVERED_FUNC: hits: 4 edges: 5/7 big_f210 /work/big/big2.c:14
+  UNCOVERED_PC: /work/big/big2.c:14
+  UNCOVERED_PC: /work/big/big2.c:14
+COVERED_FUNC: hits: 5 edges: 5/7 big_f211 /work/big/big2.c:15
+  UNCOVERED_PC: /work/big/big2.c:15
+  UNCOVERED_PC: /work/big/big2.c:15
+COVERED_FUNC: hits: 4 edges: 5/7 big_f212 /work/big/big2.c:16
+  UNCOVERED_PC: /work/big/big2.c:16
+  UNCOVERED_PC: /work/big/big2.c:16
+COVERED_FUNC: hits: 4 edges: 5/7 big_f213 /work/big/big2.c:17
+  UNCOVERED_PC: /work/big/big2.c:17
+  UNCOVERED_PC: /work/big/big2.c:17
+COVERED_FUNC: hits: 4 edges: 5/7 big_f214 /work/big/big2.c:18
+  UNCOVERED_PC: /work/big/big2.c:18
+  UNCOVERED_PC: /work/big/big2.c:18
+COVERED_FUNC: hits: 4 edges: 5/7 big_f215 /work/big/big2.c:19
+  UNCOVERED_PC: /work/big/big2.c:19
+  UNCOVERED_PC: /work/big/big2.c:19
+COVERED_FUNC: hits: 4 edges: 5/7 big_f216 /work/big/big2.c:20
+  UNCOVERED_PC: /work/big/big2.c:20
+  UNCOVERED_PC: /work/big/big2.c:20
+COVERED_FUNC: hits: 4 edges: 5/7 big_f217 /work/big/big2.c:21
+  UNCOVERED_PC: /work/big/big2.c:21
+  UNCOVERED_PC: /work/big/big2.c:21
+COVERED_FUNC: hits: 5 edges: 5/7 big_f218 /work/big/big2.c:22
+  UNCOVERED_PC: /work/big/big2.c:22
+  UNCOVERED_PC: /work/big/big2.c:22
+COVERED_FUNC: hits: 4 edges: 5/7 big_f219 /work/big/big2.c:23
+  UNCOVERED_PC: /work/big/big2.c:23
+  UNCOVERED_PC: /work/big/big2.c:23
+COVERED_FUNC: hits: 4 edges: 5/7 big_f220 /work/big/big2.c:24
+  UNCOVERED_PC: /work/big/big2.c:24
+  UNCOVERED_PC: /work/big/big2.c:24
+COVERED_FUNC: hits: 4 edges: 5/7 big_f221 /work/big/big2.c:25
+  UNCOVERED_PC: /work/big/big2.c:25
+  UNCOVERED_PC: /work/big/big2.c:25
+COVERED_FUNC: hits: 4 edges: 5/7 big_f222 /work/big/big2.c:26
+  UNCOVERED_PC: /work/big/big2.c:26
+  UNCOVERED_PC: /work/big/big2.c:26
+COVERED_FUNC: hits: 4 edges: 5/7 big_f223 /work/big/big2.c:27
+  UNCOVERED_PC: /work/big/big2.c:27
+  UNCOVERED_PC: /work/big/big2.c:27
+COVERED_FUNC: hits: 4 edges: 5/7 big_f224 /work/big/big2.c:28
+  UNCOVERED_PC: /work/big/big2.c:28
+  UNCOVERED_PC: /work/big/big2.c:28
+COVERED_FUNC: hits: 4 edges: 5/7 big_f225 /work/big/big2.c:29
+  UNCOVERED_PC: /work/big/big2.c:29
+  UNCOVERED_PC: /work/big/big2.c:29
+COVERED_FUNC: hits: 5 edges: 5/7 big_f226 /work/big/big2.c:30
+  UNCOVERED_PC: /work/big/big2.c:30
+  UNCOVERED_PC: /work/big/big2.c:30
+COVERED_FUNC: hits: 4 edges: 5/7 big_f227 /work/big/big2.c:31
+  UNCOVERED_PC: /work/big/big2.c:31
+  UNCOVERED_PC: /work/big/big2.c:31
+COVERED_FUNC: hits: 4 edges: 5/7 big_f228 /work/big/big2.c:32
+  UNCOVERED_PC: /work/big/big2.c:32
+  UNCOVERED_PC: /work/big/big2.c:32
+COVERED_FUNC: hits: 4 edges: 5/7 big_f229 /work/big/big2.c:33
+  UNCOVERED_PC: /work/big/big2.c:33
+  UNCOVERED_PC: /work/big/big2.c:33
+COVERED_FUNC: hits: 4 edges: 5/7 big_f230 /work/big/big2.c:34
+  UNCOVERED_PC: /work/big/big2.c:34
+  UNCOVERED_PC: /work/big/big2.c:34
+COVERED_FUNC: hits: 5 edges: 5/7 big_f231 /work/big/big2.c:35
+  UNCOVERED_PC: /work/big/big2.c:35
+  UNCOVERED_PC: /work/big/big2.c:35
+COVERED_FUNC: hits: 4 edges: 5/7 big_f232 /work/big/big2.c:36
+  UNCOVERED_PC: /work/big/big2.c:36
+  UNCOVERED_PC: /work/big/big2.c:36
+COVERED_FUNC: hits: 4 edges: 5/7 big_f233 /work/big/big2.c:37
+  UNCOVERED_PC: /work/big/big2.c:37
+  UNCOVERED_PC: /work/big/big2.c:37
+COVERED_FUNC: hits: 4 edges: 5/7 big_f234 /work/big/big2.c:38
+  UNCOVERED_PC: /work/big/big2.c:38
+  UNCOVERED_PC: /work/big/big2.c:38
+COVERED_FUNC: hits: 5 edges: 5/7 big_f235 /work/big/big2.c:39
+  UNCOVERED_PC: /work/big/big2.c:39
+  UNCOVERED_PC: /work/big/big2.c:39
+COVERED_FUNC: hits: 5 edges: 5/7 big_f236 /work/big/big2.c:40
+  UNCOVERED_PC: /work/big/big2.c:40
+  UNCOVERED_PC: /work/big/big2.c:40
+COVERED_FUNC: hits: 4 edges: 5/7 big_f237 /work/big/big2.c:41
+  UNCOVERED_PC: /work/big/big2.c:41
+  UNCOVERED_PC: /work/big/big2.c:41
+COVERED_FUNC: hits: 5 edges: 5/7 big_f238 /work/big/big2.c:42
+  UNCOVERED_PC: /work/big/big2.c:42
+  UNCOVERED_PC: /work/big/big2.c:42
+COVERED_FUNC: hits: 5 edges: 5/7 big_f239 /work/big/big2.c:43
+  UNCOVERED_PC: /work/big/big2.c:43
+  UNCOVERED_PC: /work/big/big2.c:43
+COVERED_FUNC: hits: 4 edges: 5/7 big_f240 /work/big/big2.c:44
+  UNCOVERED_PC: /work/big/big2.c:44
+  UNCOVERED_PC: /work/big/big2.c:44
+COVERED_FUNC: hits: 4 edges: 5/7 big_f241 /work/big/big2.c:45
+  UNCOVERED_PC: /work/big/big2.c:45
+  UNCOVERED_PC: /work/big/big2.c:45
+COVERED_FUNC: hits: 5 edges: 5/7 big_f242 /work/big/big2.c:46
+  UNCOVERED_PC: /work/big/big2.c:46
+  UNCOVERED_PC: /work/big/big2.c:46
+COVERED_FUNC: hits: 4 edges: 5/7 big_f243 /work/big/big2.c:47
+  UNCOVERED_PC: /work/big/big2.c:47
+  UNCOVERED_PC: /work/big/big2.c:47
+COVERED_FUNC: hits: 4 edges: 5/7 big_f244 /work/big/big2.c:48
+  UNCOVERED_PC: /work/big/big2.c:48
+  UNCOVERED_PC: /work/big/big2.c:48
+COVERED_FUNC: hits: 5 edges: 5/7 big_f245 /work/big/big2.c:49
+  UNCOVERED_PC: /work/big/big2.c:49
+  UNCOVERED_PC: /work/big/big2.c:49
+COVERED_FUNC: hits: 5 edges: 5/7 big_f246 /work/big/big2.c:50
+  UNCOVERED_PC: /work/big/big2.c:50
+  UNCOVERED_PC: /work/big/big2.c:50
+COVERED_FUNC: hits: 4 edges: 5/7 big_f247 /work/big/big2.c:51
+  UNCOVERED_PC: /work/big/big2.c:51
+  UNCOVERED_PC: /work/big/big2.c:51
+COVERED_FUNC: hits: 4 edges: 5/7 big_f248 /work/big/big2.c:52
+  UNCOVERED_PC: /work/big/big2.c:52
+  UNCOVERED_PC: /work/big/big2.c:52
+COVERED_FUNC: hits: 4 edges: 5/7 big_f249 /work/big/big2.c:53
+  UNCOVERED_PC: /work/big/big2.c:53
+  UNCOVERED_PC: /work/big/big2.c:53
+COVERED_FUNC: hits: 4 edges: 5/7 big_f250 /work/big/big2.c:54
+  UNCOVERED_PC: /work/big/big2.c:54
+  UNCOVERED_PC: /work/big/big2.c:54
+COVERED_FUNC: hits: 4 edges: 5/7 big_f251 /work/big/big2.c:55
+  UNCOVERED_PC: /work/big/big2.c:55
+  UNCOVERED_PC: /work/big/big2.c:55
+COVERED_FUNC: hits: 4 edges: 5/7 big_f252 /work/big/big2.c:56
+  UNCOVERED_PC: /work/big/big2.c:56
+  UNCOVERED_PC: /work/big/big2.c:56
+COVERED_FUNC: hits: 4 edges: 5/7 big_f253 /work/big/big2.c:57
+  UNCOVERED_PC: /work/big/big2.c:57
+  UNCOVERED_PC: /work/big/big2.c:57
+COVERED_FUNC: hits: 5 edges: 5/7 big_f254 /work/big/big2.c:58
+  UNCOVERED_PC: /work/big/big2.c:58
+  UNCOVERED_PC: /work/big/big2.c:58
+COVERED_FUNC: hits: 5 edges: 5/7 big_f255 /work/big/big2.c:59
+  UNCOVERED_PC: /work/big/big2.c:59
+  UNCOVERED_PC: /work/big/big2.c:59
+COVERED_FUNC: hits: 5 edges: 5/7 big_f256 /work/big/big2.c:60
+  UNCOVERED_PC: /work/big/big2.c:60
+  UNCOVERED_PC: /work/big/big2.c:60
+COVERED_FUNC: hits: 4 edges: 5/7 big_f257 /work/big/big2.c:61
+  UNCOVERED_PC: /work/big/big2.c:61
+  UNCOVERED_PC: /work/big/big2.c:61
+COVERED_FUNC: hits: 5 edges: 5/7 big_f258 /work/big/big2.c:62
+  UNCOVERED_PC: /work/big/big2.c:62
+  UNCOVERED_PC: /work/big/big2.c:62
+COVERED_FUNC: hits: 4 edges: 5/7 big_f259 /work/big/big2.c:63
+  UNCOVERED_PC: /work/big/big2.c:63
+  UNCOVERED_PC: /work/big/big2.c:63
+COVERED_FUNC: hits: 4 edges: 5/7 big_f260 /work/big/big2.c:64
+  UNCOVERED_PC: /work/big/big2.c:64
+  UNCOVERED_PC: /work/big/big2.c:64
+COVERED_FUNC: hits: 4 edges: 5/7 big_f261 /work/big/big2.c:65
+  UNCOVERED_PC: /work/big/big2.c:65
+  UNCOVERED_PC: /work/big/big2.c:65
+COVERED_FUNC: hits: 4 edges: 5/7 big_f262 /work/big/big2.c:66
+  UNCOVERED_PC: /work/big/big2.c:66
+  UNCOVERED_PC: /work/big/big2.c:66
+COVERED_FUNC: hits: 4 edges: 5/7 big_f263 /work/big/big2.c:67
+  UNCOVERED_PC: /work/big/big2.c:67
+  UNCOVERED_PC: /work/big/big2.c:67
+COVERED_FUNC: hits: 4 edges: 5/7 big_f264 /work/big/big2.c:68
+  UNCOVERED_PC: /work/big/big2.c:68
+  UNCOVERED_PC: /work/big/big2.c:68
+COVERED_FUNC: hits: 4 edges: 5/7 big_f265 /work/big/big2.c:69
+  UNCOVERED_PC: /work/big/big2.c:69
+  UNCOVERED_PC: /work/big/big2.c:69
+COVERED_FUNC: hits: 4 edges: 5/7 big_f266 /work/big/big2.c:70
+  UNCOVERED_PC: /work/big/big2.c:70
+  UNCOVERED_PC: /work/big/big2.c:70
+COVERED_FUNC: hits: 4 edges: 5/7 big_f267 /work/big/big2.c:71
+  UNCOVERED_PC: /work/big/big2.c:71
+  UNCOVERED_PC: /work/big/big2.c:71
+COVERED_FUNC: hits: 4 edges: 5/7 big_f268 /work/big/big2.c:72
+  UNCOVERED_PC: /work/big/big2.c:72
+  UNCOVERED_PC: /work/big/big2.c:72
+COVERED_FUNC: hits: 4 edges: 5/7 big_f269 /work/big/big2.c:73
+  UNCOVERED_PC: /work/big/big2.c:73
+  UNCOVERED_PC: /work/big/big2.c:73
+COVERED_FUNC: hits: 4 edges: 5/7 big_f270 /work/big/big2.c:74
+  UNCOVERED_PC: /work/big/big2.c:74
+  UNCOVERED_PC: /work/big/big2.c:74
+COVERED_FUNC: hits: 4 edges: 5/7 big_f271 /work/big/big2.c:75
+  UNCOVERED_PC: /work/big/big2.c:75
+  UNCOVERED_PC: /work/big/big2.c:75
+COVERED_FUNC: hits: 4 edges: 5/7 big_f272 /work/big/big2.c:76
+  UNCOVERED_PC: /work/big/big2.c:76
+  UNCOVERED_PC: /work/big/big2.c:76
+COVERED_FUNC: hits: 4 edges: 5/7 big_f273 /work/big/big2.c:77
+  UNCOVERED_PC: /work/big/big2.c:77
+  UNCOVERED_PC: /work/big/big2.c:77
+COVERED_FUNC: hits: 5 edges: 5/7 big_f274 /work/big/big2.c:78
+  UNCOVERED_PC: /work/big/big2.c:78
+  UNCOVERED_PC: /work/big/big2.c:78
+COVERED_FUNC: hits: 5 edges: 5/7 big_f275 /work/big/big2.c:79
+  UNCOVERED_PC: /work/big/big2.c:79
+  UNCOVERED_PC: /work/big/big2.c:79
+COVERED_FUNC: hits: 5 edges: 5/7 big_f276 /work/big/big2.c:80
+  UNCOVERED_PC: /work/big/big2.c:80
+  UNCOVERED_PC: /work/big/big2.c:80
+COVERED_FUNC: hits: 4 edges: 5/7 big_f277 /work/big/big2.c:81
+  UNCOVERED_PC: /work/big/big2.c:81
+  UNCOVERED_PC: /work/big/big2.c:81
+COVERED_FUNC: hits: 5 edges: 5/7 big_f278 /work/big/big2.c:82
+  UNCOVERED_PC: /work/big/big2.c:82
+  UNCOVERED_PC: /work/big/big2.c:82
+COVERED_FUNC: hits: 4 edges: 5/7 big_f279 /work/big/big2.c:83
+  UNCOVERED_PC: /work/big/big2.c:83
+  UNCOVERED_PC: /work/big/big2.c:83
+COVERED_FUNC: hits: 4 edges: 5/7 big_f280 /work/big/big2.c:84
+  UNCOVERED_PC: /work/big/big2.c:84
+  UNCOVERED_PC: /work/big/big2.c:84
+COVERED_FUNC: hits: 4 edges: 5/7 big_f281 /work/big/big2.c:85
+  UNCOVERED_PC: /work/big/big2.c:85
+  UNCOVERED_PC: /work/big/big2.c:85
+COVERED_FUNC: hits: 4 edges: 5/7 big_f282 /work/big/big2.c:86
+  UNCOVERED_PC: /work/big/big2.c:86
+  UNCOVERED_PC: /work/big/big2.c:86
+COVERED_FUNC: hits: 5 edges: 5/7 big_f283 /work/big/big2.c:87
+  UNCOVERED_PC: /work/big/big2.c:87
+  UNCOVERED_PC: /work/big/big2.c:87
+COVERED_FUNC: hits: 4 edges: 5/7 big_f284 /work/big/big2.c:88
+  UNCOVERED_PC: /work/big/big2.c:88
+  UNCOVERED_PC: /work/big/big2.c:88
+COVERED_FUNC: hits: 4 edges: 5/7 big_f285 /work/big/big2.c:89
+  UNCOVERED_PC: /work/big/big2.c:89
+  UNCOVERED_PC: /work/big/big2.c:89
+COVERED_FUNC: hits: 4 edges: 5/7 big_f286 /work/big/big2.c:90
+  UNCOVERED_PC: /work/big/big2.c:90
+  UNCOVERED_PC: /work/big/big2.c:90
+COVERED_FUNC: hits: 5 edges: 5/7 big_f287 /work/big/big2.c:91
+  UNCOVERED_PC: /work/big/big2.c:91
+  UNCOVERED_PC: /work/big/big2.c:91
+COVERED_FUNC: hits: 4 edges: 5/7 big_f288 /work/big/big2.c:92
+  UNCOVERED_PC: /work/big/big2.c:92
+  UNCOVERED_PC: /work/big/big2.c:92
+COVERED_FUNC: hits: 4 edges: 5/7 big_f289 /work/big/big2.c:93
+  UNCOVERED_PC: /work/big/big2.c:93
+  UNCOVERED_PC: /work/big/big2.c:93
+COVERED_FUNC: hits: 4 edges: 5/7 big_f290 /work/big/big2.c:94
+  UNCOVERED_PC: /work/big/big2.c:94
+  UNCOVERED_PC: /work/big/big2.c:94
+COVERED_FUNC: hits: 5 edges: 5/7 big_f291 /work/big/big2.c:95
+  UNCOVERED_PC: /work/big/big2.c:95
+  UNCOVERED_PC: /work/big/big2.c:95
+COVERED_FUNC: hits: 4 edges: 5/7 big_f292 /work/big/big2.c:96
+  UNCOVERED_PC: /work/big/big2.c:96
+  UNCOVERED_PC: /work/big/big2.c:96
+COVERED_FUNC: hits: 4 edges: 5/7 big_f293 /work/big/big2.c:97
+  UNCOVERED_PC: /work/big/big2.c:97
+  UNCOVERED_PC: /work/big/big2.c:97
+COVERED_FUNC: hits: 4 edges: 5/7 big_f294 /work/big/big2.c:98
+  UNCOVERED_PC: /work/big/big2.c:98
+  UNCOVERED_PC: /work/big/big2.c:98
+COVERED_FUNC: hits: 4 edges: 5/7 big_f295 /work/big/big2.c:99
+  UNCOVERED_PC: /work/big/big2.c:99
+  UNCOVERED_PC: /work/big/big2.c:99
+COVERED_FUNC: hits: 4 edges: 5/7 big_f296 /work/big/big2.c:100
+  UNCOVERED_PC: /work/big/big2.c:100
+  UNCOVERED_PC: /work/big/big2.c:100
+COVERED_FUNC: hits: 4 edges: 5/7 big_f297 /work/big/big2.c:101
+  UNCOVERED_PC: /work/big/big2.c:101
+  UNCOVERED_PC: /work/big/big2.c:101
+COVERED_FUNC: hits: 4 edges: 5/7 big_f298 /work/big/big2.c:102
+  UNCOVERED_PC: /work/big/big2.c:102
+  UNCOVERED_PC: /work/big/big2.c:102
+COVERED_FUNC: hits: 4 edges: 5/7 big_f299 /work/big/big2.c:103
+  UNCOVERED_PC: /work/big/big2.c:103
+  UNCOVERED_PC: /work/big/big2.c:103
+COVERED_FUNC: hits: 5 edges: 5/7 big_f300 /work/big/big3.c:4
+  UNCOVERED_PC: /work/big/big3.c:4
+  UNCOVERED_PC: /work/big/big3.c:4
+COVERED_FUNC: hits: 4 edges: 5/7 big_f301 /work/big/big3.c:5
+  UNCOVERED_PC: /work/big/big3.c:5
+  UNCOVERED_PC: /work/big/big3.c:5
+COVERED_FUNC: hits: 4 edges: 5/7 big_f302 /work/big/big3.c:6
+  UNCOVERED_PC: /work/big/big3.c:6
+  UNCOVERED_PC: /work/big/big3.c:6
+COVERED_FUNC: hits: 5 edges: 5/7 big_f303 /work/big/big3.c:7
+  UNCOVERED_PC: /work/big/big3.c:7
+  UNCOVERED_PC: /work/big/big3.c:7
+COVERED_FUNC: hits: 4 edges: 5/7 big_f304 /work/big/big3.c:8
+  UNCOVERED_PC: /work/big/big3.c:8
+  UNCOVERED_PC: /work/big/big3.c:8
+COVERED_FUNC: hits: 5 edges: 5/7 big_f305 /work/big/big3.c:9
+  UNCOVERED_PC: /work/big/big3.c:9
+  UNCOVERED_PC: /work/big/big3.c:9
+COVERED_FUNC: hits: 4 edges: 5/7 big_f306 /work/big/big3.c:10
+  UNCOVERED_PC: /work/big/big3.c:10
+  UNCOVERED_PC: /work/big/big3.c:10
+COVERED_FUNC: hits: 5 edges: 5/7 big_f307 /work/big/big3.c:11
+  UNCOVERED_PC: /work/big/big3.c:11
+  UNCOVERED_PC: /work/big/big3.c:11
+COVERED_FUNC: hits: 4 edges: 5/7 big_f308 /work/big/big3.c:12
+  UNCOVERED_PC: /work/big/big3.c:12
+  UNCOVERED_PC: /work/big/big3.c:12
+COVERED_FUNC: hits: 4 edges: 5/7 big_f309 /work/big/big3.c:13
+  UNCOVERED_PC: /work/big/big3.c:13
+  UNCOVERED_PC: /work/big/big3.c:13
+COVERED_FUNC: hits: 4 edges: 5/7 big_f310 /work/big/big3.c:14
+  UNCOVERED_PC: /work/big/big3.c:14
+  UNCOVERED_PC: /work/big/big3.c:14
+COVERED_FUNC: hits: 4 edges: 5/7 big_f311 /work/big/big3.c:15
+  UNCOVERED_PC: /work/big/big3.c:15
+  UNCOVERED_PC: /work/big/big3.c:15
+COVERED_FUNC: hits: 4 edges: 5/7 big_f312 /work/big/big3.c:16
+  UNCOVERED_PC: /work/big/big3.c:16
+  UNCOVERED_PC: /work/big/big3.c:16
+COVERED_FUNC: hits: 4 edges: 5/7 big_f313 /work/big/big3.c:17
+  UNCOVERED_PC: /work/big/big3.c:17
+  UNCOVERED_PC: /work/big/big3.c:17
+COVERED_FUNC: hits: 4 edges: 5/7 big_f314 /work/big/big3.c:18
+  UNCOVERED_PC: /work/big/big3.c:18
+  UNCOVERED_PC: /work/big/big3.c:18
+COVERED_FUNC: hits: 4 edges: 5/7 big_f315 /work/big/big3.c:19
+  UNCOVERED_PC: /work/big/big3.c:19
+  UNCOVERED_PC: /work/big/big3.c:19
+COVERED_FUNC: hits: 4 edges: 5/7 big_f316 /work/big/big3.c:20
+  UNCOVERED_PC: /work/big/big3.c:20
+  UNCOVERED_PC: /work/big/big3.c:20
+COVERED_FUNC: hits: 5 edges: 5/7 big_f317 /work/big/big3.c:21
+  UNCOVERED_PC: /work/big/big3.c:21
+  UNCOVERED_PC: /work/big/big3.c:21
+COVERED_FUNC: hits: 4 edges: 5/7 big_f318 /work/big/big3.c:22
+  UNCOVERED_PC: /work/big/big3.c:22
+  UNCOVERED_PC: /work/big/big3.c:22
+COVERED_FUNC: hits: 4 edges: 5/7 big_f319 /work/big/big3.c:23
+  UNCOVERED_PC: /work/big/big3.c:23
+  UNCOVERED_PC: /work/big/big3.c:23
+COVERED_FUNC: hits: 4 edges: 5/7 big_f320 /work/big/big3.c:24
+  UNCOVERED_PC: /work/big/big3.c:24
+  UNCOVERED_PC: /work/big/big3.c:24
+COVERED_FUNC: hits: 4 edges: 5/7 big_f321 /work/big/big3.c:25
+  UNCOVERED_PC: /work/big/big3.c:25
+  UNCOVERED_PC: /work/big/big3.c:25
+COVERED_FUNC: hits: 4 edges: 5/7 big_f322 /work/big/big3.c:26
+  UNCOVERED_PC: /work/big/big3.c:26
+  UNCOVERED_PC: /work/big/big3.c:26
+COVERED_FUNC: hits: 5 edges: 5/7 big_f323 /work/big/big3.c:27
+  UNCOVERED_PC: /work/big/big3.c:27
+  UNCOVERED_PC: /work/big/big3.c:27
+COVERED_FUNC: hits: 4 edges: 5/7 big_f324 /work/big/big3.c:28
+  UNCOVERED_PC: /work/big/big3.c:28
+  UNCOVERED_PC: /work/big/big3.c:28
+COVERED_FUNC: hits: 5 edges: 5/7 big_f325 /work/big/big3.c:29
+  UNCOVERED_PC: /work/big/big3.c:29
+  UNCOVERED_PC: /work/big/big3.c:29
+COVERED_FUNC: hits: 4 edges: 5/7 big_f326 /work/big/big3.c:30
+  UNCOVERED_PC: /work/big/big3.c:30
+  UNCOVERED_PC: /work/big/big3.c:30
+COVERED_FUNC: hits: 4 edges: 5/7 big_f327 /work/big/big3.c:31
+  UNCOVERED_PC: /work/big/big3.c:31
+  UNCOVERED_PC: /work/big/big3.c:31
+COVERED_FUNC: hits: 4 edges: 5/7 big_f328 /work/big/big3.c:32
+  UNCOVERED_PC: /work/big/big3.c:32
+  UNCOVERED_PC: /work/big/big3.c:32
+COVERED_FUNC: hits: 4 edges: 5/7 big_f329 /work/big/big3.c:33
+  UNCOVERED_PC: /work/big/big3.c:33
+  UNCOVERED_PC: /work/big/big3.c:33
+COVERED_FUNC: hits: 4 edges: 5/7 big_f330 /work/big/big3.c:34
+  UNCOVERED_PC: /work/big/big3.c:34
+  UNCOVERED_PC: /work/big/big3.c:34
+COVERED_FUNC: hits: 5 edges: 5/7 big_f331 /work/big/big3.c:35
+  UNCOVERED_PC: /work/big/big3.c:35
+  UNCOVERED_PC: /work/big/big3.c:35
+COVERED_FUNC: hits: 4 edges: 5/7 big_f332 /work/big/big3.c:36
+  UNCOVERED_PC: /work/big/big3.c:36
+  UNCOVERED_PC: /work/big/big3.c:36
+COVERED_FUNC: hits: 4 edges: 5/7 big_f333 /work/big/big3.c:37
+  UNCOVERED_PC: /work/big/big3.c:37
+  UNCOVERED_PC: /work/big/big3.c:37
+COVERED_FUNC: hits: 4 edges: 5/7 big_f334 /work/big/big3.c:38
+  UNCOVERED_PC: /work/big/big3.c:38
+  UNCOVERED_PC: /work/big/big3.c:38
+COVERED_FUNC: hits: 5 edges: 5/7 big_f335 /work/big/big3.c:39
+  UNCOVERED_PC: /work/big/big3.c:39
+  UNCOVERED_PC: /work/big/big3.c:39
+COVERED_FUNC: hits: 5 edges: 5/7 big_f336 /work/big/big3.c:40
+  UNCOVERED_PC: /work/big/big3.c:40
+  UNCOVERED_PC: /work/big/big3.c:40
+COVERED_FUNC: hits: 4 edges: 5/7 big_f337 /work/big/big3.c:41
+  UNCOVERED_PC: /work/big/big3.c:41
+  UNCOVERED_PC: /work/big/big3.c:41
+COVERED_FUNC: hits: 4 edges: 5/7 big_f338 /work/big/big3.c:42
+  UNCOVERED_PC: /work/big/big3.c:42
+  UNCOVERED_PC: /work/big/big3.c:42
+COVERED_FUNC: hits: 4 edges: 5/7 big_f339 /work/big/big3.c:43
+  UNCOVERED_PC: /work/big/big3.c:43
+  UNCOVERED_PC: /work/big/big3.c:43
+COVERED_FUNC: hits: 5 edges: 5/7 big_f340 /work/big/big3.c:44
+  UNCOVERED_PC: /work/big/big3.c:44
+  UNCOVERED_PC: /work/big/big3.c:44
+COVERED_FUNC: hits: 4 edges: 5/7 big_f341 /work/big/big3.c:45
+  UNCOVERED_PC: /work/big/big3.c:45
+  UNCOVERED_PC: /work/big/big3.c:45
+COVERED_FUNC: hits: 4 edges: 5/7 big_f342 /work/big/big3.c:46
+  UNCOVERED_PC: /work/big/big3.c:46
+  UNCOVERED_PC: /work/big/big3.c:46
+COVERED_FUNC: hits: 4 edges: 5/7 big_f343 /work/big/big3.c:47
+  UNCOVERED_PC: /work/big/big3.c:47
+  UNCOVERED_PC: /work/big/big3.c:47
+COVERED_FUNC: hits: 4 edges: 5/7 big_f344 /work/big/big3.c:48
+  UNCOVERED_PC: /work/big/big3.c:48
+  UNCOVERED_PC: /work/big/big3.c:48
+COVERED_FUNC: hits: 4 edges: 5/7 big_f345 /work/big/big3.c:49
+  UNCOVERED_PC: /work/big/big3.c:49
+  UNCOVERED_PC: /work/big/big3.c:49
+COVERED_FUNC: hits: 4 edges: 5/7 big_f346 /work/big/big3.c:50
+  UNCOVERED_PC: /work/big/big3.c:50
+  UNCOVERED_PC: /work/big/big3.c:50
+COVERED_FUNC: hits: 5 edges: 5/7 big_f347 /work/big/big3.c:51
+  UNCOVERED_PC: /work/big/big3.c:51
+  UNCOVERED_PC: /work/big/big3.c:51
+COVERED_FUNC: hits: 5 edges: 5/7 big_f348 /work/big/big3.c:52
+  UNCOVERED_PC: /work/big/big3.c:52
+  UNCOVERED_PC: /work/big/big3.c:52
+COVERED_FUNC: hits: 4 edges: 5/7 big_f349 /work/big/big3.c:53
+  UNCOVERED_PC: /work/big/big3.c:53
+  UNCOVERED_PC: /work/big/big3.c:53
+COVERED_FUNC: hits: 4 edges: 5/7 big_f350 /work/big/big3.c:54
+  UNCOVERED_PC: /work/big/big3.c:54
+  UNCOVERED_PC: /work/big/big3.c:54
+COVERED_FUNC: hits: 5 edges: 5/7 big_f351 /work/big/big3.c:55
+  UNCOVERED_PC: /work/big/big3.c:55
+  UNCOVERED_PC: /work/big/big3.c:55
+COVERED_FUNC: hits: 4 edges: 5/7 big_f352 /work/big/big3.c:56
+  UNCOVERED_PC: /work/big/big3.c:56
+  UNCOVERED_PC: /work/big/big3.c:56
+COVERED_FUNC: hits: 4 edges: 5/7 big_f353 /work/big/big3.c:57
+  UNCOVERED_PC: /work/big/big3.c:57
+  UNCOVERED_PC: /work/big/big3.c:57
+COVERED_FUNC: hits: 4 edges: 5/7 big_f354 /work/big/big3.c:58
+  UNCOVERED_PC: /work/big/big3.c:58
+  UNCOVERED_PC: /work/big/big3.c:58
+COVERED_FUNC: hits: 4 edges: 5/7 big_f355 /work/big/big3.c:59
+  UNCOVERED_PC: /work/big/big3.c:59
+  UNCOVERED_PC: /work/big/big3.c:59
+COVERED_FUNC: hits: 4 edges: 5/7 big_f356 /work/big/big3.c:60
+  UNCOVERED_PC: /work/big/big3.c:60
+  UNCOVERED_PC: /work/big/big3.c:60
+COVERED_FUNC: hits: 5 edges: 5/7 big_f357 /work/big/big3.c:61
+  UNCOVERED_PC: /work/big/big3.c:61
+  UNCOVERED_PC: /work/big/big3.c:61
+COVERED_FUNC: hits: 4 edges: 5/7 big_f358 /work/big/big3.c:62
+  UNCOVERED_PC: /work/big/big3.c:62
+  UNCOVERED_PC: /work/big/big3.c:62
+COVERED_FUNC: hits: 5 edges: 5/7 big_f359 /work/big/big3.c:63
+  UNCOVERED_PC: /work/big/big3.c:63
+  UNCOVERED_PC: /work/big/big3.c:63
+COVERED_FUNC: hits: 4 edges: 5/7 big_f360 /work/big/big3.c:64
+  UNCOVERED_PC: /work/big/big3.c:64
+  UNCOVERED_PC: /work/big/big3.c:64
+COVERED_FUNC: hits: 4 edges: 5/7 big_f361 /work/big/big3.c:65
+  UNCOVERED_PC: /work/big/big3.c:65
+  UNCOVERED_PC: /work/big/big3.c:65
+COVERED_FUNC: hits: 4 edges: 5/7 big_f362 /work/big/big3.c:66
+  UNCOVERED_PC: /work/big/big3.c:66
+  UNCOVERED_PC: /work/big/big3.c:66
+COVERED_FUNC: hits: 4 edges: 5/7 big_f363 /work/big/big3.c:67
+  UNCOVERED_PC: /work/big/big3.c:67
+  UNCOVERED_PC: /work/big/big3.c:67
+COVERED_FUNC: hits: 4 edges: 5/7 big_f364 /work/big/big3.c:68
+  UNCOVERED_PC: /work/big/big3.c:68
+  UNCOVERED_PC: /work/big/big3.c:68
+COVERED_FUNC: hits: 4 edges: 5/7 big_f365 /work/big/big3.c:69
+  UNCOVERED_PC: /work/big/big3.c:69
+  UNCOVERED_PC: /work/big/big3.c:69
+COVERED_FUNC: hits: 4 edges: 5/7 big_f366 /work/big/big3.c:70
+  UNCOVERED_PC: /work/big/big3.c:70
+  UNCOVERED_PC: /work/big/big3.c:70
+COVERED_FUNC: hits: 5 edges: 5/7 big_f367 /work/big/big3.c:71
+  UNCOVERED_PC: /work/big/big3.c:71
+  UNCOVERED_PC: /work/big/big3.c:71
+COVERED_FUNC: hits: 4 edges: 5/7 big_f368 /work/big/big3.c:72
+  UNCOVERED_PC: /work/big/big3.c:72
+  UNCOVERED_PC: /work/big/big3.c:72
+COVERED_FUNC: hits: 4 edges: 5/7 big_f369 /work/big/big3.c:73
+  UNCOVERED_PC: /work/big/big3.c:73
+  UNCOVERED_PC: /work/big/big3.c:73
+COVERED_FUNC: hits: 4 edges: 5/7 big_f370 /work/big/big3.c:74
+  UNCOVERED_PC: /work/big/big3.c:74
+  UNCOVERED_PC: /work/big/big3.c:74
+COVERED_FUNC: hits: 4 edges: 5/7 big_f371 /work/big/big3.c:75
+  UNCOVERED_PC: /work/big/big3.c:75
+  UNCOVERED_PC: /work/big/big3.c:75
+COVERED_FUNC: hits: 4 edges: 5/7 big_f372 /work/big/big3.c:76
+  UNCOVERED_PC: /work/big/big3.c:76
+  UNCOVERED_PC: /work/big/big3.c:76
+COVERED_FUNC: hits: 4 edges: 5/7 big_f373 /work/big/big3.c:77
+  UNCOVERED_PC: /work/big/big3.c:77
+  UNCOVERED_PC: /work/big/big3.c:77
+COVERED_FUNC: hits: 5 edges: 5/7 big_f374 /work/big/big3.c:78
+  UNCOVERED_PC: /work/big/big3.c:78
+  UNCOVERED_PC: /work/big/big3.c:78
+COVERED_FUNC: hits: 4 edges: 5/7 big_f375 /work/big/big3.c:79
+  UNCOVERED_PC: /work/big/big3.c:79
+  UNCOVERED_PC: /work/big/big3.c:79
+COVERED_FUNC: hits: 4 edges: 5/7 big_f376 /work/big/big3.c:80
+  UNCOVERED_PC: /work/big/big3.c:80
+  UNCOVERED_PC: /work/big/big3.c:80
+COVERED_FUNC: hits: 5 edges: 5/7 big_f377 /work/big/big3.c:81
+  UNCOVERED_PC: /work/big/big3.c:81
+  UNCOVERED_PC: /work/big/big3.c:81
+COVERED_FUNC: hits: 4 edges: 5/7 big_f378 /work/big/big3.c:82
+  UNCOVERED_PC: /work/big/big3.c:82
+  UNCOVERED_PC: /work/big/big3.c:82
+COVERED_FUNC: hits: 4 edges: 5/7 big_f379 /work/big/big3.c:83
+  UNCOVERED_PC: /work/big/big3.c:83
+  UNCOVERED_PC: /work/big/big3.c:83
+COVERED_FUNC: hits: 4 edges: 5/7 big_f380 /work/big/big3.c:84
+  UNCOVERED_PC: /work/big/big3.c:84
+  UNCOVERED_PC: /work/big/big3.c:84
+COVERED_FUNC: hits: 4 edges: 5/7 big_f381 /work/big/big3.c:85
+  UNCOVERED_PC: /work/big/big3.c:85
+  UNCOVERED_PC: /work/big/big3.c:85
+COVERED_FUNC: hits: 4 edges: 5/7 big_f382 /work/big/big3.c:86
+  UNCOVERED_PC: /work/big/big3.c:86
+  UNCOVERED_PC: /work/big/big3.c:86
+COVERED_FUNC: hits: 4 edges: 5/7 big_f383 /work/big/big3.c:87
+  UNCOVERED_PC: /work/big/big3.c:87
+  UNCOVERED_PC: /work/big/big3.c:87
+COVERED_FUNC: hits: 5 edges: 5/7 big_f384 /work/big/big3.c:88
+  UNCOVERED_PC: /work/big/big3.c:88
+  UNCOVERED_PC: /work/big/big3.c:88
+COVERED_FUNC: hits: 4 edges: 5/7 big_f385 /work/big/big3.c:89
+  UNCOVERED_PC: /work/big/big3.c:89
+  UNCOVERED_PC: /work/big/big3.c:89
+COVERED_FUNC: hits: 4 edges: 5/7 big_f386 /work/big/big3.c:90
+  UNCOVERED_PC: /work/big/big3.c:90
+  UNCOVERED_PC: /work/big/big3.c:90
+COVERED_FUNC: hits: 4 edges: 5/7 big_f387 /work/big/big3.c:91
+  UNCOVERED_PC: /work/big/big3.c:91
+  UNCOVERED_PC: /work/big/big3.c:91
+COVERED_FUNC: hits: 4 edges: 5/7 big_f388 /work/big/big3.c:92
+  UNCOVERED_PC: /work/big/big3.c:92
+  UNCOVERED_PC: /work/big/big3.c:92
+COVERED_FUNC: hits: 5 edges: 5/7 big_f389 /work/big/big3.c:93
+  UNCOVERED_PC: /work/big/big3.c:93
+  UNCOVERED_PC: /work/big/big3.c:93
+COVERED_FUNC: hits: 5 edges: 5/7 big_f390 /work/big/big3.c:94
+  UNCOVERED_PC: /work/big/big3.c:94
+  UNCOVERED_PC: /work/big/big3.c:94
+COVERED_FUNC: hits: 4 edges: 5/7 big_f391 /work/big/big3.c:95
+  UNCOVERED_PC: /work/big/big3.c:95
+  UNCOVERED_PC: /work/big/big3.c:95
+COVERED_FUNC: hits: 4 edges: 5/7 big_f392 /work/big/big3.c:96
+  UNCOVERED_PC: /work/big/big3.c:96
+  UNCOVERED_PC: /work/big/big3.c:96
+COVERED_FUNC: hits: 4 edges: 5/7 big_f393 /work/big/big3.c:97
+  UNCOVERED_PC: /work/big/big3.c:97
+  UNCOVERED_PC: /work/big/big3.c:97
+COVERED_FUNC: hits: 4 edges: 5/7 big_f394 /work/big/big3.c:98
+  UNCOVERED_PC: /work/big/big3.c:98
+  UNCOVERED_PC: /work/big/big3.c:98
+COVERED_FUNC: hits: 4 edges: 5/7 big_f395 /work/big/big3.c:99
+  UNCOVERED_PC: /work/big/big3.c:99
+  UNCOVERED_PC: /work/big/big3.c:99
+COVERED_FUNC: hits: 4 edges: 5/7 big_f396 /work/big/big3.c:100
+  UNCOVERED_PC: /work/big/big3.c:100
+  UNCOVERED_PC: /work/big/big3.c:100
+COVERED_FUNC: hits: 5 edges: 5/7 big_f397 /work/big/big3.c:101
+  UNCOVERED_PC: /work/big/big3.c:101
+  UNCOVERED_PC: /work/big/big3.c:101
+COVERED_FUNC: hits: 4 edges: 5/7 big_f398 /work/big/big3.c:102
+  UNCOVERED_PC: /work/big/big3.c:102
+  UNCOVERED_PC: /work/big/big3.c:102
+COVERED_FUNC: hits: 4 edges: 5/7 big_f399 /work/big/big3.c:103
+  UNCOVERED_PC: /work/big/big3.c:103
+  UNCOVERED_PC: /work/big/big3.c:103
+COVERED_FUNC: hits: 4 edges: 5/7 big_f400 /work/big/big4.c:4
+  UNCOVERED_PC: /work/big/big4.c:4
+  UNCOVERED_PC: /work/big/big4.c:4
+COVERED_FUNC: hits: 4 edges: 5/7 big_f401 /work/big/big4.c:5
+  UNCOVERED_PC: /work/big/big4.c:5
+  UNCOVERED_PC: /work/big/big4.c:5
+COVERED_FUNC: hits: 4 edges: 5/7 big_f402 /work/big/big4.c:6
+  UNCOVERED_PC: /work/big/big4.c:6
+  UNCOVERED_PC: /work/big/big4.c:6
+COVERED_FUNC: hits: 4 edges: 5/7 big_f403 /work/big/big4.c:7
+  UNCOVERED_PC: /work/big/big4.c:7
+  UNCOVERED_PC: /work/big/big4.c:7
+COVERED_FUNC: hits: 4 edges: 5/7 big_f404 /work/big/big4.c:8
+  UNCOVERED_PC: /work/big/big4.c:8
+  UNCOVERED_PC: /work/big/big4.c:8
+COVERED_FUNC: hits: 5 edges: 5/7 big_f405 /work/big/big4.c:9
+  UNCOVERED_PC: /work/big/big4.c:9
+  UNCOVERED_PC: /work/big/big4.c:9
+COVERED_FUNC: hits: 4 edges: 5/7 big_f406 /work/big/big4.c:10
+  UNCOVERED_PC: /work/big/big4.c:10
+  UNCOVERED_PC: /work/big/big4.c:10
+COVERED_FUNC: hits: 4 edges: 5/7 big_f407 /work/big/big4.c:11
+  UNCOVERED_PC: /work/big/big4.c:11
+  UNCOVERED_PC: /work/big/big4.c:11
+COVERED_FUNC: hits: 5 edges: 5/7 big_f408 /work/big/big4.c:12
+  UNCOVERED_PC: /work/big/big4.c:12
+  UNCOVERED_PC: /work/big/big4.c:12
+COVERED_FUNC: hits: 5 edges: 5/7 big_f409 /work/big/big4.c:13
+  UNCOVERED_PC: /work/big/big4.c:13
+  UNCOVERED_PC: /work/big/big4.c:13
+COVERED_FUNC: hits: 4 edges: 5/7 big_f410 /work/big/big4.c:14
+  UNCOVERED_PC: /work/big/big4.c:14
+  UNCOVERED_PC: /work/big/big4.c:14
+COVERED_FUNC: hits: 4 edges: 5/7 big_f411 /work/big/big4.c:15
+  UNCOVERED_PC: /work/big/big4.c:15
+  UNCOVERED_PC: /work/big/big4.c:15
+COVERED_FUNC: hits: 4 edges: 5/7 big_f412 /work/big/big4.c:16
+  UNCOVERED_PC: /work/big/big4.c:16
+  UNCOVERED_PC: /work/big/big4.c:16
+COVERED_FUNC: hits: 5 edges: 5/7 big_f413 /work/big/big4.c:17
+  UNCOVERED_PC: /work/big/big4.c:17
+  UNCOVERED_PC: /work/big/big4.c:17
+COVERED_FUNC: hits: 5 edges: 5/7 big_f414 /work/big/big4.c:18
+  UNCOVERED_PC: /work/big/big4.c:18
+  UNCOVERED_PC: /work/big/big4.c:18
+COVERED_FUNC: hits: 5 edges: 5/7 big_f415 /work/big/big4.c:19
+  UNCOVERED_PC: /work/big/big4.c:19
+  UNCOVERED_PC: /work/big/big4.c:19
+COVERED_FUNC: hits: 4 edges: 5/7 big_f416 /work/big/big4.c:20
+  UNCOVERED_PC: /work/big/big4.c:20
+  UNCOVERED_PC: /work/big/big4.c:20
+COVERED_FUNC: hits: 4 edges: 5/7 big_f417 /work/big/big4.c:21
+  UNCOVERED_PC: /work/big/big4.c:21
+  UNCOVERED_PC: /work/big/big4.c:21
+COVERED_FUNC: hits: 4 edges: 5/7 big_f418 /work/big/big4.c:22
+  UNCOVERED_PC: /work/big/big4.c:22
+  UNCOVERED_PC: /work/big/big4.c:22
+COVERED_FUNC: hits: 4 edges: 5/7 big_f419 /work/big/big4.c:23
+  UNCOVERED_PC: /work/big/big4.c:23
+  UNCOVERED_PC: /work/big/big4.c:23
+COVERED_FUNC: hits: 4 edges: 5/7 big_f420 /work/big/big4.c:24
+  UNCOVERED_PC: /work/big/big4.c:24
+  UNCOVERED_PC: /work/big/big4.c:24
+COVERED_FUNC: hits: 4 edges: 5/7 big_f421 /work/big/big4.c:25
+  UNCOVERED_PC: /work/big/big4.c:25
+  UNCOVERED_PC: /work/big/big4.c:25
+COVERED_FUNC: hits: 4 edges: 5/7 big_f422 /work/big/big4.c:26
+  UNCOVERED_PC: /work/big/big4.c:26
+  UNCOVERED_PC: /work/big/big4.c:26
+COVERED_FUNC: hits: 5 edges: 5/7 big_f423 /work/big/big4.c:27
+  UNCOVERED_PC: /work/big/big4.c:27
+  UNCOVERED_PC: /work/big/big4.c:27
+COVERED_FUNC: hits: 5 edges: 5/7 big_f424 /work/big/big4.c:28
+  UNCOVERED_PC: /work/big/big4.c:28
+  UNCOVERED_PC: /work/big/big4.c:28
+COVERED_FUNC: hits: 5 edges: 5/7 big_f425 /work/big/big4.c:29
+  UNCOVERED_PC: /work/big/big4.c:29
+  UNCOVERED_PC: /work/big/big4.c:29
+COVERED_FUNC: hits: 4 edges: 5/7 big_f426 /work/big/big4.c:30
+  UNCOVERED_PC: /work/big/big4.c:30
+  UNCOVERED_PC: /work/big/big4.c:30
+COVERED_FUNC: hits: 5 edges: 5/7 big_f427 /work/big/big4.c:31
+  UNCOVERED_PC: /work/big/big4.c:31
+  UNCOVERED_PC: /work/big/big4.c:31
+COVERED_FUNC: hits: 4 edges: 5/7 big_f428 /work/big/big4.c:32
+  UNCOVERED_PC: /work/big/big4.c:32
+  UNCOVERED_PC: /work/big/big4.c:32
+COVERED_FUNC: hits: 4 edges: 5/7 big_f429 /work/big/big4.c:33
+  UNCOVERED_PC: /work/big/big4.c:33
+  UNCOVERED_PC: /work/big/big4.c:33
+COVERED_FUNC: hits: 5 edges: 5/7 big_f430 /work/big/big4.c:34
+  UNCOVERED_PC: /work/big/big4.c:34
+  UNCOVERED_PC: /work/big/big4.c:34
+COVERED_FUNC: hits: 4 edges: 5/7 big_f431 /work/big/big4.c:35
+  UNCOVERED_PC: /work/big/big4.c:35
+  UNCOVERED_PC: /work/big/big4.c:35
+COVERED_FUNC: hits: 4 edges: 5/7 big_f432 /work/big/big4.c:36
+  UNCOVERED_PC: /work/big/big4.c:36
+  UNCOVERED_PC: /work/big/big4.c:36
+COVERED_FUNC: hits: 5 edges: 5/7 big_f433 /work/big/big4.c:37
+  UNCOVERED_PC: /work/big/big4.c:37
+  UNCOVERED_PC: /work/big/big4.c:37
+COVERED_FUNC: hits: 4 edges: 5/7 big_f434 /work/big/big4.c:38
+  UNCOVERED_PC: /work/big/big4.c:38
+  UNCOVERED_PC: /work/big/big4.c:38
+COVERED_FUNC: hits: 4 edges: 5/7 big_f435 /work/big/big4.c:39
+  UNCOVERED_PC: /work/big/big4.c:39
+  UNCOVERED_PC: /work/big/big4.c:39
+COVERED_FUNC: hits: 5 edges: 5/7 big_f436 /work/big/big4.c:40
+  UNCOVERED_PC: /work/big/big4.c:40
+  UNCOVERED_PC: /work/big/big4.c:40
+COVERED_FUNC: hits: 4 edges: 5/7 big_f437 /work/big/big4.c:41
+  UNCOVERED_PC: /work/big/big4.c:41
+  UNCOVERED_PC: /work/big/big4.c:41
+COVERED_FUNC: hits: 4 edges: 5/7 big_f438 /work/big/big4.c:42
+  UNCOVERED_PC: /work/big/big4.c:42
+  UNCOVERED_PC: /work/big/big4.c:42
+COVERED_FUNC: hits: 5 edges: 5/7 big_f439 /work/big/big4.c:43
+  UNCOVERED_PC: /work/big/big4.c:43
+  UNCOVERED_PC: /work/big/big4.c:43
+COVERED_FUNC: hits: 4 edges: 5/7 big_f440 /work/big/big4.c:44
+  UNCOVERED_PC: /work/big/big4.c:44
+  UNCOVERED_PC: /work/big/big4.c:44
+COVERED_FUNC: hits: 4 edges: 5/7 big_f441 /work/big/big4.c:45
+  UNCOVERED_PC: /work/big/big4.c:45
+  UNCOVERED_PC: /work/big/big4.c:45
+COVERED_FUNC: hits: 5 edges: 5/7 big_f442 /work/big/big4.c:46
+  UNCOVERED_PC: /work/big/big4.c:46
+  UNCOVERED_PC: /work/big/big4.c:46
+COVERED_FUNC: hits: 4 edges: 5/7 big_f443 /work/big/big4.c:47
+  UNCOVERED_PC: /work/big/big4.c:47
+  UNCOVERED_PC: /work/big/big4.c:47
+COVERED_FUNC: hits: 5 edges: 5/7 big_f444 /work/big/big4.c:48
+  UNCOVERED_PC: /work/big/big4.c:48
+  UNCOVERED_PC: /work/big/big4.c:48
+COVERED_FUNC: hits: 5 edges: 5/7 big_f445 /work/big/big4.c:49
+  UNCOVERED_PC: /work/big/big4.c:49
+  UNCOVERED_PC: /work/big/big4.c:49
+COVERED_FUNC: hits: 5 edges: 5/7 big_f446 /work/big/big4.c:50
+  UNCOVERED_PC: /work/big/big4.c:50
+  UNCOVERED_PC: /work/big/big4.c:50
+COVERED_FUNC: hits: 4 edges: 5/7 big_f447 /work/big/big4.c:51
+  UNCOVERED_PC: /work/big/big4.c:51
+  UNCOVERED_PC: /work/big/big4.c:51
+COVERED_FUNC: hits: 5 edges: 5/7 big_f448 /work/big/big4.c:52
+  UNCOVERED_PC: /work/big/big4.c:52
+  UNCOVERED_PC: /work/big/big4.c:52
+COVERED_FUNC: hits: 4 edges: 5/7 big_f449 /work/big/big4.c:53
+  UNCOVERED_PC: /work/big/big4.c:53
+  UNCOVERED_PC: /work/big/big4.c:53
+COVERED_FUNC: hits: 5 edges: 5/7 big_f450 /work/big/big4.c:54
+  UNCOVERED_PC: /work/big/big4.c:54
+  UNCOVERED_PC: /work/big/big4.c:54
+COVERED_FUNC: hits: 4 edges: 5/7 big_f451 /work/big/big4.c:55
+  UNCOVERED_PC: /work/big/big4.c:55
+  UNCOVERED_PC: /work/big/big4.c:55
+COVERED_FUNC: hits: 5 edges: 5/7 big_f452 /work/big/big4.c:56
+  UNCOVERED_PC: /work/big/big4.c:56
+  UNCOVERED_PC: /work/big/big4.c:56
+COVERED_FUNC: hits: 4 edges: 5/7 big_f453 /work/big/big4.c:57
+  UNCOVERED_PC: /work/big/big4.c:57
+  UNCOVERED_PC: /work/big/big4.c:57
+COVERED_FUNC: hits: 4 edges: 5/7 big_f454 /work/big/big4.c:58
+  UNCOVERED_PC: /work/big/big4.c:58
+  UNCOVERED_PC: /work/big/big4.c:58
+COVERED_FUNC: hits: 5 edges: 5/7 big_f455 /work/big/big4.c:59
+  UNCOVERED_PC: /work/big/big4.c:59
+  UNCOVERED_PC: /work/big/big4.c:59
+COVERED_FUNC: hits: 4 edges: 5/7 big_f456 /work/big/big4.c:60
+  UNCOVERED_PC: /work/big/big4.c:60
+  UNCOVERED_PC: /work/big/big4.c:60
+COVERED_FUNC: hits: 5 edges: 5/7 big_f457 /work/big/big4.c:61
+  UNCOVERED_PC: /work/big/big4.c:61
+  UNCOVERED_PC: /work/big/big4.c:61
+COVERED_FUNC: hits: 4 edges: 5/7 big_f458 /work/big/big4.c:62
+  UNCOVERED_PC: /work/big/big4.c:62
+  UNCOVERED_PC: /work/big/big4.c:62
+COVERED_FUNC: hits: 4 edges: 5/7 big_f459 /work/big/big4.c:63
+  UNCOVERED_PC: /work/big/big4.c:63
+  UNCOVERED_PC: /work/big/big4.c:63
+COVERED_FUNC: hits: 4 edges: 5/7 big_f460 /work/big/big4.c:64
+  UNCOVERED_PC: /work/big/big4.c:64
+  UNCOVERED_PC: /work/big/big4.c:64
+COVERED_FUNC: hits: 4 edges: 5/7 big_f461 /work/big/big4.c:65
+  UNCOVERED_PC: /work/big/big4.c:65
+  UNCOVERED_PC: /work/big/big4.c:65
+COVERED_FUNC: hits: 5 edges: 5/7 big_f462 /work/big/big4.c:66
+  UNCOVERED_PC: /work/big/big4.c:66
+  UNCOVERED_PC: /work/big/big4.c:66
+COVERED_FUNC: hits: 5 edges: 5/7 big_f463 /work/big/big4.c:67
+  UNCOVERED_PC: /work/big/big4.c:67
+  UNCOVERED_PC: /work/big/big4.c:67
+COVERED_FUNC: hits: 4 edges: 5/7 big_f464 /work/big/big4.c:68
+  UNCOVERED_PC: /work/big/big4.c:68
+  UNCOVERED_PC: /work/big/big4.c:68
+COVERED_FUNC: hits: 5 edges: 5/7 big_f465 /work/big/big4.c:69
+  UNCOVERED_PC: /work/big/big4.c:69
+  UNCOVERED_PC: /work/big/big4.c:69
+COVERED_FUNC: hits: 5 edges: 5/7 big_f466 /work/big/big4.c:70
+  UNCOVERED_PC: /work/big/big4.c:70
+  UNCOVERED_PC: /work/big/big4.c:70
+COVERED_FUNC: hits: 4 edges: 5/7 big_f467 /work/big/big4.c:71
+  UNCOVERED_PC: /work/big/big4.c:71
+  UNCOVERED_PC: /work/big/big4.c:71
+COVERED_FUNC: hits: 4 edges: 5/7 big_f468 /work/big/big4.c:72
+  UNCOVERED_PC: /work/big/big4.c:72
+  UNCOVERED_PC: /work/big/big4.c:72
+COVERED_FUNC: hits: 4 edges: 5/7 big_f469 /work/big/big4.c:73
+  UNCOVERED_PC: /work/big/big4.c:73
+  UNCOVERED_PC: /work/big/big4.c:73
+COVERED_FUNC: hits: 4 edges: 5/7 big_f470 /work/big/big4.c:74
+  UNCOVERED_PC: /work/big/big4.c:74
+  UNCOVERED_PC: /work/big/big4.c:74
+COVERED_FUNC: hits: 4 edges: 5/7 big_f471 /work/big/big4.c:75
+  UNCOVERED_PC: /work/big/big4.c:75
+  UNCOVERED_PC: /work/big/big4.c:75
+COVERED_FUNC: hits: 5 edges: 5/7 big_f472 /work/big/big4.c:76
+  UNCOVERED_PC: /work/big/big4.c:76
+  UNCOVERED_PC: /work/big/big4.c:76
+COVERED_FUNC: hits: 4 edges: 5/7 big_f473 /work/big/big4.c:77
+  UNCOVERED_PC: /work/big/big4.c:77
+  UNCOVERED_PC: /work/big/big4.c:77
+COVERED_FUNC: hits: 4 edges: 5/7 big_f474 /work/big/big4.c:78
+  UNCOVERED_PC: /work/big/big4.c:78
+  UNCOVERED_PC: /work/big/big4.c:78
+COVERED_FUNC: hits: 4 edges: 5/7 big_f475 /work/big/big4.c:79
+  UNCOVERED_PC: /work/big/big4.c:79
+  UNCOVERED_PC: /work/big/big4.c:79
+COVERED_FUNC: hits: 4 edges: 5/7 big_f476 /work/big/big4.c:80
+  UNCOVERED_PC: /work/big/big4.c:80
+  UNCOVERED_PC: /work/big/big4.c:80
+COVERED_FUNC: hits: 4 edges: 5/7 big_f477 /work/big/big4.c:81
+  UNCOVERED_PC: /work/big/big4.c:81
+  UNCOVERED_PC: /work/big/big4.c:81
+COVERED_FUNC: hits: 4 edges: 5/7 big_f478 /work/big/big4.c:82
+  UNCOVERED_PC: /work/big/big4.c:82
+  UNCOVERED_PC: /work/big/big4.c:82
+COVERED_FUNC: hits: 5 edges: 5/7 big_f479 /work/big/big4.c:83
+  UNCOVERED_PC: /work/big/big4.c:83
+  UNCOVERED_PC: /work/big/big4.c:83
+COVERED_FUNC: hits: 4 edges: 5/7 big_f480 /work/big/big4.c:84
+  UNCOVERED_PC: /work/big/big4.c:84
+  UNCOVERED_PC: /work/big/big4.c:84
+COVERED_FUNC: hits: 4 edges: 5/7 big_f481 /work/big/big4.c:85
+  UNCOVERED_PC: /work/big/big4.c:85
+  UNCOVERED_PC: /work/big/big4.c:85
+COVERED_FUNC: hits: 4 edges: 5/7 big_f482 /work/big/big4.c:86
+  UNCOVERED_PC: /work/big/big4.c:86
+  UNCOVERED_PC: /work/big/big4.c:86
+COVERED_FUNC: hits: 5 edges: 5/7 big_f483 /work/big/big4.c:87
+  UNCOVERED_PC: /work/big/big4.c:87
+  UNCOVERED_PC: /work/big/big4.c:87
+COVERED_FUNC: hits: 4 edges: 5/7 big_f484 /work/big/big4.c:88
+  UNCOVERED_PC: /work/big/big4.c:88
+  UNCOVERED_PC: /work/big/big4.c:88
+COVERED_FUNC: hits: 4 edges: 5/7 big_f485 /work/big/big4.c:89
+  UNCOVERED_PC: /work/big/big4.c:89
+  UNCOVERED_PC: /work/big/big4.c:89
+COVERED_FUNC: hits: 5 edges: 5/7 big_f486 /work/big/big4.c:90
+  UNCOVERED_PC: /work/big/big4.c:90
+  UNCOVERED_PC: /work/big/big4.c:90
+COVERED_FUNC: hits: 5 edges: 5/7 big_f487 /work/big/big4.c:91
+  UNCOVERED_PC: /work/big/big4.c:91
+  UNCOVERED_PC: /work/big/big4.c:91
+COVERED_FUNC: hits: 4 edges: 5/7 big_f488 /work/big/big4.c:92
+  UNCOVERED_PC: /work/big/big4.c:92
+  UNCOVERED_PC: /work/big/big4.c:92
+COVERED_FUNC: hits: 4 edges: 5/7 big_f489 /work/big/big4.c:93
+  UNCOVERED_PC: /work/big/big4.c:93
+  UNCOVERED_PC: /work/big/big4.c:93
+COVERED_FUNC: hits: 4 edges: 5/7 big_f490 /work/big/big4.c:94
+  UNCOVERED_PC: /work/big/big4.c:94
+  UNCOVERED_PC: /work/big/big4.c:94
+COVERED_FUNC: hits: 5 edges: 5/7 big_f491 /work/big/big4.c:95
+  UNCOVERED_PC: /work/big/big4.c:95
+  UNCOVERED_PC: /work/big/big4.c:95
+COVERED_FUNC: hits: 4 edges: 5/7 big_f492 /work/big/big4.c:96
+  UNCOVERED_PC: /work/big/big4.c:96
+  UNCOVERED_PC: /work/big/big4.c:96
+COVERED_FUNC: hits: 5 edges: 5/7 big_f493 /work/big/big4.c:97
+  UNCOVERED_PC: /work/big/big4.c:97
+  UNCOVERED_PC: /work/big/big4.c:97
+COVERED_FUNC: hits: 4 edges: 5/7 big_f494 /work/big/big4.c:98
+  UNCOVERED_PC: /work/big/big4.c:98
+  UNCOVERED_PC: /work/big/big4.c:98
+COVERED_FUNC: hits: 4 edges: 5/7 big_f495 /work/big/big4.c:99
+  UNCOVERED_PC: /work/big/big4.c:99
+  UNCOVERED_PC: /work/big/big4.c:99
+COVERED_FUNC: hits: 4 edges: 5/7 big_f496 /work/big/big4.c:100
+  UNCOVERED_PC: /work/big/big4.c:100
+  UNCOVERED_PC: /work/big/big4.c:100
+COVERED_FUNC: hits: 4 edges: 5/7 big_f497 /work/big/big4.c:101
+  UNCOVERED_PC: /work/big/big4.c:101
+  UNCOVERED_PC: /work/big/big4.c:101
+COVERED_FUNC: hits: 5 edges: 5/7 big_f498 /work/big/big4.c:102
+  UNCOVERED_PC: /work/big/big4.c:102
+  UNCOVERED_PC: /work/big/big4.c:102
+COVERED_FUNC: hits: 5 edges: 5/7 big_f499 /work/big/big4.c:103
+  UNCOVERED_PC: /work/big/big4.c:103
+  UNCOVERED_PC: /work/big/big4.c:103
+COVERED_FUNC: hits: 4 edges: 5/7 big_f500 /work/big/big5.c:4
+  UNCOVERED_PC: /work/big/big5.c:4
+  UNCOVERED_PC: /work/big/big5.c:4
+COVERED_FUNC: hits: 5 edges: 5/7 big_f501 /work/big/big5.c:5
+  UNCOVERED_PC: /work/big/big5.c:5
+  UNCOVERED_PC: /work/big/big5.c:5
+COVERED_FUNC: hits: 5 edges: 5/7 big_f502 /work/big/big5.c:6
+  UNCOVERED_PC: /work/big/big5.c:6
+  UNCOVERED_PC: /work/big/big5.c:6
+COVERED_FUNC: hits: 5 edges: 5/7 big_f503 /work/big/big5.c:7
+  UNCOVERED_PC: /work/big/big5.c:7
+  UNCOVERED_PC: /work/big/big5.c:7
+COVERED_FUNC: hits: 4 edges: 5/7 big_f504 /work/big/big5.c:8
+  UNCOVERED_PC: /work/big/big5.c:8
+  UNCOVERED_PC: /work/big/big5.c:8
+COVERED_FUNC: hits: 4 edges: 5/7 big_f505 /work/big/big5.c:9
+  UNCOVERED_PC: /work/big/big5.c:9
+  UNCOVERED_PC: /work/big/big5.c:9
+COVERED_FUNC: hits: 5 edges: 5/7 big_f506 /work/big/big5.c:10
+  UNCOVERED_PC: /work/big/big5.c:10
+  UNCOVERED_PC: /work/big/big5.c:10
+COVERED_FUNC: hits: 5 edges: 5/7 big_f507 /work/big/big5.c:11
+  UNCOVERED_PC: /work/big/big5.c:11
+  UNCOVERED_PC: /work/big/big5.c:11
+COVERED_FUNC: hits: 4 edges: 5/7 big_f508 /work/big/big5.c:12
+  UNCOVERED_PC: /work/big/big5.c:12
+  UNCOVERED_PC: /work/big/big5.c:12
+COVERED_FUNC: hits: 4 edges: 5/7 big_f509 /work/big/big5.c:13
+  UNCOVERED_PC: /work/big/big5.c:13
+  UNCOVERED_PC: /work/big/big5.c:13
+COVERED_FUNC: hits: 5 edges: 5/7 big_f510 /work/big/big5.c:14
+  UNCOVERED_PC: /work/big/big5.c:14
+  UNCOVERED_PC: /work/big/big5.c:14
+COVERED_FUNC: hits: 4 edges: 5/7 big_f511 /work/big/big5.c:15
+  UNCOVERED_PC: /work/big/big5.c:15
+  UNCOVERED_PC: /work/big/big5.c:15
+COVERED_FUNC: hits: 4 edges: 5/7 big_f512 /work/big/big5.c:16
+  UNCOVERED_PC: /work/big/big5.c:16
+  UNCOVERED_PC: /work/big/big5.c:16
+COVERED_FUNC: hits: 4 edges: 5/7 big_f513 /work/big/big5.c:17
+  UNCOVERED_PC: /work/big/big5.c:17
+  UNCOVERED_PC: /work/big/big5.c:17
+COVERED_FUNC: hits: 5 edges: 5/7 big_f514 /work/big/big5.c:18
+  UNCOVERED_PC: /work/big/big5.c:18
+  UNCOVERED_PC: /work/big/big5.c:18
+COVERED_FUNC: hits: 4 edges: 5/7 big_f515 /work/big/big5.c:19
+  UNCOVERED_PC: /work/big/big5.c:19
+  UNCOVERED_PC: /work/big/big5.c:19
+COVERED_FUNC: hits: 4 edges: 5/7 big_f516 /work/big/big5.c:20
+  UNCOVERED_PC: /work/big/big5.c:20
+  UNCOVERED_PC: /work/big/big5.c:20
+COVERED_FUNC: hits: 4 edges: 5/7 big_f517 /work/big/big5.c:21
+  UNCOVERED_PC: /work/big/big5.c:21
+  UNCOVERED_PC: /work/big/big5.c:21
+COVERED_FUNC: hits: 5 edges: 5/7 big_f518 /work/big/big5.c:22
+  UNCOVERED_PC: /work/big/big5.c:22
+  UNCOVERED_PC: /work/big/big5.c:22
+COVERED_FUNC: hits: 4 edges: 5/7 big_f519 /work/big/big5.c:23
+  UNCOVERED_PC: /work/big/big5.c:23
+  UNCOVERED_PC: /work/big/big5.c:23
+COVERED_FUNC: hits: 4 edges: 5/7 big_f520 /work/big/big5.c:24
+  UNCOVERED_PC: /work/big/big5.c:24
+  UNCOVERED_PC: /work/big/big5.c:24
+COVERED_FUNC: hits: 5 edges: 5/7 big_f521 /work/big/big5.c:25
+  UNCOVERED_PC: /work/big/big5.c:25
+  UNCOVERED_PC: /work/big/big5.c:25
+COVERED_FUNC: hits: 4 edges: 5/7 big_f522 /work/big/big5.c:26
+  UNCOVERED_PC: /work/big/big5.c:26
+  UNCOVERED_PC: /work/big/big5.c:26
+COVERED_FUNC: hits: 4 edges: 5/7 big_f523 /work/big/big5.c:27
+  UNCOVERED_PC: /work/big/big5.c:27
+  UNCOVERED_PC: /work/big/big5.c:27
+COVERED_FUNC: hits: 5 edges: 5/7 big_f524 /work/big/big5.c:28
+  UNCOVERED_PC: /work/big/big5.c:28
+  UNCOVERED_PC: /work/big/big5.c:28
+COVERED_FUNC: hits: 4 edges: 5/7 big_f525 /work/big/big5.c:29
+  UNCOVERED_PC: /work/big/big5.c:29
+  UNCOVERED_PC: /work/big/big5.c:29
+COVERED_FUNC: hits: 4 edges: 5/7 big_f526 /work/big/big5.c:30
+  UNCOVERED_PC: /work/big/big5.c:30
+  UNCOVERED_PC: /work/big/big5.c:30
+COVERED_FUNC: hits: 4 edges: 5/7 big_f527 /work/big/big5.c:31
+  UNCOVERED_PC: /work/big/big5.c:31
+  UNCOVERED_PC: /work/big/big5.c:31
+COVERED_FUNC: hits: 5 edges: 5/7 big_f528 /work/big/big5.c:32
+  UNCOVERED_PC: /work/big/big5.c:32
+  UNCOVERED_PC: /work/big/big5.c:32
+COVERED_FUNC: hits: 4 edges: 5/7 big_f529 /work/big/big5.c:33
+  UNCOVERED_PC: /work/big/big5.c:33
+  UNCOVERED_PC: /work/big/big5.c:33
+COVERED_FUNC: hits: 5 edges: 5/7 big_f530 /work/big/big5.c:34
+  UNCOVERED_PC: /work/big/big5.c:34
+  UNCOVERED_PC: /work/big/big5.c:34
+COVERED_FUNC: hits: 4 edges: 5/7 big_f531 /work/big/big5.c:35
+  UNCOVERED_PC: /work/big/big5.c:35
+  UNCOVERED_PC: /work/big/big5.c:35
+COVERED_FUNC: hits: 5 edges: 5/7 big_f532 /work/big/big5.c:36
+  UNCOVERED_PC: /work/big/big5.c:36
+  UNCOVERED_PC: /work/big/big5.c:36
+COVERED_FUNC: hits: 4 edges: 5/7 big_f533 /work/big/big5.c:37
+  UNCOVERED_PC: /work/big/big5.c:37
+  UNCOVERED_PC: /work/big/big5.c:37
+COVERED_FUNC: hits: 4 edges: 5/7 big_f534 /work/big/big5.c:38
+  UNCOVERED_PC: /work/big/big5.c:38
+  UNCOVERED_PC: /work/big/big5.c:38
+COVERED_FUNC: hits: 4 edges: 5/7 big_f535 /work/big/big5.c:39
+  UNCOVERED_PC: /work/big/big5.c:39
+  UNCOVERED_PC: /work/big/big5.c:39
+COVERED_FUNC: hits: 4 edges: 5/7 big_f536 /work/big/big5.c:40
+  UNCOVERED_PC: /work/big/big5.c:40
+  UNCOVERED_PC: /work/big/big5.c:40
+COVERED_FUNC: hits: 5 edges: 5/7 big_f537 /work/big/big5.c:41
+  UNCOVERED_PC: /work/big/big5.c:41
+  UNCOVERED_PC: /work/big/big5.c:41
+COVERED_FUNC: hits: 5 edges: 5/7 big_f538 /work/big/big5.c:42
+  UNCOVERED_PC: /work/big/big5.c:42
+  UNCOVERED_PC: /work/big/big5.c:42
+COVERED_FUNC: hits: 4 edges: 5/7 big_f539 /work/big/big5.c:43
+  UNCOVERED_PC: /work/big/big5.c:43
+  UNCOVERED_PC: /work/big/big5.c:43
+COVERED_FUNC: hits: 4 edges: 5/7 big_f540 /work/big/big5.c:44
+  UNCOVERED_PC: /work/big/big5.c:44
+  UNCOVERED_PC: /work/big/big5.c:44
+COVERED_FUNC: hits: 4 edges: 5/7 big_f541 /work/big/big5.c:45
+  UNCOVERED_PC: /work/big/big5.c:45
+  UNCOVERED_PC: /work/big/big5.c:45
+COVERED_FUNC: hits: 4 edges: 5/7 big_f542 /work/big/big5.c:46
+  UNCOVERED_PC: /work/big/big5.c:46
+  UNCOVERED_PC: /work/big/big5.c:46
+COVERED_FUNC: hits: 4 edges: 5/7 big_f543 /work/big/big5.c:47
+  UNCOVERED_PC: /work/big/big5.c:47
+  UNCOVERED_PC: /work/big/big5.c:47
+COVERED_FUNC: hits: 4 edges: 5/7 big_f544 /work/big/big5.c:48
+  UNCOVERED_PC: /work/big/big5.c:48
+  UNCOVERED_PC: /work/big/big5.c:48
+COVERED_FUNC: hits: 4 edges: 5/7 big_f545 /work/big/big5.c:49
+  UNCOVERED_PC: /work/big/big5.c:49
+  UNCOVERED_PC: /work/big/big5.c:49
+COVERED_FUNC: hits: 5 edges: 5/7 big_f546 /work/big/big5.c:50
+  UNCOVERED_PC: /work/big/big5.c:50
+  UNCOVERED_PC: /work/big/big5.c:50
+COVERED_FUNC: hits: 4 edges: 5/7 big_f547 /work/big/big5.c:51
+  UNCOVERED_PC: /work/big/big5.c:51
+  UNCOVERED_PC: /work/big/big5.c:51
+COVERED_FUNC: hits: 4 edges: 5/7 big_f548 /work/big/big5.c:52
+  UNCOVERED_PC: /work/big/big5.c:52
+  UNCOVERED_PC: /work/big/big5.c:52
+COVERED_FUNC: hits: 4 edges: 5/7 big_f549 /work/big/big5.c:53
+  UNCOVERED_PC: /work/big/big5.c:53
+  UNCOVERED_PC: /work/big/big5.c:53
+COVERED_FUNC: hits: 4 edges: 5/7 big_f550 /work/big/big5.c:54
+  UNCOVERED_PC: /work/big/big5.c:54
+  UNCOVERED_PC: /work/big/big5.c:54
+COVERED_FUNC: hits: 4 edges: 5/7 big_f551 /work/big/big5.c:55
+  UNCOVERED_PC: /work/big/big5.c:55
+  UNCOVERED_PC: /work/big/big5.c:55
+COVERED_FUNC: hits: 4 edges: 5/7 big_f552 /work/big/big5.c:56
+  UNCOVERED_PC: /work/big/big5.c:56
+  UNCOVERED_PC: /work/big/big5.c:56
+COVERED_FUNC: hits: 5 edges: 5/7 big_f553 /work/big/big5.c:57
+  UNCOVERED_PC: /work/big/big5.c:57
+  UNCOVERED_PC: /work/big/big5.c:57
+COVERED_FUNC: hits: 4 edges: 5/7 big_f554 /work/big/big5.c:58
+  UNCOVERED_PC: /work/big/big5.c:58
+  UNCOVERED_PC: /work/big/big5.c:58
+COVERED_FUNC: hits: 4 edges: 5/7 big_f555 /work/big/big5.c:59
+  UNCOVERED_PC: /work/big/big5.c:59
+  UNCOVERED_PC: /work/big/big5.c:59
+COVERED_FUNC: hits: 4 edges: 5/7 big_f556 /work/big/big5.c:60
+  UNCOVERED_PC: /work/big/big5.c:60
+  UNCOVERED_PC: /work/big/big5.c:60
+COVERED_FUNC: hits: 4 edges: 5/7 big_f557 /work/big/big5.c:61
+  UNCOVERED_PC: /work/big/big5.c:61
+  UNCOVERED_PC: /work/big/big5.c:61
+COVERED_FUNC: hits: 5 edges: 5/7 big_f558 /work/big/big5.c:62
+  UNCOVERED_PC: /work/big/big5.c:62
+  UNCOVERED_PC: /work/big/big5.c:62
+COVERED_FUNC: hits: 4 edges: 5/7 big_f559 /work/big/big5.c:63
+  UNCOVERED_PC: /work/big/big5.c:63
+  UNCOVERED_PC: /work/big/big5.c:63
+COVERED_FUNC: hits: 4 edges: 5/7 big_f560 /work/big/big5.c:64
+  UNCOVERED_PC: /work/big/big5.c:64
+  UNCOVERED_PC: /work/big/big5.c:64
+COVERED_FUNC: hits: 4 edges: 5/7 big_f561 /work/big/big5.c:65
+  UNCOVERED_PC: /work/big/big5.c:65
+  UNCOVERED_PC: /work/big/big5.c:65
+COVERED_FUNC: hits: 4 edges: 5/7 big_f562 /work/big/big5.c:66
+  UNCOVERED_PC: /work/big/big5.c:66
+  UNCOVERED_PC: /work/big/big5.c:66
+COVERED_FUNC: hits: 4 edges: 5/7 big_f563 /work/big/big5.c:67
+  UNCOVERED_PC: /work/big/big5.c:67
+  UNCOVERED_PC: /work/big/big5.c:67
+COVERED_FUNC: hits: 4 edges: 5/7 big_f564 /work/big/big5.c:68
+  UNCOVERED_PC: /work/big/big5.c:68
+  UNCOVERED_PC: /work/big/big5.c:68
+COVERED_FUNC: hits: 4 edges: 5/7 big_f565 /work/big/big5.c:69
+  UNCOVERED_PC: /work/big/big5.c:69
+  UNCOVERED_PC: /work/big/big5.c:69
+COVERED_FUNC: hits: 4 edges: 5/7 big_f566 /work/big/big5.c:70
+  UNCOVERED_PC: /work/big/big5.c:70
+  UNCOVERED_PC: /work/big/big5.c:70
+COVERED_FUNC: hits: 4 edges: 5/7 big_f567 /work/big/big5.c:71
+  UNCOVERED_PC: /work/big/big5.c:71
+  UNCOVERED_PC: /work/big/big5.c:71
+COVERED_FUNC: hits: 5 edges: 5/7 big_f568 /work/big/big5.c:72
+  UNCOVERED_PC: /work/big/big5.c:72
+  UNCOVERED_PC: /work/big/big5.c:72
+COVERED_FUNC: hits: 4 edges: 5/7 big_f569 /work/big/big5.c:73
+  UNCOVERED_PC: /work/big/big5.c:73
+  UNCOVERED_PC: /work/big/big5.c:73
+COVERED_FUNC: hits: 4 edges: 5/7 big_f570 /work/big/big5.c:74
+  UNCOVERED_PC: /work/big/big5.c:74
+  UNCOVERED_PC: /work/big/big5.c:74
+COVERED_FUNC: hits: 4 edges: 5/7 big_f571 /work/big/big5.c:75
+  UNCOVERED_PC: /work/big/big5.c:75
+  UNCOVERED_PC: /work/big/big5.c:75
+COVERED_FUNC: hits: 4 edges: 5/7 big_f572 /work/big/big5.c:76
+  UNCOVERED_PC: /work/big/big5.c:76
+  UNCOVERED_PC: /work/big/big5.c:76
+COVERED_FUNC: hits: 4 edges: 5/7 big_f573 /work/big/big5.c:77
+  UNCOVERED_PC: /work/big/big5.c:77
+  UNCOVERED_PC: /work/big/big5.c:77
+COVERED_FUNC: hits: 4 edges: 5/7 big_f574 /work/big/big5.c:78
+  UNCOVERED_PC: /work/big/big5.c:78
+  UNCOVERED_PC: /work/big/big5.c:78
+COVERED_FUNC: hits: 4 edges: 5/7 big_f575 /work/big/big5.c:79
+  UNCOVERED_PC: /work/big/big5.c:79
+  UNCOVERED_PC: /work/big/big5.c:79
+COVERED_FUNC: hits: 4 edges: 5/7 big_f576 /work/big/big5.c:80
+  UNCOVERED_PC: /work/big/big5.c:80
+  UNCOVERED_PC: /work/big/big5.c:80
+COVERED_FUNC: hits: 5 edges: 5/7 big_f577 /work/big/big5.c:81
+  UNCOVERED_PC: /work/big/big5.c:81
+  UNCOVERED_PC: /work/big/big5.c:81
+COVERED_FUNC: hits: 4 edges: 5/7 big_f578 /work/big/big5.c:82
+  UNCOVERED_PC: /work/big/big5.c:82
+  UNCOVERED_PC: /work/big/big5.c:82
+COVERED_FUNC: hits: 5 edges: 5/7 big_f579 /work/big/big5.c:83
+  UNCOVERED_PC: /work/big/big5.c:83
+  UNCOVERED_PC: /work/big/big5.c:83
+COVERED_FUNC: hits: 5 edges: 5/7 big_f580 /work/big/big5.c:84
+  UNCOVERED_PC: /work/big/big5.c:84
+  UNCOVERED_PC: /work/big/big5.c:84
+COVERED_FUNC: hits: 4 edges: 5/7 big_f581 /work/big/big5.c:85
+  UNCOVERED_PC: /work/big/big5.c:85
+  UNCOVERED_PC: /work/big/big5.c:85
+COVERED_FUNC: hits: 5 edges: 5/7 big_f582 /work/big/big5.c:86
+  UNCOVERED_PC: /work/big/big5.c:86
+  UNCOVERED_PC: /work/big/big5.c:86
+COVERED_FUNC: hits: 4 edges: 5/7 big_f583 /work/big/big5.c:87
+  UNCOVERED_PC: /work/big/big5.c:87
+  UNCOVERED_PC: /work/big/big5.c:87
+COVERED_FUNC: hits: 4 edges: 5/7 big_f584 /work/big/big5.c:88
+  UNCOVERED_PC: /work/big/big5.c:88
+  UNCOVERED_PC: /work/big/big5.c:88
+COVERED_FUNC: hits: 4 edges: 5/7 big_f585 /work/big/big5.c:89
+  UNCOVERED_PC: /work/big/big5.c:89
+  UNCOVERED_PC: /work/big/big5.c:89
+COVERED_FUNC: hits: 5 edges: 5/7 big_f586 /work/big/big5.c:90
+  UNCOVERED_PC: /work/big/big5.c:90
+  UNCOVERED_PC: /work/big/big5.c:90
+COVERED_FUNC: hits: 4 edges: 5/7 big_f587 /work/big/big5.c:91
+  UNCOVERED_PC: /work/big/big5.c:91
+  UNCOVERED_PC: /work/big/big5.c:91
+COVERED_FUNC: hits: 4 edges: 5/7 big_f588 /work/big/big5.c:92
+  UNCOVERED_PC: /work/big/big5.c:92
+  UNCOVERED_PC: /work/big/big5.c:92
+COVERED_FUNC: hits: 5 edges: 5/7 big_f589 /work/big/big5.c:93
+  UNCOVERED_PC: /work/big/big5.c:93
+  UNCOVERED_PC: /work/big/big5.c:93
+COVERED_FUNC: hits: 4 edges: 5/7 big_f590 /work/big/big5.c:94
+  UNCOVERED_PC: /work/big/big5.c:94
+  UNCOVERED_PC: /work/big/big5.c:94
+COVERED_FUNC: hits: 5 edges: 5/7 big_f591 /work/big/big5.c:95
+  UNCOVERED_PC: /work/big/big5.c:95
+  UNCOVERED_PC: /work/big/big5.c:95
+COVERED_FUNC: hits: 4 edges: 5/7 big_f592 /work/big/big5.c:96
+  UNCOVERED_PC: /work/big/big5.c:96
+  UNCOVERED_PC: /work/big/big5.c:96
+COVERED_FUNC: hits: 4 edges: 5/7 big_f593 /work/big/big5.c:97
+  UNCOVERED_PC: /work/big/big5.c:97
+  UNCOVERED_PC: /work/big/big5.c:97
+COVERED_FUNC: hits: 5 edges: 5/7 big_f594 /work/big/big5.c:98
+  UNCOVERED_PC: /work/big/big5.c:98
+  UNCOVERED_PC: /work/big/big5.c:98
+COVERED_FUNC: hits: 4 edges: 5/7 big_f595 /work/big/big5.c:99
+  UNCOVERED_PC: /work/big/big5.c:99
+  UNCOVERED_PC: /work/big/big5.c:99
+COVERED_FUNC: hits: 4 edges: 5/7 big_f596 /work/big/big5.c:100
+  UNCOVERED_PC: /work/big/big5.c:100
+  UNCOVERED_PC: /work/big/big5.c:100
+COVERED_FUNC: hits: 5 edges: 5/7 big_f597 /work/big/big5.c:101
+  UNCOVERED_PC: /work/big/big5.c:101
+  UNCOVERED_PC: /work/big/big5.c:101
+COVERED_FUNC: hits: 5 edges: 5/7 big_f598 /work/big/big5.c:102
+  UNCOVERED_PC: /work/big/big5.c:102
+  UNCOVERED_PC: /work/big/big5.c:102
+COVERED_FUNC: hits: 4 edges: 5/7 big_f599 /work/big/big5.c:103
+  UNCOVERED_PC: /work/big/big5.c:103
+  UNCOVERED_PC: /work/big/big5.c:103
+COVERED_FUNC: hits: 5 edges: 5/7 big_f600 /work/big/big6.c:4
+  UNCOVERED_PC: /work/big/big6.c:4
+  UNCOVERED_PC: /work/big/big6.c:4
+COVERED_FUNC: hits: 4 edges: 5/7 big_f601 /work/big/big6.c:5
+  UNCOVERED_PC: /work/big/big6.c:5
+  UNCOVERED_PC: /work/big/big6.c:5
+COVERED_FUNC: hits: 4 edges: 5/7 big_f602 /work/big/big6.c:6
+  UNCOVERED_PC: /work/big/big6.c:6
+  UNCOVERED_PC: /work/big/big6.c:6
+COVERED_FUNC: hits: 5 edges: 5/7 big_f603 /work/big/big6.c:7
+  UNCOVERED_PC: /work/big/big6.c:7
+  UNCOVERED_PC: /work/big/big6.c:7
+COVERED_FUNC: hits: 4 edges: 5/7 big_f604 /work/big/big6.c:8
+  UNCOVERED_PC: /work/big/big6.c:8
+  UNCOVERED_PC: /work/big/big6.c:8
+COVERED_FUNC: hits: 4 edges: 5/7 big_f605 /work/big/big6.c:9
+  UNCOVERED_PC: /work/big/big6.c:9
+  UNCOVERED_PC: /work/big/big6.c:9
+COVERED_FUNC: hits: 4 edges: 5/7 big_f606 /work/big/big6.c:10
+  UNCOVERED_PC: /work/big/big6.c:10
+  UNCOVERED_PC: /work/big/big6.c:10
+COVERED_FUNC: hits: 4 edges: 5/7 big_f607 /work/big/big6.c:11
+  UNCOVERED_PC: /work/big/big6.c:11
+  UNCOVERED_PC: /work/big/big6.c:11
+COVERED_FUNC: hits: 5 edges: 5/7 big_f608 /work/big/big6.c:12
+  UNCOVERED_PC: /work/big/big6.c:12
+  UNCOVERED_PC: /work/big/big6.c:12
+COVERED_FUNC: hits: 4 edges: 5/7 big_f609 /work/big/big6.c:13
+  UNCOVERED_PC: /work/big/big6.c:13
+  UNCOVERED_PC: /work/big/big6.c:13
+COVERED_FUNC: hits: 4 edges: 5/7 big_f610 /work/big/big6.c:14
+  UNCOVERED_PC: /work/big/big6.c:14
+  UNCOVERED_PC: /work/big/big6.c:14
+COVERED_FUNC: hits: 4 edges: 5/7 big_f611 /work/big/big6.c:15
+  UNCOVERED_PC: /work/big/big6.c:15
+  UNCOVERED_PC: /work/big/big6.c:15
+COVERED_FUNC: hits: 4 edges: 5/7 big_f612 /work/big/big6.c:16
+  UNCOVERED_PC: /work/big/big6.c:16
+  UNCOVERED_PC: /work/big/big6.c:16
+COVERED_FUNC: hits: 4 edges: 5/7 big_f613 /work/big/big6.c:17
+  UNCOVERED_PC: /work/big/big6.c:17
+  UNCOVERED_PC: /work/big/big6.c:17
+COVERED_FUNC: hits: 4 edges: 5/7 big_f614 /work/big/big6.c:18
+  UNCOVERED_PC: /work/big/big6.c:18
+  UNCOVERED_PC: /work/big/big6.c:18
+COVERED_FUNC: hits: 5 edges: 5/7 big_f615 /work/big/big6.c:19
+  UNCOVERED_PC: /work/big/big6.c:19
+  UNCOVERED_PC: /work/big/big6.c:19
+COVERED_FUNC: hits: 4 edges: 5/7 big_f616 /work/big/big6.c:20
+  UNCOVERED_PC: /work/big/big6.c:20
+  UNCOVERED_PC: /work/big/big6.c:20
+COVERED_FUNC: hits: 4 edges: 5/7 big_f617 /work/big/big6.c:21
+  UNCOVERED_PC: /work/big/big6.c:21
+  UNCOVERED_PC: /work/big/big6.c:21
+COVERED_FUNC: hits: 4 edges: 5/7 big_f618 /work/big/big6.c:22
+  UNCOVERED_PC: /work/big/big6.c:22
+  UNCOVERED_PC: /work/big/big6.c:22
+COVERED_FUNC: hits: 5 edges: 5/7 big_f619 /work/big/big6.c:23
+  UNCOVERED_PC: /work/big/big6.c:23
+  UNCOVERED_PC: /work/big/big6.c:23
+COVERED_FUNC: hits: 4 edges: 5/7 big_f620 /work/big/big6.c:24
+  UNCOVERED_PC: /work/big/big6.c:24
+  UNCOVERED_PC: /work/big/big6.c:24
+COVERED_FUNC: hits: 5 edges: 5/7 big_f621 /work/big/big6.c:25
+  UNCOVERED_PC: /work/big/big6.c:25
+  UNCOVERED_PC: /work/big/big6.c:25
+COVERED_FUNC: hits: 4 edges: 5/7 big_f622 /work/big/big6.c:26
+  UNCOVERED_PC: /work/big/big6.c:26
+  UNCOVERED_PC: /work/big/big6.c:26
+COVERED_FUNC: hits: 4 edges: 5/7 big_f623 /work/big/big6.c:27
+  UNCOVERED_PC: /work/big/big6.c:27
+  UNCOVERED_PC: /work/big/big6.c:27
+COVERED_FUNC: hits: 4 edges: 5/7 big_f624 /work/big/big6.c:28
+  UNCOVERED_PC: /work/big/big6.c:28
+  UNCOVERED_PC: /work/big/big6.c:28
+COVERED_FUNC: hits: 4 edges: 5/7 big_f625 /work/big/big6.c:29
+  UNCOVERED_PC: /work/big/big6.c:29
+  UNCOVERED_PC: /work/big/big6.c:29
+COVERED_FUNC: hits: 4 edges: 5/7 big_f626 /work/big/big6.c:30
+  UNCOVERED_PC: /work/big/big6.c:30
+  UNCOVERED_PC: /work/big/big6.c:30
+COVERED_FUNC: hits: 5 edges: 5/7 big_f627 /work/big/big6.c:31
+  UNCOVERED_PC: /work/big/big6.c:31
+  UNCOVERED_PC: /work/big/big6.c:31
+COVERED_FUNC: hits: 4 edges: 5/7 big_f628 /work/big/big6.c:32
+  UNCOVERED_PC: /work/big/big6.c:32
+  UNCOVERED_PC: /work/big/big6.c:32
+COVERED_FUNC: hits: 4 edges: 5/7 big_f629 /work/big/big6.c:33
+  UNCOVERED_PC: /work/big/big6.c:33
+  UNCOVERED_PC: /work/big/big6.c:33
+COVERED_FUNC: hits: 4 edges: 5/7 big_f630 /work/big/big6.c:34
+  UNCOVERED_PC: /work/big/big6.c:34
+  UNCOVERED_PC: /work/big/big6.c:34
+COVERED_FUNC: hits: 5 edges: 5/7 big_f631 /work/big/big6.c:35
+  UNCOVERED_PC: /work/big/big6.c:35
+  UNCOVERED_PC: /work/big/big6.c:35
+COVERED_FUNC: hits: 4 edges: 5/7 big_f632 /work/big/big6.c:36
+  UNCOVERED_PC: /work/big/big6.c:36
+  UNCOVERED_PC: /work/big/big6.c:36
+COVERED_FUNC: hits: 4 edges: 5/7 big_f633 /work/big/big6.c:37
+  UNCOVERED_PC: /work/big/big6.c:37
+  UNCOVERED_PC: /work/big/big6.c:37
+COVERED_FUNC: hits: 4 edges: 5/7 big_f634 /work/big/big6.c:38
+  UNCOVERED_PC: /work/big/big6.c:38
+  UNCOVERED_PC: /work/big/big6.c:38
+COVERED_FUNC: hits: 4 edges: 5/7 big_f635 /work/big/big6.c:39
+  UNCOVERED_PC: /work/big/big6.c:39
+  UNCOVERED_PC: /work/big/big6.c:39
+COVERED_FUNC: hits: 4 edges: 5/7 big_f636 /work/big/big6.c:40
+  UNCOVERED_PC: /work/big/big6.c:40
+  UNCOVERED_PC: /work/big/big6.c:40
+COVERED_FUNC: hits: 4 edges: 5/7 big_f637 /work/big/big6.c:41
+  UNCOVERED_PC: /work/big/big6.c:41
+  UNCOVERED_PC: /work/big/big6.c:41
+COVERED_FUNC: hits: 4 edges: 5/7 big_f638 /work/big/big6.c:42
+  UNCOVERED_PC: /work/big/big6.c:42
+  UNCOVERED_PC: /work/big/big6.c:42
+COVERED_FUNC: hits: 4 edges: 5/7 big_f639 /work/big/big6.c:43
+  UNCOVERED_PC: /work/big/big6.c:43
+  UNCOVERED_PC: /work/big/big6.c:43
+COVERED_FUNC: hits: 5 edges: 5/7 big_f640 /work/big/big6.c:44
+  UNCOVERED_PC: /work/big/big6.c:44
+  UNCOVERED_PC: /work/big/big6.c:44
+COVERED_FUNC: hits: 5 edges: 5/7 big_f641 /work/big/big6.c:45
+  UNCOVERED_PC: /work/big/big6.c:45
+  UNCOVERED_PC: /work/big/big6.c:45
+COVERED_FUNC: hits: 4 edges: 5/7 big_f642 /work/big/big6.c:46
+  UNCOVERED_PC: /work/big/big6.c:46
+  UNCOVERED_PC: /work/big/big6.c:46
+COVERED_FUNC: hits: 4 edges: 5/7 big_f643 /work/big/big6.c:47
+  UNCOVERED_PC: /work/big/big6.c:47
+  UNCOVERED_PC: /work/big/big6.c:47
+COVERED_FUNC: hits: 4 edges: 5/7 big_f644 /work/big/big6.c:48
+  UNCOVERED_PC: /work/big/big6.c:48
+  UNCOVERED_PC: /work/big/big6.c:48
+COVERED_FUNC: hits: 4 edges: 5/7 big_f645 /work/big/big6.c:49
+  UNCOVERED_PC: /work/big/big6.c:49
+  UNCOVERED_PC: /work/big/big6.c:49
+COVERED_FUNC: hits: 5 edges: 5/7 big_f646 /work/big/big6.c:50
+  UNCOVERED_PC: /work/big/big6.c:50
+  UNCOVERED_PC: /work/big/big6.c:50
+COVERED_FUNC: hits: 4 edges: 5/7 big_f647 /work/big/big6.c:51
+  UNCOVERED_PC: /work/big/big6.c:51
+  UNCOVERED_PC: /work/big/big6.c:51
+COVERED_FUNC: hits: 4 edges: 5/7 big_f648 /work/big/big6.c:52
+  UNCOVERED_PC: /work/big/big6.c:52
+  UNCOVERED_PC: /work/big/big6.c:52
+COVERED_FUNC: hits: 4 edges: 5/7 big_f649 /work/big/big6.c:53
+  UNCOVERED_PC: /work/big/big6.c:53
+  UNCOVERED_PC: /work/big/big6.c:53
+COVERED_FUNC: hits: 4 edges: 5/7 big_f650 /work/big/big6.c:54
+  UNCOVERED_PC: /work/big/big6.c:54
+  UNCOVERED_PC: /work/big/big6.c:54
+COVERED_FUNC: hits: 5 edges: 5/7 big_f651 /work/big/big6.c:55
+  UNCOVERED_PC: /work/big/big6.c:55
+  UNCOVERED_PC: /work/big/big6.c:55
+COVERED_FUNC: hits: 4 edges: 5/7 big_f652 /work/big/big6.c:56
+  UNCOVERED_PC: /work/big/big6.c:56
+  UNCOVERED_PC: /work/big/big6.c:56
+COVERED_FUNC: hits: 4 edges: 5/7 big_f653 /work/big/big6.c:57
+  UNCOVERED_PC: /work/big/big6.c:57
+  UNCOVERED_PC: /work/big/big6.c:57
+COVERED_FUNC: hits: 4 edges: 5/7 big_f654 /work/big/big6.c:58
+  UNCOVERED_PC: /work/big/big6.c:58
+  UNCOVERED_PC: /work/big/big6.c:58
+COVERED_FUNC: hits: 4 edges: 5/7 big_f655 /work/big/big6.c:59
+  UNCOVERED_PC: /work/big/big6.c:59
+  UNCOVERED_PC: /work/big/big6.c:59
+COVERED_FUNC: hits: 4 edges: 5/7 big_f656 /work/big/big6.c:60
+  UNCOVERED_PC: /work/big/big6.c:60
+  UNCOVERED_PC: /work/big/big6.c:60
+COVERED_FUNC: hits: 4 edges: 5/7 big_f657 /work/big/big6.c:61
+  UNCOVERED_PC: /work/big/big6.c:61
+  UNCOVERED_PC: /work/big/big6.c:61
+COVERED_FUNC: hits: 4 edges: 5/7 big_f658 /work/big/big6.c:62
+  UNCOVERED_PC: /work/big/big6.c:62
+  UNCOVERED_PC: /work/big/big6.c:62
+COVERED_FUNC: hits: 4 edges: 5/7 big_f659 /work/big/big6.c:63
+  UNCOVERED_PC: /work/big/big6.c:63
+  UNCOVERED_PC: /work/big/big6.c:63
+COVERED_FUNC: hits: 5 edges: 5/7 big_f660 /work/big/big6.c:64
+  UNCOVERED_PC: /work/big/big6.c:64
+  UNCOVERED_PC: /work/big/big6.c:64
+COVERED_FUNC: hits: 4 edges: 5/7 big_f661 /work/big/big6.c:65
+  UNCOVERED_PC: /work/big/big6.c:65
+  UNCOVERED_PC: /work/big/big6.c:65
+COVERED_FUNC: hits: 4 edges: 5/7 big_f662 /work/big/big6.c:66
+  UNCOVERED_PC: /work/big/big6.c:66
+  UNCOVERED_PC: /work/big/big6.c:66
+COVERED_FUNC: hits: 4 edges: 5/7 big_f663 /work/big/big6.c:67
+  UNCOVERED_PC: /work/big/big6.c:67
+  UNCOVERED_PC: /work/big/big6.c:67
+COVERED_FUNC: hits: 4 edges: 5/7 big_f664 /work/big/big6.c:68
+  UNCOVERED_PC: /work/big/big6.c:68
+  UNCOVERED_PC: /work/big/big6.c:68
+COVERED_FUNC: hits: 4 edges: 5/7 big_f665 /work/big/big6.c:69
+  UNCOVERED_PC: /work/big/big6.c:69
+  UNCOVERED_PC: /work/big/big6.c:69
+COVERED_FUNC: hits: 4 edges: 5/7 big_f666 /work/big/big6.c:70
+  UNCOVERED_PC: /work/big/big6.c:70
+  UNCOVERED_PC: /work/big/big6.c:70
+COVERED_FUNC: hits: 4 edges: 5/7 big_f667 /work/big/big6.c:71
+  UNCOVERED_PC: /work/big/big6.c:71
+  UNCOVERED_PC: /work/big/big6.c:71
+COVERED_FUNC: hits: 5 edges: 5/7 big_f668 /work/big/big6.c:72
+  UNCOVERED_PC: /work/big/big6.c:72
+  UNCOVERED_PC: /work/big/big6.c:72
+COVERED_FUNC: hits: 4 edges: 5/7 big_f669 /work/big/big6.c:73
+  UNCOVERED_PC: /work/big/big6.c:73
+  UNCOVERED_PC: /work/big/big6.c:73
+COVERED_FUNC: hits: 4 edges: 5/7 big_f670 /work/big/big6.c:74
+  UNCOVERED_PC: /work/big/big6.c:74
+  UNCOVERED_PC: /work/big/big6.c:74
+COVERED_FUNC: hits: 4 edges: 5/7 big_f671 /work/big/big6.c:75
+  UNCOVERED_PC: /work/big/big6.c:75
+  UNCOVERED_PC: /work/big/big6.c:75
+COVERED_FUNC: hits: 4 edges: 5/7 big_f672 /work/big/big6.c:76
+  UNCOVERED_PC: /work/big/big6.c:76
+  UNCOVERED_PC: /work/big/big6.c:76
+COVERED_FUNC: hits: 4 edges: 5/7 big_f673 /work/big/big6.c:77
+  UNCOVERED_PC: /work/big/big6.c:77
+  UNCOVERED_PC: /work/big/big6.c:77
+COVERED_FUNC: hits: 4 edges: 5/7 big_f674 /work/big/big6.c:78
+  UNCOVERED_PC: /work/big/big6.c:78
+  UNCOVERED_PC: /work/big/big6.c:78
+COVERED_FUNC: hits: 4 edges: 5/7 big_f675 /work/big/big6.c:79
+  UNCOVERED_PC: /work/big/big6.c:79
+  UNCOVERED_PC: /work/big/big6.c:79
+COVERED_FUNC: hits: 5 edges: 5/7 big_f676 /work/big/big6.c:80
+  UNCOVERED_PC: /work/big/big6.c:80
+  UNCOVERED_PC: /work/big/big6.c:80
+COVERED_FUNC: hits: 4 edges: 5/7 big_f677 /work/big/big6.c:81
+  UNCOVERED_PC: /work/big/big6.c:81
+  UNCOVERED_PC: /work/big/big6.c:81
+COVERED_FUNC: hits: 4 edges: 5/7 big_f678 /work/big/big6.c:82
+  UNCOVERED_PC: /work/big/big6.c:82
+  UNCOVERED_PC: /work/big/big6.c:82
+COVERED_FUNC: hits: 5 edges: 5/7 big_f679 /work/big/big6.c:83
+  UNCOVERED_PC: /work/big/big6.c:83
+  UNCOVERED_PC: /work/big/big6.c:83
+COVERED_FUNC: hits: 4 edges: 5/7 big_f680 /work/big/big6.c:84
+  UNCOVERED_PC: /work/big/big6.c:84
+  UNCOVERED_PC: /work/big/big6.c:84
+COVERED_FUNC: hits: 4 edges: 5/7 big_f681 /work/big/big6.c:85
+  UNCOVERED_PC: /work/big/big6.c:85
+  UNCOVERED_PC: /work/big/big6.c:85
+COVERED_FUNC: hits: 4 edges: 5/7 big_f682 /work/big/big6.c:86
+  UNCOVERED_PC: /work/big/big6.c:86
+  UNCOVERED_PC: /work/big/big6.c:86
+COVERED_FUNC: hits: 5 edges: 5/7 big_f683 /work/big/big6.c:87
+  UNCOVERED_PC: /work/big/big6.c:87
+  UNCOVERED_PC: /work/big/big6.c:87
+COVERED_FUNC: hits: 4 edges: 5/7 big_f684 /work/big/big6.c:88
+  UNCOVERED_PC: /work/big/big6.c:88
+  UNCOVERED_PC: /work/big/big6.c:88
+COVERED_FUNC: hits: 4 edges: 5/7 big_f685 /work/big/big6.c:89
+  UNCOVERED_PC: /work/big/big6.c:89
+  UNCOVERED_PC: /work/big/big6.c:89
+COVERED_FUNC: hits: 4 edges: 5/7 big_f686 /work/big/big6.c:90
+  UNCOVERED_PC: /work/big/big6.c:90
+  UNCOVERED_PC: /work/big/big6.c:90
+COVERED_FUNC: hits: 5 edges: 5/7 big_f687 /work/big/big6.c:91
+  UNCOVERED_PC: /work/big/big6.c:91
+  UNCOVERED_PC: /work/big/big6.c:91
+COVERED_FUNC: hits: 4 edges: 5/7 big_f688 /work/big/big6.c:92
+  UNCOVERED_PC: /work/big/big6.c:92
+  UNCOVERED_PC: /work/big/big6.c:92
+COVERED_FUNC: hits: 4 edges: 5/7 big_f689 /work/big/big6.c:93
+  UNCOVERED_PC: /work/big/big6.c:93
+  UNCOVERED_PC: /work/big/big6.c:93
+COVERED_FUNC: hits: 4 edges: 5/7 big_f690 /work/big/big6.c:94
+  UNCOVERED_PC: /work/big/big6.c:94
+  UNCOVERED_PC: /work/big/big6.c:94
+COVERED_FUNC: hits: 4 edges: 5/7 big_f691 /work/big/big6.c:95
+  UNCOVERED_PC: /work/big/big6.c:95
+  UNCOVERED_PC: /work/big/big6.c:95
+COVERED_FUNC: hits: 5 edges: 5/7 big_f692 /work/big/big6.c:96
+  UNCOVERED_PC: /work/big/big6.c:96
+  UNCOVERED_PC: /work/big/big6.c:96
+COVERED_FUNC: hits: 4 edges: 5/7 big_f693 /work/big/big6.c:97
+  UNCOVERED_PC: /work/big/big6.c:97
+  UNCOVERED_PC: /work/big/big6.c:97
+COVERED_FUNC: hits: 4 edges: 5/7 big_f694 /work/big/big6.c:98
+  UNCOVERED_PC: /work/big/big6.c:98
+  UNCOVERED_PC: /work/big/big6.c:98
+COVERED_FUNC: hits: 4 edges: 5/7 big_f695 /work/big/big6.c:99
+  UNCOVERED_PC: /work/big/big6.c:99
+  UNCOVERED_PC: /work/big/big6.c:99
+COVERED_FUNC: hits: 4 edges: 5/7 big_f696 /work/big/big6.c:100
+  UNCOVERED_PC: /work/big/big6.c:100
+  UNCOVERED_PC: /work/big/big6.c:100
+COVERED_FUNC: hits: 4 edges: 5/7 big_f697 /work/big/big6.c:101
+  UNCOVERED_PC: /work/big/big6.c:101
+  UNCOVERED_PC: /work/big/big6.c:101
+COVERED_FUNC: hits: 5 edges: 5/7 big_f698 /work/big/big6.c:102
+  UNCOVERED_PC: /work/big/big6.c:102
+  UNCOVERED_PC: /work/big/big6.c:102
+COVERED_FUNC: hits: 5 edges: 5/7 big_f699 /work/big/big6.c:103
+  UNCOVERED_PC: /work/big/big6.c:103
+  UNCOVERED_PC: /work/big/big6.c:103
+COVERED_FUNC: hits: 4 edges: 5/7 big_f700 /work/big/big7.c:4
+  UNCOVERED_PC: /work/big/big7.c:4
+  UNCOVERED_PC: /work/big/big7.c:4
+COVERED_FUNC: hits: 4 edges: 5/7 big_f701 /work/big/big7.c:5
+  UNCOVERED_PC: /work/big/big7.c:5
+  UNCOVERED_PC: /work/big/big7.c:5
+COVERED_FUNC: hits: 4 edges: 5/7 big_f702 /work/big/big7.c:6
+  UNCOVERED_PC: /work/big/big7.c:6
+  UNCOVERED_PC: /work/big/big7.c:6
+COVERED_FUNC: hits: 4 edges: 5/7 big_f703 /work/big/big7.c:7
+  UNCOVERED_PC: /work/big/big7.c:7
+  UNCOVERED_PC: /work/big/big7.c:7
+COVERED_FUNC: hits: 4 edges: 5/7 big_f704 /work/big/big7.c:8
+  UNCOVERED_PC: /work/big/big7.c:8
+  UNCOVERED_PC: /work/big/big7.c:8
+COVERED_FUNC: hits: 4 edges: 5/7 big_f705 /work/big/big7.c:9
+  UNCOVERED_PC: /work/big/big7.c:9
+  UNCOVERED_PC: /work/big/big7.c:9
+COVERED_FUNC: hits: 4 edges: 5/7 big_f706 /work/big/big7.c:10
+  UNCOVERED_PC: /work/big/big7.c:10
+  UNCOVERED_PC: /work/big/big7.c:10
+COVERED_FUNC: hits: 4 edges: 5/7 big_f707 /work/big/big7.c:11
+  UNCOVERED_PC: /work/big/big7.c:11
+  UNCOVERED_PC: /work/big/big7.c:11
+COVERED_FUNC: hits: 4 edges: 5/7 big_f708 /work/big/big7.c:12
+  UNCOVERED_PC: /work/big/big7.c:12
+  UNCOVERED_PC: /work/big/big7.c:12
+COVERED_FUNC: hits: 5 edges: 5/7 big_f709 /work/big/big7.c:13
+  UNCOVERED_PC: /work/big/big7.c:13
+  UNCOVERED_PC: /work/big/big7.c:13
+COVERED_FUNC: hits: 4 edges: 5/7 big_f710 /work/big/big7.c:14
+  UNCOVERED_PC: /work/big/big7.c:14
+  UNCOVERED_PC: /work/big/big7.c:14
+COVERED_FUNC: hits: 5 edges: 5/7 big_f711 /work/big/big7.c:15
+  UNCOVERED_PC: /work/big/big7.c:15
+  UNCOVERED_PC: /work/big/big7.c:15
+COVERED_FUNC: hits: 5 edges: 5/7 big_f712 /work/big/big7.c:16
+  UNCOVERED_PC: /work/big/big7.c:16
+  UNCOVERED_PC: /work/big/big7.c:16
+COVERED_FUNC: hits: 5 edges: 5/7 big_f713 /work/big/big7.c:17
+  UNCOVERED_PC: /work/big/big7.c:17
+  UNCOVERED_PC: /work/big/big7.c:17
+COVERED_FUNC: hits: 4 edges: 5/7 big_f714 /work/big/big7.c:18
+  UNCOVERED_PC: /work/big/big7.c:18
+  UNCOVERED_PC: /work/big/big7.c:18
+COVERED_FUNC: hits: 4 edges: 5/7 big_f715 /work/big/big7.c:19
+  UNCOVERED_PC: /work/big/big7.c:19
+  UNCOVERED_PC: /work/big/big7.c:19
+COVERED_FUNC: hits: 5 edges: 5/7 big_f716 /work/big/big7.c:20
+  UNCOVERED_PC: /work/big/big7.c:20
+  UNCOVERED_PC: /work/big/big7.c:20
+COVERED_FUNC: hits: 4 edges: 5/7 big_f717 /work/big/big7.c:21
+  UNCOVERED_PC: /work/big/big7.c:21
+  UNCOVERED_PC: /work/big/big7.c:21
+COVERED_FUNC: hits: 5 edges: 5/7 big_f718 /work/big/big7.c:22
+  UNCOVERED_PC: /work/big/big7.c:22
+  UNCOVERED_PC: /work/big/big7.c:22
+COVERED_FUNC: hits: 4 edges: 5/7 big_f719 /work/big/big7.c:23
+  UNCOVERED_PC: /work/big/big7.c:23
+  UNCOVERED_PC: /work/big/big7.c:23
+COVERED_FUNC: hits: 4 edges: 5/7 big_f720 /work/big/big7.c:24
+  UNCOVERED_PC: /work/big/big7.c:24
+  UNCOVERED_PC: /work/big/big7.c:24
+COVERED_FUNC: hits: 5 edges: 5/7 big_f721 /work/big/big7.c:25
+  UNCOVERED_PC: /work/big/big7.c:25
+  UNCOVERED_PC: /work/big/big7.c:25
+COVERED_FUNC: hits: 4 edges: 5/7 big_f722 /work/big/big7.c:26
+  UNCOVERED_PC: /work/big/big7.c:26
+  UNCOVERED_PC: /work/big/big7.c:26
+COVERED_FUNC: hits: 4 edges: 5/7 big_f723 /work/big/big7.c:27
+  UNCOVERED_PC: /work/big/big7.c:27
+  UNCOVERED_PC: /work/big/big7.c:27
+COVERED_FUNC: hits: 4 edges: 5/7 big_f724 /work/big/big7.c:28
+  UNCOVERED_PC: /work/big/big7.c:28
+  UNCOVERED_PC: /work/big/big7.c:28
+COVERED_FUNC: hits: 4 edges: 5/7 big_f725 /work/big/big7.c:29
+  UNCOVERED_PC: /work/big/big7.c:29
+  UNCOVERED_PC: /work/big/big7.c:29
+COVERED_FUNC: hits: 5 edges: 5/7 big_f726 /work/big/big7.c:30
+  UNCOVERED_PC: /work/big/big7.c:30
+  UNCOVERED_PC: /work/big/big7.c:30
+COVERED_FUNC: hits: 4 edges: 5/7 big_f727 /work/big/big7.c:31
+  UNCOVERED_PC: /work/big/big7.c:31
+  UNCOVERED_PC: /work/big/big7.c:31
+COVERED_FUNC: hits: 4 edges: 5/7 big_f728 /work/big/big7.c:32
+  UNCOVERED_PC: /work/big/big7.c:32
+  UNCOVERED_PC: /work/big/big7.c:32
+COVERED_FUNC: hits: 4 edges: 5/7 big_f729 /work/big/big7.c:33
+  UNCOVERED_PC: /work/big/big7.c:33
+  UNCOVERED_PC: /work/big/big7.c:33
+COVERED_FUNC: hits: 4 edges: 5/7 big_f730 /work/big/big7.c:34
+  UNCOVERED_PC: /work/big/big7.c:34
+  UNCOVERED_PC: /work/big/big7.c:34
+COVERED_FUNC: hits: 4 edges: 5/7 big_f731 /work/big/big7.c:35
+  UNCOVERED_PC: /work/big/big7.c:35
+  UNCOVERED_PC: /work/big/big7.c:35
+COVERED_FUNC: hits: 4 edges: 5/7 big_f732 /work/big/big7.c:36
+  UNCOVERED_PC: /work/big/big7.c:36
+  UNCOVERED_PC: /work/big/big7.c:36
+COVERED_FUNC: hits: 5 edges: 5/7 big_f733 /work/big/big7.c:37
+  UNCOVERED_PC: /work/big/big7.c:37
+  UNCOVERED_PC: /work/big/big7.c:37
+COVERED_FUNC: hits: 4 edges: 5/7 big_f734 /work/big/big7.c:38
+  UNCOVERED_PC: /work/big/big7.c:38
+  UNCOVERED_PC: /work/big/big7.c:38
+COVERED_FUNC: hits: 4 edges: 5/7 big_f735 /work/big/big7.c:39
+  UNCOVERED_PC: /work/big/big7.c:39
+  UNCOVERED_PC: /work/big/big7.c:39
+COVERED_FUNC: hits: 4 edges: 5/7 big_f736 /work/big/big7.c:40
+  UNCOVERED_PC: /work/big/big7.c:40
+  UNCOVERED_PC: /work/big/big7.c:40
+COVERED_FUNC: hits: 4 edges: 5/7 big_f737 /work/big/big7.c:41
+  UNCOVERED_PC: /work/big/big7.c:41
+  UNCOVERED_PC: /work/big/big7.c:41
+COVERED_FUNC: hits: 4 edges: 5/7 big_f738 /work/big/big7.c:42
+  UNCOVERED_PC: /work/big/big7.c:42
+  UNCOVERED_PC: /work/big/big7.c:42
+COVERED_FUNC: hits: 4 edges: 5/7 big_f739 /work/big/big7.c:43
+  UNCOVERED_PC: /work/big/big7.c:43
+  UNCOVERED_PC: /work/big/big7.c:43
+COVERED_FUNC: hits: 4 edges: 5/7 big_f740 /work/big/big7.c:44
+  UNCOVERED_PC: /work/big/big7.c:44
+  UNCOVERED_PC: /work/big/big7.c:44
+COVERED_FUNC: hits: 4 edges: 5/7 big_f741 /work/big/big7.c:45
+  UNCOVERED_PC: /work/big/big7.c:45
+  UNCOVERED_PC: /work/big/big7.c:45
+COVERED_FUNC: hits: 4 edges: 5/7 big_f742 /work/big/big7.c:46
+  UNCOVERED_PC: /work/big/big7.c:46
+  UNCOVERED_PC: /work/big/big7.c:46
+COVERED_FUNC: hits: 4 edges: 5/7 big_f743 /work/big/big7.c:47
+  UNCOVERED_PC: /work/big/big7.c:47
+  UNCOVERED_PC: /work/big/big7.c:47
+COVERED_FUNC: hits: 4 edges: 5/7 big_f744 /work/big/big7.c:48
+  UNCOVERED_PC: /work/big/big7.c:48
+  UNCOVERED_PC: /work/big/big7.c:48
+COVERED_FUNC: hits: 5 edges: 5/7 big_f745 /work/big/big7.c:49
+  UNCOVERED_PC: /work/big/big7.c:49
+  UNCOVERED_PC: /work/big/big7.c:49
+COVERED_FUNC: hits: 5 edges: 5/7 big_f746 /work/big/big7.c:50
+  UNCOVERED_PC: /work/big/big7.c:50
+  UNCOVERED_PC: /work/big/big7.c:50
+COVERED_FUNC: hits: 4 edges: 5/7 big_f747 /work/big/big7.c:51
+  UNCOVERED_PC: /work/big/big7.c:51
+  UNCOVERED_PC: /work/big/big7.c:51
+COVERED_FUNC: hits: 5 edges: 5/7 big_f748 /work/big/big7.c:52
+  UNCOVERED_PC: /work/big/big7.c:52
+  UNCOVERED_PC: /work/big/big7.c:52
+COVERED_FUNC: hits: 4 edges: 5/7 big_f749 /work/big/big7.c:53
+  UNCOVERED_PC: /work/big/big7.c:53
+  UNCOVERED_PC: /work/big/big7.c:53
+COVERED_FUNC: hits: 5 edges: 5/7 big_f750 /work/big/big7.c:54
+  UNCOVERED_PC: /work/big/big7.c:54
+  UNCOVERED_PC: /work/big/big7.c:54
+COVERED_FUNC: hits: 5 edges: 5/7 big_f751 /work/big/big7.c:55
+  UNCOVERED_PC: /work/big/big7.c:55
+  UNCOVERED_PC: /work/big/big7.c:55
+COVERED_FUNC: hits: 4 edges: 5/7 big_f752 /work/big/big7.c:56
+  UNCOVERED_PC: /work/big/big7.c:56
+  UNCOVERED_PC: /work/big/big7.c:56
+COVERED_FUNC: hits: 4 edges: 5/7 big_f753 /work/big/big7.c:57
+  UNCOVERED_PC: /work/big/big7.c:57
+  UNCOVERED_PC: /work/big/big7.c:57
+COVERED_FUNC: hits: 4 edges: 5/7 big_f754 /work/big/big7.c:58
+  UNCOVERED_PC: /work/big/big7.c:58
+  UNCOVERED_PC: /work/big/big7.c:58
+COVERED_FUNC: hits: 5 edges: 5/7 big_f755 /work/big/big7.c:59
+  UNCOVERED_PC: /work/big/big7.c:59
+  UNCOVERED_PC: /work/big/big7.c:59
+COVERED_FUNC: hits: 5 edges: 5/7 big_f756 /work/big/big7.c:60
+  UNCOVERED_PC: /work/big/big7.c:60
+  UNCOVERED_PC: /work/big/big7.c:60
+COVERED_FUNC: hits: 4 edges: 5/7 big_f757 /work/big/big7.c:61
+  UNCOVERED_PC: /work/big/big7.c:61
+  UNCOVERED_PC: /work/big/big7.c:61
+COVERED_FUNC: hits: 4 edges: 5/7 big_f758 /work/big/big7.c:62
+  UNCOVERED_PC: /work/big/big7.c:62
+  UNCOVERED_PC: /work/big/big7.c:62
+COVERED_FUNC: hits: 5 edges: 5/7 big_f759 /work/big/big7.c:63
+  UNCOVERED_PC: /work/big/big7.c:63
+  UNCOVERED_PC: /work/big/big7.c:63
+COVERED_FUNC: hits: 4 edges: 5/7 big_f760 /work/big/big7.c:64
+  UNCOVERED_PC: /work/big/big7.c:64
+  UNCOVERED_PC: /work/big/big7.c:64
+COVERED_FUNC: hits: 4 edges: 5/7 big_f761 /work/big/big7.c:65
+  UNCOVERED_PC: /work/big/big7.c:65
+  UNCOVERED_PC: /work/big/big7.c:65
+COVERED_FUNC: hits: 5 edges: 5/7 big_f762 /work/big/big7.c:66
+  UNCOVERED_PC: /work/big/big7.c:66
+  UNCOVERED_PC: /work/big/big7.c:66
+COVERED_FUNC: hits: 4 edges: 5/7 big_f763 /work/big/big7.c:67
+  UNCOVERED_PC: /work/big/big7.c:67
+  UNCOVERED_PC: /work/big/big7.c:67
+COVERED_FUNC: hits: 4 edges: 5/7 big_f764 /work/big/big7.c:68
+  UNCOVERED_PC: /work/big/big7.c:68
+  UNCOVERED_PC: /work/big/big7.c:68
+COVERED_FUNC: hits: 4 edges: 5/7 big_f765 /work/big/big7.c:69
+  UNCOVERED_PC: /work/big/big7.c:69
+  UNCOVERED_PC: /work/big/big7.c:69
+COVERED_FUNC: hits: 4 edges: 5/7 big_f766 /work/big/big7.c:70
+  UNCOVERED_PC: /work/big/big7.c:70
+  UNCOVERED_PC: /work/big/big7.c:70
+COVERED_FUNC: hits: 5 edges: 5/7 big_f767 /work/big/big7.c:71
+  UNCOVERED_PC: /work/big/big7.c:71
+  UNCOVERED_PC: /work/big/big7.c:71
+COVERED_FUNC: hits: 5 edges: 5/7 big_f768 /work/big/big7.c:72
+  UNCOVERED_PC: /work/big/big7.c:72
+  UNCOVERED_PC: /work/big/big7.c:72
+COVERED_FUNC: hits: 5 edges: 5/7 big_f769 /work/big/big7.c:73
+  UNCOVERED_PC: /work/big/big7.c:73
+  UNCOVERED_PC: /work/big/big7.c:73
+COVERED_FUNC: hits: 5 edges: 5/7 big_f770 /work/big/big7.c:74
+  UNCOVERED_PC: /work/big/big7.c:74
+  UNCOVERED_PC: /work/big/big7.c:74
+COVERED_FUNC: hits: 4 edges: 5/7 big_f771 /work/big/big7.c:75
+  UNCOVERED_PC: /work/big/big7.c:75
+  UNCOVERED_PC: /work/big/big7.c:75
+COVERED_FUNC: hits: 4 edges: 5/7 big_f772 /work/big/big7.c:76
+  UNCOVERED_PC: /work/big/big7.c:76
+  UNCOVERED_PC: /work/big/big7.c:76
+COVERED_FUNC: hits: 4 edges: 5/7 big_f773 /work/big/big7.c:77
+  UNCOVERED_PC: /work/big/big7.c:77
+  UNCOVERED_PC: /work/big/big7.c:77
+COVERED_FUNC: hits: 4 edges: 5/7 big_f774 /work/big/big7.c:78
+  UNCOVERED_PC: /work/big/big7.c:78
+  UNCOVERED_PC: /work/big/big7.c:78
+COVERED_FUNC: hits: 4 edges: 5/7 big_f775 /work/big/big7.c:79
+  UNCOVERED_PC: /work/big/big7.c:79
+  UNCOVERED_PC: /work/big/big7.c:79
+COVERED_FUNC: hits: 4 edges: 5/7 big_f776 /work/big/big7.c:80
+  UNCOVERED_PC: /work/big/big7.c:80
+  UNCOVERED_PC: /work/big/big7.c:80
+COVERED_FUNC: hits: 2 edges: 3/6 big_f777 /work/big/big7.c:81
+  UNCOVERED_PC: /work/big/big7.c:83
+  UNCOVERED_PC: /work/big/big7.c:84
+  UNCOVERED_PC: /work/big/big7.c:84
+COVERED_FUNC: hits: 5 edges: 5/7 big_f778 /work/big/big7.c:89
+  UNCOVERED_PC: /work/big/big7.c:89
+  UNCOVERED_PC: /work/big/big7.c:89
+COVERED_FUNC: hits: 4 edges: 5/7 big_f779 /work/big/big7.c:90
+  UNCOVERED_PC: /work/big/big7.c:90
+  UNCOVERED_PC: /work/big/big7.c:90
+COVERED_FUNC: hits: 4 edges: 5/7 big_f780 /work/big/big7.c:91
+  UNCOVERED_PC: /work/big/big7.c:91
+  UNCOVERED_PC: /work/big/big7.c:91
+COVERED_FUNC: hits: 4 edges: 5/7 big_f781 /work/big/big7.c:92
+  UNCOVERED_PC: /work/big/big7.c:92
+  UNCOVERED_PC: /work/big/big7.c:92
+COVERED_FUNC: hits: 5 edges: 5/7 big_f782 /work/big/big7.c:93
+  UNCOVERED_PC: /work/big/big7.c:93
+  UNCOVERED_PC: /work/big/big7.c:93
+COVERED_FUNC: hits: 5 edges: 5/7 big_f783 /work/big/big7.c:94
+  UNCOVERED_PC: /work/big/big7.c:94
+  UNCOVERED_PC: /work/big/big7.c:94
+COVERED_FUNC: hits: 4 edges: 5/7 big_f784 /work/big/big7.c:95
+  UNCOVERED_PC: /work/big/big7.c:95
+  UNCOVERED_PC: /work/big/big7.c:95
+COVERED_FUNC: hits: 4 edges: 5/7 big_f785 /work/big/big7.c:96
+  UNCOVERED_PC: /work/big/big7.c:96
+  UNCOVERED_PC: /work/big/big7.c:96
+COVERED_FUNC: hits: 4 edges: 5/7 big_f786 /work/big/big7.c:97
+  UNCOVERED_PC: /work/big/big7.c:97
+  UNCOVERED_PC: /work/big/big7.c:97
+COVERED_FUNC: hits: 5 edges: 5/7 big_f787 /work/big/big7.c:98
+  UNCOVERED_PC: /work/big/big7.c:98
+  UNCOVERED_PC: /work/big/big7.c:98
+COVERED_FUNC: hits: 5 edges: 5/7 big_f788 /work/big/big7.c:99
+  UNCOVERED_PC: /work/big/big7.c:99
+  UNCOVERED_PC: /work/big/big7.c:99
+COVERED_FUNC: hits: 5 edges: 5/7 big_f789 /work/big/big7.c:100
+  UNCOVERED_PC: /work/big/big7.c:100
+  UNCOVERED_PC: /work/big/big7.c:100
+COVERED_FUNC: hits: 4 edges: 5/7 big_f790 /work/big/big7.c:101
+  UNCOVERED_PC: /work/big/big7.c:101
+  UNCOVERED_PC: /work/big/big7.c:101
+COVERED_FUNC: hits: 4 edges: 5/7 big_f791 /work/big/big7.c:102
+  UNCOVERED_PC: /work/big/big7.c:102
+  UNCOVERED_PC: /work/big/big7.c:102
+COVERED_FUNC: hits: 4 edges: 5/7 big_f792 /work/big/big7.c:103
+  UNCOVERED_PC: /work/big/big7.c:103
+  UNCOVERED_PC: /work/big/big7.c:103
+COVERED_FUNC: hits: 5 edges: 5/7 big_f793 /work/big/big7.c:104
+  UNCOVERED_PC: /work/big/big7.c:104
+  UNCOVERED_PC: /work/big/big7.c:104
+COVERED_FUNC: hits: 4 edges: 5/7 big_f794 /work/big/big7.c:105
+  UNCOVERED_PC: /work/big/big7.c:105
+  UNCOVERED_PC: /work/big/big7.c:105
+COVERED_FUNC: hits: 5 edges: 5/7 big_f795 /work/big/big7.c:106
+  UNCOVERED_PC: /work/big/big7.c:106
+  UNCOVERED_PC: /work/big/big7.c:106
+COVERED_FUNC: hits: 4 edges: 5/7 big_f796 /work/big/big7.c:107
+  UNCOVERED_PC: /work/big/big7.c:107
+  UNCOVERED_PC: /work/big/big7.c:107
+COVERED_FUNC: hits: 4 edges: 5/7 big_f797 /work/big/big7.c:108
+  UNCOVERED_PC: /work/big/big7.c:108
+  UNCOVERED_PC: /work/big/big7.c:108
+COVERED_FUNC: hits: 4 edges: 5/7 big_f798 /work/big/big7.c:109
+  UNCOVERED_PC: /work/big/big7.c:109
+  UNCOVERED_PC: /work/big/big7.c:109
+COVERED_FUNC: hits: 4 edges: 5/7 big_f799 /work/big/big7.c:110
+  UNCOVERED_PC: /work/big/big7.c:110
+  UNCOVERED_PC: /work/big/big7.c:110
+COVERED_FUNC: hits: 4 edges: 5/7 big_f800 /work/big/big8.c:4
+  UNCOVERED_PC: /work/big/big8.c:4
+  UNCOVERED_PC: /work/big/big8.c:4
+COVERED_FUNC: hits: 4 edges: 5/7 big_f801 /work/big/big8.c:5
+  UNCOVERED_PC: /work/big/big8.c:5
+  UNCOVERED_PC: /work/big/big8.c:5
+COVERED_FUNC: hits: 4 edges: 5/7 big_f802 /work/big/big8.c:6
+  UNCOVERED_PC: /work/big/big8.c:6
+  UNCOVERED_PC: /work/big/big8.c:6
+COVERED_FUNC: hits: 4 edges: 5/7 big_f803 /work/big/big8.c:7
+  UNCOVERED_PC: /work/big/big8.c:7
+  UNCOVERED_PC: /work/big/big8.c:7
+COVERED_FUNC: hits: 5 edges: 5/7 big_f804 /work/big/big8.c:8
+  UNCOVERED_PC: /work/big/big8.c:8
+  UNCOVERED_PC: /work/big/big8.c:8
+COVERED_FUNC: hits: 4 edges: 5/7 big_f805 /work/big/big8.c:9
+  UNCOVERED_PC: /work/big/big8.c:9
+  UNCOVERED_PC: /work/big/big8.c:9
+COVERED_FUNC: hits: 4 edges: 5/7 big_f806 /work/big/big8.c:10
+  UNCOVERED_PC: /work/big/big8.c:10
+  UNCOVERED_PC: /work/big/big8.c:10
+COVERED_FUNC: hits: 4 edges: 5/7 big_f807 /work/big/big8.c:11
+  UNCOVERED_PC: /work/big/big8.c:11
+  UNCOVERED_PC: /work/big/big8.c:11
+COVERED_FUNC: hits: 4 edges: 5/7 big_f808 /work/big/big8.c:12
+  UNCOVERED_PC: /work/big/big8.c:12
+  UNCOVERED_PC: /work/big/big8.c:12
+COVERED_FUNC: hits: 4 edges: 5/7 big_f809 /work/big/big8.c:13
+  UNCOVERED_PC: /work/big/big8.c:13
+  UNCOVERED_PC: /work/big/big8.c:13
+COVERED_FUNC: hits: 5 edges: 5/7 big_f810 /work/big/big8.c:14
+  UNCOVERED_PC: /work/big/big8.c:14
+  UNCOVERED_PC: /work/big/big8.c:14
+COVERED_FUNC: hits: 4 edges: 5/7 big_f811 /work/big/big8.c:15
+  UNCOVERED_PC: /work/big/big8.c:15
+  UNCOVERED_PC: /work/big/big8.c:15
+COVERED_FUNC: hits: 4 edges: 5/7 big_f812 /work/big/big8.c:16
+  UNCOVERED_PC: /work/big/big8.c:16
+  UNCOVERED_PC: /work/big/big8.c:16
+COVERED_FUNC: hits: 4 edges: 5/7 big_f813 /work/big/big8.c:17
+  UNCOVERED_PC: /work/big/big8.c:17
+  UNCOVERED_PC: /work/big/big8.c:17
+COVERED_FUNC: hits: 5 edges: 5/7 big_f814 /work/big/big8.c:18
+  UNCOVERED_PC: /work/big/big8.c:18
+  UNCOVERED_PC: /work/big/big8.c:18
+COVERED_FUNC: hits: 5 edges: 5/7 big_f815 /work/big/big8.c:19
+  UNCOVERED_PC: /work/big/big8.c:19
+  UNCOVERED_PC: /work/big/big8.c:19
+COVERED_FUNC: hits: 4 edges: 5/7 big_f816 /work/big/big8.c:20
+  UNCOVERED_PC: /work/big/big8.c:20
+  UNCOVERED_PC: /work/big/big8.c:20
+COVERED_FUNC: hits: 4 edges: 5/7 big_f817 /work/big/big8.c:21
+  UNCOVERED_PC: /work/big/big8.c:21
+  UNCOVERED_PC: /work/big/big8.c:21
+COVERED_FUNC: hits: 4 edges: 5/7 big_f818 /work/big/big8.c:22
+  UNCOVERED_PC: /work/big/big8.c:22
+  UNCOVERED_PC: /work/big/big8.c:22
+COVERED_FUNC: hits: 4 edges: 5/7 big_f819 /work/big/big8.c:23
+  UNCOVERED_PC: /work/big/big8.c:23
+  UNCOVERED_PC: /work/big/big8.c:23
+COVERED_FUNC: hits: 4 edges: 5/7 big_f820 /work/big/big8.c:24
+  UNCOVERED_PC: /work/big/big8.c:24
+  UNCOVERED_PC: /work/big/big8.c:24
+COVERED_FUNC: hits: 5 edges: 5/7 big_f821 /work/big/big8.c:25
+  UNCOVERED_PC: /work/big/big8.c:25
+  UNCOVERED_PC: /work/big/big8.c:25
+COVERED_FUNC: hits: 4 edges: 5/7 big_f822 /work/big/big8.c:26
+  UNCOVERED_PC: /work/big/big8.c:26
+  UNCOVERED_PC: /work/big/big8.c:26
+COVERED_FUNC: hits: 4 edges: 5/7 big_f823 /work/big/big8.c:27
+  UNCOVERED_PC: /work/big/big8.c:27
+  UNCOVERED_PC: /work/big/big8.c:27
+COVERED_FUNC: hits: 4 edges: 5/7 big_f824 /work/big/big8.c:28
+  UNCOVERED_PC: /work/big/big8.c:28
+  UNCOVERED_PC: /work/big/big8.c:28
+COVERED_FUNC: hits: 5 edges: 5/7 big_f825 /work/big/big8.c:29
+  UNCOVERED_PC: /work/big/big8.c:29
+  UNCOVERED_PC: /work/big/big8.c:29
+COVERED_FUNC: hits: 4 edges: 5/7 big_f826 /work/big/big8.c:30
+  UNCOVERED_PC: /work/big/big8.c:30
+  UNCOVERED_PC: /work/big/big8.c:30
+COVERED_FUNC: hits: 4 edges: 5/7 big_f827 /work/big/big8.c:31
+  UNCOVERED_PC: /work/big/big8.c:31
+  UNCOVERED_PC: /work/big/big8.c:31
+COVERED_FUNC: hits: 4 edges: 5/7 big_f828 /work/big/big8.c:32
+  UNCOVERED_PC: /work/big/big8.c:32
+  UNCOVERED_PC: /work/big/big8.c:32
+COVERED_FUNC: hits: 5 edges: 5/7 big_f829 /work/big/big8.c:33
+  UNCOVERED_PC: /work/big/big8.c:33
+  UNCOVERED_PC: /work/big/big8.c:33
+COVERED_FUNC: hits: 4 edges: 5/7 big_f830 /work/big/big8.c:34
+  UNCOVERED_PC: /work/big/big8.c:34
+  UNCOVERED_PC: /work/big/big8.c:34
+COVERED_FUNC: hits: 4 edges: 5/7 big_f831 /work/big/big8.c:35
+  UNCOVERED_PC: /work/big/big8.c:35
+  UNCOVERED_PC: /work/big/big8.c:35
+COVERED_FUNC: hits: 4 edges: 5/7 big_f832 /work/big/big8.c:36
+  UNCOVERED_PC: /work/big/big8.c:36
+  UNCOVERED_PC: /work/big/big8.c:36
+COVERED_FUNC: hits: 4 edges: 5/7 big_f833 /work/big/big8.c:37
+  UNCOVERED_PC: /work/big/big8.c:37
+  UNCOVERED_PC: /work/big/big8.c:37
+COVERED_FUNC: hits: 4 edges: 5/7 big_f834 /work/big/big8.c:38
+  UNCOVERED_PC: /work/big/big8.c:38
+  UNCOVERED_PC: /work/big/big8.c:38
+COVERED_FUNC: hits: 4 edges: 5/7 big_f835 /work/big/big8.c:39
+  UNCOVERED_PC: /work/big/big8.c:39
+  UNCOVERED_PC: /work/big/big8.c:39
+COVERED_FUNC: hits: 4 edges: 5/7 big_f836 /work/big/big8.c:40
+  UNCOVERED_PC: /work/big/big8.c:40
+  UNCOVERED_PC: /work/big/big8.c:40
+COVERED_FUNC: hits: 5 edges: 5/7 big_f837 /work/big/big8.c:41
+  UNCOVERED_PC: /work/big/big8.c:41
+  UNCOVERED_PC: /work/big/big8.c:41
+COVERED_FUNC: hits: 4 edges: 5/7 big_f838 /work/big/big8.c:42
+  UNCOVERED_PC: /work/big/big8.c:42
+  UNCOVERED_PC: /work/big/big8.c:42
+COVERED_FUNC: hits: 4 edges: 5/7 big_f839 /work/big/big8.c:43
+  UNCOVERED_PC: /work/big/big8.c:43
+  UNCOVERED_PC: /work/big/big8.c:43
+COVERED_FUNC: hits: 4 edges: 5/7 big_f840 /work/big/big8.c:44
+  UNCOVERED_PC: /work/big/big8.c:44
+  UNCOVERED_PC: /work/big/big8.c:44
+COVERED_FUNC: hits: 4 edges: 5/7 big_f841 /work/big/big8.c:45
+  UNCOVERED_PC: /work/big/big8.c:45
+  UNCOVERED_PC: /work/big/big8.c:45
+COVERED_FUNC: hits: 5 edges: 5/7 big_f842 /work/big/big8.c:46
+  UNCOVERED_PC: /work/big/big8.c:46
+  UNCOVERED_PC: /work/big/big8.c:46
+COVERED_FUNC: hits: 4 edges: 5/7 big_f843 /work/big/big8.c:47
+  UNCOVERED_PC: /work/big/big8.c:47
+  UNCOVERED_PC: /work/big/big8.c:47
+COVERED_FUNC: hits: 4 edges: 5/7 big_f844 /work/big/big8.c:48
+  UNCOVERED_PC: /work/big/big8.c:48
+  UNCOVERED_PC: /work/big/big8.c:48
+COVERED_FUNC: hits: 4 edges: 5/7 big_f845 /work/big/big8.c:49
+  UNCOVERED_PC: /work/big/big8.c:49
+  UNCOVERED_PC: /work/big/big8.c:49
+COVERED_FUNC: hits: 5 edges: 5/7 big_f846 /work/big/big8.c:50
+  UNCOVERED_PC: /work/big/big8.c:50
+  UNCOVERED_PC: /work/big/big8.c:50
+COVERED_FUNC: hits: 4 edges: 5/7 big_f847 /work/big/big8.c:51
+  UNCOVERED_PC: /work/big/big8.c:51
+  UNCOVERED_PC: /work/big/big8.c:51
+COVERED_FUNC: hits: 4 edges: 5/7 big_f848 /work/big/big8.c:52
+  UNCOVERED_PC: /work/big/big8.c:52
+  UNCOVERED_PC: /work/big/big8.c:52
+COVERED_FUNC: hits: 4 edges: 5/7 big_f849 /work/big/big8.c:53
+  UNCOVERED_PC: /work/big/big8.c:53
+  UNCOVERED_PC: /work/big/big8.c:53
+COVERED_FUNC: hits: 4 edges: 5/7 big_f850 /work/big/big8.c:54
+  UNCOVERED_PC: /work/big/big8.c:54
+  UNCOVERED_PC: /work/big/big8.c:54
+COVERED_FUNC: hits: 5 edges: 5/7 big_f851 /work/big/big8.c:55
+  UNCOVERED_PC: /work/big/big8.c:55
+  UNCOVERED_PC: /work/big/big8.c:55
+COVERED_FUNC: hits: 4 edges: 5/7 big_f852 /work/big/big8.c:56
+  UNCOVERED_PC: /work/big/big8.c:56
+  UNCOVERED_PC: /work/big/big8.c:56
+COVERED_FUNC: hits: 4 edges: 5/7 big_f853 /work/big/big8.c:57
+  UNCOVERED_PC: /work/big/big8.c:57
+  UNCOVERED_PC: /work/big/big8.c:57
+COVERED_FUNC: hits: 4 edges: 5/7 big_f854 /work/big/big8.c:58
+  UNCOVERED_PC: /work/big/big8.c:58
+  UNCOVERED_PC: /work/big/big8.c:58
+COVERED_FUNC: hits: 4 edges: 5/7 big_f855 /work/big/big8.c:59
+  UNCOVERED_PC: /work/big/big8.c:59
+  UNCOVERED_PC: /work/big/big8.c:59
+COVERED_FUNC: hits: 4 edges: 5/7 big_f856 /work/big/big8.c:60
+  UNCOVERED_PC: /work/big/big8.c:60
+  UNCOVERED_PC: /work/big/big8.c:60
+COVERED_FUNC: hits: 5 edges: 5/7 big_f857 /work/big/big8.c:61
+  UNCOVERED_PC: /work/big/big8.c:61
+  UNCOVERED_PC: /work/big/big8.c:61
+COVERED_FUNC: hits: 4 edges: 5/7 big_f858 /work/big/big8.c:62
+  UNCOVERED_PC: /work/big/big8.c:62
+  UNCOVERED_PC: /work/big/big8.c:62
+COVERED_FUNC: hits: 4 edges: 5/7 big_f859 /work/big/big8.c:63
+  UNCOVERED_PC: /work/big/big8.c:63
+  UNCOVERED_PC: /work/big/big8.c:63
+COVERED_FUNC: hits: 5 edges: 5/7 big_f860 /work/big/big8.c:64
+  UNCOVERED_PC: /work/big/big8.c:64
+  UNCOVERED_PC: /work/big/big8.c:64
+COVERED_FUNC: hits: 5 edges: 5/7 big_f861 /work/big/big8.c:65
+  UNCOVERED_PC: /work/big/big8.c:65
+  UNCOVERED_PC: /work/big/big8.c:65
+COVERED_FUNC: hits: 4 edges: 5/7 big_f862 /work/big/big8.c:66
+  UNCOVERED_PC: /work/big/big8.c:66
+  UNCOVERED_PC: /work/big/big8.c:66
+COVERED_FUNC: hits: 4 edges: 5/7 big_f863 /work/big/big8.c:67
+  UNCOVERED_PC: /work/big/big8.c:67
+  UNCOVERED_PC: /work/big/big8.c:67
+COVERED_FUNC: hits: 4 edges: 5/7 big_f864 /work/big/big8.c:68
+  UNCOVERED_PC: /work/big/big8.c:68
+  UNCOVERED_PC: /work/big/big8.c:68
+COVERED_FUNC: hits: 4 edges: 5/7 big_f865 /work/big/big8.c:69
+  UNCOVERED_PC: /work/big/big8.c:69
+  UNCOVERED_PC: /work/big/big8.c:69
+COVERED_FUNC: hits: 5 edges: 5/7 big_f866 /work/big/big8.c:70
+  UNCOVERED_PC: /work/big/big8.c:70
+  UNCOVERED_PC: /work/big/big8.c:70
+COVERED_FUNC: hits: 4 edges: 5/7 big_f867 /work/big/big8.c:71
+  UNCOVERED_PC: /work/big/big8.c:71
+  UNCOVERED_PC: /work/big/big8.c:71
+COVERED_FUNC: hits: 4 edges: 5/7 big_f868 /work/big/big8.c:72
+  UNCOVERED_PC: /work/big/big8.c:72
+  UNCOVERED_PC: /work/big/big8.c:72
+COVERED_FUNC: hits: 4 edges: 5/7 big_f869 /work/big/big8.c:73
+  UNCOVERED_PC: /work/big/big8.c:73
+  UNCOVERED_PC: /work/big/big8.c:73
+COVERED_FUNC: hits: 4 edges: 5/7 big_f870 /work/big/big8.c:74
+  UNCOVERED_PC: /work/big/big8.c:74
+  UNCOVERED_PC: /work/big/big8.c:74
+COVERED_FUNC: hits: 4 edges: 5/7 big_f871 /work/big/big8.c:75
+  UNCOVERED_PC: /work/big/big8.c:75
+  UNCOVERED_PC: /work/big/big8.c:75
+COVERED_FUNC: hits: 5 edges: 5/7 big_f872 /work/big/big8.c:76
+  UNCOVERED_PC: /work/big/big8.c:76
+  UNCOVERED_PC: /work/big/big8.c:76
+COVERED_FUNC: hits: 5 edges: 5/7 big_f873 /work/big/big8.c:77
+  UNCOVERED_PC: /work/big/big8.c:77
+  UNCOVERED_PC: /work/big/big8.c:77
+COVERED_FUNC: hits: 4 edges: 5/7 big_f874 /work/big/big8.c:78
+  UNCOVERED_PC: /work/big/big8.c:78
+  UNCOVERED_PC: /work/big/big8.c:78
+COVERED_FUNC: hits: 5 edges: 5/7 big_f875 /work/big/big8.c:79
+  UNCOVERED_PC: /work/big/big8.c:79
+  UNCOVERED_PC: /work/big/big8.c:79
+COVERED_FUNC: hits: 4 edges: 5/7 big_f876 /work/big/big8.c:80
+  UNCOVERED_PC: /work/big/big8.c:80
+  UNCOVERED_PC: /work/big/big8.c:80
+COVERED_FUNC: hits: 4 edges: 5/7 big_f877 /work/big/big8.c:81
+  UNCOVERED_PC: /work/big/big8.c:81
+  UNCOVERED_PC: /work/big/big8.c:81
+COVERED_FUNC: hits: 4 edges: 5/7 big_f878 /work/big/big8.c:82
+  UNCOVERED_PC: /work/big/big8.c:82
+  UNCOVERED_PC: /work/big/big8.c:82
+COVERED_FUNC: hits: 4 edges: 5/7 big_f879 /work/big/big8.c:83
+  UNCOVERED_PC: /work/big/big8.c:83
+  UNCOVERED_PC: /work/big/big8.c:83
+COVERED_FUNC: hits: 4 edges: 5/7 big_f880 /work/big/big8.c:84
+  UNCOVERED_PC: /work/big/big8.c:84
+  UNCOVERED_PC: /work/big/big8.c:84
+COVERED_FUNC: hits: 4 edges: 5/7 big_f881 /work/big/big8.c:85
+  UNCOVERED_PC: /work/big/big8.c:85
+  UNCOVERED_PC: /work/big/big8.c:85
+COVERED_FUNC: hits: 4 edges: 5/7 big_f882 /work/big/big8.c:86
+  UNCOVERED_PC: /work/big/big8.c:86
+  UNCOVERED_PC: /work/big/big8.c:86
+COVERED_FUNC: hits: 4 edges: 5/7 big_f883 /work/big/big8.c:87
+  UNCOVERED_PC: /work/big/big8.c:87
+  UNCOVERED_PC: /work/big/big8.c:87
+COVERED_FUNC: hits: 4 edges: 5/7 big_f884 /work/big/big8.c:88
+  UNCOVERED_PC: /work/big/big8.c:88
+  UNCOVERED_PC: /work/big/big8.c:88
+COVERED_FUNC: hits: 4 edges: 5/7 big_f885 /work/big/big8.c:89
+  UNCOVERED_PC: /work/big/big8.c:89
+  UNCOVERED_PC: /work/big/big8.c:89
+COVERED_FUNC: hits: 4 edges: 5/7 big_f886 /work/big/big8.c:90
+  UNCOVERED_PC: /work/big/big8.c:90
+  UNCOVERED_PC: /work/big/big8.c:90
+COVERED_FUNC: hits: 4 edges: 5/7 big_f887 /work/big/big8.c:91
+  UNCOVERED_PC: /work/big/big8.c:91
+  UNCOVERED_PC: /work/big/big8.c:91
+COVERED_FUNC: hits: 4 edges: 5/7 big_f888 /work/big/big8.c:92
+  UNCOVERED_PC: /work/big/big8.c:92
+  UNCOVERED_PC: /work/big/big8.c:92
+COVERED_FUNC: hits: 4 edges: 5/7 big_f889 /work/big/big8.c:93
+  UNCOVERED_PC: /work/big/big8.c:93
+  UNCOVERED_PC: /work/big/big8.c:93
+COVERED_FUNC: hits: 4 edges: 5/7 big_f890 /work/big/big8.c:94
+  UNCOVERED_PC: /work/big/big8.c:94
+  UNCOVERED_PC: /work/big/big8.c:94
+COVERED_FUNC: hits: 4 edges: 5/7 big_f891 /work/big/big8.c:95
+  UNCOVERED_PC: /work/big/big8.c:95
+  UNCOVERED_PC: /work/big/big8.c:95
+COVERED_FUNC: hits: 4 edges: 5/7 big_f892 /work/big/big8.c:96
+  UNCOVERED_PC: /work/big/big8.c:96
+  UNCOVERED_PC: /work/big/big8.c:96
+COVERED_FUNC: hits: 5 edges: 5/7 big_f893 /work/big/big8.c:97
+  UNCOVERED_PC: /work/big/big8.c:97
+  UNCOVERED_PC: /work/big/big8.c:97
+COVERED_FUNC: hits: 4 edges: 5/7 big_f894 /work/big/big8.c:98
+  UNCOVERED_PC: /work/big/big8.c:98
+  UNCOVERED_PC: /work/big/big8.c:98
+COVERED_FUNC: hits: 4 edges: 5/7 big_f895 /work/big/big8.c:99
+  UNCOVERED_PC: /work/big/big8.c:99
+  UNCOVERED_PC: /work/big/big8.c:99
+COVERED_FUNC: hits: 5 edges: 5/7 big_f896 /work/big/big8.c:100
+  UNCOVERED_PC: /work/big/big8.c:100
+  UNCOVERED_PC: /work/big/big8.c:100
+COVERED_FUNC: hits: 4 edges: 5/7 big_f897 /work/big/big8.c:101
+  UNCOVERED_PC: /work/big/big8.c:101
+  UNCOVERED_PC: /work/big/big8.c:101
+COVERED_FUNC: hits: 4 edges: 5/7 big_f898 /work/big/big8.c:102
+  UNCOVERED_PC: /work/big/big8.c:102
+  UNCOVERED_PC: /work/big/big8.c:102
+COVERED_FUNC: hits: 5 edges: 5/7 big_f899 /work/big/big8.c:103
+  UNCOVERED_PC: /work/big/big8.c:103
+  UNCOVERED_PC: /work/big/big8.c:103
+COVERED_FUNC: hits: 4 edges: 5/7 big_f900 /work/big/big9.c:4
+  UNCOVERED_PC: /work/big/big9.c:4
+  UNCOVERED_PC: /work/big/big9.c:4
+COVERED_FUNC: hits: 4 edges: 5/7 big_f901 /work/big/big9.c:5
+  UNCOVERED_PC: /work/big/big9.c:5
+  UNCOVERED_PC: /work/big/big9.c:5
+COVERED_FUNC: hits: 5 edges: 5/7 big_f902 /work/big/big9.c:6
+  UNCOVERED_PC: /work/big/big9.c:6
+  UNCOVERED_PC: /work/big/big9.c:6
+COVERED_FUNC: hits: 4 edges: 5/7 big_f903 /work/big/big9.c:7
+  UNCOVERED_PC: /work/big/big9.c:7
+  UNCOVERED_PC: /work/big/big9.c:7
+COVERED_FUNC: hits: 5 edges: 5/7 big_f904 /work/big/big9.c:8
+  UNCOVERED_PC: /work/big/big9.c:8
+  UNCOVERED_PC: /work/big/big9.c:8
+COVERED_FUNC: hits: 5 edges: 5/7 big_f905 /work/big/big9.c:9
+  UNCOVERED_PC: /work/big/big9.c:9
+  UNCOVERED_PC: /work/big/big9.c:9
+COVERED_FUNC: hits: 4 edges: 5/7 big_f906 /work/big/big9.c:10
+  UNCOVERED_PC: /work/big/big9.c:10
+  UNCOVERED_PC: /work/big/big9.c:10
+COVERED_FUNC: hits: 4 edges: 5/7 big_f907 /work/big/big9.c:11
+  UNCOVERED_PC: /work/big/big9.c:11
+  UNCOVERED_PC: /work/big/big9.c:11
+COVERED_FUNC: hits: 5 edges: 5/7 big_f908 /work/big/big9.c:12
+  UNCOVERED_PC: /work/big/big9.c:12
+  UNCOVERED_PC: /work/big/big9.c:12
+COVERED_FUNC: hits: 5 edges: 5/7 big_f909 /work/big/big9.c:13
+  UNCOVERED_PC: /work/big/big9.c:13
+  UNCOVERED_PC: /work/big/big9.c:13
+COVERED_FUNC: hits: 4 edges: 5/7 big_f910 /work/big/big9.c:14
+  UNCOVERED_PC: /work/big/big9.c:14
+  UNCOVERED_PC: /work/big/big9.c:14
+COVERED_FUNC: hits: 4 edges: 5/7 big_f911 /work/big/big9.c:15
+  UNCOVERED_PC: /work/big/big9.c:15
+  UNCOVERED_PC: /work/big/big9.c:15
+COVERED_FUNC: hits: 5 edges: 5/7 big_f912 /work/big/big9.c:16
+  UNCOVERED_PC: /work/big/big9.c:16
+  UNCOVERED_PC: /work/big/big9.c:16
+COVERED_FUNC: hits: 4 edges: 5/7 big_f913 /work/big/big9.c:17
+  UNCOVERED_PC: /work/big/big9.c:17
+  UNCOVERED_PC: /work/big/big9.c:17
+COVERED_FUNC: hits: 4 edges: 5/7 big_f914 /work/big/big9.c:18
+  UNCOVERED_PC: /work/big/big9.c:18
+  UNCOVERED_PC: /work/big/big9.c:18
+COVERED_FUNC: hits: 4 edges: 5/7 big_f915 /work/big/big9.c:19
+  UNCOVERED_PC: /work/big/big9.c:19
+  UNCOVERED_PC: /work/big/big9.c:19
+COVERED_FUNC: hits: 4 edges: 5/7 big_f916 /work/big/big9.c:20
+  UNCOVERED_PC: /work/big/big9.c:20
+  UNCOVERED_PC: /work/big/big9.c:20
+COVERED_FUNC: hits: 4 edges: 5/7 big_f917 /work/big/big9.c:21
+  UNCOVERED_PC: /work/big/big9.c:21
+  UNCOVERED_PC: /work/big/big9.c:21
+COVERED_FUNC: hits: 4 edges: 5/7 big_f918 /work/big/big9.c:22
+  UNCOVERED_PC: /work/big/big9.c:22
+  UNCOVERED_PC: /work/big/big9.c:22
+COVERED_FUNC: hits: 4 edges: 5/7 big_f919 /work/big/big9.c:23
+  UNCOVERED_PC: /work/big/big9.c:23
+  UNCOVERED_PC: /work/big/big9.c:23
+COVERED_FUNC: hits: 4 edges: 5/7 big_f920 /work/big/big9.c:24
+  UNCOVERED_PC: /work/big/big9.c:24
+  UNCOVERED_PC: /work/big/big9.c:24
+COVERED_FUNC: hits: 4 edges: 5/7 big_f921 /work/big/big9.c:25
+  UNCOVERED_PC: /work/big/big9.c:25
+  UNCOVERED_PC: /work/big/big9.c:25
+COVERED_FUNC: hits: 5 edges: 5/7 big_f922 /work/big/big9.c:26
+  UNCOVERED_PC: /work/big/big9.c:26
+  UNCOVERED_PC: /work/big/big9.c:26
+COVERED_FUNC: hits: 4 edges: 5/7 big_f923 /work/big/big9.c:27
+  UNCOVERED_PC: /work/big/big9.c:27
+  UNCOVERED_PC: /work/big/big9.c:27
+COVERED_FUNC: hits: 4 edges: 5/7 big_f924 /work/big/big9.c:28
+  UNCOVERED_PC: /work/big/big9.c:28
+  UNCOVERED_PC: /work/big/big9.c:28
+COVERED_FUNC: hits: 5 edges: 5/7 big_f925 /work/big/big9.c:29
+  UNCOVERED_PC: /work/big/big9.c:29
+  UNCOVERED_PC: /work/big/big9.c:29
+COVERED_FUNC: hits: 5 edges: 5/7 big_f926 /work/big/big9.c:30
+  UNCOVERED_PC: /work/big/big9.c:30
+  UNCOVERED_PC: /work/big/big9.c:30
+COVERED_FUNC: hits: 5 edges: 5/7 big_f927 /work/big/big9.c:31
+  UNCOVERED_PC: /work/big/big9.c:31
+  UNCOVERED_PC: /work/big/big9.c:31
+COVERED_FUNC: hits: 4 edges: 5/7 big_f928 /work/big/big9.c:32
+  UNCOVERED_PC: /work/big/big9.c:32
+  UNCOVERED_PC: /work/big/big9.c:32
+COVERED_FUNC: hits: 4 edges: 5/7 big_f929 /work/big/big9.c:33
+  UNCOVERED_PC: /work/big/big9.c:33
+  UNCOVERED_PC: /work/big/big9.c:33
+COVERED_FUNC: hits: 4 edges: 5/7 big_f930 /work/big/big9.c:34
+  UNCOVERED_PC: /work/big/big9.c:34
+  UNCOVERED_PC: /work/big/big9.c:34
+COVERED_FUNC: hits: 4 edges: 5/7 big_f931 /work/big/big9.c:35
+  UNCOVERED_PC: /work/big/big9.c:35
+  UNCOVERED_PC: /work/big/big9.c:35
+COVERED_FUNC: hits: 5 edges: 5/7 big_f932 /work/big/big9.c:36
+  UNCOVERED_PC: /work/big/big9.c:36
+  UNCOVERED_PC: /work/big/big9.c:36
+COVERED_FUNC: hits: 4 edges: 5/7 big_f933 /work/big/big9.c:37
+  UNCOVERED_PC: /work/big/big9.c:37
+  UNCOVERED_PC: /work/big/big9.c:37
+COVERED_FUNC: hits: 5 edges: 5/7 big_f934 /work/big/big9.c:38
+  UNCOVERED_PC: /work/big/big9.c:38
+  UNCOVERED_PC: /work/big/big9.c:38
+COVERED_FUNC: hits: 4 edges: 5/7 big_f935 /work/big/big9.c:39
+  UNCOVERED_PC: /work/big/big9.c:39
+  UNCOVERED_PC: /work/big/big9.c:39
+COVERED_FUNC: hits: 5 edges: 5/7 big_f936 /work/big/big9.c:40
+  UNCOVERED_PC: /work/big/big9.c:40
+  UNCOVERED_PC: /work/big/big9.c:40
+COVERED_FUNC: hits: 4 edges: 5/7 big_f937 /work/big/big9.c:41
+  UNCOVERED_PC: /work/big/big9.c:41
+  UNCOVERED_PC: /work/big/big9.c:41
+COVERED_FUNC: hits: 5 edges: 5/7 big_f938 /work/big/big9.c:42
+  UNCOVERED_PC: /work/big/big9.c:42
+  UNCOVERED_PC: /work/big/big9.c:42
+COVERED_FUNC: hits: 4 edges: 5/7 big_f939 /work/big/big9.c:43
+  UNCOVERED_PC: /work/big/big9.c:43
+  UNCOVERED_PC: /work/big/big9.c:43
+COVERED_FUNC: hits: 4 edges: 5/7 big_f940 /work/big/big9.c:44
+  UNCOVERED_PC: /work/big/big9.c:44
+  UNCOVERED_PC: /work/big/big9.c:44
+COVERED_FUNC: hits: 4 edges: 5/7 big_f941 /work/big/big9.c:45
+  UNCOVERED_PC: /work/big/big9.c:45
+  UNCOVERED_PC: /work/big/big9.c:45
+COVERED_FUNC: hits: 4 edges: 5/7 big_f942 /work/big/big9.c:46
+  UNCOVERED_PC: /work/big/big9.c:46
+  UNCOVERED_PC: /work/big/big9.c:46
+COVERED_FUNC: hits: 5 edges: 5/7 big_f943 /work/big/big9.c:47
+  UNCOVERED_PC: /work/big/big9.c:47
+  UNCOVERED_PC: /work/big/big9.c:47
+COVERED_FUNC: hits: 4 edges: 5/7 big_f944 /work/big/big9.c:48
+  UNCOVERED_PC: /work/big/big9.c:48
+  UNCOVERED_PC: /work/big/big9.c:48
+COVERED_FUNC: hits: 4 edges: 5/7 big_f945 /work/big/big9.c:49
+  UNCOVERED_PC: /work/big/big9.c:49
+  UNCOVERED_PC: /work/big/big9.c:49
+COVERED_FUNC: hits: 4 edges: 5/7 big_f946 /work/big/big9.c:50
+  UNCOVERED_PC: /work/big/big9.c:50
+  UNCOVERED_PC: /work/big/big9.c:50
+COVERED_FUNC: hits: 4 edges: 5/7 big_f947 /work/big/big9.c:51
+  UNCOVERED_PC: /work/big/big9.c:51
+  UNCOVERED_PC: /work/big/big9.c:51
+COVERED_FUNC: hits: 4 edges: 5/7 big_f948 /work/big/big9.c:52
+  UNCOVERED_PC: /work/big/big9.c:52
+  UNCOVERED_PC: /work/big/big9.c:52
+COVERED_FUNC: hits: 4 edges: 5/7 big_f949 /work/big/big9.c:53
+  UNCOVERED_PC: /work/big/big9.c:53
+  UNCOVERED_PC: /work/big/big9.c:53
+COVERED_FUNC: hits: 4 edges: 5/7 big_f950 /work/big/big9.c:54
+  UNCOVERED_PC: /work/big/big9.c:54
+  UNCOVERED_PC: /work/big/big9.c:54
+COVERED_FUNC: hits: 4 edges: 5/7 big_f951 /work/big/big9.c:55
+  UNCOVERED_PC: /work/big/big9.c:55
+  UNCOVERED_PC: /work/big/big9.c:55
+COVERED_FUNC: hits: 4 edges: 5/7 big_f952 /work/big/big9.c:56
+  UNCOVERED_PC: /work/big/big9.c:56
+  UNCOVERED_PC: /work/big/big9.c:56
+COVERED_FUNC: hits: 4 edges: 5/7 big_f953 /work/big/big9.c:57
+  UNCOVERED_PC: /work/big/big9.c:57
+  UNCOVERED_PC: /work/big/big9.c:57
+COVERED_FUNC: hits: 5 edges: 5/7 big_f954 /work/big/big9.c:58
+  UNCOVERED_PC: /work/big/big9.c:58
+  UNCOVERED_PC: /work/big/big9.c:58
+COVERED_FUNC: hits: 4 edges: 5/7 big_f955 /work/big/big9.c:59
+  UNCOVERED_PC: /work/big/big9.c:59
+  UNCOVERED_PC: /work/big/big9.c:59
+COVERED_FUNC: hits: 5 edges: 5/7 big_f956 /work/big/big9.c:60
+  UNCOVERED_PC: /work/big/big9.c:60
+  UNCOVERED_PC: /work/big/big9.c:60
+COVERED_FUNC: hits: 5 edges: 5/7 big_f957 /work/big/big9.c:61
+  UNCOVERED_PC: /work/big/big9.c:61
+  UNCOVERED_PC: /work/big/big9.c:61
+COVERED_FUNC: hits: 4 edges: 5/7 big_f958 /work/big/big9.c:62
+  UNCOVERED_PC: /work/big/big9.c:62
+  UNCOVERED_PC: /work/big/big9.c:62
+COVERED_FUNC: hits: 4 edges: 5/7 big_f959 /work/big/big9.c:63
+  UNCOVERED_PC: /work/big/big9.c:63
+  UNCOVERED_PC: /work/big/big9.c:63
+COVERED_FUNC: hits: 4 edges: 5/7 big_f960 /work/big/big9.c:64
+  UNCOVERED_PC: /work/big/big9.c:64
+  UNCOVERED_PC: /work/big/big9.c:64
+COVERED_FUNC: hits: 4 edges: 5/7 big_f961 /work/big/big9.c:65
+  UNCOVERED_PC: /work/big/big9.c:65
+  UNCOVERED_PC: /work/big/big9.c:65
+COVERED_FUNC: hits: 4 edges: 5/7 big_f962 /work/big/big9.c:66
+  UNCOVERED_PC: /work/big/big9.c:66
+  UNCOVERED_PC: /work/big/big9.c:66
+COVERED_FUNC: hits: 4 edges: 5/7 big_f963 /work/big/big9.c:67
+  UNCOVERED_PC: /work/big/big9.c:67
+  UNCOVERED_PC: /work/big/big9.c:67
+COVERED_FUNC: hits: 4 edges: 5/7 big_f964 /work/big/big9.c:68
+  UNCOVERED_PC: /work/big/big9.c:68
+  UNCOVERED_PC: /work/big/big9.c:68
+COVERED_FUNC: hits: 4 edges: 5/7 big_f965 /work/big/big9.c:69
+  UNCOVERED_PC: /work/big/big9.c:69
+  UNCOVERED_PC: /work/big/big9.c:69
+COVERED_FUNC: hits: 4 edges: 5/7 big_f966 /work/big/big9.c:70
+  UNCOVERED_PC: /work/big/big9.c:70
+  UNCOVERED_PC: /work/big/big9.c:70
+COVERED_FUNC: hits: 4 edges: 5/7 big_f967 /work/big/big9.c:71
+  UNCOVERED_PC: /work/big/big9.c:71
+  UNCOVERED_PC: /work/big/big9.c:71
+COVERED_FUNC: hits: 5 edges: 5/7 big_f968 /work/big/big9.c:72
+  UNCOVERED_PC: /work/big/big9.c:72
+  UNCOVERED_PC: /work/big/big9.c:72
+COVERED_FUNC: hits: 5 edges: 5/7 big_f969 /work/big/big9.c:73
+  UNCOVERED_PC: /work/big/big9.c:73
+  UNCOVERED_PC: /work/big/big9.c:73
+COVERED_FUNC: hits: 4 edges: 5/7 big_f970 /work/big/big9.c:74
+  UNCOVERED_PC: /work/big/big9.c:74
+  UNCOVERED_PC: /work/big/big9.c:74
+COVERED_FUNC: hits: 4 edges: 5/7 big_f971 /work/big/big9.c:75
+  UNCOVERED_PC: /work/big/big9.c:75
+  UNCOVERED_PC: /work/big/big9.c:75
+COVERED_FUNC: hits: 4 edges: 5/7 big_f972 /work/big/big9.c:76
+  UNCOVERED_PC: /work/big/big9.c:76
+  UNCOVERED_PC: /work/big/big9.c:76
+COVERED_FUNC: hits: 4 edges: 5/7 big_f973 /work/big/big9.c:77
+  UNCOVERED_PC: /work/big/big9.c:77
+  UNCOVERED_PC: /work/big/big9.c:77
+COVERED_FUNC: hits: 4 edges: 5/7 big_f974 /work/big/big9.c:78
+  UNCOVERED_PC: /work/big/big9.c:78
+  UNCOVERED_PC: /work/big/big9.c:78
+COVERED_FUNC: hits: 4 edges: 5/7 big_f975 /work/big/big9.c:79
+  UNCOVERED_PC: /work/big/big9.c:79
+  UNCOVERED_PC: /work/big/big9.c:79
+COVERED_FUNC: hits: 4 edges: 5/7 big_f976 /work/big/big9.c:80
+  UNCOVERED_PC: /work/big/big9.c:80
+  UNCOVERED_PC: /work/big/big9.c:80
+COVERED_FUNC: hits: 4 edges: 5/7 big_f977 /work/big/big9.c:81
+  UNCOVERED_PC: /work/big/big9.c:81
+  UNCOVERED_PC: /work/big/big9.c:81
+COVERED_FUNC: hits: 4 edges: 5/7 big_f978 /work/big/big9.c:82
+  UNCOVERED_PC: /work/big/big9.c:82
+  UNCOVERED_PC: /work/big/big9.c:82
+COVERED_FUNC: hits: 4 edges: 5/7 big_f979 /work/big/big9.c:83
+  UNCOVERED_PC: /work/big/big9.c:83
+  UNCOVERED_PC: /work/big/big9.c:83
+COVERED_FUNC: hits: 5 edges: 5/7 big_f980 /work/big/big9.c:84
+  UNCOVERED_PC: /work/big/big9.c:84
+  UNCOVERED_PC: /work/big/big9.c:84
+COVERED_FUNC: hits: 4 edges: 5/7 big_f981 /work/big/big9.c:85
+  UNCOVERED_PC: /work/big/big9.c:85
+  UNCOVERED_PC: /work/big/big9.c:85
+COVERED_FUNC: hits: 4 edges: 5/7 big_f982 /work/big/big9.c:86
+  UNCOVERED_PC: /work/big/big9.c:86
+  UNCOVERED_PC: /work/big/big9.c:86
+COVERED_FUNC: hits: 4 edges: 5/7 big_f983 /work/big/big9.c:87
+  UNCOVERED_PC: /work/big/big9.c:87
+  UNCOVERED_PC: /work/big/big9.c:87
+COVERED_FUNC: hits: 5 edges: 5/7 big_f984 /work/big/big9.c:88
+  UNCOVERED_PC: /work/big/big9.c:88
+  UNCOVERED_PC: /work/big/big9.c:88
+COVERED_FUNC: hits: 4 edges: 5/7 big_f985 /work/big/big9.c:89
+  UNCOVERED_PC: /work/big/big9.c:89
+  UNCOVERED_PC: /work/big/big9.c:89
+COVERED_FUNC: hits: 5 edges: 5/7 big_f986 /work/big/big9.c:90
+  UNCOVERED_PC: /work/big/big9.c:90
+  UNCOVERED_PC: /work/big/big9.c:90
+COVERED_FUNC: hits: 4 edges: 5/7 big_f987 /work/big/big9.c:91
+  UNCOVERED_PC: /work/big/big9.c:91
+  UNCOVERED_PC: /work/big/big9.c:91
+COVERED_FUNC: hits: 4 edges: 5/7 big_f988 /work/big/big9.c:92
+  UNCOVERED_PC: /work/big/big9.c:92
+  UNCOVERED_PC: /work/big/big9.c:92
+COVERED_FUNC: hits: 4 edges: 5/7 big_f989 /work/big/big9.c:93
+  UNCOVERED_PC: /work/big/big9.c:93
+  UNCOVERED_PC: /work/big/big9.c:93
+COVERED_FUNC: hits: 4 edges: 5/7 big_f990 /work/big/big9.c:94
+  UNCOVERED_PC: /work/big/big9.c:94
+  UNCOVERED_PC: /work/big/big9.c:94
+COVERED_FUNC: hits: 4 edges: 5/7 big_f991 /work/big/big9.c:95
+  UNCOVERED_PC: /work/big/big9.c:95
+  UNCOVERED_PC: /work/big/big9.c:95
+COVERED_FUNC: hits: 4 edges: 5/7 big_f992 /work/big/big9.c:96
+  UNCOVERED_PC: /work/big/big9.c:96
+  UNCOVERED_PC: /work/big/big9.c:96
+COVERED_FUNC: hits: 4 edges: 5/7 big_f993 /work/big/big9.c:97
+  UNCOVERED_PC: /work/big/big9.c:97
+  UNCOVERED_PC: /work/big/big9.c:97
+COVERED_FUNC: hits: 4 edges: 5/7 big_f994 /work/big/big9.c:98
+  UNCOVERED_PC: /work/big/big9.c:98
+  UNCOVERED_PC: /work/big/big9.c:98
+COVERED_FUNC: hits: 4 edges: 5/7 big_f995 /work/big/big9.c:99
+  UNCOVERED_PC: /work/big/big9.c:99
+  UNCOVERED_PC: /work/big/big9.c:99
+COVERED_FUNC: hits: 4 edges: 5/7 big_f996 /work/big/big9.c:100
+  UNCOVERED_PC: /work/big/big9.c:100
+  UNCOVERED_PC: /work/big/big9.c:100
+COVERED_FUNC: hits: 4 edges: 5/7 big_f997 /work/big/big9.c:101
+  UNCOVERED_PC: /work/big/big9.c:101
+  UNCOVERED_PC: /work/big/big9.c:101
+COVERED_FUNC: hits: 4 edges: 5/7 big_f998 /work/big/big9.c:102
+  UNCOVERED_PC: /work/big/big9.c:102
+  UNCOVERED_PC: /work/big/big9.c:102
+COVERED_FUNC: hits: 4 edges: 5/7 big_f999 /work/big/big9.c:103
+  UNCOVERED_PC: /work/big/big9.c:103
+  UNCOVERED_PC: /work/big/big9.c:103
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1000 /work/big/big10.c:4
+  UNCOVERED_PC: /work/big/big10.c:4
+  UNCOVERED_PC: /work/big/big10.c:4
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1001 /work/big/big10.c:5
+  UNCOVERED_PC: /work/big/big10.c:5
+  UNCOVERED_PC: /work/big/big10.c:5
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1002 /work/big/big10.c:6
+  UNCOVERED_PC: /work/big/big10.c:6
+  UNCOVERED_PC: /work/big/big10.c:6
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1003 /work/big/big10.c:7
+  UNCOVERED_PC: /work/big/big10.c:7
+  UNCOVERED_PC: /work/big/big10.c:7
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1004 /work/big/big10.c:8
+  UNCOVERED_PC: /work/big/big10.c:8
+  UNCOVERED_PC: /work/big/big10.c:8
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1005 /work/big/big10.c:9
+  UNCOVERED_PC: /work/big/big10.c:9
+  UNCOVERED_PC: /work/big/big10.c:9
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1006 /work/big/big10.c:10
+  UNCOVERED_PC: /work/big/big10.c:10
+  UNCOVERED_PC: /work/big/big10.c:10
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1007 /work/big/big10.c:11
+  UNCOVERED_PC: /work/big/big10.c:11
+  UNCOVERED_PC: /work/big/big10.c:11
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1008 /work/big/big10.c:12
+  UNCOVERED_PC: /work/big/big10.c:12
+  UNCOVERED_PC: /work/big/big10.c:12
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1009 /work/big/big10.c:13
+  UNCOVERED_PC: /work/big/big10.c:13
+  UNCOVERED_PC: /work/big/big10.c:13
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1010 /work/big/big10.c:14
+  UNCOVERED_PC: /work/big/big10.c:14
+  UNCOVERED_PC: /work/big/big10.c:14
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1011 /work/big/big10.c:15
+  UNCOVERED_PC: /work/big/big10.c:15
+  UNCOVERED_PC: /work/big/big10.c:15
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1012 /work/big/big10.c:16
+  UNCOVERED_PC: /work/big/big10.c:16
+  UNCOVERED_PC: /work/big/big10.c:16
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1013 /work/big/big10.c:17
+  UNCOVERED_PC: /work/big/big10.c:17
+  UNCOVERED_PC: /work/big/big10.c:17
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1014 /work/big/big10.c:18
+  UNCOVERED_PC: /work/big/big10.c:18
+  UNCOVERED_PC: /work/big/big10.c:18
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1015 /work/big/big10.c:19
+  UNCOVERED_PC: /work/big/big10.c:19
+  UNCOVERED_PC: /work/big/big10.c:19
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1016 /work/big/big10.c:20
+  UNCOVERED_PC: /work/big/big10.c:20
+  UNCOVERED_PC: /work/big/big10.c:20
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1017 /work/big/big10.c:21
+  UNCOVERED_PC: /work/big/big10.c:21
+  UNCOVERED_PC: /work/big/big10.c:21
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1018 /work/big/big10.c:22
+  UNCOVERED_PC: /work/big/big10.c:22
+  UNCOVERED_PC: /work/big/big10.c:22
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1019 /work/big/big10.c:23
+  UNCOVERED_PC: /work/big/big10.c:23
+  UNCOVERED_PC: /work/big/big10.c:23
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1020 /work/big/big10.c:24
+  UNCOVERED_PC: /work/big/big10.c:24
+  UNCOVERED_PC: /work/big/big10.c:24
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1021 /work/big/big10.c:25
+  UNCOVERED_PC: /work/big/big10.c:25
+  UNCOVERED_PC: /work/big/big10.c:25
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1022 /work/big/big10.c:26
+  UNCOVERED_PC: /work/big/big10.c:26
+  UNCOVERED_PC: /work/big/big10.c:26
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1023 /work/big/big10.c:27
+  UNCOVERED_PC: /work/big/big10.c:27
+  UNCOVERED_PC: /work/big/big10.c:27
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1024 /work/big/big10.c:28
+  UNCOVERED_PC: /work/big/big10.c:28
+  UNCOVERED_PC: /work/big/big10.c:28
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1025 /work/big/big10.c:29
+  UNCOVERED_PC: /work/big/big10.c:29
+  UNCOVERED_PC: /work/big/big10.c:29
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1026 /work/big/big10.c:30
+  UNCOVERED_PC: /work/big/big10.c:30
+  UNCOVERED_PC: /work/big/big10.c:30
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1027 /work/big/big10.c:31
+  UNCOVERED_PC: /work/big/big10.c:31
+  UNCOVERED_PC: /work/big/big10.c:31
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1028 /work/big/big10.c:32
+  UNCOVERED_PC: /work/big/big10.c:32
+  UNCOVERED_PC: /work/big/big10.c:32
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1029 /work/big/big10.c:33
+  UNCOVERED_PC: /work/big/big10.c:33
+  UNCOVERED_PC: /work/big/big10.c:33
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1030 /work/big/big10.c:34
+  UNCOVERED_PC: /work/big/big10.c:34
+  UNCOVERED_PC: /work/big/big10.c:34
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1031 /work/big/big10.c:35
+  UNCOVERED_PC: /work/big/big10.c:35
+  UNCOVERED_PC: /work/big/big10.c:35
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1032 /work/big/big10.c:36
+  UNCOVERED_PC: /work/big/big10.c:36
+  UNCOVERED_PC: /work/big/big10.c:36
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1033 /work/big/big10.c:37
+  UNCOVERED_PC: /work/big/big10.c:37
+  UNCOVERED_PC: /work/big/big10.c:37
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1034 /work/big/big10.c:38
+  UNCOVERED_PC: /work/big/big10.c:38
+  UNCOVERED_PC: /work/big/big10.c:38
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1035 /work/big/big10.c:39
+  UNCOVERED_PC: /work/big/big10.c:39
+  UNCOVERED_PC: /work/big/big10.c:39
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1036 /work/big/big10.c:40
+  UNCOVERED_PC: /work/big/big10.c:40
+  UNCOVERED_PC: /work/big/big10.c:40
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1037 /work/big/big10.c:41
+  UNCOVERED_PC: /work/big/big10.c:41
+  UNCOVERED_PC: /work/big/big10.c:41
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1038 /work/big/big10.c:42
+  UNCOVERED_PC: /work/big/big10.c:42
+  UNCOVERED_PC: /work/big/big10.c:42
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1039 /work/big/big10.c:43
+  UNCOVERED_PC: /work/big/big10.c:43
+  UNCOVERED_PC: /work/big/big10.c:43
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1040 /work/big/big10.c:44
+  UNCOVERED_PC: /work/big/big10.c:44
+  UNCOVERED_PC: /work/big/big10.c:44
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1041 /work/big/big10.c:45
+  UNCOVERED_PC: /work/big/big10.c:45
+  UNCOVERED_PC: /work/big/big10.c:45
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1042 /work/big/big10.c:46
+  UNCOVERED_PC: /work/big/big10.c:46
+  UNCOVERED_PC: /work/big/big10.c:46
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1043 /work/big/big10.c:47
+  UNCOVERED_PC: /work/big/big10.c:47
+  UNCOVERED_PC: /work/big/big10.c:47
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1044 /work/big/big10.c:48
+  UNCOVERED_PC: /work/big/big10.c:48
+  UNCOVERED_PC: /work/big/big10.c:48
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1045 /work/big/big10.c:49
+  UNCOVERED_PC: /work/big/big10.c:49
+  UNCOVERED_PC: /work/big/big10.c:49
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1046 /work/big/big10.c:50
+  UNCOVERED_PC: /work/big/big10.c:50
+  UNCOVERED_PC: /work/big/big10.c:50
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1047 /work/big/big10.c:51
+  UNCOVERED_PC: /work/big/big10.c:51
+  UNCOVERED_PC: /work/big/big10.c:51
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1048 /work/big/big10.c:52
+  UNCOVERED_PC: /work/big/big10.c:52
+  UNCOVERED_PC: /work/big/big10.c:52
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1049 /work/big/big10.c:53
+  UNCOVERED_PC: /work/big/big10.c:53
+  UNCOVERED_PC: /work/big/big10.c:53
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1050 /work/big/big10.c:54
+  UNCOVERED_PC: /work/big/big10.c:54
+  UNCOVERED_PC: /work/big/big10.c:54
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1051 /work/big/big10.c:55
+  UNCOVERED_PC: /work/big/big10.c:55
+  UNCOVERED_PC: /work/big/big10.c:55
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1052 /work/big/big10.c:56
+  UNCOVERED_PC: /work/big/big10.c:56
+  UNCOVERED_PC: /work/big/big10.c:56
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1053 /work/big/big10.c:57
+  UNCOVERED_PC: /work/big/big10.c:57
+  UNCOVERED_PC: /work/big/big10.c:57
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1054 /work/big/big10.c:58
+  UNCOVERED_PC: /work/big/big10.c:58
+  UNCOVERED_PC: /work/big/big10.c:58
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1055 /work/big/big10.c:59
+  UNCOVERED_PC: /work/big/big10.c:59
+  UNCOVERED_PC: /work/big/big10.c:59
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1056 /work/big/big10.c:60
+  UNCOVERED_PC: /work/big/big10.c:60
+  UNCOVERED_PC: /work/big/big10.c:60
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1057 /work/big/big10.c:61
+  UNCOVERED_PC: /work/big/big10.c:61
+  UNCOVERED_PC: /work/big/big10.c:61
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1058 /work/big/big10.c:62
+  UNCOVERED_PC: /work/big/big10.c:62
+  UNCOVERED_PC: /work/big/big10.c:62
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1059 /work/big/big10.c:63
+  UNCOVERED_PC: /work/big/big10.c:63
+  UNCOVERED_PC: /work/big/big10.c:63
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1060 /work/big/big10.c:64
+  UNCOVERED_PC: /work/big/big10.c:64
+  UNCOVERED_PC: /work/big/big10.c:64
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1061 /work/big/big10.c:65
+  UNCOVERED_PC: /work/big/big10.c:65
+  UNCOVERED_PC: /work/big/big10.c:65
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1062 /work/big/big10.c:66
+  UNCOVERED_PC: /work/big/big10.c:66
+  UNCOVERED_PC: /work/big/big10.c:66
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1063 /work/big/big10.c:67
+  UNCOVERED_PC: /work/big/big10.c:67
+  UNCOVERED_PC: /work/big/big10.c:67
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1064 /work/big/big10.c:68
+  UNCOVERED_PC: /work/big/big10.c:68
+  UNCOVERED_PC: /work/big/big10.c:68
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1065 /work/big/big10.c:69
+  UNCOVERED_PC: /work/big/big10.c:69
+  UNCOVERED_PC: /work/big/big10.c:69
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1066 /work/big/big10.c:70
+  UNCOVERED_PC: /work/big/big10.c:70
+  UNCOVERED_PC: /work/big/big10.c:70
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1067 /work/big/big10.c:71
+  UNCOVERED_PC: /work/big/big10.c:71
+  UNCOVERED_PC: /work/big/big10.c:71
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1068 /work/big/big10.c:72
+  UNCOVERED_PC: /work/big/big10.c:72
+  UNCOVERED_PC: /work/big/big10.c:72
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1069 /work/big/big10.c:73
+  UNCOVERED_PC: /work/big/big10.c:73
+  UNCOVERED_PC: /work/big/big10.c:73
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1070 /work/big/big10.c:74
+  UNCOVERED_PC: /work/big/big10.c:74
+  UNCOVERED_PC: /work/big/big10.c:74
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1071 /work/big/big10.c:75
+  UNCOVERED_PC: /work/big/big10.c:75
+  UNCOVERED_PC: /work/big/big10.c:75
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1072 /work/big/big10.c:76
+  UNCOVERED_PC: /work/big/big10.c:76
+  UNCOVERED_PC: /work/big/big10.c:76
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1073 /work/big/big10.c:77
+  UNCOVERED_PC: /work/big/big10.c:77
+  UNCOVERED_PC: /work/big/big10.c:77
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1074 /work/big/big10.c:78
+  UNCOVERED_PC: /work/big/big10.c:78
+  UNCOVERED_PC: /work/big/big10.c:78
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1075 /work/big/big10.c:79
+  UNCOVERED_PC: /work/big/big10.c:79
+  UNCOVERED_PC: /work/big/big10.c:79
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1076 /work/big/big10.c:80
+  UNCOVERED_PC: /work/big/big10.c:80
+  UNCOVERED_PC: /work/big/big10.c:80
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1077 /work/big/big10.c:81
+  UNCOVERED_PC: /work/big/big10.c:81
+  UNCOVERED_PC: /work/big/big10.c:81
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1078 /work/big/big10.c:82
+  UNCOVERED_PC: /work/big/big10.c:82
+  UNCOVERED_PC: /work/big/big10.c:82
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1079 /work/big/big10.c:83
+  UNCOVERED_PC: /work/big/big10.c:83
+  UNCOVERED_PC: /work/big/big10.c:83
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1080 /work/big/big10.c:84
+  UNCOVERED_PC: /work/big/big10.c:84
+  UNCOVERED_PC: /work/big/big10.c:84
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1081 /work/big/big10.c:85
+  UNCOVERED_PC: /work/big/big10.c:85
+  UNCOVERED_PC: /work/big/big10.c:85
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1082 /work/big/big10.c:86
+  UNCOVERED_PC: /work/big/big10.c:86
+  UNCOVERED_PC: /work/big/big10.c:86
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1083 /work/big/big10.c:87
+  UNCOVERED_PC: /work/big/big10.c:87
+  UNCOVERED_PC: /work/big/big10.c:87
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1084 /work/big/big10.c:88
+  UNCOVERED_PC: /work/big/big10.c:88
+  UNCOVERED_PC: /work/big/big10.c:88
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1085 /work/big/big10.c:89
+  UNCOVERED_PC: /work/big/big10.c:89
+  UNCOVERED_PC: /work/big/big10.c:89
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1086 /work/big/big10.c:90
+  UNCOVERED_PC: /work/big/big10.c:90
+  UNCOVERED_PC: /work/big/big10.c:90
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1087 /work/big/big10.c:91
+  UNCOVERED_PC: /work/big/big10.c:91
+  UNCOVERED_PC: /work/big/big10.c:91
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1088 /work/big/big10.c:92
+  UNCOVERED_PC: /work/big/big10.c:92
+  UNCOVERED_PC: /work/big/big10.c:92
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1089 /work/big/big10.c:93
+  UNCOVERED_PC: /work/big/big10.c:93
+  UNCOVERED_PC: /work/big/big10.c:93
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1090 /work/big/big10.c:94
+  UNCOVERED_PC: /work/big/big10.c:94
+  UNCOVERED_PC: /work/big/big10.c:94
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1091 /work/big/big10.c:95
+  UNCOVERED_PC: /work/big/big10.c:95
+  UNCOVERED_PC: /work/big/big10.c:95
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1092 /work/big/big10.c:96
+  UNCOVERED_PC: /work/big/big10.c:96
+  UNCOVERED_PC: /work/big/big10.c:96
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1093 /work/big/big10.c:97
+  UNCOVERED_PC: /work/big/big10.c:97
+  UNCOVERED_PC: /work/big/big10.c:97
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1094 /work/big/big10.c:98
+  UNCOVERED_PC: /work/big/big10.c:98
+  UNCOVERED_PC: /work/big/big10.c:98
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1095 /work/big/big10.c:99
+  UNCOVERED_PC: /work/big/big10.c:99
+  UNCOVERED_PC: /work/big/big10.c:99
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1096 /work/big/big10.c:100
+  UNCOVERED_PC: /work/big/big10.c:100
+  UNCOVERED_PC: /work/big/big10.c:100
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1097 /work/big/big10.c:101
+  UNCOVERED_PC: /work/big/big10.c:101
+  UNCOVERED_PC: /work/big/big10.c:101
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1098 /work/big/big10.c:102
+  UNCOVERED_PC: /work/big/big10.c:102
+  UNCOVERED_PC: /work/big/big10.c:102
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1099 /work/big/big10.c:103
+  UNCOVERED_PC: /work/big/big10.c:103
+  UNCOVERED_PC: /work/big/big10.c:103
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1100 /work/big/big11.c:4
+  UNCOVERED_PC: /work/big/big11.c:4
+  UNCOVERED_PC: /work/big/big11.c:4
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1101 /work/big/big11.c:5
+  UNCOVERED_PC: /work/big/big11.c:5
+  UNCOVERED_PC: /work/big/big11.c:5
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1102 /work/big/big11.c:6
+  UNCOVERED_PC: /work/big/big11.c:6
+  UNCOVERED_PC: /work/big/big11.c:6
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1103 /work/big/big11.c:7
+  UNCOVERED_PC: /work/big/big11.c:7
+  UNCOVERED_PC: /work/big/big11.c:7
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1104 /work/big/big11.c:8
+  UNCOVERED_PC: /work/big/big11.c:8
+  UNCOVERED_PC: /work/big/big11.c:8
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1105 /work/big/big11.c:9
+  UNCOVERED_PC: /work/big/big11.c:9
+  UNCOVERED_PC: /work/big/big11.c:9
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1106 /work/big/big11.c:10
+  UNCOVERED_PC: /work/big/big11.c:10
+  UNCOVERED_PC: /work/big/big11.c:10
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1107 /work/big/big11.c:11
+  UNCOVERED_PC: /work/big/big11.c:11
+  UNCOVERED_PC: /work/big/big11.c:11
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1108 /work/big/big11.c:12
+  UNCOVERED_PC: /work/big/big11.c:12
+  UNCOVERED_PC: /work/big/big11.c:12
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1109 /work/big/big11.c:13
+  UNCOVERED_PC: /work/big/big11.c:13
+  UNCOVERED_PC: /work/big/big11.c:13
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1110 /work/big/big11.c:14
+  UNCOVERED_PC: /work/big/big11.c:14
+  UNCOVERED_PC: /work/big/big11.c:14
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1111 /work/big/big11.c:15
+  UNCOVERED_PC: /work/big/big11.c:15
+  UNCOVERED_PC: /work/big/big11.c:15
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1112 /work/big/big11.c:16
+  UNCOVERED_PC: /work/big/big11.c:16
+  UNCOVERED_PC: /work/big/big11.c:16
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1113 /work/big/big11.c:17
+  UNCOVERED_PC: /work/big/big11.c:17
+  UNCOVERED_PC: /work/big/big11.c:17
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1114 /work/big/big11.c:18
+  UNCOVERED_PC: /work/big/big11.c:18
+  UNCOVERED_PC: /work/big/big11.c:18
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1115 /work/big/big11.c:19
+  UNCOVERED_PC: /work/big/big11.c:19
+  UNCOVERED_PC: /work/big/big11.c:19
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1116 /work/big/big11.c:20
+  UNCOVERED_PC: /work/big/big11.c:20
+  UNCOVERED_PC: /work/big/big11.c:20
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1117 /work/big/big11.c:21
+  UNCOVERED_PC: /work/big/big11.c:21
+  UNCOVERED_PC: /work/big/big11.c:21
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1118 /work/big/big11.c:22
+  UNCOVERED_PC: /work/big/big11.c:22
+  UNCOVERED_PC: /work/big/big11.c:22
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1119 /work/big/big11.c:23
+  UNCOVERED_PC: /work/big/big11.c:23
+  UNCOVERED_PC: /work/big/big11.c:23
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1120 /work/big/big11.c:24
+  UNCOVERED_PC: /work/big/big11.c:24
+  UNCOVERED_PC: /work/big/big11.c:24
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1121 /work/big/big11.c:25
+  UNCOVERED_PC: /work/big/big11.c:25
+  UNCOVERED_PC: /work/big/big11.c:25
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1122 /work/big/big11.c:26
+  UNCOVERED_PC: /work/big/big11.c:26
+  UNCOVERED_PC: /work/big/big11.c:26
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1123 /work/big/big11.c:27
+  UNCOVERED_PC: /work/big/big11.c:27
+  UNCOVERED_PC: /work/big/big11.c:27
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1124 /work/big/big11.c:28
+  UNCOVERED_PC: /work/big/big11.c:28
+  UNCOVERED_PC: /work/big/big11.c:28
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1125 /work/big/big11.c:29
+  UNCOVERED_PC: /work/big/big11.c:29
+  UNCOVERED_PC: /work/big/big11.c:29
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1126 /work/big/big11.c:30
+  UNCOVERED_PC: /work/big/big11.c:30
+  UNCOVERED_PC: /work/big/big11.c:30
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1127 /work/big/big11.c:31
+  UNCOVERED_PC: /work/big/big11.c:31
+  UNCOVERED_PC: /work/big/big11.c:31
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1128 /work/big/big11.c:32
+  UNCOVERED_PC: /work/big/big11.c:32
+  UNCOVERED_PC: /work/big/big11.c:32
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1129 /work/big/big11.c:33
+  UNCOVERED_PC: /work/big/big11.c:33
+  UNCOVERED_PC: /work/big/big11.c:33
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1130 /work/big/big11.c:34
+  UNCOVERED_PC: /work/big/big11.c:34
+  UNCOVERED_PC: /work/big/big11.c:34
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1131 /work/big/big11.c:35
+  UNCOVERED_PC: /work/big/big11.c:35
+  UNCOVERED_PC: /work/big/big11.c:35
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1132 /work/big/big11.c:36
+  UNCOVERED_PC: /work/big/big11.c:36
+  UNCOVERED_PC: /work/big/big11.c:36
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1133 /work/big/big11.c:37
+  UNCOVERED_PC: /work/big/big11.c:37
+  UNCOVERED_PC: /work/big/big11.c:37
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1134 /work/big/big11.c:38
+  UNCOVERED_PC: /work/big/big11.c:38
+  UNCOVERED_PC: /work/big/big11.c:38
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1135 /work/big/big11.c:39
+  UNCOVERED_PC: /work/big/big11.c:39
+  UNCOVERED_PC: /work/big/big11.c:39
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1136 /work/big/big11.c:40
+  UNCOVERED_PC: /work/big/big11.c:40
+  UNCOVERED_PC: /work/big/big11.c:40
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1137 /work/big/big11.c:41
+  UNCOVERED_PC: /work/big/big11.c:41
+  UNCOVERED_PC: /work/big/big11.c:41
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1138 /work/big/big11.c:42
+  UNCOVERED_PC: /work/big/big11.c:42
+  UNCOVERED_PC: /work/big/big11.c:42
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1139 /work/big/big11.c:43
+  UNCOVERED_PC: /work/big/big11.c:43
+  UNCOVERED_PC: /work/big/big11.c:43
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1140 /work/big/big11.c:44
+  UNCOVERED_PC: /work/big/big11.c:44
+  UNCOVERED_PC: /work/big/big11.c:44
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1141 /work/big/big11.c:45
+  UNCOVERED_PC: /work/big/big11.c:45
+  UNCOVERED_PC: /work/big/big11.c:45
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1142 /work/big/big11.c:46
+  UNCOVERED_PC: /work/big/big11.c:46
+  UNCOVERED_PC: /work/big/big11.c:46
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1143 /work/big/big11.c:47
+  UNCOVERED_PC: /work/big/big11.c:47
+  UNCOVERED_PC: /work/big/big11.c:47
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1144 /work/big/big11.c:48
+  UNCOVERED_PC: /work/big/big11.c:48
+  UNCOVERED_PC: /work/big/big11.c:48
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1145 /work/big/big11.c:49
+  UNCOVERED_PC: /work/big/big11.c:49
+  UNCOVERED_PC: /work/big/big11.c:49
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1146 /work/big/big11.c:50
+  UNCOVERED_PC: /work/big/big11.c:50
+  UNCOVERED_PC: /work/big/big11.c:50
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1147 /work/big/big11.c:51
+  UNCOVERED_PC: /work/big/big11.c:51
+  UNCOVERED_PC: /work/big/big11.c:51
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1148 /work/big/big11.c:52
+  UNCOVERED_PC: /work/big/big11.c:52
+  UNCOVERED_PC: /work/big/big11.c:52
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1149 /work/big/big11.c:53
+  UNCOVERED_PC: /work/big/big11.c:53
+  UNCOVERED_PC: /work/big/big11.c:53
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1150 /work/big/big11.c:54
+  UNCOVERED_PC: /work/big/big11.c:54
+  UNCOVERED_PC: /work/big/big11.c:54
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1151 /work/big/big11.c:55
+  UNCOVERED_PC: /work/big/big11.c:55
+  UNCOVERED_PC: /work/big/big11.c:55
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1152 /work/big/big11.c:56
+  UNCOVERED_PC: /work/big/big11.c:56
+  UNCOVERED_PC: /work/big/big11.c:56
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1153 /work/big/big11.c:57
+  UNCOVERED_PC: /work/big/big11.c:57
+  UNCOVERED_PC: /work/big/big11.c:57
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1154 /work/big/big11.c:58
+  UNCOVERED_PC: /work/big/big11.c:58
+  UNCOVERED_PC: /work/big/big11.c:58
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1155 /work/big/big11.c:59
+  UNCOVERED_PC: /work/big/big11.c:59
+  UNCOVERED_PC: /work/big/big11.c:59
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1156 /work/big/big11.c:60
+  UNCOVERED_PC: /work/big/big11.c:60
+  UNCOVERED_PC: /work/big/big11.c:60
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1157 /work/big/big11.c:61
+  UNCOVERED_PC: /work/big/big11.c:61
+  UNCOVERED_PC: /work/big/big11.c:61
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1158 /work/big/big11.c:62
+  UNCOVERED_PC: /work/big/big11.c:62
+  UNCOVERED_PC: /work/big/big11.c:62
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1159 /work/big/big11.c:63
+  UNCOVERED_PC: /work/big/big11.c:63
+  UNCOVERED_PC: /work/big/big11.c:63
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1160 /work/big/big11.c:64
+  UNCOVERED_PC: /work/big/big11.c:64
+  UNCOVERED_PC: /work/big/big11.c:64
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1161 /work/big/big11.c:65
+  UNCOVERED_PC: /work/big/big11.c:65
+  UNCOVERED_PC: /work/big/big11.c:65
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1162 /work/big/big11.c:66
+  UNCOVERED_PC: /work/big/big11.c:66
+  UNCOVERED_PC: /work/big/big11.c:66
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1163 /work/big/big11.c:67
+  UNCOVERED_PC: /work/big/big11.c:67
+  UNCOVERED_PC: /work/big/big11.c:67
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1164 /work/big/big11.c:68
+  UNCOVERED_PC: /work/big/big11.c:68
+  UNCOVERED_PC: /work/big/big11.c:68
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1165 /work/big/big11.c:69
+  UNCOVERED_PC: /work/big/big11.c:69
+  UNCOVERED_PC: /work/big/big11.c:69
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1166 /work/big/big11.c:70
+  UNCOVERED_PC: /work/big/big11.c:70
+  UNCOVERED_PC: /work/big/big11.c:70
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1167 /work/big/big11.c:71
+  UNCOVERED_PC: /work/big/big11.c:71
+  UNCOVERED_PC: /work/big/big11.c:71
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1168 /work/big/big11.c:72
+  UNCOVERED_PC: /work/big/big11.c:72
+  UNCOVERED_PC: /work/big/big11.c:72
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1169 /work/big/big11.c:73
+  UNCOVERED_PC: /work/big/big11.c:73
+  UNCOVERED_PC: /work/big/big11.c:73
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1170 /work/big/big11.c:74
+  UNCOVERED_PC: /work/big/big11.c:74
+  UNCOVERED_PC: /work/big/big11.c:74
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1171 /work/big/big11.c:75
+  UNCOVERED_PC: /work/big/big11.c:75
+  UNCOVERED_PC: /work/big/big11.c:75
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1172 /work/big/big11.c:76
+  UNCOVERED_PC: /work/big/big11.c:76
+  UNCOVERED_PC: /work/big/big11.c:76
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1173 /work/big/big11.c:77
+  UNCOVERED_PC: /work/big/big11.c:77
+  UNCOVERED_PC: /work/big/big11.c:77
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1174 /work/big/big11.c:78
+  UNCOVERED_PC: /work/big/big11.c:78
+  UNCOVERED_PC: /work/big/big11.c:78
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1175 /work/big/big11.c:79
+  UNCOVERED_PC: /work/big/big11.c:79
+  UNCOVERED_PC: /work/big/big11.c:79
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1176 /work/big/big11.c:80
+  UNCOVERED_PC: /work/big/big11.c:80
+  UNCOVERED_PC: /work/big/big11.c:80
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1177 /work/big/big11.c:81
+  UNCOVERED_PC: /work/big/big11.c:81
+  UNCOVERED_PC: /work/big/big11.c:81
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1178 /work/big/big11.c:82
+  UNCOVERED_PC: /work/big/big11.c:82
+  UNCOVERED_PC: /work/big/big11.c:82
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1179 /work/big/big11.c:83
+  UNCOVERED_PC: /work/big/big11.c:83
+  UNCOVERED_PC: /work/big/big11.c:83
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1180 /work/big/big11.c:84
+  UNCOVERED_PC: /work/big/big11.c:84
+  UNCOVERED_PC: /work/big/big11.c:84
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1181 /work/big/big11.c:85
+  UNCOVERED_PC: /work/big/big11.c:85
+  UNCOVERED_PC: /work/big/big11.c:85
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1182 /work/big/big11.c:86
+  UNCOVERED_PC: /work/big/big11.c:86
+  UNCOVERED_PC: /work/big/big11.c:86
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1183 /work/big/big11.c:87
+  UNCOVERED_PC: /work/big/big11.c:87
+  UNCOVERED_PC: /work/big/big11.c:87
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1184 /work/big/big11.c:88
+  UNCOVERED_PC: /work/big/big11.c:88
+  UNCOVERED_PC: /work/big/big11.c:88
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1185 /work/big/big11.c:89
+  UNCOVERED_PC: /work/big/big11.c:89
+  UNCOVERED_PC: /work/big/big11.c:89
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1186 /work/big/big11.c:90
+  UNCOVERED_PC: /work/big/big11.c:90
+  UNCOVERED_PC: /work/big/big11.c:90
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1187 /work/big/big11.c:91
+  UNCOVERED_PC: /work/big/big11.c:91
+  UNCOVERED_PC: /work/big/big11.c:91
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1188 /work/big/big11.c:92
+  UNCOVERED_PC: /work/big/big11.c:92
+  UNCOVERED_PC: /work/big/big11.c:92
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1189 /work/big/big11.c:93
+  UNCOVERED_PC: /work/big/big11.c:93
+  UNCOVERED_PC: /work/big/big11.c:93
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1190 /work/big/big11.c:94
+  UNCOVERED_PC: /work/big/big11.c:94
+  UNCOVERED_PC: /work/big/big11.c:94
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1191 /work/big/big11.c:95
+  UNCOVERED_PC: /work/big/big11.c:95
+  UNCOVERED_PC: /work/big/big11.c:95
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1192 /work/big/big11.c:96
+  UNCOVERED_PC: /work/big/big11.c:96
+  UNCOVERED_PC: /work/big/big11.c:96
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1193 /work/big/big11.c:97
+  UNCOVERED_PC: /work/big/big11.c:97
+  UNCOVERED_PC: /work/big/big11.c:97
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1194 /work/big/big11.c:98
+  UNCOVERED_PC: /work/big/big11.c:98
+  UNCOVERED_PC: /work/big/big11.c:98
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1195 /work/big/big11.c:99
+  UNCOVERED_PC: /work/big/big11.c:99
+  UNCOVERED_PC: /work/big/big11.c:99
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1196 /work/big/big11.c:100
+  UNCOVERED_PC: /work/big/big11.c:100
+  UNCOVERED_PC: /work/big/big11.c:100
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1197 /work/big/big11.c:101
+  UNCOVERED_PC: /work/big/big11.c:101
+  UNCOVERED_PC: /work/big/big11.c:101
+COVERED_FUNC: hits: 4 edges: 5/7 big_f1198 /work/big/big11.c:102
+  UNCOVERED_PC: /work/big/big11.c:102
+  UNCOVERED_PC: /work/big/big11.c:102
+COVERED_FUNC: hits: 5 edges: 5/7 big_f1199 /work/big/big11.c:103
+  UNCOVERED_PC: /work/big/big11.c:103
+  UNCOVERED_PC: /work/big/big11.c:103
+COVERED_FUNC: hits: 5111 edges: 1/1 LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-big.c:5

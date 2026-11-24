@@ -1,0 +1,361 @@
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 4253206546
+INFO: Loaded 1 modules   (14 inline 8-bit counters): 14 [0x56112427acb8, 0x56112427acc6), 
+INFO: Loaded 1 PC tables (14 PCs): 14 [0x56112427acc8,0x56112427ada8), 
+CRASH_MIN: minimizing crash input: '/fuzz/artifacts/crash-0000000000000000000000000000000000000030' (30 bytes)
+CRASH_MIN: executing: .ngnomes-repro/fuzzer-drift -max_total_time=10 -runs=1000000 -timeout=10 -rss_limit_mb=1536 -detect_leaks=0 -close_fd_mask=3 -artifact_prefix=/fuzz/min/ /fuzz/artifacts/crash-0000000000000000000000000000000000000030 2>&1
+CRASH_MIN: '/fuzz/artifacts/crash-0000000000000000000000000000000000000030' (30 bytes) caused a crash. Will try to minimize it further
+CRASH_MIN: DedupToken1: DEDUP_TOKEN: __asan_memcpy--deep_f1--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+CRASH_MIN: executing: .ngnomes-repro/fuzzer-drift -max_total_time=10 -runs=1000000 -timeout=10 -rss_limit_mb=1536 -detect_leaks=0 -close_fd_mask=3 -artifact_prefix=/fuzz/min/ /fuzz/artifacts/crash-0000000000000000000000000000000000000030 -minimize_crash_internal_step=1 -exact_artifact_path=/fuzz/min/minimized-from-4a2437776b75b5d60f01ab2cff6cd1754bf305b7 2>&1
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 4253261508
+INFO: Loaded 1 modules   (14 inline 8-bit counters): 14 [0x557afce27cb8, 0x557afce27cc6), 
+INFO: Loaded 1 PC tables (14 PCs): 14 [0x557afce27cc8,0x557afce27da8), 
+INFO: Starting MinimizeCrashInputInternalStep: 30
+INFO: -max_len is not provided; libFuzzer will not generate inputs larger than 30 bytes
+=================================================================
+==3827758==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x7c0c98be0098 at pc 0x557afcd79008 bp 0x7fff0db9e380 sp 0x7fff0db9db40
+WRITE of size 25 at 0x7c0c98be0098 thread T0
+    #0 0x557afcd79007 in __asan_memcpy ??:?
+    #1 0x557afcdc1b3d in deep_f1 /work/drift.c:7
+    #2 0x557afcc0dca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #3 0x557afcc108cc in fuzzer::Fuzzer::MinimizeCrashLoop(std::__Fuzzer::vector<unsigned char, std::__Fuzzer::allocator<unsigned char> > const&) fuzzer.o:?
+    #4 0x557afcbf7e52 in fuzzer::MinimizeCrashInputInternalStep(fuzzer::Fuzzer*, fuzzer::InputCorpus*) fuzzer.o:?
+    #5 0x557afcbfbadc in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #6 0x557afcc2d947 in main ??:?
+    #7 0x7fec99827d0d in __libc_init_first ??:?
+    #8 0x7fec99827e4a in __libc_start_main ??:?
+    #9 0x557afcbed4d4 in _start ??:?
+
+DEDUP_TOKEN: __asan_memcpy--deep_f1--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+0x7c0c98be0098 is located 0 bytes after 8-byte region [0x7c0c98be0090,0x7c0c98be0098)
+allocated by thread T0 here:
+    #0 0x557afcd7c2e4 in malloc ??:?
+    #1 0x557afcdc1b1c in deep_f1 /work/drift.c:6
+    #2 0x557afcc0dca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #3 0x557afcc108cc in fuzzer::Fuzzer::MinimizeCrashLoop(std::__Fuzzer::vector<unsigned char, std::__Fuzzer::allocator<unsigned char> > const&) fuzzer.o:?
+    #4 0x557afcbf7e52 in fuzzer::MinimizeCrashInputInternalStep(fuzzer::Fuzzer*, fuzzer::InputCorpus*) fuzzer.o:?
+    #5 0x557afcbfbadc in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #6 0x557afcc2d947 in main ??:?
+    #7 0x7fec99827d0d in __libc_init_first ??:?
+    #8 0x7fff0dba0c34  (<unknown module>)
+
+DEDUP_TOKEN: ___interceptor_malloc--deep_f1--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow ??:? in __asan_memcpy
+Shadow bytes around the buggy address:
+  0x7c0c98bdfe00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x7c0c98bdfe80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x7c0c98bdff00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x7c0c98bdff80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x7c0c98be0000: fa fa 00 00 fa fa 00 fa fa fa 00 fa fa fa 00 fa
+=>0x7c0c98be0080: fa fa 00[fa]fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7c0c98be0100: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7c0c98be0180: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7c0c98be0200: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7c0c98be0280: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7c0c98be0300: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==3827758==ABORTING
+MS: 1 EraseBytes-; base unit: 0000000000000000000000000000000000000000
+0x41,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,
+ABBBBBBBBBBBBBBBBBBBBBBBB
+artifact_prefix='/fuzz/min/'; Test unit written to /fuzz/min/minimized-from-4a2437776b75b5d60f01ab2cff6cd1754bf305b7
+Base64: QUJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg==
+CRASH_MIN: DedupToken2: DEDUP_TOKEN: __asan_memcpy--deep_f1--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+*********************************
+CRASH_MIN: minimizing crash input: '/fuzz/min/minimized-from-4a2437776b75b5d60f01ab2cff6cd1754bf305b7' (25 bytes)
+CRASH_MIN: executing: .ngnomes-repro/fuzzer-drift -max_total_time=10 -runs=1000000 -timeout=10 -rss_limit_mb=1536 -detect_leaks=0 -close_fd_mask=3 -artifact_prefix=/fuzz/min/ /fuzz/min/minimized-from-4a2437776b75b5d60f01ab2cff6cd1754bf305b7 2>&1
+CRASH_MIN: '/fuzz/min/minimized-from-4a2437776b75b5d60f01ab2cff6cd1754bf305b7' (25 bytes) caused a crash. Will try to minimize it further
+CRASH_MIN: DedupToken1: DEDUP_TOKEN: __asan_memcpy--deep_f1--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+CRASH_MIN: executing: .ngnomes-repro/fuzzer-drift -max_total_time=10 -runs=1000000 -timeout=10 -rss_limit_mb=1536 -detect_leaks=0 -close_fd_mask=3 -artifact_prefix=/fuzz/min/ /fuzz/min/minimized-from-4a2437776b75b5d60f01ab2cff6cd1754bf305b7 -minimize_crash_internal_step=1 -exact_artifact_path=/fuzz/min/minimized-from-a86d84a6a07459c0d4b7fa6b337530d3ba894cb0 2>&1
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 4253350700
+INFO: Loaded 1 modules   (14 inline 8-bit counters): 14 [0x55e4ef8aecb8, 0x55e4ef8aecc6), 
+INFO: Loaded 1 PC tables (14 PCs): 14 [0x55e4ef8aecc8,0x55e4ef8aeda8), 
+INFO: Starting MinimizeCrashInputInternalStep: 25
+INFO: -max_len is not provided; libFuzzer will not generate inputs larger than 25 bytes
+=================================================================
+==3827773==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x7b66615e0098 at pc 0x55e4ef800008 bp 0x7ffc4af9f8e0 sp 0x7ffc4af9f0a0
+WRITE of size 20 at 0x7b66615e0098 thread T0
+    #0 0x55e4ef800007 in __asan_memcpy ??:?
+    #1 0x55e4ef848b3d in deep_f1 /work/drift.c:7
+    #2 0x55e4ef694ca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #3 0x55e4ef6978cc in fuzzer::Fuzzer::MinimizeCrashLoop(std::__Fuzzer::vector<unsigned char, std::__Fuzzer::allocator<unsigned char> > const&) fuzzer.o:?
+    #4 0x55e4ef67ee52 in fuzzer::MinimizeCrashInputInternalStep(fuzzer::Fuzzer*, fuzzer::InputCorpus*) fuzzer.o:?
+    #5 0x55e4ef682adc in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #6 0x55e4ef6b4947 in main ??:?
+    #7 0x7f4662227d0d in __libc_init_first ??:?
+    #8 0x7f4662227e4a in __libc_start_main ??:?
+    #9 0x55e4ef6744d4 in _start ??:?
+
+DEDUP_TOKEN: __asan_memcpy--deep_f1--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+0x7b66615e0098 is located 0 bytes after 8-byte region [0x7b66615e0090,0x7b66615e0098)
+allocated by thread T0 here:
+    #0 0x55e4ef8032e4 in malloc ??:?
+    #1 0x55e4ef848b1c in deep_f1 /work/drift.c:6
+    #2 0x55e4ef694ca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #3 0x55e4ef6978cc in fuzzer::Fuzzer::MinimizeCrashLoop(std::__Fuzzer::vector<unsigned char, std::__Fuzzer::allocator<unsigned char> > const&) fuzzer.o:?
+    #4 0x55e4ef67ee52 in fuzzer::MinimizeCrashInputInternalStep(fuzzer::Fuzzer*, fuzzer::InputCorpus*) fuzzer.o:?
+    #5 0x55e4ef682adc in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #6 0x55e4ef6b4947 in main ??:?
+    #7 0x7f4662227d0d in __libc_init_first ??:?
+    #8 0x7ffc4afa1c31  (<unknown module>)
+
+DEDUP_TOKEN: ___interceptor_malloc--deep_f1--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow ??:? in __asan_memcpy
+Shadow bytes around the buggy address:
+  0x7b66615dfe00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x7b66615dfe80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x7b66615dff00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x7b66615dff80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x7b66615e0000: fa fa 00 00 fa fa 00 fa fa fa 00 fa fa fa 00 fa
+=>0x7b66615e0080: fa fa 00[fa]fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7b66615e0100: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7b66615e0180: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7b66615e0200: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7b66615e0280: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7b66615e0300: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==3827773==ABORTING
+MS: 1 EraseBytes-; base unit: 0000000000000000000000000000000000000000
+0x41,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,
+ABBBBBBBBBBBBBBBBBBB
+artifact_prefix='/fuzz/min/'; Test unit written to /fuzz/min/minimized-from-a86d84a6a07459c0d4b7fa6b337530d3ba894cb0
+Base64: QUJCQkJCQkJCQkJCQkJCQkJCQkI=
+CRASH_MIN: DedupToken2: DEDUP_TOKEN: __asan_memcpy--deep_f1--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+*********************************
+CRASH_MIN: minimizing crash input: '/fuzz/min/minimized-from-a86d84a6a07459c0d4b7fa6b337530d3ba894cb0' (20 bytes)
+CRASH_MIN: executing: .ngnomes-repro/fuzzer-drift -max_total_time=10 -runs=1000000 -timeout=10 -rss_limit_mb=1536 -detect_leaks=0 -close_fd_mask=3 -artifact_prefix=/fuzz/min/ /fuzz/min/minimized-from-a86d84a6a07459c0d4b7fa6b337530d3ba894cb0 2>&1
+CRASH_MIN: '/fuzz/min/minimized-from-a86d84a6a07459c0d4b7fa6b337530d3ba894cb0' (20 bytes) caused a crash. Will try to minimize it further
+CRASH_MIN: DedupToken1: DEDUP_TOKEN: __asan_memcpy--deep_f1--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+CRASH_MIN: executing: .ngnomes-repro/fuzzer-drift -max_total_time=10 -runs=1000000 -timeout=10 -rss_limit_mb=1536 -detect_leaks=0 -close_fd_mask=3 -artifact_prefix=/fuzz/min/ /fuzz/min/minimized-from-a86d84a6a07459c0d4b7fa6b337530d3ba894cb0 -minimize_crash_internal_step=1 -exact_artifact_path=/fuzz/min/minimized-from-b4a466e49d8fc995010abae07fc07290023eeb54 2>&1
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 4253439474
+INFO: Loaded 1 modules   (14 inline 8-bit counters): 14 [0x55b2705bacb8, 0x55b2705bacc6), 
+INFO: Loaded 1 PC tables (14 PCs): 14 [0x55b2705bacc8,0x55b2705bada8), 
+INFO: Starting MinimizeCrashInputInternalStep: 20
+INFO: -max_len is not provided; libFuzzer will not generate inputs larger than 20 bytes
+=================================================================
+==3827788==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x7bb599be0178 at pc 0x55b27050c008 bp 0x7ffea4ec9930 sp 0x7ffea4ec90f0
+WRITE of size 16 at 0x7bb599be0178 thread T0
+    #0 0x55b27050c007 in __asan_memcpy ??:?
+    #1 0x55b270554b3d in deep_f1 /work/drift.c:7
+    #2 0x55b2703a0ca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #3 0x55b2703a38cc in fuzzer::Fuzzer::MinimizeCrashLoop(std::__Fuzzer::vector<unsigned char, std::__Fuzzer::allocator<unsigned char> > const&) fuzzer.o:?
+    #4 0x55b27038ae52 in fuzzer::MinimizeCrashInputInternalStep(fuzzer::Fuzzer*, fuzzer::InputCorpus*) fuzzer.o:?
+    #5 0x55b27038eadc in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #6 0x55b2703c0947 in main ??:?
+    #7 0x7f959a827d0d in __libc_init_first ??:?
+    #8 0x7f959a827e4a in __libc_start_main ??:?
+    #9 0x55b2703804d4 in _start ??:?
+
+DEDUP_TOKEN: __asan_memcpy--deep_f1--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+0x7bb599be0178 is located 0 bytes after 8-byte region [0x7bb599be0170,0x7bb599be0178)
+allocated by thread T0 here:
+    #0 0x55b27050f2e4 in malloc ??:?
+    #1 0x55b270554b1c in deep_f1 /work/drift.c:6
+    #2 0x55b2703a0ca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #3 0x55b2703a38cc in fuzzer::Fuzzer::MinimizeCrashLoop(std::__Fuzzer::vector<unsigned char, std::__Fuzzer::allocator<unsigned char> > const&) fuzzer.o:?
+    #4 0x55b27038ae52 in fuzzer::MinimizeCrashInputInternalStep(fuzzer::Fuzzer*, fuzzer::InputCorpus*) fuzzer.o:?
+    #5 0x55b27038eadc in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #6 0x55b2703c0947 in main ??:?
+    #7 0x7f959a827d0d in __libc_init_first ??:?
+    #8 0x7ffea4ecbc31  (<unknown module>)
+
+DEDUP_TOKEN: ___interceptor_malloc--deep_f1--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow ??:? in __asan_memcpy
+Shadow bytes around the buggy address:
+  0x7bb599bdfe80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x7bb599bdff00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x7bb599bdff80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x7bb599be0000: fa fa 00 00 fa fa 00 fa fa fa 00 fa fa fa 00 fa
+  0x7bb599be0080: fa fa fd fa fa fa fd fd fa fa fd fd fa fa fd fd
+=>0x7bb599be0100: fa fa fd fd fa fa fd fd fa fa 00 00 fa fa 00[fa]
+  0x7bb599be0180: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7bb599be0200: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7bb599be0280: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7bb599be0300: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7bb599be0380: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==3827788==ABORTING
+MS: 1 EraseBytes-; base unit: 0000000000000000000000000000000000000000
+0x41,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,
+ABBBBBBBBBBBBBBB
+artifact_prefix='/fuzz/min/'; Test unit written to /fuzz/min/minimized-from-b4a466e49d8fc995010abae07fc07290023eeb54
+Base64: QUJCQkJCQkJCQkJCQkJCQg==
+CRASH_MIN: DedupToken2: DEDUP_TOKEN: __asan_memcpy--deep_f1--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+*********************************
+CRASH_MIN: minimizing crash input: '/fuzz/min/minimized-from-b4a466e49d8fc995010abae07fc07290023eeb54' (16 bytes)
+CRASH_MIN: executing: .ngnomes-repro/fuzzer-drift -max_total_time=10 -runs=1000000 -timeout=10 -rss_limit_mb=1536 -detect_leaks=0 -close_fd_mask=3 -artifact_prefix=/fuzz/min/ /fuzz/min/minimized-from-b4a466e49d8fc995010abae07fc07290023eeb54 2>&1
+CRASH_MIN: '/fuzz/min/minimized-from-b4a466e49d8fc995010abae07fc07290023eeb54' (16 bytes) caused a crash. Will try to minimize it further
+CRASH_MIN: DedupToken1: DEDUP_TOKEN: __asan_memcpy--deep_f1--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+CRASH_MIN: executing: .ngnomes-repro/fuzzer-drift -max_total_time=10 -runs=1000000 -timeout=10 -rss_limit_mb=1536 -detect_leaks=0 -close_fd_mask=3 -artifact_prefix=/fuzz/min/ /fuzz/min/minimized-from-b4a466e49d8fc995010abae07fc07290023eeb54 -minimize_crash_internal_step=1 -exact_artifact_path=/fuzz/min/minimized-from-b021e20688942faebff62d0730bc2ef4477288ab 2>&1
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 4253524611
+INFO: Loaded 1 modules   (14 inline 8-bit counters): 14 [0x55a9abd28cb8, 0x55a9abd28cc6), 
+INFO: Loaded 1 PC tables (14 PCs): 14 [0x55a9abd28cc8,0x55a9abd28da8), 
+INFO: Starting MinimizeCrashInputInternalStep: 16
+INFO: -max_len is not provided; libFuzzer will not generate inputs larger than 16 bytes
+=================================================================
+==3827800==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x7ba067de01b8 at pc 0x55a9abc7a008 bp 0x7ffdb4b787d0 sp 0x7ffdb4b77f90
+WRITE of size 11 at 0x7ba067de01b8 thread T0
+    #0 0x55a9abc7a007 in __asan_memcpy ??:?
+    #1 0x55a9abcc2b3d in deep_f1 /work/drift.c:7
+    #2 0x55a9abb0eca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #3 0x55a9abb118cc in fuzzer::Fuzzer::MinimizeCrashLoop(std::__Fuzzer::vector<unsigned char, std::__Fuzzer::allocator<unsigned char> > const&) fuzzer.o:?
+    #4 0x55a9abaf8e52 in fuzzer::MinimizeCrashInputInternalStep(fuzzer::Fuzzer*, fuzzer::InputCorpus*) fuzzer.o:?
+    #5 0x55a9abafcadc in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #6 0x55a9abb2e947 in main ??:?
+    #7 0x7f8068a27d0d in __libc_init_first ??:?
+    #8 0x7f8068a27e4a in __libc_start_main ??:?
+    #9 0x55a9abaee4d4 in _start ??:?
+
+DEDUP_TOKEN: __asan_memcpy--deep_f1--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+0x7ba067de01b8 is located 0 bytes after 8-byte region [0x7ba067de01b0,0x7ba067de01b8)
+allocated by thread T0 here:
+    #0 0x55a9abc7d2e4 in malloc ??:?
+    #1 0x55a9abcc2b1c in deep_f1 /work/drift.c:6
+    #2 0x55a9abb0eca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #3 0x55a9abb118cc in fuzzer::Fuzzer::MinimizeCrashLoop(std::__Fuzzer::vector<unsigned char, std::__Fuzzer::allocator<unsigned char> > const&) fuzzer.o:?
+    #4 0x55a9abaf8e52 in fuzzer::MinimizeCrashInputInternalStep(fuzzer::Fuzzer*, fuzzer::InputCorpus*) fuzzer.o:?
+    #5 0x55a9abafcadc in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #6 0x55a9abb2e947 in main ??:?
+    #7 0x7f8068a27d0d in __libc_init_first ??:?
+    #8 0x7ffdb4b79c31  (<unknown module>)
+
+DEDUP_TOKEN: ___interceptor_malloc--deep_f1--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow ??:? in __asan_memcpy
+Shadow bytes around the buggy address:
+  0x7ba067ddff00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x7ba067ddff80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x7ba067de0000: fa fa 00 00 fa fa 00 fa fa fa 00 fa fa fa 00 fa
+  0x7ba067de0080: fa fa 00 00 fa fa 00 00 fa fa 00 fa fa fa fd fd
+  0x7ba067de0100: fa fa fd fd fa fa fd fd fa fa fd fa fa fa fd fd
+=>0x7ba067de0180: fa fa 00 03 fa fa 00[fa]fa fa fa fa fa fa fa fa
+  0x7ba067de0200: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7ba067de0280: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7ba067de0300: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7ba067de0380: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7ba067de0400: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==3827800==ABORTING
+MS: 1 EraseBytes-; base unit: 0000000000000000000000000000000000000000
+0x41,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,
+ABBBBBBBBBB
+artifact_prefix='/fuzz/min/'; Test unit written to /fuzz/min/minimized-from-b021e20688942faebff62d0730bc2ef4477288ab
+Base64: QUJCQkJCQkJCQkI=
+CRASH_MIN: DedupToken2: DEDUP_TOKEN: __asan_memcpy--deep_f1--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+*********************************
+CRASH_MIN: minimizing crash input: '/fuzz/min/minimized-from-b021e20688942faebff62d0730bc2ef4477288ab' (11 bytes)
+CRASH_MIN: executing: .ngnomes-repro/fuzzer-drift -max_total_time=10 -runs=1000000 -timeout=10 -rss_limit_mb=1536 -detect_leaks=0 -close_fd_mask=3 -artifact_prefix=/fuzz/min/ /fuzz/min/minimized-from-b021e20688942faebff62d0730bc2ef4477288ab 2>&1
+CRASH_MIN: '/fuzz/min/minimized-from-b021e20688942faebff62d0730bc2ef4477288ab' (11 bytes) caused a crash. Will try to minimize it further
+CRASH_MIN: DedupToken1: DEDUP_TOKEN: __asan_memcpy--deep_f1--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+CRASH_MIN: executing: .ngnomes-repro/fuzzer-drift -max_total_time=10 -runs=1000000 -timeout=10 -rss_limit_mb=1536 -detect_leaks=0 -close_fd_mask=3 -artifact_prefix=/fuzz/min/ /fuzz/min/minimized-from-b021e20688942faebff62d0730bc2ef4477288ab -minimize_crash_internal_step=1 -exact_artifact_path=/fuzz/min/minimized-from-0a36e8dec3329d0b51ae58a490c76ad06dc09d2b 2>&1
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 4253615746
+INFO: Loaded 1 modules   (14 inline 8-bit counters): 14 [0x564bd5b71cb8, 0x564bd5b71cc6), 
+INFO: Loaded 1 PC tables (14 PCs): 14 [0x564bd5b71cc8,0x564bd5b71da8), 
+INFO: Starting MinimizeCrashInputInternalStep: 11
+INFO: -max_len is not provided; libFuzzer will not generate inputs larger than 11 bytes
+=================================================================
+==3827813==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000 (pc 0x564bd5b0bc0e bp 0x7ffea89bc2c0 sp 0x7ffea89bc2b0 T0)
+==3827813==The signal is caused by a READ memory access.
+==3827813==HINT: address points to the zero page.
+    #0 0x564bd5b0bc0e in shallow_f2 /work/drift.c:16
+    #1 0x564bd5957ca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #2 0x564bd595a8cc in fuzzer::Fuzzer::MinimizeCrashLoop(std::__Fuzzer::vector<unsigned char, std::__Fuzzer::allocator<unsigned char> > const&) fuzzer.o:?
+    #3 0x564bd5941e52 in fuzzer::MinimizeCrashInputInternalStep(fuzzer::Fuzzer*, fuzzer::InputCorpus*) fuzzer.o:?
+    #4 0x564bd5945adc in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #5 0x564bd5977947 in main ??:?
+    #6 0x7f12e8e27d0d in __libc_init_first ??:?
+    #7 0x7f12e8e27e4a in __libc_start_main ??:?
+    #8 0x564bd59374d4 in _start ??:?
+
+DEDUP_TOKEN: shallow_f2--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)--fuzzer::Fuzzer::MinimizeCrashLoop(std::__Fuzzer::vector<unsigned char, std::__Fuzzer::allocator<unsigned char> > const&)
+==3827813==Register values:
+rax = 0x0000000000000000  rbx = 0x0000000000000042  rcx = 0x0000000000000001  rdx = 0x00000000d85dfb80  
+rdi = 0x0000000000000001  rsi = 0x0000564bd5b72400  rbp = 0x00007ffea89bc2c0  rsp = 0x00007ffea89bc2b0  
+ r8 = 0x0000000000000000   r9 = 0x0000000000000001  r10 = 0x0000564bd5b71cc5  r11 = 0x00000ac9fab66390  
+r12 = 0x0000564bd5b72400  r13 = 0x0000564bd598dc60  r14 = 0x0000000000000007  r15 = 0x0000000000000007  
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /work/drift.c:16 in shallow_f2
+==3827813==ABORTING
+MS: 1 EraseBytes-; base unit: 0000000000000000000000000000000000000000
+0x41,0x42,0x42,0x42,0x42,0x42,0x42,
+ABBBBBB
+artifact_prefix='/fuzz/min/'; Test unit written to /fuzz/min/minimized-from-0a36e8dec3329d0b51ae58a490c76ad06dc09d2b
+Base64: QUJCQkJCQg==
+CRASH_MIN: DedupToken2: DEDUP_TOKEN: shallow_f2--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)--fuzzer::Fuzzer::MinimizeCrashLoop(std::__Fuzzer::vector<unsigned char, std::__Fuzzer::allocator<unsigned char> > const&)
+CRASH_MIN: mismatch in dedup tokens (looks like a different bug). Won't minimize further

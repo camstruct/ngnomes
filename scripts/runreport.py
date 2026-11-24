@@ -65,8 +65,10 @@ TASK_CAP, SCAN_BUDGET = "token cap reached", "token budget exhausted"
 CAP_OF = re.compile(r"token cap reached \((\d+) of (\d+)")
 # crates/ngnomes-core/src/domain.rs (Reproducer::was_interrupted) and
 # crates/ngnomes-repro/src/agent.rs: what the reproduction agent notes for
-# a model that stopped answering and for a cluster it stopped, as the
-# scoreboard reads them. A refusal is read by the scoreboard's rule (`refused`).
+# a model that stopped answering, and for a cluster it stopped (the
+# operator's skip, or in a record an earlier version wrote, the layer's
+# deadline, which now leaves the cluster no record), as the scoreboard
+# reads them. A refusal is read by the scoreboard's rule (`refused`).
 UNAVAILABLE = setscore.UNAVAILABLE_NOTE
 STOPPED = setscore.STOPPED_NOTES
 # crates/ngnomes-repro/src/lib.rs: the record of a signal nobody predicted.
@@ -577,9 +579,9 @@ def interrupted(r):
 def refused(r):
     """Reproducer::was_refused, as the scoreboard reads it (setscore.was_refused):
     never a matched record; else its flag, or for a record written before
-    the flag, the notes of its refused iterations: the agent ends a
-    cluster at the second, and one is enough when it was every iteration
-    there was (Reproducer::ended_by_refusals)."""
+    the flag, the notes of its refused iterations, which must name its last
+    iteration: the agent ends a cluster at the second, and one is enough
+    when it was every iteration there was (Reproducer::ended_by_refusals)."""
     return setscore.was_refused(r)
 
 

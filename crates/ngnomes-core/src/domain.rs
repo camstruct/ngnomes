@@ -163,6 +163,10 @@ pub struct BuildProfile {
     /// by variant name; Layer 5 rebuilds a patched tree with these.
     #[serde(default)]
     pub variants: BTreeMap<String, BuildVariant>,
+    /// What the snapshot offers fuzzing campaigns, as code found it;
+    /// `None` until a scan with fuzzing on looked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuzz: Option<FuzzToolchain>,
     /// Backend / base image / mount mode the profile was validated in. Part
     /// of the project key, so a changed environment never reuses a profile.
     #[serde(default)]
@@ -200,6 +204,7 @@ impl BuildProfile {
             image_coverage: BTreeMap::new(),
             image_flags: BTreeMap::new(),
             variants: BTreeMap::new(),
+            fuzz: None,
             env_fingerprint: String::new(),
             attempts: 0,
             agent_steps: 0,
@@ -212,6 +217,44 @@ impl BuildProfile {
     pub fn subset_command(&self, target: &str) -> Option<String> {
         self.build_subset.as_ref().map(|t| t.replace("{target}", target))
     }
+}
+
+/// What a profile's snapshot offers fuzzing campaigns, found by code:
+/// clang with libFuzzer and the sanitizer runtimes, the UBSan checks
+/// both compilers report, and the fuzzing build made from the snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FuzzToolchain {
+    /// clang, libFuzzer and the runtimes work in the profile's `image`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ready: bool,
+    /// The symbolizer campaigns are given as `ASAN_SYMBOLIZER_PATH`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub symbolizer: String,
+    /// The UBSan checks the fuzzing build carries: those both compilers
+    /// reported in the probe.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
+    /// The standard build's checks a campaign does not have: its blind
+    /// spots.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
+    /// Installs of the toolchain tried for this profile.
+    pub install_attempts: u32,
+    /// No install will give this profile the toolchain: one ran to its end
+    /// and the probe still failed, or every attempt allowed failed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub final_failure: bool,
+    /// The fuzzing build did not validate, with its last output. It is not
+    /// tried again for this profile; a changed build file makes another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_failed: Option<String>,
+    /// The libraries the fuzzing build made.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub libraries: Vec<String>,
+    /// How it got there, or why it did not.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
 }
 
 /// A CWE identifier, e.g. `CWE-416` (use-after-free).
@@ -285,8 +328,8 @@ pub enum EntryKind {
     /// Non-static function declared in a public header.
     PublicApi,
     Main,
-    /// `LLVMFuzzerTestOneInput` and friends — read for entry information
-    /// only; nGnomes never runs a fuzzer.
+    /// `LLVMFuzzerTestOneInput` and friends: read for entry information;
+    /// `fuzz_reproducer` may run one as `harness_file`.
     FuzzHarness,
     /// A function in a test program.
     TestProgram,
@@ -457,6 +500,24 @@ pub struct TypeRecord {
     /// through these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+}
+
+/// A name a `typedef` (or a C++ `using` alias) of the tree declares, one
+/// per declarator: `typedef struct link *link_p, link_t;` is two. Every
+/// type name the tree gives, scalar, struct or function type alike, so
+/// that a later layer can tell a name the tree declares from one only
+/// code outside it does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypedefRecord {
+    pub name: String,
+    /// The type the name stands for, as the typedef writes it with the
+    /// declarator's pointers, arrays and parameter list and without the
+    /// name: `struct link *`, `unsigned char`, `int (*)(void *)`. A
+    /// struct, union or enum the typedef defines is written by its
+    /// keyword and tag alone (`struct link`, or `struct` without a tag).
+    pub target: String,
+    pub file: PathBuf,
+    pub line: u32,
 }
 
 /// A resolved (or unresolved) call relationship.
@@ -1283,8 +1344,13 @@ impl VulnerabilityCandidate {
         // A candidate a reproduction ran into carries a verdict nobody
         // reached by reading: the signal was seen, and who can cause it
         // was never asked.
-        let promoted = !self.sources.is_empty() && self.sources.iter().all(|s| s == "reproduction");
-        self.verification.as_ref().filter(|_| !promoted).and_then(|v| known(v.trigger())).or_else(|| self.triage.as_ref().and_then(|t| known(t.trigger))).unwrap_or(self.trigger)
+        self.verification.as_ref().filter(|_| !self.promoted()).and_then(|v| known(v.trigger())).or_else(|| self.triage.as_ref().and_then(|t| known(t.trigger))).unwrap_or(self.trigger)
+    }
+    /// A signal a reproduction ran into, promoted to a candidate: every
+    /// source is `reproduction`. Its verdict is the run's, and no pass
+    /// asked who decides its trigger.
+    pub fn promoted(&self) -> bool {
+        !self.sources.is_empty() && self.sources.iter().all(|s| s == "reproduction")
     }
     /// The impact of the point's class: of its CWE entry, or of its
     /// family when the entry is not one the table knows.
@@ -1676,6 +1742,173 @@ pub struct RunRecord {
     pub observation: Option<Observation>,
     /// The loopback peer the run talked to, if any.
     pub peer: Option<PeerScript>,
+    /// The campaign whose input this run replays, as its index in the
+    /// record's `fuzz`: the run is judged by the own-place rule, and made
+    /// with the campaign's allocation behaviour.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub campaign: Option<u32>,
+    /// In a replay of a campaign's input, the first allocation request the
+    /// replay's allocation cap refused, in bytes, as the sanitizer's
+    /// warning gave it. The code ran on with a failed allocation the
+    /// default allocator would have granted: what follows is a failure
+    /// path, and the record counts it as allocation-failure injection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capped_allocation: Option<u64>,
+}
+
+/// How a fuzzing campaign ended, decided by code from its exit status,
+/// the artifacts it wrote and its log, in that order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FuzzEnd {
+    /// It ran its time and no input crashed.
+    #[default]
+    NothingFound,
+    /// An input crashed the target: a sanitizer report or a deadly signal.
+    Crash,
+    /// One input ran longer than the input timeout.
+    Timeout,
+    /// The process went over its RSS limit.
+    OutOfMemory,
+    /// The code the harness calls is not instrumented for fuzzing.
+    NoCoverage,
+    /// The harness or the project ended the run or wrote to its input, or
+    /// the fuzzer did not run with code's options.
+    HarnessError,
+    /// The fuzzer did not start: a loader error, exit 126 or 127.
+    DidNotStart,
+    /// A time bound or the memory limit cut the run short.
+    Killed,
+    /// The harness did not build.
+    BuildFailed,
+}
+
+/// How far a campaign got in the candidate's function, read from a
+/// coverage pass over its corpus by file and line range.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReachStatus {
+    /// The function's own coverage line says it ran.
+    Reached,
+    /// It has no line of its own, and lines of its range are listed under
+    /// the function it was inlined into, which ran.
+    Inlined,
+    /// The function's own coverage line says no input got into it.
+    NotReached,
+    /// No coverage line names it: inlined, or not linked into the harness.
+    #[default]
+    Unknown,
+}
+
+/// What a campaign that did not end at the candidate ran of its function.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CampaignReach {
+    pub status: ReachStatus,
+    /// Edges covered of those instrumented in the function, when its own
+    /// line gives them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edges: Option<(u32, u32)>,
+    /// The function whose coverage lines hold an inlined candidate's.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub inlined_into: String,
+    /// Lines with code in the candidate's range that no input ran.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines_not_reached: Vec<u32>,
+    /// The landmark lines among them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub landmarks_not_reached: Vec<u32>,
+}
+
+/// The input a campaign ended on, without its bytes: those leave the
+/// fuzzing container only when the campaign's own report is at the
+/// candidate's place.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FuzzFinding {
+    /// What the campaign's own report showed, in the fuzzing build.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<CrashSignature>,
+    /// Where no sanitizer reported (a timeout, an out-of-memory end, an
+    /// abort or a trap only libFuzzer reports), the in-tree frames of
+    /// libFuzzer's own stack, innermost first: where the input was running
+    /// when the campaign stopped.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stack: Vec<String>,
+    /// The report was a fault of the candidate's kind at its place, and
+    /// the input was replayed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub at_candidate: bool,
+    /// The harness's own frame was innermost: the harness faulted.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub harness_fault: bool,
+    /// Bytes of the input as found.
+    pub size: u32,
+    /// Bytes of the minimized input, when one was kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimized: Option<u32>,
+    /// The hex file the replay reads; only for an input at the candidate.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub input_file: String,
+    /// Whether the replay against the sanitized build matched; `None` when
+    /// nothing was replayed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_matched: Option<bool>,
+    /// An earlier campaign of the record ended on the same report: its
+    /// index in the record's `fuzz`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub same_as: Option<u32>,
+}
+
+/// One bounded libFuzzer campaign a reproduction agent ran. Only the
+/// counters, the ends and the report's signature are kept; the input's
+/// bytes only when the input was replayed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FuzzCampaign {
+    /// The agent iteration it ran in.
+    pub iteration: u32,
+    /// The harness copy the campaign built, under `.ngnomes-repro/`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub harness: String,
+    /// The tree file a project harness was copied from.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub project_harness: String,
+    /// The fuzzing build of the harness, flags spelled out.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub build_command: String,
+    pub seconds_asked: u64,
+    pub seconds_run: u64,
+    /// The campaign's bounds: the largest input, one input's time, the RSS
+    /// limit and the largest allocation that succeeds.
+    pub max_len: u32,
+    pub input_timeout_secs: u64,
+    pub rss_limit_mb: u64,
+    pub allocation_cap_mb: u64,
+    /// libFuzzer's PRNG seed.
+    pub seed: u32,
+    /// Seed files and dictionary entries the campaign started from.
+    pub seed_files: u32,
+    pub dictionary: u32,
+    /// What libFuzzer reported: instrumented counters, executions, their
+    /// rate, the corpus, edges and features covered, the peak RSS.
+    pub counters: u64,
+    pub executions: u64,
+    pub exec_per_sec: u64,
+    pub corpus: u64,
+    pub edges: u64,
+    pub features: u64,
+    pub peak_rss_mb: u64,
+    /// How far it got in the candidate's function, when it did not end there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach: Option<CampaignReach>,
+    pub ended: FuzzEnd,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub found: Option<FuzzFinding>,
+    /// Artifact ids: `fuzz-log` (the sections read, which hold no input
+    /// bytes), `fuzz-input` and `fuzz-minimized`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
 }
 
 /// How a reproducer gets at the defect, read from its sources by code.
@@ -1786,7 +2019,21 @@ pub struct Reproducer {
     pub artifacts: Vec<String>,
     #[serde(default)]
     pub notes: String,
+    /// The fuzzing campaigns the agent ran for the cluster, in order; a
+    /// run's `campaign` is an index into these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fuzz: Vec<FuzzCampaign>,
+    /// Fresh model tokens the cluster's agents used (cache reads left out).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tokens: u64,
+    /// Wall time the cluster took, in seconds.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub wall_secs: u64,
     pub created_at: UnixSeconds,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Reproducer {
@@ -1816,6 +2063,9 @@ impl Reproducer {
             files: Vec::new(),
             artifacts: Vec::new(),
             notes: String::new(),
+            fuzz: Vec::new(),
+            tokens: 0,
+            wall_secs: 0,
             created_at: now(),
         }
     }
@@ -1823,6 +2073,30 @@ impl Reproducer {
     /// Reproduced: the predicted signal was observed in the predicted place.
     pub fn reproduced(&self) -> bool {
         self.expected_matched && self.outcome != ReproOutcome::NotReproduced
+    }
+
+    /// The run a replay of this record repeats: the last matched run that
+    /// built something, else the last matched run (a confirmation re-run
+    /// has no build command, and a fresh tree must compile the driver).
+    pub fn matched_run(&self) -> Option<&RunRecord> {
+        Self::matched_index_of(&self.runs).map(|i| &self.runs[i])
+    }
+
+    /// The index of `matched_run` among `runs`.
+    pub fn matched_index_of(runs: &[RunRecord]) -> Option<usize> {
+        let matched = || (0..runs.len()).rev().filter(|&i| runs[i].matched_expected);
+        matched().find(|&i| !runs[i].build_command.trim().is_empty()).or_else(|| matched().next())
+    }
+
+    /// The matched run replays an input a fuzzing campaign found: it is
+    /// judged by the own-place rule wherever it is run again.
+    pub fn found_by_campaign(&self) -> bool {
+        self.matched_run().is_some_and(|r| r.campaign.is_some())
+    }
+
+    /// The campaign whose input the matched run replays.
+    pub fn matched_campaign(&self) -> Option<&FuzzCampaign> {
+        self.matched_run().and_then(|r| r.campaign).and_then(|i| self.fuzz.get(i as usize))
     }
 
     /// Cut short by the model and not reproduced: the candidate is still
@@ -1833,12 +2107,30 @@ impl Reproducer {
     }
 
     /// What the reproduction agent notes, after "iteration N", for each
-    /// iteration the provider's safeguards refused. A record written
-    /// before `refused` existed is read by it.
+    /// iteration the provider's safeguards refused (`refusal_note`). A
+    /// record written before `refused` existed is read by it.
     pub const REFUSAL_NOTE: &'static str = "refused by the provider's safeguards";
 
     /// The refusals at which the reproduction agent ends a cluster.
     pub const REFUSALS_THAT_END: u32 = 2;
+
+    /// The note for a refused iteration, numbered from 1, as every
+    /// version of the agent that noted refusals has written it.
+    pub fn refusal_note(iteration: u32) -> String {
+        format!("iteration {iteration} {}", Self::REFUSAL_NOTE)
+    }
+
+    /// The iterations the notes say were refused, in the order noted.
+    pub fn refused_iterations(&self) -> Vec<u32> {
+        self.notes
+            .match_indices(Self::REFUSAL_NOTE)
+            .filter_map(|(at, _)| {
+                let before = self.notes[..at].strip_suffix(' ')?;
+                let number = before.trim_end_matches(|c: char| c.is_ascii_digit());
+                number.ends_with("iteration ").then(|| before[number.len()..].parse().ok()).flatten()
+            })
+            .collect()
+    }
 
     /// Whether refusals ended an attempt of `iterations` iterations,
     /// `refusals` of them refused: the agent ends a cluster at its
@@ -1849,11 +2141,23 @@ impl Reproducer {
     }
 
     /// Ended by the provider's safeguards and not matched: nothing was
-    /// concluded about the candidate. A record written before the flag
-    /// existed is read from its notes, which name each refused iteration.
-    /// A matched record is never refused, whatever its notes say.
+    /// concluded about the candidate. A matched record is never refused,
+    /// whatever its notes say. A record written before the flag existed
+    /// is read from its notes, which name each refused iteration: refused
+    /// when they name its last iteration (`iterations`) and the refusals
+    /// ended it. That holds for every version of the agent: one version
+    /// counted refusals again after an answered iteration, so its record
+    /// can hold two refusals and attempts that went on past them and
+    /// concluded, and such a record's last iteration is not refused.
     pub fn was_refused(&self) -> bool {
-        !self.expected_matched && (self.refused || Self::ended_by_refusals(self.notes.matches(Self::REFUSAL_NOTE).count() as u32, self.iterations))
+        if self.expected_matched {
+            return false;
+        }
+        if self.refused {
+            return true;
+        }
+        let refused = self.refused_iterations();
+        refused.contains(&self.iterations) && Self::ended_by_refusals(refused.len() as u32, self.iterations)
     }
 }
 
@@ -1884,7 +2188,10 @@ pub struct Artifact {
     /// SHA-256 of the bytes.
     pub id: String,
     /// "reproducer-source", "build-log", "run-log", "sanitizer-report",
-    /// "coverage", "transcript", "diff".
+    /// "coverage", "transcript", "diff"; a fuzzing campaign's "fuzz-log"
+    /// (the sections of its log read back, which hold no input bytes),
+    /// "fuzz-input" (an input at the candidate, as found) and
+    /// "fuzz-minimized" (the same input shrunk).
     pub kind: String,
     /// Where the bytes live (data-dir relative for the file store).
     pub path: PathBuf,
@@ -2629,6 +2936,27 @@ mod tests {
         old.iterations = 1;
         old.notes = refusal(1);
         assert!(old.was_refused());
+        // The agent of one version counted refusals again after an
+        // answered iteration: two refusals apart, then attempts that went
+        // on and concluded. Its last iteration was answered.
+        old.iterations = 5;
+        old.notes = format!("{}; {}", refusal(1), refusal(3));
+        assert_eq!(old.refused_iterations(), vec![1, 3]);
+        assert!(!old.was_refused(), "two refusals, then attempts that concluded");
+        // Two refusals apart, the second of the last iteration: that one ended it.
+        old.iterations = 4;
+        old.notes = format!("{}; {}", refusal(2), refusal(4));
+        assert!(old.was_refused());
+        // A refusal the notes give without its iteration is none.
+        old.notes = format!("the provider said it was {}; {}", Reproducer::REFUSAL_NOTE, refusal(4));
+        assert_eq!(old.refused_iterations(), vec![4]);
+        assert!(!old.was_refused(), "one refusal in four iterations");
+        // The text every version of the agent wrote.
+        assert_eq!(Reproducer::refusal_note(12), "iteration 12 refused by the provider's safeguards");
+        old.iterations = 12;
+        old.notes = format!("{}; {}", Reproducer::refusal_note(11), Reproducer::refusal_note(12));
+        assert_eq!(old.refused_iterations(), vec![11, 12]);
+        assert!(old.was_refused());
         // A matched record is never refused, whatever its notes say.
         let mut matched = Reproducer::new(Uuid::new_v4());
         matched.expected_matched = true;
@@ -2638,6 +2966,48 @@ mod tests {
         assert!(!matched.was_refused());
         matched.refused = true;
         assert!(!matched.was_refused());
+    }
+
+    /// A replay repeats the matched run that built, and a record whose
+    /// matched run replays a campaign's input says so. Records written
+    /// before campaigns existed read as records without any, and a record
+    /// without campaigns writes none of their fields.
+    #[test]
+    fn a_record_knows_the_run_a_replay_repeats_and_whether_a_campaign_found_it() {
+        let mut r = Reproducer::new(Uuid::new_v4());
+        assert!(r.matched_run().is_none() && !r.found_by_campaign());
+        r.fuzz = vec![FuzzCampaign { iteration: 1, ended: FuzzEnd::Crash, found: Some(FuzzFinding { at_candidate: true, size: 412, minimized: Some(23), input_file: ".ngnomes-repro/crash-3f9a1c2b7d10.hex".into(), replay_matched: Some(true), ..Default::default() }), ..Default::default() }];
+        r.runs = vec![
+            RunRecord { build_command: "cc d.c".into(), run_command: "./d".into(), matched_expected: true, ..Default::default() },
+            RunRecord { build_command: "cc h.c .ngnomes-repro/ngnomes_replay.c".into(), run_command: "./replay crash.hex".into(), matched_expected: true, campaign: Some(0), ..Default::default() },
+            RunRecord { build_command: String::new(), run_command: "./replay crash.hex".into(), matched_expected: true, campaign: Some(0), ..Default::default() },
+        ];
+        assert_eq!(r.matched_run().map(|m| m.build_command.as_str()), Some("cc h.c .ngnomes-repro/ngnomes_replay.c"), "the last matched run that built");
+        assert!(r.found_by_campaign());
+        assert_eq!(r.matched_campaign().and_then(|c| c.found.as_ref()).and_then(|f| f.minimized), Some(23));
+        r.runs[1].matched_expected = false;
+        assert_eq!(r.matched_run().map(|m| m.build_command.as_str()), Some("cc d.c"));
+        assert!(!r.found_by_campaign(), "a driver's matched run keeps the path rule");
+        r.runs[0].matched_expected = false;
+        assert_eq!(r.matched_run().map(|m| m.run_command.as_str()), Some("./replay crash.hex"), "no matched run built: the last matched run");
+        let back: Reproducer = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back.fuzz, r.fuzz);
+        assert_eq!(back.runs[2].campaign, Some(0));
+
+        let plain = serde_json::to_string(&Reproducer::new(Uuid::new_v4())).unwrap();
+        for field in ["\"fuzz\"", "\"tokens\"", "\"wall_secs\"", "\"campaign\""] {
+            assert!(!plain.contains(field), "{field} is written only when set: {plain}");
+        }
+        let old: Reproducer = serde_json::from_str(r#"{"id":"00000000-0000-0000-0000-000000000001","candidate":"00000000-0000-0000-0000-000000000002","outcome":"NotReproduced","build_and_run":"","reachability":{},"iterations":1,"runs":[{"run_command":"./r","matched_expected":true}],"created_at":0}"#).unwrap();
+        assert!(old.fuzz.is_empty() && old.tokens == 0 && old.runs[0].campaign.is_none() && !old.found_by_campaign());
+        let profile: BuildProfile = serde_json::from_str(&serde_json::to_string(&BuildProfile::empty(ProjectKey { name: "k".into(), content_hash: "h".into() })).unwrap()).unwrap();
+        assert!(profile.fuzz.is_none(), "never looked at");
+        let tc = FuzzToolchain { ready: true, symbolizer: "/usr/bin/addr2line".into(), checks: vec!["shift".into()], install_attempts: 1, ..Default::default() };
+        let json = serde_json::to_string(&tc).unwrap();
+        assert!(!json.contains("final_failure") && !json.contains("build_failed"), "{json}");
+        assert_eq!(serde_json::from_str::<FuzzToolchain>(&json).unwrap(), tc);
+        assert_eq!(serde_json::to_string(&FuzzEnd::OutOfMemory).unwrap(), "\"out_of_memory\"");
+        assert_eq!(serde_json::to_string(&ReachStatus::NotReached).unwrap(), "\"not_reached\"");
     }
 
     #[test]

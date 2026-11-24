@@ -1,0 +1,34 @@
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 2716
+INFO: Loaded 1 modules   (6 inline 8-bit counters): 6 [0x55876a9d3c68, 0x55876a9d3c6e), 
+INFO: Loaded 1 PC tables (6 PCs): 6 [0x55876a9d3c70,0x55876a9d3cd0), 
+INFO:        0 files found in /fuzz/corpus
+INFO:        0 files found in /fuzz/seeds
+INFO: A corpus is not provided, starting from an empty corpus
+#2	INITED cov: 3 ft: 4 corp: 1/1b exec/s: 0 rss: 41Mb
+#62	NEW    cov: 4 ft: 5 corp: 2/5b lim: 4 exec/s: 0 rss: 41Mb L: 4/4 MS: 5 InsertByte-CopyPart-CopyPart-InsertByte-CrossOver-
+==3824840== ERROR: libFuzzer: fuzz target overwrites its const input
+    #0 0x55876a933d36 in __sanitizer_print_stack_trace ??:?
+    #1 0x55876a7d8d9d in fuzzer::PrintStackTrace() fuzzer.o:?
+    #2 0x55876a7b9de2 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #3 0x55876a7b91a9 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) fuzzer.o:?
+    #4 0x55876a7bb2d5 in fuzzer::Fuzzer::MutateAndTestOne() fuzzer.o:?
+    #5 0x55876a7bc6e5 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) fuzzer.o:?
+    #6 0x55876a7a7c4b in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #7 0x55876a7d9947 in main ??:?
+    #8 0x7f656cc27d0d in __libc_init_first ??:?
+    #9 0x7f656cc27e4a in __libc_start_main ??:?
+    #10 0x55876a7994d4 in _start ??:?
+
+SUMMARY: libFuzzer: overwrites-const-input
+MS: 5 CrossOver-ChangeBinInt-CopyPart-InsertByte-CMP- DE: "OVER"-; base unit: adc83b19e793491b1c6ea0fd8b46cd9f32e592fc
+0x4f,0x56,0x45,0x52,0xf6,0x2e,
+OVER\366.
+artifact_prefix='/fuzz/artifacts/'; Test unit written to /fuzz/artifacts/crash-dec4bc70b297833fa69db3c9728a1da6e2373795
+Base64: T1ZFUvYu
+stat::number_of_executed_units: 1492
+stat::average_exec_per_sec:     0
+stat::new_units_added:          1
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              42
+NGNOMES-FUZZ-EXIT 77

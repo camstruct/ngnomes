@@ -1,0 +1,43 @@
+NGNOMES-FUZZ-HEAD
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 2716
+INFO: Loaded 1 modules   (10 inline 8-bit counters): 10 [0x55d33a9abc78, 0x55d33a9abc82), 
+INFO: Loaded 1 PC tables (10 PCs): 10 [0x55d33a9abc88,0x55d33a9abd28), 
+INFO: -fork=1: fuzzing in separate process(s)
+INFO: -fork=1: 1 seed inputs, starting to fuzz in /tmp/libFuzzerTemp.FuzzWithFork3817870.dir
+NGNOMES-FUZZ-REPORT
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 2716
+INFO: Loaded 1 modules   (10 inline 8-bit counters): 10 [0x55d33a9abc78, 0x55d33a9abc82), 
+INFO: Loaded 1 PC tables (10 PCs): 10 [0x55d33a9abc88,0x55d33a9abd28), 
+INFO: -fork=1: fuzzing in separate process(s)
+INFO: -fork=1: 1 seed inputs, starting to fuzz in /tmp/libFuzzerTemp.FuzzWithFork3817870.dir
+=================================================================
+==3817870==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000110 (pc 0x55d33a789903 bp 0x7ffe770321b8 sp 0x7ffe770321a8 T0)
+==3817870==The signal is caused by a READ memory access.
+==3817870==HINT: address points to the zero page.
+    #0 0x55d33a789903 in fuzzer::GlobalEnv::secondsSinceProcessStartUp() const fuzzer.o:?
+    #1 0x7c88cd1e147f  (<unknown module>)
+    #2 0x55d33a78594b in fuzzer::FuzzWithFork(fuzzer::Random&, fuzzer::FuzzingOptions const&, std::__Fuzzer::vector<std::__Fuzzer::basic_string<char, std::__Fuzzer::char_traits<char>, std::__Fuzzer::allocator<char> >, std::__Fuzzer::allocator<std::__Fuzzer::basic_string<char, std::__Fuzzer::char_traits<char>, std::__Fuzzer::allocator<char> > > > const&, std::__Fuzzer::vector<std::__Fuzzer::basic_string<char, std::__Fuzzer::char_traits<char>, std::__Fuzzer::allocator<char> >, std::__Fuzzer::allocator<std::__Fuzzer::basic_string<char, std::__Fuzzer::char_traits<char>, std::__Fuzzer::allocator<char> > > > const&, int) fuzzer.o:?
+    #3 0x55d33a77f84a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #4 0x55d33a7b1947 in main ??:?
+    #5 0x7f38cde27d0d in __libc_init_first ??:?
+    #6 0x7ffe77034cc5  (<unknown module>)
+
+==3817870==Register values:
+rax = 0x000660fdfa1221ab  rbx = 0x0000000000000000  rcx = 0x0000000000000000  rdx = 0x000660fdfa1221ab  
+rdi = 0x00000fffcee06431  rsi = 0x00000fffcee06432  rbp = 0x00007ffe770321b8  rsp = 0x00007ffe770321a8  
+ r8 = 0x00007ffe77032197   r9 = 0x000010004edfe430  r10 = 0x0000000000000000  r11 = 0x0000000000000001  
+r12 = 0x000055d33a7b1c60  r13 = 0x0000000000000008  r14 = 0x00007c38cd1e0540  r15 = 0x00007c88cd1e14e0  
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV fuzzer.o:? in fuzzer::GlobalEnv::secondsSinceProcessStartUp() const
+==3817870==ABORTING
+stat::number_of_executed_units: 0
+stat::average_exec_per_sec:     0
+stat::new_units_added:          0
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              43
+NGNOMES-FUZZ-EXIT 23
+NGNOMES-FUZZ-STATUS
+NGNOMES-FUZZ-ARTIFACTS
+crash-da39a3ee5e6b4b0d3255bfef95601890afd80709 0

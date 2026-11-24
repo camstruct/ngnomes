@@ -178,7 +178,7 @@ impl Tool for TryLint {
         if command.is_empty() || probe_text.trim().is_empty() {
             return Ok(ToolResult::error("command and probe_text must not be empty"));
         }
-        if let Some(bad) = ngnomes_repro::screen::screen("run.sh", &command) {
+        if let Some(bad) = ngnomes_repro::screen::screen_shell(&command) {
             return Ok(ToolResult::error(format!("refused: a lint command may not use {bad}")));
         }
         let p = match probe(self.sandbox.as_ref(), &command, &probe_file, &probe_text, self.timeout_secs, &self.env).await? {

@@ -242,6 +242,7 @@ written to a config file; the config names the environment variable.
 | `discovery.challenges` | `10` | rejections given a second, independent look |
 | `discovery.variants` | `6` | confirmed findings whose siblings are looked for, and investigations asked a second time |
 | `reproduction.max_clusters` | `10` | root causes reproduced per scan, by priority |
+| `reproduction.fuzz.enabled` | `false` | offer bounded libFuzzer campaigns to the candidates whose bytes decide and that a harness can reach through the project's interface (the summary counts those it cannot, and the types they need); the first scan of a project installs clang's runtime into the build image and makes a second sanitizer build. A scan whose facts were made before typedef names were recorded offers by class alone, and says so, until its context layer runs again |
 | `patch.max_clusters` | `10` | reproduced root causes patched per scan |
 | `guidelines.fetch_external` | `false` | also read the pages and specifications the tree links to (network) |
 | `report.credit` | `""` | name credited as discoverer; the operator when empty |
@@ -325,7 +326,7 @@ only_functions = []             # annotate and hunt only functions with these na
 hunts = 12                      # investigations: strong-tier agents that each take one question across functions (0 = none)
 hunt_max_steps = 30             # tool-calling steps per investigation
 hunt_dry_limit = 12             # stop investigating after this many in a row found nothing (0 = never)
-callee_targets = false          # ask next about each callee a decision's rules name, as a decision of its own (off until a bench run shows it pays)
+callee_targets = false          # ask next about each callee a decision's rules name, as a decision of its own (off until a bench run shows it pays, and its names test, fitted to one project's words, is replaced)
 specialists = true              # CWE-family prompts where signals flag a family
 specialists_everywhere = false  # false = every specialist but the logic one runs only where data from outside is in play
 ensemble = 1                    # 2 = run the generalist twice and keep the union
@@ -362,7 +363,7 @@ corpus_examples = 3
 max_clusters = 10               # root-cause clusters reproduced per scan, priority order
 include_plausible = true        # after every confirmed candidate
 include_misuse = false          # also reproduce what only a misuse of the interface reaches
-only_functions = []             # reproduce only what was upheld in these functions (empty = everything)
+only_functions = []             # reproduce only what was upheld in these functions (empty = everything), and a stored cluster that concluded nothing with a member here, under its own representative if the intake takes that one in
 retry_refused = false           # on a resume, make again the clusters the provider's safeguards refused
 max_iterations = 5              # agent episodes per cluster
 step_schedule = [8, 12, 16, 20, 24]   # tool-calling steps per episode
@@ -379,6 +380,18 @@ memory = "1g"                   # reproduction container limits
 cpus = 1.0
 pids_limit = 256
 max_tokens_per_cluster = 1500000
+
+[reproduction.fuzz]
+enabled = false                 # offer fuzz_reproducer to the candidates it fits; off: no campaign, tool, prompt text, toolchain install or fuzzing image
+campaign_secs = 120             # one campaign, when the agent does not ask for a length
+max_campaign_secs = 600         # the longest campaign the agent may ask for (at most 600)
+max_secs_per_cluster = 600      # a cluster's builds, campaigns, coverage passes and minimizations together
+input_timeout_secs = 10         # an input that runs longer ends the campaign as a hang
+max_len = 4096                  # largest input when the agent does not ask (at most 65536)
+minimize_secs = 60              # shrinking a crashing input (0 = keep it as found)
+memory = "2g"                   # the fuzzing container's limit; libFuzzer's is this less 512 MB
+parallel = 2                    # campaigns running at once across the layer
+seed = 0                        # libFuzzer's random seed; 0 = drawn per campaign, recorded either way
 
 [patch]
 # model = "..."                 # one model for every call of this layer, whatever the tier
@@ -504,13 +517,41 @@ refused again, sometimes after a million tokens. Once the access has
 changed, see what would be made again, then make it:
 
 ```sh
-cargo run -p ngnomes-repro --example refused -- <data-dir> <scan-id>
 printf '[reproduction]\nretry_refused = true\n' > retry.toml
+cargo run -p ngnomes-repro --example refused -- <data-dir> <scan-id> retry.toml
 ngnomes . --resume <scan-id> --config retry.toml --only reproduction --only patch --only report
 ```
 
-Each cluster is made again as it was stored, and its new record takes
-the refused one's place.
+The example reads the configuration as the resume will, so it says what
+that resume would make of each refused cluster. A cluster is made again
+as it was stored, under its representative, when the intake takes that
+candidate in and any of its members is in the run's intake, and its new
+record takes the refused one's place. One none of whose members is in
+the intake, because `reproduction.only_functions` names none of their
+functions, say, is left as it is, and the layer's summary counts it.
+One whose candidate the intake no longer takes in, rejected since or a
+misuse the run leaves out, is not made again, and the summary counts
+it; `INDEX.md` no longer lists it as refused. The layer reproduces the
+first `reproduction.max_clusters` clusters, so a cluster made again may
+fall beyond them this time, and the example says when. The same holds
+for a cluster the model cut short, and for one a stopped run never
+reached: a resume makes it as it was stored and clusters only what no
+stored cluster it makes holds. Where an earlier version stored a cluster
+again under the same representative, the representative is reproduced
+once, in one of them, and its new record takes the place of each refused
+one.
+
+A cancel, `Ctrl-C` or the UI's `c`, stops each cluster at once, before
+any confirmation run, and leaves it without a record, and so does the
+layer's deadline, met at the start of an attempt. A resume makes those
+clusters again when it runs the reproduction layer again. A plain
+`--resume` does after a cancel, which leaves the layer unfinished, or
+after the layer ran out of its time. A layer that met its deadline and
+then finished has succeeded, and a resume skips a layer that succeeded:
+make those clusters with `--resume <scan-id> --only reproduction`, as
+the layer's summary says. Skipping one cluster (`s`) ends it at the
+start of its next attempt with a record that stands, even where the
+deadline has come too.
 
 ## Output
 
@@ -528,6 +569,7 @@ build again.
 | `reports/<scan>/INDEX.md` | the overview: vulnerabilities, bugs, unverified candidates, clusters the provider's safeguards refused to reproduce, and what was set aside on purpose (documented behaviour, misuse of the interface) |
 | `reports/<scan>/findings.sarif` | one result per report, for tooling |
 | `reports/<scan>/ngnomes-<scan8>-<n>-<function>/` | `REPORT.md`, `report.json`, `fix.patch`, `reproducer/`, `tests/`, `evidence/` |
+| `scans/<id>/reproducers.jsonl` `fuzz[]` | with fuzzing on, every campaign a cluster ran: its harness, build, bounds and seed, executions and coverage, how far it got in the candidate's function, how it ended, and what it found (without the input's bytes unless it was replayed; where no sanitizer reported, the frames of libFuzzer's own stack). A run that replays a campaign's input names it in `campaign`, and `capped_allocation` holds a request its allocation cap refused, which makes the record one that injects an allocation failure; the record's `tokens` and `wall_secs` say what the cluster cost, and the layer's summary what fuzzing's setup cost |
 | `profiles/` | validated build profiles with their snapshot image tags |
 | `cache/` | caches shared by scans: briefings, function units, conventions, fix patterns, rules |
 
@@ -565,6 +607,15 @@ References.
   artifacts of kind `transcript` its `artifacts.jsonl` lists), and the
   defect is not shown until a reproducer that rebuilds from its own files
   fires.
+- A reproducer that replays an input a **fuzzing campaign** found says
+  so in the proof of concept, in a paragraph written by code: the
+  harness, how long the campaign ran, the input's size, and what the
+  replay main does. Its run is shown with the allocator options it ran
+  with inside the harness, which a shell outside it does not have
+  (`ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1:max_allocation_size_mb=256`).
+  Its directory holds the harness, `ngnomes_replay.c`, the input as the
+  hex file the replay reads (`crash-<sha12>.hex`) and as raw bytes
+  (`crash-<sha12>.bin`).
 
 ## Publishing branches and drafts
 
@@ -610,7 +661,7 @@ model.
 | `scripts/bench.sh` | One known defect, given its function: is it found on the commit before the fix, and is the fixed commit left alone. Cheap; a diagnostic | a model |
 | `scripts/selfbench.sh REPO` | Writes bench cases from a checkout's own recent fixing commits | git |
 | `scripts/cvebench.sh RECORDS.json` | Writes bench cases from published records (a CVE list with fixing commits), each dated by its fix | git |
-| `scripts/reprobench.sh` | Single cases through build and reproduction: did a reproducer fire, by which signal | Docker, a model |
+| `scripts/reprobench.sh` | Single cases through build and reproduction: did a reproducer fire, by which signal, and what reproducing it cost, in its clusters and in the layer as a whole (fuzzing's setup is the layer's, once); a case the provider's safeguards refused, or the model cut short, is listed apart. `--fuzz on` against `--fuzz off`, the model pinned, on cases of byte parsers, is a dev check of what campaigns do and cost, the layer's cost read beside the clusters'; whether fuzzing stays is decided on capstone's set (cases from its own fix history, `selfbench.sh`), which is held out for every layer, with `stagebench.sh` on one base: a configuration with `reproduction.fuzz.enabled = true` against the same without, four repeats an arm, compared by `compare.py --factor config.reproduction.fuzz.enabled` | Docker, a model |
 | `scripts/trials.sh` | The build layer on four real projects | Docker, a model |
 
 ```sh
@@ -1176,7 +1227,7 @@ python3 -I scripts/runreport.py <data>/scans/<id> --since $(( ($(date +%s) - 360
 | window, records | the events read: by default those of the scan's last start, which on a resumed scan is the resume; `--since all` reads every start, a number the events from that time (ms since the epoch). The records are kept to the window by the time they carry, and a kind of record that carries none is read whole. Where the events begin after the scan did, `--since all` says so and lists the layer runs run.json keeps from before them |
 | how it ended | each layer's outcome and wall time, and the time its model calls were held on a provider's usage limit, which the layer's budget does not count; once more than half of the budget is used, how much |
 | by layer | model calls, fresh tokens (prompt − cached + completion) and all tokens, per layer, model and tier (a call is filed under the first tier configured with its model); per layer its agents, their steps, tool calls per step (near 1.00, one tool call a turn) and the agents the provider's safeguards refused, by the model the refusal names |
-| reproduction | clusters done, and of how many: of one run, the layer's own count of the clusters it queued, or before its first cluster ends the clusters known so far ("at least"); of several runs, each cluster they made or worked on once, by its representative candidate. Then reproduced, refused (the record's flag or, in an older record, refusals noted twice or in every iteration), interrupted and not reproduced; the clusters made again from an earlier run and how that went; per cluster the fresh tokens, attempts and steps over the window's runs (median, p90, max); the clusters the cluster cap stopped and at which attempt; the signals matched; why each unmatched cluster ended; the clusters that spent most without running a reproducer |
+| reproduction | clusters done, and of how many: of one run, the layer's own count of the clusters it queued, or before its first cluster ends the clusters known so far ("at least"); of several runs, each cluster they made or worked on once, by its representative candidate. Then reproduced, refused (the record's flag or, in an older record, its notes: a refusal of its last iteration that ended it, the second or one of every iteration there was, as the scoreboard reads them), interrupted and not reproduced; the clusters made again from an earlier run and how that went; per cluster the fresh tokens, attempts and steps over the window's runs (median, p90, max); the clusters the cluster cap stopped and at which attempt; the signals matched; why each unmatched cluster ended; the clusters that spent most without running a reproducer |
 | patch | accepted, not accepted and interrupted patches, and how often each criterion failed |
 
 A cluster is in progress while the run that works on it goes on, and a
@@ -1188,12 +1239,13 @@ candidate afresh. A cluster the store no longer holds is counted apart.
 
 Why an unmatched cluster ended is the first of these that holds: it was
 interrupted, refused, capped, stopped by the scan's budget, or stopped by
-the operator or the layer's deadline; the agent gave it up as non-viable
-(the candidate's file never ran); else how far its runs got, read from
-the record's runs and their coverage: it never wrote a reproducer, wrote
-but never ran one, never built, ran with another signal, reached the
-function without a signal, ran without reaching the candidate's
-function, or ran without coverage.
+the operator's skip or, in a record an earlier version wrote, by the
+layer's deadline, which now leaves the cluster no record; the agent gave
+it up as non-viable (the candidate's file never ran); else how far its
+runs got, read from the record's runs and their coverage: it never wrote
+a reproducer, wrote but never ran one, never built, ran with another
+signal, reached the function without a signal, ran without reaching the
+candidate's function, or ran without coverage.
 
 Each anomaly is one line that names the agent or the cluster, the
 gravest kind first:
@@ -1223,6 +1275,8 @@ Helpers that call no model, for looking at what the code sees:
 | `cargo run -p ngnomes-analysis --example facts_report -- DIR [FILE]` | the facts of a tree |
 | `cargo run -p ngnomes-discovery --example pairwise_report -- DIR [PREFIX]` | the comparisons and copies an investigation would be handed, the hand-offs, and how many functions are shown definitions of the constants they use |
 | `cargo run -p ngnomes-discovery --example hunt_plan -- DIR SCAN_ID [N] [FUNCTIONS] [CONFIG] [--static]` | the investigations a stored scan would run, from the points it holds (`--static`: from the facts' shape alone), and where named functions fall in the plan |
+| `cargo run --release -p ngnomes-discovery --example arms_display -- DIR [--files A,B,...] [--show NAME] [--before N]` | each function's arm differences as the prompts show them: how many lines, how many the display leaves out, how large the blocks are (`--before N`: what the first N alone would have hidden; `--show NAME`: the block itself) |
+| `cargo run --release -p ngnomes-repro --example rejudge -- DATA_DIR SCAN_ID TREE [--all] [--stand-in \| --stand-in-any] [--pool]` | a stored scan's reproduction runs judged again with the code as it is, the runs whose commands set the runtimes' options or chose the sanitizer's checks marked (`--stand-in`: what a predicted report would turn into matches; `--pool`: every report a prediction could) |
 | `cargo run -p ngnomes-discovery --example policy_report -- DIR` | what the tree's security policy comes to |
 | `cargo run -p ngnomes-discovery --example rank_eval -- DATA_DIR SCAN_ID` | a stored scan's verification queue replayed under two orderings |
 | `cargo run --release -p ngnomes-discovery --example dedup_replay -- DATA_DIR SCAN_ID [FUNCTION]` | a stored scan's raw points, read back from the answers it kept, folded again: how many points dedup keeps, how many raw points its largest survivors stand for and from how many functions |

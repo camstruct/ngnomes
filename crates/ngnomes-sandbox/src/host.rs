@@ -135,6 +135,8 @@ impl SandboxProvider for HostProvider {
     fn backend(&self) -> SandboxBackend {
         SandboxBackend::Host
     }
+    /// The checkout itself: there is no copy to leave out (`tree`) and no
+    /// container to mount scratch space into (`scratch`).
     async fn create(&self, spec: &SandboxSpec) -> Result<Arc<dyn Sandbox>> {
         Ok(Arc::new(HostSandbox::new(&spec.project_root)))
     }

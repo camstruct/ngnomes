@@ -13,6 +13,11 @@
 //!    gcov (`coverage`), reproducer sources screened (`screen`).
 //! 5. **Unexpected signals** are promoted to new candidates (`source =
 //!    reproduction`), with the run that showed them as their reproducer.
+//!    Nothing a fuzzing campaign proposes is promoted: a candidate whose
+//!    bytes decide may be reproduced by a bounded campaign (`fuzz`, off by
+//!    default), whose input code replays as an ordinary run judged by the
+//!    own-place rule, and what else a search ran into is recorded on the
+//!    campaign only.
 //!
 //! Everything that executes goes through `Sandbox::exec`; nothing here lets
 //! the model assert an outcome.
@@ -21,6 +26,8 @@ pub mod agent;
 pub mod approach;
 pub mod cluster;
 pub mod coverage;
+pub mod fuzz;
+pub mod interface;
 pub mod ledger;
 pub mod observe;
 pub mod outcome;
@@ -35,7 +42,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use ngnomes_core::config::{PipelineConfig, SandboxBackend, Tier};
+use ngnomes_core::config::{PipelineConfig, ReproductionConfig, SandboxBackend, Tier};
 use ngnomes_core::domain::{now, CodeLocation, DefectCluster, Reproducer, Severity, Verdict, Verification, VulnerabilityCandidate};
 use ngnomes_core::error::{Error, Result};
 use ngnomes_llm::{ChatMessage, ChatRequest};
@@ -48,6 +55,17 @@ pub const NAME: &str = "reproduction";
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ReproductionLayer;
+
+/// What became of one cluster the layer set out to reproduce.
+enum Job {
+    /// Not started: the layer's deadline had come.
+    Late,
+    /// Started and cut short by the layer's deadline before it concluded
+    /// anything: no record, so a resume that runs the layer again makes
+    /// it again.
+    Stopped,
+    Done(Box<(DefectCluster, VulnerabilityCandidate, agent::ClusterResult)>),
+}
 
 impl ReproductionLayer {
     pub fn new() -> Self {
@@ -126,6 +144,81 @@ pub fn promote(functions: &[ngnomes_core::domain::FunctionRecord], from: &Vulner
     })
 }
 
+/// The layer's fuzzing campaigns, counted for its summary.
+#[derive(Debug, Default)]
+struct Campaigns {
+    campaigns: usize,
+    clusters: usize,
+    seconds: u64,
+    at_candidate: usize,
+    replayed: usize,
+    elsewhere: usize,
+}
+
+impl Campaigns {
+    fn add(&mut self, fuzz: &[ngnomes_core::domain::FuzzCampaign]) {
+        self.campaigns += fuzz.len();
+        self.clusters += usize::from(!fuzz.is_empty());
+        for c in fuzz {
+            self.seconds += c.seconds_run;
+            let Some(f) = &c.found else { continue };
+            self.at_candidate += usize::from(f.at_candidate);
+            self.replayed += usize::from(f.replay_matched == Some(true));
+            self.elsewhere += usize::from(c.ended == ngnomes_core::domain::FuzzEnd::Crash && !f.at_candidate && !f.harness_fault);
+        }
+    }
+
+    /// The summary's line; none where nothing was fuzzed.
+    fn line(&self) -> Option<String> {
+        (self.campaigns > 0).then(|| {
+            format!(
+                "fuzzing: {} campaign(s) in {} cluster(s), {} min; {} ended at the candidate, {} replayed as the candidate's; {} ended elsewhere (recorded, not replayed)",
+                self.campaigns,
+                self.clusters,
+                self.seconds.div_ceil(60),
+                self.at_candidate,
+                self.replayed,
+                self.elsewhere
+            )
+        })
+    }
+}
+
+/// What the summary says of what earlier runs stored and this run does
+/// not make: the refusals that stand, and what a resume asked to make
+/// them again would do with each (`cluster::Plan::fate` under
+/// `retry_refused`); the stored clusters left as they are; and the
+/// records that concluded nothing whose candidate the intake no longer
+/// takes in.
+fn resume_note(ctx: &LayerContext, plan: &cluster::Plan, all: &[VulnerabilityCandidate], records: &[Reproducer], clusters: &[DefectCluster]) -> String {
+    let cfg = &ctx.config.reproduction;
+    let retry = if cfg.retry_refused { plan.clone() } else { cluster::plan(all, records, clusters, &ReproductionConfig { retry_refused: true, ..cfg.clone() }) };
+    let (mut kept, mut kept_left, mut dropped) = (0usize, 0usize, 0usize);
+    for r in records.iter().filter(|r| r.was_interrupted() || r.was_refused()) {
+        let kept_refusal = !cfg.retry_refused && !r.was_interrupted();
+        match retry.fate(r) {
+            cluster::Fate::Dropped => dropped += 1,
+            cluster::Fate::Left if kept_refusal => kept_left += 1,
+            cluster::Fate::Again | cluster::Fate::Elsewhere | cluster::Fate::Fresh | cluster::Fate::Held if kept_refusal => kept += 1,
+            _ => {}
+        }
+    }
+    let mut note = String::new();
+    if kept > 0 {
+        note.push_str(&format!("; {kept} cluster(s) the provider's safeguards refused earlier are kept (reproduction.retry_refused = true and --resume {} --only reproduction make them again)", ctx.scan));
+    }
+    if kept_left > 0 {
+        note.push_str(&format!("; {kept_left} cluster(s) the provider's safeguards refused earlier are kept, which a resume asked to make them again would leave as they are: their representatives are outside reproduction.only_functions"));
+    }
+    if !plan.left.is_empty() {
+        note.push_str(&format!("; {} stored cluster(s) that concluded nothing are left as they are: their representatives are outside reproduction.only_functions", plan.left.len()));
+    }
+    if dropped > 0 {
+        note.push_str(&format!("; {dropped} record(s) that concluded nothing are not made again: reproduction no longer takes their candidates in"));
+    }
+    note
+}
+
 #[async_trait]
 impl Layer for ReproductionLayer {
     fn name(&self) -> &str {
@@ -141,44 +234,31 @@ impl Layer for ReproductionLayer {
     async fn run(&self, ctx: &LayerContext) -> Result<LayerReport> {
         let cfg = ctx.config.reproduction.clone();
         let all = ctx.store.candidates(ctx.scan)?;
-        // Resume-safe: candidates that already have a reproducer record (or
-        // were promoted by one) are not reproduced again, unless the model
-        // cut the attempt short: that one is still to be made. One the
-        // provider's safeguards refused concluded nothing either, but made
-        // again without new access it would most likely be refused again:
-        // it stands unless the operator asks for it (`retry_refused`).
-        let stored = ctx.store.reproducers(ctx.scan)?;
-        let again = |r: &Reproducer| r.was_interrupted() || (cfg.retry_refused && r.was_refused());
-        let cut: HashSet<Uuid> = stored.iter().filter(|r| r.was_interrupted()).map(|r| r.candidate).collect();
-        let refused_before: HashSet<Uuid> = stored.iter().filter(|r| !r.was_interrupted() && r.was_refused()).map(|r| r.candidate).collect();
-        let mut done: Vec<Uuid> = stored.iter().filter(|r| !again(r)).map(|r| r.candidate).collect();
-        // A stored cluster whose representative was tried stands for its
-        // members too; otherwise a resume re-clusters the members and tries
-        // each as a representative of its own.
+        // Resume-safe (`cluster::plan`): a candidate whose record stands, or
+        // that was promoted by one, is not reproduced again, nor are the
+        // members of the cluster a standing record was made for. An attempt
+        // the model cut short is still to be made. One the provider's
+        // safeguards refused concluded nothing either, but made again
+        // without new access it would most likely be refused again: it
+        // stands unless the operator asks for it (`retry_refused`). What is
+        // made again, and a stored cluster no run reached, is made as it
+        // was stored; only what no stored cluster made holds is clustered.
+        let records = ctx.store.reproducers(ctx.scan)?;
         let stored_clusters = ctx.store.clusters(ctx.scan)?;
-        for cl in &stored_clusters {
-            if done.contains(&cl.representative) {
-                let extra: Vec<Uuid> = cl.members.iter().copied().filter(|m| !done.contains(m)).collect();
-                done.extend(extra);
-            }
-        }
-        // A cluster made again is the one stored, with its representative
-        // and members: clustered afresh, another member could stand for it,
-        // and the old record would not be replaced.
-        let mut redo: Vec<DefectCluster> = stored_clusters.iter().filter(|cl| stored.iter().any(|r| again(r) && r.candidate == cl.representative && r.cluster == Some(cl.id))).cloned().collect();
-        // What stays refused, and how to make it again.
-        let kept_refused = if cfg.retry_refused { 0 } else { refused_before.len() };
-        let kept_note = if kept_refused > 0 { format!("; {kept_refused} cluster(s) the provider's safeguards refused earlier are kept (reproduction.retry_refused = true and --resume {} --only reproduction make them again)", ctx.scan) } else { String::new() };
-        let mut ordered = cluster::intake_excluding(&all, cfg.include_plausible, cfg.include_misuse, &done);
-        // A run that asks about particular functions reproduces what was upheld there and nothing else.
-        let upheld = ordered.len();
-        ordered.retain(|c| cfg.only_functions.is_empty() || cfg.only_functions.contains(&c.function_name));
+        let plan = cluster::plan(&all, &records, &stored_clusters, &cfg);
+        let cut: HashSet<Uuid> = records.iter().filter(|r| r.was_interrupted()).map(|r| r.candidate).collect();
+        let refused_before: HashSet<Uuid> = records.iter().filter(|r| !r.was_interrupted() && r.was_refused()).map(|r| r.candidate).collect();
+        let resume_note = resume_note(ctx, &plan, &all, &records, &stored_clusters);
+        let cluster::Plan { ordered, upheld, stored: as_stored, fresh, .. } = plan;
+        // A run that asks about particular functions reproduces what was
+        // upheld there, and a stored cluster that concluded nothing with a
+        // member there, under its own representative wherever that one is,
+        // as long as the intake takes that one in: when there is nothing to
+        // make, it says so.
         if ordered.is_empty() {
             let narrowed = if upheld > 0 { format!("; {upheld} are outside the functions of reproduction.only_functions") } else { String::new() };
-            return Ok(LayerReport::new(format!("nothing to reproduce ({} candidate(s), none confirmed{}{narrowed}){kept_note}", all.len(), if cfg.include_plausible { " or plausible" } else { "" })));
+            return Ok(LayerReport::new(format!("nothing to reproduce ({} candidate(s), none confirmed{}{narrowed}){resume_note}", all.len(), if cfg.include_plausible { " or plausible" } else { "" })));
         }
-        redo.retain(|cl| ordered.iter().any(|c| c.id == cl.representative));
-        let redone: HashSet<Uuid> = redo.iter().flat_map(|cl| cl.members.iter().copied()).collect();
         if !ctx.config.build.enabled {
             return Ok(LayerReport::new(format!("skipped: {} candidate(s) to reproduce but Layer 1 was disabled (build.enabled = false); reproduction needs the validated build", ordered.len())));
         }
@@ -194,12 +274,12 @@ impl Layer for ReproductionLayer {
         let graph = Arc::new(ngnomes_discovery::graph::Graph::load(ctx)?);
         let sources = Arc::new(ngnomes_context::sources::SourceCache::new(ctx.scope.root.clone()));
 
-        // ---- clustering, of what no stored cluster made again holds
-        let fresh: Vec<VulnerabilityCandidate> = ordered.iter().filter(|c| !redone.contains(&c.id)).cloned().collect();
+        // ---- clustering, of what no stored cluster holds
         let closures: HashMap<Uuid, cluster::Closure> = fresh.iter().map(|c| (c.id, cluster::closure(&graph, c))).collect();
         let (proposal, cluster_note) = propose_clusters(ctx, &fresh).await;
         let mut clusters = cluster::confirm(&fresh, &closures, &proposal);
-        let by_id: HashMap<Uuid, &VulnerabilityCandidate> = ordered.iter().map(|c| (c.id, c)).collect();
+        // Every candidate: a stored cluster's representative need not be in this run's intake.
+        let by_id: HashMap<Uuid, &VulnerabilityCandidate> = all.iter().map(|c| (c.id, c)).collect();
         for cl in &clusters {
             ctx.store.put_cluster(ctx.scan, cl.clone())?;
             if cl.members.len() > 1 {
@@ -207,11 +287,15 @@ impl Layer for ReproductionLayer {
             }
         }
         // Reproduction order follows the best member of each cluster, the
-        // stored ones made again among them.
-        clusters.extend(redo);
-        clusters.sort_by_key(|cl| cl.members.iter().filter_map(|m| ordered.iter().position(|c| c.id == *m)).min().unwrap_or(usize::MAX));
+        // stored ones among them (`cluster::place`, which `Plan::reached`
+        // reads too).
+        let made_as_stored = as_stored.len();
+        clusters.extend(as_stored);
+        let at: HashMap<Uuid, usize> = ordered.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+        clusters.sort_by_key(|cl| cluster::place(cl, &at));
         let merged = clusters.iter().filter(|c| c.members.len() > 1).count();
-        let mut summary = format!("{} candidate(s) → {} root-cause cluster(s) ({} merged)", ordered.len(), clusters.len(), merged);
+        let as_before = if made_as_stored > 0 { format!(", {made_as_stored} as an earlier run stored it") } else { String::new() };
+        let mut summary = format!("{} candidate(s) → {} root-cause cluster(s) ({} merged{as_before})", ordered.len(), clusters.len(), merged);
         if let Some(n) = cluster_note {
             summary.push_str(&format!(" [clustering fallback: {}]", n.lines().next().unwrap_or("")));
         }
@@ -249,6 +333,69 @@ impl Layer for ReproductionLayer {
             }
         }
 
+        // ---- fuzzing campaigns, for the candidates whose bytes decide and
+        // that a harness reaches through the interface (`fuzz::offered`),
+        // decided once per cluster: the toolchain, its probes and the
+        // fuzzing build, once per profile, and only for those
+        let mut offered: HashSet<Uuid> = HashSet::new();
+        if cfg.fuzz.enabled {
+            let ways_in = interface::Interface::of(&graph);
+            let (mut by_class, mut blocked) = (0usize, 0usize);
+            let mut needed: std::collections::BTreeSet<String> = Default::default();
+            for cl in &todo {
+                let rep = by_id[&cl.representative];
+                if !fuzz::fits(rep) {
+                    continue;
+                }
+                by_class += 1;
+                match ways_in.reach(&graph, rep) {
+                    interface::Reach::Blocked { types, .. } => {
+                        blocked += 1;
+                        needed.extend(types);
+                    }
+                    interface::Reach::Silent | interface::Reach::Callable => {
+                        offered.insert(cl.id);
+                    }
+                }
+            }
+            if blocked > 0 {
+                const NAMED: usize = 4;
+                let types: Vec<String> = needed.into_iter().collect();
+                let more = if types.len() > NAMED { format!(" ({} more type(s))", types.len() - NAMED) } else { String::new() };
+                summary.push_str(&format!("; fuzzing: {by_class} cluster(s) fit by class, {blocked} blocked by the interface (every interface function that reaches them takes {}{more}, which only code outside the tree makes)", interface::pointers(&types[..types.len().min(NAMED)])));
+            }
+            if by_class > 0 && !ways_in.applies {
+                summary.push_str("; fuzzing: the facts were made before typedef names were recorded, so the interface does not decide who is offered a campaign (the context layer records them when it runs again)");
+            }
+        }
+        let offer = if cfg.fuzz.enabled && images.contains_key(&Variant::AddressUndefined) && !offered.is_empty() {
+            // What the setup costs, once per layer and in no cluster's
+            // record: its wall time without held time, and the fresh tokens
+            // of the fuzzing build's repair.
+            let (began, held, spent) = (std::time::Instant::now(), ctx.control.held_time(), ctx.tokens_used().fresh());
+            let ensured = fuzz::ensure(ctx, &mut profile).await;
+            let setup = format!("; fuzzing's setup took {} s and {} fresh token(s)", began.elapsed().saturating_sub(ctx.control.held_time().saturating_sub(held)).as_secs(), ctx.tokens_used().fresh().saturating_sub(spent));
+            let offer = match ensured {
+                Ok(fuzz::Availability::Ready(site)) => {
+                    summary.push_str(&format!("; fuzzing: image {} ({} UBSan check(s); left out: {})", site.image, site.checks.len(), if site.left_out.is_empty() { "none".to_string() } else { site.left_out.join(", ") }));
+                    fuzz::Offer::Ready(Arc::new(fuzz::Shared::new(*site, cfg.fuzz.parallel)))
+                }
+                Ok(fuzz::Availability::Unavailable(why)) => {
+                    summary.push_str(&format!("; fuzzing unavailable: {why}"));
+                    fuzz::Offer::Unavailable(why)
+                }
+                Err(e) => {
+                    let why = format!("the fuzzing toolchain could not be checked: {e}");
+                    summary.push_str(&format!("; fuzzing unavailable: {why}"));
+                    fuzz::Offer::Unavailable(why)
+                }
+            };
+            summary.push_str(&setup);
+            offer
+        } else {
+            fuzz::Offer::Off
+        };
+
         // ---- reproduce, one container per cluster, bounded parallelism
         let pool = ctx.pool("clusters");
         let jobs: Vec<(ngnomes_core::domain::DefectCluster, VulnerabilityCandidate, String, Variant, bool, sanitize::BuildDirs, bool)> = todo
@@ -264,15 +411,23 @@ impl Layer for ReproductionLayer {
             .collect();
         let skipped_no_variant = todo.len() - jobs.len();
         let n_jobs = jobs.len();
-        let (ctx2, graph2, sources2, inv2) = (ctx.clone(), Arc::clone(&graph), Arc::clone(&sources), Arc::clone(&inventory));
+        let (ctx2, graph2, sources2, inv2, offer2, offered2) = (ctx.clone(), Arc::clone(&graph), Arc::clone(&sources), Arc::clone(&inventory), offer.clone(), Arc::new(offered));
         let results = pool
             .run_all(jobs, move |(cl, rep, img, v, cov, dirs, observe)| {
                 let (ctx, graph, sources, inv) = (ctx2.clone(), Arc::clone(&graph2), Arc::clone(&sources2), Arc::clone(&inv2));
+                // A cluster whose representative is not offered a campaign
+                // reproduces as it does with fuzzing off.
+                let offer = if offered2.contains(&cl.id) { offer2.clone() } else { fuzz::Offer::Off };
                 async move {
-                    if ctx.past(0.95) {
-                        return Ok(None);
+                    if ctx.control.cancelled() {
+                        return Err(Error::Cancelled);
                     }
-                    let res = agent::reproduce(&ctx, &graph, &sources, &inv, &cl, &rep, &img, v, cov, &dirs, observe).await?;
+                    if ctx.past(0.95) {
+                        return Ok(Job::Late);
+                    }
+                    let Some(res) = agent::reproduce(&ctx, &graph, &sources, &inv, &cl, &rep, &img, v, cov, &dirs, observe, &offer).await? else {
+                        return Ok(Job::Stopped);
+                    };
                     // Stored as soon as the cluster is decided, so a cancelled
                     // layer keeps every finished cluster and `watch` sees it.
                     let repro = &res.reproducer;
@@ -287,12 +442,13 @@ impl Layer for ReproductionLayer {
                     };
                     ctx.finding("reproducer", repro.id, format!("{}: {said}{}", rep.title, repro.signature.as_ref().map(|s| format!(" ({} {})", s.tool, s.kind)).unwrap_or_default()));
                     ctx.store.replace_interrupted_reproducer(ctx.scan, repro.clone())?;
-                    Ok(Some((cl, rep, res)))
+                    Ok(Job::Done(Box::new((cl, rep, res))))
                 }
             })
             .await;
 
         let (mut reproduced, mut flaky, mut non_viable, mut not_reproduced, mut skipped_time) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let (mut stopped_time, mut cancelled) = (0usize, 0usize);
         let (mut interrupted, mut refused, mut not_self_contained) = (0usize, 0usize, 0usize);
         // Made again: attempts the model had cut short, and those the provider had refused.
         let (mut retried, mut refused_again) = (0usize, 0usize);
@@ -301,11 +457,22 @@ impl Layer for ReproductionLayer {
         let mut top: Option<String> = None;
         let mut tokens = 0u64;
         let mut failed = 0usize;
+        let mut campaigns = Campaigns::default();
         for r in results {
             let (cl, rep, res) = match r {
-                Ok(Some(x)) => x,
-                Ok(None) => {
+                Ok(Job::Done(done)) => *done,
+                Ok(Job::Late) => {
                     skipped_time += 1;
+                    continue;
+                }
+                Ok(Job::Stopped) => {
+                    stopped_time += 1;
+                    continue;
+                }
+                // Stopped by the operator's cancel, before it started or
+                // during it: no record, and a resume makes it again.
+                Err(Error::Cancelled) => {
+                    cancelled += 1;
                     continue;
                 }
                 Err(e) => {
@@ -318,6 +485,7 @@ impl Layer for ReproductionLayer {
             retried += usize::from(cut.contains(&rep.id));
             refused_again += usize::from(refused_before.contains(&rep.id));
             let repro = res.reproducer;
+            campaigns.add(&repro.fuzz);
             if repro.reproduced() {
                 reproduced += 1;
                 if let Some(s) = &repro.signature {
@@ -397,6 +565,15 @@ impl Layer for ReproductionLayer {
         if skipped_time > 0 {
             summary.push_str(&format!(", {skipped_time} skipped for time"));
         }
+        // The summary is the record of a layer that finished in time, and a
+        // resume skips a layer that succeeded: only one that runs it again
+        // makes these clusters again.
+        if stopped_time > 0 {
+            summary.push_str(&format!(", {stopped_time} cut short by the layer's deadline, nothing concluded (--resume {} --only reproduction makes them again)", ctx.scan));
+        }
+        if cancelled > 0 {
+            summary.push_str(&format!(", {cancelled} stopped by the operator's cancel (a resumed scan makes them again)"));
+        }
         if skipped_no_variant > 0 {
             summary.push_str(&format!(", {skipped_no_variant} skipped (no sanitizer variant)"));
         }
@@ -406,10 +583,13 @@ impl Layer for ReproductionLayer {
         if promoted > 0 {
             summary.push_str(&format!("; {promoted} unexpected signal(s) promoted to candidates"));
         }
+        if let Some(line) = campaigns.line() {
+            summary.push_str(&format!("; {line}"));
+        }
         if let Some(t) = top {
             summary.push_str(&format!("; first: {t}"));
         }
-        summary.push_str(&kept_note);
+        summary.push_str(&resume_note);
         summary.push_str(&format!("; agent tokens {}k", tokens / 1000));
         Ok(LayerReport::new(summary).with_tasks(n_jobs as u32))
     }

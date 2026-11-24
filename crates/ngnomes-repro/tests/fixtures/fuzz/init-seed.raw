@@ -1,0 +1,18 @@
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 4242
+INFO: Loaded 1 modules   (49 inline 8-bit counters): 49 [0x55c3c49aad58, 0x55c3c49aad89), 
+INFO: Loaded 1 PC tables (49 PCs): 49 [0x55c3c49aad90,0x55c3c49ab0a0), 
+INFO:        0 files found in /fuzz/corpus
+INFO:        1 files found in /fuzz/seeds
+INFO: seed corpus: files: 1 min: 7b max: 7b total: 7b rss: 41Mb
+#2	INITED cov: 5 ft: 6 corp: 1/7b exec/s: 0 rss: 41Mb
+#4	NEW    cov: 6 ft: 7 corp: 2/11b lim: 7 exec/s: 0 rss: 41Mb L: 4/7 MS: 2 CrossOver-CrossOver-
+#5	NEW    cov: 7 ft: 8 corp: 3/18b lim: 7 exec/s: 0 rss: 41Mb L: 7/7 MS: 1 ChangeBit-
+#7	DONE   cov: 7 ft: 8 corp: 3/18b lim: 7 exec/s: 0 rss: 41Mb
+Done 7 runs in 0 second(s)
+stat::number_of_executed_units: 7
+stat::average_exec_per_sec:     0
+stat::new_units_added:          2
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              41
+NGNOMES-FUZZ-EXIT 0

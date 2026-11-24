@@ -1,11 +1,11 @@
 //! The bench's own scripts pass their tests.
 //!
 //! `scripts/test_setbench.py` makes small git trees in a temporary
-//! directory and runs the set generator, the scoreboard and the bench's
-//! run against them, with a stand-in for the scanner: no model, no
-//! Docker, no network. The scripts decide what the bench reports, so a
-//! change to them is held to tests like any other code. Skipped where
-//! python3 or git is not installed.
+//! directory and runs the set generator, the scoreboard and the runs of
+//! the scan-set and reproduction benches against them, with a stand-in
+//! for the scanner: no model, no Docker, no network. The scripts decide
+//! what the benches report, so a change to them is held to tests like
+//! any other code. Skipped where python3 or git is not installed.
 
 use std::path::Path;
 use std::process::Command;

@@ -81,11 +81,9 @@ pub(crate) fn sanitizer_report(ctx: &LayerContext, kinds: &HashMap<String, Strin
 /// The matched run's build/run commands: the last matched run that
 /// actually built something (a confirmation re-run recorded before it
 /// built again has an empty build command and would leave the binary
-/// uncompiled on a fresh tree).
+/// uncompiled on a fresh tree), as `Reproducer::matched_run` picks it.
 pub fn commands(r: &Reproducer) -> Option<(String, String)> {
-    let matched = r.runs.iter().rev().filter(|x| x.matched_expected);
-    let with_build = matched.clone().find(|x| !x.build_command.trim().is_empty());
-    with_build.or_else(|| matched.clone().next()).map(|x| (x.build_command.clone(), x.run_command.clone()))
+    r.matched_run().map(|x| (x.build_command.clone(), x.run_command.clone()))
 }
 
 /// The executions a replay of a reproducer asks for at least: as many as
@@ -276,7 +274,9 @@ impl Layer for PatchLayer {
             for r in mine {
                 let Some((build, run)) = commands(&r) else { continue };
                 let cand = candidates.get(&r.candidate).cloned().unwrap_or_else(|| rep.clone());
-                let target = Arc::new(ngnomes_repro::agent::target_for(&graph, &sources, &cand, variant));
+                // Placed by the record's own rule: the own-place rule for a
+                // replay of a campaign's input, the path rule otherwise.
+                let target = Arc::new(ngnomes_repro::agent::target_for(&graph, &sources, &cand, variant).for_record(&r));
                 let observe = r.observation.as_ref().map(ngnomes_repro::observe::Plan::of);
                 infos.push(ReproInfo { files: reproducer_files(ctx, &kinds, &r), report: sanitizer_report(ctx, &kinds, &r), peer: r.peer.clone(), repro: r, build, run, target, observe });
             }

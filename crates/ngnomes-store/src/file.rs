@@ -10,6 +10,7 @@
 //! scans/<scan_id>/run.json
 //! scans/<scan_id>/inventory.json
 //! scans/<scan_id>/{api_roles,fix_patterns,project_rules}.json
+//! scans/<scan_id>/{functions,types,typedefs,call_edges,objects,subsystems}.jsonl
 //! scans/<scan_id>/{units,edges,candidates,clusters,reproducers,patches,reports,artifacts,events}.jsonl
 //! scans/<scan_id>/artifacts/<sha256>      # content-addressed evidence bytes
 //! ```
@@ -28,7 +29,7 @@ use std::sync::Mutex;
 use ngnomes_core::domain::{
     now, AnalysisUnit, ApiRole, Artifact, BuildProfile, CallEdge, DefectCluster, DisclosureReport, FixPattern, FunctionRecord,
     FunctionUnit, Patch, ProjectKey, ProjectRule, ProjectSemantics, ProjectGuidelines, RelationshipEdge, Reproducer, ScanId, ScanRun, TestConventions,
-    SharedObject, SourceInventory, Subsystem, TypeRecord, VulnerabilityCandidate,
+    SharedObject, SourceInventory, Subsystem, TypeRecord, TypedefRecord, VulnerabilityCandidate,
 };
 use ngnomes_core::error::{Error, Result};
 use ngnomes_core::events::ScanEvent;
@@ -219,7 +220,7 @@ impl Store for FileStore {
     fn clear_context(&self, scan: ScanId) -> Result<()> {
         let _g = self.write_lock.lock().unwrap();
         let dir = self.scan_dir(scan);
-        for file in ["functions.jsonl", "types.jsonl", "call_edges.jsonl", "objects.jsonl", "subsystems.jsonl", "units.jsonl", "function_units.jsonl", "edges.jsonl", "api_roles.json"] {
+        for file in ["functions.jsonl", "types.jsonl", "typedefs.jsonl", "call_edges.jsonl", "objects.jsonl", "subsystems.jsonl", "units.jsonl", "function_units.jsonl", "edges.jsonl", "api_roles.json"] {
             match fs::remove_file(dir.join(file)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -239,6 +240,18 @@ impl Store for FileStore {
     }
     fn types(&self, scan: ScanId) -> Result<Vec<TypeRecord>> {
         self.read_lines(scan, "types.jsonl")
+    }
+    fn put_typedefs(&self, scan: ScanId, typedefs: Vec<TypedefRecord>) -> Result<()> {
+        let _g = self.write_lock.lock().unwrap();
+        self.write_lines_locked(scan, "typedefs.jsonl", &typedefs)
+    }
+    fn typedefs(&self, scan: ScanId) -> Result<Option<Vec<TypedefRecord>>> {
+        // Absent: facts made before typedefs were recorded.
+        match fs::metadata(self.scan_dir(scan).join("typedefs.jsonl")) {
+            Ok(_) => self.read_lines(scan, "typedefs.jsonl").map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::Io(e)),
+        }
     }
     fn put_call_edge(&self, scan: ScanId, e: CallEdge) -> Result<()> {
         self.append_line(scan, "call_edges.jsonl", &e)
@@ -792,6 +805,36 @@ mod tests {
         store.clear_context(s).unwrap();
         fs::remove_dir_all(&dir).ok();
     }
+
+    /// The typedef names are stored whole and read back; none recorded is
+    /// told from none declared, in both backends, and clearing the context
+    /// takes them with the other facts.
+    #[test]
+    fn typedef_names_round_trip_and_go_with_the_context() {
+        use ngnomes_core::domain::TypedefRecord;
+        let dir = tmp();
+        let file = FileStore::open(&dir).unwrap();
+        let memory = crate::MemoryStore::new();
+        let records = vec![
+            TypedefRecord { name: "link_t".into(), target: "struct link".into(), file: PathBuf::from("include/link.h"), line: 3 },
+            TypedefRecord { name: "cb_t".into(), target: "int (*)(void *)".into(), file: PathBuf::from("include/link.h"), line: 4 },
+        ];
+        for store in [&file as &dyn Store, &memory] {
+            let (s, empty) = (Uuid::new_v4(), Uuid::new_v4());
+            assert_eq!(store.typedefs(s).unwrap(), None, "facts made before they were recorded");
+            store.put_typedefs(s, records.clone()).unwrap();
+            store.put_typedefs(empty, vec![]).unwrap();
+            assert_eq!(store.typedefs(s).unwrap(), Some(records.clone()));
+            assert_eq!(store.typedefs(empty).unwrap(), Some(vec![]), "a tree that declares none");
+            // Replaced as a whole.
+            store.put_typedefs(s, records[1..].to_vec()).unwrap();
+            assert_eq!(store.typedefs(s).unwrap(), Some(records[1..].to_vec()));
+            store.clear_context(s).unwrap();
+            assert_eq!(store.typedefs(s).unwrap(), None);
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn a_follower_reads_only_what_was_appended() {
         use ngnomes_core::events::{Event, ScanEvent};

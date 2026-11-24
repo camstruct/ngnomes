@@ -2460,7 +2460,8 @@ async fn every_reader_of_a_dispatch_is_shown_its_arm_differences() {
     let report = DiscoveryLayer::new().run(&c).await.unwrap();
     assert!(report.summary.contains("investigations: 1 run"), "{}", report.summary);
 
-    let lines = "  `start_receive` is called in `case 1` under a test of `request.sending` (line 8: `if(s->req.sending)`) and in `case 3` (line 14) without one\n  `start_send` is called in `case 1` under a test of `request.sending` (line 8: `if(s->req.sending)`) and in `case 2` (line 12) without one\n";
+    // The tested line's text is shown once, with the first line that tests it.
+    let lines = "  `start_receive` is called in `case 1` under a test of `request.sending` (line 8: `if(s->req.sending)`) and in `case 3` (line 14) without one\n  `start_send` is called in `case 1` under a test of `request.sending` (line 8) and in `case 2` (line 12) without one\n";
     let requests = llm.requests.lock().unwrap().clone();
     // What each reader was given about the function: the prompt of a pass over it, of its point, of an investigation starting there.
     let shown_to = |what: &str, about: &str| requests.iter().filter(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains(what))).map(|r| r.messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.clone()).collect::<String>()).filter(|u| u.contains(about)).collect::<Vec<_>>();

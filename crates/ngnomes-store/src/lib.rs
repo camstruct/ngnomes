@@ -27,7 +27,7 @@ use std::sync::Mutex;
 use ngnomes_core::domain::{
     now, AnalysisUnit, ApiRole, Artifact, BuildProfile, CallEdge, DefectCluster, DisclosureReport, FixPattern, FunctionRecord,
     FunctionUnit, Patch, ProjectKey, ProjectRule, ProjectSemantics, RelationshipEdge, Reproducer, ScanId, ScanRun, ProjectGuidelines, TestConventions,
-    SharedObject, SourceInventory, Subsystem, TypeRecord, VulnerabilityCandidate,
+    SharedObject, SourceInventory, Subsystem, TypeRecord, TypedefRecord, VulnerabilityCandidate,
 };
 use ngnomes_core::error::Result;
 use ngnomes_core::events::ScanEvent;
@@ -54,6 +54,12 @@ pub trait Store: Send + Sync {
     fn functions(&self, scan: ScanId) -> Result<Vec<FunctionRecord>>;
     fn put_type(&self, scan: ScanId, t: TypeRecord) -> Result<()>;
     fn types(&self, scan: ScanId) -> Result<Vec<TypeRecord>>;
+    /// The names the tree's typedefs declare, replaced as a whole and
+    /// stored even when there are none: `None` from `typedefs` says the
+    /// facts were made before these were recorded, which is not a tree
+    /// that declares no type names.
+    fn put_typedefs(&self, scan: ScanId, typedefs: Vec<TypedefRecord>) -> Result<()>;
+    fn typedefs(&self, scan: ScanId) -> Result<Option<Vec<TypedefRecord>>>;
     fn put_call_edge(&self, scan: ScanId, e: CallEdge) -> Result<()>;
     fn call_edges(&self, scan: ScanId) -> Result<Vec<CallEdge>>;
     fn put_object(&self, scan: ScanId, o: SharedObject) -> Result<()>;
@@ -189,6 +195,7 @@ struct ScanData {
     inventory: Option<SourceInventory>,
     functions: Vec<FunctionRecord>,
     types: Vec<TypeRecord>,
+    typedefs: Option<Vec<TypedefRecord>>,
     call_edges: Vec<CallEdge>,
     objects: Vec<SharedObject>,
     subsystems: Vec<Subsystem>,
@@ -258,6 +265,7 @@ impl Store for MemoryStore {
         if let Some(s) = self.scans.lock().unwrap().get_mut(&scan) {
             s.functions.clear();
             s.types.clear();
+            s.typedefs = None;
             s.call_edges.clear();
             s.objects.clear();
             s.subsystems.clear();
@@ -281,6 +289,13 @@ impl Store for MemoryStore {
     }
     fn types(&self, scan: ScanId) -> Result<Vec<TypeRecord>> {
         Ok(self.scans.lock().unwrap().get(&scan).map(|s| s.types.clone()).unwrap_or_default())
+    }
+    fn put_typedefs(&self, scan: ScanId, typedefs: Vec<TypedefRecord>) -> Result<()> {
+        self.scans.lock().unwrap().entry(scan).or_default().typedefs = Some(typedefs);
+        Ok(())
+    }
+    fn typedefs(&self, scan: ScanId) -> Result<Option<Vec<TypedefRecord>>> {
+        Ok(self.scans.lock().unwrap().get(&scan).and_then(|s| s.typedefs.clone()))
     }
     fn put_call_edge(&self, scan: ScanId, e: CallEdge) -> Result<()> {
         self.scans.lock().unwrap().entry(scan).or_default().call_edges.push(e);

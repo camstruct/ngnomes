@@ -1,0 +1,40 @@
+NGNOMES-FUZZ-HEAD
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 2716
+INFO: Loaded 1 modules   (7 inline 8-bit counters): 7 [0x55e6fb659c68, 0x55e6fb659c6f), 
+INFO: Loaded 1 PC tables (7 PCs): 7 [0x55e6fb659c70,0x55e6fb659ce0), 
+INFO:        0 files found in /fuzz/corpus
+INFO:        0 files found in /fuzz/seeds
+INFO: A corpus is not provided, starting from an empty corpus
+NGNOMES-FUZZ-REPORT
+ALARM: working on the last Unit for 3 seconds
+       and the timeout value is 2 (use -timeout=N to change)
+==3823478== ERROR: libFuzzer: timeout after 3 seconds
+    #0 0x55e6fb5b9d36 in __sanitizer_print_stack_trace ??:?
+    #1 0x55e6fb45ed9d in fuzzer::PrintStackTrace() fuzzer.o:?
+    #2 0x55e6fb43ddea in fuzzer::Fuzzer::AlarmCallback() fuzzer.o:?
+    #3 0x7fe4bf044e6f in __sigaction ??:?
+    #4 0x55e6fb5f3aa5 in misc_parse /work/misc.c:13
+    #5 0x55e6fb5f38eb in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-misc.c:7
+    #6 0x55e6fb43fca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #7 0x55e6fb43f1a9 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) fuzzer.o:?
+    #8 0x55e6fb4412d5 in fuzzer::Fuzzer::MutateAndTestOne() fuzzer.o:?
+    #9 0x55e6fb4426e5 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) fuzzer.o:?
+    #10 0x55e6fb42dc4b in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #11 0x55e6fb45f947 in main ??:?
+    #12 0x7fe4bf027d0d in __libc_init_first ??:?
+    #13 0x7fe4bf027e4a in __libc_start_main ??:?
+    #14 0x55e6fb41f4d4 in _start ??:?
+
+SUMMARY: libFuzzer: timeout
+stat::number_of_executed_units: 424
+stat::average_exec_per_sec:     106
+stat::new_units_added:          1
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              33
+NGNOMES-FUZZ-EXIT 70
+NGNOMES-FUZZ-STATUS
+#2	INITED cov: 3 ft: 4 corp: 1/1b exec/s: 0 rss: 32Mb
+#62	NEW    cov: 4 ft: 5 corp: 2/5b lim: 4 exec/s: 0 rss: 32Mb L: 4/4
+NGNOMES-FUZZ-ARTIFACTS
+timeout-cf0ff64460f67c1ab6fabbcf530f997ddb04a996 4

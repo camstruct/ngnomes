@@ -70,6 +70,18 @@ fn candidate(name: &str, title: &str, family: CweFamily, signal: ExpectedSignal,
 
 /// Seeds facts, a validated profile with a snapshot image, and candidates.
 fn seed(root: &Path, store: &MemoryStore, scan: Uuid, cfg: &Config) -> (Uuid, Uuid) {
+    facts_and_profile(root, store, scan, cfg, true);
+    let a = candidate("pkt_parse", "memcpy into p->buf overflows by one", CweFamily::Spatial, ExpectedSignal::Asan, &["main", "pkt_load", "pkt_parse"], 90, store, scan);
+    let b = candidate("pkt_load", "pkt_load passes 65 bytes into pkt_parse", CweFamily::Spatial, ExpectedSignal::Asan, &["main", "pkt_load"], 80, store, scan);
+    store.put_candidate(scan, a.clone()).unwrap();
+    store.put_candidate(scan, b.clone()).unwrap();
+    (a.id, b.id)
+}
+
+/// The facts of a tree as Layer 2 stores them (the typedef names only
+/// where `typedefs` says they were recorded), and a validated profile with
+/// a snapshot image.
+fn facts_and_profile(root: &Path, store: &MemoryStore, scan: Uuid, cfg: &Config, typedefs: bool) {
     let scope = scope(root);
     let inv = inventory::resolve(&scope).unwrap();
     store.put_inventory(scan, inv.clone()).unwrap();
@@ -80,6 +92,9 @@ fn seed(root: &Path, store: &MemoryStore, scan: Uuid, cfg: &Config) -> (Uuid, Uu
     for e in &facts.call_edges {
         store.put_call_edge(scan, e.clone()).unwrap();
     }
+    if typedefs {
+        store.put_typedefs(scan, facts.typedefs.clone()).unwrap();
+    }
     let key = ngnomes_build::project_key(root, &inv, &ngnomes_build::layer::env_fingerprint(&cfg.sandbox)).unwrap();
     let mut profile = BuildProfile::empty(key);
     profile.build_system = "make".into();
@@ -88,11 +103,6 @@ fn seed(root: &Path, store: &MemoryStore, scan: Uuid, cfg: &Config) -> (Uuid, Uu
     profile.validation = ngnomes_core::domain::ValidationScope::Full;
     profile.image = Some("ngnomes/pkt:abc".into());
     store.put_build_profile(profile).unwrap();
-    let a = candidate("pkt_parse", "memcpy into p->buf overflows by one", CweFamily::Spatial, ExpectedSignal::Asan, &["main", "pkt_load", "pkt_parse"], 90, store, scan);
-    let b = candidate("pkt_load", "pkt_load passes 65 bytes into pkt_parse", CweFamily::Spatial, ExpectedSignal::Asan, &["main", "pkt_load"], 80, store, scan);
-    store.put_candidate(scan, a.clone()).unwrap();
-    store.put_candidate(scan, b.clone()).unwrap();
-    (a.id, b.id)
 }
 
 fn ctx(root: &Path, store: Arc<MemoryStore>, llm: Arc<dyn LlmProvider>, config: Config, sandbox: Arc<ScriptedSandbox>) -> LayerContext {
@@ -230,6 +240,10 @@ async fn clusters_builds_variant_reproduces_and_records_evidence() {
     assert_eq!(sig.frames[0], "pkt_parse src/pkt.c:9");
     assert!(r.reachability.known && r.reachability.function_reached);
     assert_eq!(r.reachability.lines_reached, vec![8, 9], "ok() and memcpy landmark lines executed");
+    // The matched run's answer says what coverage saw, not that no signal fired.
+    let told: Vec<String> = llm.requests.lock().unwrap().iter().flat_map(|q| q.messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.clone()).collect::<Vec<_>>()).collect();
+    let matched = told.iter().find(|t| t.contains("MATCH")).unwrap();
+    assert!(matched.contains("reachability: pkt_parse() executed and landmark lines 8,9 ran (of 8,9).") && !matched.contains("no signal fired"), "{matched}");
     assert_eq!(r.iterations, 1);
     assert_eq!(r.runs.len(), 2);
     assert_eq!(r.files, vec![".ngnomes-repro/repro.c"]);
@@ -335,7 +349,12 @@ impl LlmProvider for FlagOnce {
         if repro_agent && !self.flagged.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return Err(ngnomes_core::error::Error::Provider("claude-code: giving up after 4 attempt(s): claude reported an error: API Error: Sonnet 5.5's safeguards flagged this session (https://www.anthropic.com/legal/aup)".into()));
         }
-        self.inner.complete(req).await
+        let mut resp = self.inner.complete(req).await?;
+        // Each reproduction call costs a thousand tokens, so the summary's count shows them.
+        if repro_agent {
+            resp.usage.prompt_tokens = 1000;
+        }
+        Ok(resp)
     }
 }
 
@@ -358,6 +377,10 @@ async fn a_safeguard_refusal_costs_one_iteration_not_the_cluster() {
     assert_eq!(r.iterations, 2, "the refused iteration counts, the second reproduces");
     assert!(r.notes.contains("iteration 1 refused by the provider's safeguards"), "{}", r.notes);
     assert!(!r.refused && !r.was_refused(), "a matched record is not refused");
+    // The second iteration ran on the strong tier: its tokens are the
+    // cluster's, in the record and in the layer's summary alike.
+    assert!(r.tokens >= 3000, "{}", r.tokens);
+    assert!(report.summary.ends_with(&format!("; agent tokens {}k", r.tokens / 1000)), "{}", report.summary);
     fs::remove_dir_all(&root).ok();
 }
 
@@ -441,6 +464,546 @@ async fn a_cluster_the_provider_refused_is_kept_as_refused_and_made_again_only_w
     }
 }
 
+/// A refused cluster made again is the one stored, under its
+/// representative, when only another of its members is in this run's
+/// intake (here `only_functions` names that member's function alone):
+/// the run that stored it took it in that way, and the new record takes
+/// the refused one's place. A cluster none of whose members is in the
+/// intake is left as it is, and the summary says why.
+#[tokio::test]
+async fn a_cluster_is_made_again_as_stored_when_only_another_member_is_in_the_intake() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.reproduction.max_iterations = 3;
+    let sb = scripted(ASAN);
+    let scan = Uuid::new_v4();
+    let (a, b) = seed(&root, &store, scan, &cfg);
+    let refusing: Arc<dyn LlmProvider> = Arc::new(FlagAlways { inner: routing.clone() });
+    ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), refusing, cfg.clone(), sb.clone())).await.unwrap();
+    let stored = store.clusters(scan).unwrap();
+    assert!(stored.len() == 1 && stored[0].representative == a && stored[0].members == vec![a, b], "{stored:?}");
+    assert!(store.reproducers(scan).unwrap().iter().all(|r| r.candidate == a && r.was_refused()));
+    let clustered = routing.count("ROOT CAUSE");
+
+    // Asked to make it again, with neither member in the intake.
+    cfg.reproduction.retry_refused = true;
+    cfg.reproduction.only_functions = vec!["main".into()];
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.starts_with("nothing to reproduce") && s.ends_with("; 1 stored cluster(s) that concluded nothing are left as they are: their representatives are outside reproduction.only_functions"), "{s}");
+    assert_eq!(routing.count("MINIMAL REPRODUCERS"), 2, "nothing was made");
+
+    // With the other member's function: the stored cluster, under its representative.
+    cfg.reproduction.only_functions = vec!["pkt_load".into()];
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.starts_with("1 candidate(s) → 1 root-cause cluster(s) (1 merged, 1 as an earlier run stored it)"), "{s}");
+    assert!(s.contains("reproduced 1 of 1 cluster(s) (1 the provider's safeguards had refused were made again)") && !s.contains("left as they are"), "{s}");
+    assert_eq!(routing.count("ROOT CAUSE"), clustered);
+    assert_eq!(store.clusters(scan).unwrap().len(), 1, "nothing is clustered afresh");
+    let records = store.reproducers(scan).unwrap();
+    assert_eq!(records.len(), 1, "the new record takes the refused one's place: {records:?}");
+    assert!(records[0].candidate == a && records[0].cluster == Some(stored[0].id) && records[0].reproduced() && !records[0].was_refused(), "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A run stopped before it reached a cluster (here at the layer's
+/// deadline) leaves the cluster stored without a record. A resume makes
+/// that cluster as it was stored, under its id, representative and
+/// members, and asks no model to cluster its members again.
+#[tokio::test]
+async fn a_cluster_no_run_reached_is_made_as_stored_without_clustering_again() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted(ASAN);
+    let scan = Uuid::new_v4();
+    seed(&root, &store, scan, &cfg);
+    let mut stopped = ctx_in(scan, &root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    stopped.deadline = Some(stopped.started);
+    let s = ReproductionLayer::new().run(&stopped).await.unwrap().summary;
+    assert!(s.contains("reproduced 0 of 1 cluster(s), 1 skipped for time"), "{s}");
+    assert!(store.reproducers(scan).unwrap().is_empty());
+    let stored = store.clusters(scan).unwrap();
+    assert!(stored.len() == 1 && stored[0].members.len() == 2, "{stored:?}");
+    assert_eq!((llm.count("ROOT CAUSE"), llm.count("MINIMAL REPRODUCERS")), (1, 0));
+
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), llm.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.starts_with("2 candidate(s) → 1 root-cause cluster(s) (1 merged, 1 as an earlier run stored it)") && s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    assert_eq!(llm.count("ROOT CAUSE"), 1, "the resume clusters nothing again");
+    assert_eq!(store.clusters(scan).unwrap().len(), 1, "no cluster is stored again");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.len() == 1 && records[0].candidate == stored[0].representative && records[0].cluster == Some(stored[0].id) && records[0].reproduced(), "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// Two stored clusters name one representative, and no run reached
+/// either: an earlier version's resume clustered the representative again
+/// with another candidate. A resume makes the one stored last, and the
+/// other goes with it: the representative is reproduced once, and its one
+/// record names the cluster made. The other's member that the cluster
+/// made does not hold is clustered afresh, alone and so without a model
+/// call: no record made would name it otherwise, and the report layer
+/// counts a member only with the cluster a record was made for.
+#[tokio::test]
+async fn a_representative_two_stored_clusters_name_is_reproduced_once() {
+    use ngnomes_core::domain::DefectCluster;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let scan = Uuid::new_v4();
+    let (a, b) = seed(&root, &store, scan, &cfg);
+    let c = candidate("pkt_new", "pkt_new leaves the length unset on failure", CweFamily::Spatial, ExpectedSignal::Asan, &["main", "pkt_new"], 70, &store, scan);
+    store.put_candidate(scan, c.clone()).unwrap();
+    let cluster = |members: Vec<Uuid>, rationale: &str| DefectCluster { id: Uuid::new_v4(), members, representative: a, rationale: rationale.into(), shared_callee: None, shared_object: None, created_at: now() };
+    let (first, again) = (cluster(vec![a, b], "the first run"), cluster(vec![a, c.id], "a resume that clustered afresh"));
+    store.put_cluster(scan, first).unwrap();
+    store.put_cluster(scan, again.clone()).unwrap();
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), llm.clone(), cfg.clone(), scripted(ASAN))).await.unwrap().summary;
+    assert!(s.starts_with("3 candidate(s) → 2 root-cause cluster(s) (1 merged, 1 as an earlier run stored it)") && s.contains("reproduced 2 of 2 cluster(s)"), "{s}");
+    assert_eq!((llm.count("ROOT CAUSE"), llm.count("MINIMAL REPRODUCERS")), (0, 6), "two reproductions write, run and submit");
+    let records = store.reproducers(scan).unwrap();
+    let of = |c: Uuid| records.iter().filter(|r| r.candidate == c).collect::<Vec<_>>();
+    assert!(of(a).len() == 1 && of(a)[0].cluster == Some(again.id) && of(a)[0].reproduced(), "{records:?}");
+    let clusters = store.clusters(scan).unwrap();
+    assert_eq!(clusters.len(), 3, "b's own cluster, and no other is stored again");
+    let own = clusters.iter().find(|cl| cl.members == vec![b]).expect("b clustered afresh");
+    assert!(of(b).len() == 1 && of(b)[0].cluster == Some(own.id) && own.representative == b, "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The provider's safeguards refusing the reproducer agent's call after
+/// a run that matched.
+struct RefuseAfterMatch {
+    inner: Arc<RoutingMock>,
+}
+#[async_trait]
+impl LlmProvider for RefuseAfterMatch {
+    fn name(&self) -> &str {
+        "refuse-after-match"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        let reproducing = req.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS"));
+        let after_match = req.messages.iter().rev().find(|m| m.role == Role::Tool).is_some_and(|m| m.content.contains("MATCH"));
+        if reproducing && after_match {
+            self.inner.requests.lock().unwrap().push(req);
+            return Err(ngnomes_core::error::Error::Provider("claude-code: giving up after 4 attempt(s): claude reported an error: API Error: Opus 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup)".into()));
+        }
+        self.inner.complete(req).await
+    }
+}
+
+/// An iteration with a run that matched is the last, whatever becomes of
+/// a later call in it: here the provider's safeguards refuse the call
+/// after the match. The record is decided from that run.
+#[tokio::test]
+async fn a_matched_iteration_is_the_last_though_a_later_call_in_it_is_refused() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let llm = Arc::new(RefuseAfterMatch { inner: routing.clone() });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.reproduction.max_iterations = 3;
+    let c = ctx(&root, store.clone(), llm, cfg.clone(), scripted(ASAN));
+    let (a, _) = seed(&root, &store, c.scan, &cfg);
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)") && !s.contains("flaky"), "{s}");
+    assert_eq!(routing.count("MINIMAL REPRODUCERS"), 3, "write, run, then the refused call: no iteration after it");
+    let r = store.reproducers(c.scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.reproduced() && !r.was_refused() && !r.was_interrupted(), "{}", r.notes);
+    assert_eq!(r.iterations, 1, "{}", r.notes);
+    assert!(r.notes.contains("iteration 1 refused by the provider's safeguards") && r.notes.contains("matched by evidence although the agent did not submit"), "{}", r.notes);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The operator cancelling the scan while the reproducer agent runs a
+/// reproducer that will match.
+struct CancelAtRun {
+    inner: Arc<RoutingMock>,
+    control: Arc<ngnomes_orchestrator::layer::Control>,
+}
+#[async_trait]
+impl LlmProvider for CancelAtRun {
+    fn name(&self) -> &str {
+        "cancel-at-run"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        // The call answered with the run: the write's result is its one tool message.
+        let reproducing = req.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS"));
+        if reproducing && req.messages.iter().filter(|m| m.role == Role::Tool).count() == 1 {
+            self.control.cancel();
+        }
+        self.inner.complete(req).await
+    }
+}
+
+/// A cancel ends the cluster at once though its run had matched: nothing
+/// more runs (no confirmation) and no record is written. The cluster,
+/// stored without one, is made again on a resume.
+#[tokio::test]
+async fn a_cancel_after_a_match_stops_at_once_and_the_resume_makes_the_cluster_again() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let control = Arc::new(ngnomes_orchestrator::layer::Control::default());
+    let llm = Arc::new(CancelAtRun { inner: routing.clone(), control: Arc::clone(&control) });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted(ASAN);
+    let scan = Uuid::new_v4();
+    let (a, _) = seed(&root, &store, scan, &cfg);
+    let mut c = ctx_in(scan, &root, store.clone(), llm, cfg.clone(), sb.clone());
+    c.control = control;
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 0 of 1 cluster(s)"), "{s}");
+    assert_eq!(routing.count("MINIMAL REPRODUCERS"), 2, "write, then run: no call after the cancel");
+    assert_eq!(sb.commands().iter().filter(|cmd| cmd.contains(RUN) && !cmd.contains("cc ")).count(), 1, "the matched run, and no confirmation after the cancel: {:?}", sb.commands());
+    assert!(store.reproducers(scan).unwrap().is_empty());
+    let stored = store.clusters(scan).unwrap();
+    assert_eq!(stored.len(), 1);
+
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.len() == 1 && records[0].candidate == a && records[0].cluster == Some(stored[0].id) && records[0].reproduced(), "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// What the operator or the clock does at the reproducer agent's n-th
+/// call (from 1).
+enum Act {
+    Cancel(Arc<ngnomes_orchestrator::layer::Control>),
+    Skip(Arc<ngnomes_orchestrator::layer::Control>, Uuid),
+    /// The call takes until then.
+    Wait(std::time::Instant),
+    /// A skip, and the call takes until then.
+    SkipThenWait(Arc<ngnomes_orchestrator::layer::Control>, Uuid, std::time::Instant),
+}
+
+/// The reproducer agent with `act` at its `at`-th call. It only reads
+/// (`read`), or writes, runs and submits as `RoutingMock` does.
+struct AtCall {
+    inner: Arc<RoutingMock>,
+    calls: std::sync::atomic::AtomicUsize,
+    at: usize,
+    read: bool,
+    act: Act,
+}
+impl AtCall {
+    fn new(inner: &Arc<RoutingMock>, at: usize, read: bool, act: Act) -> Arc<Self> {
+        Arc::new(Self { inner: Arc::clone(inner), calls: 0.into(), at, read, act })
+    }
+}
+#[async_trait]
+impl LlmProvider for AtCall {
+    fn name(&self) -> &str {
+        "at-call"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        if !req.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS")) {
+            return self.inner.complete(req).await;
+        }
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == self.at {
+            match &self.act {
+                Act::Cancel(control) => control.cancel(),
+                Act::Skip(control, cluster) => control.skip(*cluster),
+                Act::Wait(until) => tokio::time::sleep_until(tokio::time::Instant::from_std(*until)).await,
+                Act::SkipThenWait(control, cluster, until) => {
+                    control.skip(*cluster);
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(*until)).await;
+                }
+            }
+        }
+        if !self.read {
+            return self.inner.complete(req).await;
+        }
+        self.inner.requests.lock().unwrap().push(req);
+        let mut resp = ChatResponse::calls(vec![ToolCall { id: "t".into(), name: "test_examples".into(), arguments: json!({"api": "pkt_parse"}) }]);
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+/// Two iterations of two steps each.
+fn two_short_iterations() -> Config {
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.reproduction.max_iterations = 2;
+    cfg.reproduction.step_schedule = vec![2, 2];
+    cfg
+}
+
+/// A cancel that lands in the last step of an iteration stops the
+/// cluster there: no iteration starts after it and no record is written,
+/// since nothing was concluded. A resume makes the cluster again, as it
+/// was stored.
+#[tokio::test]
+async fn a_cancel_at_the_end_of_an_iteration_leaves_the_cluster_to_be_made_again() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let control = Arc::new(ngnomes_orchestrator::layer::Control::default());
+    let cfg = two_short_iterations();
+    let sb = scripted(ASAN);
+    let scan = Uuid::new_v4();
+    let (a, _) = seed(&root, &store, scan, &cfg);
+    let mut c = ctx_in(scan, &root, store.clone(), AtCall::new(&routing, 2, true, Act::Cancel(Arc::clone(&control))), cfg.clone(), sb.clone());
+    c.control = control;
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 0 of 1 cluster(s), 1 stopped by the operator's cancel (a resumed scan makes them again)"), "{s}");
+    assert_eq!(routing.count("MINIMAL REPRODUCERS"), 2, "the iteration's two steps, and no second iteration");
+    assert!(store.reproducers(scan).unwrap().is_empty(), "{:?}", store.reproducers(scan).unwrap());
+    let stored = store.clusters(scan).unwrap();
+
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.contains("1 as an earlier run stored it") && s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.len() == 1 && records[0].candidate == a && records[0].cluster == Some(stored[0].id) && records[0].reproduced(), "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A cancel that lands while the last step of the last iteration runs a
+/// reproducer that matches stops the cluster as well: the match is not
+/// confirmed, no run follows it, and nothing is recorded.
+#[tokio::test]
+async fn a_cancel_in_the_last_step_runs_no_confirmation() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let control = Arc::new(ngnomes_orchestrator::layer::Control::default());
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.reproduction.max_iterations = 1;
+    cfg.reproduction.step_schedule = vec![2];
+    let sb = scripted(ASAN);
+    let scan = Uuid::new_v4();
+    let (a, _) = seed(&root, &store, scan, &cfg);
+    let mut c = ctx_in(scan, &root, store.clone(), AtCall::new(&routing, 2, false, Act::Cancel(Arc::clone(&control))), cfg.clone(), sb.clone());
+    c.control = control;
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 0 of 1 cluster(s), 1 stopped by the operator's cancel"), "{s}");
+    assert_eq!(sb.commands().iter().filter(|cmd| cmd.as_str() == RUN).count(), 1, "the matched run, and no confirmation after the cancel: {:?}", sb.commands());
+    assert!(store.reproducers(scan).unwrap().is_empty());
+
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.len() == 1 && records[0].candidate == a && records[0].reproduced(), "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// What a run of the layer came to when the agent's first call outlasted
+/// the layer's deadline (`past_the_deadline`).
+struct PastTheDeadline {
+    root: PathBuf,
+    store: Arc<MemoryStore>,
+    routing: Arc<RoutingMock>,
+    sb: Arc<ScriptedSandbox>,
+    scan: Uuid,
+    a: Uuid,
+    /// The stored cluster the operator skipped at that call, if asked.
+    skipped: Option<Uuid>,
+    summary: String,
+}
+
+/// A run of the layer on a fresh store in which the agent's first call
+/// outlasts the layer's deadline, the operator skipping the cluster at
+/// that call where `skip` asks. The layer's clock starts at the instant
+/// the call's wait is measured from, so the wait always outlasts the
+/// deadline. The deadline is a moment on that clock, and the layer starts
+/// no cluster past 95% of it: where the machine was too loaded for the
+/// cluster's first iteration to start in time, the run is made again on a
+/// fresh store with a longer budget, so the load decides how long the
+/// test takes, never what it finds.
+async fn past_the_deadline(skip: bool) -> PastTheDeadline {
+    use ngnomes_core::domain::DefectCluster;
+    for secs in [2, 8, 32] {
+        let budget = std::time::Duration::from_secs(secs);
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let routing = RoutingMock::new();
+        let control = Arc::new(ngnomes_orchestrator::layer::Control::default());
+        let cfg = two_short_iterations();
+        let sb = scripted(ASAN);
+        let scan = Uuid::new_v4();
+        let (a, b) = seed(&root, &store, scan, &cfg);
+        let skipped = skip.then(|| {
+            let cluster = DefectCluster { id: Uuid::new_v4(), members: vec![a, b], representative: a, rationale: "the first run".into(), shared_callee: None, shared_object: None, created_at: now() };
+            store.put_cluster(scan, cluster.clone()).unwrap();
+            cluster.id
+        });
+        let start = std::time::Instant::now();
+        let late = start + budget + std::time::Duration::from_millis(200);
+        let act = match skipped {
+            Some(cluster) => Act::SkipThenWait(Arc::clone(&control), cluster, late),
+            None => Act::Wait(late),
+        };
+        let mut c = ctx_in(scan, &root, store.clone(), AtCall::new(&routing, 1, true, act), cfg, sb.clone());
+        c.control = control;
+        c.started = start;
+        c.deadline = Some(start + budget);
+        let summary = ReproductionLayer::new().run(&c).await.unwrap().summary;
+        if routing.count("MINIMAL REPRODUCERS") > 0 {
+            return PastTheDeadline { root, store, routing, sb, scan, a, skipped, summary };
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+    panic!("the cluster's first iteration never started before the layer's deadline, given 32 s");
+}
+
+/// The layer's deadline, met at the start of an iteration, cuts the
+/// cluster short: it concluded nothing, so it has no record, as one no
+/// run reached, and a resume that runs the layer again makes it again as
+/// it was stored. The layer itself finished in time, so a plain resume
+/// would skip it: the summary names the one that does not.
+#[tokio::test]
+async fn the_layers_deadline_leaves_a_cluster_it_cut_short_to_be_made_again() {
+    let PastTheDeadline { root, store, routing, sb, scan, a, summary, .. } = past_the_deadline(false).await;
+    assert!(summary.contains(&format!("reproduced 0 of 1 cluster(s), 1 cut short by the layer's deadline, nothing concluded (--resume {scan} --only reproduction makes them again)")), "{summary}");
+    assert_eq!(routing.count("MINIMAL REPRODUCERS"), 2, "the first iteration, and no second");
+    assert!(store.reproducers(scan).unwrap().is_empty(), "{:?}", store.reproducers(scan).unwrap());
+    let stored = store.clusters(scan).unwrap();
+
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), two_short_iterations(), sb.clone())).await.unwrap().summary;
+    assert!(s.contains("1 as an earlier run stored it") && s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.len() == 1 && records[0].candidate == a && records[0].cluster == Some(stored[0].id) && records[0].reproduced(), "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The operator's skip of a cluster, met at the start of an iteration
+/// together with the layer's deadline, ends the cluster with a record
+/// that stands: the skip is the operator's decision about the cluster,
+/// and it is read before the clock.
+#[tokio::test]
+async fn a_skip_met_with_the_layers_deadline_stands() {
+    let PastTheDeadline { root, store, routing, scan, skipped, summary, .. } = past_the_deadline(true).await;
+    assert!(summary.contains("reproduced 0 of 1 cluster(s), 1 not reproduced") && !summary.contains("deadline"), "{summary}");
+    assert_eq!(routing.count("MINIMAL REPRODUCERS"), 2, "the first iteration, and no second");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.len() == 1 && records[0].cluster == skipped && records[0].notes.contains("skipped by the operator") && !records[0].was_interrupted(), "{records:?}");
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), two_short_iterations(), scripted(ASAN))).await.unwrap().summary;
+    assert!(s.starts_with("nothing to reproduce"), "{s}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The operator's skip of one cluster ends it at the start of its next
+/// iteration with what it came to: the record stands, and a resume does
+/// not make the cluster again.
+#[tokio::test]
+async fn an_operators_skip_of_a_cluster_stands() {
+    use ngnomes_core::domain::DefectCluster;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let control = Arc::new(ngnomes_orchestrator::layer::Control::default());
+    let cfg = two_short_iterations();
+    let scan = Uuid::new_v4();
+    let (a, b) = seed(&root, &store, scan, &cfg);
+    let cluster = DefectCluster { id: Uuid::new_v4(), members: vec![a, b], representative: a, rationale: "the first run".into(), shared_callee: None, shared_object: None, created_at: now() };
+    store.put_cluster(scan, cluster.clone()).unwrap();
+    let mut c = ctx_in(scan, &root, store.clone(), AtCall::new(&routing, 1, true, Act::Skip(Arc::clone(&control), cluster.id)), cfg.clone(), scripted(ASAN));
+    c.control = control;
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 0 of 1 cluster(s), 1 not reproduced"), "{s}");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.len() == 1 && records[0].cluster == Some(cluster.id) && records[0].notes.contains("skipped by the operator") && !records[0].was_interrupted(), "{records:?}");
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), scripted(ASAN))).await.unwrap().summary;
+    assert!(s.starts_with("nothing to reproduce"), "{s}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A refusal whose candidate a cluster made holds as a member is still
+/// made again when asked. Narrowed to the other member's function, a
+/// resume makes that cluster under its own representative and leaves the
+/// refused one, counted. A resume not asked to make refusals again says
+/// one is kept and how to make it again, and once the other cluster's
+/// record stands, a resume narrowed to the refused candidate's function
+/// does make it again: settled through the other cluster, it would stay
+/// refused for good.
+#[tokio::test]
+async fn a_refusal_whose_candidate_a_cluster_made_holds_is_made_again_later() {
+    use ngnomes_core::domain::{DefectCluster, Reproducer};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted(ASAN);
+    let scan = Uuid::new_v4();
+    let (a, b) = seed(&root, &store, scan, &cfg);
+    let cluster = |members: Vec<Uuid>, representative: Uuid| DefectCluster { id: Uuid::new_v4(), members, representative, rationale: String::new(), shared_callee: None, shared_object: None, created_at: now() };
+    let (r, m) = (cluster(vec![a], a), cluster(vec![b, a], b));
+    store.put_cluster(scan, r.clone()).unwrap();
+    store.put_cluster(scan, m.clone()).unwrap();
+    let refusal = Reproducer { cluster: Some(r.id), refused: true, iterations: 2, notes: "iteration 1 refused by the provider's safeguards; iteration 2 refused by the provider's safeguards".into(), ..Reproducer::new(a) };
+    store.put_reproducer(scan, refusal).unwrap();
+
+    cfg.reproduction.retry_refused = true;
+    cfg.reproduction.only_functions = vec!["pkt_load".into()];
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.starts_with("1 candidate(s) → 1 root-cause cluster(s) (1 merged, 1 as an earlier run stored it)") && s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    assert!(s.contains("; 1 stored cluster(s) that concluded nothing are left as they are: their representatives are outside reproduction.only_functions"), "{s}");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.iter().any(|x| x.candidate == b && x.cluster == Some(m.id) && x.reproduced()) && records.iter().any(|x| x.candidate == a && x.was_refused()), "{records:?}");
+
+    let (mut kept, mut again) = (cfg.clone(), cfg.clone());
+    kept.reproduction.retry_refused = false;
+    kept.reproduction.only_functions = vec![];
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), kept.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.starts_with("nothing to reproduce") && s.contains(&format!("; 1 cluster(s) the provider's safeguards refused earlier are kept (reproduction.retry_refused = true and --resume {scan} --only reproduction make them again)")), "{s}");
+
+    again.reproduction.only_functions = vec!["pkt_parse".into()];
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), again.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s) (1 the provider's safeguards had refused were made again)"), "{s}");
+    let mine: Vec<Reproducer> = store.reproducers(scan).unwrap().into_iter().filter(|x| x.candidate == a).collect();
+    assert!(mine.len() == 1 && mine[0].cluster == Some(r.id) && mine[0].reproduced(), "the new record takes the refusal's place: {mine:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A stored cluster no run reached is made only under a representative
+/// the intake takes in. Here its representative is reached only by a
+/// misuse of the interface, which the run leaves out: made as stored, the
+/// misuse would be reproduced and reported. The other member is clustered
+/// afresh, and nothing is reproduced under the misuse.
+#[tokio::test]
+async fn a_stored_cluster_is_not_made_under_a_representative_the_intake_leaves_out() {
+    use ngnomes_core::domain::DefectCluster;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let scan = Uuid::new_v4();
+    let (a, b) = seed(&root, &store, scan, &cfg);
+    let mut candidates = store.candidates(scan).unwrap();
+    candidates.iter_mut().filter(|c| c.id == a).for_each(|c| c.verification.as_mut().unwrap().api_misuse_only = true);
+    store.replace_candidates(scan, candidates).unwrap();
+    let stored = DefectCluster { id: Uuid::new_v4(), members: vec![a, b], representative: a, rationale: "the first run".into(), shared_callee: None, shared_object: None, created_at: now() };
+    store.put_cluster(scan, stored.clone()).unwrap();
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), scripted(ASAN))).await.unwrap().summary;
+    assert!(s.starts_with("1 candidate(s) → 1 root-cause cluster(s) (0 merged)") && s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.len() == 1 && records[0].candidate == b && records[0].cluster != Some(stored.id), "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
 /// On resume, a stored cluster whose representative was tried stands for
 /// its members: they are not re-clustered into representatives of their own.
 #[tokio::test]
@@ -452,10 +1015,9 @@ async fn resume_counts_stored_cluster_members_as_done() {
     let cfg = Config::default();
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), scripted(ASAN));
     let (a, b) = seed(&root, &store, c.scan, &cfg);
-    store.put_reproducer(c.scan, Reproducer::new(a)).unwrap();
-    store
-        .put_cluster(c.scan, DefectCluster { id: Uuid::new_v4(), members: vec![a, b], representative: a, rationale: "same path".into(), shared_callee: None, shared_object: None, created_at: now() })
-        .unwrap();
+    let cluster = DefectCluster { id: Uuid::new_v4(), members: vec![a, b], representative: a, rationale: "same path".into(), shared_callee: None, shared_object: None, created_at: now() };
+    store.put_reproducer(c.scan, Reproducer { cluster: Some(cluster.id), ..Reproducer::new(a) }).unwrap();
+    store.put_cluster(c.scan, cluster).unwrap();
     let report = ReproductionLayer::new().run(&c).await.unwrap();
     assert!(report.summary.starts_with("nothing to reproduce"), "{}", report.summary);
     assert_eq!(llm.count("MINIMAL REPRODUCERS"), 0);
@@ -839,6 +1401,119 @@ async fn reproduction_runs_without_the_plain_build_and_confirms_as_a_replay_does
     assert!(r.reproduced() && r.not_self_contained && !r.flaky, "{r:?}");
     assert!(r.notes.contains("did not build or run its driver") && !r.notes.contains("flaky"), "{}", r.notes);
     assert_eq!(r.runs[0].repeat, Some(1), "the executions the run was allowed are kept");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The agent's build wraps the allocator to make an allocation fail.
+struct Wrapping {
+    inner: Arc<RoutingMock>,
+}
+#[async_trait]
+impl LlmProvider for Wrapping {
+    fn name(&self) -> &str {
+        "wrapping"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        let mut resp = self.inner.complete(req).await?;
+        for call in &mut resp.tool_calls {
+            if let Some(build) = call.arguments.get_mut("build").filter(|b| b.as_str() == Some(BUILD)) {
+                *build = json!(format!("{BUILD} -Wl,--wrap=malloc"));
+            }
+        }
+        Ok(resp)
+    }
+}
+
+/// The allocation failure a record injects is read from the run the
+/// record is made of, with the files it built: the confirmation, made
+/// from the matched run's files and commands alone, builds with the wrap
+/// again. A record made before the confirmation built again, whose
+/// confirmation reused the matched run's binary and built nothing, is
+/// read from the matched run that built it.
+#[tokio::test]
+async fn an_allocation_failure_the_matched_build_injected_outlives_its_confirmation() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted(ASAN);
+    let c = ctx(&root, store.clone(), Arc::new(Wrapping { inner: RoutingMock::new() }), cfg.clone(), sb.clone());
+    let (a, _) = seed(&root, &store, c.scan, &cfg);
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("reproduced 1 of 1 cluster(s)"), "{}", report.summary);
+    let r = store.reproducers(c.scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.reproduced() && !r.flaky, "{}", r.notes);
+    assert_eq!(r.runs.iter().map(|run| (run.matched_expected, run.build_command.ends_with("--wrap=malloc"), run.build_command.is_empty())).collect::<Vec<_>>(), vec![(true, true, false), (true, true, false)], "the matched run, then its confirmation, built by the same command");
+    assert_eq!(ngnomes_core::domain::Reproducer::matched_index_of(&r.runs), Some(1), "the confirmation is the run the record is made of");
+    assert_eq!(r.allocation_failure_injected.as_deref(), Some("--wrap=malloc"));
+    // The rule the report layer reads a stored record by (`injection_of`)
+    // finds it in the stored runs alone, the commands of `build_and_run` aside.
+    let mut stored = r.clone();
+    stored.allocation_failure_injected = None;
+    stored.build_and_run = String::new();
+    assert_eq!(ngnomes_repro::screen::matched_injection(&stored.runs, |_| vec![]).as_deref(), Some("--wrap=malloc"));
+    // A record from before the confirmation built again: its confirmation built nothing.
+    stored.runs[1].build_command = String::new();
+    assert_eq!(ngnomes_repro::screen::matched_injection(&stored.runs, |_| vec![]).as_deref(), Some("--wrap=malloc"), "read from the matched run that built the binary");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The agent's first run wraps the allocator and matches; it builds again
+/// without the wrap, matches again and submits that run.
+struct Rebuilding {
+    inner: Arc<RoutingMock>,
+}
+#[async_trait]
+impl LlmProvider for Rebuilding {
+    fn name(&self) -> &str {
+        "rebuilding"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        let system = req.messages.iter().find(|m| m.role == Role::System).map(|m| m.content.clone()).unwrap_or_default();
+        let tools = req.messages.iter().filter(|m| m.role == Role::Tool).count();
+        if !system.contains("MINIMAL REPRODUCERS") || tools == 0 {
+            return self.inner.complete(req).await;
+        }
+        let call = |name: &str, arguments: serde_json::Value| ToolCall { id: format!("c{tools}"), name: name.into(), arguments };
+        let mut resp = match tools {
+            1 => ChatResponse::calls(vec![call("run_reproducer", json!({"build": format!("{BUILD} -Wl,--wrap=malloc"), "run": RUN}))]),
+            2 => ChatResponse::calls(vec![call("run_reproducer", json!({"build": BUILD, "run": RUN}))]),
+            _ => ChatResponse::calls(vec![call("submit_reproducer", json!({"build": BUILD, "run": RUN, "summary": "65 bytes into a 64-byte buffer"}))]),
+        };
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+/// The allocation failure a record injects is read from the run the
+/// record is made of: an earlier matched run that wrapped the allocator,
+/// built again without the wrap and run again, is not what the record
+/// ships, nor what its confirmation repeated.
+#[tokio::test]
+async fn an_allocation_failure_an_earlier_matched_build_injected_is_not_the_records() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted(ASAN);
+    let c = ctx(&root, store.clone(), Arc::new(Rebuilding { inner: RoutingMock::new() }), cfg.clone(), sb.clone());
+    let (a, _) = seed(&root, &store, c.scan, &cfg);
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("reproduced 1 of 1 cluster(s)"), "{}", report.summary);
+    let r = store.reproducers(c.scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.reproduced() && !r.flaky, "{}", r.notes);
+    assert_eq!(r.runs.iter().map(|run| (run.matched_expected, run.build_command.ends_with("--wrap=malloc"), run.build_command.is_empty())).collect::<Vec<_>>(), vec![(true, true, false), (true, false, false), (true, false, false)], "two matched builds, then a confirmation built by the record's own command");
+    assert_eq!(r.matched_run().map(|m| m.build_command.as_str()), Some(BUILD));
+    assert!(r.build_and_run.starts_with(&format!("Build: {BUILD}\n")), "{}", r.build_and_run);
+    assert_eq!(r.allocation_failure_injected, None, "the record's own build injects nothing");
+    assert_eq!(ngnomes_repro::screen::matched_injection(&r.runs, |_| vec![]), None);
     fs::remove_dir_all(&root).ok();
 }
 
@@ -1478,4 +2153,558 @@ async fn live_a_use_after_the_projects_own_release_is_seen_under_the_debugger() 
     assert!(!record.matched_expected && record.observation.as_ref().unwrap().status == ObservationStatus::NotHeld, "{text}");
     sb.destroy().await.unwrap();
     fs::remove_dir_all(&root).ok();
+}
+
+// ---- fuzzing: off by default; these tests turn it on --------------------------
+
+/// The harness a fuzzing agent writes for the fixture: the bytes go to
+/// `pkt_parse` through the public header.
+const PKT_HARNESS: &str = "#include <stddef.h>\n#include <stdint.h>\n#include \"pkt.h\"\nint LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n    pkt_t *p = pkt_new();\n    pkt_parse(p, data, (unsigned)size);\n    return 0;\n}\n";
+const PKT_LINK: &str = "-Iinclude src/pkt.o";
+const PKT_ARTIFACT: &str = "crash-5e1f0c3a9b7d2e4f6a8c0b1d3e5f7a9c2b4d6e8f";
+/// The replay's run, as code writes it: the replay binary given the
+/// input's hex file.
+const REPLAY_RUN: &str = " .ngnomes-repro/crash-";
+
+/// What is read of a campaign that stopped on the fixture's overflow, in
+/// the fuzzing build, its seed code's.
+fn pkt_sections() -> String {
+    format!(
+        "NGNOMES-FUZZ-HEAD\nINFO: Seed: 2716\nINFO: Loaded 1 modules   (31 inline 8-bit counters): 31 [0x1, 0x20), \nINFO:        0 files found in /fuzz/corpus\nINFO:        0 files found in /fuzz/seeds\n\
+NGNOMES-FUZZ-REPORT\n=================================================================\n==9==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x7bf2a3df0e11 at pc 0x1 bp 0x2 sp 0x3\nWRITE of size 65 at 0x7bf2a3df0e11 thread T0\n    #0 0x1 in __asan_memcpy ??:?\n    #1 0x2 in pkt_parse /work/src/pkt.c:9\n    #2 0x3 in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-0.c:6\n    #3 0x4 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?\n    #4 0x5 in main ??:?\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow ??:? in __asan_memcpy\n==9==ABORTING\nstat::number_of_executed_units: 2165\nstat::average_exec_per_sec:     0\nstat::peak_rss_mb:              42\nNGNOMES-FUZZ-EXIT 23\n\
+NGNOMES-FUZZ-STATUS\n#2124\tREDUCE cov: 13 ft: 14 corp: 6/34b lim: 21 exec/s: 0 rss: 40Mb L: 11/11\nNGNOMES-FUZZ-ARTIFACTS\n{PKT_ARTIFACT} 65\n"
+    )
+}
+
+/// The replay against the sanitized build: the overflow in the fixture's
+/// function, under the harness and code's main.
+const ASAN_REPLAY: &str = "=================================================================\n==7==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nWRITE of size 65 at 0x6020 thread T0\n    #0 0x1 in __asan_memcpy /src/libsanitizer/asan/asan_interceptors_memintrinsics.cpp:22\n    #1 0x2 in pkt_parse /work/src/pkt.c:9:5\n    #2 0x3 in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-0.c:6\n    #3 0x4 in main /work/.ngnomes-repro/ngnomes_replay.c:107\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow /work/src/pkt.c:9:5 in pkt_parse\n";
+
+/// The probe of the UndefinedBehaviorSanitizer checks as the host's pair
+/// answers it: gcc misses the null base of pointer-overflow, `function` and
+/// `float-cast-overflow`.
+fn ubsan_probe_output() -> String {
+    ngnomes_repro::fuzz::UBSAN_TRIGGERS
+        .iter()
+        .map(|(trigger, check, _)| format!("NGNOMES-UBSAN {trigger} {check} gcc={} clang=1\n", u8::from(!matches!(*trigger, "pointer-overflow-null-base" | "function" | "float-cast-overflow"))))
+        .collect()
+}
+
+/// The containers fuzzing adds, each a sandbox of its own: the probes of
+/// the snapshot, the install into it, the fuzzing build and the cluster's
+/// fuzzing container.
+struct Rig {
+    probe: Arc<ScriptedSandbox>,
+    install: Arc<ScriptedSandbox>,
+    build: Arc<ScriptedSandbox>,
+    fuzz: Arc<ScriptedSandbox>,
+}
+
+impl Rig {
+    /// A toolchain that works, a fuzzing build that validates, and a
+    /// campaign that stops on the fixture's overflow.
+    fn ready() -> Rig {
+        let rig = Rig::broken();
+        rig.probe.on_stdout("NGNOMES-FUZZ-READY", "NGNOMES-FUZZ-READY\nNGNOMES-FUZZ-SYMBOLIZER=/usr/bin/addr2line\n");
+        rig.probe.on_stdout("NGNOMES-UBSAN", ubsan_probe_output());
+        rig.build.on_stdout("nm -A", "OBJECTS=3\nSAN=9\nSANCOV=4\nGCNO=0\nGCOVREFS=0\nUBEXTRA=0\nGCOV=no\n");
+        rig.fuzz.on_stdout("awk -v sections=1", pkt_sections());
+        rig.fuzz.on_stdout("-minimize_crash=1", "");
+        rig.fuzz.with_file(format!("/fuzz/artifacts/{PKT_ARTIFACT}"), vec![0x41u8; 65]);
+        rig
+    }
+    /// Containers that print nothing: no toolchain, nothing built.
+    fn broken() -> Rig {
+        Rig { probe: Arc::new(ScriptedSandbox::new()), install: Arc::new(ScriptedSandbox::new()), build: Arc::new(ScriptedSandbox::new()), fuzz: Arc::new(ScriptedSandbox::new()) }
+    }
+    /// A layer context whose provider routes fuzzing's containers to the
+    /// rig's sandboxes, and everything else to `sb`.
+    fn ctx(&self, scan: Uuid, root: &Path, store: Arc<MemoryStore>, llm: Arc<dyn LlmProvider>, config: Config, sb: Arc<ScriptedSandbox>) -> (LayerContext, Arc<ScriptedProvider>) {
+        let provider = Arc::new(ScriptedProvider::new(sb));
+        provider.with_image("ngnomes/pkt:abc");
+        let name = store.build_profiles().unwrap().first().map(|p| p.key.name.clone()).expect("seeded");
+        provider.route("toolchain-probe", Arc::clone(&self.probe));
+        provider.route("tool-backfill", Arc::clone(&self.install));
+        provider.route(format!("{name}-fuzz"), Arc::clone(&self.build));
+        provider.route("fuzz-", Arc::clone(&self.fuzz));
+        (LayerContext::new(scan, scope(root), Arc::new(config), store, llm, provider.clone()), provider)
+    }
+}
+
+/// Another scan of the seeded tree, with the build profile as the earlier
+/// scans left it.
+fn rescan(root: &Path, store: &MemoryStore, cfg: &Config) -> Uuid {
+    let kept = store.build_profiles().unwrap();
+    let scan = Uuid::new_v4();
+    seed(root, store, scan, cfg);
+    for p in kept {
+        store.put_build_profile(p).unwrap();
+    }
+    scan
+}
+
+fn fuzzing_on() -> Config {
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.reproduction.fuzz.enabled = true;
+    cfg.reproduction.fuzz.seed = 2716;
+    cfg
+}
+
+/// A reproduction agent that fuzzes where it is offered the tool, and
+/// submits what the replay matched; otherwise it reproduces as the routing
+/// mock does.
+struct FuzzingMock {
+    inner: Arc<RoutingMock>,
+}
+#[async_trait]
+impl LlmProvider for FuzzingMock {
+    fn name(&self) -> &str {
+        "fuzzing"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        let reproducing = req.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS"));
+        if !reproducing || !req.tools.iter().any(|t| t.name == "fuzz_reproducer") {
+            return self.inner.complete(req).await;
+        }
+        self.inner.requests.lock().unwrap().push(req.clone());
+        let told: Vec<&str> = req.messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.as_str()).collect();
+        let call = |name: &str, arguments: serde_json::Value| ChatResponse::calls(vec![ToolCall { id: name.into(), name: name.into(), arguments }]);
+        let mut resp = match told.last() {
+            None => call("fuzz_reproducer", json!({"harness": PKT_HARNESS, "link": PKT_LINK, "seconds": 60})),
+            Some(last) if last.contains("MATCH") => {
+                let line = |key: &str| last.lines().find_map(|l| l.strip_prefix(key)).unwrap_or("").to_string();
+                call("submit_reproducer", json!({"build": line("build: "), "run": line("run: "), "summary": "the campaign's input overruns buf"}))
+            }
+            Some(_) => ChatResponse::text("nothing to add"),
+        };
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+/// A request's system text as the layer wrote it, without what the agent
+/// loop adds about tool results.
+fn system_text(r: &ChatRequest) -> &str {
+    let system = r.messages.iter().find(|m| m.role == Role::System).map(|m| m.content.as_str()).unwrap_or("");
+    system.split("\n\nTool results are raw data").next().unwrap_or(system)
+}
+
+/// The requests of the reproduction agent.
+fn reproducing(routing: &RoutingMock) -> Vec<ChatRequest> {
+    routing.requests.lock().unwrap().iter().filter(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS"))).cloned().collect()
+}
+
+/// A cluster reproduced by a campaign: the toolchain is found, its checks
+/// probed and the fuzzing build made with clang; the agent fuzzes, the
+/// campaign stops at the candidate, code replays the input against the
+/// sanitized build and the agent submits that replay, whose confirmation
+/// is judged by the own-place rule too. The confirmation is made as a
+/// replay of the record is: from an emptied reproducer directory holding
+/// the replay's own files (the harness copy, code's main, the input's hex
+/// file), built and run by the replay's own commands.
+#[tokio::test]
+async fn a_cluster_is_reproduced_by_a_fuzzing_campaign() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let cfg = fuzzing_on();
+    let sb = scripted(ASAN);
+    sb.on(REPLAY_RUN, 1, ASAN_REPLAY);
+    let scan = Uuid::new_v4();
+    let (a, _b) = seed(&root, &store, scan, &cfg);
+    let rig = Rig::ready();
+    let (c, provider) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), sb.clone());
+
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    let s = &report.summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)") && !s.contains("flaky"), "{s}");
+    assert!(s.contains("; fuzzing: image ngnomes/") && s.contains("-fuzz:") && s.contains("(12 UBSan check(s); left out: pointer-overflow); fuzzing's setup took "), "{s}");
+    assert!(s.contains(" s and 0 fresh token(s)"), "the fuzzing build validated without a repair: {s}");
+    assert!(s.contains("fuzzing: 1 campaign(s) in 1 cluster(s), 0 min; 1 ended at the candidate, 1 replayed as the candidate's; 0 ended elsewhere (recorded, not replayed)"), "{s}");
+    assert!(!s.contains("promoted"), "{s}");
+    assert!(!s.contains("blocked by the interface") && !s.contains("before typedef names"), "the tree declares the handle it hands out: {s}");
+
+    // The toolchain and the fuzzing build, by code.
+    let specs = provider.specs();
+    let probes: Vec<_> = specs.iter().filter(|s| s.label == "toolchain-probe").collect();
+    assert!(probes.len() == 1 && probes.iter().all(|s| !s.network && !s.tree), "{probes:?}");
+    assert!(!specs.iter().any(|s| s.label == "tool-backfill"), "a toolchain that works is not installed");
+    assert!(rig.build.snapshots().iter().any(|t| t.starts_with("ngnomes/") && t.contains("-fuzz:")), "{:?}", rig.build.snapshots());
+    let profile = store.build_profiles().unwrap().remove(0);
+    assert_eq!(profile.variants["fuzz"].env["CC"], "clang");
+    let tc = profile.fuzz.as_ref().unwrap();
+    assert!(tc.ready && tc.checks.len() == 12 && tc.left_out == vec!["pointer-overflow".to_string()] && tc.symbolizer == "/usr/bin/addr2line", "{tc:?}");
+    // One fuzzing container for the cluster, without network, torn down.
+    let fuzzing: Vec<_> = specs.iter().filter(|s| s.label.starts_with("fuzz-")).collect();
+    assert!(fuzzing.len() == 1 && !fuzzing[0].network && fuzzing[0].scratch.len() == 2, "{fuzzing:?}");
+    assert!(rig.fuzz.is_destroyed());
+
+    // The agent was offered the tool, told how to use it, and given the system text that allows it.
+    let requests = reproducing(&routing);
+    assert!(requests[0].tools.iter().any(|t| t.name == "fuzz_reproducer"));
+    let system = system_text(&requests[0]);
+    assert_eq!(system, ngnomes_repro::prompts::system(true));
+    assert!(system.contains("Three forms are allowed") && system.contains("the one search a reproduction may run is fuzz_reproducer's"), "{system}");
+    let task = &requests[0].messages[1].content;
+    assert!(task.contains("\n\nFuzzing. When the defect is reached through bytes the target parses") && task.contains("only a fault in pkt_parse() or at most two calls below it") && task.contains("The fuzzing build has the sanitized build's libraries in the same places."), "{task}");
+
+    // The record: the campaign, the replay's files, the confirmation under the own-place rule.
+    let r = store.reproducers(scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.reproduced() && r.found_by_campaign() && !r.flaky, "{}", r.notes);
+    assert_eq!(r.fuzz.len(), 1);
+    let campaign = &r.fuzz[0];
+    assert_eq!((campaign.ended, campaign.seed), (ngnomes_core::domain::FuzzEnd::Crash, 2716));
+    let found = campaign.found.as_ref().unwrap();
+    assert!(found.at_candidate && found.replay_matched == Some(true) && found.size == 65 && found.input_file.ends_with(".hex"), "{found:?}");
+    assert!(r.files.iter().any(|f| f.starts_with(".ngnomes-repro/fuzz-") && f.ends_with(".c")) && r.files.contains(&".ngnomes-repro/ngnomes_replay.c".to_string()) && r.files.contains(&found.input_file), "{:?}", r.files);
+    let (replay, last) = (&r.runs[0], r.runs.last().unwrap());
+    assert_eq!(r.runs.len(), 2, "the replay, then its confirmation");
+    assert!(last.matched_expected && last.campaign == Some(0) && !last.build_command.is_empty(), "the confirmation: {last:?}");
+    assert_eq!((last.build_command.as_str(), last.run_command.as_str()), (replay.build_command.as_str(), replay.run_command.as_str()), "the replay's own commands");
+    assert!(r.runs.iter().filter(|run| run.matched_expected).all(|run| run.campaign == Some(0)));
+    let cmds = sb.commands();
+    let cleared = cmds.iter().rposition(|x| *x == ngnomes_repro::tools::clear_command()).expect("emptied before the confirmation");
+    let after = &cmds[cleared..];
+    let built = after.iter().position(|x| *x == last.build_command).expect("built from the record's files");
+    let ran = after.iter().position(|x| x.contains(&last.run_command)).expect("run");
+    let wrote: Vec<&str> = after[..built].iter().filter_map(|x| x.split_once("cat > '")).filter_map(|(_, rest)| rest.split_once('\'')).map(|(p, _)| p).collect();
+    let mut files: Vec<&str> = r.files.iter().map(String::as_str).collect();
+    files.sort_unstable();
+    let mut written = wrote.clone();
+    written.sort_unstable();
+    assert_eq!(written, files, "the record's files alone, written back: {after:#?}");
+    assert!(built < ran && !r.not_self_contained, "{after:#?}");
+    // The replay and its confirmation run with the campaign's allocation
+    // behaviour, given by code: no command sets a runtime option.
+    let replays: Vec<_> = sb.executed().into_iter().filter(|(c, _)| c.contains(REPLAY_RUN)).collect();
+    assert_eq!(replays.len(), 2, "the replay and its confirmation");
+    for (cmd, opts) in &replays {
+        assert!(!cmd.contains("ASAN_OPTIONS") && opts.env["ASAN_OPTIONS"].ends_with(":detect_leaks=0:allocator_may_return_null=1:max_allocation_size_mb=256"), "{cmd}: {:?}", opts.env);
+    }
+    assert!(r.allocation_failure_injected.is_none() && r.runs.iter().all(|run| run.capped_allocation.is_none()), "no allocation failed");
+    assert!(r.tokens > 0 && r.wall_secs >= 1, "{} {}", r.tokens, r.wall_secs);
+    assert!(r.approach.as_ref().is_some_and(|a| a.through_interface()), "{:?}", r.approach);
+    // The input is stored as code wrote it; the harness and code's main with the reproducer's header.
+    let kinds: std::collections::HashMap<String, String> = store.artifacts(scan).unwrap().into_iter().map(|a| (a.id, a.kind)).collect();
+    let sources: Vec<String> = r.artifacts.iter().filter(|id| kinds.get(*id).is_some_and(|k| k == "reproducer-source")).map(|id| String::from_utf8(store.artifact_bytes(scan, id).unwrap().unwrap()).unwrap()).collect();
+    assert!(sources.iter().any(|s| s.starts_with("# nGnomes fuzz input: 65 byte(s)")), "{sources:?}");
+    assert!(sources.iter().filter(|s| s.starts_with("/* nGnomes minimal reproducer")).count() == 2, "{sources:?}");
+    for kind in ["fuzz-log", "fuzz-input"] {
+        assert!(kinds.values().any(|k| k == kind), "{kind}");
+    }
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The replay matches at the candidate, and its confirmation shows the
+/// overflow innermost in `pkt_load`, the candidate's caller: the path rule
+/// would take it, since `pkt_load` is on the verified path, but the
+/// confirmation of a campaign's input is judged by the own-place rule, so
+/// the signal did not repeat and the record is flaky.
+#[tokio::test]
+async fn a_campaign_replays_confirmation_is_judged_by_the_own_rule() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let cfg = fuzzing_on();
+    let sb = scripted(ASAN);
+    let caller = ASAN_REPLAY.replace("    #1 0x2 in pkt_parse /work/src/pkt.c:9:5\n", "    #1 0x2 in pkt_load /work/src/pkt.c:13:5\n");
+    sb.on_sequence(REPLAY_RUN, vec![(1, ASAN_REPLAY), (1, caller.as_str())]);
+    let scan = Uuid::new_v4();
+    let (a, _b) = seed(&root, &store, scan, &cfg);
+    let rig = Rig::ready();
+    let (c, _) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), sb.clone());
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)") && s.contains("flaky"), "{s}");
+    let r = store.reproducers(scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.found_by_campaign() && r.flaky && r.notes.contains("signal did not repeat on the confirmation run"), "{}", r.notes);
+    let last = r.runs.last().unwrap();
+    assert!(!last.matched_expected && last.campaign == Some(0) && last.signature.as_ref().is_some_and(|g| g.frames.first().is_some_and(|f| f.starts_with("pkt_load "))), "the confirmation: {last:?}");
+    // The path rule alone would have taken the confirmation's report.
+    let target = ngnomes_repro::agent::target_for(&ngnomes_discovery::graph::Graph::of(store.functions(scan).unwrap(), store.call_edges(scan).unwrap()), &ngnomes_context::sources::SourceCache::new(root.clone()), &store.candidates(scan).unwrap().into_iter().find(|x| x.id == a).unwrap(), ngnomes_repro::sanitize::Variant::AddressUndefined);
+    assert_eq!(target.place, ngnomes_repro::tools::Place::Path);
+    let obs = ngnomes_repro::outcome::Observed { outcome: ReproOutcome::SanitizerError, signature: last.signature.clone(), ..Default::default() };
+    assert!(ngnomes_repro::tools::judge(&target, &obs, &Default::default()).0, "a driver's run of it would match");
+    assert!(!ngnomes_repro::tools::judge(&target.own(), &obs, &Default::default()).0);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A replay whose run the allocation cap made fail a request: the code ran
+/// on with a failed allocation the default allocator would have granted,
+/// so the record says the reproduction injects an allocation failure,
+/// which makes its report a bug.
+#[tokio::test]
+async fn a_request_the_replays_cap_refused_is_recorded_as_injection() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let cfg = fuzzing_on();
+    let sb = scripted(ASAN);
+    sb.on(REPLAY_RUN, 1, format!("==7==WARNING: AddressSanitizer failed to allocate 0x30000001 bytes\n{ASAN_REPLAY}"));
+    let scan = Uuid::new_v4();
+    let (a, _b) = seed(&root, &store, scan, &cfg);
+    let rig = Rig::ready();
+    let (c, _) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), sb.clone());
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    let r = store.reproducers(scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.found_by_campaign() && r.runs.iter().filter(|run| run.campaign.is_some()).all(|run| run.capped_allocation == Some(0x3000_0001)), "{:?}", r.runs);
+    assert_eq!(r.allocation_failure_injected.as_deref(), Some("max_allocation_size_mb=256 refused a request of 805,306,369 bytes"));
+    assert!(r.notes.contains("the replay injects an allocation failure (max_allocation_size_mb=256 refused a request of 805,306,369 bytes)"), "{}", r.notes);
+    // The agent was told so with the replay.
+    let told = reproducing(&routing).iter().flat_map(|q| q.messages.clone()).any(|m| m.role == Role::Tool && m.content.contains("allocation: the replay's cap (max_allocation_size_mb=256) refused a request of 805,306,369 bytes"));
+    assert!(told);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// Off, as it is by default: no probe, no install, no fuzzing container,
+/// no tool and no word of fuzzing in any request, the system text as it
+/// always was, and no campaign on the record.
+#[tokio::test]
+async fn with_fuzzing_off_nothing_changes() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    assert!(!cfg.reproduction.fuzz.enabled, "off by default");
+    let scan = Uuid::new_v4();
+    let (a, _b) = seed(&root, &store, scan, &cfg);
+    let rig = Rig::ready();
+    let (c, provider) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), scripted(ASAN));
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("reproduced 1 of 1 cluster(s)") && !report.summary.contains("fuzzing"), "{}", report.summary);
+    assert!(provider.specs().iter().all(|s| !["toolchain-probe", "tool-backfill"].contains(&s.label.as_str()) && !s.label.starts_with("fuzz-") && !s.label.ends_with("-fuzz")), "{:?}", provider.specs());
+    let requests = reproducing(&routing);
+    assert!(!requests.is_empty());
+    for r in &requests {
+        assert_eq!(system_text(r), ngnomes_repro::prompts::SYSTEM);
+        assert!(!r.tools.iter().any(|t| t.name == "fuzz_reproducer"));
+        let text = format!("{}{}", r.messages.iter().map(|m| m.content.as_str()).collect::<String>(), serde_json::to_string(&r.tools).unwrap());
+        for word in ["fuzz_reproducer", "libFuzzer", "LLVMFuzzerTestOneInput", "No fuzzer can run", "harness_file"] {
+            assert!(!text.contains(word), "{word}");
+        }
+    }
+    let r = store.reproducers(scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.fuzz.is_empty() && !r.found_by_campaign());
+    assert!(store.build_profiles().unwrap()[0].fuzz.is_none(), "the profile was never looked at for fuzzing");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// No toolchain in the snapshot: one that installed and still does not
+/// work is recorded for good, the agent is told in one line and reproduces
+/// as before, and no later scan tries again. An install that did not run
+/// to its end is tried again on the next scan.
+#[tokio::test]
+async fn without_a_toolchain_the_agent_is_told_and_reproduces_as_before() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let cfg = fuzzing_on();
+    let scan = Uuid::new_v4();
+    seed(&root, &store, scan, &cfg);
+    let rig = Rig::broken();
+    let (c, provider) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), scripted(ASAN));
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    assert!(s.contains("; fuzzing unavailable: clang with libFuzzer and its sanitizer runtimes are not in the build image (attempt 1: the install ran to its end and the probe still found no working clang with libFuzzer"), "{s}");
+    let specs = provider.specs();
+    assert_eq!(specs.iter().filter(|s| s.label == "toolchain-probe").count(), 2, "probed, installed, probed again");
+    let install: Vec<_> = specs.iter().filter(|s| s.label == "tool-backfill").collect();
+    assert!(install.len() == 1 && install[0].network && !install[0].tree, "{install:?}");
+    assert_eq!(rig.install.commands(), vec![ngnomes_repro::fuzz::TOOLCHAIN_INSTALL.to_string()], "the fixed install alone");
+    let tc = store.build_profiles().unwrap()[0].fuzz.clone().unwrap();
+    assert!(tc.final_failure && !tc.ready && tc.install_attempts == 1, "{tc:?}");
+    let requests = reproducing(&routing);
+    assert!(requests.iter().all(|r| !r.tools.iter().any(|t| t.name == "fuzz_reproducer") && system_text(r) == ngnomes_repro::prompts::SYSTEM));
+    let task = &requests[0].messages[1].content;
+    assert_eq!(task.matches("No fuzzer can run for this project (").count(), 1, "{task}");
+
+    // The next scan does not try again.
+    let scan2 = rescan(&root, &store, &cfg);
+    let (c2, provider2) = rig.ctx(scan2, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), scripted(ASAN));
+    let s = ReproductionLayer::new().run(&c2).await.unwrap().summary;
+    assert!(s.contains("; fuzzing unavailable: clang with libFuzzer and its sanitizer runtimes cannot be installed into the build image"), "{s}");
+    assert!(provider2.specs().iter().all(|s| s.label != "toolchain-probe" && s.label != "tool-backfill"));
+
+    // An install that fails on its way is not final.
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let rig = Rig::broken();
+    rig.install.on("apt-get update", 100, "E: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/noble/InRelease");
+    for round in 1..=2u32 {
+        let scan = rescan(&root, &store, &cfg);
+        let (c, _) = rig.ctx(scan, &root, store.clone(), RoutingMock::new(), cfg.clone(), scripted(ASAN));
+        let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+        assert!(s.contains(&format!("(attempt {round}: the install did not run to its end: the install exited Some(100)")) && s.contains("tried again on a later scan"), "{s}");
+        let tc = store.build_profiles().unwrap().into_iter().find_map(|p| p.fuzz).unwrap();
+        assert!(!tc.final_failure && tc.install_attempts == round, "{tc:?}");
+    }
+    assert_eq!(rig.install.commands().len(), 2, "tried on each scan");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A fuzzing build that does not validate is recorded on the profile and
+/// is not built again for it; reproduction goes on without campaigns.
+#[tokio::test]
+async fn a_fuzzing_build_that_does_not_validate_is_recorded_and_not_retried() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let cfg = fuzzing_on();
+    let scan = Uuid::new_v4();
+    seed(&root, &store, scan, &cfg);
+    let rig = Rig::ready();
+    // Built, but without SanitizerCoverage: no fuzzing build.
+    let rig = Rig { build: Arc::new(ScriptedSandbox::new()), ..rig };
+    rig.build.on_stdout("nm -A", "OBJECTS=3\nSAN=9\nSANCOV=0\nGCNO=0\nGCOVREFS=0\nUBEXTRA=0\nGCOV=no\n");
+    let (c, _) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), scripted(ASAN));
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)") && s.contains("; fuzzing unavailable: the project did not build for fuzzing with clang"), "{s}");
+    assert!(routing.count("so the project compiles with clang for fuzzing") >= 1, "the fuzzing build's own repair ran");
+    let setup_tokens: u64 = s.split("fuzzing's setup took ").nth(1).and_then(|t| t.split(" s and ").nth(1)).and_then(|t| t.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(0);
+    assert!(setup_tokens > 0, "the repair's tokens are the setup's, in no cluster's record: {s}");
+    let tc = store.build_profiles().unwrap()[0].fuzz.clone().unwrap();
+    assert!(tc.ready && tc.build_failed.as_deref().is_some_and(|f| f.contains("did not validate")), "{tc:?}");
+    assert!(rig.build.snapshots().is_empty());
+    let builds = rig.build.commands().len();
+
+    let scan2 = rescan(&root, &store, &cfg);
+    let (c2, provider2) = rig.ctx(scan2, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), scripted(ASAN));
+    let s = ReproductionLayer::new().run(&c2).await.unwrap().summary;
+    assert!(s.contains("is not tried again until a build file changes"), "{s}");
+    assert_eq!(rig.build.commands().len(), builds, "not built again");
+    assert!(provider2.specs().iter().all(|s| s.label != "toolchain-probe"), "nor probed");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A replay that shows another signal than the candidate's in the
+/// sanitized build: the search aimed at no defect, so nothing it ran into
+/// is promoted, and no reproducer record is made for it.
+#[tokio::test]
+async fn nothing_a_campaign_proposed_is_promoted() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let mut cfg = fuzzing_on();
+    cfg.reproduction.max_iterations = 1;
+    let sb = scripted(ASAN);
+    sb.on(REPLAY_RUN, 1, "/work/src/pkt.c:7:12: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'\n    #0 0x1 in pkt_new /work/src/pkt.c:7:12\n    #1 0x2 in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-0.c:5\n    #2 0x3 in main /work/.ngnomes-repro/ngnomes_replay.c:107\n");
+    let scan = Uuid::new_v4();
+    let (a, _b) = seed(&root, &store, scan, &cfg);
+    let rig = Rig::ready();
+    let (c, _) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), sb.clone());
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 0 of 1 cluster(s)") && !s.contains("promoted"), "{s}");
+    assert!(s.contains("1 ended at the candidate, 0 replayed as the candidate's"), "{s}");
+    assert_eq!(store.candidates(scan).unwrap().len(), 2, "no candidate is made of it");
+    let records = store.reproducers(scan).unwrap();
+    assert_eq!(records.len(), 1, "no record either");
+    let r = &records[0];
+    assert!(r.candidate == a && !r.reproduced());
+    assert!(r.runs.iter().all(|run| run.campaign == Some(0)) && r.runs.iter().any(|run| run.signature.as_ref().is_some_and(|s| s.kind == "signed-integer-overflow")), "{:?}", r.runs);
+    assert_eq!(r.fuzz[0].found.as_ref().unwrap().replay_matched, Some(false));
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A library over a connection another library opens: its one interface
+/// function takes a `Link *`, which no code of the tree declares, returns
+/// or allocates; only the application that opens the connection makes one.
+fn link_fixture() -> PathBuf {
+    let root = std::env::temp_dir().join(format!("ngnomes-repro-link-{}", Uuid::new_v4()));
+    let files: &[(&str, &str)] = &[
+        ("include/link.h", "int link_query(Link *l, const unsigned char *req, unsigned n);\n"),
+        ("src/link.c", "#include <string.h>\n#include \"link.h\"\nstatic int decode_reply(unsigned char *buf, unsigned n) {\n    unsigned char out[8];\n    memcpy(out, buf, n);\n    return out[0];\n}\nint link_query(Link *l, const unsigned char *req, unsigned n) {\n    unsigned char b[64];\n    (void)l;\n    memcpy(b, req, n);\n    return decode_reply(b, n);\n}\n"),
+        ("Makefile", "all:\n\tcc -Iinclude -c src/link.c -o link.o\n"),
+    ];
+    for (p, body) in files {
+        let full = root.join(p);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, body).unwrap();
+    }
+    root
+}
+
+/// Every interface function that reaches the candidate takes a pointer to
+/// a type only code outside the tree makes: no harness gets there, however
+/// the bytes decide. Nothing of fuzzing is set up, the agent is offered no
+/// campaign and told nothing of fuzzing, and the summary says why. Facts
+/// made before typedef names were recorded leave the class to decide, and
+/// the summary says that too.
+#[tokio::test]
+async fn a_candidate_only_an_outside_handle_reaches_is_offered_no_campaign() {
+    for recorded in [true, false] {
+        let root = link_fixture();
+        let store = Arc::new(MemoryStore::new());
+        let routing = RoutingMock::new();
+        let mut cfg = fuzzing_on();
+        cfg.reproduction.max_iterations = 1;
+        let scan = Uuid::new_v4();
+        facts_and_profile(&root, &store, scan, &cfg, recorded);
+        let c = candidate("decode_reply", "memcpy into out overflows", CweFamily::Spatial, ExpectedSignal::Asan, &["link_query", "decode_reply"], 90, &store, scan);
+        assert!(ngnomes_repro::fuzz::fits(&c), "its class fits");
+        store.put_candidate(scan, c).unwrap();
+        let rig = Rig::ready();
+        let (ctx, provider) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), scripted(ASAN));
+        let s = ReproductionLayer::new().run(&ctx).await.unwrap().summary;
+        let labels: Vec<String> = provider.specs().iter().map(|s| s.label.clone()).collect();
+        let requests = reproducing(&routing);
+        assert!(!requests.is_empty(), "{s}");
+        if recorded {
+            assert!(s.contains("; fuzzing: 1 cluster(s) fit by class, 1 blocked by the interface (every interface function that reaches them takes a `Link *`, which only code outside the tree makes)"), "{s}");
+            assert!(!s.contains("fuzzing unavailable") && !s.contains("fuzzing: image") && !s.contains("before typedef names"), "{s}");
+            assert!(labels.iter().all(|l| l != "toolchain-probe" && l != "tool-backfill" && !l.starts_with("fuzz-") && !l.ends_with("-fuzz")), "{labels:?}");
+            for r in &requests {
+                assert_eq!(system_text(r), ngnomes_repro::prompts::SYSTEM);
+                assert!(!r.tools.iter().any(|t| t.name == "fuzz_reproducer"));
+                let text: String = r.messages.iter().map(|m| m.content.as_str()).collect();
+                assert!(!text.contains("No fuzzer can run") && !text.contains("fuzz_reproducer"));
+            }
+        } else {
+            assert!(s.contains("; fuzzing: the facts were made before typedef names were recorded, so the interface does not decide who is offered a campaign"), "{s}");
+            assert!(!s.contains("blocked by the interface"), "{s}");
+            assert!(labels.iter().any(|l| l == "toolchain-probe"), "offered by its class alone: {labels:?}");
+            assert!(requests[0].tools.iter().any(|t| t.name == "fuzz_reproducer"));
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+}
+
+/// Fuzzing on, and candidates a byte search cannot reach: one only the
+/// calling application triggers, one predicted to hang, a logic defect.
+/// None is offered the tool, and the toolchain is never looked at.
+#[tokio::test]
+async fn candidates_that_do_not_fit_get_no_tool() {
+    type Change = fn(&mut VulnerabilityCandidate);
+    let caller: Change = |c| c.verification.as_mut().unwrap().attacker_reachable = false;
+    let hang: Change = |c| c.expected_signal = ExpectedSignal::Hang;
+    let logic: Change = |c| {
+        c.family = CweFamily::Logic;
+        c.expected_signal = ExpectedSignal::Assertion;
+    };
+    for (what, change) in [("caller", caller), ("hang", hang), ("logic", logic)] {
+        let root = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let routing = RoutingMock::new();
+        let mut cfg = fuzzing_on();
+        cfg.reproduction.max_iterations = 1;
+        let scan = Uuid::new_v4();
+        seed(&root, &store, scan, &cfg);
+        let mut candidates = store.candidates(scan).unwrap();
+        candidates.iter_mut().for_each(change);
+        assert!(candidates.iter().all(|c| !ngnomes_repro::fuzz::fits(c)), "{what}");
+        store.replace_candidates(scan, candidates).unwrap();
+        let rig = Rig::ready();
+        let (c, provider) = rig.ctx(scan, &root, store.clone(), Arc::new(FuzzingMock { inner: routing.clone() }), cfg.clone(), scripted(ASAN));
+        let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+        assert!(!s.contains("fuzzing"), "{what}: {s}");
+        assert!(provider.specs().iter().all(|s| s.label != "toolchain-probe" && !s.label.starts_with("fuzz-")), "{what}");
+        let requests = reproducing(&routing);
+        assert!(!requests.is_empty() && requests.iter().all(|r| !r.tools.iter().any(|t| t.name == "fuzz_reproducer") && system_text(r) == ngnomes_repro::prompts::SYSTEM), "{what}");
+        fs::remove_dir_all(&root).ok();
+    }
 }
