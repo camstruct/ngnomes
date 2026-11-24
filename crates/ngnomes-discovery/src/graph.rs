@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use ngnomes_analysis::Facts;
 use ngnomes_analysis::flows::FieldFlows;
 use ngnomes_analysis::parse::code_of;
-use ngnomes_core::domain::{AnalysisUnit, ApiRole, CallEdge, FunctionRecord, FunctionUnit, RiskLevel, RoleKind, SharedObject, Subsystem, TypeRecord, VulnerabilityCandidate};
+use ngnomes_core::domain::{AnalysisUnit, ApiRole, CallEdge, FunctionRecord, FunctionUnit, RiskLevel, RoleKind, SharedObject, Subsystem, TypeRecord, TypedefRecord, VulnerabilityCandidate};
 use ngnomes_core::error::Result;
 use ngnomes_orchestrator::LayerContext;
 use uuid::Uuid;
@@ -22,6 +22,10 @@ pub struct Graph {
     pub objects: Vec<SharedObject>,
     pub subsystems: Vec<Subsystem>,
     pub types: Vec<TypeRecord>,
+    /// The names the tree's typedefs declare; `None` for facts made before
+    /// they were recorded (and for a graph made of functions and edges
+    /// alone), which is not a tree that declares none.
+    pub typedefs: Option<Vec<TypedefRecord>>,
     /// `#define` lines by name, so a tool asked about a macro (expat's
     /// `XmlAttributeValueTok`) can show what it expands to instead of
     /// reporting that no such function exists.
@@ -252,7 +256,7 @@ impl Graph {
         }
         let flows = FieldFlows::build(&functions);
         let handed = handed_members(&functions);
-        Self { functions, by_id, by_name, call_edges, callers, callees, units: HashMap::new(), briefings: HashMap::new(), objects: Vec::new(), subsystems: Vec::new(), types: Vec::new(), macros: HashMap::new(), threaded: false, roles: HashMap::new(), flows, handed, assumed: HashMap::new(), type_names: Default::default() }
+        Self { functions, by_id, by_name, call_edges, callers, callees, units: HashMap::new(), briefings: HashMap::new(), objects: Vec::new(), subsystems: Vec::new(), types: Vec::new(), typedefs: None, macros: HashMap::new(), threaded: false, roles: HashMap::new(), flows, handed, assumed: HashMap::new(), type_names: Default::default() }
     }
 
     /// The definitions a piece of source needs to be read with, one line
@@ -416,6 +420,7 @@ impl Graph {
             objects: ctx.store.objects(ctx.scan)?,
             subsystems: ctx.store.subsystems(ctx.scan)?,
             types: ctx.store.types(ctx.scan)?,
+            typedefs: ctx.store.typedefs(ctx.scan)?,
             macros,
             threaded,
             roles,
@@ -661,6 +666,7 @@ impl Graph {
             call_edges: self.call_edges.clone(),
             objects: self.objects.clone(),
             typedef_aliases: self.types.iter().flat_map(|t| t.aliases.iter().map(|a| (a.clone(), t.name.clone()))).collect(),
+            typedefs: self.typedefs.clone().unwrap_or_default(),
             problems: vec![],
             files_parsed: 0,
             recovered_functions: 0,

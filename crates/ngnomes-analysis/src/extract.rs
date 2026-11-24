@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use ngnomes_core::domain::{FunctionRecord, ObjectTouch, Param, TouchKind, TypeKind, TypeRecord};
+use ngnomes_core::domain::{FunctionRecord, ObjectTouch, Param, TouchKind, TypeKind, TypeRecord, TypedefRecord};
 use ngnomes_core::error::Result;
 use sha2::{Digest, Sha256};
 use tree_sitter::Node;
@@ -586,7 +586,16 @@ fn extract_file(rel: &Path, lang: Lang, src: &[u8], root: Node, facts: &mut Fact
                 }
                 true
             }
+            "alias_declaration" => {
+                // C++ `using foo_t = struct foo;`: a type name like a typedef's.
+                if let (Some(name), Some(ty)) = (n.child_by_field_name("name"), n.child_by_field_name("type")) {
+                    let (line, _) = lines(n);
+                    facts.typedefs.push(TypedefRecord { name: text(name, src).to_string(), target: squeezed(text(ty, src)), file: rel.to_path_buf(), line });
+                }
+                true
+            }
             "type_definition" => {
+                facts.typedefs.extend(typedef_records(rel, src, n));
                 // typedef struct foo foo_t;  /  typedef struct { ... } foo_t;
                 let alias = n.child_by_field_name("declarator").and_then(|d| declarator_name(d, src));
                 let ty = n.child_by_field_name("type");
@@ -622,6 +631,54 @@ fn extract_file(rel: &Path, lang: Lang, src: &[u8], root: Node, facts: &mut Fact
 
 fn type_record(rel: &Path, src: &[u8], n: Node) -> Option<TypeRecord> {
     type_record_as(rel, src, n, None)
+}
+
+/// Text with its runs of white space made one space.
+fn squeezed(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The names a `typedef` declares, one record per declarator, function
+/// types and pointers to them included: `typedef const struct link *link_p,
+/// link_t[2];` is `link_p` for `const struct link *` and `link_t` for
+/// `const struct link [2]`. A struct, union or enum the typedef defines is
+/// its keyword and tag in the target, not its body.
+fn typedef_records(rel: &Path, src: &[u8], n: Node) -> Vec<TypedefRecord> {
+    let Some(ty) = n.child_by_field_name("type") else { return Vec::new() };
+    let specifier = match ty.kind() {
+        "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" if ty.child_by_field_name("body").is_some() => {
+            let keyword = ty.kind().trim_end_matches("_specifier");
+            match ty.child_by_field_name("name") {
+                Some(tag) => format!("{keyword} {}", text(tag, src)),
+                None => keyword.to_string(),
+            }
+        }
+        _ => squeezed(text(ty, src)),
+    };
+    // Qualifiers are children of the typedef beside its type (`typedef const char *cstr;`).
+    let mut cur = n.walk();
+    let qualifiers: Vec<String> = n.children(&mut cur).filter(|c| c.kind() == "type_qualifier").map(|c| text(c, src).to_string()).collect();
+    let base = qualifiers.into_iter().chain(std::iter::once(specifier)).collect::<Vec<_>>().join(" ");
+    let (line, _) = lines(n);
+    let mut cur = n.walk();
+    n.children_by_field_name("declarator", &mut cur)
+        .filter_map(|d| {
+            let name = declarator_name(d, src)?;
+            let written = text(d, src);
+            // The declarator without its name: what it adds to the type.
+            let at = written.match_indices(name.as_str()).find(|(i, _)| {
+                let before = written[..*i].chars().next_back();
+                let after = written[i + name.len()..].chars().next();
+                !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+            let rest = match at {
+                Some((i, _)) => squeezed(&format!("{}{}", &written[..i], &written[i + name.len()..])),
+                None => String::new(),
+            };
+            let target = if rest.is_empty() { base.clone() } else { format!("{base} {rest}") };
+            Some(TypedefRecord { name, target, file: rel.to_path_buf(), line })
+        })
+        .collect()
 }
 
 /// The record of a struct, union, enum or class with a body, under its
@@ -1317,5 +1374,53 @@ mod member_tests {
         // The writers of a field meet its readers.
         let flows = crate::flows::FieldFlows::build(&facts.functions);
         assert_eq!((flows.writers("_node", "len"), flows.readers("_node", "len")), (vec!["list_set".to_string(), "node_init".to_string()], vec!["node_both".to_string(), "node_get".to_string()]));
+    }
+    /// Every name a typedef declares is recorded, one per declarator, with
+    /// the type it stands for as written: scalars, structs with and without
+    /// a body, function types and pointers to them, a C++ `using` alias,
+    /// and names inside conditional compilation.
+    #[test]
+    fn every_typedef_name_is_recorded_with_its_target() {
+        let text = "typedef unsigned char byte_t;
+typedef const char *cstr;
+typedef struct link *link_p, link_t[2];
+typedef struct rec { int n; } rec_t, *rec_p;
+typedef struct { int a; } anon_t;
+typedef int (*cb_t)(void *arg);
+typedef void handler_fn(int);
+#ifdef WIDE
+typedef long word_t;
+#else
+typedef int word_t;
+#endif
+int use(link_p l, byte_t *b) { return b[0]; }
+";
+        let facts = extract_texts(&[(PathBuf::from("inc/t.h"), text.as_bytes().to_vec())]);
+        let got: Vec<(&str, &str, u32)> = facts.typedefs.iter().map(|t| (t.name.as_str(), t.target.as_str(), t.line)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("byte_t", "unsigned char", 1),
+                ("cstr", "const char *", 2),
+                ("link_p", "struct link *", 3),
+                ("link_t", "struct link [2]", 3),
+                ("rec_t", "struct rec", 4),
+                ("rec_p", "struct rec *", 4),
+                ("anon_t", "struct", 5),
+                ("cb_t", "int (*)(void *arg)", 6),
+                ("handler_fn", "void (int)", 7),
+                ("word_t", "long", 9),
+                ("word_t", "int", 11),
+            ]
+        );
+        assert!(facts.typedefs.iter().all(|t| t.file == Path::new("inc/t.h")));
+        // The records beside them stand as they were.
+        assert!(facts.types.iter().any(|t| t.name == "rec") && facts.types.iter().any(|t| t.name == "anon_t"));
+        let cpp = extract_texts(&[(PathBuf::from("a.cpp"), b"struct node { int v; };
+using node_ptr = node *;
+typedef node *raw_ptr;
+".to_vec())]);
+        let got: Vec<(&str, &str)> = cpp.typedefs.iter().map(|t| (t.name.as_str(), t.target.as_str())).collect();
+        assert_eq!(got, vec![("node_ptr", "node *"), ("raw_ptr", "node *")]);
     }
 }

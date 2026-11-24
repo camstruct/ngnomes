@@ -502,6 +502,24 @@ pub struct TypeRecord {
     pub aliases: Vec<String>,
 }
 
+/// A name a `typedef` (or a C++ `using` alias) of the tree declares, one
+/// per declarator: `typedef struct link *link_p, link_t;` is two. Every
+/// type name the tree gives, scalar, struct or function type alike, so
+/// that a later layer can tell a name the tree declares from one only
+/// code outside it does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypedefRecord {
+    pub name: String,
+    /// The type the name stands for, as the typedef writes it with the
+    /// declarator's pointers, arrays and parameter list and without the
+    /// name: `struct link *`, `unsigned char`, `int (*)(void *)`. A
+    /// struct, union or enum the typedef defines is written by its
+    /// keyword and tag alone (`struct link`, or `struct` without a tag).
+    pub target: String,
+    pub file: PathBuf,
+    pub line: u32,
+}
+
 /// A resolved (or unresolved) call relationship.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallEdge {
