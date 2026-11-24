@@ -17,6 +17,10 @@ use crate::tools::REPRO_DIR;
 /// that `sh -c`, `eval`, scripts and functions hand on.
 const MAX_DEPTH: usize = 32;
 
+/// How many commands the walk visits, a loop's twice: nested loops would
+/// otherwise cost the screen twice as much at each level.
+const MAX_STEPS: usize = 100_000;
+
 /// The work directory of the containers runs are made in.
 const WORKDIR: &str = crate::portable::CONTAINER_WORKDIR;
 
@@ -705,12 +709,12 @@ type Fds = Vec<Sink>;
 /// scripts it runs (`files`, by path) and the functions it defines.
 /// `built` are the outputs the build names (`-o`).
 pub(super) fn taken(run: &str, files: &[(String, String)], built: &[String]) -> Option<String> {
-    let mut walk = Walk { files, built, functions: HashMap::new(), calling: Vec::new(), written: Vec::new(), depth: 0, found: None, deep: false };
+    let mut walk = Walk { files, built, functions: HashMap::new(), calling: Vec::new(), written: Vec::new(), depth: 0, steps: 0, found: None, deep: false };
     let mut fds = vec![Sink::Null; 10];
     fds[1] = Sink::Run;
     fds[2] = Sink::Run;
     walk.text(run, &fds);
-    walk.found.or_else(|| walk.deep.then(|| format!("the run nests commands more than {MAX_DEPTH} deep (groups, loops, substitutions, `sh -c` and `eval` texts, scripts and functions), deeper than the screen reads, so where the output of the programs it runs goes cannot be told")))
+    walk.found.or_else(|| walk.deep.then(|| format!("the run nests commands more than {MAX_DEPTH} deep, or has more than {MAX_STEPS} to read with its loops (groups, loops, substitutions, `sh -c` and `eval` texts, scripts and functions), more than the screen reads, so where the output of the programs it runs goes cannot be told")))
 }
 
 struct Walk<'a> {
@@ -723,6 +727,7 @@ struct Walk<'a> {
     /// Files a program's output went to, with the program.
     written: Vec<(String, String)>,
     depth: usize,
+    steps: usize,
     found: Option<String>,
     deep: bool,
 }
@@ -746,7 +751,7 @@ impl Walk<'_> {
     fn list(&mut self, list: &List, fds: &Fds) {
         let mut current = fds.clone();
         for p in list {
-            if self.found.is_some() {
+            if self.found.is_some() || self.deep {
                 return;
             }
             if let Some(after) = self.pipeline(p, &current) {
@@ -775,7 +780,8 @@ impl Walk<'_> {
     }
 
     fn node(&mut self, node: &Node, fds: Fds, both: bool) -> Option<Fds> {
-        if self.depth >= MAX_DEPTH {
+        self.steps += 1;
+        if self.depth >= MAX_DEPTH || self.steps > MAX_STEPS {
             self.deep = true;
             return None;
         }

@@ -2663,8 +2663,9 @@ pub const OUTPUT_OWN: &str = "the harness reads the program's output whole, as t
 /// `exec`'s redirections for the commands after it, and the reproducer's
 /// scripts the run hands to a shell or runs (`files`, by path). A program
 /// started by another tool than a shell or a prefix (`find -exec`, a
-/// debugger) and a file a command writes are not followed: the screen
-/// keeps the line visible, and the judge's evidence enforces it.
+/// debugger), and a file a program opens and writes itself, are not
+/// followed: the screen keeps the line visible, and the judge's evidence
+/// enforces it.
 pub fn output_taken(build: &str, run: &str, files: &[(String, String)]) -> Option<String> {
     let built: Vec<String> = {
         let words: Vec<String> = build.split_whitespace().map(unquoted).collect();
@@ -3552,7 +3553,11 @@ mod tests {
             assert_eq!(taken(run), None, "{run}");
         }
         let nested = format!("{}.ngnomes-repro/repro{}", "( ".repeat(40), " )".repeat(40));
-        assert!(taken(&nested).is_some_and(|f| f.contains("deeper than the screen reads")), "a text the screen did not read is not passed");
+        assert!(taken(&nested).is_some_and(|f| f.contains("more than the screen reads")), "a text the screen did not read is not passed");
+        let looped = format!("{}.ngnomes-repro/repro{}", "for a in 1; do ".repeat(25), "; done".repeat(25));
+        let started = std::time::Instant::now();
+        assert!(taken(&looped).is_some_and(|f| f.contains("more than the screen reads")), "nested loops are read within a budget");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     /// The reproducer's scripts a run hands to a shell or starts are read

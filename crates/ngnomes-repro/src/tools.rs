@@ -1527,7 +1527,7 @@ impl Tool for RunReproducer {
             description: "Build (optional) and run the reproducer in the container. Returns the outcome decided by code: parsed sanitizer/assertion/signal/timeout, the crash signature with in-tree frames, whether it matches the candidate's predicted signal and location, and hierarchical reachability (file/function/landmark lines) from coverage. With `peer`, the harness's loopback peer is up during the run and the answer shows what it received; a driver may read those bytes from the file named by $NGNOMES_PEER_RECORD (and $NGNOMES_PEER_OTHER_RECORD) to assert a rule on what the target sent.".into(),
             parameters: json!({"type":"object","properties":{
                 "build":{"type":"string","description":"shell to compile, e.g. cc $NGNOMES_CFLAGS -I. .ngnomes-repro/repro.c -o .ngnomes-repro/repro build/libfoo.a $NGNOMES_LDFLAGS; empty reuses this session's last build command (a fresh tree must be able to rebuild the driver), or nothing to build if there never was one"},
-                "run":{"type":"string","description":"shell to execute, e.g. .ngnomes-repro/repro or sh .ngnomes-repro/run.sh"},
+                "run":{"type":"string","description":"shell to execute, e.g. .ngnomes-repro/repro or sh .ngnomes-repro/run.sh. The harness reads the program's output whole, as it wrote it: hand it to no other command (no pipe, `$(…)`, `tee`, or a file another command reads); input piped into the program is fine"},
                 "repeat":{"type":"integer","description":"executions (stateful bugs may need several); default chosen by family"},
                 "peer": peer_schema()},
                 "required":["run"]}),
