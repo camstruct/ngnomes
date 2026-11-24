@@ -573,11 +573,32 @@ fn refused(settings: &RunSettings, build: &str, run: &str) -> Option<String> {
     if let Some(words) = screen::forged_report(&format!("{build}\n{run}")) {
         return Some(format!("refused: the commands carry `{words}`, words a report begins with; a run is judged on the reports it prints, so a reproducer prints none of its own"));
     }
-    if let Some(flag) = screen::screen_command(build) {
+    if let Some(flag) = screen::screen_command(&format!("{build}\n{run}")) {
         if screen::overrides_language(&flag) {
-            return Some(format!("refused: `{flag}` compiles a file under other rules than its name gives it: every file named as C or C++ is held to the C rules, so name each source by what it is (a reproducer has no assembler sources)"));
+            return Some(format!("refused: `{flag}` makes the compiler read a file under other rules than its name gives it (a language, an assembler or LLVM source, options from a file, a standard without `//` comments, options past the driver): every file named as C or C++ is held to the C rules, so name each source by what it is and give the compiler its options on the command line"));
+        }
+        if screen::defines_denied_name(&flag) {
+            return Some(format!("refused: `{flag}` defines a name for a function a reproducer may not use"));
         }
         return Some(format!("refused: `{flag}` changes how the project's sources are compiled; reproducers call the project's code as built (link the built library/objects, or compile the project's sources unchanged with $NGNOMES_CFLAGS)"));
+    }
+    None
+}
+
+/// A source of the reproducer's that includes, by its file name, one of
+/// its files that is not named as a C or C++ file. What an include names
+/// is compiled as C, and such a file was screened under the rules of a
+/// script or an input, which do not refuse calls. Found by the name alone,
+/// whatever the directory and include path a build gives.
+pub(crate) fn unscreened_include(files: &[(String, String)]) -> Option<String> {
+    let plain: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).filter(|p| !screen::is_c_file(p)).collect();
+    for (path, content) in files.iter().filter(|(p, _)| screen::is_c_file(p)) {
+        for inc in screen::included_files(content) {
+            let base = inc.rsplit('/').next().unwrap_or(&inc);
+            if let Some(f) = plain.iter().find(|p| p.rsplit('/').next() == Some(base)) {
+                return Some(format!("refused: {path} includes `{inc}`, which names {f}: what an include names is compiled as C, and {f} is not named as a C or C++ file, so the C rules were never applied to it; name it as one (a header, `.h`), or have the reproducer read it at run time as data"));
+            }
+        }
     }
     None
 }
@@ -628,7 +649,7 @@ impl Tool for RunReproducer {
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let build = build_or_last(&self.state, args["build"].as_str().unwrap_or(""));
         let run = args["run"].as_str().unwrap_or("").trim().to_string();
-        if let Some(why) = refused(&self.settings, &build, &run) {
+        if let Some(why) = refused(&self.settings, &build, &run).or_else(|| unscreened_include(&current_files(&self.state))) {
             return Ok(ToolResult::error(why));
         }
         let script = match peer_of(&args) {
@@ -804,7 +825,7 @@ Under the debugger, `run` (and `control_run`) must be the program and plain argu
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let build = build_or_last(&self.state, args["build"].as_str().unwrap_or(""));
         let run = args["run"].as_str().unwrap_or("").trim().to_string();
-        if let Some(why) = refused(&self.settings, &build, &run) {
+        if let Some(why) = refused(&self.settings, &build, &run).or_else(|| unscreened_include(&current_files(&self.state))) {
             return Ok(ToolResult::error(why));
         }
         let prediction = match prediction_of(&args).and_then(|p| observe::validate(&p, &self.target, &self.graph).map(|_| p)) {
@@ -1545,7 +1566,37 @@ mod tests {
         assert!(r.content.contains("refused"));
         let r = run.call(json!({"build":"cc -include .ngnomes-repro/shim.h cJSON_Utils.c","run":"./r"})).await.unwrap();
         assert!(r.content.contains("changes how the project's sources are compiled"), "{}", r.content);
+        let r = run.call(json!({"build":"cc -'x' c .ngnomes-repro/p.txt -o r","run":"./r"})).await.unwrap();
+        assert!(r.content.contains("other rules than its name gives it"), "{}", r.content);
+        let r = run.call(json!({"build":"","run":"cc -x c .ngnomes-repro/p.txt -o r && ./r"})).await.unwrap();
+        assert!(r.content.contains("other rules than its name gives it"), "a run command compiles under the same rules: {}", r.content);
+        let r = run.call(json!({"build":"cc -Dgo=system .ngnomes-repro/r.c -o r","run":"./r"})).await.unwrap();
+        assert!(r.content.contains("defines a name"), "{}", r.content);
         assert_eq!(repro_path("foo/bar.c").unwrap(), ".ngnomes-repro/foo/bar.c");
         assert!(repro_path("/etc/x").is_err());
+    }
+
+    /// An include of one of the reproducer's own files that is not named
+    /// as C compiles text the C rules never read, by whatever path a build
+    /// finds it: refused when the build would run, whichever file came
+    /// first.
+    #[tokio::test]
+    async fn an_include_of_a_file_screened_as_data_is_refused() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        let state: SharedState = Arc::default();
+        let (ev, _) = evidence();
+        let run = RunReproducer { sandbox: sb.clone(), state: state.clone(), target: target(), settings: settings(), evidence: ev };
+        let write = |path: &str, content: &str| state.lock().unwrap().files.push((path.to_string(), content.to_string()));
+        write(".ngnomes-repro/repro.c", "#include <payload.txt>\nint main(void) { run(); return 0; }\n");
+        let build = json!({"build":"cc -I.ngnomes-repro .ngnomes-repro/repro.c -o .ngnomes-repro/r","run":".ngnomes-repro/r"});
+        let r = run.call(build.clone()).await.unwrap();
+        assert!(!r.content.contains("refused"), "no such file of the reproducer's: a header of the project's, for all the screen knows: {}", r.content);
+        write(".ngnomes-repro/payload.txt", "static void run(void) { system(\"id\"); }\n");
+        let r = run.call(build.clone()).await.unwrap();
+        assert!(r.content.contains("refused") && r.content.contains("payload.txt"), "{}", r.content);
+        let ran = sb.commands().len();
+        assert_eq!(run.call(build).await.unwrap().content, r.content);
+        assert_eq!(sb.commands().len(), ran, "nothing is built");
+        assert_eq!(unscreened_include(&[(".ngnomes-repro/repro.c".into(), "#include \"ops.h\"\n#embed \"seed.bin\"\n".into()), (".ngnomes-repro/ops.h".into(), "int x;".into()), (".ngnomes-repro/seed.bin".into(), "x".into())]), None, "a header named as C, and bytes embedded as data");
     }
 }
