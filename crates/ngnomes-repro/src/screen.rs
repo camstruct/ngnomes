@@ -217,7 +217,7 @@ fn rereads(w: &str) -> bool {
 fn defines_denied(word: &str) -> bool {
     let Some(def) = word.strip_prefix("-D") else { return false };
     let value = def.split_once('=').map(|(_, v)| v).unwrap_or("");
-    value.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).any(|n| listed(DENIED_CALLS, n) || runtime_of(n).is_some() || n.starts_with("LLVMFuzzer"))
+    value.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).any(|n| listed(DENIED_CALLS, n) || runtime_of(n).is_some())
 }
 
 /// The denied flag among a command's words, if any.
@@ -2807,6 +2807,9 @@ mod tests {
             assert!(screen_command(cmd).is_some_and(|f| defines_denied_name(&f)), "{cmd}");
         }
         assert_eq!(screen_command("cc -DXML_STATIC -DLEN=16 r.c"), None);
+        // A driver links no fuzzer, so libFuzzer's names are no function it
+        // may not use: a driver may call a project's harness by a define.
+        assert_eq!(screen_command("cc $NGNOMES_CFLAGS -DENTRY=LLVMFuzzerTestOneInput -Iinclude .ngnomes-repro/driver.c fuzz/rec_fuzzer.c build/librec.a $NGNOMES_LDFLAGS -o .ngnomes-repro/d"), None);
         // A script the run hands to a shell compiles under the same rules;
         // another program's options, in a run or in data, are its own.
         assert!(screen("build.txt", "cc -x c .ngnomes-repro/p.txt -o p && ./p\n").is_some_and(|w| w.contains("-x")));
