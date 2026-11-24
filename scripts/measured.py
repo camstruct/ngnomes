@@ -63,7 +63,11 @@ it, so a change to the pipeline it measures needs no review of its own.
           the upstream check (--check), a binary built from the code at
           its pin's commit, which must be one whose check code (or, for a
           list that names no check, whose listed paths) is what the review
-          read (an unpinned check is not as reviewed), or the check's code
+          read, from a tree that differed from that commit in none of it
+          and in no file under the check's crates nor in Cargo's
+          configuration or toolchain file at the root (a file the commit
+          lacks is in no closure at it, yet would be built: `builds_with`;
+          an unpinned check is not as reviewed), or the check's code
           in this checkout for a run that builds it here (--check-here), and the
           sets file it reads (--also), which must be a listed path or
           hold the contents of one at the review's commit. With no list
@@ -266,6 +270,25 @@ def closure(tree, example):
     a source names a file: what is compiled is not read here. Nothing
     under a crate is left out by choice, so no file that decides a replay
     can be."""
+    return built_from(tree, example)[0]
+
+
+# What a build reads beside the crates, at the workspace's root: Cargo's
+# configuration and the toolchain it is pinned to.
+BUILD_SETTINGS = (".cargo/", "rust-toolchain", "rust-toolchain.toml", "Cargo.toml", "Cargo.lock")
+
+
+def builds_with(path, crates):
+    """Whether a file at `path` could change what the check is built from
+    were it there: anything under a crate of its closure (a build script, a
+    module a source would name), or Cargo's configuration and toolchain
+    file at the workspace's root (`BUILD_SETTINGS`)."""
+    return any(path.startswith(c + "/") for c in crates) or any(path == s or (s.endswith("/") and path.startswith(s)) for s in BUILD_SETTINGS)
+
+
+def built_from(tree, example):
+    """(closure, the crates' directories): `closure`, and the directory of
+    every crate it takes in."""
     if tomllib is None:
         sys.exit("the list names an upstream check, whose crates' manifests need Python 3.11 or later (tomllib) to be read")
     def manifest(path):
@@ -296,7 +319,7 @@ def closure(tree, example):
                     base, spec = ".", workspace.get(name) if isinstance(workspace.get(name), dict) else {}
                 if isinstance(spec.get("path"), str):
                     todo.append((os.path.normpath(os.path.join(base, spec["path"])).replace(os.sep, "/"), False))
-    return sorted(files)
+    return sorted(files), sorted(seen)
 
 
 def check_files(root, data, commit=None):
@@ -514,12 +537,15 @@ def pin_held(root, data, pin, binary, name=None):
     commit, name = str(pin.get("commit") or ""), pin.get("name") or "?"
     known = git(root, "cat-file", "-e", "%s^{commit}" % commit).returncode == 0 if commit else False
     held_paths = sorted(check_files(root, data, commit)) if check_example(data) and known else paths
+    # A file the commit lacks is in no closure at it, yet a crate builds what lies in it (a build script, a new
+    # module) and Cargo reads its configuration and toolchain file at the root: those are check code too.
+    crates = built_from(Tree(root, commit), check_example(data))[1] if check_example(data) and known else []
     if pin.get("dirty"):
         named = set(pin.get("changed") or []) | set(pin.get("untracked") or [])
         if pin.get("diff_sha256") and "changed" not in pin:
             return False, ["measurement code: the upstream check %s (pin %s) was built from a tree that differed from its commit %s in files its pin does not "
                            "name, so what it was built from is not known" % (binary, name, commit[:10])]
-        touched = sorted(p for p in held_paths if p in named)
+        touched = sorted(p for p in named if p in held_paths or (check_example(data) and builds_with(p, crates)))
         if touched:
             return False, ["measurement code: the upstream check %s (pin %s) was built from a tree whose %s differed from its commit %s:" % (
                 binary, name, "check code" if check_example(data) else "measured paths", commit[:10])] + ["  changed: %s" % p for p in touched]

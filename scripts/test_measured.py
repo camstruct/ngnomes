@@ -373,6 +373,16 @@ class CheckCode(bench.Scratch):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("was built from a tree whose check code differed from its commit", r.stderr)
         self.assertIn("  changed: crates/d/src/lib.rs", r.stderr)
+        # A file the pin's commit lacks is in no closure at it, yet a crate
+        # builds what lies in it, and Cargo reads its configuration and the
+        # toolchain file at the root: a pin built with one there is not held.
+        for new in ("crates/b/build.rs", "crates/a/src/extra.rs", ".cargo/config.toml", "rust-toolchain.toml", "rust-toolchain"):
+            r = self.guard("gate", "--check", self.pin(reviewed, dirty=True, untracked=[new]), "--record", self.at("new.measured"))
+            self.assertEqual(r.returncode, 1, (new, r.stdout))
+            self.assertIn("  changed: %s" % new, r.stderr)
+        # One beside a crate the check is not built from, or outside the crates, changes nothing.
+        for new in ("crates/c/build.rs", "notes.txt"):
+            self.assertEqual(self.guard("gate", "--check", self.pin(reviewed, dirty=True, untracked=[new]), "--record", self.at("other.measured")).returncode, 0, new)
         # The crate the check is not built from changes nothing.
         self.change("crates/b/src/lib.rs", "pub fn b() {}\n")
         self.change("crates/c/src/lib.rs", "pub fn c() { other() }\n")
