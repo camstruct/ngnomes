@@ -136,24 +136,38 @@ impl Sandbox for ScriptedSandbox {
     }
 }
 
-/// Hands out one shared [`ScriptedSandbox`] so tests can inspect it.
+/// Hands out one shared [`ScriptedSandbox`] so tests can inspect it, or,
+/// for the labels a test routes, another one of its own: a test that
+/// drives two kinds of container tells their commands apart.
 #[derive(Debug)]
 pub struct ScriptedProvider {
     pub sandbox: Arc<ScriptedSandbox>,
     pub images: Mutex<Vec<String>>,
     pub specs: Mutex<Vec<SandboxSpec>>,
+    /// (label prefix, sandbox): the first prefix a spec's label starts
+    /// with decides; no match = `sandbox`.
+    routes: Mutex<Vec<(String, Arc<ScriptedSandbox>)>>,
 }
 
 impl ScriptedProvider {
     pub fn new(sandbox: Arc<ScriptedSandbox>) -> Self {
-        Self { sandbox, images: Mutex::new(vec![]), specs: Mutex::new(vec![]) }
+        Self { sandbox, images: Mutex::new(vec![]), specs: Mutex::new(vec![]), routes: Mutex::new(vec![]) }
     }
     pub fn with_image(&self, image: impl Into<String>) -> &Self {
         self.images.lock().unwrap().push(image.into());
         self
     }
+    /// Containers whose label starts with `label_prefix` are `sandbox`.
+    /// Their specs are recorded with every other.
+    pub fn route(&self, label_prefix: impl Into<String>, sandbox: Arc<ScriptedSandbox>) -> &Self {
+        self.routes.lock().unwrap().push((label_prefix.into(), sandbox));
+        self
+    }
     pub fn specs(&self) -> Vec<SandboxSpec> {
         self.specs.lock().unwrap().clone()
+    }
+    fn sandbox_for(&self, label: &str) -> Arc<ScriptedSandbox> {
+        self.routes.lock().unwrap().iter().find(|(p, _)| label.starts_with(p.as_str())).map(|(_, s)| Arc::clone(s)).unwrap_or_else(|| Arc::clone(&self.sandbox))
     }
 }
 
@@ -164,9 +178,36 @@ impl SandboxProvider for ScriptedProvider {
     }
     async fn create(&self, spec: &SandboxSpec) -> Result<Arc<dyn Sandbox>> {
         self.specs.lock().unwrap().push(spec.clone());
-        Ok(self.sandbox.clone())
+        Ok(self.sandbox_for(&spec.label))
     }
+    /// An image exists when the test said so or a sandbox snapshotted it.
     async fn image_exists(&self, image: &str) -> Result<bool> {
-        Ok(self.images.lock().unwrap().iter().any(|i| i == image) || self.sandbox.snapshots().iter().any(|i| i == image))
+        let routed = self.routes.lock().unwrap().iter().any(|(_, s)| s.snapshots().iter().any(|i| i == image));
+        Ok(routed || self.images.lock().unwrap().iter().any(|i| i == image) || self.sandbox.snapshots().iter().any(|i| i == image))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn a_scripted_provider_routes_by_label() {
+        let (default, fuzz) = (Arc::new(ScriptedSandbox::new()), Arc::new(ScriptedSandbox::new()));
+        let provider = ScriptedProvider::new(Arc::clone(&default));
+        provider.route("fuzz-", Arc::clone(&fuzz));
+        let spec = |label: &str| SandboxSpec::new(PathBuf::from("/src"), Some("img".into()), false, label);
+        let a = provider.create(&spec("fuzz-rec_parse")).await.unwrap();
+        let b = provider.create(&spec("repro-rec_parse")).await.unwrap();
+        a.exec("clang h.c", &ExecOptions::timeout(5)).await.unwrap();
+        b.exec("cc r.c", &ExecOptions::timeout(5)).await.unwrap();
+        assert_eq!(fuzz.commands(), vec!["clang h.c"]);
+        assert_eq!(default.commands(), vec!["cc r.c"]);
+        let labels: Vec<String> = provider.specs().into_iter().map(|s| s.label).collect();
+        assert_eq!(labels, vec!["fuzz-rec_parse", "repro-rec_parse"], "every spec is recorded");
+        a.snapshot("ngnomes/x-fuzz:1").await.unwrap();
+        assert!(provider.image_exists("ngnomes/x-fuzz:1").await.unwrap(), "a routed sandbox's snapshot exists");
+        assert!(!provider.image_exists("ngnomes/x:1").await.unwrap());
     }
 }

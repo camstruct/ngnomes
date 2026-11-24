@@ -115,7 +115,7 @@ fn seed(root: &Path, store: &MemoryStore, scan: Uuid, cfg: &Config) -> (Uuid, Uu
     r.files = vec![".ngnomes-repro/repro.c".into()];
     r.artifacts = vec![src.id];
     r.reachability = ReachabilitySignals { known: true, file_reached: true, function_reached: true, lines_reached: vec![9], lines_expected: vec![9], ..Default::default() };
-    r.runs = vec![RunRecord { iteration: 0, build_command: BUILD.into(), run_command: RUN.into(), executions: 1, exit_code: Some(1), outcome: ReproOutcome::SanitizerError, signature: Some(sig), matched_expected: true, reachability: r.reachability.clone(), artifacts: vec![], duration_ms: 1, observation: None, peer: None }];
+    r.runs = vec![RunRecord { iteration: 0, build_command: BUILD.into(), run_command: RUN.into(), executions: 1, exit_code: Some(1), outcome: ReproOutcome::SanitizerError, signature: Some(sig), matched_expected: true, reachability: r.reachability.clone(), artifacts: vec![], duration_ms: 1, observation: None, peer: None, campaign: None }];
     r.build_and_run = format!("Build: {BUILD}\nRun:   {RUN}");
     store.put_reproducer(scan, r).unwrap();
     (cand.id, cluster.id)

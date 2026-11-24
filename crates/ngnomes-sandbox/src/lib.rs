@@ -97,16 +97,46 @@ pub struct SandboxSpec {
     pub label: String,
     /// Tighter limits than the configured defaults, if any.
     pub limits: Option<ResourceLimits>,
+    /// Put the project into the work dir (copied or bound, as configured).
+    /// A container that only installs a tool into an image, or only probes
+    /// what an image holds, starts without it, so a commit of it holds the
+    /// image and what was installed and nothing of the tree.
+    pub tree: bool,
+    /// Size-capped scratch file systems, as (absolute path, size such as
+    /// `256m`): memory-backed, not executable, outside the work dir. Their
+    /// pages count against the container's memory limit, so what is
+    /// written there is bounded by it.
+    pub scratch: Vec<(String, String)>,
 }
 
 impl SandboxSpec {
-    /// A network-less sandbox from an image (or the base image).
+    /// A sandbox from an image (or the base image), holding the project.
     pub fn new(project_root: PathBuf, image: Option<String>, network: bool, label: impl Into<String>) -> Self {
-        Self { project_root, image, network, label: label.into(), limits: None }
+        Self { project_root, image, network, label: label.into(), limits: None, tree: true, scratch: Vec::new() }
     }
     pub fn with_limits(mut self, limits: ResourceLimits) -> Self {
         self.limits = Some(limits);
         self
+    }
+    /// The same sandbox without the project in its work dir.
+    pub fn without_tree(mut self) -> Self {
+        self.tree = false;
+        self
+    }
+    /// Mount a size-capped scratch file system at `path`.
+    pub fn with_scratch(mut self, path: impl Into<String>, size: impl Into<String>) -> Self {
+        self.scratch.push((path.into(), size.into()));
+        self
+    }
+    /// Why a scratch mount cannot be rendered, if one cannot: the path must
+    /// be absolute and plain, the size a number with an optional unit.
+    pub fn scratch_problem(&self) -> Option<String> {
+        self.scratch.iter().find_map(|(path, size)| {
+            let plain_path = path.starts_with('/') && path.len() > 1 && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.')) && !path.split('/').any(|c| c == "..");
+            let digits = size.trim_end_matches(['k', 'm', 'g']);
+            let plain_size = !digits.is_empty() && digits.len() + 1 >= size.len() && digits.bytes().all(|b| b.is_ascii_digit());
+            (!plain_path || !plain_size).then(|| format!("scratch mount `{path}` of size `{size}`: the path must be absolute and plain, the size a number with k, m or g"))
+        })
     }
 }
 

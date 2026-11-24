@@ -686,6 +686,90 @@ pub struct ReproductionConfig {
     pub pids_limit: u32,
     /// Model tokens one cluster may consume before the layer moves on.
     pub max_tokens_per_cluster: u64,
+    /// Bounded fuzzing campaigns for the candidates whose bytes decide.
+    pub fuzz: FuzzConfig,
+}
+
+/// Bounded coverage-guided fuzzing as a means of reproduction. For an
+/// upheld candidate whose defect is reached through bytes the target
+/// parses, a libFuzzer campaign may search for the input, in a
+/// network-less container of its own; code replays what it finds as an
+/// ordinary reproducer and decides.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FuzzConfig {
+    /// Offer `fuzz_reproducer` to the candidates it fits. Off, reproduction
+    /// runs exactly as before: no toolchain install, no fuzzing image, no
+    /// tool and no prompt text.
+    pub enabled: bool,
+    /// One campaign, when the agent does not ask for a length.
+    pub campaign_secs: u64,
+    /// The longest campaign the agent may ask for.
+    pub max_campaign_secs: u64,
+    /// A cluster's builds, campaigns, coverage passes and minimizations
+    /// together.
+    pub max_secs_per_cluster: u64,
+    /// An input that runs longer ends the campaign as a hang (libFuzzer's
+    /// `-timeout`).
+    pub input_timeout_secs: u64,
+    /// The largest input when the agent does not ask for one; at most
+    /// 65,536.
+    pub max_len: u32,
+    /// Time for shrinking a crashing input; 0 keeps it as found.
+    pub minimize_secs: u64,
+    /// The fuzzing container's memory limit (Docker `--memory`). libFuzzer's
+    /// RSS limit is this less 512 MB, which the size-capped tmpfs mounts
+    /// and headroom take.
+    pub memory: String,
+    /// Campaigns running at once across the layer.
+    pub parallel: usize,
+    /// libFuzzer's random seed; 0 draws one per campaign, and the seed a
+    /// campaign ran with is recorded either way.
+    pub seed: u32,
+}
+
+impl Default for FuzzConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            campaign_secs: 120,
+            max_campaign_secs: 600,
+            max_secs_per_cluster: 600,
+            input_timeout_secs: 10,
+            max_len: 4096,
+            minimize_secs: 60,
+            memory: "2g".into(),
+            parallel: 2,
+            seed: 0,
+        }
+    }
+}
+
+/// The longest campaign any configuration may allow, in seconds.
+pub const FUZZ_CAMPAIGN_CEILING_SECS: u64 = 600;
+/// The largest input any campaign may be given, in bytes.
+pub const FUZZ_MAX_LEN_CEILING: u32 = 65_536;
+
+/// A Docker memory value (`512m`, `2g`, `1073741824`) in MiB; `None` when
+/// it does not parse.
+pub fn memory_mib(value: &str) -> Option<u64> {
+    let v = value.trim().to_ascii_lowercase();
+    let v = v.strip_suffix('b').filter(|s| s.ends_with(['k', 'm', 'g'])).unwrap_or(&v);
+    let (digits, unit) = match v.char_indices().last() {
+        Some((i, c)) if c.is_ascii_alphabetic() => (&v[..i], c),
+        _ => (v, 'b'),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u64 = digits.parse().ok()?;
+    match unit {
+        'b' => Some(n / (1024 * 1024)),
+        'k' => Some(n / 1024),
+        'm' => Some(n),
+        'g' => n.checked_mul(1024),
+        _ => None,
+    }
 }
 
 impl Default for ReproductionConfig {
@@ -712,6 +796,7 @@ impl Default for ReproductionConfig {
             cpus: 1.0,
             pids_limit: 256,
             max_tokens_per_cluster: 1_500_000,
+            fuzz: FuzzConfig::default(),
         }
     }
 }
@@ -1023,6 +1108,36 @@ impl Config {
         if self.discovery.ensemble == 0 || self.discovery.ensemble > 4 {
             return Err(Error::Config("discovery.ensemble must be 1..=4".into()));
         }
+        self.reproduction.fuzz.validate()
+    }
+}
+
+impl FuzzConfig {
+    /// The bounds hold together: a default campaign fits the longest one
+    /// asked for and the cluster's allowance, and the memory limit leaves
+    /// libFuzzer an RSS limit above the tmpfs mounts.
+    pub fn validate(&self) -> Result<()> {
+        let bad = |what: &str| Err(Error::Config(format!("reproduction.fuzz: {what}")));
+        if self.campaign_secs > self.max_campaign_secs || self.max_campaign_secs > FUZZ_CAMPAIGN_CEILING_SECS {
+            return bad(&format!("campaign_secs <= max_campaign_secs <= {FUZZ_CAMPAIGN_CEILING_SECS} must hold"));
+        }
+        if self.campaign_secs > self.max_secs_per_cluster {
+            return bad("campaign_secs must not exceed max_secs_per_cluster");
+        }
+        if self.input_timeout_secs == 0 {
+            return bad("input_timeout_secs must be at least 1 (0 would let one input run for the whole campaign)");
+        }
+        if !(1..=FUZZ_MAX_LEN_CEILING).contains(&self.max_len) {
+            return bad(&format!("max_len must be 1..={FUZZ_MAX_LEN_CEILING}"));
+        }
+        match memory_mib(&self.memory) {
+            Some(mib) if mib >= 1024 => {}
+            Some(_) => return bad("memory must be at least 1g"),
+            None => return bad(&format!("memory `{}` is not a Docker memory value such as 2g", self.memory)),
+        }
+        if self.parallel == 0 {
+            return bad("parallel must be at least 1");
+        }
         Ok(())
     }
 }
@@ -1164,6 +1279,42 @@ mod tests {
         let c = Config::from_toml("[sandbox]\nbackend = \"host\"\nmount = \"bind\"\n").unwrap();
         assert_eq!(c.sandbox.backend, SandboxBackend::Host);
         assert_eq!(c.sandbox.mount, MountMode::Bind);
+    }
+
+    /// Fuzzing is off unless asked for, a table of its own sets it, and
+    /// bounds that do not hold together are refused.
+    #[test]
+    fn fuzzing_is_off_by_default_and_its_bounds_are_checked() {
+        let d = Config::default().reproduction.fuzz;
+        assert!(!d.enabled);
+        assert_eq!((d.campaign_secs, d.max_campaign_secs, d.max_secs_per_cluster, d.input_timeout_secs, d.max_len, d.minimize_secs, d.memory.as_str(), d.parallel, d.seed), (120, 600, 600, 10, 4096, 60, "2g", 2, 0));
+        let on = Config::from_toml("[reproduction.fuzz]\nenabled = true\ncampaign_secs = 30\n").unwrap();
+        assert!(on.reproduction.fuzz.enabled && on.reproduction.fuzz.campaign_secs == 30);
+        assert_eq!(on.reproduction.fuzz.max_len, 4096, "an unnamed key keeps its default");
+        on.validate().unwrap();
+        for bad in [
+            "campaign_secs = 700",
+            "max_campaign_secs = 900",
+            "campaign_secs = 120\nmax_secs_per_cluster = 60",
+            "input_timeout_secs = 0",
+            "max_len = 0",
+            "max_len = 65537",
+            "memory = \"512m\"",
+            "memory = \"lots\"",
+            "parallel = 0",
+        ] {
+            let c = Config::from_toml(&format!("[reproduction.fuzz]\n{bad}\n")).unwrap();
+            assert!(c.validate().is_err(), "{bad}");
+        }
+        assert_eq!(memory_mib("2g"), Some(2048));
+        assert_eq!(memory_mib("1536M"), Some(1536));
+        assert_eq!(memory_mib("2gb"), Some(2048));
+        assert_eq!(memory_mib("1073741824"), Some(1024));
+        assert_eq!(memory_mib("1048576k"), Some(1024));
+        assert_eq!(memory_mib(""), None);
+        assert_eq!(memory_mib("g"), None);
+        assert_eq!(memory_mib("2t"), None);
+        assert_eq!(memory_mib("-1g"), None);
     }
 
     #[test]

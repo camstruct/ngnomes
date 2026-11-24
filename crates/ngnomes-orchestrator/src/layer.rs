@@ -331,7 +331,7 @@ impl LayerContext {
         match self.deadline {
             Some(d) => {
                 let total = d.saturating_duration_since(self.started).as_secs_f64();
-                let elapsed = self.started.elapsed().saturating_sub(self.control.held_time()).as_secs_f64();
+                let elapsed = self.working_time().as_secs_f64();
                 if total <= 0.0 { 1.0 } else { (elapsed / total).min(1.0) }
             }
             None => 0.0,
@@ -340,6 +340,27 @@ impl LayerContext {
 
     pub fn past(&self, fraction: f64) -> bool {
         self.fraction_elapsed() >= fraction
+    }
+
+    /// Time left until `fraction` of the layer's budget has passed, held
+    /// time excluded as in [`Self::fraction_elapsed`]; `None` when the
+    /// layer is unbounded. Zero once that point is past or the scan is
+    /// cancelled. For work that must know how long it may take before it
+    /// starts (a fuzzing campaign), where `past` only says whether to start.
+    pub fn remaining(&self, fraction: f64) -> Option<std::time::Duration> {
+        let deadline = self.deadline?;
+        if self.control.cancelled() {
+            return Some(std::time::Duration::ZERO);
+        }
+        let total = deadline.saturating_duration_since(self.started).as_secs_f64();
+        let until = std::time::Duration::from_secs_f64((total * fraction.clamp(0.0, 1.0)).max(0.0));
+        Some(until.saturating_sub(self.working_time()))
+    }
+
+    /// Time this layer has run, less the time the scan spent holding for
+    /// a provider's usage limit.
+    fn working_time(&self) -> std::time::Duration {
+        self.started.elapsed().saturating_sub(self.control.held_time())
     }
 
     /// Call the model through the ledger: enforces `max_tokens_per_scan`
@@ -554,4 +575,38 @@ pub trait Layer: Send + Sync {
     }
 
     async fn run(&self, ctx: &LayerContext) -> Result<LayerReport>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn context() -> LayerContext {
+        let scope = ScanScope { root: std::env::temp_dir(), kind: ngnomes_core::scope::ScanKind::Full, operator: "t".into() };
+        LayerContext::new(Uuid::new_v4(), scope, Arc::new(Config::default()), Arc::new(ngnomes_store::MemoryStore::new()), Arc::new(ngnomes_llm::MockProvider::new()), Arc::new(ngnomes_sandbox::HostProvider))
+    }
+
+    /// The time left to a point of the budget is counted on the clock the
+    /// deadline checks use: held time is not elapsed time.
+    #[test]
+    fn the_time_left_to_a_fraction_of_the_budget_leaves_held_time_out() {
+        let mut ctx = context();
+        assert_eq!(ctx.remaining(0.95), None, "an unbounded layer");
+        let Some(started) = Instant::now().checked_sub(Duration::from_secs(200)) else { return };
+        ctx.started = started + Duration::from_secs(160);
+        ctx.deadline = Some(ctx.started + Duration::from_secs(100));
+        let left = ctx.remaining(0.95).unwrap();
+        assert!(left > Duration::from_secs(54) && left <= Duration::from_secs(55), "{left:?}");
+        ctx.control.hold("m", Duration::from_secs(30));
+        let left = ctx.remaining(0.95).unwrap();
+        assert!(left > Duration::from_secs(84) && left <= Duration::from_secs(85), "{left:?}");
+        assert!(ctx.remaining(1.0).unwrap() > left);
+        ctx.started = started;
+        ctx.deadline = Some(started + Duration::from_secs(100));
+        assert_eq!(ctx.remaining(0.95), Some(Duration::ZERO), "past it");
+        ctx.deadline = Some(Instant::now() + Duration::from_secs(1000));
+        ctx.control.cancel();
+        assert_eq!(ctx.remaining(0.95), Some(Duration::ZERO), "a cancelled scan has no time left");
+    }
 }
