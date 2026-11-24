@@ -1,0 +1,14 @@
+NGNOMES-FUZZ-HEAD
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 2716
+INFO: Loaded 1 modules   (10 inline 8-bit counters): 10 [0x56239a53cc78, 0x56239a53cc82), 
+INFO: Loaded 1 PC tables (10 PCs): 10 [0x56239a53cc88,0x56239a53cd28), 
+INFO:        0 files found in /fuzz/corpus
+INFO:        0 files found in /fuzz/seeds
+INFO: A corpus is not provided, starting from an empty corpus
+NGNOMES-FUZZ-REPORT
+NGNOMES-FUZZ-EXIT 137
+NGNOMES-FUZZ-STATUS
+#2096	REDUCE cov: 8 ft: 17 corp: 7/27b lim: 21 exec/s: 0 rss: 44Mb L: 9/9
+#2122	REDUCE cov: 8 ft: 17 corp: 7/26b lim: 21 exec/s: 0 rss: 44Mb L: 5/9
+NGNOMES-FUZZ-ARTIFACTS

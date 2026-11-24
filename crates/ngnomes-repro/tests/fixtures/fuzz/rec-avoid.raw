@@ -1,0 +1,91 @@
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 2716
+INFO: Loaded 1 modules   (49 inline 8-bit counters): 49 [0x5615179c1d68, 0x5615179c1d99), 
+INFO: Loaded 1 PC tables (49 PCs): 49 [0x5615179c1da0,0x5615179c20b0), 
+INFO:        0 files found in /fuzz/corpus
+INFO:        1 files found in /fuzz/seeds
+INFO: seed corpus: files: 1 min: 7b max: 7b total: 7b rss: 37Mb
+#2	INITED cov: 8 ft: 9 corp: 1/7b exec/s: 0 rss: 38Mb
+#3	NEW    cov: 9 ft: 10 corp: 2/14b lim: 7 exec/s: 0 rss: 38Mb L: 7/7 MS: 1 ChangeBit-
+#4	NEW    cov: 10 ft: 11 corp: 3/17b lim: 7 exec/s: 0 rss: 38Mb L: 3/7 MS: 1 CrossOver-
+#5	REDUCE cov: 10 ft: 11 corp: 3/16b lim: 7 exec/s: 0 rss: 38Mb L: 6/7 MS: 1 EraseBytes-
+#19	NEW    cov: 11 ft: 12 corp: 4/17b lim: 7 exec/s: 0 rss: 38Mb L: 1/7 MS: 4 CrossOver-ShuffleBytes-ChangeByte-EraseBytes-
+#51	REDUCE cov: 11 ft: 12 corp: 4/16b lim: 7 exec/s: 0 rss: 38Mb L: 2/7 MS: 2 ChangeBit-EraseBytes-
+#92	REDUCE cov: 11 ft: 12 corp: 4/15b lim: 7 exec/s: 0 rss: 38Mb L: 1/7 MS: 1 EraseBytes-
+#137	REDUCE cov: 11 ft: 12 corp: 4/14b lim: 7 exec/s: 0 rss: 38Mb L: 5/7 MS: 5 CopyPart-ChangeBit-CopyPart-ChangeBit-EraseBytes-
+#138	NEW    cov: 12 ft: 13 corp: 5/21b lim: 7 exec/s: 0 rss: 38Mb L: 7/7 MS: 1 ChangeBit-
+#318	NEW    cov: 13 ft: 14 corp: 6/26b lim: 7 exec/s: 0 rss: 38Mb L: 5/7 MS: 5 ChangeBit-ChangeASCIIInt-InsertRepeatedBytes-EraseBytes-CMP- DE: "REC"-
+=================================================================
+==3816736==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x7bda417e33d1 at pc 0x561517912008 bp 0x7ffc826427b0 sp 0x7ffc82641f70
+WRITE of size 2 at 0x7bda417e33d1 thread T0
+    #0 0x561517912007 in __asan_memcpy ??:?
+    #1 0x56151795add5 in rec_parse /work/src/rec.c:14
+    #2 0x56151795a950 in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-05aeea93.c:9
+    #3 0x5615177a6ca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #4 0x5615177a61a9 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) fuzzer.o:?
+    #5 0x5615177a82d5 in fuzzer::Fuzzer::MutateAndTestOne() fuzzer.o:?
+    #6 0x5615177a96e5 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) fuzzer.o:?
+    #7 0x561517794c4b in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #8 0x5615177c6947 in main ??:?
+    #9 0x7fba42427d0d in __libc_init_first ??:?
+    #10 0x7fba42427e4a in __libc_start_main ??:?
+    #11 0x5615177864d4 in _start ??:?
+
+0x7bda417e33d1 is located 0 bytes after 1-byte region [0x7bda417e33d0,0x7bda417e33d1)
+allocated by thread T0 here:
+    #0 0x5615179152e4 in malloc ??:?
+    #1 0x56151795ad86 in rec_parse /work/src/rec.c:9
+    #2 0x56151795a950 in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-05aeea93.c:9
+    #3 0x5615177a6ca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #4 0x5615177a61a9 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) fuzzer.o:?
+    #5 0x5615177a82d5 in fuzzer::Fuzzer::MutateAndTestOne() fuzzer.o:?
+    #6 0x5615177a96e5 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) fuzzer.o:?
+    #7 0x561517794c4b in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #8 0x5615177c6947 in main ??:?
+    #9 0x7fba42427d0d in __libc_init_first ??:?
+    #10 0x7ffc82643ccd  (<unknown module>)
+
+SUMMARY: AddressSanitizer: heap-buffer-overflow ??:? in __asan_memcpy
+Shadow bytes around the buggy address:
+  0x7bda417e3100: fa fa fd fa fa fa fd fa fa fa fd fa fa fa fd fa
+  0x7bda417e3180: fa fa fd fa fa fa fd fa fa fa fd fa fa fa 05 fa
+  0x7bda417e3200: fa fa 04 fa fa fa fd fa fa fa fd fa fa fa fd fa
+  0x7bda417e3280: fa fa fd fa fa fa fd fa fa fa fd fa fa fa fd fa
+  0x7bda417e3300: fa fa fd fa fa fa fd fa fa fa fd fa fa fa fd fa
+=>0x7bda417e3380: fa fa fd fa fa fa 07 fa fa fa[01]fa fa fa fa fa
+  0x7bda417e3400: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7bda417e3480: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7bda417e3500: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7bda417e3580: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x7bda417e3600: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==3816736==ABORTING
+MS: 2 CrossOver-CrossOver-; base unit: 058403bf713d7c787b7522b0dcf49251d185876c
+0x52,0x45,0x43,0xc,0x0,0x0,0x53,
+REC\014\000\000S
+artifact_prefix='/fuzz/artifacts/'; Test unit written to /fuzz/artifacts/crash-6b983008da14c9cd73e1872accd2715809b706c2
+Base64: UkVDDAAAUw==
+stat::number_of_executed_units: 330
+stat::average_exec_per_sec:     0
+stat::new_units_added:          9
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              39
+NGNOMES-FUZZ-EXIT 23

@@ -1,0 +1,35 @@
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 2716
+INFO: Loaded 1 modules   (45 inline 8-bit counters): 45 [0x55c1c0cc4d48, 0x55c1c0cc4d75), 
+INFO: Loaded 1 PC tables (45 PCs): 45 [0x55c1c0cc4d78,0x55c1c0cc5048), 
+INFO:        0 files found in /fuzz/corpus
+INFO:        1 files found in /fuzz/seeds
+INFO: seed corpus: files: 1 min: 2b max: 2b total: 2b rss: 41Mb
+#2	INITED cov: 5 ft: 6 corp: 1/2b exec/s: 0 rss: 42Mb
+#3	NEW    cov: 7 ft: 8 corp: 2/4b lim: 4 exec/s: 0 rss: 42Mb L: 2/2 MS: 1 ChangeBit-
+#4	NEW    cov: 9 ft: 10 corp: 3/5b lim: 4 exec/s: 0 rss: 42Mb L: 1/2 MS: 1 CrossOver-
+src/rec.c:40:11: runtime error: signed integer overflow: 2147483647 + 88 cannot be represented in type 'int'
+    #0 0x55c1c0c5df83 in rec_parse /work/src/rec.c:40
+    #1 0x55c1c0c5d8fa in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-9dc1a4fc.c:6
+    #2 0x55c1c0aa9ca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #3 0x55c1c0aa91a9 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) fuzzer.o:?
+    #4 0x55c1c0aab2d5 in fuzzer::Fuzzer::MutateAndTestOne() fuzzer.o:?
+    #5 0x55c1c0aac6e5 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) fuzzer.o:?
+    #6 0x55c1c0a97c4b in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #7 0x55c1c0ac9947 in main ??:?
+    #8 0x7f0a9ac27d0d in __libc_init_first ??:?
+    #9 0x7f0a9ac27e4a in __libc_start_main ??:?
+    #10 0x55c1c0a894d4 in _start ??:?
+
+SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior src/rec.c:40:11 
+MS: 2 EraseBytes-CopyPart-; base unit: d5d2875f228d651e1289522aeaab8c492001c1be
+0x58,0x58,
+XX
+artifact_prefix='/fuzz/artifacts/'; Test unit written to /fuzz/artifacts/crash-20026dc165c030fe3a5d9609a6e61ab26210cbc1
+Base64: WFg=
+stat::number_of_executed_units: 6
+stat::average_exec_per_sec:     0
+stat::new_units_added:          2
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              43
+NGNOMES-FUZZ-EXIT 23

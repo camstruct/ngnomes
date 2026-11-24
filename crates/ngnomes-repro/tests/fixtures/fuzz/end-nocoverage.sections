@@ -1,0 +1,18 @@
+NGNOMES-FUZZ-HEAD
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 2716
+INFO:        0 files found in /fuzz/corpus
+INFO:        0 files found in /fuzz/seeds
+INFO: A corpus is not provided, starting from an empty corpus
+NGNOMES-FUZZ-REPORT
+Done 5177387 runs in 6 second(s)
+stat::number_of_executed_units: 5177387
+stat::average_exec_per_sec:     862897
+stat::new_units_added:          0
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              323
+NGNOMES-FUZZ-EXIT 0
+NGNOMES-FUZZ-STATUS
+#4194304	pulse  corp: 1/1b lim: 64 exec/s: 838860 rss: 270Mb
+#5177387	DONE   corp: 1/1b lim: 64 exec/s: 862897 rss: 323Mb
+NGNOMES-FUZZ-ARTIFACTS

@@ -1,0 +1,20 @@
+NGNOMES-FUZZ-HEAD
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 2716
+INFO: Loaded 1 modules   (51 inline 8-bit counters): 51 [0x556606a69d68, 0x556606a69d9b), 
+INFO: Loaded 1 PC tables (51 PCs): 51 [0x556606a69da0,0x556606a6a0d0), 
+INFO:        0 files found in /fuzz/corpus
+INFO:        1 files found in /fuzz/seeds
+INFO: seed corpus: files: 1 min: 7b max: 7b total: 7b rss: 37Mb
+NGNOMES-FUZZ-REPORT
+Done 5940461 runs in 6 second(s)
+stat::number_of_executed_units: 5940461
+stat::average_exec_per_sec:     990076
+stat::new_units_added:          23
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              411
+NGNOMES-FUZZ-EXIT 0
+NGNOMES-FUZZ-STATUS
+#4194304	pulse  cov: 21 ft: 30 corp: 13/52b lim: 64 exec/s: 1048576 rss: 301Mb
+#5940461	DONE   cov: 21 ft: 30 corp: 13/52b lim: 64 exec/s: 990076 rss: 411Mb
+NGNOMES-FUZZ-ARTIFACTS

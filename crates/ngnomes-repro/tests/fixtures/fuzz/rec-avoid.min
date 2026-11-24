@@ -1,0 +1,2 @@
+CRASH_MIN: '/fuzz/artifacts/crash-6b983008da14c9cd73e1872accd2715809b706c2' (7 bytes) caused a crash. Will try to minimize it further
+CRASH_MIN: failed to minimize beyond /fuzz/artifacts/crash-6b983008da14c9cd73e1872accd2715809b706c2 (7 bytes), exiting

@@ -1,0 +1,39 @@
+NGNOMES-FUZZ-HEAD
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 2716
+INFO: Loaded 1 modules   (6 inline 8-bit counters): 6 [0x55b852013c78, 0x55b852013c7e), 
+INFO: Loaded 1 PC tables (6 PCs): 6 [0x55b852013c80,0x55b852013ce0), 
+INFO:        0 files found in /fuzz/corpus
+INFO:        0 files found in /fuzz/seeds
+INFO: A corpus is not provided, starting from an empty corpus
+NGNOMES-FUZZ-REPORT
+==3824811== ERROR: libFuzzer: fuzz target exited
+    #0 0x55b851f73d36 in __sanitizer_print_stack_trace ??:?
+    #1 0x55b851e18d9d in fuzzer::PrintStackTrace() fuzzer.o:?
+    #2 0x55b851df7f36 in fuzzer::Fuzzer::ExitCallback() fuzzer.o:?
+    #3 0x7fda02847b2c in erand48_r ??:?
+    #4 0x7fda02847c1f in exit ??:?
+    #5 0x55b851fadac0 in misc_parse /work/misc.c:25
+    #6 0x55b851fad8eb in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-misc.c:7
+    #7 0x55b851df9ca5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?
+    #8 0x55b851df91a9 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) fuzzer.o:?
+    #9 0x55b851dfb2d5 in fuzzer::Fuzzer::MutateAndTestOne() fuzzer.o:?
+    #10 0x55b851dfc6e5 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) fuzzer.o:?
+    #11 0x55b851de7c4b in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) fuzzer.o:?
+    #12 0x55b851e19947 in main ??:?
+    #13 0x7fda02827d0d in __libc_init_first ??:?
+    #14 0x7fda02827e4a in __libc_start_main ??:?
+    #15 0x55b851dd94d4 in _start ??:?
+
+SUMMARY: libFuzzer: fuzz target exited
+stat::number_of_executed_units: 429
+stat::average_exec_per_sec:     0
+stat::new_units_added:          1
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              35
+NGNOMES-FUZZ-EXIT 77
+NGNOMES-FUZZ-STATUS
+#2	INITED cov: 3 ft: 4 corp: 1/1b exec/s: 0 rss: 34Mb
+#62	NEW    cov: 4 ft: 5 corp: 2/5b lim: 4 exec/s: 0 rss: 34Mb L: 4/4
+NGNOMES-FUZZ-ARTIFACTS
+crash-bb1b38004d2ed8d24fb34fe9d52346631c1932b3 4

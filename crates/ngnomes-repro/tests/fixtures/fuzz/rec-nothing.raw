@@ -1,0 +1,44 @@
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 2716
+INFO: Loaded 1 modules   (51 inline 8-bit counters): 51 [0x556606a69d68, 0x556606a69d9b), 
+INFO: Loaded 1 PC tables (51 PCs): 51 [0x556606a69da0,0x556606a6a0d0), 
+INFO:        0 files found in /fuzz/corpus
+INFO:        1 files found in /fuzz/seeds
+INFO: seed corpus: files: 1 min: 7b max: 7b total: 7b rss: 37Mb
+#2	INITED cov: 9 ft: 10 corp: 1/7b exec/s: 0 rss: 38Mb
+#3	NEW    cov: 10 ft: 11 corp: 2/14b lim: 7 exec/s: 0 rss: 38Mb L: 7/7 MS: 1 ChangeBit-
+#4	NEW    cov: 12 ft: 13 corp: 3/17b lim: 7 exec/s: 0 rss: 38Mb L: 3/7 MS: 1 CrossOver-
+#5	REDUCE cov: 12 ft: 13 corp: 3/16b lim: 7 exec/s: 0 rss: 38Mb L: 6/7 MS: 1 EraseBytes-
+#19	NEW    cov: 13 ft: 14 corp: 4/17b lim: 7 exec/s: 0 rss: 38Mb L: 1/7 MS: 4 CrossOver-ShuffleBytes-ChangeByte-EraseBytes-
+#51	REDUCE cov: 13 ft: 14 corp: 4/16b lim: 7 exec/s: 0 rss: 38Mb L: 2/7 MS: 2 ChangeBit-EraseBytes-
+#92	REDUCE cov: 13 ft: 14 corp: 4/15b lim: 7 exec/s: 0 rss: 38Mb L: 1/7 MS: 1 EraseBytes-
+#137	REDUCE cov: 13 ft: 14 corp: 4/14b lim: 7 exec/s: 0 rss: 38Mb L: 5/7 MS: 5 CopyPart-ChangeBit-CopyPart-ChangeBit-EraseBytes-
+#258	REDUCE cov: 13 ft: 14 corp: 4/13b lim: 7 exec/s: 0 rss: 39Mb L: 6/6 MS: 1 EraseBytes-
+#350	NEW    cov: 17 ft: 18 corp: 5/20b lim: 7 exec/s: 0 rss: 39Mb L: 7/7 MS: 2 ChangeByte-InsertRepeatedBytes-
+#358	REDUCE cov: 17 ft: 18 corp: 5/18b lim: 7 exec/s: 0 rss: 39Mb L: 5/6 MS: 3 CrossOver-ChangeBit-EraseBytes-
+#366	REDUCE cov: 17 ft: 20 corp: 6/22b lim: 7 exec/s: 0 rss: 39Mb L: 4/6 MS: 3 InsertByte-ChangeBit-CrossOver-
+#402	NEW    cov: 17 ft: 22 corp: 7/25b lim: 7 exec/s: 0 rss: 39Mb L: 3/6 MS: 1 EraseBytes-
+#408	NEW    cov: 17 ft: 24 corp: 8/27b lim: 7 exec/s: 0 rss: 39Mb L: 2/6 MS: 1 EraseBytes-
+#615	NEW    cov: 17 ft: 26 corp: 9/36b lim: 9 exec/s: 0 rss: 39Mb L: 9/9 MS: 2 InsertRepeatedBytes-CopyPart-
+#1110	REDUCE cov: 18 ft: 27 corp: 10/48b lim: 12 exec/s: 0 rss: 39Mb L: 12/12 MS: 5 InsertRepeatedBytes-ChangeBit-CrossOver-CopyPart-CMP- DE: "\000\000\000\000\000\000\000\000"-
+#1296	REDUCE cov: 18 ft: 27 corp: 10/44b lim: 12 exec/s: 0 rss: 39Mb L: 8/9 MS: 1 EraseBytes-
+#1462	REDUCE cov: 18 ft: 27 corp: 10/42b lim: 12 exec/s: 0 rss: 39Mb L: 6/9 MS: 1 EraseBytes-
+#1498	REDUCE cov: 19 ft: 28 corp: 11/48b lim: 12 exec/s: 0 rss: 39Mb L: 6/9 MS: 1 ShuffleBytes-
+#1819	REDUCE cov: 19 ft: 28 corp: 11/47b lim: 15 exec/s: 0 rss: 39Mb L: 5/9 MS: 1 EraseBytes-
+#1848	REDUCE cov: 19 ft: 28 corp: 11/46b lim: 15 exec/s: 0 rss: 39Mb L: 5/9 MS: 4 ChangeBit-ChangeBinInt-ChangeBit-EraseBytes-
+#3304	REDUCE cov: 20 ft: 29 corp: 12/51b lim: 26 exec/s: 0 rss: 39Mb L: 5/9 MS: 1 ChangeByte-
+#12710	NEW    cov: 21 ft: 30 corp: 13/53b lim: 64 exec/s: 0 rss: 40Mb L: 2/9 MS: 1 InsertByte-
+#14151	REDUCE cov: 21 ft: 30 corp: 13/52b lim: 64 exec/s: 0 rss: 40Mb L: 1/9 MS: 1 EraseBytes-
+#2097152	pulse  cov: 21 ft: 30 corp: 13/52b lim: 64 exec/s: 1048576 rss: 170Mb
+#4194304	pulse  cov: 21 ft: 30 corp: 13/52b lim: 64 exec/s: 1048576 rss: 301Mb
+#5940461	DONE   cov: 21 ft: 30 corp: 13/52b lim: 64 exec/s: 990076 rss: 411Mb
+###### Recommended dictionary. ######
+"\000\000\000\000\000\000\000\000" # Uses: 406088
+###### End of recommended dictionary. ######
+Done 5940461 runs in 6 second(s)
+stat::number_of_executed_units: 5940461
+stat::average_exec_per_sec:     990076
+stat::new_units_added:          23
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              411
+NGNOMES-FUZZ-EXIT 0

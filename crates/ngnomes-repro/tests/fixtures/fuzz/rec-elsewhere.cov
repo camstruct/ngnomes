@@ -1,0 +1,31 @@
+COVERAGE:
+UNCOVERED_FUNC: hits: 0 edges: 0/6 rec_other /work/src/rec.c:37
+COVERED_FUNC: hits: 3 edges: 5/25 rec_parse /work/src/rec.c:46
+  UNCOVERED_PC: /work/src/rec.c:47
+  UNCOVERED_PC: /work/src/rec.c:47
+  UNCOVERED_PC: /work/src/rec.c:40
+  UNCOVERED_PC: /work/src/rec.c:49
+  UNCOVERED_PC: /work/src/rec.c:49
+  UNCOVERED_PC: /work/src/rec.c:22
+  UNCOVERED_PC: /work/src/rec.c:25
+  UNCOVERED_PC: /work/src/rec.c:25
+  UNCOVERED_PC: /work/src/rec.c:26
+  UNCOVERED_PC: /work/src/rec.c:28
+  UNCOVERED_PC: /work/src/rec.c:28
+  UNCOVERED_PC: /work/src/rec.c:30
+  UNCOVERED_PC: /work/src/rec.c:30
+  UNCOVERED_PC: /work/src/rec.c:30
+  UNCOVERED_PC: /work/src/rec.c:30
+  UNCOVERED_PC: /work/src/rec.c:9
+  UNCOVERED_PC: /work/src/rec.c:8
+  UNCOVERED_PC: /work/src/rec.c:10
+  UNCOVERED_PC: /work/src/rec.c:12
+  UNCOVERED_PC: /work/src/rec.c:13
+UNCOVERED_FUNC: hits: 0 edges: 0/4 rec_unused /work/src/rec.c:56
+COVERED_FUNC: hits: 3 edges: 3/9 rec_legacy_parse /work/src/legacy/rec.c:11
+  UNCOVERED_PC: /work/src/legacy/rec.c:12
+  UNCOVERED_PC: /work/src/legacy/rec.c:6
+  UNCOVERED_PC: /work/src/legacy/rec.c:6
+  UNCOVERED_PC: /work/src/legacy/rec.c:6
+  UNCOVERED_PC: /work/src/legacy/rec.c:7
+  UNCOVERED_PC: /work/src/legacy/rec.c:7

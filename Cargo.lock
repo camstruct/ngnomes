@@ -1189,6 +1189,7 @@ name = "ngnomes-repro"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "ignore",
  "ngnomes-agent",
  "ngnomes-analysis",
  "ngnomes-build",
