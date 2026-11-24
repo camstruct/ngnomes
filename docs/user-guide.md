@@ -815,6 +815,12 @@ with them, whatever made them silent). The line under the scoreboard
 says how many of the matched reproducers the check can run, and how
 many it ran.
 
+A defect in code the scan's build does not compile (its compile
+database names no file of the functions the fix changes, or the
+preprocessor leaves them out: a platform's file, an optional library's)
+is marked "not in the scan's build" and named under the scoreboard: it
+can be raised and never reproduced.
+
 A defect whose point at the fix sits in a cluster the provider's
 safeguards refused to reproduce keeps the stage it reached and is
 marked "refused by the provider"; such defects are counted beside the

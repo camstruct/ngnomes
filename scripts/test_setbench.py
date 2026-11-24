@@ -780,6 +780,26 @@ class Scoreboard(ScanSet):
         table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path)
         self.assertRegex(table, r"in-fill +- +- +never raised +0 +0  1 found by execution there; \n")
 
+    def test_a_defect_in_code_the_scan_s_build_does_not_compile_is_said_apart(self):
+        # The facts mark each definition by the build's compile database: `copy`'s file is not compiled.
+        fact = lambda name, compiled, excluded=False: {"file": "lib/a.c", "name": name, "params": [{"name": "n"}], "compiled": compiled, "excluded": excluded}
+        jsonl(os.path.join(self.scan, "functions.jsonl"), [fact("fill", True), fact("copy", False), fact("other", True)])
+        rows, _ = self.rows()
+        self.assertEqual((rows["in-fill"]["built"], rows["in-copy"]["built"]), (True, False))
+        table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path)
+        self.assertRegex(table, r"\nin-copy .* not in the scan's build; ")
+        self.assertIn("\nin code the scan's build does not compile (its compile database names no file of the functions the fix changes, or the preprocessor "
+                      "left them out): 1, which can be raised and never reproduced: in-copy\n", table)
+        # A definition the preprocessor left out of a compiled unit is not built; another definition of the name that is, is.
+        jsonl(os.path.join(self.scan, "functions.jsonl"), [fact("fill", True, excluded=True), fact("copy", True, excluded=True), fact("copy", True)])
+        rows, _ = self.rows()
+        self.assertEqual((rows["in-fill"]["built"], rows["in-copy"]["built"]), (False, True))
+        # Facts read without a compile database say nothing, and nor do none.
+        jsonl(os.path.join(self.scan, "functions.jsonl"), [fact("fill", None), fact("copy", None)])
+        self.assertEqual({r["built"] for r in self.rows()[0].values()}, {None})
+        os.remove(os.path.join(self.scan, "functions.jsonl"))
+        self.assertEqual({r["built"] for r in self.rows()[0].values()}, {None})
+
     def test_a_summary_reads_each_record_by_its_own_measure(self):
         # One scan checked against the fixes, another (a copy) not: what a
         # fix silenced is known of the first alone, and each record's cost

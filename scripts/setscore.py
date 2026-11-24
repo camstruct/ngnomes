@@ -171,6 +171,13 @@ without one, `reviewed` is the listed code's status alone. The
 scoreboard and --summary say when its records were scored by different
 code or by code no review held.
 
+A row says whether the scan's build compiled the functions its fix
+changes (`built`, from the scan's facts, which read the build's compile
+database: false where it compiles none of them, null where the facts
+had no database to say). A defect in code the build does not compile (a
+platform's file, an optional library's) can be raised and never
+reproduced; the table and the summary name such defects apart.
+
 A set is dev or held-out per layer (`splits`: a project whose scans
 were read to change a layer is dev data for that layer), so "by half"
 reads each stage with the split of the layer that decides it: at the
@@ -912,6 +919,44 @@ def lines_of_file(path):
     return out
 
 
+# The first name a function's record holds is its own: its parameters' come after it.
+FIRST_NAME = re.compile(rb'"name"\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+
+def built_of(scan_dir, wanted):
+    """Whether the scan's build compiled each of `wanted`, {(file, function)}:
+    from its facts (functions.jsonl), which mark a definition whose file the
+    build's compile database names (`compiled`) and one the preprocessor
+    left out of a unit that is compiled (`excluded`). {(file, function):
+    True (a definition of it is built), False (none is), or None (the facts
+    had no compile database to say)}; a function the facts do not hold is
+    absent."""
+    names = {n for _, n in wanted}
+    seen = {}
+    path = os.path.join(scan_dir, "functions.jsonl")
+    if not names or not os.path.exists(path):
+        return {}
+    with open(path, "rb") as fh:
+        for line in fh:
+            m = FIRST_NAME.search(line)
+            if not m or m.group(1).decode("utf-8", "replace") not in names:
+                continue
+            try:
+                f = json.loads(line)
+            except ValueError:
+                continue
+            key = (f.get("file"), f.get("name"))
+            if key not in wanted:
+                continue
+            state = None if f.get("compiled") is None else bool(f.get("compiled")) and not f.get("excluded")
+            # A function is built where any of its definitions is, and not where none is.
+            if state is True or seen.get(key) is True:
+                seen[key] = True
+            elif key not in seen or seen[key] is None:
+                seen[key] = state
+    return seen
+
+
 def read_check(record):
     """What a check record (`upstream_check`) says of each of the scan's
     matched reproducers, per fix: `state` is each reproducer's state on
@@ -1048,6 +1093,10 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
     verdict = verdict_of
     upheld = [p for p in points if verdict(p) in UPHELD]
     attributed, placed, rows = set(), set(), []
+    # Whether the scan's build compiled the functions the fixes change: a
+    # defect in code no build of the scan compiles can be raised and never
+    # reproduced, and is said apart.
+    built = built_of(scan_dir, {(pl["file"], pl["function"]) for c in st["cases"] for pl in c.get("places") or []})
     for case in st["cases"]:
         places = case.get("places") or []
         names_of = {(pl["file"], pl["function"]) for pl in places}
@@ -1124,10 +1173,13 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
         best = sorted(at_fix, key=lambda p: (verdict(p) != "confirmed", -p.get("priority", 0)))
         # Held at the fix by a refusal: no point there reproduced, and one sits in a refused cluster.
         refusals = sum(1 for p in at_fix if p["id"] in in_refused) if stage == "at the fix" else 0
+        # Built when the build compiles a function the fix changes; not built when it compiles none it knows of.
+        states = [built.get((pl["file"], pl["function"])) for pl in places if (pl["file"], pl["function"]) in built]
+        in_build = True if any(states) else False if states and all(s is False for s in states) else None
         rows.append({"set": set_id, "control": bool(control), "scan": os.path.basename(scan_dir.rstrip("/")), "case": case["id"], "project": st["project"],
                      "split": st["split"], "cwe": case.get("cwe"), "family": case.get("family"),
                      "fixed_on": case.get("fixed_on"), "placed": bool(places), "stage": stage, "refused": refusals, "raised": len(there),
-                     "found_by_execution": len(executed),
+                     "found_by_execution": len(executed), "built": in_build,
                      "verified": sum(1 for p in there if verdict(p) is not None), "upheld": sum(1 for p in there if verdict(p) in UPHELD),
                      "at_fix": [{"id": p["id"], "verdict": verdict(p), "title": p.get("title", ""), "sources": p.get("sources", []), "function": p.get("function_name")} for p in best],
                      "reproduced": len(repro), "silenced": len(quiet),
@@ -1255,6 +1307,8 @@ def table(rows, total, cutoff=None, out=sys.stdout):
             note = "refused by the provider; " + note
         if r.get("found_by_execution") and not r["at_fix"]:
             note = "%d found by execution there; " % r["found_by_execution"] + note
+        if r.get("built") is False:
+            note = "not in the scan's build; " + note
         w("%-26s %-9s %-10s %-13s %3d %3d  %s%s\n" % (r["case"], (r.get("family") or r.get("cwe") or "-")[:9], r.get("fixed_on") or "-", r["stage"], r["raised"], r["upheld"],
                                                   ("%-13s " % (r.get("graded_stage") or "?")) if graded else "", note))
     summary(rows, [total], cutoff, out)
@@ -1319,6 +1373,10 @@ def summary(rows, totals, cutoff=None, out=sys.stdout, record_of=None):
     w("\n%d known defect(s): " % n + ", ".join("%s %s" % kv for kv in counts) + "\n")
     if loose:
         w("with a patch for the cluster of a reproducer at the fix that no check ran with the fix: %d, not counted as patched\n" % loose)
+    unbuilt = [r["case"] for r in rows if r.get("built") is False]
+    if unbuilt:
+        w("in code the scan's build does not compile (its compile database names no file of the functions the fix changes, or the preprocessor left "
+          "them out): %d, which can be raised and never reproduced: %s\n" % (len(unbuilt), ", ".join(unbuilt)))
     if checked:
         seen = [t for t in totals if checked_record(t)]
         ran = [t.get("reproducers_run_by_check") for t in seen]
