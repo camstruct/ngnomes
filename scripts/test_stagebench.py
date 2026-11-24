@@ -1840,6 +1840,7 @@ class Compare(ts.Scratch):
         status, text = self.compared(unchecked, self.arm("b", good, [MANIFEST] * 2))
         self.assertEqual(status, 2)
         self.assertIn("A: the reproducers of %s were not run with the fixes in (check: none)" % unchecked[1], text)
+        self.assertIn("Run the check its manifest names (/pins/one/upstream_check) on its scan", text)
         # Scored by hand without what its staged layers did.
         bare = scored(["silenced"], staged=False)
         status, text = self.compared(self.arm("c", [scored(["silenced"]), bare], [MANIFEST] * 2), self.arm("d", good, [MANIFEST] * 2))

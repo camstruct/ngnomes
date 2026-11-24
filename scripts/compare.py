@@ -627,8 +627,8 @@ def own_refusals(name, path, rec, man):
                 name, path, patched.get("incomplete") or "see its counts"))
     if (staged or ran_reproduction(man)) and not checked(total):
         out.append("%s: the reproducers of %s were not run with the fixes in (check: %s): every record of a run that reproduced is checked, or "
-                   "the comparison would read some by the fix and some by place. Run upstream_check, score it again with --checked and, for a "
-                   "staged repeat, annotate it" % (name, path, total.get("check") or "none"))
+                   "the comparison would read some by the fix and some by place. Run the check its manifest names (%s) on its scan, score it "
+                   "again with --checked and, for a staged repeat, annotate it" % (name, path, total.get("check") or "none", given.get("path") or "none named"))
     return out
 
 
