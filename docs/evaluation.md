@@ -218,11 +218,11 @@ silenced, is counted apart. The libXi record in use was made with the
 eighteen fixes the set had then, and could not build three of them, each
 for a name the scanned tree does not declare: two fix a regression the
 tree does not hold and are no cases of the set now (`not_in_tree`), and
-the third uses a name an earlier fix declares, on which the set now
-stacks it, while the record, made before a stacked fix was read with its
-base in, leaves it unchecked. One silent with a stacked fix's earlier
-fixes alone is theirs: it neither still fires nor is silenced by the fix
-above them.
+the third uses a name an earlier fix declares. The set now stacks it on
+that fix; the fixes file the record was made from did not, so the record
+applied it alone, it did not build, and it is unchecked. One silent with
+a stacked fix's earlier fixes alone is theirs: it neither still fires
+nor is silenced by the fix above them.
 
 The libXi scan's reproduction was cancelled and resumed five times, and
 a resumed reproduction clusters again, under new ids, the candidates of
