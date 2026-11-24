@@ -1118,6 +1118,9 @@ by other measurement code than its manifest observed (scored again
 since) or before records named that code, a record held to no review
 (above; unless `--unreviewed`, which the output then says), a record
 whose run's gate held another upstream check than its manifest names,
+a record whose check record was written by another binary than its
+manifest names, or names none (the check record names the binary that
+wrote it: run the check the manifest names and score the record again),
 records scored with different windows around a changed line (`at the
 fix` is one rule in a comparison), a staged repeat's record without
 what its staged layers did, a record of

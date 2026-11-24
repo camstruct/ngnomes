@@ -663,7 +663,36 @@ class GuardedRun(bench.ScanSet):
         r = self.setbench("--until", "reproduction", "--unreviewed", env={"NGNOMES_UPSTREAM_CHECK": unpinned})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.recorded_review(), (False, {"by": "gate", "unreviewed": True, "check": self.hash_of(unpinned)}))
-        self.assertIn("which no review held when it scored them (or its run's gate did not hold the upstream check or the sets file to it)", r.stdout)
+        self.assertIn("which no review held when it scored them (or its run's gate did not hold the upstream check, the check record read or the sets file to it)", r.stdout)
+
+    def test_a_score_is_held_only_to_a_check_record_the_gate_s_check_wrote(self):
+        pinned = self.pinned_check()
+        r = self.setbench("--until", "reproduction", env={"NGNOMES_UPSTREAM_CHECK": pinned})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        results = os.path.join(self.work, "results")
+        gate = next(os.path.join(results, f) for f in os.listdir(results) if f.endswith(".measured"))
+        record = self.checked([{"case": "in-fill", "silenced": ["r-fill"], "silent_unreached": []}, {"case": "in-copy", "silenced": [], "silent_unreached": []}])
+
+        def score(binary):
+            with open(record) as fh:
+                data = json.load(fh)
+            data.pop("binary", None)
+            if binary is not None:
+                data["binary"] = binary
+            with open(record, "w") as fh:
+                json.dump(data, fh)
+            r = python(os.path.join(self.root, "scripts", "setscore.py"), self.sets, "s", self.scan, os.path.join(self.work, "src", "p"), "--checked", record,
+                       "--gate", gate, "--json", self.at("by-hand.json"), "--quiet")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(self.at("by-hand.json")) as fh:
+                total = json.load(fh)["total"]
+            return total["reviewed"], total["review"].get("check_record_held"), (total["check_binary"] or {}).get("sha256")
+
+        # Written by the check the gate held: held, and the record names it.
+        self.assertEqual(score({"path": pinned, "sha256": self.hash_of(pinned), "pin": "unpinned"}), (True, True, self.hash_of(pinned)))
+        # Written by another binary, or by one that named none: what decided `silenced` is not the check the gate held.
+        self.assertEqual(score({"path": "/elsewhere/upstream_check", "sha256": "f" * 64, "pin": "unpinned"}), (False, False, "f" * 64))
+        self.assertEqual(score(None), (False, False, None))
 
     def hash_of(self, path):
         with open(path, "rb") as fh:

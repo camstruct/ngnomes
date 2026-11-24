@@ -32,7 +32,10 @@ fields):
     check the list names) is the reviewed code, and the sets file it read
     holds a listed path's reviewed contents;
   - a record scored by a run whose gate held another upstream check than
-    its manifest names;
+    its manifest names, and one checked by another binary than its
+    manifest names, or by a check record that names no binary (written
+    before the check named itself): the binary that decided `silenced` is
+    then not the one recorded;
   - records scored with different windows around a changed line
     (setscore.py --window): `at the fix` is one rule in a comparison;
   - a staged repeat's record without what its staged layers did (its
@@ -543,10 +546,23 @@ def own_refusals(name, path, rec, man):
                        name, path, manifest.shown(total["measured"], 24), manifest.shown(man["observed"]["measurement"], 24)))
     # The check a run's gate held is the one its manifest names, or the record is of another check's findings.
     gate_check = (total.get("review") or {}).get("check")
-    named = ((man.get("binaries") or {}).get("upstream_check") or {}).get("sha256")
+    given = (man.get("binaries") or {}).get("upstream_check") or {}
+    named = given.get("sha256")
     if gate_check and gate_check != named:
         out.append("%s: %s was scored by a run whose gate held another upstream check (%s) than its manifest names (%s): the check that decided its "
                    "`silenced` is not the one recorded" % (name, path, manifest.shown(gate_check, 16), manifest.shown(named, 16)))
+    # And the binary that wrote the check record a checked record read is that check.
+    if checked(total):
+        wrote = (total.get("check_binary") or {}).get("sha256") if isinstance(total.get("check_binary"), dict) else None
+        run = "run the check its manifest names (%s) on its scan and score it again with --checked" % (given.get("path") or "none named")
+        if not named:
+            out.append("%s: %s was checked against the fixes, and its manifest names no upstream check: what decided its `silenced` is not recorded" % (name, path))
+        elif not wrote:
+            out.append("%s: the check record %s was scored with names no binary (written before the check named itself, or not by upstream_check), so "
+                       "what decided its `silenced` is not known: %s" % (name, path, run))
+        elif wrote != named:
+            out.append("%s: %s was checked by another binary (%s) than its manifest names (%s): %s" % (
+                name, path, manifest.shown(wrote, 16), manifest.shown(named, 16), run))
     staged = total.get("staged")
     if man.get("base") and not staged:
         out.append("%s: %s is a staged repeat's record without what its staged layers did (stagebench.py annotate): its tokens would be read as the "

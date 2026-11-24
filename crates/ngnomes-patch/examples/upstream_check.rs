@@ -36,7 +36,10 @@
 //! OUT.json is written, whole and in place of the last, after the control
 //! and after each fix (`complete` once every fix is read): a check cut
 //! short leaves what it read. A fix whose check failed in the sandbox is
-//! recorded unchecked, with the error. Needs Docker and the scan's images;
+//! recorded unchecked, with the error. The record names the binary that
+//! wrote it (`binary`: its path, its SHA-256 and the pin beside it that
+//! lists it, `ngnomes_patch::upstream::identity`), so a score of it is held
+//! to the check its run was given. Needs Docker and the scan's images;
 //! asks no model and writes nothing to the scan's store.
 
 use std::path::{Path, PathBuf};
@@ -46,7 +49,7 @@ use ngnomes_core::config::Config;
 use ngnomes_core::scope::{ScanKind, ScanScope};
 use ngnomes_orchestrator::LayerContext;
 use ngnomes_patch::diff::FileChange;
-use ngnomes_patch::upstream::{check_all, same_tree, KnownFix};
+use ngnomes_patch::upstream::{check_all, identity, same_tree, KnownFix};
 use ngnomes_store::{FileStore, Store};
 use serde::Deserialize;
 
@@ -73,9 +76,14 @@ fn changes(of: &[Change]) -> Vec<FileChange> {
 
 /// Write the record whole, beside its place and then into it: a reader
 /// never sees half of it, and a check cut short leaves what it had read.
-fn write(out: &Path, record: &serde_json::Value) -> std::io::Result<()> {
+/// It names the binary that wrote it (`binary`).
+fn write(out: &Path, record: &serde_json::Value, binary: &serde_json::Value) -> std::io::Result<()> {
+    let mut record = record.clone();
+    if let Some(fields) = record.as_object_mut() {
+        fields.insert("binary".into(), binary.clone());
+    }
     let aside = out.with_extension("json.part");
-    std::fs::write(&aside, serde_json::to_string_pretty(record)?)?;
+    std::fs::write(&aside, serde_json::to_string_pretty(&record)?)?;
     std::fs::rename(&aside, out)
 }
 
@@ -105,6 +113,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let fixes: Vec<Fix> = serde_json::from_str(&std::fs::read_to_string(fixes)?)?;
     let fixes: Vec<KnownFix> = fixes.iter().map(|f| KnownFix { case: f.case.clone(), changes: changes(&f.changes), base: changes(&f.base) }).collect();
-    check_all(&ctx, &fixes, |record| write(&out, record)).await?;
+    // What this check is, as the record names it: read once, before anything runs.
+    let binary = identity(&std::env::current_exe()?);
+    check_all(&ctx, &fixes, |record| write(&out, record, &binary)).await?;
     Ok(())
 }

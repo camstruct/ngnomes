@@ -154,7 +154,7 @@ sys.exit(1 if o.get("fail") else 0)
 # (a run of its own matched the prediction) fires on the tree as scanned,
 # and a fix silences those of the candidates the test names for its case.
 CHECK = r'''#!/usr/bin/env python3
-import json, os, sys, tomllib
+import hashlib, json, os, sys, tomllib
 tree, sid, fixes, out, cfg = sys.argv[1:6]
 scan = os.path.join(tomllib.loads(open(cfg).read())["data_dir"], "scans", sid)
 repros = [json.loads(l) for l in open(os.path.join(scan, "reproducers.jsonl")) if l.strip()]
@@ -164,7 +164,9 @@ records = []
 for fix in json.load(open(fixes)):
     gone = [r["id"] for r in repros if r["id"] in fires and r.get("candidate") in silences.get(fix["case"], [])]
     records.append({"case": fix["case"], "checked": bool(fires), "silenced": gone, "silent_unreached": [], "still": [f for f in fires if f not in gone], "could_not_run": []})
-json.dump({"control": {"fires": fires}, "fixes": records}, open(out, "w"))
+me = os.path.realpath(sys.argv[0])
+binary = {"path": me, "sha256": hashlib.sha256(open(me, "rb").read()).hexdigest(), "pin": "unpinned"}
+json.dump({"control": {"fires": fires, "runs": [{"reproducer": f, "state": "fires"} for f in fires]}, "fixes": records, "binary": binary}, open(out, "w"))
 '''
 
 # The configuration the runs are given: its own data directory, and a
@@ -1205,7 +1207,7 @@ class GuardedStage(Base):
 
 
 def scored(stages, upheld=5, at_known=2, tokens=10_000_000, checked=True, staged=None, status="Completed", refused=None, held=(), measured="d1",
-           reviewed=True, unchecked=(), found=None, review="gate", window=3, by_discovery=None):
+           reviewed=True, unchecked=(), found=None, review="gate", window=3, by_discovery=None, check_binary="cccc"):
     """A scored record whose defects reached the stages given, in order, as
     setscore.py writes one for a staged repeat: checked against the fixes
     (the check spoke for every defect but those `unchecked` names, by
@@ -1217,7 +1219,9 @@ def scored(stages, upheld=5, at_known=2, tokens=10_000_000, checked=True, staged
     refusals: the refused clusters, and on each row the points at the fix
     in one (1 for the defects `held` names, by position); without it, a
     record scored before the scoreboard counted them. `found`: the points
-    found by execution; `by_discovery`: what discovery upheld at no fix."""
+    found by execution; `by_discovery`: what discovery upheld at no fix;
+    `check_binary`: the hash of the binary that wrote the check record it
+    read (MANIFEST's check), None for a record that names none."""
     rows = []
     for n, stage in enumerate(stages):
         rows.append({"case": "case-%d" % n, "stage": stage, "at_fix": [{"id": "p%d" % n}] if stage in ("at the fix", "reproduced", "silenced", "patched") else [],
@@ -1227,7 +1231,7 @@ def scored(stages, upheld=5, at_known=2, tokens=10_000_000, checked=True, staged
             rows[-1]["refused"] = int(n in held)
     total = {"status": status, "upheld": upheld, "upheld_at_a_known_fix": at_known, "tokens": tokens, "fresh_tokens": tokens // 2,
              "reproducers_firing_again": 0 if checked else None, "check": "run" if checked else None, "measured": measured, "reviewed": reviewed,
-             "window": window}
+             "window": window, "check_binary": {"path": "/pins/one/upstream_check", "sha256": check_binary, "pin": "unpinned"} if checked else None}
     if review:
         total["review"] = {"by": review}
     if by_discovery is not None:
@@ -1424,7 +1428,7 @@ class Compare(ts.Scratch):
         # Each arm checked with its own pin's check: `binaries` covers the scanner only.
         two = changed(MANIFEST, binaries__ngnomes__sha256="bbbb", binaries__upstream_check__sha256="dddd", binaries__ngnomes__pin="unpinned")
         a = self.arm("a", [scored(["silenced"])] * 2, [MANIFEST] * 2)
-        b = self.arm("b", [scored(["silenced"])] * 2, [two] * 2)
+        b = self.arm("b", [scored(["silenced"], check_binary="dddd")] * 2, [two] * 2)
         status, text = self.compared(a, b, ["binaries"])
         self.assertEqual(status, 2)
         self.assertIn("between the arms, outside the factors, binaries.upstream_check.sha256: A cccc | B dddd", text)
@@ -1442,6 +1446,28 @@ class Compare(ts.Scratch):
         self.assertEqual(status, 0, text)
         _, text = self.compared(a, self.arm("e", [scored(["silenced"])] * 2, [MANIFEST] * 2), ["binaries.upstream_check"])
         self.assertIn("factor binaries.upstream_check: the arms do not differ in it", text)
+
+    def test_a_record_is_held_to_the_check_binary_that_wrote_its_check_record(self):
+        # The check record a record was scored with names the binary that
+        # wrote it: that must be the check its manifest names.
+        a = self.arm("a", [scored(["silenced"])] * 2, [MANIFEST] * 2)
+        b = self.arm("b", [scored(["silenced"])] * 2, [MANIFEST] * 2)
+        self.assertEqual(self.compared(a, b)[0], 0)
+        other = self.arm("c", [scored(["silenced"], check_binary="eeee"), scored(["silenced"])], [MANIFEST] * 2)
+        status, text = self.compared(other, b)
+        self.assertEqual(status, 2)
+        self.assertIn("%s was checked by another binary (eeee) than its manifest names (cccc): run the check its manifest names "
+                      "(/pins/one/upstream_check) on its scan and score it again with --checked" % other[0], text)
+        # A check record that names no binary was written before the check named itself.
+        unnamed = self.arm("d", [scored(["silenced"], check_binary=None), scored(["silenced"])], [MANIFEST] * 2)
+        status, text = self.compared(unnamed, b)
+        self.assertEqual(status, 2)
+        self.assertIn("A: the check record %s was scored with names no binary" % unnamed[0], text)
+        # A record checked with no check named in its manifest.
+        bare = self.arm("e", [scored(["silenced"])] * 2, [changed(MANIFEST, binaries__upstream_check=None)] * 2)
+        status, text = self.compared(bare, b)
+        self.assertEqual(status, 2)
+        self.assertIn("was checked against the fixes, and its manifest names no upstream check", text)
 
     def test_the_scanner_s_own_defaults_follow_it_only_where_the_files_are_the_same(self):
         two = changed(MANIFEST, binaries__ngnomes__sha256="bbbb", config__reproduction__retry_refused=False, config_text="the new text", config_sha256="t2")

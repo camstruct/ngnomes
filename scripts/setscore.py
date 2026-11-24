@@ -158,13 +158,15 @@ as scanned, and one none of them fired for there (it then ran no fix
 with them). A scan whose reproduction left no reproducer a check runs
 has nothing to check. The --json record, written aside and moved into
 place, carries how it was scored (`window`, and `checked_sha256`, the
-hash of the check record read), the digest of the measurement code that
+hash of the check record read, with `check_binary`, the binary that
+wrote that record as it names itself), the digest of the measurement code that
 scored it (scripts/measured.py digest) and whether its review held then
 (`reviewed`, and on what that rests, `review`). A run's own scoring
 passes the run's record of its gate (--gate RUN.measured, as setbench.sh
 and stagebench.sh do): its verdict holds the upstream check the run was
 given and the sets file it reads to the review besides the code, and it
-holds only while nothing the gate held has changed since. Scored
+holds only while nothing the gate held has changed since and the check
+record read was written by the check the gate held. Scored
 without one, `reviewed` is the listed code's status alone. The
 scoreboard and --summary say when its records were scored by different
 code or by code no review held.
@@ -474,7 +476,7 @@ def measured_digest():
     return measured_state()[0]
 
 
-def measured_state(gate=None, sets_file=None):
+def measured_state(gate=None, sets_file=None, check_binary=None):
     """(digest, reviewed, review): the digest of the code that decides a
     score as this scoring reads it, whether the review held for what
     decided this score, and on what that rests. With the run's record of
@@ -486,8 +488,12 @@ def measured_state(gate=None, sets_file=None):
     listed code's status alone (scripts/measured.py status; `review.by`
     status), which says nothing of the check that wrote the record read
     nor of the sets file, so a comparison holds those to the review
-    itself. (None, None, …) where the checkout has no list or no guard, or
-    they cannot be read."""
+    itself. With a gate, the check record a score read (`check_binary`,
+    what it says of the binary that wrote it; None where no check record
+    decided anything) must be the one the gate held: a record another
+    binary wrote, or one that names none, is not held (`review.
+    check_record`, the hash it names). (None, None, …) where the checkout
+    has no list or no guard, or they cannot be read."""
     root = os.path.dirname(HERE)
     code, listing = os.path.join(HERE, "measured.py"), os.path.join(root, "bench", "measured.json")
     review = {"by": "gate", "gate": os.path.abspath(gate)} if gate else {"by": "status"}
@@ -512,12 +518,16 @@ def measured_state(gate=None, sets_file=None):
         review["unreadable"] = str(e)[:300]
         return digest, False, review
     review.update({"unreviewed": bool(kept.get("unreviewed")), "changed": changed, "check": (kept.get("check") or {}).get("sha256")})
+    if check_binary is not None:
+        # The check that wrote the record read is the one the gate held, or the gate's verdict does not cover what it decided.
+        review["check_record"] = check_binary.get("sha256")
+        review["check_record_held"] = bool(review["check_record"]) and review["check_record"] == review["check"]
     if sets_file:
         # Held by the gate as a listed path, or as a file the run reads beside them.
         real = os.path.abspath(sets_file)
         rel = os.path.relpath(real, kept.get("root") or root)
         review["sets_held"] = real in (kept.get("also") or {}) or (not rel.startswith("..") and rel in (kept.get("files") or {}))
-    return digest, kept.get("reviewed") is True and not changed and review.get("sets_held") is not False, review
+    return digest, kept.get("reviewed") is True and not changed and review.get("sets_held") is not False and review.get("check_record_held") is not False, review
 
 
 def git(repo, *args):
@@ -985,6 +995,8 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
     patches = [p for p in load(os.path.join(scan_dir, "patches.jsonl")) if accepted(p.get("validation"))]
     run = json.load(open(os.path.join(scan_dir, "run.json"))) if os.path.exists(os.path.join(scan_dir, "run.json")) else {}
     record = json.load(open(checked)) if checked and os.path.exists(checked) else {}
+    # The binary that wrote the check record, as it names itself (upstream_check's `binary`).
+    binary = record.get("binary") if isinstance(record.get("binary"), dict) else {}
     state, answers, run_with, seen = read_check(record) if record else ({}, {}, set(), set())
     # A check that ran none of the scan's reproducers it can run was made
     # before them (a resume replaced them): it checked nothing of this
@@ -1145,6 +1157,8 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
     # (`complete` false), and the fixes it did not reach are unchecked.
     total["check"] = check
     total["check_complete"] = record.get("complete") if record else None
+    # Which check decided `silenced`: the binary that wrote the record read, as it names itself.
+    total["check_binary"] = {"path": binary.get("path"), "sha256": binary.get("sha256"), "pin": binary.get("pin")} if check == "run" else None
     # How the reproduction ended, for a scan that ran it, and apart from it
     # how its patch layer did, for one that ran that: a layer that left
     # clusters untried or cut short is no measurement of them, the first
@@ -1461,7 +1475,7 @@ def scored_by(totals, w):
         versions[t.get("measured")] = versions.get(t.get("measured"), 0) + 1
     unreviewed = sum(1 for t in totals if t.get("reviewed") is False)
     gated = any((t.get("review") or {}).get("by") == "gate" and t.get("reviewed") is False for t in totals)
-    why = " (or its run's gate did not hold the upstream check or the sets file to it)" if gated else ""
+    why = " (or its run's gate did not hold the upstream check, the check record read or the sets file to it)" if gated else ""
     said = "" if not unreviewed else (", which no review held when it scored them%s" % why if unreviewed == len(totals) else
                                       "; %d record(s) scored on code no review held%s" % (unreviewed, why))
     if len(versions) == 1 and None not in versions:
@@ -1555,7 +1569,7 @@ if __name__ == "__main__":
     st, rows, total = score(argv[0], argv[1], argv[2], argv[3], int(window or 3), checked, *(control or (None, None)),
                             ledger=None if only else ledger or LEDGER)
     if not only:
-        total["measured"], total["reviewed"], total["review"] = measured_state(gate, argv[0])
+        total["measured"], total["reviewed"], total["review"] = measured_state(gate, argv[0], total.get("check_binary"))
     if queue:
         review_queue(st, total, argv[2], queue)
     if grader:
