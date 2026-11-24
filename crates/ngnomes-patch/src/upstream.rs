@@ -676,6 +676,80 @@ pub fn check_record(control: &Checked, fixes: &[serde_json::Value], complete: bo
     serde_json::json!({"control": {"fires": live, "runs": control.runs}, "fixes": fixes, "complete": complete})
 }
 
+/// A known fix as `scripts/casegen.py fixed` writes it.
+#[derive(serde::Deserialize)]
+struct FixRecord {
+    case: String,
+    #[serde(default)]
+    changes: Vec<ChangeRecord>,
+    #[serde(default)]
+    base: Vec<ChangeRecord>,
+}
+
+#[derive(serde::Deserialize)]
+struct ChangeRecord {
+    path: String,
+    #[serde(default)]
+    before: Option<String>,
+    after: String,
+}
+
+/// The known fixes of a fixes file (`[{"case", "changes": [{"path",
+/// "before", "after"}], "base": […]}]`).
+pub fn known_fixes(text: &str) -> std::result::Result<Vec<KnownFix>, String> {
+    let fixes: Vec<FixRecord> = serde_json::from_str(text).map_err(|e| format!("the fixes could not be read: {e}"))?;
+    let changes = |of: &[ChangeRecord]| of.iter().map(|c| FileChange { path: c.path.clone(), before: c.before.clone(), after: c.after.clone() }).collect();
+    Ok(fixes.iter().map(|f| KnownFix { case: f.case.clone(), changes: changes(&f.changes), base: changes(&f.base) }).collect())
+}
+
+/// Write a check's record whole, beside its place and then into it: a
+/// reader never sees half of it, and a check cut short leaves what it had
+/// read.
+pub fn write_record(out: &std::path::Path, record: &serde_json::Value) -> std::io::Result<()> {
+    let aside = out.with_extension("json.part");
+    std::fs::write(&aside, serde_json::to_string_pretty(record)?)?;
+    std::fs::rename(&aside, out)
+}
+
+/// Remove the record an earlier check left at `out`, and the part of one
+/// it was writing: whatever stops the check before its control then leaves
+/// no record a reader could take for its own.
+pub fn clear_record(out: &std::path::Path) -> std::io::Result<()> {
+    for stale in [out.to_path_buf(), out.with_extension("json.part")] {
+        match std::fs::remove_file(&stale) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Why a check of a scan was not made.
+#[derive(Debug)]
+pub enum NotChecked {
+    /// The tree is not the one the scan read: nothing was run.
+    Refused(String),
+    /// The check could not be made: the record could not be cleared, the
+    /// fixes could not be read, or what the control needs is missing.
+    Failed(String),
+}
+
+/// The whole check of a scan into `out` (`check_all`), from the fixes file
+/// at `fixes`, on the tree the scan read (`same_tree`). The record an
+/// earlier check left at `out` is removed before anything is read: a check
+/// that stops before its control (a tree it refuses, fixes it cannot read,
+/// a sandbox it cannot reach, an image that is gone) leaves no record, and
+/// none a reader could take for its own. Returns how the tree was compared.
+pub async fn check_into(ctx: &LayerContext, fixes: &std::path::Path, out: &std::path::Path) -> std::result::Result<Compared, NotChecked> {
+    clear_record(out).map_err(|e| NotChecked::Failed(format!("the record an earlier check left at {} could not be removed: {e}", out.display())))?;
+    let how = same_tree(ctx).map_err(NotChecked::Refused)?;
+    eprintln!("{} holds what scan {} read ({how})", ctx.scope.root.display(), ctx.scan);
+    let text = std::fs::read_to_string(fixes).map_err(|e| NotChecked::Failed(format!("{} could not be read: {e}", fixes.display())))?;
+    let fixes = known_fixes(&text).map_err(NotChecked::Failed)?;
+    check_all(ctx, &fixes, |record| write_record(out, record)).await.map_err(|e| NotChecked::Failed(e.to_string()))?;
+    Ok(how)
+}
+
 /// The whole check of a scan: the control, then every known fix in turn,
 /// the record written after the control and after each fix
 /// (`write(record)`), so a check cut short leaves what it read. A fix

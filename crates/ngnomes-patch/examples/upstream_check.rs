@@ -35,49 +35,21 @@
 //! could not be run with the fix in (did not build, or ran out of time).
 //! OUT.json is written, whole and in place of the last, after the control
 //! and after each fix (`complete` once every fix is read): a check cut
-//! short leaves what it read. A fix whose check failed in the sandbox is
+//! short leaves what it read. The record an earlier check left there is
+//! removed before anything is read, so a check that stops before its
+//! control (a tree it refuses, fixes it cannot read, a sandbox it cannot
+//! reach) leaves none. A fix whose check failed in the sandbox is
 //! recorded unchecked, with the error. Needs Docker and the scan's images;
 //! asks no model and writes nothing to the scan's store.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ngnomes_core::config::Config;
 use ngnomes_core::scope::{ScanKind, ScanScope};
 use ngnomes_orchestrator::LayerContext;
-use ngnomes_patch::diff::FileChange;
-use ngnomes_patch::upstream::{check_all, same_tree, KnownFix};
+use ngnomes_patch::upstream::{check_into, clear_record, NotChecked};
 use ngnomes_store::{FileStore, Store};
-use serde::Deserialize;
-
-#[derive(Deserialize)]
-struct Change {
-    path: String,
-    #[serde(default)]
-    before: Option<String>,
-    after: String,
-}
-
-#[derive(Deserialize)]
-struct Fix {
-    case: String,
-    #[serde(default)]
-    changes: Vec<Change>,
-    #[serde(default)]
-    base: Vec<Change>,
-}
-
-fn changes(of: &[Change]) -> Vec<FileChange> {
-    of.iter().map(|c| FileChange { path: c.path.clone(), before: c.before.clone(), after: c.after.clone() }).collect()
-}
-
-/// Write the record whole, beside its place and then into it: a reader
-/// never sees half of it, and a check cut short leaves what it had read.
-fn write(out: &Path, record: &serde_json::Value) -> std::io::Result<()> {
-    let aside = out.with_extension("json.part");
-    std::fs::write(&aside, serde_json::to_string_pretty(record)?)?;
-    std::fs::rename(&aside, out)
-}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -86,9 +58,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("usage: upstream_check DIR SCAN_ID FIXES.json OUT.json [CONFIG.toml]");
         std::process::exit(2);
     };
+    // Before anything can fail: no earlier record outlives a check that stopped.
+    let out = PathBuf::from(out);
+    clear_record(&out)?;
     let root = std::fs::canonicalize(PathBuf::from(dir))?;
     let scan = uuid::Uuid::parse_str(scan)?;
-    let out = PathBuf::from(out);
     let config = Config::resolve(&root, rest.first().map(PathBuf::from).as_deref())?;
     let store: Arc<dyn Store> = Arc::new(FileStore::open(&config.data_dir_for(&root))?);
     let sandboxes = ngnomes_sandbox::provider_for(&config.sandbox);
@@ -96,15 +70,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // No model is called, so none is set up: a call would fail, loudly.
     let llm: Arc<dyn ngnomes_llm::LlmProvider> = Arc::new(ngnomes_llm::UnavailableProvider::new("the upstream check asks no model"));
     let ctx = LayerContext::new(scan, scope, Arc::new(config), Arc::clone(&store), llm, sandboxes);
-    match same_tree(&ctx) {
-        Ok(how) => eprintln!("{} holds what scan {scan} read ({how})", root.display()),
-        Err(why) => {
+    match check_into(&ctx, &PathBuf::from(fixes), &out).await {
+        Ok(_) => Ok(()),
+        Err(NotChecked::Refused(why)) => {
             eprintln!("refusing to check scan {scan} against {}: {why}", root.display());
             std::process::exit(2);
         }
+        Err(NotChecked::Failed(why)) => {
+            eprintln!("the check of scan {scan} could not be made: {why}");
+            std::process::exit(1);
+        }
     }
-    let fixes: Vec<Fix> = serde_json::from_str(&std::fs::read_to_string(fixes)?)?;
-    let fixes: Vec<KnownFix> = fixes.iter().map(|f| KnownFix { case: f.case.clone(), changes: changes(&f.changes), base: changes(&f.base) }).collect();
-    check_all(&ctx, &fixes, |record| write(&out, record)).await?;
-    Ok(())
 }

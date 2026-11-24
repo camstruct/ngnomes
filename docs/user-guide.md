@@ -1296,7 +1296,7 @@ Helpers that call no model, for looking at what the code sees:
 | `cargo run -p ngnomes-discovery --example policy_report -- DIR` | what the tree's security policy comes to |
 | `cargo run -p ngnomes-discovery --example rank_eval -- DATA_DIR SCAN_ID` | a stored scan's verification queue replayed under two orderings |
 | `cargo run --release -p ngnomes-discovery --example dedup_replay -- DATA_DIR SCAN_ID [FUNCTION]` | a stored scan's raw points, read back from the answers it kept, folded again: how many points dedup keeps, how many raw points its largest survivors stand for and from how many functions |
-| `cargo run --release -p ngnomes-patch --example upstream_check -- DIR SCAN_ID FIXES.json OUT.json [CONFIG]` | which of a scan's reproducers each known fix silences: the reproducers are run on the tree as scanned (the control), then with each fix in the sanitizer build (what `setbench.sh` runs after reproduction; needs Docker) |
+| `cargo run --release -p ngnomes-patch --example upstream_check -- DIR SCAN_ID FIXES.json OUT.json [CONFIG]` | which of a scan's reproducers each known fix silences: the reproducers are run on the tree as scanned (the control), then with each fix in the sanitizer build (what `setbench.sh` runs after reproduction; needs Docker). OUT.json is removed first: a check that stops before its control leaves no record |
 
 Helpers that call a model:
 

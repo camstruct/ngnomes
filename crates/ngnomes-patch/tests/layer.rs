@@ -1582,6 +1582,57 @@ async fn a_check_records_each_fix_as_it_goes_and_one_that_failed_as_unchecked() 
     fs::remove_dir_all(&root).ok();
 }
 
+/// A check that stops before its control leaves no record: the record an
+/// earlier check left is removed before anything is read, so a tree the
+/// check refuses, fixes it cannot read, or a control it cannot make leave
+/// none a reader could take for this check's. A check made writes its
+/// record whole.
+#[tokio::test]
+async fn a_check_that_stops_before_its_control_leaves_no_record() {
+    use ngnomes_patch::upstream::{check_into, NotChecked};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let dir = std::env::temp_dir().join(format!("ngnomes-check-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let (out, fixes) = (dir.join("scan.upstream.json"), dir.join("fixes.json"));
+    let stale = r#"{"control":{"fires":["stale-from-an-earlier-run"],"runs":[]},"fixes":[],"complete":true}"#;
+    // A tree the scan did not read.
+    fs::write(&out, stale).unwrap();
+    fs::write(&fixes, "[]").unwrap();
+    fs::write(root.join("src/pkt.c"), PKT_C.replace("n <= 65", "n <= 64")).unwrap();
+    assert!(matches!(check_into(&c, &fixes, &out).await, Err(NotChecked::Refused(_))));
+    assert!(!out.exists(), "the earlier record outlived a refused check");
+    fs::write(root.join("src/pkt.c"), PKT_C).unwrap();
+    // Fixes that cannot be read.
+    fs::write(&out, stale).unwrap();
+    fs::write(&fixes, "not a list of fixes").unwrap();
+    assert!(matches!(check_into(&c, &fixes, &out).await, Err(NotChecked::Failed(why)) if why.contains("the fixes could not be read")));
+    assert!(!out.exists());
+    // A control that cannot be made: the scan's build profile is not validated.
+    fs::write(&out, stale).unwrap();
+    fs::write(&fixes, "[]").unwrap();
+    let mut p = store.build_profiles().unwrap().remove(0);
+    p.validated = false;
+    store.put_build_profile(p.clone()).unwrap();
+    assert!(matches!(check_into(&c, &fixes, &out).await, Err(NotChecked::Failed(why)) if why.contains("no validated build profile")));
+    assert!(!out.exists());
+    // A check made: its record, whole.
+    p.validated = true;
+    store.put_build_profile(p).unwrap();
+    fs::write(&out, stale).unwrap();
+    sb.on_sequence(RUN, vec![(1, OVERFLOW_AT_9); 3]);
+    check_into(&c, &fixes, &out).await.unwrap();
+    let record: serde_json::Value = serde_json::from_str(&fs::read_to_string(&out).unwrap()).unwrap();
+    let id = store.reproducers(c.scan).unwrap()[0].id;
+    assert_eq!((record["complete"].as_bool(), record["control"]["fires"].clone()), (Some(true), json!([id])), "{record:#}");
+    fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&root).ok();
+}
+
 /// The check runs only on the tree the scan read: under the root the scan
 /// recorded, with every source the inventory lists, holding what the scan
 /// read. Each container is copied from the tree, so on another tree the

@@ -236,8 +236,11 @@ unchanged() {
   python3 -I "$ROOT/scripts/measured.py" since "$WORK/results/$RUN.measured" --before "$1"
 }
 # $1 = set id, $2 = scan dir, $3 = tree: run the scan's reproducers with each
-# upstream fix in. By code, in the sandbox; the record is kept by scan.
+# upstream fix in. By code, in the sandbox; the record is kept by scan. A
+# check that is not made, or stops before its control, leaves no record: an
+# earlier check's of the same scan would be scored as this run's.
 upstream() {
+  rm -f "$WORK/results/$(basename "$2").upstream.json"
   [ -s "$2/reproducers.jsonl" ] || return 0
   unchanged "the upstream check of $1" || return 0
   fixes="$WORK/results/$1.fixes.json"
