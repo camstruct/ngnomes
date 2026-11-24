@@ -881,7 +881,7 @@ pub struct Options {
     /// member; off, the local is a value of its own.
     pub copies: bool,
     /// Leave out function-like macros whose replacement calls nothing:
-    /// what they stand for makes no call (`AVERROR(e)` computes a value, a
+    /// what they stand for makes no call (`ERRCODE(e)` computes a value, a
     /// swap assigns two), as an expression written out in the arm makes
     /// none.
     pub inert: bool,
@@ -1347,7 +1347,7 @@ fn calls_in(replacement: &str, params: &[String]) -> Vec<String> {
 /// calls one, which format a message whatever they take (`#define
 /// check() log("at %d", __LINE__)`). And which names are function-like
 /// macros that call nothing: their replacement computes or assigns a value
-/// from the arguments (`#define AVERROR(e) (-(e))`) or is empty, directly
+/// from the arguments (`#define ERRCODE(e) (-(e))`) or is empty, directly
 /// or through other such macros, and no definition or prototype of the
 /// tree outside a body has the name.
 #[derive(Debug, Clone)]
@@ -1374,9 +1374,9 @@ impl Default for Callees {
 impl Callees {
     /// Read one parsed file. A function body, and what error recovery
     /// could not place, is read for its calls and its macros only: a
-    /// declarator there declares nothing (`else return AVERROR(EINVAL);`
+    /// declarator there declares nothing (`else return ERRCODE(EINVAL);`
     /// after a directive inside an `else if` chain reads as a declaration
-    /// of `AVERROR`).
+    /// of `ERRCODE`).
     pub fn read(&mut self, src: &[u8], root: Node) {
         let mut bodies: HashSet<usize> = HashSet::new();
         walk(root, &mut |n| {
