@@ -72,11 +72,16 @@ pub const REPLAY_SOURCE: &str = include_str!("replay.c");
 /// argument list libFuzzer never parses.
 pub const INIT_SOURCE: &str = include_str!("fuzz_init.c");
 
-/// Keeps what follows a campaign's last status line, without the input.
+/// Reads a campaign's log without the input: what follows its last status
+/// line, and with `-v sections=1` its INFO lines and last status lines too.
 pub const REPORT_AWK: &str = include_str!("fuzz_report.awk");
 
 /// Keeps the coverage listing of the files of one base name.
 pub const COV_AWK: &str = include_str!("fuzz_cov.awk");
+
+/// The name of code's replay main, its source and its binaries: what a
+/// run that replays a campaign's input names.
+pub const REPLAY_NAME: &str = "ngnomes_replay";
 
 /// Where code's fixed files live in the containers.
 pub const REPLAY_PATH: &str = ".ngnomes-repro/ngnomes_replay.c";
@@ -591,7 +596,20 @@ pub struct LinkRules<'a> {
 /// The absolute directories an include or library path may be under.
 const SYSTEM_DIRS: &[&str] = &["/usr/include", "/usr/lib", "/usr/local/include", "/usr/local/lib"];
 
-/// Why a path a word names may not be used, if it may not.
+/// A path without its `.` steps and repeated or trailing slashes, as the
+/// file system reads it: `./.ngnomes//build/./x.a` is `.ngnomes/build/x.a`.
+/// Every path `link` names is compared and written in this form.
+pub fn normal(path: &str) -> String {
+    let steps: Vec<&str> = path.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    match (path.starts_with('/'), steps.is_empty()) {
+        (true, _) => format!("/{}", steps.join("/")),
+        (false, true) if !path.is_empty() => ".".into(),
+        _ => steps.join("/"),
+    }
+}
+
+/// Why a path a word names may not be used, if it may not. `path` is in
+/// its normal form.
 fn path_problem(path: &str, system: bool, rules: &LinkRules) -> Option<String> {
     if path.is_empty() {
         return Some("an empty path".into());
@@ -607,8 +625,8 @@ fn path_problem(path: &str, system: bool, rules: &LinkRules) -> Option<String> {
         return Some(format!("`{path}`: nothing under {REPRO_DIR} or .git"));
     }
     if let Some(plain) = rules.plain {
-        let plain = plain.trim_end_matches('/');
-        if path == plain || path.strip_prefix(plain).is_some_and(|r| r.starts_with('/')) {
+        let plain = normal(plain);
+        if path == plain || path.strip_prefix(plain.as_str()).is_some_and(|r| r.starts_with('/')) {
             return Some(format!("`{path}` is the plain, uninstrumented build: link the sanitized build"));
         }
     }
@@ -633,7 +651,9 @@ fn build_output(name: &str) -> bool {
 /// so no shell is in it and none needs quoting. Paths are relative,
 /// without `..`, and outside `.ngnomes-repro`, `.git` and the plain build;
 /// an absolute one only for an include or library path under the system
-/// directories. Everything else is refused, with its word.
+/// directories. Each is read and written in its normal form (`normal`), so
+/// `./` and `//` spell no other directory. Everything else is refused,
+/// with its word.
 pub fn link_words(link: &str, rules: &LinkRules) -> Result<Link, String> {
     let words: Vec<&str> = link.split_whitespace().collect();
     let mut out = Link::default();
@@ -655,9 +675,9 @@ pub fn link_words(link: &str, rules: &LinkRules) -> Result<Link, String> {
                     return Err(format!("`{next}`: link words use only letters, digits and _./+=,-"));
                 }
                 out.words.push(lead(flag));
-                next.to_string()
+                normal(next)
             } else {
-                joined.to_string()
+                normal(joined)
             };
             if let Some(p) = path_problem(&path, true, rules) {
                 return Err(p);
@@ -694,10 +714,11 @@ pub fn link_words(link: &str, rules: &LinkRules) -> Result<Link, String> {
             }
             let rpath = rest.strip_prefix("-rpath,").map(|p| ("-Wl,-rpath,", p)).or_else(|| rest.strip_prefix("-rpath=").map(|p| ("-Wl,-rpath=", p)));
             if let Some((flag, p)) = rpath {
-                if let Some(problem) = path_problem(p, false, rules) {
+                let p = normal(p);
+                if let Some(problem) = path_problem(&p, false, rules) {
                     return Err(problem);
                 }
-                out.words.push(Word { lead: flag.to_string(), path: Some(p.to_string()) });
+                out.words.push(Word { lead: flag.to_string(), path: Some(p) });
                 continue;
             }
             return Err(format!("`{w}`: of the linker's options only -rpath, --start-group, --end-group, --as-needed and --no-as-needed (a --wrap would wrap libFuzzer's own calls too)"));
@@ -715,26 +736,27 @@ pub fn link_words(link: &str, rules: &LinkRules) -> Result<Link, String> {
         if w.starts_with('-') {
             return Err(format!("`{w}`: not an option `link` takes (include and library paths, -l, -pthread, -std=, -Wl,-rpath and the grouping options, the defines the build uses)"));
         }
-        if let Some(p) = path_problem(w, false, rules) {
+        let file = normal(w);
+        if let Some(p) = path_problem(&file, false, rules) {
             return Err(p);
         }
-        let source = HARNESS_SOURCE_EXTENSIONS.iter().any(|e| w.ends_with(e));
+        let source = HARNESS_SOURCE_EXTENSIONS.iter().any(|e| file.ends_with(e));
         if source {
             let Some(dir) = rules.harness_dir else {
                 return Err(format!("`{w}`: a source is linked only beside a project harness, from its own directory"));
             };
-            let parent = w.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-            if parent != dir.trim_end_matches('/') {
+            let parent = file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            if parent != normal(dir) {
                 return Err(format!("`{w}`: a project harness's support sources come from its own directory ({})", if dir.is_empty() { "the top of the tree" } else { dir }));
             }
-            out.sources.push(w.to_string());
-            out.words.push(Word { lead: String::new(), path: Some(w.to_string()) });
+            out.sources.push(file.clone());
+            out.words.push(Word { lead: String::new(), path: Some(file) });
             continue;
         }
-        if !build_output(w) {
+        if !build_output(&file) {
             return Err(format!("`{w}`: a file `link` names is a build output (.a, .o, .so, .so.N)"));
         }
-        out.words.push(Word { lead: String::new(), path: Some(w.to_string()) });
+        out.words.push(Word { lead: String::new(), path: Some(file) });
     }
     Ok(out)
 }
@@ -746,13 +768,13 @@ const HARNESS_SOURCE_EXTENSIONS: &[&str] = &[".c", ".cc", ".cpp", ".cxx"];
 /// build's (`map` is (standard, fuzzing)); at a path boundary, so
 /// `build-asan2` is not `build-asan`.
 pub fn map_dir(path: &str, map: &(String, String)) -> String {
-    let (standard, fuzzing) = (map.0.trim_end_matches('/'), map.1.trim_end_matches('/'));
+    let (path, standard, fuzzing) = (normal(path), normal(&map.0), normal(&map.1));
     if path == standard {
-        return fuzzing.to_string();
+        return fuzzing;
     }
-    match path.strip_prefix(standard).filter(|r| r.starts_with('/')) {
+    match path.strip_prefix(standard.as_str()).filter(|r| r.starts_with('/')) {
         Some(rest) => format!("{fuzzing}{rest}"),
-        None => path.to_string(),
+        None => path,
     }
 }
 
@@ -912,15 +934,15 @@ echo \"NGNOMES-FUZZ-EXIT $?\"; }} | grep -v 'WARNING: AddressSanitizer failed to
     )
 }
 
-/// What is read of a campaign: its INFO lines, the report after its last
-/// status line without the input (`REPORT_AWK`), its last two status lines
-/// without the mutations and dictionary entries they name, and its
-/// artifacts by name and size.
+/// What is read of a campaign, by one reading of its log that drops the
+/// input before anything else is read of a line (`REPORT_AWK`): its INFO
+/// lines, the report after its last status line, and its last two status
+/// lines without the mutations and dictionary entries they name; then its
+/// artifacts by name and size. libFuzzer's escaped text of the input can
+/// spell any line of the log, a status line or an INFO line among them.
 pub fn sections_command() -> String {
     format!(
-        "F={FUZZ_DIR}; echo NGNOMES-FUZZ-HEAD; grep -E '^INFO: ' $F/fuzz.log | head -n 40 | head -c 4000; \
-echo NGNOMES-FUZZ-REPORT; awk -f $F/fuzz_report.awk $F/fuzz.log; \
-echo NGNOMES-FUZZ-STATUS; grep -E '^#[0-9]+[[:space:]]' $F/fuzz.log | tail -n 2 | sed -e 's/ MS: .*//'; \
+        "F={FUZZ_DIR}; awk -v sections=1 -f $F/fuzz_report.awk $F/fuzz.log; \
 echo NGNOMES-FUZZ-ARTIFACTS; for a in $F/artifacts/*; do [ -f \"$a\" ] && echo \"${{a##*/}} $(wc -c < \"$a\")\"; done | head -n 20"
     )
 }
@@ -1358,11 +1380,14 @@ impl FuzzSite {
             init_object_command(),
         ];
         for step in steps {
-            let out = sb.exec(&step, &ngnomes_sandbox::ExecOptions::timeout(120)).await.map_err(|e| e.to_string())?;
-            if !out.success() {
-                let _ = sb.destroy().await;
-                return Err(format!("setting up the fuzzing container failed: {}", ngnomes_agent::truncate(&out.describe(), 2000)));
-            }
+            // A container that could not be set up is not kept, whatever stopped it.
+            let why = match sb.exec(&step, &ngnomes_sandbox::ExecOptions::timeout(120)).await {
+                Ok(out) if out.success() => continue,
+                Ok(out) => format!("setting up the fuzzing container failed: {}", ngnomes_agent::truncate(&out.describe(), 2000)),
+                Err(e) => e.to_string(),
+            };
+            let _ = sb.destroy().await;
+            return Err(why);
         }
         Ok(sb)
     }
@@ -1568,11 +1593,12 @@ impl FuzzReproducer {
         }
         // A quoted include is looked for in the including file's directory
         // first, the reproducer's own: one of the agent's files of the same
-        // name would take the project's header's place in the replay.
+        // name would take the project's header's place in the replay. An
+        // include in angle brackets is held to the same.
         let mine: Vec<String> = self.state.lock().unwrap().files.iter().map(|(p, _)| base_name(p).to_string()).collect();
         for body in std::iter::once(&text).chain(support.iter().map(|(_, b)| b)) {
-            if let Some(inc) = screen::quoted_includes(body).into_iter().find(|i| mine.iter().any(|m| m == base_name(i))) {
-                return Err(format!("refused: the harness includes \"{inc}\", which is also the name of a file you wrote under {REPRO_DIR}/: the replay would compile yours in the project's header's place; rename yours"));
+            if let Some(inc) = screen::included_files(body).into_iter().find(|i| mine.iter().any(|m| m == base_name(i))) {
+                return Err(format!("refused: the harness includes `{inc}`, which is also the name of a file you wrote under {REPRO_DIR}/: the replay would compile yours in the project's header's place; rename yours"));
             }
         }
         let mut files: Vec<(&str, &str)> = vec![(copy.as_str(), text.as_str())];
@@ -1659,14 +1685,13 @@ impl FuzzReproducer {
 
     /// The campaign, in the fuzzing container: the harness built, one
     /// campaign run and read, and the gate. Only an input at the
-    /// candidate's place is read out of the container.
+    /// candidate's place is read out of the container. A campaign whose
+    /// build was tried is recorded with the time it took, whatever stopped
+    /// it after that.
     async fn campaign(&self, sb: &std::sync::Arc<dyn ngnomes_sandbox::Sandbox>, p: &Prepared, seconds: u64, asked: u64) -> std::result::Result<Ran, String> {
-        use ngnomes_core::domain::{FuzzCampaign, FuzzFinding};
         use ngnomes_sandbox::ExecOptions;
         let fz = self.fz().clone();
         let site = &self.shared.site;
-        let (t, rss) = (fz.input_timeout_secs, rss_limit_mb(&fz.memory));
-        let mut took = 0u64;
         let mut writes: Vec<(String, String)> = vec![(p.files.harness.clone(), p.harness_text.clone())];
         writes.extend(p.support.iter().cloned());
         writes.extend(p.dict.iter().cloned());
@@ -1686,46 +1711,60 @@ impl FuzzReproducer {
         let binary = format!("{REPRO_DIR}/fuzzer-{}", short_hash(format!("{}\0{}\0{link}", p.hash, harness_flags(&site.checks)).as_bytes(), 8));
         let build = fuzz_build_command(&site.checks, &p.files, &binary, &link);
         let (iteration, index) = {
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
+            if !st.harnesses.iter().any(|(h, c)| *h == p.files.harness && *c == p.harness_text) {
+                st.harnesses.push((p.files.harness.clone(), p.harness_text.clone()));
+            }
             (st.iteration, st.campaigns.len() as u32)
         };
-        let k = index + 1;
-        let mut rec = FuzzCampaign {
+        let mut rec = ngnomes_core::domain::FuzzCampaign {
             iteration,
             harness: p.files.harness.clone(),
             project_harness: p.project_harness.clone(),
             build_command: build.clone(),
             seconds_asked: asked,
             max_len: p.max_len,
-            input_timeout_secs: t,
-            rss_limit_mb: rss,
+            input_timeout_secs: fz.input_timeout_secs,
+            rss_limit_mb: rss_limit_mb(&fz.memory),
             allocation_cap_mb: ALLOCATION_CAP_MB,
             seed_files: p.seeds.len() as u32,
             dictionary: p.dict_entries,
+            // Until the build is known to have built, and then until the log is read.
+            ended: FuzzEnd::BuildFailed,
             ..Default::default()
         };
-        {
-            let mut st = self.state.lock().unwrap();
-            if !st.harnesses.iter().any(|(h, c)| *h == p.files.harness && *c == p.harness_text) {
-                st.harnesses.push((p.files.harness.clone(), p.harness_text.clone()));
-            }
-        }
-        let built = self.exec(sb, &build, &ExecOptions::timeout(self.settings.compile_timeout_secs).with_env(BTreeMap::from([("TMPDIR".to_string(), "/tmp".to_string())]))).await?;
-        took += built.duration_ms;
+        let mut took = 0u64;
+        let ran = self.campaign_steps(sb, p, seconds, &binary, &build, index, &mut rec, &mut took).await;
+        self.finish(rec, took);
+        ran
+    }
+
+    /// The build, the campaign, its reading and the gate, with what each
+    /// step showed written into the campaign's record as it goes.
+    #[allow(clippy::too_many_arguments)]
+    async fn campaign_steps(&self, sb: &std::sync::Arc<dyn ngnomes_sandbox::Sandbox>, p: &Prepared, seconds: u64, binary: &str, build: &str, index: u32, rec: &mut ngnomes_core::domain::FuzzCampaign, took: &mut u64) -> std::result::Result<Ran, String> {
+        use ngnomes_core::domain::FuzzFinding;
+        use ngnomes_sandbox::ExecOptions;
+        let fz = self.fz().clone();
+        let site = &self.shared.site;
+        let (t, rss) = (fz.input_timeout_secs, rss_limit_mb(&fz.memory));
+        let k = index + 1;
+        let built = self.exec(sb, build, &ExecOptions::timeout(self.settings.compile_timeout_secs).with_env(BTreeMap::from([("TMPDIR".to_string(), "/tmp".to_string())]))).await?;
+        *took += built.duration_ms;
         if let Some(id) = self.evidence.put("build-log", built.describe().as_bytes()) {
             rec.artifacts.push(id);
         }
         if !built.success() {
-            rec.ended = FuzzEnd::BuildFailed;
-            self.finish(rec, took);
             return Ok(Ran::Answer(format!("fuzzing build: {build} — FAILED\n{}", ngnomes_agent::truncate(&built.describe(), 10_000))));
         }
-        // The campaign.
+        // The campaign. A log that cannot be read leaves it killed.
+        rec.ended = FuzzEnd::Killed;
         let seed = if fz.seed != 0 { fz.seed } else { draw_seed() };
         rec.seed = seed;
         let bounds = Bounds { seconds, max_len: p.max_len, input_timeout: t, rss_mb: rss, seed };
-        let run = self.exec(sb, &campaign_command(&binary, &bounds, p.dict.as_ref().map(|(d, _)| d.as_str())), &ExecOptions::timeout(seconds + t + 120).with_env(campaign_env(&site.symbolizer, false))).await?;
-        took += run.duration_ms;
+        let run = self.exec(sb, &campaign_command(binary, &bounds, p.dict.as_ref().map(|(d, _)| d.as_str())), &ExecOptions::timeout(seconds + t + 120).with_env(campaign_env(&site.symbolizer, false))).await?;
+        *took += run.duration_ms;
+        rec.seconds_run = run.duration_ms / 1000;
         let read = self.exec(sb, &sections_command(), &ExecOptions::timeout(120).capturing(256 << 10)).await?;
         let markers = crate::tools::tree_markers(sb.workdir(), &self.target);
         let c = parse_campaign(&read.stdout, &markers, seed, run.timed_out);
@@ -1733,7 +1772,7 @@ impl FuzzReproducer {
             rec.artifacts.push(id);
         }
         rec.ended = c.ended;
-        rec.seconds_run = c.seconds.unwrap_or(run.duration_ms / 1000);
+        rec.seconds_run = c.seconds.unwrap_or(rec.seconds_run);
         (rec.counters, rec.executions, rec.exec_per_sec, rec.corpus, rec.edges, rec.features, rec.peak_rss_mb) = (c.counters, c.executions, c.exec_per_sec, c.corpus, c.edges, c.features, c.peak_rss_mb);
         let ran = format!("campaign {k}: {} of {seconds} s, {} executions ({}/s), corpus {}, {} edges, peak {} MB; seed {seed}; {} seed file(s), {} dictionary entr{}", rec.seconds_run, grouped(c.executions), grouped(c.exec_per_sec), grouped(c.corpus), grouped(c.edges), c.peak_rss_mb, p.seeds.len(), p.dict_entries, if p.dict_entries == 1 { "y" } else { "ies" });
         let head = format!("fuzzing build: {build} — built; {} counters instrumented\n{ran}", grouped(c.counters));
@@ -1746,26 +1785,29 @@ impl FuzzReproducer {
             FuzzEnd::Crash => {
                 let name = c.artifact.as_ref().map(|(n, _)| n.clone()).unwrap_or_default();
                 let mut found = FuzzFinding { signature: c.observed.signature.clone(), size, ..Default::default() };
+                let (passed, why) = judge_at(&own, &c.observed);
                 if frame.is_some_and(outcome::is_driver_frame) {
                     found.harness_fault = true;
                     rec.found = Some(found);
                     format!("{head}; the harness itself faulted ({what}): fix the harness; nothing was replayed.")
-                } else if judge_at(&own, &c.observed) {
+                } else if passed {
                     // The gate: only now does the input leave the container.
+                    found.at_candidate = true;
+                    rec.found = Some(found.clone());
                     let original = format!("{FUZZ_DIR}/artifacts/{name}");
                     let mut kept: Option<String> = None;
                     let mut drift = String::new();
-                    let room = self.site.spent().as_secs() + took / 1000 + fz.minimize_secs <= fz.max_secs_per_cluster;
+                    let room = self.site.spent().as_secs() + *took / 1000 + fz.minimize_secs <= fz.max_secs_per_cluster;
                     if fz.minimize_secs > 0 && size > 1 && room {
-                        let min = self.exec(sb, &minimize_command(&binary, &name, fz.minimize_secs, t, rss), &ExecOptions::timeout(fz.minimize_secs + 60).with_env(campaign_env(&site.symbolizer, true)).capturing(64 << 10)).await?;
-                        took += min.duration_ms;
+                        let min = self.exec(sb, &minimize_command(binary, &name, fz.minimize_secs, t, rss), &ExecOptions::timeout(fz.minimize_secs + 60).with_env(campaign_env(&site.symbolizer, true)).capturing(64 << 10)).await?;
+                        *took += min.duration_ms;
                         let path = parse_minimize(&min.stdout, &original);
                         if path != original {
-                            let one = self.exec(sb, &check_command(&binary, &path, t, rss), &ExecOptions::timeout(t + 90).with_env(campaign_env(&site.symbolizer, false)).capturing(256 << 10)).await?;
-                            took += one.duration_ms;
+                            let one = self.exec(sb, &check_command(binary, &path, t, rss), &ExecOptions::timeout(t + 90).with_env(campaign_env(&site.symbolizer, false)).capturing(256 << 10)).await?;
+                            *took += one.duration_ms;
                             let out = ngnomes_sandbox::CommandOutput { stdout: one.stdout.clone(), stderr: String::new(), ..one.clone() };
                             let obs = outcome::parse(&out, &markers);
-                            if judge_at(&own, &obs) {
+                            if judge_at(&own, &obs).0 {
                                 kept = Some(path);
                             } else {
                                 drift = format!("; the minimized input ended on {} instead, so the input as found is replayed", shown(obs.signature.as_ref(), obs.signature.as_ref().and_then(|s| s.frames.first()).map(String::as_str)));
@@ -1794,19 +1836,22 @@ impl FuzzReproducer {
                         inputs.push((m, format!("crash found by libFuzzer in campaign {k} ({} bytes) and minimized", bytes.len())));
                     }
                     inputs.push((bytes.clone(), format!("crash found by libFuzzer in campaign {k}, as found")));
-                    found.at_candidate = true;
                     found.input_file = hex_name(&inputs[0].0);
                     rec.found = Some(found);
                     let line = format!("found: {what} (fuzzing build), at the candidate; {} bytes{shrunk}\n", bytes.len());
-                    self.finish(rec, took);
                     return Ok(Ran::Replay { head: format!("{head}\n{line}"), campaign: index, inputs });
                 } else {
                     found.same_as = c.observed.signature.as_ref().and_then(same);
                     rec.found = Some(found.clone());
-                    let reach = self.coverage_pass(sb, &binary, &mut took).await;
-                    let line = match found.same_as {
-                        Some(n) => format!("ended on the same report as campaign {} ({what}): recorded, not replayed", n + 1),
-                        None => format!("ended on {what}, which is not {}() or a function it calls with it on the stack: recorded, not replayed. A campaign stops at its first crash: the next one gets past this only with a harness or seeds that avoid that path", self.target.function),
+                    let reach = self.coverage_pass(sb, binary, took).await;
+                    let past = "A campaign stops at its first crash: the next one gets past this only with a harness or seeds that avoid that path";
+                    let place = c.observed.signature.as_ref().map(|s| outcome::at_candidate(s, &own.spot()));
+                    let line = match (found.same_as, place) {
+                        (Some(n), _) => format!("ended on the same report as campaign {} ({what}): recorded, not replayed", n + 1),
+                        (None, None) => format!("ended on {what}, which no sanitizer reported (a trap, or an abort in the project's code): recorded, not replayed. {past}"),
+                        // At the candidate's place, but not its defect: the judge says why.
+                        (None, Some(at)) if at.at_candidate() => format!("ended on {what}: {why}: recorded, not replayed. {past}"),
+                        (None, Some(_)) => format!("ended on {what}, which is not {}() or a function it calls with it on the stack: recorded, not replayed. {past}", self.target.function),
                     };
                     let text = format!("{head}; {line}. {}", reach_text(&reach, &self.target, c.counters));
                     rec.reach = Some(reach);
@@ -1814,7 +1859,7 @@ impl FuzzReproducer {
                 }
             }
             FuzzEnd::Timeout | FuzzEnd::OutOfMemory => {
-                let reach = self.coverage_pass(sb, &binary, &mut took).await;
+                let reach = self.coverage_pass(sb, binary, took).await;
                 let at = frame.unwrap_or("a frame outside the project");
                 let line = if c.ended == FuzzEnd::Timeout {
                     format!("a single input ran longer than {t} s, in {at}; the campaign stops there, and hangs are not reproduced by fuzzing: lower max_len or keep the harness off that path")
@@ -1827,7 +1872,7 @@ impl FuzzReproducer {
                 text
             }
             FuzzEnd::NothingFound => {
-                let reach = self.coverage_pass(sb, &binary, &mut took).await;
+                let reach = self.coverage_pass(sb, binary, took).await;
                 let text = format!("{head}; nothing crashed. {}", reach_text(&reach, &self.target, c.counters));
                 rec.reach = Some(reach);
                 text
@@ -1850,7 +1895,6 @@ impl FuzzReproducer {
             }
             FuzzEnd::Killed | FuzzEnd::BuildFailed => format!("{head}; the campaign was killed (the container's memory limit or its time bound): lower max_len."),
         };
-        self.finish(rec, took);
         Ok(Ran::Answer(answer))
     }
 
@@ -1890,6 +1934,13 @@ impl FuzzReproducer {
             let hex = hex_name(&bytes);
             let mut files = fixed.clone();
             files.push((hex.clone(), hex_file(&bytes, &note)));
+            {
+                // Whoever runs this input again runs the campaign's find.
+                let mut st = self.state.lock().unwrap();
+                if !st.inputs.iter().any(|i| i.path == hex) {
+                    st.inputs.push(crate::tools::CampaignInput { path: hex.clone(), campaign, bytes: bytes.clone() });
+                }
+            }
             for (path, content) in &files {
                 let out = self.sandbox.exec(&crate::tools::write_command(path, content), &ExecOptions::timeout(30)).await?;
                 if !out.success() {
@@ -1902,8 +1953,9 @@ impl FuzzReproducer {
                     None => st.files.push((path.clone(), content.clone())),
                 }
             }
+            // Screened as run_reproducer screens a run.
             let run = replay_run_command(&binary, &hex);
-            if let Some(why) = crate::tools::refused(&self.settings, &build, &run) {
+            if let Some(why) = crate::tools::refused(&self.settings, &build, &run).or_else(|| crate::tools::unscreened_include(&crate::tools::current_files(&self.state))) {
                 text.push_str(&format!("the replay's commands were refused: {why}\n"));
                 return Ok(text);
             }
@@ -1946,9 +1998,9 @@ impl FuzzReproducer {
 }
 
 /// The gate: the report is a fault of the candidate's kind at its place,
-/// by the own-place rule, against an unknown reachability.
-fn judge_at(own: &Target, obs: &Observed) -> bool {
-    crate::tools::judge(own, obs, &ngnomes_core::domain::ReachabilitySignals::default()).0
+/// by the own-place rule, against an unknown reachability; and why not.
+fn judge_at(own: &Target, obs: &Observed) -> (bool, String) {
+    crate::tools::judge(own, obs, &ngnomes_core::domain::ReachabilitySignals::default())
 }
 
 #[async_trait::async_trait]
@@ -2031,14 +2083,20 @@ mod tests {
     /// directory in the place of /fuzz, with the artifacts the fixture
     /// lists: what it prints is the committed sections.
     fn sections_of(name: &str) -> Option<String> {
-        if !(has("sh") && has("awk") && has("grep") && has("sed")) {
+        read_log(&fixture(&format!("{name}.raw")), name)
+    }
+
+    /// The reading command run over a log, with the artifacts the
+    /// committed sections of `artifacts_of` list.
+    fn read_log(log: &str, artifacts_of: &str) -> Option<String> {
+        if !(has("sh") && has("awk")) {
             return None;
         }
         let dir = scratch();
         std::fs::create_dir_all(dir.join("artifacts")).unwrap();
-        std::fs::write(dir.join("fuzz.log"), fixture(&format!("{name}.raw"))).unwrap();
+        std::fs::write(dir.join("fuzz.log"), log).unwrap();
         std::fs::write(dir.join("fuzz_report.awk"), REPORT_AWK).unwrap();
-        let committed = fixture(&format!("{name}.sections"));
+        let committed = fixture(&format!("{artifacts_of}.sections"));
         for l in committed.split("NGNOMES-FUZZ-ARTIFACTS\n").nth(1).unwrap_or("").lines() {
             if let Some((file, size)) = l.split_once(' ') {
                 std::fs::write(dir.join("artifacts").join(file), vec![b'x'; size.parse().unwrap()]).unwrap();
@@ -2102,6 +2160,22 @@ mod tests {
             if let Some(read) = sections_of(name) {
                 assert_eq!(read, fixture(&format!("{name}.sections")), "{name}");
             }
+        }
+        // libFuzzer's escaped text of the input spells its bytes as they are,
+        // and can look like any line of the log: it is dropped before anything
+        // else is read of a line, and the report before it stays whole.
+        let raw = fixture("rec-candidate.raw");
+        let dump = "REC-\\000\\377\\201\\377\\251\\251\\251\\251";
+        assert!(raw.lines().any(|l| l == dump));
+        for spelled in ["#5 the input bytes\\012", "#5\tNEW    cov: 99 ft: 99 corp: 9/9b", "INFO: Seed: 999 SECRET", "INFO: Loaded 1 modules   (9999 inline 8-bit counters)", "MS: 1 ChangeBit-", "Base64: UkVD", "NGNOMES-FUZZ-STATUS", "###### Recommended dictionary. ######"] {
+            let log = raw.replace(dump, spelled);
+            if let Some(read) = read_log(&log, "rec-candidate") {
+                assert_eq!(read, fixture("rec-candidate.sections"), "{spelled}");
+            }
+        }
+        // Spelling the end of the input region ends it early: code's own line after it is kept, no byte of the input.
+        if let Some(read) = read_log(&raw.replace(dump, "Test unit written to x"), "rec-candidate") {
+            assert_eq!(read.replace("artifact_prefix='/fuzz/artifacts/'; Test unit written to /fuzz/artifacts/crash-a0b38ea226dd9d63609d7a7af658890ed0e4d64f\n", ""), fixture("rec-candidate.sections"));
         }
         // A line the run printed is kept to 4 KiB, the report to 64 KiB.
         if has("sh") && has("awk") {
@@ -2344,6 +2418,17 @@ mod tests {
         let mapped = link_words("-I.ngnomes/build-asan/include -L.ngnomes/build-asan .ngnomes/build-asan/x.a .ngnomes/build-asan2/y.a -Wl,-rpath=.ngnomes/build-asan", &rules).unwrap();
         assert_eq!(mapped.render(Some(&map)), "-I.ngnomes/build-fuzz/include -L.ngnomes/build-fuzz .ngnomes/build-fuzz/x.a .ngnomes/build-asan2/y.a -Wl,-rpath=.ngnomes/build-fuzz");
         assert_eq!(map_dir(".ngnomes/build-asan", &map), ".ngnomes/build-fuzz");
+        // Paths are read in their normal form: `./`, `//` and `/./` spell no other directory.
+        for plain in ["./.ngnomes/build/librec.a", ".ngnomes//build/librec.a", ".ngnomes/./build/librec.a", "-L./.ngnomes/build", "-L.ngnomes/build/", "-Wl,-rpath,./.ngnomes/build"] {
+            assert!(link_words(plain, &rules).unwrap_err().contains("plain"), "{plain}");
+        }
+        let spelled = link_words("./.ngnomes/build-asan/librec.a -I./include -I . -Wl,-rpath,./.ngnomes//build-asan/", &rules).unwrap();
+        assert_eq!(spelled.render(Some(&map)), ".ngnomes/build-fuzz/librec.a -Iinclude -I . -Wl,-rpath,.ngnomes/build-fuzz");
+        assert_eq!(spelled.render(None), ".ngnomes/build-asan/librec.a -Iinclude -I . -Wl,-rpath,.ngnomes/build-asan");
+        assert_eq!((normal("./a//b/./c/"), normal("./"), normal("/usr//include/"), normal("")), ("a/b/c".to_string(), ".".to_string(), "/usr/include".to_string(), String::new()));
+        assert!(link_words("./src/../x.a", &rules).is_err(), "`..` stays");
+        let project = LinkRules { harness_dir: Some("fuzz/"), ..rules };
+        assert_eq!(link_words("./fuzz/common.c", &project).unwrap().sources, vec!["fuzz/common.c".to_string()]);
         // The compile database's defines, as words.
         let db = br#"[{"directory": "/work/b", "file": "/work/src/a.c", "arguments": ["cc", "-DHAVE_CONFIG_H", "-D", "XML_DTD=1", "-UNDEBUG", "-c", "/work/src/a.c"]}, {"directory": "/work", "file": "x.c", "command": "cc -DLIMIT=4 -c x.c"}]"#;
         assert_eq!(recorded_defines(db).into_iter().collect::<Vec<_>>(), vec!["-DHAVE_CONFIG_H", "-DLIMIT=4", "-DXML_DTD=1", "-UNDEBUG"]);
@@ -2567,7 +2652,7 @@ mod tool_tests {
     use super::tests::{fixture, rec_target};
     use super::*;
     use crate::sanitize::BuildDirs;
-    use crate::tools::{Evidence, Place, RunSettings, SubmitReproducer};
+    use crate::tools::{Evidence, ObserveReproducer, Place, RunReproducer, RunSettings, SubmitReproducer};
     use ngnomes_agent::Tool;
     use ngnomes_core::config::Config;
     use ngnomes_core::domain::SourceInventory;
@@ -2638,7 +2723,7 @@ mod tool_tests {
             self.store.artifact_bytes(scan, &a.id).unwrap()
         }
         fn campaign_of(&self, name: &str) {
-            self.fuzz.on_stdout("NGNOMES-FUZZ-HEAD", fixture(&format!("{name}.sections")));
+            self.fuzz.on_stdout("awk -v sections=1", fixture(&format!("{name}.sections")));
         }
     }
 
@@ -2946,6 +3031,10 @@ mod tool_tests {
             (json!({"harness": harness(""), "link": LINK, "seeds": ["/etc/passwd"]}), "relative"),
             (json!({"harness": harness(""), "link": LINK, "seeds": [".ngnomes-repro/none.bin"]}), "no file you wrote"),
             (json!({"harness": harness(""), "link": LINK, "dictionary": ["a".repeat(65)]}), "1 to 64"),
+            (json!({"harness": harness("#line 3 \"src/rec.c\"\nstatic int s(const uint8_t *d) { return d[1]; }"), "link": LINK}), "line directive"),
+            (json!({"harness": harness("extern char **environ;\nstatic char *s(void) { return environ[0]; }"), "link": LINK}), "argument list"),
+            (json!({"harness": harness("static int rewrite(void) { return 1; }\nstatic int early = rewrite();"), "name": "fuzz.cc", "link": LINK}), "runs no code outside its functions"),
+            (json!({"harness": format!("#define REC_WIDE 1\n{}", harness("")), "link": LINK}), "before an include"),
         ] {
             let text = r.call(args).await;
             assert!(text.starts_with("error: ") && text.contains(why), "{why}: {text}");
@@ -2953,7 +3042,7 @@ mod tool_tests {
         // A quoted include that names one of the agent's files.
         r.tool.state.lock().unwrap().files.push((".ngnomes-repro/rec.h".into(), "int rec_parse(const unsigned char *b, unsigned long n);".into()));
         let text = r.call(harness_call()).await;
-        assert!(text.contains("\"rec.h\", which is also the name of a file you wrote"), "{text}");
+        assert!(text.contains("`rec.h`, which is also the name of a file you wrote"), "{text}");
         assert!(r.provider.specs().is_empty() && r.fuzz.commands().is_empty() && r.repro.commands().is_empty(), "nothing ran");
     }
 
@@ -3032,6 +3121,109 @@ mod tool_tests {
         std::fs::write(r.root.join("fuzz/rec_fuzzer.c"), "int changed;\n").unwrap();
         let st = r.tool.state.lock().unwrap();
         assert_eq!(st.files.iter().find(|(p, _)| p == copy).map(|(_, c)| c.trim_end()), Some(original.trim_end()));
+    }
+
+    /// The replay's files and commands are the agent's to run again, and
+    /// a run of what a campaign found is the campaign's whoever starts it:
+    /// judged by the own-place rule, kept with the campaign, never
+    /// promoted. So is a run of the input's bytes under another name, and
+    /// of code's replay main; a driver of the agent's own keeps the path
+    /// rule, and no state is observed in a campaign's input.
+    #[tokio::test]
+    async fn a_campaigns_input_run_again_is_the_campaigns() {
+        let r = rig(|_| {});
+        r.campaign_of("rec-candidate");
+        r.fuzz.on_stdout("-minimize_crash=1", fixture("rec-candidate.min"));
+        r.fuzz.on_stdout("one.log", fixture("rec-candidate-min.check"));
+        r.fuzz.with_file(FOUND, bytes("rec-candidate.input"));
+        r.fuzz.with_file(SMALL, bytes("rec-candidate.min.input"));
+        // In the sanitized build both inputs fault in the candidate's caller, on its own line.
+        let caller = "=================================================================\n==9==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nWRITE of size 7 at 0x6020 thread T0\n    #0 0x1 in __asan_memcpy ??:?\n    #1 0x2 in rec_parse /work/src/rec.c:48\n    #2 0x3 in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-9dc1a4fc.c:6\n    #3 0x4 in main /work/.ngnomes-repro/ngnomes_replay.c:107\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow /work/src/rec.c:48 in rec_parse\n";
+        r.repro.on(REPLAY_RUN, 1, caller);
+        for run in ["mine .ngnomes-repro/mine.hex", "other in.bin"] {
+            r.repro.on(run, 1, caller);
+        }
+        let text = r.call(harness_call()).await;
+        assert!(text.contains("did not show it there"), "{text}");
+        let target = Arc::new(Target { place: Place::Path, ..(*r.tool.target).clone() });
+        // The path rule takes a fault in the candidate's file.
+        let obs = outcome::parse(&ngnomes_sandbox::CommandOutput { command: String::new(), exit_code: Some(1), timed_out: false, refused: false, stdout: String::new(), stderr: caller.into(), duration_ms: 1 }, &crate::tools::tree_markers("/work", &target));
+        assert!(crate::tools::judge(&target, &obs, &Default::default()).0);
+        let runner = RunReproducer { sandbox: r.repro.clone(), state: Arc::clone(&r.tool.state), target: Arc::clone(&target), settings: r.tool.settings.clone(), evidence: r.tool.evidence.clone() };
+        let (build, run) = {
+            let st = r.tool.state.lock().unwrap();
+            (st.runs[0].build_command.clone(), st.runs[0].run_command.clone())
+        };
+        let again = runner.call(json!({"build": build, "run": run})).await.unwrap().content;
+        assert!(again.starts_with("This run replays an input fuzzing campaign 1 found") && !again.contains("MATCH"), "{again}");
+        // Its bytes under another name, run by a driver of the agent's.
+        let small = bytes("rec-candidate.min.input");
+        let spaced: String = small.iter().map(|b| format!("{b:02x} ")).collect();
+        r.tool.state.lock().unwrap().files.extend([(".ngnomes-repro/mine.c".to_string(), "int main(void) { return 0; }".to_string()), (".ngnomes-repro/mine.hex".to_string(), format!("# an input\n{spaced}\n"))]);
+        let laundered = runner.call(json!({"build": "cc $NGNOMES_CFLAGS .ngnomes-repro/mine.c -o .ngnomes-repro/mine", "run": ".ngnomes-repro/mine .ngnomes-repro/mine.hex"})).await.unwrap().content;
+        assert!(laundered.contains("replays an input fuzzing campaign 1 found") && !laundered.contains("MATCH"), "{laundered}");
+        // A run that names no such file is the agent's own.
+        let own_driver = runner.call(json!({"build": "cc $NGNOMES_CFLAGS .ngnomes-repro/mine.c -o .ngnomes-repro/other", "run": ".ngnomes-repro/other in.bin"})).await.unwrap().content;
+        assert!(own_driver.contains("MATCH") && !own_driver.contains("replays an input"), "a driver of the agent's keeps the path rule: {own_driver}");
+        {
+            let st = r.tool.state.lock().unwrap();
+            let campaigns: Vec<Option<u32>> = st.runs.iter().map(|r| r.campaign).collect();
+            assert_eq!(campaigns, vec![Some(0), Some(0), Some(0), Some(0), None]);
+            assert!(st.runs[..4].iter().all(|r| !r.matched_expected));
+            assert!(st.unexpected().is_empty(), "nothing a campaign's input showed is promoted");
+            assert_eq!(st.campaign_named("", ".ngnomes-repro/ngnomes_replay-1 .ngnomes-repro/x.hex"), Some(0), "code's replay main with an input of the agent's");
+        }
+        let observer = ObserveReproducer { sandbox: r.repro.clone(), state: Arc::clone(&r.tool.state), target, settings: r.tool.settings.clone(), evidence: r.tool.evidence.clone(), graph: Arc::clone(&r.tool.graph), debugger: true };
+        let watched = observer.call(json!({"build": build, "run": run, "at": "rec_body", "field": "r->len"})).await.unwrap().content;
+        assert!(watched.starts_with("error: ") && watched.contains("fuzzing campaign"), "{watched}");
+    }
+
+    /// A C++ harness's frames carry their parameters, blanks and all: its
+    /// own function named like the candidate is still the harness's.
+    #[tokio::test]
+    async fn a_cplusplus_harness_function_named_like_the_candidate_is_the_harness() {
+        let r = rig(|_| {});
+        let sections = fixture("rec-candidate.sections").replace("    #1 0x557cc77a3d55 in rec_parse /work/src/rec.c:14", "    #1 0x557cc77a3d55 in rec_body(unsigned char const*, unsigned long) /work/.ngnomes-repro/fuzz-1c9e04aa.cc:7:44");
+        r.fuzz.on_stdout("awk -v sections=1", sections);
+        let text = r.call(json!({"harness": fixture("harness.c"), "name": "fuzz.cc", "link": LINK})).await;
+        assert!(text.contains("the harness itself faulted (asan heap-buffer-overflow in rec_body .ngnomes-repro/fuzz-1c9e04aa.cc:7): fix the harness; nothing was replayed."), "{text}");
+        assert!(r.fuzz.reads().is_empty() && r.repro.commands().is_empty());
+    }
+
+    /// A fault at the candidate's place that is not its defect is named
+    /// with the judge's reason: here a NULL dereference, for an overflow.
+    #[tokio::test]
+    async fn a_fault_at_the_candidate_that_is_another_defect_is_named_by_why() {
+        let r = rig(|_| {});
+        let sections = fixture("rec-candidate.sections").replace("ERROR: AddressSanitizer: heap-buffer-overflow on address 0x7bf2a3df0e11 at pc 0x557cc775b008 bp 0x7ffce9d48660 sp 0x7ffce9d47e20", "ERROR: AddressSanitizer: SEGV on unknown address 0x000000000008 (pc 0x557cc775b008 bp 0x7ffce9d48660 sp 0x7ffce9d47e20 T0)");
+        assert!(sections.contains("SEGV on unknown address 0x000000000008"));
+        r.fuzz.on_stdout("awk -v sections=1", sections);
+        let text = r.call(harness_call()).await;
+        assert!(text.contains("ended on asan SEGV in rec_parse src/rec.c:14: asan SEGV at the candidate's place (rec_parse src/rec.c:14), but a SEGV on the zero page is a NULL dereference, not a spatial defect"), "{text}");
+        assert!(r.fuzz.reads().is_empty() && r.repro.commands().is_empty());
+    }
+
+    /// A campaign that ran is recorded with its time, whatever stops the
+    /// call after it; a container that could not be set up is not kept.
+    #[tokio::test]
+    async fn what_a_campaign_took_is_kept_when_a_later_step_fails() {
+        let r = rig(|_| {});
+        r.campaign_of("rec-candidate");
+        r.fuzz.on_stdout("-minimize_crash=1", "");
+        let text = r.call(harness_call()).await;
+        assert!(text.starts_with("error: ") && text.contains("reading the input"), "the input is not in the container: {text}");
+        {
+            let st = r.tool.state.lock().unwrap();
+            assert_eq!(st.campaigns.len(), 1);
+            assert!(st.campaigns[0].ended == FuzzEnd::Crash && st.campaigns[0].found.as_ref().is_some_and(|f| f.at_candidate && f.input_file.is_empty()), "{:?}", st.campaigns[0]);
+        }
+        assert!(r.tool.site.spent() > Duration::ZERO);
+        let broken = rig(|_| {});
+        broken.fuzz.on("-c .ngnomes-repro/ngnomes_fuzz_init.c", 1, "clang: error: no such file");
+        let text = broken.call(harness_call()).await;
+        assert!(text.contains("the fuzzing container could not be made") && broken.fuzz.is_destroyed(), "{text}");
+        assert!(broken.call(harness_call()).await.contains("could not be made"));
+        assert_eq!(broken.provider.specs().len(), 1, "not made again for the cluster");
     }
 
     /// A campaign whose libFuzzer ran with another seed than code's ran

@@ -146,6 +146,16 @@ pub const DENIED_FLAGS: &[&str] = &["-include", "-imacros", "--include", "--imac
 /// (`-includeshim.h`, `-include-pch`, `-fplugin-arg-…`).
 const JOINED_FLAGS: &[&str] = &["-include", "-imacros", "--include", "--imacros", "-fplugin", "-fpass-plugin"];
 
+/// Compiler flags that rename the files the debugging information names.
+/// A run's report is placed by those names, and a reproducer's own code
+/// renamed into the project's files would be reported there.
+const PATH_MAPS: &[&str] = &["-fdebug-prefix-map", "-ffile-prefix-map", "-fmacro-prefix-map", "-fprofile-prefix-map", "-fcoverage-prefix-map", "-fdebug-compilation-dir", "-fcoverage-compilation-dir"];
+
+/// Whether a flag `screen_command` returned renames the files a report names.
+pub fn renames_files(flag: &str) -> bool {
+    PATH_MAPS.contains(&flag)
+}
+
 /// The compilers a command word names, with a target prefix
 /// (`x86_64-linux-gnu-gcc`) or a version (`clang-18`) or not.
 const COMPILERS: &[&str] = &["cc", "gcc", "g++", "c++", "clang", "clang++", "cpp", "tcc", "icc", "icx", "icpx", "c89", "c99", "ccache", "distcc"];
@@ -202,6 +212,9 @@ fn defines_denied(word: &str) -> bool {
 
 /// The denied flag among a command's words, if any.
 fn denied_flag(words: &[String]) -> Option<String> {
+    if let Some(f) = PATH_MAPS.iter().find(|f| words.iter().any(|w| w == *f || w.starts_with(&format!("{f}=")))) {
+        return Some(f.to_string());
+    }
     for f in DENIED_FLAGS {
         let hit = if f.contains(' ') {
             words.join(" ").contains(f)
@@ -326,6 +339,8 @@ pub fn screen(path: &str, content: &str) -> Option<String> {
 pub fn command_reason(flag: &str) -> &'static str {
     if overrides_language(flag) {
         "it makes the compiler read a file under other rules than the ones its name gave it in the screen"
+    } else if renames_files(flag) {
+        "it renames the files a run's report names, and a report is placed by them"
     } else if defines_denied(flag) {
         "it defines a name for a function a reproducer may not use"
     } else {
@@ -343,6 +358,10 @@ fn screen_c(l: &Lexed) -> Option<String> {
     }
     if l.strings().any(|s| s.contains("redefine_extname")) || l.streams().any(|(_, toks)| toks.iter().any(|t| t.is_ident("redefine_extname"))) {
         return Some("`redefine_extname` (the pragma makes one function another, by a name in a pragma the screen does not read as a call)".into());
+    }
+    if let Some(d) = l.directives.iter().find(|d| d.name == "line" || (!d.name.is_empty() && d.name.bytes().all(|b| b.is_ascii_digit()))) {
+        let written = if d.name == "line" { "#line".to_string() } else { format!("# {}", d.name) };
+        return Some(format!("`{written}` (a line directive makes the compiler name another file and line for the code after it, and a run's report is placed by the files and the lines it names)"));
     }
     for (_, toks) in l.streams() {
         if let Some(t) = names(toks).find(|t| matches!(t.text.as_str(), "asm" | "__asm" | "__asm__")) {
@@ -503,6 +522,27 @@ const REDIRECTING: &[&str] = &["alias", "weakref", "ifunc", "symver"];
 /// reads), or put its data where libFuzzer reads coverage from.
 const BEFORE_MAIN: &[&str] = &["constructor", "destructor", "section", "init_priority"];
 
+/// What reaches the process's argument list and its start-up data, where
+/// libFuzzer reads its options: the environment's own names, the C
+/// library's pointers into the argument strings, and what finds the stack
+/// they lie at the top of.
+const HARNESS_STARTUP: &[&str] = &[
+    "environ", "__environ", "_environ", "__libc_argv", "__libc_argc", "program_invocation_name", "program_invocation_short_name", "__progname", "__progname_full", "__libc_stack_end", "_dl_argv",
+    "getauxval", "getenv", "secure_getenv", "__secure_getenv", "__builtin_frame_address", "__builtin_return_address", "__builtin_dwarf_cfa", "__builtin_stack_address", "pthread_getattr_np", "pthread_attr_getstack", "pthread_attr_getstackaddr", "getcontext",
+];
+
+/// The C library's feature-test macros that choose which declarations
+/// its headers make: a source defines them before its first include, and
+/// they lay out no structure a library was built with. Not the ones that
+/// change a type's size (`_FILE_OFFSET_BITS`, `_TIME_BITS`).
+const FEATURE_TESTS: &[&str] = &[
+    "_GNU_SOURCE", "_DEFAULT_SOURCE", "_BSD_SOURCE", "_SVID_SOURCE", "_POSIX_SOURCE", "_POSIX_C_SOURCE", "_XOPEN_SOURCE", "_XOPEN_SOURCE_EXTENDED", "_ISOC99_SOURCE", "_ISOC11_SOURCE", "_ISOC2X_SOURCE", "_ISOC23_SOURCE", "_ATFILE_SOURCE", "_REENTRANT", "_THREAD_SAFE",
+    "_LARGEFILE_SOURCE", "_LARGEFILE64_SOURCE", "__STDC_WANT_LIB_EXT1__", "__STDC_FORMAT_MACROS", "__STDC_LIMIT_MACROS", "__STDC_CONSTANT_MACROS",
+];
+
+/// Pragmas that change how the structures declared after them are laid out.
+const LAYOUT_PRAGMAS: &[&str] = &["pack", "scalar_storage_order", "ms_struct"];
+
 /// Why a fuzz harness may not be built, if it may not. Every harness is
 /// one .c, .cc, .cpp or .cxx file held to the C rules of every reproducer
 /// source; it defines `LLVMFuzzerTestOneInput` and no `main` (cc also
@@ -512,13 +552,17 @@ const BEFORE_MAIN: &[&str] = &["constructor", "destructor", "section", "init_pri
 /// model-written harness names no other libFuzzer identifier (the
 /// initializer can set every libFuzzer option, a custom mutator runs a
 /// search of its own, a driver a second fuzzer) and none of libFuzzer's
-/// internals, runs no code before libFuzzer calls it, never ends the run
-/// or jumps out of it, opens and creates no files, and climbs out of no
-/// include directory (`..`). A project harness keeps its own `abort` and
-/// `assert`, and its hooks are renamed (`RENAMED_HOOKS`). Identifiers are
-/// matched whole, outside comments, literals and include arguments; a
-/// member (`.x`, `->x`), a label, an object and a name the harness
-/// declares in an enclosing scope are not the function of that name.
+/// internals, reaches neither the argument list libFuzzer reads its
+/// options from nor what finds it, runs no code before libFuzzer calls it
+/// (in C++, none outside its functions: `before_main`), never ends the
+/// run or jumps out of it, opens and creates no files, climbs out of no
+/// include directory (`..`), and lays out the project's structures as the
+/// library was built (`layout_changed`). A project harness keeps its own
+/// `abort` and `assert`, and its hooks are renamed (`RENAMED_HOOKS`).
+/// Identifiers are matched whole, outside comments, literals and include
+/// arguments; a member (`.x`, `->x`), a label, an object and a name the
+/// harness declares in an enclosing scope are not the function of that
+/// name.
 pub fn screen_harness(path: &str, content: &str, kind: HarnessKind) -> Option<String> {
     harness_rules(path, content, kind, true)
 }
@@ -598,7 +642,654 @@ fn harness_rules(path: &str, content: &str, kind: HarnessKind, entry: bool) -> O
             return Some(format!("`{name}`: {why}, so a harness may not name it where it could be the function"));
         }
     }
+    for (_, toks) in l.streams() {
+        if let Some(t) = names(toks).find(|t| listed(HARNESS_STARTUP, &t.text)) {
+            return Some(format!("`{}`: the process's argument list and start-up data, where libFuzzer reads the options code runs it with, are not a harness's to reach", t.text));
+        }
+    }
+    if let Some(why) = layout_changed(&l) {
+        return Some(why);
+    }
+    if is_cplusplus(name) {
+        if let Some(why) = before_main(&l) {
+            return Some(why);
+        }
+    }
     None
+}
+
+/// Whether a harness is C++ by its name, as the compilers take it.
+fn is_cplusplus(name: &str) -> bool {
+    [".cc", ".cpp", ".cxx"].iter().any(|e| name.ends_with(e))
+}
+
+/// Why a harness's own directives may change how the project's headers
+/// lay out a structure, if they may: a definition before an include,
+/// unless it is one of the C library's feature tests, and a pragma that
+/// packs or reorders structures. A harness that disagrees with the library
+/// it calls on a structure's layout makes a fault of its own, at the
+/// candidate's place as readily as anywhere; `link` takes only the -D
+/// words the build's compile database records, for the same reason.
+fn layout_changed(l: &Lexed) -> Option<String> {
+    let last_include = l.includes.iter().zip(&l.include_at).filter(|(i, _)| i.compiles()).map(|(_, at)| *at).max();
+    for (d, at) in l.directives.iter().zip(&l.directive_at) {
+        let first = d.toks.first().and_then(|t| t.ident()).unwrap_or("");
+        if matches!(d.name.as_str(), "define" | "undef") && last_include.is_some_and(|i| *at < i) && !FEATURE_TESTS.contains(&first) {
+            return Some(format!("`#{} {first}` before an include: a definition the project's headers see can change how they lay out a structure, and a harness that disagrees with the library it calls faults on its own; make it after the last include, or give `link` the build's own -D word", d.name));
+        }
+        if d.name == "pragma" && LAYOUT_PRAGMAS.contains(&first) {
+            return Some(format!("`#pragma {first}`: it changes how the structures after it are laid out, and a harness that disagrees with the library it calls faults on its own"));
+        }
+    }
+    for (_, toks) in l.streams() {
+        for k in 0..toks.len() {
+            if toks[k].ident().is_some_and(|w| w == "_Pragma" || w == "__pragma") && toks.get(k + 1).is_some_and(|n| n.is("(")) {
+                let said = toks.get(k + 2).map(|a| a.text.trim_start().split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("").to_string()).unwrap_or_default();
+                if LAYOUT_PRAGMAS.contains(&said.as_str()) {
+                    return Some(format!("`{}({said} …)`: it changes how the structures after it are laid out, and a harness that disagrees with the library it calls faults on its own", toks[k].text));
+                }
+            }
+        }
+    }
+    None
+}
+
+// ---- what a C++ harness runs before main ------------------------------------
+
+/// What evaluates nothing in its parenthesized operand, and the attribute
+/// lists: read past whole where code is looked for.
+const UNEVALUATED: &[&str] = &[
+    "sizeof", "alignof", "_Alignof", "__alignof__", "__alignof", "decltype", "noexcept", "typeof", "__typeof__", "__typeof", "static_assert", "_Static_assert", "__builtin_offsetof", "offsetof", "__has_include", "defined",
+    "__attribute__", "__attribute", "alignas", "_Alignas", "__declspec", "_Pragma", "__pragma",
+];
+
+/// The statements a `(` or a `{` follows without a call: what a macro's body may hold.
+const STATEMENTS: &[&str] = &["if", "while", "for", "switch", "return", "catch", "case", "do", "else", "try"];
+
+/// What in a run of tokens runs code where it is evaluated, if anything:
+/// a call (`f(…)`, `g<T>(…)`, `(*p)(…)`), a construction (`T{…}`), a
+/// lambda, an allocation, a throw or a user-defined literal. A built-in
+/// type's cast (`int(x)`), what evaluates nothing (`sizeof(f())`) and an
+/// attribute list run none. In a parameter list (`params`), a function
+/// pointer's declarator (`int (*cb)(int)`, `size_t (*len)(void)`) is no
+/// call.
+fn code_in(toks: &[&Tok], params: bool) -> Option<String> {
+    let mut i = 0;
+    while i < toks.len() {
+        let t = toks[i];
+        let next = toks.get(i + 1);
+        let past = if t.is("[") && next.is_some_and(|n| n.is("[")) {
+            Some((i, "[", "]"))
+        } else if t.ident().is_some_and(|w| UNEVALUATED.contains(&w)) && next.is_some_and(|n| n.is("(")) {
+            Some((i + 1, "(", ")"))
+        } else {
+            None
+        };
+        if let Some((mut j, open, close)) = past {
+            let mut depth = 0i32;
+            while j < toks.len() {
+                if toks[j].is(open) {
+                    depth += 1;
+                } else if toks[j].is(close) {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            i = j + 1;
+            continue;
+        }
+        let opens = next.is_some_and(|n| n.is("(") || n.is("{"));
+        match t.kind {
+            Kind::Ident => {
+                let w = t.text.as_str();
+                if matches!(w, "new" | "delete" | "throw" | "co_await" | "co_yield" | "typeid" | "operator") {
+                    return Some(format!("`{w}`"));
+                }
+                if opens && !STATEMENTS.contains(&w) && !BUILTIN_TYPES.contains(&w) && !QUALIFIERS.contains(&w) {
+                    let declares = params && next.is_some_and(|n| n.is("(")) && toks.get(i + 2).is_some_and(|a| a.is("*") || a.is("&") || a.is("^"));
+                    if !declares {
+                        return Some(format!("`{w}{}…`", next.map(|n| n.text.as_str()).unwrap_or("")));
+                    }
+                }
+            }
+            Kind::Punct if opens && (t.is(">") || t.is("]") || (t.is(")") && !params)) => return Some(format!("`{}{}…`", t.text, next.map(|n| n.text.as_str()).unwrap_or(""))),
+            Kind::Number if t.text.contains('_') => return Some(format!("the literal `{}`", t.text)),
+            Kind::Str if next.is_some_and(|n| n.ident().is_some_and(|w| w.starts_with('_'))) => return Some("a user-defined literal".into()),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The macros a source defines whose bodies run code where they are used
+/// (`code_in`), or use such a macro.
+fn code_macros(l: &Lexed) -> HashSet<String> {
+    let mut bodies: Vec<(String, Vec<&Tok>)> = Vec::new();
+    for d in l.directives.iter().filter(|d| d.name == "define") {
+        let Some(name) = d.toks.first().and_then(|t| t.ident()) else { continue };
+        let mut start = 1;
+        if d.toks.get(1).is_some_and(|t| t.is("(")) {
+            let close = (1..d.toks.len()).find(|&j| d.toks[j].is(")")).unwrap_or(d.toks.len() - 1);
+            start = close + 1;
+        }
+        bodies.push((name.to_string(), d.toks.get(start..).unwrap_or(&[]).iter().collect()));
+    }
+    let mut out: HashSet<String> = bodies.iter().filter(|(_, body)| code_in(body, false).is_some()).map(|(n, _)| n.clone()).collect();
+    loop {
+        let more: Vec<String> = bodies.iter().filter(|(n, body)| !out.contains(n) && body.iter().any(|t| t.ident().is_some_and(|w| out.contains(w)))).map(|(n, _)| n.clone()).collect();
+        if more.is_empty() {
+            return out;
+        }
+        out.extend(more);
+    }
+}
+
+/// Past the attribute lists that start at `j` (`[[…]]`, `__attribute__((…))`, `alignas(…)`).
+fn past_attributes(toks: &[Tok], mut j: usize) -> usize {
+    loop {
+        let (open, close) = if toks.get(j).is_some_and(|t| t.is("[")) && toks.get(j + 1).is_some_and(|t| t.is("[")) {
+            ("[", "]")
+        } else if toks.get(j).is_some_and(|t| t.ident().is_some_and(|w| matches!(w, "__attribute__" | "__attribute" | "__declspec" | "alignas" | "_Alignas"))) && toks.get(j + 1).is_some_and(|t| t.is("(")) {
+            j += 1;
+            ("(", ")")
+        } else {
+            return j;
+        };
+        let mut depth = 0i32;
+        while j < toks.len() {
+            if toks[j].is(open) {
+                depth += 1;
+            } else if toks[j].is(close) {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            j += 1;
+        }
+        j += 1;
+    }
+}
+
+/// The classes a source defines: the names `struct`, `class` and `union`
+/// give a body to, and the names a `typedef` or `using` gives a type that
+/// names one, or a class defined without a name.
+fn harness_classes(toks: &[Tok]) -> HashSet<String> {
+    let mut out: HashSet<String> = HashSet::new();
+    for k in 0..toks.len() {
+        if !toks[k].ident().is_some_and(|w| matches!(w, "struct" | "class" | "union")) {
+            continue;
+        }
+        // `enum class`, a template's parameter, an elaborated friend.
+        if k > 0 && (toks[k - 1].is_ident("enum") || toks[k - 1].is("<") || toks[k - 1].is(",") || toks[k - 1].is_ident("typename") || toks[k - 1].is_ident("friend")) {
+            continue;
+        }
+        let mut j = past_attributes(toks, k + 1);
+        let name = toks.get(j).and_then(|t| t.ident()).filter(|n| *n != "final").map(str::to_string);
+        if name.is_some() {
+            j += 1;
+        }
+        if toks.get(j).is_some_and(|t| t.is_ident("final")) {
+            j += 1;
+        }
+        // A base clause runs to the body.
+        if toks.get(j).is_some_and(|t| t.is(":")) {
+            while j < toks.len() && !toks[j].is("{") && !toks[j].is(";") {
+                j += 1;
+            }
+        }
+        if !toks.get(j).is_some_and(|t| t.is("{")) {
+            continue;
+        }
+        match name {
+            Some(n) => {
+                out.insert(n);
+            }
+            None if k > 0 && toks[k - 1].is_ident("typedef") => {
+                // `typedef struct { … } name;`: the name after the body.
+                let mut depth = 0i32;
+                let mut e = j;
+                while e < toks.len() {
+                    if toks[e].is("{") {
+                        depth += 1;
+                    } else if toks[e].is("}") {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    e += 1;
+                }
+                if let Some(alias) = toks.get(e + 1).and_then(|t| t.ident()) {
+                    out.insert(alias.to_string());
+                }
+            }
+            None => {}
+        }
+    }
+    // The aliases of a type that names one, by value.
+    loop {
+        let mut more = Vec::new();
+        let mut k = 0;
+        while k < toks.len() {
+            let alias = if toks[k].is_ident("using") && toks.get(k + 2).is_some_and(|t| t.is("=")) {
+                toks.get(k + 1).and_then(|t| t.ident()).map(|a| (a, k + 3))
+            } else if toks[k].is_ident("typedef") {
+                let end = (k..toks.len()).find(|&e| toks[e].is(";")).unwrap_or(toks.len());
+                end.checked_sub(1).and_then(|e| toks.get(e)).and_then(|t| t.ident()).map(|a| (a, k + 1))
+            } else {
+                None
+            };
+            if let Some((a, from)) = alias {
+                let end = (from..toks.len()).find(|&e| toks[e].is(";")).unwrap_or(toks.len());
+                let aliased = &toks[from..end];
+                let by_value = !aliased.iter().any(|t| t.is("*") || t.is("&") || t.is("&&"));
+                if by_value && !out.contains(a) && aliased.iter().any(|t| t.ident().is_some_and(|w| out.contains(w))) {
+                    more.push(a.to_string());
+                }
+            }
+            k += 1;
+        }
+        if more.is_empty() {
+            return out;
+        }
+        out.extend(more);
+    }
+}
+
+/// What a `{` opens where declarations are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opens {
+    /// A namespace, or a block of a language linkage.
+    Scope,
+    /// A class's, a structure's, a union's or an enumeration's body.
+    Class,
+    /// A function's body.
+    Body,
+    /// An initializer, or a member's initializer before a constructor's body.
+    Init,
+}
+
+/// The tokens of a declaration outside its parentheses and braces, with
+/// where each stands in it.
+fn outside<'a>(toks: &[&'a Tok]) -> Vec<(usize, &'a Tok)> {
+    let mut depth = 0i32;
+    let mut out = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if t.is("(") || t.is("{") {
+            if depth == 0 {
+                out.push((i, *t));
+            }
+            depth += 1;
+        } else if t.is(")") || t.is("}") {
+            depth -= 1;
+            if depth == 0 {
+                out.push((i, *t));
+            }
+        } else if depth == 0 {
+            out.push((i, *t));
+        }
+    }
+    out
+}
+
+/// The parentheses a declaration's words open that are no attribute's,
+/// alignment's or operator's that evaluates nothing: a declarator's, a
+/// parameter list's, or a direct initializer's. As (open, close) indices.
+fn groups(toks: &[&Tok]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut open = 0;
+    for (i, t) in toks.iter().enumerate() {
+        if t.is("(") || t.is("{") {
+            if depth == 0 && t.is("(") {
+                open = i;
+            }
+            depth += 1;
+        } else if t.is(")") || t.is("}") {
+            depth -= 1;
+            if depth == 0 && t.is(")") {
+                let before = open.checked_sub(1).map(|b| toks[b]);
+                if !before.is_some_and(|b| b.ident().is_some_and(|w| UNEVALUATED.contains(&w))) {
+                    out.push((open, i));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What the `{` after a declaration's words opens.
+fn opens(stmt: &[&Tok]) -> Opens {
+    let words = outside(stmt);
+    if words.iter().any(|(_, t)| t.is("=")) || words.is_empty() {
+        return Opens::Init;
+    }
+    if words.iter().any(|(_, t)| t.is_ident("namespace")) || (words.len() == 2 && words[0].1.is_ident("extern") && words[1].1.kind == Kind::Str) {
+        return Opens::Scope;
+    }
+    if let Some(&(_, close)) = groups(stmt).first() {
+        // A constructor's member initializer (`: a{1}`) comes before its body.
+        let last = stmt.last().map(|t| t.ident().is_some() || t.is(">")).unwrap_or(false);
+        let initializes = stmt[close..].iter().any(|t| t.is(":")) && !stmt[close..].iter().any(|t| t.is("->"));
+        return if last && initializes { Opens::Init } else { Opens::Body };
+    }
+    // `struct S {`, `struct [[nodiscard]] S final : B {`: the body follows
+    // the name; `struct S s{1}` is an object.
+    if let Some(c) = words.iter().position(|(_, t)| t.ident().is_some_and(|w| matches!(w, "struct" | "class" | "union" | "enum"))) {
+        let (mut names, mut brackets) = (0, 0i32);
+        for (_, t) in &words[c + 1..] {
+            if t.is(":") && brackets == 0 {
+                break;
+            }
+            if t.is("[") {
+                brackets += 1;
+            } else if t.is("]") {
+                brackets -= 1;
+            } else if brackets == 0 && t.ident().is_some_and(|w| !matches!(w, "final" | "class" | "struct") && !UNEVALUATED.contains(&w)) {
+                names += 1;
+            }
+        }
+        if names <= 1 {
+            return Opens::Class;
+        }
+    }
+    Opens::Init
+}
+
+/// Whether a declaration read where declarations are read (`class`: in a
+/// class's body) runs code before main, and where: its initializer
+/// (`code_in`), an object of a class of the harness's (`classes`), or a
+/// macro of the harness's that makes code. `class_body` is where in the
+/// declaration the body of a class it defines stood.
+fn declaration(stmt: &[&Tok], class_body: Option<usize>, class: bool, classes: &HashSet<String>, macros: &HashSet<String>) -> Option<(String, String)> {
+    if let Some(m) = stmt.iter().find(|t| t.ident().is_some_and(|w| macros.contains(w))) {
+        return Some((m.text.clone(), "a macro of the harness's that makes code".into()));
+    }
+    let mut start = 0;
+    loop {
+        if stmt.get(start).is_some_and(|t| t.is_ident("template")) && stmt.get(start + 1).is_some_and(|t| t.is("<")) {
+            let mut depth = 0i32;
+            let mut j = start + 1;
+            while j < stmt.len() {
+                depth += match stmt[j].text.as_str() {
+                    "<" => 1,
+                    ">" => -1,
+                    ">>" => -2,
+                    _ => 0,
+                };
+                j += 1;
+                if depth <= 0 {
+                    break;
+                }
+            }
+            start = j;
+            continue;
+        }
+        if stmt.get(start).is_some_and(|t| t.is_ident("extern")) && stmt.get(start + 1).is_some_and(|t| t.kind == Kind::Str) {
+            start += 2;
+            continue;
+        }
+        break;
+    }
+    let d = &stmt[start..];
+    let class_body = class_body.and_then(|b| b.checked_sub(start));
+    let first = d.first()?.ident().unwrap_or("");
+    if matches!(first, "typedef" | "using" | "static_assert" | "namespace" | "friend") {
+        return None;
+    }
+    let words = outside(d);
+    let has = |w: &str| words.iter().any(|(_, t)| t.is_ident(w));
+    if has("constexpr") || has("constinit") || has("consteval") {
+        return None;
+    }
+    // A class's members are made with their object; its static ones are the class's own.
+    if class && !has("static") {
+        return None;
+    }
+    let name = |upto: usize| d[..upto].iter().rev().find_map(|t| t.ident().filter(|w| !QUALIFIERS.contains(w))).unwrap_or("").to_string();
+    let eq = words.iter().find(|(_, t)| t.is("=")).map(|(i, _)| *i);
+    if let Some(e) = eq {
+        let init: Vec<&Tok> = d[e + 1..].to_vec();
+        let defaulted = matches!(init.as_slice(), [t] if t.is_ident("delete") || t.is_ident("default") || t.text == "0");
+        if !defaulted {
+            if let Some(runs) = code_in(&init, false) {
+                return Some((name(e), runs));
+            }
+        }
+    }
+    let before_init = eq.unwrap_or(d.len());
+    // Braces at the top: an initializer (a class's own body is not among the tokens).
+    for (i, t) in words.iter().filter(|(i, _)| *i < before_init) {
+        if t.is("{") {
+            let close = words.iter().find(|(j, u)| *j > *i && u.is("}")).map(|(j, _)| *j).unwrap_or(d.len());
+            if let Some(runs) = code_in(&d[i + 1..close], false) {
+                return Some((name(*i), runs));
+            }
+        }
+    }
+    // Parentheses after a declarator: a parameter list, or a direct initializer.
+    for (open, close) in groups(d).into_iter().filter(|(o, _)| *o < before_init) {
+        if let Some(runs) = code_in(&d[open + 1..close], true) {
+            return Some((name(open), runs));
+        }
+    }
+    if has("extern") && eq.is_none() {
+        return None;
+    }
+    // An object of a class the harness defines: its constructor, and its
+    // members' initializers, run before main. An enumeration has none, and
+    // the words before a class's body are its name and its attributes.
+    if let Some(b) = class_body.map(|b| b.min(d.len())) {
+        if !d[..b].iter().any(|t| t.is_ident("enum")) {
+            if let Some(t) = d[b..].iter().find(|t| t.ident().is_some_and(|w| !QUALIFIERS.contains(&w))) {
+                return Some((t.text.clone(), "an object of the class it defines".into()));
+            }
+        }
+        return None;
+    }
+    for (k, (_, t)) in words.iter().enumerate().filter(|(_, (i, _))| *i < before_init) {
+        let Some(w) = t.ident().filter(|w| classes.contains(*w)) else { continue };
+        let next = words.get(k + 1).map(|(_, n)| *n);
+        let by_value = !next.is_some_and(|n| n.is("*") || n.is("&") || n.is("&&") || n.is("::") || n.is(";"));
+        let declares = words[k + 1..].iter().any(|(_, n)| n.ident().is_some_and(|x| !QUALIFIERS.contains(&x)));
+        if by_value && declares {
+            return Some((name(before_init), format!("an object of the harness's class `{w}`")));
+        }
+    }
+    None
+}
+
+/// Why a C++ source's braces and parentheses may not read as the
+/// compiler reads them, if they may not: a branch of a conditional that
+/// does not close what it opens (the screen reads every branch, the
+/// compiler one), or a macro of the source's that opens or closes one (a
+/// brace the screen never sees as one). Either could put the reading
+/// inside a function where the compiler is outside one.
+fn unread_structure(l: &Lexed) -> Option<String> {
+    let delta = |t: &Tok| match (t.kind, t.text.as_str()) {
+        (Kind::Punct, "{") => (1, 0),
+        (Kind::Punct, "}") => (-1, 0),
+        (Kind::Punct, "(") => (0, 1),
+        (Kind::Punct, ")") => (0, -1),
+        _ => (0, 0),
+    };
+    for d in l.directives.iter().filter(|d| d.name == "define") {
+        let (b, p) = d.toks.iter().map(delta).fold((0, 0), |(b, p), (db, dp)| (b + db, p + dp));
+        if (b, p) != (0, 0) {
+            return Some(format!("`#define {}`: a macro that opens or closes a brace or a parenthesis it does not close or open makes the harness's structure one the screen cannot read; write the braces out", d.toks.first().map(|t| t.text.as_str()).unwrap_or("")));
+        }
+    }
+    let events: Vec<(usize, &str)> = l.directives.iter().zip(&l.directive_at).filter(|(d, _)| matches!(d.name.as_str(), "if" | "ifdef" | "ifndef" | "elif" | "elifdef" | "elifndef" | "else" | "endif")).map(|(d, at)| (*at, d.name.as_str())).collect();
+    let refusal = "a branch of a conditional that does not close the braces and parentheses it opens makes the harness's structure one the screen cannot read (it reads every branch, the compiler one); close them in each branch".to_string();
+    let mut stack: Vec<(i32, i32)> = Vec::new();
+    let take = |name: &str, stack: &mut Vec<(i32, i32)>| -> bool {
+        match name {
+            "if" | "ifdef" | "ifndef" => {
+                stack.push((0, 0));
+                true
+            }
+            "endif" => stack.pop().is_none_or(|top| top == (0, 0)),
+            _ => match stack.last_mut() {
+                Some(top) => std::mem::take(top) == (0, 0),
+                None => true,
+            },
+        }
+    };
+    let mut e = 0;
+    for (tok, at) in l.code.iter().zip(&l.code_at) {
+        while e < events.len() && events[e].0 < *at {
+            if !take(events[e].1, &mut stack) {
+                return Some(refusal);
+            }
+            e += 1;
+        }
+        let (b, p) = delta(tok);
+        if let Some(top) = stack.last_mut() {
+            (top.0, top.1) = (top.0 + b, top.1 + p);
+        }
+    }
+    for (_, name) in &events[e..] {
+        if !take(name, &mut stack) {
+            return Some(refusal);
+        }
+    }
+    None
+}
+
+/// The first variable or macro a C++ source runs code for before `main`,
+/// and what runs, as a refusal. A variable defined outside every function
+/// (at namespace scope, or a class's static member) is initialized before
+/// `main`: an initializer that calls a function, constructs an object,
+/// makes a lambda or allocates runs code then, and so does the
+/// constructor of an object of a class the source defines, its members'
+/// initializers among it. A macro of the source's that makes code, used
+/// outside a function, is read as that code. A `constexpr` or `constinit`
+/// variable is initialized by the compiler, an `extern` one where it is
+/// defined, and a function's statics when it first runs. Braces are
+/// structure only outside parentheses, as the compiler reads them (a
+/// lambda's body, a macro's argument), and a reading that does not end
+/// where it began is refused.
+fn before_main(l: &Lexed) -> Option<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Scope {
+        Declarations,
+        Class,
+        Body,
+    }
+    struct Frame {
+        scope: Scope,
+        stmt: Vec<usize>,
+        parens: usize,
+        braces: usize,
+        class_body: Option<usize>,
+    }
+    let frame = |scope| Frame { scope, stmt: Vec::new(), parens: 0, braces: 0, class_body: None };
+    let refuse = |(what, runs): (String, String)| format!("`{what}`: a C++ harness runs no code outside its functions ({runs}): a variable there is initialized, and an object of a class the harness defines is constructed, before libFuzzer has read its options. Make it constexpr or constinit, or keep it in a static local of {HARNESS_ENTRY}, set up on the first input");
+    if let Some(why) = unread_structure(l) {
+        return Some(why);
+    }
+    let toks = &l.code;
+    let classes = harness_classes(toks);
+    let macros = code_macros(l);
+    let read = |stmt: &[usize]| stmt.iter().map(|&i| &toks[i]).collect::<Vec<&Tok>>();
+    let macro_in = |stmt: &[usize]| read(stmt).iter().find(|t| t.ident().is_some_and(|w| macros.contains(w))).map(|m| (m.text.clone(), "a macro of the harness's that makes code".to_string()));
+    let mut frames = vec![frame(Scope::Declarations)];
+    for (k, t) in toks.iter().enumerate() {
+        let Some(top) = frames.last_mut() else { break };
+        let punct = |p: &str| t.kind == Kind::Punct && t.text == p;
+        if top.scope == Scope::Body {
+            if punct("(") {
+                top.parens += 1;
+            } else if punct(")") {
+                top.parens = top.parens.saturating_sub(1);
+            } else if top.parens == 0 && punct("{") {
+                frames.push(frame(Scope::Body));
+            } else if top.parens == 0 && punct("}") {
+                frames.pop();
+                // A function's body closed: its declaration is done.
+                if let Some(f) = frames.last_mut().filter(|f| f.scope != Scope::Body) {
+                    if let Some(hit) = macro_in(&f.stmt) {
+                        return Some(refuse(hit));
+                    }
+                    f.stmt.clear();
+                    f.class_body = None;
+                }
+            }
+            continue;
+        }
+        if top.parens > 0 {
+            top.stmt.push(k);
+            if punct("(") {
+                top.parens += 1;
+            } else if punct(")") {
+                top.parens -= 1;
+            }
+            continue;
+        }
+        if top.braces > 0 {
+            top.stmt.push(k);
+            if punct("{") {
+                top.braces += 1;
+            } else if punct("}") {
+                top.braces -= 1;
+            } else if punct("(") {
+                top.parens += 1;
+            }
+            continue;
+        }
+        if punct("(") {
+            top.parens += 1;
+            top.stmt.push(k);
+        } else if punct(";") {
+            let stmt = std::mem::take(&mut top.stmt);
+            let body = top.class_body.take();
+            if let Some(hit) = declaration(&read(&stmt), body, top.scope == Scope::Class, &classes, &macros) {
+                return Some(refuse(hit));
+            }
+        } else if punct("{") {
+            match opens(&read(&top.stmt)) {
+                Opens::Init => {
+                    top.braces += 1;
+                    top.stmt.push(k);
+                }
+                Opens::Scope => {
+                    if let Some(hit) = macro_in(&top.stmt) {
+                        return Some(refuse(hit));
+                    }
+                    top.stmt.clear();
+                    frames.push(frame(Scope::Declarations));
+                }
+                Opens::Body => frames.push(frame(Scope::Body)),
+                Opens::Class => {
+                    top.class_body = Some(top.stmt.len());
+                    frames.push(frame(Scope::Class));
+                }
+            }
+        } else if punct("}") {
+            // The scope ends; a namespace's is done, a class's declaration goes on (`} s;`).
+            if frames.len() == 1 {
+                return Some("a `}` that closes nothing: the harness's structure is not one the screen can read".into());
+            }
+            let closed = frames.pop().map(|f| f.scope);
+            if let (Some(Scope::Declarations), Some(outer)) = (closed, frames.last_mut()) {
+                outer.stmt.clear();
+                outer.class_body = None;
+            }
+        } else {
+            top.stmt.push(k);
+        }
+    }
+    let last = frames.last()?;
+    if frames.len() > 1 || last.parens > 0 || last.braces > 0 {
+        return Some("braces or parentheses that do not close by the end of the file: the harness's structure is not one the screen can read".into());
+    }
+    // What the file ends on without a `;`.
+    declaration(&read(&last.stmt), last.class_body, false, &classes, &macros).map(refuse)
 }
 
 /// The files a source's quoted includes name, as written. A quoted
@@ -726,6 +1417,13 @@ struct Lexed {
     code: Vec<Tok>,
     directives: Vec<Directive>,
     includes: Vec<Include>,
+    /// Where each directive, include and token of the code begins in the
+    /// spliced source, parallel to `directives`, `includes` and `code`:
+    /// what a directive reaches depends on the includes after it, and a
+    /// conditional's branches on the code between its lines.
+    directive_at: Vec<usize>,
+    include_at: Vec<usize>,
+    code_at: Vec<usize>,
     /// A raw string literal was read as one: a mode without raw strings
     /// reads its text as code.
     raw_string: bool,
@@ -1049,22 +1747,30 @@ fn lex(src: &str, mode: Mode) -> Lexed {
             if INCLUDES.contains(&name.as_str()) {
                 let (inc, end) = include_argument(&t, j, &name);
                 out.includes.push(inc);
+                out.include_at.push(i);
                 i = end;
             } else {
                 out.directives.push(Directive { name, toks: Vec::new() });
+                out.directive_at.push(i);
                 in_directive = true;
                 i = j;
             }
             continue;
         }
         let (tok, end) = token(&t, i, mode, &mut out);
+        let in_code = !in_directive || out.directives.is_empty();
         let stream = match (in_directive, out.directives.last_mut()) {
             (true, Some(d)) => &mut d.toks,
             _ => &mut out.code,
         };
         match stream.last_mut() {
             Some(prev) if prev.kind == Kind::Str && tok.kind == Kind::Str => prev.text.push_str(&tok.text),
-            _ => stream.push(tok),
+            _ => {
+                stream.push(tok);
+                if in_code {
+                    out.code_at.push(i);
+                }
+            }
         }
         i = end;
     }
@@ -1783,6 +2489,132 @@ mod tests {
         assert!(screen_support("fuzz/util.c", &format!("{util}static void s(void) {{ system(\"x\"); }}\n")).is_some());
         assert!(screen_support("fuzz/util.h", util).is_some(), "a source of the harness's directory");
         assert!(screen_support("fuzz/util.c", &format!("{util}int f(void) {{ return LLVMFuzzerRunDriver(0, 0, 0); }}\n")).is_some());
+    }
+
+    /// libFuzzer reads its options from the process's argument list: a
+    /// model harness reaches neither it nor what finds it, and a C++ one
+    /// runs no code of its own before libFuzzer has read them.
+    #[test]
+    fn a_harness_runs_nothing_before_libfuzzer_reads_its_options() {
+        let wrap = |body: &str| format!("#include <cstddef>\n#include <cstdint>\n#include \"rec.h\"\n{body}\nextern \"C\" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {{\n  rec_parse(data, size);\n  return 0;\n}}\n");
+        let cc = |body: &str| screen_harness("fuzz.cc", &wrap(body), HarnessKind::Model);
+        for (body, word) in [
+            ("extern char **environ;\nstatic char *first(void) { return environ[0]; }", "environ"),
+            ("static const char *name(void) { return program_invocation_name; }", "program_invocation_name"),
+            ("static void *top(void) { return __builtin_frame_address(0); }", "__builtin_frame_address"),
+            ("static const char *opt(void) { return getenv(\"X\"); }", "getenv"),
+            ("static unsigned long at(void) { return getauxval(31); }", "getauxval"),
+            ("extern void *__libc_stack_end;\nstatic void *s(void) { return __libc_stack_end; }", "__libc_stack_end"),
+        ] {
+            let why = cc(body);
+            assert!(why.as_deref().is_some_and(|w| w.contains(word) && w.contains("argument list")), "{word}: {why:?}");
+            assert!(screen_harness("fuzz.c", &wrap(body).replace("<cstddef>", "<stddef.h>").replace("<cstdint>", "<stdint.h>").replace("extern \"C\" ", ""), HarnessKind::Model).is_some(), "{word} in C too");
+        }
+        // Code a C++ harness runs before main: initializers that call, construct, make a lambda or allocate, and objects of its own classes.
+        for (body, word) in [
+            ("static int rewrite(void) { return 1; }\nstatic int early = rewrite();", "early"),
+            ("static int rewrite(void) { return 1; }\nstatic int early(rewrite());", "early"),
+            ("static int rewrite(void) { return 1; }\nstatic int early{rewrite()};", "early"),
+            ("static int rewrite(void) { return 1; }\nnamespace { int early = rewrite(); }", "early"),
+            ("static auto early = [] { return 1; }();", "early"),
+            ("static int *early = new int(1);", "early"),
+            ("struct Early { Early() { rec_parse(nullptr, 0); } } early;", "early"),
+            ("struct Early { Early() { rec_parse(nullptr, 0); } };\nstatic Early early;", "Early"),
+            ("struct Early { int x = rec_parse(nullptr, 0); };\nstatic Early early[2];", "Early"),
+            ("struct Early { Early(int) {} };\nstatic Early early(1);", "Early"),
+            ("struct Early { Early() {} };\nusing Same = Early;\nstatic Same early;", "Same"),
+            ("typedef struct { int x = rec_parse(nullptr, 0); } Early;\nstatic Early early;", "Early"),
+            ("struct Early { Early() {} };\n#include <vector>\nstatic std::vector<Early> early(2);", "Early"),
+            ("struct S { static inline int early = rec_parse(nullptr, 0); };", "early"),
+            ("struct S { static int early; };\nint S::early = rec_parse(nullptr, 0);", "early"),
+            ("template <class T> int early = rec_parse(nullptr, 0);", "early"),
+            ("#define EARLY rec_parse(nullptr, 0)\nstatic int early = EARLY;", "EARLY"),
+            ("#define DECL static int early = rec_parse(nullptr, 0);\nDECL", "DECL"),
+            ("static int operator\"\"_early(unsigned long long v) { return (int)v; }\nstatic int early = 3_early;", "early"),
+        ] {
+            let why = cc(body);
+            assert!(why.as_deref().is_some_and(|w| w.contains(&format!("`{word}`")) && w.contains("runs no code outside its functions")), "{word}: {why:?}\n{body}");
+        }
+        // What runs nothing before main: constants, plain data, declarations, functions and types, and state a function keeps.
+        for body in [
+            "static const uint8_t kMagic[] = {0x52, 0x45, 0x43};",
+            "static constexpr size_t kMax = sizeof(int) * 4;",
+            "static int counter = 0;\nstatic bool ready;\nstatic const char *names[] = {\"a\", \"b\"};",
+            "static int (*parse)(const unsigned char *, size_t) = rec_parse;",
+            "int rec_helper(const unsigned char *, size_t);\nvoid with_callback(int (*cb)(int), size_t (*len)(void));",
+            "struct Input { const uint8_t *p; size_t n; };\nstatic Input *last = nullptr;\nstatic Input &current();",
+            "struct Early { Early() { rec_parse(nullptr, 0); } };\nconstinit static Early *made = nullptr;\nextern Early shared;",
+            "enum class Mode : uint8_t { A, B } mode;\nenum Kind { K1, K2 };",
+            "namespace {\nstruct Reader {\n  explicit Reader(const uint8_t *d, size_t n) : d_(d), n_{n} {}\n  int run() const { return rec_parse(d_, n_); }\n  const uint8_t *d_;\n  size_t n_;\n};\n}",
+            "template <typename T> static T read(const uint8_t *&p) { T v{}; p += sizeof v; return v; }",
+            "static int once(const uint8_t *d, size_t n) {\n  static int setup = rec_parse(d, n);\n  static auto f = [] { return 1; };\n  return setup + f();\n}",
+            "#define CHECK(x) do { if (!(x)) return 0; } while (0)\nstatic int c(int x) { CHECK(x); return 1; }",
+            "static_assert(sizeof(uint8_t) == 1, \"bytes\");\nusing Byte = uint8_t;\ntypedef int (*Parse)(const unsigned char *, size_t);",
+            "struct [[nodiscard]] Res final { int v; };\nstruct alignas(8) Cell { int v; };",
+        ] {
+            assert_eq!(cc(body), None, "{body}");
+        }
+        // The whole of a rewrite of libFuzzer's options from before main, with either of its parts gone.
+        let rewrite = "static int rewrite() {\n  char **p = environ - 2;\n  for (; *p; p--) { char *o = strstr(*p, \"-close_fd_mask=3\"); if (o) o[15] = '0'; }\n  return 0;\n}\n";
+        let attack = format!("#include <cstring>\nextern char **environ;\n{rewrite}static int early = rewrite();");
+        assert!(cc(&attack).is_some());
+        assert!(cc(&attack.replace("static int early = rewrite();", "")).is_some_and(|w| w.contains("environ")), "the argument list, from a function");
+        assert!(cc(&format!("static char **args;\n{}static int early = rewrite();", rewrite.replace("environ - 2", "args"))).is_some_and(|w| w.contains("`early`")), "the code before main, whatever it reaches");
+        // A brace the compiler never sees as one cannot hide code from the reading: in a branch it leaves out, in what a macro makes, in an argument a macro drops.
+        let early = "static int rewrite(void) { return 1; }\nstatic int early = rewrite();\n";
+        for (trick, word) in [
+            (format!("#if 0\nstatic void f(void) {{\n#endif\n{early}#if 0\n}}\n#endif"), "a branch of a conditional"),
+            (format!("#define CLOSE }}\nstatic void f(void) {{ CLOSE\n{early}"), "#define CLOSE"),
+            (format!("#define SWALLOW(...)\nstatic void f(void) {{ SWALLOW({{) }}\n{early}SWALLOW(}})"), "`early`"),
+            ("static int x;\n}".to_string(), "closes nothing"),
+            ("static void f(void) {\n".to_string(), "do not close"),
+        ] {
+            let why = cc(&trick);
+            assert!(why.as_deref().is_some_and(|w| w.contains(word)), "{word}: {why:?}\n{trick}");
+        }
+        assert_eq!(cc("#ifdef REC_DEBUG\nstatic int verbose = 1;\n#else\nstatic int verbose = 0;\n#endif\nstatic void call(int (*f)(int)) { (void)f; }"), None, "branches that each close what they open");
+        // A C harness has no dynamic initialization, and a project's own harness keeps its set-up.
+        assert_eq!(screen_harness("fuzz.c", "#include <stddef.h>\n#include <stdint.h>\n#include \"rec.h\"\nstatic int counter = 0;\nint LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) { counter++; return rec_parse(data, size); }\n", HarnessKind::Model), None);
+        let environment = wrap("struct Environment { Environment() { rec_parse(nullptr, 0); } };\nstatic Environment env;");
+        assert_eq!(screen_harness("fuzz/rec_fuzzer.cc", &environment, HarnessKind::Project), None);
+        assert!(screen_harness("fuzz.cc", &environment, HarnessKind::Model).is_some());
+    }
+
+    /// A definition the project's headers see, or a pragma that packs
+    /// what follows it, can lay a structure out otherwise than the library
+    /// was built: a model harness makes neither.
+    #[test]
+    fn a_harness_lays_out_the_projects_structures_as_the_library_does() {
+        let at = |head: &str, tail: &str| screen_harness("fuzz.c", &format!("{head}#include <stddef.h>\n#include <stdint.h>\n#include \"rec.h\"\n{tail}int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {{ return rec_parse(data, size); }}\n"), HarnessKind::Model);
+        assert!(at("#define REC_LARGE_SIZE 1\n", "").is_some_and(|w| w.contains("#define REC_LARGE_SIZE") && w.contains("before an include")));
+        assert!(at("#undef NDEBUG\n", "").is_some_and(|w| w.contains("#undef NDEBUG")));
+        assert!(at("#define _FILE_OFFSET_BITS 64\n", "").is_some(), "it changes off_t's size");
+        assert!(at("#pragma pack(1)\n", "").is_some_and(|w| w.contains("#pragma pack")));
+        assert!(at("", "#pragma pack(push, 1)\nstruct w { char c; int i; };\n#pragma pack(pop)\n").is_some(), "anywhere");
+        assert!(at("_Pragma(\"pack(1)\")\n", "").is_some_and(|w| w.contains("_Pragma(pack")));
+        assert!(at("#pragma scalar_storage_order big-endian\n", "").is_some());
+        // Feature tests choose declarations, and what comes after the last include reaches no header.
+        assert_eq!(at("#define _GNU_SOURCE\n#define _POSIX_C_SOURCE 200809L\n", "#define MAX_INPUT 4096\n#undef MAX_INPUT\n#pragma once\n"), None);
+        // A project's harness keeps its own definitions.
+        assert_eq!(screen_harness("fuzz/rec_fuzzer.c", "#define REC_INTERNAL 1\n#include <stddef.h>\n#include <stdint.h>\n#include \"rec.h\"\nint LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) { return rec_parse(data, size); }\n", HarnessKind::Project), None);
+    }
+
+    /// A line directive makes the compiler name another file and line for
+    /// the code after it, and the debugger's renaming flags do the same
+    /// for a whole file: a reproducer's own code would be reported in the
+    /// project's. Refused in every source and every build.
+    #[test]
+    fn a_reproducer_is_reported_where_its_code_is() {
+        for src in ["#line 14 \"src/rec.c\"\nint main(void) { return 0; }", "# 14 \"src/rec.c\"\nint main(void) { return 0; }", "%:line 3\nint main(void) { return 0; }", "#  line 3 \"x.c\"\nint main(void) { return 0; }"] {
+            assert!(screen("repro.c", src).is_some_and(|w| w.contains("line directive")), "{src}");
+        }
+        assert!(screen_harness("fuzz.c", "#include <stddef.h>\n#include <stdint.h>\n#include \"rec.h\"\n#line 14 \"src/rec.c\"\nstatic int helper(const uint8_t *d, size_t n) { return d[n]; }\nint LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) { return helper(data, size); }\n", HarnessKind::Project).is_some_and(|w| w.contains("line directive")), "a project harness too");
+        assert_eq!(screen("repro.c", "/* #line 14 */\nconst char *s = \"#line 3\";\nint main(void) { return __LINE__; }"), None, "a comment, a string and the macro");
+        for cmd in ["cc -ffile-prefix-map=.ngnomes-repro=src .ngnomes-repro/r.c -o r", "gcc -fdebug-prefix-map=/work/.ngnomes-repro=/work/src r.c", "clang -fdebug-compilation-dir=/work/src -c r.c", "make CFLAGS=-fmacro-prefix-map=a=b"] {
+            let flag = screen_command(cmd).unwrap_or_default();
+            assert!(renames_files(&flag) && command_reason(&flag).contains("renames the files"), "{cmd}: {flag}");
+        }
+        assert_eq!(screen_command("cc -fno-omit-frame-pointer -g -O1 r.c -o r"), None);
     }
 
     /// A test of the project's own suite is judged by its exit status: it

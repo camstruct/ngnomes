@@ -2,14 +2,14 @@
 # Writes the libFuzzer fixtures of ngnomes-repro's fuzzing tests: real
 # campaign logs, minimizations, single-input checks, coverage passes and a
 # replay (the raw logs as `.raw`), and the sections code reads of them,
-# with every path rewritten to the containers' /work and /fuzz. Run by hand wherever clang has
-# libFuzzer and gcc has AddressSanitizer (a build image after a scan's
-# toolchain backfill, or a workstation):
+# with every path rewritten to the containers' /work, /fuzz and /tmp. Run
+# by hand wherever clang has libFuzzer and gcc has AddressSanitizer (a
+# build image after a scan's toolchain backfill, or a workstation):
 #
 #   sh crates/ngnomes-repro/tests/fixtures/fuzz/gen.sh [OUT_DIR]
 #
 # The commands are the shapes fuzz.rs runs, with this script's scratch
-# directories in the place of /work and /fuzz. The tests only read what
+# directories in the place of /work, /fuzz and /tmp. The tests only read what
 # it wrote, and name values of the committed run (counts, hashes, sizes):
 # a new run, or one on another toolchain, writes other values, and the
 # tests that name them are brought to it.
@@ -47,13 +47,12 @@ export ASAN_SYMBOLIZER_PATH
 export TMPDIR="$tmp"
 SEED=2716
 
-rewrite() { sed -e "s#$W#/work#g" -e "s#$F#/fuzz#g"; }
+# libFuzzer names its TMPDIR in fork mode: the containers' is /tmp.
+rewrite() { sed -e "s#$W#/work#g" -e "s#$F#/fuzz#g" -e "s#$tmp#/tmp#g"; }
 
 # The reading command (fuzz::sections_command).
 sections() {
-    echo NGNOMES-FUZZ-HEAD; grep -E '^INFO: ' "$F/fuzz.log" | head -n 40 | head -c 4000
-    echo NGNOMES-FUZZ-REPORT; awk -f "$F/fuzz_report.awk" "$F/fuzz.log"
-    echo NGNOMES-FUZZ-STATUS; grep -E '^#[0-9]+[[:space:]]' "$F/fuzz.log" | tail -n 2 | sed -e 's/ MS: .*//'
+    awk -v sections=1 -f "$F/fuzz_report.awk" "$F/fuzz.log"
     echo NGNOMES-FUZZ-ARTIFACTS; for a in "$F"/artifacts/*; do [ -f "$a" ] && echo "${a##*/} $(wc -c < "$a")"; done | head -n 20
 }
 

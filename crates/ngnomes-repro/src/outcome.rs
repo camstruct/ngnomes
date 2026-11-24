@@ -149,7 +149,7 @@ fn assertion_frame(line: &str) -> Option<String> {
         let inner = rest.rsplit('(').next()?.trim_end_matches(')').trim_end_matches('.');
         let mut parts = inner.split(':').map(str::trim);
         let (file, func, ln) = (parts.next()?, parts.next()?, parts.next()?);
-        return Some(format!("{func} {file}:{ln}"));
+        return Some(format!("{} {file}:{ln}", function_name(func)));
     }
     let before = l.split("Assertion").next()?;
     let mut parts: Vec<&str> = before.split(':').map(str::trim).filter(|p| !p.is_empty()).collect();
@@ -160,7 +160,8 @@ fn assertion_frame(line: &str) -> Option<String> {
     let ln = parts.pop()?;
     let file = parts.pop()?;
     ln.parse::<u32>().ok()?;
-    Some(format!("{func} {file}:{ln}"))
+    // glibc names a C++ function as `int parse(const char*)`.
+    Some(format!("{} {file}:{ln}", function_name(func)))
 }
 
 fn signal_from_exit(code: Option<i32>, text: &str) -> Option<CrashSignature> {
@@ -315,8 +316,8 @@ fn summary_signature(lines: &[&str], tree_markers: &[&str]) -> Option<CrashSigna
         let frames = match rest.rsplit_once(" in ") {
             Some((before, function)) => {
                 let loc = before.split_whitespace().last().unwrap_or("");
-                let function = function.split_whitespace().next().unwrap_or("");
-                frame(&format!("#0 0x0 in {function} {loc}"), tree_markers).into_iter().collect()
+                // A C++ function keeps its parameters, blanks and all.
+                frame(&format!("#0 0x0 in {} {loc}", function.trim()), tree_markers).into_iter().collect()
             }
             None => Vec::new(),
         };
@@ -477,19 +478,16 @@ fn is_frame_line(l: &str) -> bool {
 
 fn frame(l: &str, tree_markers: &[&str]) -> Option<String> {
     // `#0 0x55e4 in inflate /work/inflate.c:1234:9`, `… in inflate (/work/libz.so+0x1234)`,
-    // or ThreadSanitizer's `#0 inflate /work/inflate.c:1234 (libz.so+0x1234) (BuildId: …)`.
+    // ThreadSanitizer's `#0 inflate /work/inflate.c:1234 (libz.so+0x1234) (BuildId: …)`,
+    // or a C++ function with its parameters, `… in parse(unsigned char const*, unsigned long) /work/p.cc:7:44`.
     let rest = match l.split_once(" in ") {
         Some((_, rest)) => rest.trim(),
         None => l.split_once(' ')?.1.trim(),
     };
-    let mut parts = rest.splitn(2, ' ');
-    let func = parts.next()?.trim();
-    let loc = parts.next()?.trim();
-    if loc.starts_with('(') {
-        return None; // unsymbolised library frame
-    }
-    // Drop a trailing `(module+0x…) (BuildId: …)`.
-    let loc = loc.split(" (").next().unwrap_or(loc).trim();
+    // An unsymbolised library frame names no location.
+    let (func, loc) = split_location(rest)?;
+    let func = function_name(func);
+    let func = func.as_str();
     // The path without its `:line[:column]`.
     let path = {
         let mut p = loc;
@@ -525,6 +523,107 @@ fn frame(l: &str, tree_markers: &[&str]) -> Option<String> {
     }
     let loc = segs.join(":");
     Some(format!("{} {}", func, strip_workdir(&loc)))
+}
+
+/// A frame's text after `in` as its function and its location, once the
+/// `(module+0x…)` and `(BuildId: …)` that may follow the location are
+/// dropped. A C name is the first word, and the location the rest. A
+/// demangled C++ name keeps its parameter list, blanks and all
+/// (`parse(unsigned char const*, unsigned long)`): the location is then
+/// the last word outside parentheses. `None` for a frame that names no
+/// location: an unsymbolised one (`inflate (/work/libz.so+0x1234)`), or
+/// one whose last word is no path (`<null>`, the `const` of a method).
+fn split_location(rest: &str) -> Option<(&str, &str)> {
+    let mut body = rest.trim_end();
+    while body.ends_with(')') {
+        let Some(open) = matching_open(body) else { break };
+        if open == 0 || !body[..open].ends_with(char::is_whitespace) {
+            break;
+        }
+        body = body[..open].trim_end();
+    }
+    let at = if body.contains('(') {
+        let mut depth = 0i32;
+        let (mut outside, mut last) = (None, None);
+        for (i, c) in body.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                c if c.is_whitespace() => {
+                    last = Some(i);
+                    if depth == 0 {
+                        outside = Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Parentheses that do not balance (a name cut short) leave the last blank.
+        if depth == 0 { outside } else { last }?
+    } else {
+        body.find(char::is_whitespace)?
+    };
+    let (func, loc) = (body[..at].trim(), body[at..].trim());
+    (!func.is_empty() && loc.contains([':', '/', '.']) && !loc.starts_with('(')).then_some((func, loc))
+}
+
+/// Where the `(` is that closes with the `)` ending `s`.
+fn matching_open(s: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, c) in s.char_indices().rev() {
+        match c {
+            ')' => depth += 1,
+            '(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The function a frame names, as one word: a demangled C++ name without
+/// its parameter list and the qualifiers after it (`const`, `&&`), the
+/// return type a template's name carries, an anonymous namespace, and the
+/// blanks left in template arguments. `rec_body(unsigned char const*,
+/// unsigned long)` is `rec_body`, `int read<int>(unsigned char const*&)`
+/// is `read<int>`; a C name is itself. Frames are two words, the function
+/// and the place, wherever they are read.
+fn function_name(func: &str) -> String {
+    if !func.contains(|c: char| c.is_whitespace() || c == '(') {
+        return func.to_string();
+    }
+    let without = func.replace("(anonymous namespace)::", "");
+    let mut s = without.trim();
+    loop {
+        let before = s;
+        for q in ["const", "volatile", "noexcept", "&&", "&"] {
+            if let Some(rest) = s.strip_suffix(q).filter(|r| r.ends_with(|c: char| c.is_whitespace() || c == ')')) {
+                s = rest.trim_end();
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    if s.ends_with(')') {
+        if let Some(open) = matching_open(s).filter(|o| *o > 0) {
+            s = s[..open].trim_end();
+        }
+    }
+    let (mut depth, mut start) = (0i32, 0);
+    for (i, c) in s.char_indices() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            c if c.is_whitespace() && depth == 0 => start = i + c.len_utf8(),
+            _ => {}
+        }
+    }
+    s[start..].chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 /// The tree's source file a path names, however the build spelled it, and
@@ -640,11 +739,19 @@ fn frame_function(frame: &str) -> &str {
     name.split('(').next().unwrap_or(name)
 }
 
-/// The file and the line a frame lies at.
+/// The file and the line a frame lies at: its last word.
 fn frame_line(frame: &str) -> Option<(&str, u32)> {
-    let loc = frame.split_whitespace().nth(1)?;
+    let loc = frame.split_whitespace().skip(1).last()?;
     let (file, line) = loc.rsplit_once(':')?;
     Some((file, line.parse().ok()?))
+}
+
+/// Whether two frames lie at one line of one file, however each spelled the path.
+fn same_line(a: &str, b: &str) -> bool {
+    match (frame_line(a), frame_line(b)) {
+        (Some((fa, la)), Some((fb, lb))) => la == lb && same_file(fa, fb),
+        _ => false,
+    }
 }
 
 /// Whether two paths name one file: the same path, or one the end of the
@@ -675,7 +782,9 @@ pub fn at_candidate(sig: &CrashSignature, spot: &Spot) -> Innermost {
         return Innermost::Driver(first.clone());
     }
     let mut frames: Vec<&String> = sig.frames.iter().filter(|f| !is_driver_frame(f)).collect();
-    if frames.len() > 1 && frame_function(frames[0]) == "?" && frame_line(frames[0]).is_some() && frame_line(frames[0]) == frame_line(frames[1]) {
+    // UBSan's line names its file as the compiler was given it
+    // (`../../src/a.c`), the stack's frames as the tree does.
+    if frames.len() > 1 && frame_function(frames[0]) == "?" && same_line(frames[0], frames[1]) {
         frames.remove(0);
     }
     let inner = frames[0];
@@ -841,8 +950,9 @@ pub fn family_matches(family: CweFamily, obs: &Observed) -> bool {
 pub const DRIVER_DIR: &str = ".ngnomes-repro";
 
 /// Is this frame (`function file:line`) inside the reproducer's own files?
+/// The place is the frame's last word, whatever words the function took.
 pub fn is_driver_frame(frame: &str) -> bool {
-    frame.split_whitespace().nth(1).map(|loc| loc.contains(DRIVER_DIR)).unwrap_or(false)
+    frame.split_whitespace().skip(1).last().is_some_and(|loc| loc.contains(DRIVER_DIR))
 }
 
 /// The two accesses of a data-race report: for each access stack, its
@@ -1323,8 +1433,35 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert!(at(&["? src/rec.c:40", "rec_len src/rec.c:40", "rec_body src/rec.c:12"]).at_candidate());
         assert!(at(&["? src/rec.c:12"]).at_candidate());
         assert!(!at(&["? src/rec.c:40"]).at_candidate());
-        // C++ frames carry their parameters.
-        assert!(at(&["rec_body(unsigned src/rec.c:30"]).at_candidate());
+        // A build outside the tree gave the compiler `../../src/rec.c`, which UBSan's line keeps.
+        assert_eq!(at(&["? ../../src/rec.c:40", "rec_len src/rec.c:40", "rec_body src/rec.c:12"]), Innermost::Below { frame: "rec_len src/rec.c:40".into(), at: "rec_body src/rec.c:12".into() });
+        assert!(!at(&["? ../../src/rec.c:40", "rec_len src/rec.c:41", "rec_body src/rec.c:12"]).at_candidate(), "another line: the `?` frame is the report's own place");
+    }
+
+    /// A demangled C++ name keeps its parameter list, blanks and all: a
+    /// frame is the function without it, and the place, its last word. A
+    /// harness function named like the candidate is the harness's.
+    #[test]
+    fn a_cplusplus_frame_is_its_function_and_its_place() {
+        let markers = ["/work", ".ngnomes-repro", "src/rec.cc"];
+        let report = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nREAD of size 1 at 0x6020 thread T0\n    #0 0x55 in rec_body(unsigned char const*, unsigned long) /work/.ngnomes-repro/fuzz-1c9e04aa.cc:7:44\n    #1 0x56 in Rec::parse(unsigned char const*, unsigned long) const /work/src/rec.cc:14:5\n    #2 0x57 in int read<int>(unsigned char const*&) /work/src/rec.cc:30:3\n    #3 0x58 in (anonymous namespace)::helper(int) /work/src/rec.cc:40:1\n    #4 0x59 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?\n    #5 0x5a in foo(int, char) (/work/librec.so+0x12)\n    #6 0x5b in fuzzer::GlobalEnv::secondsSinceProcessStartUp() const fuzzer.o:?\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow /work/.ngnomes-repro/fuzz-1c9e04aa.cc:7:44 in rec_body(unsigned char const*, unsigned long)\n";
+        let sig = parse(&out(Some(1), report, false), &markers).signature.unwrap();
+        assert_eq!(sig.frames, vec!["rec_body .ngnomes-repro/fuzz-1c9e04aa.cc:7", "Rec::parse src/rec.cc:14", "read<int> src/rec.cc:30", "helper src/rec.cc:40"]);
+        let spot = Spot { function: "rec_body", file: "src/rec.cc", range: (6, 18), below: &[] };
+        assert_eq!(at_candidate(&sig, &spot), Innermost::Driver("rec_body .ngnomes-repro/fuzz-1c9e04aa.cc:7".into()), "the harness's own function");
+        assert!(driver_raised(&sig));
+        assert!(is_driver_frame("rec_body(unsigned char const*, unsigned long) .ngnomes-repro/fuzz.cc:7"), "the place is the last word");
+        // A cut report's closing line, ThreadSanitizer's frame and glibc's assertion name C++ functions the same way.
+        assert_eq!(summary_signature(&["SUMMARY: AddressSanitizer: heap-buffer-overflow /work/src/rec.cc:14:5 in Rec::parse(unsigned char const*, unsigned long) const"], &markers).unwrap().frames, vec!["Rec::parse src/rec.cc:14"]);
+        assert_eq!(frame("#0 Rec::touch(int) /work/src/rec.cc:3 (a.out+0x1) (BuildId: 8c)", &markers).as_deref(), Some("Rec::touch src/rec.cc:3"));
+        assert_eq!(frame("#0 0x1 in Rec::operator()(int) const /work/src/rec.cc:5:2", &markers).as_deref(), Some("Rec::operator() src/rec.cc:5"));
+        assert_eq!(frame("#0 pthread_mutex_lock <null> (libtsan.so.2+0x5)", &[]), None);
+        let asserted = parse(&out(Some(134), "t: src/rec.cc:9: int parse(const char*): Assertion `n > 0' failed.\n", false), &[]);
+        assert_eq!(asserted.signature.unwrap().frames, vec!["parse src/rec.cc:9"]);
+        // A C frame reads as it always did, a path with a blank in it too.
+        assert_eq!(frame("#1 0x55e5a in main /work/.ngnomes-repro/repro.c:20:5", &["/work/"]).as_deref(), Some("main .ngnomes-repro/repro.c:20"));
+        assert_eq!(frame("#1 0x55e5a in parse /work/my src/a.c:20:5", &["/work/"]).as_deref(), Some("parse my src/a.c:20"));
+        assert_eq!(function_name("std::vector<int, std::allocator<int> >::push_back(int&&)"), "std::vector<int,std::allocator<int>>::push_back");
     }
 
     /// A leak is the change's when a block nothing points at any more was

@@ -3,7 +3,7 @@ INFO: Seed: 2716
 INFO: Loaded 1 modules   (10 inline 8-bit counters): 10 [0x55d33a9abc78, 0x55d33a9abc82), 
 INFO: Loaded 1 PC tables (10 PCs): 10 [0x55d33a9abc88,0x55d33a9abd28), 
 INFO: -fork=1: fuzzing in separate process(s)
-INFO: -fork=1: 1 seed inputs, starting to fuzz in /home/cam/lab/nGnomes/.claude/worktrees/wf_6aee2081-bc8-1/target/tmp/tmp.uAwlRlRyed/libFuzzerTemp.FuzzWithFork3817870.dir
+INFO: -fork=1: 1 seed inputs, starting to fuzz in /tmp/libFuzzerTemp.FuzzWithFork3817870.dir
 =================================================================
 ==3817870==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000110 (pc 0x55d33a789903 bp 0x7ffe770321b8 sp 0x7ffe770321a8 T0)
 ==3817870==The signal is caused by a READ memory access.
