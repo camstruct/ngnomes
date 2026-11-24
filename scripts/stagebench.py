@@ -280,8 +280,9 @@ def estimate(base, candidates, functions, cfg, with_patch):
     """The cost of one repeat, from the base's own records: its tokens and
     hours per cluster it tried, times the clusters a run limited to
     `functions` would do: the base's clusters that hold a candidate the
-    run's intake takes there (records that share a member are one
-    cluster: a resume clusters again what it did not try), and each such
+    run's intake takes there (stored clusters that share a member are
+    one: an earlier version's resume clustered again what it had not
+    tried and kept the old clusters beside the copies), and each such
     candidate in none, up to `reproduction.max_clusters`. None when the
     base never reproduced."""
     run = manifest.load_json(os.path.join(base, "run.json"))

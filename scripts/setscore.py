@@ -101,11 +101,13 @@ summary. A scan that did not complete is scored as it stands, and the
 table says how it ended. For a scan that ran reproduction the record
 says how its clusters ended (`reproduction`, by `outcomes`): one that
 left clusters untried, cut short, or stopped before they concluded is
-said to be so, since they read as tried and not reproduced. A resumed
-reproduction clusters again what no attempt was made for, under new
-ids: a stored cluster with no record whose candidates other clusters'
-records all stand for was made again (`made_again`), and is no cluster
-to do.
+said to be so, since they read as tried and not reproduced. A stored
+cluster with no record of its own each of whose candidates a later
+cluster, or one with its representative's record, holds was made again
+(`made_again`), and is no cluster to do: a copy an earlier version's
+resume left beside the cluster it clustered again under a new id, or,
+since a resume makes such a cluster as it was stored, one that went
+with another cluster of its representative (`superseded`).
 
 Recall is measured by execution (`silenced`); whether the other upheld
 points are real is not, so beside it stands a proxy by execution: how
@@ -689,12 +691,17 @@ def superseded(clusters, own):
     """The stored clusters a later reproduction made again: no record was
     made for one, and every candidate it holds is held by a cluster stored
     after it (the store appends them, in the order they were made) or by
-    another that has its representative's record. A resumed reproduction
-    clusters again the candidates of a cluster nobody tried (the run was
-    cancelled before it, or ran out of time), under new ids, and leaves
-    the old cluster stored: it is no cluster to do, and what became of its
-    candidates is the later clusters' to say, tried, untried or beyond the
-    cap."""
+    another that has its representative's record. An earlier version's
+    resumed reproduction clustered again the candidates of a cluster
+    nobody tried (the run was cancelled before it, or ran out of time),
+    under new ids, and left the old cluster stored, so a store it resumed
+    holds such copies. A resume now makes such a cluster as it was
+    stored, under its own id (`cluster::plan` in crates/ngnomes-repro), and
+    a stored cluster whose representative another cluster made reproduces
+    goes with that one, taking nothing: its candidates are that cluster's,
+    or clustered afresh after it. Either is no cluster to do, and what
+    became of its candidates is the other clusters' to say, tried, untried
+    or beyond the cap."""
     holding = {}
     for i, c in enumerate(clusters):
         for m in members(c):

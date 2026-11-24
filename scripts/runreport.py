@@ -736,8 +736,11 @@ def reproduction(s, repros, every, window_clusters, all_clusters, cands, live):
                    window is done, and marked so);
       left         when a run that ended attempted it and there is no record;
       remade       when it was left and a later cluster of the same
-                   representative candidate took its place (a resume
-                   clusters such a candidate afresh);
+                   representative candidate took its place (an earlier
+                   version's resume clustered such a candidate afresh; a
+                   resume now makes the cluster itself again, as stored,
+                   and one stored twice under a representative goes with
+                   the other);
       gone         when there is no record and the store no longer holds
                    the cluster either (an earlier run's, since replaced)."""
     layer = "reproduction"
@@ -837,8 +840,9 @@ def reproduction(s, repros, every, window_clusters, all_clusters, cands, live):
     # Of how many. One run read: the layer's own count of the clusters it
     # queued, once it has counted one done; before that, the clusters
     # known so far, at least. Several runs: each cluster they made or
-    # worked on once, by its representative candidate, which a cluster
-    # made afresh on a resume keeps; those no longer stored are apart.
+    # worked on once, by its representative candidate, which a copy an
+    # earlier version's resume made afresh keeps; those no longer stored
+    # are apart.
     in_runs = sorted({st["win"] for st in s.stages if st["layer"] == layer} | {a["win"] for run in attempts.values() for a in run})
     known = {r["representative"] or r["cluster"] for r in rows if r["state"] != "gone"} | {c.get("representative") or c.get("id") for c in window_clusters}
     counted = (s.progress.get((layer, "clusters", in_runs[0])) or (None, None))[1] if len(in_runs) == 1 else None

@@ -832,11 +832,16 @@ tokens as spent on them), and passes over, by name, a file that is no
 scored record. A scan whose reproduction left clusters untried, cut
 short or stopped before they concluded is said to be so under its
 scoreboard, and its record says how its reproduction ended
-(`reproduction`), which a comparison reads. A resumed reproduction
-clusters again, under new ids, the candidates of clusters no attempt was
-made for: a stored cluster with no record whose candidates other
-clusters' records all stand for was made again (`made_again`), and is
-no cluster to do.
+(`reproduction`), which a comparison reads. A stored cluster with no
+record of its own each of whose candidates a cluster stored after it, or
+one with its representative's record, holds was made again
+(`made_again`), and is no cluster to do. An earlier version's resumed
+reproduction clustered again, under new ids, the candidates of clusters
+no attempt was made for, and left those clusters stored, untried (the
+stored libXi scan holds 32); a resume now makes such a cluster as it was
+stored, under its own id, and a stored cluster whose representative
+another cluster made reproduces goes with that one. The scoreboard
+counts both alike.
 
 Beside recall by execution (how many known defects a reproducer of the
 scan stopped reproducing under their fix) it prints a proxy for
@@ -1235,8 +1240,11 @@ A cluster is in progress while the run that works on it goes on, and a
 record that run is to replace counts for nothing meanwhile. Once the run
 has ended, a cluster it made again and wrote nothing for keeps the
 record from before ("made again and cut short"), and one it attempted
-with no record at all was left, unless a later run clustered its
-candidate afresh. A cluster the store no longer holds is counted apart.
+with no record at all was left, unless a later cluster of its
+representative took its place: an earlier version's resume clustered
+such a candidate afresh, where a resume now makes the cluster itself
+again, as it was stored. A cluster the store no longer holds is counted
+apart.
 
 Why an unmatched cluster ended is the first of these that holds: it was
 interrupted, refused, capped, stopped by the scan's budget, or stopped by

@@ -514,9 +514,9 @@ class Scoreboard(ScanSet):
 
     def test_a_resumed_scan_s_clusters_made_again_are_not_left_untried(self):
         # The first reproduction stored clusters and was cancelled before it
-        # tried them; resumed, it clustered their candidates again under new
-        # ids and tried those. k-copy-old's candidate was cut short in its
-        # new cluster: counted once, there.
+        # tried them; resumed by an earlier version, it clustered their
+        # candidates again under new ids and tried those. k-copy-old's
+        # candidate was cut short in its new cluster: counted once, there.
         clusters = os.path.join(self.scan, "clusters.jsonl")
         jsonl(clusters, [{"id": "k-shared-old", "representative": "elsewhere", "members": ["elsewhere", "copy-at"]},
                          {"id": "k-fill-old", "representative": "fill-at", "members": ["fill-at"]},
@@ -544,6 +544,29 @@ class Scoreboard(ScanSet):
         self.ran({"status": "Completed", "stages": stages[:2] + [dict(stages[2], summary=stages[2]["summary"] + ", 1 cluster(s) beyond reproduction.max_clusters")]})
         o = setscore.outcomes(self.scan)
         self.assertEqual((o["made_again"], o["to_do"], o["beyond_max_clusters"], o["untried"], o["tried"]), (4, 3, 1, 0, 2))
+
+    def test_a_stored_cluster_that_went_with_another_is_no_cluster_to_do(self):
+        # A store as a resume now leaves it (ngnomes_repro::cluster::plan):
+        # k-shared's record, cut short, was made again in its own cluster,
+        # as stored, its new record in the old one's place; k-again, which
+        # an earlier version stored under the same representative, went with
+        # it and took nothing; and its member k-shared does not hold was
+        # clustered afresh, after both.
+        jsonl(os.path.join(self.scan, "clusters.jsonl"), [{"id": "k-shared", "representative": "elsewhere", "members": ["elsewhere", "copy-at"]},
+                                                          {"id": "k-fill", "representative": "fill-at", "members": ["fill-at"]},
+                                                          {"id": "k-other", "representative": "copy-other", "members": ["copy-other"]},
+                                                          {"id": "k-again", "representative": "elsewhere", "members": ["elsewhere", "caller-at"]},
+                                                          {"id": "k-caller", "representative": "caller-at", "members": ["caller-at"]}])
+        records = os.path.join(self.scan, "reproducers.jsonl")
+        jsonl(records, setscore.load(records) + [reproducer("r-caller", "caller-at", "k-caller")])
+        self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}, {"stage": "reproduction", "outcome": "Succeeded",
+                  "summary": "3 candidate(s) → 2 root-cause cluster(s) (1 merged, 1 as an earlier run stored it); reproduced 2 of 2 cluster(s)"}]})
+        o = setscore.outcomes(self.scan)
+        self.assertEqual((o["clusters"], o["made_again"], o["to_do"], o["untried"], o["tried"]), (5, 1, 4, 0, 4))
+        # Until a cluster of that representative has its record, both are to do, and not tried.
+        jsonl(records, [r for r in setscore.load(records) if r["id"] != "r-elsewhere"])
+        o = setscore.outcomes(self.scan)
+        self.assertEqual((o["made_again"], o["to_do"], o["untried"]), (0, 5, 2))
 
     def test_how_a_record_was_scored_is_in_it(self):
         silenced = self.checked([{"case": "in-fill", "silenced": ["r-fill"], "silent_unreached": []}])

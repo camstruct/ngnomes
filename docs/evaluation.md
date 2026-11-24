@@ -246,11 +246,13 @@ applied it alone, it did not build, and it is unchecked. One silent with
 a stacked fix's earlier fixes alone is theirs: it neither still fires
 nor is silenced by the fix above them.
 
-The libXi scan's reproduction was cancelled and resumed five times, and
-a resumed reproduction clusters again, under new ids, the candidates of
-clusters no attempt was made for. Its 99 stored clusters hold 32 such
-copies, every candidate of each tried in a cluster made later: they are
-no clusters to do, and the scan tried all 67 it had to do.
+The libXi scan's reproduction was cancelled and resumed five times by a
+version whose resume clustered again, under new ids, the candidates of
+clusters no attempt was made for, and left the old clusters stored (a
+resume now makes such a cluster as it was stored, under its own id). Its
+99 stored clusters hold 32 such copies, every candidate of each tried in
+a cluster made later: they are no clusters to do, and the scan tried all
+67 it had to do.
 
 It is a proxy: a point that reproduced may still be a defect nobody will
 fix, and one that did not may be real. A run limited to what the
