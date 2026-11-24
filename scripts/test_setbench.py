@@ -1224,6 +1224,19 @@ class WhatAFixTakes(Scratch):
         self.assertEqual(case["strict"], r"\b(store_value|total)\b", why)
 
 
+class PartialCases(Scratch):
+    def test_a_case_of_several_commits_that_names_only_one_is_refused(self):
+        # A case written with a vulnerable and a fixed tree, and no `fixes`: read as its first commit alone.
+        with open(self.at("cases.json"), "w") as fh:
+            json.dump({"cases": [{"id": "p-two", "project": "p", "repo": "r", "fix": "a" * 40, "vulnerable": "a" * 40 + "^", "fixed": "b" * 40,
+                                  "file": "lib/a.c", "function": "fill", "family": "any"}]}, fh)
+        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "casegen.py"), "sets", self.at("cases.json"), self.at("sets.json"), self.at("src"), "{}",
+                            "--", sys.executable, "-c", "pass"], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("1 case(s) name a vulnerable or a fixed tree and not their fixing commits (`fixes`): p-two", r.stderr)
+        self.assertFalse(os.path.exists(self.at("sets.json")))
+
+
 class SetIds(Scratch):
     def test_two_sets_of_one_tree_in_one_file_have_two_ids(self):
         # Four fixes, each of its own file, made on one tree; a set holds two files.

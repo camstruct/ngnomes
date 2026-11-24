@@ -1086,6 +1086,13 @@ def dev_lists(options, written=None):
 def scan_sets(cases_file, out, src_dir, options, functions):
     import shutil, tempfile
     cases = one_per_fix(json.load(open(cases_file))["cases"])
+    # A case of several commits names them all: every reader of a fix takes
+    # `fixes` (else its one `fix`), and one that has lost them would be read
+    # as its first commit alone, a partial fix in every set and check.
+    partial = [c["id"] for c in cases if (c.get("vulnerable") or c.get("fixed")) and not c.get("fixes")]
+    if partial:
+        sys.exit("%s: %d case(s) name a vulnerable or a fixed tree and not their fixing commits (`fixes`): %s. Write the case file again "
+                 "(casegen.py known, as scripts/cvebench.sh runs it)" % (cases_file, len(partial), ", ".join(partial[:5]) + (" …" if len(partial) > 5 else "")))
     try:
         with open(out) as fh:
             written = json.load(fh)
