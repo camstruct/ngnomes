@@ -3394,6 +3394,29 @@ mod tests {
         assert!(!ok && why.contains("the report was cut"), "{why}");
     }
 
+    /// A leak the verified claim predicts outside the resource family is
+    /// placed as any leak is, once its first record's innermost frame is
+    /// the candidate's: by a direct record's allocation stack, a block
+    /// nothing points at any more. An indirect block under the candidate
+    /// hangs on a direct one allocated elsewhere, and a cut report says
+    /// nothing of whose blocks leaked.
+    #[test]
+    fn a_predicted_leak_is_placed_by_the_leak_rule() {
+        // A temporal claim (a block kept past its owner's life) whose verdict names the leak it ends in.
+        let mut t = rec_target(CweFamily::Temporal, ExpectedSignal::Unknown);
+        t.candidate.verification = Some(Verification { verdict: Some(ngnomes_core::domain::Verdict::Confirmed), predicted_report: "lsan leak".into(), ..Default::default() });
+        let own = ["rec_body /work/src/rec.c:12", MAIN];
+        let other = ["rec_new /work/src/rec_util.c:5", "rec_parse /work/src/rec.c:25", MAIN];
+        let (ok, why) = judge(&t, &read(&leaked(&[(true, &own)])), &no_coverage());
+        assert!(ok && why.contains("the report the verified claim predicts, raised in rec_body"), "{why}");
+        let (ok, why) = judge(&t, &read(&leaked(&[(false, &own), (true, &other)])), &no_coverage());
+        assert!(!ok && why.contains("a direct leak record must hold it"), "its first record the candidate's, the direct one another's: {why}");
+        let mut cut = read(&leaked(&[(true, &own)]));
+        cut.leaks.cut = true;
+        let (ok, why) = judge(&t, &cut, &no_coverage());
+        assert!(!ok && why.contains("the report was cut"), "{why}");
+    }
+
     /// An AddressSanitizer use-after-free report: the use's stack, then
     /// the release and allocation stacks.
     fn freed(kind: &str, used: &[&str], released: &[&str], allocated: &[&str]) -> String {
