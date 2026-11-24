@@ -190,17 +190,24 @@ fn is_compiler(word: &str) -> bool {
     COMPILERS.contains(&base) || COMPILERS.contains(&core)
 }
 
+/// The compiler words that select strict C90, which has no `//` comment:
+/// code a later standard reads as a comment compiles there, so a source
+/// the screen read as having one is not what it compiles. GNU C89 takes
+/// `//` as an extension.
+pub const C90_MODES: &[&str] = &["-ansi", "--ansi", "-std=c89", "-std=c90", "--std=c89", "--std=c90", "-std=iso9899:1990", "-std=iso9899:199409"];
+
 /// A compiler word that makes the compiler read a file under other rules
 /// than its name gave it in the screen: a language override, an assembler
 /// or LLVM source, options read from a file, a language standard whose
-/// comments differ (C90 has no `//` comment) or traditional preprocessing,
-/// and options handed past the driver.
+/// comments differ (`C90_MODES`) or traditional preprocessing, and
+/// options handed past the driver.
 fn rereads(w: &str) -> bool {
     w.starts_with("-x")
         || w.starts_with("--language")
         || (w.starts_with('@') && w.len() > 1)
         || w.starts_with("-traditional")
-        || matches!(w, "-ansi" | "--ansi" | "-std=c89" | "-std=c90" | "--std=c89" | "--std=c90" | "-std=iso9899:1990" | "-std=iso9899:199409" | "-Xclang" | "-Xpreprocessor")
+        || C90_MODES.contains(&w)
+        || matches!(w, "-Xclang" | "-Xpreprocessor")
         || NOT_C_SOURCES.iter().any(|e| w.ends_with(e) && w.len() > e.len())
 }
 

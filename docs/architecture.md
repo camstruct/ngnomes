@@ -1060,9 +1060,11 @@ else of libFuzzer's, screened on the host before anything runs:
   stops the campaign, or the replay, with that reason, before anything is linked.
 
 `link` is split into words of a fixed grammar: include and library paths, system
-libraries, `-pthread`, a language standard, the linker's run path and grouping
+libraries, `-pthread`, a language standard other than strict C90 (which has no `//`
+comment, so a harness would compile other than the screen read it, the words a
+run's command is refused for too), the linker's run path and grouping
 options, the defines the compile database records for the project's sources, and
-build outputs. Every word is of `[A-Za-z0-9_./+=,-]`, so no shell is in it. The tree's files are named by paths relative to it; an absolute path is taken only for an include or library directory of the system's (`/usr/include`, `/usr/lib`, `/usr/lib64` and their `/usr/local` twins), and a refusal of one or of `$PWD` says so. A path at
+build outputs. Every word is of `[A-Za-z0-9_./+=,-]`, so no shell is in it. The tree's files are named by paths relative to it; an absolute path is taken only for an include or library directory of the system's (`/usr/include`, `/usr/lib`, `/usr/lib64` and their `/usr/local` twins), a path that begins with `=`, which the compilers and the linker read under the sysroot, is no relative path, and a refusal of one or of `$PWD` says so. A path at
 or under the sanitized build's directory is mapped to the fuzzing build's for the
 campaign. Seeds are tree paths or globs, expanded on the host through the file
 confinement, or the agent's own files; the dictionary is escaped by code. Code writes

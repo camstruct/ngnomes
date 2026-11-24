@@ -665,6 +665,11 @@ fn path_problem(path: &str, system: bool, rules: &LinkRules) -> Option<String> {
     if path.is_empty() {
         return Some("an empty path".into());
     }
+    // The compilers and the linker read a leading `=` as the sysroot:
+    // `-I=/opt/x` is `/opt/x` where it is `/`.
+    if path.starts_with('=') {
+        return Some(format!("`{path}`: a path that begins with `=` is read under the compiler's sysroot; {RELATIVE}"));
+    }
     if path.split('/').any(|c| c == "..") {
         return Some(format!("`{path}`: no `..`"));
     }
@@ -754,6 +759,9 @@ pub fn link_words(link: &str, rules: &LinkRules) -> Result<Link, String> {
         if let Some(std) = w.strip_prefix("-std=") {
             if std.is_empty() || !std.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '+') {
                 return Err(format!("`{w}`: a language standard such as -std=c11"));
+            }
+            if crate::screen::C90_MODES.contains(&w) {
+                return Err(format!("`{w}`: strict C90 has no `//` comment, so the harness would compile other than the screen read it; give -std=gnu89 or a later standard"));
             }
             out.words.push(lead(w));
             continue;
@@ -2946,6 +2954,15 @@ mod tests {
             "-I", ".ngnomes-repro/x.o", ".git/x.o", "-L.ngnomes/build", ".ngnomes/build/lib/librec.a", "-DNDEBUG", "-ULIMIT", "src/rec.c", "rec.h", "-lfoo:bar", "-std=gnu99;", "-Wl,-rpath,/opt/x", "-I/usr/include/../../etc",
         ] {
             assert!(link_words(bad, &rules).is_err(), "{bad}");
+        }
+        // Strict C90 reads `//` as no comment, as the screen does not.
+        for word in ["-std=c89", "-std=c90"] {
+            assert!(link_words(word, &rules).unwrap_err().contains("no `//` comment"), "{word}");
+        }
+        assert!(link_words("-std=gnu89 -std=c99", &rules).is_ok());
+        // A path the sysroot prefixes is absolute where the sysroot is `/`.
+        for word in ["-I=/opt/rec/include", "-L=/opt/rec/lib", "-isystem =/opt/x", "-iquote=/opt/x", "-I=include", "=/opt/rec/lib/librec.a", "-Wl,-rpath,=/opt/x"] {
+            assert!(link_words(word, &rules).unwrap_err().contains("sysroot"), "{word}");
         }
         assert!(link_words("-DHAVE_CONFIG_H", &LinkRules::default()).unwrap_err().contains("no compile database"));
         // The system's libraries where a distribution keeps 64-bit ones apart.
