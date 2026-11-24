@@ -14,9 +14,15 @@ import casegen  # noqa: E402
 import setscore  # noqa: E402
 
 # Commits made here have a fixed identity, and no configuration of the
-# machine's (hooks, signing) reaches the git the scripts run.
+# machine's (hooks, signing) reaches the git the scripts run. Nor does its
+# Docker daemon or claude CLI reach the manifests (scripts/manifest.py asks
+# both for their versions): each is named by a path that cannot run. Nor is
+# an upstream check built (setbench.sh builds one that is not pinned): the
+# one named cannot run either, and a test that needs one names a stand-in.
 os.environ.update({"GIT_AUTHOR_NAME": "bench", "GIT_AUTHOR_EMAIL": "bench@example.invalid", "GIT_COMMITTER_NAME": "bench",
-                   "GIT_COMMITTER_EMAIL": "bench@example.invalid", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+                   "GIT_COMMITTER_EMAIL": "bench@example.invalid", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                   "NGNOMES_DOCKER": os.path.join(os.devnull, "docker"), "NGNOMES_CLAUDE_BIN": os.path.join(os.devnull, "claude"),
+                   "NGNOMES_UPSTREAM_CHECK": os.path.join(os.devnull, "upstream_check")})
 
 
 def run(*cmd, env=None):
@@ -558,11 +564,15 @@ class Control(Scratch):
 
 
 # setbench.sh's run, with a stand-in for the scanner: it records what it
-# was given, writes the points it is handed, and ends as it is told.
+# was given, writes the points it is handed, and ends as it is told. Its
+# effective configuration is the file it is given.
 SCANNER = r'''#!/usr/bin/env python3
 import json, os, shutil, sys
 a = sys.argv[1:]
 cfg = open(a[a.index("--config") + 1]).read()
+if "--print-config" in a:
+    print(cfg, end="")
+    sys.exit(0)
 until = a[a.index("--until") + 1]
 data = next(l.split("=", 1)[1].strip().strip('"') for l in cfg.splitlines() if l.startswith("data_dir"))
 sid = a[a.index("--resume") + 1] if "--resume" in a else "00000000-0000-4000-8000-000000000001"

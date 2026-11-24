@@ -668,6 +668,174 @@ The scripts behind it have tests of their own, on small trees made in a
 temporary directory with no model: `python3 -I scripts/test_setbench.py`
 (also run by `cargo test`).
 
+**Comparing two ways of running.** Two runs of one binary on one input
+differ, since a model samples, and a run that changed the binary, the
+model and the configuration at once credits none of them. A change is
+credited when the runs compared differ in that change alone, each side
+was run several times, and the difference is larger than what runs of
+one way of running show among themselves. Four scripts make it so:
+
+| Script | Does |
+|---|---|
+| `scripts/pin.sh NAME [workdir]` | builds the release binaries a bench run uses (the CLI, `upstream_check`, `fix_functions`, `grade`) and copies them to `<workdir>/bin/NAME/` with `pin.json`: the commit, whether the tree differed from it and, when it did, the hash of `git diff HEAD` and of the files git neither tracks nor ignores (a new module is compiled all the same; another checkout nested in the tree is not counted), the time, each binary's hash. The binaries are taken from the target directory Cargo reports. A name that exists is refused, and so is a tree that changed during the build |
+| `scripts/manifest.py` | the manifest beside every result, `X.manifest.json` beside `X.json` (`setbench.sh` and `stagebench.sh` write it). Before the run: the binaries with their pins, the configuration as the binary prints it (your own `~/.config/ngnomes/config.toml` included) with the files it was read from, the models per layer and tier, what the bench was told beyond the configuration (the layers it runs, the paths a staged run is resumed with), the set, the tree, the base scan, the measurement code's digest, the Docker and claude CLI versions. After the run, once its record is scored: the models the run called, the sanitizer images it used, what the patch layer read, the measurement code's digest again, and whether a binary changed while it ran. `manifest.py diff A B` names the fields in which two manifests differ |
+| `scripts/stagebench.sh` | reproduction (with `--with-patch`, patching too) run N times, one after another, on one completed scan's discovery output (the base), each repeat a scan of its own |
+| `scripts/compare.py` | two arms of scored records compared, one factor at a time |
+
+`setbench.sh` takes pinned binaries from `NGNOMES_BIN`,
+`NGNOMES_UPSTREAM_CHECK` and `NGNOMES_GRADER` (`pin.sh` prints the
+line); one that is not pinned is built from the tree before the scan
+starts, so that the manifest names the binary that checks the scan hours
+later.
+
+Pin a binary before and after a change, run each on the same base with
+one upstream check for both, and compare the scanners:
+
+```sh
+W=~/.cache/ngnomes-bench
+scripts/pin.sh before $W                     # on the commit before the change
+scripts/pin.sh after $W                      # on the change
+for pin in before after; do
+  scripts/stagebench.sh --base $W/data/scans/SCAN_ID --set SET_ID --bin $W/bin/$pin/ngnomes \
+    --check $W/bin/before/upstream_check --config my-run.toml --repeats 4 --label $pin $W
+done
+scripts/compare.py --factor binaries.ngnomes $W/results/before-?.json -- $W/results/after-?.json
+```
+
+The upstream check decides `silenced`, and it links the same
+reproduction code a Layer 4 change touches: checked by each pin's own
+check, a change in what counts as a firing reproducer would be credited
+to the scanner. So `compare.py` treats the check as measurement code,
+which the factor `binaries` does not cover; it differs only where a
+factor names it (`binaries.upstream_check`).
+
+**The staged bench.** Each repeat clones the base as its discovery left
+it, into a scan of the same data directory: its candidates, facts and
+context, and the artifacts discovery wrote, hard-linked; nothing a later
+layer wrote, and no candidate a reproduction promoted. The clone's id is
+made from the base's id, the label and the repeat, so a label run again
+is refused unless `--replace`. The repeat's run is `ngnomes TREE --resume
+CLONE --only reproduction`, the tree being the base's, which must be at
+the set's commit with nothing changed; the base itself is only read. A
+resume takes its scope from its command line, and reproduction reads the
+definitions of the whole tree only in a targeted scan, so each repeat is
+given the paths the base's discovery was given: the set's files when the
+base's inventory holds exactly those (a later resume without
+`--targeted` may have rewritten the base's record as a scan of the whole
+tree), else the paths the record names. Reproduction is limited to the
+functions the base's discovery scoreboard can credit, as `setbench.sh`
+limits a scan (`--seed credited`, the default), or to those of the
+points upheld at a known fix (`--seed at-fix`), written into the
+configuration's own `[reproduction]` table.
+
+The repeats share the data directory's build profile, sanitizer images
+and the patch layer's caches with the base and with each other. A
+binary that builds the images with other flags rebuilds them under the
+same names, so no repeat starts while the base or another clone of it is
+being run (its record says Running and a process resumes it, or its
+events were written within the hour); run the arms one after the other.
+The patch layer mines a tree's semantics, test conventions and
+guidelines once and caches them by tree: every repeat after the first
+reads what the first mined, and the manifest records what each read. A
+change to how they are mined shows only once those cache entries
+(`<data>/cache/`) are removed.
+
+A repeat is a measurement only when it tried every cluster it was to do
+to the end: one that left a cluster without a record (failed, or skipped
+for time or for want of a sanitizer image), cut short by the model, or
+stopped by the scan's token budget is named and not scored, since its
+untried clusters would read as tried and not reproduced. Clusters beyond
+`reproduction.max_clusters` are not to do; a cluster stopped by its own
+cap (`max_tokens_per_cluster`) was tried. A repeat that is a measurement
+is checked against the set's upstream fixes and scored, and
+`<workdir>/results/<label>-<i>.json` holds the scoreboard with what the
+staged layers spent and how their clusters ended (to do, tried,
+reproduced, refused by the provider's safeguards); its own `tokens`
+count the base's discovery as well, which `staged.base_tokens` says.
+Beside it its manifest, its log and, where `scripts/runreport.py`
+exists, its run report. The run ends with the scoreboard of all the
+repeats, what the staged layers alone spent in each, and the list of
+records to hand to `compare.py`.
+
+**What it costs.** A repeat costs what the base's own reproduction cost a
+cluster, times the clusters it will do, and the script prints that
+estimate before the first repeat. On the stored libXi scan that is 51
+clusters tried for 181 M tokens (63 M fresh) in 6.8 hours, about 3.6 M
+tokens and 8 minutes a cluster; with `reproduction.max_clusters = 60`, a
+repeat comes to about 213 M tokens (75 M fresh) and 8 hours, and the
+four repeats of an arm to 850 M tokens and 32 hours. Past
+`NGNOMES_STAGE_CONFIRM_TOKENS` (5 M tokens for the whole run) it starts
+only with `--yes`, and so it does when the base has no reproduction
+records to estimate from. The clone's token ledger starts at what the
+base's discovery spent, as a scan run straight through does, so
+`pipeline.max_tokens_per_scan` binds a repeat as it binds such a scan:
+when the estimate is more than the cap leaves (the default 20 M leaves a
+libXi repeat about 10 M fresh tokens of the 75 M it needs) the script
+warns and asks for `--yes`, and a repeat the cap stops is not scored; a
+cap the base's discovery spent alone is refused. Raise the cap in the
+configuration given. A smaller
+`reproduction.max_clusters` makes a cheaper comparison of the clusters
+first in line.
+
+**Reading a comparison.** `compare.py` refuses, with exit status 2 and
+the reason named, a record without a manifest observed after its run, a
+record given twice or two records of one scan, a manifest of another
+scan than its record, a manifest whose binaries changed while the run
+used them or whose measurement code changed before its record was
+scored, a staged record whose run left clusters untried, any field in
+which two manifests of one arm differ, and any field in which the arms
+differ outside the factors named with `--factor`; a manifest or a run
+report named among the records, as a glob of a run's results gives them,
+is left out. A factor is a manifest path and covers what is under it:
+`binaries.ngnomes` (two scanners), `config.reproduction.model`,
+`config.reproduction.only_functions` (two seeds), `options.layers` (with
+and without the patch layer). The measurement code is covered only by a
+factor that names it: `binaries.upstream_check`, and `measurement` for
+the digest of the scoring scripts. What is read from a factor follows
+it: a pin with its binary, the models with the configuration, and the
+defaults a new scanner prints where the configuration files are the
+same. Times, labels, locations (the data directory and a key file among
+the settings) and the runs' own scan ids are never weighed; the Docker
+and claude CLI versions are, unless `--allow-host`, and the output names
+each version it let differ. With the claude-code provider a model call
+records the name it asked for, not the model that answered, so name
+models by their full id in a configuration that is compared: an alias
+such as `opus` can come to stand for another model with nothing in the
+records to show it.
+
+Then, per metric (known defects at the fix, reproduced, silenced,
+patched, clusters reproduced and refused, other upheld points, tokens
+and fresh tokens per defect reached, those of the staged layers alone),
+each arm's values, mean and range, and a verdict. The verdict rests on
+an exact permutation test: of every way of dealing the records' values
+into two arms of their sizes, the share whose rank sum for B lies as far
+from its mean as the one observed, or farther, is the `p` printed beside
+it, the chance of a difference this large when nothing differs. `B
+better` or `B worse` is said only where each arm has two records or more
+and `p` is at most the level (`--level`, default 0.05); otherwise `no
+difference shown`, with the reason. How small `p` can be is fixed by the
+arms' sizes, since the most a test can see is every value of one arm
+above every value of the other:
+
+| Records an arm | Smallest p | A difference at level 0.05 |
+|---|---|---|
+| 2 and 2 | 0.33 | never |
+| 3 and 3 | 0.10 | never (at `--level 0.1`, one a run against itself passes one time in ten) |
+| 4 and 4 | 0.029 | when the arms do not overlap |
+| 5 and 5 | 0.008 | when they overlap by a record or two |
+
+So four repeats an arm are the fewest that can show a difference at the
+default level, and `stagebench.sh` makes four unless told otherwise; the
+output says when the records given cannot show one. Each metric is
+tested on its own, so when nothing differs some one of the nine is more
+likely to show a difference than any one alone: read the headline first,
+`silenced by its fix` where every record was checked, else `known
+defects at the fix`. Last, per known defect, how many records of each
+arm reached each stage (`silenced 4/4 | 0/4`). It reads `setbench.sh`'s
+records of discovery runs too; a defect is then reached when an upheld
+point is at its fix. The tests: `python3 -I scripts/test_stagebench.py`
+(also run by `cargo test`).
+
 Options of `bench.sh`:
 
 | Option | Meaning |
