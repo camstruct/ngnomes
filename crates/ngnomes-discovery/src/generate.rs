@@ -196,8 +196,10 @@ pub(crate) fn function_prompt(ctx: &LayerContext, graph: &Graph, facts: &ngnomes
     p
 }
 
-/// Arm differences shown with one function.
-pub(crate) const MAX_ARM_LINES: usize = 4;
+/// Arm differences shown with one function, at most: a bound on the
+/// prompt, which no function of the trees the display was replayed on
+/// reaches (the largest had 34).
+pub const MAX_ARM_LINES: usize = 40;
 /// Lines a quote of a test may run to while it is too short to quote.
 const MAX_QUOTE_LINES: u32 = 3;
 /// Characters of a quoted test shown.
@@ -224,31 +226,61 @@ pub(crate) fn quotable(sources: &SourceCache, f: &ngnomes_core::domain::Function
     }
 }
 
-/// A function's arm differences as the prompts show them, at most `max`,
-/// each with the text of the test one arm makes.
-pub(crate) fn arm_lines(sources: &SourceCache, f: &ngnomes_core::domain::FunctionRecord, max: usize) -> Vec<String> {
-    f.arm_differences
+/// A function's arm differences as the prompts show them: every one, up
+/// to `max`, in the order the facts record them, each with the line of
+/// the test one arm makes and that line's text the first time it is
+/// shown. Past `max`, the differences kept are those whose call the
+/// fewest of its arms make without the test (a check most arms make and
+/// one leaves out, before a check one arm makes and most never need),
+/// then the earliest; the count of the rest is returned with the lines.
+pub(crate) fn arm_lines(sources: &SourceCache, f: &ngnomes_core::domain::FunctionRecord, max: usize) -> (Vec<String>, usize) {
+    let shown: Vec<&ngnomes_core::domain::ArmDifference> = f.arm_differences.iter().filter(|d| !d.with.is_empty() && !d.without.is_empty()).collect();
+    let mut kept: Vec<usize> = (0..shown.len()).collect();
+    if shown.len() > max {
+        // A share compared without division: a/(a+b) < c/(c+d) as a(c+d) < c(a+b).
+        let share = |d: &ngnomes_core::domain::ArmDifference| (d.without.len(), d.with.len() + d.without.len());
+        kept.sort_by(|&a, &b| {
+            let ((wa, na), (wb, nb)) = (share(shown[a]), share(shown[b]));
+            (wa * nb).cmp(&(wb * na)).then(a.cmp(&b))
+        });
+        kept.truncate(max);
+        kept.sort_unstable();
+    }
+    let mut quoted = std::collections::HashSet::new();
+    let lines = kept
         .iter()
-        .filter(|d| !d.with.is_empty() && !d.without.is_empty())
-        .take(max)
-        .map(|d| {
+        .map(|&k| {
+            let d = shown[k];
             let first = &d.with[0];
-            arm_difference_line(d, &quotable(sources, f, first.test_line.unwrap_or(first.call_line)))
+            let line = first.test_line.unwrap_or(first.call_line);
+            let quote = if quoted.insert(line) { quotable(sources, f, line) } else { String::new() };
+            arm_difference_line(d, &quote)
         })
-        .collect()
+        .collect();
+    (lines, shown.len() - kept.len())
 }
 
 /// The heading and the lines of a function's arm differences, or nothing
 /// when it has none: for the per-function passes, the triage, the
-/// verifier and an investigation that starts in the function.
-pub(crate) fn arms_block(sources: &SourceCache, f: &ngnomes_core::domain::FunctionRecord) -> String {
-    let lines = arm_lines(sources, f, MAX_ARM_LINES);
+/// verifier and an investigation that starts in the function. Every
+/// difference is shown, up to `MAX_ARM_LINES`, and the block says how
+/// many it leaves out.
+pub fn arms_block(sources: &SourceCache, f: &ngnomes_core::domain::FunctionRecord) -> String {
+    arms_block_with(sources, f, MAX_ARM_LINES)
+}
+
+/// `arms_block` with at most `max` lines.
+fn arms_block_with(sources: &SourceCache, f: &ngnomes_core::domain::FunctionRecord, max: usize) -> String {
+    let (lines, left_out) = arm_lines(sources, f, max);
     if lines.is_empty() {
         return String::new();
     }
     let mut s = format!("{ARM_DIFFERENCES_HEADING}:\n");
     for l in lines {
         s.push_str(&format!("  {l}\n"));
+    }
+    if left_out > 0 {
+        s.push_str(&format!("  (and {left_out} more, not shown: calls that a larger share of their arms make without the test)\n"));
     }
     s
 }
@@ -565,10 +597,13 @@ mod tests {
         let f = graph.find("on_reply").unwrap();
         assert_eq!(
             arm_lines(&sources, f, MAX_ARM_LINES),
-            vec![
-                "`start_receive` is called in `case R_MORE` under a test of `request.sending` (line 18, through `up`: `if(!up) return start_receive(s);`) and in `case R_DATA` (line 16) without one",
-                "`start_send` is called in `case R_OPTIONS` under a test of `request.sending` (line 10: `if(s->req.sending)`) and in `case R_ACK` (line 14) without one",
-            ]
+            (
+                vec![
+                    "`start_receive` is called in `case R_MORE` under a test of `request.sending` (line 18, through `up`: `if(!up) return start_receive(s);`) and in `case R_DATA` (line 16) without one".to_string(),
+                    "`start_send` is called in `case R_OPTIONS` under a test of `request.sending` (line 10: `if(s->req.sending)`) and in `case R_ACK` (line 14) without one".to_string(),
+                ],
+                0
+            )
         );
         for (line, quote) in [(10, "if(s->req.sending)"), (18, "if(!up) return start_receive(s);")] {
             assert_eq!(quotable(&sources, f, line), quote);
@@ -580,6 +615,40 @@ mod tests {
         let block = arms_block(&sources, f);
         assert!(block.starts_with(&format!("{ARM_DIFFERENCES_HEADING}:\n  `start_receive` is called")), "{block}");
         assert_eq!(arms_block(&sources, graph.find("quiet").unwrap()), "", "a function without a dispatch shows nothing");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Every arm difference of a function is shown, a tested line's text
+    /// once, in the order the facts record them; past the bound, the ones
+    /// kept are those whose call the fewest of its arms make without the
+    /// test, and the block says how many it leaves out.
+    #[test]
+    fn every_arm_difference_is_shown_and_what_is_left_out_is_counted() {
+        let root = std::env::temp_dir().join(format!("ngnomes-arms-all-{}", Uuid::new_v4()));
+        let src = "struct conn { int ready; int mode; };\nint a(struct conn *c);\nint b(struct conn *c);\nint d(struct conn *c);\nint e(struct conn *c);\nint f(struct conn *c);\nint g(struct conn *c);\nint handle(struct conn *c, int kind)\n{\n  switch(kind) {\n  case 1:\n    if(c->ready) {\n      a(c); b(c); d(c); f(c); g(c);\n    }\n    return 0;\n  case 2:\n    return a(c);\n  case 3:\n    return b(c);\n  case 4:\n    if(c->mode)\n      return e(c);\n    return 3;\n  case 5:\n    e(c);\n    return d(c);\n  case 6:\n    if(c->mode)\n      return e(c);\n    return 5;\n  case 7:\n    a(c);\n    return b(c);\n  case 8:\n    f(c);\n    return g(c);\n  }\n  return 0;\n}\n";
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/conn.c"), src).unwrap();
+        let inventory = ngnomes_core::domain::SourceInventory { sources: vec!["src/conn.c".into()], ..Default::default() };
+        let facts = ngnomes_analysis::extract(&root, &inventory, &Default::default()).unwrap();
+        let graph = Graph::of(facts.functions.clone(), facts.call_edges.clone());
+        let sources = SourceCache::new(root.clone());
+        let h = graph.find("handle").unwrap();
+        let callees = |lines: &[String]| lines.iter().map(|l| l.split('`').nth(1).unwrap_or("").to_string()).collect::<Vec<_>>();
+        // More than the four lines a function once showed, every one of them.
+        let (all, left_out) = arm_lines(&sources, h, MAX_ARM_LINES);
+        assert_eq!((callees(&all), left_out), (["a", "b", "d", "e", "f", "g"].map(String::from).to_vec(), 0), "{all:#?}");
+        // The test the five callees of `case 1` share is quoted once.
+        assert_eq!(all.iter().filter(|l| l.contains("`if(c->ready) {")).count(), 1, "{all:#?}");
+        assert!(all[1].contains("under a test of `conn.ready` (line 12) and in"), "{all:#?}");
+        let block = arms_block(&sources, h);
+        assert!(!block.contains("not shown") && block.lines().count() == 7, "{block}");
+        // Past a bound: `e` is called without its test in one of its three
+        // arms, `d`, `f` and `g` in one of two, `a` and `b` in two of three.
+        let (kept, left_out) = arm_lines(&sources, h, 2);
+        assert_eq!((callees(&kept), left_out), (vec!["d".to_string(), "e".to_string()], 4), "{kept:#?}");
+        assert!(kept[0].contains("`if(c->ready) {"), "the first line shown quotes its test: {kept:#?}");
+        let capped = arms_block_with(&sources, h, 2);
+        assert!(capped.ends_with("  (and 4 more, not shown: calls that a larger share of their arms make without the test)\n"), "{capped}");
         std::fs::remove_dir_all(&root).ok();
     }
 }

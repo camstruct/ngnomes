@@ -221,13 +221,29 @@ flowchart LR
   extra call and some 220 tokens for curl's TFTP function with its two
   lines. The tested line is shown as the function has it, so a finding or
   a verdict can quote it as the code that enforces the rule on a sibling
-  path, which a decision needs to be confirmed. Whether a model given the
-  line raises the point and keeps it, and how many false points the line
-  adds, is not measured yet: until it is, the shape chooses no
+  path, which a decision needs to be confirmed, and the heading says that
+  it is one only where the arms are meant to agree. Whether a model given
+  the line raises the point and keeps it, and how many false points the
+  line adds, is not measured yet: until it is, the shape chooses no
   investigation, and the line is shown only where a run asks for it
   (`discovery.arm_differences`, off by default) until a set run shows
   that a dev set gains and no held-out set loses. The facts record the
   differences either way.
+- **Every arm difference of a function is shown.** Four to a function, in
+  the order the facts record them (callee by name), the lines left out,
+  unsaid, 8% of curl's and 26 to 77% of libxml2's, OpenSSL's, libpng's
+  and libexpat's: the unguarded handler call libexpat's 6890c80750 fixed
+  was the 20th of `doProlog`'s 25 lines. Which line a dispatcher's
+  defect is cannot be known before it is found, and an order chosen so
+  that a known one comes first would be chosen on it; so every line is
+  shown, a tested line's text once, which keeps the largest function of
+  seven trees to 34 lines and some 10,000 characters
+  ([measured](evaluation.md#what-the-shapes-select)). Past 40 a function,
+  a bound none of them reaches, the lines kept are the calls the
+  smallest share of their arms make without the test: a check most arms
+  make and one leaves out is the shape of the class, a check one arm
+  makes and most never need is a case handled on its own. The block says
+  how many it leaves out.
 
 ### Questions across functions
 

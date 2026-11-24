@@ -636,7 +636,7 @@ once however many such calls it holds:
 | Tree | Functions in the set's files | With an arm difference | Functions in the tree | With an arm difference |
 |---|---|---|---|---|
 | curl, the stored scan's eight files (tuned on) | 201 | 5 | 5,665 | 49 |
-| libXi a340bc0424, the held-out scan's five files | 56 | 1 | 137 | 1 |
+| libXi a340bc0424, the five files of its scan (dev since it was read) | 56 | 1 | 137 | 1 |
 | FFmpeg fd9a8f25a0 | 210 | 3 | 30,912 | 230 |
 | FFmpeg b21727ae6f | 168 | 2 | 31,156 | 230 |
 | glibc | 109 | 0 | 16,871 | 48 |
@@ -690,9 +690,33 @@ once however many such calls it holds:
   FFmpeg goes from 281 and 283 functions to 230, Wireshark from 258 to
   266. In the sets' files the rules took away one FFmpeg function,
   `ff_get_buffer`, whose `AVERROR` returns were all it had.
-- Each function's prompt shows at most four differences. The block for
-  `tftp_send_first`, its heading and its two lines, is about 880
-  characters, some 220 tokens, in every prompt that shows the function.
+- Each function's prompt showed at most four differences, the first in
+  the order the facts record them (callee by name), and did not say how
+  many it left out. Replayed on dev and trial trees no design read
+  (`arms_display`, no model), that hid the lines below; every one is
+  shown now, a tested line's text once, up to 40 a function, which none
+  of these reaches:
+
+  | Tree | Functions with a difference | Lines | Hidden by four | Largest function now |
+  |---|---|---|---|---|
+  | cJSON 6d9f244 | 4 | 6 | 0 | `create_patches`, 3 lines, 1,457 characters |
+  | zlib c21cbec | 3 | 6 | 0 | `inflate`, 2 lines, 1,096 characters |
+  | libpng a70313d | 14 | 53 | 18 (34%) | `png_image_read_colormap`, 12 lines, 4,025 characters |
+  | libexpat f1368246 | 4 | 43 | 32 (74%) | `doProlog`, 24 lines, 9,762 characters |
+  | libexpat at 6890c80750's parent | 3 | 43 | 33 (77%) | `doProlog`, 25 lines, 9,778 characters |
+  | libexpat at 4007706509's parent | 3 | 23 | 13 (57%) | `doProlog`, 12 lines, 4,712 characters |
+  | libxml2 2034036d | 81 | 201 | 53 (26%) | `xmlRelaxNGValidateState`, 25 lines, 6,685 characters |
+  | curl, the audit scan's tree (tuned on) | 49 | 91 | 7 (8%) | `http_add_hd`, 7 lines, 2,483 characters |
+  | OpenSSL 6028c0654e | 77 | 233 | 66 (28%) | `run_script_worker`, 34 lines, 9,573 characters |
+
+  In libexpat's history two fixes add the test a sibling arm made: at
+  6890c80750's parent the handler call left unguarded in `doProlog`'s
+  `XML_ROLE_DOCTYPE_CLOSE` arm was the 20th of its 25 lines, and at
+  4007706509's parent the `epilogProcessor` call that ignored a stopped
+  parser was the 2nd of `doContent`'s 9; both are shown now. The block
+  for `tftp_send_first`, its heading and its two lines, is about 1,000
+  characters, some 250 tokens, in every prompt that shows the function;
+  the heading alone is some 650.
 - On Wireshark, the largest held-out tree (137,264 functions in its `.c`
   files), the facts pass took 3% longer with the arm differences: 380 s
   against 370 s, and 558 s against 541 s, each pair run side by side on
