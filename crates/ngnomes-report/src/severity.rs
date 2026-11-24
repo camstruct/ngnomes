@@ -60,15 +60,28 @@ pub fn bug_reasons(c: &VulnerabilityCandidate, r: Option<&Reproducer>) -> Vec<St
         why.push("the project's own security policy does not treat a defect of this kind as a vulnerability".to_string());
     }
     let injected = r.and_then(|r| r.allocation_failure_injected.as_deref());
+    const MISUSE: &str = "it is reached only by using the interface in a way it was not meant to be used";
+    const FAULT: &str = "the trigger needs an allocation or a system call to fail";
     match c.decided_by() {
         Trigger::Input => {}
-        Trigger::Caller if c.misuse_only() => why.push("it is reached only by using the interface in a way it was not meant to be used".into()),
+        Trigger::Caller if c.misuse_only() => why.push(MISUSE.into()),
         Trigger::Caller => why.push("the calling application decides the trigger (its call order, arguments, options or callbacks), not input data".into()),
-        Trigger::Fault => why.push("the trigger needs an allocation or a system call to fail".into()),
-        Trigger::Unknown => why.push("whether input data alone can reach it was not established".into()),
+        Trigger::Fault => why.push(FAULT.into()),
+        Trigger::Unknown => {
+            why.push("whether input data alone can reach it was not established".into());
+            // A signal a reproduction ran into: who decides its trigger was
+            // never asked, and how its reproducer reached it is on its
+            // verdict all the same (`ngnomes_repro::promote`).
+            if c.misuse_only() {
+                why.push(MISUSE.into());
+            }
+            if c.fault_only() {
+                why.push(FAULT.into());
+            }
+        }
     }
     if let Some(marker) = injected {
-        if c.decided_by() != Trigger::Fault {
+        if c.decided_by() != Trigger::Fault && !c.fault_only() {
             why.push(format!("the reproducer injects an allocation failure (`{marker}`)"));
         }
     }
@@ -132,7 +145,7 @@ pub fn compute(c: &VulnerabilityCandidate, r: Option<&Reproducer>) -> Severity {
     }
     // A defect that needs an allocation or a system call to fail is on
     // a failure path: real, but not a trigger an input controls.
-    if trigger == Trigger::Fault || r.map(|r| r.allocation_failure_injected.is_some()).unwrap_or(false) {
+    if trigger == Trigger::Fault || c.fault_only() || r.map(|r| r.allocation_failure_injected.is_some()).unwrap_or(false) {
         s = down(s);
     }
     if r.and_then(|r| r.approach.as_ref()).map(|a| !a.through_interface()).unwrap_or(false) {
@@ -273,5 +286,32 @@ mod tests {
         r.signature = Some(CrashSignature { tool: "lsan".into(), kind: "detected memory leaks".into(), ..Default::default() });
         assert!(reasons(&cand(true, false), &r).contains("what was observed is a leak"));
         assert_eq!(compute(&cand(true, false), Some(&r)), Severity::Medium);
+    }
+
+    /// A signal a reproduction ran into carries the misuse its reproducer's
+    /// candidate's verdict names, and who decides its trigger stays
+    /// unknown: the report layer reads the misuse from its verdict as from
+    /// a verifier's, and its failing environment from its own record.
+    #[test]
+    fn a_promoted_candidate_is_classed_by_how_its_reproducer_reached_it() {
+        let mut r = Reproducer::new(Uuid::new_v4());
+        r.outcome = ReproOutcome::SanitizerError;
+        r.expected_matched = true;
+        r.signature = Some(CrashSignature { tool: "asan".into(), kind: "heap-use-after-free".into(), ..Default::default() });
+        let mut promoted = cand(false, false);
+        promoted.sources = vec!["reproduction".into()];
+        promoted.verification.as_mut().unwrap().model = "execution".into();
+        assert_eq!(promoted.decided_by(), Trigger::Unknown);
+        assert_eq!(bug_reasons(&promoted, Some(&r)), vec!["whether input data alone can reach it was not established".to_string()]);
+        assert_eq!(compute(&promoted, Some(&r)), Severity::Medium, "a bug, capped");
+        promoted.verification.as_mut().unwrap().api_misuse_only = true;
+        assert_eq!(promoted.decided_by(), Trigger::Unknown, "its trigger stays unknown");
+        let said = bug_reasons(&promoted, Some(&r)).join(" | ");
+        assert!(said.contains("was not established") && said.contains("in a way it was not meant to be used"), "{said}");
+        assert_eq!(compute(&promoted, Some(&r)), Severity::Medium, "one step down from High for the misuse");
+        r.allocation_failure_injected = Some("xmlMemSetup".into());
+        let said = bug_reasons(&promoted, Some(&r)).join(" | ");
+        assert!(said.contains("the reproducer injects an allocation failure (`xmlMemSetup`)"), "its own run's failing environment: {said}");
+        assert_eq!(compute(&promoted, Some(&r)), Severity::Low, "and one for its run's injected failure");
     }
 }

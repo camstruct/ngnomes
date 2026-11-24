@@ -368,7 +368,7 @@ retry_refused = false           # on a resume, make again the clusters the provi
 max_iterations = 5              # agent episodes per cluster
 step_schedule = [8, 12, 16, 20, 24]   # tool-calling steps per episode
 give_up_after_unreached = 2     # iterations without file-level reachability before giving up
-run_timeout_secs = 60           # one execution of a reproducer
+run_timeout_secs = 60           # one execution of a reproducer; a hang is placed by the stacks taken at this limit (gdb, installed by code)
 compile_timeout_secs = 600
 repeat_runs = 3                 # executions for temporal and resource families when nothing shows
 tsan_repeat_runs = 20
@@ -566,7 +566,7 @@ build again.
 | `scans/<id>/*.jsonl` | facts, units, candidates (by priority), clusters, reproducers, patches, reports |
 | `scans/<id>/events.jsonl` | one line per model call, agent step, tool call, command, artifact and finding |
 | `scans/<id>/artifacts/` | content-addressed evidence: prompts, responses, command outputs, reproducer sources, coverage, diffs (gzip where large; secrets redacted) |
-| `reports/<scan>/INDEX.md` | the overview: vulnerabilities, bugs, unverified candidates, clusters the provider's safeguards refused to reproduce, and what was set aside on purpose (documented behaviour, misuse of the interface) |
+| `reports/<scan>/INDEX.md` | the overview: vulnerabilities, bugs, unverified candidates, clusters the provider's safeguards refused to reproduce, and what was set aside on purpose (documented behaviour, with the signal where a reproduction showed it, since it never gets an advisory; misuse of the interface) |
 | `reports/<scan>/findings.sarif` | one result per report, for tooling |
 | `reports/<scan>/ngnomes-<scan8>-<n>-<function>/` | `REPORT.md`, `report.json`, `fix.patch`, `reproducer/`, `tests/`, `evidence/` |
 | `scans/<id>/reproducers.jsonl` `fuzz[]` | with fuzzing on, every campaign a cluster ran: its harness, build, bounds and seed, executions and coverage, how far it got in the candidate's function, how it ended, and what it found (without the input's bytes unless it was replayed; where no sanitizer reported, the frames of libFuzzer's own stack). A run that replays a campaign's input names it in `campaign`, and `capped_allocation` holds a request its allocation cap refused, which makes the record one that injects an allocation failure; the record's `tokens` and `wall_secs` say what the cluster cost, and the layer's summary what fuzzing's setup cost |
@@ -1291,7 +1291,7 @@ Helpers that call no model, for looking at what the code sees:
 | `cargo run -p ngnomes-discovery --example pairwise_report -- DIR [PREFIX]` | the comparisons and copies an investigation would be handed, the hand-offs, and how many functions are shown definitions of the constants they use |
 | `cargo run -p ngnomes-discovery --example hunt_plan -- DIR SCAN_ID [N] [FUNCTIONS] [CONFIG] [--static]` | the investigations a stored scan would run, from the points it holds (`--static`: from the facts' shape alone), and where named functions fall in the plan |
 | `cargo run --release -p ngnomes-discovery --example arms_display -- DIR [--files A,B,...] [--show NAME] [--before N]` | each function's arm differences as the prompts show them: how many lines, how many the display leaves out, how large the blocks are (`--before N`: what the first N alone would have hidden; `--show NAME`: the block itself) |
-| `cargo run --release -p ngnomes-repro --example rejudge -- DATA_DIR SCAN_ID TREE [--all] [--stand-in \| --stand-in-any] [--pool]` | a stored scan's reproduction runs judged again with the code as it is, the runs whose commands set the runtimes' options or chose the sanitizer's checks marked (`--stand-in`: what a predicted report would turn into matches; `--pool`: every report a prediction could) |
+| `cargo run --release -p ngnomes-repro --example rejudge -- DATA_DIR SCAN_ID TREE [--all] [--stand-in \| --stand-in-any] [--pool]` | a stored scan's reproduction runs judged again with the code as it is (each run's stored coverage dump read again for its candidate), the runs whose commands set the runtimes' options or chose the sanitizer's checks marked (`--stand-in`: what a predicted report would turn into matches; `--pool`: every report a prediction could) |
 | `cargo run -p ngnomes-discovery --example policy_report -- DIR` | what the tree's security policy comes to |
 | `cargo run -p ngnomes-discovery --example rank_eval -- DATA_DIR SCAN_ID` | a stored scan's verification queue replayed under two orderings |
 | `cargo run --release -p ngnomes-discovery --example dedup_replay -- DATA_DIR SCAN_ID [FUNCTION]` | a stored scan's raw points, read back from the answers it kept, folded again: how many points dedup keeps, how many raw points its largest survivors stand for and from how many functions |

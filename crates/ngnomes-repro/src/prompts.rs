@@ -8,7 +8,7 @@ A reproducer demonstrates the defect by making the sanitizer (or an assertion, c
 It may enumerate an explicit, bounded set of inputs (sizes, flags, sequences) in a loop when the exact triggering value is uncertain — enumeration, not random mutation. \
 Two forms are allowed: (1) a C/C++ driver linked against the built library, or (2) an input file plus a shell script that feeds it to a built binary. Compile with the flags in $NGNOMES_CFLAGS and link with $NGNOMES_LDFLAGS (sanitizer + coverage + a shim that flushes coverage on a sanitizer death). \
 Workflow: read the candidate, look at the function source and the path from an entry point, look at how the project's own tests call the API (test_examples), write the files with write_reproducer, build and run with run_reproducer, read the parsed outcome and the reachability diagnostic, and iterate. \
-run_reproducer tells you by code whether the observed signal matches what the candidate predicts (class and location); only then can submit_reproducer be accepted. A crash elsewhere, or a different sanitizer error, is not a reproduction of THIS candidate — keep going, but note it. \
+run_reproducer tells you by code whether the observed signal matches what the candidate predicts (class and location); only then can submit_reproducer be accepted. A crash elsewhere, or a different sanitizer error, is not a reproduction of THIS candidate — keep going, but note it. A report is placed by its own stacks: it counts only where the candidate's function is on the stack of the fault (faulting itself or in what it called), on the allocation stack of a block that leaked, on either stack of a race, or on a stack that used, released or allocated a freed block, so make the defect happen through the candidate's own code rather than by calling the code after it directly. \
 Reachability feedback is hierarchical: file never executed → you are not reaching the code at all (initialisation, wrong API, not linked); function not executed → wrong call, flags or state; landmark lines not executed → the state constraints are not met; lines executed but no signal → the values/boundary are wrong. \
 Rules that the tools enforce: the target's code is used AS BUILT — never copy, patch, wrap with -include/-imacros, or redefine its types/macros; frames inside .ngnomes-repro/ are the driver and never count as the predicted place, whatever you name your functions; an assert() in your own driver only counts for logic-class candidates and only when coverage shows the target function executed — memory-safety candidates must make the target itself fault under the sanitizer. \
 The reproducer is a caller of the project's API and must be one its documentation allows: keep to the documented call order, object lifetimes and argument ranges (check the public headers and the reference documentation when a sequence is unusual). A signal that only appears when the driver breaks a documented rule shows the documented behaviour, not the defect; if the candidate cannot be triggered otherwise, say so and stop. \
@@ -127,6 +127,22 @@ fn task_text(c: &VulnerabilityCandidate, function_source: &str, path: &[String],
 /// talk to someone.
 pub const PEER_NOTE: &str = "\n\nThe container has no network and a reproducer opens no socket. If the defect only shows when the target talks to a server (it parses a reply, follows a redirect, sends something it should not), pass `peer` to run_reproducer: the harness starts its own loopback peer for the run, which answers each message with the next reply you script and records every byte it receives. Give the target the address in $NGNOMES_PEER through its API; the tool's answer shows what the peer received, and a driver may read those bytes from the file $NGNOMES_PEER_RECORD after the exchange to assert a rule on what was sent. The peer speaks plain TCP only (no TLS). When its replies run out it only listens: a client that sends one more request and waits for the answer then waits until the run's time is up, which is no hang of the target. Read what the peer received after its last reply, and script an answer for every message the target sends before it reaches the code the candidate is about.\n";
 
+/// Added to the task of a candidate that predicts a hang: how a run that
+/// reaches its time limit (`limit` seconds) is judged, by the stacks the
+/// harness takes there (`hang`).
+pub fn hang_note(c: &VulnerabilityCandidate, limit: u64) -> String {
+    let f = &c.function_name;
+    let gap = crate::hang::gap(limit);
+    let (how, waiting) = if crate::hang::locking(c) {
+        (format!("a thread is blocked acquiring a lock (a mutex, a read-write lock, a spin lock, a semaphore or a file lock) with {f}() on its stack"), "A thread that waits in poll, select, read, recv, accept, a sleep, a condition variable, a join or a child is waiting, not deadlocked, and one that keeps running is no deadlock either.")
+    } else {
+        (format!("a thread with {f}() on its stack is still running, gaining processor time"), "A thread that spends the time between the stops waiting in poll, select, read, recv, accept, a sleep, a condition variable, a semaphore, a join, a child or on a lock is waiting, not hanging.")
+    };
+    format!(
+        "\n\nThis candidate predicts a hang, and running out of time proves nothing by itself. A run that reaches its time limit ({limit} s) is placed by the stacks the harness takes there: it starts the program under the debugger, stops it {gap} s before the limit and at the limit, and takes every thread's stack each time. The hang is {f}()'s only where, at the limit, {how}, under one call your driver made that did not end between the two stops, and the thread is not inside your driver's own code (a callback of yours the target called that never returns is your loop, not the target's). So: give `run` as the program and plain arguments (no `sh`, script, pipe, redirection or `timeout`), because the debugger starts the program itself and a run it cannot start has no stack, so its timeout counts for nothing; build in the build command, never in the run command; and make one call of the target not return, since a driver that calls the target again and again, around a call that returns each time or that it jumps out of, is a loop of the driver's. {waiting} With `peer`, script a reply for every message the target sends: a client waiting for an answer the script does not have is waiting in its receive, not hanging.\n"
+    )
+}
+
 /// Added to the task where a state can be observed: when no signal
 /// fires although the defect happens. `kinds` are the states this
 /// candidate's family shows as; `debugger` says the image has one.
@@ -174,7 +190,7 @@ pub fn signal_text(s: ExpectedSignal) -> &'static str {
         ExpectedSignal::Msan => "uninitialised-value use (MSan; ASan accepted)",
         ExpectedSignal::Assertion => "assertion failure",
         ExpectedSignal::Crash => "fatal signal (SEGV/ABRT/FPE)",
-        ExpectedSignal::Hang => "hang (time limit exceeded)",
+        ExpectedSignal::Hang => "hang (still running in the candidate's code at the time limit, by the stacks taken there)",
         ExpectedSignal::Unknown => "any triage signal",
     }
 }
@@ -298,6 +314,20 @@ mod tests {
         assert!(t.contains("outside the tree and unchecked: RFC 7469 section 2.6"), "{t}");
         c.family = CweFamily::Spatial;
         assert!(!task(&c, "", &[], "address+undefined", "", "", "", 1, "").contains("LOGIC"));
+    }
+
+    /// A hang's task says how a timeout is judged: by the stacks at the
+    /// limit, which the debugger takes of a program it starts itself, and
+    /// for the locking classes by a thread blocked on a lock.
+    #[test]
+    fn a_hang_task_says_how_its_stacks_are_taken() {
+        let mut c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "t".into(), cwe: Some(Cwe("CWE-835".into())), family: CweFamily::Resource, severity: Severity::Low, primary_location: CodeLocation { file: "lib/a.c".into(), line_start: 1, line_end: 2 }, function: None, function_name: "parse_run".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Hang, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, triage: None, trigger: Default::default(), created_at: 0 };
+        let note = hang_note(&c, 60);
+        assert!(note.contains("(60 s)") && note.contains("stops it 10 s before the limit") && note.contains("a thread with parse_run() on its stack is still running"), "{note}");
+        assert!(note.contains("the program and plain arguments") && note.contains("never in the run command") && note.contains("a loop of the driver's") && note.contains("waiting in its receive") && note.contains("your driver's own code"), "{note}");
+        c.cwe = Some(Cwe("CWE-833".into()));
+        assert!(hang_note(&c, 60).contains("blocked acquiring a lock"));
+        assert!(signal_text(ExpectedSignal::Hang).contains("at the time limit"));
     }
 
     /// Off, the system text is `SYSTEM` byte for byte; offered, one

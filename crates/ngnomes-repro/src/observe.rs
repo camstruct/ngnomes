@@ -145,6 +145,12 @@ impl Facts {
         self.deallocators.contains(function)
     }
 
+    /// For tests: the tree's source files.
+    pub fn with_files(mut self, files: &[&str]) -> Self {
+        self.files = files.iter().map(|f| f.to_string()).collect();
+        self
+    }
+
     /// For tests: `function` releases the object it is given.
     pub fn with_deallocator(mut self, function: &str) -> Self {
         self.deallocators.insert(function.to_string());
@@ -1031,10 +1037,11 @@ pub fn observation(plan: &Plan, d: &Decision) -> Observation {
     Observation { prediction: plan.prediction.clone(), control_run: plan.control_run.clone(), status: d.status, detail: d.signature.as_ref().map(|s| s.headline.clone()).unwrap_or_else(|| d.why.clone()) }
 }
 
-/// Make sure the variant image holds a debugger the script can run in:
-/// look, install by code when it is missing, look again. `false` leaves
-/// the layer as it was before states could be observed.
-pub async fn ensure_debugger(ctx: &ngnomes_orchestrator::LayerContext, profile: &ngnomes_core::domain::BuildProfile, image: &str) -> Result<bool> {
+/// Make sure the variant image holds a debugger the scripts can run in
+/// (this module's observer, `hang`'s sampler): look, install by code when
+/// it is missing, for `purpose`, look again. `false` leaves the layer as it
+/// was before states could be observed or hangs placed.
+pub async fn ensure_debugger(ctx: &ngnomes_orchestrator::LayerContext, profile: &ngnomes_core::domain::BuildProfile, image: &str, purpose: &str) -> Result<bool> {
     let look = || async {
         let spec = ngnomes_sandbox::SandboxSpec::new(ctx.scope.root.clone(), Some(image.to_string()), false, "debugger-check");
         let sandbox = ctx.sandboxes.create(&spec).await?;
@@ -1045,7 +1052,7 @@ pub async fn ensure_debugger(ctx: &ngnomes_orchestrator::LayerContext, profile: 
     if look().await? {
         return Ok(true);
     }
-    if !ngnomes_build::layer::backfill_image(ctx, profile, image, "gdb", "observing states no sanitizer reports").await? {
+    if !ngnomes_build::layer::backfill_image(ctx, profile, image, "gdb", purpose).await? {
         return Ok(false);
     }
     look().await
@@ -1064,7 +1071,7 @@ mod tests {
 
     fn target(function: &str, file: &str, facts: Facts) -> Target {
         let candidate = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "t".into(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: file.into(), line_start: 1, line_end: 9 }, function: None, function_name: function.into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, triage: None, trigger: Default::default(), created_at: now() };
-        Target { candidate, file: file.into(), function: function.into(), range: (1, 9), landmark_lines: vec![], scope_functions: vec![function.into(), "fill".into()], place: Default::default(), record_use: None, variant: Variant::AddressUndefined, facts: Arc::new(facts) }
+        Target { candidate, file: file.into(), function: function.into(), range: (1, 9), landmark_lines: vec![], scope_functions: vec![function.into(), "fill".into()], place: Default::default(), record_use: None, variant: Variant::AddressUndefined, facts: Arc::new(facts), ties: Default::default() }
     }
 
     fn field_plan() -> Plan {

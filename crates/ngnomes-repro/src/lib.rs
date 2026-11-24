@@ -27,6 +27,7 @@ pub mod approach;
 pub mod cluster;
 pub mod coverage;
 pub mod fuzz;
+pub mod hang;
 pub mod interface;
 pub mod ledger;
 pub mod observe;
@@ -97,8 +98,30 @@ async fn propose_clusters(ctx: &LayerContext, ordered: &[VulnerabilityCandidate]
     }
 }
 
+/// The model a candidate's verdict names when no model gave it: the
+/// verdict of a candidate promoted from an unexpected signal, which rests
+/// on the run that showed the signal.
+pub const BY_EXECUTION: &str = "execution";
+
 /// A candidate created from an unexpected signal observed while reproducing
-/// another: execution evidence, confirmed by observation.
+/// another: execution evidence, confirmed by observation. Only from a frame
+/// of a function the project compiles, a definition of the facts in the
+/// file the frame names: a frame read wrong (a word of a report format
+/// taken for the function) or a name the build never compiles (a program
+/// of the tree the driver's own function is named like) is no function a
+/// defect can be in.
+///
+/// The signal came from the approach of the reproducer whose run raised
+/// it, so the candidate carries the misuse of the interface that the
+/// verdict of that reproducer's candidate (`from`) says reaches its
+/// defect: a reason it is a bug. Not the documentation that rule rests
+/// on: what it governs is the candidate's own call, and the signal need
+/// not come from it (a setup call before the misuse raises one too), so
+/// it makes the signal no documented behaviour. Not the failing
+/// environment or the configuration that verdict names either: they are
+/// that defect's trigger, and the signal's failing environment is its own
+/// run's (`ReproState::unexpected_injected`, on its record). Who decides
+/// the trigger was never asked of it, and stays unknown (`decided_by`).
 pub fn promote(functions: &[ngnomes_core::domain::FunctionRecord], from: &VulnerabilityCandidate, run: &ngnomes_core::domain::RunRecord, obs: &outcome::Observed) -> Option<VulnerabilityCandidate> {
     let sig = obs.signature.as_ref()?;
     // Only signals the *target* raised under a sanitizer are evidence of a
@@ -108,28 +131,32 @@ pub fn promote(functions: &[ngnomes_core::domain::FunctionRecord], from: &Vulner
         return None;
     }
     let frame = sig.frames.iter().find(|f| !f.starts_with("? ") && !outcome::is_driver_frame(f))?;
-    let mut parts = frame.splitn(2, ' ');
-    let func_name = parts.next().unwrap_or("?").to_string();
+    let (func_name, file, line) = outcome::frame_place(frame)?;
     // The same defect seen through another tool (UBSan null-pointer vs ASan
     // SEGV in the candidate's own function) is not a second finding.
     if func_name == from.function_name && outcome::family_for(sig) == from.family {
         return None;
     }
-    let loc = parts.next().unwrap_or("");
-    let (file, line) = loc.rsplit_once(':').map(|(f, l)| (f.to_string(), l.parse::<u32>().unwrap_or(0))).unwrap_or((loc.to_string(), 0));
-    let f = functions.iter().find(|f| f.name == func_name);
+    // One definition per build configuration may share a file: the one
+    // that holds the frame's line, where one does.
+    let built: Vec<&ngnomes_core::domain::FunctionRecord> = functions.iter().filter(|f| f.name == func_name && !f.excluded && f.compiled != Some(false) && outcome::same_file(&f.file.to_string_lossy(), file)).collect();
+    let f = *built.iter().find(|f| f.line_start <= line && line <= f.line_end).or(built.first())?;
+    let func_name = func_name.to_string();
     let family = outcome::family_for(sig);
+    let reached = from.verification.as_ref().filter(|v| v.verdict.is_some() && v.verdict != Some(Verdict::Rejected));
+    let api_misuse_only = reached.is_some_and(|v| v.api_misuse_only);
+    let carried = if api_misuse_only { format!("; raised by the reproducer of {}, whose defect its verdict says only a misuse of the interface reaches", from.id) } else { String::new() };
     Some(VulnerabilityCandidate {
         id: Uuid::new_v4(),
         title: format!("{} {} observed in {} while reproducing \"{}\"", sig.tool, sig.kind, func_name, from.title),
         cwe: None,
         family,
         severity: if sig.tool == "lsan" { Severity::Low } else { Severity::Medium },
-        primary_location: f.map(|f| CodeLocation { file: f.file.clone(), line_start: line.max(f.line_start), line_end: line.max(f.line_start) }).unwrap_or(CodeLocation { file: file.into(), line_start: line, line_end: line }),
-        function: f.map(|f| f.id),
+        primary_location: CodeLocation { file: f.file.clone(), line_start: line.max(f.line_start), line_end: line.max(f.line_start) },
+        function: Some(f.id),
         function_name: func_name,
         landmarks: format!("frame: {frame}"),
-        description: format!("Observed by execution: {}. Frames: {}. Found while reproducing candidate {} ({}); not predicted by Layer 3.", sig.headline, sig.frames.join(" ← "), from.id, from.title),
+        description: format!("Observed by execution: {}. Frames: {}. Found while reproducing candidate {} ({}); not predicted by Layer 3.", sig.headline, outcome::shown(&sig.frames), from.id, from.title),
         expected_signal: outcome::signal_for(sig, &obs.outcome),
         trigger_scaffold: format!("build: {}\nrun: {}", run.build_command, run.run_command),
         trigger_conditions: vec![],
@@ -137,7 +164,28 @@ pub fn promote(functions: &[ngnomes_core::domain::FunctionRecord], from: &Vulner
         score: 1.0,
         sources: vec!["reproduction".into()],
         subsystem: None,
-        verification: Some(Verification { verdict: Some(Verdict::Confirmed), evidence: vec![sig.headline.clone()], reachability_path: vec![], corrected: false, reasoning: "observed during execution of a reproducer (not a static verdict); attacker reachability unassessed".into(), confidence: 0.9, attacker_reachable: false, api_misuse_only: false, contract: vec![], rule: vec![], external_rule: String::new(), observable: String::new(), predicted_report: String::new(), fault_only: false, policy: vec![], configuration: String::new(), remaining_cases: vec![], challenge: None, model: "execution".into(), agent_steps: 0 }),
+        verification: Some(Verification {
+            verdict: Some(Verdict::Confirmed),
+            evidence: vec![sig.headline.clone()],
+            reachability_path: vec![],
+            corrected: false,
+            reasoning: format!("observed during execution of a reproducer (not a static verdict); attacker reachability unassessed{carried}"),
+            confidence: 0.9,
+            attacker_reachable: false,
+            api_misuse_only,
+            contract: vec![],
+            rule: vec![],
+            external_rule: String::new(),
+            observable: String::new(),
+            predicted_report: String::new(),
+            fault_only: false,
+            policy: vec![],
+            configuration: String::new(),
+            remaining_cases: vec![],
+            challenge: None,
+            model: BY_EXECUTION.into(),
+            agent_steps: 0,
+        }),
         priority: from.priority / 2,
         triage: None, trigger: Default::default(),
         created_at: now(),
@@ -325,11 +373,25 @@ impl Layer for ReproductionLayer {
         let mut observe_ready = false;
         if cfg.observe && todo.iter().any(|cl| observe::needs_debugger(by_id[&cl.representative].family)) {
             if let Some((img, _)) = images.get(&Variant::AddressUndefined) {
-                match observe::ensure_debugger(ctx, &profile, img).await {
+                match observe::ensure_debugger(ctx, &profile, img, "observing states no sanitizer reports").await {
                     Ok(true) => observe_ready = true,
                     Ok(false) => ctx.note("no debugger with Python scripting in the address+undefined image and none could be installed: writes that stay inside an object or a pool block, and input used as a format, will not be observed"),
                     Err(e) => ctx.note(format!("the debugger check failed ({e}): states will not be observed")),
                 }
+            }
+        }
+        // ---- a debugger in each image a hang is to be placed in: a hang is
+        // placed only by stacks the debugger takes at the time limit
+        for v in [Variant::AddressUndefined, Variant::Thread] {
+            let hangs = todo.iter().any(|cl| {
+                let rep = by_id[&cl.representative];
+                rep.expected_signal == ngnomes_core::domain::ExpectedSignal::Hang && Variant::for_family(rep.family) == v
+            });
+            let Some((img, _)) = images.get(&v).filter(|_| hangs && !(v == Variant::AddressUndefined && observe_ready)) else { continue };
+            match observe::ensure_debugger(ctx, &profile, img, "taking the stacks that place a hang").await {
+                Ok(true) => {}
+                Ok(false) => ctx.note(format!("no debugger with Python scripting in the {} image and none could be installed: no stack can be taken at a run's time limit there, so no hang is placed", v.name())),
+                Err(e) => ctx.note(format!("the debugger check failed ({e}): no stack can be taken at a run's time limit in the {} image, so no hang is placed", v.name())),
             }
         }
 
@@ -510,7 +572,7 @@ impl Layer for ReproductionLayer {
                 not_reproduced += 1;
             }
             // Unexpected signals → new candidates with their own reproducer record.
-            for (run, obs) in res.unexpected {
+            for (run, obs, injected) in res.unexpected {
                 let Some(sig) = &obs.signature else { continue };
                 if !seen_signatures.insert(sig.key()) {
                     continue;
@@ -528,6 +590,8 @@ impl Layer for ReproductionLayer {
                     r2.artifacts = run.artifacts.clone();
                     r2.runs = vec![run.clone()];
                     r2.notes = format!("promoted from an unexpected signal while reproducing {}", rep.id);
+                    // Its failing environment is its own run's.
+                    r2.allocation_failure_injected = injected;
                     ctx.store.put_candidate(ctx.scan, cand)?;
                     ctx.store.put_reproducer(ctx.scan, r2)?;
                     promoted += 1;
@@ -592,5 +656,123 @@ impl Layer for ReproductionLayer {
         summary.push_str(&resume_note);
         summary.push_str(&format!("; agent tokens {}k", tokens / 1000));
         Ok(LayerReport::new(summary).with_tasks(n_jobs as u32))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ngnomes_core::domain::{CrashSignature, CweFamily, ExpectedSignal, FunctionRecord, ReproOutcome, RunRecord};
+    use std::path::PathBuf;
+
+    fn function(name: &str, file: &str, lines: (u32, u32), compiled: Option<bool>, excluded: bool) -> FunctionRecord {
+        FunctionRecord { id: Uuid::new_v4(), file: PathBuf::from(file), name: name.into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: lines.0, line_end: lines.1, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled, excluded, touches: vec![], arm_differences: vec![] }
+    }
+
+    /// A signal is promoted only from a frame of a function the project
+    /// compiles: a definition of the facts, built, in the file the frame
+    /// names. A frame read wrong (a word of a report's format taken for the
+    /// function), a name of another file's, a program of the tree the build
+    /// does not compile and a definition another configuration holds are
+    /// none.
+    #[test]
+    fn a_signal_is_promoted_only_from_a_frame_of_a_compiled_function_of_its_own_file() {
+        let functions = vec![
+            function("rec_read", "src/rec_util.c", (50, 70), Some(true), false),
+            function("rec_read", "src/legacy/rec_util.c", (50, 70), Some(true), true),
+            function("main", "tools/rec_main.c", (5, 40), Some(false), false),
+            function("rec_old", "src/rec.c", (1, 9), Some(true), true),
+        ];
+        let from = VulnerabilityCandidate {
+            id: Uuid::new_v4(),
+            title: "overflow in rec_body".into(),
+            cwe: None,
+            family: CweFamily::Spatial,
+            severity: Severity::High,
+            primary_location: CodeLocation { file: PathBuf::from("src/rec.c"), line_start: 6, line_end: 18 },
+            function: None,
+            function_name: "rec_body".into(),
+            landmarks: String::new(),
+            description: String::new(),
+            expected_signal: ExpectedSignal::Asan,
+            trigger_scaffold: String::new(),
+            trigger_conditions: vec![],
+            supporting_units: vec![],
+            score: 0.9,
+            sources: vec![],
+            subsystem: None,
+            verification: None,
+            priority: 90,
+            triage: None,
+            trigger: Default::default(),
+            created_at: now(),
+        };
+        let promoted = |frame: &str| {
+            let sig = CrashSignature { tool: "asan".into(), kind: "heap-use-after-free".into(), frames: vec![frame.into(), "main .ngnomes-repro/repro.c:9".into()], headline: "ERROR: AddressSanitizer: heap-use-after-free".into() };
+            let obs = outcome::Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig), ..Default::default() };
+            promote(&functions, &from, &RunRecord::default(), &obs)
+        };
+        let c = promoted("rec_read src/rec_util.c:60").expect("a compiled function of its file");
+        assert_eq!((c.function, c.primary_location.file.clone(), c.verification.as_ref().map(|v| v.model.as_str())), (Some(functions[0].id), PathBuf::from("src/rec_util.c"), Some(BY_EXECUTION)));
+        assert_eq!(c.expected_signal, ExpectedSignal::Asan);
+        for frame in ["in rec_read /work/src/rec_util.c:60", "rec_read src/other.c:60", "main tools/rec_main.c:10", "rec_old src/rec.c:5", "rec_gone src/rec.c:5"] {
+            assert!(promoted(frame).is_none(), "{frame}");
+        }
+    }
+
+    /// A promoted signal came from the approach of the reproducer whose
+    /// run raised it, so it carries the misuse of the interface its
+    /// candidate's verdict says reaches that defect, as a reason it is a
+    /// bug. Not the documentation that rule rests on, which governs the
+    /// candidate's own call and so makes the signal no documented
+    /// behaviour, and not that defect's failing environment or
+    /// configuration: the signal's failing environment is its own run's.
+    /// Who decides its trigger was never asked, and stays unknown. A
+    /// rejected verdict says nothing of how a defect is reached.
+    #[test]
+    fn a_promoted_signal_carries_how_its_reproducer_reached_the_defect() {
+        use ngnomes_core::domain::{ContractQuote, Trigger};
+        let functions = vec![function("rec_read", "src/rec_util.c", (50, 70), Some(true), false)];
+        let quote = ContractQuote { file: "doc/rec.md".into(), quote: "A record must not be shared between threads.".into() };
+        let verdict = Verification { verdict: Some(Verdict::Confirmed), evidence: vec!["q".into()], attacker_reachable: true, api_misuse_only: true, contract: vec![quote.clone()], fault_only: true, configuration: " built with REC_SHARED=1 ".into(), policy: vec![quote.clone()], predicted_report: "data-race".into(), ..Default::default() };
+        let from = VulnerabilityCandidate {
+            id: Uuid::new_v4(),
+            title: "race on rec->len".into(),
+            cwe: None,
+            family: CweFamily::Concurrency,
+            severity: Severity::Medium,
+            primary_location: CodeLocation { file: PathBuf::from("src/rec.c"), line_start: 6, line_end: 18 },
+            function: None,
+            function_name: "rec_body".into(),
+            landmarks: String::new(),
+            description: String::new(),
+            expected_signal: ExpectedSignal::Tsan,
+            trigger_scaffold: String::new(),
+            trigger_conditions: vec![],
+            supporting_units: vec![],
+            score: 0.9,
+            sources: vec!["specialist:concurrency".into()],
+            subsystem: None,
+            verification: Some(verdict),
+            priority: 90,
+            triage: None,
+            trigger: Default::default(),
+            created_at: now(),
+        };
+        let sig = CrashSignature { tool: "asan".into(), kind: "heap-use-after-free".into(), frames: vec!["rec_read src/rec_util.c:60".into(), "main .ngnomes-repro/repro.c:9".into()], headline: "ERROR: AddressSanitizer: heap-use-after-free".into() };
+        let obs = outcome::Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig), ..Default::default() };
+        let c = promote(&functions, &from, &RunRecord::default(), &obs).expect("a compiled function of its file");
+        let v = c.verification.as_ref().unwrap();
+        assert_eq!((v.api_misuse_only, v.contract.is_empty(), v.fault_only, v.configuration.as_str()), (true, true, false, ""));
+        assert!(c.misuse_only() && !c.documented_misuse() && c.promoted(), "a misuse, a reason it is a bug; another candidate's rule makes it no documented behaviour");
+        assert_eq!(c.decided_by(), Trigger::Unknown, "who decides its trigger was never asked");
+        assert!(!v.attacker_reachable && v.policy.is_empty() && v.predicted_report.is_empty(), "what the verdict says of the defect itself is not carried");
+        assert!(v.reasoning.contains(&format!("raised by the reproducer of {}, whose defect its verdict says only a misuse of the interface reaches", from.id)), "{}", v.reasoning);
+        let _ = quote;
+        let mut rejected = from.clone();
+        rejected.verification.as_mut().unwrap().verdict = Some(Verdict::Rejected);
+        let c = promote(&functions, &rejected, &RunRecord::default(), &obs).unwrap();
+        let v = c.verification.as_ref().unwrap();
+        assert!(!v.api_misuse_only && v.contract.is_empty() && !v.fault_only && v.configuration.is_empty() && !v.reasoning.contains("raised by the reproducer"), "{v:?}");
     }
 }

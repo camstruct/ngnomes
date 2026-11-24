@@ -149,7 +149,39 @@ impl Variant {
         }
         env
     }
+
+    /// Run-time options for a reproducer's executions, in Layer 4 and in
+    /// Layer 5: `runtime_env`, with each fatal signal the sanitizer reports
+    /// handled by its runtime alone (`EXCLUSIVE_SIGNALS`). A handler the
+    /// program installs otherwise takes the signal from the runtime, and no
+    /// report is printed: the coverage shim's did so in every reproducer
+    /// linked with coverage, where a SEGV, a stack exhausted by recursion or
+    /// a SIGFPE printed nothing and an assertion no stack, and under
+    /// ThreadSanitizer the shim's dump inside its handler stalled the run.
+    /// The runtime's death callback, which the shim registers, still writes
+    /// the coverage. A campaign and the project's own test suite keep
+    /// `runtime_env`: neither links the shim, and a suite's own handlers are
+    /// part of what it tests.
+    pub fn run_env(&self) -> BTreeMap<String, String> {
+        let mut env = self.runtime_env();
+        let key = match self {
+            Variant::AddressUndefined => "ASAN_OPTIONS",
+            Variant::Thread => "TSAN_OPTIONS",
+            Variant::Fuzz => return env,
+        };
+        if let Some(options) = env.get_mut(key) {
+            let names: Vec<&str> = EXCLUSIVE_SIGNALS.iter().map(|o| o.split('=').next().unwrap_or(o)).collect();
+            let mut kept: Vec<&str> = options.split(':').filter(|o| !o.is_empty() && !names.contains(&o.split('=').next().unwrap_or(o))).collect();
+            kept.extend(EXCLUSIVE_SIGNALS);
+            *options = kept.join(":");
+        }
+        env
+    }
 }
+
+/// The fatal signals a sanitizer's runtime reports, each handled by it
+/// alone (`2`: no handler the program installs replaces its own).
+pub const EXCLUSIVE_SIGNALS: &[&str] = &["handle_segv=2", "handle_sigbus=2", "handle_sigfpe=2", "handle_sigill=2", "handle_abort=2"];
 
 /// The commands a variant build runs.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
@@ -1313,6 +1345,28 @@ mod tests {
         p.plain.build = vec!["make -j4".into()];
         p.plain.env.insert("CFLAGS".into(), "-O0".into());
         p
+    }
+
+    /// A reproducer runs with the sanitizer's runtime alone handling the
+    /// fatal signals it reports: the coverage shim's own handlers (and a
+    /// driver's) would otherwise take them and no report would be printed.
+    /// The variant's other options stay, and a campaign and the project's
+    /// suite keep the runtime's own options.
+    #[test]
+    fn a_reproducer_runs_with_the_runtime_handling_the_signals_it_reports() {
+        for (variant, key) in [(Variant::AddressUndefined, "ASAN_OPTIONS"), (Variant::Thread, "TSAN_OPTIONS")] {
+            let run = variant.run_env();
+            let options: Vec<&str> = run[key].split(':').collect();
+            for o in EXCLUSIVE_SIGNALS {
+                assert!(options.contains(o), "{variant:?}: {o} in {options:?}");
+            }
+            assert!(!options.contains(&"handle_abort=1"), "{options:?}");
+            let own = variant.runtime_env();
+            assert!(own[key].split(':').filter(|o| !o.starts_with("handle_abort=")).all(|o| options.contains(&o)), "the variant's other options stay: {options:?}");
+            assert!(EXCLUSIVE_SIGNALS.iter().all(|o| !own[key].contains(o)), "a campaign and the suite keep the runtime's own");
+            assert_eq!(run.keys().collect::<Vec<_>>(), own.keys().collect::<Vec<_>>());
+        }
+        assert_eq!(Variant::Fuzz.run_env(), Variant::Fuzz.runtime_env());
     }
 
     /// `configure CFLAGS='…'` takes the place of the environment's

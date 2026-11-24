@@ -25,6 +25,9 @@ pub struct ScriptedSandbox {
     /// Command substrings whose commands run out of time, as a real
     /// sandbox reports it: no exit code, `timed_out`.
     timeouts: Mutex<Vec<String>>,
+    /// (command substring, milliseconds) a matching command takes; one
+    /// millisecond otherwise.
+    durations: Mutex<Vec<(String, u64)>>,
     calls: Mutex<Vec<String>>,
     /// The options each command ran with, parallel to `calls`.
     options: Mutex<Vec<ExecOptions>>,
@@ -53,6 +56,11 @@ impl ScriptedSandbox {
     /// Commands containing `pattern` run out of their time.
     pub fn on_timeout(&self, pattern: impl Into<String>) -> &Self {
         self.timeouts.lock().unwrap().push(pattern.into());
+        self
+    }
+    /// Commands containing `pattern` take `ms` milliseconds.
+    pub fn on_duration(&self, pattern: impl Into<String>, ms: u64) -> &Self {
+        self.durations.lock().unwrap().push((pattern.into(), ms));
         self
     }
     /// Commands containing `pattern` print `stdout`.
@@ -121,6 +129,7 @@ impl Sandbox for ScriptedSandbox {
         let stdout = crate::output::tail(stdout.as_bytes(), opts.capture);
         let stderr = crate::output::tail(stderr.as_bytes(), opts.capture);
         let timed_out = self.timeouts.lock().unwrap().iter().any(|p| command.contains(p.as_str()));
+        let duration_ms = self.durations.lock().unwrap().iter().find(|(p, _)| command.contains(p.as_str())).map_or(1, |(_, ms)| *ms);
         Ok(CommandOutput {
             command: command.to_string(),
             exit_code: if timed_out { None } else { Some(code) },
@@ -128,7 +137,7 @@ impl Sandbox for ScriptedSandbox {
             refused: false,
             stdout,
             stderr,
-            duration_ms: 1,
+            duration_ms,
         })
     }
     async fn read_file(&self, path: &str) -> Result<Vec<u8>> {

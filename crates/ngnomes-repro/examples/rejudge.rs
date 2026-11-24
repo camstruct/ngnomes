@@ -11,11 +11,20 @@
 //!
 //!   cargo run --release -p ngnomes-repro --example rejudge -- DATA_DIR SCAN_ID TREE [--all] [--stand-in | --stand-in-any] [--pool]
 //!
-//! TREE is the scanned tree (for the candidates' source). Runs judged
-//! under the debugger or the peer's record are reported as they were:
-//! their verdict is not in the log. A run that replays an input a fuzzing
-//! campaign found is judged by the own-place rule, as every layer judges
-//! one, and any other run by the path rule. With --all every run is listed.
+//! TREE is the scanned tree (for the candidates' source, and the lines
+//! that tie a report to a candidate). Runs judged under the debugger or the
+//! peer's record are reported as they were: their verdict is not in the
+//! log. A run that replays an input a fuzzing campaign found is judged by
+//! the own-place rule, as every layer judges one, and any other run by the
+//! path rule and the report's own stacks. A run that ran out of time is
+//! placed by the stacks its sampler stored (`hang-record`), and refused
+//! where it stored none, as a run is today; one whose exit status 124 came
+//! well before its limit is the reproducer's own `timeout`, no timeout of
+//! the sandbox's. A run's coverage is its stored
+//! dump read again for the candidate, as a run reads it today (whether the
+//! dump held the project's counters among it), and the report's frames; a
+//! run that stored no dump keeps the coverage it recorded. With --all every
+//! run is listed.
 //!
 //! `--stand-in` measures what a verdict's predicted report would change
 //! before any verdict has named one: a candidate the verifier did not
@@ -39,10 +48,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ngnomes_core::domain::{ReportKind, ReproOutcome, RunRecord, Verdict, VulnerabilityCandidate};
+use ngnomes_core::domain::{ReachabilitySignals, ReportKind, ReproOutcome, Verdict, VulnerabilityCandidate};
+use ngnomes_repro::hang;
 use ngnomes_repro::outcome::{self, Observed};
 use ngnomes_repro::sanitize::Variant;
-use ngnomes_repro::tools::{judge, judge_went_past, Target, REPRO_DIR};
+use ngnomes_repro::tools::{judge, judge_went_past, ran_by_frames, Target, REPRO_DIR};
+use ngnomes_repro::coverage;
 use ngnomes_sandbox::CommandOutput;
 use ngnomes_store::{FileStore, Store};
 
@@ -108,7 +119,9 @@ fn named_reports(c: &VulnerabilityCandidate) -> Vec<&'static str> {
 }
 
 /// A run log as `CommandOutput::describe` wrote it, back into its parts.
-fn output_of(log: &str) -> CommandOutput {
+/// `exit_code` is the one the run recorded: a log of a run that timed out
+/// shows none.
+fn output_of(log: &str, exit_code: Option<i32>) -> CommandOutput {
     let mut out = CommandOutput { command: String::new(), exit_code: None, timed_out: false, refused: false, stdout: String::new(), stderr: String::new(), duration_ms: 0 };
     let mut lines = log.lines();
     if let Some(first) = lines.next() {
@@ -117,6 +130,16 @@ fn output_of(log: &str) -> CommandOutput {
     if let Some(status) = lines.next() {
         out.timed_out = status.contains("timed out");
         out.exit_code = status.split("exit code ").nth(1).and_then(|r| r.split(|c: char| !(c.is_ascii_digit() || c == '-')).next()).and_then(|n| n.parse().ok());
+        out.duration_ms = status.rsplit(", ").next().and_then(|r| r.trim_end_matches(']').trim_end_matches(" ms").parse().ok()).unwrap_or(0);
+    }
+    // A run the Docker backend once called timed out on its exit status 124
+    // alone, well before its limit: the reproducer's own `timeout` ended it,
+    // and the sandbox reads it as that now (`docker::ran_out`).
+    let limit = log.split("exceeded its ").nth(1).and_then(|r| r.split("s timeout").next()).and_then(|n| n.parse::<u64>().ok());
+    if let (true, Some(limit), Some(124)) = (out.timed_out, limit, exit_code) {
+        if !ngnomes_sandbox::docker::ran_out(Some(124), out.duration_ms, std::time::Duration::from_secs(limit)) {
+            (out.timed_out, out.exit_code) = (false, Some(124));
+        }
     }
     let mut into: Option<&mut String> = None;
     for line in lines {
@@ -135,17 +158,17 @@ fn output_of(log: &str) -> CommandOutput {
 }
 
 /// A run judged as `execute_run` judges it: the report that ended it,
-/// then each misaligned access it went past. Returns the verdict, why,
-/// and the report it matched on.
-fn judged(target: &Target, obs: &Observed, run: &RunRecord) -> (bool, String, Option<Observed>) {
+/// then each misaligned access it went past, with the run's coverage as
+/// `reach` reads it. Returns the verdict, why, and the report it matched on.
+fn judged(target: &Target, obs: &Observed, reach: &ReachabilitySignals) -> (bool, String, Option<Observed>) {
     if obs.outcome == ReproOutcome::NotReproduced {
         return (false, "no signal".into(), None);
     }
-    let (matched, why) = judge(target, obs, &run.reachability);
+    let (matched, why) = judge(target, obs, reach);
     if matched {
         return (true, why, Some(obs.clone()));
     }
-    match judge_went_past(target, obs, &run.reachability) {
+    match judge_went_past(target, obs, reach) {
         Some((k, w)) => (true, format!("{w} (a misaligned access the run went past)"), Some(outcome::went_past(obs, k))),
         None => (false, why, None),
     }
@@ -169,7 +192,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let store = FileStore::open(&PathBuf::from(dir))?;
     let scan = uuid::Uuid::parse_str(scan)?;
-    let graph = ngnomes_discovery::graph::Graph::of(store.functions(scan)?, store.call_edges(scan)?);
+    let mut graph = ngnomes_discovery::graph::Graph::of(store.functions(scan)?, store.call_edges(scan)?);
+    // The API roles, as the layer's graph holds them: a release line a
+    // dropped reference skipped is one that calls a releasing function.
+    for r in store.api_roles(scan)? {
+        graph.roles.entry(r.name.clone()).or_default().push(r);
+    }
     let sources = ngnomes_context::sources::SourceCache::new(PathBuf::from(tree));
     let candidates: HashMap<uuid::Uuid, VulnerabilityCandidate> = store.candidates(scan)?.into_iter().map(|c| (c.id, c)).collect();
     let kinds: HashMap<String, String> = store.artifacts(scan)?.into_iter().map(|a| (a.id, a.kind)).collect();
@@ -210,11 +238,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let Some(log) = run.artifacts.iter().find(|a| kinds.get(*a).map(String::as_str) == Some("run-log")).and_then(|a| store.artifact_bytes(scan, a).ok().flatten()) else { continue };
             let text = String::from_utf8_lossy(&ngnomes_orchestrator::layer::gunzip(&log)).into_owned();
-            let out = output_of(&text);
+            let out = output_of(&text, run.exit_code);
             let mut markers: Vec<&str> = vec!["/work", REPRO_DIR, target.file.as_str()];
             markers.extend(target.facts.files().iter().map(String::as_str));
-            let obs = outcome::parse(&out, &markers);
-            let (matched, why, _) = judged(target, &obs, run);
+            let mut obs = outcome::parse(&out, &markers);
+            // A hang as a run reads it today: the stacks its sampler took,
+            // where the run stored them, and what its command waited on.
+            if obs.outcome == ReproOutcome::HangTimeout {
+                let raw = run.artifacts.iter().find(|a| kinds.get(*a).map(String::as_str) == Some("hang-record")).and_then(|a| store.artifact_bytes(scan, a).ok().flatten()).and_then(|b| hang::parse(&String::from_utf8_lossy(&ngnomes_orchestrator::layer::gunzip(&b))));
+                if let Some(raw) = raw {
+                    obs = outcome::stalled(&out, &markers, hang::stall(&raw, &markers, hang::gap(60)));
+                }
+                if let Some(stall) = obs.stall.as_mut() {
+                    stall.waiting = hang::waiting_elsewhere(&run.run_command, &[], None, None);
+                }
+            }
+            // The run's coverage as a run reads it today: the dump it
+            // stored, read for this target, then the report's frames. A
+            // run that stored no dump keeps what it recorded.
+            let mut reach = run.reachability.clone();
+            let dump = run.artifacts.iter().rev().find(|a| kinds.get(*a).map(String::as_str) == Some("coverage")).and_then(|a| store.artifact_bytes(scan, a).ok().flatten());
+            if let Some(r) = dump.and_then(|d| coverage::reachability(&String::from_utf8_lossy(&ngnomes_orchestrator::layer::gunzip(&d)), &target.file, &target.function, target.range, &target.coverage_lines(), &target.tree_files())) {
+                reach = r;
+            }
+            ran_by_frames(target, &obs, &mut reach);
+            let (matched, why, _) = judged(target, &obs, &reach);
             runs += 1;
             was += usize::from(run.matched_expected);
             now += usize::from(matched);
@@ -262,7 +310,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(v) = t.candidate.verification.as_mut() {
                         v.predicted_report = k.name();
                     }
-                    if judge(&t, &o, &run.reachability).0 {
+                    if judge(&t, &o, &reach).0 {
                         pooled += 1;
                         println!("POOL    {} run {} ({}, {}){marked}: report `{}` | frames: {}", &r.candidate.to_string()[..8], run.iteration, c.function_name, c.family.as_str(), k.name(), frames(&o));
                     }
@@ -270,7 +318,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             for (k, t) in &with {
                 let t = if run.campaign.is_some() { t.own() } else { t.clone() };
-                let (ok, why, on) = judged(&t, &obs, run);
+                let (ok, why, on) = judged(&t, &obs, &reach);
                 if !ok {
                     continue;
                 }

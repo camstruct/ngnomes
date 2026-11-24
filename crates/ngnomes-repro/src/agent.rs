@@ -65,7 +65,8 @@ pub const SHIM_LINK: &str = "-Wl,-u,__gcov_dump";
 pub struct ClusterResult {
     pub reproducer: Reproducer,
     /// Runs that showed a signal other than the predicted one.
-    pub unexpected: Vec<(ngnomes_core::domain::RunRecord, Observed)>,
+    /// Each with the allocation failure its own run injected.
+    pub unexpected: Vec<(ngnomes_core::domain::RunRecord, Observed, Option<String>)>,
     pub tokens: u64,
     pub note: String,
 }
@@ -95,7 +96,8 @@ pub fn target_for(graph: &Graph, sources: &SourceCache, c: &VulnerabilityCandida
             scope_functions.push(tok.to_string());
         }
     }
-    Target { candidate: c.clone(), file, function: c.function_name.clone(), range, landmark_lines, scope_functions, place: crate::tools::Place::Path, record_use: None, variant, facts: Arc::new(crate::observe::Facts::of(graph)) }
+    let ties = crate::tools::Ties::of(graph, sources, c);
+    Target { candidate: c.clone(), file, function: c.function_name.clone(), range, landmark_lines, scope_functions, place: crate::tools::Place::Path, record_use: None, variant, facts: Arc::new(crate::observe::Facts::of(graph)), ties }
 }
 
 fn runs_summary(state: &ReproState) -> String {
@@ -258,7 +260,9 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
             ldflags.push_str(&format!(" {REPRO_DIR}/ngnomes_shim.o {SHIM_LINK}"));
         }
     }
-    let mut env: BTreeMap<String, String> = variant.runtime_env();
+    // The runtime alone handles the signals it reports: the shim's own
+    // handlers would take them, and no report would be printed.
+    let mut env: BTreeMap<String, String> = variant.run_env();
     env.insert("NGNOMES_CFLAGS".into(), flags.clone());
     env.insert("NGNOMES_LDFLAGS".into(), ldflags);
 
@@ -379,6 +383,9 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         };
         let mut task = prompts::task(rep, &function_source, &path, variant.name(), &flags, &build_note, &test_hint, cluster.members.len(), &prior);
         task.push_str(prompts::PEER_NOTE);
+        if rep.expected_signal == ngnomes_core::domain::ExpectedSignal::Hang {
+            task.push_str(&prompts::hang_note(rep, cfg.run_timeout_secs));
+        }
         if observable {
             task.push_str(&prompts::observe_note(&kinds, observe));
         }
@@ -613,7 +620,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     reproducer.notes = note.trim_end_matches("; ").to_string();
     // Fresh tokens of both of the cluster's providers.
     reproducer.tokens = llm.used() + strong.used();
-    let unexpected = st.unexpected();
+    let unexpected = st.unexpected_injected();
     Ok(Some(ClusterResult { tokens: reproducer.tokens, reproducer, unexpected, note: String::new() }))
 }
 

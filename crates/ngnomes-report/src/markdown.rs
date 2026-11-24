@@ -270,11 +270,19 @@ pub struct Refused {
     pub narrowed_out: bool,
 }
 
+/// A candidate set aside as documented behaviour, as the index lists it:
+/// with the signal of the reproduction that showed it, where one did. No
+/// advisory is written for it either way.
+pub struct Documented {
+    pub candidate: VulnerabilityCandidate,
+    pub reproduced: Option<String>,
+}
+
 /// `INDEX.md` for the scan: vulnerabilities, then bugs, then the
 /// confirmed candidates that were not reproduced, then the clusters the
 /// provider's safeguards refused to reproduce, then what was set aside on
 /// purpose (documented behaviour, misuse of the interface).
-pub fn index_markdown(reports: &[(DisclosureReport, VulnerabilityCandidate)], unverified: &[VulnerabilityCandidate], documented: &[VulnerabilityCandidate], misuse: &[VulnerabilityCandidate], refused: &[Refused], scan: &str) -> String {
+pub fn index_markdown(reports: &[(DisclosureReport, VulnerabilityCandidate)], unverified: &[VulnerabilityCandidate], documented: &[Documented], misuse: &[VulnerabilityCandidate], refused: &[Refused], scan: &str) -> String {
     let class_of = |r: &DisclosureReport, c: &VulnerabilityCandidate| r.class.unwrap_or_else(|| crate::severity::classify(c, None));
     let of = |class: ReportClass| {
         let mut v: Vec<&(DisclosureReport, VulnerabilityCandidate)> = reports.iter().filter(|(r, c)| class_of(r, c) == class).collect();
@@ -335,12 +343,14 @@ pub fn index_markdown(reports: &[(DisclosureReport, VulnerabilityCandidate)], un
         s.push('\n');
     }
     if !documented.is_empty() {
-        s.push_str("## Documented behaviour (not reproduced, not reported)\n\n");
-        s.push_str("The trigger of each needs the application to break a rule the project's documentation states, so the library works as documented. Listed for the record only.\n\n");
-        s.push_str("| Title | Location | Documentation |\n|---|---|---|\n");
-        for c in documented {
+        s.push_str("## Documented behaviour (not reported)\n\n");
+        s.push_str("The trigger of each needs the application to break a rule the project's documentation states, so the library works as documented. No advisory is written for one, whatever a reproduction showed: listed for the record only, with the signal where a reproduction showed it.\n\n");
+        s.push_str("| Title | Location | Documentation | Reproduction |\n|---|---|---|---|\n");
+        for d in documented {
+            let c = &d.candidate;
             let rule = c.verification.as_ref().and_then(|v| v.contract.first()).map(|q| format!("`{}`: \"{}\"", q.file, cell(&q.quote).chars().take(200).collect::<String>())).unwrap_or_default();
-            s.push_str(&format!("| {} | `{}` `{}` | {} |\n", cell(&c.title), c.primary_location.file.display(), c.function_name, rule));
+            let shown = d.reproduced.as_deref().map(|g| format!("reproduced ({})", cell(g))).unwrap_or_else(|| "not reproduced".into());
+            s.push_str(&format!("| {} | `{}` `{}` | {rule} | {shown} |\n", cell(&c.title), c.primary_location.file.display(), c.function_name));
         }
         s.push('\n');
     }
@@ -362,9 +372,11 @@ mod tests {
         use ngnomes_core::domain::*;
         let v = Verification { verdict: Some(Verdict::Confirmed), api_misuse_only: true, contract: vec![ContractQuote { file: "doc/reference.html".into(), quote: "Parent parsers\n   must outlive subparsers.".into() }], ..Default::default() };
         let c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "Child freed after its parent".into(), cwe: None, family: CweFamily::Temporal, severity: Severity::Low, primary_location: CodeLocation { file: "lib/p.c".into(), line_start: 1, line_end: 1 }, function: None, function_name: "parser_free".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(v), priority: 1, triage: None, trigger: Default::default(), created_at: 0 };
-        let index = super::index_markdown(&[], &[], std::slice::from_ref(&c), &[], &[], "s");
-        assert!(index.contains("## Documented behaviour (not reproduced, not reported)"), "{index}");
-        assert!(index.contains("| Child freed after its parent | `lib/p.c` `parser_free` | `doc/reference.html`: \"Parent parsers must outlive subparsers.\" |"), "{index}");
+        let rows = [super::Documented { candidate: c.clone(), reproduced: None }, super::Documented { candidate: VulnerabilityCandidate { title: "Child read after its parent".into(), ..c.clone() }, reproduced: Some("asan heap-use-after-free".into()) }];
+        let index = super::index_markdown(&[], &[], &rows, &[], &[], "s");
+        assert!(index.contains("## Documented behaviour (not reported)") && index.contains("No advisory is written for one, whatever a reproduction showed"), "{index}");
+        assert!(index.contains("| Child freed after its parent | `lib/p.c` `parser_free` | `doc/reference.html`: \"Parent parsers must outlive subparsers.\" | not reproduced |"), "{index}");
+        assert!(index.contains("| Child read after its parent | `lib/p.c` `parser_free` | `doc/reference.html`: \"Parent parsers must outlive subparsers.\" | reproduced (asan heap-use-after-free) |"), "{index}");
         assert!(!index.contains("## Unverified candidates"), "{index}");
         // Misuse with no rule against it in the documentation is listed apart, with the verifier's reason.
         let mut m = c.clone();
