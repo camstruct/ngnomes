@@ -423,6 +423,48 @@ async fn documented_behaviour_gets_no_advisory_whatever_reproduced_it() {
     fs::remove_dir_all(&data).ok();
 }
 
+/// A signal a reproduction ran into carries how the reproducer that
+/// raised it reached the defect. One that carries documented behaviour is
+/// documented behaviour, listed with its signal and never reported; one
+/// that carries a misuse with no rule against it was observed, not left
+/// out, and is not listed as a misuse reproduction never took in. Neither
+/// keeps the representative's own record from its advisory.
+#[tokio::test]
+async fn a_promoted_signal_is_listed_by_what_it_carries() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let mut cfg = Config::default();
+    let data = std::env::temp_dir().join(format!("ngnomes-report-data-{}", Uuid::new_v4()));
+    cfg.data_dir = Some(data.clone());
+    let c = ctx(&root, store.clone(), Arc::new(UnavailableProvider::new("no key")), cfg);
+    let (_, cluster) = seed(&store, c.scan);
+    let observed = |title: &str, rule: bool| {
+        let mut x = candidate("ok", title, 45);
+        x.sources = vec!["reproduction".into()];
+        let v = x.verification.as_mut().unwrap();
+        (v.model, v.attacker_reachable, v.api_misuse_only) = ("execution".into(), false, true);
+        if rule {
+            v.contract = vec![ngnomes_core::domain::ContractQuote { file: "doc/pkt.md".into(), quote: "The caller must pass at most 64 bytes.".into() }];
+        }
+        x
+    };
+    for (x, kind) in [(observed("asan heap-use-after-free observed in ok", true), "heap-use-after-free"), (observed("ubsan null-pointer observed in ok", false), "null-pointer")] {
+        store.put_candidate(c.scan, x.clone()).unwrap();
+        let mut r = Reproducer::new(x.id);
+        (r.cluster, r.outcome, r.expected_matched) = (Some(cluster), ReproOutcome::SanitizerError, true);
+        r.signature = Some(CrashSignature { tool: if kind == "null-pointer" { "ubsan" } else { "asan" }.into(), kind: kind.into(), ..Default::default() });
+        store.put_reproducer(c.scan, r).unwrap();
+    }
+    let s = ReportLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.starts_with("1 report(s) written") && s.contains("1 candidate(s) set aside as documented behaviour (1 of them reproduced, and not reported all the same)") && !s.contains("misusing the interface"), "{s}");
+    let index = fs::read_to_string(data.join("reports").join(c.scan.to_string()).join("INDEX.md")).unwrap();
+    let documented = index.find("## Documented behaviour (not reported)").unwrap();
+    assert!(index[documented..].contains("| asan heap-use-after-free observed in ok | `src/pkt.c` `ok` | `doc/pkt.md`: \"The caller must pass at most 64 bytes.\" | reproduced (asan heap-use-after-free) |"), "{index}");
+    assert!(!index.contains("## Misuse of the interface") && !index.contains("ubsan null-pointer observed in ok"), "{index}");
+    fs::remove_dir_all(&root).ok();
+    fs::remove_dir_all(&data).ok();
+}
+
 #[tokio::test]
 async fn nothing_to_report_without_findings() {
     let root = fixture();

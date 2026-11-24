@@ -1369,6 +1369,13 @@ impl VulnerabilityCandidate {
     pub fn misuse_only(&self) -> bool {
         self.verification.as_ref().map(|v| v.api_misuse_only && v.verdict != Some(Verdict::Rejected)).unwrap_or(false)
     }
+    /// The verdict says the defect is reached only when the environment
+    /// fails (an allocation or a system call that returns an error): the
+    /// verifier's, or for a promoted candidate the one of the candidate
+    /// whose reproducer raised its signal. A rejection says nothing.
+    pub fn fault_only(&self) -> bool {
+        self.verification.as_ref().is_some_and(|v| v.fault_only && v.verdict != Some(Verdict::Rejected))
+    }
 }
 
 /// What a reproduction attempt observed.

@@ -110,6 +110,13 @@ pub const BY_EXECUTION: &str = "execution";
 /// taken for the function) or a name the build never compiles (a program
 /// of the tree the driver's own function is named like) is no function a
 /// defect can be in.
+///
+/// The signal came from the approach of the reproducer whose run raised
+/// it, so the candidate carries what the verdict of that reproducer's
+/// candidate (`from`) says of how its defect is reached: only by misusing
+/// the interface (with the documentation that rule rests on), only when
+/// the environment fails, and the configuration it needs. Who decides the
+/// trigger was never asked of it, and stays unknown (`decided_by`).
 pub fn promote(functions: &[ngnomes_core::domain::FunctionRecord], from: &VulnerabilityCandidate, run: &ngnomes_core::domain::RunRecord, obs: &outcome::Observed) -> Option<VulnerabilityCandidate> {
     let sig = obs.signature.as_ref()?;
     // Only signals the *target* raised under a sanitizer are evidence of a
@@ -131,6 +138,20 @@ pub fn promote(functions: &[ngnomes_core::domain::FunctionRecord], from: &Vulner
     let f = *built.iter().find(|f| f.line_start <= line && line <= f.line_end).or(built.first())?;
     let func_name = func_name.to_string();
     let family = outcome::family_for(sig);
+    let reached = from.verification.as_ref().filter(|v| v.verdict.is_some() && v.verdict != Some(Verdict::Rejected));
+    let api_misuse_only = reached.is_some_and(|v| v.api_misuse_only);
+    let contract = reached.filter(|v| v.api_misuse_only).map(|v| v.contract.clone()).unwrap_or_default();
+    let fault_only = reached.is_some_and(|v| v.fault_only);
+    let configuration = reached.map(|v| v.configuration.trim().to_string()).unwrap_or_default();
+    let how: Vec<String> = [
+        api_misuse_only.then(|| "only by misusing the interface".to_string()),
+        fault_only.then(|| "only when an allocation or a system call fails".to_string()),
+        (!configuration.is_empty()).then(|| format!("in a configuration that is not the default ({configuration})")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let carried = if how.is_empty() { String::new() } else { format!("; reached as the reproducer of {} reaches that candidate's defect, by its verdict: {}", from.id, how.join(", ")) };
     Some(VulnerabilityCandidate {
         id: Uuid::new_v4(),
         title: format!("{} {} observed in {} while reproducing \"{}\"", sig.tool, sig.kind, func_name, from.title),
@@ -149,7 +170,28 @@ pub fn promote(functions: &[ngnomes_core::domain::FunctionRecord], from: &Vulner
         score: 1.0,
         sources: vec!["reproduction".into()],
         subsystem: None,
-        verification: Some(Verification { verdict: Some(Verdict::Confirmed), evidence: vec![sig.headline.clone()], reachability_path: vec![], corrected: false, reasoning: "observed during execution of a reproducer (not a static verdict); attacker reachability unassessed".into(), confidence: 0.9, attacker_reachable: false, api_misuse_only: false, contract: vec![], rule: vec![], external_rule: String::new(), observable: String::new(), predicted_report: String::new(), fault_only: false, policy: vec![], configuration: String::new(), remaining_cases: vec![], challenge: None, model: BY_EXECUTION.into(), agent_steps: 0 }),
+        verification: Some(Verification {
+            verdict: Some(Verdict::Confirmed),
+            evidence: vec![sig.headline.clone()],
+            reachability_path: vec![],
+            corrected: false,
+            reasoning: format!("observed during execution of a reproducer (not a static verdict); attacker reachability unassessed{carried}"),
+            confidence: 0.9,
+            attacker_reachable: false,
+            api_misuse_only,
+            contract,
+            rule: vec![],
+            external_rule: String::new(),
+            observable: String::new(),
+            predicted_report: String::new(),
+            fault_only,
+            policy: vec![],
+            configuration,
+            remaining_cases: vec![],
+            challenge: None,
+            model: BY_EXECUTION.into(),
+            agent_steps: 0,
+        }),
         priority: from.priority / 2,
         triage: None, trigger: Default::default(),
         created_at: now(),
@@ -680,5 +722,58 @@ mod tests {
         for frame in ["in rec_read /work/src/rec_util.c:60", "rec_read src/other.c:60", "main tools/rec_main.c:10", "rec_old src/rec.c:5", "rec_gone src/rec.c:5"] {
             assert!(promoted(frame).is_none(), "{frame}");
         }
+    }
+
+    /// A promoted signal came from the approach of the reproducer whose
+    /// run raised it, so it carries what its candidate's verdict says of
+    /// how the defect is reached: a misuse of the interface with the
+    /// documentation it breaks, a failing environment, the configuration
+    /// it needs. Nothing else of that verdict is its own: who decides its
+    /// trigger was never asked, and stays unknown. A rejected verdict says
+    /// nothing of how a defect is reached.
+    #[test]
+    fn a_promoted_signal_carries_how_its_reproducer_reached_the_defect() {
+        use ngnomes_core::domain::{ContractQuote, Trigger};
+        let functions = vec![function("rec_read", "src/rec_util.c", (50, 70), Some(true), false)];
+        let quote = ContractQuote { file: "doc/rec.md".into(), quote: "A record must not be shared between threads.".into() };
+        let verdict = Verification { verdict: Some(Verdict::Confirmed), evidence: vec!["q".into()], attacker_reachable: true, api_misuse_only: true, contract: vec![quote.clone()], fault_only: true, configuration: " built with REC_SHARED=1 ".into(), policy: vec![quote.clone()], predicted_report: "data-race".into(), ..Default::default() };
+        let from = VulnerabilityCandidate {
+            id: Uuid::new_v4(),
+            title: "race on rec->len".into(),
+            cwe: None,
+            family: CweFamily::Concurrency,
+            severity: Severity::Medium,
+            primary_location: CodeLocation { file: PathBuf::from("src/rec.c"), line_start: 6, line_end: 18 },
+            function: None,
+            function_name: "rec_body".into(),
+            landmarks: String::new(),
+            description: String::new(),
+            expected_signal: ExpectedSignal::Tsan,
+            trigger_scaffold: String::new(),
+            trigger_conditions: vec![],
+            supporting_units: vec![],
+            score: 0.9,
+            sources: vec!["specialist:concurrency".into()],
+            subsystem: None,
+            verification: Some(verdict),
+            priority: 90,
+            triage: None,
+            trigger: Default::default(),
+            created_at: now(),
+        };
+        let sig = CrashSignature { tool: "asan".into(), kind: "heap-use-after-free".into(), frames: vec!["rec_read src/rec_util.c:60".into(), "main .ngnomes-repro/repro.c:9".into()], headline: "ERROR: AddressSanitizer: heap-use-after-free".into() };
+        let obs = outcome::Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig), ..Default::default() };
+        let c = promote(&functions, &from, &RunRecord::default(), &obs).expect("a compiled function of its file");
+        let v = c.verification.as_ref().unwrap();
+        assert_eq!((v.api_misuse_only, v.contract.clone(), v.fault_only, v.configuration.as_str()), (true, vec![quote], true, "built with REC_SHARED=1"));
+        assert!(c.documented_misuse() && c.misuse_only() && c.promoted(), "documented behaviour, as its reproducer's candidate is");
+        assert_eq!(c.decided_by(), Trigger::Unknown, "who decides its trigger was never asked");
+        assert!(!v.attacker_reachable && v.policy.is_empty() && v.predicted_report.is_empty(), "what the verdict says of the defect itself is not carried");
+        assert!(v.reasoning.contains(&format!("reached as the reproducer of {} reaches that candidate's defect, by its verdict: only by misusing the interface, only when an allocation or a system call fails, in a configuration that is not the default (built with REC_SHARED=1)", from.id)), "{}", v.reasoning);
+        let mut rejected = from.clone();
+        rejected.verification.as_mut().unwrap().verdict = Some(Verdict::Rejected);
+        let c = promote(&functions, &rejected, &RunRecord::default(), &obs).unwrap();
+        let v = c.verification.as_ref().unwrap();
+        assert!(!v.api_misuse_only && v.contract.is_empty() && !v.fault_only && v.configuration.is_empty() && !v.reasoning.contains("reached as"), "{v:?}");
     }
 }

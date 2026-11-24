@@ -766,6 +766,28 @@ mod tests {
         r
     }
 
+    /// A promoted candidate carries how the reproducer that raised it
+    /// reached the defect (`promote`), and the intake still never takes it
+    /// in, whatever it carries and whatever the run asks for: it has its
+    /// record, which stands, and stands for no member of the cluster it
+    /// was seen in.
+    #[test]
+    fn a_promoted_candidate_is_never_taken_in_whatever_it_carries() {
+        let [r, m] = ["fr", "fm"].map(|n| cand(n, CweFamily::Spatial, &[], 50));
+        let mut promoted = cand("fp", CweFamily::Temporal, &[], 90);
+        promoted.sources = vec!["reproduction".into()];
+        let v = promoted.verification.as_mut().unwrap();
+        (v.api_misuse_only, v.fault_only, v.configuration) = (true, true, "built with REC_SHARED=1".into());
+        let cl = stored(&[&r, &m], &r);
+        let seen = record(&promoted, &cl, "matched");
+        let every = ReproductionConfig { include_misuse: true, include_plausible: true, ..Default::default() };
+        let p = plan(&[r.clone(), m.clone(), promoted.clone()], std::slice::from_ref(&seen), std::slice::from_ref(&cl), &every);
+        assert_eq!(ids(&p.ordered), vec![r.id, m.id], "{p:?}");
+        assert_eq!(p.fate(&seen), Fate::Stands);
+        assert_eq!(p.done, HashSet::from([promoted.id]), "it settles no member of the cluster it was seen in");
+        assert_eq!(p.stored.iter().map(|x| x.id).collect::<Vec<_>>(), vec![cl.id], "the cluster is made under its representative");
+    }
+
     /// A record that stands stands for the members of the cluster it was
     /// made for, and for no other cluster's: here e, a member of g's
     /// cluster, also represents a cluster with f that no run reached. f

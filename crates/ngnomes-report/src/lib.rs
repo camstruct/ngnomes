@@ -233,8 +233,10 @@ impl Layer for ReportLayer {
         let mut unverified: Vec<VulnerabilityCandidate> = candidates.values().filter(|c| c.verdict() == Some(Verdict::Confirmed) && !c.documented_misuse() && !left_out(c) && !reported_candidates.contains(&c.id) && !in_refused.contains(&c.id) && !c.sources.iter().any(|s| s == "reproduction")).cloned().collect();
         unverified.sort_by(|a, b| b.priority.cmp(&a.priority));
         // Real as far as the verifier went, and reached only by misusing
-        // the interface: not reproduced, not reported.
-        let mut misuse: Vec<VulnerabilityCandidate> = candidates.values().filter(|c| left_out(c) && !c.documented_misuse() && !reported_candidates.contains(&c.id)).cloned().collect();
+        // the interface: not reproduced, not reported. A signal a
+        // reproduction ran into that carries the misuse of the reproducer
+        // that raised it was observed, not left out.
+        let mut misuse: Vec<VulnerabilityCandidate> = candidates.values().filter(|c| left_out(c) && !c.promoted() && !c.documented_misuse() && !reported_candidates.contains(&c.id)).cloned().collect();
         misuse.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.title.cmp(&b.title)));
         // Set aside by the verifier: the trigger breaks a documented rule.
         // One a reproduction showed all the same is listed with its signal:
