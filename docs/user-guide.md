@@ -909,7 +909,9 @@ it is built from: its example, its crate and every crate of the
 workspace that one depends on, each crate's manifest and everything
 under its `src/`, and the workspace's manifest and lock file, so that no
 file a replay goes through can be left off a list. The review records
-the digest of both. A run of `setbench.sh` starts only while the listed
+the digest of both, and the first holds the list itself, its paths and
+the check it names (all but its comment and the marker): a list that
+names no check, or another one, is not the list reviewed. A run of `setbench.sh` starts only while the listed
 paths are as reviewed, and otherwise stops before it builds or scans
 anything, naming what changed since the reviewed commit; `--generate`
 and `--score` are never stopped, and `--score` says under its scoreboard

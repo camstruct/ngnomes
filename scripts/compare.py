@@ -452,17 +452,22 @@ def pairs(items):
 
 
 def review_now():
-    """This checkout's review of the measurement code: its root, its list
-    and the digest and commit of its marker (bench/measured.json, when the
-    marker's commit holds those contents: scripts/measured.py), or None
-    where there is none."""
+    """This checkout's review of the measurement code: its root, the list
+    as the review read it (as the marker's commit holds it, with this
+    checkout's marker: the paths and the check it names are those
+    reviewed, whatever the checkout's list says now) and the digest and
+    commit of its marker (bench/measured.json, when the marker's commit
+    holds those contents: scripts/measured.py), or None where there is
+    none."""
     try:
         import measured
-        with open(os.path.join(ROOT, "bench", "measured.json")) as fh:
+        name = os.path.join("bench", "measured.json")
+        with open(os.path.join(ROOT, name)) as fh:
             data = json.load(fh)
         mark = data.get("reviewed") or {}
-        if mark.get("digest") and measured.digest_at(ROOT, mark.get("commit"), measured.listed(data)) == mark["digest"]:
-            return {"root": ROOT, "data": data, "digest": mark["digest"], "commit": mark["commit"]}
+        if mark.get("digest") and measured.digest_at(ROOT, mark.get("commit"), data, name) == mark["digest"]:
+            then = measured.list_at(ROOT, mark["commit"], name) or data
+            return {"root": ROOT, "data": dict(then, reviewed=mark), "digest": mark["digest"], "commit": mark["commit"]}
     except (Exception, SystemExit):
         pass
     return None

@@ -34,9 +34,13 @@ where the run builds the check from this checkout, here (gate
 it, so a change to the pipeline it measures needs no review of its own.
 
   digest  the digest of the listed paths as they are now: sha256 over
-          each path, in order of name, and its content. A listed path
-          that does not exist counts as absent, so the list may name a
-          file another branch adds, and adding it changes the digest.
+          each path, in order of name, and its content, and over the
+          list's own entries but its comment and its marker (the paths
+          and the check it names: `list_part`), so a review holds the
+          list as it holds the paths, and a list that names another
+          check, or none, is not the one reviewed. A listed path that
+          does not exist counts as absent, so the list may name a file
+          another branch adds, and adding it changes the digest.
   status  exits 0 when the digest is the one the review recorded and the
           review's commit holds those contents, else 1, and prints the
           listed paths whose contents differ from those at the review's
@@ -152,8 +156,26 @@ def digest_of(contents):
     return h.hexdigest()
 
 
+# The key under which the list's own entries go into a digest: no path
+# can hold a NUL, so none can take its place.
+LIST_KEY = "\0the list"
+# What of the list is prose or the record of a review, not what it holds a run to.
+NOT_HELD = ("_comment", "reviewed")
+
+
+def list_part(data):
+    """The list's own entries as a digest holds them: every one but its
+    comment and its marker, the paths as `listed` reads them (each once,
+    in order of name), canonical JSON. What check the list names is among
+    them, so dropping it, blanking it or naming another changes the
+    digest."""
+    held = {k: v for k, v in (data or {}).items() if k not in NOT_HELD}
+    held["paths"] = listed(data or {})
+    return json.dumps(held, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
 def digest(root, data):
-    return digest_of({p: content(root, p) for p in listed(data)})
+    return digest_of(dict({p: content(root, p) for p in listed(data)}, **{LIST_KEY: list_part(data)}))
 
 
 def git(root, *args):
@@ -169,12 +191,26 @@ def at_commit(root, commit, path):
     return r.stdout if r.returncode == 0 else None
 
 
-def digest_at(root, commit, paths):
-    """The digest of the listed paths as a commit holds them, or None
-    where the commit cannot be read here."""
+def list_at(root, commit, name):
+    """The list as a commit holds it at `name` (its path in the checkout),
+    or None where it holds none there that reads as a list."""
+    raw = at_commit(root, commit, name) if name and not os.path.isabs(name) else None
+    try:
+        data = json.loads(raw) if raw else None
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def digest_at(root, commit, data, name=None):
+    """The digest of the listed paths as a commit holds them, with the list
+    as the commit holds it at `name` (its path in the checkout) or, where
+    it holds none there, the list given (`data`); None where the commit
+    cannot be read here."""
     if not commit or git(root, "cat-file", "-e", "%s^{commit}" % commit).returncode != 0:
         return None
-    return digest_of({p: at_commit(root, commit, p) for p in paths})
+    held = list_at(root, commit, name) or data
+    return digest_of(dict({p: at_commit(root, commit, p) for p in listed(held)}, **{LIST_KEY: list_part(held)}))
 
 
 def changed(root, commit, paths):
@@ -334,6 +370,8 @@ def status(root, file, with_check=True):
     # and no part of what the scripts' review holds.
     if with_check and check_example(data):
         lines += check_here(root, data)[1]
+    elif with_check and mark.get("check_digest"):
+        lines.append("the upstream check's code: the list names no check, though its review recorded one's code (`check_digest`)")
     return ok, lines
 
 
@@ -342,7 +380,7 @@ def paths_status(root, file, name, data, paths, mark, said):
     if mark["digest"] == digest(root, data):
         # A marker is a review of its commit: one whose digest that commit
         # does not hold reviewed other contents than these.
-        held = digest_at(root, mark.get("commit"), paths)
+        held = digest_at(root, mark.get("commit"), data, name if name != file else None)
         if held is None:
             return False, ["measurement code: its review's commit %s cannot be read here (not in this repository, or no git), so the review "
                            "cannot be checked against it" % (mark.get("commit") or "?")[:10]]
@@ -357,18 +395,29 @@ def paths_status(root, file, name, data, paths, mark, said):
         return False, lines
     lines += ["  changed: %s" % p for p in diff]
     # The list is part of what was reviewed: it is read as it stood at the review's commit.
-    then = at_commit(root, mark["commit"], name) if name != file else None
-    try:
-        reviewed = listed(json.loads(then)) if then else None
-    except ValueError:
-        reviewed = None
+    then = list_at(root, mark["commit"], name) if name != file else None
+    reviewed = listed(then) if then is not None else None
     if reviewed is not None and reviewed != paths:
         lines += ["  listed since the review: %s" % p for p in paths if p not in reviewed]
         lines += ["  no longer listed: %s" % p for p in reviewed if p not in paths]
-    elif not diff:
+    entries = changed_entries(then, data) if then is not None else []
+    lines += ["  changed in the list since the review: `%s` (%s, now %s)" % (k, shown_entry(a), shown_entry(b)) for k, a, b in entries]
+    if not diff and (reviewed is None or reviewed == paths) and not entries:
         lines.append("  no listed path differs from the review's commit: the marker is not that commit's digest (written by hand, "
                      "or on contents that were not committed)")
     return False, lines
+
+
+def changed_entries(then, now):
+    """The list's own entries (but its paths, its comment and its marker)
+    that differ between two lists: [(key, before, after)], None for an
+    entry a list lacks."""
+    a, b = json.loads(list_part(then)), json.loads(list_part(now))
+    return [(k, a.get(k), b.get(k)) for k in sorted(set(a) | set(b)) if k != "paths" and a.get(k) != b.get(k)]
+
+
+def shown_entry(value):
+    return "absent" if value is None else json.dumps(value, sort_keys=True)
 
 
 def mark(root, file, note):
@@ -383,16 +432,16 @@ def mark(root, file, note):
         sys.exit("%s is not a git checkout with a commit: a review is of a commit" % root)
     if dirty:
         sys.exit("commit first: a review is of a commit, and these listed paths differ from HEAD:\n" + "\n".join("  " + p for p in dirty))
-    # The list is part of what is reviewed: HEAD's must be the one read here.
+    # The list is part of what is reviewed: HEAD's must be the one read here,
+    # its paths and the check it names.
     name = shown(root, file)
     if name != file:
-        then = at_commit(root, head, name)
-        try:
-            committed = listed(json.loads(then)) if then else None
-        except ValueError:
-            committed = None
-        if committed != paths:
+        committed = list_at(root, head, name)
+        if committed is None or listed(committed) != paths:
             sys.exit("commit first: a review is of a commit, and the paths %s lists differ from HEAD's" % name)
+        if changed_entries(committed, data):
+            sys.exit("commit first: a review is of a commit, and %s differs from HEAD's in %s" % (
+                name, ", ".join("`%s`" % k for k, _, _ in changed_entries(committed, data))))
     if check_example(data):
         dirty_check = [p for p, b in check_files(root, data).items() if b != check_files(root, data, head).get(p)]
         dirty_check += [p for p in check_files(root, data, head) if p not in check_files(root, data)]
@@ -405,6 +454,8 @@ def mark(root, file, note):
         json.dump(data, fh, indent=1)
         fh.write("\n")
     print("reviewed: %s at %s, %s: %s" % (data["reviewed"]["digest"][:16], head[:10], data["reviewed"]["date"], note))
+    if not check_example(data):
+        print("the list names no upstream check: this review holds no check's code, and a run that runs one is not held to it")
 
 
 def read_file(path):
@@ -432,7 +483,7 @@ def pin_of(binary):
     return pin
 
 
-def check_held(root, data, binary):
+def check_held(root, data, binary, name=None):
     """Whether a pinned upstream check was built from the reviewed code:
     (held, what to say). The check decides `silenced` with the code it was
     built from, not with the checkout's. It holds when its pin lists it,
@@ -441,16 +492,22 @@ def check_held(root, data, binary):
     listed path (pin.sh names the paths that differed)."""
     if read_file(binary) is None:
         return False, ["measurement code: no upstream check at %s" % binary]
-    return pin_held(root, data, pin_of(binary), binary)
+    return pin_held(root, data, pin_of(binary), binary, name)
 
 
-def pin_held(root, data, pin, binary):
+def pin_held(root, data, pin, binary, name=None):
     """check_held for a pin as it was read (a manifest keeps the pin that
     listed its binary when the run was made, or "unpinned"): (held, what
     to say). Where the list names the check (`check`), what is held is the
     check's source closure at the pin's commit (`closure`), to the digest
-    the review recorded of it; a list that names none holds its paths."""
+    the review recorded of it; a list that names none holds its paths, and
+    the list (at `name`, its path in the checkout), as the pin's commit
+    holds them. A list that names no check when its review recorded one's
+    code holds nothing of the check."""
     paths, mark = listed(data), data.get("reviewed") or {}
+    if mark.get("check_digest") and not check_example(data):
+        return False, ["measurement code: the review recorded the upstream check's code (`check_digest`), and the list names no check now, so what the "
+                       "check %s was built from cannot be held to it" % binary]
     if not isinstance(pin, dict):
         return False, ["measurement code: the upstream check %s has no pin that lists it (scripts/pin.sh): what it was built from is not known, so it "
                        "is not the reviewed code" % binary]
@@ -472,7 +529,7 @@ def pin_held(root, data, pin, binary):
     if not known:
         return False, ["measurement code: the upstream check %s (pin %s) was built at %s, which this repository does not hold, so it cannot be held to "
                        "the review" % (binary, name, commit[:10] or "?")]
-    held = check_digest(root, data, commit) if check_example(data) else digest_at(root, commit, paths)
+    held = check_digest(root, data, commit) if check_example(data) else digest_at(root, commit, data, name or os.path.join("bench", "measured.json"))
     if held != wanted:
         if check_example(data):
             now, then = check_files(root, data, commit), check_files(root, data, mark.get("commit"))
@@ -534,12 +591,15 @@ def gate(root, file, unreviewed, record, check=None, also=(), here=False):
                 pass
         return 1
     if check:
-        held, said = check_held(root, data, check)
+        held, said = check_held(root, data, check, shown(root, file))
         ok, lines = ok and held, lines + said
     elif here and check_example(data):
         # The run builds its check from this checkout: the check's code here is what decides `silenced`.
         held, said = check_here(root, data)
         ok, lines = ok and held, lines + said
+    elif here and (data.get("reviewed") or {}).get("check_digest"):
+        ok, lines = False, lines + ["measurement code: the run builds its upstream check here, and the list names no check now though its review "
+                                    "recorded one's code (`check_digest`): what the check is built from cannot be held to it"]
     for path in also or ():
         held, said = also_held(root, data, path)
         ok, lines = ok and held, lines + said
@@ -551,7 +611,7 @@ def gate(root, file, unreviewed, record, check=None, also=(), here=False):
     if record:
         files = {p: sha(content(root, p)) for p in paths}
         kept = {"started": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "root": root, "list": shown(root, file),
-                "digest": digest_of({p: content(root, p) for p in paths}), "files": files, "reviewed": ok,
+                "digest": digest(root, data), "files": files, "list_sha256": sha(list_part(data)), "reviewed": ok,
                 "unreviewed": bool(unreviewed), "said": lines}
         # The other files the run reads (a listed path is held already), and the check it runs, by their hashes as it starts.
         kept["also"] = {os.path.abspath(p): sha(read_file(p)) for p in also or () if os.path.relpath(os.path.abspath(p), root) not in paths}
@@ -594,6 +654,16 @@ def drift(root, kept):
     where they changed."""
     root = kept.get("root") or root
     out = []
+    # The list's own entries (its paths, the check it names), as the run started on them.
+    if kept.get("list_sha256"):
+        where = kept.get("list") or os.path.join("bench", "measured.json")
+        try:
+            with open(where if os.path.isabs(where) else os.path.join(root, where)) as fh:
+                now = sha(list_part(json.load(fh)))
+        except (OSError, ValueError):
+            now = None
+        if now != kept["list_sha256"]:
+            out.append("%s, the list of measured paths: its paths or the check it names%s" % (where, " (unreadable now)" if now is None else ""))
     for path, then in sorted(kept["files"].items()):
         now = sha(content(root, path))
         if now != then:
