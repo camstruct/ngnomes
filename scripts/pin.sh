@@ -10,7 +10,9 @@
 # tracked paths it changes (`changed`) and the files git does not track
 # and does not ignore (names and contents, listed), the time, and each
 # binary's sha256. scripts/measured.py holds a pinned upstream check to
-# the review by those: its commit's measured code, and none of it changed. A file git does not track
+# the review by those: the check's code at its commit (the source closure
+# of the check bench/measured.json names) as the review read it, and none
+# of it changed in the tree it was built from. A file git does not track
 # can be compiled (a new module, an example, a build script), so it makes
 # the tree differ; a nested repository (another checkout under the tree)
 # does not, since Cargo builds the workspace's members. scripts/manifest.py

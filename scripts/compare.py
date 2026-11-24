@@ -27,9 +27,10 @@ fields):
     and the sets file it reads included (setscore.py --gate: `review.by`
     gate and `reviewed`); else when, against this checkout's review, the
     code that scored it is the reviewed code (or, scored without a gate,
-    was as reviewed then), the upstream check its manifest names was built
-    from it (by its pin) and the sets file it read holds a listed path's
-    reviewed contents;
+    was as reviewed then), the upstream check its manifest names was built,
+    by its pin, at a commit whose check code (the source closure of the
+    check the list names) is the reviewed code, and the sets file it read
+    holds a listed path's reviewed contents;
   - a record scored by a run whose gate held another upstream check than
     its manifest names;
   - records scored with different windows around a changed line
@@ -474,10 +475,11 @@ def held(total, man, now):
     checkout's review (`now`), part by part: the code that scored it (its
     digest is the reviewed one, or, scored without a gate, the listed
     code's status held when it was scored), the upstream check its
-    manifest names (its pin names a commit whose listed paths are those the
-    review read: measured.pin_held; an unpinned check is not held), and the
-    sets file it read (its hash is that of a listed path at the review's
-    commit)."""
+    manifest names (its pin names a commit whose check code, the source
+    closure of the check the list names, is what the review read, with none
+    of it changed in the tree it was built from: measured.pin_held; an
+    unpinned check is not held), and the sets file it read (its hash is
+    that of a listed path at the review's commit)."""
     review = total.get("review") or {}
     gated = review.get("by") == "gate"
     if gated and total.get("reviewed") is True:

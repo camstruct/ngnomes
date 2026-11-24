@@ -878,7 +878,8 @@ python3 -I scripts/measured.py mark --note "read the scoreboard's diff"  # after
 ```
 
 `mark` records a review of a commit, so it refuses while a listed path,
-or the list, differs from HEAD, and `status` holds a review only while
+the list, or a file of the check's code differs from HEAD, and `status`
+holds a review only while
 its commit holds the contents it names; run `mark` after reading the
 changes, never to let a run start. `python3 -I scripts/test_measured.py`
 tests the guard, the per-layer splits and the ledger (also run by

@@ -205,19 +205,24 @@ unchecked.
 Recall by execution is read from the check's record (`upstream_check`),
 reproducer by reproducer. A record that ran none of the scan's matched
 reproducers was made before them, as when a resumed reproduction
-replaced them, and is read as no check: on the stored libXi scan the
-check was made on 17 November, before its reproduction was resumed, and
-names none of the reproducers the scan has matched since. One that
-could run none of them on the tree as scanned says nothing either, and
+replaced them, and is read as no check: the record in use for the
+stored libXi scan was made after its reproduction's last resume, and
+runs 40 of its 46 matched reproducers, as above. One that could run
+none of them on the tree as scanned says nothing either, and
 nor does one none of them fired for there: it then runs no fix with
 them. A reproducer the check never ran, or could not run with a fix in
 (it did not build, the build with the fix failed), is unchecked for that
 fix, and so is every reproducer of a fix the check did not run; a defect
 whose own reproducers the check did not all answer for, none of them
-silenced, is counted apart: the stored libXi check could not build three
-of the eighteen fixes, which use names the scanned tree does not
-declare. One silent with a stacked fix's earlier fixes alone is theirs:
-it neither still fires nor is silenced by the fix above them.
+silenced, is counted apart. The libXi record in use was made with the
+eighteen fixes the set had then, and could not build three of them, each
+for a name the scanned tree does not declare: two fix a regression the
+tree does not hold and are no cases of the set now (`not_in_tree`), and
+the third uses a name an earlier fix declares, on which the set now
+stacks it, while the record, made before a stacked fix was read with its
+base in, leaves it unchecked. One silent with a stacked fix's earlier
+fixes alone is theirs: it neither still fires nor is silenced by the fix
+above them.
 
 The libXi scan's reproduction was cancelled and resumed five times, and
 a resumed reproduction clusters again, under new ids, the candidates of
@@ -246,13 +251,17 @@ after runs they had scored were paid for. Through the other members of
 its cluster, one libXi reproducer had counted for five cases; a quote
 whose line held an escape was never at the fix, which moved the curl set
 from 8 to 9 of 13 and libXi's from 15 to 16 known defects at the fix; and the check counted
-a run that ran out of time without predicting a hang as silenced. So the
-paths whose code or data decides what a run shows (the generator, the
-scoreboard, the bench scripts, the check and the pipeline code it runs
-through to decide whether a reproducer fires, the files of sets and
-cases, and the guard itself) are listed in `bench/measured.json` with
-the digest of their contents at their last review, and a measured run
-starts only while they are as reviewed: `setbench.sh` asks before it
+a run that ran out of time without predicting a hang as silenced. So
+the code and data that decide what a run shows are listed in
+`bench/measured.json` with the digest of their contents at their last
+review: by path, the generator, the scoreboard, the bench scripts, the
+files of sets and cases, and the guard itself; and the upstream check by
+its example, whose code is every file it is built from (its crate and
+every crate of the workspace that one depends on, their manifests and
+all under their `src/`, the workspace's manifest and lock file), since
+three reviews in a row had found a file that decides a replay left off a
+list kept by hand. A measured run starts only while they are as
+reviewed: `setbench.sh` asks before it
 builds or scans anything, and `stagebench.sh` once its plan is made,
 before its first repeat. `scripts/measured.py status` lists what
 changed since the reviewed commit, and holds a review only while its
