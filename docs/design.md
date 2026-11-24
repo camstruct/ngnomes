@@ -719,6 +719,45 @@ reproducers are nine-line drivers that call the public API as built.
 | The task lists the libraries the sanitized build holds. | Agents spent steps looking for the library: the build is in the container, the file tools read the checkout. |
 | A run is recorded with the files it built and ran, and a submission with other files is refused. | With several calls in a turn, a trigger and its boundary control written to one file left the match recorded with the control's source, which does not reproduce; the confirmation ran whichever binary was last built. |
 
+### Where a driver's report is placed
+
+The path rule placed a driver's report by any frame on the candidate's path
+or in its file. A census of the stored scans of six projects (libXi, libexpat,
+libxml2, curl, cJSON and zlib, all of them dev data for this layer since) read
+the 215 records reproduced as stored and judged 48 of them by hand: 40 of the
+215 (19%) stood on a placement that said nothing of the candidate, and 26 of
+the 125 advisories written cited one. Of the 48 judged, 26 were the
+candidate's defect, 5 another defect of the project and 17 none. Each rule
+below is read from C, a sanitizer's report or a CWE class, and each was
+replayed on the stored runs before it was built. The figures are that
+census's: dev data.
+
+| Rule | Why |
+|---|---|
+| **Every stack is read whole**; a model is shown the innermost eight frames. | The frame that placed a report lay past the eighth in-tree frame in three judged records: a leak allocated under a formatting engine (frame 12), a leak under a program's entry (frames 10 and 11), a null load whose candidate was the ninth. |
+| **A report is found by its place in the output, never by its words.** | Every ThreadSanitizer report of a process begins with the same line, which carries only the process id. Found by that line, the report read was a race on a coverage counter that the parser had skipped for the signature, and the accesses were read from it, in three runs. |
+| **A report placed by a stack counts only with the candidate on that stack, at any depth.** A fuzzing campaign keeps its own two calls. | A driver is written for one claim, and the candidate's frame is what ties its report to that claim. A frame on the path or in the file alone placed the reports of drivers that called a function past the candidate directly, that linked a build without instrumentation, or that built an object field by field. With the four ties below, the rule refuses 1 judged candidate defect (a link to the plain build, where only an interceptor could report) and 3 that were none. Read at eight frames it refused one more, whose candidate was the ninth frame: there the place was right. |
+| **The function a corrected verdict names counts as the candidate's.** | When the verifier corrects a claim, its first evidence quote names the function the defect is in. 35 stored records were corrected to another function, and nine judged candidate defects were filed under the one the verifier had moved away from. |
+| **(a) A fault in a direct caller, on a quoted line that uses what the candidate returned.** | A function that returns a wrong size (CWE-131, CWE-682) or a NULL (CWE-476) faults where its caller uses the value, never in itself. The line must be one the verifier quoted, and it must call the candidate or read the variable the caller assigned from the call. Two judged records rest on it, both the candidate's defect. |
+| **(b) A call through a null function pointer, at a line that calls the candidate.** | At program counter zero the frame-pointer unwinder drops the frame that made the call: frame 1 is that frame's caller, at the line that calls it. Asking the runtime for its slow unwinder (`fast_unwind_on_fatal=0`) does not bring it back: on gcc 16's and clang 23's runtimes the slow unwinder cannot step out of address zero, returns two frames or fewer, and the runtime falls back to the frame pointers. clang's `-fsanitize=function`, which gcc lacks, faults in the caller first and so names it. One judged record rests on this tie. |
+| **(c) An assertion raised outside the tree, with no frame of the project on its stack, only with valid coverage of the candidate's landmark lines in the same run.** | A library outside the tree checks its own consistency and fires in the driver's next call, where no stack can show the candidate. Coverage of the line the claim names is then the only tie. It rests on one dev record (libXi's, an early error exit that left a reply unread) and is to be judged again on held-out runs. |
+| **(d) A null-pointer access tied by a member the candidate writes, only with valid coverage that it ran.** | A NULL left in a member (a failure ignored, CWE-252) is dereferenced by a later reader of the member. The link comes from the facts: a function on the stack reads a member, struct and field, that the candidate or a function it calls to depth two writes. A member can have many writers (a list's links had seven to eighteen), so the link alone also admits faults the candidate had no part in; coverage that the candidate ran is required as well. One judged record. |
+| **A leak is placed by a direct record's allocation stack, or by every record's where none is direct; a dropped reference only with valid coverage.** | A block nothing points at any more was lost where it was allocated or further up; an indirect block hangs on another leaked block. Read whole, the records kept the candidate defects whose allocation frame lay past the eighth frame. LeakSanitizer never names the code that dropped the last pointer, so coverage that the candidate ran and its release line did not is that tie. As stored, it refuses 1 judged candidate defect, a leak that was the footprint of a write in a library built without instrumentation. Of the leaks only main's judge accepts, it refuses 1, a driver that cut its own report. |
+| **A use after free or a double free is placed by its use, release or allocation stack; a stale pointer only with valid coverage.** | A pointer the candidate leaves stale is used after it returned, so its frame is on none of the three stacks. The link: a function on the use stack reads a member the candidate or a function it calls to depth two writes. Without coverage the link also admitted a use that the driver's own invalid call made. With coverage required it refuses four judged candidate defects as stored and one that only main's judge accepts, whose runs have no such coverage: coverage written on a sanitizer's death is to bring them back. A double free never takes the link, since one was the driver's own release callback, run twice as the interface documents. |
+| **A race is placed by the candidate on either access stack of its own report.** | In the two judged races refused, both accesses sat on lines outside the candidate, one under another object's constructor: these were other defects. In two other races the candidate was three and four frames up both stacks, and they were its defect. The accesses must still lie in the candidate's function, its file or on its path. |
+| **Valid coverage that says the candidate never ran refuses the run.** | Where coverage was valid it was right in 4 of the 5 judged records it contradicted, and the one it got wrong was filed under a function of another file. Coverage was wrong in three ways, which define validity: a link to the plain build (the dump holds the driver's counters alone), a promoted record's run made for another candidate, and a claim corrected to a function in another file. |
+| **A signal is promoted only from a frame of a compiled function in the file the frame names.** | A run that changed the sanitizer's stack format had a word of the format read as a function named `in`. A driver's frame had been matched by name to a program the build never compiles. |
+
+Together, replayed on the six stores with each stored run's coverage dump
+read again: of the 48 judged records, the rules refuse 7 that were the
+candidate's defect as stored and 2 that only main's judge accepts, 2 that
+were another defect and 6 that were none. None of the 201 records not judged
+that main's judge accepts (174 as stored, 27 that only it accepts) changes.
+Of the 26 judged records still accepted, 16 are the candidate's defect. The
+other 10 are five timeouts, which no rule here places, and five records the
+verifier had marked as reachable only by misuse of the interface, which the
+intake leaves out of a fresh run.
+
 ## Layer 5 · Patch
 
 Of patches that pass build, PoC and the existing tests, 42% fail tests
