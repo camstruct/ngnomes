@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 const PROJECTS: &[&str] = &[
     "curl", "libcurl", "openssl", "libssl", "libcrypto", "libxml", "libxml2", "expat", "libexpat", "zlib", "cjson", "libpng", "wolfssl", "gnutls", "mbedtls", "rustls", "schannel", "nghttp2", "nghttp3", "ngtcp2", "libssh", "libssh2",
     "sqlite", "nginx", "httpd", "samba", "openvpn", "openssh", "libtiff", "freetype", "ffmpeg", "glibc", "busybox",
-    "krb5", "sssd", "wireshark", "libxi", "libavcodec", "libavformat",
+    "krb5", "sssd", "wireshark", "libxi", "libavcodec", "libavformat", "capstone",
 ];
 /// The way their symbols start.
 const PREFIXES: &[&str] = &["Curl_", "curlx_", "CURLOPT_", "CURLE_", "xmlParse", "xmlSchema", "xmlXPath", "XML_Parse", "XML_Set", "cJSON_", "png_", "inflate_", "deflate_", "SSL_CTX_", "EVP_", "X509_", "ASN1_", "BIO_", "OPENSSL_", "krb5_", "gnutls_", "avcodec_", "avformat_", "tvb_get", "proto_tree_", "XIQuery", "XListInput"];

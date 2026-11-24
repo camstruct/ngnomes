@@ -139,7 +139,8 @@ reproduction's, patched with the patch layer's.
 | curl, OpenSSL | dev | dev | tuned on from the start |
 | libXi | dev | dev | the scan of its set, made while it was held out, was read for a week to fix the reproduction layer, and its stored outcomes (which functions held known defects, what the investigations did there) were read for three discovery measurements that decided what to build |
 | glibc | held-out | held-out | a glibc scan was read once, for two decision investigations, and none of the functions they examined holds a known defect of its set. The callee-targets change read its ledger, its investigation plan and its tree's function names and bodies, and the arm-differences change read its counts. Before the rule for who is offered a fuzzing campaign was chosen, its alternatives were checked on facts made from one of its CVE trees, at the function its fix changes |
-| krb5 | held-out | held-out | the next reproduction milestone, and the project the fuzzing comparison is decided on: its byte parsers, the ASN.1/DER decoders among them, carry fuzz harnesses of their own, and the comparison's arm with fuzzing off is the milestone, so one reading of its outcomes serves both. No scan of it has been read to change a layer, but the arm-differences change was made reading its tree's code |
+| krb5 | held-out | held-out | the next reproduction milestone. Its set is mostly missing releases and unbounded allocations in RPC, XDR and administration code (CWE-772, CWE-770), which a fuzzing campaign, run with leak detection off, cannot match, so fuzzing is not decided on it. No scan of it has been read to change a layer, but the arm-differences change was made reading its tree's code |
+| capstone | held-out | held-out | the project the fuzzing comparison is decided on, with cases from its own fix history (`selfbench.sh`). A disassembler: its interface hands it the bytes to decode (`cs_disasm` takes a buffer and its length, through a handle `cs_open` makes). No design, audit or measurement has read its code or outcomes |
 | FFmpeg | held-out | held-out | kept held out past the next reproduction milestone. No scan of it has been read to change a layer, but the arm-differences change was made reading its tree's code, and before the rule for who is offered a fuzzing campaign was chosen, its alternatives were checked on facts made from two of its CVE trees, at the functions their fixes change |
 | GnuTLS, Wireshark | held-out | held-out | no scan of theirs has been read to change a layer, but the arm-differences change was made reading their trees' code |
 | SSSD | held-out | held-out | no scan of it has been read to change a layer; the arm-differences change read its counts |
@@ -160,8 +161,8 @@ alternatives (reach from the interface functions that take bytes, over
 every edge, without tables, or by direct calls only) were checked on
 facts made from two FFmpeg CVE trees and a glibc one, at the functions
 their fixes change, before the interface rule was chosen. It cannot be
-judged on FFmpeg or glibc; krb5, on which fuzzing is decided, was not
-read. The projects stay held out for every other change.
+judged on FFmpeg or glibc; capstone, on which fuzzing is decided,
+and krb5 were not read. The projects stay held out for every other change.
 
 A project leaves the held-out half of a layer once its scan is read to
 change that layer, and does not come back: `setbench.sh --generate`
@@ -1227,9 +1228,11 @@ model input and output for its 26 calls took 129 KiB compressed.
 - The held-out scan sets (krb5's is the next reproduction milestone,
   FFmpeg's stays held out), and libXi's reproduction again under the
   fixes it led to, now on dev data.
-- Fuzzing against no fuzzing, on krb5's set: four repeats an arm, the
-  fewest `compare.py` can tell apart, its arm with fuzzing off the
-  reproduction milestone itself. Until then fuzzing is off by default
+- Fuzzing against no fuzzing, on capstone's set: four repeats an arm,
+  the fewest `compare.py` can tell apart. krb5's set, the next
+  reproduction milestone, is mostly leaks a campaign cannot match, and
+  FFmpeg's and glibc's CVE trees were read to choose who is offered a
+  campaign. Until then fuzzing is off by default
   (`reproduction.fuzz.enabled`). Off, fuzzing runs no campaign and adds
   no tool, prompt text, install or image, but the version that carries
   it reproduces otherwise than the one before it in ways no set has

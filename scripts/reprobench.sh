@@ -28,8 +28,8 @@
 # With --fuzz on, reproduction may run bounded fuzzing campaigns
 # (`reproduction.fuzz.enabled`). A run with --fuzz off beside one with
 # --fuzz on, the model pinned, on cases of byte parsers, is a dev check of
-# what campaigns do and cost. Whether fuzzing stays is decided on krb5's
-# set, held out for reproduction: scripts/stagebench.sh on one base, a
+# what campaigns do and cost. Whether fuzzing stays is decided on
+# capstone's set (cases from its own fix history), held out for every layer: scripts/stagebench.sh on one base, a
 # configuration with reproduction.fuzz.enabled = true against the same
 # without, four repeats an arm, compared by
 # `scripts/compare.py --factor config.reproduction.fuzz.enabled` (this
