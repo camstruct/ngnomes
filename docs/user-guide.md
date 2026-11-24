@@ -353,7 +353,7 @@ corpus_examples = 3
 max_clusters = 10               # root-cause clusters reproduced per scan, priority order
 include_plausible = true        # after every confirmed candidate
 include_misuse = false          # also reproduce what only a misuse of the interface reaches
-only_functions = []             # reproduce only what was upheld in these functions (empty = everything)
+only_functions = []             # reproduce only what was upheld in these functions (empty = everything), and a stored cluster that concluded nothing with a member here, under its own representative if the intake takes that one in
 retry_refused = false           # on a resume, make again the clusters the provider's safeguards refused
 max_iterations = 5              # agent episodes per cluster
 step_schedule = [8, 12, 16, 20, 24]   # tool-calling steps per episode
@@ -495,13 +495,35 @@ refused again, sometimes after a million tokens. Once the access has
 changed, see what would be made again, then make it:
 
 ```sh
-cargo run -p ngnomes-repro --example refused -- <data-dir> <scan-id>
 printf '[reproduction]\nretry_refused = true\n' > retry.toml
+cargo run -p ngnomes-repro --example refused -- <data-dir> <scan-id> retry.toml
 ngnomes . --resume <scan-id> --config retry.toml --only reproduction --only patch --only report
 ```
 
-Each cluster is made again as it was stored, and its new record takes
-the refused one's place.
+The example reads the configuration as the resume will, so it says what
+that resume would make of each refused cluster. A cluster is made again
+as it was stored, under its representative, when the intake takes that
+candidate in and any of its members is in the run's intake, and its new
+record takes the refused one's place. One none of whose members is in
+the intake, because `reproduction.only_functions` names none of their
+functions, say, is left as it is, and the layer's summary counts it.
+One whose candidate the intake no longer takes in, rejected since or a
+misuse the run leaves out, is not made again, and the summary counts
+it; `INDEX.md` no longer lists it as refused. The layer reproduces the
+first `reproduction.max_clusters` clusters, so a cluster made again may
+fall beyond them this time, and the example says when. The same holds
+for a cluster the model cut short, and for one a stopped run never
+reached: a resume makes it as it was stored and clusters only what no
+stored cluster it makes holds. Where an earlier version stored a cluster
+again under the same representative, the representative is reproduced
+once, in one of them, and its new record takes the place of each refused
+one.
+
+A cancel, `Ctrl-C` or the UI's `c`, stops each cluster at once, before
+any confirmation run, and leaves it without a record, and so does the
+layer's deadline: a resume makes those clusters again. Skipping one
+cluster (`s`) ends it at the start of its next attempt with a record
+that stands.
 
 ## Output
 
@@ -586,7 +608,7 @@ model.
 | `scripts/bench.sh` | One known defect, given its function: is it found on the commit before the fix, and is the fixed commit left alone. Cheap; a diagnostic | a model |
 | `scripts/selfbench.sh REPO` | Writes bench cases from a checkout's own recent fixing commits | git |
 | `scripts/cvebench.sh RECORDS.json` | Writes bench cases from published records (a CVE list with fixing commits), each dated by its fix | git |
-| `scripts/reprobench.sh` | Single cases through build and reproduction: did a reproducer fire, by which signal | Docker, a model |
+| `scripts/reprobench.sh` | Single cases through build and reproduction: did a reproducer fire, by which signal; a case the provider's safeguards refused, or the model cut short, is listed apart | Docker, a model |
 | `scripts/trials.sh` | The build layer on four real projects | Docker, a model |
 
 ```sh
@@ -975,7 +997,7 @@ python3 -I scripts/runreport.py <data>/scans/<id> --since $(( ($(date +%s) - 360
 | window, records | the events read: by default those of the scan's last start, which on a resumed scan is the resume; `--since all` reads every start, a number the events from that time (ms since the epoch). The records are kept to the window by the time they carry, and a kind of record that carries none is read whole. Where the events begin after the scan did, `--since all` says so and lists the layer runs run.json keeps from before them |
 | how it ended | each layer's outcome and wall time, and the time its model calls were held on a provider's usage limit, which the layer's budget does not count; once more than half of the budget is used, how much |
 | by layer | model calls, fresh tokens (prompt − cached + completion) and all tokens, per layer, model and tier (a call is filed under the first tier configured with its model); per layer its agents, their steps, tool calls per step (near 1.00, one tool call a turn) and the agents the provider's safeguards refused, by the model the refusal names |
-| reproduction | clusters done, and of how many: of one run, the layer's own count of the clusters it queued, or before its first cluster ends the clusters known so far ("at least"); of several runs, each cluster they made or worked on once, by its representative candidate. Then reproduced, refused (the record's flag or, in an older record, refusals noted twice or in every iteration), interrupted and not reproduced; the clusters made again from an earlier run and how that went; per cluster the fresh tokens, attempts and steps over the window's runs (median, p90, max); the clusters the cluster cap stopped and at which attempt; the signals matched; why each unmatched cluster ended; the clusters that spent most without running a reproducer |
+| reproduction | clusters done, and of how many: of one run, the layer's own count of the clusters it queued, or before its first cluster ends the clusters known so far ("at least"); of several runs, each cluster they made or worked on once, by its representative candidate. Then reproduced, refused (the record's flag or, in an older record, its notes: a refusal of its last iteration that ended it, the second or one of every iteration there was, as the scoreboard reads them), interrupted and not reproduced; the clusters made again from an earlier run and how that went; per cluster the fresh tokens, attempts and steps over the window's runs (median, p90, max); the clusters the cluster cap stopped and at which attempt; the signals matched; why each unmatched cluster ended; the clusters that spent most without running a reproducer |
 | patch | accepted, not accepted and interrupted patches, and how often each criterion failed |
 
 A cluster is in progress while the run that works on it goes on, and a
@@ -987,12 +1009,13 @@ candidate afresh. A cluster the store no longer holds is counted apart.
 
 Why an unmatched cluster ended is the first of these that holds: it was
 interrupted, refused, capped, stopped by the scan's budget, or stopped by
-the operator or the layer's deadline; the agent gave it up as non-viable
-(the candidate's file never ran); else how far its runs got, read from
-the record's runs and their coverage: it never wrote a reproducer, wrote
-but never ran one, never built, ran with another signal, reached the
-function without a signal, ran without reaching the candidate's
-function, or ran without coverage.
+the operator's skip or, in a record an earlier version wrote, by the
+layer's deadline, which now leaves the cluster no record; the agent gave
+it up as non-viable (the candidate's file never ran); else how far its
+runs got, read from the record's runs and their coverage: it never wrote
+a reproducer, wrote but never ran one, never built, ran with another
+signal, reached the function without a signal, ran without reaching the
+candidate's function, or ran without coverage.
 
 Each anomaly is one line that names the agent or the cluster, the
 gravest kind first:

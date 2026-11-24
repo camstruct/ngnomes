@@ -46,6 +46,10 @@ Nothing here knows any project.
 import json, math, os, re, sys, time
 from collections import Counter
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import setscore  # noqa: E402
+
 # --- what the harness writes, read here as data ------------------------------
 
 # crates/ngnomes-orchestrator/src/layer.rs (complete_holding_on_usage_limit):
@@ -58,12 +62,12 @@ LIFTED = re.compile(r"usage limit lifted for (?P<model>.+?) after (?P<secs>\d+)s
 # layer.rs: a cluster's own cap, and the scan's budget.
 TASK_CAP, SCAN_BUDGET = "token cap reached", "token budget exhausted"
 CAP_OF = re.compile(r"token cap reached \((\d+) of (\d+)")
-# crates/ngnomes-core/src/domain.rs (Reproducer::REFUSAL_NOTE, was_interrupted)
-# and crates/ngnomes-repro/src/agent.rs: what the reproduction agent notes
-# for an iteration the provider's safeguards refused, for a model that
-# stopped answering, and for a cluster it stopped.
-REFUSED_NOTE, UNAVAILABLE = "refused by the provider's safeguards", "model unavailable:"
-REFUSALS_THAT_END = 2
+# crates/ngnomes-core/src/domain.rs (Reproducer::was_interrupted) and
+# crates/ngnomes-repro/src/agent.rs: what the reproduction agent notes for
+# a model that stopped answering, and for a cluster it stopped: the
+# operator's skip, or in a record an earlier version wrote, the layer's
+# deadline, which now leaves the cluster no record.
+UNAVAILABLE = "model unavailable:"
 STOPPED = ("skipped by the operator", "layer deadline reached")
 # crates/ngnomes-repro/src/lib.rs: the record of a signal nobody predicted.
 PROMOTED = "promoted from an unexpected signal"
@@ -570,15 +574,9 @@ def interrupted(r):
     return not reproduced(r) and bool(r.get("interrupted") or UNAVAILABLE in (r.get("notes") or ""))
 
 
-def refused(r):
-    """Reproducer::was_refused: never a matched record; else its flag, or for
-    a record written before the flag, the notes of its refused iterations:
-    the agent ends a cluster at the second, and one is enough when it was
-    every iteration there was (Reproducer::ended_by_refusals)."""
-    if r.get("expected_matched"):
-        return False
-    n = (r.get("notes") or "").count(REFUSED_NOTE)
-    return bool(r.get("refused")) or n >= REFUSALS_THAT_END or (n > 0 and n >= (r.get("iterations") or 0))
+# One rule for what a refusal is: the scoreboard's (`Reproducer::was_refused`
+# as setscore.py reads a record, an old one by the iterations its notes name).
+refused = setscore.was_refused
 
 
 def accepted(v):

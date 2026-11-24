@@ -441,6 +441,475 @@ async fn a_cluster_the_provider_refused_is_kept_as_refused_and_made_again_only_w
     }
 }
 
+/// A refused cluster made again is the one stored, under its
+/// representative, when only another of its members is in this run's
+/// intake (here `only_functions` names that member's function alone):
+/// the run that stored it took it in that way, and the new record takes
+/// the refused one's place. A cluster none of whose members is in the
+/// intake is left as it is, and the summary says why.
+#[tokio::test]
+async fn a_cluster_is_made_again_as_stored_when_only_another_member_is_in_the_intake() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.reproduction.max_iterations = 3;
+    let sb = scripted(ASAN);
+    let scan = Uuid::new_v4();
+    let (a, b) = seed(&root, &store, scan, &cfg);
+    let refusing: Arc<dyn LlmProvider> = Arc::new(FlagAlways { inner: routing.clone() });
+    ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), refusing, cfg.clone(), sb.clone())).await.unwrap();
+    let stored = store.clusters(scan).unwrap();
+    assert!(stored.len() == 1 && stored[0].representative == a && stored[0].members == vec![a, b], "{stored:?}");
+    assert!(store.reproducers(scan).unwrap().iter().all(|r| r.candidate == a && r.was_refused()));
+    let clustered = routing.count("ROOT CAUSE");
+
+    // Asked to make it again, with neither member in the intake.
+    cfg.reproduction.retry_refused = true;
+    cfg.reproduction.only_functions = vec!["main".into()];
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.starts_with("nothing to reproduce") && s.ends_with("; 1 stored cluster(s) that concluded nothing are left as they are: their representatives are outside reproduction.only_functions"), "{s}");
+    assert_eq!(routing.count("MINIMAL REPRODUCERS"), 2, "nothing was made");
+
+    // With the other member's function: the stored cluster, under its representative.
+    cfg.reproduction.only_functions = vec!["pkt_load".into()];
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.starts_with("1 candidate(s) → 1 root-cause cluster(s) (1 merged, 1 as an earlier run stored it)"), "{s}");
+    assert!(s.contains("reproduced 1 of 1 cluster(s) (1 the provider's safeguards had refused were made again)") && !s.contains("left as they are"), "{s}");
+    assert_eq!(routing.count("ROOT CAUSE"), clustered);
+    assert_eq!(store.clusters(scan).unwrap().len(), 1, "nothing is clustered afresh");
+    let records = store.reproducers(scan).unwrap();
+    assert_eq!(records.len(), 1, "the new record takes the refused one's place: {records:?}");
+    assert!(records[0].candidate == a && records[0].cluster == Some(stored[0].id) && records[0].reproduced() && !records[0].was_refused(), "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A run stopped before it reached a cluster (here at the layer's
+/// deadline) leaves the cluster stored without a record. A resume makes
+/// that cluster as it was stored, under its id, representative and
+/// members, and asks no model to cluster its members again.
+#[tokio::test]
+async fn a_cluster_no_run_reached_is_made_as_stored_without_clustering_again() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted(ASAN);
+    let scan = Uuid::new_v4();
+    seed(&root, &store, scan, &cfg);
+    let mut stopped = ctx_in(scan, &root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    stopped.deadline = Some(stopped.started);
+    let s = ReproductionLayer::new().run(&stopped).await.unwrap().summary;
+    assert!(s.contains("reproduced 0 of 1 cluster(s), 1 skipped for time"), "{s}");
+    assert!(store.reproducers(scan).unwrap().is_empty());
+    let stored = store.clusters(scan).unwrap();
+    assert!(stored.len() == 1 && stored[0].members.len() == 2, "{stored:?}");
+    assert_eq!((llm.count("ROOT CAUSE"), llm.count("MINIMAL REPRODUCERS")), (1, 0));
+
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), llm.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.starts_with("2 candidate(s) → 1 root-cause cluster(s) (1 merged, 1 as an earlier run stored it)") && s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    assert_eq!(llm.count("ROOT CAUSE"), 1, "the resume clusters nothing again");
+    assert_eq!(store.clusters(scan).unwrap().len(), 1, "no cluster is stored again");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.len() == 1 && records[0].candidate == stored[0].representative && records[0].cluster == Some(stored[0].id) && records[0].reproduced(), "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// Two stored clusters name one representative, and no run reached
+/// either: an earlier version's resume clustered the representative again
+/// with another candidate. A resume makes the one stored last, and the
+/// other goes with it: the representative is reproduced once, and its one
+/// record names the cluster made. The other's member that the cluster
+/// made does not hold is clustered afresh, alone and so without a model
+/// call: no record made would name it otherwise, and the report layer
+/// counts a member only with the cluster a record was made for.
+#[tokio::test]
+async fn a_representative_two_stored_clusters_name_is_reproduced_once() {
+    use ngnomes_core::domain::DefectCluster;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let scan = Uuid::new_v4();
+    let (a, b) = seed(&root, &store, scan, &cfg);
+    let c = candidate("pkt_new", "pkt_new leaves the length unset on failure", CweFamily::Spatial, ExpectedSignal::Asan, &["main", "pkt_new"], 70, &store, scan);
+    store.put_candidate(scan, c.clone()).unwrap();
+    let cluster = |members: Vec<Uuid>, rationale: &str| DefectCluster { id: Uuid::new_v4(), members, representative: a, rationale: rationale.into(), shared_callee: None, shared_object: None, created_at: now() };
+    let (first, again) = (cluster(vec![a, b], "the first run"), cluster(vec![a, c.id], "a resume that clustered afresh"));
+    store.put_cluster(scan, first).unwrap();
+    store.put_cluster(scan, again.clone()).unwrap();
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), llm.clone(), cfg.clone(), scripted(ASAN))).await.unwrap().summary;
+    assert!(s.starts_with("3 candidate(s) → 2 root-cause cluster(s) (1 merged, 1 as an earlier run stored it)") && s.contains("reproduced 2 of 2 cluster(s)"), "{s}");
+    assert_eq!((llm.count("ROOT CAUSE"), llm.count("MINIMAL REPRODUCERS")), (0, 6), "two reproductions write, run and submit");
+    let records = store.reproducers(scan).unwrap();
+    let of = |c: Uuid| records.iter().filter(|r| r.candidate == c).collect::<Vec<_>>();
+    assert!(of(a).len() == 1 && of(a)[0].cluster == Some(again.id) && of(a)[0].reproduced(), "{records:?}");
+    let clusters = store.clusters(scan).unwrap();
+    assert_eq!(clusters.len(), 3, "b's own cluster, and no other is stored again");
+    let own = clusters.iter().find(|cl| cl.members == vec![b]).expect("b clustered afresh");
+    assert!(of(b).len() == 1 && of(b)[0].cluster == Some(own.id) && own.representative == b, "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The provider's safeguards refusing the reproducer agent's call after
+/// a run that matched.
+struct RefuseAfterMatch {
+    inner: Arc<RoutingMock>,
+}
+#[async_trait]
+impl LlmProvider for RefuseAfterMatch {
+    fn name(&self) -> &str {
+        "refuse-after-match"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        let reproducing = req.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS"));
+        let after_match = req.messages.iter().rev().find(|m| m.role == Role::Tool).is_some_and(|m| m.content.contains("MATCH"));
+        if reproducing && after_match {
+            self.inner.requests.lock().unwrap().push(req);
+            return Err(ngnomes_core::error::Error::Provider("claude-code: giving up after 4 attempt(s): claude reported an error: API Error: Opus 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup)".into()));
+        }
+        self.inner.complete(req).await
+    }
+}
+
+/// An iteration with a run that matched is the last, whatever becomes of
+/// a later call in it: here the provider's safeguards refuse the call
+/// after the match. The record is decided from that run.
+#[tokio::test]
+async fn a_matched_iteration_is_the_last_though_a_later_call_in_it_is_refused() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let llm = Arc::new(RefuseAfterMatch { inner: routing.clone() });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.reproduction.max_iterations = 3;
+    let c = ctx(&root, store.clone(), llm, cfg.clone(), scripted(ASAN));
+    let (a, _) = seed(&root, &store, c.scan, &cfg);
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)") && !s.contains("flaky"), "{s}");
+    assert_eq!(routing.count("MINIMAL REPRODUCERS"), 3, "write, run, then the refused call: no iteration after it");
+    let r = store.reproducers(c.scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.reproduced() && !r.was_refused() && !r.was_interrupted(), "{}", r.notes);
+    assert_eq!(r.iterations, 1, "{}", r.notes);
+    assert!(r.notes.contains("iteration 1 refused by the provider's safeguards") && r.notes.contains("matched by evidence although the agent did not submit"), "{}", r.notes);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The operator cancelling the scan while the reproducer agent runs a
+/// reproducer that will match.
+struct CancelAtRun {
+    inner: Arc<RoutingMock>,
+    control: Arc<ngnomes_orchestrator::layer::Control>,
+}
+#[async_trait]
+impl LlmProvider for CancelAtRun {
+    fn name(&self) -> &str {
+        "cancel-at-run"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        // The call answered with the run: the write's result is its one tool message.
+        let reproducing = req.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS"));
+        if reproducing && req.messages.iter().filter(|m| m.role == Role::Tool).count() == 1 {
+            self.control.cancel();
+        }
+        self.inner.complete(req).await
+    }
+}
+
+/// A cancel ends the cluster at once though its run had matched: nothing
+/// more runs (no confirmation) and no record is written. The cluster,
+/// stored without one, is made again on a resume.
+#[tokio::test]
+async fn a_cancel_after_a_match_stops_at_once_and_the_resume_makes_the_cluster_again() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let control = Arc::new(ngnomes_orchestrator::layer::Control::default());
+    let llm = Arc::new(CancelAtRun { inner: routing.clone(), control: Arc::clone(&control) });
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted(ASAN);
+    let scan = Uuid::new_v4();
+    let (a, _) = seed(&root, &store, scan, &cfg);
+    let mut c = ctx_in(scan, &root, store.clone(), llm, cfg.clone(), sb.clone());
+    c.control = control;
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 0 of 1 cluster(s)"), "{s}");
+    assert_eq!(routing.count("MINIMAL REPRODUCERS"), 2, "write, then run: no call after the cancel");
+    assert_eq!(sb.commands().iter().filter(|cmd| cmd.contains(RUN) && !cmd.contains("cc ")).count(), 1, "the matched run, and no confirmation after the cancel: {:?}", sb.commands());
+    assert!(store.reproducers(scan).unwrap().is_empty());
+    let stored = store.clusters(scan).unwrap();
+    assert_eq!(stored.len(), 1);
+
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.len() == 1 && records[0].candidate == a && records[0].cluster == Some(stored[0].id) && records[0].reproduced(), "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// What the operator or the clock does at the reproducer agent's n-th
+/// call (from 1).
+enum Act {
+    Cancel(Arc<ngnomes_orchestrator::layer::Control>),
+    Skip(Arc<ngnomes_orchestrator::layer::Control>, Uuid),
+    /// The call takes until then.
+    Wait(std::time::Instant),
+}
+
+/// The reproducer agent with `act` at its `at`-th call. It only reads
+/// (`read`), or writes, runs and submits as `RoutingMock` does.
+struct AtCall {
+    inner: Arc<RoutingMock>,
+    calls: std::sync::atomic::AtomicUsize,
+    at: usize,
+    read: bool,
+    act: Act,
+}
+impl AtCall {
+    fn new(inner: &Arc<RoutingMock>, at: usize, read: bool, act: Act) -> Arc<Self> {
+        Arc::new(Self { inner: Arc::clone(inner), calls: 0.into(), at, read, act })
+    }
+}
+#[async_trait]
+impl LlmProvider for AtCall {
+    fn name(&self) -> &str {
+        "at-call"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        if !req.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS")) {
+            return self.inner.complete(req).await;
+        }
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == self.at {
+            match &self.act {
+                Act::Cancel(control) => control.cancel(),
+                Act::Skip(control, cluster) => control.skip(*cluster),
+                Act::Wait(until) => tokio::time::sleep_until(tokio::time::Instant::from_std(*until)).await,
+            }
+        }
+        if !self.read {
+            return self.inner.complete(req).await;
+        }
+        self.inner.requests.lock().unwrap().push(req);
+        let mut resp = ChatResponse::calls(vec![ToolCall { id: "t".into(), name: "test_examples".into(), arguments: json!({"api": "pkt_parse"}) }]);
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+/// Two iterations of two steps each.
+fn two_short_iterations() -> Config {
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.reproduction.max_iterations = 2;
+    cfg.reproduction.step_schedule = vec![2, 2];
+    cfg
+}
+
+/// A cancel that lands in the last step of an iteration stops the
+/// cluster there: no iteration starts after it and no record is written,
+/// since nothing was concluded. A resume makes the cluster again, as it
+/// was stored.
+#[tokio::test]
+async fn a_cancel_at_the_end_of_an_iteration_leaves_the_cluster_to_be_made_again() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let control = Arc::new(ngnomes_orchestrator::layer::Control::default());
+    let cfg = two_short_iterations();
+    let sb = scripted(ASAN);
+    let scan = Uuid::new_v4();
+    let (a, _) = seed(&root, &store, scan, &cfg);
+    let mut c = ctx_in(scan, &root, store.clone(), AtCall::new(&routing, 2, true, Act::Cancel(Arc::clone(&control))), cfg.clone(), sb.clone());
+    c.control = control;
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 0 of 1 cluster(s), 1 stopped by the operator's cancel (a resumed scan makes them again)"), "{s}");
+    assert_eq!(routing.count("MINIMAL REPRODUCERS"), 2, "the iteration's two steps, and no second iteration");
+    assert!(store.reproducers(scan).unwrap().is_empty(), "{:?}", store.reproducers(scan).unwrap());
+    let stored = store.clusters(scan).unwrap();
+
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.contains("1 as an earlier run stored it") && s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.len() == 1 && records[0].candidate == a && records[0].cluster == Some(stored[0].id) && records[0].reproduced(), "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A cancel that lands while the last step of the last iteration runs a
+/// reproducer that matches stops the cluster as well: the match is not
+/// confirmed, no run follows it, and nothing is recorded.
+#[tokio::test]
+async fn a_cancel_in_the_last_step_runs_no_confirmation() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let control = Arc::new(ngnomes_orchestrator::layer::Control::default());
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.reproduction.max_iterations = 1;
+    cfg.reproduction.step_schedule = vec![2];
+    let sb = scripted(ASAN);
+    let scan = Uuid::new_v4();
+    let (a, _) = seed(&root, &store, scan, &cfg);
+    let mut c = ctx_in(scan, &root, store.clone(), AtCall::new(&routing, 2, false, Act::Cancel(Arc::clone(&control))), cfg.clone(), sb.clone());
+    c.control = control;
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 0 of 1 cluster(s), 1 stopped by the operator's cancel"), "{s}");
+    assert_eq!(sb.commands().iter().filter(|cmd| cmd.as_str() == RUN).count(), 1, "the matched run, and no confirmation after the cancel: {:?}", sb.commands());
+    assert!(store.reproducers(scan).unwrap().is_empty());
+
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.len() == 1 && records[0].candidate == a && records[0].reproduced(), "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The layer's deadline, met at the start of an iteration, cuts the
+/// cluster short: it concluded nothing, so it has no record, as one no
+/// run reached, and a resume makes it again as it was stored.
+#[tokio::test]
+async fn the_layers_deadline_leaves_a_cluster_it_cut_short_to_be_made_again() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let cfg = two_short_iterations();
+    let sb = scripted(ASAN);
+    let scan = Uuid::new_v4();
+    let (a, _) = seed(&root, &store, scan, &cfg);
+    // The first call of the agent outlasts the layer's deadline.
+    let budget = std::time::Duration::from_secs(2);
+    let late = std::time::Instant::now() + budget + std::time::Duration::from_millis(200);
+    let mut c = ctx_in(scan, &root, store.clone(), AtCall::new(&routing, 1, true, Act::Wait(late)), cfg.clone(), sb.clone());
+    c.deadline = Some(c.started + budget);
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 0 of 1 cluster(s), 1 cut short by the layer's deadline, nothing concluded (a resumed scan makes them again)"), "{s}");
+    assert_eq!(routing.count("MINIMAL REPRODUCERS"), 2, "the first iteration, and no second");
+    assert!(store.reproducers(scan).unwrap().is_empty(), "{:?}", store.reproducers(scan).unwrap());
+    let stored = store.clusters(scan).unwrap();
+
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.contains("1 as an earlier run stored it") && s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.len() == 1 && records[0].candidate == a && records[0].cluster == Some(stored[0].id) && records[0].reproduced(), "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The operator's skip of one cluster ends it at the start of its next
+/// iteration with what it came to: the record stands, and a resume does
+/// not make the cluster again.
+#[tokio::test]
+async fn an_operators_skip_of_a_cluster_stands() {
+    use ngnomes_core::domain::DefectCluster;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let control = Arc::new(ngnomes_orchestrator::layer::Control::default());
+    let cfg = two_short_iterations();
+    let scan = Uuid::new_v4();
+    let (a, b) = seed(&root, &store, scan, &cfg);
+    let cluster = DefectCluster { id: Uuid::new_v4(), members: vec![a, b], representative: a, rationale: "the first run".into(), shared_callee: None, shared_object: None, created_at: now() };
+    store.put_cluster(scan, cluster.clone()).unwrap();
+    let mut c = ctx_in(scan, &root, store.clone(), AtCall::new(&routing, 1, true, Act::Skip(Arc::clone(&control), cluster.id)), cfg.clone(), scripted(ASAN));
+    c.control = control;
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 0 of 1 cluster(s), 1 not reproduced"), "{s}");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.len() == 1 && records[0].cluster == Some(cluster.id) && records[0].notes.contains("skipped by the operator") && !records[0].was_interrupted(), "{records:?}");
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), scripted(ASAN))).await.unwrap().summary;
+    assert!(s.starts_with("nothing to reproduce"), "{s}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A refusal whose candidate a cluster made holds as a member is still
+/// made again when asked. Narrowed to the other member's function, a
+/// resume makes that cluster under its own representative and leaves the
+/// refused one, counted. A resume not asked to make refusals again says
+/// one is kept and how to make it again, and once the other cluster's
+/// record stands, a resume narrowed to the refused candidate's function
+/// does make it again: settled through the other cluster, it would stay
+/// refused for good.
+#[tokio::test]
+async fn a_refusal_whose_candidate_a_cluster_made_holds_is_made_again_later() {
+    use ngnomes_core::domain::{DefectCluster, Reproducer};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted(ASAN);
+    let scan = Uuid::new_v4();
+    let (a, b) = seed(&root, &store, scan, &cfg);
+    let cluster = |members: Vec<Uuid>, representative: Uuid| DefectCluster { id: Uuid::new_v4(), members, representative, rationale: String::new(), shared_callee: None, shared_object: None, created_at: now() };
+    let (r, m) = (cluster(vec![a], a), cluster(vec![b, a], b));
+    store.put_cluster(scan, r.clone()).unwrap();
+    store.put_cluster(scan, m.clone()).unwrap();
+    let refusal = Reproducer { cluster: Some(r.id), refused: true, iterations: 2, notes: "iteration 1 refused by the provider's safeguards; iteration 2 refused by the provider's safeguards".into(), ..Reproducer::new(a) };
+    store.put_reproducer(scan, refusal).unwrap();
+
+    cfg.reproduction.retry_refused = true;
+    cfg.reproduction.only_functions = vec!["pkt_load".into()];
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.starts_with("1 candidate(s) → 1 root-cause cluster(s) (1 merged, 1 as an earlier run stored it)") && s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    assert!(s.contains("; 1 stored cluster(s) that concluded nothing are left as they are: their representatives are outside reproduction.only_functions"), "{s}");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.iter().any(|x| x.candidate == b && x.cluster == Some(m.id) && x.reproduced()) && records.iter().any(|x| x.candidate == a && x.was_refused()), "{records:?}");
+
+    let (mut kept, mut again) = (cfg.clone(), cfg.clone());
+    kept.reproduction.retry_refused = false;
+    kept.reproduction.only_functions = vec![];
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), kept.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.starts_with("nothing to reproduce") && s.contains(&format!("; 1 cluster(s) the provider's safeguards refused earlier are kept (reproduction.retry_refused = true and --resume {scan} --only reproduction make them again)")), "{s}");
+
+    again.reproduction.only_functions = vec!["pkt_parse".into()];
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), again.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s) (1 the provider's safeguards had refused were made again)"), "{s}");
+    let mine: Vec<Reproducer> = store.reproducers(scan).unwrap().into_iter().filter(|x| x.candidate == a).collect();
+    assert!(mine.len() == 1 && mine[0].cluster == Some(r.id) && mine[0].reproduced(), "the new record takes the refusal's place: {mine:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A stored cluster no run reached is made only under a representative
+/// the intake takes in. Here its representative is reached only by a
+/// misuse of the interface, which the run leaves out: made as stored, the
+/// misuse would be reproduced and reported. The other member is clustered
+/// afresh, and nothing is reproduced under the misuse.
+#[tokio::test]
+async fn a_stored_cluster_is_not_made_under_a_representative_the_intake_leaves_out() {
+    use ngnomes_core::domain::DefectCluster;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let scan = Uuid::new_v4();
+    let (a, b) = seed(&root, &store, scan, &cfg);
+    let mut candidates = store.candidates(scan).unwrap();
+    candidates.iter_mut().filter(|c| c.id == a).for_each(|c| c.verification.as_mut().unwrap().api_misuse_only = true);
+    store.replace_candidates(scan, candidates).unwrap();
+    let stored = DefectCluster { id: Uuid::new_v4(), members: vec![a, b], representative: a, rationale: "the first run".into(), shared_callee: None, shared_object: None, created_at: now() };
+    store.put_cluster(scan, stored.clone()).unwrap();
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), scripted(ASAN))).await.unwrap().summary;
+    assert!(s.starts_with("1 candidate(s) → 1 root-cause cluster(s) (0 merged)") && s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.len() == 1 && records[0].candidate == b && records[0].cluster != Some(stored.id), "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
 /// On resume, a stored cluster whose representative was tried stands for
 /// its members: they are not re-clustered into representatives of their own.
 #[tokio::test]
@@ -452,10 +921,9 @@ async fn resume_counts_stored_cluster_members_as_done() {
     let cfg = Config::default();
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), scripted(ASAN));
     let (a, b) = seed(&root, &store, c.scan, &cfg);
-    store.put_reproducer(c.scan, Reproducer::new(a)).unwrap();
-    store
-        .put_cluster(c.scan, DefectCluster { id: Uuid::new_v4(), members: vec![a, b], representative: a, rationale: "same path".into(), shared_callee: None, shared_object: None, created_at: now() })
-        .unwrap();
+    let cluster = DefectCluster { id: Uuid::new_v4(), members: vec![a, b], representative: a, rationale: "same path".into(), shared_callee: None, shared_object: None, created_at: now() };
+    store.put_reproducer(c.scan, Reproducer { cluster: Some(cluster.id), ..Reproducer::new(a) }).unwrap();
+    store.put_cluster(c.scan, cluster).unwrap();
     let report = ReproductionLayer::new().run(&c).await.unwrap();
     assert!(report.summary.starts_with("nothing to reproduce"), "{}", report.summary);
     assert_eq!(llm.count("MINIMAL REPRODUCERS"), 0);

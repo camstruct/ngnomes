@@ -165,14 +165,6 @@ def half(row, layer):
     return (row.get("splits") or {}).get(layer) or row.get("split") or "other"
 
 
-def was_interrupted(r):
-    """Reproducer::was_interrupted: cut short by the model and not
-    reproduced (the predicted signal in the predicted place). A record
-    written before the flag says so in its notes."""
-    reproduced = r.get("expected_matched") and r.get("outcome") != "NotReproduced"
-    return not reproduced and (bool(r.get("interrupted")) or "model unavailable:" in (r.get("notes") or ""))
-
-
 def signal(r):
     """What a reproducer's run showed: the tool and the kind of its
     signature (`asan heap-buffer-overflow`), or else its outcome."""
@@ -336,22 +328,37 @@ def load(path):
 
 
 # What the reproduction agent notes, after "iteration N", for each
-# iteration the provider's safeguards refused (`Reproducer::REFUSAL_NOTE`).
+# iteration the provider's safeguards refused (`Reproducer::refusal_note`).
 REFUSAL_NOTE = "refused by the provider's safeguards"
+REFUSED_ITERATION = re.compile(r"iteration (\d+) " + re.escape(REFUSAL_NOTE))
 
 
 def was_refused(record):
     """Whether the provider's safeguards ended a reproduction, as
     `Reproducer::was_refused` reads it: its flag, or for a record written
-    before the flag, the notes of its refused iterations (the agent gives
-    up at the second; one is enough when it was every iteration there
-    was). A matched record never is."""
+    before the flag, the notes of its refused iterations. They must name
+    its last iteration, and the refusals must have ended it: the agent
+    gives up at the second, and one is enough when it was every iteration
+    there was. One version of the agent counted refusals again after an
+    answered iteration, so two refusals alone do not say the attempts
+    ended there. A matched record never is refused."""
     if record.get("expected_matched"):
         return False
     if record.get("refused"):
         return True
-    n = (record.get("notes") or "").count(REFUSAL_NOTE)
-    return n >= 2 or (n > 0 and n >= (record.get("iterations") or 0))
+    refused = [int(n) for n in REFUSED_ITERATION.findall(record.get("notes") or "")]
+    last = record.get("iterations") or 0
+    return last in refused and (len(refused) >= 2 or len(refused) >= last)
+
+
+def was_interrupted(record):
+    """Whether the model cut a reproduction short, as
+    `Reproducer::was_interrupted` reads it: not reproduced (the predicted
+    signal in the predicted place), and its flag, or for a record written
+    before the flag, its notes. Nothing was concluded about the candidate."""
+    if record.get("expected_matched") and record.get("outcome") != "NotReproduced":
+        return False
+    return bool(record.get("interrupted")) or "model unavailable:" in (record.get("notes") or "")
 
 
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")

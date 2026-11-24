@@ -387,6 +387,18 @@ class Reproduction(Scratch):
         self.assertIn("  reproduced 3, refused 4, interrupted 2, not reproduced 2", text)
         self.assertIn("  signals matched: asan heap-buffer-overflow 2, assertion 1", text)
 
+    def test_a_record_from_before_the_flag_is_read_by_the_scoreboards_rule(self):
+        # One version of the agent counted refusals again after an answered
+        # iteration: two refusals apart, then attempts that went on and
+        # concluded. Its last iteration was answered, so it is not refused.
+        self.done("two-then-concluded", notes="%s; %s" % (REFUSED % 1, REFUSED % 3), iterations=5)
+        self.done("the-second-ended-it", notes="%s; %s" % (REFUSED % 2, REFUSED % 4), iterations=4)
+        self.scan.progress(T0 + 9 * HOUR, 2, 2)
+        rep, rows = self.rows()
+        self.assertEqual({f: r["outcome"] for f, r in rows.items()}, {"two-then-concluded": "not reproduced", "the-second-ended-it": "refused"})
+        self.assertEqual((rep["reproduction"]["refused"], rep["reproduction"]["not_reproduced"]), (1, 1))
+        self.assertIs(runreport.refused, runreport.setscore.was_refused, "one rule for a refusal, the scoreboard's")
+
     def test_per_cluster_tokens_attempts_and_steps(self):
         sc = self.scan
         for i, (function, n) in enumerate((("one", 1), ("two", 2), ("three", 3))):

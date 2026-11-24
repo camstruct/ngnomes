@@ -153,7 +153,7 @@ after every layer, so a crash leaves an accurate record.
 | Audit record | `ScanRun`: scope, operator, status, and a `StageRecord` (outcome, summary, tokens) per layer |
 | Usage limits | A provider that reports its allowance exhausted does not fail the layer. Every call to that model holds, one probe goes out per interval, and work continues from the same step once a call succeeds. Holds are per model; held time is excluded from the budgets. A limit is known by what the provider's messages share (an allowance reached, the page that manages it), since a model's own allowance names no reset. Only after a configured maximum wait is it a provider failure, and an attempt it cuts short is recorded as *interrupted*: a reproduction or a patch whose agent the model stopped concluded nothing, and a resumed scan makes it again in the old record's place |
 | Resume | `--resume <scan-id>` skips the layers that succeeded; `--only <layer>` re-runs named layers on the stored inputs. A context layer that runs again replaces what it stored, with the same function ids, so later records still resolve |
-| Checkpoints | Layers also resume inside themselves: briefings and units are cached by content hash, discovery stores each function's points as it finishes and its verdicts every five, reproduction and patching skip clusters that already have a record. A reproduction the model cut short is made again, and so is one the provider's safeguards refused when `reproduction.retry_refused` asks: as the cluster that was stored, with its representative and members, so the new record takes the old one's place |
+| Checkpoints | Layers also resume inside themselves: briefings and units are cached by content hash, discovery stores each function's points as it finishes and its verdicts every five, reproduction and patching skip clusters that already have a record. A record stands for its candidate and the members of the cluster it was made for; one to make again is settled by no other. A stored cluster that concluded nothing is made as it was stored, with its id, representative and members, when the run's intake takes its representative in and any of its members is in the intake: one no run reached because the run was stopped first, by the operator's cancel or the layer's deadline, one the model cut short, and one the provider's safeguards refused when `reproduction.retry_refused` asks. Its new record takes the old one's place. A representative is reproduced in one stored cluster at most. Only candidates no stored cluster made holds are clustered; a stored cluster neither made nor going with one made is left as it is, and the layer's summary counts it |
 
 ### Events and artifacts
 
@@ -731,7 +731,37 @@ flowchart TD
    reaches, unless `reproduction.include_misuse` takes those in.
 2. **Clustering.** Call-site variants of one defect are grouped before any
    container starts. The cheap tier proposes clusters; the representative is the
-   member the others pass through.
+   member the others pass through. On a resume, a record that stands settles its
+   candidate and the members of the cluster it was made for, the ones the report
+   layer counts with it, and no other cluster's. A member whose own record is to
+   be made again is settled by none. A stored cluster that concluded nothing,
+   because no run reached it, the model or the layer's deadline cut it short, or
+   the provider refused it and the operator asks for it again, is made as it was
+   stored when this run's intake takes its representative in, whatever
+   `reproduction.only_functions` says of that one, and any of its members is in
+   the intake: the run that stored it took it in that way. One whose
+   representative the intake leaves out for what it is (rejected, a misuse the run
+   leaves out, plausible where plausible points are not taken, no candidate any
+   more) is not made, and its members in the intake are clustered afresh; a record
+   of it that concluded nothing is not made again, and the summary counts such
+   records. Stored clusters overlap where an earlier version clustered afresh on a
+   resume, so they are taken in order: those whose record is to be made again
+   first, then the rest, the one stored last first. A representative is reproduced
+   in one of them at most. A cluster whose representative is reproduced in one taken
+   before it goes with that one, and the representative's new record takes the
+   place of each record it had that concluded nothing. A cluster no record names
+   goes with one that holds its representative as a member, whose record will stand
+   for the representative, and is not made when the clusters made before it take
+   every member of it in the intake. One whose record is to be made again is made
+   whenever a member of it is in the intake, so that its record is replaced. A
+   cluster that goes with one made takes nothing: the members of the intake it
+   holds that no cluster made lists are clustered afresh, or no record would name
+   them. A stored cluster neither made nor going with one is left as it is, and the
+   summary counts it, once for each reproduction it would be: its representative
+   is outside `reproduction.only_functions`. A cluster made as stored keeps its
+   members, those the intake now leaves out among them, and when it reproduces the
+   report layer counts every one of them with it: none is listed as unverified,
+   left out as a misuse or documented behaviour.
 3. **The sanitized variant.** ASan+UBSan with `--coverage` is built from the
    snapshot with the network off. Every check ends the run where it fires but
    alignment, which is reported and gone past. The flags go into the environment and into the
@@ -790,13 +820,28 @@ flowchart TD
 When a provider's safety layer refuses a reproducer transcript, the next iteration
 runs on the strong tier. The second refusal ends the cluster. Its record, like that
 of a cluster whose every iteration was refused, is marked *refused*: nothing was
-concluded about the candidate, so it is not counted as not reproduced. A resumed
-scan keeps it, since made again with the same access it would most likely be
-refused again; `reproduction.retry_refused` makes it again, and the new record
-takes the old one's place. The layer's summary counts the refused clusters and
-says how to make them again, and the index lists them apart. A record written
-before the mark is known by its notes, which name each refused iteration; a
-matched record is never refused.
+concluded about the candidate, so it is not counted as not reproduced. A refusal
+that comes after a run of the same iteration matched ends the attempts as any
+match does, and so does any other error of a later call: the record is decided
+from that run. Two stops conclude nothing and leave no record, so a resume makes
+the cluster again, as it was stored: the operator's cancel, which stops the
+cluster at once wherever it is, in the last step of an iteration and before the
+confirmation run too, so that a match it lands after is not confirmed; and the
+layer's deadline, met at the start of an iteration, which the summary counts apart
+from the clusters it never started. The operator's skip of one cluster ends it at
+the start of its next iteration, and its record, not reproduced, stands: that is
+the operator's decision. A resumed scan keeps a refused record, since made again
+with the same access it would most likely be refused again;
+`reproduction.retry_refused` makes it again, and the new record takes the old
+one's place. The layer's summary counts the refused clusters and says how to make
+them again, by what a resume asked to would make of each: again, left as it is
+outside `reproduction.only_functions`, or not at all, its candidate no longer one
+the intake takes in. The index lists apart those such a resume makes again or
+leaves. A record written before the mark is known by its notes, which name each
+refused iteration: it is refused when they name its last iteration and the
+refusals ended it, the second of them or every iteration there was. One version of
+the agent counted refusals again after an answered iteration, so two refusals alone
+do not say the attempts ended there. A matched record is never refused.
 
 **How a run is judged**
 
@@ -1037,8 +1082,14 @@ flowchart TD
    dropped), then the clusters whose reproduction the provider's safeguards
    refused, apart from the unverified ones since nothing was concluded about them:
    each with its candidate's verdict, the size of its cluster and where the store
-   keeps its last reproducer files. Then what was set aside on purpose: documented
-   behaviour with its rule, and misuse of the interface with the verifier's reason.
+   keeps its last reproducer files. The index says how to make them again, so it
+   lists those a resume asked to would make again or leave as they are, by the
+   reproduction layer's own plan, and says how many have their representative
+   outside the scan's `reproduction.only_functions`; one whose candidate the intake
+   no longer takes in is not listed there. A candidate is counted as reproduced
+   with every member of the cluster its reproduced record was made for. Then what
+   was set aside on purpose: documented behaviour with its rule, and misuse of the
+   interface with the verifier's reason.
 6. **Reports persist across runs.** A report is kept while it still describes its
    cluster's reproducer and patch. When either was replaced, the report is written
    again under the identifier it had. When its cluster is no longer reproduced, the
@@ -1211,7 +1262,9 @@ The properties that matter have dedicated tests:
   stacked fix of only what an earlier fix wrote is no case of the tree; on a control
   a case's lines are its own fix's, not a neighbouring fix's; a quote names a line
   its escapes would confuse with another only as written; the scoreboard credits a
-  reproducer only to its own defect; and a scan that did not complete is not scored.
+  reproducer only to its own defect; a scan that did not complete is not scored; and
+  the reproduction bench lists a case the provider's safeguards refused, or the
+  model cut short, apart from those tried.
 - What keeps a measurement honest (`scripts/test_measured.py`, run the same way): a
   run does not start on score-deciding code changed since its review unless told,
   and then says so, a step of a run does not read that code changed during the run,
@@ -1233,7 +1286,7 @@ Benches measure what tests cannot. None is part of `cargo test`; the
 | `upstream_check` (an example of the patch crate) | Makes "found" a matter of execution. The scan's matched reproducers are first run again on the tree as scanned, in a fresh, network-less container of the sanitizer build: the control. Then each known fix is written into such a container, the tree is rebuilt and they run once more. A reproducer that fires in the control and falls silent under a fix, with the defect's landmark lines shown to run by the coverage dump, reproduced the defect that fix removes. The lines are read where the fix put them: moved by its hunks, and a line it rewrote is the lines it wrote in its place. Silent with the lines unreached, unknown or deleted by the fix is told apart; a run that does not build, or that runs out of time without predicting a hang, could not run; and one that no longer fires in the control counts for nothing. Each run is read for itself, so an image whose build fails with the fix in leaves only its own runs unable to run. No model, and nothing is written to the scan's store |
 | `scripts/selfbench.sh` | Writes cases from a checkout's own recent fixes, by the fix-history pass's rules. No model |
 | `scripts/cvebench.sh` | Writes cases from published records that name fixing commits, each dated by its fix. A case's functions are those whose lines hold a changed line on either side of the fix |
-| `scripts/reprobench.sh` | The same cases through build and reproduction: was a reproducer matched, and by which signal. The fixed tree is the control |
+| `scripts/reprobench.sh` | The same cases through build and reproduction: was a reproducer matched, and by which signal. The fixed tree is the control. A record counts for a case through the members of the cluster it was made for. A case whose attempts the provider's safeguards ended, or the model cut short, is listed apart from those tried and not reproduced: nothing was concluded about it |
 | `scripts/measured.py` | Not a bench: the guard on the code that decides a score. `bench/measured.json` lists the paths whose code or data decides what a run shows, itself among them, with the digest of their contents at their last review; a script that starts a measured run asks it first, and a run starts only while the paths are as reviewed, or with `--unreviewed`, which the run's output then says. Each later step that reads those paths asks again, and one that would read them changed during the run is refused unless the run started `--unreviewed` |
 | `scripts/ledger.py` | Not a bench: the judgments of readers and maintainers on points scans upheld (`bench/ledger.json`). The scoreboard lists the ones a scan's points meet, by project, file, function and family, beside its proxy for precision; a match decides nothing |
 

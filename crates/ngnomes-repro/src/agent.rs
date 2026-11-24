@@ -4,8 +4,17 @@
 //! every run's verdict, the last diagnostic) is carried into the next
 //! episode so the agent revises instead of restarting. Early termination
 //! when the file is never reached, and at the provider's second refusal,
-//! which is recorded as such (`Reproducer::refused`). The result is
-//! decided from the runs.
+//! which is recorded as such (`Reproducer::refused`). An iteration with a
+//! matched run is the last, whatever became of a later call in it: a
+//! refusal or another error ends the attempts with the match kept. The
+//! result is decided from the runs.
+//!
+//! Two stops conclude nothing and leave no record, so a resume makes the
+//! cluster again as it was stored: the operator's cancel, which stops the
+//! cluster at once wherever it is, before the confirmation run too, and
+//! the layer's deadline, met at the start of an iteration. The operator's
+//! skip of one cluster ends it at the start of its next iteration, and
+//! its record stands: that is the operator's decision.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -15,7 +24,7 @@ use ngnomes_agent::{AgentConfig, AgentLoop, AgentOutcome, Tool};
 use ngnomes_context::sources::SourceCache;
 use ngnomes_core::config::Tier;
 use ngnomes_core::domain::{DefectCluster, ReproOutcome, Reproducer, SourceInventory, VulnerabilityCandidate};
-use ngnomes_core::error::Result;
+use ngnomes_core::error::{Error, Result};
 use ngnomes_discovery::graph::Graph;
 use ngnomes_discovery::verify::{Callees, Callers, FunctionSource, PathToEntry};
 use ngnomes_orchestrator::LayerContext;
@@ -161,9 +170,11 @@ impl Short for VulnerabilityCandidate {
 /// Reproduce one cluster. Never fails the layer for a model/budget error:
 /// the note says what happened and the record carries what was observed.
 /// `observe` says the image holds a debugger, so a state no sanitizer
-/// reports can be watched for.
+/// reports can be watched for. `None`: the layer's deadline came before
+/// the cluster concluded anything, and it has no record; a cancel is
+/// `Error::Cancelled`.
 #[allow(clippy::too_many_arguments)]
-pub async fn reproduce(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, image: &str, variant: Variant, coverage_available: bool, dirs: &crate::sanitize::BuildDirs, observe: bool) -> Result<ClusterResult> {
+pub async fn reproduce(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, image: &str, variant: Variant, coverage_available: bool, dirs: &crate::sanitize::BuildDirs, observe: bool) -> Result<Option<ClusterResult>> {
     let cfg = ctx.config.reproduction.clone();
     let coverage_on = cfg.coverage && coverage_available;
     let label = format!("repro-{}", rep.function_name.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect::<String>());
@@ -176,7 +187,7 @@ pub async fn reproduce(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<Sou
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, variant: Variant, coverage_on: bool, cfg: &ngnomes_core::config::ReproductionConfig, dirs: &crate::sanitize::BuildDirs, observe: bool) -> Result<ClusterResult> {
+async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, variant: Variant, coverage_on: bool, cfg: &ngnomes_core::config::ReproductionConfig, dirs: &crate::sanitize::BuildDirs, observe: bool) -> Result<Option<ClusterResult>> {
     let flags = variant.flags(coverage_on);
     // Prepare the reproducer dir and the coverage shim.
     let prep = ExecOptions::timeout(120);
@@ -255,12 +266,21 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     // had learned, carried as such (what it only read is not otherwise).
     let mut handover = String::new();
     for i in 0..cfg.max_iterations.max(1) {
+        // The operator's cancel: nothing more runs, and no record is
+        // written, so a resume makes the cluster again as it was stored.
+        if ctx.control.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        // The layer's deadline cut the cluster short: nothing was
+        // concluded about it, so it has no record, as one no run reached,
+        // and a resume makes it again.
+        if ctx.past(0.95) {
+            return Ok(None);
+        }
+        // The operator's skip of this cluster ends it with what it came
+        // to, and the record stands.
         if ctx.skip_requested() {
             note.push_str("skipped by the operator; ");
-            break;
-        }
-        if ctx.past(0.95) {
-            note.push_str("layer deadline reached; ");
             break;
         }
         let steps = cfg.step_schedule.get(i as usize).or(cfg.step_schedule.last()).copied().unwrap_or(12).max(2);
@@ -293,26 +313,41 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         }
         let agent = AgentLoop::new(provider, tools.clone(), agent_cfg);
         iterations = i + 1;
-        let run = match agent.run(prompts::SYSTEM, &task).await {
+        let outcome = agent.run(prompts::SYSTEM, &task).await;
+        // A cancel during the iteration, its last step too, stops the
+        // cluster whatever the step came to: a match is not confirmed.
+        if ctx.control.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        // A run of this iteration that matched ends the loop, whatever
+        // became of a later call in it: the record is decided from that run.
+        let matched_now = state.lock().unwrap().last_matched.is_some();
+        let run = match outcome {
             Ok(r) => r,
             Err(e) if is_budget(&e) => {
                 note.push_str(&format!("stopped: {e}; "));
                 break;
             }
-            Err(ngnomes_core::error::Error::Provider(m)) if is_content_flag(&m) => {
+            Err(Error::Provider(m)) if is_content_flag(&m) => {
                 // The provider's safety layer refused this transcript, not the
                 // task: the next iteration starts a fresh agent whose context is
                 // the carried summary, which usually passes. The second refusal
                 // ends the cluster.
                 flagged += 1;
-                note.push_str(&format!("iteration {} {}; ", i + 1, Reproducer::REFUSAL_NOTE));
-                if flagged >= Reproducer::REFUSALS_THAT_END {
+                note.push_str(&format!("{}; ", Reproducer::refusal_note(i + 1)));
+                if matched_now || flagged >= Reproducer::REFUSALS_THAT_END {
                     break;
                 }
                 continue;
             }
-            Err(ngnomes_core::error::Error::Provider(m)) => {
+            Err(Error::Provider(m)) => {
                 note.push_str(&format!("model unavailable: {m}; "));
+                break;
+            }
+            // A cancel stops at once, match or not (above): the
+            // confirmation would run after it.
+            Err(e) if matched_now && !matches!(e, Error::Cancelled) => {
+                note.push_str(&format!("iteration {} ended after its match: {e}; ", i + 1));
                 break;
             }
             Err(e) => return Err(e),
@@ -392,6 +427,9 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     // confirmation would run what came after.
     let mut matched_files: Option<Vec<(String, String)>> = None;
     if let Some(idx) = matched_idx {
+        if ctx.control.cancelled() {
+            return Err(Error::Cancelled);
+        }
         let (build_cmd, run_cmd, plan, script, files, changed) = {
             let st = state.lock().unwrap();
             let files = st.run_files.get(idx).cloned().unwrap_or_else(|| st.files.clone());
@@ -454,7 +492,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     }
     reproducer.notes = note.trim_end_matches("; ").to_string();
     let unexpected = st.unexpected();
-    Ok(ClusterResult { reproducer, unexpected, tokens: llm.used(), note: String::new() })
+    Ok(Some(ClusterResult { reproducer, unexpected, tokens: llm.used(), note: String::new() }))
 }
 
 /// A provider error that is the model's safety layer refusing the
