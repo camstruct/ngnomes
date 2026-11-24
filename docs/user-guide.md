@@ -799,8 +799,9 @@ run was made for another point), so it neither can be silenced nor
 leaves anything unchecked. A reproducer the check did not run on the
 tree as scanned, one that could not run or was intermittent there, one
 it could not run with a fix in (it did not build, the build with the fix
-failed, it ran out of time, or the base beneath a stacked fix kept it
-from running), and every
+failed, it ran out of time, it did not end on its own: its own `timeout`
+or a signal no report names ended it, or the base beneath a stacked fix
+kept it from running), and every
 reproducer of a fix it did not run (`checked: false`, whatever the
 control said of it) is unchecked; one that is silent with a stacked
 fix's earlier fixes alone is theirs, and neither still fires nor is

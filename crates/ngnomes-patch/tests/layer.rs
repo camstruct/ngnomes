@@ -115,7 +115,7 @@ fn seed(root: &Path, store: &MemoryStore, scan: Uuid, cfg: &Config) -> (Uuid, Uu
     r.files = vec![".ngnomes-repro/repro.c".into()];
     r.artifacts = vec![src.id];
     r.reachability = ReachabilitySignals { known: true, file_reached: true, function_reached: true, lines_reached: vec![9], lines_expected: vec![9], ..Default::default() };
-    r.runs = vec![RunRecord { iteration: 0, build_command: BUILD.into(), run_command: RUN.into(), executions: 1, repeat: Some(1), exit_code: Some(1), outcome: ReproOutcome::SanitizerError, signature: Some(sig), matched_expected: true, reachability: r.reachability.clone(), artifacts: vec![], duration_ms: 1, observation: None, peer: None, campaign: None, capped_allocation: None }];
+    r.runs = vec![RunRecord { iteration: 0, build_command: BUILD.into(), run_command: RUN.into(), executions: 1, repeat: Some(1), exit_code: Some(1), outcome: ReproOutcome::SanitizerError, signature: Some(sig), matched_expected: true, reachability: r.reachability.clone(), artifacts: vec![], duration_ms: 1, observation: None, peer: None, campaign: None, capped_allocation: None, unfinished: None }];
     r.build_and_run = format!("Build: {BUILD}\nRun:   {RUN}");
     store.put_reproducer(scan, r).unwrap();
     (cand.id, cluster.id)
@@ -1347,6 +1347,44 @@ async fn a_record_that_does_not_rebuild_its_reproducer_could_not_run() {
     assert!(!sb.commands().iter().any(|x| x == RUN), "nor is it run by the patch layer");
     let p = &store.patches(c.scan).unwrap()[0];
     assert!(p.notes.contains("a reproducer of the cluster cannot be replayed") && p.notes.contains("do not rebuild the reproducer on their own"), "{}", p.notes);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A replay that did not end on its own never finished, whatever ended
+/// it: the reproducer's own bound (`timeout 8 …`, exit status 124 well
+/// inside the harness's limit), an alarm it set, the memory limit's
+/// SIGKILL, a SIGTERM or a SIGPIPE. With the fix in, such a replay could
+/// not run, as one the harness's limit ended could not: it is no evidence
+/// that the fix removed the defect, and the patch layer reads it as no
+/// mitigation.
+#[tokio::test]
+async fn a_replay_that_did_not_end_on_its_own_could_not_run() {
+    use ngnomes_patch::upstream::{check, firing, replays, verdict, State};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let mut r = store.reproducers(c.scan).unwrap().remove(0);
+    let bounded = format!("timeout 8 {RUN}");
+    r.runs[0].run_command = bounded.clone();
+    r.build_and_run = format!("Build: {BUILD}\nRun:   {bounded}");
+    store.replace_reproducers(c.scan, vec![r]).unwrap();
+    let jobs = replays(&c).await.unwrap();
+    let id = jobs[0].reproducers[0].repro.id;
+    sb.on_duration(RUN, 8_300);
+    for code in [124, 142, 137, 143, 141] {
+        // Three replays fire on the tree as scanned; with the fix in, the first that could not run ends them.
+        sb.on_sequence(RUN, vec![(1, OVERFLOW_AT_9), (1, OVERFLOW_AT_9), (1, OVERFLOW_AT_9), (code, "")]);
+        let control = check(&c, &jobs, &[]).await.unwrap();
+        assert_eq!(control.runs[0].state, State::Fires, "{}", control.report);
+        let fixed = check(&c, &firing(&jobs, &control), &the_fix()).await.unwrap();
+        assert_eq!((fixed.runs[0].state, fixed.runs[0].replays.clone()), (State::CouldNotRun, vec![State::CouldNotRun]), "exit {code}: {}", fixed.report);
+        let v = verdict(&control, &fixed);
+        assert!(v.silenced.is_empty() && v.silent_unreached.is_empty() && v.could_not_run == vec![id], "exit {code}: {v:?}");
+        assert!(fixed.report.contains("DID NOT FINISH"), "{}", fixed.report);
+    }
     fs::remove_dir_all(&root).ok();
 }
 

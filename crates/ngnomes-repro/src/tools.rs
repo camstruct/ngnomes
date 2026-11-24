@@ -809,6 +809,9 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     // first such execution is what the run showed.
     let hit = |o: &Observed| o.outcome != ReproOutcome::NotReproduced && !o.signature.as_ref().is_some_and(outcome::recoverable);
     let mut went_past_only: Option<(Observed, ngnomes_sandbox::CommandOutput)> = None;
+    // The first execution that no report ended and that did not end on
+    // its own: what it would have shown is not known.
+    let mut unfinished: Option<String> = None;
     for _ in 0..n {
         if settings.coverage {
             let _ = sandbox.exec(&coverage::reset_command(), &ExecOptions::timeout(120)).await;
@@ -828,6 +831,9 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         let done = hit(&obs);
         if went_past_only.is_none() && obs.outcome != ReproOutcome::NotReproduced && !done {
             went_past_only = Some((obs.clone(), out.clone()));
+        }
+        if unfinished.is_none() && !done {
+            unfinished = outcome::unfinished(&out, &obs);
         }
         last_out = Some(out);
         observed = Some(obs);
@@ -971,10 +977,16 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     record.outcome = obs.outcome.clone();
     record.signature = obs.signature.clone();
     record.matched_expected = matched;
+    // A run that did not match, an execution of which did not end on its
+    // own, is no silence: what it would have shown is not known.
+    record.unfinished = unfinished.filter(|_| !matched);
 
     report.push_str(&format!("outcome: {:?} (exit status {:?}, {} execution(s))\n", obs.outcome, record.exit_code, record.executions));
     if let Some(note) = last_out.as_ref().and_then(|o| own_timeout_note(o, run, limit)) {
         report.push_str(&note);
+    }
+    if let Some(why) = &record.unfinished {
+        report.push_str(&format!("unfinished: {why}; a run that did not end on its own shows nothing either way, and is never read as silence\n"));
     }
     if let Some(sig) = &obs.signature {
         report.push_str(&format!("signal: {} {} — {}\nframes: {}\n", sig.tool, sig.kind, sig.headline, if sig.frames.is_empty() { "(none in tree)".to_string() } else { outcome::shown(&sig.frames) }));
@@ -2201,6 +2213,38 @@ mod tests {
         sb.on("timeout 3", 124, "").on_stdout("gcov", "NO_GCDA");
         let (record, obs, text, _) = run(sb, "timeout 3 .ngnomes-repro/repro").await;
         assert!(obs.outcome == ReproOutcome::NotReproduced && !record.matched_expected && text.contains("note: exit status 124 after 1 ms, well under the run's 10 s limit, is what the reproducer's own `timeout` returns"), "{text}");
+        // And the record says it did not end on its own: no replay reads it as silence.
+        assert!(record.unfinished.as_deref().is_some_and(|w| w.contains("exit status 124")), "{record:?}");
+    }
+
+    /// A run an execution of which no report ended and that did not end on
+    /// its own (its own bound, a signal no report names, no exit status) is
+    /// recorded so: what it would have shown is not known. One that exited
+    /// silent on every execution is not, and neither is one that matched,
+    /// whatever an earlier execution did.
+    #[tokio::test]
+    async fn a_run_that_did_not_end_on_its_own_is_recorded_unfinished() {
+        let (ev, _) = evidence();
+        let run = ".ngnomes-repro/repro";
+        let mut temporal = (*target()).clone();
+        temporal.candidate.family = CweFamily::Temporal;
+        let uaf = "==1==ERROR: AddressSanitizer: heap-use-after-free on address 0x6\nREAD of size 1\n    #0 0x1 in inflate /work/inflate.c:1234:9\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:20\n\nSUMMARY: AddressSanitizer: heap-use-after-free\n";
+        for (answers, unfinished, matched) in [
+            (vec![(137, ""), (0, ""), (0, "")], Some("SIGKILL"), false),
+            (vec![(0, ""), (143, ""), (0, "")], Some("SIGTERM"), false),
+            (vec![(0, ""), (0, ""), (124, "")], Some("exit status 124"), false),
+            (vec![(0, ""), (0, ""), (0, "")], None, false),
+            (vec![(141, ""), (1, uaf)], None, true),
+        ] {
+            let sb = ScriptedSandbox::new();
+            sb.on_sequence(run, answers.clone()).on_stdout("gcov", "NO_GCDA");
+            let (record, _, text) = execute_run(&sb, &temporal, &settings(), &ev, 0, "", run, Some(3), None, None).await.unwrap();
+            assert_eq!(record.matched_expected, matched, "{answers:?}: {text}");
+            assert_eq!(record.unfinished.is_some(), unfinished.is_some(), "{answers:?}: {:?}", record.unfinished);
+            if let Some(says) = unfinished {
+                assert!(record.unfinished.as_deref().unwrap().contains(says) && text.contains("unfinished: "), "{text}");
+            }
+        }
     }
 
     #[test]

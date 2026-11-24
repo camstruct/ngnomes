@@ -230,7 +230,7 @@ fn signal_from_exit(code: Option<i32>, text: &str) -> Option<CrashSignature> {
         Some(132) => "SIGILL",
         Some(135) => "SIGBUS",
         Some(133) => "SIGTRAP",
-        None => "signal",
+        None => NO_STATUS,
         _ => {
             let t = text.to_ascii_lowercase();
             if t.contains("segmentation fault") {
@@ -248,6 +248,46 @@ fn signal_from_exit(code: Option<i32>, text: &str) -> Option<CrashSignature> {
     };
     Some(CrashSignature { tool: "signal".into(), kind: kind.into(), frames: vec![], headline: format!("process died with {kind} (exit status {code:?})") })
 }
+
+/// The kind `signal_from_exit` gives a process that ended with no exit
+/// status at all: which signal ended it is not known.
+const NO_STATUS: &str = "signal";
+
+/// Why an execution that no report ended did not end on its own, read
+/// from its exit status: `timeout`'s 124, which a bound of the run's own
+/// returns when it ends what it bounds before the harness's limit; death
+/// by a signal no report names and no fault raises (128 + the signal: the
+/// memory limit's SIGKILL, a SIGTERM, a SIGPIPE, an alarm the program set);
+/// or no exit status at all. Such an execution showed nothing either way:
+/// its silence is not the program's. `None` for an execution the harness's
+/// own limit ended (a timeout, read as one), one a report or a fault ended,
+/// and one that exited on its own.
+pub fn unfinished(out: &CommandOutput, obs: &Observed) -> Option<String> {
+    if out.timed_out {
+        return None;
+    }
+    // A misaligned access the run went past did not end it.
+    let reported = obs.outcome != ReproOutcome::NotReproduced && !obs.signature.as_ref().is_some_and(|s| recoverable(s) || (s.tool == "signal" && s.kind == NO_STATUS && out.exit_code.is_none()));
+    if reported {
+        return None;
+    }
+    match out.exit_code {
+        None => Some("the process ended with no exit status, so what ended it is not known".into()),
+        Some(124) => Some(format!("exit status 124 after {} ms, what `timeout` returns when its bound ends what it runs: the run's own bound ended it before the harness's limit", out.duration_ms)),
+        Some(code @ 129..=192) => {
+            let n = code - 128;
+            let name = SIGNAL_NAMES.iter().find(|(k, _)| *k == n).map(|(_, s)| format!("SIG{s}")).unwrap_or_else(|| format!("signal {n}"));
+            Some(format!("exit status {code}: {name} ended the process, and no report or fault did"))
+        }
+        Some(_) => None,
+    }
+}
+
+/// The signals by number, as Linux numbers them, but those a fault raises
+/// (`signal_from_exit` reads them as a crash).
+const SIGNAL_NAMES: &[(i32, &str)] = &[
+    (1, "HUP"), (2, "INT"), (3, "QUIT"), (9, "KILL"), (10, "USR1"), (12, "USR2"), (13, "PIPE"), (14, "ALRM"), (15, "TERM"), (16, "STKFLT"), (17, "CHLD"), (18, "CONT"), (19, "STOP"), (20, "TSTP"), (21, "TTIN"), (22, "TTOU"), (23, "URG"), (24, "XCPU"), (25, "XFSZ"), (26, "VTALRM"), (27, "PROF"), (28, "WINCH"), (29, "IO"), (30, "PWR"), (31, "SYS"),
+];
 
 /// The first line of LeakSanitizer's report.
 const LEAK_HEADLINE: &str = "ERROR: LeakSanitizer:";
@@ -1552,6 +1592,36 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert!(!signal_class_matches(ExpectedSignal::Crash, CweFamily::Temporal, &leak), "a leak is not a crash");
         assert!(signal_class_matches(ExpectedSignal::Asan, CweFamily::Resource, &leak), "a predicted leak is reported by LeakSanitizer");
         assert!(family_matches(CweFamily::Resource, &leak));
+    }
+
+    /// An execution that no report ended did not end on its own when its
+    /// own bound ended it (`timeout`'s 124 before the harness's limit), a
+    /// signal no report names killed it, or it left no exit status: what it
+    /// would have shown is not known. One the harness's limit ended is a
+    /// timeout, one a fault or a report ended showed that, and one that
+    /// exited showed its silence.
+    #[test]
+    fn an_execution_that_did_not_end_on_its_own_is_told_apart() {
+        let why = |code: Option<i32>, stderr: &str, timed_out: bool| {
+            let o = out(code, stderr, timed_out);
+            unfinished(&o, &parse(&o, &["/work/"]))
+        };
+        for (code, says) in [(Some(124), "timeout"), (Some(137), "SIGKILL"), (Some(141), "SIGPIPE"), (Some(142), "SIGALRM"), (Some(143), "SIGTERM"), (Some(152), "SIGXCPU"), (None, "no exit status")] {
+            let w = why(code, "", false);
+            assert!(w.as_deref().is_some_and(|w| w.contains(says)), "{code:?}: {w:?}");
+        }
+        assert_eq!(why(None, "", true), None, "the harness's own limit is a timeout");
+        assert_eq!(parse(&out(None, "", true), &[]).outcome, ReproOutcome::HangTimeout);
+        for code in [0, 1, 2, 23, 66, 255] {
+            assert_eq!(why(Some(code), "done\n", false), None, "exit {code} ended on its own");
+        }
+        for code in [134, 136, 139] {
+            assert_eq!(why(Some(code), "", false), None, "exit {code} is a fault");
+        }
+        assert_eq!(why(Some(137), ASAN, false), None, "a report ended it");
+        // A misaligned access the run went past did not end it.
+        let past = "/work/src/a.c:4:9: runtime error: load of misaligned address 0x602000000011 for type 'int', which requires 4 byte alignment\n";
+        assert!(why(Some(137), past, false).is_some_and(|w| w.contains("SIGKILL")));
     }
 
     #[test]

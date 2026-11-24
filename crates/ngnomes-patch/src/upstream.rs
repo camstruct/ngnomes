@@ -245,9 +245,11 @@ pub enum State {
     /// replay.
     Silent,
     /// It did not build, its binary did not run, it ran out of time
-    /// without predicting a hang, or the state it watches for could not be
-    /// observed: that says nothing either way. A reproducer that never
-    /// finished is no evidence that the fix removed its defect. So is a
+    /// without predicting a hang, it did not end on its own (its own bound
+    /// or a signal no report names ended it), or the state it watches for
+    /// could not be observed: that says nothing either way. A reproducer
+    /// that never finished is no evidence that the fix removed its defect.
+    /// So is a
     /// record whose files and commands do not rebuild its reproducer on
     /// their own (`Reproducer::not_self_contained`), and it is not run.
     CouldNotRun,
@@ -373,10 +375,13 @@ async fn container(ctx: &LayerContext, job: &ClusterJob) -> Result<Arc<dyn Sandb
     ctx.sandboxes.create(&SandboxSpec::new(ctx.scope.root.clone(), Some(job.image.clone()), false, "upstream-check").with_limits(limits)).await
 }
 
-/// What a replay of one record showed, as a state.
+/// What a replay of one record showed, as a state. A run that did not end
+/// on its own (`RunRecord::unfinished`: its own bound, a signal no report
+/// names) never finished, whatever ended it, as one the harness's limit
+/// ended did not.
 fn state_of(record: &ngnomes_core::domain::RunRecord) -> State {
     let unobserved = record.observation.as_ref().is_some_and(|o| o.status == ngnomes_core::domain::ObservationStatus::Unobserved);
-    let ran_out = record.outcome == ngnomes_core::domain::ReproOutcome::HangTimeout && !record.matched_expected;
+    let ran_out = (record.outcome == ngnomes_core::domain::ReproOutcome::HangTimeout || record.unfinished.is_some()) && !record.matched_expected;
     if record.executions == 0 || matches!(record.exit_code, Some(126) | Some(127)) || unobserved || ran_out {
         State::CouldNotRun
     } else if record.matched_expected {
