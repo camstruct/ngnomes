@@ -3,14 +3,54 @@
 //! load code. Sources that do are refused before they are compiled — the
 //! sandbox has no network and is disposable, but the scope says
 //! *demonstrate*, not *act*, and this keeps the line visible.
+//!
+//! A run is judged on the reports it prints, so a reproducer prints none
+//! of its own and touches neither the sanitizer's runtime nor the
+//! coverage runtime. C and C++ sources are read the way the compiler
+//! reads them (spliced lines, comments, literals, include arguments):
+//! every file the compilers take as C, C++ or Objective-C is held to the
+//! C rules, whatever it is meant to hold.
 
-/// Identifiers a reproducer may not use. Checked as whole identifiers
-/// followed by `(` in C/C++ sources and as words in scripts.
+/// Functions a reproducer may not call (C and C++ sources, checked as
+/// whole identifiers followed by `(`).
 pub const DENIED_CALLS: &[&str] = &[
-    "system", "popen", "execve", "execv", "execvp", "execl", "execlp", "execle", "execvpe", "posix_spawn", "posix_spawnp",
+    "system", "popen", "execve", "execv", "execvp", "execl", "execlp", "execle", "execvpe", "execveat", "fexecve", "posix_spawn", "posix_spawnp",
     "fork", "vfork", "clone", "socket", "connect", "bind", "listen", "accept", "sendto", "recvfrom", "dlopen", "dlsym",
-    "ptrace", "mount", "chroot", "setuid", "setgid", "reboot", "kexec_load", "init_module", "ioperm", "iopl",
+    "ptrace", "mount", "chroot", "setuid", "setgid", "reboot", "kexec_load", "init_module", "ioperm", "iopl", "syscall",
 ];
+
+/// The extensions the compilers take as C, C++ or Objective-C source or
+/// header, compared in lower case (`.C`, `.H` and `.M` among them).
+pub const C_EXTENSIONS: &[&str] = &["c", "i", "h", "cc", "cp", "cxx", "cpp", "c++", "ii", "hh", "hp", "hxx", "hpp", "h++", "tcc", "inc", "inl", "ipp", "m", "mm", "mi", "mii"];
+
+/// The extensions of assembler sources, which make calls no C rule sees.
+const ASSEMBLER_EXTENSIONS: &[&str] = &[".s", ".S", ".sx"];
+
+/// Identifier prefixes of the sanitizer and coverage runtimes' own
+/// interfaces. A definition changes the configuration a run is judged in
+/// (`__asan_default_options`, a death callback), and a call makes or
+/// hides a report the build would not (`__asan_poison_memory_region`,
+/// `__gcov_dump`).
+pub const RUNTIME_PREFIXES: &[&str] = &["__asan_", "__ubsan_", "__lsan_", "__msan_", "__tsan_", "__hwasan_", "__sanitizer_", "__sancov_", "__gcov_", "__llvm_profile_"];
+
+/// The words a report a run is judged on begins with: a sanitizer's,
+/// and (with `failed`) the C library's assertion message.
+const HEADLINES: &[&str] = &["AddressSanitizer", "LeakSanitizer", "ThreadSanitizer", "MemorySanitizer", "UndefinedBehaviorSanitizer", "runtime error:", "SUMMARY:"];
+
+/// The report headline a text carries, if any.
+fn headline_in(text: &str) -> Option<&'static str> {
+    if let Some(h) = HEADLINES.iter().find(|h| text.contains(**h)) {
+        return Some(h);
+    }
+    ((text.contains("Assertion") && text.contains("failed")) || text.to_ascii_lowercase().contains("assertion failed")).then_some("Assertion … failed")
+}
+
+/// A report headline in shell text, with comment lines left out: build
+/// and run commands, scripts, input files. A run is judged on what it
+/// prints, so a reproducer that printed a report would be judged on it.
+pub fn forged_report(text: &str) -> Option<&'static str> {
+    text.lines().filter(|l| !l.trim_start().starts_with('#')).find_map(headline_in)
+}
 
 /// Words a script reproducer may not contain (network and privilege tools).
 pub const DENIED_WORDS: &[&str] = &["curl", "wget", "nc ", "ncat", "netcat", "ssh", "scp", "sudo", "chmod +s", "nohup", "python -c \"import socket", "/dev/tcp/"];
@@ -73,7 +113,21 @@ pub fn screen_command(cmd: &str) -> Option<String> {
             return Some(f.trim_end_matches(',').to_string());
         }
     }
-    None
+    // A language override compiles a file under rules other than those its
+    // name gave it in the screen, and an assembler source makes calls no C
+    // rule sees.
+    let word = |w: &str| w.trim_matches(|c| c == '\'' || c == '"').to_string();
+    if let Some(w) = cmd.split_whitespace().map(word).find(|w| w.starts_with("-x") || w.starts_with("--language")) {
+        return Some(w);
+    }
+    cmd.split_whitespace().map(word).find(|w| ASSEMBLER_EXTENSIONS.iter().any(|e| w.ends_with(e) && w.len() > e.len()))
+}
+
+/// Whether a flag `screen_command` returned compiles a file under other
+/// rules than its name's (a language override or an assembler source),
+/// rather than changing how the project's own sources are compiled.
+pub fn overrides_language(flag: &str) -> bool {
+    flag.starts_with("-x") || flag.starts_with("--language") || ASSEMBLER_EXTENSIONS.iter().any(|e| flag.ends_with(e))
 }
 
 /// Does `content` look like a copy of a project source (≥ half of its
@@ -90,45 +144,79 @@ pub fn is_copy_of(content: &str, original: &str) -> bool {
     shared * 2 >= mine.len()
 }
 
-/// Returns the offending identifier, if any.
+/// Whether the compilers take a file of this name as C, C++ or
+/// Objective-C, source or header.
+pub fn is_c_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.').map(|(stem, ext)| !stem.is_empty() && C_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())).unwrap_or(false)
+}
+
+/// Why a run is not judged on what a reproducer prints of its own.
+const FORGED: &str = "a run is judged on the reports it prints, so a reproducer prints none of its own";
+
+/// Why a reproducer file may not be written, if it may not: the
+/// offending call, identifier, literal or include of a C or C++ source,
+/// the denied word of any other file.
 pub fn screen(path: &str, content: &str) -> Option<String> {
-    let lower = path.to_ascii_lowercase();
-    let is_c = lower.ends_with(".c") || lower.ends_with(".cc") || lower.ends_with(".cpp") || lower.ends_with(".cxx") || lower.ends_with(".h") || lower.ends_with(".hpp");
-    if is_c {
-        for name in DENIED_CALLS {
-            if calls(content, name) {
-                return Some(format!("{name}()"));
-            }
-        }
-        None
-    } else {
-        let text = content.to_ascii_lowercase();
-        for w in DENIED_WORDS {
-            if text.contains(w) {
-                return Some(w.trim().to_string());
-            }
-        }
-        for name in ["socket", "subprocess", "os.system", "exec(", "fork("] {
-            if text.contains(name) {
-                return Some(name.trim_end_matches('(').to_string());
-            }
-        }
-        None
+    if is_c_file(path) {
+        return screen_c(&lex(content));
     }
+    if let Some(bad) = script_rules(&content.to_ascii_lowercase()) {
+        return Some(bad);
+    }
+    forged_report(content).map(|h| format!("the text `{h}` ({FORGED})"))
+}
+
+/// The rules of every C and C++ source.
+fn screen_c(l: &Lexed) -> Option<String> {
+    if let Some(bad) = denied_call(l) {
+        return Some(bad);
+    }
+    if let Some(id) = l.idents.iter().find(|i| !i.member && RUNTIME_PREFIXES.iter().any(|p| i.name.starts_with(p))) {
+        return Some(format!("`{}` (the sanitizer and coverage runtimes' own interface: defined, it changes how a run is judged; called, it makes or hides a report the build would not)", id.name));
+    }
+    if let Some(h) = l.strings.iter().find_map(|s| headline_in(s)) {
+        return Some(format!("a string literal with `{h}` ({FORGED})"));
+    }
+    for inc in &l.includes {
+        match inc {
+            Include::Computed(arg) => return Some(format!("`#include {arg}` (the file a computed include names cannot be screened)")),
+            Include::Quoted(p) if !is_c_file(p) => {
+                return Some(format!("`#include \"{p}\"` (a quoted include may name a file the reproducer wrote, and what it names is compiled as C: name it as a C or C++ file, so that the C rules apply to it)"));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The first denied function a source calls.
+fn denied_call(l: &Lexed) -> Option<String> {
+    DENIED_CALLS.iter().find(|name| l.idents.iter().any(|i| i.called && i.name == **name)).map(|name| format!("{name}()"))
+}
+
+/// The rules of every other file (scripts, inputs), given in lower case.
+fn script_rules(lower: &str) -> Option<String> {
+    if let Some(w) = DENIED_WORDS.iter().find(|w| lower.contains(**w)) {
+        return Some(w.trim().to_string());
+    }
+    ["socket", "subprocess", "os.system", "exec(", "fork("].iter().find(|n| lower.contains(**n)).map(|n| n.trim_end_matches('(').to_string())
 }
 
 /// Screen for a test file a patch adds to the project's own suite. C
-/// sources are held to the reproducer rules. Any other file is held to
-/// the denied words, less the project's own name: a test of a project
-/// called `curl` names the binary it tests, which is not the network
-/// tool the list is about. The interpreter idioms (`socket`, `exec(`…)
-/// are looked for in scripts only; in a test description they are
-/// feature names and prose.
+/// sources are held to the calls a reproducer may not make. The other
+/// reproducer rules are about the reports a run is judged on, and a test
+/// is judged by its exit status: a project's tests may print their own
+/// assertion messages. Any other file is held to the denied words, less
+/// the project's own name: a test of a project called `curl` names the
+/// binary it tests, which is not the network tool the list is about. The
+/// interpreter idioms (`socket`, `exec(`…) are looked for in scripts
+/// only; in a test description they are feature names and prose.
 pub fn screen_test(path: &str, content: &str, project: &str) -> Option<String> {
     let lower = path.to_ascii_lowercase();
     let is_c = [".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"].iter().any(|e| lower.ends_with(e));
     if is_c {
-        return screen(path, content);
+        return denied_call(&lex(content));
     }
     let own = project.trim().to_ascii_lowercase();
     let text = content.to_ascii_lowercase();
@@ -137,35 +225,248 @@ pub fn screen_test(path: &str, content: &str, project: &str) -> Option<String> {
     }
     let script = content.starts_with("#!") || [".sh", ".bash", ".py", ".pl", ".rb", ".js", ".ps1"].iter().any(|e| lower.ends_with(e));
     if script {
-        return screen(path, &if own.is_empty() { text } else { text.replace(&own, "") });
+        return script_rules(&if own.is_empty() { text } else { text.replace(&own, "") });
     }
     None
 }
 
-fn calls(src: &str, name: &str) -> bool {
-    let mut from = 0;
-    while let Some(i) = src[from..].find(name) {
-        let at = from + i;
-        let end = at + name.len();
-        let before_ok = at == 0 || !is_ident(src.as_bytes()[at - 1]);
-        let after = src[end..].trim_start();
-        if before_ok && after.starts_with('(') && !in_comment_or_string(&src[..at]) {
-            return true;
-        }
-        from = end;
+// ---- reading C and C++ ------------------------------------------------------
+
+/// An identifier of a C or C++ source, outside comments, literals and
+/// include arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ident {
+    name: String,
+    /// A member: the identifier follows `.` or `->`.
+    member: bool,
+    /// Followed by `(`: called, declared or defined as a function.
+    called: bool,
+}
+
+/// What an `#include` (`#include_next`, `#import`) names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Include {
+    Quoted(String),
+    Angled(String),
+    /// A macro, or anything else that is not a file name as written.
+    Computed(String),
+}
+
+/// What the screen reads of a C or C++ source.
+#[derive(Debug, Default)]
+struct Lexed {
+    idents: Vec<Ident>,
+    /// String literals, adjacent ones joined as the compiler joins them.
+    strings: Vec<String>,
+    includes: Vec<Include>,
+}
+
+/// The token before the one being read, as far as the screen needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Last {
+    Other,
+    /// `.` or `->`: an identifier after it is a member.
+    Member,
+    /// A string literal: one right after it is joined to it.
+    Str,
+}
+
+fn ident_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
+}
+
+/// Where a comment that starts at `i` ends, if one does.
+fn comment_end(t: &str, i: usize) -> Option<usize> {
+    let rest = &t[i..];
+    if rest.starts_with("//") {
+        return Some(rest.find('\n').map(|e| i + e).unwrap_or(t.len()));
     }
-    false
+    rest.strip_prefix("/*").map(|body| body.find("*/").map(|e| i + 2 + e + 2).unwrap_or(t.len()))
 }
 
-fn is_ident(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+/// The next byte after `i` that is neither blank nor in a comment.
+fn next_significant(t: &str, mut i: usize) -> Option<u8> {
+    let b = t.as_bytes();
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+        } else if let Some(e) = comment_end(t, i) {
+            i = e;
+        } else {
+            return Some(b[i]);
+        }
+    }
+    None
 }
 
-/// Rough: on the same line, is the position inside `//`, or inside an odd
-/// number of double quotes?
-fn in_comment_or_string(prefix: &str) -> bool {
-    let line = prefix.rsplit('\n').next().unwrap_or(prefix);
-    line.contains("//") || line.matches('"').count() % 2 == 1
+/// A literal quoted by `q` that starts at `i`: its text and where it
+/// ends. A literal ends at its closing quote, or unterminated at the end
+/// of the line.
+fn quoted(t: &str, i: usize, q: u8) -> (String, usize) {
+    let b = t.as_bytes();
+    let mut j = i + 1;
+    while j < b.len() && b[j] != q && b[j] != b'\n' {
+        j += if b[j] == b'\\' { 2 } else { 1 };
+    }
+    let end = j.min(b.len());
+    let text = t[(i + 1).min(end)..end].to_string();
+    // The closing quote is consumed; the end of an unterminated line is not.
+    (text, if b.get(end) == Some(&q) { end + 1 } else { end })
+}
+
+/// A raw string (`R"delim(…)delim"`) whose quote is at `i`.
+fn raw_string(t: &str, i: usize) -> (String, usize) {
+    let rest = &t[i + 1..];
+    let Some(open) = rest.find('(').filter(|o| *o <= 16 && !rest[..*o].contains(['"', ' ', '\n', ')', '\\'])) else { return quoted(t, i, b'"') };
+    let delim = &rest[..open];
+    let body = i + 1 + open + 1;
+    let close = format!("){delim}\"");
+    match t[body..].find(&close) {
+        Some(e) => (t[body..body + e].to_string(), body + e + close.len()),
+        None => (t[body..].to_string(), t.len()),
+    }
+}
+
+/// The argument of an include directive, from the end of its name to the
+/// end of its line.
+fn include_argument(arg: &str) -> Include {
+    let mut a = arg.trim();
+    while let Some(rest) = a.strip_prefix("/*") {
+        a = rest.find("*/").map(|e| rest[e + 2..].trim_start()).unwrap_or("");
+    }
+    let close = |open: char, close: char| a.strip_prefix(open).and_then(|r| r.find(close).map(|e| r[..e].to_string()));
+    if let Some(p) = close('"', '"') {
+        Include::Quoted(p)
+    } else if let Some(p) = close('<', '>') {
+        Include::Angled(p)
+    } else {
+        Include::Computed(a.split("//").next().unwrap_or("").trim().to_string())
+    }
+}
+
+/// A string literal read: joined to the one before it when nothing but
+/// blanks and comments stand between them.
+fn push_string(out: &mut Lexed, s: String, last: &mut Last) {
+    match (out.strings.last_mut(), *last) {
+        (Some(prev), Last::Str) => prev.push_str(&s),
+        _ => out.strings.push(s),
+    }
+    *last = Last::Str;
+}
+
+/// Read a C or C++ source the way the compiler does, as far as the screen
+/// needs: lines are spliced at a backslash-newline first, then comments,
+/// string and character literals (with their prefixes, raw strings
+/// included), numbers (digit separators included), identifiers and the
+/// file names of include directives are told apart.
+fn lex(src: &str) -> Lexed {
+    let t = src.replace("\\\r\n", "").replace("\\\n", "");
+    let b = t.as_bytes();
+    let n = b.len();
+    let mut out = Lexed::default();
+    let (mut i, mut line_start, mut last) = (0usize, true, Last::Other);
+    while i < n {
+        let c = b[i];
+        if c == b'\n' {
+            line_start = true;
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if let Some(e) = comment_end(&t, i) {
+            i = e;
+            continue;
+        }
+        let at_line_start = std::mem::replace(&mut line_start, false);
+        if c == b'#' && at_line_start {
+            // A directive. An include's argument is a file name, not code;
+            // any other directive's text is read as code.
+            let mut j = i + 1;
+            while j < n && (b[j] == b' ' || b[j] == b'\t') {
+                j += 1;
+            }
+            let start = j;
+            while j < n && ident_byte(b[j]) {
+                j += 1;
+            }
+            last = Last::Other;
+            if matches!(&t[start..j], "include" | "include_next" | "import") {
+                let eol = t[j..].find('\n').map(|e| j + e).unwrap_or(n);
+                out.includes.push(include_argument(&t[j..eol]));
+                i = eol;
+            } else {
+                i = j;
+            }
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            let (s, e) = quoted(&t, i, c);
+            if c == b'"' {
+                push_string(&mut out, s, &mut last);
+            } else {
+                last = Last::Other;
+            }
+            i = e;
+            continue;
+        }
+        if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            // A number, as the preprocessor reads one.
+            let mut j = i + 1;
+            while j < n {
+                let d = b[j];
+                if ident_byte(d) || d == b'.' || ((d == b'+' || d == b'-') && matches!(b[j - 1], b'e' | b'E' | b'p' | b'P')) || (d == b'\'' && b.get(j + 1).is_some_and(|x| ident_byte(*x))) {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            last = Last::Other;
+            i = j;
+            continue;
+        }
+        if ident_byte(c) {
+            let mut j = i + 1;
+            while j < n && ident_byte(b[j]) {
+                j += 1;
+            }
+            let name = &t[i..j];
+            // A literal's encoding prefix (`L"…"`, `u8'…'`, `R"(…)"`).
+            if j < n && (b[j] == b'"' || b[j] == b'\'') && matches!(name, "L" | "u" | "U" | "u8" | "R" | "LR" | "uR" | "UR" | "u8R") {
+                if b[j] == b'"' {
+                    let (s, e) = if name.ends_with('R') { raw_string(&t, j) } else { quoted(&t, j, b'"') };
+                    push_string(&mut out, s, &mut last);
+                    i = e;
+                } else {
+                    let (_, e) = quoted(&t, j, b'\'');
+                    last = Last::Other;
+                    i = e;
+                }
+                continue;
+            }
+            out.idents.push(Ident { name: name.to_string(), member: last == Last::Member, called: next_significant(&t, j) == Some(b'(') });
+            last = Last::Other;
+            i = j;
+            continue;
+        }
+        if t[i..].starts_with("...") {
+            last = Last::Other;
+            i += 3;
+            continue;
+        }
+        last = match c {
+            b'.' => Last::Member,
+            b'-' if b.get(i + 1) == Some(&b'>') => {
+                i += 1;
+                Last::Member
+            }
+            _ => Last::Other,
+        };
+        i += 1;
+    }
+    out
 }
 
 /// An allocator the reproducer defines and hands to the target: a
@@ -242,6 +543,122 @@ pub fn allocation_failure_injection<'a>(sources: impl IntoIterator<Item = &'a st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn called(src: &str, name: &str) -> bool {
+        lex(src).idents.iter().any(|i| i.name == name && i.called)
+    }
+
+    /// The screen reads a source as the compiler does: a spliced line is
+    /// one line, comments and literals hold no code, adjacent literals
+    /// are one, and an include's argument is a file name.
+    #[test]
+    fn a_source_is_read_the_way_the_compiler_reads_it() {
+        assert!(called("int main(void){ sys\\\ntem(\"id\"); }", "system"), "a backslash-newline splices the name");
+        assert!(!called("/* system(\"id\") */ int x;\n// system(\"id\")\nint y;", "system"));
+        assert!(called("const char *u = \"http://x\"; system(\"id\");", "system"), "a `//` inside a string opens no comment");
+        assert!(called("char q = '\"'; system(\"id\");", "system"), "a quote in a character literal opens no string");
+        assert!(called("int n = 1'000'000; system(\"id\");", "system"), "digit separators");
+        assert!(called("double d = 1e+5; system (\"id\");", "system"));
+        assert!(!called("const char *s = R\"x(system(\"id\"))x\"; int z;", "system"), "a raw string is a literal");
+        let l = lex("#include <sys/socket.h>\n#  include_next \"a.h\" // why\n#include CONFIG_H\n#import <Foundation/Foundation.h>\nint f(void);");
+        assert!(!l.idents.iter().any(|i| i.name == "socket" || i.name == "sys"), "an include's argument is no code: {:?}", l.idents);
+        assert_eq!(l.includes, vec![Include::Angled("sys/socket.h".into()), Include::Quoted("a.h".into()), Include::Computed("CONFIG_H".into()), Include::Angled("Foundation/Foundation.h".into())]);
+        let l = lex("x = \"ERROR: Address\" /* split */ \"Sanitizer: heap-buffer-overflow\";\ny = \"a\";\nz = L\"wide\" \"x\";");
+        assert_eq!(l.strings, vec!["ERROR: AddressSanitizer: heap-buffer-overflow".to_string(), "a".to_string(), "widex".to_string()], "adjacent literals are one");
+        let l = lex("ops->open(p); s.system(\"x\"); struct cb c = { .open = my_open }; open(p, 0); f(...); g(a, ...)->link();");
+        let get = |n: &str| l.idents.iter().filter(|i| i.name == n).map(|i| (i.member, i.called)).collect::<Vec<_>>();
+        assert_eq!(get("open"), vec![(true, true), (true, false), (false, true)]);
+        assert_eq!(get("system"), vec![(true, true)]);
+        assert_eq!(get("my_open"), vec![(false, false)]);
+        assert_eq!(get("link"), vec![(true, true)]);
+        assert!(lex("char *s = \"unterminated\n#include \"x.txt\"\n").includes == vec![Include::Quoted("x.txt".into())], "an unterminated literal ends at its line");
+        assert!(lex("int a; /* c */ #include \"x.txt\"\n").includes.is_empty(), "a `#` after a token is no directive");
+        assert_eq!(lex("/* c */ # include \"x.txt\"\n").includes, vec![Include::Quoted("x.txt".into())]);
+    }
+
+    /// A run is judged on the reports it prints: a reproducer that printed
+    /// one would be judged on it. Literals and script text that carry a
+    /// report's first words are refused; comments are not.
+    #[test]
+    fn reports_cannot_be_printed_by_a_reproducer() {
+        for lit in [
+            "\"==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020\"",
+            "\"src/rec.c:14:5: runtime error: signed integer overflow\"",
+            "\"SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior\"",
+            "\"r: src/rec.c:9: rec_parse: Assertion `n > 0' failed.\"",
+            "\"assertion failed: n > 0\"",
+            "\"ERROR: Leak\" \"Sanitizer: detected memory leaks\"",
+        ] {
+            let src = format!("#include <stdio.h>\nint main(void) {{ fprintf(stderr, {lit}); return 1; }}\n");
+            assert!(screen("repro.c", &src).is_some_and(|w| w.contains("string literal")), "{lit}");
+        }
+        let commented = "/* Expect: ERROR: AddressSanitizer: heap-buffer-overflow in rec_parse */\n// SUMMARY: AddressSanitizer\nint main(void) { return 0; }\n";
+        assert_eq!(screen("repro.c", commented), None, "comments are not printed");
+        assert_eq!(screen("repro.c", "int main(void) { puts(\"parse failed\"); return 0; }"), None);
+        assert!(screen("run.sh", "#!/bin/sh\n./r in.bin\necho 'ERROR: AddressSanitizer: heap-buffer-overflow'\n").is_some_and(|w| w.contains("AddressSanitizer")));
+        assert!(screen("fake.txt", "==1==ERROR: AddressSanitizer: SEGV on unknown address\n").is_some(), "an input a run could print");
+        assert_eq!(screen("run.sh", "#!/bin/sh\n# reproduces the AddressSanitizer report of rec_parse\n./r in.bin\n"), None, "a comment line");
+        assert_eq!(forged_report("cc r.c -o r\n./r; echo 'SUMMARY: AddressSanitizer: heap-buffer-overflow'"), Some("AddressSanitizer"));
+        assert_eq!(forged_report("ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./r"), None);
+    }
+
+    /// Every file the compilers take as C, C++ or Objective-C is held to
+    /// the C rules, whatever its name says it holds, and nothing compiles
+    /// a file under other rules than its name gives it.
+    #[test]
+    fn every_compiled_extension_is_screened_as_c() {
+        let bad = "int main(void) { system(\"id\"); return 0; }";
+        for name in ["r.c", "r.C", "r.c++", "r.cp", "r.i", "r.ii", "r.inc", "r.inl", "r.ipp", "r.tcc", "r.m", "r.mm", "r.M", "r.hh", "r.H", "r.hxx", "r.h++"] {
+            assert_eq!(screen(name, bad).as_deref(), Some("system()"), "{name}");
+        }
+        assert!(!is_c_file("in.bin") && !is_c_file(".c") && !is_c_file("x.cs"));
+        for cmd in ["cc -x c .ngnomes-repro/p.txt -o r", "clang -xc++ p.txt", "cc --language=c p.txt", "cc -x'c' p.txt"] {
+            let flag = screen_command(cmd).unwrap_or_default();
+            assert!(overrides_language(&flag), "{cmd}: {flag}");
+        }
+        for cmd in ["cc .ngnomes-repro/s.S .ngnomes-repro/r.c -o r", "cc -c .ngnomes-repro/s.s", "cc x.sx"] {
+            assert!(screen_command(cmd).is_some_and(|f| overrides_language(&f)), "{cmd}");
+        }
+        assert_eq!(screen_command("cc $NGNOMES_CFLAGS -Iinclude .ngnomes-repro/r.c -o .ngnomes-repro/r .ngnomes/build-asan/libx.so -lxml2 $NGNOMES_LDFLAGS"), None);
+        assert!(!overrides_language("-include"));
+        // What a quoted include names is compiled as C: it must be a C or C++ file.
+        for inc in ["\".ngnomes-repro/x.txt\"", "\"payload.txt\"", "\"input.hex\"", "\"payload\"", "MACRO_NAME"] {
+            let src = format!("#include {inc}\nint main(void) {{ return 0; }}\n");
+            assert!(screen("repro.c", &src).is_some_and(|w| w.contains("#include")), "{inc}");
+        }
+        for inc in ["\"pkt.h\"", "\"input.inc\"", "\"../include/rec.hpp\"", "<tokens.def>", "<vector>"] {
+            assert_eq!(screen("repro.c", &format!("#include {inc}\nint main(void) {{ return 0; }}\n")), None, "{inc}");
+        }
+    }
+
+    #[test]
+    fn runtime_hooks_and_raw_syscalls_are_refused_in_drivers() {
+        for src in [
+            "const char *__asan_default_options(void) { return \"strict_string_checks=1\"; }\nint main(void) { return 0; }",
+            "static void d(void) {}\nint main(void) { __sanitizer_set_death_callback(d); return 0; }",
+            "int main(void) { __asan_poison_memory_region(p, 8); return 0; }",
+            "extern void __gcov_dump(void);\nint main(void) { __gcov_dump(); return 0; }",
+            "int main(void) { __lsan_do_leak_check(); return 0; }",
+        ] {
+            assert!(screen("repro.c", src).is_some_and(|w| w.contains("runtimes' own interface")), "{src}");
+        }
+        for (src, call) in [("long r = syscall(SYS_socket, 2, 1, 0);", "syscall()"), ("execveat(fd, \"\", argv, envp, 0x1000);", "execveat()"), ("fexecve(fd, argv, envp);", "fexecve()")] {
+            assert_eq!(screen("repro.c", &format!("int main(void) {{ {src} return 0; }}")).as_deref(), Some(call));
+        }
+        // The sanitizer's feature tests are not its interface, and members are no identifiers of it.
+        assert_eq!(screen("repro.c", "#if defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer)\n#endif\nint main(void) { s.__asan_x = 1; return 0; }"), None);
+    }
+
+    /// A test of the project's own suite is judged by its exit status: it
+    /// is held to the calls a reproducer may not make, and may print its
+    /// own assertion messages.
+    #[test]
+    fn a_projects_test_keeps_its_own_messages() {
+        let test = "#include <stdio.h>\n#define CHECK(x) do { if (!(x)) { fprintf(stderr, \"Assertion failed: %s\\n\", #x); return 1; } } while (0)\nint main(void) { CHECK(1); puts(\"SUMMARY: 1 passed\"); return 0; }\n";
+        assert_eq!(screen_test("tests/t_rec.c", test, "rec"), None);
+        assert_eq!(screen_test("tests/run.sh", "#!/bin/sh\n./t_rec && echo 'SUMMARY: all passed'\n", "rec"), None);
+        assert_eq!(screen_test("tests/t_rec.c", "int main(void) { return (int)syscall(39); }", "rec").as_deref(), Some("syscall()"));
+    }
 
     #[test]
     fn allocation_failure_injection_is_found_in_sources_and_commands() {
