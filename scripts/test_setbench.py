@@ -1067,6 +1067,75 @@ class OnePerFix(unittest.TestCase):
         self.assertNotIn("also", got[0])
 
 
+# A stand-in for the program casegen.py starts to place changed lines in
+# functions (`-- FIX_FUNCTIONS…`), speaking its protocol: per line asked, the
+# functions that hold a changed line, by their lines on each side (a
+# definition begins on a line `int NAME(` and ends on the next line `}`); a
+# family for a CWE id.
+PLACER = r'''import json, re, sys
+def spans(text):
+    out, name, start = {}, None, 0
+    for i, line in enumerate(text.split("\n"), 1):
+        m = re.match(r"(?:static )?int (\w+)\(", line)
+        if m:
+            name, start = m.group(1), i
+        elif line == "}" and name:
+            out[name], name = [start, i], None
+    return out
+for line in sys.stdin:
+    q = json.loads(line)
+    if "cwe" in q:
+        print(json.dumps({"family": "spatial"}), flush=True)
+        continue
+    before, after = spans(q["old"]), spans(q["new"])
+    held = lambda span, lines: sum(1 for n in lines if span and span[0] <= n <= span[1])
+    found = [{"name": n, "lines": held(before.get(n), q["removed"]) + held(after.get(n), q["added"]), "before": before.get(n), "after": after.get(n)}
+             for n in sorted(set(before) | set(after))]
+    print(json.dumps({"placed": True, "functions": [f for f in found if f["lines"]]}), flush=True)
+'''
+
+
+class OnePerFixBothWaysIn(Scratch):
+    """Both ways a case file is made read records that name one fixing
+    commit as one case: `casegen.py known` from published records, and
+    `casegen.py sets` from a case file that still holds both."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = Repo(self.at("src", "p"))
+        self.repo.commit({"lib/a.c": SOURCE}, "the tree")
+        self.fix = self.repo.commit({"lib/a.c": SOURCE.replace("    if (n < 0)\n", "    if (n < 0 || n > LIMIT)\n")}, "Bound the fill")
+        self.placer = self.at("placer.py")
+        with open(self.placer, "w") as fh:
+            fh.write(PLACER)
+
+    def casegen(self, *args):
+        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "casegen.py"), *args, "--", sys.executable, "-I", self.placer], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def test_records_that_name_one_fixing_commit_are_one_case_both_ways_in(self):
+        records, cases = self.at("records.json"), self.at("cases.json")
+        rec = lambda cve: {"cve": cve, "project": "p", "repo": self.repo.path, "fix_commits": [self.fix], "summary": "the fill is not bounded", "cwe": "CWE-787"}
+        with open(records, "w") as fh:
+            json.dump({"cases": [rec("CVE-2"), rec("CVE-1")]}, fh)
+        said = self.casegen("known", records, cases, self.at("src"), "{}")
+        got = json.load(open(cases))["cases"]
+        self.assertEqual([(c["id"], c.get("also"), c.get("cves")) for c in got], [("p-cve-1", ["p-cve-2"], ["CVE-1", "CVE-2"])], said)
+        self.assertEqual((got[0]["fix"], got[0]["function"]), (self.fix, "fill"))
+        # A case file that still holds both records, as one written before the rule: the sets made of it hold one case.
+        both = dict(got[0])
+        both.pop("also"), both.pop("cves")
+        with open(cases, "w") as fh:
+            json.dump({"cases": [dict(both, id="p-cve-2", cve="CVE-2"), dict(both, id="p-cve-1", cve="CVE-1")]}, fh)
+        sets = self.at("sets.json")
+        said = self.casegen("sets", cases, sets, self.at("src"), json.dumps({"min_cases": 1}))
+        made = json.load(open(sets))["sets"]
+        self.assertEqual(len(made), 1, said)
+        self.assertEqual([(c["id"], c.get("also"), c.get("cves")) for c in made[0]["cases"]], [("p-cve-1", ["p-cve-2"], ["CVE-1", "CVE-2"])], said)
+        self.assertEqual([p["function"] for p in made[0]["cases"][0]["places"]], ["fill"])
+
+
 class BenchSplit(unittest.TestCase):
     def test_bench_sh_reads_a_case_s_split_from_its_project(self):
         data = {"dev_by_layer": {"discovery": ["tuned"], "reproduction": ["tuned", "read"]}}
