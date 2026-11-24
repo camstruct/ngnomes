@@ -638,6 +638,17 @@ class Ledger(bench.Scratch):
             self.assertIn(why, r.stderr, args)
         self.assertEqual(len(self.entries()), 1)
 
+    def test_a_ledger_that_cannot_be_read_is_named_not_traced(self):
+        for text in ('{\n<<<<<<< HEAD\n "entries": []\n=======\n "entries": [{}]\n>>>>>>> theirs\n}\n', '{"entries": [3]}', '[]'):
+            write(self.file, text)
+            for args in (("list",), ("add", "--project", "p", "--file", "f.c", "--function", "f", "--family", "spatial", "--title", "t",
+                                     "--judge", "operator", "--outcome", "real", "--note", "n")):
+                r = self.ledger(*args)
+                self.assertNotEqual(r.returncode, 0, (text, args))
+                self.assertIn("the ledger %s " % self.file, r.stderr, (text, args))
+                self.assertNotIn("Traceback", r.stderr, (text, args))
+            self.assertEqual(read(self.file), text, "an unreadable ledger is left as it was")
+
     def test_add_takes_a_point_from_a_review_queue(self):
         queue = self.at("queue.jsonl")
         bench.jsonl(queue, [{"id": "4a1f-one", "project": "p", "file": "lib/a.c", "function": "copy", "family": "spatial", "title": "overflow", "signal": "asan heap-buffer-overflow"},

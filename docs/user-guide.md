@@ -693,9 +693,9 @@ changed since the reviewed commit; `--generate` and `--score` are never
 stopped. The run then reads that code as it started on it: before each
 set's scan and control, the limit on its reproduction, the upstream
 check and the score it checks the code again, and a step that would
-read it changed is refused (a refused scan can be scored by hand, with
-`--score`, once the change is read). With `--unreviewed` those steps go
-ahead and say so. What the guard said is kept as `<run>.measured`
+read it changed is refused (the stored scan stays, to be scored with
+`--score` or resumed by hand once the change is read). With
+`--unreviewed` those steps go ahead and say so. What the guard said is kept as `<run>.measured`
 beside the run's records and printed at the start of the run and again
 under its scoreboard, with whether the code at the end was the code the
 run started on.

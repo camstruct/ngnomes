@@ -173,11 +173,15 @@ code from the scan's records:
 | not tried | no attempt was made |
 
 A record ends as the reproduction layer counts it: matched, else
-non-viable, interrupted, refused, or not reproduced. Read on a copy of
-the libxml2 trial scan, whose reproduction promoted 27 signals, the
-proxy first counted those 27 among the 94 points reproduced by their own
-reproducer, and 11 of the 41 points reproduced through their cluster
-were there only through a promoted record; they did not reproduce.
+non-viable, interrupted, refused, or not reproduced. How much the
+promoted signals weigh shows on a copy of the libxml2 trial scan, whose
+reproduction promoted 27 of them. Read as ordinary points with ordinary
+records, those 27 stood among 94 points reproduced by their own
+reproducer, and 11 of 41 points stood among those reproduced through
+their cluster only by a promoted record. Read as above, of its 197 other
+upheld points 67 were reproduced by their own reproducer, 27 were found
+by execution, 30 through their cluster, 71 did not reproduce and 2
+never reached their file.
 
 Recall by execution is read from the check's record (`upstream_check`).
 A record that ran none of the scan's matched reproducers was made before
@@ -226,7 +230,8 @@ run's records (`<run>.measured`), and every later step that reads that
 code asks again (`measured.py since`): each set's scan and its control,
 the limit set on its reproduction, the upstream check and the score. A
 step that would read code changed during the run is refused, and the
-scan it belongs to can be scored by hand once the change is read. Each
+scan it belongs to stays, to be scored or resumed by hand once the
+change is read. Each
 record carries the digest of the code that scored it, and a summary of
 records scored by different code says so.
 
