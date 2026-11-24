@@ -573,7 +573,7 @@ fn refused(settings: &RunSettings, build: &str, run: &str) -> Option<String> {
     if let Some(words) = screen::forged_report(&format!("{build}\n{run}")) {
         return Some(format!("refused: the commands carry `{words}`, words a report begins with; a run is judged on the reports it prints, so a reproducer prints none of its own"));
     }
-    if let Some(flag) = screen::screen_command(&format!("{build}\n{run}")) {
+    if let Some(flag) = screen::screen_command(build).or_else(|| screen::screen_compiles(run)) {
         if screen::overrides_language(&flag) {
             return Some(format!("refused: `{flag}` makes the compiler read a file under other rules than its name gives it (a language, an assembler or LLVM source, options from a file, a standard without `//` comments, options past the driver): every file named as C or C++ is held to the C rules, so name each source by what it is and give the compiler its options on the command line"));
         }
