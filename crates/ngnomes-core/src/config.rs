@@ -747,6 +747,14 @@ impl Default for FuzzConfig {
 
 /// The longest campaign any configuration may allow, in seconds.
 pub const FUZZ_CAMPAIGN_CEILING_SECS: u64 = 600;
+/// The shortest campaign worth starting, in seconds: a call that would
+/// get less is refused.
+pub const FUZZ_MIN_CAMPAIGN_SECS: u64 = 10;
+/// The time a campaign's coverage pass may take, in seconds.
+pub const FUZZ_COVERAGE_PASS_SECS: u64 = 30;
+/// What a campaign keeps beside `input_timeout_secs` for the input it
+/// stopped on, in seconds.
+pub const FUZZ_INPUT_MARGIN_SECS: u64 = 20;
 /// The largest input any campaign may be given, in bytes.
 pub const FUZZ_MAX_LEN_CEILING: u32 = 65_536;
 
@@ -1113,19 +1121,34 @@ impl Config {
 }
 
 impl FuzzConfig {
-    /// The bounds hold together: a default campaign fits the longest one
-    /// asked for and the cluster's allowance, and the memory limit leaves
+    /// The time a call keeps from a cluster's allowance beside its
+    /// campaign: the minimization, the coverage pass, and the input the
+    /// campaign stopped on with its margin.
+    pub fn call_overhead_secs(&self) -> u64 {
+        self.minimize_secs + FUZZ_COVERAGE_PASS_SECS + self.input_timeout_secs + FUZZ_INPUT_MARGIN_SECS
+    }
+
+    /// The bounds hold together: a default campaign is long enough to
+    /// start, fits the longest one asked for, and fits the cluster's
+    /// allowance with what a call keeps beside it; the memory limit leaves
     /// libFuzzer an RSS limit above the tmpfs mounts.
     pub fn validate(&self) -> Result<()> {
         let bad = |what: &str| Err(Error::Config(format!("reproduction.fuzz: {what}")));
+        if self.campaign_secs < FUZZ_MIN_CAMPAIGN_SECS {
+            return bad(&format!("campaign_secs must be at least {FUZZ_MIN_CAMPAIGN_SECS}: a shorter campaign is not started"));
+        }
         if self.campaign_secs > self.max_campaign_secs || self.max_campaign_secs > FUZZ_CAMPAIGN_CEILING_SECS {
             return bad(&format!("campaign_secs <= max_campaign_secs <= {FUZZ_CAMPAIGN_CEILING_SECS} must hold"));
         }
-        if self.campaign_secs > self.max_secs_per_cluster {
-            return bad("campaign_secs must not exceed max_secs_per_cluster");
-        }
         if self.input_timeout_secs == 0 {
             return bad("input_timeout_secs must be at least 1 (0 would let one input run for the whole campaign)");
+        }
+        if self.campaign_secs + self.call_overhead_secs() > self.max_secs_per_cluster {
+            return bad(&format!(
+                "campaign_secs + minimize_secs + {FUZZ_COVERAGE_PASS_SECS} (the coverage pass) + input_timeout_secs + {FUZZ_INPUT_MARGIN_SECS} must not exceed max_secs_per_cluster ({} > {}): a default campaign would not fit a cluster's allowance",
+                self.campaign_secs + self.call_overhead_secs(),
+                self.max_secs_per_cluster
+            ));
         }
         if !(1..=FUZZ_MAX_LEN_CEILING).contains(&self.max_len) {
             return bad(&format!("max_len must be 1..={FUZZ_MAX_LEN_CEILING}"));
@@ -1292,10 +1315,18 @@ mod tests {
         assert!(on.reproduction.fuzz.enabled && on.reproduction.fuzz.campaign_secs == 30);
         assert_eq!(on.reproduction.fuzz.max_len, 4096, "an unnamed key keeps its default");
         on.validate().unwrap();
+        assert_eq!(Config::default().reproduction.fuzz.call_overhead_secs(), 60 + 30 + 10 + 20);
+        let tight = Config::from_toml("[reproduction.fuzz]\ncampaign_secs = 480\n").unwrap();
+        tight.validate().expect("480 + 120 fits 600 exactly");
         for bad in [
             "campaign_secs = 700",
             "max_campaign_secs = 900",
             "campaign_secs = 120\nmax_secs_per_cluster = 60",
+            "campaign_secs = 5",
+            "max_campaign_secs = 5\ncampaign_secs = 5",
+            "minimize_secs = 600",
+            "input_timeout_secs = 600",
+            "campaign_secs = 400\nmax_secs_per_cluster = 500",
             "input_timeout_secs = 0",
             "max_len = 0",
             "max_len = 65537",

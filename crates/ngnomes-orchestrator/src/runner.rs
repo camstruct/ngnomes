@@ -177,6 +177,7 @@ impl Orchestrator {
                 scan_ledger: Arc::clone(&scan_ledger),
                 deadline: (budget > 0).then(|| std::time::Instant::now() + Duration::from_secs(budget)),
                 started: std::time::Instant::now(),
+                held_at_start: self.control.held_time(),
                 emitter: emitter.clone(),
                 model_io_bytes: Arc::clone(&model_io_bytes),
                 control: Arc::clone(&self.control),
