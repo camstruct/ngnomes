@@ -471,6 +471,11 @@ def tree_as_set(tree, commit, set_id, data):
 SOURCE_EXTENSIONS = ("c", "cc", "cpp", "cxx", "c++", "h", "hh", "hpp", "hxx", "h++", "inl", "ipp", "tcc")
 HEADER_EXTENSIONS = ("h", "hh", "hpp", "hxx", "h++", "inl")
 HIDDEN_WALKED = (".github", ".gitlab", ".circleci", ".buildkite", ".woodpecker")
+# The ignore files the walk reads in each directory of the tree: the
+# `ignore` crate's `.ignore` (on unless the walk turns it off) and
+# `.gitignore` (`git_ignore(true)`), without `.git/info/exclude`
+# (`git_exclude(false)`) or the user's excludes file (`git_global(false)`).
+WALK_IGNORE_FILES = (".gitignore", ".ignore")
 
 
 def source_extension(path):
@@ -490,15 +495,26 @@ def source_extension(path):
 
 def tree_sources(tree):
     """The sources a scan of the whole tree takes from a checkout, as the
-    inventory layer walks it: each file git tracks there that its ignore
-    rules do not cover, under no hidden directory but the CI ones, read as
-    C or C++. `tree_as_set` has shown the checkout holds its commit and
-    nothing beyond it. None where git cannot list it."""
+    inventory layer walks it: each file git tracks there that the
+    checkout's own ignore files do not cover, under no hidden directory
+    but the CI ones, read as C or C++. The walk reads the `.gitignore` and
+    the `.ignore` of each directory of the tree (`WALK_IGNORE_FILES`), and
+    neither `.git/info/exclude` nor the user's excludes file, so neither
+    is read here. Two things the walk also follows are not: a `.ignore`
+    rule that takes back a file a `.gitignore` covers, and the ignore
+    files of the directories above the checkout. A base on a checkout
+    either bears on is refused, never taken for a scan of the whole tree.
+    `tree_as_set` has shown the checkout holds its commit and nothing
+    beyond it. None where git cannot list it."""
     ok, tracked = manifest.git(tree, "ls-files", "-z", "--cached")
-    ok_ignored, ignored = manifest.git(tree, "ls-files", "-z", "--cached", "--ignored", "--exclude-standard")
-    if not (ok and ok_ignored):
+    if not ok:
         return None
-    left_out = {n.decode("utf-8", "surrogateescape") for n in ignored.split(b"\0") if n}
+    left_out = set()
+    for name in WALK_IGNORE_FILES:
+        ok, ignored = manifest.git(tree, "ls-files", "-z", "--cached", "--ignored", "--exclude-per-directory=" + name)
+        if not ok:
+            return None
+        left_out |= {n.decode("utf-8", "surrogateescape") for n in ignored.split(b"\0") if n}
     every = []
     for name in (n.decode("utf-8", "surrogateescape") for n in tracked.split(b"\0") if n):
         hidden = any(part.startswith(".") and part not in HIDDEN_WALKED for part in name.split("/"))

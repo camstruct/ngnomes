@@ -646,11 +646,21 @@ class Plan(Base):
     def test_a_scan_of_the_whole_tree_takes_its_sources_as_the_inventory_layer_walks_them(self):
         repo = ts.Repo(self.at("walked"))
         repo.commit({"src/a.c": "", "src/a.h.in": "", "src/b.hin": "", "src/c.txt.in": "", "include/x.HPP": "", "Makefile": "", ".hidden/h.c": "",
-                     ".github/ci.c": "", "vendor/v.c": "", "src/.secret.c": "", ".gitignore": "vendor/\n"}, "a tree")
-        # Tracked, and covered by the ignore rules: the inventory's walk leaves it out all the same.
-        repo.git("add", "-f", "vendor/v.c")
-        repo.git("commit", "-q", "-m", "a vendored file")
-        self.assertEqual(stagebench.tree_sources(repo.path), [".github/ci.c", "include/x.HPP", "src/a.c", "src/a.h.in", "src/b.hin"])
+                     ".github/ci.c": "", "vendor/v.c": "", "src/.secret.c": "", "src/e.c": "", "src/g.c": "", "src/r.c": "", "gen/s.c": "",
+                     ".gitignore": "vendor/\n", "src/.ignore": "r.c\n", ".ignore": "gen/\n"}, "a tree")
+        # Tracked, and covered by the ignore rules (a .gitignore, a .ignore): the inventory's walk leaves them out all the same.
+        repo.git("add", "-f", "vendor/v.c", "src/r.c", "gen/s.c")
+        repo.git("commit", "-q", "-m", "vendored and generated files")
+        # Covered by the checkout's exclude file and by the user's excludes file, neither of which the walk reads.
+        os.makedirs(os.path.join(repo.path, ".git", "info"), exist_ok=True)
+        with open(os.path.join(repo.path, ".git", "info", "exclude"), "a") as fh:
+            fh.write("e.c\n")
+        excludes = self.at("excludes")
+        with open(excludes, "w") as fh:
+            fh.write("g.c\n")
+        repo.git("config", "core.excludesFile", excludes)
+        self.assertEqual(repo.git("ls-files", "--cached", "--ignored", "--exclude-standard").split(), ["src/e.c", "src/g.c", "vendor/v.c"], "git's own rules cover them")
+        self.assertEqual(stagebench.tree_sources(repo.path), [".github/ci.c", "include/x.HPP", "src/a.c", "src/a.h.in", "src/b.hin", "src/e.c", "src/g.c"])
         self.assertIsNone(stagebench.tree_sources(self.at("no-such-checkout")))
 
     def test_the_extensions_and_the_walked_directories_are_the_inventory_s(self):
@@ -661,6 +671,12 @@ class Plan(Base):
         self.assertEqual(stagebench.SOURCE_EXTENSIONS, listed("crates/ngnomes-core/src/scope.rs", "SOURCE_EXTENSIONS"))
         self.assertEqual(stagebench.HEADER_EXTENSIONS, listed("crates/ngnomes-core/src/scope.rs", "HEADER_EXTENSIONS"))
         self.assertEqual(stagebench.HIDDEN_WALKED, listed("crates/ngnomes-orchestrator/src/inventory.rs", "HIDDEN_ALLOWLIST"))
+        # The ignore files it reads: a .gitignore and a .ignore in each directory, neither the exclude file nor the user's.
+        walk = open(os.path.join(HERE, "..", "crates/ngnomes-orchestrator/src/inventory.rs")).read()
+        for setting in (".git_ignore(true)", ".git_global(false)", ".git_exclude(false)"):
+            self.assertIn(setting, walk)
+        self.assertNotIn(".ignore(false)", walk)
+        self.assertEqual(stagebench.WALK_IGNORE_FILES, (".gitignore", ".ignore"))
 
     def test_a_base_made_of_other_files_than_the_set_s_is_refused(self):
         # A set of another sets file under the same id: the base's scan read other files.

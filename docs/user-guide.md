@@ -959,7 +959,9 @@ definitions of the whole tree only in a targeted scan, so each repeat is
 given the paths the base's discovery was given: the set's files when the
 base's inventory holds exactly those, or none when it holds every source
 of the tree and no other, as a scan of the whole tree takes them (read
-from the checkout with git, walked as the inventory walks a tree). The
+from the checkout with git, by the ignore files the inventory's walk
+reads: each directory's `.gitignore` and `.ignore`, not
+`.git/info/exclude` or your own excludes file). The
 record's own scope decides nothing: a later resume without `--targeted`
 rewrites it as a scan of the whole tree, so a scan of five files resumed
 that way reads as one of the whole tree. Any other base, a scan of more
