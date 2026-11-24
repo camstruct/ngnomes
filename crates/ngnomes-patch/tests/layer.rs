@@ -1177,6 +1177,40 @@ async fn a_reproducer_whose_signal_comes_only_sometimes_is_neither_live_nor_sile
     fs::remove_dir_all(&root).ok();
 }
 
+/// A record whose files and commands do not rebuild its reproducer on
+/// their own (the reproduction layer's confirmation from an emptied
+/// directory did not build or run its driver) cannot be replayed: the
+/// upstream check reads it as could not run without running it, and the
+/// patch layer, before any edit, ends the cluster saying why, since no
+/// validation could show it silent.
+#[tokio::test]
+async fn a_record_that_does_not_rebuild_its_reproducer_could_not_run() {
+    use ngnomes_patch::upstream::{check, replays, State};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted();
+    suite_detects(&sb);
+    let llm = RoutingMock::new("root_cause");
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let mut r = store.reproducers(c.scan).unwrap().remove(0);
+    r.not_self_contained = true;
+    store.replace_reproducers(c.scan, vec![r]).unwrap();
+    sb.on(RUN, 1, OVERFLOW_AT_9);
+    let control = check(&c, &replays(&c).await.unwrap(), &[]).await.unwrap();
+    assert_eq!((control.runs[0].state, control.runs[0].replays.len()), (State::CouldNotRun, 0));
+    assert!(!sb.commands().iter().any(|x| x == RUN), "it is not run");
+    let report = PatchLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("accepted 0 of 1 patch(es)"), "{}", report.summary);
+    assert_eq!(llm.count("ROOT-CAUSE PATCH"), 0, "no patch can be validated, so none is attempted");
+    assert!(!sb.commands().iter().any(|x| x == RUN), "nor is it run by the patch layer");
+    let p = &store.patches(c.scan).unwrap()[0];
+    assert!(p.notes.contains("a reproducer of the cluster cannot be replayed") && p.notes.contains("do not rebuild the reproducer on their own"), "{}", p.notes);
+    fs::remove_dir_all(&root).ok();
+}
+
 /// A replay asks for as many executions as the reproduction needed to
 /// show its signal: a run stops at the first execution that shows it, and
 /// fewer executions than it needed could read as silence.

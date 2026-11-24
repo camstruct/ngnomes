@@ -421,13 +421,14 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         st.observed.push(None);
         st.run_files.push(files.clone());
         matched_files = Some(files);
-        if !repeated {
+        // A driver its own files and commands did not make was never run
+        // again: that says nothing of the signal, only of the record.
+        if unrun {
+            reproducer.not_self_contained = true;
+            note.push_str("the record does not rebuild its reproducer on its own: the matched run's files and commands alone, in an emptied directory, did not build or run its driver, so the signal was not tried again; ");
+        } else if !repeated {
             reproducer.flaky = true;
-            note.push_str(if unrun {
-                "signal did not repeat on the confirmation run (flaky): the matched run's files and commands alone, in an emptied directory, did not build or run its driver; "
-            } else {
-                "signal did not repeat on the confirmation run (flaky); "
-            });
+            note.push_str("signal did not repeat on the confirmation run (flaky); ");
         }
     }
 

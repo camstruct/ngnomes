@@ -809,7 +809,8 @@ def reproduction(s, repros, every, window_clusters, all_clusters, cands, live):
         record_run = runs_of.get(made_by, []) if made_by is not None else []
         if state == "done":
             row.update(record=rec.get("id"), sanitizer=rec.get("sanitizer"), iterations=rec.get("iterations"), notes=short(rec.get("notes"), 300),
-                       outcome=outcome_of(rec), flaky=bool(rec.get("flaky")) if reproduced(rec) else None, signal=signal_of(rec) if reproduced(rec) else None,
+                       outcome=outcome_of(rec), flaky=bool(rec.get("flaky")) if reproduced(rec) else None,
+                       not_self_contained=bool(rec.get("not_self_contained")) if reproduced(rec) else None, signal=signal_of(rec) if reproduced(rec) else None,
                        ended=None if reproduced(rec) else why_ended(rec, record_run), stands=None,
                        ran=row["runs"] > 0 or any((r.get("executions") or 0) > 0 for r in rec.get("runs") or []))
         else:
@@ -849,6 +850,8 @@ def reproduction(s, repros, every, window_clusters, all_clusters, cands, live):
         "cut_short": sum(1 for r in rows if r["state"] == "cut short"), "remade": sum(1 for r in rows if r["state"] == "remade"),
         "gone": sum(1 for r in rows if r["state"] == "gone"),
         "reproduced": sum(1 for r in done if r["outcome"] == "reproduced"), "flaky": sum(1 for r in done if r.get("flaky")),
+        # Matched once, and its files and commands do not rebuild the driver: no replay of it can be made.
+        "not_self_contained": sum(1 for r in done if r.get("not_self_contained")),
         "refused": sum(1 for r in done if r["outcome"] == "refused"), "interrupted": sum(1 for r in done if r["outcome"] == "interrupted"),
         "not_reproduced": sum(1 for r in done if r["outcome"] == "not reproduced"),
         "again": {"clusters": len(again), "done": dict(Counter(r["outcome"] for r in again if r["state"] == "done" and not r["cut_short"]).most_common()),
@@ -1238,7 +1241,9 @@ def text(rep, quiet=False):
         w("reproduction: %d of %s%d cluster(s) done%s%s%s" % (rp["done"], "at least " if rp["counted_by"] == "known so far" else "", rp["clusters"],
                                                               " over %d runs" % rp["runs"] if rp["runs"] > 1 else "", "".join(", " + x for x in state),
                                                               "; %d of an earlier run no longer stored" % rp["gone"] if rp["gone"] else ""))
-        w("  reproduced %d%s, refused %d, interrupted %d, not reproduced %d" % (rp["reproduced"], " (%d flaky)" % rp["flaky"] if rp["flaky"] else "", rp["refused"], rp["interrupted"], rp["not_reproduced"]))
+        apart = ["%d flaky" % rp["flaky"]] if rp["flaky"] else []
+        apart += ["%d whose files and commands do not rebuild the reproducer" % rp["not_self_contained"]] if rp.get("not_self_contained") else []
+        w("  reproduced %d%s, refused %d, interrupted %d, not reproduced %d" % (rp["reproduced"], " (%s)" % ", ".join(apart) if apart else "", rp["refused"], rp["interrupted"], rp["not_reproduced"]))
         ag = rp["again"]
         if ag["clusters"]:
             # Clusters an earlier run had taken up: how their retries went.

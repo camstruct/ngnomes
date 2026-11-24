@@ -387,6 +387,17 @@ class Reproduction(Scratch):
         self.assertIn("  reproduced 3, refused 4, interrupted 2, not reproduced 2", text)
         self.assertIn("  signals matched: asan heap-buffer-overflow 2, assertion 1", text)
 
+    def test_a_record_that_does_not_rebuild_its_reproducer_is_counted_apart_from_flaky_ones(self):
+        self.done("repeated", outcome="SanitizerError", matched=True, signature=SIG)
+        self.done("shaky", outcome="SanitizerError", matched=True, signature=SIG, flaky=True)
+        self.done("borrowed", outcome="SanitizerError", matched=True, signature=SIG, not_self_contained=True)
+        self.scan.progress(T0 + 9 * HOUR, 3, 3)
+        rep, rows = self.rows()
+        self.assertEqual({f: (r["flaky"], r["not_self_contained"]) for f, r in rows.items()}, {"repeated": (False, False), "shaky": (True, False), "borrowed": (False, True)})
+        rp = rep["reproduction"]
+        self.assertEqual((rp["reproduced"], rp["flaky"], rp["not_self_contained"]), (3, 1, 1))
+        self.assertIn("  reproduced 3 (1 flaky, 1 whose files and commands do not rebuild the reproducer), refused 0", runreport.text(rep))
+
     def test_per_cluster_tokens_attempts_and_steps(self):
         sc = self.scan
         for i, (function, n) in enumerate((("one", 1), ("two", 2), ("three", 3))):

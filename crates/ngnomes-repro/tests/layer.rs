@@ -796,7 +796,9 @@ async fn a_file_written_after_the_match_is_not_what_is_recorded() {
 /// sanitized build. And the confirmation is made as a replay will make
 /// it, from the matched run's files and commands alone in an emptied
 /// directory: a record whose commands do not make and run its driver
-/// there did not repeat.
+/// there does not rebuild its reproducer on its own. That is no failure
+/// of the signal to repeat, which was never tried again: the record is
+/// not flaky, and says what it is (`not_self_contained`).
 #[tokio::test]
 async fn reproduction_runs_without_the_plain_build_and_confirms_as_a_replay_does() {
     use ngnomes_core::domain::BuildVariant;
@@ -820,7 +822,8 @@ async fn reproduction_runs_without_the_plain_build_and_confirms_as_a_replay_does
     p.sanitized = Some(BuildVariant { configure: vec!["mkdir -p .ngnomes/build-san".into(), "cd .ngnomes/build-san && ../../configure".into()], build: vec!["cd .ngnomes/build-san && make".into()], env: Default::default() });
     store.put_build_profile(p).unwrap();
     let report = ReproductionLayer::new().run(&c).await.unwrap();
-    assert!(report.summary.contains("reproduced 1 of 1 cluster(s)"), "{}", report.summary);
+    assert!(report.summary.contains("reproduced 1 of 1 cluster(s) (1 whose files and commands do not rebuild the reproducer on their own"), "{}", report.summary);
+    assert!(!report.summary.contains("flaky"), "{}", report.summary);
     let cmds = sb.commands();
     let first = |pred: &dyn Fn(&str) -> bool| cmds.iter().position(|x| pred(x)).unwrap_or_else(|| panic!("{cmds:#?}"));
     let last = |pred: &dyn Fn(&str) -> bool| cmds.iter().rposition(|x| pred(x)).unwrap_or_else(|| panic!("{cmds:#?}"));
@@ -833,8 +836,8 @@ async fn reproduction_runs_without_the_plain_build_and_confirms_as_a_replay_does
     let (cleared, wrote, built, ran) = (last(&|x| x == ngnomes_repro::tools::clear_command()), last(&|x| x.contains("cat > '.ngnomes-repro/repro.c'")), last(&|x| x == BUILD), last(&|x| x == RUN));
     assert!(cleared < wrote && wrote < built && built < ran, "{cmds:#?}");
     let r = &store.reproducers(c.scan).unwrap()[0];
-    assert!(r.reproduced() && r.flaky, "{r:?}");
-    assert!(r.notes.contains("did not build or run its driver"), "{}", r.notes);
+    assert!(r.reproduced() && r.not_self_contained && !r.flaky, "{r:?}");
+    assert!(r.notes.contains("did not build or run its driver") && !r.notes.contains("flaky"), "{}", r.notes);
     assert_eq!(r.runs[0].repeat, Some(1), "the executions the run was allowed are kept");
     fs::remove_dir_all(&root).ok();
 }

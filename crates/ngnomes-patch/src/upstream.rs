@@ -159,7 +159,9 @@ pub enum State {
     /// It did not build, its binary did not run, it ran out of time
     /// without predicting a hang, or the state it watches for could not be
     /// observed: that says nothing either way. A reproducer that never
-    /// finished is no evidence that the fix removed its defect.
+    /// finished is no evidence that the fix removed its defect. So is a
+    /// record whose files and commands do not rebuild its reproducer on
+    /// their own (`Reproducer::not_self_contained`), and it is not run.
     CouldNotRun,
     /// On the tree as scanned its signal came on some replays and not on
     /// others, or the reproduction layer found that it did not repeat
@@ -407,7 +409,8 @@ fn moved_job(job: &ClusterJob, diff: &str) -> (ClusterJob, Vec<bool>) {
 /// and the reproducers are replayed in it one at a time, each from an
 /// emptied reproducer directory holding its own files alone (each run
 /// clears the coverage counters). A reproducer the reproduction layer
-/// found did not repeat is not run: it reads intermittent.
+/// found did not repeat is not run: it reads intermittent; nor is one
+/// whose record does not rebuild it on its own: it reads could not run.
 pub async fn check(ctx: &LayerContext, jobs: &[Arc<ClusterJob>], changes: &[FileChange]) -> Result<Checked> {
     // The runs' logs go to a store of their own, dropped with this call.
     let evidence = Evidence { store: Arc::new(ngnomes_store::MemoryStore::new()), scan: ctx.scan, created_by: "upstream-check".into() };
@@ -436,8 +439,8 @@ pub async fn check(ctx: &LayerContext, jobs: &[Arc<ClusterJob>], changes: &[File
             for job in group {
                 for r in &job.reproducers {
                     let (reproducer, cluster) = (r.repro.id, job.cluster.id);
-                    if !(applies && compiles) || r.repro.flaky {
-                        let state = if applies && compiles { State::Intermittent } else { State::CouldNotRun };
+                    if !(applies && compiles) || r.repro.flaky || r.repro.not_self_contained {
+                        let state = if applies && compiles && !r.repro.not_self_contained { State::Intermittent } else { State::CouldNotRun };
                         out.runs.push(Replayed { reproducer, cluster, state, landmarks_reached: None, replays: vec![] });
                         continue;
                     }

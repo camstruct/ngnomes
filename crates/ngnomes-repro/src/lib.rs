@@ -293,7 +293,7 @@ impl Layer for ReproductionLayer {
             .await;
 
         let (mut reproduced, mut flaky, mut non_viable, mut not_reproduced, mut skipped_time) = (0usize, 0usize, 0usize, 0usize, 0usize);
-        let (mut interrupted, mut refused) = (0usize, 0usize);
+        let (mut interrupted, mut refused, mut not_self_contained) = (0usize, 0usize, 0usize);
         // Made again: attempts the model had cut short, and those the provider had refused.
         let (mut retried, mut refused_again) = (0usize, 0usize);
         let mut promoted = 0usize;
@@ -328,6 +328,9 @@ impl Layer for ReproductionLayer {
                 }
                 if repro.flaky {
                     flaky += 1;
+                }
+                if repro.not_self_contained {
+                    not_self_contained += 1;
                 }
             } else if repro.non_viable {
                 non_viable += 1;
@@ -381,6 +384,9 @@ impl Layer for ReproductionLayer {
         }
         if flaky > 0 {
             summary.push_str(&format!(" ({flaky} flaky)"));
+        }
+        if not_self_contained > 0 {
+            summary.push_str(&format!(" ({not_self_contained} whose files and commands do not rebuild the reproducer on their own: a replay from the record cannot be made)"));
         }
         if not_reproduced > 0 {
             summary.push_str(&format!(", {not_reproduced} not reproduced"));

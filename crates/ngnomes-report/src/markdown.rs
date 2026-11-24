@@ -129,7 +129,14 @@ pub fn report_markdown(f: &Facts) -> String {
     match f.reproducer {
         Some(rep) => {
             let flags = ngnomes_repro::portable::flags_for(&rep.sanitizer);
-            s.push_str(&format!("Reproducer files are in `reproducer/`. {} Commands are relative to the project root.\n\n", if rep.flaky { "The signal did not repeat on every run (flaky)." } else { "The signal repeats on a confirmation run." }));
+            let repeats = if rep.not_self_contained {
+                "These files and commands do not rebuild the reproducer on their own: when the reproduction was confirmed, run from them alone in an emptied directory, its build or its run failed, so the signal was not repeated from them, and the run that showed it executed something they did not make. Build and run it from them in the sanitized build before relying on it."
+            } else if rep.flaky {
+                "The signal did not repeat on every run (flaky)."
+            } else {
+                "The signal repeats on a confirmation run."
+            };
+            s.push_str(&format!("Reproducer files are in `reproducer/`. {repeats} Commands are relative to the project root.\n\n"));
             if !f.sanitized_build.is_empty() {
                 s.push_str(&format!("Project built with sanitizers ({}):\n\n```\n{}\n```\n\n", rep.sanitizer, f.sanitized_build.join("\n")));
             }
@@ -388,6 +395,30 @@ mod tests {
         let index = super::index_markdown(&[(report, c), (report2, plain)], &[], &[], &[], &[], "s");
         let (v, b) = (index.find("## Vulnerabilities").unwrap(), index.find("## Bugs").unwrap());
         assert!(index.contains("2 report(s): 1 vulnerability, 1 bug(s)") && v < b && index[v..b].contains("| N-2 | HIGH |") && index[b..].contains("| N-1 | MEDIUM |"), "{index}");
+    }
+
+    /// A record whose files and commands do not rebuild its reproducer is
+    /// reported as what it is: the signal was never tried again, so it is
+    /// not called flaky, and its severity is the one its signal earns.
+    #[test]
+    fn a_reproducer_its_record_does_not_rebuild_is_said_to_be_one_not_flaky() {
+        use ngnomes_core::domain::*;
+        let c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "Event length trusted".into(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: "src/ev.c".into(), line_start: 1, line_end: 9 }, function: None, function_name: "wire_to_event".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(Verification { verdict: Some(Verdict::Confirmed), evidence: vec!["q".into()], attacker_reachable: true, ..Default::default() }), priority: 1, triage: None, trigger: Default::default(), created_at: 0 };
+        let mut rep = Reproducer::new(c.id);
+        rep.outcome = ReproOutcome::SanitizerError;
+        rep.expected_matched = true;
+        rep.signature = Some(CrashSignature { tool: "asan".into(), kind: "heap-buffer-overflow".into(), ..Default::default() });
+        let confirmed = crate::severity::compute(&c, Some(&rep));
+        let md = |rep: &Reproducer| super::report_markdown(&super::Facts { report: &DisclosureReport::new(c.id, true), candidate: &c, reproducer: Some(rep), patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[] });
+        assert!(md(&rep).contains("The signal repeats on a confirmation run."));
+        rep.not_self_contained = true;
+        let text = md(&rep);
+        assert!(text.contains("These files and commands do not rebuild the reproducer on their own") && text.contains("the signal was not repeated from them"), "{text}");
+        assert!(!text.contains("flaky") && !text.contains("repeats on a confirmation run"), "{text}");
+        assert_eq!(crate::severity::compute(&c, Some(&rep)), confirmed, "not lowered as a flaky one is");
+        rep.not_self_contained = false;
+        rep.flaky = true;
+        assert!(md(&rep).contains("(flaky)") && crate::severity::compute(&c, Some(&rep)) < confirmed);
     }
 
     #[test]

@@ -1740,6 +1740,17 @@ pub struct Reproducer {
     /// The signal did not repeat on the confirmation run.
     #[serde(default)]
     pub flaky: bool,
+    /// The record's files and commands do not rebuild its reproducer on
+    /// their own: the confirmation, run from them alone in an emptied
+    /// reproducer directory, did not build or run its driver, so the
+    /// matched run executed something its recorded files did not make (a
+    /// binary an earlier build of the session left there, a file written
+    /// by a command). The signal was not tried again, so the record is not
+    /// `flaky`; a replay from the record (the patch layer's, the upstream
+    /// check's) cannot be made and reads as could not run. Written only
+    /// when set, so a record from before it reads as it did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_self_contained: bool,
     /// The attempt was cut short by the model, not ended by the attempt:
     /// the provider stopped answering (an allowance that outlasted the
     /// hold, a call that kept failing). Nothing was concluded about the
@@ -1795,6 +1806,7 @@ impl Reproducer {
             observation: None,
             peer: None,
             flaky: false,
+            not_self_contained: false,
             interrupted: false,
             refused: false,
             non_viable: false,
@@ -2565,6 +2577,22 @@ mod tests {
         v.circumvention_flags.push("assert removed".into());
         assert!(!v.is_accepted());
         assert!(PatchValidation::default().failures().len() >= 4);
+    }
+
+    /// A record whose files and commands do not rebuild its reproducer
+    /// says so with a flag of its own, written only when set: a record
+    /// from before it reads as it did, flaky or not.
+    #[test]
+    fn a_record_that_does_not_rebuild_its_reproducer_says_so_apart_from_flakiness() {
+        let mut r = Reproducer::new(Uuid::new_v4());
+        assert!(!serde_json::to_string(&r).unwrap().contains("not_self_contained"), "written only when set");
+        r.not_self_contained = true;
+        let back: Reproducer = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert!(back.not_self_contained && !back.flaky);
+        let mut old = serde_json::to_value(Reproducer::new(Uuid::new_v4())).unwrap();
+        old["flaky"] = serde_json::json!(true);
+        let old: Reproducer = serde_json::from_value(old).unwrap();
+        assert!(old.flaky && !old.not_self_contained, "a record from before the flag reads as it did");
     }
 
     /// A reproduction the provider's safeguards ended concluded nothing,

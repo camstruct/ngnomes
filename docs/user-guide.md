@@ -547,6 +547,21 @@ References.
 - The **reproducer directory** holds the exact build and run commands
   that produced the signal, so a maintainer can reproduce it without
   nGnomes.
+- A proof of concept that says its **files and commands do not rebuild
+  the reproducer on their own** was matched once and could not be
+  confirmed: run from the record alone, in an emptied directory, its
+  build or its run failed, so the run that showed the signal executed
+  something the recorded files did not make (a binary an earlier build of
+  the session left behind, or a file a command wrote). The signal itself
+  was not tried again, so the report does not call it flaky and its
+  severity is not lowered for it; the patch layer and the upstream check
+  cannot replay it and read it as could not run. Before you rely on it or
+  send it, build and run it by hand from `reproducer/` against the
+  sanitized build. If it fires, the report stands as written; if it does
+  not build, the agent's steps are in the scan's transcripts (the
+  artifacts of kind `transcript` its `artifacts.jsonl` lists), and the
+  defect is not shown until a reproducer that rebuilds from its own files
+  fires.
 
 ## Publishing branches and drafts
 
@@ -702,7 +717,9 @@ there). Each is replayed three times: on the tree as scanned it fires
 only if it fires every time, and is intermittent otherwise; with a fix
 in, a silent one is replayed until it fires or has been silent three
 times. A record the reproduction layer found did not repeat (flaky) is
-intermittent without a run. A stacked fix is read with its base in: a
+intermittent without a run, and one whose files and commands do not
+rebuild its reproducer (`not_self_contained`) could not run, without a
+run. A stacked fix is read with its base in: a
 reproducer counts for it only when it still fires with the earlier
 fixes in, one silent then is theirs (`earlier`), one that could not run
 then says nothing, and a base that does not apply or build leaves the

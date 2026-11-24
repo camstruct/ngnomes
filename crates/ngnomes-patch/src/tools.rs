@@ -758,6 +758,10 @@ pub async fn run_in_place(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Ev
     run_each(sandbox, job, evidence, iteration, diff, false).await
 }
 
+/// What a record that cannot be replayed from its own files and commands
+/// is told apart by, in place of a run (`Reproducer::not_self_contained`).
+pub const NOT_SELF_CONTAINED: &str = "its record's files and commands do not rebuild the reproducer on their own (the reproduction layer's confirmation, run from them alone in an emptied directory, did not build or run its driver), so it is not run";
+
 async fn run_each(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, iteration: u32, diff: &str, alone: bool) -> Result<ReproResults> {
     let mut res = ReproResults { mitigated: true, no_new_signal: true, landmarks_still_reached: None, ..Default::default() };
     let changed = changed_functions(diff, &job.functions);
@@ -765,6 +769,15 @@ async fn run_each(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, 
     let taken = releases_taken(diff, &job.releases, &job.functions);
     let opts = ExecOptions::timeout(120);
     for (i, r) in job.reproducers.iter().enumerate() {
+        // A replay of such a record cannot be made: it says nothing
+        // either way, and reads as a reproducer that could not run.
+        if r.repro.not_self_contained {
+            res.report.push_str(&format!("reproducer {} ({}): COULD NOT RUN — {NOT_SELF_CONTAINED}\n", i + 1, r.target.candidate.title));
+            res.unbuilt.push(NOT_SELF_CONTAINED.to_string());
+            res.mitigated = false;
+            res.records.push(RunRecord { iteration, build_command: r.build.clone(), run_command: r.run.clone(), ..Default::default() });
+            continue;
+        }
         if alone {
             sandbox.exec(&ngnomes_repro::tools::clear_command(), &opts).await?;
             put_files(sandbox, std::slice::from_ref(r)).await?;
