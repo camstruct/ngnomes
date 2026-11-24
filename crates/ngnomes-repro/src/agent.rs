@@ -65,7 +65,8 @@ pub const SHIM_LINK: &str = "-Wl,-u,__gcov_dump";
 pub struct ClusterResult {
     pub reproducer: Reproducer,
     /// Runs that showed a signal other than the predicted one.
-    pub unexpected: Vec<(ngnomes_core::domain::RunRecord, Observed)>,
+    /// Each with the allocation failure its own run injected.
+    pub unexpected: Vec<(ngnomes_core::domain::RunRecord, Observed, Option<String>)>,
     pub tokens: u64,
     pub note: String,
 }
@@ -619,7 +620,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     reproducer.notes = note.trim_end_matches("; ").to_string();
     // Fresh tokens of both of the cluster's providers.
     reproducer.tokens = llm.used() + strong.used();
-    let unexpected = st.unexpected();
+    let unexpected = st.unexpected_injected();
     Ok(Some(ClusterResult { tokens: reproducer.tokens, reproducer, unexpected, note: String::new() }))
 }
 

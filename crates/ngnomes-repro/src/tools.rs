@@ -564,19 +564,28 @@ impl ReproState {
     /// A run that replays an input a fuzzing campaign found shows none: a
     /// search aims at no defect, and what it ran into is not promoted.
     pub fn unexpected(&self) -> Vec<(RunRecord, Observed)> {
+        self.unexpected_injected().into_iter().map(|(r, o, _)| (r, o)).collect()
+    }
+
+    /// `unexpected`, each with the allocation failure its own run injected
+    /// (`screen::allocation_failure_injection` over the files that run built
+    /// and ran, and its commands): a promoted signal's failing environment
+    /// is its run's, not what another candidate's verdict says.
+    pub fn unexpected_injected(&self) -> Vec<(RunRecord, Observed, Option<String>)> {
         let mut out = Vec::new();
-        for (r, o) in self.runs.iter().zip(self.observed.iter()) {
+        for (i, (r, o)) in self.runs.iter().zip(self.observed.iter()).enumerate() {
             let Some(o) = o else { continue };
             if r.campaign.is_some() {
                 continue;
             }
+            let injected = || screen::allocation_failure_injection(self.run_files.get(i).into_iter().flatten().map(|(_, c)| c.as_str()), &r.build_command, &r.run_command);
             if !r.matched_expected {
                 if o.signature.is_some() {
-                    out.push((r.clone(), o.clone()));
+                    out.push((r.clone(), o.clone(), injected()));
                 }
             } else if let Some(f) = o.further.as_deref().filter(|f| f.observed.signature.is_some()) {
                 let run = RunRecord { matched_expected: false, outcome: f.observed.outcome.clone(), signature: f.observed.signature.clone(), artifacts: f.artifacts.clone(), observation: None, ..r.clone() };
-                out.push((run, f.observed.clone()));
+                out.push((run, f.observed.clone(), injected()));
             }
         }
         out
@@ -2408,6 +2417,25 @@ mod tests {
         assert_eq!(state.lock().unwrap().runs.last().unwrap().build_command, "cc repro.c -o out");
         let r = submit.call(json!({"build":"","run":".ngnomes-repro/repro","summary":"s"})).await.unwrap();
         assert!(r.finish.is_none() && r.content.contains("cc repro.c -o out"), "{}", r.content);
+    }
+
+    /// A signal a run raised besides the predicted one is promoted with the
+    /// allocation failure its own run injected, read from the files that
+    /// run built and ran and its commands: not from another run's, and not
+    /// from what the candidate's verdict says of its own defect.
+    #[test]
+    fn a_promoted_signal_takes_its_failing_environment_from_its_own_run() {
+        let signal = |kind: &str| Observed { outcome: ReproOutcome::SanitizerError, signature: Some(CrashSignature { tool: "asan".into(), kind: kind.into(), frames: vec!["inflate inflate.c:9".into()], headline: String::new() }), ..Default::default() };
+        let st = ReproState {
+            runs: vec![RunRecord { build_command: "cc r.c".into(), run_command: "./r".into(), ..Default::default() }, RunRecord { build_command: "cc r.c".into(), run_command: "./r".into(), ..Default::default() }],
+            observed: vec![Some(signal("heap-use-after-free")), Some(signal("SEGV"))],
+            run_files: vec![vec![(".ngnomes-repro/r.c".into(), "#include <sys/resource.h>\nint main(void) { struct rlimit l = { 1 << 20, 1 << 20 }; setrlimit(RLIMIT_AS, &l); return 0; }\n".into())], vec![(".ngnomes-repro/r.c".into(), "int main(void) { return 0; }\n".into())]],
+            ..Default::default()
+        };
+        let promoted: Vec<Option<String>> = st.unexpected_injected().into_iter().map(|(_, _, injected)| injected).collect();
+        assert_eq!(promoted.len(), 2);
+        assert!(promoted[0].is_some() && promoted[1].is_none(), "{promoted:?}");
+        assert_eq!(st.unexpected().len(), 2);
     }
 
     #[tokio::test]

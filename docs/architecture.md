@@ -872,13 +872,16 @@ flowchart TD
    the frame names. A word of a report's format read as the function, or a
    program of the tree the build never compiles, names no function a defect can
    be in. The signal came from the approach of the reproducer that raised it, so
-   the new candidate carries what the verdict of the candidate being reproduced
-   says of how its defect is reached: only by misusing the interface, with the
-   documentation that rule was quoted from; only when an allocation or a system
-   call fails; the configuration the trigger needs. Who decides its trigger was
-   never asked and stays unknown, what that verdict says of the defect itself
-   (the policy, the predicted report, whether input reaches it) is not carried,
-   and a rejected verdict carries nothing. The intake never takes a promoted
+   the new candidate carries the misuse of the interface that the verdict of the
+   candidate being reproduced says reaches its defect, a reason it is a bug. Not
+   the documentation that rule was quoted from: it governs that candidate's own
+   call, and the signal need not come from it (a setup call before the misuse
+   raises one too), so it makes the signal no documented behaviour. Not that
+   defect's failing environment or configuration either: the signal's own
+   record says what its run injected, read from the files that run built and
+   ran. Who decides its trigger was never asked and stays unknown, what that
+   verdict says of the defect itself (the policy, the predicted report, whether
+   input reaches it) is not carried, and a rejected verdict carries nothing. The intake never takes a promoted
    candidate in, whatever it carries: its record stands. A run that replays an
    input a fuzzing campaign found promotes nothing: a search aims at no defect.
 7. **The approach is read from the accepted reproducer.** Code parses its sources
@@ -1438,9 +1441,8 @@ flowchart TD
    reproduced: it shows the library working as documented. Then what was set
    aside on purpose:
    documented behaviour with its rule, and with the signal where a reproduction
-   showed it, whichever record did (the candidate's own, its cluster's, one
-   promoted from a signal that carries it), since documented behaviour is never
-   reported; and misuse of the interface with the verifier's reason, which leaves
+   showed it, whichever record did (the candidate's own, its cluster's), since
+   documented behaviour is never reported; and misuse of the interface with the verifier's reason, which leaves
    out a promoted candidate that carries a misuse: that one was observed, not left
    out by the intake.
 6. **Reports persist across runs.** A report is kept while it still describes its
@@ -1458,7 +1460,7 @@ PROFILE.json [CREDIT]` re-renders stored reports without model calls.
 | What | The rule |
 |---|---|
 | Documented behaviour | Never reported, whatever reproduced it: a cluster whose representative's trigger breaks a rule the project's documentation states gets no advisory, one written before is withdrawn, and `INDEX.md` lists the candidate as documented behaviour with the rule and the signal |
-| The class (`severity::bug_reasons`) | A report is a bug when the verifier found that the calling application decides the trigger, or that an allocation or a system call has to fail, or did not establish who does (for a candidate promoted from a signal, whose trigger nobody judged, the misuse and the failing environment it carries are reasons beside that); when the reproducer injects an allocation failure (read from the run the record is made of, the last matched run that built, with the files it built and ran: the confirmation builds again from those files by the same command, one recorded before it did reused the binary and built nothing, and an earlier matched run built again without the injection is not what the record ships); when the reproducer calls a function that is not part of the interface or sets a field of a structure the project keeps to itself; when what was observed is a leak; or when the verifier quoted the project's security policy. Each reason is listed, and a policy passage is printed as the project wrote it. A bug report is not embargoed |
+| The class (`severity::bug_reasons`) | A report is a bug when the verifier found that the calling application decides the trigger, or that an allocation or a system call has to fail, or did not establish who does (for a candidate promoted from a signal, whose trigger nobody judged, the misuse it carries is a reason beside that); when the reproducer injects an allocation failure (read from the run the record is made of, the last matched run that built, with the files it built and ran: the confirmation builds again from those files by the same command, one recorded before it did reused the binary and built nothing, and an earlier matched run built again without the injection is not what the record ships); when the reproducer calls a function that is not part of the interface or sets a field of a structure the project keeps to itself; when what was observed is a leak; or when the verifier quoted the project's security policy. Each reason is listed, and a policy passage is printed as the project wrote it. A bug report is not embargoed |
 | The severity | Computed from the observed signal's kind. Raised a step when input alone decides the trigger. Lowered a step each for a misuse of the interface (informational when the misuse breaks a quoted rule), a signal that did not repeat, a trigger that needs the environment to fail, and a reproducer that reaches past the interface. A bug is never rated above Medium. CVSS is not assessed |
 | The evidence level | Statically confirmed, reproduced, or reproduced with a validated patch |
 | The prose screen | The description may name only known functions and the observed signal, and may claim no capability or severity. A bug report may not call itself a vulnerability or speak of an attacker |

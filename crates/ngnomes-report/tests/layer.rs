@@ -423,12 +423,13 @@ async fn documented_behaviour_gets_no_advisory_whatever_reproduced_it() {
     fs::remove_dir_all(&data).ok();
 }
 
-/// A signal a reproduction ran into carries how the reproducer that
-/// raised it reached the defect. One that carries documented behaviour is
-/// documented behaviour, listed with its signal and never reported; one
-/// that carries a misuse with no rule against it was observed, not left
-/// out, and is not listed as a misuse reproduction never took in. Neither
-/// keeps the representative's own record from its advisory.
+/// A candidate promoted from a signal is listed by what its verdict says.
+/// One that is documented behaviour (its verdict quotes the rule its
+/// trigger breaks) is listed with its signal and never reported; one that
+/// carries a misuse with no rule against it, as `promote` gives it, was
+/// observed, not left out, and is not listed as a misuse reproduction
+/// never took in. Neither keeps the representative's own record from its
+/// advisory.
 #[tokio::test]
 async fn a_promoted_signal_is_listed_by_what_it_carries() {
     let root = fixture();

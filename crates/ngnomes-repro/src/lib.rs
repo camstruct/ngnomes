@@ -112,11 +112,16 @@ pub const BY_EXECUTION: &str = "execution";
 /// defect can be in.
 ///
 /// The signal came from the approach of the reproducer whose run raised
-/// it, so the candidate carries what the verdict of that reproducer's
-/// candidate (`from`) says of how its defect is reached: only by misusing
-/// the interface (with the documentation that rule rests on), only when
-/// the environment fails, and the configuration it needs. Who decides the
-/// trigger was never asked of it, and stays unknown (`decided_by`).
+/// it, so the candidate carries the misuse of the interface that the
+/// verdict of that reproducer's candidate (`from`) says reaches its
+/// defect: a reason it is a bug. Not the documentation that rule rests
+/// on: what it governs is the candidate's own call, and the signal need
+/// not come from it (a setup call before the misuse raises one too), so
+/// it makes the signal no documented behaviour. Not the failing
+/// environment or the configuration that verdict names either: they are
+/// that defect's trigger, and the signal's failing environment is its own
+/// run's (`ReproState::unexpected_injected`, on its record). Who decides
+/// the trigger was never asked of it, and stays unknown (`decided_by`).
 pub fn promote(functions: &[ngnomes_core::domain::FunctionRecord], from: &VulnerabilityCandidate, run: &ngnomes_core::domain::RunRecord, obs: &outcome::Observed) -> Option<VulnerabilityCandidate> {
     let sig = obs.signature.as_ref()?;
     // Only signals the *target* raised under a sanitizer are evidence of a
@@ -140,18 +145,7 @@ pub fn promote(functions: &[ngnomes_core::domain::FunctionRecord], from: &Vulner
     let family = outcome::family_for(sig);
     let reached = from.verification.as_ref().filter(|v| v.verdict.is_some() && v.verdict != Some(Verdict::Rejected));
     let api_misuse_only = reached.is_some_and(|v| v.api_misuse_only);
-    let contract = reached.filter(|v| v.api_misuse_only).map(|v| v.contract.clone()).unwrap_or_default();
-    let fault_only = reached.is_some_and(|v| v.fault_only);
-    let configuration = reached.map(|v| v.configuration.trim().to_string()).unwrap_or_default();
-    let how: Vec<String> = [
-        api_misuse_only.then(|| "only by misusing the interface".to_string()),
-        fault_only.then(|| "only when an allocation or a system call fails".to_string()),
-        (!configuration.is_empty()).then(|| format!("in a configuration that is not the default ({configuration})")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    let carried = if how.is_empty() { String::new() } else { format!("; reached as the reproducer of {} reaches that candidate's defect, by its verdict: {}", from.id, how.join(", ")) };
+    let carried = if api_misuse_only { format!("; raised by the reproducer of {}, whose defect its verdict says only a misuse of the interface reaches", from.id) } else { String::new() };
     Some(VulnerabilityCandidate {
         id: Uuid::new_v4(),
         title: format!("{} {} observed in {} while reproducing \"{}\"", sig.tool, sig.kind, func_name, from.title),
@@ -179,14 +173,14 @@ pub fn promote(functions: &[ngnomes_core::domain::FunctionRecord], from: &Vulner
             confidence: 0.9,
             attacker_reachable: false,
             api_misuse_only,
-            contract,
+            contract: vec![],
             rule: vec![],
             external_rule: String::new(),
             observable: String::new(),
             predicted_report: String::new(),
-            fault_only,
+            fault_only: false,
             policy: vec![],
-            configuration,
+            configuration: String::new(),
             remaining_cases: vec![],
             challenge: None,
             model: BY_EXECUTION.into(),
@@ -578,7 +572,7 @@ impl Layer for ReproductionLayer {
                 not_reproduced += 1;
             }
             // Unexpected signals → new candidates with their own reproducer record.
-            for (run, obs) in res.unexpected {
+            for (run, obs, injected) in res.unexpected {
                 let Some(sig) = &obs.signature else { continue };
                 if !seen_signatures.insert(sig.key()) {
                     continue;
@@ -596,6 +590,8 @@ impl Layer for ReproductionLayer {
                     r2.artifacts = run.artifacts.clone();
                     r2.runs = vec![run.clone()];
                     r2.notes = format!("promoted from an unexpected signal while reproducing {}", rep.id);
+                    // Its failing environment is its own run's.
+                    r2.allocation_failure_injected = injected;
                     ctx.store.put_candidate(ctx.scan, cand)?;
                     ctx.store.put_reproducer(ctx.scan, r2)?;
                     promoted += 1;
@@ -725,12 +721,14 @@ mod tests {
     }
 
     /// A promoted signal came from the approach of the reproducer whose
-    /// run raised it, so it carries what its candidate's verdict says of
-    /// how the defect is reached: a misuse of the interface with the
-    /// documentation it breaks, a failing environment, the configuration
-    /// it needs. Nothing else of that verdict is its own: who decides its
-    /// trigger was never asked, and stays unknown. A rejected verdict says
-    /// nothing of how a defect is reached.
+    /// run raised it, so it carries the misuse of the interface its
+    /// candidate's verdict says reaches that defect, as a reason it is a
+    /// bug. Not the documentation that rule rests on, which governs the
+    /// candidate's own call and so makes the signal no documented
+    /// behaviour, and not that defect's failing environment or
+    /// configuration: the signal's failing environment is its own run's.
+    /// Who decides its trigger was never asked, and stays unknown. A
+    /// rejected verdict says nothing of how a defect is reached.
     #[test]
     fn a_promoted_signal_carries_how_its_reproducer_reached_the_defect() {
         use ngnomes_core::domain::{ContractQuote, Trigger};
@@ -765,15 +763,16 @@ mod tests {
         let obs = outcome::Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig), ..Default::default() };
         let c = promote(&functions, &from, &RunRecord::default(), &obs).expect("a compiled function of its file");
         let v = c.verification.as_ref().unwrap();
-        assert_eq!((v.api_misuse_only, v.contract.clone(), v.fault_only, v.configuration.as_str()), (true, vec![quote], true, "built with REC_SHARED=1"));
-        assert!(c.documented_misuse() && c.misuse_only() && c.promoted(), "documented behaviour, as its reproducer's candidate is");
+        assert_eq!((v.api_misuse_only, v.contract.is_empty(), v.fault_only, v.configuration.as_str()), (true, true, false, ""));
+        assert!(c.misuse_only() && !c.documented_misuse() && c.promoted(), "a misuse, a reason it is a bug; another candidate's rule makes it no documented behaviour");
         assert_eq!(c.decided_by(), Trigger::Unknown, "who decides its trigger was never asked");
         assert!(!v.attacker_reachable && v.policy.is_empty() && v.predicted_report.is_empty(), "what the verdict says of the defect itself is not carried");
-        assert!(v.reasoning.contains(&format!("reached as the reproducer of {} reaches that candidate's defect, by its verdict: only by misusing the interface, only when an allocation or a system call fails, in a configuration that is not the default (built with REC_SHARED=1)", from.id)), "{}", v.reasoning);
+        assert!(v.reasoning.contains(&format!("raised by the reproducer of {}, whose defect its verdict says only a misuse of the interface reaches", from.id)), "{}", v.reasoning);
+        let _ = quote;
         let mut rejected = from.clone();
         rejected.verification.as_mut().unwrap().verdict = Some(Verdict::Rejected);
         let c = promote(&functions, &rejected, &RunRecord::default(), &obs).unwrap();
         let v = c.verification.as_ref().unwrap();
-        assert!(!v.api_misuse_only && v.contract.is_empty() && !v.fault_only && v.configuration.is_empty() && !v.reasoning.contains("reached as"), "{v:?}");
+        assert!(!v.api_misuse_only && v.contract.is_empty() && !v.fault_only && v.configuration.is_empty() && !v.reasoning.contains("raised by the reproducer"), "{v:?}");
     }
 }

@@ -861,12 +861,14 @@ figures are dev data.
 
 | Rule | Why |
 |---|---|
-| **A promoted candidate carries, from the verdict of the candidate whose reproducer raised its signal, the misuse of the interface with the documentation it was quoted from, the failing environment and the configuration the trigger needs.** | They say how the defect was reached, and the promoted signal was reached the same way: by the same driver, its calls, its injected failure, its build. A misuse with a quoted rule makes the promoted signal documented behaviour, as it makes the candidate's. |
-| **Who decides its trigger stays unknown**, and what the verdict says of the defect itself (the policy, the predicted report, whether input reaches it) is not carried. A rejected verdict carries nothing. | The promoted signal is another defect, and nobody asked who can cause it. A misuse or a failing environment in the driver is a reason it is a bug whatever input could do, so the report layer reads them beside the unknown trigger. Layer 4's intake never takes a promoted candidate in, whatever it carries: its record stands. |
+| **A promoted candidate carries, from the verdict of the candidate whose reproducer raised its signal, the misuse of the interface: a reason it is a bug.** | The signal was reached by the same driver and its calls, and a driver that misuses the interface is a reason its signal is a bug whatever input could do. |
+| **Not the documentation the misuse was quoted from, and not that defect's failing environment or configuration. Its failing environment is its own run's**, read from the files that run built and ran. | A quoted rule governs the call that breaks it, and the signal need not come from that call: one raised in a setup call before the misuse, or in code the misuse does not touch, would be made documented behaviour and go unreported. A failing environment and a configuration are that defect's trigger, not the signal's: a signal raised before the driver armed its injection would be marked all the same. Its own run says what it injected, as any record's does. |
+| **Who decides its trigger stays unknown**, and what the verdict says of the defect itself (the policy, the predicted report, whether input reaches it) is not carried. A rejected verdict carries nothing. | The promoted signal is another defect, and nobody asked who can cause it, so the report layer reads the misuse beside the unknown trigger. Layer 4's intake never takes a promoted candidate in, whatever it carries: its record stands. |
 
-On the census only the misuse could be carried: the verdicts that quote a rule,
-name a failing environment or a configuration are libXi's, whose six promoted
-records were raised under verdicts with none of them.
+On the census only the misuse could be carried, and that is the case the
+readers judged: the verdicts that quote a rule, name a failing environment or
+a configuration are libXi's, whose six promoted records were raised under
+verdicts with none of them.
 
 ## Layer 5 · Patch
 

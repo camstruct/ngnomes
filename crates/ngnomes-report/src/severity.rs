@@ -288,10 +288,10 @@ mod tests {
         assert_eq!(compute(&cand(true, false), Some(&r)), Severity::Medium);
     }
 
-    /// A signal a reproduction ran into carries how its reproducer reached
-    /// the defect, and who decides its trigger stays unknown: the report
-    /// layer reads the misuse and the failing environment from its
-    /// verdict as it does from a verifier's.
+    /// A signal a reproduction ran into carries the misuse its reproducer's
+    /// candidate's verdict names, and who decides its trigger stays
+    /// unknown: the report layer reads the misuse from its verdict as from
+    /// a verifier's, and its failing environment from its own record.
     #[test]
     fn a_promoted_candidate_is_classed_by_how_its_reproducer_reached_it() {
         let mut r = Reproducer::new(Uuid::new_v4());
@@ -304,13 +304,14 @@ mod tests {
         assert_eq!(promoted.decided_by(), Trigger::Unknown);
         assert_eq!(bug_reasons(&promoted, Some(&r)), vec!["whether input data alone can reach it was not established".to_string()]);
         assert_eq!(compute(&promoted, Some(&r)), Severity::Medium, "a bug, capped");
-        let v = promoted.verification.as_mut().unwrap();
-        (v.api_misuse_only, v.fault_only) = (true, true);
+        promoted.verification.as_mut().unwrap().api_misuse_only = true;
         assert_eq!(promoted.decided_by(), Trigger::Unknown, "its trigger stays unknown");
         let said = bug_reasons(&promoted, Some(&r)).join(" | ");
-        assert!(said.contains("was not established") && said.contains("in a way it was not meant to be used") && said.contains("needs an allocation or a system call to fail"), "{said}");
-        assert_eq!(compute(&promoted, Some(&r)), Severity::Low, "one step down for the misuse, one for the failing environment");
+        assert!(said.contains("was not established") && said.contains("in a way it was not meant to be used"), "{said}");
+        assert_eq!(compute(&promoted, Some(&r)), Severity::Medium, "one step down from High for the misuse");
         r.allocation_failure_injected = Some("xmlMemSetup".into());
-        assert!(!bug_reasons(&promoted, Some(&r)).join(" | ").contains("injects"), "the failing environment is said once");
+        let said = bug_reasons(&promoted, Some(&r)).join(" | ");
+        assert!(said.contains("the reproducer injects an allocation failure (`xmlMemSetup`)"), "its own run's failing environment: {said}");
+        assert_eq!(compute(&promoted, Some(&r)), Severity::Low, "and one for its run's injected failure");
     }
 }
