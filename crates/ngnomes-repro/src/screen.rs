@@ -1291,7 +1291,7 @@ pub fn allocation_failure_injection<'a>(sources: impl IntoIterator<Item = &'a st
     if run.contains("LD_PRELOAD=") {
         return Some("LD_PRELOAD".into());
     }
-    if let Some(limit) = ALLOCATOR_LIMITS.iter().find(|l| build.contains(**l) || run.contains(**l)) {
+    if let Some(limit) = allocator_limit(build).or_else(|| allocator_limit(run)) {
         return Some(format!("the sanitizer's allocation limit `{limit}`"));
     }
     None
@@ -1610,23 +1610,28 @@ pub fn is_runtime_setting(name: &str) -> bool {
 }
 
 /// The runtime setting a shell text names (a build or run command, a
-/// script a run may hand to a shell), whether it sets, changes, clears or
-/// reads it, or the command that would run without the harness's
-/// environment (`env -i`, `exec -c`). Comment lines are left out. Every
-/// run is made with the variant's own options, and a report is judged as
-/// they produce it.
+/// script a run may hand to a shell, an input it may read), whether it
+/// sets, changes, clears or reads it, as written or with the shell's
+/// quotes and backslashes gone (`'ASAN''_OPTIONS'`), or the command that
+/// would run without the harness's environment (`env -i`, `exec -c`).
+/// Every line is read: a line led by `#` is a comment to a shell but data
+/// to a heredoc or to a command that strips the `#`, and a comment has no
+/// cause to name the options. Every run is made with the variant's own
+/// options, and a report is judged as they produce it.
 pub fn runtime_options(text: &str) -> Option<String> {
-    for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
-        if let Some(w) = line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).find(|w| is_runtime_setting(w)) {
+    for line in text.lines() {
+        let plain = unquoted(line);
+        if let Some(w) = [line, plain.as_str()].into_iter().find_map(|l| l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).find(|w| is_runtime_setting(w))) {
             return Some(w.to_string());
         }
         for segment in line.split([';', '|', '&', '(', ')', '`']) {
             let words: Vec<String> = segment.split_whitespace().map(unquoted).collect();
             for (k, w) in words.iter().enumerate() {
                 // The options that empty the environment: `env -i`, `env -`,
-                // `env --ignore-environment`, and bash's `exec -c`.
+                // `env --ignore-environment` and every prefix of it that GNU
+                // getopt takes for it (`--ignore-env`), and bash's `exec -c`.
                 let clears = |o: &str| match w.rsplit('/').next().unwrap_or(w) {
-                    "env" => o == "-" || o == "--ignore-environment" || (o.starts_with('-') && !o.starts_with("--") && o.contains('i')),
+                    "env" => o == "-" || (o.len() > 2 && "--ignore-environment".starts_with(o)) || (o.starts_with('-') && !o.starts_with("--") && o.contains('i')),
                     "exec" => o.starts_with('-') && !o.starts_with("--") && o.contains('c'),
                     _ => false,
                 };
@@ -1642,10 +1647,24 @@ pub fn runtime_options(text: &str) -> Option<String> {
 /// Why a runtime setting a reproducer names is refused, in a few words.
 pub const RUNTIME_OPTIONS_OWN: &str = "the runtimes' options are the harness's: every run is made with the variant's own, and a report is judged as they produce it, so a reproducer sets, changes, clears and reads none of them";
 
-/// Whether a text sets one of the sanitizer allocator's limits, the way
-/// a reproducer would make an allocation fail through the runtime.
+/// Whether a text sets one of the sanitizer allocator's limits, or has a
+/// refused allocation return NULL, the way a reproducer would make an
+/// allocation fail through the runtime.
 pub fn limits_allocator(text: &str) -> bool {
-    ALLOCATOR_LIMITS.iter().any(|l| text.contains(l)) || text.contains("allocator_may_return_null")
+    allocator_limit(text).is_some() || ["allocator_may_return_null=1", "allocator_may_return_null=true"].iter().any(|o| text.contains(o))
+}
+
+/// The allocator limit a text sets to a value that limits: a number of
+/// megabytes other than 0, or a value it does not spell out (`=$CAP`). A
+/// limit of 0 is none, the runtime's default.
+fn allocator_limit(text: &str) -> Option<&'static str> {
+    ALLOCATOR_LIMITS.iter().copied().find(|l| {
+        text.match_indices(l).any(|(i, _)| {
+            let Some(value) = text[i + l.len()..].strip_prefix('=') else { return false };
+            let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+            digits.is_empty() || digits.bytes().any(|b| b != b'0')
+        })
+    })
 }
 
 /// The runtime setting a C or C++ source names, in a literal or as a
@@ -2024,7 +2043,7 @@ mod tests {
         ] {
             assert!(screen(file, text).is_some_and(|w| w.contains(&format!("`{word}`"))), "{file}: {text}");
         }
-        for text in ["#!/bin/sh\n# ASAN_OPTIONS are the harness's\n./r in.bin\n", "env FOO=1 ./r", "env -u FOO ./r", "echo asan_options; ./r --options", "MY_ASAN_OPTIONS=1 ./r", "exec ./r"] {
+        for text in ["env FOO=1 ./r", "env -u FOO ./r", "echo asan_options; ./r --options", "MY_ASAN_OPTIONS=1 ./r", "exec ./r", "env -- ./r"] {
             assert_eq!(runtime_options(text), None, "{text}");
         }
         assert_eq!(runtime_options("cc r.c -o r\nASAN_OPTIONS=detect_leaks=0 ./r").as_deref(), Some("ASAN_OPTIONS"));
@@ -2180,5 +2199,41 @@ mod tests {
         }
         assert_eq!(chosen_checks("cc -fsanitize=thread r.c", "-fsanitize=thread -fno-omit-frame-pointer -g -O1"), None, "the thread variant's own");
         assert_eq!(chosen_checks("cc -fsanitize=address r.c", "").as_deref(), Some("-fsanitize=address"), "without the variant's flags nothing is its own");
+    }
+
+    /// The runtimes' options are found however the shell is given their
+    /// names: quoted apart, escaped, through a prefix of env's long option,
+    /// and on a line a `#` leads, which is a heredoc's or an input's data
+    /// as often as a comment.
+    #[test]
+    fn the_runtimes_options_are_named_by_no_spelling() {
+        for (text, word) in [
+            ("env 'ASAN''_OPTIONS=max_allocation_size_mb=1' ./r", "ASAN_OPTIONS"),
+            ("env ASAN\\_OPTIONS=max_allocation_size_mb=1 ./r", "ASAN_OPTIONS"),
+            ("export \"ASAN\"_OPTIONS=allocator_may_return_null=1; ./r", "ASAN_OPTIONS"),
+            ("env --ignore-env ./r", "env --ignore-env"),
+            ("env --i ./r", "env --i"),
+            ("cat > .ngnomes-repro/run.sh <<'EOF'\n#ASAN_OPTIONS=max_allocation_size_mb=1\nEOF", "ASAN_OPTIONS"),
+            ("#!/bin/sh\n# ASAN_OPTIONS are the harness's\n./r in.bin\n", "ASAN_OPTIONS"),
+        ] {
+            assert_eq!(runtime_options(text).as_deref(), Some(word), "{text}");
+        }
+        // An input that `env $(sed 's/^#//' opts.txt) ./r` would hand on.
+        assert!(screen("opts.txt", "#ASAN_OPTIONS=max_allocation_size_mb=1\n").is_some_and(|w| w.contains("`ASAN_OPTIONS`")));
+        assert_eq!(runtime_options("env --unset=FOO --chdir=/tmp ./r"), None);
+    }
+
+    /// An allocator limit is one when it limits: `0` is the runtime's
+    /// default, no limit, and a record that set it injected no failure.
+    #[test]
+    fn an_allocator_limit_is_read_with_its_value() {
+        let src = ["int main(void){ return 0; }"];
+        for run in ["ASAN_OPTIONS=max_allocation_size_mb=0:hard_rss_limit_mb=0 ./r", "ASAN_OPTIONS=malloc_limit_mb=00 ./r", "ASAN_OPTIONS=allocator_may_return_null=1 ./r"] {
+            assert_eq!(allocation_failure_injection(src, "cc r.c -o r", run), None, "{run}");
+        }
+        for (run, limit) in [("ASAN_OPTIONS=detect_leaks=0:max_allocation_size_mb=10 ./r", "max_allocation_size_mb"), ("ASAN_OPTIONS=soft_rss_limit_mb=0:hard_rss_limit_mb=512 ./r", "hard_rss_limit_mb"), ("ASAN_OPTIONS=malloc_limit_mb=$CAP ./r", "malloc_limit_mb")] {
+            assert_eq!(allocation_failure_injection(src, "cc r.c -o r", run), Some(format!("the sanitizer's allocation limit `{limit}`")), "{run}");
+        }
+        assert!(!limits_allocator("ASAN_OPTIONS=max_allocation_size_mb=0:allocator_may_return_null=0 ./r") && limits_allocator("ASAN_OPTIONS=allocator_may_return_null=1 ./r") && limits_allocator("ASAN_OPTIONS=max_allocation_size_mb=1 ./r"));
     }
 }
