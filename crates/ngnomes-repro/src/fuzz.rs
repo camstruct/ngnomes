@@ -2801,7 +2801,7 @@ mod tests {
             trigger: Default::default(),
             created_at: now(),
         };
-        Target { candidate: c, file: file.into(), function: function.into(), range, landmark_lines: landmarks, scope_functions: vec![function.into()], place: crate::tools::Place::Own, variant: crate::sanitize::Variant::AddressUndefined, facts: Default::default() }
+        Target { candidate: c, file: file.into(), function: function.into(), range, landmark_lines: landmarks, scope_functions: vec![function.into()], place: crate::tools::Place::Own, record_use: None, variant: crate::sanitize::Variant::AddressUndefined, facts: Default::default() }
     }
 
     /// Coverage is read by file and line range: the function's own line,

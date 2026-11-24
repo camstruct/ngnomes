@@ -48,6 +48,12 @@ pub struct Target {
     pub scope_functions: Vec<String>,
     /// How a signal is placed against the candidate.
     pub place: Place,
+    /// Where the stored record a run repeats matched a use after free by
+    /// the stack that released the block: the function its use faulted
+    /// in. A later run whose use faults there again still fires, wherever
+    /// its block was released then: a change that moves the release and
+    /// leaves the stale use has not removed the defect.
+    pub record_use: Option<String>,
     pub variant: Variant,
     /// The static facts an observed state is decided against.
     pub facts: Arc<observe::Facts>,
@@ -78,9 +84,21 @@ impl Target {
 
     /// The target a stored record is judged against wherever it is run
     /// again: by the own-place rule when its matched run replays an input
-    /// a campaign found, and by the path rule otherwise.
+    /// a campaign found, and by the path rule otherwise. A replay that
+    /// matched a use after free by the stack that released its block (its
+    /// own stack is not at the candidate) is judged again by its use too
+    /// (`record_use`).
     pub fn for_record(self, record: &ngnomes_core::domain::Reproducer) -> Target {
-        Target { place: if record.found_by_campaign() { Place::Own } else { Place::Path }, ..self }
+        let place = if record.found_by_campaign() { Place::Own } else { Place::Path };
+        let mut t = Target { place, ..self };
+        if place == Place::Own && t.candidate.family == CweFamily::Temporal {
+            let used = record.matched_run().and_then(|r| r.signature.as_ref()).filter(|s| s.tool == "asan" && s.kind == "heap-use-after-free");
+            t.record_use = used.and_then(|s| match outcome::at_candidate(s, &t.spot()) {
+                outcome::Innermost::Elsewhere(frame) => Some(outcome::frame_function(&frame).to_string()),
+                _ => None,
+            });
+        }
+        t
     }
 
     /// Where the candidate is, for `outcome::at_candidate`.
@@ -748,7 +766,10 @@ fn judge_own(target: &Target, obs: &Observed, sig: &ngnomes_core::domain::CrashS
     let by_release = if release && !at.at_candidate() { Some(outcome::released_at(obs, &target.spot())).filter(outcome::Innermost::at_candidate) } else { None };
     let asked = by_release.as_ref().and_then(|_| release_asked(target, obs, sig));
     let released = by_release.filter(|_| asked.is_none());
-    if !at.at_candidate() && released.is_none() {
+    // The use the record matched by its release stack, faulting there
+    // again: the defect still fires, wherever its block went back now.
+    let again = release && asked.is_none() && released.is_none() && !at.at_candidate() && target.record_use.as_deref().is_some_and(|f| at.frame().is_some_and(|fr| outcome::frame_function(fr) == f));
+    if !at.at_candidate() && released.is_none() && !again {
         let freed = match &asked {
             Some(why) => format!(", and {why}"),
             None if release => format!(", and the block was not released by {}() or at most two calls below it", target.function),
@@ -787,6 +808,7 @@ fn judge_own(target: &Target, obs: &Observed, sig: &ngnomes_core::domain::CrashS
     let place = match (&at, &released) {
         (_, Some(outcome::Innermost::Below { frame: by, at: under })) => format!("in {frame}, of a block released in {by}, below {under}"),
         (_, Some(by)) => format!("in {frame}, of a block released in {}", by.frame().unwrap_or("?")),
+        _ if again => format!("in {frame}, the use the record matched, of a block now released elsewhere"),
         (outcome::Innermost::Below { at, .. }, None) => format!("in {frame}, below {at}"),
         _ => format!("at {frame}"),
     };
@@ -1353,7 +1375,7 @@ mod tests {
     }
 
     fn target() -> Arc<Target> {
-        Arc::new(Target { candidate: candidate(), file: "inflate.c".into(), function: "inflate".into(), range: (600, 1300), landmark_lines: vec![650], scope_functions: vec!["inflate".into(), "uncompress".into()], place: Place::Path, variant: Variant::AddressUndefined, facts: Default::default() })
+        Arc::new(Target { candidate: candidate(), file: "inflate.c".into(), function: "inflate".into(), range: (600, 1300), landmark_lines: vec![650], scope_functions: vec!["inflate".into(), "uncompress".into()], place: Place::Path, record_use: None, variant: Variant::AddressUndefined, facts: Default::default() })
     }
 
     fn settings() -> RunSettings {
@@ -1928,7 +1950,7 @@ mod tests {
             (c.function_name, c.primary_location.file, c.family) = ("rec_body".into(), PathBuf::from("src/rec.c"), CweFamily::Spatial);
             c.description = "rec_parse hands the record to rec_body, whose memcpy overflows".into();
             let scope = vec!["rec_body".into(), "rec_parse".into(), "rec_read".into(), "rec_len".into()];
-            Target { candidate: c, file: "src/rec.c".into(), function: "rec_body".into(), range: (6, 18), landmark_lines: vec![14], scope_functions: scope, place: Place::Own, variant: Variant::AddressUndefined, facts: Default::default() }
+            Target { candidate: c, file: "src/rec.c".into(), function: "rec_body".into(), range: (6, 18), landmark_lines: vec![14], scope_functions: scope, place: Place::Own, record_use: None, variant: Variant::AddressUndefined, facts: Default::default() }
         };
         let none = ReachabilitySignals::default();
         let run = |t: &Target, tool: &str, kind: &str, frames: &[&str]| {
@@ -1986,6 +2008,24 @@ mod tests {
         let within = ["rec_len src/rec.c:40", "rec_write src/rec.c:70", "rec_flush src/rec.c:75", "rec_close src/rec.c:88", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:6"];
         let own_call = freed(&dealloc, "heap-use-after-free", &within, &close);
         assert!(own_call.0 && own_call.1.contains("of a block released in rec_close src/rec.c:80"), "a use inside the release function's own call: {}", own_call.1);
+        // A stored record matched by its release stack is judged again by
+        // its use: a change that moves the release out of rec_body and
+        // leaves the stale read still fires; another use does not.
+        let mut stored = ngnomes_core::domain::Reproducer::new(temporal.candidate.id);
+        let uaf = ngnomes_core::domain::CrashSignature { tool: "asan".into(), kind: "heap-use-after-free".into(), frames: reader.iter().map(|f| f.to_string()).collect(), headline: String::new() };
+        stored.runs = vec![RunRecord { build_command: "cc r.c".into(), matched_expected: true, campaign: Some(0), signature: Some(uaf), ..Default::default() }];
+        let replayed = temporal.clone().for_record(&stored);
+        assert_eq!(replayed.record_use.as_deref(), Some("rec_read"));
+        let moved = ["rec_free src/rec.c:80", "rec_parse src/rec.c:22", harness];
+        no(freed(&temporal, "heap-use-after-free", &reader, &moved), "not released by rec_body()");
+        let still = freed(&replayed, "heap-use-after-free", &reader, &moved);
+        assert!(still.0 && still.1.contains("the use the record matched"), "{}", still.1);
+        no(freed(&replayed, "heap-use-after-free", &["rec_other src/rec.c:90", "rec_next src/rec.c:30", harness], &moved), "not released by rec_body()");
+        // A record matched by its use's own stack, or a driver's, carries none.
+        stored.runs[0].signature.as_mut().unwrap().frames = vec!["rec_len src/rec.c:40".into(), "rec_body src/rec.c:12".into(), harness.into()];
+        assert_eq!(temporal.clone().for_record(&stored).record_use, None);
+        stored.runs[0].campaign = None;
+        assert_eq!(temporal.clone().for_record(&stored).record_use, None);
         // Only a use after free is placed so, and only for the temporal family.
         no(freed(&temporal, "double-free", &reader, &["rec_body src/rec.c:16", "rec_parse src/rec.c:20", harness]), "the fault is elsewhere");
         let pointer = Target { candidate: VulnerabilityCandidate { family: CweFamily::Pointer, expected_signal: ExpectedSignal::Asan, ..own.candidate.clone() }, ..own.clone() };

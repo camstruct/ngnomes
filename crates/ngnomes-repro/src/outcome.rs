@@ -773,7 +773,7 @@ impl Innermost {
 
 /// The function a frame names, without the parameter list a C++ frame
 /// carries.
-fn frame_function(frame: &str) -> &str {
+pub fn frame_function(frame: &str) -> &str {
     let name = frame.split_whitespace().next().unwrap_or("");
     name.split('(').next().unwrap_or(name)
 }
