@@ -2366,6 +2366,7 @@ async fn a_cluster_is_reproduced_by_a_fuzzing_campaign() {
     assert_eq!(r.runs.len(), 2, "the replay, then its confirmation");
     assert!(last.matched_expected && last.campaign == Some(0) && !last.build_command.is_empty(), "the confirmation: {last:?}");
     assert_eq!((last.build_command.as_str(), last.run_command.as_str()), (replay.build_command.as_str(), replay.run_command.as_str()), "the replay's own commands");
+    assert_eq!(ngnomes_core::domain::Reproducer::matched_index_of(&r.runs), Some(1), "the confirmation, which built, is the run the record is made of, and it keeps the campaign");
     assert!(r.runs.iter().filter(|run| run.matched_expected).all(|run| run.campaign == Some(0)));
     let cmds = sb.commands();
     let cleared = cmds.iter().rposition(|x| *x == ngnomes_repro::tools::clear_command()).expect("emptied before the confirmation");
@@ -2465,7 +2466,7 @@ async fn a_campaign_replay_its_own_files_do_not_rebuild_is_not_self_contained() 
     // Its build was tried in an emptied directory holding the replay's files.
     let cmds = sb.commands();
     let cleared = cmds.iter().rposition(|x| *x == ngnomes_repro::tools::clear_command()).expect("emptied");
-    assert!(cmds[cleared..].iter().any(|x| *x == replay.build_command) && !cmds[cleared..].iter().any(|x| x.contains(&replay.run_command)), "built, never run: {:#?}", &cmds[cleared..]);
+    assert!(cmds[cleared..].contains(&replay.build_command) && !cmds[cleared..].iter().any(|x| x.contains(&replay.run_command)), "built, never run: {:#?}", &cmds[cleared..]);
     fs::remove_dir_all(&root).ok();
 }
 
@@ -2505,7 +2506,7 @@ async fn with_fuzzing_on_only_the_reproduction_container_drops_the_plain_build()
     assert!(cmds.iter().position(|x| x.starts_with("cd .ngnomes/build-san && make")).unwrap() < dropped && dropped < first_write, "gone before the replay's files are written: {cmds:#?}");
     assert!(!rig.build.commands().is_empty() && !rig.fuzz.commands().is_empty(), "the fuzzing build was made and a campaign ran");
     for (what, box_) in [("the fuzzing build", &rig.build), ("the campaign", &rig.fuzz), ("the probe", &rig.probe)] {
-        assert!(!box_.commands().iter().any(|x| *x == drop), "{what}'s container keeps what code made it with: {:#?}", box_.commands());
+        assert!(!box_.commands().contains(&drop), "{what}'s container keeps what code made it with: {:#?}", box_.commands());
     }
     let told = reproducing(&routing).iter().flat_map(|q| q.messages.clone()).filter(|m| m.role == Role::User).map(|m| m.content).collect::<Vec<_>>().join("\n");
     assert!(told.contains("The plain, uninstrumented build (`.ngnomes/build`) is not in this container."), "{told}");
