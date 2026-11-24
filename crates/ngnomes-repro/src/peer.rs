@@ -97,9 +97,139 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Plain hex (the peer's log, a stored script) as bytes: whole pairs only,
+/// so a line cut short in the middle of a byte gives no half byte.
 fn unhex(text: &str) -> Vec<u8> {
-    let t = text.trim().as_bytes();
-    t.chunks(2).filter_map(|c| std::str::from_utf8(c).ok().and_then(|s| u8::from_str_radix(s, 16).ok())).collect()
+    text.trim().as_bytes().chunks_exact(2).filter_map(|c| std::str::from_utf8(c).ok().and_then(|s| u8::from_str_radix(s, 16).ok())).collect()
+}
+
+/// The most bytes a reply holds; the peer holds no more.
+pub const MOST_BYTES: usize = 60_000;
+
+/// How a script writes bytes, for every message that refuses one.
+pub const HEX_FORM: &str = "two hex digits per byte; spaces and line breaks may stand between bytes, never inside one; `00*24` writes 24 bytes of 00";
+
+/// Whether a character only separates groups of bytes in a script's hex:
+/// whitespace of any kind, and the zero-width characters editors leave.
+fn separator(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}')
+}
+
+/// A character named so that it can be found: as itself when it is
+/// printable ASCII, by its code point otherwise.
+fn named(c: char) -> String {
+    match c {
+        '`' => "a backtick".into(),
+        c if c.is_ascii_graphic() => format!("`{c}`"),
+        c => format!("U+{:04X}", c as u32),
+    }
+}
+
+/// A group as quoted in a message: whole when short, its two ends when long.
+fn quoted(group: &[char]) -> String {
+    let shown = |cs: &[char]| cs.iter().map(|c| if c.is_control() { c.escape_debug().to_string() } else { c.to_string() }).collect::<String>();
+    if group.len() <= 24 {
+        shown(group)
+    } else {
+        format!("{}…{}", shown(&group[..10]), shown(&group[group.len() - 10..]))
+    }
+}
+
+/// Where a character of a script's hex stands: its line and column when the
+/// hex runs over several lines, as a dump does, else its character.
+fn place(chars: &[char], i: usize) -> String {
+    if !chars.contains(&'\n') {
+        return format!("character {}", i + 1);
+    }
+    let line = chars[..i].iter().filter(|&&c| c == '\n').count() + 1;
+    let column = i - chars[..i].iter().rposition(|&c| c == '\n').map_or(0, |n| n + 1) + 1;
+    format!("line {line}, column {column}")
+}
+
+/// Plain hex for bytes as a script's record keeps them: two digits per
+/// byte, and a run of eight or more equal bytes as `HH*N`, which
+/// `hex_bytes` reads back to the same bytes.
+pub fn canonical(bytes: &[u8]) -> String {
+    let mut groups: Vec<String> = Vec::new();
+    let mut plain = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let n = bytes[i..].iter().take_while(|&&b| b == bytes[i]).count();
+        if n >= 8 {
+            if !plain.is_empty() {
+                groups.push(std::mem::take(&mut plain));
+            }
+            groups.push(format!("{:02x}*{n}", bytes[i]));
+        } else {
+            plain.push_str(&hex(&bytes[i..i + n]));
+        }
+        i += n;
+    }
+    if !plain.is_empty() {
+        groups.push(plain);
+    }
+    groups.join(" ")
+}
+
+/// The bytes a script's hex gives, or what is wrong with it, said so that
+/// it can be mended in one step. The hex is groups of two-digit bytes,
+/// with whitespace (or a zero-width character) between groups and never
+/// inside a byte, so that a byte is always the two digits written
+/// together; a group `HH*N` writes byte HH N times. A position counts the
+/// characters of the text as written, from 1.
+pub fn hex_bytes(text: &str) -> std::result::Result<Vec<u8>, String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if separator(chars[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && !separator(chars[i]) {
+            i += 1;
+        }
+        groups.push((start, i));
+    }
+    let digits = |g: &[char]| g.iter().all(|c| c.is_ascii_hexdigit());
+    let mut out = Vec::new();
+    for (k, &(start, end)) in groups.iter().enumerate() {
+        let (g, group) = (&chars[start..end], k + 1);
+        if let Some(star) = g.iter().position(|&c| c == '*') {
+            let (byte, count) = (&g[..star], g[star + 1..].iter().collect::<String>());
+            let b = (byte.len() == 2 && digits(byte)).then(|| u8::from_str_radix(&byte.iter().collect::<String>(), 16).ok()).flatten();
+            let n = count.parse::<usize>().ok().filter(|n| (1..=MOST_BYTES).contains(n) && count.bytes().all(|d| d.is_ascii_digit()));
+            match (b, n) {
+                (Some(b), Some(n)) => out.extend(std::iter::repeat_n(b, n)),
+                _ => return Err(format!("group {group} (`{}`, at {}) is no repeat: a repeat is one byte of two hex digits and a count from 1 to {MOST_BYTES}, as `00*24`", quoted(g), place(&chars, start))),
+            }
+        } else if let Some(j) = g.iter().position(|c| !c.is_ascii_hexdigit()) {
+            return Err(format!("{} at {} (in group {group}, `{}`) is not a hex digit", named(g[j]), place(&chars, start + j), quoted(g)));
+        } else if !g.len().is_multiple_of(2) {
+            let n = g.len();
+            let count = format!("{n} digit{}", if n == 1 { "" } else { "s" });
+            let next = groups.get(k + 1).map(|&(a, b)| &chars[a..b]).filter(|h| digits(h) && !h.len().is_multiple_of(2));
+            return Err(match next {
+                // Two odd groups side by side: a space inside a byte, most often.
+                Some(h) => format!("group {group} (`{}`, at {}) has {count} and the group after it (`{}`) {} digit{}, both odd: a space stands inside a byte between them, or a digit is missing or extra in one", quoted(g), place(&chars, start), quoted(h), h.len(), if h.len() == 1 { "" } else { "s" }),
+                None if n > 16 => format!("group {group} (`{}`, at {}) has {count}, an odd number: a digit too many or too few in it. Write the reply as groups, a field to a group, and long runs as `00*N`, so that the stray digit can be found", quoted(g), place(&chars, start)),
+                None => format!("group {group} (`{}`, at {}) has {count}, an odd number: a digit too many or too few in it", quoted(g), place(&chars, start)),
+            });
+        } else {
+            out.extend(g.chunks(2).map(|p| (p[0].to_digit(16).unwrap_or(0) * 16 + p[1].to_digit(16).unwrap_or(0)) as u8));
+        }
+        if out.len() > MOST_BYTES {
+            return Err(format!("more than {MOST_BYTES} bytes by group {group} (at {}): a reply is at most {MOST_BYTES} bytes", place(&chars, start)));
+        }
+    }
+    Ok(out)
+}
+
+/// The bytes of a script's hex field once `check` has passed it (`prepare`
+/// checks before it writes): never another reading of hex that fails.
+fn bytes_of(hex: &str) -> Vec<u8> {
+    hex_bytes(hex).unwrap_or_default()
 }
 
 /// The peer's specification file: addresses, and every reply as hex with
@@ -110,10 +240,10 @@ pub fn spec(script: &PeerScript, session: &Session) -> String {
         let (host, port) = addr.split_once(':').unwrap_or((addr, "0"));
         out.push_str(&format!("{verb} {host} {port}\n"));
         if !l.greeting.is_empty() || !l.greeting_hex.is_empty() {
-            out.push_str(&format!("greet {}{}\n", hex(session.fill(&l.greeting).as_bytes()), hex(&unhex(&l.greeting_hex))));
+            out.push_str(&format!("greet {}{}\n", hex(session.fill(&l.greeting).as_bytes()), hex(&bytes_of(&l.greeting_hex))));
         }
         for r in &l.replies {
-            out.push_str(&format!("reply {} {}{}\n", u8::from(r.close), hex(session.fill(&r.send).as_bytes()), hex(&unhex(&r.hex))));
+            out.push_str(&format!("reply {} {}{}\n", u8::from(r.close), hex(session.fill(&r.send).as_bytes()), hex(&bytes_of(&r.hex))));
         }
     };
     // Listener indices are fixed: 0 the named peer, 1 the second, 2 the
@@ -131,17 +261,24 @@ pub fn spec(script: &PeerScript, session: &Session) -> String {
     out
 }
 
-/// Limits a script must keep; the peer holds no more.
+/// Limits a script must keep, and bytes it can send; the peer holds no
+/// more. Every refusal names the listener and the reply it is about.
 pub fn check(script: &PeerScript) -> std::result::Result<(), String> {
-    for l in std::iter::once(&script.named).chain(script.other.iter()).chain(script.dial.iter()) {
+    let listeners = [("the first listener", Some(&script.named)), ("`other`", script.other.as_ref()), ("`dial`", script.dial.as_ref())];
+    for (name, l) in listeners.into_iter().filter_map(|(n, l)| l.map(|l| (n, l))) {
         if l.replies.len() > 32 {
-            return Err("a listener answers at most 32 messages".into());
+            return Err(format!("{name} has {} replies: a listener answers at most 32 messages", l.replies.len()));
         }
-        if l.replies.iter().any(|r| r.send.len() + r.hex.len() / 2 > 60_000) || l.greeting.len() + l.greeting_hex.len() / 2 > 60_000 {
-            return Err("a reply is at most 60000 bytes".into());
-        }
-        if let Some(bad) = l.replies.iter().map(|r| &r.hex).chain(std::iter::once(&l.greeting_hex)).find(|h| h.len() % 2 != 0 || !h.bytes().all(|b| b.is_ascii_hexdigit())) {
-            return Err(format!("`{}` is not hex: two hex digits per byte, nothing else", bad.chars().take(40).collect::<String>()));
+        let fits = |what: String, field: &str, text: &str, hex: &str| -> std::result::Result<(), String> {
+            let n = text.len() + hex_bytes(hex).map_err(|e| format!("{what}: `{field}` is not hex: {e} ({HEX_FORM})"))?.len();
+            if n > MOST_BYTES {
+                return Err(format!("{what} is {n} bytes: a reply is at most {MOST_BYTES} bytes"));
+            }
+            Ok(())
+        };
+        fits(format!("the greeting of {name}"), "greeting_hex", &l.greeting, &l.greeting_hex)?;
+        for (i, r) in l.replies.iter().enumerate() {
+            fits(format!("reply {} of {name}", i + 1), "hex", &r.send, &r.hex)?;
         }
     }
     if script.named.replies.is_empty() && script.named.greeting.is_empty() && script.named.greeting_hex.is_empty() && script.other.is_none() && script.dial.is_none() {
@@ -161,8 +298,27 @@ pub async fn prepare(sandbox: &dyn Sandbox, script: &PeerScript, session: &Sessi
             return Ok(Err(format!("the loopback peer could not be compiled: {}", ngnomes_agent::truncate(&out.describe(), 600))));
         }
     }
+    if let Err(e) = check(script).and_then(|()| filled_fits(script, session)) {
+        return Ok(Err(e));
+    }
     sandbox.exec(&write_command(&format!("{d}/spec"), &spec(script, session)), &opts).await?;
     Ok(Ok(()))
+}
+
+/// Whether every reply, its placeholders filled in, is within what the
+/// peer reads in one message.
+fn filled_fits(script: &PeerScript, session: &Session) -> std::result::Result<(), String> {
+    let listeners = [("the first listener", Some(&script.named)), ("`other`", script.other.as_ref()), ("`dial`", script.dial.as_ref())];
+    for (name, l) in listeners.into_iter().filter_map(|(n, l)| l.map(|l| (n, l))) {
+        let sizes = std::iter::once(("the greeting".to_string(), session.fill(&l.greeting).len() + bytes_of(&l.greeting_hex).len()))
+            .chain(l.replies.iter().enumerate().map(|(i, r)| (format!("reply {}", i + 1), session.fill(&r.send).len() + bytes_of(&r.hex).len())));
+        for (what, n) in sizes {
+            if n > MOST_BYTES {
+                return Err(format!("{what} of {name} is {n} bytes once its placeholders are filled in: a reply is at most {MOST_BYTES} bytes"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `run` with the peer up around it: started, awaited, stopped; the
@@ -452,9 +608,78 @@ mod tests {
         // A protocol that is not text: bytes as hex, after any text.
         let binary = PeerScript { named: PeerListener { greeting_hex: "ff00".into(), replies: vec![PeerReply { send: "A".into(), hex: "d000".into(), close: false }], ..Default::default() }, ..Default::default() };
         assert_eq!(spec(&binary, &s), "listen 127.0.0.1 18080\ngreet ff00\nreply 0 41d000\n");
-        let odd = PeerScript { named: PeerListener { replies: vec![PeerReply { hex: "d0 00".into(), ..Default::default() }], ..Default::default() }, ..Default::default() };
-        assert!(check(&odd).unwrap_err().contains("is not hex"));
+        // Whitespace stands between bytes, never inside one: a hex dump
+        // written with spaces and line breaks sends the same bytes.
+        let spaced = PeerScript { named: PeerListener { greeting_hex: "ab cd".into(), replies: vec![PeerReply { hex: "d000\n 0a".into(), ..Default::default() }], ..Default::default() }, ..Default::default() };
+        assert!(check(&spaced).is_ok());
+        assert_eq!(spec(&spaced, &s), "listen 127.0.0.1 18080\ngreet abcd\nreply 0 d0000a\n");
+        // What is wrong is said where it is: the listener, the reply, the
+        // group and the character of the text as written.
+        let reply = |hex: &str| PeerScript { named: PeerListener { replies: vec![PeerReply { send: "A".into(), ..Default::default() }, PeerReply { hex: hex.into(), ..Default::default() }], ..Default::default() }, ..Default::default() };
+        let odd = check(&reply("d0 0")).unwrap_err();
+        assert!(odd.starts_with("reply 2 of the first listener: `hex` is not hex: group 2 (`0`, at character 4) has 1 digit, an odd number: a digit too many or too few in it ("), "{odd}");
+        let other = PeerScript { other: Some(PeerListener { greeting_hex: "f".into(), ..Default::default() }), ..spaced.clone() };
+        let e = check(&other).unwrap_err();
+        assert!(e.starts_with("the greeting of `other`: `greeting_hex` is not hex: group 1 (`f`, at character 1) has 1 digit"), "{e}");
+        let dial = PeerScript { dial: Some(PeerListener { replies: vec![PeerReply { hex: "zz".into(), ..Default::default() }], ..Default::default() }), ..spaced.clone() };
+        let e = check(&dial).unwrap_err();
+        assert!(e.starts_with("reply 1 of `dial`: `hex` is not hex: `z` at character 1 (in group 1, `zz`)"), "{e}");
+        let many = PeerScript { named: PeerListener { replies: vec![PeerReply { send: "x".into(), ..Default::default() }; 33], ..Default::default() }, ..Default::default() };
+        assert!(check(&many).unwrap_err().starts_with("the first listener has 33 replies"));
         assert!(parse_log("ready\nopen 0 0\nrecv 0 0 101000044d515454\n").describe().contains("    hex: 101000044d515454\n"));
+    }
+
+    #[test]
+    fn a_byte_is_two_digits_written_together() {
+        assert_eq!(hex_bytes("01 00 0b00\n1d\u{200b}ff\u{a0}").unwrap(), vec![0x01, 0x00, 0x0b, 0x00, 0x1d, 0xff]);
+        assert_eq!(hex_bytes("").unwrap(), Vec::<u8>::new());
+        assert_eq!(hex_bytes("1d 00*3 FF").unwrap(), vec![0x1d, 0, 0, 0, 0xff]);
+        // A space inside a byte goes with a miscount: it is refused, never
+        // read as a separator that regroups the digits.
+        assert!(hex_bytes("1 2 3 4").unwrap_err().starts_with("group 1 (`1`, at character 1) has 1 digit and the group after it (`2`) 1 digit, both odd: a space stands inside a byte between them"));
+        assert!(hex_bytes("01 0 b 00").unwrap_err().starts_with("group 2 (`0`, at character 4) has 1 digit and the group after it (`b`) 1 digit, both odd"));
+        assert!(hex_bytes("0000000 01 00 0b 00\n0000006").unwrap_err().starts_with("group 1 (`0000000`, at line 1, column 1) has 7 digits, an odd number: a digit too many or too few in it"));
+        // A dump's lines are counted as written.
+        assert!(hex_bytes("01 00\n0b 0\n").unwrap_err().starts_with("group 4 (`0`, at line 2, column 4) has 1 digit"));
+        // Positions count the text as written; a long group is quoted by its ends.
+        let long = format!("{}0g 00", "ab ".repeat(300));
+        let e = hex_bytes(&long).unwrap_err();
+        assert!(e.starts_with("`g` at character 902 (in group 301, `0g`) is not a hex digit"), "{e}");
+        // A long group with a stray digit cannot be searched: the answer
+        // says how to write it so that the next one can.
+        let run = "00".repeat(40) + "0";
+        let e = hex_bytes(&run).unwrap_err();
+        assert!(e.starts_with("group 1 (`0000000000…0000000000`, at character 1) has 81 digits, an odd number") && e.contains("long runs as `00*N`"), "{e}");
+        // A character that cannot be seen is named by its code point;
+        // whitespace and zero-width characters only separate.
+        assert!(hex_bytes("ff\u{7f}00").unwrap_err().starts_with("U+007F at character 3"));
+        assert!(hex_bytes("ff`00").unwrap_err().starts_with("a backtick at character 3"));
+        // A repeat is one byte and a count within a reply's size.
+        let too_many = format!("00*{}", MOST_BYTES + 1);
+        for bad in ["0*3", "+0*3", "+f*2", "00*", "00*0", "00*x", "00*+3", "000*2", too_many.as_str()] {
+            assert!(hex_bytes(bad).unwrap_err().contains("is no repeat"), "{bad}");
+        }
+        assert!(hex_bytes(&format!("00*{MOST_BYTES} 00")).unwrap_err().starts_with("more than 60000 bytes by group 2"));
+        // A line of the peer's log cut short in a byte gives no half byte.
+        assert_eq!(unhex("abab0"), vec![0xab, 0xab]);
+        // The record keeps runs as repeats, which read back to the same bytes.
+        let bytes = [&[0x1d][..], &[0u8; 30][..], &[0xff, 0x00, 0x00][..]].concat();
+        assert_eq!(canonical(&bytes), "1d 00*30 ff0000");
+        assert_eq!(hex_bytes(&canonical(&bytes)).unwrap(), bytes);
+        assert_eq!(canonical(&[1, 0, 11, 0]), "01000b00");
+        assert_eq!(canonical(&[]), "");
+    }
+
+    #[test]
+    fn a_reply_is_measured_with_its_placeholders_filled_in() {
+        // Short enough as written (the canary is longer than its
+        // placeholder), too long once each placeholder is filled in.
+        let session = Session::fixed(None);
+        let k = MOST_BYTES / session.canary.len() + 1;
+        let big = PeerScript { named: PeerListener { replies: vec![PeerReply { send: "{{canary}}".repeat(k), ..Default::default() }], ..Default::default() }, ..Default::default() };
+        assert!(check(&big).is_ok());
+        assert!(filled_fits(&big, &session).unwrap_err().starts_with("reply 1 of the first listener is "), "{:?}", filled_fits(&big, &session));
+        assert!(filled_fits(&script(), &session).is_ok());
     }
 
     #[test]

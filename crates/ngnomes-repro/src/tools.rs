@@ -690,33 +690,67 @@ pub fn prediction_of(args: &Value) -> std::result::Result<StatePrediction, Strin
     Ok(StatePrediction::WriteOutsideObject { at, object, side })
 }
 
-/// The peer a tool call scripts, if any, or what is wrong with it.
+/// The peer a tool call scripts, if any, or what is wrong with it. Hex is
+/// kept as the plain digits of the bytes it gives (`peer::hex_bytes`, then
+/// `peer::canonical`), so that the record and every replay hold what the
+/// peer sends; a field of the wrong type is refused, never read as empty.
 pub fn peer_of(args: &Value) -> std::result::Result<Option<PeerScript>, String> {
     let p = &args["peer"];
     if p.is_null() {
         return Ok(None);
     }
-    let listener = |v: &Value| -> std::result::Result<PeerListener, String> {
+    let text = |v: &Value, field: &str, what: &str| -> std::result::Result<String, String> {
+        match &v[field] {
+            Value::Null => Ok(String::new()),
+            Value::String(t) => Ok(t.clone()),
+            _ => Err(format!("{what}: `{field}` is text, a JSON string")),
+        }
+    };
+    let hex_field = |v: &Value, field: &str, what: &str| -> std::result::Result<String, String> {
+        match &v[field] {
+            Value::Null => Ok(String::new()),
+            Value::String(h) => peer::hex_bytes(h).map(|b| peer::canonical(&b)).map_err(|e| format!("{what}: `{field}` is not hex: {e} ({})", peer::HEX_FORM)),
+            _ => Err(format!("{what}: `{field}` is a string of hex digits, as \"01 00 0b 00\"")),
+        }
+    };
+    let listener = |v: &Value, name: &str| -> std::result::Result<PeerListener, String> {
+        let list = match &v["replies"] {
+            Value::Null => &[][..],
+            Value::Array(a) => a.as_slice(),
+            _ => return Err(format!("`replies` of {name} is a list: [{{\"send\": text, \"hex\": bytes, \"close\": bool}}, …]")),
+        };
         let mut replies = Vec::new();
-        for r in v["replies"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        for (i, r) in list.iter().enumerate() {
+            let what = format!("reply {} of {name}", i + 1);
             match r {
                 Value::String(send) => replies.push(PeerReply { send: send.clone(), ..Default::default() }),
-                Value::Object(_) => replies.push(PeerReply { send: r["send"].as_str().unwrap_or("").to_string(), hex: r["hex"].as_str().unwrap_or("").trim().to_string(), close: r["close"].as_bool().unwrap_or(false) }),
-                _ => return Err("a reply is {\"send\": text, \"hex\": bytes, \"close\": bool}".into()),
+                Value::Object(_) => {
+                    let close = match &r["close"] {
+                        Value::Null => false,
+                        Value::Bool(b) => *b,
+                        _ => return Err(format!("{what}: `close` is true or false")),
+                    };
+                    replies.push(PeerReply { send: text(r, "send", &what)?, hex: hex_field(r, "hex", &what)?, close });
+                }
+                _ => return Err(format!("{what}: a reply is text, or {{\"send\": text, \"hex\": bytes, \"close\": bool}}")),
             }
         }
-        Ok(PeerListener { greeting: v["greeting"].as_str().unwrap_or("").to_string(), greeting_hex: v["greeting_hex"].as_str().unwrap_or("").trim().to_string(), replies })
+        Ok(PeerListener { greeting: text(v, "greeting", &format!("the greeting of {name}"))?, greeting_hex: hex_field(v, "greeting_hex", &format!("the greeting of {name}"))?, replies })
     };
     if !p.is_object() {
         return Err("`peer` is an object: {\"greeting\": text, \"replies\": [{\"send\": text, \"close\": bool}], \"other\": {…}}".into());
     }
-    let section = |name: &str| if p[name].is_object() { listener(&p[name]).map(Some) } else { Ok(None) };
-    let script = PeerScript { named: listener(p)?, other: section("other")?, dial: section("dial")? };
+    let section = |key: &str, name: &str| match &p[key] {
+        Value::Null => Ok(None),
+        v @ Value::Object(_) => listener(v, name).map(Some),
+        _ => Err(format!("{name} is an object, as the peer itself is: {{\"greeting\": …, \"replies\": […]}}")),
+    };
+    let script = PeerScript { named: listener(p, "the first listener")?, other: section("other", "`other`")?, dial: section("dial", "`dial`")? };
     peer::check(&script)?;
     Ok(Some(script))
 }
 
-const PEER_SCHEMA: &str = r#"{"type":"object","description":"Start the harness's loopback peer around the run. The reproducer opens no socket: it gives the target the address in $NGNOMES_PEER (also $NGNOMES_PEER_HOST, $NGNOMES_PEER_PORT). The peer answers each message it receives with the next reply, records every byte, and interprets nothing. In the text, {{peer}} and {{other}} are the two listeners' host:port and {{canary}} is $NGNOMES_CANARY.","properties":{"greeting":{"type":"string","description":"sent when a connection is accepted, for a server that speaks first"},"greeting_hex":{"type":"string","description":"greeting bytes as hex, for a protocol that is not text"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string","description":"text to send"},"hex":{"type":"string","description":"bytes to send, as hex (after `send` if both are given): use it for a binary protocol, where a byte above 0x7f cannot be written as text"},"close":{"type":"boolean","description":"close the connection after sending"}}}},"other":{"type":"object","description":"a second listener on another loopback host. The reproducer is never told its address: the target can only learn it from a reply of the first that contains {{other}} (a redirect, a referral)","properties":{"greeting":{"type":"string"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string"},"hex":{"type":"string"},"close":{"type":"boolean"}}}}}},"dial":{"type":"object","description":"for a target that is itself a server: the peer connects to it. Make the target listen on $NGNOMES_TARGET_PORT (127.0.0.1; also $NGNOMES_TARGET as host:port) and return when the connection ends; the peer keeps trying until the target answers, sends `greeting` on connecting when the client speaks first, and then one reply per message the target sends","properties":{"greeting":{"type":"string"},"greeting_hex":{"type":"string"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string"},"hex":{"type":"string"},"close":{"type":"boolean"}}}}}}}}"#;
+const PEER_SCHEMA: &str = r#"{"type":"object","description":"Start the harness's loopback peer around the run. The reproducer opens no socket: it gives the target the address in $NGNOMES_PEER (also $NGNOMES_PEER_HOST, $NGNOMES_PEER_PORT). The peer answers each message it receives with the next reply, records every byte, and interprets nothing. In the text, {{peer}} and {{other}} are the two listeners' host:port and {{canary}} is $NGNOMES_CANARY.","properties":{"greeting":{"type":"string","description":"sent when a connection is accepted, for a server that speaks first"},"greeting_hex":{"type":"string","description":"greeting bytes as hex, for a protocol that is not text, written as a reply's `hex`"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string","description":"text to send"},"hex":{"type":"string","description":"bytes to send, as hex (after `send` if both are given): use it for a binary protocol, where a byte above 0x7f cannot be written as text. Two hex digits per byte; spaces and line breaks may stand between bytes, never inside one; `00*24` writes 24 bytes of 00"},"close":{"type":"boolean","description":"close the connection after sending"}}}},"other":{"type":"object","description":"a second listener on another loopback host. The reproducer is never told its address: the target can only learn it from a reply of the first that contains {{other}} (a redirect, a referral)","properties":{"greeting":{"type":"string"},"greeting_hex":{"type":"string","description":"greeting bytes as hex, as in the first listener's replies"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string"},"hex":{"type":"string","description":"bytes as hex, as in the first listener's replies"},"close":{"type":"boolean"}}}}}},"dial":{"type":"object","description":"for a target that is itself a server: the peer connects to it. Make the target listen on $NGNOMES_TARGET_PORT (127.0.0.1; also $NGNOMES_TARGET as host:port) and return when the connection ends; the peer keeps trying until the target answers, sends `greeting` on connecting when the client speaks first, and then one reply per message the target sends","properties":{"greeting":{"type":"string"},"greeting_hex":{"type":"string","description":"greeting bytes as hex, as in the first listener's replies"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string"},"hex":{"type":"string","description":"bytes as hex, as in the first listener's replies"},"close":{"type":"boolean"}}}}}}}}"#;
 
 fn peer_schema() -> Value {
     serde_json::from_str(PEER_SCHEMA).unwrap_or(Value::Null)
@@ -973,6 +1007,34 @@ mod tests {
         assert_eq!(script.other.unwrap().replies[0].send, "ok");
         assert!(peer_of(&json!({"peer": "127.0.0.1"})).is_err());
         assert!(peer_of(&json!({"peer": {}})).unwrap_err().contains("nothing to say"));
+        // Hex written as a dump, with spaces and line breaks between bytes
+        // and repeats, is kept as the plain digits of the bytes it gives.
+        let dump = peer_of(&json!({"peer": {"greeting_hex": "ff 00", "replies": [{"hex": "01 00 0b 00\n1d 00*3"}]}})).unwrap().unwrap();
+        assert_eq!((dump.named.greeting_hex.as_str(), dump.named.replies[0].hex.as_str()), ("ff00", "01000b001d000000"));
+        let odd = peer_of(&json!({"peer": {"replies": [{"hex": "01 00 0b 0"}]}})).unwrap_err();
+        assert!(odd.starts_with("reply 1 of the first listener: `hex` is not hex: group 4 (`0`, at character 10) has 1 digit"), "{odd}");
+        // Bytes given as anything but a string are refused, not sent as none.
+        assert!(peer_of(&json!({"peer": {"replies": [{"hex": [1, 0, 11]}]}})).unwrap_err().starts_with("reply 1 of the first listener: `hex` is a string of hex digits"));
+        assert!(peer_of(&json!({"peer": {"replies": ["x"], "other": {"greeting_hex": 7}}})).unwrap_err().starts_with("the greeting of `other`: `greeting_hex` is a string"));
+        // So is every other field of the wrong type: none is read as empty.
+        for (bad, says) in [
+            (json!({"replies": [{"send": 5, "hex": "00"}]}), "reply 1 of the first listener: `send` is text"),
+            (json!({"replies": [{"send": "a", "close": "true"}]}), "reply 1 of the first listener: `close` is true or false"),
+            (json!({"replies": {"send": "a"}}), "`replies` of the first listener is a list"),
+            (json!({"replies": ["a"], "other": ["x"]}), "`other` is an object"),
+            (json!({"replies": ["a"], "dial": "x"}), "`dial` is an object"),
+            (json!({"replies": [7]}), "reply 1 of the first listener: a reply is text"),
+        ] {
+            let e = peer_of(&json!({"peer": bad})).unwrap_err();
+            assert!(e.starts_with(says), "{e}");
+        }
+        // Long runs are kept as repeats, so a record stays the size of what was written.
+        let runs = peer_of(&json!({"peer": {"replies": [{"hex": "1d 00*4000 ff"}]}})).unwrap().unwrap();
+        assert_eq!(runs.named.replies[0].hex, "1d 00*4000 ff");
+        // The schema the run tools show parses: without it they would offer no `peer`.
+        let schema = peer_schema();
+        assert!(schema["properties"]["replies"]["items"]["properties"]["hex"]["description"].as_str().unwrap().contains("`00*24`"));
+        assert!(schema["properties"]["other"]["properties"]["greeting_hex"].is_object() && schema["properties"]["dial"]["properties"]["greeting_hex"]["description"].is_string());
         // The files that hold the second listener's address are the harness's own.
         assert_eq!(peer_private("cat .ngnomes-repro/.peer/spec"), Some(".peer/spec"));
         assert_eq!(peer_private("fopen(getenv(\"NGNOMES_PEER_RECORD\"), \"rb\")"), None);
@@ -1004,6 +1066,18 @@ mod tests {
                 assert!(r.content.contains("MATCH: hang observed as predicted"), "every message answered, the target still did not finish: a hang. {}", r.content);
             }
         }
+        // A script written as a dump reaches the peer, and the record, as
+        // the bytes it gives.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on("test -x", 1, "");
+        sb.on_stdout("NGNOMES-PEER-RECORD", answered);
+        sb.on_stdout("gcov", "NO_GCDA");
+        let (ev, _) = evidence();
+        let state = SharedState::default();
+        let run = RunReproducer { sandbox: sb.clone(), state: Arc::clone(&state), target: Arc::clone(&hang), settings: settings(), evidence: ev };
+        run.call(json!({"build": "cc repro.c -o out", "run": ".ngnomes-repro/repro", "peer": {"replies": [{"hex": "01 00 0b 00\n1d 00*3"}]}})).await.unwrap();
+        assert!(sb.commands().iter().any(|c| c.contains(".peer/spec") && c.contains("reply 0 01000b001d000000\n")), "{:?}", sb.commands());
+        assert_eq!(state.lock().unwrap().runs[0].peer.as_ref().map(|p| p.named.replies[0].hex.clone()), Some("01000b001d000000".to_string()));
         // The record keeps what was said after the last reply, per connection.
         let one = PeerScript { named: PeerListener { replies: vec![PeerReply::default()], ..Default::default() }, other: Some(PeerListener { replies: vec![PeerReply::default()], ..Default::default() }), ..Default::default() };
         let rec = peer::parse_log("ready\nopen 0 0\nrecv 0 0 aa\nsent 0 0 1\nrecv 0 0 bbcc\nopen 1 0\nrecv 1 0 dd\nsent 1 0 1\n");

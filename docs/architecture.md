@@ -794,9 +794,17 @@ and as unknown otherwise.
 **The loopback peer** serves defects that show only when the target talks to a
 server: a reply it parses, a redirect it follows, something it sends. Both run
 tools take a `peer` script: a greeting and a list of replies, as text or as bytes
-in hex. Code compiles a fixed C program in the container and starts it around each
-execution on a loopback address, which the reproducer hands to the target through
-its API; a `dial` part makes the peer the client of a target that listens.
+in hex. Hex is written as a dump is: spaces and line breaks may stand between
+bytes, never inside one, and `00*24` writes 24 bytes of 00, so that long runs of
+padding need not be counted out digit by digit. The script is kept as the plain
+hex of the bytes it gives (a run of eight or more equal bytes as a repeat), which
+the record and every replay hold. A script the peer cannot send is refused, as is
+a field of the wrong type, with the listener, the reply, the group and where it
+stands (its line and column in a dump), and with a hint for an odd group: a space
+inside a byte, a stray digit, or a group too long to search. Code compiles a fixed
+C program in the container and starts it around each execution on a loopback
+address, which the reproducer hands to the target through its API; a `dial` part
+makes the peer the client of a target that listens.
 
 - The peer answers each message with the next reply, logs every byte it receives,
   and interprets nothing. It speaks plain TCP. A driver may read the log to assert
