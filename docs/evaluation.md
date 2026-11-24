@@ -100,16 +100,16 @@ KiB a set.
 |---|---|---|---|---|---|
 | curl | dev | 2 | 12 + 6 | 8 + 5 | decisions about trust and state |
 | OpenSSL | dev | 2 | 11 + 6 | 9 + 6 | bounds, absent fields |
-| FFmpeg | held-out | 2 | 17 + 14 | 12 + 12 | resources, bounds |
+| FFmpeg | held-out | 2 | 17 + 15 | 12 + 12 | resources, bounds |
 | SSSD | held-out | 2 | 14 + 7 | 12 + 7 | bounds, absent fields |
 | krb5 | held-out | 1 | 10 | 10 | resources |
 | libXi | dev | 1 | 7 | 4 | bounds |
-| GnuTLS | held-out | 1 | 6 | 6 | bounds, encodings |
+| GnuTLS | held-out | 1 | 6 | 7 | bounds, encodings |
 | Wireshark | held-out | 1 | 6 | 6 | bounds |
 | glibc | held-out | 1 | 4 | 4 | bounds, lifetimes |
 
-120 defects in all, one per fixing commit, 78 of them in projects held
-out for every layer, of which 70 were fixed after June 2026. Records that
+121 defects in all, one per fixing commit, 79 of them in projects held
+out for every layer, of which 71 were fixed after June 2026. Records that
 name one fixing commit are one defect: counted apart, one point at the
 fix of FFmpeg's, krb5's and SSSD's shared fixes would have counted as two
 found, and FFmpeg's second set is now the tree at which the most distinct
@@ -124,7 +124,7 @@ holds sets made from the records together with the project's own recent
 fixing commits (`selfbench.sh`), from the case file
 `bench/cases-history.json`: libXi 16 defects in five files (7 from the
 records, 9 from its history), krb5 14 in twelve (6 and 8), GnuTLS 14 in
-twelve (5 and 9). The libXi set was made with 18; the two left out fixed
+twelve (4 and 10). The libXi set was made with 18; the two left out fixed
 a regression of a later commit, and are named in the set with why
 (`not_in_tree`).
 

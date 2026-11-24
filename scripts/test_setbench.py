@@ -1503,6 +1503,23 @@ class DataFiles(unittest.TestCase):
         for st in sets["sets"]:
             self.assertEqual(st["splits"]["discovery"], casegen.project_split(st["project"], sets), st["id"])
 
+    def test_a_case_of_several_commits_names_them_all_and_its_sets_put_them_all_in(self):
+        # Every reader of a fix takes `fixes`, else its one `fix`: a case of
+        # several commits that named only its trees would be read as its first.
+        cases = {}
+        for name in ("known.json", "cases-history.json", "cases-capstone.json"):
+            path = os.path.join(self.BENCH, name)
+            for c in (json.load(open(path))["cases"] if os.path.exists(path) else []):
+                if c.get("vulnerable") or c.get("fixed"):
+                    self.assertTrue(c.get("fixes"), "%s %s" % (name, c["id"]))
+                    self.assertEqual((c["vulnerable"], c["fixed"]), (c["fixes"][0] + "^", c["fixes"][-1]), "%s %s" % (name, c["id"]))
+                cases.setdefault(c["id"], c.get("fixes") or [c["fix"]])
+        for name, data in self.sets_files().items():
+            for st in data["sets"]:
+                for c in st["cases"]:
+                    if c["id"] in cases:
+                        self.assertEqual(c["fixes"], cases[c["id"]], "%s %s %s" % (name, st["id"], c["id"]))
+
     def test_a_case_file_holds_one_case_per_fixing_commit(self):
         for name in ("known.json", "cases-history.json"):
             path = os.path.join(self.BENCH, name)

@@ -674,7 +674,7 @@ NGNOMES_PROVIDER=claude-code scripts/bench.sh --file bench/known.json --cases cu
 
 `bench/known.json` (261 cases in nine projects, one per fixing commit,
 from the 269 published records of defects another audit found) and
-`bench/sets.json` (13 scan sets made from them, 120 defects) are in the
+`bench/sets.json` (13 scan sets made from them, 121 defects) are in the
 repository ([Evaluation](evaluation.md#replicating-published-findings)).
 `bench/sets-history.json` is made from `bench/cases-history.json`, which
 is in the repository too (`setbench.sh --generate --cases
@@ -734,13 +734,15 @@ commits its case lists as `on`, which are those beneath it that change
 one of its files and, in turn, those that change a file one of these
 changes, since a commit a fix was written on may itself apply only on
 what it was written on. They need not be cases of any set, so a control
-can hold fixes the scoreboard does not count. `ffmpeg-fd9a8f25a0`'s
-holds three, 50e9ef29be, f58a677654 and 838c660bb3, fixes no case of
-the set names. The set's fix of CVE-2026-125251 (053660fdb0, in
+can hold fixes the scoreboard does not count. `ffmpeg-b3f35ef8e5`'s
+holds four, 50e9ef29be, f58a677654, eac2bedcf6 and 838c660bb3, fixes no
+case of the set names. The set's fix of CVE-2026-125251 (053660fdb0, in
 `vvc/refs.c`) was written on 838c660bb3, which changes eight files,
-`refs.c` and `vp9.c` of the set among them, and which was written on
-f58a677654 and that on 50e9ef29be, both in `mjpegdec.c`; the four were
-committed in one second, and go in in the order they were written. That fix would also go in on the set's
+`refs.c` and `vp9.c` of the set among them, and `hwaccel_internal.h`,
+which eac2bedcf6 changes, and `mjpegdec.c`, which f58a677654 and
+50e9ef29be change; the series was committed in one second, and goes in
+in the order it was written, beside the set's own a13e27336a and
+bcce323201, which 053660fdb0 was written on too. That fix would also go in on the set's
 earlier fixes alone, so there the rule changes only what else the
 control holds: its `refs.c` and `vp9.c` carry 838c660bb3's changes
 beside the set's, and the defect that commit fixes is gone from the

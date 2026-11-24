@@ -1041,11 +1041,11 @@
    ]
   },
   {
-   "id": "ffmpeg-fd9a8f25a0",
+   "id": "ffmpeg-b3f35ef8e5",
    "project": "ffmpeg",
    "repo": "https://github.com/FFmpeg/FFmpeg",
-   "commit": "fd9a8f25a07bbec3e6b25339177ef1e2d49cbf05",
-   "committed_on": "2026-10-19",
+   "commit": "b3f35ef8e501c2fc888275b0a9a46209a85ab64c",
+   "committed_on": "2026-10-10",
    "split": "held-out",
    "splits": {
     "discovery": "held-out",
@@ -1053,63 +1053,174 @@
     "patch": "held-out"
    },
    "files": [
-    "libavutil/encryption_info.c",
+    "libavcodec/sunrast.c",
+    "libavcodec/pcx.c",
+    "libavcodec/vqavideo.c",
+    "libavcodec/tiff.c",
     "libavcodec/vvc/refs.c",
     "libavcodec/mpc7.c",
     "libavcodec/mvcdec.c",
     "libavcodec/vp9.c",
     "libavcodec/cbs_jpeg.c",
     "libavcodec/cbs_vp9.c",
-    "libavcodec/decode.c",
-    "libavcodec/nvdec.c",
     "libavcodec/libxevd.c",
-    "libavcodec/libsvtjpegxsdec.c",
-    "libavcodec/eatgv.c"
+    "libavcodec/libsvtjpegxsdec.c"
    ],
-   "kib": 317,
+   "kib": 305,
    "cases": [
     {
-     "id": "ffmpeg-cve-2026-107678",
+     "id": "ffmpeg-cve-2026-120245",
      "fixes": [
-      "969c7eb091989a664cb7bf66a1f02051cc46cb52"
+      "356a391bf57df2fb80fd61f2821c8c83d15ce180",
+      "66b6ca270b33fd74367d7d371f6de16ec664446e"
      ],
-     "fixed_on": "2026-10-19",
+     "fixed_on": "2026-10-10",
      "places": [
       {
-       "file": "libavutil/encryption_info.c",
-       "function": "av_encryption_init_info_free",
+       "file": "libavcodec/sunrast.c",
+       "function": "sunrast_decode_frame",
        "lines": [
-        219,
-        232
+        31,
+        224
        ],
        "changed": [
-        221,
-        222,
-        226,
-        230,
-        231
+        158,
+        159,
+        161,
+        163,
+        195,
+        196,
+        200
        ],
        "hunks": [
         [
-         221,
-         2
+         158,
+         0
         ],
         [
-         226,
+         161,
          1
         ],
         [
-         230,
+         163,
+         1
+        ],
+        [
+         195,
+         0
+        ],
+        [
+         200,
+         1
+        ]
+       ]
+      }
+     ],
+     "family": "temporal",
+     "cve": "CVE-2026-120245",
+     "cwe": "CWE-908",
+     "severity": "medium",
+     "note": "FFmpeg 0.10 through 9.0.2 contains an uninitialized memory disclosure vulnerability in sunrast_decode_frame() in libavcodec/sunrast.c that leaves decoded image regions unwritten for truncated input."
+    },
+    {
+     "id": "ffmpeg-cve-2026-120244",
+     "fixes": [
+      "ecd5dfc308a164757e7f25b1afefd8db21b43cf9"
+     ],
+     "fixed_on": "2026-10-11",
+     "places": [
+      {
+       "file": "libavcodec/pcx.c",
+       "function": "pcx_rle_decode",
+       "lines": [
+        34,
+        60
+       ],
+       "changed": [
+        57,
+        58,
+        59
+       ],
+       "hunks": [
+        [
+         57,
+         1
+        ],
+        [
+         58,
          0
         ]
        ]
       }
      ],
-     "family": "resource",
-     "cve": "CVE-2026-107678",
-     "cwe": "CWE-674",
+     "family": "temporal",
+     "cve": "CVE-2026-120244",
+     "cwe": "CWE-908",
      "severity": "medium",
-     "note": "FFmpeg through 9.0.2 contains a stack exhaustion vulnerability in av_encryption_init_info_free() in libavutil/encryption_info.c, which recursively frees AVEncryptionInitInfo linked lists built by the MOV demuxer's mov_read_pssh()."
+     "note": "FFmpeg 2.1 through 9.0.2 contains an uninitialized memory disclosure vulnerability in pcx_decode_frame() in libavcodec/pcx.c that leaves scanline buffer bytes uncleared when input ends early."
+    },
+    {
+     "id": "ffmpeg-cve-2026-125179",
+     "fixes": [
+      "f9df3577ac40aaee06f82f05eab8249cbab3cd33"
+     ],
+     "fixed_on": "2026-10-11",
+     "places": [
+      {
+       "file": "libavcodec/vqavideo.c",
+       "function": "vqa_decode_init",
+       "lines": [
+        128,
+        215
+       ],
+       "changed": [
+        186
+       ],
+       "hunks": [
+        [
+         186,
+         1
+        ]
+       ]
+      }
+     ],
+     "family": "temporal",
+     "cve": "CVE-2026-125179",
+     "cwe": "CWE-908",
+     "severity": "medium",
+     "note": "FFmpeg through 9.0.2 contains an uninitialized memory vulnerability in the VQA video decoder in libavcodec/vqavideo.c that allows attackers to disclose heap memory via a crafted VQA file."
+    },
+    {
+     "id": "ffmpeg-cve-2026-125247",
+     "fixes": [
+      "a9c070e52fecb7fb247db829130899db07953823"
+     ],
+     "fixed_on": "2026-10-12",
+     "places": [
+      {
+       "file": "libavcodec/tiff.c",
+       "function": "dng_decode_tiles",
+       "lines": [
+        986,
+        1057
+       ],
+       "changed": [
+        1007,
+        1008
+       ],
+       "hunks": [
+        [
+         1007,
+         2
+        ]
+       ]
+      }
+     ],
+     "family": "integer",
+     "cve": "CVE-2026-125247",
+     "cwe": "CWE-190",
+     "severity": "medium",
+     "note": "FFmpeg through 9.0.2 contains an integer overflow vulnerability in dng_decode_tiles() that allows attackers to leak uninitialized memory via crafted DNG tile dimensions."
     },
     {
      "id": "ffmpeg-cve-2026-125236",
@@ -1297,42 +1408,42 @@
        "function": "vp9_decode_frame",
        "lines": [
         1603,
-        1861
+        1857
        ],
        "changed": [
-        1705,
-        1708,
-        1711,
-        1739,
+        1701,
+        1704,
+        1707,
+        1735,
+        1793,
+        1794,
         1797,
         1798,
-        1801,
-        1802,
-        1803
+        1799
        ],
        "hunks": [
         [
-         1705,
+         1701,
          1
         ],
         [
-         1708,
+         1704,
          1
         ],
         [
-         1711,
+         1707,
          1
         ],
         [
-         1739,
+         1735,
          1
         ],
         [
-         1797,
+         1793,
          2
         ],
         [
-         1801,
+         1797,
          3
         ]
        ]
@@ -1436,85 +1547,6 @@
      "cwe": "CWE-190",
      "severity": "medium",
      "note": "FFmpeg through 9.0.2 contains an integer overflow in cbs_vp9_split_fragment() in libavcodec/cbs_vp9.c that wraps the superframe size check on 32-bit builds."
-    },
-    {
-     "id": "ffmpeg-cve-2026-125242",
-     "fixes": [
-      "eac2bedcf6245552b39eed32b334851bc6a1b8fa"
-     ],
-     "fixed_on": "2026-10-27",
-     "places": [
-      {
-       "file": "libavcodec/decode.c",
-       "function": "ff_hwaccel_frame_priv_alloc",
-       "lines": [
-        2342,
-        2369
-       ],
-       "changed": [
-        2352,
-        2354,
-        2355,
-        2357,
-        2359
-       ],
-       "hunks": [
-        [
-         2352,
-         1
-        ],
-        [
-         2354,
-         2
-        ],
-        [
-         2357,
-         1
-        ],
-        [
-         2359,
-         1
-        ]
-       ]
-      }
-     ],
-     "family": "resource",
-     "cve": "CVE-2026-125242",
-     "cwe": "CWE-401",
-     "severity": "medium",
-     "note": "FFmpeg through 9.0.2 contains a memory leak vulnerability in libavcodec/vdpau.c that allows attackers to exhaust heap memory by aborting pictures before end_frame."
-    },
-    {
-     "id": "ffmpeg-cve-2026-125265",
-     "fixes": [
-      "03cd7851955c023f1ff4c8a495d47e996d01485a"
-     ],
-     "fixed_on": "2026-10-27",
-     "places": [
-      {
-       "file": "libavcodec/nvdec.c",
-       "function": "ff_nvdec_start_frame",
-       "lines": [
-        968,
-        1004
-       ],
-       "changed": [
-        974,
-        975
-       ],
-       "hunks": [
-        [
-         974,
-         0
-        ]
-       ]
-      }
-     ],
-     "family": "temporal",
-     "cve": "CVE-2026-125265",
-     "cwe": "CWE-416",
-     "severity": "medium",
-     "note": "FFmpeg through 9.0.2 contains a use-after-free vulnerability in libavcodec/nvdec.c because ff_nvdec_start_frame() fails to reset ctx->bitstream after slice errors."
     },
     {
      "id": "ffmpeg-cve-2026-125172",
@@ -1671,46 +1703,15 @@
      "cwe": "CWE-401",
      "severity": "medium",
      "note": "FFmpeg through 9.0.2 contains a resource leak vulnerability in svt_jpegxs_dec_decode() in libsvtjpegxsdec.c that leaks decoder instances when ff_set_dimensions() rejects frame dimensions."
-    },
-    {
-     "id": "ffmpeg-cve-2026-125065",
-     "fixes": [
-      "9691e4fde64e14de73c298562c4e475f9412b5ad"
-     ],
-     "fixed_on": "2026-11-03",
-     "places": [
-      {
-       "file": "libavcodec/eatgv.c",
-       "function": "tgv_decode_inter",
-       "lines": [
-        148,
-        262
-       ],
-       "changed": [
-        212
-       ],
-       "hunks": [
-        [
-         212,
-         1
-        ]
-       ]
-      }
-     ],
-     "family": "resource",
-     "cve": "CVE-2026-125065",
-     "cwe": "CWE-252",
-     "severity": "medium",
-     "note": "FFmpeg through 9.0.2 contains a NULL pointer dereference vulnerability in tgv_decode_inter() in libavcodec/eatgv.c that ignores init_get_bits() failure on oversized packets."
     }
    ]
   },
   {
-   "id": "ffmpeg-78bd91056f",
+   "id": "ffmpeg-8702f12c9d",
    "project": "ffmpeg",
    "repo": "https://github.com/FFmpeg/FFmpeg",
-   "commit": "78bd91056f844d479ef9013c5f6ec5aa891d9ada",
-   "committed_on": "2026-10-03",
+   "commit": "8702f12c9daa199cc4d7c17164b13c3cdcdc2436",
+   "committed_on": "2026-09-16",
    "split": "held-out",
    "splits": {
     "discovery": "held-out",
@@ -1718,21 +1719,533 @@
     "patch": "held-out"
    },
    "files": [
+    "libavcodec/cook.c",
+    "libavcodec/vvc/ps.c",
+    "libavcodec/dovi_rpuenc.c",
+    "libavcodec/nellymoserenc.c",
+    "libavcodec/dxa.c",
+    "libavcodec/mscc.c",
+    "libavcodec/proresenc_anatoliy.c",
+    "libavcodec/proresenc_kostya.c",
+    "libavcodec/targa.c",
     "libavutil/avstring.c",
     "libavcodec/flashsv.c",
-    "libavcodec/tdsc.c",
-    "libavutil/hdr_dynamic_metadata.c",
-    "libavcodec/cook.c",
-    "libavcodec/cdxl.c",
-    "libavcodec/g2meet.c",
-    "libavcodec/sunrast.c",
-    "libavcodec/flicvideo.c",
-    "libavcodec/dvbsubenc.c",
-    "libavcodec/pcx.c",
-    "libavcodec/vqavideo.c"
+    "libavcodec/tdsc.c"
    ],
-   "kib": 300,
+   "kib": 303,
    "cases": [
+    {
+     "id": "ffmpeg-cve-2026-125203",
+     "fixes": [
+      "3e09f5e24eb277a6d011745ff03e602f61c5c171"
+     ],
+     "fixed_on": "2026-09-16",
+     "places": [
+      {
+       "file": "libavcodec/cook.c",
+       "function": "cook_decode_init",
+       "lines": [
+        1075,
+        1302
+       ],
+       "changed": [
+        1251,
+        1252
+       ],
+       "hunks": [
+        [
+         1251,
+         0
+        ]
+       ]
+      }
+     ],
+     "family": "spatial",
+     "cve": "CVE-2026-125203",
+     "cwe": "CWE-787",
+     "severity": "high",
+     "note": "FFmpeg before 8.1.3 and 9.x before 9.0.2 contains a heap buffer overflow vulnerability in the Cook multichannel decoder in libavcodec/cook.c that fails to verify subpacket channel masks are disjoint."
+    },
+    {
+     "id": "ffmpeg-cve-2026-125182",
+     "fixes": [
+      "7145d13201c9f9c5253f40295714faa4f4ada1a0"
+     ],
+     "fixed_on": "2026-10-04",
+     "places": [
+      {
+       "file": "libavcodec/cook.c",
+       "function": "cook_decode_init",
+       "lines": [
+        1075,
+        1302
+       ],
+       "changed": [
+        1220,
+        1221
+       ],
+       "hunks": [
+        [
+         1220,
+         0
+        ]
+       ]
+      }
+     ],
+     "family": "spatial",
+     "cve": "CVE-2026-125182",
+     "cwe": "CWE-125",
+     "severity": "medium",
+     "note": "FFmpeg through 9.0.2 contains an out-of-bounds read vulnerability in the Cook decoder joint_decode() function because cook_decode_init() does not check js_subband_start against subbands."
+    },
+    {
+     "id": "ffmpeg-cve-2026-125244",
+     "fixes": [
+      "a809a784ec9ff9910161c6c9554a041941d6ccce"
+     ],
+     "fixed_on": "2026-09-17",
+     "places": [
+      {
+       "file": "libavcodec/vvc/ps.c",
+       "function": "sh_entry_points",
+       "lines": [
+        1470,
+        1485
+       ],
+       "changed": [
+        1470,
+        1480,
+        1481,
+        1484,
+        1485
+       ],
+       "hunks": [
+        [
+         1470,
+         1
+        ],
+        [
+         1480,
+         0
+        ],
+        [
+         1484,
+         0
+        ]
+       ]
+      },
+      {
+       "file": "libavcodec/vvc/ps.c",
+       "function": "sh_derive",
+       "lines": [
+        1487,
+        1507
+       ],
+       "changed": [
+        1504
+       ],
+       "hunks": [
+        [
+         1504,
+         1
+        ]
+       ]
+      }
+     ],
+     "family": "spatial",
+     "cve": "CVE-2026-125244",
+     "cwe": "CWE-787",
+     "severity": "high",
+     "note": "FFmpeg before 8.1.3 and 9.x before 9.0.2 contains an out-of-bounds write vulnerability in the VVC decoder's sh_entry_points() function in libavcodec/vvc/ps.c."
+    },
+    {
+     "id": "ffmpeg-cve-2026-125215",
+     "fixes": [
+      "971ea9d6a2a9ae4c770936f0569cf40720d4c304",
+      "11c4b420183cb2d6cd4afaa53de57d400a45e09e"
+     ],
+     "fixed_on": "2026-09-19",
+     "places": [
+      {
+       "file": "libavcodec/dovi_rpuenc.c",
+       "function": "try_reuse_ext",
+       "lines": [
+        304,
+        332
+       ],
+       "changed": [
+        305,
+        306,
+        314,
+        323,
+        329,
+        331
+       ],
+       "hunks": [
+        [
+         305,
+         0
+        ],
+        [
+         314,
+         1
+        ],
+        [
+         323,
+         1
+        ],
+        [
+         329,
+         1
+        ],
+        [
+         331,
+         1
+        ]
+       ]
+      },
+      {
+       "file": "libavcodec/dovi_rpuenc.c",
+       "function": "ff_dovi_rpu_generate",
+       "lines": [
+        644,
+        1028
+       ],
+       "changed": [
+        740,
+        741
+       ],
+       "hunks": [
+        [
+         740,
+         2
+        ]
+       ]
+      }
+     ],
+     "family": "pointer",
+     "cve": "CVE-2026-125215",
+     "cwe": "CWE-476",
+     "severity": "medium",
+     "note": "FFmpeg 7.1 through 9.0.2 contains a NULL pointer dereference vulnerability in ff_dovi_rpu_generate() in libavcodec/dovi_rpuenc.c that allows attackers to crash applications via crafted Dolby Vision RPU metadata."
+    },
+    {
+     "id": "ffmpeg-cve-2026-125258",
+     "fixes": [
+      "ab28d57ba2ec07b41b4a60ed8806b13a39ec86fe"
+     ],
+     "fixed_on": "2026-11-06",
+     "places": [
+      {
+       "file": "libavcodec/dovi_rpuenc.c",
+       "function": "dovi_configure_ext",
+       "lines": [
+        56,
+        246
+       ],
+       "changed": [
+        186
+       ],
+       "hunks": [
+        [
+         186,
+         1
+        ]
+       ]
+      }
+     ],
+     "family": "arithmetic",
+     "cve": "CVE-2026-125258",
+     "cwe": "CWE-369",
+     "severity": "medium",
+     "note": "FFmpeg through 9.0.2 contains a division by zero vulnerability in dovi_configure_ext() in libavcodec/dovi_rpuenc.c that allows attackers to crash the process via an unvalidated frame rate denominator."
+    },
+    {
+     "id": "ffmpeg-cve-2026-125257",
+     "fixes": [
+      "733bec3e19759520ccdbeb6c3c0cae280bbe6dc5"
+     ],
+     "fixed_on": "2026-09-19",
+     "places": [
+      {
+       "file": "libavcodec/nellymoserenc.c",
+       "function": "get_exponent_dynamic",
+       "lines": [
+        238,
+        299
+       ],
+       "changed": [
+        262
+       ],
+       "hunks": [
+        [
+         262,
+         1
+        ]
+       ]
+      }
+     ],
+     "family": "spatial",
+     "cve": "CVE-2026-125257",
+     "cwe": "CWE-193",
+     "severity": "high",
+     "note": "FFmpeg through 9.0.2 contains an off-by-one heap overflow vulnerability in get_exponent_dynamic() in libavcodec/nellymoserenc.c that allows writing one element past the opt and path allocations."
+    },
+    {
+     "id": "ffmpeg-cve-2026-125192",
+     "fixes": [
+      "a6e5d5ff993a525933d8d8f29071eb6c74b0436a"
+     ],
+     "fixed_on": "2026-09-23",
+     "places": [
+      {
+       "file": "libavcodec/dxa.c",
+       "function": "decode_init",
+       "lines": [
+        325,
+        348
+       ],
+       "changed": [
+        341
+       ],
+       "hunks": [
+        [
+         341,
+         1
+        ]
+       ]
+      }
+     ],
+     "family": "temporal",
+     "cve": "CVE-2026-125192",
+     "cwe": "CWE-908",
+     "severity": "medium",
+     "note": "FFmpeg through 9.0.2 contains an uninitialized memory vulnerability in the DXA decoder in libavcodec/dxa.c that allows attackers to disclose heap memory via crafted DXA files."
+    },
+    {
+     "id": "ffmpeg-cve-2026-125177",
+     "fixes": [
+      "263a85e2a2127396f8a2b0c329ec798e1ea015ad"
+     ],
+     "fixed_on": "2026-09-28",
+     "places": [
+      {
+       "file": "libavcodec/mscc.c",
+       "function": "decode_init",
+       "lines": [
+        213,
+        240
+       ],
+       "changed": [
+        236
+       ],
+       "hunks": [
+        [
+         236,
+         1
+        ]
+       ]
+      }
+     ],
+     "family": "temporal",
+     "cve": "CVE-2026-125177",
+     "cwe": "CWE-908",
+     "severity": "medium",
+     "note": "FFmpeg through 9.0.2 contains an information disclosure vulnerability in the MSCC/SRGC decoder in libavcodec/mscc.c that outputs uninitialized heap bytes when RLE data ends early."
+    },
+    {
+     "id": "ffmpeg-cve-2026-125188",
+     "fixes": [
+      "d74f5e0559ba09d942c47687856349b03c1115dd",
+      "ad2287d6d2511af66222e8f7e40d546bc8d461ec"
+     ],
+     "fixed_on": "2026-09-28",
+     "places": [
+      {
+       "file": "libavcodec/proresenc_anatoliy.c",
+       "function": "prores_encode_init",
+       "lines": [
+        815,
+        924
+       ],
+       "changed": [
+        887,
+        896
+       ],
+       "hunks": [
+        [
+         887,
+         1
+        ],
+        [
+         896,
+         1
+        ]
+       ]
+      },
+      {
+       "file": "libavcodec/proresenc_anatoliy.c",
+       "function": "prores_encode_picture",
+       "lines": [
+        664,
+        726
+       ],
+       "changed": [
+        675,
+        676,
+        704
+       ],
+       "hunks": [
+        [
+         675,
+         0
+        ],
+        [
+         704,
+         1
+        ]
+       ]
+      },
+      {
+       "file": "libavcodec/proresenc_anatoliy.c",
+       "function": "subimage_with_fill_template",
+       "lines": [
+        483,
+        529
+       ],
+       "changed": [
+        499
+       ],
+       "hunks": [
+        [
+         499,
+         1
+        ]
+       ]
+      }
+     ],
+     "family": "spatial",
+     "cve": "CVE-2026-125188",
+     "cwe": "CWE-127",
+     "severity": "low",
+     "note": "FFmpeg through 9.0.2 contains a heap out-of-bounds read vulnerability in libavcodec/proresenc_anatoliy.c that occurs when the prores_aw encoder processes interlaced, odd-height frames."
+    },
+    {
+     "id": "ffmpeg-cve-2026-125206",
+     "fixes": [
+      "9edd06f8612c242b83bf9e3d14aa85180015a211"
+     ],
+     "fixed_on": "2026-09-28",
+     "places": [
+      {
+       "file": "libavcodec/proresenc_kostya.c",
+       "function": "encode_slice",
+       "lines": [
+        317,
+        395
+       ],
+       "changed": [
+        326,
+        336,
+        337,
+        372,
+        386
+       ],
+       "hunks": [
+        [
+         326,
+         1
+        ],
+        [
+         336,
+         0
+        ],
+        [
+         372,
+         1
+        ],
+        [
+         386,
+         1
+        ]
+       ]
+      },
+      {
+       "file": "libavcodec/proresenc_kostya.c",
+       "function": "find_slice_quant",
+       "lines": [
+        556,
+        718
+       ],
+       "changed": [
+        573,
+        579,
+        580,
+        602,
+        607
+       ],
+       "hunks": [
+        [
+         573,
+         1
+        ],
+        [
+         579,
+         0
+        ],
+        [
+         602,
+         1
+        ],
+        [
+         607,
+         1
+        ]
+       ]
+      }
+     ],
+     "family": "spatial",
+     "cve": "CVE-2026-125206",
+     "cwe": "CWE-127",
+     "severity": "low",
+     "note": "FFmpeg through 9.0.2 contains an out-of-bounds read vulnerability in the prores_ks encoder's get_alpha_data() that reads before the blocks buffer for interlaced frames with odd heights."
+    },
+    {
+     "id": "ffmpeg-cve-2026-125170",
+     "fixes": [
+      "f8f84348dfe1a80d38e7dbbcddcdd5d92a760dfd"
+     ],
+     "fixed_on": "2026-09-29",
+     "places": [
+      {
+       "file": "libavcodec/targa.c",
+       "function": "targa_decode_rle",
+       "lines": [
+        49,
+        106
+       ],
+       "changed": [
+        72,
+        83
+       ],
+       "hunks": [
+        [
+         72,
+         1
+        ],
+        [
+         83,
+         1
+        ]
+       ]
+      }
+     ],
+     "family": "temporal",
+     "cve": "CVE-2026-125170",
+     "cwe": "CWE-908",
+     "severity": "medium",
+     "note": "FFmpeg through 9.0.2 contains an uninitialized memory disclosure vulnerability in targa_decode_rle() in libavcodec/targa.c caused by missing packet length checks."
+    },
     {
      "id": "ffmpeg-cve-2026-107677",
      "fixes": [
@@ -1768,7 +2281,8 @@
     {
      "id": "ffmpeg-cve-2026-125175",
      "fixes": [
-      "cfb40c912927fdd2c1186b7b6aca468422da23db"
+      "cfb40c912927fdd2c1186b7b6aca468422da23db",
+      "50d206a75b5e60261d71b25657ae04891eb60290"
      ],
      "fixed_on": "2026-10-03",
      "places": [
@@ -1780,9 +2294,24 @@
         268
        ],
        "changed": [
+        230,
+        231,
+        232,
+        233,
+        234,
+        244,
+        245,
         266
        ],
        "hunks": [
+        [
+         230,
+         5
+        ],
+        [
+         244,
+         0
+        ],
         [
          266,
          1
@@ -1902,647 +2431,6 @@
      "cwe": "CWE-125",
      "severity": "medium",
      "note": "FFmpeg through 9.0.2 contains an out-of-bounds heap read vulnerability in tdsc_load_cursor() in libavcodec/tdsc.c, which stores cursor dimensions before validating them."
-    },
-    {
-     "id": "ffmpeg-cve-2026-107676",
-     "fixes": [
-      "2c2f6e96e31795ae95a8f8323a493ffbc493111f"
-     ],
-     "fixed_on": "2026-10-04",
-     "places": [
-      {
-       "file": "libavutil/hdr_dynamic_metadata.c",
-       "function": "av_dynamic_hdr_plus_to_t35",
-       "lines": [
-        237,
-        395
-       ],
-       "changed": [
-        382,
-        383,
-        384,
-        385,
-        386,
-        387
-       ],
-       "hunks": [
-        [
-         382,
-         4
-        ],
-        [
-         386,
-         0
-        ]
-       ]
-      }
-     ],
-     "family": "temporal",
-     "cve": "CVE-2026-107676",
-     "cwe": "CWE-908",
-     "severity": "medium",
-     "note": "FFmpeg through 9.0.2 contains an uninitialized memory disclosure vulnerability in av_dynamic_hdr_plus_to_t35() that leaves up to three payload bytes uninitialized when tone_mapping_flag is 0."
-    },
-    {
-     "id": "ffmpeg-cve-2026-125182",
-     "fixes": [
-      "7145d13201c9f9c5253f40295714faa4f4ada1a0"
-     ],
-     "fixed_on": "2026-10-04",
-     "places": [
-      {
-       "file": "libavcodec/cook.c",
-       "function": "cook_decode_init",
-       "lines": [
-        1075,
-        1308
-       ],
-       "changed": [
-        1220,
-        1221
-       ],
-       "hunks": [
-        [
-         1220,
-         0
-        ]
-       ]
-      }
-     ],
-     "family": "spatial",
-     "cve": "CVE-2026-125182",
-     "cwe": "CWE-125",
-     "severity": "medium",
-     "note": "FFmpeg through 9.0.2 contains an out-of-bounds read vulnerability in the Cook decoder joint_decode() function because cook_decode_init() does not check js_subband_start against subbands."
-    },
-    {
-     "id": "ffmpeg-cve-2026-120246",
-     "fixes": [
-      "47313ad3f9f33b892384b976fb7c09b3c85fd74e"
-     ],
-     "fixed_on": "2026-10-05",
-     "places": [
-      {
-       "file": "libavcodec/cdxl.c",
-       "function": "cdxl_decode_ham6",
-       "lines": [
-        161,
-        202
-       ],
-       "changed": [
-        161,
-        166,
-        171,
-        183,
-        184,
-        201,
-        202
-       ],
-       "hunks": [
-        [
-         161,
-         1
-        ],
-        [
-         166,
-         1
-        ],
-        [
-         171,
-         1
-        ],
-        [
-         183,
-         0
-        ],
-        [
-         201,
-         0
-        ]
-       ]
-      },
-      {
-       "file": "libavcodec/cdxl.c",
-       "function": "cdxl_decode_ham8",
-       "lines": [
-        204,
-        245
-       ],
-       "changed": [
-        204,
-        209,
-        214,
-        226,
-        227,
-        244,
-        245
-       ],
-       "hunks": [
-        [
-         204,
-         1
-        ],
-        [
-         209,
-         1
-        ],
-        [
-         214,
-         1
-        ],
-        [
-         226,
-         0
-        ],
-        [
-         244,
-         0
-        ]
-       ]
-      },
-      {
-       "file": "libavcodec/cdxl.c",
-       "function": "cdxl_decode_frame",
-       "lines": [
-        247,
-        327
-       ],
-       "changed": [
-        316,
-        318
-       ],
-       "hunks": [
-        [
-         316,
-         1
-        ],
-        [
-         318,
-         1
-        ]
-       ]
-      },
-      {
-       "file": "libavcodec/cdxl.c",
-       "function": "import_palette",
-       "lines": [
-        68,
-        84
-       ],
-       "changed": [
-        68,
-        77,
-        78,
-        82,
-        83
-       ],
-       "hunks": [
-        [
-         68,
-         1
-        ],
-        [
-         77,
-         0
-        ],
-        [
-         82,
-         0
-        ]
-       ]
-      }
-     ],
-     "family": "temporal",
-     "cve": "CVE-2026-120246",
-     "cwe": "CWE-457",
-     "severity": "medium",
-     "note": "FFmpeg 4.4 through 9.0.2 contains a use of uninitialized variable vulnerability in the CDXL decoder that leaks stack memory into decoded pixels via unfilled HAM palette entries."
-    },
-    {
-     "id": "ffmpeg-cve-2026-120243",
-     "fixes": [
-      "edad2d0dafcf44fa315eab716fd0183ce808053b"
-     ],
-     "fixed_on": "2026-10-10",
-     "places": [
-      {
-       "file": "libavcodec/g2meet.c",
-       "function": "kempf_decode_tile",
-       "lines": [
-        1052,
-        1159
-       ],
-       "changed": [
-        1117,
-        1118,
-        1119,
-        1120,
-        1121,
-        1154,
-        1155,
-        1156,
-        1157,
-        1158
-       ],
-       "hunks": [
-        [
-         1117,
-         5
-        ],
-        [
-         1154,
-         5
-        ]
-       ]
-      },
-      {
-       "file": "libavcodec/g2meet.c",
-       "function": "kempf_restore_buf",
-       "lines": [
-        1017,
-        1050
-       ],
-       "changed": [
-        1040,
-        1041
-       ],
-       "hunks": [
-        [
-         1040,
-         0
-        ]
-       ]
-      }
-     ],
-     "family": "temporal",
-     "cve": "CVE-2026-120243",
-     "cwe": "CWE-457",
-     "severity": "medium",
-     "note": "FFmpeg 2.0 through 9.0.2 contains a use of uninitialized variable vulnerability in the Go2Meeting decoder that allows attackers to leak stack memory through out-of-range palette indices."
-    },
-    {
-     "id": "ffmpeg-cve-2026-120245",
-     "fixes": [
-      "356a391bf57df2fb80fd61f2821c8c83d15ce180"
-     ],
-     "fixed_on": "2026-10-10",
-     "places": [
-      {
-       "file": "libavcodec/sunrast.c",
-       "function": "sunrast_decode_frame",
-       "lines": [
-        31,
-        224
-       ],
-       "changed": [
-        158,
-        159,
-        161,
-        163,
-        195,
-        196
-       ],
-       "hunks": [
-        [
-         158,
-         0
-        ],
-        [
-         161,
-         1
-        ],
-        [
-         163,
-         1
-        ],
-        [
-         195,
-         0
-        ]
-       ]
-      }
-     ],
-     "family": "temporal",
-     "cve": "CVE-2026-120245",
-     "cwe": "CWE-908",
-     "severity": "medium",
-     "note": "FFmpeg 0.10 through 9.0.2 contains an uninitialized memory disclosure vulnerability in sunrast_decode_frame() in libavcodec/sunrast.c that leaves decoded image regions unwritten for truncated input."
-    },
-    {
-     "id": "ffmpeg-cve-2026-125181",
-     "fixes": [
-      "ee30fb98c0d4e97abbd5e371d2a3a926e92bec70"
-     ],
-     "fixed_on": "2026-10-10",
-     "places": [
-      {
-       "file": "libavcodec/flicvideo.c",
-       "function": "flic_decode_frame_15_16BPP",
-       "lines": [
-        696,
-        996
-       ],
-       "changed": [
-        885,
-        886
-       ],
-       "hunks": [
-        [
-         885,
-         0
-        ]
-       ]
-      }
-     ],
-     "family": "spatial",
-     "cve": "CVE-2026-125181",
-     "cwe": "CWE-787",
-     "severity": "high",
-     "note": "FFmpeg through 9.0.2 contains an out-of-bounds write vulnerability in flic_decode_frame_15_16BPP() in libavcodec/flicvideo.c that allows attackers to corrupt heap memory on big-endian builds."
-    },
-    {
-     "id": "ffmpeg-cve-2026-125241",
-     "fixes": [
-      "27f612b306eb04f81138173f705df9a9b055b01d"
-     ],
-     "fixed_on": "2026-11-05",
-     "places": [
-      {
-       "file": "libavcodec/flicvideo.c",
-       "function": "flic_decode_frame_8BPP",
-       "lines": [
-        358,
-        694
-       ],
-       "changed": [
-        376,
-        392,
-        399,
-        401,
-        645
-       ],
-       "hunks": [
-        [
-         376,
-         1
-        ],
-        [
-         392,
-         1
-        ],
-        [
-         399,
-         1
-        ],
-        [
-         401,
-         1
-        ],
-        [
-         645,
-         1
-        ]
-       ]
-      },
-      {
-       "file": "libavcodec/flicvideo.c",
-       "function": "flic_decode_frame_15_16BPP",
-       "lines": [
-        696,
-        996
-       ],
-       "changed": [
-        714,
-        725,
-        732,
-        734,
-        947
-       ],
-       "hunks": [
-        [
-         714,
-         1
-        ],
-        [
-         725,
-         1
-        ],
-        [
-         732,
-         1
-        ],
-        [
-         734,
-         1
-        ],
-        [
-         947,
-         1
-        ]
-       ]
-      },
-      {
-       "file": "libavcodec/flicvideo.c",
-       "function": "flic_decode_frame_24BPP",
-       "lines": [
-        998,
-        1276
-       ],
-       "changed": [
-        1014,
-        1025,
-        1032,
-        1034,
-        1233
-       ],
-       "hunks": [
-        [
-         1014,
-         1
-        ],
-        [
-         1025,
-         1
-        ],
-        [
-         1032,
-         1
-        ],
-        [
-         1034,
-         1
-        ],
-        [
-         1233,
-         1
-        ]
-       ]
-      },
-      {
-       "file": "libavcodec/flicvideo.c",
-       "function": "flic_decode_frame_1BPP",
-       "lines": [
-        166,
-        356
-       ],
-       "changed": [
-        181,
-        192,
-        199,
-        201
-       ],
-       "hunks": [
-        [
-         181,
-         1
-        ],
-        [
-         192,
-         1
-        ],
-        [
-         199,
-         1
-        ],
-        [
-         201,
-         1
-        ]
-       ]
-      },
-      {
-       "file": "libavcodec/flicvideo.c",
-       "function": "check_pixel_ptr",
-       "lines": [
-        63,
-        70
-       ],
-       "changed": [
-        64,
-        66,
-        67
-       ],
-       "hunks": [
-        [
-         64,
-         1
-        ],
-        [
-         66,
-         2
-        ]
-       ]
-      }
-     ],
-     "family": "spatial",
-     "cve": "CVE-2026-125241",
-     "cwe": "CWE-787",
-     "severity": "high",
-     "note": "FFmpeg through 9.0.2 contains a heap buffer overflow vulnerability in libavcodec/flicvideo.c that allows attackers to write out of bounds because check_pixel_ptr() checks only one bound with negative-stride frames."
-    },
-    {
-     "id": "ffmpeg-cve-2026-125233",
-     "fixes": [
-      "7f80b2ad83f37a4998d9617495c92b28a7339a90"
-     ],
-     "fixed_on": "2026-10-10",
-     "places": [
-      {
-       "file": "libavcodec/dvbsubenc.c",
-       "function": "dvbsub_encode",
-       "lines": [
-        276,
-        528
-       ],
-       "changed": [
-        363,
-        394
-       ],
-       "hunks": [
-        [
-         363,
-         1
-        ],
-        [
-         394,
-         1
-        ]
-       ]
-      }
-     ],
-     "family": "arithmetic",
-     "cve": "CVE-2026-125233",
-     "cwe": "CWE-131",
-     "severity": "high",
-     "note": "FFmpeg through 9.0.2 contains a heap buffer overflow vulnerability in dvbsub_encode() in libavcodec/dvbsubenc.c that undercounts each CLUT segment header by two bytes."
-    },
-    {
-     "id": "ffmpeg-cve-2026-120244",
-     "fixes": [
-      "ecd5dfc308a164757e7f25b1afefd8db21b43cf9"
-     ],
-     "fixed_on": "2026-10-11",
-     "places": [
-      {
-       "file": "libavcodec/pcx.c",
-       "function": "pcx_rle_decode",
-       "lines": [
-        34,
-        60
-       ],
-       "changed": [
-        57,
-        58,
-        59
-       ],
-       "hunks": [
-        [
-         57,
-         1
-        ],
-        [
-         58,
-         0
-        ]
-       ]
-      }
-     ],
-     "family": "temporal",
-     "cve": "CVE-2026-120244",
-     "cwe": "CWE-908",
-     "severity": "medium",
-     "note": "FFmpeg 2.1 through 9.0.2 contains an uninitialized memory disclosure vulnerability in pcx_decode_frame() in libavcodec/pcx.c that leaves scanline buffer bytes uncleared when input ends early."
-    },
-    {
-     "id": "ffmpeg-cve-2026-125179",
-     "fixes": [
-      "f9df3577ac40aaee06f82f05eab8249cbab3cd33"
-     ],
-     "fixed_on": "2026-10-11",
-     "places": [
-      {
-       "file": "libavcodec/vqavideo.c",
-       "function": "vqa_decode_init",
-       "lines": [
-        128,
-        215
-       ],
-       "changed": [
-        186
-       ],
-       "hunks": [
-        [
-         186,
-         1
-        ]
-       ]
-      }
-     ],
-     "family": "temporal",
-     "cve": "CVE-2026-125179",
-     "cwe": "CWE-908",
-     "severity": "medium",
-     "note": "FFmpeg through 9.0.2 contains an uninitialized memory vulnerability in the VQA video decoder in libavcodec/vqavideo.c that allows attackers to disclose heap memory via a crafted VQA file."
     }
    ]
   },
@@ -2764,9 +2652,10 @@
     "lib/buffers.c",
     "lib/auth/rsa_psk.c",
     "lib/pkcs11_write.c",
-    "lib/auth/rsa.c"
+    "lib/auth/rsa.c",
+    "lib/pkcs11_privkey.c"
    ],
-   "kib": 172,
+   "kib": 211,
    "cases": [
     {
      "id": "gnutls-cve-2026-3832",
@@ -2836,7 +2725,8 @@
     {
      "id": "gnutls-cve-2026-42009",
      "fixes": [
-      "f01e21441e29052a6f0963840794c41d3b3ee66d"
+      "f01e21441e29052a6f0963840794c41d3b3ee66d",
+      "f341441fad91142897d83b44a175ffc8f925b76f"
      ],
      "fixed_on": "2026-04-29",
      "places": [
@@ -2855,6 +2745,27 @@
         [
          974,
          2
+        ]
+       ]
+      },
+      {
+       "file": "lib/buffers.c",
+       "function": "handshake_compare",
+       "lines": [
+        843,
+        852
+       ],
+       "changed": [
+        847,
+        848,
+        849,
+        850,
+        851
+       ],
+       "hunks": [
+        [
+         847,
+         5
         ]
        ]
       }
@@ -2956,7 +2867,8 @@
     {
      "id": "gnutls-cve-2026-5260",
      "fixes": [
-      "77228f2d1ac207d2f894e5a168fbb47e5378e42f"
+      "77228f2d1ac207d2f894e5a168fbb47e5378e42f",
+      "cf6bdc5e4df49e5583d3fb4d2296779785f10683"
      ],
      "fixed_on": "2026-04-29",
      "places": [
@@ -3005,6 +2917,23 @@
         [
          315,
          0
+        ]
+       ]
+      },
+      {
+       "file": "lib/pkcs11_privkey.c",
+       "function": "_gnutls_pkcs11_privkey_decrypt_data2",
+       "lines": [
+        812,
+        902
+       ],
+       "changed": [
+        841
+       ],
+       "hunks": [
+        [
+         841,
+         1
         ]
        ]
       }
@@ -4604,7 +4533,6 @@
      ],
      "stacked": true,
      "on": [
-      "9a5f8636b9f3a2092ed845be6719abcf8f6bf383",
       "59f8dece822889f1db2b160775f9badbf810a734",
       "f885619bb67f1ddec5d4e40ff3eff1a3269a0069"
      ],

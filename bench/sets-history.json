@@ -30,15 +30,15 @@
     "lib/x509/common.c",
     "lib/cert-session.c",
     "lib/auth/rsa_psk.c",
-    "lib/auth/rsa.c",
     "src/cfg.c",
     "lib/x509/privkey_openssl.c",
     "lib/handshake-checks.c",
     "lib/session_pack.c",
     "lib/buffers.c",
-    "lib/x509/pkcs12_bag.c"
+    "lib/x509/pkcs12_bag.c",
+    "lib/nettle/int/drbg-aes.c"
    ],
-   "kib": 260,
+   "kib": 256,
    "cases": [
     {
      "id": "gnutls-cve-2025-9820",
@@ -252,68 +252,6 @@
      "cwe": "CWE-170",
      "severity": "high",
      "note": "Gnutls: gnutls: authentication bypass via nul character in username: Servers configured with RSA-PSK (Rivest\u2013Shamir\u2013Adleman \u2013 Pre-Shared Key) wrongfully matched usernames containing a NUL character with truncated usernames."
-    },
-    {
-     "id": "gnutls-cve-2026-5260",
-     "fixes": [
-      "77228f2d1ac207d2f894e5a168fbb47e5378e42f"
-     ],
-     "fixed_on": "2026-04-29",
-     "places": [
-      {
-       "file": "lib/auth/rsa.c",
-       "function": "proc_rsa_client_kx",
-       "lines": [
-        154,
-        229
-       ],
-       "changed": [
-        160,
-        161,
-        182,
-        183
-       ],
-       "hunks": [
-        [
-         160,
-         0
-        ],
-        [
-         182,
-         0
-        ]
-       ]
-      },
-      {
-       "file": "lib/auth/rsa_psk.c",
-       "function": "_gnutls_proc_rsa_psk_client_kx",
-       "lines": [
-        249,
-        385
-       ],
-       "changed": [
-        259,
-        260,
-        315,
-        316
-       ],
-       "hunks": [
-        [
-         259,
-         0
-        ],
-        [
-         315,
-         0
-        ]
-       ]
-      }
-     ],
-     "family": "spatial",
-     "cve": "CVE-2026-5260",
-     "cwe": "CWE-126",
-     "severity": "high",
-     "note": "Gnutls: gnutls: information disclosure via heap overread in rsa key exchange: A remote attacker, by sending an extremely short premaster secret during an RSA key exchange to a server using an RSA key backed by a PKCS#11 token, could trigger a short heap overread."
     },
     {
      "id": "gnutls-self-055b2c74",
@@ -570,90 +508,6 @@
       }
      ],
      "note": "x509/pkcs12_bag: fix off-by-one in bag element bounds check"
-    }
-   ]
-  },
-  {
-   "id": "gnutls-e3ffd31846",
-   "project": "gnutls",
-   "repo": "https://gitlab.com/gnutls/gnutls",
-   "commit": "e3ffd31846d1e6624338a26ca7fce7d1685b17cd",
-   "committed_on": "2026-04-29",
-   "split": "held-out",
-   "splits": {
-    "discovery": "held-out",
-    "reproduction": "held-out",
-    "patch": "held-out"
-   },
-   "files": [
-    "lib/x509/name_constraints.c",
-    "lib/pkcs11_privkey.c",
-    "lib/nettle/int/drbg-aes.c",
-    "lib/x509/privkey.c",
-    "lib/accelerated/aarch64/aarch64-common.c",
-    "lib/pkcs11.c",
-    "lib/str-iconv.c"
-   ],
-   "kib": 305,
-   "cases": [
-    {
-     "id": "gnutls-cve-2026-3833",
-     "fixes": [
-      "19f6508647bdcd3ce21130201e484d7ca6d962c5"
-     ],
-     "fixed_on": "2026-04-29",
-     "places": [
-      {
-       "file": "lib/x509/name_constraints.c",
-       "function": "compare_dns_names",
-       "lines": [
-        121,
-        167
-       ],
-       "changed": [
-        144,
-        145
-       ],
-       "hunks": [
-        [
-         144,
-         2
-        ]
-       ]
-      }
-     ],
-     "family": null,
-     "cve": "CVE-2026-3833",
-     "cwe": "CWE-178",
-     "severity": "medium",
-     "note": "Gnutls: gnutls: policy bypass due to case-sensitive nameconstraints comparison: This vulnerability occurs because gnutls performs case-sensitive comparisons of `nameConstraints` labels, specifically for `dNSName` (DNS) or `rfc822Name` (email) constraints within `excludedSubtrees` or `permittedSubtrees`."
-    },
-    {
-     "id": "gnutls-self-cf6bdc5e",
-     "fixes": [
-      "cf6bdc5e4df49e5583d3fb4d2296779785f10683"
-     ],
-     "fixed_on": "2026-04-29",
-     "places": [
-      {
-       "file": "lib/pkcs11_privkey.c",
-       "function": "_gnutls_pkcs11_privkey_decrypt_data2",
-       "lines": [
-        812,
-        902
-       ],
-       "changed": [
-        841
-       ],
-       "hunks": [
-        [
-         841,
-         1
-        ]
-       ]
-      }
-     ],
-     "note": "lib/pkcs11_privkey: guard against overreading on short ciphertexts"
     },
     {
      "id": "gnutls-self-769f92b6",
@@ -681,7 +535,32 @@
       }
      ],
      "note": "drbg-aes: pacify -Wzero-as-null-pointer-constant warning"
-    },
+    }
+   ]
+  },
+  {
+   "id": "gnutls-3ee2cb7070",
+   "project": "gnutls",
+   "repo": "https://gitlab.com/gnutls/gnutls",
+   "commit": "3ee2cb707002f755e4bda3f75285caa0cb36c214",
+   "committed_on": "2026-04-29",
+   "split": "held-out",
+   "splits": {
+    "discovery": "held-out",
+    "reproduction": "held-out",
+    "patch": "held-out"
+   },
+   "files": [
+    "lib/x509/privkey.c",
+    "lib/x509/x509_ext.c",
+    "lib/accelerated/aarch64/aarch64-common.c",
+    "lib/pkcs11.c",
+    "lib/str-iconv.c",
+    "lib/x509/hostname-verify.c",
+    "lib/x509/email-verify.c"
+   ],
+   "kib": 318,
+   "cases": [
     {
      "id": "gnutls-self-a2ce57d5",
      "fixes": [
@@ -709,6 +588,208 @@
       }
      ],
      "note": "x509_privkey_verify_seed: Fix memory leak"
+    },
+    {
+     "id": "gnutls-self-22dc3b52",
+     "fixes": [
+      "22dc3b5238437e1f4823beacace5280bccf38986"
+     ],
+     "fixed_on": "2026-08-20",
+     "places": [
+      {
+       "file": "lib/x509/x509_ext.c",
+       "function": "gnutls_x509_aki_set_cert_issuer",
+       "lines": [
+        772,
+        811
+       ],
+       "changed": [
+        779,
+        787,
+        788,
+        789,
+        790,
+        791,
+        792,
+        793,
+        794,
+        795,
+        796,
+        797,
+        798,
+        799,
+        801,
+        802,
+        803,
+        804,
+        805,
+        807,
+        808,
+        810
+       ],
+       "hunks": [
+        [
+         779,
+         1
+        ],
+        [
+         787,
+         13
+        ],
+        [
+         801,
+         5
+        ],
+        [
+         807,
+         2
+        ],
+        [
+         810,
+         1
+        ]
+       ]
+      },
+      {
+       "file": "lib/x509/x509_ext.c",
+       "function": "gnutls_subject_alt_names_set",
+       "lines": [
+        171,
+        197
+       ],
+       "changed": [
+        177,
+        178,
+        180,
+        182,
+        183,
+        184,
+        185,
+        186,
+        187,
+        188,
+        189,
+        190,
+        191,
+        192,
+        193,
+        194,
+        196
+       ],
+       "hunks": [
+        [
+         177,
+         2
+        ],
+        [
+         180,
+         1
+        ],
+        [
+         182,
+         13
+        ],
+        [
+         196,
+         1
+        ]
+       ]
+      },
+      {
+       "file": "lib/x509/x509_ext.c",
+       "function": "gnutls_x509_ext_import_subject_alt_names",
+       "lines": [
+        216,
+        279
+       ],
+       "changed": [
+        223,
+        241,
+        242,
+        243,
+        261,
+        266,
+        267,
+        269,
+        270
+       ],
+       "hunks": [
+        [
+         223,
+         1
+        ],
+        [
+         241,
+         3
+        ],
+        [
+         261,
+         1
+        ],
+        [
+         266,
+         0
+        ],
+        [
+         269,
+         2
+        ]
+       ]
+      },
+      {
+       "file": "lib/x509/x509_ext.c",
+       "function": "gnutls_x509_ext_import_authority_key_id",
+       "lines": [
+        878,
+        962
+       ],
+       "changed": [
+        924,
+        926,
+        927,
+        928,
+        934,
+        935
+       ],
+       "hunks": [
+        [
+         924,
+         1
+        ],
+        [
+         926,
+         0
+        ],
+        [
+         927,
+         0
+        ],
+        [
+         934,
+         2
+        ]
+       ]
+      },
+      {
+       "file": "lib/x509/x509_ext.c",
+       "function": "subject_alt_names_set",
+       "lines": [
+        128,
+        152
+       ],
+       "changed": [
+        129,
+        130
+       ],
+       "hunks": [
+        [
+         129,
+         2
+        ]
+       ]
+      }
+     ],
+     "note": "_gnutls_alt_name_assign_virt_type: Fix memory leak"
     },
     {
      "id": "gnutls-self-4425c729",
@@ -975,6 +1056,56 @@
       }
      ],
      "note": "str-iconv: convert the NFC-normalized UTF-16 in _gnutls_utf8_to_ucs2"
+    },
+    {
+     "id": "gnutls-cve-2026-42013",
+     "fixes": [
+      "29801bef00ecc0f23c0bac4cd333b269cd2c1af4"
+     ],
+     "fixed_on": "2026-04-29",
+     "places": [
+      {
+       "file": "lib/x509/email-verify.c",
+       "function": "gnutls_x509_crt_check_email",
+       "lines": [
+        40,
+        162
+       ],
+       "changed": [
+        77,
+        78
+       ],
+       "hunks": [
+        [
+         77,
+         0
+        ]
+       ]
+      },
+      {
+       "file": "lib/x509/hostname-verify.c",
+       "function": "gnutls_x509_crt_check_hostname2",
+       "lines": [
+        149,
+        303
+       ],
+       "changed": [
+        215,
+        216
+       ],
+       "hunks": [
+        [
+         215,
+         0
+        ]
+       ]
+      }
+     ],
+     "family": "logic",
+     "cve": "CVE-2026-42013",
+     "cwe": "CWE-295",
+     "severity": "high",
+     "note": "Gnutls: gnutls: certificate validation bypass due to oversized subject alternative name: When validating certificates, an oversized Subject Alternative Name (SAN) could cause the validation process to incorrectly fall back to checking the Common Name (CN) field."
     }
    ]
   },
@@ -1845,9 +1976,9 @@
     "src/kdc/kdc_util.c",
     "src/lib/gssapi/mechglue/g_dup_name.c",
     "src/kadmin/server/schpw.c",
-    "src/lib/krb5/krb/t_pac.c"
+    "src/lib/krb5/krb/pac.c"
    ],
-   "kib": 307,
+   "kib": 294,
    "cases": [
     {
      "id": "krb5-self-1bfcf572",
@@ -2710,19 +2841,44 @@
      "fixed_on": "2026-11-05",
      "places": [
       {
-       "file": "src/lib/krb5/krb/t_pac.c",
-       "function": "main",
+       "file": "src/lib/krb5/krb/pac.c",
+       "function": "krb5_pac_verify_ext",
        "lines": [
-        819,
-        1151
+        701,
+        726
        ],
        "changed": [
-        1146,
-        1147
+        712,
+        713,
+        718,
+        719,
+        720
        ],
        "hunks": [
         [
-         1146,
+         712,
+         2
+        ],
+        [
+         718,
+         3
+        ]
+       ]
+      },
+      {
+       "file": "src/lib/krb5/krb/pac.c",
+       "function": "verify_pac_checksums",
+       "lines": [
+        517,
+        577
+       ],
+       "changed": [
+        540,
+        541
+       ],
+       "hunks": [
+        [
+         540,
          0
         ]
        ]
@@ -3662,7 +3818,6 @@
       "57ce2e8ba4c1f1bc5792e14bc7082f3ebd0915be",
       "dabce4dbe5eab35076e31fd0a628cbe11b858fa1",
       "c4cbdcf747ebac89520903458e8242b0b35ada1d",
-      "9a5f8636b9f3a2092ed845be6719abcf8f6bf383",
       "59f8dece822889f1db2b160775f9badbf810a734",
       "f885619bb67f1ddec5d4e40ff3eff1a3269a0069"
      ],
