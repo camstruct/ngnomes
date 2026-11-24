@@ -446,7 +446,7 @@ async fn a_cluster_the_provider_refused_is_kept_as_refused_and_made_again_only_w
 /// intake (here `only_functions` names that member's function alone):
 /// the run that stored it took it in that way, and the new record takes
 /// the refused one's place. A cluster none of whose members is in the
-/// intake is left as it is, and the summary says so.
+/// intake is left as it is, and the summary says why.
 #[tokio::test]
 async fn a_cluster_is_made_again_as_stored_when_only_another_member_is_in_the_intake() {
     let root = fixture();
@@ -469,7 +469,7 @@ async fn a_cluster_is_made_again_as_stored_when_only_another_member_is_in_the_in
     cfg.reproduction.retry_refused = true;
     cfg.reproduction.only_functions = vec!["main".into()];
     let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
-    assert!(s.starts_with("nothing to reproduce") && s.ends_with("; 1 stored cluster(s) that concluded nothing are left as they are: none of their members is in this run's intake"), "{s}");
+    assert!(s.starts_with("nothing to reproduce") && s.ends_with("; 1 stored cluster(s) that concluded nothing are left as they are: their representatives are outside reproduction.only_functions"), "{s}");
     assert_eq!(routing.count("MINIMAL REPRODUCERS"), 2, "nothing was made");
 
     // With the other member's function: the stored cluster, under its representative.
@@ -520,9 +520,11 @@ async fn a_cluster_no_run_reached_is_made_as_stored_without_clustering_again() {
 /// Two stored clusters name one representative, and no run reached
 /// either: an earlier version's resume clustered the representative again
 /// with another candidate. A resume makes the one stored last, and the
-/// other goes with it: the representative is reproduced once, its one
-/// record names the cluster made, and nothing is clustered afresh or
-/// stored again.
+/// other goes with it: the representative is reproduced once, and its one
+/// record names the cluster made. The other's member that the cluster
+/// made does not hold is clustered afresh, alone and so without a model
+/// call: no record made would name it otherwise, and the report layer
+/// counts a member only with the cluster a record was made for.
 #[tokio::test]
 async fn a_representative_two_stored_clusters_name_is_reproduced_once() {
     use ngnomes_core::domain::DefectCluster;
@@ -540,11 +542,15 @@ async fn a_representative_two_stored_clusters_name_is_reproduced_once() {
     store.put_cluster(scan, first).unwrap();
     store.put_cluster(scan, again.clone()).unwrap();
     let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), llm.clone(), cfg.clone(), scripted(ASAN))).await.unwrap().summary;
-    assert!(s.starts_with("3 candidate(s) → 1 root-cause cluster(s) (1 merged, 1 as an earlier run stored it)") && s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
-    assert_eq!((llm.count("ROOT CAUSE"), llm.count("MINIMAL REPRODUCERS")), (0, 3), "nothing is clustered, and one reproduction writes, runs and submits");
+    assert!(s.starts_with("3 candidate(s) → 2 root-cause cluster(s) (1 merged, 1 as an earlier run stored it)") && s.contains("reproduced 2 of 2 cluster(s)"), "{s}");
+    assert_eq!((llm.count("ROOT CAUSE"), llm.count("MINIMAL REPRODUCERS")), (0, 6), "two reproductions write, run and submit");
     let records = store.reproducers(scan).unwrap();
-    assert!(records.len() == 1 && records[0].candidate == a && records[0].cluster == Some(again.id) && records[0].reproduced(), "{records:?}");
-    assert_eq!(store.clusters(scan).unwrap().len(), 2, "no cluster is stored again");
+    let of = |c: Uuid| records.iter().filter(|r| r.candidate == c).collect::<Vec<_>>();
+    assert!(of(a).len() == 1 && of(a)[0].cluster == Some(again.id) && of(a)[0].reproduced(), "{records:?}");
+    let clusters = store.clusters(scan).unwrap();
+    assert_eq!(clusters.len(), 3, "b's own cluster, and no other is stored again");
+    let own = clusters.iter().find(|cl| cl.members == vec![b]).expect("b clustered afresh");
+    assert!(of(b).len() == 1 && of(b)[0].cluster == Some(own.id) && own.representative == b, "{records:?}");
     fs::remove_dir_all(&root).ok();
 }
 
@@ -652,6 +658,81 @@ async fn a_cancel_after_a_match_stops_at_once_and_the_resume_makes_the_cluster_a
     fs::remove_dir_all(&root).ok();
 }
 
+/// A refusal whose candidate a cluster made holds as a member is still
+/// made again when asked. Narrowed to the other member's function, a
+/// resume makes that cluster under its own representative and leaves the
+/// refused one, counted. A resume not asked to make refusals again says
+/// one is kept and how to make it again, and once the other cluster's
+/// record stands, a resume narrowed to the refused candidate's function
+/// does make it again: settled through the other cluster, it would stay
+/// refused for good.
+#[tokio::test]
+async fn a_refusal_whose_candidate_a_cluster_made_holds_is_made_again_later() {
+    use ngnomes_core::domain::{DefectCluster, Reproducer};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted(ASAN);
+    let scan = Uuid::new_v4();
+    let (a, b) = seed(&root, &store, scan, &cfg);
+    let cluster = |members: Vec<Uuid>, representative: Uuid| DefectCluster { id: Uuid::new_v4(), members, representative, rationale: String::new(), shared_callee: None, shared_object: None, created_at: now() };
+    let (r, m) = (cluster(vec![a], a), cluster(vec![b, a], b));
+    store.put_cluster(scan, r.clone()).unwrap();
+    store.put_cluster(scan, m.clone()).unwrap();
+    let refusal = Reproducer { cluster: Some(r.id), refused: true, iterations: 2, notes: "iteration 1 refused by the provider's safeguards; iteration 2 refused by the provider's safeguards".into(), ..Reproducer::new(a) };
+    store.put_reproducer(scan, refusal).unwrap();
+
+    cfg.reproduction.retry_refused = true;
+    cfg.reproduction.only_functions = vec!["pkt_load".into()];
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.starts_with("1 candidate(s) → 1 root-cause cluster(s) (1 merged, 1 as an earlier run stored it)") && s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    assert!(s.contains("; 1 stored cluster(s) that concluded nothing are left as they are: their representatives are outside reproduction.only_functions"), "{s}");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.iter().any(|x| x.candidate == b && x.cluster == Some(m.id) && x.reproduced()) && records.iter().any(|x| x.candidate == a && x.was_refused()), "{records:?}");
+
+    let (mut kept, mut again) = (cfg.clone(), cfg.clone());
+    kept.reproduction.retry_refused = false;
+    kept.reproduction.only_functions = vec![];
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), kept.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.starts_with("nothing to reproduce") && s.contains(&format!("; 1 cluster(s) the provider's safeguards refused earlier are kept (reproduction.retry_refused = true and --resume {scan} --only reproduction make them again)")), "{s}");
+
+    again.reproduction.only_functions = vec!["pkt_parse".into()];
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), again.clone(), sb.clone())).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s) (1 the provider's safeguards had refused were made again)"), "{s}");
+    let mine: Vec<Reproducer> = store.reproducers(scan).unwrap().into_iter().filter(|x| x.candidate == a).collect();
+    assert!(mine.len() == 1 && mine[0].cluster == Some(r.id) && mine[0].reproduced(), "the new record takes the refusal's place: {mine:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A stored cluster no run reached is made only under a representative
+/// the intake takes in. Here its representative is reached only by a
+/// misuse of the interface, which the run leaves out: made as stored, the
+/// misuse would be reproduced and reported. The other member is clustered
+/// afresh, and nothing is reproduced under the misuse.
+#[tokio::test]
+async fn a_stored_cluster_is_not_made_under_a_representative_the_intake_leaves_out() {
+    use ngnomes_core::domain::DefectCluster;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let scan = Uuid::new_v4();
+    let (a, b) = seed(&root, &store, scan, &cfg);
+    let mut candidates = store.candidates(scan).unwrap();
+    candidates.iter_mut().filter(|c| c.id == a).for_each(|c| c.verification.as_mut().unwrap().api_misuse_only = true);
+    store.replace_candidates(scan, candidates).unwrap();
+    let stored = DefectCluster { id: Uuid::new_v4(), members: vec![a, b], representative: a, rationale: "the first run".into(), shared_callee: None, shared_object: None, created_at: now() };
+    store.put_cluster(scan, stored.clone()).unwrap();
+    let s = ReproductionLayer::new().run(&ctx_in(scan, &root, store.clone(), routing.clone(), cfg.clone(), scripted(ASAN))).await.unwrap().summary;
+    assert!(s.starts_with("1 candidate(s) → 1 root-cause cluster(s) (0 merged)") && s.contains("reproduced 1 of 1 cluster(s)"), "{s}");
+    let records = store.reproducers(scan).unwrap();
+    assert!(records.len() == 1 && records[0].candidate == b && records[0].cluster != Some(stored.id), "{records:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
 /// On resume, a stored cluster whose representative was tried stands for
 /// its members: they are not re-clustered into representatives of their own.
 #[tokio::test]
@@ -663,10 +744,9 @@ async fn resume_counts_stored_cluster_members_as_done() {
     let cfg = Config::default();
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), scripted(ASAN));
     let (a, b) = seed(&root, &store, c.scan, &cfg);
-    store.put_reproducer(c.scan, Reproducer::new(a)).unwrap();
-    store
-        .put_cluster(c.scan, DefectCluster { id: Uuid::new_v4(), members: vec![a, b], representative: a, rationale: "same path".into(), shared_callee: None, shared_object: None, created_at: now() })
-        .unwrap();
+    let cluster = DefectCluster { id: Uuid::new_v4(), members: vec![a, b], representative: a, rationale: "same path".into(), shared_callee: None, shared_object: None, created_at: now() };
+    store.put_reproducer(c.scan, Reproducer { cluster: Some(cluster.id), ..Reproducer::new(a) }).unwrap();
+    store.put_cluster(c.scan, cluster).unwrap();
     let report = ReproductionLayer::new().run(&c).await.unwrap();
     assert!(report.summary.starts_with("nothing to reproduce"), "{}", report.summary);
     assert_eq!(llm.count("MINIMAL REPRODUCERS"), 0);

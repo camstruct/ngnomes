@@ -22,7 +22,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use async_trait::async_trait;
-use ngnomes_core::config::{PipelineConfig, Tier};
+use ngnomes_core::config::{PipelineConfig, ReproductionConfig, Tier};
 use ngnomes_core::domain::{DefectCluster, DisclosureReport, Patch, ReportClass, Reproducer, Verdict, VulnerabilityCandidate};
 use ngnomes_core::error::{Error, Result};
 use ngnomes_llm::{ChatMessage, ChatRequest};
@@ -153,7 +153,8 @@ impl Layer for ReportLayer {
 
     async fn run(&self, ctx: &LayerContext) -> Result<LayerReport> {
         let cfg = ctx.config.report.clone();
-        let candidates: HashMap<Uuid, VulnerabilityCandidate> = ctx.store.candidates(ctx.scan)?.into_iter().map(|c| (c.id, c)).collect();
+        let listed: Vec<VulnerabilityCandidate> = ctx.store.candidates(ctx.scan)?;
+        let candidates: HashMap<Uuid, VulnerabilityCandidate> = listed.iter().map(|c| (c.id, c.clone())).collect();
         let clusters: Vec<DefectCluster> = ctx.store.clusters(ctx.scan)?;
         let reproducers: Vec<Reproducer> = ctx.store.reproducers(ctx.scan)?;
         let patches: Vec<Patch> = ctx.store.patches(ctx.scan)?;
@@ -199,17 +200,26 @@ impl Layer for ReportLayer {
         let reported_candidates: BTreeSet<Uuid> = clusters.iter().filter(|cl| reproducers.iter().any(|r| r.cluster == Some(cl.id) && r.reproduced())).flat_map(|cl| cl.members.iter().copied()).collect();
         // Clusters whose reproduction the provider's safeguards ended:
         // nothing was concluded about them, so they are listed apart, with
-        // their members, and not as candidates that did not reproduce.
-        let refused: Vec<(&Reproducer, &VulnerabilityCandidate, Vec<Uuid>)> = reproducers
+        // their members, and not as candidates that did not reproduce. The
+        // index says how to make them again, so it lists those a resume
+        // asked to would make again (`cluster::Plan::fate`): not one whose
+        // candidate reproduction no longer takes in, nor one another record
+        // of its candidate stands for.
+        let retry = ngnomes_repro::cluster::plan(&listed, &reproducers, &clusters, &ReproductionConfig { retry_refused: true, ..ctx.config.reproduction.clone() });
+        let refused: Vec<(&Reproducer, &VulnerabilityCandidate, Vec<Uuid>, bool)> = reproducers
             .iter()
             .filter(|r| r.was_refused() && !reported_candidates.contains(&r.candidate))
             .filter_map(|r| {
+                let fate = retry.fate(r);
+                if matches!(fate, ngnomes_repro::cluster::Fate::Dropped | ngnomes_repro::cluster::Fate::Stands) {
+                    return None;
+                }
                 let c = candidates.get(&r.candidate)?;
                 let members = clusters.iter().find(|cl| Some(cl.id) == r.cluster).map(|cl| cl.members.clone()).unwrap_or_else(|| vec![c.id]);
-                Some((r, c, members))
+                Some((r, c, members, fate == ngnomes_repro::cluster::Fate::Left))
             })
             .collect();
-        let in_refused: BTreeSet<Uuid> = refused.iter().flat_map(|(_, c, members)| members.iter().copied().chain([c.id])).collect();
+        let in_refused: BTreeSet<Uuid> = refused.iter().flat_map(|(_, c, members, _)| members.iter().copied().chain([c.id])).collect();
         // What reproduction left out on purpose is listed apart from what it did not get to.
         let left_out = |c: &VulnerabilityCandidate| c.misuse_only() && !ctx.config.reproduction.include_misuse;
         let mut unverified: Vec<VulnerabilityCandidate> = candidates.values().filter(|c| c.verdict() == Some(Verdict::Confirmed) && !c.documented_misuse() && !left_out(c) && !reported_candidates.contains(&c.id) && !in_refused.contains(&c.id) && !c.sources.iter().any(|s| s == "reproduction")).cloned().collect();
@@ -514,10 +524,10 @@ impl Layer for ReportLayer {
         let stored_at: HashMap<String, (String, String)> = if refused.is_empty() { HashMap::new() } else { ctx.store.artifacts(ctx.scan)?.into_iter().map(|a| (a.id, (a.kind, a.path.to_string_lossy().into_owned()))).collect() };
         let mut refused_rows: Vec<markdown::Refused> = refused
             .iter()
-            .map(|(r, c, members)| {
+            .map(|(r, c, members, narrowed_out)| {
                 let sources = r.artifacts.iter().filter_map(|id| stored_at.get(id).filter(|(kind, _)| kind == "reproducer-source").map(|(_, path)| path.clone()));
                 let files = r.files.iter().zip(sources).map(|(name, path)| (name.rsplit('/').next().unwrap_or(name).to_string(), path)).collect();
-                markdown::Refused { candidate: (*c).clone(), others: members.iter().filter(|m| **m != c.id).count(), files }
+                markdown::Refused { candidate: (*c).clone(), others: members.iter().filter(|m| **m != c.id).count(), files, narrowed_out: *narrowed_out }
             })
             .collect();
         refused_rows.sort_by(|a, b| b.candidate.priority.cmp(&a.candidate.priority).then_with(|| a.candidate.title.cmp(&b.candidate.title)));

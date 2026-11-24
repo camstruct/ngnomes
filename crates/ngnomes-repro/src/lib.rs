@@ -35,8 +35,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use ngnomes_core::config::{PipelineConfig, SandboxBackend, Tier};
-use ngnomes_core::domain::{now, CodeLocation, Reproducer, Severity, Verdict, Verification, VulnerabilityCandidate};
+use ngnomes_core::config::{PipelineConfig, ReproductionConfig, SandboxBackend, Tier};
+use ngnomes_core::domain::{now, CodeLocation, DefectCluster, Reproducer, Severity, Verdict, Verification, VulnerabilityCandidate};
 use ngnomes_core::error::{Error, Result};
 use ngnomes_llm::{ChatMessage, ChatRequest};
 use ngnomes_orchestrator::{Layer, LayerContext, LayerReport};
@@ -126,6 +126,41 @@ pub fn promote(functions: &[ngnomes_core::domain::FunctionRecord], from: &Vulner
     })
 }
 
+/// What the summary says of what earlier runs stored and this run does
+/// not make: the refusals that stand, and what a resume asked to make
+/// them again would do with each (`cluster::Plan::fate` under
+/// `retry_refused`); the stored clusters left as they are; and the
+/// records that concluded nothing whose candidate the intake no longer
+/// takes in.
+fn resume_note(ctx: &LayerContext, plan: &cluster::Plan, all: &[VulnerabilityCandidate], records: &[Reproducer], clusters: &[DefectCluster]) -> String {
+    let cfg = &ctx.config.reproduction;
+    let retry = if cfg.retry_refused { plan.clone() } else { cluster::plan(all, records, clusters, &ReproductionConfig { retry_refused: true, ..cfg.clone() }) };
+    let (mut kept, mut kept_left, mut dropped) = (0usize, 0usize, 0usize);
+    for r in records.iter().filter(|r| r.was_interrupted() || r.was_refused()) {
+        let kept_refusal = !cfg.retry_refused && !r.was_interrupted();
+        match retry.fate(r) {
+            cluster::Fate::Dropped => dropped += 1,
+            cluster::Fate::Left if kept_refusal => kept_left += 1,
+            cluster::Fate::Again | cluster::Fate::Elsewhere | cluster::Fate::Fresh | cluster::Fate::Held if kept_refusal => kept += 1,
+            _ => {}
+        }
+    }
+    let mut note = String::new();
+    if kept > 0 {
+        note.push_str(&format!("; {kept} cluster(s) the provider's safeguards refused earlier are kept (reproduction.retry_refused = true and --resume {} --only reproduction make them again)", ctx.scan));
+    }
+    if kept_left > 0 {
+        note.push_str(&format!("; {kept_left} cluster(s) the provider's safeguards refused earlier are kept, which a resume asked to make them again would leave as they are: their representatives are outside reproduction.only_functions"));
+    }
+    if !plan.left.is_empty() {
+        note.push_str(&format!("; {} stored cluster(s) that concluded nothing are left as they are: their representatives are outside reproduction.only_functions", plan.left.len()));
+    }
+    if dropped > 0 {
+        note.push_str(&format!("; {dropped} record(s) that concluded nothing are not made again: reproduction no longer takes their candidates in"));
+    }
+    note
+}
+
 #[async_trait]
 impl Layer for ReproductionLayer {
     fn name(&self) -> &str {
@@ -143,28 +178,25 @@ impl Layer for ReproductionLayer {
         let all = ctx.store.candidates(ctx.scan)?;
         // Resume-safe (`cluster::plan`): a candidate whose record stands, or
         // that was promoted by one, is not reproduced again, nor are the
-        // members of a stored cluster whose record stands. An attempt the
-        // model cut short is still to be made. One the provider's
+        // members of the cluster a standing record was made for. An attempt
+        // the model cut short is still to be made. One the provider's
         // safeguards refused concluded nothing either, but made again
         // without new access it would most likely be refused again: it
         // stands unless the operator asks for it (`retry_refused`). What is
         // made again, and a stored cluster no run reached, is made as it
-        // was stored; only what no stored cluster holds is clustered.
+        // was stored; only what no stored cluster made holds is clustered.
         let records = ctx.store.reproducers(ctx.scan)?;
         let stored_clusters = ctx.store.clusters(ctx.scan)?;
-        let cluster::Plan { ordered, upheld, stored: as_stored, left, fresh, .. } = cluster::plan(&all, &records, &stored_clusters, &cfg);
+        let plan = cluster::plan(&all, &records, &stored_clusters, &cfg);
         let cut: HashSet<Uuid> = records.iter().filter(|r| r.was_interrupted()).map(|r| r.candidate).collect();
         let refused_before: HashSet<Uuid> = records.iter().filter(|r| !r.was_interrupted() && r.was_refused()).map(|r| r.candidate).collect();
-        // What stays refused, and how to make it again; what is left out.
-        let kept_refused = if cfg.retry_refused { 0 } else { refused_before.len() };
-        let mut resume_note = if kept_refused > 0 { format!("; {kept_refused} cluster(s) the provider's safeguards refused earlier are kept (reproduction.retry_refused = true and --resume {} --only reproduction make them again)", ctx.scan) } else { String::new() };
-        if !left.is_empty() {
-            resume_note.push_str(&format!("; {} stored cluster(s) that concluded nothing are left as they are: none of their members is in this run's intake", left.len()));
-        }
+        let resume_note = resume_note(ctx, &plan, &all, &records, &stored_clusters);
+        let cluster::Plan { ordered, upheld, stored: as_stored, fresh, .. } = plan;
         // A run that asks about particular functions reproduces what was
         // upheld there, and a stored cluster that concluded nothing with a
-        // member there, under its own representative wherever that one is:
-        // when there is nothing to make, it says so.
+        // member there, under its own representative wherever that one is,
+        // as long as the intake takes that one in: when there is nothing to
+        // make, it says so.
         if ordered.is_empty() {
             let narrowed = if upheld > 0 { format!("; {upheld} are outside the functions of reproduction.only_functions") } else { String::new() };
             return Ok(LayerReport::new(format!("nothing to reproduce ({} candidate(s), none confirmed{}{narrowed}){resume_note}", all.len(), if cfg.include_plausible { " or plausible" } else { "" })));
@@ -197,10 +229,12 @@ impl Layer for ReproductionLayer {
             }
         }
         // Reproduction order follows the best member of each cluster, the
-        // stored ones among them.
+        // stored ones among them (`cluster::place`, which `Plan::reached`
+        // reads too).
         let made_as_stored = as_stored.len();
         clusters.extend(as_stored);
-        clusters.sort_by_key(|cl| cl.members.iter().filter_map(|m| ordered.iter().position(|c| c.id == *m)).min().unwrap_or(usize::MAX));
+        let at: HashMap<Uuid, usize> = ordered.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+        clusters.sort_by_key(|cl| cluster::place(cl, &at));
         let merged = clusters.iter().filter(|c| c.members.len() > 1).count();
         let as_before = if made_as_stored > 0 { format!(", {made_as_stored} as an earlier run stored it") } else { String::new() };
         let mut summary = format!("{} candidate(s) → {} root-cause cluster(s) ({} merged{as_before})", ordered.len(), clusters.len(), merged);

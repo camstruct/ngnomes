@@ -649,7 +649,8 @@ pub struct ReproductionConfig {
     /// defects needs no reproducer for what else the scan upheld). A
     /// cluster an earlier run stored that concluded nothing is made as
     /// it was stored when any of its members is in these functions, under
-    /// its representative even where that one is outside them.
+    /// its representative even where that one is outside them, as long as
+    /// the intake takes that one in for what it is.
     pub only_functions: Vec<String>,
     /// On a resumed scan, make again the clusters whose reproduction the
     /// provider's safeguards refused; the new record takes the refused

@@ -351,7 +351,7 @@ corpus_examples = 3
 max_clusters = 10               # root-cause clusters reproduced per scan, priority order
 include_plausible = true        # after every confirmed candidate
 include_misuse = false          # also reproduce what only a misuse of the interface reaches
-only_functions = []             # reproduce only what was upheld in these functions (empty = everything), and a stored cluster that concluded nothing with a member here, under its own representative
+only_functions = []             # reproduce only what was upheld in these functions (empty = everything), and a stored cluster that concluded nothing with a member here, under its own representative if the intake takes that one in
 retry_refused = false           # on a resume, make again the clusters the provider's safeguards refused
 max_iterations = 5              # agent episodes per cluster
 step_schedule = [8, 12, 16, 20, 24]   # tool-calling steps per episode
@@ -500,16 +500,22 @@ ngnomes . --resume <scan-id> --config retry.toml --only reproduction --only patc
 
 The example reads the configuration as the resume will, so it says what
 that resume would make of each refused cluster. A cluster is made again
-as it was stored, under its representative, when any of its members is
-in the run's intake, and its new record takes the refused one's place.
-One none of whose members is in the intake, because
-`reproduction.only_functions` names none of their functions, say, is
-left as it is, and the layer's summary counts it. The same holds for a
-cluster the model cut short, and for one a stopped run never reached: a
-resume makes it as it was stored and clusters only what no stored
-cluster holds. Where an earlier version stored a cluster again under the
-same representative, the representative is reproduced once, in one of
-them, and its new record takes the place of each refused one.
+as it was stored, under its representative, when the intake takes that
+candidate in and any of its members is in the run's intake, and its new
+record takes the refused one's place. One none of whose members is in
+the intake, because `reproduction.only_functions` names none of their
+functions, say, is left as it is, and the layer's summary counts it.
+One whose candidate the intake no longer takes in, rejected since or a
+misuse the run leaves out, is not made again, and the summary counts
+it; `INDEX.md` no longer lists it as refused. The layer reproduces the
+first `reproduction.max_clusters` clusters, so a cluster made again may
+fall beyond them this time, and the example says when. The same holds
+for a cluster the model cut short, and for one a stopped run never
+reached: a resume makes it as it was stored and clusters only what no
+stored cluster it makes holds. Where an earlier version stored a cluster
+again under the same representative, the representative is reproduced
+once, in one of them, and its new record takes the place of each refused
+one.
 
 ## Output
 

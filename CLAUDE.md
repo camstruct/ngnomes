@@ -156,20 +156,31 @@ implementing.
   matched run is the last, whatever becomes of a later call in it, and
   the match is kept; only the operator's cancel stops the cluster at
   once. Do not reword a prompt to get past the safeguards.
-- On a resume, a stored cluster that concluded nothing (cut short,
+- On a resume (`cluster::plan`, which `examples/refused` and the index
+  read too, `Plan::fate` for each record), a record that stands settles
+  its candidate and the members of the cluster it was made for, no other
+  cluster's, and never a candidate whose own record is to be made again:
+  settled through another cluster, a refusal or a cut-short record would
+  stay for good. A stored cluster that concluded nothing (cut short,
   refused under `retry_refused`, or never reached by a run that stopped)
   is made as it was stored, with its representative and members, when
-  any of its members is in the run's intake, whether or not its
-  representative is (`cluster::plan`, which `examples/refused` reads
-  too). Its new record takes the old one's place (`takes_the_place_of`)
-  and the cluster keeps its id. Only candidates no stored cluster holds
-  are clustered again; a stored cluster none of whose members is in the
-  intake is left as it is and counted in the summary. Never cluster
-  afresh what a stored cluster holds: another member could stand for
-  it, and the old record would stay. Stored clusters overlap where an
-  earlier version clustered afresh on each resume: a representative is
-  reproduced in one of them at most, and a cluster whose representative
-  is reproduced in another goes with it.
+  the intake takes its representative in, wherever `only_functions`
+  puts it, and any of its members is in the run's intake. Its new record
+  takes the old one's place (`takes_the_place_of`) and the cluster keeps
+  its id. One whose representative the intake leaves out for what it is
+  (rejected, a misuse it does not take in) is not made: never reproduce
+  what the intake leaves out, and never count its record as made again.
+  Never cluster afresh what a stored cluster made holds: another member
+  could stand for it, and the old record would stay. Stored clusters
+  overlap where an earlier version clustered afresh on each resume: a
+  representative is reproduced in one of them at most, and a cluster
+  whose representative is reproduced in another goes with it, taking
+  nothing: the intake's members that no cluster made lists are
+  clustered afresh, or no record would name them. A cluster neither made
+  nor going with one is left as it is and counted in the summary. A
+  cluster made keeps its members, those the intake now leaves out among
+  them, and the report layer counts them all with it when it
+  reproduces.
 
 ### Code decides, the model proposes
 
@@ -328,7 +339,7 @@ bench's case generator). With a model:
 
 | Module | Holds |
 |---|---|
-| `cluster` | intake order; model-proposed, graph-confirmed root-cause clusters. A candidate only a misuse of the interface reaches is left out unless `reproduction.include_misuse`. `plan` is what a run takes on: a record that stands settles its cluster's members (until nothing is added: stored clusters overlap where an earlier version clustered afresh on a resume); a stored cluster that concluded nothing is made as stored when any member is in the intake, those to make again first, then the rest, the one stored last first. A representative is reproduced in one at most: a cluster whose representative one taken before it reproduces goes with that one, its members taken too, and so does one no record names whose representative a cluster made holds as a member, or that would add nothing of the intake; only what no stored cluster holds is clustered |
+| `cluster` | intake order; model-proposed, graph-confirmed root-cause clusters. A candidate only a misuse of the interface reaches is left out unless `reproduction.include_misuse`. `plan` is what a run takes on: a record that stands settles its candidate and the members of the cluster it was made for, never a candidate whose own record is to be made again; a stored cluster that concluded nothing is made as stored when the intake takes its representative in (`only_functions` aside) and any member is in the intake, those to make again first, then the rest, the one stored last first. A representative is reproduced in one at most: a cluster whose representative one taken before it reproduces goes with that one, and so does one no record names whose representative a cluster made holds as a member, or that would add nothing of the intake; one that goes with another takes nothing, and only what no cluster made holds is clustered. What is neither made nor goes with one made is left, counted once per reproduction. `Plan::fate` says what the run makes of a record (again, elsewhere, afresh, left, held, dropped, stands) and `Plan::reached` whether a cluster made falls within `max_clusters`, within what the fresh grouping can change. `tests/plan_props.rs` holds the plan's properties over generated stores and histories of resumes, with a fixed seed |
 | `sanitize` | ASan+UBSan or TSan variant with `--coverage`; the flags go into the environment and into the `CFLAGS=…`/`-DCMAKE_C_FLAGS=…` arguments that take its place (`inject_assignment_flags`); evidence = sanitizer symbols + `.gcno`, with a gcov only where it reads one of the build's notes (the largest `NOTES_TRIED` notes are tried: a unit compiled wholly under a false `#if` leaves a note of no functions); a build without coverage notes is repaired and otherwise kept with a note. A repair's proposal is kept only as it validated: when anything ran in its container after that, it is built again (fresh, else in the repair's container). Snapshot recorded in `BuildProfile::sanitized_images`, whether it has coverage in `image_coverage` (`image_has_coverage`, read by the patch layer and the upstream check too), the flags it was made for in `image_flags`, which decide reuse (`stale_flags`; a record without them is read from its commands, `-DCMAKE_C_FLAGS=…` included). A recorded variant is rebuilt with today's flags written into its flag arguments, in build commands as in configure ones (`with_flags`) |
 | `screen` | reproducer source deny-list. `screen_run` for build and run commands: a denied tool is refused where it is the command word, never as a substring of a path, and the project's own name is not a denied tool. `screen_test` for a patch's new test files, where the project's own name is not a denied word |
 | `tools` | `write_reproducer`, `run_reproducer`, `submit_reproducer` (accepted only after a matched run, with the files that run built and ran: `ReproState::run_files`), `test_examples`, `observe_reproducer` for a defect that raises no signal. A logic candidate matches only on an assertion, the driver's with coverage or the target's own, and its task carries the quoted rule. Both run tools take a `peer` script. A run matched on a misaligned access it went past is recorded with that access's report, and the report it ended on becomes an unexpected signal of its own (`Observed::further`). An execution that only went past misaligned accesses neither ends a stateful family's repetition nor keeps the observer from looking; when the state it observes holds, the access is the run's `further` signal, without the observation |
@@ -338,7 +349,7 @@ bench's case generator). With a model:
 | `peer` | The harness's loopback peer. `peer.c` is fixed text compiled in the container and started around a run; it sends the scripted replies as data, records what it receives and interprets nothing. `Session::draw` draws the canary and, per run, the second listener's address, which no reproducer is told. Replies are text or hex; a `dial` part makes the peer the client of a target that listens. `credentials` finds a token in the carriers the protocols define |
 | `observe` | State observation. The agent predicts a `StatePrediction` and never writes a debugger command. `observer.py` is the fixed gdb script: a hardware write watchpoint at an object's edge, breakpoints on the C library's formatted-output functions, or an access watchpoint on a block the project's own release function was given, lifted when its allocator returns the block again. `decide` holds a write only when it is outside the object by the facts, in the candidate's place, and absent from the control run; and an access after release only for a release function with a releasing role that never reaches `free()`. `decide_format` holds data used as a format unless the reproducer called a function that takes one. `decide_credential` holds a credential that reached both listeners as a credential, with coverage of the candidate's function. `kinds` says which states a family shows as. `Unobserved` is never silence. Recorded as `AssertionFailure` with a `watchpoint`, `breakpoint` or `peer` signature. `ensure_debugger` installs gdb into the variant image by code. `by_hand` renders the files and commands for an advisory |
 | `agent` | per-cluster container; iterations with growing step caps and carried context: files, verdicts, the last diagnostic and the last attempt's own account (`handover`); each attempt is told its budget (`prompts::budget_note`), reminded at half of it and asked at the last step for notes (`prompts::CLOSING`); the last attempt is told none follows and asked for a run or the submission (`prompts::LAST_CLOSING`). The record keeps the matched run's files; when anything was written or run after it, the confirmation writes them back and builds them before it runs. `SHIM_LINK` forces the coverage dump into every reproducer link with coverage, without which a driver that dies on its assertion writes no coverage; without coverage the shim is not linked, since the symbol exists only in the coverage runtime. `header` never lets a recorded command end its own comment; `repair_header` mends stored files. The second refusal by the provider's safeguards ends the cluster, recorded `refused`; an iteration with a matched run ends the attempts with the match kept, whatever becomes of a later call in it, save a cancel, which stops the cluster at once |
-| `lib` | the layer; promotes unexpected signals to candidates. On a resume it takes on what `cluster::plan` says; `examples/refused` lists what a retry would make again, by the same plan, under the configuration the resume would read |
+| `lib` | the layer; promotes unexpected signals to candidates. On a resume it takes on what `cluster::plan` says, and its summary says what a resume asked to make refusals again would make of each (`Plan::fate`); `examples/refused` lists that per record, under the configuration the resume would read, against `max_clusters` too |
 
 ### `ngnomes-guidelines` — once per tree, before patches and reports
 
@@ -381,7 +392,7 @@ a scanned tree with `cargo run -p ngnomes-patch --example test_conventions -- DI
 | `upstream` | opt-in GitHub/NVD query |
 | `markdown` | advisory layout + index (refused clusters apart from the unverified, with their last reproducer files); the proof of concept rendered portable via `ngnomes_repro::portable` |
 | `sarif` | SARIF output |
-| `lib` | directories under `<data>/reports/<scan>/`. A report whose reproducer or patch was replaced is rewritten under its identifier; one whose cluster is no longer reproduced is withdrawn |
+| `lib` | directories under `<data>/reports/<scan>/`. A report whose reproducer or patch was replaced is rewritten under its identifier; one whose cluster is no longer reproduced is withdrawn. `INDEX.md` lists a refusal with how to make it again only where a resume asked to would make it again or leave it (`cluster::Plan::fate`), and counts a candidate as reproduced with every member of the cluster its record was made for |
 
 Keep the screen and the computed severity: the model never asserts
 impact.
