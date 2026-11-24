@@ -1957,12 +1957,12 @@ async fn a_campaigns_replay_and_a_driver_are_each_replayed_alone_by_their_own_ru
 
 /// The upstream check replays a campaign's record as Layer 4 confirmed it:
 /// in a container without the plain build's own directory, from an emptied
-/// reproducer directory holding the replay's own files, built by its own
-/// command once and replayed `REPLAYS` times with the campaign's allocation
-/// behaviour, and judged by the own-place rule. The candidate's fault
-/// fires on every replay of the tree as scanned; a fault in its file
-/// outside its function is not the candidate's for the replay, so it does
-/// not fire; and the fix silences it.
+/// reproducer directory holding the record's files, here the replay's own,
+/// built by its own command once and replayed `REPLAYS` times with the
+/// campaign's allocation behaviour, and judged by the own-place rule. The
+/// candidate's fault fires on every replay of the tree as scanned; a fault
+/// in its file outside its function is not the candidate's for the replay,
+/// so it does not fire; and the fix silences it.
 #[tokio::test]
 async fn the_upstream_check_replays_a_campaigns_record_from_its_own_files_by_its_own_rule() {
     use ngnomes_core::domain::BuildVariant;

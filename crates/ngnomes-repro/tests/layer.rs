@@ -2305,8 +2305,8 @@ fn reproducing(routing: &RoutingMock) -> Vec<ChatRequest> {
 /// sanitized build and the agent submits that replay, whose confirmation
 /// is judged by the own-place rule too. The confirmation is made as a
 /// replay of the record is: from an emptied reproducer directory holding
-/// the replay's own files (the harness copy, code's main, the input's hex
-/// file), built and run by the replay's own commands.
+/// the record's files, here the replay's own (the harness copy, code's
+/// main, the input's hex file), built and run by the replay's own commands.
 #[tokio::test]
 async fn a_cluster_is_reproduced_by_a_fuzzing_campaign() {
     let root = fixture();
@@ -2434,8 +2434,88 @@ async fn a_campaign_replays_confirmation_is_judged_by_the_own_rule() {
     fs::remove_dir_all(&root).ok();
 }
 
-/// The replay matches, and its confirmation, made from the replay's own
-/// files in an emptied directory, does not build there: the record does
+/// A reproduction agent that writes a driver of its own, which sets a
+/// field of the project's private structure, then fuzzes and submits what
+/// the replay matched.
+struct DriverThenFuzz {
+    inner: Arc<RoutingMock>,
+}
+#[async_trait]
+impl LlmProvider for DriverThenFuzz {
+    fn name(&self) -> &str {
+        "driver-then-fuzz"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        let reproducing = req.messages.iter().any(|m| m.role == Role::System && m.content.contains("MINIMAL REPRODUCERS"));
+        if !reproducing || !req.tools.iter().any(|t| t.name == "fuzz_reproducer") {
+            return self.inner.complete(req).await;
+        }
+        let told: Vec<&str> = req.messages.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.as_str()).collect();
+        let call = |name: &str, arguments: serde_json::Value| ChatResponse::calls(vec![ToolCall { id: format!("{name}{}", told.len()), name: name.into(), arguments }]);
+        let mut resp = match told.len() {
+            0 => call("write_reproducer", json!({"path": "mine.c", "content": "#include \"pkt.h\"\n#include \"pkt_internal.h\"\nint main(void) { pkt_t *p = pkt_new(); p->len = 99; return pkt_parse(p, (const unsigned char *)\"a\", 1); }\n"})),
+            1 => call("fuzz_reproducer", json!({"harness": PKT_HARNESS, "link": PKT_LINK, "seconds": 60})),
+            _ => match told.last() {
+                Some(last) if last.contains("MATCH") => {
+                    let line = |key: &str| last.lines().find_map(|l| l.strip_prefix(key)).unwrap_or("").to_string();
+                    call("submit_reproducer", json!({"build": line("build: "), "run": line("run: "), "summary": "the campaign's input overruns buf"}))
+                }
+                _ => ChatResponse::text("nothing to add"),
+            },
+        };
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+/// The agent wrote a driver of its own before it fuzzed: the record keeps
+/// every file written by the replay, that driver among them, and the
+/// confirmation writes them all back into the emptied directory, as a
+/// replay of the record does elsewhere; the replay's build names only its
+/// own files, and what the record says of its approach is read from those
+/// alone, so the driver's write of a private field is no part of it.
+#[tokio::test]
+async fn a_campaign_replays_confirmation_writes_back_the_records_files_and_reads_its_own() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let routing = RoutingMock::new();
+    let cfg = fuzzing_on();
+    let sb = scripted(ASAN);
+    sb.on(REPLAY_RUN, 1, ASAN_REPLAY);
+    let scan = Uuid::new_v4();
+    let (a, _b) = seed(&root, &store, scan, &cfg);
+    // The tree's structures too, so that a write to the private one is known as such.
+    for t in extract(&root, &store.inventory(scan).unwrap().unwrap(), &FactsOptions::default()).unwrap().types {
+        store.put_type(scan, t).unwrap();
+    }
+    let rig = Rig::ready();
+    let (c, _) = rig.ctx(scan, &root, store.clone(), Arc::new(DriverThenFuzz { inner: routing.clone() }), cfg.clone(), sb.clone());
+    let s = ReproductionLayer::new().run(&c).await.unwrap().summary;
+    assert!(s.contains("reproduced 1 of 1 cluster(s)") && !s.contains("flaky"), "{s}");
+    let r = store.reproducers(scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.reproduced() && r.found_by_campaign() && !r.not_self_contained, "{}", r.notes);
+    let driver = ".ngnomes-repro/mine.c";
+    assert!(r.files.iter().any(|f| f == driver) && r.files.iter().any(|f| f.ends_with(".hex")) && r.files.len() == 4, "{:?}", r.files);
+    let last = r.runs.last().unwrap();
+    assert!(last.matched_expected && last.campaign == Some(0) && !last.build_command.contains("mine.c"), "the confirmation: {last:?}");
+    let cmds = sb.commands();
+    let cleared = cmds.iter().rposition(|x| *x == ngnomes_repro::tools::clear_command()).expect("emptied before the confirmation");
+    let built = cleared + cmds[cleared..].iter().position(|x| *x == last.build_command).expect("built");
+    let mut written: Vec<&str> = cmds[cleared..built].iter().filter_map(|x| x.split_once("cat > '")).filter_map(|(_, rest)| rest.split_once('\'')).map(|(p, _)| p).collect();
+    written.sort_unstable();
+    let mut files: Vec<&str> = r.files.iter().map(String::as_str).collect();
+    files.sort_unstable();
+    assert_eq!(written, files, "every file of the record, the driver among them");
+    assert!(r.approach.as_ref().is_some_and(|ap| ap.through_interface() && ap.internal_writes.is_empty()), "read from the replay's files alone: {:?}", r.approach);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The replay matches, and its confirmation, made from the record's files,
+/// here the replay's own, in an emptied directory, does not build there: the record does
 /// not rebuild its reproducer on its own. That says nothing of the signal,
 /// which was not tried again, so the record is not flaky. The replay stays
 /// the run the record is made of, the campaign stays on both runs, and the

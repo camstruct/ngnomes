@@ -515,8 +515,10 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     // shows here that its own commands do not reproduce it. A match that
     // replays a campaign's input is confirmed by the rule it matched
     // under, the own-place rule, from the files its run was made of
-    // (code's replay main, the input's hex file, the harness or code's
-    // copies), and its confirmation is the campaign's too.
+    // (code's replay main, the input's hex file and the harness or code's
+    // copies, beside whatever else the agent had written, which the
+    // replay's build does not name), and its confirmation is the
+    // campaign's too.
     let mut matched_files: Option<Vec<(String, String)>> = None;
     if let Some(idx) = matched_idx {
         // A cancel stops the cluster before the confirmation: a match it

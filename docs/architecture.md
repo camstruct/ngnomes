@@ -1139,8 +1139,10 @@ allocation failure: the code went on with a failed allocation, so its report is 
 bug. When the minimized input does not show the fault there, the input as found is
 replayed the same way. `submit_reproducer` takes the replay as it takes any matched run, and the
 confirmation repeats it under the same rule, as it repeats any match: from an emptied
-reproducer directory holding the replay's own files (the harness or code's copies,
-code's main, the input's hex file), built and run by the replay's own commands.
+reproducer directory holding the record's files (the replay's own, the harness or
+code's copies, code's main and the input's hex file, beside whatever else the agent had
+written, which the replay's build does not name), built and run by the replay's own
+commands.
 
 *Records.* Every campaign is kept on the reproducer record: its harness, build,
 bounds and seed, what libFuzzer counted, how far it got, how it ended, and what it
