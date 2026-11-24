@@ -230,9 +230,10 @@ pub(crate) fn quotable(sources: &SourceCache, f: &ngnomes_core::domain::Function
 /// to `max`, in the order the facts record them, each with the line of
 /// the test one arm makes and that line's text the first time it is
 /// shown. Past `max`, the differences kept are those whose call the
-/// fewest of its arms make without the test (a check most arms make and
-/// one leaves out, before a check one arm makes and most never need),
-/// then the earliest; the count of the rest is returned with the lines.
+/// smallest share of its arms makes without the test (a check most arms
+/// make and one leaves out, before a check one arm makes and most never
+/// need), then the earliest; the count of the rest is returned with the
+/// lines.
 pub(crate) fn arm_lines(sources: &SourceCache, f: &ngnomes_core::domain::FunctionRecord, max: usize) -> (Vec<String>, usize) {
     let shown: Vec<&ngnomes_core::domain::ArmDifference> = f.arm_differences.iter().filter(|d| !d.with.is_empty() && !d.without.is_empty()).collect();
     let mut kept: Vec<usize> = (0..shown.len()).collect();

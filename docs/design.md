@@ -237,7 +237,7 @@ flowchart LR
   defect is cannot be known before it is found, and an order chosen so
   that a known one comes first would be chosen on it; so every line is
   shown, a tested line's text once, which keeps the largest function of
-  seven trees to 34 lines and some 10,000 characters
+  the seven projects replayed to 34 lines and some 10,000 characters
   ([measured](evaluation.md#what-the-shapes-select)). Past 40 a function,
   a bound none of them reaches, the lines kept are the calls the
   smallest share of their arms make without the test: a check most arms
