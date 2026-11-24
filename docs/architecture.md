@@ -1346,7 +1346,14 @@ The properties that matter have dedicated tests:
 - Fuzzing: the campaign's reading, ends, gate, minimization and coverage pass on
   real libFuzzer logs (`crates/ngnomes-repro/tests/fixtures/fuzz/`, written by its
   `gen.sh` from runs on a small fixture project), and the tool's flow on routed
-  scripted containers.
+  scripted containers. The live tests in `crates/ngnomes-repro/tests/fuzz_live.rs`
+  run a real campaign on that project and judge its replay, then replay the record
+  in a fresh container and on the fixed tree; run the UndefinedBehaviorSanitizer
+  probe in the image; and show that a project harness's initializer changes
+  nothing of a campaign. They run when `NGNOMES_LIVE_FUZZ_IMAGE` names an image
+  with cc, gcov, clang and libFuzzer's runtime and a Docker daemon answers, and
+  remove what they make. The toolchain's install into an image also needs
+  `NGNOMES_LIVE_TOOLCHAIN=1` and the network.
 - **Nothing in code names a project.** `crates/ngnomes-cli/tests/agnostic.rs` reads
   every source file, outside tests and comments, for the names and symbol prefixes
   of the projects nGnomes has been run on or measured against, and fails when one
