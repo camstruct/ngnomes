@@ -591,6 +591,12 @@ fn refused(settings: &RunSettings, build: &str, run: &str) -> Option<String> {
     if let Some(setting) = screen::runtime_options(&format!("{build}\n{run}")) {
         return Some(runtime_options_refused(settings, &setting, &format!("{build}\n{run}")));
     }
+    if let Some(bad) = screen::runtime_reached(&format!("{build}\n{run}")) {
+        return Some(format!("refused: the commands use {bad}"));
+    }
+    if let Some(option) = screen::chosen_checks(&format!("{build}\n{run}"), own_flags(settings)) {
+        return Some(chosen_checks_refused(settings, &option, "the commands give"));
+    }
     if let Some(flag) = screen::screen_command(build).or_else(|| screen::screen_compiles(run)) {
         if screen::overrides_language(&flag) {
             return Some(format!("refused: `{flag}` makes the compiler read a file under other rules than its name gives it (a language, an assembler or LLVM source, options from a file, a standard without `//` comments, options past the driver): every file named as C or C++ is held to the C rules, so name each source by what it is and give the compiler its options on the command line"));
@@ -616,6 +622,38 @@ fn runtime_options_refused(settings: &RunSettings, setting: &str, commands: &str
         ""
     };
     format!("refused: `{setting}`: the runtimes' options are the harness's. Every run is made with the variant's own{own}, and a report is judged as they produce it, so a command sets, changes, clears and reads none of them{failing}")
+}
+
+/// The flags the variant builds with, as the reproducer is given them.
+fn own_flags(settings: &RunSettings) -> &str {
+    settings.env.get("NGNOMES_CFLAGS").map(String::as_str).unwrap_or("")
+}
+
+/// Why a command or a file that chooses the sanitizer's checks is refused.
+fn chosen_checks_refused(settings: &RunSettings, option: &str, holder: &str) -> String {
+    format!(
+        "refused: {holder} `{option}`: the sanitizer's checks are the variant's (`{}`, in $NGNOMES_CFLAGS and $NGNOMES_LDFLAGS), and a run is judged under them, so a reproducer adds no check, turns none off or leaves it out, and changes none of how they report: a report of a check the variant does not enable is not one of its build, and code built with fewer is not what a patch is validated against. Build with the variant's flags as given, and change a driver whose own code trips a check rather than the check",
+        own_flags(settings)
+    )
+}
+
+/// What a run would do with the reproducer's files that the screen of
+/// each file alone does not see: a source includes one screened as data
+/// (`unscreened_include`), a command hands one to the linker, which reads
+/// a text file as a script of its own, or a script chooses the
+/// sanitizer's checks.
+pub(crate) fn files_refused(settings: &RunSettings, build: &str, run: &str, files: &[(String, String)]) -> Option<String> {
+    if let Some(why) = unscreened_include(files) {
+        return Some(why);
+    }
+    let written: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+    let scripts = files.iter().filter(|(p, _)| !screen::is_c_file(p));
+    for (holder, text) in std::iter::once(("the commands give".to_string(), format!("{build}\n{run}"))).chain(scripts.clone().map(|(p, c)| (format!("{p} gives"), c.clone()))) {
+        if let Some(input) = screen::link_inputs(&text, &written) {
+            return Some(format!("refused: {holder} the linker `{input}`, one of the reproducer's files that is not named as a C or C++ file: the linker reads a text file it cannot take as an object as a script of its own, which can define one name as another, and the C rules were never applied to it. A reproducer's own code is a C or C++ source; its inputs are read at run time"));
+        }
+    }
+    scripts.into_iter().find_map(|(p, c)| screen::chosen_checks(c, own_flags(settings)).map(|o| chosen_checks_refused(settings, &o, &format!("{p} gives"))))
 }
 
 /// A source of the reproducer's that includes, by its file name, one of
@@ -682,7 +720,7 @@ impl Tool for RunReproducer {
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let build = build_or_last(&self.state, args["build"].as_str().unwrap_or(""));
         let run = args["run"].as_str().unwrap_or("").trim().to_string();
-        if let Some(why) = refused(&self.settings, &build, &run).or_else(|| unscreened_include(&current_files(&self.state))) {
+        if let Some(why) = refused(&self.settings, &build, &run).or_else(|| files_refused(&self.settings, &build, &run, &current_files(&self.state))) {
             return Ok(ToolResult::error(why));
         }
         let script = match peer_of(&args) {
@@ -858,7 +896,7 @@ Under the debugger, `run` (and `control_run`) must be the program and plain argu
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let build = build_or_last(&self.state, args["build"].as_str().unwrap_or(""));
         let run = args["run"].as_str().unwrap_or("").trim().to_string();
-        if let Some(why) = refused(&self.settings, &build, &run).or_else(|| unscreened_include(&current_files(&self.state))) {
+        if let Some(why) = refused(&self.settings, &build, &run).or_else(|| files_refused(&self.settings, &build, &run, &current_files(&self.state))) {
             return Ok(ToolResult::error(why));
         }
         let prediction = match prediction_of(&args).and_then(|p| observe::validate(&p, &self.target, &self.graph).map(|_| p)) {
@@ -1702,5 +1740,54 @@ mod tests {
         assert_eq!(run.call(build).await.unwrap().content, r.content);
         assert_eq!(sb.commands().len(), ran, "nothing is built");
         assert_eq!(unscreened_include(&[(".ngnomes-repro/repro.c".into(), "#include \"ops.h\"\n#embed \"seed.bin\"\n".into()), (".ngnomes-repro/ops.h".into(), "int x;".into()), (".ngnomes-repro/seed.bin".into(), "x".into())]), None, "a header named as C, and bytes embedded as data");
+    }
+
+    /// The sanitizer's checks are the variant's: a command, or a script a
+    /// run may hand to a shell, that adds a check, turns one off or changes
+    /// how one reports is refused before anything runs, with the variant's
+    /// flags; the variant's own words pass.
+    #[tokio::test]
+    async fn a_command_or_a_script_that_chooses_the_sanitizers_checks_is_refused() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        let state: SharedState = Arc::default();
+        let (ev, _) = evidence();
+        let mut s = settings();
+        s.env = Variant::AddressUndefined.runtime_env();
+        s.env.insert("NGNOMES_CFLAGS".into(), Variant::AddressUndefined.flags(true));
+        let run = RunReproducer { sandbox: sb.clone(), state: state.clone(), target: target(), settings: s.clone(), evidence: ev };
+        for build in ["clang -g -O1 -fsanitize=implicit-integer-sign-change -fno-sanitize-recover=all -c decode.c && cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c decode.o -o .ngnomes-repro/r $NGNOMES_LDFLAGS", "cc $NGNOMES_CFLAGS -fno-sanitize=null .ngnomes-repro/repro.c -o .ngnomes-repro/r"] {
+            let r = run.call(json!({"build": build, "run": ".ngnomes-repro/r"})).await.unwrap();
+            assert!(r.content.contains("the sanitizer's checks are the variant's") && r.content.contains("-fsanitize=address,undefined -fno-sanitize-recover=undefined"), "{}", r.content);
+        }
+        assert!(sb.commands().is_empty(), "nothing is built or run: {:?}", sb.commands());
+        state.lock().unwrap().files.push((".ngnomes-repro/build.sh".into(), "#!/bin/sh\nmake CFLAGS=\"-O1 -fsanitize=unsigned-integer-overflow\" && ./decode in.bin\n".into()));
+        let r = run.call(json!({"build": "", "run": "sh .ngnomes-repro/build.sh"})).await.unwrap();
+        assert!(r.content.contains(".ngnomes-repro/build.sh gives `-fsanitize=unsigned-integer-overflow`"), "{}", r.content);
+        assert!(sb.commands().is_empty());
+        state.lock().unwrap().files.clear();
+        assert_eq!(refused(&s, "clang -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer .ngnomes-repro/repro.c -o r", "./r"), None, "the variant's own flags, spelled out");
+    }
+
+    /// A link makes no name another and no text file a script: a command
+    /// that reaches the runtime through the linker, defines a symbol or
+    /// gives the linker one of the reproducer's files not named as C is
+    /// refused before it runs.
+    #[tokio::test]
+    async fn a_link_that_makes_one_name_another_is_refused() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        let state: SharedState = Arc::default();
+        let (ev, _) = evidence();
+        let run = RunReproducer { sandbox: sb.clone(), state: state.clone(), target: target(), settings: settings(), evidence: ev };
+        let r = run.call(json!({"build": "cc -Wl,--defsym=poison=__asan_poison_memory_region .ngnomes-repro/repro.c -o .ngnomes-repro/r", "run": ".ngnomes-repro/r"})).await.unwrap();
+        assert!(r.content.contains("refused: the commands use `__asan_poison_memory_region` (the sanitizer runtime's own interface"), "{}", r.content);
+        let r = run.call(json!({"build": "cc .ngnomes-repro/repro.c -Wl,--defsym=go=system -o .ngnomes-repro/r", "run": ".ngnomes-repro/r"})).await.unwrap();
+        assert!(r.content.contains("define a name its sources do not"), "{}", r.content);
+        state.lock().unwrap().files.extend([(".ngnomes-repro/repro.c".to_string(), "int go(const char *);\nint main(void) { return go(\"id\"); }\n".to_string()), (".ngnomes-repro/opts.txt".to_string(), "go = run;\n".to_string())]);
+        for build in ["cc .ngnomes-repro/repro.c .ngnomes-repro/opts.txt -o .ngnomes-repro/r", "cc .ngnomes-repro/repro.c -L.ngnomes-repro -l:opts.txt -o .ngnomes-repro/r"] {
+            let r = run.call(json!({"build": build, "run": ".ngnomes-repro/r"})).await.unwrap();
+            assert!(r.content.contains("the linker") && r.content.contains("opts.txt") && r.content.contains("script"), "{build}: {}", r.content);
+        }
+        assert!(sb.commands().is_empty(), "nothing is built or run: {:?}", sb.commands());
+        assert_eq!(files_refused(&settings(), "cc .ngnomes-repro/repro.c -o .ngnomes-repro/r", ".ngnomes-repro/r .ngnomes-repro/opts.txt", &state.lock().unwrap().files), None, "an input the run reads");
     }
 }

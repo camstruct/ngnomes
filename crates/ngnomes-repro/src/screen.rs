@@ -5,8 +5,10 @@
 //! *demonstrate*, not *act*, and this keeps the line visible.
 //!
 //! A run is judged on the reports it prints, so a reproducer prints none
-//! of its own and touches neither the sanitizer's runtime nor the
-//! coverage runtime. C and C++ sources are read the way the compilers
+//! of its own, touches neither the sanitizer's runtime nor the coverage
+//! runtime, by any name in any file or command, chooses none of the
+//! sanitizer's checks, and makes no name stand for another when it links.
+//! C and C++ sources are read the way the compilers
 //! read them: line ends, spliced lines, comments, literals, directives
 //! (`#`, `%:`) and the files includes name. A source the compilers read
 //! differently by language mode (a raw string, a digit separator, a
@@ -53,9 +55,10 @@ const NOT_C_SOURCES: &[&str] = &[".s", ".S", ".sx", ".ll", ".bc"];
 
 /// Identifier prefixes of the sanitizer and coverage runtimes' own
 /// interfaces. A definition changes the configuration a run is judged in
-/// (`__asan_default_options`, a death callback), and a call makes or
-/// hides a report the build would not (`__asan_poison_memory_region`,
-/// `__gcov_dump`).
+/// (`__asan_default_options`); a call of the sanitizer's makes or hides a
+/// report the build would not (`__asan_poison_memory_region`, a death
+/// callback), and one of the coverage runtime's changes what the run is
+/// shown to have reached (`__gcov_reset`, an early `__gcov_dump`).
 pub const RUNTIME_PREFIXES: &[&str] = &["__asan_", "__ubsan_", "__lsan_", "__msan_", "__tsan_", "__hwasan_", "__sanitizer_", "__sancov_", "__gcov_", "__llvm_profile_"];
 
 /// The words a report a run is judged on begins with: a sanitizer's,
@@ -192,7 +195,7 @@ fn rereads(w: &str) -> bool {
 fn defines_denied(word: &str) -> bool {
     let Some(def) = word.strip_prefix("-D") else { return false };
     let value = def.split_once('=').map(|(_, v)| v).unwrap_or("");
-    value.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).any(|n| listed(DENIED_CALLS, n) || RUNTIME_PREFIXES.iter().any(|p| n.starts_with(p)))
+    value.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).any(|n| listed(DENIED_CALLS, n) || runtime_of(n).is_some())
 }
 
 /// The denied flag among a command's words, if any.
@@ -314,6 +317,9 @@ pub fn screen(path: &str, content: &str) -> Option<String> {
     if let Some(setting) = runtime_options(content) {
         return Some(format!("`{setting}` ({RUNTIME_OPTIONS_OWN})"));
     }
+    if let Some(bad) = runtime_reached(content) {
+        return Some(bad);
+    }
     if let Some(flag) = screen_compiles(content) {
         return Some(format!("`{flag}` in a command the file holds ({})", command_reason(&flag)));
     }
@@ -357,9 +363,13 @@ fn screen_c(l: &Lexed) -> Option<String> {
         return Some(format!("{name}()"));
     }
     for (_, toks) in l.streams() {
-        if let Some(t) = names(toks).find(|t| RUNTIME_PREFIXES.iter().any(|p| t.text.starts_with(p))) {
-            return Some(format!("`{}` (the sanitizer and coverage runtimes' own interface: defined, it changes how a run is judged; called, it makes or hides a report the build would not)", t.text));
+        if let Some(t) = names(toks).find(|t| runtime_of(&t.text).is_some()) {
+            return Some(runtime_reason(&t.text));
         }
+    }
+    if let Some(name) = l.strings().find_map(runtime_named) {
+        let (what, why) = runtime_what(&name);
+        return Some(format!("`{name}` in a string literal ({what}; {why}; written into a file the linker reads, a name in a literal is a symbol)"));
     }
     if let Some(bad) = runtime_interface(l) {
         return Some(bad);
@@ -1289,10 +1299,28 @@ pub fn allocation_failure_injection<'a>(sources: impl IntoIterator<Item = &'a st
 
 // ---- the runtimes' interface and options --------------------------------
 
+/// The coverage runtimes' prefixes among `RUNTIME_PREFIXES`; the others
+/// are the sanitizers'.
+const COVERAGE_PREFIXES: &[&str] = &["__gcov_", "__llvm_profile_"];
+
 /// The macros of the sanitizer's interface header, which call the
 /// runtime (`__asan_poison_memory_region`). A project's own header may
 /// define them too, so they are refused by name, wherever they come from.
 const RUNTIME_MACROS: &[&str] = &["ASAN_POISON_MEMORY_REGION", "ASAN_UNPOISON_MEMORY_REGION"];
+
+/// ThreadSanitizer's annotation interface, which its runtime exports
+/// without a prefix, GCC's and LLVM's alike. An annotation has the
+/// runtime ignore a thread's accesses or synchronisation, or order two
+/// threads where nothing in the code does: correctly locked code then
+/// races (`AnnotateIgnoreSyncBegin`), and racing code does not
+/// (`AnnotateHappensBefore`).
+const RUNTIME_ANNOTATIONS: &[&str] = &[
+    "AnnotateBenignRace", "AnnotateBenignRaceSized", "AnnotateCondVarSignal", "AnnotateCondVarSignalAll", "AnnotateCondVarWait", "AnnotateEnableRaceDetection", "AnnotateExpectRace", "AnnotateFlushExpectedRaces", "AnnotateFlushState",
+    "AnnotateHappensAfter", "AnnotateHappensBefore", "AnnotateIgnoreReadsBegin", "AnnotateIgnoreReadsEnd", "AnnotateIgnoreSyncBegin", "AnnotateIgnoreSyncEnd", "AnnotateIgnoreWritesBegin", "AnnotateIgnoreWritesEnd",
+    "AnnotateMemoryIsInitialized", "AnnotateMemoryIsUninitialized", "AnnotateMutexIsNotPHB", "AnnotateMutexIsUsedAsCondVar", "AnnotateNewMemory", "AnnotateNoOp", "AnnotatePCQCreate", "AnnotatePCQDestroy", "AnnotatePCQGet", "AnnotatePCQPut",
+    "AnnotatePublishMemoryRange", "AnnotateRWLockAcquired", "AnnotateRWLockCreate", "AnnotateRWLockCreateStatic", "AnnotateRWLockDestroy", "AnnotateRWLockReleased", "AnnotateThreadName", "AnnotateTraceMemory", "AnnotateUnpublishMemoryRange",
+    "WTFAnnotateBenignRaceSized", "WTFAnnotateHappensAfter", "WTFAnnotateHappensBefore",
+];
 
 /// The directory the sanitizers' interface headers are installed in
 /// (`<sanitizer/asan_interface.h>`, `<sanitizer/common_interface_defs.h>`).
@@ -1303,17 +1331,261 @@ const RUNTIME_HEADER_DIR: &str = "sanitizer";
 const ALLOCATOR_LIMITS: &[&str] = &["max_allocation_size_mb", "malloc_limit_mb", "soft_rss_limit_mb", "hard_rss_limit_mb"];
 
 /// Why a reproducer touches neither runtime.
-const RUNTIME_OWN: &str = "the sanitizer runtime is the harness's: a reproducer that poisons memory, annotates it or calls the runtime's report functions makes or hides a report the defect would not";
+const RUNTIME_OWN: &str = "the sanitizer runtime is the harness's: a reproducer that poisons memory, annotates it, configures the runtime or calls its report functions makes or hides a report the defect would not";
 
-/// Where a C or C++ source reaches the sanitizer runtime other than by a
-/// name of its interface (`RUNTIME_PREFIXES`): the macros that call it,
-/// and the headers that declare it.
-fn runtime_interface(l: &Lexed) -> Option<String> {
-    for (_, toks) in l.streams() {
-        if let Some(t) = names(toks).find(|t| RUNTIME_MACROS.contains(&t.text.as_str())) {
-            return Some(format!("`{}` (a macro that calls the sanitizer runtime; {RUNTIME_OWN})", t.text));
+/// Why a reproducer leaves the coverage runtime alone.
+const COVERAGE_OWN: &str = "the coverage runtime is the harness's: what it writes says whether the candidate's function ran, and the harness's shim writes it for every run linked with $NGNOMES_LDFLAGS, one that dies on a report, an assertion or a signal too, so a reproducer dumps, resets and defines none of it";
+
+/// Which runtime a name is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Runtime {
+    Sanitizer,
+    Coverage,
+}
+
+/// The runtime a name is one of, if it is: a name with one of their
+/// prefixes, a runtime's own namespace (`__asan::PoisonShadow`,
+/// `__lsan::ScopedDisabler`), a C++ name mangled in one, which C can
+/// declare (`_ZN6__asan11PoisonShadowEmmh`), a macro of the sanitizer's
+/// interface, or an annotation.
+fn runtime_of(name: &str) -> Option<Runtime> {
+    let of = |p: &&&str| {
+        let space = p.trim_end_matches('_');
+        name.starts_with(**p) || name == space || (name.starts_with("_Z") && name.contains(space))
+    };
+    match RUNTIME_PREFIXES.iter().find(of) {
+        Some(p) if COVERAGE_PREFIXES.contains(p) => Some(Runtime::Coverage),
+        Some(_) => Some(Runtime::Sanitizer),
+        None => (RUNTIME_MACROS.contains(&name) || RUNTIME_ANNOTATIONS.contains(&name)).then_some(Runtime::Sanitizer),
+    }
+}
+
+/// What a runtime's own name is, and why a reproducer names none.
+fn runtime_what(name: &str) -> (&'static str, &'static str) {
+    if runtime_of(name) == Some(Runtime::Coverage) {
+        ("the coverage runtime's own interface", COVERAGE_OWN)
+    } else if RUNTIME_MACROS.contains(&name) {
+        ("a macro of the sanitizer's interface, which calls the runtime", RUNTIME_OWN)
+    } else if RUNTIME_ANNOTATIONS.contains(&name) {
+        ("ThreadSanitizer's annotation interface", RUNTIME_OWN)
+    } else {
+        ("the sanitizer runtime's own interface", RUNTIME_OWN)
+    }
+}
+
+/// Why a reproducer may not use a runtime's own name, in a few words.
+pub fn runtime_reason(name: &str) -> String {
+    let (what, why) = runtime_what(name);
+    format!("`{name}` ({what}; {why})")
+}
+
+/// The first of the runtimes' own names a text holds in any word, as
+/// written or with the shell's quotes and backslashes gone: a build or
+/// run command, a script, an input, a linker script. A word that defines
+/// or renames a symbol (`-Wl,--defsym=poison=__asan_poison_memory_region`,
+/// `objcopy --redefine-sym`, a linker script's `poison =
+/// __asan_poison_memory_region;`) makes a name a source may use one of
+/// theirs, and nothing a reproducer runs has cause to name them.
+pub fn runtime_named(text: &str) -> Option<String> {
+    let plain = unquoted(text);
+    let named = [text, plain.as_str()].into_iter().find_map(|t| t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).find(|w| runtime_of(w).is_some()).map(str::to_string));
+    named
+}
+
+/// An include path a text gives the compiler that is the sanitizers'
+/// interface directory (`-I/usr/lib/clang/19/include/sanitizer`, as an
+/// option, in `CPATH` or in a list of directories): its headers are then
+/// included by their file names alone, which the include rule reads as a
+/// project's. The directory is the last of an installed `include/sanitizer`.
+pub fn runtime_include_dir(text: &str) -> Option<String> {
+    let plain = unquoted(text);
+    plain
+        .split(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | ',' | ';' | '|' | '&' | '(' | ')' | '`'))
+        .find(|piece| {
+            let parts: Vec<&str> = piece.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+            parts.len() >= 2 && parts[parts.len() - 1] == RUNTIME_HEADER_DIR && parts[parts.len() - 2].ends_with("include")
+        })
+        .map(str::to_string)
+}
+
+/// The command word of a simple command's words: the first that is not a
+/// prefix (`env`, `timeout`), an assignment, an option or a number.
+fn command_word(words: &[String]) -> Option<&String> {
+    words.iter().find(|w| !(COMMAND_PREFIXES.contains(&w.as_str()) || assignment(w).is_some() || w.starts_with('-') || w.chars().all(|c| c.is_ascii_digit())))
+}
+
+/// Whether a word names a linker run directly: `ld`, `ld.bfd`,
+/// `x86_64-linux-gnu-ld`, `ld.lld`, `lld`, `mold`, `gold`.
+fn is_linker(word: &str) -> bool {
+    let base = word.rsplit('/').next().unwrap_or(word);
+    let tool = base.rsplit('-').next().unwrap_or(base);
+    tool == "ld" || tool.starts_with("ld.") || matches!(tool, "lld" | "ld64.lld" | "mold" | "gold")
+}
+
+/// Whether a word names `objcopy`, a target's (`x86_64-linux-gnu-objcopy`)
+/// or LLVM's (`llvm-objcopy`).
+fn is_objcopy(word: &str) -> bool {
+    let base = word.rsplit('/').next().unwrap_or(word);
+    base == "objcopy" || base.ends_with("-objcopy")
+}
+
+/// A word a linker is given that defines names or reads more input of
+/// its own: a symbol defined on the command line (`--defsym`), a linker
+/// script (`-T`, `--script`, `-dT`, `--default-script`, an MRI script),
+/// a file of its options (`@file`).
+fn link_defining(part: &str) -> bool {
+    let bare = part.trim_start_matches('-');
+    part.starts_with('@') || part.starts_with("-T") || part == "-dT" || part == "-c" || ["defsym", "script", "default-script", "mri-script"].iter().any(|o| part.starts_with('-') && bare.starts_with(o))
+}
+
+/// The words of a linker's own command line within a shell word: what
+/// `-Wl,` hands on (in a compiler's words or in a value a command
+/// assigns), and the word after `-Xlinker`.
+fn linker_parts(words: &[String], k: usize) -> Vec<&str> {
+    let w = &words[k];
+    if let Some(at) = w.find("-Wl,") {
+        return w[at + 4..].split(',').collect();
+    }
+    if w == "-Xlinker" {
+        return words.get(k + 1).map(|n| vec![n.as_str()]).unwrap_or_default();
+    }
+    Vec::new()
+}
+
+/// Where a shell text makes a link define a name its sources do not: a
+/// compiler's or a linker's words (`-T` and `--script`, `--defsym`, a file
+/// of the linker's options, given directly or through `-Wl,` and
+/// `-Xlinker`), and `objcopy`, which rewrites an object's symbols. Defined
+/// so, a name a source may use stands for one it may not (`go = system;`,
+/// `poison = __asan_poison_memory_region;`), where no screen of the source
+/// sees it, and a project's function for a driver's.
+pub fn link_redefinition(text: &str) -> Option<String> {
+    for segment in text.split([';', '|', '&', '\n', '(', ')', '`']) {
+        let words: Vec<String> = segment.split_whitespace().map(unquoted).collect();
+        if let Some(w) = words.iter().find(|w| is_objcopy(w)) {
+            return Some(w.clone());
+        }
+        let linker = command_word(&words).is_some_and(|w| is_linker(w));
+        let compiler = words.iter().any(|w| is_compiler(w));
+        for (k, w) in words.iter().enumerate() {
+            // A value a command assigns may be handed to a compiler (`LDFLAGS=-T…`).
+            let value = assignment(w).map(|(_, v)| v);
+            let defining = linker_parts(&words, k).iter().any(|p| link_defining(p)) || (linker && link_defining(w)) || (compiler && w.starts_with("-T")) || value.is_some_and(|v| v.starts_with("-T"));
+            if defining {
+                return Some(w.clone());
+            }
         }
     }
+    None
+}
+
+/// Words after which a compiler's next word is no input of the link: an
+/// output, a dependency file, a redirection.
+const NOT_INPUT_AFTER: &[&str] = &["-o", "-MF", "-MT", "-MQ", "-MJ", ">", ">>", "2>", "2>>", "&>", "<"];
+
+/// A reproducer file not named as a C or C++ file that a compiler or a
+/// linker is given as an input: a linker reads a text input it cannot take
+/// as an object as a script of its own, so such a file would define names
+/// under rules the screen applied to it only as data. Found by its path or
+/// its file name, or through `-l` (`-l:name`; `-lname` for `libname.so` or
+/// `libname.a`), among the compiler's or the linker's words and in what
+/// `-Wl,` and `-Xlinker` hand the linker. `written` are the reproducer's
+/// files.
+pub fn link_inputs(text: &str, written: &[&str]) -> Option<String> {
+    let plain: Vec<&str> = written.iter().copied().filter(|p| !is_c_file(p)).collect();
+    let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let names: Vec<String> = plain.iter().map(|p| base(p)).collect();
+    let input = |w: &str| -> Option<String> {
+        let named = if let Some(n) = w.strip_prefix("-l:") {
+            names.iter().any(|x| x == n)
+        } else if let Some(n) = w.strip_prefix("-l").filter(|n| !n.is_empty()) {
+            names.iter().any(|x| *x == format!("lib{n}.so") || *x == format!("lib{n}.a"))
+        } else {
+            !w.starts_with('-') && !w.starts_with('$') && names.iter().any(|x| *x == base(w))
+        };
+        named.then(|| w.to_string())
+    };
+    if plain.is_empty() {
+        return None;
+    }
+    for segment in text.split([';', '|', '&', '\n', '(', ')', '`']) {
+        let words: Vec<String> = segment.split_whitespace().map(unquoted).collect();
+        let linker = command_word(&words).is_some_and(|w| is_linker(w));
+        if !(linker || words.iter().any(|w| is_compiler(w))) {
+            continue;
+        }
+        for (k, w) in words.iter().enumerate() {
+            if (k > 0 && NOT_INPUT_AFTER.contains(&words[k - 1].as_str())) || w.starts_with('>') || w.starts_with('<') {
+                continue;
+            }
+            let parts = linker_parts(&words, k);
+            if let Some(found) = if parts.is_empty() { input(w) } else { parts.iter().find_map(|p| input(p)) } {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// The sanitizer options a shell text gives other than the variant's own
+/// (`own`, the flags the variant builds with), wherever the word stands
+/// (`CFLAGS=…`, `-DCMAKE_C_FLAGS=…`): a `-fsanitize=` whose checks are not
+/// the variant's, one more (`implicit-conversion`) or fewer (`address`
+/// alone, which leaves the code it compiles without the others), any other
+/// option of the sanitizers' that is not one of the variant's words
+/// (`-fno-sanitize=…`, `-fsanitize-recover=…`, `-fsanitize-trap`, an ignore
+/// list), and the options handed past the driver to the code generator
+/// that instruments (`-mllvm`, GCC's sanitizer `--param`s). The checks a
+/// run is judged under are the variant's: a report of a check it does not
+/// enable is not one of its build (the conversions and wraparounds such
+/// checks flag are well-defined C), and code compiled with fewer checks is
+/// not what a patch is validated against.
+pub fn chosen_checks(text: &str, own: &str) -> Option<String> {
+    let own_words: Vec<&str> = own.split_whitespace().collect();
+    let checks = |w: &str| -> HashSet<String> { w.strip_prefix("-fsanitize=").map(|l| l.split(',').filter(|c| !c.is_empty()).map(str::to_string).collect()).unwrap_or_default() };
+    let own_checks: HashSet<String> = own_words.iter().flat_map(|w| checks(w)).collect();
+    let plain = unquoted(text);
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    for (k, word) in words.iter().enumerate() {
+        if *word == "-mllvm" || word.starts_with("-mllvm=") {
+            return Some("-mllvm".into());
+        }
+        let param = word.strip_prefix("--param=").or_else(|| (*word == "--param").then(|| words.get(k + 1).copied()).flatten());
+        if let Some(p) = param.filter(|p| ["asan-", "hwasan-", "tsan-", "ubsan-"].iter().any(|t| p.starts_with(t))) {
+            return Some(format!("--param={p}"));
+        }
+        for (at, _) in word.match_indices("-f") {
+            let opt = word[at..].split([';', ')', '|', '&', '`', '}']).next().unwrap_or("");
+            if !(opt.starts_with("-fsanitize") || opt.starts_with("-fno-sanitize")) || own_words.contains(&opt) {
+                continue;
+            }
+            if opt.starts_with("-fsanitize=") && !own_checks.is_empty() && checks(opt) == own_checks {
+                continue;
+            }
+            return Some(opt.to_string());
+        }
+    }
+    None
+}
+
+/// Where a shell text (a build or run command, a script, an input a run
+/// may hand to a tool) reaches the sanitizer or coverage runtime other
+/// than by setting their options: one of their names in any word, the
+/// directory of the sanitizers' interface headers on an include path, or
+/// a link that makes one name another. Each with why it is refused.
+pub fn runtime_reached(text: &str) -> Option<String> {
+    if let Some(name) = runtime_named(text) {
+        return Some(runtime_reason(&name));
+    }
+    if let Some(dir) = runtime_include_dir(text) {
+        return Some(format!("`{dir}` (the directory of the sanitizers' interface headers, on an include path: its headers would be included by their names alone; {RUNTIME_OWN})"));
+    }
+    link_redefinition(text).map(|w| format!("`{w}` (it makes the link define a name its sources do not, as `--defsym`, a linker script, a file of the linker's options and objcopy do: a source's call of a name it may use then reaches one it may not, or a driver's function stands for the project's; the project is linked as built)"))
+}
+
+/// Where a C or C++ source reaches the sanitizer runtime other than by a
+/// name of its own (`runtime_of`): the headers that declare it.
+fn runtime_interface(l: &Lexed) -> Option<String> {
     l.includes.iter().find(|i| i.form != Form::Computed && runtime_header(&i.path)).map(|i| format!("`{}` (the sanitizer runtime's own interface; {RUNTIME_OWN})", i.written()))
 }
 
@@ -1614,7 +1886,7 @@ mod tests {
             "int main(void) { __lsan_do_leak_check(); return 0; }",
             "#define OPTS __asan_default_options\nconst char *OPTS(void) { return \"\"; }",
         ] {
-            assert!(screen("repro.c", src).is_some_and(|w| w.contains("runtimes' own interface")), "{src}");
+            assert!(screen("repro.c", src).is_some_and(|w| w.contains("runtime's own interface")), "{src}");
         }
         for (src, call) in [("long r = syscall(SYS_socket, 2, 1, 0);", "syscall()"), ("execveat(fd, \"\", argv, envp, 0x1000);", "execveat()"), ("fexecve(fd, argv, envp);", "fexecve()"), ("int sv[2]; socketpair(1, 1, 0, sv);", "socketpair()"), ("void *h = dlmopen(0, \"x.so\", 1);", "dlmopen()"), ("daemon(0, 0);", "daemon()")] {
             assert_eq!(screen("repro.c", &format!("int main(void) {{ {src} return 0; }}")).as_deref(), Some(call));
@@ -1761,5 +2033,152 @@ mod tests {
         // allocation fail through the runtime: that is allocation-failure injection.
         assert_eq!(allocation_failure_injection(["int main(void){ return 0; }"], "cc r.c -o r", "ASAN_OPTIONS=max_allocation_size_mb=1 ./r").as_deref(), Some("the sanitizer's allocation limit `max_allocation_size_mb`"));
         assert_eq!(allocation_failure_injection(["int main(void){ return 0; }"], "cc r.c -o r", "ASAN_OPTIONS=detect_leaks=0 ./r"), None, "another option limits no allocation");
+    }
+
+    /// The runtimes' own names are refused in every word of every file and
+    /// command, as written or quoted apart: a link that defines a symbol
+    /// (`--defsym`, a linker script, objcopy) makes a name a source may use
+    /// one of theirs, and an assignment there sets the runtime's options
+    /// (`__asan_default_options`) with no option named.
+    #[test]
+    fn the_runtimes_names_are_refused_in_every_word() {
+        for cmd in [
+            "cc -Wl,--defsym=poison=__asan_poison_memory_region .ngnomes-repro/repro.c -o r",
+            "cc .ngnomes-repro/repro.c -o r -Xlinker --defsym -Xlinker poison=__asan_poison_memory_region",
+            "cc -Wl,--defsym=__asan_default_options=opts .ngnomes-repro/repro.c -o r",
+            "objcopy --redefine-sym poison=__asan_poison_memory_region .ngnomes-repro/repro.o",
+            "printf 'poison = __asan''_poison_memory_region;' > .ngnomes-repro/a.ld",
+            "sed -i 's|^int main(void) {|extern void __gcov_dump(void);\\nint main(void) {|' .ngnomes-repro/repro.c",
+        ] {
+            assert!(runtime_reached(cmd).is_some_and(|w| w.contains("own interface")), "{cmd}");
+        }
+        for (file, text) in [("alias.ld", "poison = __asan_poison_memory_region;\n"), ("opts.ld", "__asan_default_options = opts;\n"), ("run.sh", "#!/bin/sh\nnm .ngnomes-repro/r | grep -c __asan_report\n"), ("tsan.supp", "race:__gcov*\n")] {
+            assert!(screen(file, text).is_some_and(|w| w.contains("own interface")), "{file}");
+        }
+        // In a C or C++ source, by any spelling the compilers take.
+        for src in [
+            "void AnnotateIgnoreSyncBegin(const char *f, int l);\nint main(void) { AnnotateIgnoreSyncBegin(__FILE__, __LINE__); return 0; }",
+            "#include <sanitizer/lsan_interface.h>\nint main() { __lsan::ScopedDisabler d; return 0; }",
+            "namespace __asan { void PoisonShadow(unsigned long, unsigned long, unsigned char); }\nint main() { __asan::PoisonShadow(0, 8, 0xf7); return 0; }",
+            "extern void _ZN6__asan11PoisonShadowEmmh(unsigned long, unsigned long, unsigned char);\nint main(void) { _ZN6__asan11PoisonShadowEmmh(0, 8, 0xf7); return 0; }",
+            "static const char *script = \"poison = __asan_poison_memory_region;\";\nint main(void) { return script[0]; }",
+        ] {
+            assert!(screen("repro.cc", src).is_some_and(|w| w.contains("own interface") || w.contains("annotation")), "{src}");
+        }
+        assert!(screen("repro.c", "void AnnotateHappensBefore(const char *, int, const volatile void *);").is_some_and(|w| w.contains("ThreadSanitizer's annotation interface")));
+        assert!(screen("repro.c", "extern void __gcov_dump(void);\nint main(void) { __gcov_dump(); return 0; }").is_some_and(|w| w.contains("coverage runtime's own interface") && w.contains("$NGNOMES_LDFLAGS")));
+        // A project's own names that start alike, the sanitizer's feature
+        // tests, and words about the sanitizers are no names of theirs.
+        assert_eq!(screen("repro.c", "#include \"draw.h\"\nint main(void) { Canvas *c = canvas_new(); AnnotateCanvas(c, \"x\"); Annotate(c); return __SANITIZE_ADDRESS__ + asan_enabled(); }"), None);
+        for cmd in ["cc $NGNOMES_CFLAGS -fsanitize=address .ngnomes-repro/repro.c -o r .ngnomes/build-asan/libasan_helpers.a $NGNOMES_LDFLAGS", "nm .ngnomes-repro/r | grep -c asan_report", "./r --sanitizer-friendly", "ldd .ngnomes-repro/r | grep libasan"] {
+            assert_eq!(runtime_reached(cmd), None, "{cmd}");
+        }
+    }
+
+    /// The sanitizers' interface headers are included by no path: neither
+    /// the directory in an include, nor the directory on an include path,
+    /// as an option or in the compiler's variables.
+    #[test]
+    fn the_sanitizer_headers_directory_is_on_no_include_path() {
+        for cmd in [
+            "cc -I/usr/lib/gcc/x86_64-linux-gnu/13/include/sanitizer .ngnomes-repro/repro.c -o r",
+            "cc -isystem /usr/lib/clang/19/include/sanitizer/ r.c",
+            "CPATH=/usr/include:/usr/lib/clang/19/include/sanitizer cc r.c",
+            "cc -I\"/usr/lib/clang/19/include/sanitizer\" r.c",
+        ] {
+            assert!(runtime_reached(cmd).is_some_and(|w| w.contains("interface headers")), "{cmd}");
+        }
+        for cmd in ["cc -I/usr/lib/clang/19/include -Iinclude -Isrc/sanitizers -Ilib/html/sanitizer r.c", "cc -Iinclude/sanitizer_compat r.c"] {
+            assert_eq!(runtime_reached(cmd), None, "{cmd}");
+        }
+    }
+
+    /// A link makes no name another: `--defsym`, a linker script (named
+    /// with `-T` or `--script`), a file of the linker's options and
+    /// objcopy, which rewrites symbols, are refused wherever a compiler or
+    /// a linker is given them; `--wrap`, recorded as allocation-failure
+    /// injection, and the options that place the build are not.
+    #[test]
+    fn a_link_defines_no_name_its_sources_do_not() {
+        for cmd in [
+            "cc .ngnomes-repro/repro.c -Wl,--defsym=go=system -o r",
+            "cc .ngnomes-repro/repro.c -Wl,-defsym,go=system -o r",
+            "cc .ngnomes-repro/repro.c -Xlinker --defsym -Xlinker go=system -o r",
+            "cc .ngnomes-repro/repro.c -T .ngnomes-repro/alias.ld -o r",
+            "cc .ngnomes-repro/repro.c -Wl,-T,.ngnomes-repro/alias.ld -o r",
+            "cc .ngnomes-repro/repro.c -Wl,--script=.ngnomes-repro/alias.ld -o r",
+            "cc .ngnomes-repro/repro.c -Wl,@.ngnomes-repro/link.opts -o r",
+            "ld -o r crt1.o .ngnomes-repro/repro.o --defsym go=system -lc",
+            "x86_64-linux-gnu-ld.bfd -T alias.ld r.o",
+            "make LDFLAGS=-Wl,--defsym=go=system",
+            "llvm-objcopy --weaken-symbol=parse_header lib/.libs/libproj.a",
+        ] {
+            assert!(link_redefinition(cmd).is_some(), "{cmd}");
+            assert!(runtime_reached(cmd).is_some_and(|w| w.contains("define a name its sources do not")), "{cmd}");
+        }
+        for cmd in [
+            "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c -o .ngnomes-repro/r -Wl,-rpath,$PWD/.ngnomes/build-asan -Wl,--wrap=malloc $NGNOMES_LDFLAGS",
+            "cc -c .ngnomes-repro/repro.c -o .ngnomes-repro/repro.o && cc .ngnomes-repro/repro.o -o r",
+            "grep -c ld .ngnomes-repro/notes.txt",
+            "tar -T list.txt -cf x.tar",
+            "./r -T 5",
+        ] {
+            assert_eq!(link_redefinition(cmd), None, "{cmd}");
+        }
+        // A reproducer file not named as C, given to the linker, which reads it as a script.
+        let written = [".ngnomes-repro/repro.c", ".ngnomes-repro/alias.ld", ".ngnomes-repro/opts.txt", ".ngnomes-repro/libx.so", ".ngnomes-repro/in.bin", ".ngnomes-repro/ops.h"];
+        for cmd in [
+            "cc .ngnomes-repro/repro.c .ngnomes-repro/alias.ld -o r",
+            "cc .ngnomes-repro/repro.c opts.txt -o r",
+            "cc .ngnomes-repro/repro.c -L.ngnomes-repro -lx -o r",
+            "cc .ngnomes-repro/repro.c -L.ngnomes-repro -l:opts.txt -o r",
+            "cc .ngnomes-repro/repro.c -Wl,.ngnomes-repro/opts.txt -o r",
+            "ld.lld r.o .ngnomes-repro/alias.ld",
+        ] {
+            assert!(link_inputs(cmd, &written).is_some(), "{cmd}");
+        }
+        for cmd in [
+            "cc $NGNOMES_CFLAGS -I.ngnomes-repro .ngnomes-repro/repro.c -o .ngnomes-repro/r -lxml2 $NGNOMES_LDFLAGS && .ngnomes-repro/r .ngnomes-repro/in.bin",
+            "cc -DINPUT=\\\".ngnomes-repro/in.bin\\\" .ngnomes-repro/repro.c -o r 2> .ngnomes-repro/opts.txt",
+            "xxd -r -p .ngnomes-repro/in.hex > .ngnomes-repro/in.bin",
+        ] {
+            assert_eq!(link_inputs(cmd, &written), None, "{cmd}");
+        }
+    }
+
+    /// The sanitizer's checks are the variant's: a check it does not
+    /// enable, a check turned off or left out, a change of how one reports
+    /// and the options handed to the code generator are refused wherever a
+    /// command gives them; the variant's own words, in any order, pass.
+    #[test]
+    fn a_reproducer_chooses_none_of_the_sanitizers_checks() {
+        let own = "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fsanitize-recover=alignment -fno-omit-frame-pointer -g -O1 --coverage";
+        for (cmd, option) in [
+            ("cc $NGNOMES_CFLAGS -fsanitize=unsigned-integer-overflow,implicit-conversion decode.c .ngnomes-repro/repro.c -o r", "-fsanitize=unsigned-integer-overflow,implicit-conversion"),
+            ("clang -g -O1 -w -fsanitize=implicit-integer-sign-change -fno-sanitize-recover=all -c schema.c", "-fsanitize=implicit-integer-sign-change"),
+            ("clang -fsanitize=address,undefined,implicit-integer-sign-change -c x.c", "-fsanitize=address,undefined,implicit-integer-sign-change"),
+            ("make CFLAGS=\"-O1 -fsanitize=integer\"", "-fsanitize=integer"),
+            ("cmake -S . -B b -DCMAKE_C_FLAGS=-fsanitize=nullability", "-fsanitize=nullability"),
+            ("cc $NGNOMES_CFLAGS -fno-sanitize=null r.c", "-fno-sanitize=null"),
+            ("cc $NGNOMES_CFLAGS -fsanitize-trap=undefined r.c", "-fsanitize-trap=undefined"),
+            ("cc $NGNOMES_CFLAGS -fno-sanitize-recover=all r.c", "-fno-sanitize-recover=all"),
+            ("cc $NGNOMES_CFLAGS -fsanitize-ignorelist=.ngnomes-repro/ignore.txt r.c", "-fsanitize-ignorelist=.ngnomes-repro/ignore.txt"),
+            ("clang $NGNOMES_CFLAGS -mllvm -asan-instrumentation-with-call-threshold=0 r.c", "-mllvm"),
+            ("gcc $NGNOMES_CFLAGS --param asan-stack=0 r.c", "--param=asan-stack=0"),
+            ("cc -fsanitize=thread r.c", "-fsanitize=thread"),
+            ("cc -fsanitize=address -fno-omit-frame-pointer -g -O1 --coverage -I. -c decode.c .ngnomes-repro/repro.c", "-fsanitize=address"),
+        ] {
+            assert_eq!(chosen_checks(cmd, own).as_deref(), Some(option), "{cmd}");
+        }
+        for cmd in [
+            "cc $NGNOMES_CFLAGS -I. .ngnomes-repro/repro.c -o r $NGNOMES_LDFLAGS",
+            "clang -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -c x.c",
+            "cc -fsanitize=undefined,address -fsanitize-recover=alignment r.c -fno-omit-frame-pointer",
+            "cc -ffunction-sections -fno-strict-aliasing r.c",
+        ] {
+            assert_eq!(chosen_checks(cmd, own), None, "{cmd}");
+        }
+        assert_eq!(chosen_checks("cc -fsanitize=thread r.c", "-fsanitize=thread -fno-omit-frame-pointer -g -O1"), None, "the thread variant's own");
+        assert_eq!(chosen_checks("cc -fsanitize=address r.c", "").as_deref(), Some("-fsanitize=address"), "without the variant's flags nothing is its own");
     }
 }

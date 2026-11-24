@@ -28,9 +28,10 @@
 //! report a run showed, past or ending, that a verdict predicting exactly
 //! it would turn into a match: the most a prediction could add.
 //!
-//! A run whose build or run command set the runtimes' options (which the
-//! screen now refuses) is marked `[options]`, and counted: its verdict
-//! was reached under options the reproducer chose.
+//! A run whose build or run command set the runtimes' options, or chose
+//! sanitizer checks beyond the variant's (both of which the screen now
+//! refuses), is marked `[options: …]` or `[checks: …]`, and counted: its
+//! verdict was reached under options or checks the reproducer chose.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -171,8 +172,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let candidates: HashMap<uuid::Uuid, VulnerabilityCandidate> = store.candidates(scan)?.into_iter().map(|c| (c.id, c)).collect();
     let kinds: HashMap<String, String> = store.artifacts(scan)?.into_iter().map(|a| (a.id, a.kind)).collect();
     let (mut runs, mut was, mut now, mut changed, mut flips) = (0usize, 0usize, 0usize, 0usize, 0usize);
-    // Runs whose commands set the runtimes' options: all, matched as stored, matching now.
+    // Runs whose commands set the runtimes' options, and runs whose
+    // commands chose the sanitizer's checks: all, matched as stored, matching now.
     let (mut optioned, mut optioned_was, mut optioned_now) = (0usize, 0usize, 0usize);
+    let (mut checked, mut checked_was, mut checked_now) = (0usize, 0usize, 0usize);
     let mut clusters_now: Vec<String> = Vec::new();
     let mut clusters_with: Vec<String> = Vec::new();
     let mut named = 0usize;
@@ -212,13 +215,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             now += usize::from(matched);
             cluster_matches |= matched;
             cluster_with |= matched;
-            let options = ngnomes_repro::screen::runtime_options(&format!("{}\n{}", run.build_command, run.run_command));
+            let commands = format!("{}\n{}", run.build_command, run.run_command);
+            let options = ngnomes_repro::screen::runtime_options(&commands);
             if options.is_some() {
                 optioned += 1;
                 optioned_was += usize::from(run.matched_expected);
                 optioned_now += usize::from(matched);
             }
-            let marked = options.map(|o| format!(" [options: {o}]")).unwrap_or_default();
+            let checks = ngnomes_repro::screen::chosen_checks(&commands, &variant.flags(true));
+            if checks.is_some() {
+                checked += 1;
+                checked_was += usize::from(run.matched_expected);
+                checked_now += usize::from(matched);
+            }
+            let marked = format!("{}{}", options.map(|o| format!(" [options: {o}]")).unwrap_or_default(), checks.map(|o| format!(" [checks: {o}]")).unwrap_or_default());
             if matched != run.matched_expected || all {
                 changed += usize::from(matched != run.matched_expected);
                 println!(
@@ -284,6 +294,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("\n{runs} run(s) judged again: {was} matched as stored, {now} match now, {changed} changed");
     println!("runs whose commands set the runtimes' options: {optioned} ({optioned_was} matched as stored, {optioned_now} match now)");
+    println!("runs whose commands chose the sanitizer's checks: {checked} ({checked_was} matched as stored, {checked_now} match now)");
     println!("records not reproduced as stored that have a run that matches now: {} {}", clusters_now.len(), clusters_now.join(", "));
     if stand_in {
         println!("stand-in: {named} record(s) whose claim names a report; {flips} run(s) match only with it; records that match only with it: {} {}", clusters_with.len(), clusters_with.join(", "));
