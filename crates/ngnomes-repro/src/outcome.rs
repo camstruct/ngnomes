@@ -806,6 +806,13 @@ fn is_spot(frame: &str, spot: &Spot) -> bool {
     frame_function(frame) == spot.function || frame_line(frame).is_some_and(|(file, line)| same_file(file, spot.file) && (spot.range.0..=spot.range.1).contains(&line))
 }
 
+/// Whether the candidate's function was running when the report was made:
+/// a frame of its kept stack is the candidate's, by name or by a line of
+/// its range.
+pub fn ran_in(sig: &CrashSignature, spot: &Spot) -> bool {
+    sig.frames.iter().any(|f| !is_driver_frame(f) && is_spot(f, spot))
+}
+
 /// Where the innermost frame of a report in the project lies, against a
 /// candidate: the candidate's own function (by name, or by a line of its
 /// range in its file), a function below it with the candidate's frame

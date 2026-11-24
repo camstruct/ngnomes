@@ -233,10 +233,11 @@ pub async fn reproduce(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<Sou
 type Fuzzing = (Arc<crate::fuzz::Shared>, Arc<crate::fuzz::FuzzSite>);
 
 /// What the next attempt is told of the attempts' fuzzing.
-fn fuzzed<'a>(st: &'a ReproState, function: &str) -> prompts::Fuzzed<'a> {
+fn fuzzed<'a>(st: &'a ReproState, target: &Target) -> prompts::Fuzzed<'a> {
+    let function = target.function.as_str();
     let inputs: Vec<&str> = st.inputs.iter().map(|i| i.path.as_str()).collect();
     let fixed: Vec<&str> = st.files.iter().filter(|(p, c)| (p == crate::fuzz::REPLAY_PATH && c == crate::fuzz::REPLAY_SOURCE) || crate::fuzz::is_tree_copy(p, c)).filter(|(p, _)| !st.harnesses.iter().any(|(h, _)| h == p)).map(|(p, _)| p.as_str()).collect();
-    prompts::Fuzzed { harnesses: &st.harnesses, inputs, fixed, campaigns: st.campaigns.iter().enumerate().map(|(i, c)| crate::fuzz::campaign_line(i, c, function)).collect(), withdrawn: crate::fuzz::withdrawal(&st.campaigns, function) }
+    prompts::Fuzzed { harnesses: &st.harnesses, inputs, fixed, campaigns: st.campaigns.iter().enumerate().map(|(i, c)| crate::fuzz::campaign_line(i, c, function)).collect(), withdrawn: crate::fuzz::withdrawal(&st.campaigns, target) }
 }
 
 /// The reproducer's files a replay of a campaign's input is made of
@@ -375,7 +376,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         } else {
             let st = state.lock().unwrap();
             let diag = st.last_run().map(|r| coverage::diagnose(&r.reachability, &target.file, &target.function, coverage::Showed::of(r))).unwrap_or_default();
-            prompts::prior_context(i, &st.files, &runs_summary(&st), &diag, &handover, &fuzzed(&st, &rep.function_name))
+            prompts::prior_context(i, &st.files, &runs_summary(&st), &diag, &handover, &fuzzed(&st, &target))
         };
         let mut task = prompts::task(rep, &function_source, &path, variant.name(), &flags, &build_note, &test_hint, cluster.members.len(), &prior);
         task.push_str(prompts::PEER_NOTE);

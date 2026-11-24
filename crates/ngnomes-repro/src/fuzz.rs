@@ -1718,43 +1718,46 @@ pub const MISSES_WITHDRAW: usize = 2;
 /// Whether a campaign ran inputs through instrumented code and none got
 /// into the candidate's function: it ended without a fault at the
 /// candidate (nothing crashed, a crash elsewhere, one input over its time
-/// or the memory limit), libFuzzer instrumented counters, and its coverage
-/// pass found the function's own line unreached. A reach that is unknown or
-/// inlined says nothing of the kind, and neither does a campaign that ran
-/// no input through the project (its build failed, it did not start,
+/// or the memory limit), libFuzzer instrumented counters, its coverage pass
+/// found the function's own line unreached, and the report it ended on, if
+/// any, was not made while the function ran: the pass reads the corpus,
+/// which never holds the input a campaign stops on. A reach that is unknown
+/// or inlined says nothing of the kind, and neither does a campaign that
+/// ran no input through the project (its build failed, it did not start,
 /// nothing was instrumented, the harness broke a rule).
-pub fn missed(c: &ngnomes_core::domain::FuzzCampaign) -> bool {
-    matches!(c.ended, FuzzEnd::NothingFound | FuzzEnd::Crash | FuzzEnd::Timeout | FuzzEnd::OutOfMemory) && c.counters > 0 && c.reach.as_ref().is_some_and(|r| r.status == ReachStatus::NotReached)
+pub fn missed(c: &ngnomes_core::domain::FuzzCampaign, target: &Target) -> bool {
+    let ran = c.found.as_ref().and_then(|f| f.signature.as_ref()).is_some_and(|s| outcome::ran_in(s, &target.spot()));
+    matches!(c.ended, FuzzEnd::NothingFound | FuzzEnd::Crash | FuzzEnd::Timeout | FuzzEnd::OutOfMemory) && c.counters > 0 && c.reach.as_ref().is_some_and(|r| r.status == ReachStatus::NotReached) && !ran
 }
 
 /// The campaigns, numbered from 1 as the agent is shown them, whose inputs
 /// never got into the function (`missed`).
-pub fn misses(campaigns: &[ngnomes_core::domain::FuzzCampaign]) -> Vec<usize> {
-    campaigns.iter().enumerate().filter(|(_, c)| missed(c)).map(|(i, _)| i + 1).collect()
+pub fn misses(campaigns: &[ngnomes_core::domain::FuzzCampaign], target: &Target) -> Vec<usize> {
+    campaigns.iter().enumerate().filter(|(_, c)| missed(c, target)).map(|(i, _)| i + 1).collect()
 }
 
 /// Why fuzzing is withdrawn from the cluster, once `MISSES_WITHDRAW`
 /// campaigns ran inputs that never got into the function; none before.
-pub fn withdrawal(campaigns: &[ngnomes_core::domain::FuzzCampaign], function: &str) -> Option<String> {
-    let missed = misses(campaigns);
+pub fn withdrawal(campaigns: &[ngnomes_core::domain::FuzzCampaign], target: &Target) -> Option<String> {
+    let missed = misses(campaigns, target);
     if missed.len() < MISSES_WITHDRAW {
         return None;
     }
     let numbers: Vec<String> = missed.iter().map(usize::to_string).collect();
     let (last, rest) = numbers.split_last().expect("at least two");
-    Some(format!("fuzz_reproducer is withdrawn from this cluster: campaigns {} and {last} ran inputs and none got into {function}(); reproduce with run_reproducer, whose coverage says what a driver reaches", rest.join(", ")))
+    Some(format!("fuzz_reproducer is withdrawn from this cluster: campaigns {} and {last} ran inputs and none got into {}(); reproduce with run_reproducer, whose coverage says what a driver reaches", rest.join(", "), target.function))
 }
 
 /// What the answer to a campaign adds where its inputs never got into the
 /// function: that a second such campaign withdraws the tool, or that this
 /// one did.
-pub fn miss_note(campaigns: &[ngnomes_core::domain::FuzzCampaign], function: &str) -> String {
-    if !campaigns.last().is_some_and(missed) {
+pub fn miss_note(campaigns: &[ngnomes_core::domain::FuzzCampaign], target: &Target) -> String {
+    if !campaigns.last().is_some_and(|c| missed(c, target)) {
         return String::new();
     }
-    match withdrawal(campaigns, function) {
+    match withdrawal(campaigns, target) {
         Some(why) => format!("\n{why}."),
-        None => format!("\nA second campaign whose inputs never get into {function}() withdraws fuzz_reproducer from this cluster."),
+        None => format!("\nA second campaign whose inputs never get into {}() withdraws fuzz_reproducer from this cluster.", target.function),
     }
 }
 
@@ -2523,7 +2526,7 @@ impl ngnomes_agent::Tool for FuzzReproducer {
     async fn call(&self, args: serde_json::Value) -> ngnomes_core::error::Result<ngnomes_agent::ToolResult> {
         use ngnomes_agent::ToolResult;
         // Withdrawn by what the cluster's campaigns showed: nothing runs.
-        if let Some(why) = withdrawal(&self.state.lock().unwrap().campaigns, &self.target.function) {
+        if let Some(why) = withdrawal(&self.state.lock().unwrap().campaigns, &self.target) {
             return Ok(ToolResult::error(why));
         }
         let prepared = match self.prepare(&args) {
@@ -2554,7 +2557,7 @@ impl ngnomes_agent::Tool for FuzzReproducer {
         // A campaign this call recorded whose inputs never got into the function.
         let missed = {
             let st = self.state.lock().unwrap();
-            if st.campaigns.len() > before { miss_note(&st.campaigns, &self.target.function) } else { String::new() }
+            if st.campaigns.len() > before { miss_note(&st.campaigns, &self.target) } else { String::new() }
         };
         match ran {
             Ok(Ran::Answer(text)) => Ok(ToolResult::text(format!("{text}{missed}"))),
@@ -3136,6 +3139,43 @@ mod tests {
         assert!(!before.applies && offered(&connection_fed, &before, &graph));
     }
 
+    /// A miss is a campaign that ran inputs through instrumented code, none
+    /// of them into the function by its own coverage line, and whose ending
+    /// input, which no corpus holds, was not running there either.
+    #[test]
+    fn a_miss_is_read_from_the_campaigns_record() {
+        use ngnomes_core::domain::{CrashSignature, FuzzCampaign, FuzzFinding};
+        let target = rec_target("rec_body", "src/rec.c", (6, 18), vec![]);
+        let reach = |status| Some(CampaignReach { status, ..Default::default() });
+        let ran = |ended, status| FuzzCampaign { ended, counters: 51, reach: reach(status), ..Default::default() };
+        let ended_in = |frames: &[&str]| Some(FuzzFinding { signature: Some(CrashSignature { tool: "asan".into(), kind: "heap-buffer-overflow".into(), frames: frames.iter().map(|f| f.to_string()).collect(), ..Default::default() }), ..Default::default() });
+        for ended in [FuzzEnd::NothingFound, FuzzEnd::Crash, FuzzEnd::Timeout, FuzzEnd::OutOfMemory] {
+            assert!(missed(&ran(ended, ReachStatus::NotReached), &target), "{ended:?}");
+        }
+        for status in [ReachStatus::Reached, ReachStatus::Inlined, ReachStatus::Unknown] {
+            assert!(!missed(&ran(FuzzEnd::NothingFound, status), &target), "{status:?}");
+        }
+        for ended in [FuzzEnd::BuildFailed, FuzzEnd::DidNotStart, FuzzEnd::NoCoverage, FuzzEnd::HarnessError, FuzzEnd::Killed] {
+            assert!(!missed(&ran(ended, ReachStatus::NotReached), &target), "{ended:?}");
+        }
+        assert!(!missed(&FuzzCampaign { counters: 0, ..ran(FuzzEnd::NothingFound, ReachStatus::NotReached) }, &target), "nothing instrumented");
+        assert!(!missed(&FuzzCampaign { reach: None, ..ran(FuzzEnd::Crash, ReachStatus::NotReached) }, &target), "no coverage pass");
+        // A crash elsewhere counts; one the function was running for does
+        // not, by its name or, folded into its caller, by a line of its range.
+        let crash = |frames: &[&str]| FuzzCampaign { found: ended_in(frames), ..ran(FuzzEnd::Crash, ReachStatus::NotReached) };
+        assert!(missed(&crash(&["rec_other src/rec.c:40", "rec_parse src/rec.c:48"]), &target));
+        assert!(!missed(&crash(&["memcpy ??:0", "rec_body src/rec.c:14", "rec_parse src/rec.c:53"]), &target));
+        assert!(!missed(&crash(&["rec_parse src/rec.c:14"]), &target), "inlined into its caller");
+        assert!(!missed(&FuzzCampaign { found: ended_in(&["rec_body src/rec.c:12"]), ..ran(FuzzEnd::Timeout, ReachStatus::NotReached) }, &target), "an input that hung in it");
+        // Two withdraw the tool, numbered as the agent is shown them.
+        let campaigns = vec![ran(FuzzEnd::NothingFound, ReachStatus::NotReached), ran(FuzzEnd::NothingFound, ReachStatus::Reached), crash(&["rec_other src/rec.c:40"])];
+        assert_eq!(misses(&campaigns, &target), vec![1, 3]);
+        assert_eq!(miss_note(&campaigns[..1], &target), "\nA second campaign whose inputs never get into rec_body() withdraws fuzz_reproducer from this cluster.");
+        assert_eq!(miss_note(&campaigns[..2], &target), "", "the last one got in");
+        assert!(withdrawal(&campaigns[..2], &target).is_none());
+        assert_eq!(withdrawal(&campaigns, &target).as_deref(), Some("fuzz_reproducer is withdrawn from this cluster: campaigns 1 and 3 ran inputs and none got into rec_body(); reproduce with run_reproducer, whose coverage says what a driver reaches"));
+    }
+
     /// The commands spell out every bound, run from the work dir, and
     /// name nothing the agent wrote.
     #[test]
@@ -3665,7 +3705,7 @@ mod tool_tests {
         assert!(third.starts_with("error: fuzz_reproducer is withdrawn from this cluster: campaigns 1 and 2"), "{third}");
         assert_eq!((campaigns(&r), r.tool.state.lock().unwrap().campaigns.len()), (2, 2), "nothing ran");
         // The next attempt is told.
-        assert!(withdrawal(&r.tool.state.lock().unwrap().campaigns, "rec_unused").is_some());
+        assert!(withdrawal(&r.tool.state.lock().unwrap().campaigns, &r.tool.target).is_some());
 
         // Reached (rec_parse's own line), unknown (no line names it) and no
         // instrumented code: three campaigns each, none withdrawn.
@@ -3686,7 +3726,7 @@ mod tool_tests {
             assert_eq!(campaigns(&r), 3, "{what}");
             let st = r.tool.state.lock().unwrap();
             assert!(st.campaigns.iter().all(|c| (c.ended, c.reach.as_ref().map(|r| r.status)) == shown), "{what}: {:?}", st.campaigns.iter().map(|c| (c.ended, c.reach.as_ref().map(|r| r.status))).collect::<Vec<_>>());
-            assert!(misses(&st.campaigns).is_empty(), "{what}");
+            assert!(misses(&st.campaigns, &r.tool.target).is_empty(), "{what}");
         }
     }
 

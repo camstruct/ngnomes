@@ -204,6 +204,13 @@ fn returns_pointer(f: &FunctionRecord) -> bool {
     at.is_some_and(|i| sig[..i].contains('*'))
 }
 
+/// Whether a `#define` line makes an object-like macro of `name`: no
+/// parameter list follows the name at once.
+fn object_like(define: &str, name: &str) -> bool {
+    let rest = define.trim_start().trim_start_matches('#').trim_start().strip_prefix("define").map(str::trim_start).and_then(|r| r.strip_prefix(name));
+    rest.is_some_and(|r| !r.starts_with(|c: char| c == '(' || c.is_ascii_alphanumeric() || c == '_'))
+}
+
 /// A function of the interface: declared in a public header, a fuzz
 /// harness or named by the operator, and in this build as far as the facts
 /// know.
@@ -237,7 +244,8 @@ impl Interface {
     pub fn of(graph: &Graph) -> Self {
         let Some(typedefs) = graph.typedefs.as_ref() else { return Self::default() };
         // The type names the tree declares: its records and their aliases,
-        // its typedefs, and the tags a typedef names without a body.
+        // its typedefs, the tags a typedef names without a body, and the
+        // names its object-like macros define (`#define fd_type int`).
         let mut declared: HashSet<&str> = HashSet::new();
         for t in &graph.types {
             declared.insert(t.name.as_str());
@@ -248,6 +256,7 @@ impl Interface {
             let words = tokens(&t.target);
             declared.extend(words.windows(2).filter(|w| TAGS.contains(&w[0])).map(|w| w[1]));
         }
+        declared.extend(graph.macros.iter().filter(|(name, defs)| defs.iter().any(|d| object_like(&d.text, name))).map(|(name, _)| name.as_str()));
         let interface: Vec<&FunctionRecord> = graph.functions.iter().filter(|f| in_interface(f)).collect();
         // What the interface hands out: a `T *` it returns, a `T` it writes
         // through a `T **`.
@@ -483,6 +492,16 @@ mod tests {
         let f = function("src/link.c", "conn_peek", "int conn_peek(conn *c)", &["conn *c"], Some(EntryKind::PublicApi));
         let g = graph(vec![f.clone()], vec![], Some(vec![typedef("LinkPtr", "struct conn *")]));
         assert!(Interface::of(&g).callable.contains(&f.id));
+        // So is a name an object-like macro of the tree defines; a
+        // function-like macro's name is no type.
+        let f = function("src/link.c", "link_fd", "int link_fd(link_fd_t *fd, link_word *w)", &["link_fd_t *fd", "link_word *w"], Some(EntryKind::PublicApi));
+        let mut g = graph(vec![f.clone()], vec![], Some(vec![]));
+        let define = |text: &str| vec![ngnomes_discovery::graph::MacroDef { file: PathBuf::from("include/link.h"), line: 3, text: text.into(), default: false }];
+        g.macros.insert("link_fd_t".into(), define("#  define link_fd_t   int"));
+        g.macros.insert("link_word".into(), define("#define link_word(x) ((x) & 0xffff)"));
+        assert_eq!(Interface::of(&g).needs[&f.id], vec!["link_word".to_string()]);
+        assert!(object_like("#define T int", "T") && object_like("# define T\tint", "T") && object_like("#define T", "T"));
+        assert!(!object_like("#define T(x) x", "T") && !object_like("#define TT int", "T"));
     }
 
     #[test]
