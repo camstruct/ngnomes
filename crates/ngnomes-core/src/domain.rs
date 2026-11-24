@@ -1824,6 +1824,12 @@ pub struct FuzzFinding {
     /// What the campaign's own report showed, in the fuzzing build.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature: Option<CrashSignature>,
+    /// Where no sanitizer reported (a timeout, an out-of-memory end, an
+    /// abort or a trap only libFuzzer reports), the in-tree frames of
+    /// libFuzzer's own stack, innermost first: where the input was running
+    /// when the campaign stopped.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stack: Vec<String>,
     /// The report was a fault of the candidate's kind at its place, and
     /// the input was replayed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]

@@ -992,8 +992,10 @@ handle a harness can make: the interface reaches the function, and no input of a
 harness does. The campaigns show it. A campaign that ran inputs through instrumented
 code (it found nothing, ended on a crash elsewhere, or on an input over its time or
 its memory) and whose coverage pass found the function's own line unreached is a
-miss, unless the input it ended on was running in the function: the pass reads the
-corpus, which never holds that input. An unknown or inlined reach is no miss, nor is
+miss, unless the input it ended on was running in the function, by the sanitizer's
+report or, where none reported (a hang, the memory limit, a trap only libFuzzer
+catches), by libFuzzer's own stack, which the campaign's record keeps: the pass
+reads the corpus, which never holds that input. An unknown or inlined reach is no miss, nor is
 a campaign that did not run the project. The first miss's answer says that a second
 withdraws the tool; after the second, a call runs nothing and says why, and the next
 attempt is told.

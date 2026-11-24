@@ -1189,6 +1189,10 @@ pub struct Campaign {
     /// The innermost frame in the project of the report, the sanitizers'
     /// or libFuzzer's own stack (a deadly signal, a timeout, memory).
     pub frame: Option<String>,
+    /// The in-tree frames of libFuzzer's own stack, innermost first, where
+    /// no sanitizer's report parsed: where the input was running when the
+    /// campaign stopped.
+    pub stack: Vec<String>,
     /// The line an end the harness or the loader caused is known by.
     pub line: String,
 }
@@ -1291,9 +1295,12 @@ pub fn parse_campaign(text: &str, markers: &[&str], seed: u32, cut: bool) -> Cam
     c.report = report_lines.join("\n");
     let out = ngnomes_sandbox::CommandOutput { command: String::new(), exit_code: c.exit, timed_out: false, refused: false, stdout: c.report.clone(), stderr: String::new(), duration_ms: 0 };
     c.observed = outcome::parse(&out, markers);
+    if c.observed.signature.is_none() {
+        c.stack = outcome::frames(&c.report, markers);
+    }
     c.frame = match &c.observed.signature {
         Some(sig) => sig.frames.first().cloned(),
-        None => outcome::frames(&c.report, markers).into_iter().next(),
+        None => c.stack.first().cloned(),
     };
     let find = |needle: &str| all().find(|l| l.contains(needle)).map(|l| l.trim().to_string());
     let loader = find("error while loading shared libraries");
@@ -1720,13 +1727,18 @@ pub const MISSES_WITHDRAW: usize = 2;
 /// candidate (nothing crashed, a crash elsewhere, one input over its time
 /// or the memory limit), libFuzzer instrumented counters, its coverage pass
 /// found the function's own line unreached, and the report it ended on, if
-/// any, was not made while the function ran: the pass reads the corpus,
-/// which never holds the input a campaign stops on. A reach that is unknown
+/// any, was not made while the function ran, by the sanitizer's stack or,
+/// where none reported (a hang, memory, an abort only libFuzzer reports),
+/// by libFuzzer's own: the pass reads the corpus, which never holds the
+/// input a campaign stops on. A reach that is unknown
 /// or inlined says nothing of the kind, and neither does a campaign that
 /// ran no input through the project (its build failed, it did not start,
 /// nothing was instrumented, the harness broke a rule).
 pub fn missed(c: &ngnomes_core::domain::FuzzCampaign, target: &Target) -> bool {
-    let ran = c.found.as_ref().and_then(|f| f.signature.as_ref()).is_some_and(|s| outcome::ran_in(s, &target.spot()));
+    let ran = c.found.as_ref().is_some_and(|f| {
+        let stack = ngnomes_core::domain::CrashSignature { frames: f.stack.clone(), ..Default::default() };
+        f.signature.as_ref().is_some_and(|s| outcome::ran_in(s, &target.spot())) || outcome::ran_in(&stack, &target.spot())
+    });
     matches!(c.ended, FuzzEnd::NothingFound | FuzzEnd::Crash | FuzzEnd::Timeout | FuzzEnd::OutOfMemory) && c.counters > 0 && c.reach.as_ref().is_some_and(|r| r.status == ReachStatus::NotReached) && !ran
 }
 
@@ -2250,7 +2262,7 @@ impl FuzzReproducer {
         let answer = match c.ended {
             FuzzEnd::Crash => {
                 let name = c.artifact.as_ref().map(|(n, _)| n.clone()).unwrap_or_default();
-                let mut found = FuzzFinding { signature: c.observed.signature.clone(), size, ..Default::default() };
+                let mut found = FuzzFinding { signature: c.observed.signature.clone(), stack: c.stack.clone(), size, ..Default::default() };
                 let (passed, why) = judge_at(&own, &c.observed);
                 if frame.is_some_and(outcome::is_driver_frame) {
                     found.harness_fault = true;
@@ -2343,7 +2355,7 @@ impl FuzzReproducer {
                     format!("the process went over {rss} MB in {at}: lower max_len")
                 };
                 let text = format!("{head}; {line}. {}", reach_text(&reach, &self.target, c.counters));
-                rec.found = Some(FuzzFinding { signature: c.observed.signature.clone(), size, ..Default::default() });
+                rec.found = Some(FuzzFinding { signature: c.observed.signature.clone(), stack: c.stack.clone(), size, ..Default::default() });
                 rec.reach = Some(reach);
                 text
             }
@@ -3172,7 +3184,22 @@ mod tests {
         assert!(missed(&crash(&["rec_other src/rec.c:40", "rec_parse src/rec.c:48"]), &target));
         assert!(!missed(&crash(&["memcpy ??:0", "rec_body src/rec.c:14", "rec_parse src/rec.c:53"]), &target));
         assert!(!missed(&crash(&["rec_parse src/rec.c:14"]), &target), "inlined into its caller");
-        assert!(!missed(&FuzzCampaign { found: ended_in(&["rec_body src/rec.c:12"]), ..ran(FuzzEnd::Timeout, ReachStatus::NotReached) }, &target), "an input that hung in it");
+        // An end no sanitizer reports (a hang, a trap libFuzzer catches) is
+        // placed by libFuzzer's own stack, which the finding keeps as the
+        // campaign's reading gives it; an abort the sanitizer reports, by its report.
+        let markers = ["/work", ".ngnomes-repro", "misc.c"];
+        let misc = rec_target("misc_parse", "misc.c", (5, 40), vec![]);
+        let other = rec_target("misc_other", "misc.c", (50, 60), vec![]);
+        for (name, ended) in [("end-timeout", FuzzEnd::Timeout), ("end-trap", FuzzEnd::Crash), ("end-abort", FuzzEnd::Crash)] {
+            let c = parse_campaign(&fixture(&format!("{name}.sections")), &markers, 2716, false);
+            assert_eq!(c.ended, ended, "{name}");
+            assert_eq!(c.stack.is_empty(), c.observed.signature.is_some(), "{name}: {:?}", c.stack);
+            let found = FuzzFinding { signature: c.observed.signature.clone(), stack: c.stack.clone(), ..Default::default() };
+            let stopped = FuzzCampaign { found: Some(found), ..ran(ended, ReachStatus::NotReached) };
+            assert!(!missed(&stopped, &misc), "{name}: the input it stopped on was running in misc_parse");
+            assert!(missed(&stopped, &other), "{name}");
+        }
+        assert_eq!(parse_campaign(&fixture("end-timeout.sections"), &markers, 2716, false).stack, vec!["misc_parse misc.c:13", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-misc.c:7"]);
         // Two withdraw the tool, numbered as the agent is shown them.
         let campaigns = vec![ran(FuzzEnd::NothingFound, ReachStatus::NotReached), ran(FuzzEnd::NothingFound, ReachStatus::Reached), crash(&["rec_other src/rec.c:40"])];
         assert_eq!(misses(&campaigns, &target), vec![1, 3]);
