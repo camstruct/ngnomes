@@ -94,8 +94,10 @@ pub struct Ties {
     /// its file.
     pub calls: Vec<(String, u32)>,
     /// The lines of the candidate's direct callers that the verifier
-    /// quoted and that use what the candidate returned to them: they call
-    /// it, or read the variable the caller assigned from its call.
+    /// quoted and that use what the candidate returned to them: they read
+    /// the variable the caller assigned from an earlier call of it. A
+    /// call's own line runs its arguments before the candidate does, and
+    /// counts only where it reads such a variable besides assigning it.
     pub returned: Vec<(String, u32)>,
     /// The functions that read a member (its struct and field, by the
     /// facts) that the candidate or a function it calls, to depth two,
@@ -132,27 +134,34 @@ impl Ties {
             .and_then(|n| graph.find_in(n, c.primary_location.file.to_str()))
             .map(|f| Site { function: f.name.clone(), file: f.file.to_string_lossy().into_owned(), range: (f.line_start, f.line_end) });
         let Some(f) = graph.function_of(c) else { return ties };
-        // The callers' lines that call the candidate, and those of them,
-        // or of the lines after them that read what the call returned, that
-        // the verifier quoted. Whitespace is no part of a quote.
+        // The callers' lines that call the candidate, and those the
+        // verifier quoted that read what an earlier call of it returned: a
+        // variable the caller assigned from the call. The call's own line
+        // reads none of what it returns (its arguments run before the
+        // candidate does), only a variable an earlier call filled, besides
+        // the one it assigns itself. Read without comments and literals;
+        // whitespace is no part of a quote.
         let quoted: Vec<String> = v.map(|v| v.evidence.iter().map(|e| unspaced(&e.replace("\\n", "\n"))).collect()).unwrap_or_default();
         let mut callers: Vec<Uuid> = graph.callers.get(&f.id).cloned().unwrap_or_default();
         callers.sort();
         callers.dedup();
         for g in callers.iter().filter_map(|id| graph.get(*id)) {
             let file = g.file.to_string_lossy().into_owned();
+            let source = sources.function(g);
+            let code = blanked(&source);
             let mut holding: Vec<String> = Vec::new();
-            for (i, line) in sources.function(g).lines().enumerate() {
+            for (i, (line, code)) in source.lines().zip(code.lines()).enumerate() {
                 let n = g.line_start + i as u32;
-                let calls = call_at(line, &f.name).is_some();
-                if calls {
+                if call_at(code, &f.name).is_some() {
                     ties.calls.push((file.clone(), n));
                 }
+                let target = assigned(code);
+                let reads = holding.iter().any(|h| occurrences(code, h) > usize::from(target.as_deref() == Some(h.as_str())));
                 let text = unspaced(line);
-                if (calls || holding.iter().any(|h| has_word(line, h))) && text.len() >= MIN_QUOTED && quoted.iter().any(|q| q.contains(&text)) {
+                if reads && text.len() >= MIN_QUOTED && quoted.iter().any(|q| q.contains(&text)) {
                     ties.returned.push((file.clone(), n));
                 }
-                holding.extend(assigned_from(line, &f.name));
+                holding.extend(assigned_from(code, &f.name));
             }
         }
         // The members the candidate and what it calls, to depth two, write,
@@ -215,10 +224,74 @@ fn quoted_function(evidence: &str) -> Option<&str> {
     (rest.starts_with(':') && !rest.starts_with("::")).then_some(name)
 }
 
-/// Whether `word` is in `line` as a whole identifier.
-fn has_word(line: &str, word: &str) -> bool {
+/// How many times `word` is in `line` as a whole identifier.
+fn occurrences(line: &str, word: &str) -> usize {
     let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    line.match_indices(word).any(|(i, _)| !line[..i].ends_with(ident) && !line[i + word.len()..].starts_with(ident))
+    line.match_indices(word).filter(|(i, _)| !line[..*i].ends_with(ident) && !line[i + word.len()..].starts_with(ident)).count()
+}
+
+/// The variable a line's plain assignment writes (`n = …`, `T *n = …`,
+/// `*p = …`): the name right before its first `=` that is no comparison
+/// and no compound assignment, which reads its target too. None where the
+/// target is an element (`a[i] = …`).
+fn assigned(line: &str) -> Option<String> {
+    let b = line.as_bytes();
+    let eq = (0..b.len()).find(|&i| b[i] == b'=' && b.get(i + 1) != Some(&b'=') && (i == 0 || !b"=!<>+-*/%&|^".contains(&b[i - 1])))?;
+    let lhs = line[..eq].trim_end();
+    let start = lhs.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(0, |i| i + 1);
+    let var = &lhs[start..];
+    (!var.is_empty() && !var.starts_with(|c: char| c.is_ascii_digit())).then(|| var.to_string())
+}
+
+/// C source with its comments and its string and character literals
+/// blanked, line for line: what of it is code.
+fn blanked(source: &str) -> String {
+    #[derive(Clone, Copy, PartialEq)]
+    enum In {
+        Code,
+        Line,
+        Block,
+        Literal(char),
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    let mut at = In::Code;
+    let blank = |c: char| if c == '\n' { '\n' } else { ' ' };
+    while let Some(c) = chars.next() {
+        match at {
+            In::Code if c == '/' && matches!(chars.peek(), Some('/' | '*')) => {
+                at = if chars.next() == Some('/') { In::Line } else { In::Block };
+                out.push_str("  ");
+            }
+            In::Code if c == '"' || c == '\'' => {
+                at = In::Literal(c);
+                out.push(c);
+            }
+            In::Code => out.push(c),
+            In::Line if c == '\n' => {
+                at = In::Code;
+                out.push('\n');
+            }
+            In::Block if c == '*' && chars.peek() == Some(&'/') => {
+                chars.next();
+                at = In::Code;
+                out.push_str("  ");
+            }
+            In::Line | In::Block => out.push(blank(c)),
+            In::Literal(_) if c == '\\' => {
+                out.push(' ');
+                if let Some(n) = chars.next() {
+                    out.push(blank(n));
+                }
+            }
+            In::Literal(q) if c == q || c == '\n' => {
+                at = In::Code;
+                out.push(c);
+            }
+            In::Literal(_) => out.push(' '),
+        }
+    }
+    out
 }
 
 /// Where `line` calls `function`: the name as a whole identifier,
@@ -3360,11 +3433,13 @@ mod tests {
             c.verification.as_mut().unwrap().evidence[0] = first.into();
             assert!(Ties::of(&graph, &sources, &c).corrected.is_none(), "{first}");
         }
-        // Depth two of what it calls: rec_mark and rec_deeper, not rec_farther.
+        // Depth two of what it calls: rec_mark and rec_deeper, not
+        // rec_farther. A reader of each member alone says which were taken.
         let only = |name: &str| FunctionRecord { touches: vec![], ..graph.functions.iter().find(|f| f.name == name).unwrap().clone() };
-        let quiet = Graph::of(vec![only("rec_find"), only("rec_open"), graph.functions[2].clone(), graph.functions[3].clone(), graph.functions[4].clone(), graph.functions[5].clone()], graph.call_edges.clone());
-        let members: Vec<String> = Ties::of(&quiet, &sources, &c).readers.into_iter().map(|r| r.member).collect();
-        assert_eq!(members, vec!["tab.mark".to_string()], "{members:?}");
+        let reader = |name: &str, field: &str| function(name, (30, 32), vec![touch(TouchKind::Read, field, 31)]);
+        let quiet = Graph::of(vec![only("rec_find"), only("rec_open"), graph.functions[2].clone(), graph.functions[3].clone(), graph.functions[4].clone(), graph.functions[5].clone(), reader("rec_deep_reader", "deep"), reader("rec_far_reader", "far")], graph.call_edges.clone());
+        let readers: Vec<(String, String)> = Ties::of(&quiet, &sources, &c).readers.into_iter().map(|r| (r.function, r.member)).collect();
+        assert_eq!(readers, vec![("rec_count".to_string(), "tab.mark".to_string()), ("rec_deep_reader".to_string(), "tab.deep".to_string())], "rec_deeper's member is two calls down, rec_farther's three: {readers:?}");
         assert!(quoted_function("rec_open: x") == Some("rec_open") && quoted_function("  rec_open () : x") == Some("rec_open") && quoted_function("9lives: x").is_none());
         assert_eq!(assigned_from("    struct rec *n = rec_find(t, k);", "rec_find").as_deref(), Some("n"));
         assert_eq!(assigned_from("    if ((n = wrap(rec_find(t, k))) == NULL)", "rec_find").as_deref(), Some("n"));
@@ -3373,5 +3448,41 @@ mod tests {
         }
         assert!(call_at("x = rec_find (t);", "rec_find").is_some() && call_at("my_rec_find(t);", "rec_find").is_none() && call_at("rec_finder(t);", "rec_find").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the candidate returned is used on a line that reads the
+    /// variable its caller assigned from an earlier call of it. The call's
+    /// own line reads none of what this call returns: its arguments run
+    /// before the candidate does, so a fault in them (a NULL context
+    /// handed to it) is no use of its value, whatever the verifier quoted.
+    /// It does read what an earlier call returned where it names that
+    /// variable besides assigning it. Comments and literals are no reads.
+    #[test]
+    fn a_call_line_ties_only_what_an_earlier_call_returned() {
+        use ngnomes_core::domain::{CallEdge, FunctionRecord};
+        let dir = std::env::temp_dir().join(format!("ngnomes-returned-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let source = "struct rec *rec_find(struct tab *t, int k) {\n    return t->rows[k];\n}\nint rec_walk(struct ctx *c, int k) {\n    struct rec *n = rec_find(c->tab, k);\n    n = rec_find(n->tab, k);\n    n = rec_find(c->tab, k + 1); /* n may be NULL */\n    return n->len;\n}\n";
+        std::fs::write(dir.join("src/rec.c"), source).unwrap();
+        let function = |name: &str, lines: (u32, u32)| FunctionRecord { id: Uuid::new_v4(), file: PathBuf::from("src/rec.c"), name: name.into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: lines.0, line_end: lines.1, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: Some(true), excluded: false, touches: vec![], arm_differences: vec![] };
+        let (find, walk) = (function("rec_find", (1, 3)), function("rec_walk", (4, 9)));
+        let graph = Graph::of(vec![find.clone(), walk.clone()], vec![CallEdge { from: walk.id, to: Some(find.id), callee: "rec_find".into(), sites: 3, indirect: false }]);
+        let mut c = candidate();
+        (c.function_name, c.function, c.primary_location.file) = ("rec_find".into(), Some(find.id), PathBuf::from("src/rec.c"));
+        let quotes = ["struct rec *n = rec_find(c->tab, k);", "n = rec_find(n->tab, k);", "n = rec_find(c->tab, k + 1);", "return n->len;"];
+        c.verification = Some(Verification { evidence: quotes.iter().map(|q| format!("rec_walk: `{q}`")).collect(), ..Default::default() });
+        let ties = Ties::of(&graph, &SourceCache::new(dir.clone()), &c);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ties.calls.iter().map(|(_, l)| *l).collect::<Vec<_>>(), vec![5, 6, 7]);
+        assert_eq!(ties.returned.iter().map(|(_, l)| *l).collect::<Vec<_>>(), vec![6, 8], "line 6 reads what line 5's call returned; line 7 only assigns it");
+        let mut t = rec_target(CweFamily::Pointer, ExpectedSignal::Ubsan);
+        (t.function, t.file, t.range, t.ties) = ("rec_find".into(), "src/rec.c".into(), (1, 3), ties);
+        let null = |line: u32| read(&ubsan("member access within null pointer of type 'struct ctx'", &format!("/work/src/rec.c:{line}"), &[&format!("rec_walk /work/src/rec.c:{line}"), MAIN]));
+        let (ok, why) = judge(&t, &null(7), &no_coverage());
+        assert!(!ok && why.contains("rec_find() is not on the report's own stack"), "a fault in the call's own arguments: {why}");
+        let (ok, why) = judge(&t, &null(8), &no_coverage());
+        assert!(ok && why.contains("placed by the value rec_find() returned"), "{why}");
+        assert_eq!(blanked("a = f(x); /* a */ s = \"a\\\"b\";\n// a\nb"), "a = f(x);         s = \"    \";\n    \nb");
+        assert_eq!((assigned("    n = f(n->x);").as_deref(), assigned("    T *n = f();").as_deref(), assigned("  if (n == f())"), assigned("  len += f();"), assigned("  a[i] = f();")), (Some("n"), Some("n"), None, None, None));
     }
 }
