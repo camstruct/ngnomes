@@ -888,7 +888,7 @@ class Staged(Base):
             # The cluster's own cap ends an attempt the configuration bounds: a try like any other.
             {"clusters": CLUSTERS, "reproducers": [fill, record("r-copy", "copy-other", "k-copy", notes="stopped: cluster token cap reached (10 of 5 fresh tokens); ")]},
         ])
-        self.assertIn("t-1: not scored, the run ended Completed, but of 2 cluster(s) to do, 1 not tried (failed, skipped for time or for want of a sanitizer image", r.stderr)
+        self.assertIn("t-1: not scored, the run ended Completed, but of 2 cluster(s) to do, 1 not tried (failed, skipped for time or for want of a sanitizer image, cut short by the layer's deadline or stopped by the operator's cancel", r.stderr)
         self.assertIn("t-2: not scored, the run ended Completed, but of 2 cluster(s) to do, 1 cut short by the model (a resumed scan tries them again)", r.stderr)
         self.assertIn("t-3: not scored, the run ended Completed, but of 2 cluster(s) to do, 1 stopped by the scan's token budget", r.stderr)
         self.assertNotIn("t-4: not scored", r.stderr)

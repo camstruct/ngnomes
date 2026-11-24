@@ -317,9 +317,10 @@ def budget_stopped(r):
 
 
 def stopped_early(r):
-    """Stopped by the layer's deadline or by the operator before it
-    concluded: the agent breaks at an iteration's start, possibly before
-    the first, and the record says so in its notes."""
+    """Stopped by the operator's skip before it concluded, or, in a record
+    an earlier version wrote, by the layer's deadline, which now leaves the
+    cluster no record: the agent breaks at an iteration's start, possibly
+    before the first, and the record says so in its notes."""
     notes = str(r.get("notes") or "")
     return not reproduced(r) and not was_interrupted(r) and not budget_stopped(r) and any(n in notes for n in STOPPED_NOTES)
 
@@ -710,11 +711,12 @@ def outcomes(scan_dir, max_clusters=None, patch=None, patch_max=None):
     layer's last record gives). A cluster is tried when its
     representative's record concluded: not cut short by the model, not
     stopped by the scan's token budget, by the layer's deadline or by the
-    operator; one to do with no record failed or was skipped (for time, or
-    with no sanitizer image). Which clusters were beyond the cap is not
-    read from the store's order, which is not the order the layer took
-    them in: the clusters with no record, less those beyond it, were not
-    tried. With `patch` (by default: when the scan ran its patch layer),
+    operator; one to do with no record failed, was skipped (for time, or
+    with no sanitizer image), or was cut short by the layer's deadline or
+    stopped by the operator's cancel, which leave no record. Which
+    clusters were beyond the cap is not read from the store's order, which
+    is not the order the layer took them in: the clusters with no record,
+    less those beyond it, were not tried. With `patch` (by default: when the scan ran its patch layer),
     the patch layer's clusters to do are those whose representative's
     reproducer reproduced, the first `patch_max` in the store's order
     (else every one, less those the layer's record counts as skipped or
@@ -782,7 +784,7 @@ def unfinished(o):
     "" when nothing was."""
     parts = []
     if o["untried"]:
-        parts.append("%d not tried (failed, skipped for time or for want of a sanitizer image: the log's notes say which)" % o["untried"])
+        parts.append("%d not tried (failed, skipped for time or for want of a sanitizer image, cut short by the layer's deadline or stopped by the operator's cancel: the layer's summary and the log's notes say which)" % o["untried"])
     if o["cut_short"]:
         parts.append("%d cut short by the model (a resumed scan tries them again)" % len(o["cut_short"]))
     if o["stopped_by_budget"]:

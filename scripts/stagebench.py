@@ -62,7 +62,8 @@ discovery ended (below). `ran` says how repeat I's run ended:
 `Completed` only when every layer it was to run succeeded and did not
 skip, and every cluster it was to do was tried to the end, as
 setscore.py's `outcomes` reads it: none left without a record (failed,
-skipped for time or for want of a sanitizer image), none cut short by
+skipped for time or for want of a sanitizer image, cut short by the
+layer's deadline or stopped by the operator's cancel), none cut short by
 the model, none stopped by the scan's token budget, by the layer's
 deadline or by the operator, and with the patch layer none of its
 clusters untried or cut short (a patch is accepted as the patch layer

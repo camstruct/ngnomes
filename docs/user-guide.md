@@ -1040,10 +1040,11 @@ read. A change to how they are mined shows only once those cache
 entries (`<data>/cache/`) are removed.
 
 A repeat is a measurement only when it tried every cluster it was to do
-to the end: one that left a cluster without a record (failed, or skipped
-for time or for want of a sanitizer image), cut short by the model,
-stopped by the scan's token budget, or stopped by the layer's deadline
-or the operator before it concluded is named and not scored, since its
+to the end: one that left a cluster without a record (failed, skipped
+for time or for want of a sanitizer image, cut short by the layer's
+deadline or stopped by the operator's cancel), cut short by the model,
+stopped by the scan's token budget, or stopped by the operator's skip
+before it concluded is named and not scored, since its
 untried clusters would read as tried and not reproduced. Clusters beyond
 `reproduction.max_clusters` are not to do; a cluster stopped by its own
 cap (`max_tokens_per_cluster`) was tried. With `--with-patch` the same
