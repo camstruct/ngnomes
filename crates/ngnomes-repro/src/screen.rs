@@ -2208,15 +2208,17 @@ pub fn allocation_failure_injection<'a>(sources: impl IntoIterator<Item = &'a st
     None
 }
 
-/// The allocation failure a record's reproduction injects, read from
-/// each of its matched runs in turn, the first that shows one: each run's
-/// own build and run commands, with the sources `sources_of` gives for it
-/// (the files that run built and ran). Read from the last matched run
-/// alone, a confirmation that repeated with nothing changed, which reuses
-/// the matched run's binary and so builds nothing, hid a `--wrap=malloc`
-/// of the build that made it.
+/// The allocation failure a record's reproduction injects, read from the
+/// run the record is made of (`Reproducer::matched_index`: the last
+/// matched run that built, else the last matched run), with its build and
+/// run commands and the sources `sources_of` gives for it (the files that
+/// run built and ran). Its confirmation, which repeats it and builds
+/// nothing where nothing changed, adds nothing to read; an earlier matched
+/// run the agent built again without the injection is not what the
+/// record ships.
 pub fn matched_injection<'a>(runs: &[ngnomes_core::domain::RunRecord], sources_of: impl Fn(usize) -> Vec<&'a str>) -> Option<String> {
-    runs.iter().enumerate().filter(|(_, r)| r.matched_expected).find_map(|(i, r)| allocation_failure_injection(sources_of(i), &r.build_command, &r.run_command))
+    let i = ngnomes_core::domain::Reproducer::matched_index_of(runs)?;
+    allocation_failure_injection(sources_of(i), &runs[i].build_command, &runs[i].run_command)
 }
 
 // ---- the runtimes' interface and options --------------------------------

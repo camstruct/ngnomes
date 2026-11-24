@@ -41,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut rec: Record = serde_json::from_slice(&std::fs::read(dir.join("report.json"))?)?;
         if rec.reproducer.allocation_failure_injected.is_none() && rec.reproducer.expected_matched {
             // The files the report shipped, under the record's own paths,
-            // read as the report layer reads them: every matched run.
+            // read as the report layer reads them: the run the record is made of.
             let mut texts = Vec::new();
             if let Ok(rd) = std::fs::read_dir(dir.join("reproducer")) {
                 for f in rd.flatten() {

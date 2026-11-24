@@ -1385,11 +1385,68 @@ async fn an_allocation_failure_the_matched_build_injected_outlives_its_confirmat
     assert!(r.reproduced() && !r.flaky, "{}", r.notes);
     assert_eq!(r.runs.iter().map(|run| (run.matched_expected, run.build_command.ends_with("--wrap=malloc"), run.build_command.is_empty())).collect::<Vec<_>>(), vec![(true, true, false), (true, false, true)], "the matched run, then a confirmation that built nothing");
     assert_eq!(r.allocation_failure_injected.as_deref(), Some("--wrap=malloc"));
-    // The report layer reads a stored record the same way.
+    // The rule the report layer reads a stored record by (`injection_of`)
+    // finds it in the stored runs alone, the commands of `build_and_run` aside.
     let mut stored = r.clone();
     stored.allocation_failure_injected = None;
     stored.build_and_run = String::new();
     assert_eq!(ngnomes_repro::screen::matched_injection(&stored.runs, |_| vec![]).as_deref(), Some("--wrap=malloc"));
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The agent's first run wraps the allocator and matches; it builds again
+/// without the wrap, matches again and submits that run.
+struct Rebuilding {
+    inner: Arc<RoutingMock>,
+}
+#[async_trait]
+impl LlmProvider for Rebuilding {
+    fn name(&self) -> &str {
+        "rebuilding"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        let system = req.messages.iter().find(|m| m.role == Role::System).map(|m| m.content.clone()).unwrap_or_default();
+        let tools = req.messages.iter().filter(|m| m.role == Role::Tool).count();
+        if !system.contains("MINIMAL REPRODUCERS") || tools == 0 {
+            return self.inner.complete(req).await;
+        }
+        let call = |name: &str, arguments: serde_json::Value| ToolCall { id: format!("c{tools}"), name: name.into(), arguments };
+        let mut resp = match tools {
+            1 => ChatResponse::calls(vec![call("run_reproducer", json!({"build": format!("{BUILD} -Wl,--wrap=malloc"), "run": RUN}))]),
+            2 => ChatResponse::calls(vec![call("run_reproducer", json!({"build": BUILD, "run": RUN}))]),
+            _ => ChatResponse::calls(vec![call("submit_reproducer", json!({"build": BUILD, "run": RUN, "summary": "65 bytes into a 64-byte buffer"}))]),
+        };
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+/// The allocation failure a record injects is read from the run the
+/// record is made of: an earlier matched run that wrapped the allocator,
+/// built again without the wrap and run again, is not what the record
+/// ships, nor what its confirmation repeated.
+#[tokio::test]
+async fn an_allocation_failure_an_earlier_matched_build_injected_is_not_the_records() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted(ASAN);
+    let c = ctx(&root, store.clone(), Arc::new(Rebuilding { inner: RoutingMock::new() }), cfg.clone(), sb.clone());
+    let (a, _) = seed(&root, &store, c.scan, &cfg);
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("reproduced 1 of 1 cluster(s)"), "{}", report.summary);
+    let r = store.reproducers(c.scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.reproduced() && !r.flaky, "{}", r.notes);
+    assert_eq!(r.runs.iter().map(|run| (run.matched_expected, run.build_command.ends_with("--wrap=malloc"), run.build_command.is_empty())).collect::<Vec<_>>(), vec![(true, true, false), (true, false, false), (true, false, true)], "two matched builds, then a confirmation that built nothing");
+    assert_eq!(r.matched_run().map(|m| m.build_command.as_str()), Some(BUILD));
+    assert!(r.build_and_run.starts_with(&format!("Build: {BUILD}\n")), "{}", r.build_and_run);
+    assert_eq!(r.allocation_failure_injected, None, "the record's own build injects nothing");
+    assert_eq!(ngnomes_repro::screen::matched_injection(&r.runs, |_| vec![]), None);
     fs::remove_dir_all(&root).ok();
 }
 

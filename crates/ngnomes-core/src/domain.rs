@@ -2062,8 +2062,13 @@ impl Reproducer {
     /// built something, else the last matched run (a confirmation re-run
     /// has no build command, and a fresh tree must compile the driver).
     pub fn matched_run(&self) -> Option<&RunRecord> {
-        let mut matched = self.runs.iter().rev().filter(|r| r.matched_expected);
-        matched.clone().find(|r| !r.build_command.trim().is_empty()).or_else(|| matched.next())
+        Self::matched_index_of(&self.runs).map(|i| &self.runs[i])
+    }
+
+    /// The index of `matched_run` among `runs`.
+    pub fn matched_index_of(runs: &[RunRecord]) -> Option<usize> {
+        let matched = || (0..runs.len()).rev().filter(|&i| runs[i].matched_expected);
+        matched().find(|&i| !runs[i].build_command.trim().is_empty()).or_else(|| matched().next())
     }
 
     /// The matched run replays an input a fuzzing campaign found: it is
