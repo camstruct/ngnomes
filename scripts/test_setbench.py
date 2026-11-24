@@ -1285,6 +1285,27 @@ class OnePerFixBothWaysIn(Scratch):
         self.assertEqual([p["function"] for p in made[0]["cases"][0]["places"]], ["fill"])
 
 
+class KnownOrder(Scratch):
+    def test_a_record_s_commits_are_taken_in_the_order_they_were_written(self):
+        self.repo = Repo(self.at("src", "p"))
+        self.repo.commit({"lib/a.c": SOURCE}, "the tree")
+        self.placer = self.at("placer.py")
+        with open(self.placer, "w") as fh:
+            fh.write(PLACER)
+        self.casegen = lambda *args: OnePerFixBothWaysIn.casegen(self, *args)
+        # Two commits of one fix made in the same second, the record naming the later first.
+        first = self.repo.commit({"lib/a.c": SOURCE.replace("    store_value(total, n);\n", "    store_value(total, n < 0 ? 0 : n);\n")}, "Clamp the store")
+        second = self.repo.commit({"lib/a.c": SOURCE.replace("    store_value(total, n);\n", "    store_value(total, n < 0 ? 0 : n);\n").replace(
+            "    copy_bytes(buffer, s, length);\n", "    copy_bytes(buffer, s, length < LIMIT ? length : LIMIT);\n")}, "Clamp the copy", same_time=True)
+        records, cases = self.at("records.json"), self.at("cases.json")
+        with open(records, "w") as fh:
+            json.dump({"cases": [{"cve": "CVE-3", "project": "p", "repo": self.repo.path, "fix_commits": [second, first], "summary": "two clamps"}]}, fh)
+        said = self.casegen("known", records, cases, self.at("src"), "{}")
+        got = json.load(open(cases))["cases"]
+        self.assertEqual([(c["fixes"], c["vulnerable"], c["fixed"]) for c in got], [([first, second], first + "^", second)], said)
+        self.assertEqual(got[0]["fix"], first, "the case is made from the first commit written")
+
+
 class BenchSplit(unittest.TestCase):
     def test_bench_sh_reads_a_case_s_split_from_its_project(self):
         data = {"dev_by_layer": {"discovery": ["tuned"], "reproduction": ["tuned", "read"]}}

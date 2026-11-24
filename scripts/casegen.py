@@ -366,10 +366,14 @@ def known_cases(records, out, src_dir, rules, functions):
         if not present:
             skipped.append((ident, "fixing commit not in %s" % url))
             continue
-        # Oldest first: the tree before the first fix holds the defect,
-        # the tree at the last one does not.
-        present.sort(key=lambda c: int(git(repo, "log", "-n", "1", "--format=%ct", c).strip() or 0))
-        full = [git(repo, "rev-parse", c).strip() for c in present]
+        # In the order they were written: the tree before the first fix
+        # holds the defect, the tree at the last one does not. Commits made
+        # in one second (a series applied at once) keep the order of their
+        # history, whatever order the record names them in (`written_order`).
+        full = list(dict.fromkeys(git(repo, "rev-parse", c).strip() for c in present))
+        if len(full) > 1:
+            at = written_order(repo, tuple(sorted(full)))
+            full.sort(key=lambda c: at[c])
         case, why = None, ""
         for sha in full:
             case, why = case_from(repo, sha, functions, spread=True)
