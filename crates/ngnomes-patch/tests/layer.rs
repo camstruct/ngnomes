@@ -289,6 +289,13 @@ fn scripted() -> Arc<ScriptedSandbox> {
     sb
 }
 
+/// The cluster's reproducers fire on the unpatched tree, the first `times`
+/// times one is run: the patch layer replays each there before any edit,
+/// and only one that fires there can show that a patch silences it.
+fn fires_unpatched(sb: &ScriptedSandbox, times: usize) {
+    sb.on_sequence(RUN, vec![(1, OVERFLOW_AT_9); times]);
+}
+
 /// The project's suite with the new test in it: passes on the pristine
 /// variant image, in the working container and on the patched tree, and
 /// fails on the unpatched tree.
@@ -304,6 +311,7 @@ async fn patches_validates_on_fresh_trees_and_records_everything() {
     let mut cfg = Config::default();
     cfg.pipeline.max_parallel_agents = 1;
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     suite_detects(&sb);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     let (cand, cluster) = seed(&root, &store, c.scan, &cfg);
@@ -395,6 +403,7 @@ async fn a_standalone_driver_is_accepted_only_after_the_suite_proved_unable() {
     cfg.pipeline.max_parallel_agents = 1;
     // `make test` passes everywhere, the unpatched tree included.
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     seed(&root, &store, c.scan, &cfg);
     let report = PatchLayer::new().run(&c).await.unwrap();
@@ -418,6 +427,7 @@ async fn a_run_that_ends_on_a_refused_record_keeps_the_suites_the_tree_bears_out
     cfg.pipeline.max_parallel_agents = 1;
     cfg.patch.tests_max_steps = 3;
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     suite_detects(&sb);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     seed(&root, &store, c.scan, &cfg);
@@ -439,6 +449,7 @@ async fn without_conventions_the_test_is_best_effort_and_nothing_is_cached() {
     let mut cfg = Config::default();
     cfg.pipeline.max_parallel_agents = 1;
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     seed(&root, &store, c.scan, &cfg);
     let report = PatchLayer::new().run(&c).await.unwrap();
@@ -463,6 +474,7 @@ async fn judge_rejection_keeps_the_patch_unaccepted() {
     cfg.pipeline.max_parallel_agents = 1;
     cfg.patch.max_iterations = 1;
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     suite_detects(&sb);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     seed(&root, &store, c.scan, &cfg);
@@ -489,6 +501,7 @@ async fn the_next_iteration_is_given_the_last_validation_report() {
     cfg.pipeline.max_parallel_agents = 1;
     cfg.patch.max_iterations = 2;
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     suite_detects(&sb);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     seed(&root, &store, c.scan, &cfg);
@@ -510,6 +523,7 @@ async fn edits_the_agent_never_validated_are_validated_once_by_code() {
     cfg.pipeline.max_parallel_agents = 1;
     cfg.patch.max_iterations = 1;
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     // Pristine baseline, the patched tree, the unpatched tree with the test.
     sb.on_sequence("make test", vec![(0, ""), (0, ""), (2, "test_too_long failed")]);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
@@ -537,6 +551,7 @@ async fn a_validation_the_agent_did_not_submit_still_goes_to_the_judge() {
         // validate_patch is the seventh and last step; submit_patch would be the eighth.
         cfg.patch.step_schedule = vec![7];
         let sb = scripted();
+        fires_unpatched(&sb, 1);
         suite_detects(&sb);
         let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
         seed(&root, &store, c.scan, &cfg);
@@ -565,6 +580,7 @@ async fn a_validation_the_agent_did_not_submit_still_goes_to_the_judge() {
     cfg.patch.max_iterations = 2;
     cfg.patch.step_schedule = vec![8, 7];
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     // Pristine baseline; then per iteration the working container, the patched tree and the unpatched one.
     sb.on_sequence("make test", vec![(0, ""), (0, ""), (0, ""), (2, "test_too_long failed"), (0, ""), (0, ""), (2, "test_too_long failed")]);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
@@ -600,6 +616,7 @@ async fn validated_edits_a_stopped_agent_left_are_judged_only_when_the_judge_can
             cfg.patch.max_tokens_per_cluster = 7 * 120;
         }
         let sb = scripted();
+        fires_unpatched(&sb, 1);
         suite_detects(&sb);
         let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
         seed(&root, &store, c.scan, &cfg);
@@ -636,6 +653,7 @@ async fn unvalidated_edits_a_stopped_model_left_are_accepted_only_on_the_checks(
         cfg.patch.max_iterations = 1;
         cfg.patch.judge = judge;
         let sb = scripted();
+        fires_unpatched(&sb, 1);
         // Pristine baseline, the patched tree, the unpatched tree with the test.
         sb.on_sequence("make test", vec![(0, ""), (0, ""), (2, "test_too_long failed")]);
         let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
@@ -675,6 +693,52 @@ async fn a_reproducer_that_does_not_build_on_the_unpatched_tree_ends_the_cluster
     fs::remove_dir_all(&root).ok();
 }
 
+/// A reproducer that builds and does not fire on the unpatched tree, in
+/// the patch layer's own container (it found the plain library, its
+/// signal needs other limits), shows nothing by its silence on a patched
+/// tree: a patch that changes nothing would pass for one that mends the
+/// defect. It is left out of the patch work, and with none left that
+/// fires nothing is attempted.
+#[tokio::test]
+async fn a_reproducer_silent_on_the_unpatched_tree_shows_no_patch_works() {
+    // Silent on the unpatched tree: nothing is attempted.
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new("root_cause");
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted();
+    suite_detects(&sb);
+    sb.on(RUN, 0, "");
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let report = PatchLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("accepted 0 of 1 patch(es)"), "{}", report.summary);
+    assert_eq!(llm.count("ROOT-CAUSE PATCH"), 0, "no patch could be shown to work, so none is attempted");
+    let p = &store.patches(c.scan).unwrap()[0];
+    assert!(p.diff.is_empty() && !p.validation.is_accepted());
+    assert!(p.notes.contains("no reproducer of the cluster fires on the unpatched tree") && p.notes.contains("NotReproduced, exit status Some(0)"), "{}", p.notes);
+    fs::remove_dir_all(&root).ok();
+
+    // Of two, the one that fires there is the patch's evidence, and the silent one is left out.
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), RoutingMock::with("root_cause", Tests::Unknown), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    out_of_tree_with_a_sibling(&store, c.scan, vec![]);
+    sb.on_sequence(RUN, vec![(1, OVERFLOW_AT_9), (0, "")]);
+    sb.on(RUN, 0, "");
+    let report = PatchLayer::new().run(&c).await.unwrap();
+    let p = &store.patches(c.scan).unwrap()[0];
+    assert!(report.summary.contains("accepted 1 of 1 patch(es)"), "{} / {}", report.summary, p.notes);
+    assert!(p.notes.contains("left out of the patch work, silent on the unpatched tree") && p.notes.contains("reproducer 2"), "{}", p.notes);
+    // The replay on the unpatched tree ran both; the agent's and the validation's, the one that fired alone.
+    let cmds = sb.commands();
+    assert_eq!(cmds.iter().filter(|x| *x == "echo nobuild").count(), 1, "the silent one's build ran on the unpatched tree alone: {cmds:#?}");
+    fs::remove_dir_all(&root).ok();
+}
+
 #[tokio::test]
 async fn a_patch_is_held_to_the_projects_own_rules_and_lint() {
     let root = fixture();
@@ -686,6 +750,7 @@ async fn a_patch_is_held_to_the_projects_own_rules_and_lint() {
     cfg.pipeline.max_parallel_agents = 1;
     cfg.patch.max_iterations = 2;
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     // Pristine baseline; then per iteration: the working container, the
     // patched tree, the unpatched tree with the test.
     sb.on_sequence("make test", vec![(0, ""), (0, ""), (0, ""), (2, "test_too_long failed"), (0, ""), (0, ""), (2, "test_too_long failed")]);
@@ -725,6 +790,7 @@ async fn a_patch_sharing_a_new_file_name_with_another_is_written_again() {
     let mut cfg = Config::default();
     cfg.pipeline.max_parallel_agents = 1;
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     suite_detects(&sb);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     let (cand, cluster) = seed(&root, &store, c.scan, &cfg);
@@ -1106,6 +1172,7 @@ async fn the_working_container_replays_as_the_validations_do() {
     let mut cfg = Config::default();
     cfg.pipeline.max_parallel_agents = 1;
     let sb = scripted();
+    fires_unpatched(&sb, 2);
     let llm = RoutingMock::with("root_cause", Tests::Unknown);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     seed(&root, &store, c.scan, &cfg);
@@ -1128,6 +1195,7 @@ async fn the_working_container_replays_as_the_validations_do() {
     let root = fixture();
     let store = Arc::new(MemoryStore::new());
     let sb = scripted();
+    fires_unpatched(&sb, 2);
     let c = ctx(&root, store.clone(), RoutingMock::with("root_cause", Tests::Unknown), cfg.clone(), sb.clone());
     seed(&root, &store, c.scan, &cfg);
     // `sh run-tests.sh` names no build directory: it cannot be aimed at the sanitized build.
@@ -1232,6 +1300,7 @@ async fn the_lint_is_measured_in_the_layout_it_is_held_in() {
         cfg.pipeline.max_parallel_agents = 1;
         cfg.patch.max_iterations = 1;
         let sb = scripted();
+        fires_unpatched(&sb, 1);
         // Clean on the tree and the probe caught, wherever the plain build is: the guidelines agent's trial and the variant's baseline.
         sb.on_sequence(LINT, vec![(0, ""), (1, "src/pkt.c:13: tab in indent"), (0, ""), (1, "src/pkt.c:13: tab in indent")]);
         sb.on(RUN, 0, "");
@@ -1752,6 +1821,7 @@ async fn a_patch_the_model_cut_short_is_made_again_on_resume() {
         let mut cfg = Config::default();
         cfg.pipeline.max_parallel_agents = 1;
         let sb = scripted();
+        fires_unpatched(&sb, 1);
         suite_detects(&sb);
         let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
         let (cand, cluster) = seed(&root, &store, c.scan, &cfg);

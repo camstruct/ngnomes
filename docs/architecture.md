@@ -1287,7 +1287,11 @@ flowchart TD
 
 1. **Replay.** The reproducers are replayed on the unpatched tree first. A driver
    that does not build there could never be shown silent on a patched tree, so the
-   cluster ends with that reason and no iteration is spent. The replay is made as
+   cluster ends with that reason and no iteration is spent. One that builds and
+   does not fire there shows nothing by its silence on a patched tree (any patch,
+   one that changes nothing among them, would read as mitigating it): it is left
+   out of the cluster's patch work with the reason, and where none fires the
+   cluster ends so. The replay is made as
    every later one is, in the agent's working container and in each validation's:
    in a container without the plain build's own directory, unless the project's
    suite runs only on the plain build, and each reproducer from an emptied
