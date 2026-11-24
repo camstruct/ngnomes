@@ -729,8 +729,8 @@ fn misaligned_written<'a>(obs: &'a ngnomes_repro::outcome::Observed, lines: &[Ch
 /// signal's frame naming the function knows that the function ran, not
 /// which of its lines did. `None`: unknown.
 pub fn landmarks_reached(job: &ClusterJob, target: &Target, reach: &ngnomes_core::domain::ReachabilitySignals) -> Option<bool> {
-    let read = job.settings.coverage && reach.known && (target.landmark_lines.is_empty() || !reach.lines_expected.is_empty());
-    read.then_some(reach.function_reached && (target.landmark_lines.is_empty() || !reach.lines_reached.is_empty()))
+    let read = job.settings.coverage && reach.known && (target.landmark_lines.is_empty() || target.landmark_lines.iter().any(|l| reach.lines_expected.contains(l)));
+    read.then_some(reach.function_reached && (target.landmark_lines.is_empty() || target.landmark_lines.iter().any(|l| reach.lines_reached.contains(l))))
 }
 
 /// The function of a signal's first in-tree frame.
@@ -747,7 +747,12 @@ pub fn signal_function(sig: &ngnomes_core::domain::CrashSignature) -> Option<Str
 /// it, every reproducer's files and nothing a replay built, for whatever
 /// runs next (a regression command finds there what it finds on the
 /// unpatched tree). `diff` is the current patch, so a signal raised in a
-/// function it does not touch can be told from one it caused.
+/// function it does not touch can be told from one it caused, and each
+/// replay is judged on the lines the patch left its ties at
+/// (`upstream::moved_ties`): a line that places a report by its number, a
+/// caller's use of what the candidate returned, shifts with every line the
+/// patch writes above it, and judged at its old number the same fault
+/// would read as a further signal elsewhere.
 pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, iteration: u32, diff: &str) -> Result<ReproResults> {
     run_each(sandbox, job, evidence, iteration, diff, true).await
 }
@@ -755,7 +760,8 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
 /// Run the cluster's reproducers in the reproducer directory as the
 /// caller left it: nothing is emptied or written. The upstream check
 /// empties it and writes one record's files itself, and its later
-/// replays of that record run the binary the first one built.
+/// replays of that record run the binary the first one built. Its targets
+/// are already read on the tree with the fix in (`upstream::moved_target`).
 pub async fn run_in_place(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, iteration: u32, diff: &str) -> Result<ReproResults> {
     run_each(sandbox, job, evidence, iteration, diff, false).await
 }
@@ -764,6 +770,8 @@ pub async fn run_in_place(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Ev
 /// is told apart by, in place of a run (`Reproducer::not_self_contained`).
 pub const NOT_SELF_CONTAINED: &str = "its record's files and commands do not rebuild the reproducer on their own (the reproduction layer's confirmation, run from them alone in an emptied directory, did not build or run its driver), so it is not run";
 
+/// `alone`: each record's files alone in an emptied directory, and its
+/// target's lines those of the tree as scanned, moved through `diff` here.
 async fn run_each(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, iteration: u32, diff: &str, alone: bool) -> Result<ReproResults> {
     let mut res = ReproResults { mitigated: true, no_new_signal: true, landmarks_still_reached: None, ..Default::default() };
     let changed = changed_functions(diff, &job.functions);
@@ -786,7 +794,8 @@ async fn run_each(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, 
         }
         // As many executions as the reproduction needed to show the signal, at least.
         let repeat = crate::replay_executions(&r.repro).max(ngnomes_repro::tools::default_executions(&r.target, &job.settings));
-        let (record, obs, text) = execute_run(sandbox, &r.target, &job.settings, evidence, iteration, &r.build, &r.run, Some(repeat), r.observe.as_ref(), r.peer.as_ref()).await?;
+        let patched = if alone && !diff.trim().is_empty() { Arc::new(crate::upstream::moved_ties(&r.target, diff)) } else { Arc::clone(&r.target) };
+        let (record, obs, text) = execute_run(sandbox, &patched, &job.settings, evidence, iteration, &r.build, &r.run, Some(repeat), r.observe.as_ref(), r.peer.as_ref()).await?;
         let still = record.matched_expected;
         // A state that could not be observed says nothing: it is not silence.
         let unobserved = record.observation.as_ref().map(|o| o.status == ngnomes_core::domain::ObservationStatus::Unobserved).unwrap_or(false);
@@ -1583,6 +1592,58 @@ mod tests {
         let ev = Evidence { store, scan: Uuid::new_v4(), created_by: "t".into() };
         let res = run_reproducers(&sb, &j, &ev, 0, "").await.unwrap();
         assert!(res.mitigated && !res.no_new_signal && res.report.contains("NEW signal: timeout hang"), "{}", res.report);
+    }
+
+    /// A replay on the patched tree is judged on the lines the patch left
+    /// its ties at: a fault in the candidate's caller, on the line that uses
+    /// what it returned, still fires where the patch moved that line, and
+    /// is no further signal of a function the patch did not touch.
+    #[tokio::test]
+    async fn a_tie_is_judged_where_the_patch_moved_its_line() {
+        use ngnomes_repro::tools::Ties;
+        let mut j = (*job(None)).clone();
+        let cand = VulnerabilityCandidate { expected_signal: ExpectedSignal::Ubsan, family: ngnomes_core::domain::CweFamily::Pointer, ..j.candidate.clone() };
+        // f (lines 1-6) returns a record its caller g uses at line 10.
+        let ties = Ties { returned: vec![("src/a.c".into(), 10)], ..Default::default() };
+        let target = Arc::new(Target { candidate: cand.clone(), file: "src/a.c".into(), function: "f".into(), range: (1, 6), landmark_lines: vec![], scope_functions: vec!["f".into(), "g".into()], place: Default::default(), record_use: None, variant: Variant::AddressUndefined, facts: Default::default(), ties });
+        let mut repro = Reproducer::new(cand.id);
+        repro.outcome = ngnomes_core::domain::ReproOutcome::SanitizerError;
+        j.reproducers = vec![ReproInfo { repro, files: vec![], report: String::new(), build: String::new(), run: "./.ngnomes-repro/repro".into(), target, observe: None, peer: None }];
+        // The patch writes two lines into f, above the caller: g's use is at line 12 now.
+        let diff = "--- a/src/a.c\n+++ b/src/a.c\n@@ -3,2 +3,4 @@\n     a;\n+    if (!x) return NULL;\n+    b;\n     c;\n";
+        let sb = ScriptedSandbox::new();
+        sb.on("./.ngnomes-repro/repro", 1, "/work/src/a.c:12:9: runtime error: member access within null pointer of type 'struct rec'\n    #0 0x1 in g /work/src/a.c:12\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:3\n\n");
+        let ev = Evidence { store: Arc::new(ngnomes_store::MemoryStore::new()), scan: Uuid::new_v4(), created_by: "t".into() };
+        let res = run_reproducers(&sb, &j, &ev, 0, diff).await.unwrap();
+        assert!(!res.mitigated && res.report.contains("STILL FIRES") && res.further.is_empty(), "{}", res.report);
+    }
+
+    /// An assertion raised outside the tree is tied by coverage of the
+    /// candidate's landmark line: on the patched tree, where the patch moved
+    /// that line, read from the same dump as the scanned tree's landmark
+    /// lines that the path criterion keeps.
+    #[tokio::test]
+    async fn an_assertion_outside_the_tree_is_tied_where_the_patch_moved_the_landmark() {
+        use ngnomes_repro::tools::Ties;
+        let mut j = (*job(None)).clone();
+        j.settings.coverage = true;
+        let cand = VulnerabilityCandidate { expected_signal: ExpectedSignal::Assertion, family: ngnomes_core::domain::CweFamily::Input, ..j.candidate.clone() };
+        let facts = Arc::new(ngnomes_repro::observe::Facts::default().with_files(&["src/a.c"]));
+        let target = Arc::new(Target { candidate: cand.clone(), file: "src/a.c".into(), function: "f".into(), range: (1, 8), landmark_lines: vec![5], scope_functions: vec!["f".into(), "io_reply".into()], place: Default::default(), record_use: None, variant: Variant::AddressUndefined, facts, ties: Ties { landmarks: vec![5], ..Default::default() } });
+        let mut repro = Reproducer::new(cand.id);
+        repro.outcome = ngnomes_core::domain::ReproOutcome::AssertionFailure;
+        j.reproducers = vec![ReproInfo { repro, files: vec![], report: String::new(), build: String::new(), run: "./.ngnomes-repro/repro".into(), target, observe: None, peer: None }];
+        // The patch writes two lines above the landmark: it is line 7 on the patched tree.
+        let diff = "--- a/src/a.c\n+++ b/src/a.c\n@@ -3,2 +3,4 @@\n     a;\n+    b;\n+    c;\n     d;\n";
+        let sb = ScriptedSandbox::new();
+        sb.on("./.ngnomes-repro/repro", 134, "repro: ../../lib/io.c:673: io_reply: Assertion `!left' failed.\n");
+        sb.on_stdout("gcov --json-format", "DUMPED");
+        sb.with_file(ngnomes_repro::coverage::DUMP_PATH, r#"{"files":[{"file":"src/a.c","functions":[{"name":"f","execution_count":1}],"lines":[{"line_number":5,"count":0},{"line_number":7,"count":1}]}]}"#);
+        let ev = Evidence { store: Arc::new(ngnomes_store::MemoryStore::new()), scan: Uuid::new_v4(), created_by: "t".into() };
+        let res = run_reproducers(&sb, &j, &ev, 0, diff).await.unwrap();
+        assert!(!res.mitigated && res.report.contains("STILL FIRES"), "{}", res.report);
+        let reach = &res.records[0].reachability;
+        assert_eq!((reach.lines_expected.clone(), reach.lines_reached.clone()), (vec![5, 7], vec![7]), "the scanned tree's landmark and the patched tree's, from one dump");
     }
 
     fn job(test_dir: Option<&str>) -> Arc<ClusterJob> {

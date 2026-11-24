@@ -412,6 +412,17 @@ impl Target {
         std::iter::once(self.spot()).chain(self.ties.corrected.as_ref().map(Site::spot)).collect()
     }
 
+    /// The lines of the candidate's file a run's coverage reports on: its
+    /// landmark lines, and those the ties read where they stand elsewhere.
+    /// The patch layer keeps the landmark lines of the tree as scanned for
+    /// its path criterion and moves the ties' through its patch, so both
+    /// are read from one dump; elsewhere they are the same lines.
+    pub fn coverage_lines(&self) -> Vec<u32> {
+        let mut lines = self.landmark_lines.clone();
+        lines.extend(self.ties.landmarks.iter().filter(|l| !self.landmark_lines.contains(l)));
+        lines
+    }
+
     /// The tree's source files, the candidate's own among them.
     pub fn tree_files(&self) -> Vec<&str> {
         std::iter::once(self.file.as_str()).chain(self.facts.files().iter().map(String::as_str)).collect()
@@ -865,7 +876,7 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     if settings.coverage {
         let dump = sandbox.exec(&coverage::dump_command(&target.file), &ExecOptions::timeout(300)).await?;
         let text = if dump.stdout.contains("DUMPED") { sandbox.read_file(coverage::DUMP_PATH).await.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default() } else { String::new() };
-        if let Some(r) = coverage::reachability(&text, &target.file, &target.function, target.range, &target.landmark_lines, &target.tree_files()) {
+        if let Some(r) = coverage::reachability(&text, &target.file, &target.function, target.range, &target.coverage_lines(), &target.tree_files()) {
             if let Some(id) = evidence.put("coverage", text.as_bytes()) {
                 record.artifacts.push(id);
             }
@@ -1353,8 +1364,9 @@ fn placed_by_stacks(target: &Target, obs: &Observed, sig: &CrashSignature, reach
                 return Ok(Some(format!("placed by a call through a null function pointer: the unwinder drops the frame that made it, and the innermost frame is the call into {name}()")));
             }
             let outside = sig.tool == "assertion" && sig.frames.first().is_some_and(|f| !outcome::is_driver_frame(f) && outcome::frame_path(f).is_none_or(|p| outcome::tree_file(p, &target.tree_files()).is_none())) && sig.frames.iter().skip(1).all(|f| outcome::is_driver_frame(f));
-            if outside && target.coverage_valid(reach) && !reach.lines_reached.is_empty() {
-                return Ok(Some(format!("placed by coverage: the assertion was raised outside the tree, in a run where {name}()'s landmark lines {} ran", reach.lines_reached.iter().map(u32::to_string).collect::<Vec<_>>().join(","))));
+            let landmarks_ran: Vec<String> = target.ties.landmarks.iter().filter(|l| reach.lines_reached.contains(l)).map(u32::to_string).collect();
+            if outside && target.coverage_valid(reach) && !landmarks_ran.is_empty() {
+                return Ok(Some(format!("placed by coverage: the assertion was raised outside the tree, in a run where {name}()'s landmark lines {} ran", landmarks_ran.join(","))));
             }
             if sig.tool == "ubsan" && sig.kind == "null-pointer" && ran {
                 if let Some(r) = reader_on(target, &sig.frames) {
@@ -3071,7 +3083,7 @@ mod tests {
         (c.function_name, c.primary_location.file, c.family, c.expected_signal) = ("rec_body".into(), PathBuf::from("src/rec.c"), family, expected);
         let facts = crate::observe::Facts::default().with_files(&["src/rec.c", "src/rec_util.c"]);
         let scope = ["rec_body", "rec_parse", "rec_len", "rec_read", "rec_walk", "io_reply"].map(String::from).to_vec();
-        Target { candidate: c, file: "src/rec.c".into(), function: "rec_body".into(), range: (6, 18), landmark_lines: vec![14], scope_functions: scope, place: Place::Path, record_use: None, variant: Variant::AddressUndefined, facts: Arc::new(facts), ties: Ties::default() }
+        Target { candidate: c, file: "src/rec.c".into(), function: "rec_body".into(), range: (6, 18), landmark_lines: vec![14], scope_functions: scope, place: Place::Path, record_use: None, variant: Variant::AddressUndefined, facts: Arc::new(facts), ties: Ties { landmarks: vec![14], ..Ties::default() } }
     }
 
     /// A run's output read as a run reads it, against `rec_target`'s tree.

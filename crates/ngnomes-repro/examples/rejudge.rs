@@ -258,7 +258,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // run that stored no dump keeps what it recorded.
             let mut reach = run.reachability.clone();
             let dump = run.artifacts.iter().rev().find(|a| kinds.get(*a).map(String::as_str) == Some("coverage")).and_then(|a| store.artifact_bytes(scan, a).ok().flatten());
-            if let Some(r) = dump.and_then(|d| coverage::reachability(&String::from_utf8_lossy(&ngnomes_orchestrator::layer::gunzip(&d)), &target.file, &target.function, target.range, &target.landmark_lines, &target.tree_files())) {
+            if let Some(r) = dump.and_then(|d| coverage::reachability(&String::from_utf8_lossy(&ngnomes_orchestrator::layer::gunzip(&d)), &target.file, &target.function, target.range, &target.coverage_lines(), &target.tree_files())) {
                 reach = r;
             }
             ran_by_frames(target, &obs, &mut reach);
