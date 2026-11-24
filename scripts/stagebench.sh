@@ -264,7 +264,7 @@ EOF
 [ $# -gt 0 ] || { echo "no repeat of $LABEL was scored" >&2; exit 1; }
 echo
 echo "== $LABEL: all repeats"
-python3 -I "$ROOT/scripts/setscore.py" --summary "$@"
+python3 -I "$ROOT/scripts/setscore.py" --summary --gate "$MEASURED" "$@"
 python3 -I "$PY" summary "$PLAN"
 echo "records: $*"
 echo "compare with: scripts/compare.py [--factor PATH]… OTHER-1.json … -- $*"

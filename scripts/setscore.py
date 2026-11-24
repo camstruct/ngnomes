@@ -198,7 +198,10 @@ the points upheld at a fix. setbench.sh writes them to
 --summary adds up the records several runs wrote with --json, leaving
 out, by name, a scan that did not complete; a file given that is no
 scored record (a run report or a review queue beside one, a file cut
-short) is passed over, by name. --status prints how a scan ended:
+short) is passed over, by name. Under the sums it says which code summed
+them (`summed_by`: this checkout's measured code, by its digest, and
+whether a review holds it, or with --gate whether it is the code the
+run started on), beside the code that scored them. --status prints how a scan ended:
 `Completed` only when it completed, and with LAYER only when it also ran
 that layer and did not skip it (a layer that could not run records
 itself as `skipped: …`). Nothing here knows any project.
@@ -1485,6 +1488,27 @@ def scored_by(totals, w):
         "%s %d record(s)" % (d[:12] if d else "not recorded", n) for d, n in sorted(versions.items(), key=lambda kv: (kv[0] is None, kv[0] or ""))), said))
 
 
+def summed_by(gate=None, out=sys.stdout):
+    """Which code summed the records, beside the code that scored them:
+    this checkout's measured code, by its digest, and whether the review
+    holds it now, or, with the run's record of its gate, whether it is the
+    code the run started on and a review held that. A summary is said,
+    never refused, as a score of a stored scan is."""
+    digest, reviewed, review = measured_state(gate)
+    if digest is None:
+        out.write("summed by code with no list of measured paths to hold it to\n")
+        return
+    if not gate:
+        said = "as reviewed" if reviewed else "which no review holds now (scripts/measured.py status says what changed)"
+    elif review.get("unreadable"):
+        said = "held to nothing: its run's record of its gate could not be read (%s)" % review["unreadable"][:120]
+    elif review.get("changed"):
+        said = "changed during its run (%s)" % ", ".join(review["changed"][:3])
+    else:
+        said = "as its run started on it, which %s" % ("a review held" if reviewed else "no review held")
+    out.write("summed by measurement code %s (scripts/measured.py digest), %s\n" % (digest[:12], said))
+
+
 def review_queue(st, total, scan_dir, out):
     """The points upheld at no known fix, for a reader to judge: one JSON
     line each, in the order of `other_upheld` (how reproduction ended,
@@ -1561,6 +1585,7 @@ if __name__ == "__main__":
         # Each row with the record it was scored in.
         summary([r for rec in kept for r in rec["rows"]], [rec["total"] for rec in kept], cutoff,
                 record_of=[i for i, rec in enumerate(kept) for _ in rec["rows"]])
+        summed_by(gate)
         sys.exit(0)
     if len(argv) != 4 or (control is not None and len(control) != 2):
         sys.exit(usage)

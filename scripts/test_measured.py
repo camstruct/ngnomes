@@ -539,6 +539,17 @@ class GuardedRun(bench.ScanSet):
         self.assertEqual(len(queues), 1, os.listdir(results))
         self.assertIn('"id": "elsewhere"', read(os.path.join(results, queues[0])))
         self.assertIn("measurement code: as reviewed", self.said())
+        # Under the sums, which code summed them: the code the run started on, which a review held.
+        digest = measured.digest(self.root, {"paths": ["bench/sets.json", "scripts/setscore.py", "scripts/setbench.sh"]})
+        self.assertIn("\nsummed by measurement code %s (scripts/measured.py digest), as its run started on it, which a review held\n" % digest[:12], r.stdout)
+        # Summed by hand, by code changed since the review: said, never refused.
+        record = next(os.path.join(results, f) for f in os.listdir(results) if f.endswith("-s.json"))
+        with open(os.path.join(self.root, "scripts", "setscore.py"), "a") as fh:
+            fh.write("# changed after the review\n")
+        r = python(os.path.join(self.root, "scripts", "setscore.py"), "--summary", record)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("(scripts/measured.py digest), which no review holds now (scripts/measured.py status says what changed)\n", r.stdout)
+        self.assertTrue(r.stdout.splitlines()[-1].startswith("summed by measurement code "), r.stdout)
 
     def test_a_run_on_changed_measurement_code_is_refused_unless_told_and_then_says_so(self):
         with open(os.path.join(self.root, "scripts", "setscore.py"), "a") as fh:

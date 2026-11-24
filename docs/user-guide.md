@@ -1112,7 +1112,15 @@ configuration given. A smaller
 `reproduction.max_clusters` makes a cheaper comparison of the clusters
 first in line.
 
-**Reading a comparison.** `compare.py` refuses, with exit status 2 and
+**Reading a comparison.** `compare.py` is measured code itself, with
+`manifest.py` and `measured.py`: it first holds its own checkout to the
+review, prints the digest of that code and whether the review holds it
+(at the top and again under the verdicts), and refuses with exit status
+2 when the listed paths are not as reviewed, unless `--unreviewed`,
+which it then says. `setscore.py --summary` says under its sums which
+code summed them (with `--gate`, as `setbench.sh` and `stagebench.sh`
+pass it, whether that is the code the run started on), and refuses
+nothing. Then `compare.py` refuses, with exit status 2 and
 the reason named, a record or a manifest that cannot be read whole, a
 record without a manifest observed after its run, a record given twice
 or two records of one scan, a manifest of another scan than its record,

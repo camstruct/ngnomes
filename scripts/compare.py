@@ -90,6 +90,13 @@ When every run of one arm was made before every run of the other, the
 output says so: whatever drifted between the two blocks is read as the
 factor's, so alternate the arms' runs.
 
+The comparison is made by code that decides what it shows (this file,
+manifest.py and measured.py are listed paths of bench/measured.json): it
+holds its own checkout to the review first, prints the digest of that
+code and whether the review holds it, and refuses (exit 2) when the
+listed paths are not as reviewed, unless --unreviewed, which the output
+then says.
+
 Then, per metric (known defects at the fix, reproduced, silenced by the
 fix, patched, and refused by the provider: held at the fix by a cluster
 its safeguards refused; the clusters a staged run reproduced; the
@@ -833,7 +840,25 @@ def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LE
     return 0
 
 
-def main(argv):
+def own_review(root=None):
+    """Whether the code that compares is as reviewed: this checkout's
+    measured paths (compare.py, manifest.py and measured.py among them,
+    bench/measured.json), as `measured.py status` reads them, without the
+    upstream check's code, which a comparison does not run. (as reviewed,
+    what to say, the digest of that code, None where it cannot be read)."""
+    root = root or ROOT
+    listing = os.path.join(root, "bench", "measured.json")
+    try:
+        import measured
+        ok, lines = measured.status(root, listing, with_check=False)
+        with open(listing) as fh:
+            digest = measured.digest(root, json.load(fh))
+    except (Exception, SystemExit) as e:
+        return False, ["measurement code: the review of the code that compares could not be read (%s)" % (str(e) or type(e).__name__)], None
+    return ok, lines, digest
+
+
+def main(argv, out=sys.stdout):
     usage = "usage: compare.py [--factor PATH]… [--allow-host] [--unreviewed] [--level P] A.json… -- B.json…"
     factors, allow_host, unreviewed, level, i = [], False, False, LEVEL, 0
     while i < len(argv) and argv[i].startswith("--") and argv[i] != "--":
@@ -865,7 +890,21 @@ def main(argv):
         if not os.path.exists(path):
             sys.stderr.write("compare: no record %s\n" % path)
             return 2
-    return compare(arm_a, arm_b, factors, allow_host, level=level, unreviewed=unreviewed)
+    # The code that compares is held to the review as the records are.
+    ok, said, digest = own_review()
+    w = out.write
+    verdict = "as reviewed" if ok else "UNREVIEWED"
+    w("compared by measurement code %s (scripts/measured.py digest of this checkout), %s\n" % ((digest or "unreadable")[:16], verdict))
+    w("".join("  %s\n" % l for l in said))
+    if not ok and not unreviewed:
+        w("refused: the code that compares is not as reviewed: read what changed, record the review (scripts/measured.py mark), or --unreviewed "
+          "compares all the same and says so\n")
+        return 2
+    if not ok:
+        w("the code that compares: UNREVIEWED, and this comparison goes ahead (--unreviewed): what it shows rests on code nobody reviewed\n")
+    status = compare(arm_a, arm_b, factors, allow_host, out=out, level=level, unreviewed=unreviewed)
+    w("compared by measurement code %s, %s\n" % ((digest or "unreadable")[:16], verdict))
+    return status
 
 
 if __name__ == "__main__":

@@ -1854,16 +1854,53 @@ class Compare(ts.Scratch):
             text = fh.read()
         with open(compare.manifest_of(b[1]), "w") as fh:
             fh.write(text[:300])
-        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "compare.py"), *a, "--", *b], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "compare.py"), "--unreviewed", *a, "--", *b], capture_output=True, text=True)
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("B: the manifest %s is not whole JSON" % compare.manifest_of(b[1]), r.stdout)
         self.assertNotIn("Traceback", r.stderr)
+
+    def test_the_code_that_compares_is_held_to_the_review_of_its_checkout(self):
+        # compare.py in a checkout of its own whose measured paths are it,
+        # manifest.py and measured.py, reviewed at its one commit.
+        root = self.at("comparing")
+        files = {"scripts/" + n: open(os.path.join(HERE, n)).read() for n in ("compare.py", "manifest.py", "measured.py")}
+        files["bench/measured.json"] = json.dumps({"paths": sorted(files)})
+        ts.Repo(root).commit(files, "the comparing code")
+        script = os.path.join(root, "scripts", "compare.py")
+        r = subprocess.run([sys.executable, "-I", script.replace("compare.py", "measured.py"), "mark", "--note", "read by a test"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        digest = subprocess.run([sys.executable, "-I", script.replace("compare.py", "measured.py"), "digest"], capture_output=True, text=True).stdout.strip()
+        a = self.arm("a", [scored(["at the fix"] * 3)] * 3, [MANIFEST] * 3)
+        b = self.arm("b", [scored(["silenced"] * 3)] * 3, [MANIFEST] * 3)
+        compared = lambda *flags: subprocess.run([sys.executable, "-I", script, *flags, *a, "--", *b], capture_output=True, text=True)
+        r = compared()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(r.stdout.startswith("compared by measurement code %s (scripts/measured.py digest of this checkout), as reviewed\n" % digest[:16]), r.stdout)
+        self.assertTrue(r.stdout.endswith("compared by measurement code %s, as reviewed\n" % digest[:16]), r.stdout[-200:])
+        self.assertIn("no difference shown (p = 0.100", self.line(r.stdout, "silenced by its fix"))
+        # The level edited after the review: no verdict, unless told, and then it says so.
+        with open(script) as fh:
+            text = fh.read()
+        with open(script, "w") as fh:
+            fh.write(text.replace("LEVEL = 0.05", "LEVEL = 0.2"))
+        r = compared()
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("  changed: scripts/compare.py\n", r.stdout)
+        self.assertIn("refused: the code that compares is not as reviewed", r.stdout)
+        self.assertNotIn("B better", r.stdout)
+        r = compared("--unreviewed")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("the code that compares: UNREVIEWED, and this comparison goes ahead (--unreviewed)", r.stdout)
+        self.assertIn("B better (p = 0.100)", self.line(r.stdout, "silenced by its fix"))
+        self.assertTrue(r.stdout.rstrip().endswith(", UNREVIEWED"), r.stdout[-200:])
 
     def test_the_command_line(self):
         a = self.arm("a", [scored(["silenced"])], [MANIFEST])
         b = self.arm("b", [scored(["silenced"])], [MANIFEST])
         script = os.path.join(HERE, "compare.py")
-        r = subprocess.run([sys.executable, "-I", script, "--factor", "binaries,options.layers", "--level", "0.1", *a, "--", *b], capture_output=True, text=True)
+        # This checkout's review, whatever it holds, is not what the test is about: --unreviewed compares all the same.
+        r = subprocess.run([sys.executable, "-I", script, "--unreviewed", "--factor", "binaries,options.layers", "--level", "0.1", *a, "--", *b],
+                           capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("factor binaries: the arms do not differ in it", r.stdout)
         self.assertIn("factor options.layers: the arms do not differ in it", r.stdout)

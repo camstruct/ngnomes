@@ -424,7 +424,7 @@ done
 echo
 echo "== all sets of this run"
 # shellcheck disable=SC2086
-python3 -I "$ROOT/scripts/setscore.py" --summary ${CUTOFF:+--cutoff "$CUTOFF"} "$@"
+python3 -I "$ROOT/scripts/setscore.py" --summary ${CUTOFF:+--cutoff "$CUTOFF"} --gate "$WORK/results/$RUN.measured" "$@"
 echo "records: $WORK/results/$RUN-*.json"
 # Said again beside the scoreboard: whether the code that decided it was as
 # reviewed, and as the run started on it until its end.
