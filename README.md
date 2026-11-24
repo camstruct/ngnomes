@@ -54,7 +54,7 @@ flowchart LR
 | Step | What happens | What decides |
 |---|---|---|
 | **Build** | An agent learns the build from the tree, CI files and docs, proves it by building in a container, and snapshots the container | the build ran and produced objects |
-| **Context** | tree-sitter and clang facts (call graph, entry points, field touches, shared objects), then model-written briefings and annotations | the facts; a model claim that contradicts them is recorded, never merged |
+| **Context** | tree-sitter and clang facts (call graph, entry points, field touches, shared objects, the checks one arm of a dispatch makes and a sibling does not), then model-written briefings and annotations | the facts; a model claim that contradicts them is recorded, never merged |
 | **Discovery** | A cheap generalist on every function, specialists where outside data is in play, and a few investigations that follow one question across functions. A verifier confirms or rejects each point with quoted code, most at stake first | every quote is found in the code by code; a rejection must be about the code, not about consequences |
 | **Reproduction** | One network-less container per root cause, sanitizer and coverage builds, an agent that writes a driver or an input | the predicted signal fired in the predicted place, repeated |
 | **Patch** | Root-cause analysis, an edit in a container, a regression test in the project's own suite | seven acceptance criteria on fresh containers, then an independent review |
@@ -70,10 +70,12 @@ libexpat, libxml2 and curl ended in reproduced findings with validated
 patches. Against defects another audit had published in curl and
 OpenSSL, it found 16 of 24 when given the function and about half when
 given only the files, at thirteen to nineteen other reports per known
-defect. Changes are judged on 87 known defects in seven projects the
-tool was never tuned on. On the first of them, an X11 client library,
-discovery put a point at 16 of 18 known fixes; reproduction confirmed
-one by execution, which is where the work is now.
+defect. Changes are judged on the projects held out for the layer they
+change: 80 known defects in six projects are held out for every layer.
+On the first scanned, an X11 client library, discovery put a point at
+16 of 18 known fixes; reproduction confirmed one by execution, and that
+scan has since been read to change reproduction and discovery, so the
+library is dev data for both.
 
 ## Quick start
 

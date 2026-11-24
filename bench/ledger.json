@@ -1,0 +1,4 @@
+{
+ "_comment": "Judgments of points scans upheld, by readers and maintainers (scripts/ledger.py). An entry: project, file (as the scanned tree names it), function, family (the harness's class), title (what the point said), signal (what a reproducer gave, if any), judge (`maintainer`: one of the project's; `operator`: whoever ran or read the scan), outcome (real, not-a-defect, intended, duplicate, unknown), link or note (where the judgment is written down, or what it rests on), date (YYYY-MM-DD). `ledger.py match` and the scoreboard list the entries a scan's upheld points meet by project, file, function and family: a match is a place and a class judged before, never a judgment of the new point.",
+ "entries": []
+}

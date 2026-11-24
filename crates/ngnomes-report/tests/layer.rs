@@ -33,7 +33,7 @@ fn scope(root: &Path) -> ScanScope {
 }
 
 fn function(name: &str, line: u32) -> FunctionRecord {
-    FunctionRecord { id: Uuid::new_v4(), file: PathBuf::from("src/pkt.c"), name: name.into(), signature: String::new(), params: vec![], return_type: "int".into(), line_start: line, line_end: line + 1, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: Some(1), compiled: None, excluded: false, touches: vec![] }
+    FunctionRecord { id: Uuid::new_v4(), file: PathBuf::from("src/pkt.c"), name: name.into(), signature: String::new(), params: vec![], return_type: "int".into(), line_start: line, line_end: line + 1, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: Some(1), compiled: None, excluded: false, touches: vec![], arm_differences: vec![] }
 }
 
 fn candidate(name: &str, title: &str, priority: u32) -> VulnerabilityCandidate {
@@ -335,6 +335,40 @@ async fn a_cluster_the_provider_refused_is_listed_apart_in_the_index() {
     let listed = &index[unverified..refused];
     assert!(listed.contains("length kept past the copy") && !listed.contains("ok() accepts 65") && !listed.contains("memcpy into p->buf"), "the refused cluster's members are not unverified: {index}");
     assert!(index[refused..].contains(&format!("| confirmed | memcpy into p->buf overflows by one | `src/pkt.c` `pkt_parse` | 2 | `repro.c` `{}` |", src.path.display())), "{index}");
+    fs::remove_dir_all(&root).ok();
+    fs::remove_dir_all(&data).ok();
+}
+
+/// A refusal that a resume would not make again is not listed with the
+/// way to make it again: here its candidate was rejected since. The
+/// cluster's other member, confirmed and not reproduced, is listed as
+/// unverified, as a resume would cluster it afresh.
+#[tokio::test]
+async fn a_refusal_no_resume_would_make_again_is_not_listed_as_one() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let mut cfg = Config::default();
+    let data = std::env::temp_dir().join(format!("ngnomes-report-data-{}", Uuid::new_v4()));
+    cfg.data_dir = Some(data.clone());
+    let c = ctx(&root, store.clone(), Arc::new(UnavailableProvider::new("no key")), cfg);
+    store.put_inventory(c.scan, SourceInventory { sources: vec![PathBuf::from("src/pkt.c")], ..Default::default() }).unwrap();
+    for (n, l) in [("ok", 1), ("pkt_parse", 2)] {
+        store.put_function(c.scan, function(n, l)).unwrap();
+    }
+    let mut rep = candidate("pkt_parse", "memcpy into p->buf overflows by one", 90);
+    rep.verification.as_mut().unwrap().verdict = Some(Verdict::Rejected);
+    let member = candidate("ok", "ok() accepts 65", 40);
+    for x in [&rep, &member] {
+        store.put_candidate(c.scan, x.clone()).unwrap();
+    }
+    let cl = DefectCluster { id: Uuid::new_v4(), members: vec![rep.id, member.id], representative: rep.id, rationale: String::new(), shared_callee: None, shared_object: None, created_at: now() };
+    store.put_cluster(c.scan, cl.clone()).unwrap();
+    store.put_reproducer(c.scan, Reproducer { cluster: Some(cl.id), iterations: 2, refused: true, ..Reproducer::new(rep.id) }).unwrap();
+
+    let s = ReportLayer::new().run(&c).await.unwrap().summary;
+    assert!(!s.contains("refused"), "{s}");
+    let index = fs::read_to_string(data.join("reports").join(c.scan.to_string()).join("INDEX.md")).unwrap();
+    assert!(!index.contains("## Refused by the provider") && index.contains("## Unverified candidates") && index.contains("ok() accepts 65"), "{index}");
     fs::remove_dir_all(&root).ok();
     fs::remove_dir_all(&data).ok();
 }

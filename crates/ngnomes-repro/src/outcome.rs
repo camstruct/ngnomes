@@ -51,6 +51,12 @@ pub fn recoverable(sig: &CrashSignature) -> bool {
     sig.tool == "ubsan" && sig.kind == "misaligned"
 }
 
+/// The `k`th misaligned access a run went past (`Observed::recovered`),
+/// as what a run showed, with its own report.
+pub fn went_past(obs: &Observed, k: usize) -> Observed {
+    Observed { outcome: ReproOutcome::SanitizerError, signature: obs.recovered.get(k).cloned(), report: obs.recovered_reports.get(k).cloned().unwrap_or_default(), ..Default::default() }
+}
+
 /// Parse one execution. `tree_markers` identify in-tree frames: a source
 /// file of the tree (`src/a.c`) matches a frame whose path is that file
 /// or ends in it at a directory boundary (`../../src/a.c`), and the frame
@@ -944,6 +950,15 @@ pub fn family_matches(family: CweFamily, obs: &Observed) -> bool {
     }
 }
 
+/// Whether a report of this tool and kind is one of the family's kinds,
+/// as `family_matches` takes a run's: such a report is placed by any frame
+/// of the candidate's file or path, and one the family leaves out only by
+/// the candidate's own function.
+pub fn family_takes(family: CweFamily, tool: &str, kind: &str) -> bool {
+    let outcome = if tool == "assertion" { ReproOutcome::AssertionFailure } else { ReproOutcome::SanitizerError };
+    family_matches(family, &Observed { outcome, signature: Some(CrashSignature { tool: tool.into(), kind: kind.into(), ..Default::default() }), ..Default::default() })
+}
+
 /// Directory of the agent's own files inside the work dir. Frames there
 /// belong to the driver, never to the target: they prove nothing about the
 /// predicted place, however the driver's functions are named.
@@ -1120,6 +1135,22 @@ pub fn frame_in_file(sig: &CrashSignature, file: &str) -> bool {
     sig.frames.iter().filter(|f| !is_driver_frame(f)).any(|f| in_file(f, file))
 }
 
+/// True when the innermost frame a report has in the scanned tree (the
+/// first that is not the driver's) is in the function `function` of
+/// `file`, whose lines are `range`: a frame of that file named so, or,
+/// for a static the compiler inlined into its caller and a symbolizer
+/// named by the caller, at one of the function's lines. A frame further
+/// out, another function of the file, or one on the path is not the
+/// function raising the report.
+pub fn innermost_in(sig: &CrashSignature, function: &str, file: &str, range: (u32, u32)) -> bool {
+    let Some(f) = sig.frames.iter().find(|f| !is_driver_frame(f)) else { return false };
+    if !in_file(f, file) {
+        return false;
+    }
+    let name = f.split_whitespace().next().unwrap_or("");
+    name == function || frame_place(f).is_some_and(|(_, _, line)| range.0 <= line && line <= range.1)
+}
+
 /// The signal was raised by the reproducer itself (an `assert()` in the
 /// driver): only its innermost frame is in the driver and no target frame
 /// precedes it.
@@ -1184,6 +1215,25 @@ allocated by thread T0 here:\n\
     #0 0x1 in malloc /src/libsanitizer/asan/asan_malloc_linux.cpp:69\n\
     #1 0x2 in inflateInit2_ /work/inflate.c:200\n\
 SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflate\n";
+
+    /// Every report a verdict may predict is one a run is read as: the
+    /// words of each, as its tool prints them, come back as its kind.
+    #[test]
+    fn every_report_a_claim_may_predict_is_one_a_run_is_read_as() {
+        for k in ngnomes_core::domain::REPORT_KINDS {
+            let text = match k.tool {
+                "asan" => format!("==1==ERROR: AddressSanitizer: {} 0x602000000010 at pc 0x1 bp 0x2 sp 0x3\n    #0 0x1 in f /work/a.c:3:5\n\nSUMMARY: AddressSanitizer: {} /work/a.c:3:5 in f\n", k.says, k.kind),
+                "ubsan" => format!("/work/a.c:3:5: runtime error: {}\n    #0 0x1 in f /work/a.c:3:5\n\n", k.says),
+                "tsan" => format!("WARNING: ThreadSanitizer: {} (pid=1)\n  Write of size 4 at 0x1 by thread T1:\n    #0 f /work/a.c:3 (a+0x1)\n\nSUMMARY: ThreadSanitizer: {} /work/a.c:3 in f\n", k.says, k.says),
+                "lsan" => format!("==1==ERROR: LeakSanitizer: {}\n\nDirect leak of 8 byte(s) in 1 object(s) allocated from:\n    #0 0x1 in malloc\n    #1 0x2 in f /work/a.c:3:5\n\nSUMMARY: AddressSanitizer: 8 byte(s) leaked in 1 allocation(s).\n", k.says),
+                "assertion" => format!("repro: /work/a.c:3: f: {}: `n > 0'.\n", k.says),
+                other => panic!("{other}: a report no run is read as"),
+            };
+            let o = parse(&out(Some(1), &text, false), &["/work", "a.c"]);
+            let sig = o.signature.unwrap_or_else(|| panic!("{}: nothing read from {text}", k.name()));
+            assert!(k.is(&sig), "{} is read as {} {}", k.name(), sig.tool, sig.kind);
+        }
+    }
 
     /// A fault in a ThreadSanitizer build is reported by that runtime
     /// as a deadly signal: a crash with its stack, and no race.

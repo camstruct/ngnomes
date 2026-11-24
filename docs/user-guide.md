@@ -317,6 +317,7 @@ only_functions = []             # annotate and hunt only functions with these na
 hunts = 12                      # investigations: strong-tier agents that each take one question across functions (0 = none)
 hunt_max_steps = 30             # tool-calling steps per investigation
 hunt_dry_limit = 12             # stop investigating after this many in a row found nothing (0 = never)
+callee_targets = false          # ask next about each callee a decision's rules name, as a decision of its own (off until a bench run shows it pays, and its names test, fitted to one project's words, is replaced)
 specialists = true              # CWE-family prompts where signals flag a family
 specialists_everywhere = false  # false = every specialist but the logic one runs only where data from outside is in play
 ensemble = 1                    # 2 = run the generalist twice and keep the union
@@ -332,6 +333,7 @@ history_max_sites = 12          # functions hunted per pattern
 history_test = true             # test each pattern on its own commit; drop one that cannot tell the fixed code from the unfixed
 field_flows = true              # show each function who writes the fields it reads
 definitions = true              # and the definitions of the constants and macros it uses
+arm_differences = false         # and the calls one arm of a dispatch makes under a test of a member that a sibling arm makes without one (off until a bench run shows it helps)
 triage = true                   # one main-tier call per function re-ranks its points before any verifier runs
 triage_min_score = 0.1          # generator score below which a point is not triaged
 min_score_to_verify = 0.3
@@ -352,7 +354,7 @@ corpus_examples = 3
 max_clusters = 10               # root-cause clusters reproduced per scan, priority order
 include_plausible = true        # after every confirmed candidate
 include_misuse = false          # also reproduce what only a misuse of the interface reaches
-only_functions = []             # reproduce only what was upheld in these functions (empty = everything)
+only_functions = []             # reproduce only what was upheld in these functions (empty = everything), and a stored cluster that concluded nothing with a member here, under its own representative if the intake takes that one in
 retry_refused = false           # on a resume, make again the clusters the provider's safeguards refused
 max_iterations = 5              # agent episodes per cluster
 step_schedule = [8, 12, 16, 20, 24]   # tool-calling steps per episode
@@ -506,13 +508,41 @@ refused again, sometimes after a million tokens. Once the access has
 changed, see what would be made again, then make it:
 
 ```sh
-cargo run -p ngnomes-repro --example refused -- <data-dir> <scan-id>
 printf '[reproduction]\nretry_refused = true\n' > retry.toml
+cargo run -p ngnomes-repro --example refused -- <data-dir> <scan-id> retry.toml
 ngnomes . --resume <scan-id> --config retry.toml --only reproduction --only patch --only report
 ```
 
-Each cluster is made again as it was stored, and its new record takes
-the refused one's place.
+The example reads the configuration as the resume will, so it says what
+that resume would make of each refused cluster. A cluster is made again
+as it was stored, under its representative, when the intake takes that
+candidate in and any of its members is in the run's intake, and its new
+record takes the refused one's place. One none of whose members is in
+the intake, because `reproduction.only_functions` names none of their
+functions, say, is left as it is, and the layer's summary counts it.
+One whose candidate the intake no longer takes in, rejected since or a
+misuse the run leaves out, is not made again, and the summary counts
+it; `INDEX.md` no longer lists it as refused. The layer reproduces the
+first `reproduction.max_clusters` clusters, so a cluster made again may
+fall beyond them this time, and the example says when. The same holds
+for a cluster the model cut short, and for one a stopped run never
+reached: a resume makes it as it was stored and clusters only what no
+stored cluster it makes holds. Where an earlier version stored a cluster
+again under the same representative, the representative is reproduced
+once, in one of them, and its new record takes the place of each refused
+one.
+
+A cancel, `Ctrl-C` or the UI's `c`, stops each cluster at once, before
+any confirmation run, and leaves it without a record, and so does the
+layer's deadline, met at the start of an attempt. A resume makes those
+clusters again when it runs the reproduction layer again. A plain
+`--resume` does after a cancel, which leaves the layer unfinished, or
+after the layer ran out of its time. A layer that met its deadline and
+then finished has succeeded, and a resume skips a layer that succeeded:
+make those clusters with `--resume <scan-id> --only reproduction`, as
+the layer's summary says. Skipping one cluster (`s`) ends it at the
+start of its next attempt with a record that stands, even where the
+deadline has come too.
 
 ## Output
 
@@ -607,13 +637,13 @@ model.
 | `scripts/bench.sh` | One known defect, given its function: is it found on the commit before the fix, and is the fixed commit left alone. Cheap; a diagnostic | a model |
 | `scripts/selfbench.sh REPO` | Writes bench cases from a checkout's own recent fixing commits | git |
 | `scripts/cvebench.sh RECORDS.json` | Writes bench cases from published records (a CVE list with fixing commits), each dated by its fix | git |
-| `scripts/reprobench.sh` | Single cases through build and reproduction: did a reproducer fire, by which signal, and what reproducing it cost, in its clusters and in the layer as a whole (fuzzing's setup is the layer's, once). To compare with and without fuzzing, run it with `--fuzz off` and `--fuzz on`, the model pinned, on cases of byte parsers, and read the layer's cost beside the clusters' | Docker, a model |
+| `scripts/reprobench.sh` | Single cases through build and reproduction: did a reproducer fire, by which signal, and what reproducing it cost, in its clusters and in the layer as a whole (fuzzing's setup is the layer's, once); a case the provider's safeguards refused, or the model cut short, is listed apart. To compare with and without fuzzing, run it with `--fuzz off` and `--fuzz on`, the model pinned, on cases of byte parsers, and read the layer's cost beside the clusters' | Docker, a model |
 | `scripts/trials.sh` | The build layer on four real projects | Docker, a model |
 
 ```sh
 scripts/selfbench.sh ~/src/someproject -n 12                                    # cases from a project's own fixes
 scripts/cvebench.sh records.json -o bench/known.json                            # cases from published records
-scripts/setbench.sh --generate --dev curl,openssl --per-project 2               # scan sets from the cases, by code
+scripts/setbench.sh --generate --dev curl,openssl --dev discovery=libxi --dev reproduction=libxi --per-project 2   # scan sets, by code
 NGNOMES_PROVIDER=claude-code scripts/setbench.sh --split held-out --grade --cutoff 2026-06-30
 NGNOMES_PROVIDER=claude-code scripts/bench.sh --file bench/known.json --cases curl-cve-2026-80255 --functions --grade --versions vulnerable
 ```
@@ -627,13 +657,23 @@ from them, 122 defects) are in the repository
 known defects stand together: the tree before one case's fix at which
 the most cases' fixes still apply, and the files those cases name,
 within a size bound. Code makes the sets and records where each fix
-lands (function, lines). A whole project is `dev` (named with `--dev`:
-the projects the tool was tuned on) or `held-out`.
+lands (function, lines). A whole project is `dev` or `held-out` for each
+layer (`splits`): `--dev p,q` names the projects that are dev data for
+every layer, the ones the tool was tuned on; `--dev reproduction=p`
+names one that is dev data for one layer, because its scans were read to
+change that layer (discovery, reproduction or patch; patch follows
+reproduction unless named). A sets file written again keeps the projects
+it held as dev data, since what was read cannot be unread, and says
+which it kept. A project made dev data by hand changes in both places,
+the file's `dev_by_layer` and its sets' `splits`: a set whose splits
+disagree with the lists is refused. [Evaluation](evaluation.md#held-out-per-layer)
+says which projects are held out for which layer.
 
 | Option of `setbench.sh` | Meaning |
 |---|---|
-| `--generate` | write the sets and run nothing; with `--cases`, `--dev`, `--projects`, `--per-project`, `--max-files`, `--max-kib`, `--min-cases`, `-o` |
-| `--file <sets.json>`, `--sets id,id`, `--split dev\|held-out` | which sets to scan |
+| `--generate` | write the sets and run nothing; with `--cases`, `--dev [LAYER=]p,q` (repeatable), `--projects`, `--per-project`, `--max-files`, `--max-kib`, `--min-cases`, `-o` |
+| `--file <sets.json>`, `--sets id,id`, `--split dev\|held-out` | which sets to scan. `--split` takes the split of the layer `--layer discovery\|reproduction\|patch` names (discovery unless given): judge a change to reproduction with `--split held-out --layer reproduction` |
+| `--unreviewed` | run although the code that decides the score changed since its review, or changes during the run (below); the run's output says so. Without it such a run is refused before anything is built, and a step that would read code changed during the run is refused |
 | `--until discovery\|reproduction\|patch` | the last layer run. `discovery` (default) needs no Docker. Beyond it the scan runs to the end of discovery, is scored, and is resumed with reproduction limited to the functions the set's fixes change and those of the points upheld at a fix (`reproduction.only_functions`). The scoreboard credits a reproducer only to those points, so a reproducer for anything else cannot change it; `--reproduce-all` runs the scan in one step and reproduces everything it upheld |
 | `--control` | also scan each set's control, the same tree with the set's fixes in (below) |
 | `--grade` | a model compares the points with each fix's diff, beside the code's reading |
@@ -686,8 +726,252 @@ neither checked nor scored, and the summary of several records leaves
 out, by name, any whose scan did not complete: its defects would read
 as missed and its tokens as spent on them.
 
+Beside recall by execution (how many known defects a reproducer of the
+scan stopped reproducing under their fix) it prints a proxy for
+precision by execution: for the points upheld at no known fix, how many
+were reproduced by a reproducer of their own (and with which signals),
+how many were themselves found by execution while another point was
+reproduced (promoted signals, which no verifier upheld), how many only
+through their cluster (a record made for another member or the
+representative), refused by the provider, cut short by the model, never
+reaching their file (non-viable), tried without a match, and never
+tried. A run limited to what the scoreboard credits tries few of them;
+run with `--reproduce-all` when the proxy is what you want to read. A
+check record that ran none of the scan's matched reproducers, made
+before a resume replaced them, is read as no check. The record `--json`
+writes carries the proxy per point (`other_upheld`) and the digest of the
+measurement code that scored it (`measured`), and the by-half line reads
+each stage with the split of the layer that decides it. For a reader to
+judge those points, `setbench.sh` writes them beside each record as
+`<run>-<set>.queue.jsonl`; for a stored scan:
+
+```sh
+python3 -I scripts/setscore.py bench/sets.json SET SCAN_DIR SRC_REPO --quiet --review-queue queue.jsonl
+python3 -I scripts/ledger.py add --from queue.jsonl 4a1f --judge operator --outcome not-a-defect --note "the length is checked by every caller"
+python3 -I scripts/ledger.py add --project P --file F --function NAME --family FAMILY --title TEXT --judge maintainer --outcome intended --link URL
+python3 -I scripts/ledger.py match SCAN_DIR PROJECT      # the entries a scan's upheld points meet
+```
+
+The queue holds each point's place, claim, class, verdict, who decides
+its trigger, the lines its verdict quotes and how its reproduction
+ended. `bench/ledger.json` keeps the judgments: a reader's (`operator`)
+or the project's (`maintainer`), each `real`, `not-a-defect`,
+`intended`, `duplicate` or `unknown`, with a link or a note and the day.
+Where it holds judgments of the set's project, the scoreboard lists
+beside the proxy the points that stand where a judged point stood (same file,
+function and class). A match says that place was judged before; it
+never decides anything about the new point. A ledger that cannot be read
+(a merge left its markers in it, say) is named beside the proxy and
+stops nothing.
+
+**The code that decides a score is reviewed before a run.**
+`bench/measured.json` lists the paths whose code or data decides what a
+run shows and records the digest of their contents at their last
+review. A run of `setbench.sh` starts only while they are as reviewed,
+and otherwise stops before it builds or scans anything, naming what
+changed since the reviewed commit; `--generate` and `--score` are never
+stopped. The run then reads that code as it started on it: before each
+set's scan and control, the limit on its reproduction, the upstream
+check and the score it checks the code again, and a step that would
+read it changed is refused (the stored scan stays, to be scored with
+`--score` or resumed by hand once the change is read). With
+`--unreviewed` those steps go ahead and say so. What the guard said is
+kept as `<run>.measured` beside the run's records and printed at the
+start of the run and again under its scoreboard, with whether the code
+at the end was the code the run started on. The staged bench below is
+held to the same review: `stagebench.sh` asks once its plan is made and
+before its first repeat, asks again before each repeat, each upstream
+check and each score, keeps `<label>.measured`, and takes `--unreviewed`
+too.
+
+```sh
+python3 -I scripts/measured.py status                                   # as reviewed, or what changed since
+python3 -I scripts/measured.py mark --note "read the scoreboard's diff"  # after reading every change, committed
+```
+
+`mark` records a review of a commit, so it refuses while a listed path,
+or the list, differs from HEAD, and `status` holds a review only while
+its commit holds the contents it names; run `mark` after reading the
+changes, never to let a run start. `python3 -I scripts/test_measured.py`
+tests the guard, the per-layer splits and the ledger (also run by
+`cargo test`).
+
 The scripts behind it have tests of their own, on small trees made in a
 temporary directory with no model: `python3 -I scripts/test_setbench.py`
+(also run by `cargo test`).
+
+**Comparing two ways of running.** Two runs of one binary on one input
+differ, since a model samples, and a run that changed the binary, the
+model and the configuration at once credits none of them. A change is
+credited when the runs compared differ in that change alone, each side
+was run several times, and the difference is larger than what runs of
+one way of running show among themselves. Four scripts make it so:
+
+| Script | Does |
+|---|---|
+| `scripts/pin.sh NAME [workdir]` | builds the release binaries a bench run uses (the CLI, `upstream_check`, `fix_functions`, `grade`) and copies them to `<workdir>/bin/NAME/` with `pin.json`: the commit, whether the tree differed from it and, when it did, the hash of `git diff HEAD` and of the files git neither tracks nor ignores (a new module is compiled all the same; another checkout nested in the tree is not counted), the time, each binary's hash. The binaries are taken from the target directory Cargo reports. A name that exists is refused, and so is a tree that changed during the build |
+| `scripts/manifest.py` | the manifest beside every result, `X.manifest.json` beside `X.json` (`setbench.sh` and `stagebench.sh` write it). Before the run: the binaries with their pins, the configuration as the binary prints it (your own `~/.config/ngnomes/config.toml` included) with the files it was read from, the models per layer and tier, what the bench was told beyond the configuration (the layers it runs, the paths a staged run is resumed with), the set, the tree, the base scan, the measurement code's digest, the Docker and claude CLI versions. After the run, once its record is scored: the models the run called, the sanitizer images it used, what the patch layer read, the measurement code's digest again, and whether a binary changed while it ran. `manifest.py diff A B` names the fields in which two manifests differ |
+| `scripts/stagebench.sh` | reproduction (with `--with-patch`, patching too) run N times, one after another, on one completed scan's discovery output (the base), each repeat a scan of its own |
+| `scripts/compare.py` | two arms of scored records compared, one factor at a time |
+
+`setbench.sh` takes pinned binaries from `NGNOMES_BIN`,
+`NGNOMES_UPSTREAM_CHECK` and `NGNOMES_GRADER` (`pin.sh` prints the
+line); one that is not pinned is built from the tree before the scan
+starts, so that the manifest names the binary that checks the scan hours
+later.
+
+Pin a binary before and after a change, run each on the same base with
+one upstream check for both, and compare the scanners:
+
+```sh
+W=~/.cache/ngnomes-bench
+scripts/pin.sh before $W                     # on the commit before the change
+scripts/pin.sh after $W                      # on the change
+for pin in before after; do
+  scripts/stagebench.sh --base $W/data/scans/SCAN_ID --set SET_ID --bin $W/bin/$pin/ngnomes \
+    --check $W/bin/before/upstream_check --config my-run.toml --repeats 4 --label $pin $W
+done
+scripts/compare.py --factor binaries.ngnomes $W/results/before-?.json -- $W/results/after-?.json
+```
+
+The upstream check decides `silenced`, and it links the same
+reproduction code a Layer 4 change touches: checked by each pin's own
+check, a change in what counts as a firing reproducer would be credited
+to the scanner. So `compare.py` treats the check as measurement code,
+which the factor `binaries` does not cover; it differs only where a
+factor names it (`binaries.upstream_check`).
+
+**The staged bench.** Each repeat clones the base as its discovery left
+it, into a scan of the same data directory: its candidates, facts and
+context, and the artifacts discovery wrote, hard-linked; nothing a later
+layer wrote, and no candidate a reproduction promoted. The clone's id is
+made from the base's id, the label and the repeat, so a label run again
+is refused unless `--replace`. The repeat's run is `ngnomes TREE --resume
+CLONE --only reproduction`, the tree being the base's, which must be at
+the set's commit with nothing changed; the base itself is only read. A
+resume takes its scope from its command line, and reproduction reads the
+definitions of the whole tree only in a targeted scan, so each repeat is
+given the paths the base's discovery was given: the set's files when the
+base's inventory holds exactly those (a later resume without
+`--targeted` may have rewritten the base's record as a scan of the whole
+tree), else the paths the record names. Reproduction is limited to the
+functions the base's discovery scoreboard can credit, as `setbench.sh`
+limits a scan (`--seed credited`, the default), or to those of the
+points upheld at a known fix (`--seed at-fix`), written into the
+configuration's own `[reproduction]` table.
+
+The repeats share the data directory's build profile, sanitizer images
+and the patch layer's caches with the base and with each other. A
+binary that builds the images with other flags rebuilds them under the
+same names, so no repeat starts while the base or another clone of it is
+being run (its record says Running and a process resumes it, or its
+events were written within the hour); run the arms one after the other.
+The patch layer mines a tree's semantics, test conventions and
+guidelines once and caches them by tree: every repeat after the first
+reads what the first mined, and the manifest records what each read. A
+change to how they are mined shows only once those cache entries
+(`<data>/cache/`) are removed.
+
+A repeat is a measurement only when it tried every cluster it was to do
+to the end: one that left a cluster without a record (failed, or skipped
+for time or for want of a sanitizer image), cut short by the model, or
+stopped by the scan's token budget is named and not scored, since its
+untried clusters would read as tried and not reproduced. Clusters beyond
+`reproduction.max_clusters` are not to do; a cluster stopped by its own
+cap (`max_tokens_per_cluster`) was tried. A repeat that is a measurement
+is checked against the set's upstream fixes and scored, and
+`<workdir>/results/<label>-<i>.json` holds the scoreboard with what the
+staged layers spent and how their clusters ended (to do, tried,
+reproduced, refused by the provider's safeguards); its own `tokens`
+count the base's discovery as well, which `staged.base_tokens` says.
+Beside it its manifest, its log and, where `scripts/runreport.py`
+exists, its run report. The run ends with the scoreboard of all the
+repeats, what the staged layers alone spent in each, the list of
+records to hand to `compare.py`, and what the guard on the measurement
+code said (above): a repeat, a check or a score that would read that
+code changed since the run started is refused unless the run started
+with `--unreviewed`.
+
+**What it costs.** A repeat costs what the base's own reproduction cost a
+cluster, times the clusters it will do, and the script prints that
+estimate before the first repeat. On the stored libXi scan that is 51
+clusters tried for 181 M tokens (63 M fresh) in 6.8 hours, about 3.6 M
+tokens and 8 minutes a cluster; with `reproduction.max_clusters = 60`, a
+repeat comes to about 213 M tokens (75 M fresh) and 8 hours, and the
+four repeats of an arm to 850 M tokens and 32 hours. Past
+`NGNOMES_STAGE_CONFIRM_TOKENS` (5 M tokens for the whole run) it starts
+only with `--yes`, and so it does when the base has no reproduction
+records to estimate from. The clone's token ledger starts at what the
+base's discovery spent, as a scan run straight through does, so
+`pipeline.max_tokens_per_scan` binds a repeat as it binds such a scan:
+when the estimate is more than the cap leaves (the default 20 M leaves a
+libXi repeat about 10 M fresh tokens of the 75 M it needs) the script
+warns and asks for `--yes`, and a repeat the cap stops is not scored; a
+cap the base's discovery spent alone is refused. Raise the cap in the
+configuration given. A smaller
+`reproduction.max_clusters` makes a cheaper comparison of the clusters
+first in line.
+
+**Reading a comparison.** `compare.py` refuses, with exit status 2 and
+the reason named, a record without a manifest observed after its run, a
+record given twice or two records of one scan, a manifest of another
+scan than its record, a manifest whose binaries changed while the run
+used them or whose measurement code changed before its record was
+scored, a staged record whose run left clusters untried, any field in
+which two manifests of one arm differ, and any field in which the arms
+differ outside the factors named with `--factor`; a manifest or a run
+report named among the records, as a glob of a run's results gives them,
+is left out. A factor is a manifest path and covers what is under it:
+`binaries.ngnomes` (two scanners), `config.reproduction.model`,
+`config.reproduction.only_functions` (two seeds), `options.layers` (with
+and without the patch layer). The measurement code is covered only by a
+factor that names it: `binaries.upstream_check`, and `measurement` for
+the digest of the scoring scripts. What is read from a factor follows
+it: a pin with its binary, the models with the configuration, and the
+defaults a new scanner prints where the configuration files are the
+same. Times, labels, locations (the data directory and a key file among
+the settings) and the runs' own scan ids are never weighed; the Docker
+and claude CLI versions are, unless `--allow-host`, and the output names
+each version it let differ. With the claude-code provider a model call
+records the name it asked for, not the model that answered, so name
+models by their full id in a configuration that is compared: an alias
+such as `opus` can come to stand for another model with nothing in the
+records to show it.
+
+Then, per metric (known defects at the fix, reproduced, silenced,
+patched and refused by the provider, clusters reproduced and refused,
+other upheld points, tokens and fresh tokens per defect reached, those
+of the staged layers alone), each arm's values, mean and range, and a
+verdict. Both counts of refusals are the scoreboard's (`setscore.py`'s
+rule for a refused record): a record scored before it counted them has
+none. The verdict rests on
+an exact permutation test: of every way of dealing the records' values
+into two arms of their sizes, the share whose rank sum for B lies as far
+from its mean as the one observed, or farther, is the `p` printed beside
+it, the chance of a difference this large when nothing differs. `B
+better` or `B worse` is said only where each arm has two records or more
+and `p` is at most the level (`--level`, default 0.05); otherwise `no
+difference shown`, with the reason. How small `p` can be is fixed by the
+arms' sizes, since the most a test can see is every value of one arm
+above every value of the other:
+
+| Records an arm | Smallest p | A difference at level 0.05 |
+|---|---|---|
+| 2 and 2 | 0.33 | never |
+| 3 and 3 | 0.10 | never (at `--level 0.1`, one a run against itself passes one time in ten) |
+| 4 and 4 | 0.029 | when the arms do not overlap |
+| 5 and 5 | 0.008 | when they overlap by a record or two |
+
+So four repeats an arm are the fewest that can show a difference at the
+default level, and `stagebench.sh` makes four unless told otherwise; the
+output says when the records given cannot show one. Each metric is
+tested on its own, so when nothing differs some one of the ten is more
+likely to show a difference than any one alone: read the headline first,
+`silenced by its fix` where every record was checked, else `known
+defects at the fix`. Last, per known defect, how many records of each
+arm reached each stage (`silenced 4/4 | 0/4`). It reads `setbench.sh`'s
+records of discovery runs too; a defect is then reached when an upheld
+point is at its fix. The tests: `python3 -I scripts/test_stagebench.py`
 (also run by `cargo test`).
 
 Options of `bench.sh`:
@@ -701,7 +985,7 @@ Options of `bench.sh`:
 | `--functions` | hunt only the functions each case names instead of their whole file |
 | `--grade` | have a model compare each scan's points with the fix's diff and say whether the defect was found, and if not, where it was lost: never raised, raised and not verified, or rejected |
 | `--max-verified N`, `--hunts N`, `--challenges N`, `--ensemble N` | the scan's budgets |
-| `--baseline` | switch off logic, rules, fix history, roles, field flows, investigations and second looks, to measure what they add |
+| `--baseline` | switch off logic, rules, fix history, roles, field flows, arm differences, investigations and second looks, to measure what they add |
 
 How to read a bench:
 
@@ -711,14 +995,75 @@ How to read a bench:
 - A function-scoped run answers "given the function, is the defect
   found". A full scan also has to choose the function: that is what a
   scan set measures.
-- Tune on the `dev` projects and judge on the held-out ones. A change
-  made to find one case is a change to keep only if it names the class
-  of defect it serves and a held-out set does not get worse.
+- Tune on the `dev` projects and judge on the held-out ones, for the
+  layer the change is to: a project whose scan you read to change a layer
+  is dev data for that layer from then on. A change made to find one
+  case is a change to keep only if it names the class of defect it
+  serves and a held-out set does not get worse.
 - Replay before running: `setbench.sh --score` scores a stored scan
   again in seconds, and the queue and the investigation plan can be
   replayed with the helpers below.
 - The bench skips the build, so the fix history, which reads git in the
   build image, takes no part in it.
+
+**The run report.** A scan that reaches reproduction costs tens of
+millions of tokens and many hours, and what makes one broken or wasteful
+shows in its records long before it ends. `scripts/runreport.py` reads a
+scan's own records by code and puts how its run went on one screen.
+`setbench.sh` writes the report beside each scan's record
+(`<run>-<set>.report.json`) and prints it, read over the whole scan,
+both of its steps; a scan that was not scored has one too. It can be run
+at any time, during a scan as after it, in a second and with no model:
+
+```sh
+python3 -I scripts/runreport.py <data>/scans/<id>                              # what the scan's last start did
+python3 -I scripts/runreport.py <data>/scans/<id> --since all --json r.json    # the whole scan; the JSON has every detail
+python3 -I scripts/runreport.py <data>/scans/<id> --since $(( ($(date +%s) - 3600) * 1000 )) --quiet  # the last hour's anomalies
+```
+
+| Part | What it says |
+|---|---|
+| window, records | the events read: by default those of the scan's last start, which on a resumed scan is the resume; `--since all` reads every start, a number the events from that time (ms since the epoch). The records are kept to the window by the time they carry, and a kind of record that carries none is read whole. Where the events begin after the scan did, `--since all` says so and lists the layer runs run.json keeps from before them |
+| how it ended | each layer's outcome and wall time, and the time its model calls were held on a provider's usage limit, which the layer's budget does not count; once more than half of the budget is used, how much |
+| by layer | model calls, fresh tokens (prompt − cached + completion) and all tokens, per layer, model and tier (a call is filed under the first tier configured with its model); per layer its agents, their steps, tool calls per step (near 1.00, one tool call a turn) and the agents the provider's safeguards refused, by the model the refusal names |
+| reproduction | clusters done, and of how many: of one run, the layer's own count of the clusters it queued, or before its first cluster ends the clusters known so far ("at least"); of several runs, each cluster they made or worked on once, by its representative candidate. Then reproduced, refused (the record's flag or, in an older record, its notes: a refusal of its last iteration that ended it, the second or one of every iteration there was, as the scoreboard reads them), interrupted and not reproduced; the clusters made again from an earlier run and how that went; per cluster the fresh tokens, attempts and steps over the window's runs (median, p90, max); the clusters the cluster cap stopped and at which attempt; the signals matched; why each unmatched cluster ended; the clusters that spent most without running a reproducer |
+| patch | accepted, not accepted and interrupted patches, and how often each criterion failed |
+
+A cluster is in progress while the run that works on it goes on, and a
+record that run is to replace counts for nothing meanwhile. Once the run
+has ended, a cluster it made again and wrote nothing for keeps the
+record from before ("made again and cut short"), and one it attempted
+with no record at all was left, unless a later run clustered its
+candidate afresh. A cluster the store no longer holds is counted apart.
+
+Why an unmatched cluster ended is the first of these that holds: it was
+interrupted, refused, capped, stopped by the scan's budget, or stopped by
+the operator's skip or, in a record an earlier version wrote, by the
+layer's deadline, which now leaves the cluster no record; the agent gave
+it up as non-viable (the candidate's file never ran); else how far its
+runs got, read from the record's runs and their coverage: it never wrote
+a reproducer, wrote but never ran one, never built, ran with another
+signal, reached the function without a signal, ran without reaching the
+candidate's function, or ran without coverage.
+
+Each anomaly is one line that names the agent or the cluster, the
+gravest kind first:
+
+| Anomaly | Means |
+|---|---|
+| quiet | run.json reads Running and nothing has been recorded for two hours, whatever the window: the process most likely stopped without recording how (a paused scan is not quiet) |
+| layer failed | a layer failed or timed out, or its process stopped before it ended. The operator's cancel is not one |
+| panic | an agent task panicked |
+| refusals rising | more than half of the attempts that ended in the window's last hour, and at least three, were refused by the provider's safeguards |
+| no coverage | a variant image was built without coverage, or none of a variant's runs (five at least) knew what it reached |
+| model unavailable | attempts ended on an error of the model's provider: when, what it said most often, and the clusters left for a resume to make again |
+| model held | a usage-limit hold of an hour or more |
+| model slow | an agent waited an hour for one answer, beyond any hold or pause |
+| no write | a reproduction or patch attempt of eight steps or more wrote nothing and ran nothing |
+| same run | one agent ran one command three times with nothing written since its first run of it, whatever else it ran between. A reproducer's runs are compared whole, from its record, since an event keeps only the head of their arguments |
+
+`python3 -I scripts/test_runreport.py` (also run by `cargo test`) tests
+the report on scan directories written in a temporary directory.
 
 Helpers that call no model, for looking at what the code sees:
 
@@ -729,6 +1074,8 @@ Helpers that call no model, for looking at what the code sees:
 | `cargo run -p ngnomes-analysis --example facts_report -- DIR [FILE]` | the facts of a tree |
 | `cargo run -p ngnomes-discovery --example pairwise_report -- DIR [PREFIX]` | the comparisons and copies an investigation would be handed, the hand-offs, and how many functions are shown definitions of the constants they use |
 | `cargo run -p ngnomes-discovery --example hunt_plan -- DIR SCAN_ID [N] [FUNCTIONS] [CONFIG] [--static]` | the investigations a stored scan would run, from the points it holds (`--static`: from the facts' shape alone), and where named functions fall in the plan |
+| `cargo run --release -p ngnomes-discovery --example arms_display -- DIR [--files A,B,...] [--show NAME] [--before N]` | each function's arm differences as the prompts show them: how many lines, how many the display leaves out, how large the blocks are (`--before N`: what the first N alone would have hidden; `--show NAME`: the block itself) |
+| `cargo run --release -p ngnomes-repro --example rejudge -- DATA_DIR SCAN_ID TREE [--all] [--stand-in \| --stand-in-any] [--pool]` | a stored scan's reproduction runs judged again with the code as it is, the runs whose commands set the runtimes' options or chose the sanitizer's checks marked (`--stand-in`: what a predicted report would turn into matches; `--pool`: every report a prediction could) |
 | `cargo run -p ngnomes-discovery --example policy_report -- DIR` | what the tree's security policy comes to |
 | `cargo run -p ngnomes-discovery --example rank_eval -- DATA_DIR SCAN_ID` | a stored scan's verification queue replayed under two orderings |
 | `cargo run --release -p ngnomes-discovery --example dedup_replay -- DATA_DIR SCAN_ID [FUNCTION]` | a stored scan's raw points, read back from the answers it kept, folded again: how many points dedup keeps, how many raw points its largest survivors stand for and from how many functions |

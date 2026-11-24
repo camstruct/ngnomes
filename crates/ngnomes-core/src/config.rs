@@ -515,6 +515,14 @@ pub struct DiscoveryConfig {
     /// With it, `hunts` can be set as a ceiling and left to this to
     /// stop. 0 = run the whole allowance.
     pub hunt_dry_limit: usize,
+    /// Seat, right after a decision the ledger holds to rules, each hunted
+    /// callee those rules name (`hunt::at_callees`), as a decision of its
+    /// own with those rules first. Off by default until a bench run shows
+    /// it helps on the dev sets and no held-out set gets worse; before it
+    /// is switched on, its share of the tree's names
+    /// (`rules::NAMING_IN_NAMES`), which was chosen on one project's word
+    /// list, must be replaced by a test that follows from the class.
+    pub callee_targets: bool,
     /// Rejections given a second, independent look: the ones that would
     /// matter most if the verifier was wrong. 0 = none.
     pub challenges: usize,
@@ -576,6 +584,13 @@ pub struct DiscoveryConfig {
     /// Show each function the definitions of the macros and constants it
     /// uses: a limit's value is not in the code that tests against it.
     pub definitions: bool,
+    /// Show each function, and the triage, verifier and investigation of
+    /// its points, the calls one arm of a dispatch makes under a test of a
+    /// struct member that a sibling arm makes without one
+    /// (`FunctionRecord::arm_differences`). The facts record them either
+    /// way. Off by default until a bench run shows the lines help on the
+    /// dev sets and no held-out set gets worse.
+    pub arm_differences: bool,
     /// Collect what the project's documents (and, with
     /// `guidelines.fetch_external`, the specifications they link to)
     /// say the code does, and check the functions each rule governs.
@@ -598,6 +613,7 @@ impl Default for DiscoveryConfig {
             hunts: 12,
             hunt_max_steps: 30,
             hunt_dry_limit: 12,
+            callee_targets: false,
             challenges: 10,
             variants: 6,
             ensemble: 1,
@@ -619,6 +635,7 @@ impl Default for DiscoveryConfig {
             history_test: true,
             field_flows: true,
             definitions: true,
+            arm_differences: false,
             rules: true,
             rules_max_documents: 30,
             rules_max_chunks: 40,
@@ -646,7 +663,11 @@ pub struct ReproductionConfig {
     pub include_misuse: bool,
     /// Reproduce only the candidates in these functions; empty = all of
     /// them. For a run that asks about particular code (a bench of known
-    /// defects needs no reproducer for what else the scan upheld).
+    /// defects needs no reproducer for what else the scan upheld). A
+    /// cluster an earlier run stored that concluded nothing is made as
+    /// it was stored when any of its members is in these functions, under
+    /// its representative even where that one is outside them, as long as
+    /// the intake takes that one in for what it is.
     pub only_functions: Vec<String>,
     /// On a resumed scan, make again the clusters whose reproduction the
     /// provider's safeguards refused; the new record takes the refused

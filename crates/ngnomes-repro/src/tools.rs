@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use ngnomes_agent::{Tool, ToolResult};
 use ngnomes_context::sources::SourceCache;
-use ngnomes_core::domain::{CweFamily, EntryKind, ObservationStatus, PeerListener, PeerReply, PeerScript, ReproOutcome, RunRecord, ScanId, StatePrediction, VulnerabilityCandidate, WatchSide, WatchedObject};
+use ngnomes_core::domain::{CweFamily, EntryKind, ObservationStatus, PeerListener, PeerReply, PeerScript, ReproOutcome, RunRecord, ScanId, StatePrediction, Verification, VulnerabilityCandidate, WatchSide, WatchedObject};
 use ngnomes_core::error::Result;
 use ngnomes_discovery::graph::Graph;
 use ngnomes_llm::ToolSpec;
@@ -313,7 +313,7 @@ impl Tool for WriteReproducer {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "write_reproducer".into(),
-            description: format!("Write a reproducer file under {REPRO_DIR}/ in the container (C/C++ driver, input file, shell script). Sources are screened: process spawning, sockets and dlopen are refused."),
+            description: format!("Write a reproducer file under {REPRO_DIR}/ in the container (C/C++ driver, input file, shell script). Sources are screened: process spawning, sockets, dlopen, the sanitizer and coverage runtimes' own interfaces and options, sanitizer checks other than the variant's, and names a link makes another (linker scripts, --defsym) are refused."),
             parameters: json!({"type":"object","properties":{"path":{"type":"string","description":"file name, e.g. repro.c or input.bin.hex"},"content":{"type":"string"}},"required":["path","content"]}),
         }
     }
@@ -492,24 +492,20 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     // recorded with that access's own report, and the report it ended on
     // is a signal of its own, kept with its own evidence.
     if !matched {
-        for k in 0..obs.recovered.len() {
-            let went_past = Observed { outcome: ReproOutcome::SanitizerError, signature: Some(obs.recovered[k].clone()), report: obs.recovered_reports.get(k).cloned().unwrap_or_default(), ..Default::default() };
-            let (ok, w) = judge(target, &went_past, &record.reachability);
-            if ok {
-                (matched, why) = (true, format!("{w} (a misaligned access the run went past before it ended on {})", obs.signature.as_ref().map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()));
-                let mut artifacts = record.artifacts.clone();
-                if !obs.report.is_empty() {
-                    artifacts.extend(evidence.put("sanitizer-report", obs.report.as_bytes()));
-                }
-                let ended = Observed { outcome: obs.outcome.clone(), signature: obs.signature.take(), report: std::mem::take(&mut obs.report), ..Default::default() };
-                obs.further = Some(Box::new(outcome::Further { observed: ended, artifacts }));
-                obs.recovered.remove(k);
-                if k < obs.recovered_reports.len() {
-                    obs.recovered_reports.remove(k);
-                }
-                (obs.outcome, obs.signature, obs.report) = (went_past.outcome, went_past.signature, went_past.report);
-                break;
+        if let Some((k, w)) = judge_went_past(target, &obs, &record.reachability) {
+            let went_past = outcome::went_past(&obs, k);
+            (matched, why) = (true, format!("{w} (a misaligned access the run went past before it ended on {})", obs.signature.as_ref().map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()));
+            let mut artifacts = record.artifacts.clone();
+            if !obs.report.is_empty() {
+                artifacts.extend(evidence.put("sanitizer-report", obs.report.as_bytes()));
             }
+            let ended = Observed { outcome: obs.outcome.clone(), signature: obs.signature.take(), report: std::mem::take(&mut obs.report), ..Default::default() };
+            obs.further = Some(Box::new(outcome::Further { observed: ended, artifacts }));
+            obs.recovered.remove(k);
+            if k < obs.recovered_reports.len() {
+                obs.recovered_reports.remove(k);
+            }
+            (obs.outcome, obs.signature, obs.report) = (went_past.outcome, went_past.signature, went_past.report);
         }
     }
     // A run that ran out of time while the peer had nothing left to say
@@ -685,10 +681,31 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
     }
     let in_place = outcome::frame_in(sig, &target.scope_functions) || outcome::frame_in_file(sig, &target.file);
     let family_ok = outcome::family_matches(c.family, obs);
-    match (in_place, family_ok) {
-        (true, true) => (true, format!("MATCH: {} {} with a frame in the predicted place; submit_reproducer will be accepted for this exact build/run", sig.tool, sig.kind)),
-        (true, false) => (false, format!("{} {} in the predicted place, but that kind does not fit the {} family of this candidate — a different defect at the same spot (recorded as a side observation)", sig.tool, sig.kind, c.family.as_str())),
-        (false, _) => (false, format!("{} {} fits the prediction but no project frame is in {} or on its path ({}); the fault is elsewhere (side observation)", sig.tool, sig.kind, target.function, target.scope_functions.iter().take(8).cloned().collect::<Vec<_>>().join(", "))),
+    // The report the verified claim predicts, named before reproduction:
+    // that report, and no other, counts whether or not the family's kinds
+    // take it in, where the claim's own function raises it. A report the
+    // family leaves out may be ambient (code that reads a format through
+    // cast pointers misaligns on every message, and a callback misaligns
+    // in whichever function it is reached through), so a frame elsewhere
+    // in the file or on the path does not place it. A logic defect is
+    // shown by its rule's assertion alone.
+    let predicted = c.verification.as_ref().and_then(Verification::predicts);
+    let as_predicted = c.family != CweFamily::Logic && predicted.is_some_and(|k| k.is(sig));
+    let own = outcome::innermost_in(sig, &target.function, &target.file, target.range);
+    match (in_place, family_ok, as_predicted) {
+        (true, true, _) => (true, format!("MATCH: {} {} with a frame in the predicted place; submit_reproducer will be accepted for this exact build/run", sig.tool, sig.kind)),
+        (true, false, true) if own => (true, format!("MATCH: {} {}, the report the verified claim predicts, raised in {}; submit_reproducer will be accepted for this exact build/run", sig.tool, sig.kind, target.function)),
+        (true, false, true) => (false, format!(
+            "{} {} is the report the verified claim predicts, but it was raised in {}, not in {}: outside the {} family that report counts only where the claim's own function raises it (side observation). Make the defect happen in {}",
+            sig.tool,
+            sig.kind,
+            sig.frames.iter().find(|f| !outcome::is_driver_frame(f)).map(String::as_str).unwrap_or("?"),
+            target.function,
+            c.family.as_str(),
+            target.function
+        )),
+        (true, false, false) => (false, format!("{} {} in the predicted place, but that kind does not fit the {} family of this candidate{} — a different defect at the same spot (recorded as a side observation)", sig.tool, sig.kind, c.family.as_str(), predicted.map(|k| format!(" and is not the report its verified claim predicts ({})", k.name())).unwrap_or_default())),
+        (false, ..) => (false, format!("{} {} fits the prediction but no project frame is in {} or on its path ({}); the fault is elsewhere (side observation)", sig.tool, sig.kind, target.function, target.scope_functions.iter().take(8).cloned().collect::<Vec<_>>().join(", "))),
     }
 }
 
@@ -702,7 +719,9 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
 /// pointer family, the one a NULL dereference belongs to, and a stack
 /// exhausted by recursion only for the resource family, whose one class
 /// a campaign is offered (unbounded recursion, CWE-674) shows as nothing
-/// else.
+/// else. The report the verified claim predicts counts whatever the
+/// family's kinds, as in `judge`, where the candidate's own function is
+/// the innermost frame.
 fn judge_own(target: &Target, obs: &Observed, sig: &ngnomes_core::domain::CrashSignature) -> (bool, String) {
     let c = &target.candidate;
     let what = format!("{} {}", sig.tool, sig.kind);
@@ -730,11 +749,17 @@ fn judge_own(target: &Target, obs: &Observed, sig: &ngnomes_core::domain::CrashS
     // recursion (CWE-674), not a write past a buffer on it; and that is
     // the one kind the resource family's recursion shows as.
     let exhausted = sig.kind == "stack-overflow";
-    let kind_ok = match c.family {
-        CweFamily::Input => false,
-        CweFamily::Resource => exhausted,
-        family => !exhausted && outcome::family_matches(family, obs),
-    };
+    // The report the verified claim predicts counts whatever the family's
+    // kinds, as it does for any run, where the candidate's own function
+    // raises it: innermost, not in a function below it. A NULL dereference
+    // is still no defect but a pointer's.
+    let as_predicted = c.family != CweFamily::Logic && matches!(at, outcome::Innermost::Candidate(_)) && c.verification.as_ref().and_then(Verification::predicts).is_some_and(|k| k.is(sig));
+    let kind_ok = as_predicted
+        || match c.family {
+            CweFamily::Input => false,
+            CweFamily::Resource => exhausted,
+            family => !exhausted && outcome::family_matches(family, obs),
+        };
     if zero_page || !kind_ok {
         let why = if zero_page {
             format!("a SEGV on the zero page is a NULL dereference, not a {} defect", c.family.as_str())
@@ -751,7 +776,18 @@ fn judge_own(target: &Target, obs: &Observed, sig: &ngnomes_core::domain::CrashS
         outcome::Innermost::Below { at, .. } => format!("in {frame}, below {at}"),
         _ => format!("at {frame}"),
     };
-    (true, format!("MATCH: {what} {place}, the candidate's own place; submit_reproducer will be accepted for this exact build/run"))
+    let predicted = if as_predicted { ", the report the verified claim predicts," } else { "" };
+    (true, format!("MATCH: {what}{predicted} {place}, the candidate's own place; submit_reproducer will be accepted for this exact build/run"))
+}
+
+/// The first misaligned access a run went past that matches the
+/// candidate, with code's verdict on it: one may be the defect itself,
+/// when the run went on to end on another report.
+pub fn judge_went_past(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::ReachabilitySignals) -> Option<(usize, String)> {
+    (0..obs.recovered.len()).find_map(|k| match judge(target, &outcome::went_past(obs, k), reach) {
+        (true, why) => Some((k, why)),
+        (false, _) => None,
+    })
 }
 
 /// The peer's specification and log hold the second listener's address,
@@ -780,6 +816,15 @@ pub(crate) fn refused(settings: &RunSettings, build: &str, run: &str) -> Option<
     if let Some(words) = screen::forged_report(&format!("{build}\n{run}")) {
         return Some(format!("refused: the commands carry `{words}`, words a report begins with; a run is judged on the reports it prints, so a reproducer prints none of its own"));
     }
+    if let Some(setting) = screen::runtime_options(&format!("{build}\n{run}")) {
+        return Some(runtime_options_refused(settings, &setting, &format!("{build}\n{run}")));
+    }
+    if let Some(bad) = screen::runtime_reached(&format!("{build}\n{run}")) {
+        return Some(format!("refused: the commands use {bad}"));
+    }
+    if let Some(option) = screen::chosen_checks(&format!("{build}\n{run}"), own_flags(settings)) {
+        return Some(chosen_checks_refused(settings, &option, "the commands give"));
+    }
     if let Some(flag) = screen::screen_command(build).or_else(|| screen::screen_compiles(run)) {
         if screen::overrides_language(&flag) {
             return Some(format!("refused: `{flag}` makes the compiler read a file under other rules than its name gives it (a language, an assembler or LLVM source, options from a file, a standard without `//` comments, options past the driver): every file named as C or C++ is held to the C rules, so name each source by what it is and give the compiler its options on the command line"));
@@ -793,6 +838,53 @@ pub(crate) fn refused(settings: &RunSettings, build: &str, run: &str) -> Option<
         return Some(format!("refused: `{flag}` changes how the project's sources are compiled; reproducers call the project's code as built (link the built library/objects, or compile the project's sources unchanged with $NGNOMES_CFLAGS)"));
     }
     None
+}
+
+/// Why a command that names a runtime setting is refused, with the
+/// harness's own way: the variant's options, which every run is made
+/// with, and allocation-failure injection for an allocation that is to
+/// fail.
+fn runtime_options_refused(settings: &RunSettings, setting: &str, commands: &str) -> String {
+    let own: Vec<String> = settings.env.iter().filter(|(k, _)| screen::is_runtime_setting(k)).map(|(k, v)| format!("{k}={v}")).collect();
+    let own = if own.is_empty() { String::new() } else { format!(" ({})", own.join(" ")) };
+    let failing = if screen::limits_allocator(commands) {
+        ". To make an allocation fail, fail it from the reproducer, as allocation-failure injection is done and recorded: an allocator it hands the project's own allocator interface, or an address-space limit it sets; under the variant's options a refused allocation returns NULL"
+    } else {
+        ""
+    };
+    format!("refused: `{setting}`: the runtimes' options are the harness's. Every run is made with the variant's own{own}, and a report is judged as they produce it, so a command sets, changes, clears and reads none of them{failing}")
+}
+
+/// The flags the variant builds with, as the reproducer is given them.
+fn own_flags(settings: &RunSettings) -> &str {
+    settings.env.get("NGNOMES_CFLAGS").map(String::as_str).unwrap_or("")
+}
+
+/// Why a command or a file that chooses the sanitizer's checks is refused.
+fn chosen_checks_refused(settings: &RunSettings, option: &str, holder: &str) -> String {
+    format!(
+        "refused: {holder} `{option}`: the sanitizer's checks are the variant's (`{}`, in $NGNOMES_CFLAGS and $NGNOMES_LDFLAGS), and a run is judged under them, so a reproducer adds no check, turns none off or leaves it out, and changes none of how they report: a report of a check the variant does not enable is not one of its build, and code built with fewer is not what a patch is validated against. Build with the variant's flags as given, and change a driver whose own code trips a check rather than the check",
+        own_flags(settings)
+    )
+}
+
+/// What a run would do with the reproducer's files that the screen of
+/// each file alone does not see: a source includes one screened as data
+/// (`unscreened_include`), a command hands one to the linker, which reads
+/// a text file as a script of its own, or a script chooses the
+/// sanitizer's checks.
+pub(crate) fn files_refused(settings: &RunSettings, build: &str, run: &str, files: &[(String, String)]) -> Option<String> {
+    if let Some(why) = unscreened_include(files) {
+        return Some(why);
+    }
+    let written: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+    let scripts = files.iter().filter(|(p, _)| !screen::is_c_file(p));
+    for (holder, text) in std::iter::once(("the commands give".to_string(), format!("{build}\n{run}"))).chain(scripts.clone().map(|(p, c)| (format!("{p} gives"), c.clone()))) {
+        if let Some(input) = screen::link_inputs(&text, &written) {
+            return Some(format!("refused: {holder} the linker `{input}`, one of the reproducer's files that is not named as a C or C++ file: the linker reads a text file it cannot take as an object as a script of its own, which can define one name as another, and the C rules were never applied to it. A reproducer's own code is a C or C++ source; its inputs are read at run time"));
+        }
+    }
+    scripts.into_iter().find_map(|(p, c)| screen::chosen_checks(c, own_flags(settings)).map(|o| chosen_checks_refused(settings, &o, &format!("{p} gives"))))
 }
 
 /// A source of the reproducer's that includes, by its file name, one of
@@ -859,7 +951,7 @@ impl Tool for RunReproducer {
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let build = build_or_last(&self.state, args["build"].as_str().unwrap_or(""));
         let run = args["run"].as_str().unwrap_or("").trim().to_string();
-        if let Some(why) = refused(&self.settings, &build, &run).or_else(|| unscreened_include(&current_files(&self.state))) {
+        if let Some(why) = refused(&self.settings, &build, &run).or_else(|| files_refused(&self.settings, &build, &run, &current_files(&self.state))) {
             return Ok(ToolResult::error(why));
         }
         let script = match peer_of(&args) {
@@ -959,33 +1051,67 @@ pub fn prediction_of(args: &Value) -> std::result::Result<StatePrediction, Strin
     Ok(StatePrediction::WriteOutsideObject { at, object, side })
 }
 
-/// The peer a tool call scripts, if any, or what is wrong with it.
+/// The peer a tool call scripts, if any, or what is wrong with it. Hex is
+/// kept as the plain digits of the bytes it gives (`peer::hex_bytes`, then
+/// `peer::canonical`), so that the record and every replay hold what the
+/// peer sends; a field of the wrong type is refused, never read as empty.
 pub fn peer_of(args: &Value) -> std::result::Result<Option<PeerScript>, String> {
     let p = &args["peer"];
     if p.is_null() {
         return Ok(None);
     }
-    let listener = |v: &Value| -> std::result::Result<PeerListener, String> {
+    let text = |v: &Value, field: &str, what: &str| -> std::result::Result<String, String> {
+        match &v[field] {
+            Value::Null => Ok(String::new()),
+            Value::String(t) => Ok(t.clone()),
+            _ => Err(format!("{what}: `{field}` is text, a JSON string")),
+        }
+    };
+    let hex_field = |v: &Value, field: &str, what: &str| -> std::result::Result<String, String> {
+        match &v[field] {
+            Value::Null => Ok(String::new()),
+            Value::String(h) => peer::hex_bytes(h).map(|b| peer::canonical(&b)).map_err(|e| format!("{what}: `{field}` is not hex: {e} ({})", peer::HEX_FORM)),
+            _ => Err(format!("{what}: `{field}` is a string of hex digits, as \"0a 1b 2c 3d\"")),
+        }
+    };
+    let listener = |v: &Value, name: &str| -> std::result::Result<PeerListener, String> {
+        let list = match &v["replies"] {
+            Value::Null => &[][..],
+            Value::Array(a) => a.as_slice(),
+            _ => return Err(format!("`replies` of {name} is a list: [{{\"send\": text, \"hex\": bytes, \"close\": bool}}, …]")),
+        };
         let mut replies = Vec::new();
-        for r in v["replies"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        for (i, r) in list.iter().enumerate() {
+            let what = format!("reply {} of {name}", i + 1);
             match r {
                 Value::String(send) => replies.push(PeerReply { send: send.clone(), ..Default::default() }),
-                Value::Object(_) => replies.push(PeerReply { send: r["send"].as_str().unwrap_or("").to_string(), hex: r["hex"].as_str().unwrap_or("").trim().to_string(), close: r["close"].as_bool().unwrap_or(false) }),
-                _ => return Err("a reply is {\"send\": text, \"hex\": bytes, \"close\": bool}".into()),
+                Value::Object(_) => {
+                    let close = match &r["close"] {
+                        Value::Null => false,
+                        Value::Bool(b) => *b,
+                        _ => return Err(format!("{what}: `close` is true or false")),
+                    };
+                    replies.push(PeerReply { send: text(r, "send", &what)?, hex: hex_field(r, "hex", &what)?, close });
+                }
+                _ => return Err(format!("{what}: a reply is text, or {{\"send\": text, \"hex\": bytes, \"close\": bool}}")),
             }
         }
-        Ok(PeerListener { greeting: v["greeting"].as_str().unwrap_or("").to_string(), greeting_hex: v["greeting_hex"].as_str().unwrap_or("").trim().to_string(), replies })
+        Ok(PeerListener { greeting: text(v, "greeting", &format!("the greeting of {name}"))?, greeting_hex: hex_field(v, "greeting_hex", &format!("the greeting of {name}"))?, replies })
     };
     if !p.is_object() {
         return Err("`peer` is an object: {\"greeting\": text, \"replies\": [{\"send\": text, \"close\": bool}], \"other\": {…}}".into());
     }
-    let section = |name: &str| if p[name].is_object() { listener(&p[name]).map(Some) } else { Ok(None) };
-    let script = PeerScript { named: listener(p)?, other: section("other")?, dial: section("dial")? };
+    let section = |key: &str, name: &str| match &p[key] {
+        Value::Null => Ok(None),
+        v @ Value::Object(_) => listener(v, name).map(Some),
+        _ => Err(format!("{name} is an object, as the peer itself is: {{\"greeting\": …, \"replies\": […]}}")),
+    };
+    let script = PeerScript { named: listener(p, "the first listener")?, other: section("other", "`other`")?, dial: section("dial", "`dial`")? };
     peer::check(&script)?;
     Ok(Some(script))
 }
 
-const PEER_SCHEMA: &str = r#"{"type":"object","description":"Start the harness's loopback peer around the run. The reproducer opens no socket: it gives the target the address in $NGNOMES_PEER (also $NGNOMES_PEER_HOST, $NGNOMES_PEER_PORT). The peer answers each message it receives with the next reply, records every byte, and interprets nothing. In the text, {{peer}} and {{other}} are the two listeners' host:port and {{canary}} is $NGNOMES_CANARY.","properties":{"greeting":{"type":"string","description":"sent when a connection is accepted, for a server that speaks first"},"greeting_hex":{"type":"string","description":"greeting bytes as hex, for a protocol that is not text"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string","description":"text to send"},"hex":{"type":"string","description":"bytes to send, as hex (after `send` if both are given): use it for a binary protocol, where a byte above 0x7f cannot be written as text"},"close":{"type":"boolean","description":"close the connection after sending"}}}},"other":{"type":"object","description":"a second listener on another loopback host. The reproducer is never told its address: the target can only learn it from a reply of the first that contains {{other}} (a redirect, a referral)","properties":{"greeting":{"type":"string"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string"},"hex":{"type":"string"},"close":{"type":"boolean"}}}}}},"dial":{"type":"object","description":"for a target that is itself a server: the peer connects to it. Make the target listen on $NGNOMES_TARGET_PORT (127.0.0.1; also $NGNOMES_TARGET as host:port) and return when the connection ends; the peer keeps trying until the target answers, sends `greeting` on connecting when the client speaks first, and then one reply per message the target sends","properties":{"greeting":{"type":"string"},"greeting_hex":{"type":"string"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string"},"hex":{"type":"string"},"close":{"type":"boolean"}}}}}}}}"#;
+const PEER_SCHEMA: &str = r#"{"type":"object","description":"Start the harness's loopback peer around the run. The reproducer opens no socket: it gives the target the address in $NGNOMES_PEER (also $NGNOMES_PEER_HOST, $NGNOMES_PEER_PORT). The peer answers each message it receives with the next reply, records every byte, and interprets nothing. In the text, {{peer}} and {{other}} are the two listeners' host:port and {{canary}} is $NGNOMES_CANARY.","properties":{"greeting":{"type":"string","description":"sent when a connection is accepted, for a server that speaks first"},"greeting_hex":{"type":"string","description":"greeting bytes as hex, for a protocol that is not text, written as a reply's `hex`"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string","description":"text to send"},"hex":{"type":"string","description":"bytes to send, as hex (after `send` if both are given): use it for a binary protocol, where a byte above 0x7f cannot be written as text. Two hex digits per byte; spaces and line breaks may stand between bytes, never inside one; `00*100` writes 100 bytes of 00"},"close":{"type":"boolean","description":"close the connection after sending"}}}},"other":{"type":"object","description":"a second listener on another loopback host. The reproducer is never told its address: the target can only learn it from a reply of the first that contains {{other}} (a redirect, a referral)","properties":{"greeting":{"type":"string"},"greeting_hex":{"type":"string","description":"greeting bytes as hex, as in the first listener's replies"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string"},"hex":{"type":"string","description":"bytes as hex, as in the first listener's replies"},"close":{"type":"boolean"}}}}}},"dial":{"type":"object","description":"for a target that is itself a server: the peer connects to it. Make the target listen on $NGNOMES_TARGET_PORT (127.0.0.1; also $NGNOMES_TARGET as host:port) and return when the connection ends; the peer keeps trying until the target answers, sends `greeting` on connecting when the client speaks first, and then one reply per message the target sends","properties":{"greeting":{"type":"string"},"greeting_hex":{"type":"string","description":"greeting bytes as hex, as in the first listener's replies"},"replies":{"type":"array","items":{"type":"object","properties":{"send":{"type":"string"},"hex":{"type":"string","description":"bytes as hex, as in the first listener's replies"},"close":{"type":"boolean"}}}}}}}}"#;
 
 fn peer_schema() -> Value {
     serde_json::from_str(PEER_SCHEMA).unwrap_or(Value::Null)
@@ -1021,7 +1147,7 @@ Under the debugger, `run` (and `control_run`) must be the program and plain argu
     async fn call(&self, args: Value) -> Result<ToolResult> {
         let build = build_or_last(&self.state, args["build"].as_str().unwrap_or(""));
         let run = args["run"].as_str().unwrap_or("").trim().to_string();
-        if let Some(why) = refused(&self.settings, &build, &run).or_else(|| unscreened_include(&current_files(&self.state))) {
+        if let Some(why) = refused(&self.settings, &build, &run).or_else(|| files_refused(&self.settings, &build, &run, &current_files(&self.state))) {
             return Ok(ToolResult::error(why));
         }
         let prediction = match prediction_of(&args).and_then(|p| observe::validate(&p, &self.target, &self.graph).map(|_| p)) {
@@ -1252,6 +1378,39 @@ mod tests {
         assert_eq!(script.other.unwrap().replies[0].send, "ok");
         assert!(peer_of(&json!({"peer": "127.0.0.1"})).is_err());
         assert!(peer_of(&json!({"peer": {}})).unwrap_err().contains("nothing to say"));
+        // Hex written as a dump, with spaces and line breaks between bytes
+        // and repeats, is kept as the plain digits of the bytes it gives.
+        let dump = peer_of(&json!({"peer": {"greeting_hex": "ff 00", "replies": [{"hex": "01 00 0b 00\n1d 00*3"}]}})).unwrap().unwrap();
+        assert_eq!((dump.named.greeting_hex.as_str(), dump.named.replies[0].hex.as_str()), ("ff00", "01000b001d000000"));
+        let odd = peer_of(&json!({"peer": {"replies": [{"hex": "01 00 0b 0"}]}})).unwrap_err();
+        assert!(odd.starts_with("reply 1 of the first listener: `hex` is not hex: group 4 (`0`, at character 10) has 1 digit"), "{odd}");
+        // Bytes given as anything but a string are refused, not sent as none.
+        assert!(peer_of(&json!({"peer": {"replies": [{"hex": [1, 0, 11]}]}})).unwrap_err().starts_with("reply 1 of the first listener: `hex` is a string of hex digits"));
+        assert!(peer_of(&json!({"peer": {"replies": ["x"], "other": {"greeting_hex": 7}}})).unwrap_err().starts_with("the greeting of `other`: `greeting_hex` is a string"));
+        // So is every other field of the wrong type: none is read as empty.
+        for (bad, says) in [
+            (json!({"replies": [{"send": 5, "hex": "00"}]}), "reply 1 of the first listener: `send` is text"),
+            (json!({"replies": [{"send": "a", "close": "true"}]}), "reply 1 of the first listener: `close` is true or false"),
+            (json!({"replies": {"send": "a"}}), "`replies` of the first listener is a list"),
+            (json!({"replies": ["a"], "other": ["x"]}), "`other` is an object"),
+            (json!({"replies": ["a"], "dial": "x"}), "`dial` is an object"),
+            (json!({"replies": [7]}), "reply 1 of the first listener: a reply is text"),
+        ] {
+            let e = peer_of(&json!({"peer": bad})).unwrap_err();
+            assert!(e.starts_with(says), "{e}");
+        }
+        // Long runs are kept as repeats, so a record stays the size of what was written.
+        let runs = peer_of(&json!({"peer": {"replies": [{"hex": "1d 00*4000 ff"}]}})).unwrap().unwrap();
+        assert_eq!(runs.named.replies[0].hex, "1d 00*4000 ff");
+        // The schema the run tools show parses: without it they would offer no `peer`.
+        let schema = peer_schema();
+        assert!(schema["properties"]["replies"]["items"]["properties"]["hex"]["description"].as_str().unwrap().contains("`00*100` writes 100 bytes of 00"));
+        // The examples a model is shown are bytes of no protocol, and read as they say.
+        let typed = peer_of(&json!({"peer": {"replies": [{"hex": [1, 0, 11]}]}})).unwrap_err();
+        let example = typed.rsplit("as \"").next().unwrap().trim_end_matches('"');
+        assert_eq!((example, peer::hex_bytes(example).unwrap()), ("0a 1b 2c 3d", vec![0x0a, 0x1b, 0x2c, 0x3d]), "{typed}");
+        assert!(peer::HEX_FORM.contains("`00*100` writes 100 bytes of 00") && peer::hex_bytes("00*100").unwrap() == vec![0; 100]);
+        assert!(schema["properties"]["other"]["properties"]["greeting_hex"].is_object() && schema["properties"]["dial"]["properties"]["greeting_hex"]["description"].is_string());
         // The files that hold the second listener's address are the harness's own.
         assert_eq!(peer_private("cat .ngnomes-repro/.peer/spec"), Some(".peer/spec"));
         assert_eq!(peer_private("fopen(getenv(\"NGNOMES_PEER_RECORD\"), \"rb\")"), None);
@@ -1283,6 +1442,18 @@ mod tests {
                 assert!(r.content.contains("MATCH: hang observed as predicted"), "every message answered, the target still did not finish: a hang. {}", r.content);
             }
         }
+        // A script written as a dump reaches the peer, and the record, as
+        // the bytes it gives.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on("test -x", 1, "");
+        sb.on_stdout("NGNOMES-PEER-RECORD", answered);
+        sb.on_stdout("gcov", "NO_GCDA");
+        let (ev, _) = evidence();
+        let state = SharedState::default();
+        let run = RunReproducer { sandbox: sb.clone(), state: Arc::clone(&state), target: Arc::clone(&hang), settings: settings(), evidence: ev };
+        run.call(json!({"build": "cc repro.c -o out", "run": ".ngnomes-repro/repro", "peer": {"replies": [{"hex": "01 00 0b 00\n1d 00*3"}]}})).await.unwrap();
+        assert!(sb.commands().iter().any(|c| c.contains(".peer/spec") && c.contains("reply 0 01000b001d000000\n")), "{:?}", sb.commands());
+        assert_eq!(state.lock().unwrap().runs[0].peer.as_ref().map(|p| p.named.replies[0].hex.clone()), Some("01000b001d000000".to_string()));
         // The record keeps what was said after the last reply, per connection.
         let one = PeerScript { named: PeerListener { replies: vec![PeerReply::default()], ..Default::default() }, other: Some(PeerListener { replies: vec![PeerReply::default()], ..Default::default() }), ..Default::default() };
         let rec = peer::parse_log("ready\nopen 0 0\nrecv 0 0 aa\nsent 0 0 1\nrecv 0 0 bbcc\nopen 1 0\nrecv 1 0 dd\nsent 1 0 1\n");
@@ -1460,6 +1631,108 @@ mod tests {
         let theirs = reports(&store, scan, &further.artifacts);
         assert!(theirs.len() == 1 && theirs[0].starts_with("==7==ERROR: AddressSanitizer: SEGV"), "{theirs:?}");
         assert!(further.artifacts.iter().any(|id| matched.artifacts.contains(id)), "the run log is the run's");
+    }
+
+    /// A spatial candidate whose verified claim predicts the report.
+    fn predicting(report: &str) -> Target {
+        let mut t = (*target()).clone();
+        t.candidate.expected_signal = ExpectedSignal::Ubsan;
+        t.candidate.verification = Some(Verification { verdict: Some(ngnomes_core::domain::Verdict::Confirmed), predicted_report: report.into(), ..Default::default() });
+        t
+    }
+
+    fn sanitizer(tool: &str, kind: &str, frame: &str) -> Observed {
+        Observed { outcome: ReproOutcome::SanitizerError, signature: Some(ngnomes_core::domain::CrashSignature { tool: tool.into(), kind: kind.into(), frames: vec![frame.into(), "main .ngnomes-repro/repro.c:9".into()], headline: format!("{tool} {kind}") }), ..Default::default() }
+    }
+
+    /// The report a verified claim predicts reproduces it in the predicted
+    /// place, though the family's kinds leave it out. The same report
+    /// elsewhere, another kind in the place, a claim that predicts no
+    /// report and one that names none are judged as before, and the
+    /// signal class still comes first.
+    #[test]
+    fn the_report_a_verified_claim_predicts_matches_in_the_predicted_place() {
+        let reach = ngnomes_core::domain::ReachabilitySignals::default();
+        let here = sanitizer("ubsan", "misaligned", "inflate inflate.c:650");
+        let (ok, why) = judge(&predicting(""), &here, &reach);
+        assert!(!ok && why.contains("does not fit the spatial family of this candidate — a different defect"), "{why}");
+        let (ok, why) = judge(&predicting("ubsan misaligned"), &here, &reach);
+        assert!(ok && why.contains("ubsan misaligned, the report the verified claim predicts, raised in inflate"), "{why}");
+        let (ok, why) = judge(&predicting("ubsan misaligned"), &sanitizer("ubsan", "misaligned", "other zutil.c:9"), &reach);
+        assert!(!ok && why.contains("the fault is elsewhere"), "{why}");
+        let (ok, why) = judge(&predicting("ubsan misaligned"), &sanitizer("ubsan", "null-pointer", "inflate inflate.c:650"), &reach);
+        assert!(!ok && why.contains("and is not the report its verified claim predicts (ubsan misaligned)"), "{why}");
+        assert!(!judge(&predicting("none"), &here, &reach).0, "a claim that predicts no report predicts none of them");
+        // The family's own kinds still match a claim that predicts another.
+        assert!(judge(&predicting("ubsan misaligned"), &sanitizer("asan", "heap-buffer-overflow", "inflate inflate.c:700"), &reach).0);
+        // The signal class comes first: a candidate that predicts a race
+        // is not reproduced by any UBSan report.
+        let mut race = predicting("ubsan misaligned");
+        race.candidate.expected_signal = ExpectedSignal::Tsan;
+        assert!(!judge(&race, &here, &reach).0);
+        // A logic defect is shown by its rule's assertion alone, whatever
+        // a record says it predicts.
+        let mut logic = predicting("ubsan misaligned");
+        (logic.candidate.family, logic.candidate.expected_signal) = (CweFamily::Logic, ExpectedSignal::Unknown);
+        assert!(!judge(&logic, &here, &reach).0);
+    }
+
+    /// Outside the claim's family the predicted report counts only where
+    /// the claim's own function raises it: its innermost frame in the tree
+    /// is that function, by name or, for a static inlined into its caller,
+    /// by line. Another function of the file, or one on the path, raising
+    /// it under a frame of the candidate's is another place; the family's
+    /// own kinds are placed as before.
+    #[test]
+    fn a_predicted_report_outside_the_family_is_placed_by_its_innermost_frame() {
+        let reach = ngnomes_core::domain::ReachabilitySignals::default();
+        let raised = |frames: &[&str]| Observed {
+            outcome: ReproOutcome::SanitizerError,
+            signature: Some(ngnomes_core::domain::CrashSignature { tool: "ubsan".into(), kind: "misaligned".into(), frames: frames.iter().map(|f| f.to_string()).chain(["main .ngnomes-repro/repro.c:9".to_string()]).collect(), headline: "misaligned".into() }),
+            ..Default::default()
+        };
+        let t = predicting("ubsan misaligned");
+        for (frames, ok) in [
+            (&["inflate inflate.c:650"][..], true),
+            // Inlined into another function of the file, still at a line of the candidate's.
+            (&["inflate_table_lookup inflate.c:701", "uncompress uncompr.c:30"][..], true),
+            // Another function of the file, below the candidate.
+            (&["updatewindow inflate.c:1420", "inflate inflate.c:650"][..], false),
+            // A function on the candidate's path.
+            (&["uncompress uncompr.c:30", "inflate inflate.c:650"][..], false),
+            // The candidate's name in another file is another definition.
+            (&["inflate infback.c:650", "inflate inflate.c:650"][..], false),
+        ] {
+            let (matched, why) = judge(&t, &raised(frames), &reach);
+            assert_eq!(matched, ok, "{frames:?}: {why}");
+            if !ok {
+                assert!(why.contains("only where the claim's own function raises it") && why.contains(frames[0]), "{why}");
+            }
+        }
+        // The family's own kinds keep the place they had: a frame of the file.
+        let mut overflow = raised(&["updatewindow inflate.c:1420", "inflate inflate.c:650"]);
+        overflow.signature.as_mut().unwrap().tool = "asan".into();
+        overflow.signature.as_mut().unwrap().kind = "heap-buffer-overflow".into();
+        assert!(judge(&t, &overflow, &reach).0);
+    }
+
+    /// The misaligned access a run went past is the report a claim may
+    /// predict: a spatial candidate whose claim predicts it is reproduced
+    /// by the access, though the run ended on another report elsewhere.
+    #[tokio::test]
+    async fn a_misaligned_access_the_run_went_past_is_the_report_a_claim_may_predict() {
+        for (report, matches) in [("ubsan misaligned", true), ("", false)] {
+            let sb = ScriptedSandbox::new();
+            sb.on_stdout("gcov", "NO_GCDA");
+            sb.on(".ngnomes-repro/repro", 1, format!("{MISALIGNED}{SEGV}"));
+            let (ev, _) = evidence();
+            let (record, obs, text) = execute_run(&sb, &predicting(report), &settings(), &ev, 0, "", ".ngnomes-repro/repro", Some(1), None, None).await.unwrap();
+            assert_eq!(record.matched_expected, matches, "{report}: {text}");
+            if matches {
+                assert!(text.contains("the report the verified claim predicts") && text.contains("a misaligned access the run went past before it ended on asan SEGV"), "{text}");
+                assert!(record.signature.as_ref().is_some_and(outcome::recoverable) && obs.is_some_and(|o| o.further.is_some_and(|f| f.observed.signature.is_some_and(|s| s.kind == "SEGV"))));
+            }
+        }
     }
 
     /// For a stateful family an execution that only went past misaligned
@@ -1677,6 +1950,21 @@ mod tests {
         no(run(&resource, "lsan", "leak", &["rec_body src/rec.c:10"]), "leak");
         let hang = Target { candidate: VulnerabilityCandidate { family: CweFamily::Resource, expected_signal: ExpectedSignal::Hang, ..own.candidate.clone() }, ..own.clone() };
         no(run(&hang, "timeout", "hang", &[]), "ran out of time");
+        // The report the verified claim predicts, outside the family's kinds:
+        // where the candidate itself raises it, not in a function below it,
+        // and never a NULL dereference for a family it is not.
+        let predicting = |report: &str| {
+            let mut c = own.candidate.clone();
+            c.verification.get_or_insert_with(Default::default).predicted_report = report.into();
+            Target { candidate: c, ..own.clone() }
+        };
+        let invalid = predicting("ubsan invalid-value");
+        assert!(run(&invalid, "ubsan", "invalid-value", &["rec_body src/rec.c:14"]).1.contains("the report the verified claim predicts"));
+        no(run(&invalid, "ubsan", "invalid-value", &["rec_len src/rec.c:40", "rec_body src/rec.c:12"]), "does not fit the spatial family");
+        no(run(&own, "ubsan", "invalid-value", &["rec_body src/rec.c:14"]), "does not fit the spatial family");
+        let segv_predicted = predicting("asan SEGV");
+        let sig = CrashSignature { tool: "asan".into(), kind: "SEGV".into(), frames: vec!["rec_body src/rec.c:9".into()], headline: "==7==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000008 (pc 0x1 bp 0x2 sp 0x3 T0)".into() };
+        no(judge(&segv_predicted, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(sig), report: String::new(), ..Default::default() }, &none), "zero page");
         // No family takes every kind.
         let input = Target { candidate: VulnerabilityCandidate { family: CweFamily::Input, ..own.candidate.clone() }, ..own.clone() };
         no(run(&input, "asan", "heap-buffer-overflow", &["rec_body src/rec.c:14"]), "does not fit the input family");
@@ -1757,6 +2045,33 @@ mod tests {
         assert!(repro_path("/etc/x").is_err());
     }
 
+    /// The runtimes' options are the harness's: a command that sets,
+    /// clears or drops them is refused before anything runs, with the
+    /// variant's own options and, for an allocation that is to fail, the
+    /// way allocation-failure injection is done.
+    #[tokio::test]
+    async fn a_command_that_sets_the_runtimes_options_is_refused() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        let (ev, _) = evidence();
+        let mut s = settings();
+        s.env = crate::sanitize::Variant::AddressUndefined.runtime_env();
+        let run = RunReproducer { sandbox: sb.clone(), state: Arc::default(), target: target(), settings: s.clone(), evidence: ev };
+        let r = run.call(json!({"build":"cc .ngnomes-repro/repro.c -o .ngnomes-repro/repro","run":"ASAN_OPTIONS=max_allocation_size_mb=1:allocator_may_return_null=1 .ngnomes-repro/repro"})).await.unwrap();
+        assert!(r.content.contains("refused: `ASAN_OPTIONS`: the runtimes' options are the harness's"), "{}", r.content);
+        assert!(r.content.contains("ASAN_OPTIONS=detect_leaks=1:") && r.content.contains("allocation-failure injection"), "{}", r.content);
+        for (build, command) in [("", "UBSAN_OPTIONS=halt_on_error=0 .ngnomes-repro/repro"), ("export LSAN_OPTIONS=exitcode=0 && cc r.c -o r", "./r"), ("", "env -i .ngnomes-repro/repro")] {
+            let r = run.call(json!({"build": build, "run": command})).await.unwrap();
+            assert!(r.content.contains("the runtimes' options are the harness's") && !r.content.contains("allocation-failure"), "{command}: {}", r.content);
+        }
+        assert!(sb.commands().is_empty(), "nothing is built or run: {:?}", sb.commands());
+        // A script the run hands to a shell is written under the same rule.
+        let write = WriteReproducer { sandbox: sb.clone(), state: Arc::default(), root: std::env::temp_dir(), inventory: Arc::default() };
+        let w = write.call(json!({"path":"run.sh","content":"#!/bin/sh\nexport ASAN_OPTIONS=detect_leaks=0\n./.ngnomes-repro/repro\n"})).await.unwrap();
+        assert!(w.content.contains("refused") && w.content.contains("ASAN_OPTIONS"), "{}", w.content);
+        // The observer's control run as well.
+        assert!(refused(&s, "", "TSAN_OPTIONS=halt_on_error=0 ./r small").is_some_and(|w| w.contains("TSAN_OPTIONS")));
+    }
+
     /// An include of one of the reproducer's own files that is not named
     /// as C compiles text the C rules never read, by whatever path a build
     /// finds it: refused when the build would run, whichever file came
@@ -1779,5 +2094,54 @@ mod tests {
         assert_eq!(run.call(build).await.unwrap().content, r.content);
         assert_eq!(sb.commands().len(), ran, "nothing is built");
         assert_eq!(unscreened_include(&[(".ngnomes-repro/repro.c".into(), "#include \"ops.h\"\n#embed \"seed.bin\"\n".into()), (".ngnomes-repro/ops.h".into(), "int x;".into()), (".ngnomes-repro/seed.bin".into(), "x".into())]), None, "a header named as C, and bytes embedded as data");
+    }
+
+    /// The sanitizer's checks are the variant's: a command, or a script a
+    /// run may hand to a shell, that adds a check, turns one off or changes
+    /// how one reports is refused before anything runs, with the variant's
+    /// flags; the variant's own words pass.
+    #[tokio::test]
+    async fn a_command_or_a_script_that_chooses_the_sanitizers_checks_is_refused() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        let state: SharedState = Arc::default();
+        let (ev, _) = evidence();
+        let mut s = settings();
+        s.env = Variant::AddressUndefined.runtime_env();
+        s.env.insert("NGNOMES_CFLAGS".into(), Variant::AddressUndefined.flags(true));
+        let run = RunReproducer { sandbox: sb.clone(), state: state.clone(), target: target(), settings: s.clone(), evidence: ev };
+        for build in ["clang -g -O1 -fsanitize=implicit-integer-sign-change -fno-sanitize-recover=all -c decode.c && cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c decode.o -o .ngnomes-repro/r $NGNOMES_LDFLAGS", "cc $NGNOMES_CFLAGS -fno-sanitize=null .ngnomes-repro/repro.c -o .ngnomes-repro/r"] {
+            let r = run.call(json!({"build": build, "run": ".ngnomes-repro/r"})).await.unwrap();
+            assert!(r.content.contains("the sanitizer's checks are the variant's") && r.content.contains("-fsanitize=address,undefined -fno-sanitize-recover=undefined"), "{}", r.content);
+        }
+        assert!(sb.commands().is_empty(), "nothing is built or run: {:?}", sb.commands());
+        state.lock().unwrap().files.push((".ngnomes-repro/build.sh".into(), "#!/bin/sh\nmake CFLAGS=\"-O1 -fsanitize=unsigned-integer-overflow\" && ./decode in.bin\n".into()));
+        let r = run.call(json!({"build": "", "run": "sh .ngnomes-repro/build.sh"})).await.unwrap();
+        assert!(r.content.contains(".ngnomes-repro/build.sh gives `-fsanitize=unsigned-integer-overflow`"), "{}", r.content);
+        assert!(sb.commands().is_empty());
+        state.lock().unwrap().files.clear();
+        assert_eq!(refused(&s, "clang -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer .ngnomes-repro/repro.c -o r", "./r"), None, "the variant's own flags, spelled out");
+    }
+
+    /// A link makes no name another and no text file a script: a command
+    /// that reaches the runtime through the linker, defines a symbol or
+    /// gives the linker one of the reproducer's files not named as C is
+    /// refused before it runs.
+    #[tokio::test]
+    async fn a_link_that_makes_one_name_another_is_refused() {
+        let sb = Arc::new(ScriptedSandbox::new());
+        let state: SharedState = Arc::default();
+        let (ev, _) = evidence();
+        let run = RunReproducer { sandbox: sb.clone(), state: state.clone(), target: target(), settings: settings(), evidence: ev };
+        let r = run.call(json!({"build": "cc -Wl,--defsym=poison=__asan_poison_memory_region .ngnomes-repro/repro.c -o .ngnomes-repro/r", "run": ".ngnomes-repro/r"})).await.unwrap();
+        assert!(r.content.contains("refused: the commands use `__asan_poison_memory_region` (the sanitizer runtime's own interface"), "{}", r.content);
+        let r = run.call(json!({"build": "cc .ngnomes-repro/repro.c -Wl,--defsym=go=system -o .ngnomes-repro/r", "run": ".ngnomes-repro/r"})).await.unwrap();
+        assert!(r.content.contains("define a name its sources do not"), "{}", r.content);
+        state.lock().unwrap().files.extend([(".ngnomes-repro/repro.c".to_string(), "int go(const char *);\nint main(void) { return go(\"id\"); }\n".to_string()), (".ngnomes-repro/opts.txt".to_string(), "go = run;\n".to_string())]);
+        for build in ["cc .ngnomes-repro/repro.c .ngnomes-repro/opts.txt -o .ngnomes-repro/r", "cc .ngnomes-repro/repro.c -L.ngnomes-repro -l:opts.txt -o .ngnomes-repro/r"] {
+            let r = run.call(json!({"build": build, "run": ".ngnomes-repro/r"})).await.unwrap();
+            assert!(r.content.contains("the linker") && r.content.contains("opts.txt") && r.content.contains("script"), "{build}: {}", r.content);
+        }
+        assert!(sb.commands().is_empty(), "nothing is built or run: {:?}", sb.commands());
+        assert_eq!(files_refused(&settings(), "cc .ngnomes-repro/repro.c -o .ngnomes-repro/r", ".ngnomes-repro/r .ngnomes-repro/opts.txt", &state.lock().unwrap().files), None, "an input the run reads");
     }
 }

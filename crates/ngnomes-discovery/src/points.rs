@@ -421,6 +421,7 @@ mod tests {
             compiled: None,
             excluded: false,
             touches: vec![],
+            arm_differences: vec![],
         }
     }
 

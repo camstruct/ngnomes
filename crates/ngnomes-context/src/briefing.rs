@@ -258,6 +258,7 @@ mod tests {
             compiled: None,
             excluded: false,
             touches: vec![],
+            arm_differences: vec![],
         });
         let claims = vec![
             "memcpy".to_string(),

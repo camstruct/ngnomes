@@ -2270,7 +2270,7 @@ impl FuzzReproducer {
                 }
             }
             // Screened as run_reproducer screens a run.
-            if let Some(why) = crate::tools::refused(&self.settings, &build, &run).or_else(|| crate::tools::unscreened_include(&crate::tools::current_files(&self.state))) {
+            if let Some(why) = crate::tools::refused(&self.settings, &build, &run).or_else(|| crate::tools::files_refused(&self.settings, &build, &run, &crate::tools::current_files(&self.state))) {
                 text.push_str(&format!("the replay's commands were refused: {why}\n"));
                 return Ok(text);
             }

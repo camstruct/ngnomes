@@ -253,12 +253,14 @@ fn campaign_paragraph(c: &ngnomes_core::domain::FuzzCampaign, input: Option<&(St
 
 /// A cluster whose reproduction the provider's safeguards refused, as the
 /// index lists it: its representative, how many others the cluster holds,
-/// and the last reproducer files, each by its name and where the store
-/// keeps it.
+/// the last reproducer files, each by its name and where the store keeps
+/// it, and whether a resume narrowed as this scan is
+/// (`reproduction.only_functions`) leaves it as it is.
 pub struct Refused {
     pub candidate: VulnerabilityCandidate,
     pub others: usize,
     pub files: Vec<(String, String)>,
+    pub narrowed_out: bool,
 }
 
 /// `INDEX.md` for the scan: vulnerabilities, then bugs, then the
@@ -305,7 +307,12 @@ pub fn index_markdown(reports: &[(DisclosureReport, VulnerabilityCandidate)], un
     }
     if !refused.is_empty() {
         s.push_str("## Refused by the provider (nothing concluded)\n\n");
-        s.push_str("The provider's safeguards refused the reproduction of each of these clusters, and the refusals ended it: the candidate is neither reproduced nor shown not to reproduce. Set `reproduction.retry_refused = true` and resume the scan with `--only reproduction` to make them again once the model will take them; each new record takes the refused one's place. The files are where the store keeps them, relative to the data directory.\n\n");
+        s.push_str("The provider's safeguards refused the reproduction of each of these clusters, and the refusals ended it: the candidate is neither reproduced nor shown not to reproduce. Set `reproduction.retry_refused = true` and resume the scan with `--only reproduction` to make them again once the model will take them; each new record takes the refused one's place. The files are where the store keeps them, relative to the data directory.");
+        let narrowed = refused.iter().filter(|r| r.narrowed_out).count();
+        if narrowed > 0 {
+            s.push_str(&format!(" This scan narrows reproduction to the functions in `reproduction.only_functions`, and {narrowed} of these have their representative outside them: a resume makes those again once that list names their functions, or is empty."));
+        }
+        s.push_str("\n\n");
         s.push_str("| Verdict | Title | Location | Candidates | Last reproducer files |\n|---|---|---|---|---|\n");
         for r in refused {
             let c = &r.candidate;
@@ -368,12 +375,13 @@ mod tests {
         use ngnomes_core::domain::*;
         let candidate = |title: &str, verdict: Verdict| VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: title.into(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: "lib/ev.c".into(), line_start: 1, line_end: 1 }, function: None, function_name: "wire_to_event".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: Some(Verification { verdict: Some(verdict), ..Default::default() }), priority: 1, triage: None, trigger: Default::default(), created_at: 0 };
         let rows = [
-            super::Refused { candidate: candidate("Wire count | trusted", Verdict::Confirmed), others: 1, files: vec![("repro.c".into(), "scans/s/artifacts/ab12".into()), ("run.sh".into(), "scans/s/artifacts/cd34".into())] },
-            super::Refused { candidate: candidate("Length read past the event", Verdict::Plausible), others: 0, files: vec![] },
+            super::Refused { candidate: candidate("Wire count | trusted", Verdict::Confirmed), others: 1, files: vec![("repro.c".into(), "scans/s/artifacts/ab12".into()), ("run.sh".into(), "scans/s/artifacts/cd34".into())], narrowed_out: false },
+            super::Refused { candidate: candidate("Length read past the event", Verdict::Plausible), others: 0, files: vec![], narrowed_out: true },
         ];
         let index = super::index_markdown(&[], &[], &[], &[], &rows, "s");
         assert!(index.contains("; 0 confirmed candidate(s) not reproduced (unverified, listed below); 2 cluster(s) whose reproduction the provider's safeguards refused, nothing concluded (listed below).\n"), "{index}");
         assert!(index.contains("## Refused by the provider (nothing concluded)") && index.contains("Set `reproduction.retry_refused = true` and resume the scan with `--only reproduction`"), "{index}");
+        assert!(index.contains("This scan narrows reproduction to the functions in `reproduction.only_functions`, and 1 of these have their representative outside them"), "{index}");
         assert!(index.contains("| confirmed | Wire count / trusted | `lib/ev.c` `wire_to_event` | 2 | `repro.c` `scans/s/artifacts/ab12`, `run.sh` `scans/s/artifacts/cd34` |"), "{index}");
         assert!(index.contains("| plausible | Length read past the event | `lib/ev.c` `wire_to_event` | 1 | none written |"), "{index}");
         assert!(!super::index_markdown(&[], &[], &[], &[], &[], "s").contains("Refused by the provider"));

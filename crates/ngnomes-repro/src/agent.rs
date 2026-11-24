@@ -4,11 +4,21 @@
 //! every run's verdict, the last diagnostic) is carried into the next
 //! episode so the agent revises instead of restarting. Early termination
 //! when the file is never reached, and at the provider's second refusal,
-//! which is recorded as such (`Reproducer::refused`). The result is
-//! decided from the runs. A candidate whose bytes decide may also be
-//! offered `fuzz_reproducer`, in a fuzzing container of the cluster's own
-//! (`fuzz`); a match that replays a campaign's input is confirmed by the
+//! which is recorded as such (`Reproducer::refused`). An iteration with a
+//! matched run is the last, whatever became of a later call in it: a
+//! refusal or another error ends the attempts with the match kept. The
+//! result is decided from the runs. A candidate whose bytes decide may also
+//! be offered `fuzz_reproducer`, in a fuzzing container of the cluster's
+//! own (`fuzz`); a match that replays a campaign's input is confirmed by the
 //! own-place rule it matched under.
+//!
+//! Two stops conclude nothing and leave no record, so a resume that runs
+//! the layer again makes the cluster again as it was stored: the
+//! operator's cancel, which stops the cluster at once wherever it is,
+//! before the confirmation run too, and the layer's deadline, met at the
+//! start of an iteration. The operator's skip of one cluster ends it at
+//! the start of its next iteration, and its record stands, the deadline
+//! met there too or not: that is the operator's decision.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -18,7 +28,7 @@ use ngnomes_agent::{AgentConfig, AgentLoop, AgentOutcome, Tool};
 use ngnomes_context::sources::SourceCache;
 use ngnomes_core::config::Tier;
 use ngnomes_core::domain::{DefectCluster, ReproOutcome, Reproducer, SourceInventory, VulnerabilityCandidate};
-use ngnomes_core::error::Result;
+use ngnomes_core::error::{Error, Result};
 use ngnomes_discovery::graph::Graph;
 use ngnomes_discovery::verify::{Callees, Callers, FunctionSource, PathToEntry};
 use ngnomes_orchestrator::LayerContext;
@@ -177,9 +187,11 @@ impl Short for VulnerabilityCandidate {
 /// reports can be watched for. `fuzz` is what the layer offers of
 /// fuzzing: where it is ready and the candidate fits, the cluster gets a
 /// fuzzing container of its own, made at its first campaign and torn down
-/// beside the reproduction container.
+/// beside the reproduction container. `None`: the layer's deadline came
+/// before the cluster concluded anything, and it has no record; a cancel
+/// is `Error::Cancelled`.
 #[allow(clippy::too_many_arguments)]
-pub async fn reproduce(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, image: &str, variant: Variant, coverage_available: bool, dirs: &crate::sanitize::BuildDirs, observe: bool, fuzz: &crate::fuzz::Offer) -> Result<ClusterResult> {
+pub async fn reproduce(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, image: &str, variant: Variant, coverage_available: bool, dirs: &crate::sanitize::BuildDirs, observe: bool, fuzz: &crate::fuzz::Offer) -> Result<Option<ClusterResult>> {
     let started = std::time::Instant::now();
     let cfg = ctx.config.reproduction.clone();
     let coverage_on = cfg.coverage && coverage_available;
@@ -206,9 +218,11 @@ pub async fn reproduce(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<Sou
     }
     let _ = sandbox.destroy().await;
     // In whole seconds, rounded up: a recorded cluster took some time.
-    result.map(|mut r| {
-        r.reproducer.wall_secs = started.elapsed().as_millis().div_ceil(1000) as u64;
-        r
+    result.map(|r| {
+        r.map(|mut r| {
+            r.reproducer.wall_secs = started.elapsed().as_millis().div_ceil(1000) as u64;
+            r
+        })
     })
 }
 
@@ -230,7 +244,7 @@ fn named_by<'a>(files: &'a [(String, String)], build: &str, run: &str) -> Vec<&'
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, variant: Variant, coverage_on: bool, cfg: &ngnomes_core::config::ReproductionConfig, dirs: &crate::sanitize::BuildDirs, observe: bool, fuzzing: Option<Fuzzing>, fuzz_unavailable: Option<&str>) -> Result<ClusterResult> {
+async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Graph>, sources: &Arc<SourceCache>, inventory: &Arc<SourceInventory>, cluster: &DefectCluster, rep: &VulnerabilityCandidate, variant: Variant, coverage_on: bool, cfg: &ngnomes_core::config::ReproductionConfig, dirs: &crate::sanitize::BuildDirs, observe: bool, fuzzing: Option<Fuzzing>, fuzz_unavailable: Option<&str>) -> Result<Option<ClusterResult>> {
     let flags = variant.flags(coverage_on);
     // Prepare the reproducer dir and the coverage shim.
     let prep = ExecOptions::timeout(120);
@@ -334,13 +348,23 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     // had learned, carried as such (what it only read is not otherwise).
     let mut handover = String::new();
     for i in 0..cfg.max_iterations.max(1) {
+        // The operator's cancel: nothing more runs, and no record is
+        // written, so a resume makes the cluster again as it was stored.
+        if ctx.control.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        // The operator's skip of this cluster ends it with what it came
+        // to, and the record stands: the operator's decision about the
+        // cluster, whether or not the deadline has come too.
         if ctx.skip_requested() {
             note.push_str("skipped by the operator; ");
             break;
         }
+        // The layer's deadline cut the cluster short: nothing was
+        // concluded about it, so it has no record, as one no run reached,
+        // and a resume that runs the layer again makes it again.
         if ctx.past(0.95) {
-            note.push_str("layer deadline reached; ");
-            break;
+            return Ok(None);
         }
         let steps = cfg.step_schedule.get(i as usize).or(cfg.step_schedule.last()).copied().unwrap_or(12).max(2);
         state.lock().unwrap().iteration = i;
@@ -373,26 +397,41 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         }
         let agent = AgentLoop::new(provider, tools.clone(), agent_cfg);
         iterations = i + 1;
-        let run = match agent.run(&system, &task).await {
+        let outcome = agent.run(&system, &task).await;
+        // A cancel during the iteration, its last step too, stops the
+        // cluster whatever the step came to: a match is not confirmed.
+        if ctx.control.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        // A run of this iteration that matched ends the loop, whatever
+        // became of a later call in it: the record is decided from that run.
+        let matched_now = state.lock().unwrap().last_matched.is_some();
+        let run = match outcome {
             Ok(r) => r,
             Err(e) if is_budget(&e) => {
                 note.push_str(&format!("stopped: {e}; "));
                 break;
             }
-            Err(ngnomes_core::error::Error::Provider(m)) if is_content_flag(&m) => {
+            Err(Error::Provider(m)) if is_content_flag(&m) => {
                 // The provider's safety layer refused this transcript, not the
                 // task: the next iteration starts a fresh agent whose context is
                 // the carried summary, which usually passes. The second refusal
                 // ends the cluster.
                 flagged += 1;
-                note.push_str(&format!("iteration {} {}; ", i + 1, Reproducer::REFUSAL_NOTE));
-                if flagged >= Reproducer::REFUSALS_THAT_END {
+                note.push_str(&format!("{}; ", Reproducer::refusal_note(i + 1)));
+                if matched_now || flagged >= Reproducer::REFUSALS_THAT_END {
                     break;
                 }
                 continue;
             }
-            Err(ngnomes_core::error::Error::Provider(m)) => {
+            Err(Error::Provider(m)) => {
                 note.push_str(&format!("model unavailable: {m}; "));
+                break;
+            }
+            // A cancel stops at once, match or not (above): the
+            // confirmation would run after it.
+            Err(e) if matched_now && !matches!(e, Error::Cancelled) => {
+                note.push_str(&format!("iteration {} ended after its match: {e}; ", i + 1));
                 break;
             }
             Err(e) => return Err(e),
@@ -475,6 +514,9 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     // campaign's too.
     let mut matched_files: Option<Vec<(String, String)>> = None;
     if let Some(idx) = matched_idx {
+        if ctx.control.cancelled() {
+            return Err(Error::Cancelled);
+        }
         let (build_cmd, run_cmd, plan, script, files, changed, campaign) = {
             let st = state.lock().unwrap();
             let files = st.run_files.get(idx).cloned().unwrap_or_else(|| st.files.clone());
@@ -557,7 +599,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     // Fresh tokens of both of the cluster's providers.
     reproducer.tokens = llm.used() + strong.used();
     let unexpected = st.unexpected();
-    Ok(ClusterResult { tokens: reproducer.tokens, reproducer, unexpected, note: String::new() })
+    Ok(Some(ClusterResult { tokens: reproducer.tokens, reproducer, unexpected, note: String::new() }))
 }
 
 /// A provider error that is the model's safety layer refusing the

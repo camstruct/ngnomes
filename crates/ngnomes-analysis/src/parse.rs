@@ -148,6 +148,40 @@ pub fn function_declarator<'a>(node: Node<'a>) -> Option<Node<'a>> {
     found
 }
 
+/// The text of a macro's replacement without its string and character
+/// literals and its comments: what is left is code.
+pub fn code_of(replacement: &str) -> String {
+    let mut out = String::with_capacity(replacement.len());
+    let mut chars = replacement.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '\'' => {
+                while let Some(d) = chars.next() {
+                    if d == '\\' {
+                        chars.next();
+                    } else if d == c {
+                        break;
+                    }
+                }
+                out.push(' ');
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                let mut last = ' ';
+                for d in chars.by_ref() {
+                    if last == '*' && d == '/' {
+                        break;
+                    }
+                    last = d;
+                }
+                out.push(' ');
+            }
+            '/' if chars.peek() == Some(&'/') => break,
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Strip qualifiers and decoration from a type-ish string: `const struct
 /// foo *` → `foo`.
 pub fn base_type(t: &str) -> String {

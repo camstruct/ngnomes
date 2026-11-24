@@ -22,7 +22,7 @@ provider's cache.
 | Where are known defects lost? | Five of the eight losses were dismissals: some pass had the behaviour in front of it and let it go as harmless, intended or unlikely | [What the lost cases had in common](#what-the-lost-cases-had-in-common) |
 | Given only the files, does a scan find them? | Half: 7 of 14 in one scan of eight curl files by a model's reading, 9 of 13 by the place of the fix, the two agreeing on 6 | [Fourteen known defects in one scan](#fourteen-known-defects-in-one-scan) |
 | And on a project it was never tuned on? | Discovery yes: 16 of 18 at the place of the fix in libXi, 17 by the grader. Reproduction no: one defect found by execution, its losses traced to three defects of the harness, since fixed | [The first held-out set](#the-first-held-out-set-libxi) |
-| How is a change judged? | On scan sets of projects it was not tuned on (87 known defects in seven projects), where "found" means a reproducer that the upstream fix silences | [Two measurements](#two-measurements) |
+| How is a change judged? | On scan sets of projects held out for the layer it changes (80 known defects in six projects held out for every layer), where "found" means a reproducer that the upstream fix silences, read beside how the reproduction of everything else it upheld ended | [Two measurements](#two-measurements) |
 | Does it work end to end? | Yes, for defects a sanitizer can witness: full scans of libexpat, libxml2 and curl ended in reproduced findings with validated patches | [End-to-end scans](#end-to-end-scans) |
 | Is what it confirms a vulnerability? | Mostly not: input alone triggers 10 to 29% of the points a verifier finds real | [Where the points go](#where-the-points-go) |
 | What limits a large scan? | Verifier runs. Thousands of points compete for a few hundred, so the order of the queue decides what is found | [Ordering the verification queue](#ordering-the-verification-queue) |
@@ -61,14 +61,14 @@ the exception, with 21 of its 22 fixed before.
 | Cost | 2.6 M tokens a case | 50 to 90 M tokens for a dozen cases |
 | Used for | a quick diagnostic of one class | **judging a change** |
 
-The rest of this section reports both. Three rules keep the second one
+The rest of this section reports both. Four rules keep the second one
 honest:
 
-- **A project is tuned on or held out, whole.** Everything measured so
-  far was measured on curl and OpenSSL, and changes were made with their
-  misses in view. The other seven projects have been counted (what the
-  facts select) but not scanned. A change is kept when a held-out
-  project's set does not get worse.
+- **A project is tuned on or held out, whole, for each layer.** A
+  project is dev data for a layer once its scans have been read to change
+  that layer, and a change to a layer is kept when the sets of the
+  projects held out for it do not get worse
+  ([which, and why](#held-out-per-layer)).
 - **"Found" is decided by execution.** A model that reads a point and a
   fix agrees with itself only most of the time, and the place of a fix
   cannot tell two defects in the same lines apart (both are measured
@@ -79,9 +79,14 @@ honest:
   that fires on the tree as scanned and falls silent under the fix
   reproduced the defect that fix removes. No patch of ours has to
   resemble the upstream one.
-- **What else was reported is counted.** Each scoreboard gives the
-  upheld points at no known fix and the tokens per defect reached, and a
-  set can be scanned again with every fix applied.
+- **What else was reported is counted, and checked by execution where it
+  can be.** Each scoreboard gives the upheld points at no known fix and
+  the tokens per defect reached, and a set can be scanned again with
+  every fix applied. Beside recall by execution it prints a proxy for
+  precision by execution: how the reproduction of each of those points
+  ended ([below](#precision-beside-recall)).
+- **The code that decides a score is reviewed before a run is paid
+  for** ([below](#the-code-that-decides-a-score)).
 
 `setbench.sh --generate` made 13 scan sets from the cases, by code: per
 project, the tree before one case's fix at which the most cases' fixes
@@ -95,21 +100,207 @@ KiB a set.
 | FFmpeg | held-out | 2 | 17 + 14 | 12 + 12 | resources, bounds |
 | SSSD | held-out | 2 | 15 + 7 | 12 + 7 | bounds, absent fields |
 | krb5 | held-out | 1 | 11 | 10 | resources |
-| libXi | held-out | 1 | 7 | 4 | bounds |
+| libXi | dev | 1 | 7 | 4 | bounds |
 | GnuTLS | held-out | 1 | 6 | 6 | bounds, encodings |
 | Wireshark | held-out | 1 | 6 | 6 | bounds |
 | glibc | held-out | 1 | 4 | 4 | bounds, lifetimes |
 
-122 defects in all, 87 of them in held-out projects, of which 79 were
-fixed after June 2026. The held-out sets are mostly memory safety; the
-tuning so far was mostly on decisions. The first held-out set scanned is
-[libXi's](#the-first-held-out-set-libxi).
+122 defects in all, 80 of them in projects held out for every layer, of
+which 72 were fixed after June 2026. The held-out sets are mostly memory
+safety; the tuning was mostly on decisions until the first held-out set
+scanned, [libXi's](#the-first-held-out-set-libxi), was read to change
+reproduction and discovery: it is dev data now.
 
 One finder's records should not define the target either. For three
-held-out projects, `bench/sets-history.json` holds sets made from the
-records together with the project's own recent fixing commits
-(`selfbench.sh`): libXi 18 defects in five files (7 from the records, 11
-from its history), krb5 15 (11 and 4), GnuTLS 14 (5 and 9).
+projects that were held out when it was made, `bench/sets-history.json`
+holds sets made from the records together with the project's own recent
+fixing commits (`selfbench.sh`): libXi 18 defects in five files (7 from
+the records, 11 from its history), krb5 15 (11 and 4), GnuTLS 14 (5 and
+9).
+
+### Held out, per layer
+
+Reading a held-out project's stored scan to decide what to build tunes
+the tool on that project as surely as scanning a dev project would: the
+next change to the layer read is made with its outcomes in view, and a
+later scan of it measures that change on data it was fitted to. The
+reading is usually of one layer's outcomes, so the hold-out is kept per
+layer. Both sets files name, per layer, the projects that are dev data
+(`dev_by_layer`), and each set carries its split per layer (`splits`;
+patch follows reproduction unless named, and `split`, which older readers
+take, is the discovery split). `setbench.sh --split held-out --layer
+reproduction` runs the sets held out for reproduction, and the
+scoreboard reads each stage with the split of the layer that decides it:
+at the fix with discovery's, reproduced and silenced with
+reproduction's, patched with the patch layer's.
+
+| Project | Discovery | Reproduction, patch | Why |
+|---|---|---|---|
+| curl, OpenSSL | dev | dev | tuned on from the start |
+| libXi | dev | dev | the scan of its set, made while it was held out, was read for a week to fix the reproduction layer, and its stored outcomes (which functions held known defects, what the investigations did there) were read for three discovery measurements that decided what to build |
+| glibc | held-out | held-out | a glibc scan was read once, for two decision investigations, and none of the functions they examined holds a known defect of its set. The callee-targets change read its ledger, its investigation plan and its tree's function names and bodies, and the arm-differences change read its counts |
+| krb5, FFmpeg | held-out | held-out | kept held out for the next reproduction milestone. No scan of theirs has been read to change a layer, but the arm-differences change was made reading their trees' code |
+| GnuTLS, Wireshark | held-out | held-out | no scan of theirs has been read to change a layer, but the arm-differences change was made reading their trees' code |
+| SSSD | held-out | held-out | no scan of it has been read to change a layer; the arm-differences change read its counts |
+
+Two discovery changes, both off by default, read held-out projects while
+they were made, without their scans: arm differences, whose reading and
+noise rules were measured on all the held-out trees and changed on what
+was read in GnuTLS's, Wireshark's, FFmpeg's and krb5's code (a macro
+replacement cut at a comment, a call through a parameter, a declarator
+read in a body, an arm that tests the value it hands a call), and which
+counted glibc's and SSSD's selections and set files; and callee targets,
+which read glibc's ledger, plan and tree. Neither can be judged on a
+project it read. For arm differences no held-out project is clean
+(glibc and SSSD only by counts, if counts are accepted); for callee
+targets every one is but glibc. The projects stay held out for every
+other change.
+
+A project leaves the held-out half of a layer once its scan is read to
+change that layer, and does not come back: `setbench.sh --generate`
+keeps the dev projects of the sets file it writes again, and says which
+it kept. Making a project dev data by hand, since regenerating needs the
+source repositories, means changing both its name in `dev_by_layer` and
+its sets' `splits`: a set whose splits disagree with the file's lists is
+refused, by the scoreboard and by `--split`, rather than read as held
+out by one and as dev data by the other.
+
+### Precision beside recall
+
+Recall has a measure by execution, `silenced`; a count of the upheld
+points at no known fix says nothing of whether they are real. The
+classes that confirm most readily are the ones maintainers answer with
+"not a vulnerability", so a change that raises recall by upholding more
+of everything would read no worse on the count alone. Beside it the
+scoreboard gives, for each such point, how its reproduction ended, by
+code from the scan's records:
+
+| Ending | Means |
+|---|---|
+| reproduced by its own reproducer | a reproducer made for the point matched, with the signal it gave |
+| found by execution while reproducing another | the point is a signal of the target that a reproducer of another point raised, which the reproduction layer promotes to a candidate confirmed by that run: no verifier upheld it, so it is counted apart from the points one did |
+| through its cluster | only its cluster's reproducer matched, made for another member or the representative: a claim of one root cause, not a reproduction of the point. A record promoted from a signal is filed under the cluster it was found in, but its candidate is no member, so it counts for none of them |
+| refused | the provider's safeguards ended the attempt (`Reproducer::was_refused`): nothing was concluded |
+| interrupted | the model stopped answering (`Reproducer::was_interrupted`): nothing was concluded |
+| non-viable | the attempt never reached the candidate's file: nothing was concluded |
+| not reproduced | an attempt concluded without a match |
+| not tried | no attempt was made |
+
+A record ends as the reproduction layer counts it: matched, else
+non-viable, interrupted, refused, or not reproduced. How much the
+promoted signals weigh shows on a copy of the libxml2 trial scan, whose
+reproduction promoted 27 of them. Read as ordinary points with ordinary
+records, those 27 stood among 94 points reproduced by their own
+reproducer, and 11 of 41 points stood among those reproduced through
+their cluster only by a promoted record. Read as above, of its 197 other
+upheld points 67 were reproduced by their own reproducer, 27 were found
+by execution, 30 through their cluster, 71 did not reproduce and 2
+never reached their file.
+
+Recall by execution is read from the check's record (`upstream_check`).
+A record that ran none of the scan's matched reproducers was made before
+them, as when a resumed reproduction replaced them, and is read as no
+check: on the stored libXi scan the check was made on 17 November,
+before its reproduction was resumed, and names none of the reproducers
+the scan has matched since.
+
+It is a proxy: a point that reproduced may still be a defect nobody will
+fix, and one that did not may be real. A run limited to what the
+scoreboard credits (the default beyond discovery) leaves most of these
+points untried, so the proxy is read on a run made with
+`--reproduce-all`. `setscore.py --review-queue` writes the points with
+the lines their verdicts quote, for a reader to judge, and
+`bench/ledger.json` keeps the judgments of readers and maintainers
+(`scripts/ledger.py`). Where it holds judgments of a set's project, the
+scoreboard lists the points that stand where a judged point stood, in its
+class, beside the proxy: a match is a place judged before, never a
+judgment of the new point. A ledger that cannot be read is named there
+and changes nothing else, and the functions a reproduction is limited to
+never read it.
+
+### The code that decides a score
+
+In November the scoreboard and the check were corrected several times
+after runs they had scored were paid for. Through the other members of
+its cluster, one libXi reproducer had counted for five cases; a quote
+whose line held an escape was never at the fix, which moved the curl set
+from 8 to 9 of 13 and libXi's from 15 to 16 of 18; and the check counted
+a run that ran out of time without predicting a hang as silenced. So the
+paths whose code or data decides what a run shows (the generator, the
+scoreboard, the bench scripts, the check and the files of sets and
+cases, and the guard itself) are listed in `bench/measured.json` with
+the digest of their contents at their last review, and a measured run
+starts only while they are as reviewed: `setbench.sh` asks before it
+builds or scans anything, and `stagebench.sh` once its plan is made,
+before its first repeat. `scripts/measured.py status` lists what
+changed since the reviewed commit, and holds a review only while its
+commit holds the contents it names, so a digest pasted into an old
+review reviews nothing; `mark` records a review once those changes have
+been read.
+
+A run lasts hours or days on a checkout that work goes on in, and the
+scoreboard, the generator and the check run from it as each scan ends.
+So the gate keeps what the run started on, path by path, beside the
+run's records (`<run>.measured`), and every later step that reads that
+code asks again (`measured.py since`): each set's scan and its control,
+the limit set on its reproduction, the upstream check and the score,
+and in a staged run each repeat, its check and its score. A step that
+would read code changed during the run is refused, and the scan it
+belongs to stays, to be scored or resumed by hand once the change is
+read. Each record carries the digest of the code that scored it, and a
+summary of records scored by different code says so.
+
+`--unreviewed` runs anyway, on code changed before the run or during it,
+and the run's output says so at its start, at each step that went
+ahead, and again under its scoreboard, with whether the code at the end
+was the code the run started on. Scoring a stored scan again is never
+refused.
+
+### One factor at a time: the protocol
+
+A reproduction run of one set costs tens of millions of tokens and many
+hours, and two runs of the same binary on the same input differ, since
+the model samples. The runs reported below changed the binary, the model
+and the configuration from one to the next, so no difference between
+two of them can be credited to one change. A comparison of two ways of
+running is made under three more rules:
+
+- **Layer 4 is measured on frozen discovery output.** `stagebench.sh`
+  copies a completed scan as its discovery left it and runs reproduction
+  on each copy, resumed with the paths that discovery was given, so
+  every run of every arm starts from the same candidates, limited to the
+  same functions. A change to reproduction is then not also measured
+  against what discovery happened to find. A run that left a cluster
+  untried, cut short by the model or stopped by the scan's token budget
+  is not a measurement and is not scored.
+- **Each arm is repeated, and a difference is tested against the
+  spread.** For each metric, an exact permutation test of the two arms'
+  rank sums gives the chance of a difference at least as large when
+  nothing differs, and a difference counts only where that chance is at
+  most 0.05. The smallest chance arms of a given size can show is that
+  of every value of one arm lying above every value of the other,
+  2/C(a+b, a): one in three at two runs an arm, one in ten at three, one
+  in 35 at four. Four runs an arm are therefore the fewest that can show
+  a difference, and the staged bench makes four. Each metric is tested
+  on its own; the headline is the count of defects whose fix silenced a
+  reproducer.
+- **One factor per comparison.** Every result carries a manifest of what
+  produced it: the binaries by hash and the commit they were built from
+  (`pin.sh`, which counts files git does not track as changes), the
+  configuration as the binary read it, the user's own file included,
+  the models it named and those the run's calls named (with the
+  claude-code provider the name a call asked for, so a configuration
+  that is compared names its models by their full id), the set, the
+  tree, the base scan, the digest of the measurement code before the
+  run and again once the record is scored, and the Docker and claude CLI
+  versions. `compare.py` refuses two arms that differ anywhere but the
+  factor named, an arm whose own runs differ at all, and a run whose
+  binaries or measurement code changed while it ran. The upstream check
+  is measurement code: both arms are checked with one binary unless the
+  comparison names the check as its factor.
+
+Each repeat that completes is checked against the upstream fixes, so
+"found" keeps its meaning: a reproducer that the fix silences.
 
 ### Given the function: the protocol
 
@@ -118,7 +309,14 @@ functions the fix touched (up to twelve, over up to three files), with
 four investigations, six verifications and two second looks. Cheap and
 main tier: Sonnet; strong tier: Opus. The build is skipped, so the fix
 history takes no part. A hash of the case id puts each case in a
-**development** half or a **held-out** half.
+**development** half or a **held-out** half. For scan sets these halves
+are superseded by the split per project ([above](#held-out-per-layer)):
+a project's cases are tuned on or held out together, whatever their
+hashes say. The two curl cases the recent discovery changes were
+designed on, `curl-cve-2026-82209` (callee targets) and
+`curl-cve-2026-92389` (arm differences), are in
+`bench/known.json`'s held-out half, so that half's curl cases hold
+nothing out from those changes.
 
 The rounds below ran on the first version of the cases, whose functions
 were read from the fixes' hunk headers. Git prints there the definition
@@ -365,7 +563,9 @@ run. 184 M tokens (64 M fresh); the discovery layer took 28 M of them.
   functions are "reproduced" by place; execution credits one.
 
 Reproduction is the layer to work on next, and it can only be measured
-by running it.
+by running it. This scan is what the reproduction layer was then fixed
+by, and its outcomes were read for discovery measurements too, so libXi
+is dev data for both layers now ([Held out, per layer](#held-out-per-layer)).
 
 ### What the shapes select
 
@@ -447,6 +647,104 @@ it to 64 and, on Linux, a system header the file includes says 64
 first: shown the 256 alone, a hunter read the value the build skips.
 That put 7 lines back in krb5's count, most of them another header's
 `MIN` or `MAX` beside a file's own, and none in the others'.
+
+**What one arm checks and its sibling does not.** A call that one arm of
+a `switch` or an `else if` chain makes under a test of a struct member,
+and a sibling arm makes without one, of a member the function only
+reads. Counted by the facts pass itself (`arms_report`), each function
+once however many such calls it holds:
+
+| Tree | Functions in the set's files | With an arm difference | Functions in the tree | With an arm difference |
+|---|---|---|---|---|
+| curl, the stored scan's eight files (tuned on) | 201 | 5 | 5,665 | 49 |
+| libXi a340bc0424, the five files of its scan (dev since it was read) | 56 | 1 | 137 | 1 |
+| FFmpeg fd9a8f25a0 | 210 | 3 | 30,912 | 230 |
+| FFmpeg b21727ae6f | 168 | 2 | 31,156 | 230 |
+| glibc | 109 | 0 | 16,871 | 48 |
+| GnuTLS | 114 | 3 | 7,078 | 39 |
+| krb5 | 232 | 3 | 8,199 | 22 |
+| libXi 3a0adabd16 | 55 | 1 | 138 | 1 |
+| SSSD 79821dc9ab | 234 | 0 | 9,552 | 22 |
+| SSSD 42db412156 | 183 | 0 | 9,551 | 22 |
+| Wireshark | 114 | 1 | 137,264 | 266 |
+| The sets held out when it was measured, libXi's among them (the trees: one per project) | 1,419 | 13 | 210,257 | 628 |
+
+- In curl's TFTP client `tftp_send_first` is selected on `UrlState.upload`:
+  `tftp_connect_for_tx` and `tftp_connect_for_rx` are called in the OACK
+  arm after a test of it and in the ACK and DATA arms with none, the two
+  calls the upstream fix guards. On the tree at that fix (63dd390f) the
+  two are gone, and the fix's own new check in the DATA arm of
+  `tftp_receive_packet` makes one, against the ERROR arm. In libXi the
+  one selection is `XInputWireToEvent`'s `memcpy`: the DeviceStateNotify
+  arm tests `classes_reported`, and the two state-notify arms that fix
+  c4cbdcf7 guards do not. The member is filed under
+  `XDeviceStateNotifyEvent`, the type `sev` is first declared with in
+  the function, where that arm's own `sev` is the wire event: a local
+  has the type of its first declaration, as it has for the touches.
+- The measurement that proposed the reading counted pairs (a selection
+  and a callee) with a prototype over a parse of its own: 21 in 14
+  functions of the sets' files, 1,361 in 682 functions of the trees.
+  Before its noise rules the facts pass finds the same 21 in the sets'
+  files, and in the trees the same pairs on every tree but FFmpeg's,
+  GnuTLS's, krb5's and Wireshark's, 1,353 in 679. In each FFmpeg tree
+  one pair more, in a definition the grammar loses and only its second
+  reading holds. In Wireshark three fewer and in GnuTLS one: an arm that
+  tests the value it hands the call (`if (t2i->info_level == -1) … else
+  proto_tree_add_uint(…, t2i->info_level)`, GnuTLS's DANE matcher
+  comparing the two sizes before `memcmp`) had counted as one without
+  the test. In GnuTLS three more and in krb5 two: a macro's replacement
+  is read past the comments in it, where the grammar's reading of it
+  stops, and a call made through a parameter (`gssrpcint_printf args`)
+  is a call: GnuTLS's handshake macro `IMED_RET` and krb5's `L_PRINTF`
+  then call a function that takes a format, and are left out as such.
+- A function-like macro whose replacement calls nothing makes no call:
+  against the facts without the rule, it takes away 17 differences in
+  curl (`STRCONST`, `FALLTHROUGH`, `DEBUGF`, `VERBOSE`), 203 and 213 in
+  the FFmpeg trees (`AVERROR` 160 and 166 of them), 8 in glibc, 14 in
+  GnuTLS and in krb5, 2 in SSSD and 17 in Wireshark. A local that holds
+  a copy of a member is the member where it is tested: it adds 7 in curl
+  and takes one away, adds 40 in each FFmpeg tree and 35 in Wireshark,
+  and up to 4 in the others. FFmpeg's `AVERROR` counted as a call until
+  a declarator read inside a body stopped counting as a function of the
+  tree: after a directive that splits an `else if` chain, error recovery
+  reads `else return AVERROR(EINVAL);` as a declaration. With both rules
+  FFmpeg goes from 281 and 283 functions to 230, Wireshark from 258 to
+  266. In the sets' files the rules took away one FFmpeg function,
+  `ff_get_buffer`, whose `AVERROR` returns were all it had.
+- Each function's prompt showed at most four differences, the first in
+  the order the facts record them (callee by name), and did not say how
+  many it left out. Replayed on dev and trial trees, each whole
+  (`arms_display`, no model; curl's is the tree the change was designed
+  on, and its design measured none of the others), that hid the lines
+  below; every one is shown now, a tested line's text once, up to 40 a
+  function, which none of these reaches:
+
+  | Tree | Functions with a difference | Lines | Hidden by four | Largest function now |
+  |---|---|---|---|---|
+  | cJSON 6d9f244 | 4 | 6 | 0 | `create_patches`, 3 lines, 1,457 characters |
+  | zlib c21cbec | 3 | 6 | 0 | `inflate`, 2 lines, 1,096 characters |
+  | libpng a70313d | 14 | 53 | 18 (34%) | `png_image_read_colormap`, 12 lines, 4,025 characters |
+  | libexpat f1368246 | 4 | 43 | 32 (74%) | `doProlog`, 24 lines, 9,762 characters |
+  | libexpat at 6890c80750's parent | 4 | 44 | 33 (75%) | `doProlog`, 25 lines, 9,778 characters |
+  | libexpat at 4007706509's parent | 3 | 23 | 13 (57%) | `doProlog`, 12 lines, 4,712 characters |
+  | libxml2 2034036d | 81 | 201 | 53 (26%) | `xmlRelaxNGValidateState`, 25 lines, 6,685 characters |
+  | curl, the audit scan's tree (tuned on) | 49 | 91 | 7 (8%) | `http_add_hd`, 7 lines, 2,483 characters |
+  | OpenSSL 6028c0654e | 77 | 233 | 66 (28%) | `run_script_worker`, 34 lines, 9,573 characters |
+
+  In libexpat's history two fixes add the test a sibling arm made: at
+  6890c80750's parent the handler call left unguarded in `doProlog`'s
+  `XML_ROLE_DOCTYPE_CLOSE` arm was the 20th of its 25 lines, and at
+  4007706509's parent the `epilogProcessor` call that ignored a stopped
+  parser was the 2nd of `doContent`'s 9; both are shown now. The block
+  for `tftp_send_first`, its heading and its two lines, is about 1,000
+  characters, some 250 tokens, in every prompt that shows the function;
+  the heading alone is some 650.
+- On Wireshark, the largest held-out tree (137,264 functions in its `.c`
+  files), the facts pass took 3% longer with the arm differences: 380 s
+  against 370 s, and 558 s against 541 s, each pair run side by side on
+  a machine other work shared, with 4% more processor time in both. Its
+  peak memory went from about 660 to 820 MiB: what extraction keeps of
+  the dispatches and the names the files call until every file is read.
 
 **A full scan can ask few of the questions.** On the stored full scan
 of curl the shapes alone make 808 investigation targets (400 decisions,
@@ -772,7 +1070,7 @@ into a memory or resource point.
 | Scan | Raw points | Kept: all it absorbed | Kept: as scans run now | Largest survivors stand for (raw points; functions they came from) |
 |---|---|---|---|---|
 | curl, eight files (tuned on) | 2,708 in 201 functions | 840 | 1,209 | 73, 63, 32, 26 (from 11, 8, 4, 2) → 14, 14, 13, 12 (from 1, 1, 2, 1) |
-| libXi, five files (held out) | 1,111 in 56 functions | 189 | 337 | 91, 89, 44, 38 (from 3, 5, 3, 4) → 19, 19, 17, 15 (from 2, 1, 2, 2) |
+| libXi, five files (held out then, dev data since) | 1,111 in 56 functions | 189 | 337 | 91, 89, 44, 38 (from 3, 5, 3, 4) → 19, 19, 17, 15 (from 2, 1, 2, 2) |
 
 - **Likeness chained.** Each point a survivor absorbed added its words
   to what the next was compared with, so a point unlike the first was
@@ -867,8 +1165,11 @@ model input and output for its 26 calls took 129 KiB compressed.
 
 ## Not yet measured
 
-- The held-out scan sets other than libXi's, and libXi's reproduction
-  again under the fixes it led to.
+- The held-out scan sets (krb5's and FFmpeg's are kept for the next
+  reproduction milestone), and libXi's reproduction again under the
+  fixes it led to, now on dev data.
+- The proxy for precision on a run whose reproduction covers what it
+  upheld (`--reproduce-all`), and the ledger's first judgments.
 - A scan set run through reproduction and patching: which known defects
   a reproducer of the scan stops reproducing under the upstream fix, and
   whether the patches written for them hold.
@@ -881,5 +1182,15 @@ model input and output for its 26 calls took 129 KiB compressed.
 - The fix-history pass and the test of patterns on their own commits on
   any scan (the bench skips the build they need).
 - The trigger forecast on a tree other than curl.
+- What a model makes of an arm difference: whether the line makes a pass
+  raise the point and a verifier keep it, on curl's and libXi's instances,
+  on libexpat's two (at 4007706509's and 6890c80750's parents) and on
+  selections of trees no design read, and how many false points it adds.
+  Until then the line is off by default (`discovery.arm_differences`).
+- The callees a decision's rules name, asked about on a scan set: whether
+  the seats they take find more than the questions they push out, beyond
+  the one controlled case, once a test that follows from the class has
+  taken the place of the share of the tree's names chosen on curl's
+  words. Until then they are off by default (`discovery.callee_targets`).
 - The class a report is given by code against a maintainer's reading.
 - The libxml2 patches under the corrected suite rules.

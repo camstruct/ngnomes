@@ -1300,14 +1300,14 @@ async fn an_investigation_asks_what_a_comparison_leaves_out() {
     // By the facts alone: the one function that takes two `cfg` and reads some of its fields.
     let graph = Graph::load(&c).unwrap();
     let in_scope = store.inventory(c.scan).unwrap().unwrap().sources.into_iter().collect();
-    let targets = hunt::plan(&graph, &Default::default(), &Default::default(), &in_scope, true, 8);
+    let targets = hunt::plan(&graph, None, &Default::default(), &Default::default(), &in_scope, true, 8);
     let completeness: Vec<&hunt::Target> = targets.iter().filter(|t| t.kind == hunt::Kind::Completeness && !t.key.ends_with("#2")).collect();
     assert_eq!(completeness.len(), 1, "{targets:?}");
     // With room to spare, the same question is put a second time.
     assert_eq!(targets.iter().filter(|t| t.label == "completeness: cfg_same (second run)").count(), 1, "{targets:?}");
-    assert_eq!(hunt::plan(&graph, &Default::default(), &Default::default(), &in_scope, true, 1).len(), 1);
+    assert_eq!(hunt::plan(&graph, None, &Default::default(), &Default::default(), &in_scope, true, 1).len(), 1);
     assert!(completeness[0].label == "completeness: cfg_same" && completeness[0].lead.contains("Fields it reads: port, verify\nFields it never touches: ca_set, depth"), "{}", completeness[0].lead);
-    assert!(hunt::plan(&graph, &Default::default(), &Default::default(), &in_scope, false, 8).iter().all(|t| t.kind != hunt::Kind::Completeness), "with the logic class off, its questions are not asked");
+    assert!(hunt::plan(&graph, None, &Default::default(), &Default::default(), &in_scope, false, 8).iter().all(|t| t.kind != hunt::Kind::Completeness), "with the logic class off, its questions are not asked");
 
     let report = DiscoveryLayer::new().run(&c).await.unwrap();
     assert!(report.summary.contains("investigations: 1 run (1 completeness), 1 finding(s)"), "{}", report.summary);
@@ -1400,6 +1400,90 @@ async fn investigations_go_where_the_hunters_point() {
     let (first, second) = (task.find("- [logic, estimate 0.40, trigger: input] ca_set is stored and never consulted when a connection is reused").expect("the better point"), task.find("- [logic, estimate 0.30, trigger: input] verification can be switched off behind an established peer").expect("the other point"));
     assert!(first < second, "best first");
     drop(requests);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// Plays hunters and investigations that find nothing.
+struct NothingMock {
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+#[async_trait]
+impl LlmProvider for NothingMock {
+    fn name(&self) -> &str {
+        "nothing"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        self.requests.lock().unwrap().push(req.clone());
+        let system = req.messages.iter().find(|m| m.role == Role::System).map(|m| m.content.clone()).unwrap_or_default();
+        let mut resp = if system.contains("investigating ONE question") {
+            ChatResponse::calls(vec![ToolCall { id: "h".into(), name: "submit_findings".into(), arguments: json!({"findings": [], "examined": "the decision and what it calls"}) }])
+        } else {
+            ChatResponse::text(json!({"families": [], "points": [], "roles": [], "rules": []}).to_string())
+        };
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+/// A decision the ledger holds to rules calls the function one of them
+/// is about, by its name: with `discovery.callee_targets` that function is
+/// asked about next, as a decision of its own, with the rule that named it
+/// first in its task. Off, as by default until a bench run shows those
+/// seats pay, it is not.
+#[tokio::test]
+async fn the_callee_a_decisions_rules_name_is_asked_about_next() {
+    use ngnomes_core::domain::ProjectRule;
+    let root = std::env::temp_dir().join(format!("ngnomes-named-{}", Uuid::new_v4()));
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/cookie.c"),
+        "#include <time.h>\nstruct cookie { long expires; };\n\nstatic int is_public_suffix(const struct cookie *co, const char *domain, const char *host)\n{\n    /* a domain that is a public suffix is not acceptable for this host */\n    return !psl_acceptable(domain, host);\n}\n\nstatic long expiry_clock(void)\n{\n    return (long)time(NULL);\n}\n\nint cookie_add(struct cookie *co, const char *domain, const char *host)\n{\n    if(is_public_suffix(co, domain, host))\n        return 1;\n    co->expires = expiry_clock();\n    return 0;\n}\n\nint main(void)\n{\n    struct cookie c;\n    return cookie_add(&c, \"example\", \"example\");\n}\n",
+    )
+    .unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let llm = Arc::new(NothingMock { requests: Mutex::new(vec![]) });
+    let mut cfg = investigation_config();
+    assert!(!cfg.discovery.callee_targets, "off by default: a run turns it on");
+    cfg.discovery.callee_targets = true;
+    cfg.discovery.rules = true;
+    cfg.discovery.specialists = false;
+    cfg.discovery.max_points_verified = 0;
+    cfg.discovery.hunts = 2;
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone());
+    // A stored ledger, as a resumed scan has it: "cookie" is in nearly every rule, "public" and "suffix" in one.
+    let rule = |id: &str, rule: &str, quote: &str| ProjectRule { id: id.into(), source: "docs/cookies.md".into(), external: false, quote: quote.into(), rule: rule.into(), subjects: vec![] };
+    let mut rules = vec![
+        rule("r0", "A cookie whose domain is a public suffix is ignored unless the domain is identical to the request host.", "If the domain-attribute is a public suffix and identical to the request-host, let the domain-attribute be the empty string; otherwise ignore the cookie entirely."),
+        rule("r1", "A cookie whose expiry date has passed is removed from the jar.", "When the expiry date of a cookie is in the past, the cookie is removed from the cookie jar."),
+    ];
+    rules.extend((2..20).map(|i| rule(&format!("r{i}"), &format!("Header {i} of a cookie response is parsed in order."), "A cookie response header is parsed in the order it was sent.")));
+    store.put_project_rules(c.scan, rules.clone()).unwrap();
+
+    let report = DiscoveryLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("investigations: 2 run (2 decision; 1 of the decisions at a callee its caller's rules name), 0 finding(s)"), "{}", report.summary);
+    let requests = llm.requests.lock().unwrap().clone();
+    let tasks: Vec<&str> = requests.iter().filter(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains("investigating ONE question"))).map(|r| r.messages[1].content.as_str()).collect();
+    let named = tasks.iter().find(|t| t.contains("WHAT THE FACTS SHOW\n`is_public_suffix`")).expect("the named callee was asked about");
+    assert!(named.contains("`cookie_add` calls it and is held to rule(s) r0, and by its name this function is where they are enforced") && named.contains("the name carries \"public\", \"suffix\""), "{named}");
+    let first = named.lines().find_map(|l| l.strip_prefix("--- rule ")).unwrap_or_default();
+    assert!(first.starts_with("r0 "), "the rule that named it comes first: {named}");
+    // `expiry_clock` carries the word of rule r1 too, but its body is about nothing in it.
+    assert!(!tasks.iter().any(|t| t.contains("`cookie_add` calls it") && t.contains("`expiry_clock`")), "{tasks:?}");
+
+    // Off, as by default: no callee is asked about for its caller's rules.
+    let store = Arc::new(MemoryStore::new());
+    let llm = Arc::new(NothingMock { requests: Mutex::new(vec![]) });
+    cfg.discovery.callee_targets = Config::default().discovery.callee_targets;
+    let c = ctx(&root, store.clone(), llm.clone(), cfg);
+    store.put_project_rules(c.scan, rules).unwrap();
+    let report = DiscoveryLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains(" decision), ") && !report.summary.contains("at a callee its caller's rules name"), "{}", report.summary);
+    assert!(llm.requests.lock().unwrap().iter().all(|r| r.messages.iter().all(|m| !m.content.contains("calls it and is held to rule(s)"))));
     fs::remove_dir_all(&root).ok();
 }
 
@@ -2260,5 +2344,152 @@ async fn variants_of_a_confirmed_point_are_hunted_where_its_anchors_are_used() {
     let c = ctx(&root, Arc::new(MemoryStore::new()), Arc::new(VariantMock { inner: inner.clone() }), cfg);
     let report = DiscoveryLayer::new().run(&c).await.unwrap();
     assert!(!report.summary.contains("variants:") && generalised(&inner) == 0, "{}", report.summary);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A client that dispatches on the kind of a peer's reply: the first arm
+/// checks which way this side asked to go before it starts, the arms for
+/// the replies that each imply a direction do not.
+fn dispatch_fixture() -> PathBuf {
+    let root = std::env::temp_dir().join(format!("ngnomes-arms-{}", Uuid::new_v4()));
+    let files: &[(&str, &str)] = &[
+        ("include/client.h", "struct request { int sending; };\nstruct session { struct request req; int state; };\nint session_reply(struct session *s, int reply);\n"),
+        ("src/client.c", "#include \"client.h\"\nstatic int start_send(struct session *s) { s->state = 1; return 0; }\nstatic int start_receive(struct session *s) { s->state = 2; return 0; }\nint session_reply(struct session *s, int reply)\n{\n  switch(reply) {\n  case 1:\n    if(s->req.sending)\n      return start_send(s);\n    return start_receive(s);\n  case 2:\n    return start_send(s);\n  case 3:\n    return start_receive(s);\n  }\n  return -1;\n}\n"),
+        ("src/main.c", "#include \"client.h\"\nint main(void) { struct session s = {0}; return session_reply(&s, 2); }\n"),
+    ];
+    for (p, body) in files {
+        let full = root.join(p);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, body).unwrap();
+    }
+    root
+}
+
+/// The text shown as the tested line of the first arm difference in a
+/// prompt: `(line N: `quote`)`.
+fn shown_test(prompt: &str) -> Option<String> {
+    let after = prompt.split_once("under a test of `")?.1;
+    let quote = after.split_once(": `")?.1;
+    Some(quote.split_once("`)")?.0.to_string())
+}
+
+/// Plays every reader of the dispatching function: the generalist raises
+/// a decision there, the triage lets it stand, an investigation reports
+/// it with the tested line as evidence and as the rule, and the verifier
+/// confirms it on that line. Every quote is copied from the prompt.
+struct ArmsMock {
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+#[async_trait]
+impl LlmProvider for ArmsMock {
+    fn name(&self) -> &str {
+        "arms"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        self.requests.lock().unwrap().push(req.clone());
+        let system = req.messages.iter().find(|m| m.role == Role::System).map(|m| m.content.clone()).unwrap_or_default();
+        let user = req.messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.clone()).collect::<Vec<_>>().join("\n");
+        // Nothing shown, nothing quoted: the readers of the run without the lines find nothing to stand on.
+        let shown = shown_test(&user);
+        let test = shown.clone().unwrap_or_default();
+        let tools = req.messages.iter().filter(|m| m.role == Role::Tool).count();
+        let mut resp = if system.contains("investigating ONE question") && shown.is_none() {
+            ChatResponse::calls(vec![ToolCall { id: "h".into(), name: "submit_findings".into(), arguments: json!({"findings": [], "examined": "the arms of the switch"}) }])
+        } else if system.contains("VERIFIER") && tools > 0 && shown.is_none() {
+            ChatResponse::calls(vec![ToolCall { id: "v2".into(), name: "submit_verdict".into(), arguments: json!({"verdict": "plausible", "evidence": ["case 2: return start_send(s);"], "reachability_path": ["main", "session_reply"], "severity": "medium", "confidence": 0.5, "attacker_reachable": true, "api_misuse_only": false, "reasoning": "no rule found"}) }])
+        } else if system.contains("investigating ONE question") {
+            ChatResponse::calls(vec![ToolCall {
+                id: "h".into(),
+                name: "submit_findings".into(),
+                arguments: json!({"findings": [{
+                    "function": "session_reply", "title": "a reply of the second kind starts sending whatever this side asked for", "family": "logic", "cwe": "CWE-841",
+                    "landmarks": "case 2 of the switch on the reply", "description": "the first arm tests the direction this side asked for before it starts sending; the second starts on the peer's word alone",
+                    "trigger": "input", "score": 0.7, "expected_signal": "assertion", "severity": "medium",
+                    "evidence": [{"function": "session_reply", "quote": test}, {"function": "session_reply", "quote": "case 2: return start_send(s);"}],
+                    "rule": [{"file": "src/client.c", "quote": test}]}],
+                    "examined": "the arms of the switch"}),
+            }])
+        } else if system.contains("VERIFIER") {
+            if tools == 0 {
+                ChatResponse::calls(vec![ToolCall { id: "v1".into(), name: "function_source".into(), arguments: json!({"name": "session_reply"}) }])
+            } else {
+                ChatResponse::calls(vec![ToolCall {
+                    id: "v2".into(),
+                    name: "submit_verdict".into(),
+                    arguments: json!({"verdict": "confirmed", "evidence": ["case 2: return start_send(s);"], "rule": [{"file": "src/client.c", "quote": test}], "reachability_path": ["main", "session_reply"], "severity": "medium", "confidence": 0.8, "attacker_reachable": true, "api_misuse_only": false, "remaining_cases": [], "reasoning": "the sibling arm tests the direction"}),
+                }])
+            }
+        } else if system.contains("You triage suspicious points") {
+            ChatResponse::text(json!({"points": [{"n": 1, "stands": true, "likelihood": 0.7, "trigger": "input", "reason": "the second arm does not test the direction"}]}).to_string())
+        } else if system.contains("vulnerability hunter screening") && user.contains("Function: session_reply ") {
+            ChatResponse::text(json!({"families": ["logic"], "points": [{"title": "the second kind of reply starts sending without the test the first arm makes", "family": "logic", "cwe": "CWE-841", "landmarks": "case 2 of the switch on the reply", "description": "a peer that answers with the second kind decides the direction", "expected_signal": "assertion", "severity": "medium", "trigger": "input", "score": 0.6, "trigger_scaffold": "", "trigger_conditions": []}]}).to_string())
+        } else {
+            ChatResponse::text(json!({"families": [], "points": [], "roles": [], "rules": []}).to_string())
+        };
+        resp.usage = Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: 0 };
+        resp.model = "mock".into();
+        Ok(resp)
+    }
+}
+
+/// The facts' arm differences are shown wherever the function is read:
+/// by the per-function passes, the triage, the verifier of a point there
+/// and an investigation that starts there. The tested line is shown as
+/// the function has it, and a finding or a verdict that quotes it as the
+/// code that enforces the rule on a sibling path stands on it. Off, as by
+/// default until a bench run shows the lines help, no prompt shows them.
+#[tokio::test]
+async fn every_reader_of_a_dispatch_is_shown_its_arm_differences() {
+    let root = dispatch_fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = Arc::new(ArmsMock { requests: Mutex::new(vec![]) });
+    let mut cfg = Config::default();
+    assert!(!cfg.discovery.arm_differences, "off by default: a run turns them on");
+    cfg.discovery.arm_differences = true;
+    cfg.pipeline.max_parallel_agents = 1;
+    cfg.discovery.history = false;
+    cfg.discovery.rules = false;
+    cfg.discovery.variants = 0;
+    cfg.discovery.challenges = 0;
+    cfg.discovery.hunts = 1;
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone());
+    let report = DiscoveryLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("investigations: 1 run"), "{}", report.summary);
+
+    // The tested line's text is shown once, with the first line that tests it.
+    let lines = "  `start_receive` is called in `case 1` under a test of `request.sending` (line 8: `if(s->req.sending)`) and in `case 3` (line 14) without one\n  `start_send` is called in `case 1` under a test of `request.sending` (line 8) and in `case 2` (line 12) without one\n";
+    let requests = llm.requests.lock().unwrap().clone();
+    // What each reader was given about the function: the prompt of a pass over it, of its point, of an investigation starting there.
+    let shown_to = |what: &str, about: &str| requests.iter().filter(|r| r.messages.iter().any(|m| m.role == Role::System && m.content.contains(what))).map(|r| r.messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.clone()).collect::<String>()).filter(|u| u.contains(about)).collect::<Vec<_>>();
+    for (reader, about) in [("vulnerability hunter screening", "Function: session_reply "), ("You triage suspicious points", "Function: session_reply "), ("VERIFIER", "function: session_reply ("), ("investigating ONE question", "=== session_reply (")] {
+        let prompts = shown_to(reader, about);
+        assert!(!prompts.is_empty(), "{reader} read the function");
+        for p in &prompts {
+            assert!(p.contains(&format!("{}:\n{lines}", ngnomes_discovery::prompts::ARM_DIFFERENCES_HEADING)), "{reader}: {p}");
+        }
+    }
+    assert!(shown_to("VERIFIER", "function: session_reply (").iter().chain(&shown_to("investigating ONE question", "=== session_reply (")).all(|p| p.contains("In `session_reply`, calls one arm of a dispatch")));
+    // A function without a dispatch shows nothing of the kind.
+    assert!(requests.iter().filter(|r| r.messages.iter().any(|m| m.role == Role::User && m.content.contains("Function: main "))).all(|r| r.messages.iter().all(|m| !m.content.contains("calls one arm of a dispatch"))));
+
+    // The finding stands on the tested line, takes the place of the guess it restates, and is confirmed on that line.
+    let cands = store.candidates(c.scan).unwrap();
+    assert_eq!(cands.len(), 1, "{:?}", cands.iter().map(|p| (&p.title, &p.sources)).collect::<Vec<_>>());
+    let finding = &cands[0];
+    assert_eq!(finding.sources, vec!["hunt:decision".to_string(), "generalist".to_string()]);
+    assert!(finding.description.contains("Evidence (session_reply): if(s->req.sending)") && finding.description.contains("Rule (src/client.c): \"if(s->req.sending)\""), "{}", finding.description);
+    assert_eq!(finding.verdict(), Some(Verdict::Confirmed), "a logic point confirmed on the tested line keeps its verdict");
+    assert_eq!(finding.verification.as_ref().unwrap().rule, vec![ngnomes_core::domain::ContractQuote { file: "src/client.c".into(), quote: "if(s->req.sending)".into() }]);
+
+    // Off, as by default: none of the readers is shown the lines.
+    let llm = Arc::new(ArmsMock { requests: Mutex::new(vec![]) });
+    cfg.discovery.arm_differences = Config::default().discovery.arm_differences;
+    let c = ctx(&root, Arc::new(MemoryStore::new()), llm.clone(), cfg);
+    DiscoveryLayer::new().run(&c).await.unwrap();
+    assert!(llm.requests.lock().unwrap().iter().all(|r| r.messages.iter().all(|m| !m.content.contains("calls one arm of a dispatch"))));
     fs::remove_dir_all(&root).ok();
 }

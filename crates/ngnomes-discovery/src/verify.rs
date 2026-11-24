@@ -10,7 +10,7 @@ use ngnomes_agent::fs_tools::{confine, GrepTree, ListDir, ReadFile};
 use ngnomes_agent::{AgentConfig, AgentLoop, AgentOutcome, Tool, ToolResult};
 use ngnomes_context::sources::SourceCache;
 use ngnomes_core::config::Tier;
-use ngnomes_core::domain::{ContractQuote, CweFamily, FunctionRecord, Verdict, Verification, VulnerabilityCandidate};
+use ngnomes_core::domain::{ContractQuote, CweFamily, FunctionRecord, ReportKind, Verdict, Verification, VulnerabilityCandidate, NO_REPORT};
 use ngnomes_core::error::Result;
 use ngnomes_llm::ToolSpec;
 use ngnomes_orchestrator::LayerContext;
@@ -248,6 +248,8 @@ struct VerdictJson {
     external_rule: String,
     #[serde(deserialize_with = "ngnomes_context::sources::flex_string")]
     observable: String,
+    #[serde(deserialize_with = "ngnomes_context::sources::flex_string")]
+    predicted_report: String,
     #[serde(deserialize_with = "flex_bool")]
     fault_only: Option<bool>,
     #[serde(deserialize_with = "or_empty")]
@@ -475,6 +477,26 @@ fn logic_verdict(family: CweFamily, verdict: Verdict, rule: &[ContractQuote]) ->
         verdict
     }
 }
+
+/// The report a verdict may predict for a point of this family, by its
+/// name on the list. A decision that does not hold corrupts nothing: only
+/// the assertion of its rule reports it, when anything does.
+fn report_fits(family: CweFamily, name: &str) -> bool {
+    family != CweFamily::Logic || name == "assertion" || name == NO_REPORT
+}
+
+/// The reports the description of `predicted_report` shows as examples
+/// of how a name reads: one of each sanitizer the builds run, so that no
+/// one kind is offered as the answer.
+const PREDICTED_EXAMPLES: &[&str] = &["asan heap-buffer-overflow", "ubsan signed-integer-overflow", "lsan leak", "tsan data-race"];
+
+/// How `predicted_report` is described to the verifier: what a name is,
+/// with each example in its tool's own words.
+fn predicted_report_description() -> String {
+    let examples: Vec<String> = PREDICTED_EXAMPLES.iter().filter_map(|n| ReportKind::named(n)).map(|k| format!("`{}` for \"{}\"", k.name(), k.says)).collect();
+    format!("unless you reject: the report a run shows when the defect happens, as the reproduction stage reads it: the sanitizer and the kind it names ({}), `assertion` for a failed assert(), `none` when nothing reports it", examples.join(", "))
+}
+
 #[async_trait]
 impl Tool for SubmitVerdict {
     fn spec(&self) -> ToolSpec {
@@ -503,8 +525,9 @@ impl Tool for SubmitVerdict {
                 "remaining_cases":{"type":"array","items":{"type":"string"},"description":"required with `rejected`: every case (an input, a setting, a path, a caller) in which the code you quote does NOT prevent what the point describes, including any you judge harmless, unlikely or intended. An empty list says the quoted code prevents it everywhere"},
                 "writers_checked":{"type":"array","description":"for a rejection whose argument involves a struct field the suspicious function does not touch: every function that writes that field, each with the line where it does, copied verbatim",
                     "items":{"type":"object","properties":{"function":{"type":"string"},"quote":{"type":"string","description":"the line of that function that writes the field, verbatim"}},"required":["function","quote"]}},
-                "external_rule":{"type":"string","description":"for a logic point whose rule is stated only outside the tree: the specification and section (e.g. RFC 6265 section 5.2.5)"},
+                "external_rule":{"type":"string","description":"for a logic point whose rule is stated only outside the tree: the specification (an RFC, the C standard, POSIX, a W3C recommendation, …) and its section, named and numbered as the specification itself does"},
                 "observable":{"type":"string","enum":["write-outside-object","access-after-release","input-as-format","credential-at-unnamed-peer"],"description":"set when the defect, if real, shows as one of the states the reproduction stage decides by code without a sanitizer: a write past a struct member or a pool block; a use of a block after the project's own pool took it back; input used as the format of a printf-family call; a credential sent to a host the application never named (the target took the address from a peer's reply). Leave it out otherwise"},
+                "predicted_report":{"type":"string","enum": ReportKind::names(),"description": predicted_report_description()},
                 "reasoning":{"type":"string"}},
                 "required":["verdict","reasoning","confidence","attacker_reachable","api_misuse_only"]}),
         }
@@ -521,6 +544,16 @@ impl Tool for SubmitVerdict {
         let v = parsed.verdict.trim();
         if !matches!(v, "confirmed" | "plausible" | "rejected") {
             return Ok(ToolResult::error("verdict must be one of confirmed, plausible, rejected"));
+        }
+        // The report a claim predicts is one the reproduction stage reads
+        // a run as, by the name its parser gives it, or none at all.
+        let predicted = parsed.predicted_report.trim();
+        if v != "rejected" && !predicted.is_empty() {
+            match ReportKind::canonical(predicted) {
+                None => return Ok(ToolResult::error(format!("`{predicted}` is not a report the reproduction stage reads a run as. predicted_report is one of: {}", ReportKind::names().join(", ")))),
+                Some(name) if !report_fits(self.family, &name) => return Ok(ToolResult::error(format!("a logic defect corrupts nothing, so no sanitizer reports it: `{name}` would be another defect. predicted_report is `assertion`, the assertion of the rule, or `none` when it shows as a state"))),
+                Some(_) => {}
+            }
         }
         let evidence = parsed.evidence.iter().filter(|e| !e.trim().is_empty()).count();
         if v == "rejected" && evidence == 0 {
@@ -650,6 +683,18 @@ pub(crate) fn which_definition(graph: &Graph, p: &VulnerabilityCandidate) -> Str
     }
     let file = p.primary_location.file.display();
     format!(" The tree defines `{}` more than once: give file \"{file}\" to function_source, path_to_entry, callers, callees and annotation to read the definition this point is about.", p.function_name)
+}
+
+/// What the facts show of the dispatches of a point's function, for its
+/// verifier: the lines the per-function passes and the triage were shown.
+/// Empty when the function has no arm difference.
+fn arms_note(graph: &Graph, sources: &SourceCache, p: &VulnerabilityCandidate) -> String {
+    let block = graph.function_of(p).map(|f| crate::generate::arms_block(sources, f)).unwrap_or_default();
+    if block.is_empty() {
+        block
+    } else {
+        format!("\n\nIn `{}`, {block}", p.function_name)
+    }
 }
 
 fn point_prompt(graph: &Graph, p: &VulnerabilityCandidate) -> String {
@@ -1072,9 +1117,10 @@ pub async fn run(ctx: &LayerContext, graph: &Arc<Graph>, sources: &Arc<SourceCac
         }
         out.rounds += 1;
         carry.tried.extend(order.iter().map(|&i| points[i].id));
+        let arms = |p: &VulnerabilityCandidate| if cfg.arm_differences { arms_note(graph, sources, p) } else { String::new() };
         let jobs: Vec<(usize, String, String, CweFamily, VerdictFacts)> = order
             .iter()
-            .map(|&i| (i, format!("{}{policy_brief}", point_prompt(graph, &points[i])), format!("verify: {} / {}", points[i].function_name, points[i].family.as_str()), points[i].family, VerdictFacts { function: points[i].function, ..base.clone() }))
+            .map(|&i| (i, format!("{}{}{policy_brief}", point_prompt(graph, &points[i]), arms(&points[i])), format!("verify: {} / {}", points[i].function_name, points[i].family.as_str()), points[i].family, VerdictFacts { function: points[i].function, ..base.clone() }))
             .collect();
         let (llm2, tools2, shared2, ctx2, model2, root2) = (Arc::clone(&llm), Arc::clone(&tools), Arc::clone(&shared), ctx.clone(), model.clone(), root.clone());
         let pool = ctx.pool("verification");
@@ -1216,6 +1262,7 @@ fn apply(p: &mut VulnerabilityCandidate, run: ngnomes_agent::AgentRun, model: St
                 rule: j.rule,
                 external_rule: ngnomes_context::sources::cap(j.external_rule.trim(), 300),
                 observable: if p.family.observable_states().contains(&j.observable.trim()) && verdict != Verdict::Rejected { j.observable.trim().to_string() } else { String::new() },
+                predicted_report: if verdict == Verdict::Rejected { String::new() } else { ReportKind::canonical(&j.predicted_report).filter(|name| report_fits(p.family, name)).unwrap_or_default() },
                 fault_only: j.fault_only.unwrap_or(false),
                 policy: if verdict == Verdict::Rejected { Vec::new() } else { j.policy },
                 configuration: ngnomes_context::sources::cap(j.configuration.trim(), 300),
@@ -1366,6 +1413,86 @@ mod tests {
         apply(&mut plain, ngnomes_agent::AgentRun { outcome: AgentOutcome::Finished(verdict(true, false, json!([]))), transcript: vec![], steps: 3, tool_calls: 2, usage: Default::default() }, "m".into());
         assert!(crate::priority::stake(&p) < crate::priority::stake(&plain) / 2.0, "out of policy and fault-only: behind the ones that are neither");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A verdict that does not reject names the report its claim
+    /// predicts from the list the reproduction stage reads runs as, and
+    /// the record keeps it as the list spells it. A name off the list is
+    /// refused, a rejection predicts nothing, and a logic point predicts
+    /// the assertion of its rule or no report.
+    #[tokio::test]
+    async fn a_verdict_names_the_report_its_claim_predicts_from_the_list() {
+        let root = tree();
+        let tool = || SubmitVerdict::new(root.clone(), CweFamily::Spatial);
+        let with = |verdict: &str, report: &str| {
+            let mut v = json!({"verdict": verdict, "evidence": ["p += sizeof(*g)"], "reasoning": "r", "confidence": 0.8, "attacker_reachable": true, "api_misuse_only": false, "predicted_report": report});
+            if verdict == "rejected" {
+                v["remaining_cases"] = json!([]);
+            }
+            v
+        };
+        let off = tool().call(with("confirmed", "alignment fault")).await.unwrap();
+        assert!(off.finish.is_none() && off.content.contains("`alignment fault` is not a report") && off.content.contains("ubsan misaligned") && off.content.contains("none"), "{}", off.content);
+        let recorded = |args: Value| {
+            let mut p = point("f", 0.5, 1);
+            apply(&mut p, ngnomes_agent::AgentRun { outcome: AgentOutcome::Finished(args), transcript: vec![], steps: 3, tool_calls: 2, usage: Default::default() }, "m".into());
+            p.verification.unwrap().predicted_report
+        };
+        for (verdict, report, kept) in [("confirmed", " UBSan  misaligned", "ubsan misaligned"), ("plausible", "none", "none"), ("confirmed", "", "")] {
+            let r = tool().call(with(verdict, report)).await.unwrap();
+            let args = r.finish.unwrap_or_else(|| panic!("{verdict} {report}: {}", r.content));
+            assert_eq!(recorded(args), kept, "{verdict} {report}");
+        }
+        let rejected = tool().call(with("rejected", "alignment fault")).await.unwrap();
+        assert_eq!(recorded(rejected.finish.expect("a rejection is not held to a prediction")), "");
+        // A decision that does not hold corrupts nothing: a logic point
+        // predicts the assertion of its rule, or no report.
+        let logic = || SubmitVerdict::new(root.clone(), CweFamily::Logic);
+        let mut memory = with("plausible", "asan heap-buffer-overflow");
+        memory["external_rule"] = json!("RFC 6265 section 5.2.5");
+        let r = logic().call(memory.clone()).await.unwrap();
+        assert!(r.finish.is_none() && r.content.contains("a logic defect corrupts nothing") && r.content.contains("`asan heap-buffer-overflow` would be another defect"), "{}", r.content);
+        memory["predicted_report"] = json!("assertion");
+        assert!(logic().call(memory.clone()).await.unwrap().finish.is_some());
+        let mut p = point("f", 0.5, 1);
+        p.family = CweFamily::Logic;
+        memory["predicted_report"] = json!("asan heap-buffer-overflow");
+        apply(&mut p, ngnomes_agent::AgentRun { outcome: AgentOutcome::Finished(memory), transcript: vec![], steps: 3, tool_calls: 2, usage: Default::default() }, "m".into());
+        assert_eq!(p.verification.unwrap().predicted_report, "", "nor is one recorded");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The verifier is shown how a report's name reads by one example of
+    /// each sanitizer the builds run, each on the list and in its tool's
+    /// words, so that no one kind is offered as the answer.
+    #[test]
+    fn the_predicted_report_is_described_by_one_example_of_each_tool() {
+        let root = tree();
+        let spec = SubmitVerdict::new(root.clone(), CweFamily::Spatial).spec();
+        std::fs::remove_dir_all(&root).ok();
+        let described = spec.parameters["properties"]["predicted_report"]["description"].as_str().unwrap().to_string();
+        let tools: HashSet<&str> = ngnomes_core::domain::REPORT_KINDS.iter().map(|k| k.tool).filter(|t| *t != "assertion").collect();
+        let shown: Vec<&ReportKind> = PREDICTED_EXAMPLES.iter().map(|n| ReportKind::named(n).unwrap_or_else(|| panic!("{n} is no report on the list"))).collect();
+        assert_eq!(shown.iter().map(|k| k.tool).collect::<HashSet<_>>(), tools, "one example of each tool");
+        assert_eq!(shown.len(), tools.len(), "and no more");
+        for k in shown {
+            assert!(described.contains(&format!("`{}` for \"{}\"", k.name(), k.says)), "{described}");
+        }
+        assert!(described.contains("`assertion`") && described.contains("`none`"), "{described}");
+    }
+
+    /// A rule stated outside the tree is named as its own specification
+    /// numbers it: the verifier is shown several kinds of specification,
+    /// and no one specification or section of one as the form.
+    #[test]
+    fn an_outside_rule_is_described_by_no_one_specification() {
+        let root = tree();
+        let spec = SubmitVerdict::new(root.clone(), CweFamily::Logic).spec();
+        std::fs::remove_dir_all(&root).ok();
+        let external = spec.parameters["properties"]["external_rule"]["description"].as_str().unwrap().to_string();
+        let kinds = ["RFC", "C standard", "POSIX", "W3C"].iter().filter(|k| external.contains(**k)).count();
+        let numbered = external.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit()));
+        assert!(kinds > 1 && !numbered && !external.contains("<number>"), "{external}");
     }
 
     #[tokio::test]

@@ -371,6 +371,69 @@ pub struct ObjectTouch {
     pub callee: Option<String>,
 }
 
+/// A call that one arm of a selection (a `switch`, or an `if` / `else if`
+/// chain) makes under a test of a struct member, and a sibling arm of the
+/// same selection makes without one. It is the shape of a check of this
+/// side's own state (what it asked for, its mode, its role) that a path
+/// chosen by someone else skips (CWE-841), and as often a difference the
+/// arms mean to have: the facts say where, not which.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmDifference {
+    /// The function the arms call.
+    pub callee: String,
+    /// The struct the tested member belongs to, under the name its
+    /// record carries, as touches are filed (`Graph::canonical_type` of
+    /// it is itself); where the tree's types do not say which struct that
+    /// is, the type the access starts from, under its record's name where
+    /// it has one, and empty where the function declares nothing the
+    /// access starts from.
+    pub type_name: String,
+    /// The member; where the tree's types do not say which struct a
+    /// member reached through others belongs to, the path to it from
+    /// `type_name` (`state.upload`).
+    pub field: String,
+    /// The member as the code spells it where the first arm tests it
+    /// (`data->state.upload`); for a test through a local copy, as the
+    /// copy is taken.
+    pub written: String,
+    /// The local the first arm tests the member through, where it tests
+    /// a copy (`up`, after `int up = s->req.sending;`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<String>,
+    /// The line the selection starts on.
+    pub selection_line: u32,
+    /// Arms that test the member on the way to every call of the callee
+    /// they make, each with the line of its first such call and test.
+    pub with: Vec<ArmCall>,
+    /// Arms that call the callee with no test of the member on the way,
+    /// each with the line of its first call.
+    pub without: Vec<ArmCall>,
+}
+
+/// One arm of an [`ArmDifference`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmCall {
+    /// The arm as written: `case TFTP_EVENT_ACK`, `else if (type == 2)`, `else`.
+    pub arm: String,
+    pub call_line: u32,
+    /// The line of the test of the member on the way to the call; none
+    /// on the side without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_line: Option<u32>,
+}
+
+impl ArmDifference {
+    /// The member as code names it: `UrlState.upload`, or as written
+    /// where no type is known.
+    pub fn member(&self) -> String {
+        if self.type_name.is_empty() {
+            self.written.clone()
+        } else {
+            format!("{}.{}", self.type_name, self.field)
+        }
+    }
+}
+
 /// A function definition as parsed from source.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunctionRecord {
@@ -404,6 +467,11 @@ pub struct FunctionRecord {
     #[serde(default)]
     pub excluded: bool,
     pub touches: Vec<ObjectTouch>,
+    /// Calls one arm of a selection makes under a test of a struct member
+    /// and a sibling arm makes without one. Facts stored before these were
+    /// read have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arm_differences: Vec<ArmDifference>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1048,6 +1116,13 @@ pub struct Verification {
     /// puts it ahead of the other plausible points for reproduction.
     #[serde(default)]
     pub observable: String,
+    /// The report the claim predicts a run shows when the defect happens,
+    /// named before reproduction: a `ReportKind::name`, or `none` for a
+    /// defect that shows as no report; empty when the verifier named none.
+    /// Layer 4 matches a run on exactly this report in the predicted place
+    /// even where the family's kinds leave it out.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub predicted_report: String,
     /// The defect is reached only when the environment fails: an
     /// allocation or a system call that returns an error.
     #[serde(default)]
@@ -1107,6 +1182,11 @@ impl Verification {
     /// behaviour is documented, so it is neither reproduced nor reported.
     pub fn documented_misuse(&self) -> bool {
         self.api_misuse_only && !self.contract.is_empty()
+    }
+
+    /// The report the claim predicts, when it predicts one.
+    pub fn predicts(&self) -> Option<&'static ReportKind> {
+        ReportKind::named(&self.predicted_report)
     }
 
     /// The project's own security policy says a defect of this kind is
@@ -1335,6 +1415,121 @@ impl CrashSignature {
         format!("{}|{}|{}", self.tool, self.kind, frames.join("|"))
     }
 }
+
+/// A kind of report a reproduction run is read as: the tool that raised
+/// it and the kind Layer 4's parser names it by (`CrashSignature`), with
+/// what the tool's report says. The list is the reports the harness's
+/// sanitized builds raise (AddressSanitizer with UndefinedBehaviorSanitizer
+/// and LeakSanitizer, or ThreadSanitizer) and a failed assertion; a
+/// verdict names the one its claim predicts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReportKind {
+    pub tool: &'static str,
+    pub kind: &'static str,
+    /// The words of the report's first line, as the tool prints them.
+    pub says: &'static str,
+}
+
+/// What a verdict says of a defect that shows as no report at all.
+pub const NO_REPORT: &str = "none";
+
+impl ReportKind {
+    /// How a verdict names it: the tool and the kind (`ubsan misaligned`),
+    /// or the kind alone where the two are one (`assertion`).
+    pub fn name(&self) -> String {
+        if self.tool == self.kind {
+            self.kind.to_string()
+        } else {
+            format!("{} {}", self.tool, self.kind)
+        }
+    }
+
+    /// The kind a name stands for, without regard to case or spacing.
+    pub fn named(name: &str) -> Option<&'static ReportKind> {
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        REPORT_KINDS.iter().find(|k| k.name().eq_ignore_ascii_case(&name))
+    }
+
+    /// Whether a run's report is one of this kind.
+    pub fn is(&self, sig: &CrashSignature) -> bool {
+        sig.tool == self.tool && sig.kind == self.kind
+    }
+
+    /// Every name a verdict may give, `none` last.
+    pub fn names() -> Vec<String> {
+        REPORT_KINDS.iter().map(ReportKind::name).chain(std::iter::once(NO_REPORT.to_string())).collect()
+    }
+
+    /// A name a verdict gave, as the list spells it; `None` for a name
+    /// that is not on it.
+    pub fn canonical(name: &str) -> Option<String> {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case(NO_REPORT) {
+            return Some(NO_REPORT.to_string());
+        }
+        ReportKind::named(name).map(ReportKind::name)
+    }
+}
+
+const fn report(tool: &'static str, kind: &'static str, says: &'static str) -> ReportKind {
+    ReportKind { tool, kind, says }
+}
+
+/// The reports a claim may predict. The parser's own tests read each
+/// one's words back to its kind.
+pub const REPORT_KINDS: &[ReportKind] = &[
+    report("asan", "heap-buffer-overflow", "heap-buffer-overflow on address"),
+    report("asan", "stack-buffer-overflow", "stack-buffer-overflow on address"),
+    report("asan", "stack-buffer-underflow", "stack-buffer-underflow on address"),
+    report("asan", "dynamic-stack-buffer-overflow", "dynamic-stack-buffer-overflow on address"),
+    report("asan", "global-buffer-overflow", "global-buffer-overflow on address"),
+    report("asan", "container-overflow", "container-overflow on address"),
+    report("asan", "use-after-poison", "use-after-poison on address"),
+    report("asan", "heap-use-after-free", "heap-use-after-free on address"),
+    report("asan", "stack-use-after-return", "stack-use-after-return on address"),
+    report("asan", "stack-use-after-scope", "stack-use-after-scope on address"),
+    report("asan", "double-free", "attempting double-free on"),
+    report("asan", "bad-free", "attempting free on address which was not malloc()-ed"),
+    report("asan", "alloc-dealloc-mismatch", "alloc-dealloc-mismatch (malloc vs operator delete) on"),
+    report("asan", "new-delete-type-mismatch", "new-delete-type-mismatch on"),
+    report("asan", "memcpy-param-overlap", "memcpy-param-overlap: memory ranges overlap"),
+    report("asan", "strcpy-param-overlap", "strcpy-param-overlap: memory ranges overlap"),
+    report("asan", "negative-size-param", "negative-size-param"),
+    report("asan", "requested-allocation-size", "requested allocation size exceeds maximum supported size"),
+    report("asan", "stack-overflow", "stack-overflow on address"),
+    report("asan", "unknown-crash", "unknown-crash on address"),
+    report("asan", "SEGV", "SEGV on unknown address"),
+    report("asan", "BUS", "BUS on unknown address"),
+    report("asan", "FPE", "FPE on unknown address"),
+    report("asan", "ILL", "ILL on unknown address"),
+    report("asan", "ABRT", "ABRT on unknown address"),
+    report("ubsan", "misaligned", "misaligned address"),
+    report("ubsan", "signed-integer-overflow", "signed integer overflow"),
+    report("ubsan", "negation-overflow", "negation of a value that cannot be represented in its type"),
+    report("ubsan", "shift", "shift exponent too large, or left shift of a negative value"),
+    report("ubsan", "division-by-zero", "division by zero"),
+    report("ubsan", "index-out-of-bounds", "index out of bounds for type"),
+    report("ubsan", "object-size", "insufficient space for an object of type"),
+    report("ubsan", "pointer-overflow", "pointer index expression overflowed"),
+    report("ubsan", "null-pointer", "member access within null pointer"),
+    report("ubsan", "invalid-value", "load of value, which is not a valid value for type"),
+    report("ubsan", "vla-bound", "variable length array bound evaluates to non-positive value"),
+    report("ubsan", "missing-return", "execution reached the end of a value-returning function without returning a value"),
+    report("lsan", "leak", "detected memory leaks"),
+    report("tsan", "data-race", "data race"),
+    report("tsan", "heap-use-after-free", "heap-use-after-free"),
+    report("tsan", "lock-order-inversion", "lock-order-inversion (potential deadlock)"),
+    report("tsan", "thread-leak", "thread leak"),
+    report("tsan", "double-lock-of", "double lock of a mutex"),
+    report("tsan", "unlock-of-an", "unlock of an unlocked mutex (or by a wrong thread)"),
+    report("tsan", "destroy-of-a", "destroy of a locked mutex"),
+    report("tsan", "use-of-an", "use of an invalid mutex (e.g. uninitialized or destroyed)"),
+    report("tsan", "read-lock-of", "read lock of a write locked mutex"),
+    report("tsan", "read-unlock-of", "read unlock of a write locked mutex"),
+    report("tsan", "signal-unsafe-call-inside", "signal-unsafe call inside of a signal"),
+    report("tsan", "signal-handler-spoils", "signal handler spoils errno"),
+    report("assertion", "assertion", "Assertion failed"),
+];
 
 /// A program state the reproducer agent predicts for a defect that no
 /// sanitizer reports. The prediction only names what to watch; whether
@@ -1861,12 +2056,30 @@ impl Reproducer {
     }
 
     /// What the reproduction agent notes, after "iteration N", for each
-    /// iteration the provider's safeguards refused. A record written
-    /// before `refused` existed is read by it.
+    /// iteration the provider's safeguards refused (`refusal_note`). A
+    /// record written before `refused` existed is read by it.
     pub const REFUSAL_NOTE: &'static str = "refused by the provider's safeguards";
 
     /// The refusals at which the reproduction agent ends a cluster.
     pub const REFUSALS_THAT_END: u32 = 2;
+
+    /// The note for a refused iteration, numbered from 1, as every
+    /// version of the agent that noted refusals has written it.
+    pub fn refusal_note(iteration: u32) -> String {
+        format!("iteration {iteration} {}", Self::REFUSAL_NOTE)
+    }
+
+    /// The iterations the notes say were refused, in the order noted.
+    pub fn refused_iterations(&self) -> Vec<u32> {
+        self.notes
+            .match_indices(Self::REFUSAL_NOTE)
+            .filter_map(|(at, _)| {
+                let before = self.notes[..at].strip_suffix(' ')?;
+                let number = before.trim_end_matches(|c: char| c.is_ascii_digit());
+                number.ends_with("iteration ").then(|| before[number.len()..].parse().ok()).flatten()
+            })
+            .collect()
+    }
 
     /// Whether refusals ended an attempt of `iterations` iterations,
     /// `refusals` of them refused: the agent ends a cluster at its
@@ -1877,11 +2090,23 @@ impl Reproducer {
     }
 
     /// Ended by the provider's safeguards and not matched: nothing was
-    /// concluded about the candidate. A record written before the flag
-    /// existed is read from its notes, which name each refused iteration.
-    /// A matched record is never refused, whatever its notes say.
+    /// concluded about the candidate. A matched record is never refused,
+    /// whatever its notes say. A record written before the flag existed
+    /// is read from its notes, which name each refused iteration: refused
+    /// when they name its last iteration (`iterations`) and the refusals
+    /// ended it. That holds for every version of the agent: one version
+    /// counted refusals again after an answered iteration, so its record
+    /// can hold two refusals and attempts that went on past them and
+    /// concluded, and such a record's last iteration is not refused.
     pub fn was_refused(&self) -> bool {
-        !self.expected_matched && (self.refused || Self::ended_by_refusals(self.notes.matches(Self::REFUSAL_NOTE).count() as u32, self.iterations))
+        if self.expected_matched {
+            return false;
+        }
+        if self.refused {
+            return true;
+        }
+        let refused = self.refused_iterations();
+        refused.contains(&self.iterations) && Self::ended_by_refusals(refused.len() as u32, self.iterations)
     }
 }
 
@@ -2636,6 +2861,27 @@ mod tests {
         old.iterations = 1;
         old.notes = refusal(1);
         assert!(old.was_refused());
+        // The agent of one version counted refusals again after an
+        // answered iteration: two refusals apart, then attempts that went
+        // on and concluded. Its last iteration was answered.
+        old.iterations = 5;
+        old.notes = format!("{}; {}", refusal(1), refusal(3));
+        assert_eq!(old.refused_iterations(), vec![1, 3]);
+        assert!(!old.was_refused(), "two refusals, then attempts that concluded");
+        // Two refusals apart, the second of the last iteration: that one ended it.
+        old.iterations = 4;
+        old.notes = format!("{}; {}", refusal(2), refusal(4));
+        assert!(old.was_refused());
+        // A refusal the notes give without its iteration is none.
+        old.notes = format!("the provider said it was {}; {}", Reproducer::REFUSAL_NOTE, refusal(4));
+        assert_eq!(old.refused_iterations(), vec![4]);
+        assert!(!old.was_refused(), "one refusal in four iterations");
+        // The text every version of the agent wrote.
+        assert_eq!(Reproducer::refusal_note(12), "iteration 12 refused by the provider's safeguards");
+        old.iterations = 12;
+        old.notes = format!("{}; {}", Reproducer::refusal_note(11), Reproducer::refusal_note(12));
+        assert_eq!(old.refused_iterations(), vec![11, 12]);
+        assert!(old.was_refused());
         // A matched record is never refused, whatever its notes say.
         let mut matched = Reproducer::new(Uuid::new_v4());
         matched.expected_matched = true;
@@ -2694,6 +2940,36 @@ mod tests {
         assert!(Severity::Critical > Severity::Low);
     }
 
+    /// A verdict names the report its claim predicts as the list spells
+    /// it, by tool and kind, case and spacing aside; `none` is a name too.
+    /// A record written before the field existed names none.
+    #[test]
+    fn a_verdict_names_a_report_by_tool_and_kind() {
+        assert_eq!(ReportKind::canonical(" UBSan   misaligned "), Some("ubsan misaligned".into()));
+        assert_eq!(ReportKind::canonical("asan segv"), Some("asan SEGV".into()));
+        assert_eq!(ReportKind::canonical("Assertion"), Some("assertion".into()));
+        assert_eq!(ReportKind::canonical("None"), Some(NO_REPORT.into()));
+        assert_eq!(ReportKind::canonical("misaligned"), None, "the tool is part of the name");
+        assert_eq!(ReportKind::canonical("ubsan runtime-error"), None, "a report the parser could not class predicts nothing");
+        let names = ReportKind::names();
+        let mut unique = names.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len());
+        assert_eq!(names.last().map(String::as_str), Some(NO_REPORT));
+
+        let sig = |tool: &str, kind: &str| CrashSignature { tool: tool.into(), kind: kind.into(), ..Default::default() };
+        let v = Verification { predicted_report: "ubsan misaligned".into(), ..Default::default() };
+        let k = v.predicts().unwrap();
+        assert!(k.is(&sig("ubsan", "misaligned")) && !k.is(&sig("asan", "misaligned")) && !k.is(&sig("ubsan", "null-pointer")));
+        assert!(ReportKind::named("tsan heap-use-after-free").unwrap().is(&sig("tsan", "heap-use-after-free")) && !ReportKind::named("asan heap-use-after-free").unwrap().is(&sig("tsan", "heap-use-after-free")));
+        assert!(Verification { predicted_report: NO_REPORT.into(), ..Default::default() }.predicts().is_none());
+        let old: Verification = serde_json::from_str(r#"{"verdict":"confirmed","observable":"","fault_only":false}"#).unwrap();
+        assert!(old.predicted_report.is_empty() && old.predicts().is_none());
+        assert!(!serde_json::to_string(&old).unwrap().contains("predicted_report"), "an empty one is left out of the record");
+        assert!(serde_json::to_string(&v).unwrap().contains(r#""predicted_report":"ubsan misaligned""#));
+    }
+
     #[test]
     fn cwe_families_map_and_parse() {
         assert_eq!(CweFamily::for_cwe("CWE-416"), Some(CweFamily::Temporal));
@@ -2739,5 +3015,37 @@ mod tests {
         let json = serde_json::to_string(&run).unwrap();
         let back: ScanRun = serde_json::from_str(&json).unwrap();
         assert_eq!(back.id, run.id);
+    }
+
+    /// Facts stored before arm differences were read load as a function
+    /// without any, and a function without any is stored as before.
+    #[test]
+    fn a_function_record_without_arm_differences_reads_and_writes_as_before() {
+        let old = r#"{"id":"00000000-0000-0000-0000-000000000000","file":"lib/a.c","name":"f","signature":"int f(void)","params":[],"return_type":"int","line_start":1,"line_end":3,"body_hash":"","is_static":false,"calls":[],"entry":null,"reachable":false,"call_depth":null,"compiled":null,"touches":[]}"#;
+        let mut f: FunctionRecord = serde_json::from_str(old).unwrap();
+        assert!(f.arm_differences.is_empty() && !f.excluded);
+        assert!(!serde_json::to_string(&f).unwrap().contains("arm_differences"));
+        let d = ArmDifference {
+            callee: "start_send".into(),
+            type_name: "request".into(),
+            field: "sending".into(),
+            written: "s->req.sending".into(),
+            through: None,
+            selection_line: 2,
+            with: vec![ArmCall { arm: "case R_OPTIONS".into(), call_line: 5, test_line: Some(4) }],
+            without: vec![ArmCall { arm: "case R_ACK".into(), call_line: 9, test_line: None }],
+        };
+        assert_eq!(d.member(), "request.sending");
+        f.arm_differences.push(d.clone());
+        let json = serde_json::to_string(&f).unwrap();
+        assert!(json.contains(r#""without":[{"arm":"case R_ACK","call_line":9}]"#) && !json.contains("through"), "{json}");
+        let back: FunctionRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.arm_differences, vec![d.clone()]);
+        // A test through a local copy names the local.
+        let copy = ArmDifference { through: Some("up".into()), ..d.clone() };
+        let json = serde_json::to_string(&copy).unwrap();
+        assert!(json.contains(r#""through":"up""#), "{json}");
+        assert_eq!(serde_json::from_str::<ArmDifference>(&json).unwrap(), copy);
+        assert_eq!(ArmDifference { type_name: String::new(), ..d }.member(), "s->req.sending", "a member no declaration types is named as written");
     }
 }

@@ -91,26 +91,63 @@ impl Ledger {
     /// The rules `function` is checked against and the passages nearest
     /// to it, rendered for the prompt.
     pub fn brief(&self, function: Uuid) -> Option<String> {
-        let rules = self.sites.get(&function).map(Vec::as_slice).unwrap_or_default();
-        let passages = self.passage_sites.get(&function).map(Vec::as_slice).unwrap_or_default();
+        self.brief_with(function, &[])
+    }
+
+    /// The rules `function` is held to where it is shown with the rules
+    /// `first` (indices into `rules`) ahead of its own: those of a caller
+    /// that, by its name, this function enforces. No more than a function
+    /// is checked against.
+    pub fn held_to(&self, function: Uuid, first: &[usize]) -> Vec<usize> {
+        let own = self.sites.get(&function).map(Vec::as_slice).unwrap_or_default();
+        let mut rules: Vec<usize> = Vec::new();
+        for &i in first.iter().chain(own) {
+            if i < self.rules.len() && !rules.contains(&i) {
+                rules.push(i);
+            }
+        }
+        rules.truncate(RULES_PER_FUNCTION);
+        rules
+    }
+
+    /// `brief` with the rules `first` ahead of the function's own
+    /// (`held_to`), and the passages they were read from ahead of its own
+    /// passages, no more of them than a function is shown of its own.
+    pub fn brief_with(&self, function: Uuid, first: &[usize]) -> Option<String> {
+        let rules = self.held_to(function, first);
+        let mut passages: Vec<usize> = Vec::new();
+        for i in first.iter().filter_map(|&r| self.home(r)).chain(self.passage_sites.get(&function).into_iter().flatten().copied()) {
+            if !passages.contains(&i) {
+                passages.push(i);
+            }
+        }
+        passages.truncate(PASSAGES_PER_FUNCTION);
         if rules.is_empty() && passages.is_empty() {
             return None;
         }
         let mut out = String::new();
         if !rules.is_empty() {
             out.push_str("=== rules this code is held to (each quoted from the project's documents or from a specification they link to) ===\n");
-            for &i in rules {
+            for &i in &rules {
                 let r = &self.rules[i];
                 out.push_str(&format!("\n--- rule {} ({}{})\nrequires: {}\npassage: \"{}\"\n", r.id, r.source, if r.external { ", outside the tree" } else { "" }, r.rule, ngnomes_context::sources::cap(&squeeze(&r.quote), MAX_PASSAGE_SHOWN)));
             }
         }
         // A rule is one sentence distilled from a passage; what the
         // distillation left out is still in the passage.
-        for &i in passages {
+        for &i in &passages {
             let p = &self.passages[i];
             out.push_str(&format!("\n=== passage of {}{}, verbatim ===\n{}\n", p.source, if p.external { " (outside the tree)" } else { "" }, p.text.trim()));
         }
         Some(out)
+    }
+
+    /// The passage rule `i` was read from: the one of its source that
+    /// holds its quote, as `passages_of_rules` finds it.
+    fn home(&self, i: usize) -> Option<usize> {
+        let r = self.rules.get(i)?;
+        let quote = squeeze(&r.quote);
+        self.passages.iter().position(|p| p.source == r.source && squeeze(&p.text).contains(&quote))
     }
 
     /// A point that quotes one of `function`'s passages: the quote, if
@@ -274,16 +311,37 @@ pub fn chunks(text: &str) -> Vec<String> {
     }
     out
 }
+
 /// Share of the ledger's rules that may use a word by which a rule names
 /// a function.
 pub const NAMING_IN_RULES: f64 = 0.05;
 /// Share of the tree's function names that may carry such a word (at
 /// least one name always may): a library prefix, or a verb such as
-/// parse or cleanup, is in many names and names none of them.
+/// parse or cleanup, is in many names and names none of them. The value
+/// was chosen by reading one tuned-on project's word list, and as a share
+/// it lets more words through the larger a tree is; it must be replaced,
+/// by a test that does not grow with the tree and follows from the class,
+/// before `discovery.callee_targets` is switched on.
 pub const NAMING_IN_NAMES: f64 = 0.005;
 /// Words a named function's body must share with the rule, as `plan`
 /// asks of a function whose name shares nothing with a rule.
 pub const NAMING_BODY_WORDS: usize = 3;
+
+/// The tests by which a rule names a function (`CalleeNaming`): how few
+/// rules may use the word, how few of the tree's names may carry it, and
+/// how many words the function's body must share with the rule.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Floors {
+    pub in_rules: f64,
+    pub in_names: f64,
+    pub body_words: usize,
+}
+
+impl Floors {
+    /// The tests an investigation's callee must pass to be asked about
+    /// (`hunt::at_callees`). Other values are for measuring these.
+    pub const STRICT: Floors = Floors { in_rules: NAMING_IN_RULES, in_names: NAMING_IN_NAMES, body_words: NAMING_BODY_WORDS };
+}
 
 /// Which function a rule is enforced in, as far as the names say it.
 ///
@@ -297,13 +355,16 @@ pub const NAMING_BODY_WORDS: usize = 3;
 /// of the functions in question carry does not say which of them. So a
 /// rule names a function by a word that few rules use and few names
 /// carry, that no other function in question carries, and only where
-/// the function's body shares words with the rule beyond its name.
-#[derive(Debug, Default)]
+/// the function's text (its signature too, as `plan` counts it) shares
+/// words with the rule: a name that matches by accident heads a body
+/// about something else.
+#[derive(Debug)]
 pub struct CalleeNaming {
     of_rule: Vec<BTreeSet<String>>,
     in_rules: HashMap<String, usize>,
     in_names: HashMap<String, usize>,
     names: usize,
+    floors: Floors,
 }
 
 /// A function an investigation can read: the one it starts from, or
@@ -335,6 +396,11 @@ fn words_of_name(name: &str) -> BTreeSet<String> {
 impl CalleeNaming {
     /// The ledger's rules, and the name of every function of the tree.
     pub fn new<'a>(rules: &[ProjectRule], names: impl IntoIterator<Item = &'a str>) -> Self {
+        Self::with_floors(rules, names, Floors::STRICT)
+    }
+
+    /// The same under other tests than the strict ones.
+    pub fn with_floors<'a>(rules: &[ProjectRule], names: impl IntoIterator<Item = &'a str>, floors: Floors) -> Self {
         let of_rule: Vec<BTreeSet<String>> = rules.iter().map(words_of_rule).collect();
         let mut in_rules: HashMap<String, usize> = HashMap::new();
         for w in of_rule.iter().flatten() {
@@ -347,22 +413,34 @@ impl CalleeNaming {
                 *in_names.entry(w).or_insert(0) += 1;
             }
         }
-        Self { of_rule, in_rules, in_names, names: count }
+        Self { of_rule, in_rules, in_names, names: count, floors }
     }
 
     /// The words by which rule `rule` names a function called `name`,
     /// before the other functions in question are looked at.
     pub fn words(&self, rule: usize, name: &str) -> Vec<String> {
         let Some(of_rule) = self.of_rule.get(rule) else { return Vec::new() };
-        let few_rules = self.of_rule.len() as f64 * NAMING_IN_RULES;
-        let few_names = (self.names as f64 * NAMING_IN_NAMES).max(1.0);
+        let few_rules = self.of_rule.len() as f64 * self.floors.in_rules;
+        let few_names = (self.names as f64 * self.floors.in_names).max(1.0);
         let count = |m: &HashMap<String, usize>, w: &String| m.get(w).copied().unwrap_or(0) as f64;
         words_of_name(name).into_iter().filter(|w| of_rule.contains(w) && count(&self.in_rules, w) <= few_rules && count(&self.in_names, w) <= few_names).collect()
     }
 
+    /// How many of the ledger's rules use `word`, and how many of the
+    /// tree's function names carry it.
+    pub fn rarity(&self, word: &str) -> (usize, usize) {
+        (self.in_rules.get(word).copied().unwrap_or(0), self.in_names.get(word).copied().unwrap_or(0))
+    }
+
+    /// The words the rule and a body share, as the body test counts them.
+    pub fn shared_with_body(&self, rule: usize, body: &str) -> usize {
+        let body: BTreeSet<String> = words(body).into_iter().filter(|w| !common(w)).collect();
+        self.of_rule.get(rule).map(|ws| ws.intersection(&body).count()).unwrap_or(0)
+    }
+
     /// Of `readable`, the functions each of `rules` names: by a word of
     /// `words` that no other name of `readable` carries, with a body that
-    /// shares at least `NAMING_BODY_WORDS` words with the rule.
+    /// shares at least `floors.body_words` words with the rule.
     pub fn enforced_in(&self, rules: &[usize], readable: &[Readable]) -> Vec<Enforced> {
         let mut carried: HashMap<String, usize> = HashMap::new();
         for f in readable {
@@ -377,8 +455,7 @@ impl CalleeNaming {
                 if words_named.is_empty() {
                     continue;
                 }
-                let body: BTreeSet<String> = words(f.body).into_iter().filter(|w| !common(w)).collect();
-                if self.of_rule[rule].intersection(&body).count() >= NAMING_BODY_WORDS {
+                if self.shared_with_body(rule, f.body) >= self.floors.body_words {
                     out.push(Enforced { rule, function: f.id, words: words_named });
                 }
             }
@@ -386,7 +463,6 @@ impl CalleeNaming {
         out
     }
 }
-
 
 /// The `n` passages of a document that matter most to the scanned code,
 /// in document order.
@@ -1033,7 +1109,7 @@ mod tests {
     }
 
     fn function(name: &str) -> FunctionRecord {
-        FunctionRecord { id: Uuid::new_v4(), file: "lib/store.c".into(), name: name.into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: 1, line_end: 2, body_hash: String::new(), is_static: true, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![] }
+        FunctionRecord { id: Uuid::new_v4(), file: "lib/store.c".into(), name: name.into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: 1, line_end: 2, body_hash: String::new(), is_static: true, calls: vec![], entry: None, reachable: true, call_depth: None, compiled: None, excluded: false, touches: vec![], arm_differences: vec![] }
     }
 
     fn rule(id: &str, rule: &str, quote: &str, subjects: &[&str]) -> ProjectRule {

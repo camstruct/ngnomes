@@ -455,6 +455,7 @@ pub fn merge(facts: &mut Facts, found: &[ClangFunction], tables: &[ClangTable], 
                     compiled: Some(true),
                     excluded: false,
                     touches: vec![],
+                    arm_differences: vec![],
                 });
                 index.insert((rel, cf.name.clone()), facts.functions.len() - 1);
                 stats.functions_added += 1;
@@ -494,7 +495,7 @@ mod tests {
     #[test]
     fn definitions_absent_from_a_parsed_unit_are_excluded() {
         let root = PathBuf::from("/nonexistent");
-        let rec = |file: &str, name: &str, a: u32, b: u32| FunctionRecord { id: uuid::Uuid::new_v4(), file: PathBuf::from(file), name: name.into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: a, line_end: b, body_hash: "x".into(), is_static: false, calls: vec![], entry: None, reachable: false, call_depth: None, compiled: None, excluded: false, touches: vec![] };
+        let rec = |file: &str, name: &str, a: u32, b: u32| FunctionRecord { id: uuid::Uuid::new_v4(), file: PathBuf::from(file), name: name.into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: a, line_end: b, body_hash: "x".into(), is_static: false, calls: vec![], entry: None, reachable: false, call_depth: None, compiled: None, excluded: false, touches: vec![], arm_differences: vec![] };
         let mut facts = Facts::default();
         // tls.c: `send` defined in both arms of an #ifdef, `other_backend` only without the feature.
         facts.functions.push(rec("lib/tls.c", "send", 10, 20));
@@ -577,7 +578,7 @@ mod tests {
         std::fs::write(root.join("src/t.c"), "#include <string.h>\n#define LOCAL static\nstruct pkt { char buf[8]; };\nLOCAL int helper(int n) { return n + 1; }\nint entry(struct pkt *p, const char *s)\n{\n    if (helper(1) > 0)\n        memcpy(p->buf, s, 8);\n    return helper(2);\n}\n").unwrap();
         let mut facts = Facts::default();
         // Tree-sitter saw `entry` but not the macro-prefixed `helper`, and missed one call.
-        facts.functions.push(FunctionRecord { id: uuid::Uuid::new_v4(), file: PathBuf::from("src/t.c"), name: "entry".into(), signature: "int entry(struct pkt *p, const char *s)".into(), params: vec![], return_type: "int".into(), line_start: 5, line_end: 10, body_hash: "x".into(), is_static: false, calls: vec!["memcpy".into()], entry: None, reachable: false, call_depth: None, compiled: None, excluded: false, touches: vec![] });
+        facts.functions.push(FunctionRecord { id: uuid::Uuid::new_v4(), file: PathBuf::from("src/t.c"), name: "entry".into(), signature: "int entry(struct pkt *p, const char *s)".into(), params: vec![], return_type: "int".into(), line_start: 5, line_end: 10, body_hash: "x".into(), is_static: false, calls: vec!["memcpy".into()], entry: None, reachable: false, call_depth: None, compiled: None, excluded: false, touches: vec![], arm_differences: vec![] });
         let found = parse_ast(AST);
         let stats = merge(&mut facts, &found, &[], "/work", &root);
         assert_eq!(stats, MergeStats { files: 1, functions_seen: 2, functions_added: 1, calls_added: 1, marked_compiled: 1 });
@@ -619,7 +620,7 @@ static int PREFIX(scanLt)(int n) {
 ").unwrap();
         let mut facts = Facts::default();
         let id = uuid::Uuid::new_v4();
-        facts.functions.push(FunctionRecord { id, file: PathBuf::from("lib/tok_impl.c"), name: "scanLt".into(), signature: "static int PREFIX(scanLt)(int n)".into(), params: vec![], return_type: "int".into(), line_start: 2, line_end: 4, body_hash: "x".into(), is_static: true, calls: vec!["scanEnd".into()], entry: None, reachable: false, call_depth: None, compiled: None, excluded: false, touches: vec![] });
+        facts.functions.push(FunctionRecord { id, file: PathBuf::from("lib/tok_impl.c"), name: "scanLt".into(), signature: "static int PREFIX(scanLt)(int n)".into(), params: vec![], return_type: "int".into(), line_start: 2, line_end: 4, body_hash: "x".into(), is_static: true, calls: vec!["scanEnd".into()], entry: None, reachable: false, call_depth: None, compiled: None, excluded: false, touches: vec![], arm_differences: vec![] });
         let stats = merge(&mut facts, &ast.functions, &ast.tables, "/work", &root);
         assert_eq!(stats.functions_added, 0, "matched by line range, not duplicated");
         assert_eq!(facts.functions.len(), 1);

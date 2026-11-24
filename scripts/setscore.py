@@ -3,7 +3,7 @@
 
   setscore.py SETS.json SET_ID SCAN_DIR SRC_REPO [--window N] [--cutoff YYYY-MM-DD]
               [--grade GRADER PROVIDER] [--checked FILE] [--control-of TREE RECORD]
-              [--json OUT] [--quiet] [--only-functions]
+              [--json OUT] [--quiet] [--only-functions] [--review-queue OUT.jsonl] [--ledger FILE]
   setscore.py --summary [--cutoff YYYY-MM-DD] OUT.json…
   setscore.py --status SCAN_DIR [LAYER]
 
@@ -56,6 +56,47 @@ Beside the cases: what else the scan upheld (points at no known fix),
 and what the scan cost, per defect it reached. A scan that did not
 complete is scored as it stands, and the table says how it ended.
 
+Recall is measured by execution (`silenced`); whether the other upheld
+points are real is not, so beside it stands a proxy by execution: how
+each such point's reproduction ended. A reproducer of its own matched
+(with the signal it gave); the point was itself found by execution, a
+signal of the target raised while another point was reproduced, which
+the reproduction layer promotes to a candidate confirmed by its run and
+no verifier ever upheld; only its cluster's reproducer matched, made for
+another member or the representative, which is a claim of one root
+cause and no more (a promoted record is filed under the cluster it was
+found in, but its candidate is no member, so it reproduces none of
+them); the attempt concluded without a match; it never reached the
+candidate's file (`non-viable`), the provider's safeguards ended it
+(`refused`, as Reproducer::was_refused reads a record) or the model cut
+it short (`interrupted`, Reproducer::was_interrupted), and none of these
+concluded anything; or no attempt was made, as for most of them when
+reproduction was limited to what the scoreboard credits. The --json
+record carries it per point (`other_upheld`), and --review-queue writes
+those points, with the lines their verdicts quote, for a reader to
+judge. Judgments of readers and maintainers are kept in
+bench/ledger.json (scripts/ledger.py; --ledger names another file);
+where it holds judgments of the set's project, the points that stand
+where a judged point stood, in its class, are listed beside the proxy:
+as matches, never as decisions. A ledger that cannot be read is named
+there and changes nothing else.
+
+A check record (--checked) that ran none of the scan's matched
+reproducers was made before them, as when a resume replaced them: it is
+read as no check. The --json record carries the digest of the
+measurement code that scored it (scripts/measured.py digest), and
+--summary says when its records were scored by different code.
+
+A set is dev or held-out per layer (`splits`: a project whose scans
+were read to change a layer is dev data for that layer), so "by half"
+reads each stage with the split of the layer that decides it: at the
+fix with discovery's, reproduced and silenced with reproduction's,
+patched with the patch layer's. A sets file written before `splits`
+has its one `split` for every layer. Where the file names each layer's
+dev projects (`dev_by_layer`), a set's `splits` must agree with them,
+and one that does not is refused: a project added to a list by hand
+would otherwise still be read as held out.
+
 --control-of TREE RECORD scores the scan of a set's control: TREE is a
 checkout of the set's commit with the set's fixes applied, and RECORD
 the cases whose fix is in it (both written by `casegen.py control`). A
@@ -71,14 +112,169 @@ the points upheld at a fix. setbench.sh writes them to
 `reproduction.only_functions` once discovery is over.
 
 --summary adds up the records several runs wrote with --json, leaving
-out, by name, a scan that did not complete. --status prints how a scan
-ended: `Completed` only when it completed, and with LAYER only when it
-also ran that layer. Nothing here knows any project.
+out, by name, a scan that did not complete; a file given that is no
+scored record (a run report beside one) is passed over. --status prints
+how a scan ended: `Completed` only when it completed, and with LAYER
+only when it also ran that layer. Nothing here knows any project.
 """
 import json, os, re, subprocess, sys
 
 STAGES = ["never raised", "not verified", "rejected", "elsewhere", "at the fix", "reproduced", "silenced", "patched"]
 UPHELD = ("confirmed", "plausible")
+HERE = os.path.dirname(os.path.abspath(__file__))
+# The judgments the points of a scan are shown beside (scripts/ledger.py).
+LEDGER = os.path.join(os.path.dirname(HERE), "bench", "ledger.json")
+# The stages "by half" counts, counted as the summary's first line counts
+# them, each with the layer whose split it is read with.
+BY_LAYER = (("at the fix", "discovery", lambda r: bool(r["at_fix"])),
+            ("reproduced", "reproduction", lambda r: bool(r["reproduced"] or r["silenced"])),
+            ("silenced by its fix", "reproduction", lambda r: bool(r["silenced"])),
+            ("patched", "patch", lambda r: bool(r["patched"])))
+# How the reproduction of a point upheld at no known fix ended, what
+# shows most first; the first three with the signal a matched run gave.
+REPRODUCTION = ("own reproducer", "found by execution", "through its cluster", "not reproduced", "non-viable", "refused", "interrupted", "not tried")
+SIGNALLED = REPRODUCTION[:3]
+
+
+def splits_of(st, data=None):
+    """A set's split per layer: its `splits`, or in a file written before
+    them its one `split` for every layer. Patch follows reproduction
+    unless it is named. `data` is the sets file the set is read from:
+    where it names each layer's dev projects (`dev_by_layer`, patch
+    following reproduction unless named, as casegen.py writes it), the
+    set's splits must be the ones those lists give, or it is refused."""
+    given = st.get("splits") or {}
+    discovery = given.get("discovery") or st.get("split")
+    reproduction = given.get("reproduction") or discovery
+    splits = {"discovery": discovery, "reproduction": reproduction, "patch": given.get("patch") or reproduction}
+    by = (data or {}).get("dev_by_layer")
+    if isinstance(by, dict):
+        lists = dict(by)
+        lists.setdefault("patch", by.get("reproduction") or [])
+        listed = {layer: "dev" if st.get("project") in (lists.get(layer) or []) else "held-out" for layer in splits}
+        wrong = ["%s %s, where dev_by_layer makes it %s" % (layer, splits[layer], listed[layer]) for layer in splits if splits[layer] != listed[layer]]
+        if wrong:
+            sys.exit("set %s of project %s: its split disagrees with the file's dev_by_layer (%s). Edit the set's `splits` and `split`, "
+                     "or the list, so the two say the same" % (st.get("id"), st.get("project"), "; ".join(wrong)))
+    return splits
+
+
+def half(row, layer):
+    """The split a row is read with for a layer: its set's, or in a
+    record written before `splits`, its one `split`."""
+    return (row.get("splits") or {}).get(layer) or row.get("split") or "other"
+
+
+def signal(r):
+    """What a reproducer's run showed: the tool and the kind of its
+    signature (`asan heap-buffer-overflow`), or else its outcome."""
+    s = r.get("signature") or {}
+    tool, kind = s.get("tool") or "", s.get("kind") or ""
+    if tool and kind and tool != kind:
+        return "%s %s" % (tool, kind)
+    return kind or tool or r.get("outcome") or None
+
+
+def trigger_of(p):
+    """Verification::trigger: who decides the trigger, as the verifier
+    found it. A rejection and a placeholder verdict say nothing."""
+    v = p.get("verification") or {}
+    if v.get("verdict") in (None, "rejected") or (not v.get("evidence") and (v.get("reasoning") or "").startswith("verifier ")):
+        return "unknown"
+    if v.get("fault_only"):
+        return "fault"
+    return "input" if v.get("attacker_reachable") and not v.get("api_misuse_only") else "caller"
+
+
+def by_execution(p):
+    """Whether a point was found by execution and not upheld by a
+    verifier: a signal of the target raised while another point was
+    reproduced, which the reproduction layer promotes to a candidate of
+    its own, confirmed by that run (`promote`: its source `reproduction`,
+    its verdict by `execution`)."""
+    return (p.get("verification") or {}).get("model") == "execution" or p.get("sources") == ["reproduction"]
+
+
+def ending(r):
+    """How one reproduction record ended, in the order the reproduction
+    layer counts them: matched, as the scoreboard reads a match
+    (`expected_matched`, and not `non_viable`); non-viable, the agent
+    never reached the candidate's file; cut short by the model; refused
+    by the provider's safeguards; or concluded without a match."""
+    if r.get("expected_matched") and not r.get("non_viable"):
+        return "matched"
+    if r.get("non_viable"):
+        return "non-viable"
+    if was_interrupted(r):
+        return "interrupted"
+    if was_refused(r):
+        return "refused"
+    return "not reproduced"
+
+
+def reproduction_of(p, records, clusters_of, members_of):
+    """How reproduction ended for one point, and the record that says so.
+    First a matched reproducer of its own (for a point found by
+    execution, the run it was found in); then a matched one of a cluster
+    that holds it, made for another member or the representative, which
+    is a claim of one root cause: a record filed under the cluster for a
+    candidate that is none of its members (one promoted from a signal
+    while the cluster was reproduced) reproduces none of them. Then what
+    an attempt it took part in concluded, before what concluded nothing:
+    no match, then never reaching the file, a refusal, an interruption.
+    With no record, no attempt was made: no cluster holds the point, or
+    none of its clusters has a record."""
+    point = p["id"]
+    mine = [r for r in records if r.get("candidate") == point]
+    theirs = [r for r in records if r.get("candidate") != point and r.get("cluster") in clusters_of.get(point, ())
+              and r.get("candidate") in members_of.get(r.get("cluster"), ())]
+    for how, found in (("found by execution" if by_execution(p) else "own reproducer", mine), ("through its cluster", theirs)):
+        hit = [r for r in found if ending(r) == "matched"]
+        if hit:
+            return how, hit[0]
+    for how in ("not reproduced", "non-viable", "refused", "interrupted"):
+        hit = [r for r in mine + theirs if ending(r) == how]
+        if hit:
+            return how, hit[0]
+    return "not tried", None
+
+
+def ledger_of(path, project):
+    """The ledger's judgments of a project, the rule by which a point
+    meets one (scripts/ledger.py), and what made the ledger unreadable:
+    none where there is no ledger. The ledger decides nothing, so one that
+    cannot be read is said beside the proxy and stops nothing."""
+    code = os.path.join(HERE, "ledger.py")
+    if not path or not os.path.exists(path) or not os.path.exists(code):
+        return [], None, None
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ngnomes_bench_ledger", code)
+        ledger = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ledger)
+        return ledger.entries(path, project), ledger.matching, None
+    except (Exception, SystemExit) as e:
+        said = str(e)
+        return [], None, said if path in said else "%s: %s" % (path, said)
+
+
+def measured_digest():
+    """The digest of the code that decides a score as this scoring reads
+    it (scripts/measured.py digest, over bench/measured.json's paths), or
+    None where the checkout has neither, or they cannot be read."""
+    root = os.path.dirname(HERE)
+    code, listing = os.path.join(HERE, "measured.py"), os.path.join(root, "bench", "measured.json")
+    if not (os.path.exists(code) and os.path.exists(listing)):
+        return None
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ngnomes_bench_measured", code)
+        measured = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(measured)
+        with open(listing) as fh:
+            return measured.digest(root, json.load(fh))
+    except (Exception, SystemExit):
+        return None
 
 
 def git(repo, *args):
@@ -132,22 +328,37 @@ def load(path):
 
 
 # What the reproduction agent notes, after "iteration N", for each
-# iteration the provider's safeguards refused (`Reproducer::REFUSAL_NOTE`).
+# iteration the provider's safeguards refused (`Reproducer::refusal_note`).
 REFUSAL_NOTE = "refused by the provider's safeguards"
+REFUSED_ITERATION = re.compile(r"iteration (\d+) " + re.escape(REFUSAL_NOTE))
 
 
 def was_refused(record):
     """Whether the provider's safeguards ended a reproduction, as
     `Reproducer::was_refused` reads it: its flag, or for a record written
-    before the flag, the notes of its refused iterations (the agent gives
-    up at the second; one is enough when it was every iteration there
-    was). A matched record never is."""
+    before the flag, the notes of its refused iterations. They must name
+    its last iteration, and the refusals must have ended it: the agent
+    gives up at the second, and one is enough when it was every iteration
+    there was. One version of the agent counted refusals again after an
+    answered iteration, so two refusals alone do not say the attempts
+    ended there. A matched record never is refused."""
     if record.get("expected_matched"):
         return False
     if record.get("refused"):
         return True
-    n = (record.get("notes") or "").count(REFUSAL_NOTE)
-    return n >= 2 or (n > 0 and n >= (record.get("iterations") or 0))
+    refused = [int(n) for n in REFUSED_ITERATION.findall(record.get("notes") or "")]
+    last = record.get("iterations") or 0
+    return last in refused and (len(refused) >= 2 or len(refused) >= last)
+
+
+def was_interrupted(record):
+    """Whether the model cut a reproduction short, as
+    `Reproducer::was_interrupted` reads it: not reproduced (the predicted
+    signal in the predicted place), and its flag, or for a record written
+    before the flag, its notes. Nothing was concluded about the candidate."""
+    if record.get("expected_matched") and record.get("outcome") != "NotReproduced":
+        return False
+    return bool(record.get("interrupted")) or "model unavailable:" in (record.get("notes") or "")
 
 
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -217,8 +428,9 @@ def ended(scan_dir, layer=None):
     return words
 
 
-def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=None, control_record=None):
-    st = next(s for s in json.load(open(sets_file))["sets"] if s["id"] == set_id)
+def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=None, control_record=None, ledger=LEDGER):
+    data = json.load(open(sets_file))
+    st = next(s for s in data["sets"] if s["id"] == set_id)
     left_out = []
     if control:
         # Only the cases whose fix is in the control: the defect of any
@@ -236,15 +448,23 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
     points = load(os.path.join(scan_dir, "candidates.jsonl"))
     by_id = {p["id"]: p for p in points}
     records = load(os.path.join(scan_dir, "reproducers.jsonl"))
+    clusters = load(os.path.join(scan_dir, "clusters.jsonl"))
     matched = [r for r in records if r.get("expected_matched") and not r.get("non_viable")]
     # The points of the clusters the provider's safeguards refused to
     # reproduce: nothing was concluded about them.
     refused = [r for r in records if was_refused(r)]
     refused_clusters = {r.get("cluster") for r in refused if r.get("cluster")}
-    in_refused = {r.get("candidate") for r in refused} | {m for cl in load(os.path.join(scan_dir, "clusters.jsonl")) if cl.get("id") in refused_clusters for m in cl.get("members") or []}
+    in_refused = {r.get("candidate") for r in refused} | {m for cl in clusters if cl.get("id") in refused_clusters for m in cl.get("members") or []}
     patches = [p for p in load(os.path.join(scan_dir, "patches.jsonl")) if all((p.get("validation") or {}).get(k) for k in ("applies", "compiles", "repro_mitigated", "tests_pass"))]
     silenced, unreached = {}, {}
     record = json.load(open(checked)) if checked and os.path.exists(checked) else {}
+    # A check that ran none of the scan's matched reproducers was made
+    # before them (a resume replaced them): it checked nothing of this scan.
+    ctl = record.get("control") or {}
+    ran_by_check = {r.get("reproducer") for r in ctl.get("runs") or []} | set(ctl.get("fires") or [])
+    stale = bool(record) and bool(matched) and not any(r["id"] in ran_by_check for r in matched)
+    if stale:
+        record = {}
     # A reproducer that no longer fires on the scanned tree itself counts for nothing.
     live = set((record.get("control") or {}).get("fires") or [])
     # The cases whose fix the reproducers were run with: a record that
@@ -341,6 +561,40 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
              "fresh_tokens": tok.get("prompt_tokens", 0) - tok.get("cached_tokens", 0) + tok.get("completion_tokens", 0), "status": run.get("status")}
     if control:
         total["not_in_control"] = left_out
+    # A summary reads each row's stage with the split of the layer that decides it.
+    splits = splits_of(st, data)
+    for r in rows:
+        r["splits"] = splits
+    # What the check said of this scan's reproducers: run, run before them
+    # (read as no check), or never made.
+    total["check"] = "predates the reproducers" if stale else "run" if record else None
+    # The points upheld at no known fix, and how the reproduction of each
+    # ended: the proxy by execution for whether they are real. Beside it,
+    # the judgments of the ledger they meet.
+    clusters_of, members_of = {}, {}
+    for k in clusters:
+        if not k.get("id"):
+            continue
+        for m in k.get("members") or []:
+            clusters_of.setdefault(m, set()).add(k["id"])
+        members_of.setdefault(k["id"], set()).update((k.get("members") or []) + ([k["representative"]] if k.get("representative") else []))
+    judged, matching, unreadable = ledger_of(ledger, st["project"])
+    others = []
+    for p in upheld:
+        if p["id"] in attributed:
+            continue
+        how, r = reproduction_of(p, records, clusters_of, members_of)
+        o = {"id": p["id"], "function": p.get("function_name"), "file": (p.get("primary_location") or {}).get("file"), "title": p.get("title", ""),
+             "family": p.get("family"), "verdict": verdict(p), "trigger": trigger_of(p), "reproduction": how,
+             "signal": signal(r) if how in SIGNALLED else None, "reproducer": r.get("id") if r else None}
+        if judged:
+            o["ledger"] = matching(judged, st["project"], o)
+        others.append(((REPRODUCTION.index(how), verdict(p) != "confirmed", -p.get("priority", 0), p["id"]), o))
+    total["other_upheld"] = [o for _, o in sorted(others, key=lambda t: t[0])]
+    total["reproduction_records"] = len(records)
+    total["ledger"] = {"project": st["project"], "entries": len(judged)}
+    if unreadable:
+        total["ledger"]["unreadable"] = unreadable
     return st, rows, total
 
 
@@ -396,6 +650,7 @@ def summary(rows, totals, cutoff=None, out=sys.stdout):
     w = out.write
     held = [r for r in rows if r.get("control")]
     apart = [c for t in totals if t.get("control") for c in t.get("not_in_control") or []]
+    everything = totals
     rows, totals = [r for r in rows if not r.get("control")], [t for t in totals if not t.get("control")]
     if held or apart:
         w("\non the control tree(s), with the fixes in: %d of %d defect(s) still at the fix (%s)\n" % (
@@ -420,12 +675,22 @@ def summary(rows, totals, cutoff=None, out=sys.stdout):
     if any("graded_stage" in r for r in rows):
         g = [r for r in rows if "graded_stage" in r]
         w("the grader's reading: found %d of %d; agrees with `at the fix` on %d\n" % (sum(r["graded_found"] for r in g), len(g), sum(r["graded_found"] == reached(r, "at the fix") for r in g)))
-    for key, name in (("family", "by class"), ("split", "by half")):
-        groups = {}
-        for r in rows:
-            groups.setdefault(r.get(key) or "other", []).append(r)
-        if len(groups) > 1:
-            w("%s: " % name + ", ".join("%s %d/%d" % (k, sum(1 for r in v if reached(r, "at the fix")), len(v)) for k, v in sorted(groups.items())) + "\n")
+    groups = {}
+    for r in rows:
+        groups.setdefault(r.get("family") or "other", []).append(r)
+    if len(groups) > 1:
+        w("by class: " + ", ".join("%s %d/%d" % (k, sum(1 for r in v if reached(r, "at the fix")), len(v)) for k, v in sorted(groups.items())) + "\n")
+    # A project is dev or held out per layer: each stage is counted, as
+    # above, in the halves of the layer that decides it.
+    if len({half(r, layer) for r in rows for _, layer, _ in BY_LAYER}) > 1:
+        parts = []
+        for name, layer, hit in BY_LAYER:
+            groups = {}
+            for r in rows:
+                groups.setdefault(half(r, layer), []).append(r)
+            counted = ", ".join("%s %d/%d" % (k, sum(1 for r in v if hit(r)), len(v)) for k, v in sorted(groups.items()))
+            parts.append("%s [%s] %s" % (name, layer, counted if checked or name != "silenced by its fix" else "not checked"))
+        w("by half, each stage by the split of the layer that decides it: " + "; ".join(parts) + "\n")
     if cutoff:
         late = [r for r in rows if (r.get("fixed_on") or "") > cutoff]
         w("fixed after %s (unseen by a model trained before it): %d/%d at the fix; before: %d/%d\n" % (
@@ -434,10 +699,115 @@ def summary(rows, totals, cutoff=None, out=sys.stdout):
     found = sum(1 for r in rows if r["silenced"]) if checked else sum(1 for r in rows if reached(r, "at the fix"))
     upheld, known, tokens = sum(t["upheld"] for t in totals), sum(t["upheld_at_a_known_fix"] for t in totals), sum(t["tokens"] for t in totals)
     w("what else the scan(s) upheld: %d point(s) at no known fix, of %d upheld (%d confirmed)\n" % (upheld - known, upheld, sum(t["confirmed"] for t in totals)))
+    precision(totals, rows, checked, w)
     if found:
         w("per defect %s: %.1f M tokens, %.0f other upheld point(s)\n" % ("silenced" if checked else "at its fix", tokens / 1e6 / found, (upheld - known) / found))
     else:
         w("tokens: %.1f M\n" % (tokens / 1e6))
+    scored_by(everything, w)
+
+
+def precision(totals, rows, checked, w):
+    """Recall by execution (how many known defects a reproducer of their
+    own stopped reproducing under their fix, where the check was run) and
+    beside it how the reproduction of the points upheld at no known fix
+    ended: the proxy by execution for whether they are real. Then the
+    judgments of the ledger those points meet, as matches. A record
+    written before the proxy has none."""
+    if checked:
+        unrun = sum(1 for r in rows if r.get("still_fires") is None)
+        w("recall by execution: %d of %d known defect(s) silenced by their fix%s\n" % (
+            sum(1 for r in rows if r["silenced"]), len(rows), " (the check did not run with the fix of %d of them)" % unrun if unrun else ""))
+    elif any(t.get("check") == "predates the reproducers" for t in totals):
+        w("recall by execution: not checked (the check predates the scan's reproducers: it ran none of them)\n")
+    else:
+        w("recall by execution: not checked (the reproducers were not run with the fixes in)\n")
+    kept = [t for t in totals if "other_upheld" in t]
+    if not kept:
+        w("precision by execution (a proxy): not recorded (the record(s) were written before it)\n")
+        return
+    others = [o for t in kept for o in t["other_upheld"]]
+    unrecorded = " (not recorded for %d scan(s))" % (len(totals) - len(kept)) if len(kept) < len(totals) else ""
+    if not any(t.get("reproduction_records") for t in kept):
+        w("precision by execution (a proxy): other upheld: %d%s; not measured, the scan(s) recorded no reproduction\n" % (len(others), unrecorded))
+        return
+    how = {s: [o for o in others if o["reproduction"] == s] for s in REPRODUCTION}
+
+    def signals(found):
+        seen = {}
+        for o in found:
+            seen[o.get("signal") or "?"] = seen.get(o.get("signal") or "?", 0) + 1
+        return " (%s)" % ", ".join("%s %d" % kv for kv in sorted(seen.items(), key=lambda kv: (-kv[1], kv[0]))) if seen else ""
+
+    w("precision by execution (a proxy): other upheld: %d%s; reproduced by their own reproducer %d%s, found by execution while reproducing "
+      "another %d%s, through their cluster %d, refused %d, interrupted %d, non-viable %d, not reproduced %d, not tried %d\n" % (
+          len(others), unrecorded, len(how["own reproducer"]), signals(how["own reproducer"]), len(how["found by execution"]),
+          signals(how["found by execution"]), len(how["through its cluster"]), len(how["refused"]), len(how["interrupted"]), len(how["non-viable"]),
+          len(how["not reproduced"]), len(how["not tried"])))
+    for said in sorted({(t.get("ledger") or {}).get("unreadable") for t in kept} - {None}):
+        w("ledger unreadable, no judgments shown beside the proxy: %s\n" % said)
+    judged = {}
+    for t in kept:
+        mine = t.get("ledger") or {}
+        if mine.get("entries"):
+            judged[mine["project"]] = max(judged.get(mine["project"], 0), mine["entries"])
+    if not judged:
+        return
+    met = [o for o in others if o.get("ledger")]
+    outcomes = {}
+    for o in met:
+        for e in o["ledger"]:
+            outcomes[e.get("outcome") or "?"] = outcomes.get(e.get("outcome") or "?", 0) + 1
+    w("ledger: %d of the other upheld stand where a judged point stood, in its class%s; %d judgment(s) of %s: matches, not decisions\n" % (
+        len(met), " (they meet: %s)" % ", ".join("%s %d" % kv for kv in sorted(outcomes.items())) if outcomes else "", sum(judged.values()),
+        ", ".join(sorted(judged))))
+    for o in met:
+        for e in o["ledger"]:
+            where = e.get("link") or e.get("note") or ""
+            w("  %s %s %s:%s %s %r meets %s %s %s %r%s\n" % (o["id"][:8], o["verdict"], o["file"], o["function"], o["family"], o["title"][:60],
+                                                          e.get("date", "?"), e.get("judge", "?"), e.get("outcome", "?"), (e.get("title") or "")[:60],
+                                                          " (%s)" % where[:80] if where else ""))
+
+
+def scored_by(totals, w):
+    """Which measurement code scored the records (`measured`, the digest
+    scripts/measured.py gives its paths): said when the records carry it,
+    and every version named when they differ, since scores read by
+    different code are not one measurement."""
+    if not any("measured" in t for t in totals):
+        return
+    versions = {}
+    for t in totals:
+        versions[t.get("measured")] = versions.get(t.get("measured"), 0) + 1
+    if len(versions) == 1 and None not in versions:
+        w("scored by measurement code %s (scripts/measured.py digest)\n" % next(iter(versions))[:12])
+        return
+    w("scored by different measurement code: %s; scores read by different code are not one measurement\n" % ", ".join(
+        "%s %d record(s)" % (d[:12] if d else "not recorded", n) for d, n in sorted(versions.items(), key=lambda kv: (kv[0] is None, kv[0] or ""))))
+
+
+def review_queue(st, total, scan_dir, out):
+    """The points upheld at no known fix, for a reader to judge: one JSON
+    line each, in the order of `other_upheld` (how reproduction ended,
+    what shows most first; then confirmed before plausible, and by
+    priority). Each says where the point is, what it claims, the lines
+    its verdict quotes (and the rule a logic point rests on), who decides
+    its trigger, and how its reproduction ended."""
+    points = {p["id"]: p for p in load(os.path.join(scan_dir, "candidates.jsonl"))}
+    with open(out, "w") as fh:
+        for o in total.get("other_upheld") or []:
+            p = points.get(o["id"]) or {}
+            at, v = p.get("primary_location") or {}, p.get("verification") or {}
+            line = {"set": st["id"], "project": st["project"], "control": total.get("control"), "scan": total.get("scan"), "id": o["id"],
+                    "function": o["function"], "file": o["file"], "lines": [at["line_start"], at.get("line_end")] if at.get("line_start") else None,
+                    "title": o["title"], "description": p.get("description", ""), "family": o["family"], "cwe": p.get("cwe"), "verdict": o["verdict"],
+                    "trigger": o["trigger"], "evidence": v.get("evidence") or [], "reproduction": o["reproduction"], "signal": o["signal"],
+                    "reproducer": o["reproducer"]}
+            if v.get("rule"):
+                line["rule"] = v["rule"]
+            if "ledger" in o:
+                line["ledger"] = o["ledger"]
+            fh.write(json.dumps(line) + "\n")
 
 
 if __name__ == "__main__":
@@ -452,8 +822,8 @@ if __name__ == "__main__":
         return vals if n != 1 else vals[0]
 
     usage = ("usage: setscore.py SETS.json SET_ID SCAN_DIR SRC_REPO [--window N] [--cutoff YYYY-MM-DD] [--grade GRADER PROVIDER] [--checked FILE]"
-             " [--control-of TREE RECORD] [--json OUT] [--quiet] [--only-functions] | setscore.py --summary [--cutoff YYYY-MM-DD] OUT.json…"
-             " | setscore.py --status SCAN_DIR [LAYER]")
+             " [--control-of TREE RECORD] [--json OUT] [--quiet] [--only-functions] [--review-queue OUT.jsonl] [--ledger FILE]"
+             " | setscore.py --summary [--cutoff YYYY-MM-DD] OUT.json… | setscore.py --status SCAN_DIR [LAYER]")
     if argv[:1] == ["--status"]:
         if len(argv) not in (2, 3):
             sys.exit(usage)
@@ -461,10 +831,14 @@ if __name__ == "__main__":
         sys.exit(0)
     window, cutoff, grader, checked, out, quiet = opt("--window"), opt("--cutoff"), opt("--grade", 2), opt("--checked"), opt("--json"), opt("--quiet", 0) is not None
     control, only = opt("--control-of", 2), opt("--only-functions", 0) is not None
+    queue, ledger = opt("--review-queue"), opt("--ledger")
+    if ledger is not None and not os.path.isfile(ledger):
+        sys.exit("--ledger %s: no such file" % ledger)
     if opt("--summary", 0) is not None:
         # A scan that failed or was cut short is no measurement: its
         # defects would read as never raised and its tokens as spent on them.
-        records = [(f, json.load(open(f))) for f in argv]
+        # A run report (runreport.py) lies beside the scored records; only a scored record has a total.
+        records = [(f, rec) for f, rec in ((f, json.load(open(f))) for f in argv) if "total" in rec]
         for f, rec in records:
             if rec["total"].get("status") != "Completed":
                 print("left out: %s (scan %s of %s did not complete: %s)" % (f, rec["total"].get("scan"), rec["total"].get("set"), in_words(rec["total"].get("status"))))
@@ -473,7 +847,14 @@ if __name__ == "__main__":
         sys.exit(0)
     if len(argv) != 4 or (control is not None and len(control) != 2):
         sys.exit(usage)
-    st, rows, total = score(argv[0], argv[1], argv[2], argv[3], int(window or 3), checked, *(control or (None, None)))
+    # The functions to reproduce decide what a scan does next: nothing read
+    # beside a score (the ledger, the code's digest) may stop them.
+    st, rows, total = score(argv[0], argv[1], argv[2], argv[3], int(window or 3), checked, *(control or (None, None)),
+                            ledger=None if only else ledger or LEDGER)
+    if not only:
+        total["measured"] = measured_digest()
+    if queue:
+        review_queue(st, total, argv[2], queue)
     if grader:
         grade(st, rows, argv[2], argv[3], grader[0], grader[1], (out or os.path.join(argv[2], "setscore")) + ".grades")
     if out:

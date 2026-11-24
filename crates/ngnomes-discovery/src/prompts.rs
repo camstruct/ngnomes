@@ -1,7 +1,7 @@
 //! Prompt text for Layer 3. Suspicious points use control-flow landmarks,
 //! never line numbers (FuzzingBrain V2: models hallucinate line numbers).
 
-use ngnomes_core::domain::CweFamily;
+use ngnomes_core::domain::{ArmCall, ArmDifference, CweFamily};
 
 pub const POINT_SCHEMA: &str = r#"{"families": ["which of spatial|temporal|pointer|integer|concurrency|input|resource|arithmetic|logic plausibly apply to this function"],
  "points": [{"title": "short, specific",
@@ -110,6 +110,42 @@ pub fn rule_check_system() -> String {
     )
 }
 
+/// Over a function's arm differences, wherever the function is shown with
+/// its facts: the calls one arm of a dispatch makes under a test of a
+/// struct member and a sibling arm makes without one. Code found them, and
+/// most arms are meant to differ; the question is the class's (CWE-841): a
+/// handler chosen by a value someone else sends, run without a check of
+/// this side's own state. Only where the arms are meant to agree is the
+/// tested line a rule the other arm breaks.
+pub const ARM_DIFFERENCES_HEADING: &str = "calls one arm of a dispatch makes under a test of a struct member and a sibling arm makes without one (found by code; most are meant to differ, each arm handling its own case. Where two arms are meant to agree, the arm without the test acts on the value dispatched on, which a peer or a caller may choose, without checking this side's own state: what it asked for, its mode, its role. Does that arm need the test, and what does the call then send or accept? Only where the arms are meant to agree is the tested line the code that enforces the rule on a sibling path, to be quoted as such; where they are meant to differ, it is no rule of the other arm)";
+
+/// Arms named on each side of one arm difference.
+const ARMS_NAMED: usize = 3;
+
+/// `a`, `a and b`, `a, b and 2 more`.
+fn arm_list(arms: &[ArmCall], call_lines: bool) -> String {
+    let mut parts: Vec<String> = arms.iter().take(ARMS_NAMED).map(|a| if call_lines { format!("`{}` (line {})", a.arm, a.call_line) } else { format!("`{}`", a.arm) }).collect();
+    if arms.len() > ARMS_NAMED {
+        parts.push(format!("{} more", arms.len() - ARMS_NAMED));
+    }
+    match parts.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    }
+}
+
+/// One arm difference on one line: the callee, the arms that make the call
+/// under the test with the first test's line, the local it tests the
+/// member through if it tests a copy, and `quote`, its text as the
+/// function has it; then the arms that make the call without one.
+pub fn arm_difference_line(d: &ArmDifference, quote: &str) -> String {
+    let line = d.with.first().map(|a| a.test_line.unwrap_or(a.call_line)).unwrap_or_default();
+    let through = d.through.as_ref().map(|l| format!(", through `{l}`")).unwrap_or_default();
+    let test = if quote.is_empty() { format!("line {line}{through}") } else { format!("line {line}{through}: `{quote}`") };
+    format!("`{}` is called in {} under a test of `{}` ({test}) and in {} without one", d.callee, arm_list(&d.with, false), d.member(), arm_list(&d.without, true))
+}
+
 pub const RULES_EXTRACT_SYSTEM: &str = "\
 You read ONE passage of a document about a C/C++ project (its documentation, or a specification it implements) and list what the passage REQUIRES of the software: behaviour that must happen, must not happen, or is promised to a user. A requirement is something an implementation could get wrong and a test could show; a description, a rationale, an example or advice to users of the software is not one. Prefer requirements about what is accepted or rejected, what is checked before something is trusted, what is kept apart, and how input is parsed.
 Answer with ONE JSON object:
@@ -144,7 +180,7 @@ Method:
 5. Assess impact honestly. attacker_reachable is true only when input data alone (file contents, network input, untrusted arguments a normal application passes through) decides the trigger. When the trigger is something the calling application decides (the order of its API calls, the lifetime of the objects and buffers it owns, what its callbacks do, a build option), it is not attacker-reachable, and the question becomes what the project's documentation says: search it with grep, which covers the whole tree and not only the scanned sources (public headers, doc/ and reference pages, README, man pages, examples), for the functions and the call sequence involved, and quote what you find in contract[] with its file. If the documentation forbids what the trigger does (`must be freed before`, `must not be called after`, `must outlive`, an allowed range), set api_misuse_only: the library works as documented. A header comment that is silent is not permission; look in the reference documentation before concluding the sequence is allowed, and where the documentation of one function points at another place for its rules (`see the notes for X`, `as described under Y`), read that place too: a rule is often stated once, under a different function. Set fault_only when the trigger needs an allocation or a system call to fail. If it needs a build option or a setting that is not the default, name it in `configuration`. Documented limitations and undefined behaviour with no practical consequence are low or info severity even when technically real.
 5b. Where the line runs between a bug and a vulnerability is the project's to draw. When the project has a security policy, its paragraphs are shown with the point. If one of them says that a defect of this kind, or one that needs this kind of trigger, is not treated as a vulnerability, copy the sentence into policy[] with its file: the defect is still real and still fixed, and it is reported as a bug. Quote only what the sentence says; do not stretch it to cover a defect it does not describe.
 6. A `logic` point claims that a security decision does not hold, and no sanitizer will ever say so: it is real only against a rule. Find where the project states what should happen (the option's or function's documentation, a header or source comment, a test, or the code that enforces the same rule on a sibling path) and quote it in rule[] with its file; then show with code quotes the path on which the rule is not enforced. Without a passage from the tree the point cannot be `confirmed`: if the only statement is an outside specification, name it in external_rule (document and section) and submit `plausible`. Where the project's documentation says the behaviour is the intended one, quote it in contract[] and submit `rejected`; where nothing in the tree states a rule either way, the point is `plausible`, not rejected.
-7. Finish with submit_verdict, giving the quotes, the reachability path, the trigger scaffold (call/state sequence) and concrete trigger conditions (values, boundaries, timing) as hypotheses for the reproduction stage. Never claim a reproduction; that happens later in a sandbox.";
+7. Finish with submit_verdict, giving the quotes, the reachability path, the trigger scaffold (call/state sequence) and concrete trigger conditions (values, boundaries, timing) as hypotheses for the reproduction stage. Unless you reject, name in predicted_report the report the defect itself raises when it happens (the sanitizer and its kind, `assertion`, or `none` when nothing reports it): the reproduction stage accepts that report in the defect's place. Never claim a reproduction; that happens later in a sandbox.";
 
 /// The triage pass: every point of one function, judged together on the
 /// code shown, before any verifier run.
