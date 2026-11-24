@@ -358,17 +358,6 @@ fn add_callees(graph: &Graph, from: Uuid, seen: &mut BTreeSet<String>) {
     }
 }
 
-/// The functions the candidate's function calls, to depth two, by the
-/// facts; the function itself is not among them.
-pub fn callees(graph: &Graph, c: &VulnerabilityCandidate) -> BTreeSet<String> {
-    let mut seen = BTreeSet::from([c.function_name.clone()]);
-    if let Some(f) = graph.function_of(c) {
-        add_callees(graph, f.id, &mut seen);
-    }
-    seen.remove(&c.function_name);
-    seen
-}
-
 /// Why two candidates may share a root cause, per the graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Link {

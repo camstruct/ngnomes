@@ -730,11 +730,12 @@ pub struct Spot<'a> {
     pub file: &'a str,
     /// The function's lines in its file.
     pub range: (u32, u32),
-    /// The functions below it whose fault counts with it on the stack
-    /// where the harness entered the project through it: its callees to
-    /// depth two and the functions its text names.
-    pub below: &'a [String],
 }
+
+/// How many calls below the candidate's frame a fault may lie and still
+/// be placed at the candidate: in a function it called, or in one that
+/// function called.
+pub const BELOW_CALLS: usize = 2;
 
 /// Where a report's innermost frame in the project is, against a
 /// candidate's place.
@@ -747,10 +748,9 @@ pub enum Innermost {
     Driver(String),
     /// The candidate's function, by its name or by a line of its range.
     Candidate(String),
-    /// A function below the candidate, with the candidate further up the
-    /// same stack (`at` is the candidate's frame): at any depth, or, where
-    /// the harness entered the project through the candidate, one of
-    /// `Spot::below`.
+    /// A function at most `BELOW_CALLS` calls below the candidate on the
+    /// same kept stack, with no harness frame between them (`at` is the
+    /// candidate's frame).
     Below { frame: String, at: String },
     /// Any other function.
     Elsewhere(String),
@@ -815,17 +815,18 @@ pub fn ran_in(sig: &CrashSignature, spot: &Spot) -> bool {
 
 /// Where the innermost frame of a report in the project lies, against a
 /// candidate: the candidate's own function (by name, or by a line of its
-/// range in its file), a function below it with the candidate's frame
-/// further up the same kept stack, or elsewhere. Below it means at any
-/// depth, except where the harness entered the project through the
-/// candidate (`entered_through`): everything the harness reached is below
-/// that function, so there only its callees to depth two and the functions
-/// its text names count (`spot.below`). A driver frame innermost means the
-/// reproducer raised the report. UBSan's `? file:line` frame is the
-/// report's own place: the stack's frame at that line names its function,
-/// and without one it is decided by its line. An ancestor on the path does
-/// not count, nor a function the candidate's text names on its own, nor
-/// the file alone.
+/// range in its file), a function at most `BELOW_CALLS` calls below the
+/// candidate's nearest frame on the same kept stack, or elsewhere. The
+/// depth is the run's own: a call through a pointer counts as any call
+/// does, and a function the candidate reaches deeper does not, by whatever
+/// name, since below a function on every path (an entry, a dispatcher, a
+/// recursive descent) lies everything a search can run into. A harness
+/// frame between the two means the harness's own code made the call. A
+/// driver frame innermost means the reproducer raised the report. UBSan's
+/// `? file:line` frame is the report's own place: the stack's frame at
+/// that line names its function, and without one it is decided by its
+/// line alone. An ancestor on the path does not count, nor a function the
+/// candidate's text names on its own, nor the file alone.
 pub fn at_candidate(sig: &CrashSignature, spot: &Spot) -> Innermost {
     let Some(first) = sig.frames.first() else { return Innermost::Nowhere };
     if is_driver_frame(first) {
@@ -837,26 +838,24 @@ pub fn at_candidate(sig: &CrashSignature, spot: &Spot) -> Innermost {
     if project.len() > 1 && frame_function(&sig.frames[project[0]]) == "?" && same_line(&sig.frames[project[0]], &sig.frames[project[1]]) {
         project.remove(0);
     }
-    let inner = &sig.frames[project[0]];
+    let i = project[0];
+    let inner = &sig.frames[i];
     if is_spot(inner, spot) {
         return Innermost::Candidate(inner.clone());
     }
-    let above: Vec<usize> = project[1..].iter().copied().filter(|&k| is_spot(&sig.frames[k], spot)).collect();
-    let Some(&at) = above.first() else { return Innermost::Elsewhere(inner.clone()) };
-    if !entered_through(&sig.frames, &above) || spot.below.iter().any(|b| b == frame_function(inner)) {
-        return Innermost::Below { frame: inner.clone(), at: sig.frames[at].clone() };
+    if frame_function(inner) == "?" {
+        return Innermost::Elsewhere(inner.clone());
+    }
+    for k in i + 1..sig.frames.len().min(i + 1 + BELOW_CALLS) {
+        let f = &sig.frames[k];
+        if is_driver_frame(f) {
+            break;
+        }
+        if is_spot(f, spot) {
+            return Innermost::Below { frame: inner.clone(), at: f.clone() };
+        }
     }
     Innermost::Elsewhere(inner.clone())
-}
-
-/// Whether the harness entered the project through the candidate, by the
-/// kept stack (innermost first) and the candidate's frames on it (`at`, in
-/// order): a frame of the candidate's is right under a driver frame, or no
-/// driver frame is kept above the outermost of them, since a stack cut
-/// before the harness's frames does not show where the harness came in.
-fn entered_through(frames: &[String], at: &[usize]) -> bool {
-    let Some(&outermost) = at.last() else { return false };
-    at.iter().any(|&k| frames.get(k + 1).is_some_and(|f| is_driver_frame(f))) || !frames[outermost + 1..].iter().any(|f| is_driver_frame(f))
 }
 
 /// Where the stack that released a block lies against a candidate, read
@@ -1441,11 +1440,10 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         let o = parse(&out(Some(1), report, false), &markers);
         assert_eq!(o.signature.as_ref().unwrap().frames, vec!["rec_read src/rec.c:60", "rec_next src/rec.c:30", "main .ngnomes-repro/ngnomes_replay.c:107"]);
         assert_eq!(o.released, vec!["rec_free src/rec.c:80", "rec_body src/rec.c:16", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:6"]);
-        let spot = Spot { function: "rec_body", file: "src/rec.c", range: (6, 18), below: &[] };
+        let spot = Spot { function: "rec_body", file: "src/rec.c", range: (6, 18) };
         assert_eq!(at_candidate(o.signature.as_ref().unwrap(), &spot), Innermost::Elsewhere("rec_read src/rec.c:60".into()));
-        assert_eq!(released_at(&o, &spot), Innermost::Elsewhere("rec_free src/rec.c:80".into()), "the harness entered through rec_body: depth two by the facts binds");
-        let below = vec!["rec_free".to_string()];
-        assert!(released_at(&o, &Spot { below: &below, ..spot }).at_candidate());
+        assert_eq!(released_at(&o, &spot), Innermost::Below { frame: "rec_free src/rec.c:80".into(), at: "rec_body src/rec.c:16".into() }, "released in what rec_body called");
+        assert_eq!(released_at(&o, &Spot { function: "rec_parse", file: "src/rec.c", range: (20, 30) }), Innermost::Elsewhere("rec_free src/rec.c:80".into()));
         // A thread named in the section's line; the double free's first release.
         let named = report.replace("freed by thread T0 here:", "freed by thread T1 (worker) here:");
         assert_eq!(parse(&out(Some(1), &named, false), &markers).released.len(), 3);
@@ -1551,33 +1549,36 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
     }
 
     /// The innermost frame in the project decides: the candidate's own
-    /// function, by name or by a line of its range, or a function below it
-    /// with the candidate further up the stack. UBSan's own place is named
-    /// by the stack's frame at the same line.
+    /// function, by name or by a line of its range, or a function at most
+    /// two calls below it on the same stack. UBSan's own place is named by
+    /// the stack's frame at the same line.
     #[test]
     fn the_innermost_frame_is_placed_against_the_candidate() {
-        let below = vec!["rec_len".to_string()];
-        let spot = Spot { function: "rec_body", file: "src/rec.c", range: (6, 18), below: &below };
+        let spot = Spot { function: "rec_body", file: "src/rec.c", range: (6, 18) };
         let at = |frames: &[&str]| at_candidate(&CrashSignature { tool: "asan".into(), kind: "heap-buffer-overflow".into(), frames: frames.iter().map(|f| f.to_string()).collect(), headline: String::new() }, &spot);
         assert_eq!(at(&["rec_body src/rec.c:14", "rec_parse src/rec.c:21"]), Innermost::Candidate("rec_body src/rec.c:14".into()));
         assert!(at(&["rec_parse src/rec.c:14", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1.c:5"]).at_candidate(), "a static folded into its caller keeps its lines");
         assert!(at(&["rec_parse ../../src/rec.c:14"]).at_candidate(), "the file at a directory boundary");
         assert_eq!(at(&["rec_parse src/rec.c:21"]), Innermost::Elsewhere("rec_parse src/rec.c:21".into()), "the caller, on its own line");
         assert_eq!(at(&["rec_parse lib/rec.c:14"]), Innermost::Elsewhere("rec_parse lib/rec.c:14".into()), "another file's line 14");
+        // In what it called, or in what that called, by whatever name: a call through a pointer is a call.
         assert_eq!(at(&["rec_len src/rec.c:40", "rec_body src/rec.c:12"]), Innermost::Below { frame: "rec_len src/rec.c:40".into(), at: "rec_body src/rec.c:12".into() });
-        assert!(!at(&["rec_len src/rec.c:40", "rec_other src/rec.c:52"]).at_candidate(), "a callee without the candidate on the stack");
-        assert!(!at(&["rec_other src/rec.c:52", "rec_body src/rec.c:12"]).at_candidate(), "a function not below it by the facts, where the stack does not show the harness");
-        // At any depth below it, where the harness came into the project through another function.
         let harness = "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1.c:5";
         assert_eq!(at(&["rec_other src/rec.c:52", "rec_copy src/rec.c:70", "rec_body src/rec.c:12", "rec_parse src/rec.c:21", harness]), Innermost::Below { frame: "rec_other src/rec.c:52".into(), at: "rec_body src/rec.c:12".into() });
-        assert!(at(&["? src/rec.c:52", "rec_other src/rec.c:52", "rec_body src/rec.c:12", "rec_parse src/rec.c:21", harness]).at_candidate());
-        // Where it came in through the candidate, everything it reached is below the candidate.
-        assert!(!at(&["rec_other src/rec.c:52", "rec_copy src/rec.c:70", "rec_body src/rec.c:12", harness]).at_candidate());
-        assert!(at(&["rec_len src/rec.c:40", "rec_copy src/rec.c:70", "rec_body src/rec.c:12", harness]).at_candidate(), "one of its callees to depth two");
-        assert!(!at(&["rec_other src/rec.c:52", "rec_body src/rec.c:12", "rec_cb .ngnomes-repro/fuzz-1.c:3", "rec_parse src/rec.c:21", harness]).at_candidate(), "called from the harness's callback");
-        assert!(!at(&["rec_other src/rec.c:52", "rec_body src/rec.c:12", "rec_parse src/rec.c:21", "rec_body src/rec.c:30", harness]).at_candidate(), "recursion: its outer frame is where the harness came in");
-        // A stack cut before the harness's frames does not show where it came in.
-        assert!(!at(&["rec_other src/rec.c:52", "rec_body src/rec.c:12", "rec_parse src/rec.c:21", "rec_load src/rec.c:90"]).at_candidate());
+        assert!(at(&["rec_other src/rec.c:52", "rec_copy src/rec.c:70", "rec_body src/rec.c:12", harness]).at_candidate(), "where the harness called it itself, the same");
+        assert!(at(&["? src/rec.c:52", "rec_other src/rec.c:52", "rec_copy src/rec.c:70", "rec_body src/rec.c:12", "rec_parse src/rec.c:21", harness]).at_candidate());
+        assert!(!at(&["rec_len src/rec.c:40", "rec_other src/rec.c:52"]).at_candidate(), "a callee without the candidate on the stack");
+        // Three calls down is no longer the candidate's, wherever the
+        // harness came in: below a function on every path (a dispatcher, a
+        // recursive descent) lies everything a search runs into.
+        assert_eq!(at(&["rec_hex src/rec.c:90", "rec_utf16 src/rec.c:80", "rec_string src/rec.c:70", "rec_body src/rec.c:12", "rec_parse src/rec.c:21", harness]), Innermost::Elsewhere("rec_hex src/rec.c:90".into()));
+        assert!(!at(&["rec_hex src/rec.c:90", "rec_utf16 src/rec.c:80", "rec_string src/rec.c:70", "rec_body src/rec.c:12", harness]).at_candidate());
+        // A recursion is placed by the candidate's nearest frame.
+        assert!(at(&["rec_other src/rec.c:52", "rec_body src/rec.c:12", "rec_parse src/rec.c:21", "rec_body src/rec.c:30", harness]).at_candidate());
+        assert!(!at(&["rec_hex src/rec.c:90", "rec_utf16 src/rec.c:80", "rec_string src/rec.c:70", "rec_body src/rec.c:12", "rec_string src/rec.c:71", "rec_body src/rec.c:12", harness]).at_candidate());
+        // A call the harness's own code made, from a callback the candidate called, is the harness's.
+        assert!(!at(&["rec_other src/rec.c:52", "rec_cb .ngnomes-repro/fuzz-1.c:3", "rec_body src/rec.c:12", "rec_parse src/rec.c:21", harness]).at_candidate(), "called from the harness's callback");
+        assert!(at(&["rec_other src/rec.c:52", "rec_body src/rec.c:12", "rec_cb .ngnomes-repro/fuzz-1.c:3", "rec_parse src/rec.c:21", harness]).at_candidate(), "the candidate called from the harness's callback");
         assert_eq!(at(&["LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1.c:9", "rec_body src/rec.c:12"]), Innermost::Driver("LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1.c:9".into()));
         assert_eq!(at(&[]), Innermost::Nowhere);
         // A driver function named after the candidate is still the driver's, up the stack too.
@@ -1591,6 +1592,25 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         assert!(!at(&["? ../../src/rec.c:40", "rec_len src/rec.c:41", "rec_body src/rec.c:12"]).at_candidate(), "another line: the `?` frame is the report's own place");
     }
 
+    /// A recursion through the candidate at one call site repeats a frame
+    /// word for word, and the kept stack holds it once: the depth is still
+    /// counted from the candidate's nearest frame, so a fault four calls
+    /// down stays another function's.
+    #[test]
+    fn a_recursion_at_one_line_is_counted_from_its_nearest_frame() {
+        let markers = ["/work", ".ngnomes-repro", "src/rec.c"];
+        let report = |frames: &[&str]| {
+            let lines: Vec<String> = frames.iter().enumerate().map(|(k, f)| format!("    #{k} 0x{k}1 in {f}")).collect();
+            format!("==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nREAD of size 1 at 0x6020 thread T0\n{}\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow\n", lines.join("\n"))
+        };
+        let spot = Spot { function: "rec_body", file: "src/rec.c", range: (6, 18) };
+        let deep = parse(&out(Some(1), &report(&["rec_deep3 /work/src/rec.c:93:5", "rec_deep2 /work/src/rec.c:85:5", "rec_deep1 /work/src/rec.c:77:5", "rec_helper /work/src/rec.c:31:5", "rec_body /work/src/rec.c:12:5", "rec_helper /work/src/rec.c:30:5", "rec_body /work/src/rec.c:12:5", "LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-1.c:5:3"]), false), &markers).signature.unwrap();
+        assert_eq!(deep.frames.iter().filter(|f| f.starts_with("rec_body ")).count(), 1, "{:?}", deep.frames);
+        assert_eq!(at_candidate(&deep, &spot), Innermost::Elsewhere("rec_deep3 src/rec.c:93".into()));
+        let near = parse(&out(Some(1), &report(&["rec_len /work/src/rec.c:40:5", "rec_body /work/src/rec.c:12:5", "rec_helper /work/src/rec.c:30:5", "rec_body /work/src/rec.c:12:5", "LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-1.c:5:3"]), false), &markers).signature.unwrap();
+        assert!(at_candidate(&near, &spot).at_candidate(), "{:?}", near.frames);
+    }
+
     /// A demangled C++ name keeps its parameter list, blanks and all: a
     /// frame is the function without it, and the place, its last word. A
     /// harness function named like the candidate is the harness's.
@@ -1600,7 +1620,7 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         let report = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nREAD of size 1 at 0x6020 thread T0\n    #0 0x55 in rec_body(unsigned char const*, unsigned long) /work/.ngnomes-repro/fuzz-1c9e04aa.cc:7:44\n    #1 0x56 in Rec::parse(unsigned char const*, unsigned long) const /work/src/rec.cc:14:5\n    #2 0x57 in int read<int>(unsigned char const*&) /work/src/rec.cc:30:3\n    #3 0x58 in (anonymous namespace)::helper(int) /work/src/rec.cc:40:1\n    #4 0x59 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) fuzzer.o:?\n    #5 0x5a in foo(int, char) (/work/librec.so+0x12)\n    #6 0x5b in fuzzer::GlobalEnv::secondsSinceProcessStartUp() const fuzzer.o:?\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow /work/.ngnomes-repro/fuzz-1c9e04aa.cc:7:44 in rec_body(unsigned char const*, unsigned long)\n";
         let sig = parse(&out(Some(1), report, false), &markers).signature.unwrap();
         assert_eq!(sig.frames, vec!["rec_body .ngnomes-repro/fuzz-1c9e04aa.cc:7", "Rec::parse src/rec.cc:14", "read<int> src/rec.cc:30", "helper src/rec.cc:40"]);
-        let spot = Spot { function: "rec_body", file: "src/rec.cc", range: (6, 18), below: &[] };
+        let spot = Spot { function: "rec_body", file: "src/rec.cc", range: (6, 18) };
         assert_eq!(at_candidate(&sig, &spot), Innermost::Driver("rec_body .ngnomes-repro/fuzz-1c9e04aa.cc:7".into()), "the harness's own function");
         assert!(driver_raised(&sig));
         assert!(is_driver_frame("rec_body(unsigned char const*, unsigned long) .ngnomes-repro/fuzz.cc:7"), "the place is the last word");

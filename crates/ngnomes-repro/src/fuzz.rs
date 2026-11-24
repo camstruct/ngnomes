@@ -2319,8 +2319,8 @@ impl FuzzReproducer {
                         (None, Some(at)) if at.at_candidate() => format!("ended on {what}: {why}: recorded, not replayed. {past}"),
                         (None, Some(_)) => {
                             let uaf = self.target.candidate.family == CweFamily::Temporal && c.observed.signature.as_ref().is_some_and(|s| s.tool == "asan" && s.kind == "heap-use-after-free");
-                            let freed = if uaf { format!(", and its block was not released by {}() or below it", self.target.function) } else { String::new() };
-                            format!("ended on {what}, which is not {}() or a function below it with it on the stack{freed}: recorded, not replayed. {past}", self.target.function)
+                            let freed = if uaf { format!(", and its block was not released by {}() or at most two calls below it", self.target.function) } else { String::new() };
+                            format!("ended on {what}, which is not {}() or a function at most two calls below it on the stack{freed}: recorded, not replayed. {past}", self.target.function)
                         }
                     };
                     let text = format!("{head}; {line}. {}", reach_text(&reach, &self.target, c.counters));
@@ -2509,7 +2509,7 @@ impl ngnomes_agent::Tool for FuzzReproducer {
     fn spec(&self) -> ngnomes_llm::ToolSpec {
         ngnomes_llm::ToolSpec {
             name: "fuzz_reproducer".into(),
-            description: "For a defect reached through bytes the target parses. Code builds your harness with clang against the project built for fuzzing and runs one bounded libFuzzer campaign in a network-less container, stopping at the first crash. A crash in the candidate's function, or in a function below it with it still on the stack (where the harness calls the candidate itself, only in what it calls to two levels), and for a temporal defect a use after free of a block the candidate released, is shrunk, written as a hex file and replayed through the same harness against the sanitized build; that replay is judged like a run_reproducer run, and submit_reproducer takes its build and run. A crash elsewhere is named in one line and not replayed. When nothing crashes, the answer says how far the campaign got in the candidate's function. Give `harness` (one C or C++ file defining only `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and handing the bytes to the project's public interface) or `harness_file` (a fuzz harness the project ships).".into(),
+            description: "For a defect reached through bytes the target parses. Code builds your harness with clang against the project built for fuzzing and runs one bounded libFuzzer campaign in a network-less container, stopping at the first crash. A crash in the candidate's function or at most two calls below it, and for a temporal defect a use after free of a block the candidate or a function at most two calls below it released, is shrunk, written as a hex file and replayed through the same harness against the sanitized build; that replay is judged like a run_reproducer run, and submit_reproducer takes its build and run. A crash elsewhere is named in one line and not replayed. When nothing crashes, the answer says how far the campaign got in the candidate's function. Give `harness` (one C or C++ file defining only `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and handing the bytes to the project's public interface) or `harness_file` (a fuzz harness the project ships).".into(),
             parameters: serde_json::json!({"type": "object", "properties": {
                 "harness": {"type": "string", "description": "the source of one C or C++ file defining int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)"},
                 "harness_file": {"type": "string", "description": "instead of `harness`: a fuzz harness the project ships, as a path in the tree; code copies it"},
@@ -2795,7 +2795,7 @@ mod tests {
             trigger: Default::default(),
             created_at: now(),
         };
-        Target { candidate: c, file: file.into(), function: function.into(), range, landmark_lines: landmarks, scope_functions: vec![function.into()], below: vec![], place: crate::tools::Place::Own, variant: crate::sanitize::Variant::AddressUndefined, facts: Default::default() }
+        Target { candidate: c, file: file.into(), function: function.into(), range, landmark_lines: landmarks, scope_functions: vec![function.into()], place: crate::tools::Place::Own, variant: crate::sanitize::Variant::AddressUndefined, facts: Default::default() }
     }
 
     /// Coverage is read by file and line range: the function's own line,
@@ -3561,7 +3561,7 @@ mod tool_tests {
         r.campaign_of("rec-elsewhere");
         r.fuzz.on_stdout("-print_coverage=1", fixture("rec-elsewhere.cov"));
         let text = r.call(harness_call()).await;
-        assert!(text.contains("ended on ubsan signed-integer-overflow in ? src/rec.c:40, which is not rec_body() or a function below it with it on the stack: recorded, not replayed"), "{text}");
+        assert!(text.contains("ended on ubsan signed-integer-overflow in ? src/rec.c:40, which is not rec_body() or a function at most two calls below it on the stack: recorded, not replayed"), "{text}");
         assert!(text.contains("rec_body: inlined into rec_parse, reached; lines not reached: "), "{text}");
         assert!(r.fuzz.reads().is_empty(), "no byte read out");
         assert!(r.fuzz.commands().iter().any(|c| c.contains("-print_coverage=1")), "the coverage pass ran");

@@ -2224,7 +2224,7 @@ async fn a_cluster_is_reproduced_by_a_fuzzing_campaign() {
     assert_eq!(system, ngnomes_repro::prompts::system(true));
     assert!(system.contains("Three forms are allowed") && system.contains("the one search a reproduction may run is fuzz_reproducer's"), "{system}");
     let task = &requests[0].messages[1].content;
-    assert!(task.contains("\n\nFuzzing. When the defect is reached through bytes the target parses") && task.contains("only a fault in pkt_parse() or in a function below it") && task.contains("The fuzzing build has the sanitized build's libraries in the same places."), "{task}");
+    assert!(task.contains("\n\nFuzzing. When the defect is reached through bytes the target parses") && task.contains("only a fault in pkt_parse() or at most two calls below it") && task.contains("The fuzzing build has the sanitized build's libraries in the same places."), "{task}");
 
     // The record: the campaign, the replay's files, the confirmation under the own-place rule.
     let r = store.reproducers(scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();

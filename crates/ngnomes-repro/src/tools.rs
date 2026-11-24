@@ -46,11 +46,6 @@ pub struct Target {
     /// The function, its path from the entry point and its callees: a
     /// signature frame in any of these counts as "the predicted place".
     pub scope_functions: Vec<String>,
-    /// The candidate's callees to depth two, by the facts, and the
-    /// functions its text names: under `Place::Own`, where the harness
-    /// entered the project through the candidate, a fault counts below it
-    /// only in one of these, with the candidate further up the same stack.
-    pub below: Vec<String>,
     /// How a signal is placed against the candidate.
     pub place: Place,
     pub variant: Variant,
@@ -68,12 +63,10 @@ pub enum Place {
     Path,
     /// An input a fuzzing campaign found, which aimed at no defect: the
     /// innermost frame in the project must be the candidate's, or a
-    /// function below it with the candidate further up the same stack (at
-    /// any depth, unless the harness entered the project through the
-    /// candidate: then one of `Target::below`); a use after release of the
-    /// temporal family may be placed by the stack that released the block
-    /// instead; the kind must be the family's own, and a hang or a leak is
-    /// never a match.
+    /// function at most two calls below it on the same stack; a use after
+    /// release of the temporal family may be placed by the stack that
+    /// released the block instead; the kind must be the family's own, and
+    /// a hang or a leak is never a match.
     Own,
 }
 
@@ -92,7 +85,7 @@ impl Target {
 
     /// Where the candidate is, for `outcome::at_candidate`.
     pub fn spot(&self) -> outcome::Spot<'_> {
-        outcome::Spot { function: &self.function, file: &self.file, range: self.range, below: &self.below }
+        outcome::Spot { function: &self.function, file: &self.file, range: self.range }
     }
 }
 
@@ -718,8 +711,7 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
 /// entry is no evidence of this one. A hang, a leak and a fault the
 /// harness raised never match; the signal class is checked as for any
 /// run; the innermost frame in the project must be the candidate's, or a
-/// function below it with the candidate further up the stack, at any
-/// depth unless the harness entered the project through the candidate
+/// function at most two calls below it on the same stack
 /// (`outcome::at_candidate`). A use after release of the temporal family
 /// may instead be placed by the stack that released the block, read the
 /// same way (`outcome::released_at`): the stale pointer is used in a later
@@ -754,8 +746,8 @@ fn judge_own(target: &Target, obs: &Observed, sig: &ngnomes_core::domain::CrashS
     let release = c.family == CweFamily::Temporal && sig.tool == "asan" && sig.kind == "heap-use-after-free";
     let released = if release && !at.at_candidate() { Some(outcome::released_at(obs, &target.spot())).filter(outcome::Innermost::at_candidate) } else { None };
     if !at.at_candidate() && released.is_none() {
-        let freed = if release { format!(", and the block was not released by {}() or below it", target.function) } else { String::new() };
-        return (false, format!("{what} at {frame}, which is not {}() or a function below it with it on the stack{freed}: the fault is elsewhere", target.function));
+        let freed = if release { format!(", and the block was not released by {}() or at most two calls below it", target.function) } else { String::new() };
+        return (false, format!("{what} at {frame}, which is not {}() or a function at most two calls below it on the stack{freed}: the fault is elsewhere", target.function));
     }
     let zero_page = outcome::zero_page(sig, &obs.report) && c.family != CweFamily::Pointer;
     // AddressSanitizer's stack-overflow is the stack exhausted by
@@ -1340,7 +1332,7 @@ mod tests {
     }
 
     fn target() -> Arc<Target> {
-        Arc::new(Target { candidate: candidate(), file: "inflate.c".into(), function: "inflate".into(), range: (600, 1300), landmark_lines: vec![650], scope_functions: vec!["inflate".into(), "uncompress".into()], below: vec![], place: Place::Path, variant: Variant::AddressUndefined, facts: Default::default() })
+        Arc::new(Target { candidate: candidate(), file: "inflate.c".into(), function: "inflate".into(), range: (600, 1300), landmark_lines: vec![650], scope_functions: vec!["inflate".into(), "uncompress".into()], place: Place::Path, variant: Variant::AddressUndefined, facts: Default::default() })
     }
 
     fn settings() -> RunSettings {
@@ -1915,7 +1907,7 @@ mod tests {
             (c.function_name, c.primary_location.file, c.family) = ("rec_body".into(), PathBuf::from("src/rec.c"), CweFamily::Spatial);
             c.description = "rec_parse hands the record to rec_body, whose memcpy overflows".into();
             let scope = vec!["rec_body".into(), "rec_parse".into(), "rec_read".into(), "rec_len".into()];
-            Target { candidate: c, file: "src/rec.c".into(), function: "rec_body".into(), range: (6, 18), landmark_lines: vec![14], scope_functions: scope, below: vec!["rec_len".into(), "rec_parse".into()], place: Place::Own, variant: Variant::AddressUndefined, facts: Default::default() }
+            Target { candidate: c, file: "src/rec.c".into(), function: "rec_body".into(), range: (6, 18), landmark_lines: vec![14], scope_functions: scope, place: Place::Own, variant: Variant::AddressUndefined, facts: Default::default() }
         };
         let none = ReachabilitySignals::default();
         let run = |t: &Target, tool: &str, kind: &str, frames: &[&str]| {
@@ -1930,22 +1922,17 @@ mod tests {
         ok(overflow(&["rec_body src/rec.c:14", "rec_parse src/rec.c:21", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:5"]));
         ok(overflow(&["rec_parse src/rec.c:14", "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:5"]));
         ok(overflow(&["rec_len src/rec.c:40", "rec_body src/rec.c:12", "rec_parse src/rec.c:21"]));
-        no(overflow(&["rec_len src/rec.c:40", "rec_read src/rec.c:60"]), "not rec_body() or a function below it");
-        no(overflow(&["rec_read src/rec.c:60", "rec_body src/rec.c:12"]), "the fault is elsewhere");
-        // Below the candidate at any depth, where the harness came into the
-        // project through another function.
+        no(overflow(&["rec_len src/rec.c:40", "rec_read src/rec.c:60"]), "not rec_body() or a function at most two calls below it");
+        // At most two calls below it, by the run's own stack, wherever the
+        // harness came into the project.
         let harness = "LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:5";
         let deep = overflow(&["rec_read src/rec.c:60", "rec_copy src/rec.c:70", "rec_body src/rec.c:12", "rec_parse src/rec.c:21", harness]);
         assert!(deep.0 && deep.1.contains("in rec_read src/rec.c:60, below rec_body src/rec.c:12"), "{}", deep.1);
-        // Not where the harness called the candidate itself: everything it
-        // reached lies below that function, and only its callees to depth
-        // two and the functions its text names count.
-        no(overflow(&["rec_read src/rec.c:60", "rec_copy src/rec.c:70", "rec_body src/rec.c:12", harness]), "the fault is elsewhere");
-        ok(overflow(&["rec_len src/rec.c:40", "rec_body src/rec.c:12", harness]));
-        // Nor where the kept stack was cut before the harness, which does not show where it came in.
-        no(overflow(&["rec_read src/rec.c:60", "rec_copy src/rec.c:70", "rec_body src/rec.c:12", "rec_parse src/rec.c:21"]), "the fault is elsewhere");
-        // A harness that called back into the project through the candidate entered there too.
-        no(overflow(&["rec_read src/rec.c:60", "rec_copy src/rec.c:70", "rec_body src/rec.c:12", "on_record .ngnomes-repro/fuzz-1c9e04aa.c:3", "rec_parse src/rec.c:21", harness]), "the fault is elsewhere");
+        ok(overflow(&["rec_read src/rec.c:60", "rec_copy src/rec.c:70", "rec_body src/rec.c:12", harness]));
+        // Three calls down is another function's fault, whoever is on the stack above it.
+        no(overflow(&["rec_read src/rec.c:60", "rec_next src/rec.c:30", "rec_copy src/rec.c:70", "rec_body src/rec.c:12", "rec_parse src/rec.c:21", harness]), "the fault is elsewhere");
+        // A call the harness made from its own callback is the harness's.
+        no(overflow(&["rec_read src/rec.c:60", "on_record .ngnomes-repro/fuzz-1c9e04aa.c:3", "rec_body src/rec.c:12", "rec_parse src/rec.c:21", harness]), "the fault is elsewhere");
         // A use after release faults wherever the stale pointer is next used.
         // For the temporal family the stack that released the block places it
         // too, read by the same rule: a release made too early is the defect.
@@ -1959,8 +1946,8 @@ mod tests {
         assert!(early.0 && early.1.contains("in rec_read src/rec.c:60, of a block released in rec_free src/rec.c:80, below rec_body src/rec.c:16"), "{}", early.1);
         let itself = freed(&temporal, "heap-use-after-free", &reader, &["rec_body src/rec.c:16", "rec_parse src/rec.c:20", harness]);
         assert!(itself.0 && itself.1.contains("of a block released in rec_body src/rec.c:16"), "{}", itself.1);
-        no(freed(&temporal, "heap-use-after-free", &reader, &["rec_other src/rec.c:90", "rec_parse src/rec.c:20", harness]), "the block was not released by rec_body() or below it");
-        no(freed(&temporal, "heap-use-after-free", &reader, &["rec_free src/rec.c:80", "rec_drop src/rec.c:85", "rec_body src/rec.c:16", harness]), "not released by rec_body()");
+        no(freed(&temporal, "heap-use-after-free", &reader, &["rec_other src/rec.c:90", "rec_parse src/rec.c:20", harness]), "the block was not released by rec_body() or at most two calls below it");
+        no(freed(&temporal, "heap-use-after-free", &reader, &["rec_free src/rec.c:80", "rec_drop src/rec.c:85", "rec_flush src/rec.c:88", "rec_body src/rec.c:16", harness]), "not released by rec_body()");
         no(freed(&temporal, "heap-use-after-free", &reader, &["LLVMFuzzerTestOneInput .ngnomes-repro/fuzz-1c9e04aa.c:7"]), "not released by rec_body()");
         no(freed(&temporal, "heap-use-after-free", &reader, &[]), "not released by rec_body()");
         // Only a use after free is placed so, and only for the temporal family.
@@ -2032,7 +2019,6 @@ mod tests {
         assert_eq!(own.clone().for_record(&record).place, Place::Path);
         record.runs[0].campaign = Some(0);
         assert_eq!(path.clone().for_record(&record).place, Place::Own);
-        assert_eq!(rec().below, vec!["rec_len".to_string(), "rec_parse".to_string()]);
     }
 
     #[test]

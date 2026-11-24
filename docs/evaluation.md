@@ -1176,14 +1176,21 @@ CVE scans and libXi's set.
   unbounded-recursion entry lets in no upheld point: none of the entry's
   upheld points predicts asan, and thirteen unverified ones do.
 - Of the 199 matched driver reproductions, the own-place rule accepts
-  132; read at depth two alone it would accept 125. The seven are a
-  fault in a function the candidate called through a pointer the facts
-  do not resolve, and six uses after free placed by the stack that
-  released the block, each the candidate's own defect. Five
-  reproductions of fitting points outside libXi have their fault beyond
-  the facts' callees to depth two, and all five are refused: in each
-  the driver called the candidate itself. Two of those five lie within
-  two calls on the stack, through edges the facts lack.
+  129: 122 by the fault's own stack, at most two calls below the
+  candidate on the run's stack, and seven more by the stack that
+  released the block, uses of a block the candidate released before a
+  later user read it. By the facts' callees to depth two, matched by
+  name at any depth below the candidate, it would accept 125. Two calls
+  on the stack take one fault those did not, in a function the
+  candidate called through a pointer the facts do not resolve, and
+  leave out four they took, whose fault lies three to seven calls down:
+  a data race of a concurrency point, which is never offered a campaign,
+  and three uses after free the candidate's defect left to a later call,
+  one of which the release stack places. Each accepted reproduction is
+  the candidate's own defect. Of the points that fit by class, 59 are
+  accepted either way: a use after free the candidate's defect leaves to
+  its second call, seven calls below it, is left out, and one whose
+  block the candidate released is taken in by the release stack.
 - Asked where a harness can get to them (`fuzz_offers`, on facts made
   again from each tree), the 693 upheld points that are not signals a
   reproduction ran into split by tree. In libXi's (dev data: read to

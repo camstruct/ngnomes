@@ -18,7 +18,7 @@ fn target(family: CweFamily, expected: ExpectedSignal) -> Target {
         landmarks: String::new(), description: String::new(), expected_signal: expected, trigger_scaffold: String::new(), trigger_conditions: vec![],
         supporting_units: vec![], score: 0.9, sources: vec![], subsystem: None, verification: None, priority: 90, triage: None, trigger: Default::default(), created_at: now(),
     };
-    Target { candidate, file: "src/parser.c".into(), function: "parse_element".into(), range: (1, 200), landmark_lines: vec![], scope_functions: vec!["parse_element".into()], below: vec![], place: Default::default(), variant: Variant::AddressUndefined, facts: Default::default() }
+    Target { candidate, file: "src/parser.c".into(), function: "parse_element".into(), range: (1, 200), landmark_lines: vec![], scope_functions: vec!["parse_element".into()], place: Default::default(), variant: Variant::AddressUndefined, facts: Default::default() }
 }
 
 fn settings() -> RunSettings {
