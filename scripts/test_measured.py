@@ -190,37 +190,37 @@ class Guarded(bench.Scratch):
         self.assertIn("cannot be read here (not in this repository, or no git)", r.stdout)
 
     def test_the_guard_is_among_the_paths_it_guards(self):
-        with open(os.path.join(os.path.dirname(HERE), "bench", "measured.json")) as fh:
-            paths = json.load(fh)["paths"]
-        self.assertIn("scripts/measured.py", paths)
-        self.assertNotIn("scripts/ledger.py", paths, "the ledger decides nothing")
-        # What decides whether a reproducer fires, is silent or could not run under a fix: the check's own code and what it runs through.
-        for path in ("crates/ngnomes-patch/src/upstream.rs", "crates/ngnomes-patch/src/tools.rs", "crates/ngnomes-repro/src/tools.rs",
-                     "crates/ngnomes-repro/src/outcome.rs", "crates/ngnomes-core/src/domain.rs"):
-            self.assertIn(path, paths)
-        # And what a replayed run goes through before its report is read: the
-        # screen that refuses its commands (a refused run is no match), the
-        # coverage a driver's assertion is judged by, and the sandbox that
-        # runs each command, with its time limits and the output it keeps.
-        for path in ("crates/ngnomes-repro/src/screen.rs", "crates/ngnomes-repro/src/coverage.rs", "crates/ngnomes-sandbox/src/lib.rs",
-                     "crates/ngnomes-sandbox/src/docker.rs", "crates/ngnomes-sandbox/src/output.rs"):
-            self.assertIn(path, paths)
-
-    def test_what_a_listed_source_compiles_in_is_listed_with_it(self):
-        # A file a listed source compiles in (the observer's gdb script, the
-        # peer's C source) is that source's code, and decides as it does.
         root = os.path.dirname(HERE)
         with open(os.path.join(root, "bench", "measured.json")) as fh:
-            paths = json.load(fh)["paths"]
+            data = json.load(fh)
+        paths = data["paths"]
+        self.assertIn("scripts/measured.py", paths)
+        self.assertIn("scripts/pin.sh", paths, "what a pin says it was built from decides whether a check is the reviewed one")
+        self.assertNotIn("scripts/ledger.py", paths, "the ledger decides nothing")
+        # What decides whether a reproducer fires, is silent or could not run under a fix: the
+        # check's code, every crate it is built from, whatever of it a replay goes through.
+        self.assertEqual(data["check"], {"example": "crates/ngnomes-patch/examples/upstream_check.rs"})
+        code = measured.check_files(root, data)
+        for path in ("crates/ngnomes-patch/src/upstream.rs", "crates/ngnomes-patch/src/tools.rs", "crates/ngnomes-repro/src/tools.rs", "crates/ngnomes-repro/src/outcome.rs",
+                     "crates/ngnomes-core/src/domain.rs", "crates/ngnomes-core/src/config.rs", "crates/ngnomes-repro/src/screen.rs", "crates/ngnomes-repro/src/coverage.rs",
+                     "crates/ngnomes-repro/src/cluster.rs", "crates/ngnomes-discovery/src/graph.rs", "crates/ngnomes-context/src/sources.rs", "crates/ngnomes-build/src/key.rs",
+                     "crates/ngnomes-build/src/layer.rs", "crates/ngnomes-store/src/file.rs", "crates/ngnomes-sandbox/src/docker.rs", "crates/ngnomes-sandbox/src/output.rs",
+                     "crates/ngnomes-patch/examples/upstream_check.rs", "Cargo.lock"):
+            self.assertIn(path, code)
+        self.assertFalse([p for p in code if p.startswith(("crates/ngnomes-tui/", "crates/ngnomes-cli/", "crates/ngnomes-report/"))], "no crate the check is not built from")
+
+    def test_what_a_source_of_the_check_compiles_in_is_part_of_its_code(self):
+        # A file a source compiles in (the observer's gdb script, the peer's C source) is that source's code.
+        root = os.path.dirname(HERE)
+        with open(os.path.join(root, "bench", "measured.json")) as fh:
+            code = measured.check_files(root, json.load(fh))
         compiled = 0
-        for path in paths:
+        for path in code:
             if not path.endswith(".rs"):
                 continue
-            with open(os.path.join(root, path)) as fh:
-                text = fh.read()
-            for name in re.findall(r'include_(?:str|bytes)!\(\s*"([^"]+)"\s*\)', text):
+            for name in re.findall(r'include_(?:str|bytes)!\(\s*"([^"]+)"\s*\)', code[path].decode()):
                 compiled += 1
-                self.assertIn(os.path.normpath(os.path.join(os.path.dirname(path), name)), paths, "%s compiles in %s" % (path, name))
+                self.assertIn(os.path.normpath(os.path.join(os.path.dirname(path), name)), code, "%s compiles in %s" % (path, name))
         self.assertGreaterEqual(compiled, 2, "observer.py and peer.c, at least")
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root reads a file whatever its mode")
@@ -295,6 +295,97 @@ class Guarded(bench.Scratch):
         r = self.guard("since", record, "--before", "a step")
         self.assertEqual(r.returncode, 1)
         self.assertIn("is not a record of a gate", r.stderr)
+
+
+class CheckCode(bench.Scratch):
+    """A workspace whose upstream check is an example of crate `a`, which
+    depends on `b`, and as an example also on its dev-dependency `d`; `c`
+    is a crate of the workspace the check is not built from."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.at("root")
+        self.repo = bench.Repo(self.root)
+        dep = lambda name: '%s = { path = "../%s" }\n' % (name, name)
+        self.listed = {"paths": ["scripts/score.py"], "check": {"example": "crates/a/examples/check.rs"}}
+        self.repo.commit({
+            "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n[workspace.dependencies]\nd = { path = "crates/d" }\n', "Cargo.lock": "# lock\n",
+            "crates/a/Cargo.toml": "[package]\nname = \"a\"\n[dependencies]\n" + dep("b") + "[dev-dependencies]\nd.workspace = true\n",
+            "crates/a/src/lib.rs": "pub fn a() {}\n", "crates/a/examples/check.rs": "fn main() {}\n",
+            "crates/b/Cargo.toml": "[package]\nname = \"b\"\n", "crates/b/src/lib.rs": "pub fn b() {}\n", "crates/b/src/script.py": "print('watch')\n",
+            "crates/c/Cargo.toml": "[package]\nname = \"c\"\n", "crates/c/src/lib.rs": "pub fn c() {}\n",
+            "crates/d/Cargo.toml": "[package]\nname = \"d\"\n", "crates/d/src/lib.rs": "pub fn d() {}\n",
+            "scripts/score.py": "print('score')\n", "bench/measured.json": json.dumps(self.listed)}, "the tree")
+
+    def guard(self, *args):
+        return python(os.path.join(HERE, "measured.py"), *args, "--root", self.root)
+
+    def change(self, path, text, commit=False):
+        write(os.path.join(self.root, path), text)
+        if commit:
+            self.repo.git("add", "-A")
+            self.repo.git("commit", "-q", "-m", "change %s" % path)
+            return self.repo.git("rev-parse", "HEAD").strip()
+
+    def pin(self, commit, **fields):
+        path = self.at("pins-%s" % commit[:7], "upstream_check")
+        write(path, "#!/bin/sh\nexit 0\n")
+        with open(path, "rb") as fh:
+            digest = __import__("hashlib").sha256(fh.read()).hexdigest()
+        write(os.path.join(os.path.dirname(path), "pin.json"), json.dumps(dict({"name": "p", "commit": commit, "dirty": False, "binaries": {"upstream_check": digest}}, **fields)))
+        return path
+
+    def test_the_check_s_code_is_every_crate_it_is_built_from(self):
+        got = sorted(measured.check_files(self.root, self.listed))
+        self.assertEqual(got, ["Cargo.lock", "Cargo.toml", "crates/a/Cargo.toml", "crates/a/examples/check.rs", "crates/a/src/lib.rs", "crates/b/Cargo.toml",
+                               "crates/b/src/lib.rs", "crates/b/src/script.py", "crates/d/Cargo.toml", "crates/d/src/lib.rs"])
+        # A file under a crate's src/ that no source names yet is compiled in once one does: it counts as it is.
+        self.change("crates/b/src/later.rs", "pub fn later() {}\n")
+        self.assertIn("crates/b/src/later.rs", measured.check_files(self.root, self.listed))
+        head = self.repo.git("rev-parse", "HEAD").strip()
+        self.assertNotIn("crates/b/src/later.rs", measured.check_files(self.root, self.listed, head), "read at a commit, as the commit holds it")
+
+    def test_a_run_holds_the_check_s_code_through_the_check_it_uses(self):
+        self.assertEqual(self.guard("mark", "--note", "read").returncode, 0)
+        with open(os.path.join(self.root, "bench", "measured.json")) as fh:
+            mark = json.load(fh)["reviewed"]
+        self.assertEqual(mark["check_digest"], measured.check_digest(self.root, self.listed))
+        reviewed = mark["commit"]
+        # The pipeline changes in a crate the check is built from, as it does while it is measured.
+        later = self.change("crates/b/src/lib.rs", "pub fn b() { changed() }\n", commit=True)
+        r = self.guard("status")
+        self.assertEqual(r.returncode, 0, "the scripts a run reads are as reviewed: %s" % r.stdout)
+        self.assertIn("the upstream check's code in this checkout: changed since its review\n  changed: crates/b/src/lib.rs", r.stdout)
+        # A run that runs no check is held to the scripts alone.
+        self.assertEqual(self.guard("gate", "--record", self.at("discovery.measured")).returncode, 0)
+        # One that builds its check from this checkout is held to the check's code here.
+        r = self.guard("gate", "--check-here", "--record", self.at("here.measured"))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("  changed: crates/b/src/lib.rs", r.stderr)
+        # One given a check pinned at the reviewed commit is held, whatever the checkout's crates hold now; one pinned later is not.
+        self.assertEqual(self.guard("gate", "--check", self.pin(reviewed), "--record", self.at("pinned.measured")).returncode, 0)
+        r = self.guard("gate", "--check", self.pin(later), "--record", self.at("later.measured"))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("whose measured code is not the reviewed:\n  differs from the review: crates/b/src/lib.rs", r.stderr)
+        # A pin built from a tree that differed from its commit in the check's code is not held either.
+        r = self.guard("gate", "--check", self.pin(reviewed, dirty=True, changed=["crates/d/src/lib.rs"]), "--record", self.at("dirty.measured"))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("was built from a tree whose check code differed from its commit", r.stderr)
+        self.assertIn("  changed: crates/d/src/lib.rs", r.stderr)
+        # The crate the check is not built from changes nothing.
+        self.change("crates/b/src/lib.rs", "pub fn b() {}\n")
+        self.change("crates/c/src/lib.rs", "pub fn c() { other() }\n")
+        self.assertEqual(self.guard("gate", "--check-here", "--record", self.at("c.measured")).returncode, 0)
+
+    def test_a_run_that_builds_its_check_here_is_held_to_the_check_s_code_it_started_on(self):
+        self.assertEqual(self.guard("mark", "--note", "read").returncode, 0)
+        record = self.at("run.measured")
+        self.assertEqual(self.guard("gate", "--check-here", "--record", record).returncode, 0)
+        self.assertEqual(self.guard("since", record, "--before", "the upstream check of s").returncode, 0)
+        self.change("crates/d/src/new.rs", "pub fn new() {}\n")
+        r = self.guard("since", record, "--before", "the upstream check of s")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("  changed: crates/d/src/new.rs (new since)\nrefusing the upstream check of s", r.stderr)
 
 
 class GuardedRun(bench.ScanSet):

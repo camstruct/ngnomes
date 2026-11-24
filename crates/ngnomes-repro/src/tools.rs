@@ -227,6 +227,40 @@ pub struct RunReproducer {
     pub evidence: Evidence,
 }
 
+/// The executions a run is allowed: `repeat` (the agent's, or what a
+/// replay asks for), or the family's default (several for a stateful
+/// family, more under ThreadSanitizer), within the layer's limit. A run
+/// stops at the first execution that shows its signal.
+pub fn executions(target: &Target, settings: &RunSettings, repeat: Option<u32>) -> u32 {
+    let max = if target.variant == Variant::Thread { settings.tsan_repeat_runs } else { settings.repeat_runs.max(1) };
+    repeat.unwrap_or_else(|| default_executions(target, settings)).clamp(1, max.max(1))
+}
+
+/// The executions a run of this target is allowed when nothing asks for
+/// more: one, or `repeat_runs` for a stateful family, or `tsan_repeat_runs`
+/// under ThreadSanitizer.
+pub fn default_executions(target: &Target, settings: &RunSettings) -> u32 {
+    match (target.variant, target.candidate.family) {
+        (Variant::Thread, _) => settings.tsan_repeat_runs,
+        (_, CweFamily::Temporal | CweFamily::Concurrency | CweFamily::Resource) => settings.repeat_runs,
+        _ => 1,
+    }
+}
+
+/// Empty the reproducer directory but for the coverage shim the
+/// container's links take: what a replay of one record starts from, so
+/// that it builds and runs what its own files and commands make, and
+/// never a binary another run left there.
+pub fn clear_command() -> String {
+    format!("mkdir -p {REPRO_DIR} && find {REPRO_DIR} -mindepth 1 -maxdepth 1 ! -name ngnomes_shim.c ! -name ngnomes_shim.o -exec rm -rf -- {{}} +")
+}
+
+/// Drop a directory from a container (`BuildDirs::plain_apart` gives one
+/// safe to drop).
+pub fn drop_command(dir: &str) -> String {
+    format!("rm -rf -- '{dir}'")
+}
+
 /// One build+run cycle, shared by the tool and the layer's confirmation
 /// re-run. Returns the record, the observation and the text the model sees.
 /// With `observation`, a run that raised no signal is observed for the
@@ -249,14 +283,8 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
             return Ok((record, None, report));
         }
     }
-    let family = target.candidate.family;
-    let auto = match (target.variant, family) {
-        (Variant::Thread, _) => settings.tsan_repeat_runs,
-        (_, CweFamily::Temporal | CweFamily::Concurrency | CweFamily::Resource) => settings.repeat_runs,
-        _ => 1,
-    };
-    let max = if target.variant == Variant::Thread { settings.tsan_repeat_runs } else { settings.repeat_runs.max(1) };
-    let n = repeat.unwrap_or(auto).clamp(1, max.max(1));
+    let n = executions(target, settings, repeat);
+    record.repeat = Some(n);
     // What is the project's: the work dir, the reproducer's own files (told
     // apart later as the driver's), and the tree's source files, which a
     // build outside the tree names relative to its own directory

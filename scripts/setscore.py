@@ -61,13 +61,19 @@ matched reproducer one of whose runs matched the prediction
 record promoted from an unexpected signal keeps only the run it was
 found in, made for another point, so no check runs it again and no fix
 can silence it; it leaves nothing unchecked. On the tree as scanned a
-reproducer fires, is silent (it no longer fires, so nothing can silence
-it) or could not run, and one the check did not run is unchecked. With a
+reproducer fires (on every replay the check makes of it), is silent (on
+every one: it no longer fires, so nothing can silence it), could not
+run, or is intermittent (it fired on some replays only, or the
+reproduction layer found that it did not repeat); one that could not run
+or is intermittent, and one the check did not run, is unchecked. With a
 fix in, one that fires there is silenced, still fires, is silent with a
 stacked fix's earlier fixes already (theirs, not this fix's), or could
-not be run (it did not build, the build with the fix failed): unchecked.
-A fix the check did not run (`checked: false`) leaves every reproducer
-of its defect unchecked, whatever the control said of it. A defect the
+not be run (it did not build, the build with the fix failed, or for a
+stacked fix it could not be run with the earlier fixes in): unchecked.
+A fix the check did not run (`checked: false`: it did not apply, its
+earlier fixes did not apply or build, the check failed in the sandbox,
+or a check cut short never reached it) leaves every reproducer of its
+defect unchecked, whatever the control said of it. A defect the
 check spoke for has `still_fires`, the reproducers at its fix that still
 fire; one with a reproducer of its own left unchecked and none silenced
 has none, and the recall line counts it apart. A defect with no
@@ -809,14 +815,19 @@ def lines_of_file(path):
 def read_check(record, matched):
     """What a check record (`upstream_check`) says of each of the scan's
     matched reproducers, per fix: `state` is each reproducer's state on
-    the tree as scanned as the check ran it (`fires`, `silent`,
-    `could_not_run`; absent where the check never ran it), and
+    the tree as scanned as the check ran it (`fires` on every replay,
+    `silent` on every replay, `could_not_run`, `intermittent`: it fired on
+    some replays only, or the reproduction layer found it did not repeat;
+    absent where the check never ran it), and
     `answers[case][id]` what the case's fix did to one that fires there:
     `silenced` (silent with the fix in, its lines reached or not),
-    `still` (it fires with the fix in as well), `earlier` (silent with the
-    fix in, and silent already with the earlier fixes beneath a stacked
-    one, so it is theirs), `unrun` (it could not be run with the fix in:
-    it did not build, ran out of time, or the build with the fix failed).
+    `still` (it fires with the fix in as well), `earlier` (silent already
+    with the earlier fixes beneath a stacked one, so it is theirs: listed
+    as `earlier`, or in a record written before that list, read from the
+    silent runs the fix is not credited with), `unrun` (it could not be
+    run with the fix in: it did not build, ran out of time, or the build
+    with the fix failed; or, for a stacked fix, it could not be run with
+    the earlier fixes in).
     `run_with` holds the cases whose fix the check ran: one that says
     `checked: false` (the fix did not apply, or nothing fired to check)
     has none; `seen` the reproducers the record names at all. A record
@@ -838,8 +849,11 @@ def read_check(record, matched):
         if rec.get("checked") is False:
             continue
         run_with.add(case)
+        # What a stacked fix's earlier fixes silenced already: listed, or in
+        # a record written before it was, silent runs the fix is not credited with.
+        earlier = rec.get("earlier") if "earlier" in rec else [r.get("reproducer") for r in rec.get("runs") or [] if r.get("state") == "silent"]
         said = [("silenced", rec.get("silenced")), ("silenced", rec.get("silent_unreached")), ("still", rec.get("still")), ("unrun", rec.get("could_not_run")),
-                ("earlier", [r.get("reproducer") for r in rec.get("runs") or [] if r.get("state") == "silent"])]
+                ("earlier", earlier)]
         for kind, ids in said:
             for rid in ids or []:
                 if rid and (rid not in mine or rank[kind] < rank[mine[rid]]):
@@ -1034,8 +1048,11 @@ def score(sets_file, set_id, scan_dir, repo, window=3, checked=None, control=Non
         r["splits"] = splits
     # What the check said of this scan's reproducers: run, run before them
     # or able to run none of them (each read as no check), nothing to check
-    # (the reproduction matched nothing), or never made.
+    # (the reproduction matched nothing), or never made. A check is written
+    # after its control and after each fix: one cut short says so
+    # (`complete` false), and the fixes it did not reach are unchecked.
     total["check"] = check
+    total["check_complete"] = record.get("complete") if record else None
     # How the reproduction (and patching) ended, for a scan that ran it:
     # one that left clusters untried or cut short is no measurement of them.
     if ran_layer(run, "reproduction"):
@@ -1221,9 +1238,11 @@ def precision(totals, rows, checked, w):
     written before the proxy has none."""
     if checked:
         unrun = sum(1 for r in rows if r.get("still_fires") is None and not r["silenced"])
-        w("recall by execution: %d of %d known defect(s) silenced by their fix%s\n" % (
+        cut = sum(1 for t in totals if t.get("check_complete") is False)
+        w("recall by execution: %d of %d known defect(s) silenced by their fix%s%s\n" % (
             sum(1 for r in rows if r["silenced"]), len(rows),
-            " (the check could not say for %d of them: it did not run with their fix, or not with every reproducer of theirs)" % unrun if unrun else ""))
+            " (the check could not say for %d of them: it did not run with their fix, or not with every reproducer of theirs)" % unrun if unrun else "",
+            "; the check of %d scan(s) was cut short before it read every fix" % cut if cut else ""))
     else:
         why = next((UNCHECKED[t["check"]] for t in totals if t.get("check") in UNCHECKED), "the reproducers were not run with the fixes in")
         w("recall by execution: not checked (%s)\n" % why)

@@ -464,19 +464,26 @@ def tree_as_set(tree, commit, set_id, data):
 def targets_of(base, run, st):
     """The paths the base's discovery was given, which a resume must be
     given again (it takes its scope from its command line): the set's
-    files when the base's inventory holds exactly those, else the paths
-    its record names, else none (the whole tree). Said with where they
-    were read from."""
+    files when the base's inventory holds exactly those, or none for a
+    base of the whole tree (its record a scan of the whole tree, its
+    inventory every file of the set and more). Said with where they were
+    read from. Any other base was made of other files than the set's (a
+    set of another sets file under the same id, a scan given other
+    paths): seeded and scored as this set it would measure another scan,
+    and it is refused."""
     path = os.path.join(base, "inventory.json")
     sources = sorted(set((manifest.load_json(path) if os.path.exists(path) else {}).get("sources") or []))
     files = [str(f) for f in st.get("files") or []]
     if files and sorted(set(files)) == sources:
         return files, "the set's files, which the base's inventory holds"
     kind = (run.get("scope") or {}).get("kind")
+    missing = sorted(set(files) - set(sources))
+    if kind == "Full" and sources and not missing:
+        return [], "none: the base's record and its inventory are of the whole tree"
     named = [str(p) for p in ((kind.get("Targeted") or {}).get("paths") or [])] if isinstance(kind, dict) else []
-    if named:
-        return named, "the paths the base's record names"
-    return [], "none: the base's record and its inventory are of the whole tree"
+    raise Refused("the base was not made of set %s's files: %s. Make the base of the set's files (setbench.sh with the same sets file), or give "
+                  "the sets file it was made of" % (st.get("id"), "its inventory lacks %s" % ", ".join(missing[:5]) if missing else
+                                                    "it was given %s" % ", ".join(named[:5]) if named else "its inventory holds %d other source(s)" % len(set(sources) - set(files))))
 
 
 # --- the plan

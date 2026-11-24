@@ -181,6 +181,14 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     // Prepare the reproducer dir and the coverage shim.
     let prep = ExecOptions::timeout(120);
     sandbox.exec(&format!("mkdir -p {REPRO_DIR}"), &prep).await?;
+    // The plain build, where it has a directory of its own, is not in the
+    // container: a reproducer linked against its uninstrumented library,
+    // however it found it, would fire on unchanged code under any patch
+    // or fix rebuilt into the sanitized build.
+    let dropped = dirs.plain_apart(&inventory.sources);
+    if let Some(plain) = dropped {
+        sandbox.exec(&crate::tools::drop_command(plain), &prep).await?;
+    }
     let mut ldflags = flags.clone();
     if coverage_on {
         sandbox.exec(&crate::tools::write_command(&format!("{REPRO_DIR}/ngnomes_shim.c"), SHIM_SOURCE), &prep).await?;
@@ -196,6 +204,7 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     let target = Arc::new(target_for(graph, sources, rep, variant));
     let settings = RunSettings { compile_timeout_secs: cfg.compile_timeout_secs, run_timeout_secs: cfg.run_timeout_secs, repeat_runs: cfg.repeat_runs, tsan_repeat_runs: cfg.tsan_repeat_runs, coverage: coverage_on, env, dirs: dirs.clone(), project: ctx.scope.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() };
     let mut build_note = match (&dirs.sanitized, &dirs.plain) {
+        (Some(san), Some(plain)) if san != plain && dropped.is_some() => format!("The sanitized build is in `{san}`: include and link from there. The plain, uninstrumented build (`{plain}`) is not in this container."),
         (Some(san), Some(plain)) if san != plain => format!("The sanitized build is in `{san}`: include and link from there. `{plain}` is the plain, uninstrumented build and is refused."),
         (Some(san), _) => format!("The sanitized build is in `{san}`: include and link from there."),
         _ => String::new(),
@@ -386,26 +395,27 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         note.push_str("nothing was concluded about the defect: the provider's safeguards refused the attempt (reproduction.retry_refused makes it again on a resumed scan); ");
     }
 
-    // Confirmation re-run: the signal must repeat. The files are those the
-    // matched run built and ran. Where anything ran or was written after
-    // it, they are put back and the driver built from them again, or the
-    // confirmation would run what came after.
+    // Confirmation re-run: the signal must repeat, as a replay will make
+    // it. The reproducer directory is emptied (the coverage shim aside),
+    // the files the matched run built and ran are written back, and its
+    // build and run commands alone make and run the driver: a record whose
+    // run executed a binary some earlier build of the session left there
+    // shows here that its own commands do not reproduce it.
     let mut matched_files: Option<Vec<(String, String)>> = None;
     if let Some(idx) = matched_idx {
-        let (build_cmd, run_cmd, plan, script, files, changed) = {
+        let (build_cmd, run_cmd, plan, script, files, repeat) = {
             let st = state.lock().unwrap();
             let files = st.run_files.get(idx).cloned().unwrap_or_else(|| st.files.clone());
-            let changed = idx + 1 < st.runs.len() || files != st.files;
-            (st.runs[idx].build_command.clone(), st.runs[idx].run_command.clone(), st.runs[idx].observation.as_ref().map(crate::observe::Plan::of), st.runs[idx].peer.clone(), files, changed)
+            let r = &st.runs[idx];
+            (r.build_command.clone(), r.run_command.clone(), r.observation.as_ref().map(crate::observe::Plan::of), r.peer.clone(), files, r.repeat.map(|n| n.max(r.executions)))
         };
-        if changed {
-            for (path, content) in &files {
-                sandbox.exec(&crate::tools::write_command(path, content), &ExecOptions::timeout(30)).await?;
-            }
+        sandbox.exec(&crate::tools::clear_command(), &ExecOptions::timeout(60)).await?;
+        for (path, content) in &files {
+            sandbox.exec(&crate::tools::write_command(path, content), &ExecOptions::timeout(30)).await?;
         }
-        let build = if changed { build_cmd.as_str() } else { "" };
-        let (record, _obs, _report) = execute_run(sandbox.as_ref(), &target, &settings, &evidence, iterations, build, &run_cmd, None, plan.as_ref(), script.as_ref()).await?;
+        let (record, _obs, _report) = execute_run(sandbox.as_ref(), &target, &settings, &evidence, iterations, &build_cmd, &run_cmd, repeat, plan.as_ref(), script.as_ref()).await?;
         let repeated = record.matched_expected;
+        let unrun = record.executions == 0 || matches!(record.exit_code, Some(126) | Some(127));
         let mut st = state.lock().unwrap();
         st.runs.push(record);
         st.observed.push(None);
@@ -413,7 +423,11 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         matched_files = Some(files);
         if !repeated {
             reproducer.flaky = true;
-            note.push_str("signal did not repeat on the confirmation run (flaky); ");
+            note.push_str(if unrun {
+                "signal did not repeat on the confirmation run (flaky): the matched run's files and commands alone, in an emptied directory, did not build or run its driver; "
+            } else {
+                "signal did not repeat on the confirmation run (flaky); "
+            });
         }
     }
 

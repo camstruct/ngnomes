@@ -790,6 +790,55 @@ async fn a_file_written_after_the_match_is_not_what_is_recorded() {
     fs::remove_dir_all(&root).ok();
 }
 
+/// A reproduction container holds no plain build of its own: a
+/// reproducer linked against its uninstrumented library, however it found
+/// it, fires on unchanged code under any patch or fix rebuilt into the
+/// sanitized build. And the confirmation is made as a replay will make
+/// it, from the matched run's files and commands alone in an emptied
+/// directory: a record whose commands do not make and run its driver
+/// there did not repeat.
+#[tokio::test]
+async fn reproduction_runs_without_the_plain_build_and_confirms_as_a_replay_does() {
+    use ngnomes_core::domain::BuildVariant;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = Arc::new(ScriptedSandbox::new());
+    sb.on_stdout("nm -A", "OBJECTS=3\nSAN=9\nGCNO=3\nGCOV=yes\n");
+    sb.on_stdout("gcov", "DUMPED");
+    sb.with_file(ngnomes_repro::coverage::DUMP_PATH, GCOV);
+    // The agent's run fires; the confirmation, made from the record alone, finds no driver to run.
+    sb.on_sequence(RUN, vec![(1, ASAN), (127, "sh: 1: ./.ngnomes-repro/repro: not found")]);
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    // An autotools tree built out of it twice: plain in .ngnomes/build, sanitized in .ngnomes/build-san.
+    let mut p = store.build_profiles().unwrap().remove(0);
+    p.plain.configure = vec!["mkdir -p .ngnomes/build".into(), "cd .ngnomes/build && ../../configure".into()];
+    p.plain.build = vec!["cd .ngnomes/build && make".into()];
+    p.sanitized = Some(BuildVariant { configure: vec!["mkdir -p .ngnomes/build-san".into(), "cd .ngnomes/build-san && ../../configure".into()], build: vec!["cd .ngnomes/build-san && make".into()], env: Default::default() });
+    store.put_build_profile(p).unwrap();
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("reproduced 1 of 1 cluster(s)"), "{}", report.summary);
+    let cmds = sb.commands();
+    let first = |pred: &dyn Fn(&str) -> bool| cmds.iter().position(|x| pred(x)).unwrap_or_else(|| panic!("{cmds:#?}"));
+    let last = |pred: &dyn Fn(&str) -> bool| cmds.iter().rposition(|x| pred(x)).unwrap_or_else(|| panic!("{cmds:#?}"));
+    let dropped = first(&|x| x == "rm -rf -- '.ngnomes/build'");
+    assert!(dropped < first(&|x| x.contains("cat > '.ngnomes-repro/repro.c'")), "gone before the agent writes anything: {cmds:#?}");
+    assert!(first(&|x| x.starts_with("cd .ngnomes/build-san && make")) < dropped, "the sanitized build was made in its own container first");
+    let told = llm.requests.lock().unwrap().iter().flat_map(|r| r.messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.clone()).collect::<Vec<_>>()).collect::<Vec<_>>().join("\n");
+    assert!(told.contains("The plain, uninstrumented build (`.ngnomes/build`) is not in this container."), "{told}");
+    // The confirmation: an emptied directory, the matched run's files, its build, its run.
+    let (cleared, wrote, built, ran) = (last(&|x| x == ngnomes_repro::tools::clear_command()), last(&|x| x.contains("cat > '.ngnomes-repro/repro.c'")), last(&|x| x == BUILD), last(&|x| x == RUN));
+    assert!(cleared < wrote && wrote < built && built < ran, "{cmds:#?}");
+    let r = &store.reproducers(c.scan).unwrap()[0];
+    assert!(r.reproduced() && r.flaky, "{r:?}");
+    assert!(r.notes.contains("did not build or run its driver"), "{}", r.notes);
+    assert_eq!(r.runs[0].repeat, Some(1), "the executions the run was allowed are kept");
+    fs::remove_dir_all(&root).ok();
+}
+
 /// A reproducer agent that only reads: every step calls a reading tool.
 struct Reading {
     inner: Arc<RoutingMock>,

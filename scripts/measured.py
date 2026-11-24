@@ -4,7 +4,7 @@
   measured.py digest
   measured.py status
   measured.py mark --note TEXT
-  measured.py gate [--unreviewed] --record FILE [--check UPSTREAM_CHECK] [--also FILE]…
+  measured.py gate [--unreviewed] --record FILE [--check UPSTREAM_CHECK | --check-here] [--also FILE]…
   measured.py since FILE --before STEP
   measured.py said FILE
 
@@ -21,6 +21,18 @@ digest of their contents, and a measured run starts only while the
 paths are as they were reviewed, and reads them only as they were when
 it started.
 
+The upstream check is a binary, and what it decides is decided by every
+crate it is built from: the list names it (`check.example`), and its
+code is the example, the crate it belongs to and every crate of the
+workspace that one depends on, each crate's manifest and everything
+under its src/, and the workspace's manifest and lock file (`closure`),
+so that no file a replay goes through can be left off a list. The review
+records that code's digest too (`check_digest`). A run holds it through
+the check it is given, built at its pin's commit (gate --check), or,
+where the run builds the check from this checkout, here (gate
+--check-here); a run that runs no check (discovery alone) does not hold
+it, so a change to the pipeline it measures needs no review of its own.
+
   digest  the digest of the listed paths as they are now: sha256 over
           each path, in order of name, and its content. A listed path
           that does not exist counts as absent, so the list may name a
@@ -30,11 +42,14 @@ it started.
           listed paths whose contents differ from those at the review's
           commit (read with git). A marker whose digest its commit does
           not hold (pasted by hand, or taken of contents never committed)
-          reviews nothing.
+          reviews nothing. It also says whether the check's code in this
+          checkout is as reviewed, and what of it changed, which does not
+          decide its exit: a run reads that code only through a check.
   mark    records a review: the digest, the commit (HEAD), the day and a
-          note. Run it after reading every change `status` lists, never
-          to let a run start. It refuses while a listed path, or the list,
-          differs from HEAD: a review is of a commit.
+          note, and where the list names a check, the digest of its code.
+          Run it after reading every change `status` lists, never to let a
+          run start. It refuses while a listed path, the list, or a file of
+          the check's code differs from HEAD: a review is of a commit.
   gate    what a script calls before it starts a measured run, before it
           builds or scans anything, stopping when the call fails. It
           prints the status and exits 1 unless the review holds or
@@ -42,15 +57,18 @@ it started.
           ahead on unreviewed code. The review holds for a run only when
           it holds for what else the run is given that decides a score:
           the upstream check (--check), a binary built from the code at
-          its pin's commit, which must be one whose listed paths are those
-          the review read (an unpinned check is not as reviewed), and the
+          its pin's commit, which must be one whose check code (or, for a
+          list that names no check, whose listed paths) is what the review
+          read (an unpinned check is not as reviewed), or the check's code
+          in this checkout for a run that builds it here (--check-here), and the
           sets file it reads (--also), which must be a listed path or
           hold the contents of one at the review's commit. With no list
           to read, or an empty one, no run starts, --unreviewed or not:
           there is nothing to hold it to. --record writes FILE, the run's
           record of its gate: what it said, whether --unreviewed was
           given, and the hash of each listed path, of each --also file and
-          of the check as the run starts on them.
+          of the check (or of each file of its code, with --check-here) as
+          the run starts on them.
   since   what the script calls again before each step that reads the
           listed code (a score, a check, the limit set on a later layer):
           exits 0 when the listed paths, the --also files and the check
@@ -71,8 +89,9 @@ A run that calls them:
 
 scripts/setbench.sh makes the gate call for every run but --generate and
 --score, with the sets file it reads (--also) and, for a run beyond
-discovery given a pinned upstream check (NGNOMES_UPSTREAM_CHECK), that
-check (--check); `since` before each set's scan and control, each score,
+discovery, the check it runs: a pinned one given (NGNOMES_UPSTREAM_CHECK),
+that check (--check), else the one it builds from this checkout
+(--check-here); `since` before each set's scan and control, each score,
 each upstream check and the limit on a scan's reproduction, and `said`
 under its scoreboard. The staged bench (scripts/stagebench.sh) makes the
 same calls: the gate, with its check and its sets file, once its plan
@@ -85,6 +104,11 @@ the sets file, which a comparison reads (scripts/compare.py).
 Nothing here knows any project.
 """
 import argparse, datetime, hashlib, json, os, subprocess, sys
+
+try:
+    import tomllib
+except ImportError:  # Python before 3.11: a list that names a check cannot be read
+    tomllib = None
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -167,14 +191,130 @@ def changed(root, commit, paths):
     return out
 
 
+class Tree:
+    """The files of a checkout as the working tree holds them, or as a
+    commit does (read with git)."""
+
+    def __init__(self, root, commit=None):
+        self.root, self.commit = root, commit
+
+    def read(self, path):
+        return content(self.root, path) if self.commit is None else at_commit(self.root, self.commit, path)
+
+    def under(self, directory):
+        """Every file under a directory, named from the checkout."""
+        if self.commit is not None:
+            listed_files = git(self.root, "ls-tree", "-r", "--name-only", "-z", self.commit, "--", directory + "/").stdout.decode("utf-8", "replace")
+            return sorted(p for p in listed_files.split("\0") if p)
+        out = []
+        for here, dirs, files in os.walk(os.path.join(self.root, directory)):
+            dirs.sort()
+            out += [os.path.relpath(os.path.join(here, f), self.root).replace(os.sep, "/") for f in files]
+        return sorted(out)
+
+
+def check_example(data):
+    """The upstream check whose sources are measured, as the list names it
+    (`check.example`, the example's source), or None."""
+    c = data.get("check")
+    return c.get("example") if isinstance(c, dict) and isinstance(c.get("example"), str) and c.get("example") else None
+
+
+def closure(tree, example):
+    """The files the upstream check is built from: the example, the crate
+    it belongs to and every crate of the workspace that crate depends on
+    (its dev-dependencies too, which an example is built with), each
+    crate's manifest, every file under its src/ (its sources and what they
+    compile in: a script, a C file) and its build script, and the
+    workspace's manifest and lock file. All of src/ counts, whether or not
+    a source names a file: what is compiled is not read here. Nothing
+    under a crate is left out by choice, so no file that decides a replay
+    can be."""
+    if tomllib is None:
+        sys.exit("the list names an upstream check, whose crates' manifests need Python 3.11 or later (tomllib) to be read")
+    def manifest(path):
+        data = tree.read(path)
+        if data is None:
+            return {}
+        try:
+            return tomllib.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as e:
+            sys.exit("%s cannot be read as a manifest (%s): what the upstream check is built from is not known" % (path, e))
+    workspace = (manifest("Cargo.toml").get("workspace") or {}).get("dependencies") or {}
+    crate = example.split("/examples/")[0]
+    files, seen, todo = {example, "Cargo.toml", "Cargo.lock"}, set(), [(crate, True)]
+    while todo:
+        here, dev = todo.pop()
+        if here in seen:
+            continue
+        seen.add(here)
+        files.add(here + "/Cargo.toml")
+        files.update(tree.under(here + "/src"))
+        if tree.read(here + "/build.rs") is not None:
+            files.add(here + "/build.rs")
+        data = manifest(here + "/Cargo.toml")
+        for table in ("dependencies", "build-dependencies") + (("dev-dependencies",) if dev else ()):
+            for name, spec in (data.get(table) or {}).items():
+                base, spec = here, spec if isinstance(spec, dict) else {}
+                if spec.get("workspace") is True:
+                    base, spec = ".", workspace.get(name) if isinstance(workspace.get(name), dict) else {}
+                if isinstance(spec.get("path"), str):
+                    todo.append((os.path.normpath(os.path.join(base, spec["path"])).replace(os.sep, "/"), False))
+    return sorted(files)
+
+
+def check_files(root, data, commit=None):
+    """The upstream check's source closure with each file's contents, as
+    the working tree holds them or as `commit` does: {} where the list
+    names no check."""
+    example = check_example(data)
+    if not example:
+        return {}
+    tree = Tree(root, commit)
+    return {p: tree.read(p) for p in closure(tree, example)}
+
+
+def check_digest(root, data, commit=None):
+    """The digest of the upstream check's source closure, or None where the
+    list names no check, or the commit cannot be read here."""
+    if commit is not None and git(root, "cat-file", "-e", "%s^{commit}" % commit).returncode != 0:
+        return None
+    files = check_files(root, data, commit)
+    return digest_of(files) if files else None
+
+
+def check_here(root, data):
+    """Whether the upstream check's code in this checkout is as reviewed,
+    for a run that builds the check from it: (held, what to say)."""
+    mark = data.get("reviewed") or {}
+    if not mark.get("check_digest"):
+        return False, ["the upstream check's code: never reviewed (no `check_digest` in the marker)"]
+    files = check_files(root, data)
+    if digest_of(files) == mark["check_digest"]:
+        if check_digest(root, data, mark.get("commit")) != mark["check_digest"]:
+            return False, ["the upstream check's code: the review's commit %s does not hold the digest its marker records: it reviews nothing" % (mark.get("commit") or "?")[:10]]
+        return True, ["the upstream check's code in this checkout: as reviewed (%d file(s), its crates and what they depend on)" % len(files)]
+    lines = ["the upstream check's code in this checkout: changed since its review"]
+    then = check_files(root, data, mark.get("commit")) if git(root, "cat-file", "-e", "%s^{commit}" % mark.get("commit")).returncode == 0 else None
+    if then is None:
+        return False, lines + ["  the review's commit is not in this repository, so what changed cannot be listed"]
+    for path in sorted(set(files) | set(then)):
+        if files.get(path) != then.get(path):
+            lines.append("  changed: %s%s" % (path, " (new since)" if path not in then else " (removed since)" if path not in files or files[path] is None else ""))
+    return False, lines
+
+
 def shown(root, file):
     """A file as a person reads it: under the root, from there."""
     rel = os.path.relpath(file, root)
     return file if rel.startswith("..") else rel
 
 
-def status(root, file):
-    """(as reviewed, what to say)."""
+def status(root, file, with_check=True):
+    """(as reviewed, what to say). As reviewed is said of the listed paths,
+    what a run reads from this checkout; with `with_check`, what is said
+    holds the upstream check's code in this checkout too, which a run
+    reads only through a check built here (`gate --check-here`)."""
     name = shown(root, file)
     try:
         with open(file) as fh:
@@ -188,6 +328,17 @@ def status(root, file):
     if not mark.get("digest"):
         return False, ["measurement code: never reviewed (no `reviewed` marker in %s)" % name]
     said = "%s of %s: %s" % (mark.get("date") or "?", (mark.get("commit") or "?")[:10], mark.get("note") or "")
+    ok, lines = paths_status(root, file, name, data, paths, mark, said)
+    # The upstream check's code is held through the check a run is given
+    # (its pin), or here for a run that builds it from this checkout: said,
+    # and no part of what the scripts' review holds.
+    if with_check and check_example(data):
+        lines += check_here(root, data)[1]
+    return ok, lines
+
+
+def paths_status(root, file, name, data, paths, mark, said):
+    """The status of the listed paths: (as reviewed, what to say)."""
     if mark["digest"] == digest(root, data):
         # A marker is a review of its commit: one whose digest that commit
         # does not hold reviewed other contents than these.
@@ -242,7 +393,14 @@ def mark(root, file, note):
             committed = None
         if committed != paths:
             sys.exit("commit first: a review is of a commit, and the paths %s lists differ from HEAD's" % name)
+    if check_example(data):
+        dirty_check = [p for p, b in check_files(root, data).items() if b != check_files(root, data, head).get(p)]
+        dirty_check += [p for p in check_files(root, data, head) if p not in check_files(root, data)]
+        if dirty_check:
+            sys.exit("commit first: a review is of a commit, and these files of the upstream check differ from HEAD:\n" + "\n".join("  " + p for p in sorted(set(dirty_check))))
     data["reviewed"] = {"digest": digest(root, data), "commit": head, "date": datetime.date.today().isoformat(), "note": note}
+    if check_example(data):
+        data["reviewed"]["check_digest"] = check_digest(root, data)
     with open(file, "w") as fh:
         json.dump(data, fh, indent=1)
         fh.write("\n")
@@ -289,29 +447,38 @@ def check_held(root, data, binary):
 def pin_held(root, data, pin, binary):
     """check_held for a pin as it was read (a manifest keeps the pin that
     listed its binary when the run was made, or "unpinned"): (held, what
-    to say)."""
+    to say). Where the list names the check (`check`), what is held is the
+    check's source closure at the pin's commit (`closure`), to the digest
+    the review recorded of it; a list that names none holds its paths."""
     paths, mark = listed(data), data.get("reviewed") or {}
     if not isinstance(pin, dict):
         return False, ["measurement code: the upstream check %s has no pin that lists it (scripts/pin.sh): what it was built from is not known, so it "
                        "is not the reviewed code" % binary]
     commit, name = str(pin.get("commit") or ""), pin.get("name") or "?"
+    known = git(root, "cat-file", "-e", "%s^{commit}" % commit).returncode == 0 if commit else False
+    held_paths = sorted(check_files(root, data, commit)) if check_example(data) and known else paths
     if pin.get("dirty"):
         named = set(pin.get("changed") or []) | set(pin.get("untracked") or [])
         if pin.get("diff_sha256") and "changed" not in pin:
             return False, ["measurement code: the upstream check %s (pin %s) was built from a tree that differed from its commit %s in files its pin does not "
                            "name, so what it was built from is not known" % (binary, name, commit[:10])]
-        touched = sorted(p for p in paths if p in named)
+        touched = sorted(p for p in held_paths if p in named)
         if touched:
-            return False, ["measurement code: the upstream check %s (pin %s) was built from a tree whose measured paths differed from its commit %s:" % (
-                binary, name, commit[:10])] + ["  changed: %s" % p for p in touched]
-    if not mark.get("digest"):
-        return False, ["measurement code: the upstream check %s cannot be held to a review: none is recorded" % binary]
-    held = digest_at(root, commit, paths)
-    if held is None:
+            return False, ["measurement code: the upstream check %s (pin %s) was built from a tree whose %s differed from its commit %s:" % (
+                binary, name, "check code" if check_example(data) else "measured paths", commit[:10])] + ["  changed: %s" % p for p in touched]
+    wanted = mark.get("check_digest") if check_example(data) else mark.get("digest")
+    if not wanted:
+        return False, ["measurement code: the upstream check %s cannot be held to a review: none of its code is recorded" % binary]
+    if not known:
         return False, ["measurement code: the upstream check %s (pin %s) was built at %s, which this repository does not hold, so it cannot be held to "
                        "the review" % (binary, name, commit[:10] or "?")]
-    if held != mark["digest"]:
-        differ = [p for p in paths if at_commit(root, commit, p) != at_commit(root, mark.get("commit"), p)]
+    held = check_digest(root, data, commit) if check_example(data) else digest_at(root, commit, paths)
+    if held != wanted:
+        if check_example(data):
+            now, then = check_files(root, data, commit), check_files(root, data, mark.get("commit"))
+            differ = [p for p in sorted(set(now) | set(then)) if now.get(p) != then.get(p)]
+        else:
+            differ = [p for p in paths if at_commit(root, commit, p) != at_commit(root, mark.get("commit"), p)]
         return False, ["measurement code: the upstream check %s (pin %s) was built at %s, whose measured code is not the reviewed:" % (
             binary, name, commit[:10])] + ["  differs from the review: %s" % p for p in differ]
     return True, ["measurement code: the upstream check %s (pin %s) was built at %s from the reviewed code" % (binary, name, commit[:10])]
@@ -344,8 +511,9 @@ def contents_held(root, data, digest):
     return any(sha(at_commit(root, mark["commit"], p)) == digest for p in listed(data))
 
 
-def gate(root, file, unreviewed, record, check=None, also=()):
-    ok, lines = status(root, file)
+def gate(root, file, unreviewed, record, check=None, also=(), here=False):
+    # The check's code is held below, where the run uses a check.
+    ok, lines = status(root, file, with_check=False)
     # What the run starts on, path by path, for `since` to hold it to. With
     # no list there is nothing to hold, and no run is let start, unreviewed or not.
     try:
@@ -368,6 +536,10 @@ def gate(root, file, unreviewed, record, check=None, also=()):
     if check:
         held, said = check_held(root, data, check)
         ok, lines = ok and held, lines + said
+    elif here and check_example(data):
+        # The run builds its check from this checkout: the check's code here is what decides `silenced`.
+        held, said = check_here(root, data)
+        ok, lines = ok and held, lines + said
     for path in also or ():
         held, said = also_held(root, data, path)
         ok, lines = ok and held, lines + said
@@ -385,6 +557,9 @@ def gate(root, file, unreviewed, record, check=None, also=()):
         kept["also"] = {os.path.abspath(p): sha(read_file(p)) for p in also or () if os.path.relpath(os.path.abspath(p), root) not in paths}
         if check:
             kept["check"] = {"path": os.path.abspath(check), "sha256": sha(read_file(check))}
+        elif here and check_example(data):
+            # The files the check is built from here, as the run starts on them.
+            kept["check_files"] = {p: sha(b) for p, b in check_files(root, data).items()}
         try:
             keep(record, kept)
         except OSError as e:
@@ -427,6 +602,18 @@ def drift(root, kept):
         now = sha(read_file(path))
         if now != then:
             out.append(path + (" (removed since)" if now is None else ""))
+    for path, then in sorted((kept.get("check_files") or {}).items()):
+        now = sha(content(root, path))
+        if now != then:
+            out.append(path + (" (new since)" if then is None else " (removed since)" if now is None else ""))
+    if kept.get("check_files") is not None:
+        data = {}
+        try:
+            with open(os.path.join(root, kept.get("list") or os.path.join("bench", "measured.json"))) as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            pass
+        out += ["%s (new since)" % p for p in sorted(set(check_files(root, data)) - set(kept["check_files"]))] if check_example(data) else []
     check = kept.get("check") or {}
     if check.get("path"):
         now = sha(read_file(check["path"]))
@@ -486,6 +673,8 @@ def main(argv):
     g.add_argument("--unreviewed", action="store_true", help="go ahead on code changed since its review, and say so")
     g.add_argument("--record", help="the run's record of its gate, beside its records: what was said, and what the run starts on")
     g.add_argument("--check", help="the upstream check the run uses: held to the review by its pin, and by its hash to what the run started on")
+    g.add_argument("--check-here", action="store_true",
+                   help="the run builds its upstream check from this checkout: the check's code here is held to the review, and to what the run started on")
     g.add_argument("--also", action="append", default=[], metavar="FILE",
                    help="another file the run reads that decides a score (the sets file): held to the review and to what the run started on")
     n = sub.add_parser("since", parents=[common], help=helps["since"], description=helps["since"])
@@ -521,7 +710,7 @@ def main(argv):
     if a.command == "said":
         print("\n".join(said(root, a.record)))
         return 0
-    return gate(root, file, a.unreviewed, a.record, a.check, a.also)
+    return gate(root, file, a.unreviewed, a.record, a.check, a.also, a.check_here)
 
 
 if __name__ == "__main__":

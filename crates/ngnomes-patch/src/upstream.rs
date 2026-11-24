@@ -14,6 +14,19 @@
 //! store: a check that grades a scan leaves it as it found it. The fix
 //! arrives as file contents (`diff::FileChange`), made by whoever knows
 //! the commit: the code here never reads a history.
+//!
+//! A replay is read as Layer 4 made the reproduction: in a container of
+//! the same limits, from the record's own files and commands alone, with
+//! as many executions as the match needed. The plain build, where it has
+//! a directory of its own, is not in the container: a reproducer that
+//! links its uninstrumented library would fire on the unchanged code
+//! under any fix rebuilt into the sanitized build. Each replay starts in
+//! an emptied reproducer directory, so one whose build makes nothing runs
+//! nothing, never a binary another cluster's replay left there. And a
+//! reproducer is read by several replays (`REPLAYS`): on the tree as
+//! scanned it fires only if it fires every time, and with a change in it
+//! is silent only if it stays silent every time, so one whose signal
+//! comes only sometimes is neither live by chance nor silenced by chance.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -23,11 +36,44 @@ use ngnomes_core::error::{Error, Result};
 use ngnomes_orchestrator::LayerContext;
 use ngnomes_repro::sanitize::Variant;
 use ngnomes_repro::tools::Evidence;
+use ngnomes_sandbox::{ExecOptions, ResourceLimits, Sandbox, SandboxSpec};
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::diff::FileChange;
 use crate::tools::{build_variant, prepare, run_reproducers, ClusterJob, ReproInfo};
+
+/// How many times a reproducer is replayed on one tree before what it
+/// shows is read: on the tree as scanned, every time (it fires only if it
+/// fires each time); with a change in, while it stays silent (a run that
+/// fires ends it). Fixed in code, so no run of the bench chooses it.
+pub const REPLAYS: u32 = 3;
+
+/// Whether a stored scan's records were made on this tree: every source
+/// the inventory lists is here and their sizes add up to what it counted.
+/// A replay copies the tree into each container, so on another tree the
+/// "control" would be whatever that tree holds. The scan's recorded root,
+/// where the store holds its run, must be this one.
+pub fn same_tree(ctx: &LayerContext) -> std::result::Result<(), String> {
+    if let Some(run) = ctx.store.scan_run(ctx.scan).ok().flatten() {
+        let recorded = std::fs::canonicalize(&run.scope.root).unwrap_or_else(|_| run.scope.root.clone());
+        if recorded != ctx.scope.root {
+            return Err(format!("the scan was made of {}, not of {}", run.scope.root.display(), ctx.scope.root.display()));
+        }
+    }
+    let inventory = ctx.store.inventory(ctx.scan).ok().flatten().ok_or_else(|| "the scan has no source inventory".to_string())?;
+    let mut bytes = 0u64;
+    for path in &inventory.sources {
+        match std::fs::metadata(ctx.scope.root.join(path)) {
+            Ok(m) => bytes += m.len(),
+            Err(_) => return Err(format!("{} is not in {}, and the scan read it", path.display(), ctx.scope.root.display())),
+        }
+    }
+    if bytes != inventory.total_bytes {
+        return Err(format!("the {} source(s) the scan read hold {bytes} bytes in {}, and {} when it read them: the tree has changed", inventory.sources.len(), ctx.scope.root.display(), inventory.total_bytes));
+    }
+    Ok(())
+}
 
 /// Every cluster of the scan with a matched reproducer whose sanitizer
 /// image exists, as the replay the patch layer would be handed: its
@@ -104,15 +150,22 @@ pub async fn replays(ctx: &LayerContext) -> Result<Vec<Arc<ClusterJob>>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
-    /// Its predicted signal came, in the predicted place.
+    /// Its predicted signal came, in the predicted place: on the tree as
+    /// scanned, on every replay.
     Fires,
-    /// It built and ran, and the predicted signal did not come.
+    /// It built and ran, and the predicted signal did not come, on every
+    /// replay.
     Silent,
     /// It did not build, its binary did not run, it ran out of time
     /// without predicting a hang, or the state it watches for could not be
     /// observed: that says nothing either way. A reproducer that never
     /// finished is no evidence that the fix removed its defect.
     CouldNotRun,
+    /// On the tree as scanned its signal came on some replays and not on
+    /// others, or the reproduction layer found that it did not repeat
+    /// (`Reproducer::flaky`, and then it is not run): it says nothing
+    /// either way, and nothing can silence it.
+    Intermittent,
 }
 
 /// One reproducer on one tree.
@@ -128,8 +181,11 @@ pub struct Replayed {
     /// its lines), or the fix deleted every landmark line. A fix that
     /// returns before the defect's lines leaves them unreached, and so does
     /// any other change that closes the path the reproducer takes: silence
-    /// with the lines unreached does not say which.
+    /// with the lines unreached does not say which. Of a silent reproducer,
+    /// true only when every replay showed them run.
     pub landmarks_reached: Option<bool>,
+    /// What each replay showed, in order; `state` is read from them.
+    pub replays: Vec<State>,
 }
 
 /// The scan's reproducers on a tree with some changes in.
@@ -153,8 +209,14 @@ pub struct Verdict {
     pub silent_unreached: Vec<Uuid>,
     /// Fire with the fix in as well: they reproduce something else.
     pub still: Vec<Uuid>,
-    /// Fire on the scanned tree and could not be run with the fix in.
+    /// Fire on the scanned tree and could not be run with the fix in, or,
+    /// for a stacked fix, with the earlier fixes beneath it in: that says
+    /// nothing of this fix.
     pub could_not_run: Vec<Uuid>,
+    /// For a stacked fix: fire on the scanned tree and are silent with the
+    /// earlier fixes beneath it in already. What silences them is theirs,
+    /// not this fix's.
+    pub earlier: Vec<Uuid>,
 }
 
 /// Read a fix against the control. Only a reproducer that fires on the
@@ -168,13 +230,90 @@ pub fn verdict(control: &Checked, fixed: &Checked) -> Verdict {
     for live in control.runs.iter().filter(|r| r.state == State::Fires) {
         let Some(now) = fixed.runs.iter().find(|r| r.reproducer == live.reproducer) else { continue };
         match (now.state, now.landmarks_reached) {
-            (State::CouldNotRun, _) => v.could_not_run.push(live.reproducer),
+            (State::CouldNotRun | State::Intermittent, _) => v.could_not_run.push(live.reproducer),
             (State::Fires, _) => v.still.push(live.reproducer),
             (State::Silent, Some(true)) => v.silenced.push(live.reproducer),
             (State::Silent, _) => v.silent_unreached.push(live.reproducer),
         }
     }
     v
+}
+
+/// Read a fix that applies only on top of earlier fixes (its base, in
+/// `base`) against the control. A reproducer counts for it only when it
+/// still fires with the base in: one silent then is the earlier fixes'
+/// (`earlier`), and one that could not be run then says nothing of this
+/// fix (`could_not_run`). A base that did not apply or build is no base:
+/// the caller records the case as not checked.
+pub fn stacked_verdict(control: &Checked, base: &Checked, fixed: &Checked) -> Verdict {
+    let before = verdict(control, base);
+    let now = verdict(control, fixed);
+    let live = |id: &Uuid| before.still.contains(id);
+    let mut could_not_run = before.could_not_run.clone();
+    could_not_run.extend(now.could_not_run.iter().filter(|id| live(id)));
+    Verdict {
+        silenced: now.silenced.into_iter().filter(live).collect(),
+        silent_unreached: now.silent_unreached.into_iter().filter(live).collect(),
+        still: now.still.into_iter().filter(live).collect(),
+        could_not_run,
+        earlier: before.silenced.into_iter().chain(before.silent_unreached).collect(),
+    }
+}
+
+/// The replays of the reproducers that fire on the tree as scanned, for
+/// the fixes: one that does not fire there counts for no fix.
+pub fn firing(jobs: &[Arc<ClusterJob>], control: &Checked) -> Vec<Arc<ClusterJob>> {
+    let live: Vec<Uuid> = control.runs.iter().filter(|r| r.state == State::Fires).map(|r| r.reproducer).collect();
+    jobs.iter()
+        .filter_map(|job| {
+            let mut kept = (**job).clone();
+            kept.reproducers.retain(|r| live.contains(&r.repro.id));
+            (!kept.reproducers.is_empty()).then(|| Arc::new(kept))
+        })
+        .collect()
+}
+
+/// A container for replays, of the image a cluster's reproducers were
+/// made in and with the limits they were made under (the reproduction
+/// layer's, not the patch layer's): a signal that depends on memory or on
+/// the schedule is read as it was when the reproducer was accepted.
+async fn container(ctx: &LayerContext, job: &ClusterJob) -> Result<Arc<dyn Sandbox>> {
+    let r = &ctx.config.reproduction;
+    let limits = ResourceLimits { memory: r.memory.clone(), cpus: r.cpus, pids_limit: r.pids_limit };
+    ctx.sandboxes.create(&SandboxSpec::new(ctx.scope.root.clone(), Some(job.image.clone()), false, "upstream-check").with_limits(limits)).await
+}
+
+/// What a replay of one record showed, as a state.
+fn state_of(record: &ngnomes_core::domain::RunRecord) -> State {
+    let unobserved = record.observation.as_ref().is_some_and(|o| o.status == ngnomes_core::domain::ObservationStatus::Unobserved);
+    let ran_out = record.outcome == ngnomes_core::domain::ReproOutcome::HangTimeout && !record.matched_expected;
+    if record.executions == 0 || matches!(record.exit_code, Some(126) | Some(127)) || unobserved || ran_out {
+        State::CouldNotRun
+    } else if record.matched_expected {
+        State::Fires
+    } else {
+        State::Silent
+    }
+}
+
+/// What a reproducer's replays add up to. On the tree as scanned (the
+/// control, every replay made): it fires only if it fired every time, is
+/// silent only if it was silent every time, could not run if any replay
+/// could not, and is intermittent otherwise. With a change in (replays
+/// made while it stays silent): a replay that fired makes it still fire,
+/// one that could not run says nothing, and it is silent only if it was
+/// silent every time.
+fn combined(control: bool, replays: &[State]) -> State {
+    let any = |s: State| replays.contains(&s);
+    if replays.is_empty() || any(State::CouldNotRun) {
+        State::CouldNotRun
+    } else if control && any(State::Fires) && any(State::Silent) {
+        State::Intermittent
+    } else if any(State::Fires) {
+        State::Fires
+    } else {
+        State::Silent
+    }
 }
 
 /// Where a line of a file before a diff is after it.
@@ -263,10 +402,12 @@ fn moved_job(job: &ClusterJob, diff: &str) -> (ClusterJob, Vec<bool>) {
 
 /// Run every replay on the tree with `changes` in; with none, on the
 /// tree as the scan saw it, which is the control every fix is read
-/// against. One container per sanitizer image: the changes are written
-/// and the tree rebuilt once, and the clusters' reproducers are run in
-/// it in turn (each run clears the coverage counters and writes its own
-/// files).
+/// against. One container per sanitizer image: the plain build is dropped
+/// where it is apart, the changes are written and the tree rebuilt once,
+/// and the reproducers are replayed in it one at a time, each from an
+/// emptied reproducer directory holding its own files alone (each run
+/// clears the coverage counters). A reproducer the reproduction layer
+/// found did not repeat is not run: it reads intermittent.
 pub async fn check(ctx: &LayerContext, jobs: &[Arc<ClusterJob>], changes: &[FileChange]) -> Result<Checked> {
     // The runs' logs go to a store of their own, dropped with this call.
     let evidence = Evidence { store: Arc::new(ngnomes_store::MemoryStore::new()), scan: ctx.scan, created_by: "upstream-check".into() };
@@ -275,10 +416,15 @@ pub async fn check(ctx: &LayerContext, jobs: &[Arc<ClusterJob>], changes: &[File
         by_image.entry(job.image.clone()).or_default().push(job);
     }
     let diff = crate::diff::patch_text(changes);
+    let control = changes.is_empty();
     let mut out = Checked { applies: true, compiles: true, ..Default::default() };
     for group in by_image.values() {
-        let sb = crate::validate::fresh(ctx, group[0], "upstream").await?;
+        let sb = container(ctx, group[0]).await?;
         let result: Result<()> = async {
+            let opts = ExecOptions::timeout(120);
+            if let Some(plain) = group[0].settings.dirs.plain_apart(&group[0].inventory.sources) {
+                sb.exec(&ngnomes_repro::tools::drop_command(plain), &opts).await?;
+            }
             let applies = crate::validate::apply(sb.as_ref(), changes, &mut out.report).await?;
             let (compiles, build_log) = build_variant(sb.as_ref(), group[0]).await?;
             if !compiles {
@@ -288,27 +434,42 @@ pub async fn check(ctx: &LayerContext, jobs: &[Arc<ClusterJob>], changes: &[File
             out.applies &= applies;
             out.compiles &= compiles;
             for job in group {
-                if !(applies && compiles) {
-                    out.runs.extend(job.reproducers.iter().map(|r| Replayed { reproducer: r.repro.id, cluster: job.cluster.id, state: State::CouldNotRun, landmarks_reached: None }));
-                    continue;
-                }
-                let scanned = prepare(sb.as_ref(), job).await?;
-                // The defect's lines as they stand with the fix in.
-                let (job, gone) = if changes.is_empty() { ((*scanned).clone(), vec![false; scanned.reproducers.len()]) } else { moved_job(&scanned, &diff) };
-                let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, &diff).await?;
-                out.report.push_str(&rr.report);
-                for ((r, record), gone) in job.reproducers.iter().zip(&rr.records).zip(gone) {
-                    let unobserved = record.observation.as_ref().is_some_and(|o| o.status == ngnomes_core::domain::ObservationStatus::Unobserved);
-                    let ran_out = record.outcome == ngnomes_core::domain::ReproOutcome::HangTimeout && !record.matched_expected;
-                    let state = if record.executions == 0 || matches!(record.exit_code, Some(126) | Some(127)) || unobserved || ran_out {
-                        State::CouldNotRun
-                    } else if record.matched_expected {
-                        State::Fires
-                    } else {
-                        State::Silent
+                for r in &job.reproducers {
+                    let (reproducer, cluster) = (r.repro.id, job.cluster.id);
+                    if !(applies && compiles) || r.repro.flaky {
+                        let state = if applies && compiles { State::Intermittent } else { State::CouldNotRun };
+                        out.runs.push(Replayed { reproducer, cluster, state, landmarks_reached: None, replays: vec![] });
+                        continue;
+                    }
+                    // This reproducer's files alone, in an emptied directory.
+                    sb.exec(&ngnomes_repro::tools::clear_command(), &opts).await?;
+                    let mut one = ClusterJob::clone(job);
+                    one.reproducers = vec![r.clone()];
+                    let scanned = prepare(sb.as_ref(), &one).await?;
+                    // The defect's lines as they stand with the fix in.
+                    let (mut one, gone) = if control { ((*scanned).clone(), vec![false]) } else { moved_job(&scanned, &diff) };
+                    let (mut replays, mut lines) = (Vec::new(), Vec::new());
+                    for _ in 0..REPLAYS {
+                        let rr = run_reproducers(sb.as_ref(), &one, &evidence, 99, &diff).await?;
+                        out.report.push_str(&rr.report);
+                        let Some(record) = rr.records.first() else { break };
+                        let state = state_of(record);
+                        replays.push(state);
+                        lines.push(crate::tools::landmarks_reached(&one, &one.reproducers[0].target, &record.reachability).filter(|_| !gone[0]));
+                        // The next replays run the binary this one built.
+                        one.reproducers[0].build = String::new();
+                        if !control && state != State::Silent {
+                            break;
+                        }
+                    }
+                    let state = combined(control, &replays);
+                    let landmarks_reached = match state {
+                        State::Silent if lines.iter().all(|l| *l == Some(true)) => Some(true),
+                        State::Silent if lines.contains(&Some(false)) => Some(false),
+                        State::Silent => None,
+                        _ => lines.first().copied().flatten(),
                     };
-                    let landmarks_reached = crate::tools::landmarks_reached(&job, &r.target, &record.reachability).filter(|_| !gone);
-                    out.runs.push(Replayed { reproducer: r.repro.id, cluster: job.cluster.id, state, landmarks_reached });
+                    out.runs.push(Replayed { reproducer, cluster, state, landmarks_reached, replays });
                 }
             }
             Ok(())
@@ -318,6 +479,104 @@ pub async fn check(ctx: &LayerContext, jobs: &[Arc<ClusterJob>], changes: &[File
         result?;
     }
     Ok(out)
+}
+
+/// A known fix, as `scripts/casegen.py fixed` writes one: the files its
+/// fix changes, and for a fix that applies only on top of earlier fixes,
+/// what those change (`base`).
+#[derive(Debug, Clone, Default)]
+pub struct KnownFix {
+    pub case: String,
+    pub changes: Vec<FileChange>,
+    pub base: Vec<FileChange>,
+}
+
+/// What a known fix did to the reproducers that fire on the tree as
+/// scanned (`live`, `firing`), as the record the check writes for its
+/// case. A fix that does not apply to the tree, or with nothing firing to
+/// put it against, is not checked, and says why. A stacked fix is read
+/// with its base in (`stacked_verdict`), and its record holds what the
+/// base did; a base that did not apply or build leaves the case
+/// unchecked.
+pub async fn fix_record(ctx: &LayerContext, live: &[Arc<ClusterJob>], control: &Checked, fix: &KnownFix) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let unchecked = |why: &str| json!({"case": fix.case, "checked": false, "why": why, "silenced": [], "silent_unreached": [], "still": [], "could_not_run": []});
+    if fix.changes.is_empty() {
+        return Ok(unchecked("the fix does not apply to the tree as scanned"));
+    }
+    if live.is_empty() {
+        return Ok(unchecked("no reproducer fires on the tree as scanned"));
+    }
+    let base = if fix.base.is_empty() { None } else { Some(check(ctx, live, &fix.base).await?) };
+    let base_record = base.as_ref().map(|b| json!({"applies": b.applies, "compiles": b.compiles, "runs": b.runs}));
+    if let Some(b) = base.as_ref().filter(|b| !(b.applies && b.compiles)) {
+        let mut rec = unchecked("the earlier fixes beneath it did not apply or build on the tree as scanned");
+        rec["base"] = base_record.unwrap_or_default();
+        rec["report"] = json!(b.report);
+        return Ok(rec);
+    }
+    let fixed = check(ctx, live, &fix.changes).await?;
+    let v = match &base {
+        Some(b) => stacked_verdict(control, b, &fixed),
+        None => verdict(control, &fixed),
+    };
+    let mut rec = json!({
+        "case": fix.case, "checked": true, "applies": fixed.applies, "compiles": fixed.compiles,
+        "silenced": v.silenced, "silent_unreached": v.silent_unreached, "still": v.still, "could_not_run": v.could_not_run, "earlier": v.earlier,
+        "runs": fixed.runs, "report": fixed.report,
+    });
+    if let Some(b) = base_record {
+        rec["base"] = b;
+    }
+    Ok(rec)
+}
+
+/// The record a check writes, whole: the control and the fixes read so
+/// far, and whether every fix was read.
+pub fn check_record(control: &Checked, fixes: &[serde_json::Value], complete: bool) -> serde_json::Value {
+    let live: Vec<Uuid> = control.runs.iter().filter(|r| r.state == State::Fires).map(|r| r.reproducer).collect();
+    serde_json::json!({"control": {"fires": live, "runs": control.runs}, "fixes": fixes, "complete": complete})
+}
+
+/// The whole check of a scan: the control, then every known fix in turn,
+/// the record written after the control and after each fix
+/// (`write(record)`), so a check cut short leaves what it read. A fix
+/// whose check failed in the sandbox (a container that could not be made,
+/// a copy that failed) is recorded unchecked with the error, and the
+/// check goes on to the next. Returns the control and the records.
+pub async fn check_all(ctx: &LayerContext, fixes: &[KnownFix], mut write: impl FnMut(&serde_json::Value) -> std::io::Result<()>) -> Result<(Checked, Vec<serde_json::Value>)> {
+    let jobs = replays(ctx).await?;
+    let control = check(ctx, &jobs, &[]).await?;
+    let count = |state: State| control.runs.iter().filter(|r| r.state == state).count();
+    eprintln!(
+        "{} cluster(s) with a matched reproducer; on the tree as scanned {} reproducer(s) fire, {} are silent, {} fire only on some replays or did not repeat when they were made, and {} could not be run",
+        jobs.len(),
+        count(State::Fires),
+        count(State::Silent),
+        count(State::Intermittent),
+        count(State::CouldNotRun)
+    );
+    let io = |e: std::io::Error| Error::Other(format!("the check's record could not be written: {e}"));
+    let mut records = Vec::new();
+    write(&check_record(&control, &records, false)).map_err(io)?;
+    // Only what fires on the tree as scanned is run with a fix in.
+    let live = firing(&jobs, &control);
+    for fix in fixes {
+        let rec = match fix_record(ctx, &live, &control, fix).await {
+            Ok(rec) => rec,
+            Err(e) => serde_json::json!({"case": fix.case, "checked": false, "why": "the check could not be made", "error": e.to_string(), "silenced": [], "silent_unreached": [], "still": [], "could_not_run": []}),
+        };
+        let list = |k: &str| rec[k].as_array().map_or(0, Vec::len);
+        if rec["checked"] == true {
+            eprintln!("{}: {} silenced, {} silent with the defect's lines not shown to run, {} still firing, {} could not be run, {} silent with the earlier fixes in already{}", fix.case, list("silenced"), list("silent_unreached"), list("still"), list("could_not_run"), list("earlier"), if rec["compiles"] == false { " (the build with the fix in failed)" } else { "" });
+        } else {
+            eprintln!("{}: not checked: {}{}", fix.case, rec["why"].as_str().unwrap_or("?"), rec["error"].as_str().map(|e| format!(" ({e})")).unwrap_or_default());
+        }
+        records.push(rec);
+        write(&check_record(&control, &records, false)).map_err(io)?;
+    }
+    write(&check_record(&control, &records, true)).map_err(io)?;
+    Ok((control, records))
 }
 
 #[cfg(test)]
@@ -398,10 +657,54 @@ mod tests {
     #[test]
     fn each_run_is_read_for_itself() {
         let (a, b, c, d) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let run = |reproducer: Uuid, state: State, landmarks_reached: Option<bool>| Replayed { reproducer, cluster: Uuid::nil(), state, landmarks_reached };
+        let run = |reproducer: Uuid, state: State, landmarks_reached: Option<bool>| Replayed { reproducer, cluster: Uuid::nil(), state, landmarks_reached, replays: vec![state] };
         let control = Checked { applies: true, compiles: true, runs: [a, b, c, d].iter().map(|id| run(*id, State::Fires, Some(true))).collect(), report: String::new() };
         let fixed = Checked { applies: true, compiles: false, runs: vec![run(a, State::Silent, Some(true)), run(b, State::CouldNotRun, None), run(c, State::Silent, None), run(d, State::Silent, Some(false))], report: String::new() };
         let v = verdict(&control, &fixed);
         assert_eq!((v.silenced, v.could_not_run, v.silent_unreached, v.still), (vec![a], vec![b], vec![c, d], vec![]));
+    }
+
+    /// A stacked fix is read against the tree with its base in: a
+    /// reproducer counts for it only when it still fires with the base in.
+    /// One silent with the base in is the earlier fixes', and one that
+    /// could not be run with the base in says nothing of this fix, whatever
+    /// the fix did to it.
+    #[test]
+    fn a_stacked_fix_counts_only_what_still_fires_with_its_base_in() {
+        let ids: Vec<Uuid> = (0..6).map(|_| Uuid::new_v4()).collect();
+        let run = |reproducer: Uuid, state: State| Replayed { reproducer, cluster: Uuid::nil(), state, landmarks_reached: Some(true), replays: vec![state] };
+        let tree = |states: &[State]| Checked { applies: true, compiles: true, runs: ids.iter().zip(states).map(|(id, s)| run(*id, *s)).collect(), report: String::new() };
+        let control = tree(&[State::Fires; 6]);
+        use State::*;
+        // 0 fires with the base and is silenced by the fix; 1 the base already silences; 2 could not run with the
+        // base in and is silent with the fix; 3 fires through both; 4 fires with the base and could not run with
+        // the fix; 5 is intermittent with the base in.
+        let base = tree(&[Fires, Silent, CouldNotRun, Fires, Fires, Intermittent]);
+        let fixed = tree(&[Silent, Silent, Silent, Fires, CouldNotRun, Silent]);
+        let v = stacked_verdict(&control, &base, &fixed);
+        assert_eq!(v.silenced, vec![ids[0]]);
+        assert_eq!(v.earlier, vec![ids[1]]);
+        assert_eq!(v.still, vec![ids[3]]);
+        assert_eq!(v.could_not_run, vec![ids[2], ids[5], ids[4]]);
+        assert!(v.silent_unreached.is_empty());
+        // Unstacked, the same runs credit 1, 2 and 5 to the fix: the base is what keeps them out.
+        assert_eq!(verdict(&control, &fixed).silenced, vec![ids[0], ids[1], ids[2], ids[5]]);
+    }
+
+    /// What several replays add up to. On the tree as scanned a reproducer
+    /// fires only if it fired every time; with a change in, one that fired
+    /// on any replay still fires, and it is silent only if it was silent
+    /// every time.
+    #[test]
+    fn replays_add_up_to_one_state() {
+        use State::*;
+        assert_eq!(combined(true, &[Fires, Fires, Fires]), Fires);
+        assert_eq!(combined(true, &[Fires, Silent, Fires]), Intermittent);
+        assert_eq!(combined(true, &[Silent, Silent, Silent]), Silent);
+        assert_eq!(combined(true, &[Fires, CouldNotRun, Fires]), CouldNotRun);
+        assert_eq!(combined(false, &[Silent, Silent, Fires]), Fires, "one that fires once is not silenced");
+        assert_eq!(combined(false, &[Silent, Silent, Silent]), Silent);
+        assert_eq!(combined(false, &[Silent, CouldNotRun]), CouldNotRun);
+        assert_eq!(combined(false, &[]), CouldNotRun);
     }
 }

@@ -10,7 +10,7 @@
 # Usage:  NGNOMES_PROVIDER=claude-code scripts/bench.sh [--ensemble N] [--cases id,id] [--baseline]
 #                                                       [--max-verified N] [--versions vulnerable,fixed]
 #                                                       [--hunts N] [--challenges N]
-#                                                       [--file cases.json] [--split dev|held-out]
+#                                                       [--file cases.json] [--split dev|held-out] [--sets-file SETS.json]
 #                                                       [--functions] [--grade] [workdir]
 #         --baseline switches off the logic specialist, the fix-history
 #         hunt, API roles, field flows, arm differences, the investigations
@@ -31,13 +31,15 @@
 #         point survived in the function" is true of nearly any function.
 #         It also says where each defect was lost: never raised, raised
 #         and rejected, raised and not verified, or found. --split runs
-#         only the cases of one half of a file written by
-#         scripts/cvebench.sh.
+#         only the cases of the projects that are dev data, or held out,
+#         for discovery, as the sets file (--sets-file, bench/sets.json
+#         by default) names them in `dev_by_layer`: a whole project is
+#         one or the other, never half of its cases.
 # Needs:  git, the provider's key/login. No Docker: the build layer is skipped.
 # Output: <workdir>/results/<run>.jsonl and a summary table.
 set -eu
 
-ENSEMBLE=1; CASES=""; BASELINE=""; MAXV=""; HUNTS=""; CHALLENGES=""; VERSIONS="vulnerable fixed"; CASES_FILE=""; SPLIT=""; FUNCS=""; GRADE=""; WORK="${XDG_CACHE_HOME:-$HOME/.cache}/ngnomes-bench"
+ENSEMBLE=1; CASES=""; BASELINE=""; MAXV=""; HUNTS=""; CHALLENGES=""; VERSIONS="vulnerable fixed"; CASES_FILE=""; SPLIT=""; SETS_FILE=""; FUNCS=""; GRADE=""; WORK="${XDG_CACHE_HOME:-$HOME/.cache}/ngnomes-bench"
 while [ $# -gt 0 ]; do
   case "$1" in
     --ensemble) ENSEMBLE="$2"; shift 2 ;;
@@ -49,6 +51,7 @@ while [ $# -gt 0 ]; do
     --versions) VERSIONS="$(echo "$2" | tr ',' ' ')"; shift 2 ;;
     --file) CASES_FILE="$2"; shift 2 ;;
     --split) SPLIT="$2"; shift 2 ;;
+    --sets-file) SETS_FILE="$2"; shift 2 ;;
     --functions) FUNCS=1; shift ;;
     --grade) GRADE=1; shift ;;
     *) WORK="$1"; shift ;;
@@ -57,6 +60,7 @@ done
 PROVIDER="${NGNOMES_PROVIDER:-openrouter}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CASES_FILE="${CASES_FILE:-$ROOT/bench/cases.json}"
+SETS_FILE="${SETS_FILE:-$ROOT/bench/sets.json}"
 mkdir -p "$WORK/src" "$WORK/trees" "$WORK/results" "$WORK/data"
 # NGNOMES_BIN pins the binary, so runs that are compared (with and
 # without --baseline) use the same one whatever the tree looks like since.
@@ -95,19 +99,9 @@ write_cfg() {
 }
 write_cfg ""
 
-python3 -I - "$CASES_FILE" "$CASES" "$SPLIT" <<'PY' > "$WORK/cases.tsv"
-import json, sys
-cases = json.load(open(sys.argv[1]))["cases"]
-want = [c for c in sys.argv[2].split(",") if c]
-split = sys.argv[3]
-for c in cases:
-    if want and c["id"] not in want:
-        continue
-    if split and c.get("split") != split:
-        continue
-    # '|' as the separator: tab is IFS whitespace in sh and collapses empty fields.
-    print("|".join([c["id"], c["project"], c["repo"], c.get("fix", ""), c.get("fix_grep", ""), c["file"], c["function"], c["family"], c.get("hint", ""), c.get("vulnerable", ""), c.get("fixed", "")]))
-PY
+# The cases named, and with --split those whose project the sets file
+# gives that split for discovery (casegen.py bench-cases).
+python3 -I "$ROOT/scripts/casegen.py" bench-cases "$CASES_FILE" "$CASES" "$SPLIT" "$SETS_FILE" > "$WORK/cases.tsv"
 
 printf '%-28s %-9s %-12s %-12s %s\n' case version detected verdict top-title
 SCANS="$WORK/results/$RUN.scans"; : > "$SCANS"

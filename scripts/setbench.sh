@@ -22,7 +22,8 @@
 #
 # Usage:
 #   scripts/setbench.sh --generate [--cases CASES.json] [--dev [LAYER=]project,…]… [--projects project,…]
-#                       [--per-project N] [--max-files N] [--max-kib N] [--min-cases N] [-o SETS.json] [workdir]
+#                       [--per-project N] [--max-files N] [--max-kib N] [--min-cases N] [--unique-against SETS.json]…
+#                       [-o SETS.json] [workdir]
 #   NGNOMES_PROVIDER=claude-code scripts/setbench.sh [--file SETS.json] [--sets id,…] [--split dev|held-out] [--layer LAYER]
 #                       [--hunts N] [--max-verified N] [--challenges N] [--until LAYER] [--reproduce-all]
 #                       [--control] [--grade] [--cutoff YYYY-MM-DD] [--unreviewed] [workdir]
@@ -34,12 +35,16 @@
 #               (discovery, reproduction or patch; patch follows
 #               reproduction unless named). A sets file written again
 #               keeps the projects it held as dev data.
+#   --unique-against  with --generate: another sets file whose ids this
+#               one must not reuse for other files (a set of the same
+#               tree and other files gets a hash of its files added).
 #   --split     the sets of one half, by the split of the layer --layer
 #               names (discovery unless given).
 #   --unreviewed  runs on measurement code changed since its review
 #               (bench/measured.json, scripts/measured.py: the scripts, the
-#               sets file read and, beyond discovery, a pinned upstream
-#               check given), and the run's output says so. Without it such
+#               sets file read and, beyond discovery, the upstream check:
+#               a pinned one given, or the code of the one built here),
+#               and the run's output says so. Without it such
 #               a run is refused before anything is built or scanned;
 #               --generate and --score never are (--score says under its
 #               scoreboard whether the code is as reviewed). A run reads
@@ -96,7 +101,7 @@
 # scripts/compare.py reads.
 set -eu
 
-GEN=""; CASES_FILE=""; DEV=""; PROJECTS=""; PER=1; MAXF=12; MAXK=320; MINC=4; OUT=""
+GEN=""; CASES_FILE=""; DEV=""; PROJECTS=""; PER=1; MAXF=12; MAXK=320; MINC=4; OUT=""; UNIQUE=""
 FILE=""; SETS=""; SPLIT=""; HUNTS=""; MAXV=""; CHALLENGES=""; UNTIL="discovery"; CONTROL=""; GRADE=""; CUTOFF=""; SCORE=""; ALL=""
 LAYER="discovery"; UNREVIEWED=""
 WORK="${XDG_CACHE_HOME:-$HOME/.cache}/ngnomes-bench"
@@ -106,6 +111,8 @@ while [ $# -gt 0 ]; do
     --cases) CASES_FILE="$2"; shift 2 ;;
     --dev) DEV="$DEV $2"; shift 2 ;;
     --projects) PROJECTS="$2"; shift 2 ;;
+    --unique-against) UNIQUE="$UNIQUE
+$2"; shift 2 ;;
     --per-project) PER="$2"; shift 2 ;;
     --max-files) MAXF="$2"; shift 2 ;;
     --max-kib) MAXK="$2"; shift 2 ;;
@@ -140,7 +147,8 @@ dev, by = [], {}
 for item in a[0].split():
     layer, _, names = item.rpartition("=")
     (by.setdefault(layer, []) if layer else dev).extend(p for p in names.split(",") if p)
-print(json.dumps({"dev": dev, "dev_by_layer": by, "projects": [p for p in a[1].split(",") if p], "per_project": int(a[2]), "max_files": int(a[3]), "max_kib": float(a[4]), "min_cases": int(a[5])}))' "$DEV" "$PROJECTS" "$PER" "$MAXF" "$MAXK" "$MINC")"
+print(json.dumps({"dev": dev, "dev_by_layer": by, "projects": [p for p in a[1].split(",") if p], "per_project": int(a[2]), "max_files": int(a[3]), "max_kib": float(a[4]), "min_cases": int(a[5]),
+                  "unique_against": [f for f in a[6].split("\n") if f]}))' "$DEV" "$PROJECTS" "$PER" "$MAXF" "$MAXK" "$MINC" "$UNIQUE")"
   python3 -I "$ROOT/scripts/casegen.py" sets "$CASES_FILE" "${OUT:-$FILE}" "$WORK/src" "$OPTIONS" \
     -- cargo run -q --release --manifest-path "$ROOT/Cargo.toml" -p ngnomes-discovery --example fix_functions
   exit 0
@@ -153,13 +161,16 @@ if [ -z "$SCORE" ]; then
   # The code that decides a score is reviewed before a run is paid for: a
   # run starts on it as reviewed, or with --unreviewed, and says which,
   # before anything is built or scanned. That code includes the sets file
-  # read and, beyond discovery, a pinned upstream check given; one built
-  # here is built from the code the gate read. Each later step that reads
-  # that code checks it again (unchanged, below).
-  PINNED_CHECK=""
+  # read and, beyond discovery, the upstream check: a pinned one given, or
+  # the code of the one built here, which the gate reads. Each later step
+  # that reads that code checks it again (unchanged, below).
+  # A check built here is built from this checkout's code, which the gate
+  # then holds (--check-here); a run that stops at discovery runs none.
+  PINNED_CHECK=""; HERE_CHECK=""
   [ "$UNTIL" = discovery ] || PINNED_CHECK="${NGNOMES_UPSTREAM_CHECK:-}"
+  [ "$UNTIL" = discovery ] || [ -n "$PINNED_CHECK" ] || HERE_CHECK=1
   python3 -I "$ROOT/scripts/measured.py" gate ${UNREVIEWED:+--unreviewed} --record "$WORK/results/$RUN.measured" --also "$FILE" \
-    ${PINNED_CHECK:+--check "$PINNED_CHECK"} || exit 2
+    ${PINNED_CHECK:+--check "$PINNED_CHECK"} ${HERE_CHECK:+--check-here} || exit 2
 fi
 # Where Cargo puts what it builds, as it says: not always ROOT/target
 # (CARGO_TARGET_DIR, a build.target-dir). Asked once something is built.

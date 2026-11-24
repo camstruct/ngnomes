@@ -6,7 +6,7 @@ POSIX shell.
 
   python3 -I scripts/test_setbench.py
 """
-import contextlib, io, json, os, shutil, stat, subprocess, sys, tempfile, unittest, warnings
+import contextlib, io, json, os, re, shutil, stat, subprocess, sys, tempfile, unittest, warnings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -40,8 +40,10 @@ class Repo:
     def git(self, *args):
         return run("git", "-C", self.path, *args)
 
-    def commit(self, files, message):
-        self.clock += 3600
+    def commit(self, files, message, same_time=False):
+        """A commit an hour after the last, or with `same_time` in the
+        same second (a series applied at once)."""
+        self.clock += 0 if same_time else 3600
         for name, text in files.items():
             os.makedirs(os.path.dirname(os.path.join(self.path, name)), exist_ok=True)
             with open(os.path.join(self.path, name), "w") as fh:
@@ -438,6 +440,39 @@ class Scoreboard(ScanSet):
                             fires=("r-elsewhere", "r-other"), runs=[{"reproducer": r, "state": "fires" if r != "r-fill" else "silent"} for r in ("r-elsewhere", "r-fill", "r-other")])
         rows, _ = self.rows(checked=dead)
         self.assertEqual((rows["in-fill"]["still_fires"], rows["in-fill"]["silenced"]), (0, 0))
+
+    def test_a_stacked_fix_s_record_says_what_its_base_did(self):
+        # The check lists what the earlier fixes silenced alone (`earlier`), and one that could not be run with
+        # them in among what could not run: unchecked, though it is silent with the fix as well.
+        stacked = self.checked([{"case": "in-fill", "silenced": [], "silent_unreached": [], "still": [], "could_not_run": ["r-fill"], "earlier": [],
+                                 "runs": [{"reproducer": "r-fill", "state": "silent"}], "base": {"applies": True, "compiles": True}},
+                                {"case": "in-copy", "silenced": [], "silent_unreached": []}])
+        rows, _ = self.rows(checked=stacked)
+        self.assertEqual((rows["in-fill"]["still_fires"], rows["in-fill"]["unchecked_reproducers"]), (None, 1))
+        theirs = self.checked([{"case": "in-fill", "silenced": [], "silent_unreached": [], "still": [], "earlier": ["r-fill"], "runs": []},
+                               {"case": "in-copy", "silenced": [], "silent_unreached": []}])
+        rows, _ = self.rows(checked=theirs)
+        self.assertEqual((rows["in-fill"]["still_fires"], rows["in-fill"]["unchecked_reproducers"]), (0, 0))
+
+    def test_a_check_cut_short_says_so(self):
+        # Written after the control and after each fix: one stopped before the last fix leaves that fix's defect unchecked.
+        path = self.checked([{"case": "in-fill", "silenced": [], "silent_unreached": []}])
+        with open(path) as fh:
+            record = json.load(fh)
+        record["complete"] = False
+        with open(path, "w") as fh:
+            json.dump(record, fh)
+        rows, total = self.rows(checked=path)
+        self.assertEqual((total["check_complete"], rows["in-copy"]["still_fires"]), (False, None))
+        table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path, "--checked", path)
+        self.assertIn("; the check of 1 scan(s) was cut short before it read every fix\n", table)
+
+    def test_an_intermittent_reproducer_on_the_tree_as_scanned_is_unchecked(self):
+        # Fired on some replays of the control only, or found flaky when it was made: it says nothing.
+        shaky = self.checked([{"case": "in-fill", "silenced": [], "silent_unreached": []}, {"case": "in-copy", "silenced": [], "silent_unreached": []}],
+                             fires=("r-elsewhere", "r-other"), runs=[{"reproducer": r, "state": "intermittent" if r == "r-fill" else "fires"} for r in ("r-elsewhere", "r-fill", "r-other")])
+        rows, total = self.rows(checked=shaky)
+        self.assertEqual((rows["in-fill"]["still_fires"], rows["in-fill"]["unchecked_reproducers"], total["reproducers_run_by_check"]), (None, 1, 2))
 
     def test_a_check_that_could_run_no_reproducer_on_the_tree_as_scanned_is_no_check(self):
         # Every reproducer could not be run on the control: upstream_check then marks every fix unchecked.
@@ -844,6 +879,254 @@ class Beneath(Scratch):
         self.assertEqual([c["after"] for c in records["S"]["base"]], [bound])
 
 
+# A function that stores each class it copies at the index of the class
+# read, as the tree of a set has it. A later commit, no case of any set,
+# moves two of the stores to an index of its own (`out_idx`) and misses
+# the third: a defect that commit brought in.
+CLASSES = """int copy_classes(int *out, const int *in, int count)
+{
+    int i;
+    for (i = 0; i < count; i++) {
+        if (in[i] == 1)
+            out[i] = 10;
+        if (in[i] == 2)
+            out[i] = 20;
+        if (in[i] == 7)
+            note_seven(in, i);
+        if (in[i] == 8)
+            note_eight(in, i);
+        if (in[i] == 3)
+            out[i] = 30;
+    }
+    return count;
+}
+"""
+INDEXED = (CLASSES.replace("    int i;\n", "    int i, out_idx = 0;\n").replace("out[i] = 10;", "out[out_idx++] = 10;")
+           .replace("out[i] = 20;", "out[out_idx++] = 20;").replace("    return count;", "    return out_idx;"))
+
+# A function a fix gives a flag to free its list, and a later fix that
+# sets that flag on a line far from the first fix's own.
+LIST = """int list_devices(int n)
+{
+    int *list = make_list(n);
+    if (!list)
+        return 0;
+    fill_list(list, n);
+    report_list(list);
+    check_list(list);
+    show_list(list);
+    return n;
+}
+"""
+
+
+class Placer:
+    """A stand-in for the program that places changed lines in functions:
+    every function of a file, by its lines on each side (a definition
+    begins on a line `int NAME(` and ends on the next line `}`)."""
+
+    @staticmethod
+    def spans(text):
+        out, name, start = {}, None, 0
+        for i, line in enumerate(text.split("\n"), 1):
+            m = re.match(r"(?:static )?int (\w+)\(", line)
+            if m:
+                name, start = m.group(1), i
+            elif line == "}" and name:
+                out[name], name = [start, i], None
+        return out
+
+    def of(self, path, old, new, removed, added):
+        before, after = self.spans(old), self.spans(new)
+        return True, [{"name": n, "lines": 1, "before": before.get(n), "after": after.get(n)} for n in sorted(set(before) | set(after))]
+
+
+class WhatAFixNeeds(Scratch):
+    """Whether a case's defect is in a tree is decided by what its fix
+    needs, not by its text applying alone."""
+
+    def regression(self, trailer):
+        repo = Repo(self.at("src", "p"))
+        base = repo.commit({"lib/c.c": CLASSES}, "the tree")
+        later = repo.commit({"lib/c.c": INDEXED}, "Track classes by an index of their own")
+        message = "Store the third class at its index too" + ("\n\nFixes: %s (\"Track classes by an index of their own\")" % later[:7] if trailer else "")
+        fix = repo.commit({"lib/c.c": INDEXED.replace("out[i] = 30;", "out[out_idx++] = 30;")}, message)
+        cases = [{"id": "third", "fix": fix, "file": "lib/c.c"}]
+        patches = {"third": casegen.fix_patches(repo.path, cases[0])}
+        self.assertTrue(casegen.Tree(repo.path, base, self.at("t")).apply_all(patches["third"]), "its text applies to the tree")
+        live = casegen.live_at(repo.path, base, cases, patches, self.tmp)
+        self.assertEqual(live, [])
+        left = {}
+        casegen.live_at(repo.path, base, cases, patches, self.tmp, left)
+        return live, left
+
+    def test_a_fix_of_a_defect_a_later_commit_brought_in_is_no_defect_of_the_tree(self):
+        live, left = self.regression(trailer=True)
+        self.assertEqual(live, [])
+        self.assertIn("as the commit it fixes, which the tree does not hold", left["third"])
+
+    def test_a_fix_that_uses_a_name_the_tree_lacks_and_no_earlier_fix_writes_is_no_defect_of_the_tree(self):
+        # The same fix without the trailer: the index it stores at is a name of code the tree does not have.
+        live, left = self.regression(trailer=False)
+        self.assertEqual(live, [])
+        self.assertIn("uses out_idx, which the tree lacks and no earlier fix writes", left["third"])
+
+    def test_a_fix_that_uses_what_an_earlier_fix_declared_is_stacked_on_it(self):
+        repo = Repo(self.at("src", "p"))
+        base = repo.commit({"lib/l.c": LIST}, "the tree")
+        flagged = LIST.replace("    int *list = make_list(n);\n", "    int *list = make_list(n);\n    int free_list = 0;\n").replace(
+            "    return n;\n", "    if (free_list)\n        release_list(list);\n    return n;\n")
+        first = repo.commit({"lib/l.c": flagged}, "Free the list")
+        second = repo.commit({"lib/l.c": flagged.replace("    fill_list(list, n);\n", "    fill_list(list, n);\n    free_list = 1;\n")}, "Free the list once filled")
+        cases = [{"id": "flag", "fix": first, "file": "lib/l.c"}, {"id": "set-flag", "fix": second, "file": "lib/l.c"}]
+        patches = {c["id"]: casegen.fix_patches(repo.path, c) for c in cases}
+        self.assertTrue(casegen.Tree(repo.path, base, self.at("t")).apply_all(patches["set-flag"]), "its text applies to the tree alone")
+        live = casegen.live_at(repo.path, base, cases, patches, self.tmp)
+        self.assertEqual([(c["id"], b == base, on) for c, b, on in live], [("flag", True, []), ("set-flag", False, [first])])
+        # The check gets it with the fix that declared what it sets as its base.
+        sets, fixes = self.at("sets.json"), self.at("fixes.json")
+        with open(sets, "w") as fh:
+            json.dump({"sets": [{"id": "s", "project": "p", "commit": base, "files": ["lib/l.c"], "cases": [
+                {"id": "flag", "fixes": [first]}, {"id": "set-flag", "fixes": [second], "stacked": True, "on": [first]}]}]}, fh)
+        with contextlib.redirect_stdout(io.StringIO()):
+            casegen.fixed_files(sets, "s", self.at("src"), fixes)
+        with open(fixes) as fh:
+            record = {r["case"]: r for r in json.load(fh)}["set-flag"]
+        self.assertEqual([c["after"] for c in record["base"]], [flagged])
+        self.assertIn("    int free_list = 0;\n", record["changes"][0]["after"])
+        self.assertIn("    free_list = 1;\n", record["changes"][0]["after"])
+
+    def test_two_fixes_made_in_one_second_go_in_in_the_order_they_were_written(self):
+        # The second was written on the first, in the same second, and its id sorts first.
+        repo = Repo(self.at("src", "p"))
+        base = repo.commit({"lib/x.c": DECODE}, "the tree")
+        bound = DECODE.replace("        return 0;\n", "        return 0;\n    if (size > LIMIT)\n        return 0;\n", 1)
+        first = repo.commit({"lib/x.c": bound}, "Bound the size")
+        both = bound.replace("size > LIMIT", "size >= LIMIT").replace("return read_body(r, size);", "return read_body(r, size) > 0;")
+        second = repo.commit({"lib/x.c": both}, "Bound it at the limit and check the result", same_time=True)
+        cases = [{"id": "z-bound", "fix": first, "file": "lib/x.c"}, {"id": "a-result", "fix": second, "file": "lib/x.c"}]
+        patches = {c["id"]: casegen.fix_patches(repo.path, c) for c in cases}
+        live = casegen.live_at(repo.path, base, cases, patches, self.tmp)
+        self.assertEqual([(c["id"], on) for c, _, on in live], [("z-bound", []), ("a-result", [first])])
+        sets, tree, out = self.at("sets.json"), self.at("control"), self.at("control.json")
+        with open(sets, "w") as fh:
+            json.dump({"sets": [{"id": "s", "project": "p", "commit": base, "files": ["lib/x.c"], "cases": [
+                {"id": "a-result", "fixes": [second], "stacked": True, "on": [first]}, {"id": "z-bound", "fixes": [first]}]}]}, fh)
+        repo.git("worktree", "add", "-q", "--detach", tree, base)
+        with contextlib.redirect_stdout(io.StringIO()):
+            casegen.control_tree(sets, "s", self.at("src"), tree, out)
+        with open(out) as fh:
+            self.assertEqual(json.load(fh)["fixed"], ["z-bound", "a-result"])
+        self.assertEqual(open(os.path.join(tree, "lib/x.c")).read(), both)
+
+    def test_a_fix_in_the_tree_under_another_commit_is_no_defect_of_it(self):
+        # The fix on the main line, and the same change picked onto a release made before it.
+        repo = Repo(self.at("src", "p"))
+        base = repo.commit({"lib/x.c": DECODE}, "the tree")
+        fixed = DECODE.replace("return read_body(r, size);", "return read_body(r, size) > 0;")
+        fix = repo.commit({"lib/x.c": fixed}, "Check the result")
+        repo.git("checkout", "-q", "-b", "release", base)
+        repo.commit({"lib/x.c": DECODE.replace("int", "int", 1) + "\n"}, "Prepare the release")
+        release = repo.commit({"lib/x.c": fixed + "\n"}, "Check the result (picked)")
+        self.assertNotEqual(subprocess.run(["git", "-C", repo.path, "merge-base", "--is-ancestor", fix, release]).returncode, 0)
+        cases = [{"id": "result", "fix": fix, "file": "lib/x.c"}]
+        patches = {"result": casegen.fix_patches(repo.path, cases[0])}
+        self.assertEqual(casegen.live_at(repo.path, release, cases, patches, self.tmp), [])
+
+
+class Places(Scratch):
+    def test_lines_put_above_or_below_a_function_are_not_its_own(self):
+        repo = Repo(self.at("src", "p"))
+        base = repo.commit({"lib/y.c": THREE}, "the tree")
+        helper = "static int helper(int v)\n{\n    return v & MASK;\n}\n\n"
+        fixed = THREE.replace("int second(int b)\n", helper + "int second(int b)\n").replace("count_items(b);", "helper(count_items(b));")
+        fix = repo.commit({"lib/y.c": fixed}, "Mask the count with a helper")
+        case = {"id": "mask", "fix": fix, "file": "lib/y.c"}
+        got = casegen.places(Placer(), repo.path, base, base, casegen.fix_patches(repo.path, case), case, ["lib/y.c"], self.tmp)
+        # The helper put between `first` and `second` is neither's; the call `second` makes is its own.
+        self.assertEqual(got, [{"file": "lib/y.c", "function": "second", "lines": [7, 11], "changed": [9], "hunks": [[9, 1]]}])
+
+    def test_a_case_s_place_is_read_in_every_scanned_file_its_fix_changes(self):
+        repo = Repo(self.at("src", "p"))
+        base = repo.commit({"lib/a.c": THREE, "lib/b.c": LIST}, "the tree")
+        fix = repo.commit({"lib/a.c": THREE.replace("count_items(b);", "count_items(b) & MASK;"),
+                           "lib/b.c": LIST.replace("    report_list(list);\n", "    report_list(list, n);\n")}, "Mask the count, report its size")
+        # A case from a project's history names the file its fix changed most.
+        case = {"id": "mask", "fix": fix, "file": "lib/a.c"}
+        got = casegen.places(Placer(), repo.path, base, base, casegen.fix_patches(repo.path, case), case, ["lib/a.c", "lib/b.c"], self.tmp)
+        self.assertEqual([(p["file"], p["function"], p["changed"]) for p in got], [("lib/a.c", "second", [9]), ("lib/b.c", "list_devices", [7])])
+
+
+class OnePerFix(unittest.TestCase):
+    def test_records_that_name_one_fixing_commit_are_one_case(self):
+        cases = [{"id": "p-cve-2", "project": "p", "fix": "a" * 40, "cve": "CVE-2"}, {"id": "p-cve-9", "project": "p", "fix": "b" * 40, "cve": "CVE-9"},
+                 {"id": "p-cve-1", "project": "p", "fix": "a" * 40, "cve": "CVE-1"}, {"id": "q-cve-3", "project": "q", "fix": "a" * 40, "cve": "CVE-3"}]
+        got = casegen.one_per_fix(cases)
+        self.assertEqual([c["id"] for c in got], ["p-cve-9", "p-cve-1", "q-cve-3"])
+        self.assertEqual((got[1]["also"], got[1]["cves"]), (["p-cve-2"], ["CVE-1", "CVE-2"]))
+        self.assertNotIn("also", got[0])
+
+
+class BenchSplit(unittest.TestCase):
+    def test_bench_sh_reads_a_case_s_split_from_its_project(self):
+        data = {"dev_by_layer": {"discovery": ["tuned"], "reproduction": ["tuned", "read"]}}
+        case = lambda cid, project, split: {"id": cid, "project": project, "repo": "r", "fix": "f", "file": "a.c", "function": "f", "family": "any", "split": split}
+        cases = [case("t1", "tuned", "held-out"), case("h1", "held", "dev"), case("r1", "read", "dev")]
+        ids = lambda rows: [r.split("|")[0] for r in rows]
+        self.assertEqual(ids(casegen.bench_rows(cases, [], "dev", data)), ["t1"])
+        self.assertEqual(ids(casegen.bench_rows(cases, [], "held-out", data)), ["h1", "r1"], "read for reproduction, held out for discovery")
+        self.assertEqual(ids(casegen.bench_rows(cases, ["h1"], "", data)), ["h1"])
+        self.assertEqual(casegen.project_split("read", data, "patch"), "dev", "patch follows reproduction unless named")
+        self.assertEqual(casegen.project_split("tuned", {"dev": ["tuned"]}, "reproduction"), "dev", "a file written before dev_by_layer")
+
+
+class DataFiles(unittest.TestCase):
+    """The case and sets files the benches read, checked by code."""
+    BENCH = os.path.join(os.path.dirname(HERE), "bench")
+
+    def sets_files(self):
+        return {name: json.load(open(os.path.join(self.BENCH, name))) for name in sorted(os.listdir(self.BENCH)) if name.startswith("sets") and name.endswith(".json")}
+
+    def test_a_set_holds_one_case_per_fixing_commit(self):
+        for name, data in self.sets_files().items():
+            for st in data["sets"]:
+                fixes = [tuple(c["fixes"]) for c in st["cases"]]
+                self.assertEqual(len(fixes), len(set(fixes)), "%s %s" % (name, st["id"]))
+
+    def test_places_carry_their_hunks_and_stacked_cases_what_they_were_written_on(self):
+        for name, data in self.sets_files().items():
+            for st in data["sets"]:
+                for c in st["cases"]:
+                    self.assertTrue(all("hunks" in pl for pl in c["places"]), "%s %s %s" % (name, st["id"], c["id"]))
+                    if c.get("stacked"):
+                        self.assertIn("on", c, "%s %s %s" % (name, st["id"], c["id"]))
+
+    def test_an_id_names_one_list_of_files_in_every_sets_file(self):
+        seen = {}
+        for name, data in self.sets_files().items():
+            for st in data["sets"]:
+                files = (st["project"], st["commit"], tuple(sorted(st["files"])))
+                self.assertEqual(seen.setdefault(st["id"], (name, files))[1], files, "%s is another set in %s" % (st["id"], seen[st["id"]][0]))
+
+    def test_a_case_s_split_is_its_project_s(self):
+        # A case file carries no split of its own; bench.sh reads its project's from the sets file.
+        for name in ("known.json", "cases-history.json"):
+            path = os.path.join(self.BENCH, name)
+            if os.path.exists(path):
+                self.assertFalse([c["id"] for c in json.load(open(path))["cases"] if "split" in c], name)
+        sets = json.load(open(os.path.join(self.BENCH, "sets.json")))
+        for st in sets["sets"]:
+            self.assertEqual(st["splits"]["discovery"], casegen.project_split(st["project"], sets), st["id"])
+
+    def test_a_case_file_holds_one_case_per_fixing_commit(self):
+        for name in ("known.json", "cases-history.json"):
+            path = os.path.join(self.BENCH, name)
+            if os.path.exists(path):
+                cases = json.load(open(path))["cases"]
+                keys = [(c["project"], tuple(c.get("fixes") or [c["fix"]])) for c in cases]
+                self.assertEqual(len(keys), len(set(keys)), name)
+
+
 class HunksCarriedBack(unittest.TestCase):
     def test_a_hunk_of_a_stacked_fix_is_carried_back_to_the_set_s_tree(self):
         # Earlier fixes put two lines after line 4 (5 and 6 above them) and
@@ -1213,7 +1496,9 @@ class LedgerUnreadable(ScanSet):
     def test_a_ledger_that_cannot_be_read_is_named_and_stops_nothing(self):
         script = os.path.join(HERE, "setscore.py")
         broken = self.at("ledger.json")
-        for text in ('{\n<<<<<<< HEAD\n "entries": []\n=======\n "entries": [{}]\n>>>>>>> theirs\n}\n', '{"entries": ["not an entry"]}'):
+        # Merge markers; an entry that is no object; and one whose class is a number, which would be compared as text.
+        typed = '{"entries": [{"project": "p", "file": "lib/a.c", "function": "copy", "family": 7, "title": "t", "judge": "operator", "outcome": "real"}]}'
+        for text in ('{\n<<<<<<< HEAD\n "entries": []\n=======\n "entries": [{}]\n>>>>>>> theirs\n}\n', '{"entries": ["not an entry"]}', typed):
             with open(broken, "w") as fh:
                 fh.write(text)
             table = run(sys.executable, "-I", script, self.sets, "s", self.scan, self.repo.path, "--ledger", broken, "--json", self.at("record.json"))

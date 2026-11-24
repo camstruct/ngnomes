@@ -77,12 +77,21 @@ pub(crate) fn sanitizer_report(ctx: &LayerContext, kinds: &HashMap<String, Strin
 }
 
 /// The matched run's build/run commands: the last matched run that
-/// actually built something (Layer 4's confirmation re-run has an empty
-/// build command and would leave the binary uncompiled on a fresh tree).
+/// actually built something (a confirmation re-run recorded before it
+/// built again has an empty build command and would leave the binary
+/// uncompiled on a fresh tree).
 pub fn commands(r: &Reproducer) -> Option<(String, String)> {
     let matched = r.runs.iter().rev().filter(|x| x.matched_expected);
     let with_build = matched.clone().find(|x| !x.build_command.trim().is_empty());
     with_build.or_else(|| matched.clone().next()).map(|x| (x.build_command.clone(), x.run_command.clone()))
+}
+
+/// The executions a replay of a reproducer asks for at least: as many as
+/// any of its matched runs was allowed or made. A run stops at the first
+/// execution that shows its signal, so one that needed several to show it
+/// is replayed with as many, never with fewer: fewer could read as silence.
+pub fn replay_executions(r: &Reproducer) -> u32 {
+    r.runs.iter().filter(|x| x.matched_expected).map(|x| x.repeat.unwrap_or(0).max(x.executions)).max().unwrap_or(0)
 }
 
 /// The test files and directories a regression test may land in.

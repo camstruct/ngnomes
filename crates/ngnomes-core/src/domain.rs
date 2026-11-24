@@ -1656,6 +1656,11 @@ pub struct RunRecord {
     pub run_command: String,
     /// Executions of `run_command` (stateful bugs may need several).
     pub executions: u32,
+    /// Executions the run was allowed: the agent's `repeat`, or the
+    /// family's default, within the layer's limit; it stopped at the first
+    /// that showed a signal. A replay asks for at least these. `None` on
+    /// a run whose build failed, and on a record made before this was kept.
+    pub repeat: Option<u32>,
     pub exit_code: Option<i32>,
     pub outcome: ReproOutcome,
     pub signature: Option<CrashSignature>,

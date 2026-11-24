@@ -71,9 +71,9 @@ patches. Against defects another audit had published in curl and
 OpenSSL, it found 16 of 24 when given the function and about half when
 given only the files, at thirteen to nineteen other reports per known
 defect. Changes are judged on the projects held out for the layer they
-change: 80 known defects in six projects are held out for every layer.
+change: 78 known defects in six projects are held out for every layer.
 On the first scanned, an X11 client library, discovery put a point at
-16 of 18 known fixes; reproduction confirmed one by execution, and that
+the place of all 16 known fixes; reproduction confirmed one by execution, and that
 scan has since been read to change reproduction and discovery, so the
 library is dev data for both.
 

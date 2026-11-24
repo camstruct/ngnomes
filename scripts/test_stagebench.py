@@ -580,10 +580,24 @@ class Plan(Base):
         r, p = self.plan(label="whole")
         self.assertEqual((p["targets"], p["targets_option"]), ([], "[]"))
         self.assertIn("resumed as a scan of the whole tree", r.stdout)
-        # A scan of other paths, as its record names them.
+        # A scan of other paths, as its record names them: no base of this set.
         self.ran_after(self.later, kind={"Targeted": {"paths": ["lib", "docs/a file.txt"], "subsystem": None}})
-        r, p = self.plan(label="named")
-        self.assertEqual(p["targets"], ["lib", "docs/a file.txt"])
+        r, _ = self.plan(label="named")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("the base was not made of set s's files: it was given lib, docs/a file.txt", r.stderr)
+
+    def test_a_base_made_of_other_files_than_the_set_s_is_refused(self):
+        # A set of another sets file under the same id: the base's scan read other files.
+        self.inventory(["lib/b.c", "lib/c.c"])
+        self.ran_after(self.later, kind={"Targeted": {"paths": ["lib/b.c", "lib/c.c"], "subsystem": None}})
+        r, _ = self.plan(label="other")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("the base was not made of set s's files: its inventory lacks lib/a.c", r.stderr)
+        # A scan of the whole tree that did not read every file of the set is no base of it either.
+        self.ran_after(self.later, kind="Full")
+        r, _ = self.plan(label="whole")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("its inventory lacks lib/a.c", r.stderr)
 
     def test_a_label_run_before_is_made_again_only_with_replace(self):
         r, p = self.plan()
@@ -760,11 +774,15 @@ class Staged(Base):
         self.assertEqual(json.load(open(self.results("whole-1.manifest.json")))["options"]["targets"], "[]")
 
     def test_each_path_is_one_argument(self):
-        self.inventory(["lib/a.c", "lib/b.c"])
-        self.ran_after(self.later, kind={"Targeted": {"paths": ["lib", "docs/a file.txt"], "subsystem": None}})
+        # A set one of whose files holds a space, and a base made of its files.
+        data = json.load(open(self.sets))
+        data["sets"][0]["files"] = ["lib/a.c", "docs/a file.c"]
+        write_json(self.sets, data)
+        self.inventory(["lib/a.c", "docs/a file.c"])
+        self.ran_after(self.later, kind={"Targeted": {"paths": ["lib/a.c", "docs/a file.c"], "subsystem": None}})
         r = self.stage(TWO_REPEATS[:1], label="spaced")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(targeted(self.calls("spaced")[0]["argv"]), ["lib", "docs/a file.txt"])
+        self.assertEqual(targeted(self.calls("spaced")[0]["argv"]), ["lib/a.c", "docs/a file.c"])
 
     def test_a_repeat_that_left_a_cluster_untried_or_cut_short_is_not_scored(self):
         fill = reproduced("r-fill", "fill-at", "k-fill")

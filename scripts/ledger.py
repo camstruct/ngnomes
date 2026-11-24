@@ -67,6 +67,10 @@ def read(path):
     if wrong:
         raise Unreadable("the ledger %s is not a ledger: entr%s %s %s not an object" % (
             path, "y" if len(wrong) == 1 else "ies", ", ".join(str(i) for i in wrong[:5]), "is" if len(wrong) == 1 else "are"))
+    # Every field an entry gives is text: a point is met by comparing them as such.
+    typed = [(i, k) for i, e in enumerate(data["entries"]) for k in FIELDS if k in e and e[k] is not None and not isinstance(e[k], str)]
+    if typed:
+        raise Unreadable("the ledger %s is not a ledger: %s" % (path, ", ".join("entry %d's %s is not text" % (i, k) for i, k in typed[:5])))
     return data
 
 

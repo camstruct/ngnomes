@@ -115,7 +115,7 @@ fn seed(root: &Path, store: &MemoryStore, scan: Uuid, cfg: &Config) -> (Uuid, Uu
     r.files = vec![".ngnomes-repro/repro.c".into()];
     r.artifacts = vec![src.id];
     r.reachability = ReachabilitySignals { known: true, file_reached: true, function_reached: true, lines_reached: vec![9], lines_expected: vec![9], ..Default::default() };
-    r.runs = vec![RunRecord { iteration: 0, build_command: BUILD.into(), run_command: RUN.into(), executions: 1, exit_code: Some(1), outcome: ReproOutcome::SanitizerError, signature: Some(sig), matched_expected: true, reachability: r.reachability.clone(), artifacts: vec![], duration_ms: 1, observation: None, peer: None }];
+    r.runs = vec![RunRecord { iteration: 0, build_command: BUILD.into(), run_command: RUN.into(), executions: 1, repeat: Some(1), exit_code: Some(1), outcome: ReproOutcome::SanitizerError, signature: Some(sig), matched_expected: true, reachability: r.reachability.clone(), artifacts: vec![], duration_ms: 1, observation: None, peer: None }];
     r.build_and_run = format!("Build: {BUILD}\nRun:   {RUN}");
     store.put_reproducer(scan, r).unwrap();
     (cand.id, cluster.id)
@@ -830,13 +830,15 @@ async fn an_upstream_fix_is_put_against_the_scans_reproducers() {
     assert_eq!((jobs[0].cluster.id, jobs[0].reproducers.len(), jobs[0].image.as_str()), (cluster, 1, "ngnomes/pkt-address-undefined:abc"));
     let id = jobs[0].reproducers[0].repro.id;
 
-    // The reproducer's four runs, in turn: the control, a change elsewhere
-    // (it fires in both), the fix, and a second control (silent in both).
-    sb.on_sequence(RUN, vec![(1, REPORT), (1, REPORT), (0, ""), (0, "")]);
-    // The control: nothing changed, and the reproducer fires as it did in the scan.
+    // The reproducer's replays, in turn: the control (three, it fires on
+    // each), a change elsewhere (it fires on the first, which ends it), the
+    // fix (three, silent on each), and a second control (silent on each).
+    let (fires, quiet) = ((1, REPORT), (0, ""));
+    sb.on_sequence(RUN, vec![fires, fires, fires, fires, quiet, quiet, quiet, quiet, quiet, quiet]);
+    // The control: nothing changed, and the reproducer fires as it did in the scan, every time.
     let control = check(&c, &jobs, &[]).await.unwrap();
     assert!(control.applies && control.compiles, "{}", control.report);
-    assert_eq!(control.runs.iter().map(|r| (r.reproducer, r.state)).collect::<Vec<_>>(), vec![(id, State::Fires)]);
+    assert_eq!(control.runs.iter().map(|r| (r.reproducer, r.state, r.replays.len())).collect::<Vec<_>>(), vec![(id, State::Fires, 3)]);
 
     // A change elsewhere: the same report comes back, so this is not the defect that change is about.
     let other = vec![FileChange { path: "src/main.c".into(), before: None, after: "#include \"pkt.h\"\nint main(void) { return 0; }\n".into() }];
@@ -908,7 +910,7 @@ async fn without_coverage_a_silent_run_says_nothing_of_the_defects_lines() {
         }
         let jobs = replays(&c).await.unwrap();
         assert_eq!((jobs[0].settings.coverage, jobs[0].links_shim()), (!kept_without_coverage, !kept_without_coverage), "{:?}", jobs[0].settings.env);
-        sb.on_sequence(RUN, vec![(1, OVERFLOW), (1, OTHER)]);
+        sb.on_sequence(RUN, vec![(1, OVERFLOW), (1, OVERFLOW), (1, OVERFLOW), (1, OTHER), (1, OTHER), (1, OTHER)]);
         let control = check(&c, &jobs, &[]).await.unwrap();
         assert_eq!(control.runs[0].state, State::Fires, "{}", control.report);
         let fixed = check(&c, &jobs, &fix).await.unwrap();
@@ -916,9 +918,284 @@ async fn without_coverage_a_silent_run_says_nothing_of_the_defects_lines() {
         let v = verdict(&control, &fixed);
         assert!(v.silenced.is_empty() && v.silent_unreached.len() == 1, "{v:?}");
         assert!(!fixed.report.contains("landmark lines still execute") && fixed.report.contains("coverage unknown"), "{}", fixed.report);
-        assert_eq!(sb.commands().iter().any(|c| c.contains("ngnomes_shim.c")), !kept_without_coverage, "the shim is compiled only where it is linked");
+        assert_eq!(sb.commands().iter().any(|c| c.contains("-c .ngnomes-repro/ngnomes_shim.c")), !kept_without_coverage, "the shim is compiled only where it is linked");
         fs::remove_dir_all(&root).ok();
     }
+}
+
+const OVERFLOW_AT_9: &str = "==7==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000050 at pc 0x000000401234 bp 0x7ffc00000000 sp 0x7ffc00000000\nWRITE of size 65 at 0x602000000050 thread T0\n    #0 0x401234 in memcpy (/work/.ngnomes-repro/repro+0x401234)\n    #1 0x401300 in pkt_parse /work/src/pkt.c:9\n    #2 0x401400 in main /work/.ngnomes-repro/repro.c:3\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow /work/src/pkt.c:9 in pkt_parse\n";
+
+/// The fix of the fixture's defect, as an upstream commit would make it.
+fn the_fix() -> Vec<ngnomes_patch::diff::FileChange> {
+    vec![ngnomes_patch::diff::FileChange { path: "src/pkt.c".into(), before: Some(PKT_C.into()), after: PKT_C.replace("n <= 65", "n <= 64") }]
+}
+
+/// A context whose sandbox provider the test keeps, to read the specs of
+/// the containers it made.
+fn ctx_with(root: &Path, store: Arc<MemoryStore>, cfg: &Config, sb: Arc<ScriptedSandbox>) -> (LayerContext, Arc<ScriptedProvider>) {
+    let provider = Arc::new(ScriptedProvider::new(sb));
+    provider.with_image("ngnomes/pkt:abc").with_image("ngnomes/pkt-address-undefined:abc");
+    let c = LayerContext::new(Uuid::new_v4(), scope(root), Arc::new(cfg.clone()), store, RoutingMock::new("root_cause"), provider.clone());
+    (c, provider)
+}
+
+/// A replay is read as the reproduction was made: in a container of the
+/// reproduction layer's limits, with the plain build's own directory
+/// dropped, and each reproducer from an emptied directory holding its own
+/// files alone. A record whose build makes nothing then runs nothing:
+/// never the binary another cluster's replay built.
+#[tokio::test]
+async fn a_replay_runs_its_own_files_alone_without_the_plain_build() {
+    use ngnomes_core::domain::BuildVariant;
+    use ngnomes_patch::upstream::{check, replays};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let mut cfg = Config::default();
+    cfg.patch.memory = "4g".into();
+    let sb = scripted();
+    let (c, provider) = ctx_with(&root, store.clone(), &cfg, sb.clone());
+    let (cand, _) = seed(&root, &store, c.scan, &cfg);
+    // An autotools tree built out of it twice: plain in .ngnomes/build, sanitized in .ngnomes/build-san.
+    let mut p = store.build_profiles().unwrap().remove(0);
+    p.plain.configure = vec!["mkdir -p .ngnomes/build".into(), "cd .ngnomes/build && ../../configure".into()];
+    p.plain.build = vec!["cd .ngnomes/build && make".into()];
+    p.sanitized = Some(BuildVariant { configure: vec!["mkdir -p .ngnomes/build-san".into(), "cd .ngnomes/build-san && ../../configure".into()], build: vec!["cd .ngnomes/build-san && make".into()], env: Default::default() });
+    store.put_build_profile(p).unwrap();
+    // A second cluster, whose reproducer's matched run built nothing: its binary was one an earlier run left.
+    let cluster = DefectCluster { id: Uuid::new_v4(), members: vec![cand], representative: cand, rationale: String::new(), shared_callee: None, shared_object: None, created_at: now() };
+    store.put_cluster(c.scan, cluster.clone()).unwrap();
+    let src = store.put_artifact(c.scan, "reproducer-source", "test", b"/* B */\nint main(void){ return 0; }\n").unwrap();
+    let mut other = store.reproducers(c.scan).unwrap().remove(0);
+    other.id = Uuid::new_v4();
+    other.cluster = Some(cluster.id);
+    other.artifacts = vec![src.id];
+    other.runs[0].build_command = "echo nobuild".into();
+    store.put_reproducer(c.scan, other.clone()).unwrap();
+    // And a second reproducer of the first cluster, its files of the same name as the first's.
+    let src = store.put_artifact(c.scan, "reproducer-source", "test", b"/* C */\nint main(void){ return 0; }\n").unwrap();
+    let (mut sibling, first) = (other.clone(), store.reproducers(c.scan).unwrap().remove(0));
+    (sibling.id, sibling.cluster, sibling.artifacts) = (Uuid::new_v4(), first.cluster, vec![src.id]);
+    store.put_reproducer(c.scan, sibling).unwrap();
+    let jobs = replays(&c).await.unwrap();
+    assert_eq!((jobs.len(), jobs[0].reproducers.len()), (2, 2));
+    assert_eq!(jobs[0].settings.dirs.plain_apart(&jobs[0].inventory.sources), Some(".ngnomes/build"));
+    sb.on(RUN, 1, OVERFLOW_AT_9);
+    let control = check(&c, &jobs, &[]).await.unwrap();
+    assert!(control.runs.iter().all(|r| r.state == ngnomes_patch::upstream::State::Fires), "{:?}", control.runs);
+    let cmds = sb.commands();
+    let at = |pred: &dyn Fn(&str) -> bool| cmds.iter().position(|x| pred(x)).unwrap_or_else(|| panic!("{cmds:#?}"));
+    let dropped = at(&|x| x == "rm -rf -- '.ngnomes/build'");
+    let built = at(&|x| x.starts_with("cd .ngnomes/build-san && make"));
+    assert!(dropped < built, "the plain build is gone before the tree is built: {cmds:#?}");
+    // The replays of B (another cluster) and of C (A's own): each its own file after an emptied
+    // directory, its build, its runs, and nothing of A's in between.
+    for marker in ["/* B */", "/* C */"] {
+        let file = at(&|x| x.contains("cat > '.ngnomes-repro/repro.c'") && x.contains(marker));
+        let cleared = cmds[..file].iter().rposition(|x| *x == ngnomes_repro::tools::clear_command()).unwrap_or_else(|| panic!("cleared before {marker}'s files"));
+        let ran = file + cmds[file..].iter().position(|x| x == RUN).unwrap();
+        assert!(cmds[cleared..ran].iter().all(|x| x != BUILD && !x.contains("/* header */")), "{marker} runs what its own commands make: {:#?}", &cmds[cleared..ran]);
+        assert!(cmds[cleared..ran].iter().any(|x| x == "echo nobuild"));
+    }
+    // Every container of the check has the reproduction layer's limits, not the patch layer's.
+    let specs = provider.specs();
+    assert!(!specs.is_empty());
+    for s in &specs {
+        let l = s.limits.as_ref().expect("limits");
+        assert_eq!((l.memory.as_str(), l.cpus, l.pids_limit), (cfg.reproduction.memory.as_str(), cfg.reproduction.cpus, cfg.reproduction.pids_limit), "{s:?}");
+    }
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A reproducer whose signal comes only sometimes is read by several
+/// replays: on the tree as scanned it fires only if it fires every time,
+/// so one that does not is intermittent and counts for no fix; with a fix
+/// in, one silent on its first replay and firing on a later one still
+/// fires. A record the reproduction layer found did not repeat (flaky) is
+/// not run, and reads intermittent.
+#[tokio::test]
+async fn a_reproducer_whose_signal_comes_only_sometimes_is_neither_live_nor_silenced() {
+    use ngnomes_patch::upstream::{check, firing, replays, verdict, State};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let jobs = replays(&c).await.unwrap();
+    let (fires, quiet) = ((1, OVERFLOW_AT_9), (0, ""));
+    sb.on_sequence(RUN, vec![fires, quiet, fires]);
+    let shaky = check(&c, &jobs, &[]).await.unwrap();
+    assert_eq!((shaky.runs[0].state, shaky.runs[0].replays.clone()), (State::Intermittent, vec![State::Fires, State::Silent, State::Fires]));
+    assert!(firing(&jobs, &shaky).is_empty(), "nothing a fix could silence");
+    // Live on the tree as scanned, silent on the first replay with the fix in and firing on the next: not silenced.
+    sb.on_sequence(RUN, vec![fires, fires, fires, quiet, fires]);
+    let control = check(&c, &jobs, &[]).await.unwrap();
+    assert_eq!(control.runs[0].state, State::Fires);
+    let live = firing(&jobs, &control);
+    let fixed = check(&c, &live, &the_fix()).await.unwrap();
+    assert_eq!((fixed.runs[0].state, fixed.runs[0].replays.clone()), (State::Fires, vec![State::Silent, State::Fires]));
+    let v = verdict(&control, &fixed);
+    assert!(v.silenced.is_empty() && v.silent_unreached.is_empty() && v.still.len() == 1, "{v:?}");
+    // A record that did not repeat when it was made is not run at all.
+    let mut r = store.reproducers(c.scan).unwrap().remove(0);
+    r.flaky = true;
+    store.replace_reproducers(c.scan, vec![r]).unwrap();
+    let jobs = replays(&c).await.unwrap();
+    let before = sb.commands().iter().filter(|x| *x == RUN).count();
+    let flaky = check(&c, &jobs, &[]).await.unwrap();
+    assert_eq!((flaky.runs[0].state, flaky.runs[0].replays.len()), (State::Intermittent, 0));
+    assert_eq!(sb.commands().iter().filter(|x| *x == RUN).count(), before, "a flaky record is not run");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A replay asks for as many executions as the reproduction needed to
+/// show its signal: a run stops at the first execution that shows it, and
+/// fewer executions than it needed could read as silence.
+#[tokio::test]
+async fn a_replay_asks_for_the_executions_its_match_needed() {
+    use ngnomes_patch::upstream::{check, replays};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let count = || sb.commands().iter().filter(|x| *x == RUN).count();
+    // Silent on every execution: each of the three replays runs as many executions as it is allowed.
+    sb.on(RUN, 0, "");
+    let before = count();
+    check(&c, &replays(&c).await.unwrap(), &the_fix()).await.unwrap();
+    assert_eq!(count() - before, 3, "one execution a replay, as the match needed");
+    let mut r = store.reproducers(c.scan).unwrap().remove(0);
+    (r.runs[0].executions, r.runs[0].repeat) = (2, Some(3));
+    assert_eq!(ngnomes_patch::replay_executions(&r), 3);
+    store.replace_reproducers(c.scan, vec![r]).unwrap();
+    let before = count();
+    check(&c, &replays(&c).await.unwrap(), &the_fix()).await.unwrap();
+    assert_eq!(count() - before, 9, "three executions a replay, as the match was allowed");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A fix that applies only on top of earlier fixes is read with them in:
+/// a reproducer counts for it only when it still fires with its base in,
+/// one silent with the base in is the earlier fixes', and a base that
+/// does not build leaves the case unchecked. The record holds what the
+/// base did.
+#[tokio::test]
+async fn a_stacked_fix_is_read_with_its_base_in() {
+    use ngnomes_patch::diff::FileChange;
+    use ngnomes_patch::upstream::{check, firing, fix_record, replays, KnownFix};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let jobs = replays(&c).await.unwrap();
+    let id = jobs[0].reproducers[0].repro.id;
+    let (fires, quiet) = ((1, OVERFLOW_AT_9), (0, ""));
+    sb.on_sequence(RUN, vec![fires, fires, fires]);
+    let control = check(&c, &jobs, &[]).await.unwrap();
+    let live = firing(&jobs, &control);
+    let elsewhere = vec![FileChange { path: "src/main.c".into(), before: None, after: "#include \"pkt.h\"\nint main(void) { return 0; }\n".into() }];
+    // The base leaves it firing and the fix silences it: the fix's.
+    sb.on_sequence(RUN, vec![fires, quiet, quiet, quiet]);
+    let rec = fix_record(&c, &live, &control, &KnownFix { case: "on-top".into(), changes: the_fix(), base: elsewhere.clone() }).await.unwrap();
+    assert_eq!((rec["checked"].as_bool(), rec["silenced"].clone(), rec["earlier"].clone()), (Some(true), serde_json::json!([id]), serde_json::json!([])), "{rec:#}");
+    assert_eq!((rec["base"]["applies"].as_bool(), rec["base"]["runs"][0]["state"].as_str()), (Some(true), Some("fires")), "{rec:#}");
+    // The base already silences it: the earlier fixes', not this fix's.
+    sb.on_sequence(RUN, vec![quiet, quiet, quiet, quiet, quiet, quiet]);
+    let rec = fix_record(&c, &live, &control, &KnownFix { case: "after-it".into(), changes: the_fix(), base: the_fix() }).await.unwrap();
+    assert_eq!((rec["silenced"].clone(), rec["earlier"].clone()), (serde_json::json!([]), serde_json::json!([id])), "{rec:#}");
+    // A base that does not build: nothing is said of the fix.
+    sb.on("make", 2, "pkt.c:5: error: expected ';'");
+    let rec = fix_record(&c, &live, &control, &KnownFix { case: "no-base".into(), changes: the_fix(), base: elsewhere }).await.unwrap();
+    assert_eq!((rec["checked"].as_bool(), rec["base"]["compiles"].as_bool()), (Some(false), Some(false)), "{rec:#}");
+    assert!(rec["why"].as_str().unwrap().contains("earlier fixes beneath it"), "{rec:#}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A sandbox that fails to make its third container, as a Docker daemon
+/// that refuses one `create` does.
+struct FailsAt {
+    inner: ScriptedProvider,
+    calls: std::sync::atomic::AtomicUsize,
+    at: usize,
+}
+
+#[async_trait]
+impl ngnomes_sandbox::SandboxProvider for FailsAt {
+    fn backend(&self) -> ngnomes_core::config::SandboxBackend {
+        self.inner.backend()
+    }
+    async fn create(&self, spec: &ngnomes_sandbox::SandboxSpec) -> ngnomes_core::error::Result<Arc<dyn ngnomes_sandbox::Sandbox>> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) + 1 == self.at {
+            return Err(ngnomes_core::error::Error::Other("docker create failed: Error response from daemon: emulated failure".into()));
+        }
+        self.inner.create(spec).await
+    }
+    async fn image_exists(&self, image: &str) -> ngnomes_core::error::Result<bool> {
+        self.inner.image_exists(image).await
+    }
+}
+
+/// The check writes its record after the control and after each fix, so a
+/// check cut short leaves what it read, and a fix whose check failed in
+/// the sandbox is recorded unchecked with the error while the check goes
+/// on to the next fix.
+#[tokio::test]
+async fn a_check_records_each_fix_as_it_goes_and_one_that_failed_as_unchecked() {
+    use ngnomes_patch::upstream::{check_all, KnownFix};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let sb = scripted();
+    let provider = FailsAt { inner: ScriptedProvider::new(sb.clone()), calls: Default::default(), at: 3 };
+    provider.inner.with_image("ngnomes/pkt:abc").with_image("ngnomes/pkt-address-undefined:abc");
+    let c = LayerContext::new(Uuid::new_v4(), scope(&root), Arc::new(cfg.clone()), store.clone(), RoutingMock::new("root_cause"), Arc::new(provider));
+    seed(&root, &store, c.scan, &cfg);
+    let (fires, quiet) = ((1, OVERFLOW_AT_9), (0, ""));
+    sb.on_sequence(RUN, vec![fires, fires, fires, quiet, quiet, quiet, quiet, quiet, quiet]);
+    let fixes: Vec<KnownFix> = ["first", "second", "third"].iter().map(|case| KnownFix { case: case.to_string(), changes: the_fix(), base: vec![] }).collect();
+    let mut written = Vec::new();
+    let (_, records) = check_all(&c, &fixes, |r| {
+        written.push(r.clone());
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(written.len(), 5, "after the control, after each fix, and once complete");
+    assert_eq!((written[0]["fixes"].as_array().unwrap().len(), written[0]["complete"].as_bool()), (0, Some(false)));
+    assert_eq!(written.last().unwrap()["complete"].as_bool(), Some(true));
+    let checked: Vec<Option<bool>> = records.iter().map(|r| r["checked"].as_bool()).collect();
+    assert_eq!(checked, vec![Some(true), Some(false), Some(true)], "{records:#?}");
+    assert!(records[1]["error"].as_str().unwrap().contains("emulated failure"), "{:#}", records[1]);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The check runs only on the tree the scan read: every source the
+/// inventory lists, of the sizes it counted, under the root the scan
+/// recorded. Each container is copied from the tree, so on another tree
+/// the control would be whatever that tree holds.
+#[tokio::test]
+async fn a_check_refuses_a_tree_the_scan_did_not_read() {
+    use ngnomes_patch::upstream::same_tree;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), scripted());
+    seed(&root, &store, c.scan, &cfg);
+    assert_eq!(same_tree(&c), Ok(()));
+    fs::write(root.join("src/pkt.c"), format!("{PKT_C}/* one more line */\n")).unwrap();
+    assert!(same_tree(&c).unwrap_err().contains("the tree has changed"));
+    fs::remove_file(root.join("src/pkt.c")).unwrap();
+    assert!(same_tree(&c).unwrap_err().contains("src/pkt.c is not in"));
+    fs::write(root.join("src/pkt.c"), PKT_C).unwrap();
+    let mut run = ngnomes_core::domain::ScanRun::new(scope(&std::env::temp_dir()));
+    run.id = c.scan;
+    store.put_scan_run(run).unwrap();
+    assert!(same_tree(&c).unwrap_err().contains("the scan was made of"));
+    fs::remove_dir_all(&root).ok();
 }
 
 /// A leak seen on the patched tree counts against the patch when the

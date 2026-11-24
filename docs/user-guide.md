@@ -597,10 +597,14 @@ NGNOMES_PROVIDER=claude-code scripts/setbench.sh --split held-out --grade --cuto
 NGNOMES_PROVIDER=claude-code scripts/bench.sh --file bench/known.json --cases curl-cve-2026-80255 --functions --grade --versions vulnerable
 ```
 
-`bench/known.json` (269 cases in nine projects, from published records
-of defects another audit found) and `bench/sets.json` (13 scan sets made
-from them, 122 defects) are in the repository
-([Evaluation](evaluation.md#replicating-published-findings)).
+`bench/known.json` (261 cases in nine projects, one per fixing commit,
+from the 269 published records of defects another audit found) and
+`bench/sets.json` (13 scan sets made from them, 120 defects) are in the
+repository ([Evaluation](evaluation.md#replicating-published-findings)).
+`bench/sets-history.json` is made from `bench/cases-history.json`, which
+is in the repository too (`setbench.sh --generate --cases
+bench/cases-history.json --dev libxi --per-project 2 --unique-against
+bench/sets.json -o bench/sets-history.json`).
 
 **Scan sets.** A set is a tree and some of its files in which several
 known defects stand together: the tree before one case's fix at which
@@ -613,14 +617,31 @@ names one that is dev data for one layer, because its scans were read to
 change that layer (discovery, reproduction or patch; patch follows
 reproduction unless named). A sets file written again keeps the projects
 it held as dev data, since what was read cannot be unread, and says
-which it kept. A project made dev data by hand changes in both places,
+which it kept. A case is a defect of a set's tree when code finds the
+tree holds what its fix was written for: the fix is not in the tree's
+history, it applies to the tree (a merge that changes nothing finds it
+there under another commit), it does not name, as the commit it fixes
+(`Fixes:`), one the tree does not hold, and every name its added code
+takes from the code it was written on is in the tree or written by an
+earlier fix of the project. A fix that uses what an earlier fix wrote
+(a variable it declared) is `stacked` on it, even where its text applies
+alone; one whose names no earlier fix writes was written for code the
+tree does not have, and is left out, named with why in the set
+(`not_in_tree`). Fixes are taken in the order they were written: after
+every fix they descend from, by commit time otherwise, so a series
+committed in one second keeps its order. Records that name one fixing
+commit are one case (`also`). A place is read in every scanned file the
+fix changes, and lines put just above a function's first line or below
+its last are not that function's. A set's id is its project and commit;
+`--unique-against` names another sets file whose ids it must not reuse
+for other files (a hash of its files is then added). A project made dev data by hand changes in both places,
 the file's `dev_by_layer` and its sets' `splits`: a set whose splits
 disagree with the lists is refused. [Evaluation](evaluation.md#held-out-per-layer)
 says which projects are held out for which layer.
 
 | Option of `setbench.sh` | Meaning |
 |---|---|
-| `--generate` | write the sets and run nothing; with `--cases`, `--dev [LAYER=]p,q` (repeatable), `--projects`, `--per-project`, `--max-files`, `--max-kib`, `--min-cases`, `-o` |
+| `--generate` | write the sets and run nothing; with `--cases`, `--dev [LAYER=]p,q` (repeatable), `--projects`, `--per-project`, `--max-files`, `--max-kib`, `--min-cases`, `--unique-against <sets.json>` (repeatable), `-o` |
 | `--file <sets.json>`, `--sets id,id`, `--split dev\|held-out` | which sets to scan. `--split` takes the split of the layer `--layer discovery\|reproduction\|patch` names (discovery unless given): judge a change to reproduction with `--split held-out --layer reproduction` |
 | `--unreviewed` | run although the code that decides the score changed since its review, or changes during the run (below); the run's output says so. Without it such a run is refused before anything is built, and a step that would read code changed during the run is refused |
 | `--until discovery\|reproduction\|patch` | the last layer run. `discovery` (default) needs no Docker. Beyond it the scan runs to the end of discovery, is scored, and is resumed with reproduction limited to the functions the set's fixes change and those of the points upheld at a fix (`reproduction.only_functions`). The scoreboard credits a reproducer only to those points, so a reproducer for anything else cannot change it; `--reproduce-all` runs the scan in one step and reproduces everything it upheld |
@@ -638,11 +659,12 @@ one of its files and, in turn, those that change a file one of these
 changes, since a commit a fix was written on may itself apply only on
 what it was written on. They need not be cases of any set, so a control
 can hold fixes the scoreboard does not count. `ffmpeg-fd9a8f25a0`'s
-holds two, 838c660bb3 and 50e9ef29be, the fixes of two cases no set
-takes. The set's fix of CVE-2026-125251 (053660fdb0, in `vvc/refs.c`)
-was written on 838c660bb3, which changes eight files, `refs.c` and
-`vp9.c` of the set among them, and which does not apply without
-50e9ef29be in `mjpegdec.c`. That fix would also go in on the set's
+holds three, 50e9ef29be, f58a677654 and 838c660bb3, fixes no case of
+the set names. The set's fix of CVE-2026-125251 (053660fdb0, in
+`vvc/refs.c`) was written on 838c660bb3, which changes eight files,
+`refs.c` and `vp9.c` of the set among them, and which was written on
+f58a677654 and that on 50e9ef29be, both in `mjpegdec.c`; the four were
+committed in one second, and go in in the order they were written. That fix would also go in on the set's
 earlier fixes alone, so there the rule changes only what else the
 control holds: its `refs.c` and `vp9.c` carry 838c660bb3's changes
 beside the set's, and the defect that commit fixes is gone from the
@@ -662,13 +684,38 @@ The scoreboard gives, per known defect, the last stage the scan reached:
 | **silenced** | a reproducer of one of the defect's own points (at the fix, or in a function the fix changes) that still fires on the tree as scanned stops firing when the upstream fix is put into the tree and the tree rebuilt in the sandbox. This is the stage that says "found": the reproduced defect is the one the fix removes. It does not need a point at the fix: one filed in the fixed function and upheld by a verifier can be silenced. A point found by execution cannot: its record keeps only the run it was found in, made for another point's prediction, and the check replays a reproducer only by a run of its own that matched |
 | patched | a patch the patch layer accepted (every criterion of its validation, the judge's included) exists for the cluster of such a silenced reproducer. Without a check there is no `patched`: a patch for the cluster of a reproducer at the fix that no check ran with the fix is counted apart, as not checked |
 
+The check replays a reproducer as the reproduction layer made it: in a
+network-less container of the variant image, with the reproduction
+layer's limits, from an emptied reproducer directory holding the
+record's own files alone (so a record whose build makes nothing runs
+nothing, never another cluster's binary), with as many executions as
+its match needed, and without the plain build where that has a
+directory of its own (a reproducer linked against the uninstrumented
+library fires on unchanged code under any fix, and does not build
+there). Each is replayed three times: on the tree as scanned it fires
+only if it fires every time, and is intermittent otherwise; with a fix
+in, a silent one is replayed until it fires or has been silent three
+times. A record the reproduction layer found did not repeat (flaky) is
+intermittent without a run. A stacked fix is read with its base in: a
+reproducer counts for it only when it still fires with the earlier
+fixes in, one silent then is theirs (`earlier`), one that could not run
+then says nothing, and a base that does not apply or build leaves the
+case unchecked; the record holds what the base did. The check refuses
+a tree other than the one the scan read (its recorded root, the sources
+its inventory lists of the sizes it counted), writes its record after
+the control and after each fix (`complete` once all are read), and
+records a fix whose check failed in the sandbox as unchecked, with the
+error, and goes on.
+
 The check is read reproducer by reproducer, of those it runs again: a
 matched reproducer one of whose runs matched the prediction, as the
 check takes them. A record promoted from a signal is never one (its
 run was made for another point), so it neither can be silenced nor
 leaves anything unchecked. A reproducer the check did not run on the
-tree as scanned, one it could not run with a fix in (it did not build,
-the build with the fix failed, it ran out of time), and every
+tree as scanned, one that could not run or was intermittent there, one
+it could not run with a fix in (it did not build, the build with the fix
+failed, it ran out of time, or the base beneath a stacked fix kept it
+from running), and every
 reproducer of a fix it did not run (`checked: false`, whatever the
 control said of it) is unchecked; one that is silent with a stacked
 fix's earlier fixes alone is theirs, and neither still fires nor is
@@ -754,21 +801,28 @@ stops nothing.
 
 **The code that decides a score is reviewed before a run.**
 `bench/measured.json` lists the paths whose code or data decides what a
-run shows (the scripts, the sets and case files, the upstream check and
-the pipeline code it runs through to decide whether a reproducer fires)
-and records the digest of their contents at their last review. A run of
-`setbench.sh` starts only while they are as reviewed, and otherwise
-stops before it builds or scans anything, naming what changed since the
-reviewed commit; `--generate` and `--score` are never stopped, and
-`--score` says under its scoreboard whether the code that scored it is
-as reviewed. The review holds for a run only when it holds for what else
-the run is given that decides a score: the sets file it reads, which
-must be a listed path or hold the contents of one at the reviewed
-commit, and a pinned upstream check, whose `pin.json` must name a commit
-whose listed paths are those the review read, with none of them changed
-in the tree it was built from (an unpinned check given by path is not as
-reviewed; one `setbench.sh` builds is built from the code the gate
-read). The run then reads that code as it started on it: before each
+run shows (the scripts, `pin.sh` among them, and the sets and case
+files) and names the upstream check (`check`), whose code is every file
+it is built from: its example, its crate and every crate of the
+workspace that one depends on, each crate's manifest and everything
+under its `src/`, and the workspace's manifest and lock file, so that no
+file a replay goes through can be left off a list. The review records
+the digest of both. A run of `setbench.sh` starts only while the listed
+paths are as reviewed, and otherwise stops before it builds or scans
+anything, naming what changed since the reviewed commit; `--generate`
+and `--score` are never stopped, and `--score` says under its scoreboard
+whether the code that scored it is as reviewed. The review holds for a
+run only when it holds for what else the run is given that decides a
+score: the sets file it reads, which must be a listed path or hold the
+contents of one at the reviewed commit, and, beyond discovery, the
+upstream check: a pinned one, whose `pin.json` must name a commit whose
+check code is the code the review read, with none of it changed in the
+tree it was built from (an unpinned check given by path is not as
+reviewed), or the check's code in this checkout, for the one
+`setbench.sh` builds here. A run that stops at discovery runs no check,
+so the pipeline it measures may change without a review of its own; a
+comparison that changes the pipeline beyond discovery gives both arms
+the check pinned at the reviewed commit. The run then reads that code as it started on it: before each
 set's scan and control, the limit on its reproduction, the upstream
 check and the score it checks the code, the sets file and the check
 binary again, and a step that would read them changed is refused (the
@@ -1035,7 +1089,7 @@ Options of `bench.sh`:
 |---|---|
 | `--file <cases.json>` | cases to run (default `bench/cases.json`) |
 | `--cases id,id` | only these cases |
-| `--split dev\|held-out` | one half of a file written by `cvebench.sh`: tune on one, check on the other |
+| `--split dev\|held-out`, `--sets-file <sets.json>` | only the cases of the projects that are dev data, or held out, for discovery, as the sets file (default `bench/sets.json`) names them in `dev_by_layer`: a whole project is tuned on or held out, never half of its cases |
 | `--versions vulnerable,fixed` | run one side only |
 | `--functions` | hunt only the functions each case names instead of their whole file |
 | `--grade` | have a model compare each scan's points with the fix's diff and say whether the defect was found, and if not, where it was lost: never raised, raised and not verified, or rejected |

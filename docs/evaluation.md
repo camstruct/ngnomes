@@ -21,8 +21,8 @@ provider's cache.
 | Given the function, does it find a defect someone else published? | 16 of 24 on the development half (OpenSSL 7 of 7, curl 9 of 17) before the losses were studied | [Replication](#replicating-published-findings) |
 | Where are known defects lost? | Five of the eight losses were dismissals: some pass had the behaviour in front of it and let it go as harmless, intended or unlikely | [What the lost cases had in common](#what-the-lost-cases-had-in-common) |
 | Given only the files, does a scan find them? | Half: 7 of 14 in one scan of eight curl files by a model's reading, 9 of 13 by the place of the fix, the two agreeing on 6 | [Fourteen known defects in one scan](#fourteen-known-defects-in-one-scan) |
-| And on a project it was never tuned on? | Discovery yes: 16 of 18 at the place of the fix in libXi, 17 by the grader. Reproduction no: one defect found by execution, its losses traced to three defects of the harness, since fixed | [The first held-out set](#the-first-held-out-set-libxi) |
-| How is a change judged? | On scan sets of projects held out for the layer it changes (80 known defects in six projects held out for every layer), where "found" means a reproducer that the upstream fix silences, read beside how the reproduction of everything else it upheld ended | [Two measurements](#two-measurements) |
+| And on a project it was never tuned on? | Discovery yes: every one of the 16 known defects of libXi's tree at the place of the fix, and by the grader. Reproduction no: one defect found by execution, its losses traced to three defects of the harness, since fixed | [The first held-out set](#the-first-held-out-set-libxi) |
+| How is a change judged? | On scan sets of projects held out for the layer it changes (78 known defects in six projects held out for every layer), where "found" means a reproducer that the upstream fix silences, read beside how the reproduction of everything else it upheld ended | [Two measurements](#two-measurements) |
 | Does it work end to end? | Yes, for defects a sanitizer can witness: full scans of libexpat, libxml2 and curl ended in reproduced findings with validated patches | [End-to-end scans](#end-to-end-scans) |
 | Is what it confirms a vulnerability? | Mostly not: input alone triggers 10 to 29% of the points a verifier finds real | [Where the points go](#where-the-points-go) |
 | What limits a large scan? | Verifier runs. Thousands of points compete for a few hundred, so the order of the queue decides what is found | [Ordering the verification queue](#ordering-the-verification-queue) |
@@ -43,13 +43,16 @@ one to five each. 348 of the records name the finder in a primary source
 (the project's advisory, the CVE record or the fixing commit).
 
 `scripts/cvebench.sh` turned the records of nine projects (the ones with
-the most, the operating-system tree left out) into the 269 bench cases
-of `bench/known.json`, with no model involved. Eight records make no
-case: their fix removes the file, or changes no function of a product
-source. A case names the functions that hold a line its fix changed and
-carries the day of the fix: 227 of the 269 were fixed after June 2026,
-later than anything the models used here were trained on. OpenSSL is
-the exception, with 21 of its 22 fixed before.
+the most, the operating-system tree left out) into the 261 bench cases
+of `bench/known.json`, with no model involved, one per fixing commit:
+eight more records name a fixing commit another record names, and are
+listed with its case (`also`), since one fix is one defect found or
+missed. Eight records make no case: their fix removes the file, or
+changes no function of a product source. A case names the functions
+that hold a line its fix changed and carries the day of the fix: 220 of
+the 261 were fixed after June 2026, later than anything the models used
+here were trained on. OpenSSL is the exception, with 20 of its 21 fixed
+before.
 
 ### Two measurements
 
@@ -98,15 +101,19 @@ KiB a set.
 | curl | dev | 2 | 12 + 6 | 8 + 5 | decisions about trust and state |
 | OpenSSL | dev | 2 | 11 + 6 | 9 + 6 | bounds, absent fields |
 | FFmpeg | held-out | 2 | 17 + 14 | 12 + 12 | resources, bounds |
-| SSSD | held-out | 2 | 15 + 7 | 12 + 7 | bounds, absent fields |
-| krb5 | held-out | 1 | 11 | 10 | resources |
+| SSSD | held-out | 2 | 14 + 7 | 12 + 7 | bounds, absent fields |
+| krb5 | held-out | 1 | 10 | 10 | resources |
 | libXi | dev | 1 | 7 | 4 | bounds |
 | GnuTLS | held-out | 1 | 6 | 6 | bounds, encodings |
 | Wireshark | held-out | 1 | 6 | 6 | bounds |
 | glibc | held-out | 1 | 4 | 4 | bounds, lifetimes |
 
-122 defects in all, 80 of them in projects held out for every layer, of
-which 72 were fixed after June 2026. The held-out sets are mostly memory
+120 defects in all, one per fixing commit, 78 of them in projects held
+out for every layer, of which 70 were fixed after June 2026. Records that
+name one fixing commit are one defect: counted apart, one point at the
+fix of FFmpeg's, krb5's and SSSD's shared fixes would have counted as two
+found, and FFmpeg's second set is now the tree at which the most distinct
+fixes stand. The held-out sets are mostly memory
 safety; the tuning was mostly on decisions until the first held-out set
 scanned, [libXi's](#the-first-held-out-set-libxi), was read to change
 reproduction and discovery: it is dev data now.
@@ -114,9 +121,12 @@ reproduction and discovery: it is dev data now.
 One finder's records should not define the target either. For three
 projects that were held out when it was made, `bench/sets-history.json`
 holds sets made from the records together with the project's own recent
-fixing commits (`selfbench.sh`): libXi 18 defects in five files (7 from
-the records, 11 from its history), krb5 15 (11 and 4), GnuTLS 14 (5 and
-9).
+fixing commits (`selfbench.sh`), from the case file
+`bench/cases-history.json`: libXi 16 defects in five files (7 from the
+records, 9 from its history), krb5 14 in twelve (6 and 8), GnuTLS 14 in
+twelve (5 and 9). The libXi set was made with 18; the two left out fixed
+a regression of a later commit, and are named in the set with why
+(`not_in_tree`).
 
 ### Held out, per layer
 
@@ -235,7 +245,7 @@ In November the scoreboard and the check were corrected several times
 after runs they had scored were paid for. Through the other members of
 its cluster, one libXi reproducer had counted for five cases; a quote
 whose line held an escape was never at the fix, which moved the curl set
-from 8 to 9 of 13 and libXi's from 15 to 16 of 18; and the check counted
+from 8 to 9 of 13 and libXi's from 15 to 16 known defects at the fix; and the check counted
 a run that ran out of time without predicting a hang as silenced. So the
 paths whose code or data decides what a run shows (the generator, the
 scoreboard, the bench scripts, the check and the pipeline code it runs
@@ -551,23 +561,28 @@ find.
 ### The first held-out set: libXi
 
 The first scan of a project no change had been made with in view: the
-X11 input-extension client library, five files at one commit, 18 known
-defects (seven from the published records, eleven from the project's
+X11 input-extension client library, five files at one commit, 16 known
+defects (seven from the published records, nine from the project's
 own fixes), the build, discovery, reproduction and patch layers all
 run. 184 M tokens (64 M fresh); the discovery layer took 28 M of them.
 
-| Stage | Defects, of 18 |
+| Stage | Defects, of 16 |
 |---|---|
 | A point upheld at the place of the fix (code) | **16** |
-| Found, by the grader's reading of every point | 17 |
+| Found, by the grader's reading of every point | 16 |
 | A reproducer matched for a point at the fix | 4 |
 | **Silenced by its upstream fix (found, by execution)** | **1** |
 | Patched | 0 |
 
 - **Discovery did what it does on the projects it was tuned on, or
-  better.** The other two are in one function, where upheld points sit
-  on other lines than the fixes'. The scan upheld 183 points, 40 of
-  them at no known fix.
+  better**: a point at the place of every fix. The set was made with
+  18 cases. Two of them, the only two the scan had no point at, fix a
+  regression that a later commit, no case of any set, brought into one
+  function; each names that commit (`Fixes:`), and the tree the scan
+  read stores every class at the index the two fixes put back. Their
+  defects were never in the tree, and the generator now leaves such
+  cases out by name. The grader had read one of the two as found. The
+  scan upheld 183 points, 40 of them at no known fix.
 - **Here the per-function passes carried it**: a pass that reads one
   function raised a point at 15 of the 16, and one rests on an
   investigation alone. On the curl set every new find had come from an

@@ -255,8 +255,15 @@ pub fn inject_assignment_flags(cmd: &str, flags: &str) -> String {
 
 /// The out-of-tree build directory named by configure/build commands
 /// (`cmake -B dir`, `cmake --build dir`, `make/ninja -C dir`, `meson
-/// setup dir`); `None` for in-tree builds.
+/// setup dir`, or `cd dir && …` into a directory the commands make with
+/// `mkdir`, as an autotools build out of the tree is written); `None` for
+/// in-tree builds. A directory entered with `cd` that no command makes is
+/// one of the tree's own (`cd src && make`), not a build's.
 pub fn build_dir(commands: &[String]) -> Option<String> {
+    let dir = |w: &str| {
+        let d = w.trim_matches(|c| c == '\'' || c == '"').trim_end_matches('/');
+        d.strip_prefix("./").unwrap_or(d).to_string()
+    };
     for cmd in commands {
         let words: Vec<&str> = cmd.split_whitespace().collect();
         for (i, w) in words.iter().enumerate() {
@@ -278,6 +285,27 @@ pub fn build_dir(commands: &[String]) -> Option<String> {
             }
         }
     }
+    // The directories the commands make, and the first of them a command enters.
+    let shell_words = |cmd: &str| cmd.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')')).filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let mut made: Vec<String> = Vec::new();
+    for cmd in commands {
+        let words = shell_words(cmd);
+        for (i, w) in words.iter().enumerate() {
+            if w == "mkdir" {
+                made.extend(words[i + 1..].iter().take_while(|n| !matches!(n.as_str(), "cd" | "mkdir")).filter(|n| !n.starts_with('-')).map(|n| dir(n)));
+            }
+        }
+    }
+    for cmd in commands {
+        let words = shell_words(cmd);
+        for (i, w) in words.iter().enumerate() {
+            if let Some(d) = (w == "cd").then(|| words.get(i + 1)).flatten().map(|n| dir(n)) {
+                if !d.is_empty() && made.contains(&d) {
+                    return Some(d);
+                }
+            }
+        }
+    }
     None
 }
 
@@ -296,6 +324,26 @@ impl BuildDirs {
         let mut plain_cmds = profile.plain.configure.clone();
         plain_cmds.extend(profile.plain.build.clone());
         Self { sanitized: build_dir(&cmds), plain: build_dir(&plain_cmds) }
+    }
+
+    /// The plain build's directory where it is one of its own: apart from
+    /// the sanitized build's (neither holds the other), a relative path
+    /// inside the tree, and holding none of the tree's sources. A
+    /// container that runs reproducers drops it: its library is not
+    /// instrumented, and a change rebuilt into the sanitized build never
+    /// reaches it, so a reproducer linked against it, however it found
+    /// the library (a command that names it, a `find`, a script), fires
+    /// on the unchanged code under any fix. With the directory gone such
+    /// a reproducer does not build.
+    pub fn plain_apart(&self, sources: &[std::path::PathBuf]) -> Option<&str> {
+        let (plain, san) = (self.plain.as_deref()?, self.sanitized.as_deref()?);
+        let inside = |a: &str, b: &str| a == b || a.starts_with(&format!("{b}/"));
+        let ok = |d: &str| !d.is_empty() && d != "." && !d.starts_with('/') && !d.split('/').any(|p| p == ".." || p.is_empty()) && !d.contains(['\'', '\\', '$', '`', '*', '?', '\n']);
+        if !ok(plain) || inside(plain, san) || inside(san, plain) {
+            return None;
+        }
+        let holds = sources.iter().any(|s| inside(&s.to_string_lossy(), plain));
+        (!holds).then_some(plain)
     }
 
     /// The plain build directory `text` refers to when it differs from the
@@ -930,6 +978,43 @@ mod tests {
         assert_eq!(d.plain_used("B=/work/.ngnomes/build; cc -L$B"), Some(".ngnomes/build"));
         assert_eq!(BuildDirs { sanitized: Some("build".into()), plain: Some("build".into()) }.plain_used("-Lbuild"), None, "same directory: nothing to refuse");
         assert_eq!(BuildDirs::default().plain_used("-L.ngnomes/build"), None);
+    }
+
+    /// An autotools build out of the tree is written `mkdir -p DIR`, then
+    /// `cd DIR && ../../configure`: DIR is the build's. A directory a
+    /// command enters that no command makes is one of the tree's own. The
+    /// plain build's directory is set apart, for a container that runs
+    /// reproducers to drop, only where it is a directory of its own.
+    #[test]
+    fn a_build_in_a_directory_entered_with_cd_is_found_and_the_plain_one_set_apart() {
+        let v = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // The profile of an autotools tree built out of it twice, as Layer 1 wrote one.
+        let mut p = profile();
+        p.plain = BuildVariant { configure: v(&["autoreconf -fi", "mkdir -p .ngnomes/build", "cd .ngnomes/build && ../../configure CFLAGS='-g -O0'"]), build: v(&["cd .ngnomes/build && make clean && bear -- make -j8"]), env: Default::default() };
+        p.sanitized = Some(BuildVariant { configure: v(&["autoreconf -fi", "mkdir -p .ngnomes/build-san", "cd .ngnomes/build-san && ../../configure CFLAGS='-g -O0 -fsanitize=address,undefined'"]), build: v(&["cd .ngnomes/build-san && make -j8"]), env: Default::default() });
+        assert_eq!(build_dir(&p.plain.build).as_deref(), None, "the build alone does not make its directory");
+        assert_eq!(build_dir(&[p.plain.configure.clone(), p.plain.build.clone()].concat()).as_deref(), Some(".ngnomes/build"));
+        assert_eq!(build_dir(&v(&["mkdir -p ./out && cd ./out/ && cmake .."])).as_deref(), Some("out"));
+        assert_eq!(build_dir(&v(&["cd src && make"])), None, "a directory of the tree");
+        let dirs = BuildDirs::of(&p, &plan(&p, Variant::AddressUndefined, true));
+        assert_eq!(dirs, BuildDirs { sanitized: Some(".ngnomes/build-san".into()), plain: Some(".ngnomes/build".into()) });
+        assert_eq!(dirs.plain_used("L=/work/.ngnomes/build/src/.libs/libXi.a; cc r.c $L"), Some(".ngnomes/build"));
+        assert_eq!(dirs.plain_used("cc r.c .ngnomes/build-san/src/.libs/libXi.a"), None);
+        let sources = vec![std::path::PathBuf::from("src/XExtInt.c"), std::path::PathBuf::from("include/X11/extensions/XInput.h")];
+        assert_eq!(dirs.plain_apart(&sources), Some(".ngnomes/build"));
+        // The thread variant derived from the plain build shares its directory: nothing is apart.
+        assert_eq!(BuildDirs::of(&p, &plan(&p, Variant::Thread, true)).plain_apart(&sources), None);
+        // Nothing of the tree, nor the sanitized build, nor a path outside the tree is ever set apart.
+        let apart = |plain: &str, san: Option<&str>| BuildDirs { sanitized: san.map(String::from), plain: Some(plain.into()) }.plain_apart(&sources).map(String::from);
+        assert_eq!(apart("src", Some(".ngnomes/build-san")), None, "it holds sources");
+        assert_eq!(apart("include", Some(".ngnomes/build-san")), None, "it holds a header");
+        assert_eq!(apart("build", Some("build/asan")), None, "it holds the sanitized build");
+        assert_eq!(apart("build/plain", Some("build")), None, "the sanitized build holds it");
+        assert_eq!(apart(".ngnomes/build", None), None, "the sanitized build is in the tree itself");
+        assert_eq!(apart("../elsewhere", Some("b")), None);
+        assert_eq!(apart("/abs", Some("b")), None);
+        assert_eq!(apart("it's", Some("b")), None);
+        assert_eq!(apart("srcx", Some("b")).as_deref(), Some("srcx"), "a name that begins like a source directory is another directory");
     }
 
     #[test]

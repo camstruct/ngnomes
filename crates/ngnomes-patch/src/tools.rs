@@ -728,7 +728,9 @@ pub async fn run_reproducers(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: 
     let lines = changed_lines(diff);
     let taken = releases_taken(diff, &job.releases, &job.functions);
     for (i, r) in job.reproducers.iter().enumerate() {
-        let (record, obs, text) = execute_run(sandbox, &r.target, &job.settings, evidence, iteration, &r.build, &r.run, None, r.observe.as_ref(), r.peer.as_ref()).await?;
+        // As many executions as the reproduction needed to show the signal, at least.
+        let repeat = crate::replay_executions(&r.repro).max(ngnomes_repro::tools::default_executions(&r.target, &job.settings));
+        let (record, obs, text) = execute_run(sandbox, &r.target, &job.settings, evidence, iteration, &r.build, &r.run, Some(repeat), r.observe.as_ref(), r.peer.as_ref()).await?;
         let still = record.matched_expected;
         // A state that could not be observed says nothing: it is not silence.
         let unobserved = record.observation.as_ref().map(|o| o.status == ngnomes_core::domain::ObservationStatus::Unobserved).unwrap_or(false);
