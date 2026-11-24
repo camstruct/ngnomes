@@ -553,7 +553,6 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
     reproducer.artifacts = st.artifacts.clone();
     reproducer.fuzz = st.campaigns.clone();
     if reproducer.expected_matched {
-        let (mut b, mut r) = st.runs.iter().rev().find(|r| r.matched_expected).map(|r| (r.build_command.clone(), r.run_command.clone())).unwrap_or_default();
         // A replay of a campaign's input is made of the files its commands
         // name: the harness, code's main and the input. What else the
         // agent wrote is no part of it.
@@ -561,11 +560,12 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         // too: the code went on with a failed allocation.
         let mut read: Vec<&(String, String)> = files.iter().collect();
         if let Some(replay) = reproducer.matched_run().filter(|m| m.campaign.is_some()) {
-            (b, r) = (replay.build_command.clone(), replay.run_command.clone());
-            read = named_by(&files, &b, &r);
+            read = named_by(&files, &replay.build_command, &replay.run_command);
             reproducer.allocation_failure_injected = crate::fuzz::replay_injection(&reproducer, read.iter().map(|(p, c)| (p.as_str(), c.as_str())));
         } else {
-            reproducer.allocation_failure_injected = crate::screen::allocation_failure_injection(read.iter().map(|(_, c)| c.as_str()), &b, &r);
+            // Every matched run, with the files it built and ran: the
+            // confirmation's own build is empty where it reused the binary.
+            reproducer.allocation_failure_injected = crate::screen::matched_injection(&st.runs, |i| st.run_files.get(i).unwrap_or(&files).iter().map(|(_, c)| c.as_str()).collect());
         }
         if let Some(cap) = reproducer.allocation_failure_injected.as_deref().filter(|_| reproducer.found_by_campaign()) {
             note.push_str(&format!("the replay injects an allocation failure ({cap}); "));

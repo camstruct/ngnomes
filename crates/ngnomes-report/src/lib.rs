@@ -309,12 +309,7 @@ impl Layer for ReportLayer {
                     texts.retain(|(p, _)| ngnomes_repro::fuzz::in_replay(p, &replay.0, &replay.1));
                 }
                 if r.allocation_failure_injected.is_none() {
-                    r.allocation_failure_injected = if r.found_by_campaign() {
-                        ngnomes_repro::fuzz::replay_injection(&r, texts.iter().map(|(p, t)| (p.as_str(), t.as_str())))
-                    } else {
-                        let (b, run) = build_and_run_of(&r.build_and_run);
-                        ngnomes_repro::screen::allocation_failure_injection(texts.iter().map(|(_, t)| t.as_str()), &b, &run)
-                    };
+                    r.allocation_failure_injected = injection_of(&r, &texts);
                 }
                 if r.approach.is_none() && !texts.is_empty() {
                     let root = ctx.scope.root.clone();
@@ -668,6 +663,23 @@ fn strip_header(text: &str, shell: bool) -> &str {
 }
 
 /// The build and run commands of a stored `build_and_run` text.
+/// The allocation failure a stored record's reproduction injects, read
+/// as Layer 4 reads it: a replay of a campaign's input from the files its
+/// commands name and the requests its own cap refused (`texts` are the
+/// record's files as (path, content)), any other record from each of its
+/// matched runs in turn with the record's files, and from the build and
+/// run its text records where no run carries commands.
+pub fn injection_of(r: &ngnomes_core::domain::Reproducer, texts: &[(String, String)]) -> Option<String> {
+    if r.found_by_campaign() {
+        return ngnomes_repro::fuzz::replay_injection(r, texts.iter().map(|(p, t)| (p.as_str(), t.as_str())));
+    }
+    let sources: Vec<&str> = texts.iter().map(|(_, t)| t.as_str()).collect();
+    ngnomes_repro::screen::matched_injection(&r.runs, |_| sources.clone()).or_else(|| {
+        let (b, run) = build_and_run_of(&r.build_and_run);
+        ngnomes_repro::screen::allocation_failure_injection(sources.iter().copied(), &b, &run)
+    })
+}
+
 pub fn build_and_run_of(text: &str) -> (String, String) {
     let mut b = String::new();
     let mut r = String::new();
@@ -679,6 +691,31 @@ pub fn build_and_run_of(text: &str) -> (String, String) {
         }
     }
     (b, r)
+}
+
+#[cfg(test)]
+mod injection_tests {
+    use super::injection_of;
+    use ngnomes_core::domain::{Reproducer, RunRecord};
+
+    /// A stored record is read as Layer 4 reads it: every matched run,
+    /// with the record's files, and the build and run its text records
+    /// only where no run carries commands.
+    #[test]
+    fn a_stored_records_injection_is_read_from_every_matched_run() {
+        let mut r = Reproducer::new(uuid::Uuid::new_v4());
+        r.expected_matched = true;
+        let run = |build: &str| RunRecord { build_command: build.into(), run_command: "./r".into(), matched_expected: true, ..Default::default() };
+        r.runs = vec![run("cc r.c -Wl,--wrap=malloc -o r"), run("")];
+        r.build_and_run = "Build: (nothing to build)\nRun:   ./r\nExecutions: 1".into();
+        let texts = vec![(".ngnomes-repro/r.c".to_string(), "int main(void){return 0;}".to_string())];
+        assert_eq!(injection_of(&r, &texts).as_deref(), Some("--wrap=malloc"), "the confirmation's empty build hides nothing");
+        r.runs = vec![run("cc r.c -o r"), run("")];
+        assert_eq!(injection_of(&r, &texts), None);
+        r.runs.clear();
+        r.build_and_run = "Build: cc r.c -Wl,--wrap=realloc -o r\nRun:   ./r\nExecutions: 1".into();
+        assert_eq!(injection_of(&r, &texts).as_deref(), Some("--wrap=malloc"), "a record without runs, by its text");
+    }
 }
 
 #[cfg(test)]

@@ -1329,6 +1329,56 @@ async fn a_file_written_after_the_match_is_not_what_is_recorded() {
     fs::remove_dir_all(&root).ok();
 }
 
+/// The agent's build wraps the allocator to make an allocation fail.
+struct Wrapping {
+    inner: Arc<RoutingMock>,
+}
+#[async_trait]
+impl LlmProvider for Wrapping {
+    fn name(&self) -> &str {
+        "wrapping"
+    }
+    fn default_model(&self) -> &str {
+        "mock"
+    }
+    async fn complete(&self, req: ChatRequest) -> ngnomes_core::error::Result<ChatResponse> {
+        let mut resp = self.inner.complete(req).await?;
+        for call in &mut resp.tool_calls {
+            if let Some(build) = call.arguments.get_mut("build").filter(|b| b.as_str() == Some(BUILD)) {
+                *build = json!(format!("{BUILD} -Wl,--wrap=malloc"));
+            }
+        }
+        Ok(resp)
+    }
+}
+
+/// The allocation failure a record injects is read from every matched
+/// run with the files it built: a confirmation that repeated with nothing
+/// changed reuses the matched run's binary and builds nothing, and the
+/// build that made that binary wrapped the allocator.
+#[tokio::test]
+async fn an_allocation_failure_the_matched_build_injected_outlives_its_confirmation() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted(ASAN);
+    let c = ctx(&root, store.clone(), Arc::new(Wrapping { inner: RoutingMock::new() }), cfg.clone(), sb.clone());
+    let (a, _) = seed(&root, &store, c.scan, &cfg);
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("reproduced 1 of 1 cluster(s)"), "{}", report.summary);
+    let r = store.reproducers(c.scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
+    assert!(r.reproduced() && !r.flaky, "{}", r.notes);
+    assert_eq!(r.runs.iter().map(|run| (run.matched_expected, run.build_command.ends_with("--wrap=malloc"), run.build_command.is_empty())).collect::<Vec<_>>(), vec![(true, true, false), (true, false, true)], "the matched run, then a confirmation that built nothing");
+    assert_eq!(r.allocation_failure_injected.as_deref(), Some("--wrap=malloc"));
+    // The report layer reads a stored record the same way.
+    let mut stored = r.clone();
+    stored.allocation_failure_injected = None;
+    stored.build_and_run = String::new();
+    assert_eq!(ngnomes_repro::screen::matched_injection(&stored.runs, |_| vec![]).as_deref(), Some("--wrap=malloc"));
+    fs::remove_dir_all(&root).ok();
+}
+
 /// A reproducer agent that only reads: every step calls a reading tool.
 struct Reading {
     inner: Arc<RoutingMock>,

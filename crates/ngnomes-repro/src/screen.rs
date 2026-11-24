@@ -2208,6 +2208,17 @@ pub fn allocation_failure_injection<'a>(sources: impl IntoIterator<Item = &'a st
     None
 }
 
+/// The allocation failure a record's reproduction injects, read from
+/// each of its matched runs in turn, the first that shows one: each run's
+/// own build and run commands, with the sources `sources_of` gives for it
+/// (the files that run built and ran). Read from the last matched run
+/// alone, a confirmation that repeated with nothing changed, which reuses
+/// the matched run's binary and so builds nothing, hid a `--wrap=malloc`
+/// of the build that made it.
+pub fn matched_injection<'a>(runs: &[ngnomes_core::domain::RunRecord], sources_of: impl Fn(usize) -> Vec<&'a str>) -> Option<String> {
+    runs.iter().enumerate().filter(|(_, r)| r.matched_expected).find_map(|(i, r)| allocation_failure_injection(sources_of(i), &r.build_command, &r.run_command))
+}
+
 // ---- the runtimes' interface and options --------------------------------
 
 /// The coverage runtimes' prefixes among `RUNTIME_PREFIXES`; the others
@@ -2853,6 +2864,15 @@ mod tests {
         assert_eq!(allocation_failure_injection(["int main(void){return 0;}"], "cc r.c -Wl,--wrap=malloc", "").as_deref(), Some("--wrap=malloc"));
         assert_eq!(allocation_failure_injection(["int main(void){return 0;}"], "", "LD_PRELOAD=./fail.so ./r").as_deref(), Some("LD_PRELOAD"));
         assert_eq!(allocation_failure_injection(["int main(void){ xmlStrdup(\"a\"); return 0; }"], "cc r.c -o r", "./r"), None);
+        // A record's runs: every matched one, each with its own files, the first that shows one.
+        use ngnomes_core::domain::RunRecord;
+        let run = |build: &str, matched: bool| RunRecord { build_command: build.into(), run_command: "./r".into(), matched_expected: matched, ..Default::default() };
+        let confirmed = [run("cc r.c -o r", false), run("cc r.c -Wl,--wrap=malloc -o r", true), run("", true)];
+        assert_eq!(matched_injection(&confirmed, |_| vec!["int main(void){return 0;}"]).as_deref(), Some("--wrap=malloc"), "the confirmation reused the binary and built nothing");
+        let unmatched = [run("cc r.c -Wl,--wrap=malloc -o r", false), run("cc r.c -o r", true), run("", true)];
+        assert_eq!(matched_injection(&unmatched, |_| vec![]), None, "a run that did not match is no part of the reproduction");
+        let files = ["int main(void){return 0;}", "struct rlimit l = {1<<20,1<<20}; setrlimit(RLIMIT_AS, &l);"];
+        assert_eq!(matched_injection(&[run("cc r.c -o r", true), run("cc r.c -o r", true)], |i| vec![files[i]]).as_deref(), Some("RLIMIT_AS"), "the files each run built");
     }
 
     #[test]
