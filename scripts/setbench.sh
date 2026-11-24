@@ -130,6 +130,16 @@ score() {
   python3 -I "$ROOT/scripts/setscore.py" "$FILE" "$1" "$2" "$WORK/src/$(set_field "$1" project)" --json "$rec" \
     ${CUTOFF:+--cutoff "$CUTOFF"} ${3:+--control-of "$3" "$4"} ${GRADER:+--grade "$GRADER" "$PROVIDER"} \
     $( [ -z "$3" ] && [ -f "$checked" ] && printf '%s' "--checked $checked" )
+  report "$1" "$2" "$rec"
+  SCORED=1
+}
+# $1 = set id, $2 = scan dir, $3 = its record, scored or not: how the run
+# went, by code (scripts/runreport.py), printed and written beside the
+# record as <run>-<set>.report.json. The whole scan, since a scan beyond
+# discovery ran in two steps; a scan that is not scored has one too.
+report() {
+  echo
+  python3 -I "$ROOT/scripts/runreport.py" "$2" --since all --json "${3%.json}.report.json" || echo "$1: no run report for $2" >&2
 }
 # $1 = scan dir, $2 = layer: how the scan ended; `Completed` only when it
 # completed and ran that layer.
@@ -242,6 +252,7 @@ while read -r set; do
     score "$set" "$scan_dir" "" ""
   else
     echo "$set: not scored, the scan ended $how; see $WORK/results/$RUN-$set.log (--score reads it as it stands)" >&2
+    report "$set" "$scan_dir" "$WORK/results/$RUN-$set.json"
   fi
   if [ -n "$CONTROL" ]; then
     control="$WORK/trees/$set-control"; fixed="$WORK/results/$set.control.json"
@@ -256,9 +267,12 @@ while read -r set; do
       score "$set" "$scan_dir" "$control" "$fixed"
     else
       echo "$set: the control is not scored, its scan ended $how; see $WORK/results/$RUN-$set-control.log" >&2
+      report "$set" "$scan_dir" "$WORK/results/$RUN-$set-control.json"
     fi
   fi
 done < "$WORK/results/$RUN.sets"
+# The run reports lie beside the records, an unscored scan's too: whether a scan was scored is score()'s to say.
+[ -n "${SCORED:-}" ] || { echo "no scan of this run was scored" >&2; exit 1; }
 
 ls "$WORK"/results/"$RUN"-*.json >/dev/null 2>&1 || { echo "no scan of this run was scored" >&2; exit 1; }
 echo

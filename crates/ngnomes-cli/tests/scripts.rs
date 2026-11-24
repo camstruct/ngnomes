@@ -14,6 +14,21 @@ fn installed(tool: &str) -> bool {
     Command::new(tool).arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
 }
 
+/// `scripts/test_runreport.py` writes scan directories, events and records
+/// in the shapes the harness writes them, and reads them with the run
+/// report that `setbench.sh` prints after each scan, scored or not. Two of
+/// its tests run the bench with the stand-in scanner, so it needs git too.
+#[test]
+fn run_report_passes_its_own_tests() {
+    if !installed("python3") || !installed("git") {
+        eprintln!("python3 or git is not installed: the run report's tests are skipped");
+        return;
+    }
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/test_runreport.py");
+    let out = Command::new("python3").arg("-I").arg(&script).output().expect("python3 runs");
+    assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
 #[test]
 fn bench_scripts_pass_their_own_tests() {
     if !installed("python3") || !installed("git") {
