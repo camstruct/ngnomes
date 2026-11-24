@@ -163,7 +163,9 @@ impl LlmProvider for RoutingMock {
     }
 }
 
-const ASAN: &str = "=================================================================\n==7==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nWRITE of size 65 at 0x6020 thread T0\n    #0 0x1 in __asan_memcpy /src/libsanitizer/asan/asan_interceptors_memintrinsics.cpp:22\n    #1 0x2 in pkt_parse /work/src/pkt.c:9:5\n    #2 0x3 in main /work/.ngnomes-repro/repro.c:2:60\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow /work/src/pkt.c:9:5 in pkt_parse\n";
+/// The fixture's overflow as a driver that goes through `pkt_load`, the
+/// tree's own entry to it, raises it.
+const ASAN: &str = "=================================================================\n==7==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nWRITE of size 65 at 0x6020 thread T0\n    #0 0x1 in __asan_memcpy /src/libsanitizer/asan/asan_interceptors_memintrinsics.cpp:22\n    #1 0x2 in pkt_parse /work/src/pkt.c:9:5\n    #2 0x3 in pkt_load /work/src/pkt.c:13:60\n    #3 0x4 in main /work/.ngnomes-repro/repro.c:2:60\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow /work/src/pkt.c:9:5 in pkt_parse\n";
 const UBSAN: &str = "/work/src/pkt.c:7:12: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'\n    #0 0x1 in pkt_new /work/src/pkt.c:7:12\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:2:40\n";
 const GCOV: &str = r#"{"files":[{"file":"src/pkt.c","functions":[{"name":"pkt_parse","execution_count":1},{"name":"pkt_new","execution_count":1}],"lines":[{"line_number":8,"count":1},{"line_number":9,"count":1}]}]}"#;
 
@@ -2402,10 +2404,10 @@ async fn a_cluster_is_reproduced_by_a_fuzzing_campaign() {
 }
 
 /// The replay matches at the candidate, and its confirmation shows the
-/// overflow innermost in `pkt_load`, the candidate's caller: the path rule
-/// would take it, since `pkt_load` is on the verified path, but the
-/// confirmation of a campaign's input is judged by the own-place rule, so
-/// the signal did not repeat and the record is flaky.
+/// overflow three calls below the candidate: a driver's run of it would be
+/// taken, since the candidate is on its stack, but the confirmation of a
+/// campaign's input is judged by the own-place rule (at most two calls
+/// below), so the signal did not repeat and the record is flaky.
 #[tokio::test]
 async fn a_campaign_replays_confirmation_is_judged_by_the_own_rule() {
     let root = fixture();
@@ -2413,7 +2415,7 @@ async fn a_campaign_replays_confirmation_is_judged_by_the_own_rule() {
     let routing = RoutingMock::new();
     let cfg = fuzzing_on();
     let sb = scripted(ASAN);
-    let caller = ASAN_REPLAY.replace("    #1 0x2 in pkt_parse /work/src/pkt.c:9:5\n", "    #1 0x2 in pkt_load /work/src/pkt.c:13:5\n");
+    let caller = ASAN_REPLAY.replace("    #1 0x2 in pkt_parse /work/src/pkt.c:9:5\n", "    #1 0x2 in pkt_fill /work/src/pkt.c:40:5\n    #2 0x2 in pkt_copy /work/src/pkt.c:30:5\n    #3 0x2 in pkt_body /work/src/pkt.c:20:5\n    #4 0x2 in pkt_parse /work/src/pkt.c:9:5\n");
     sb.on_sequence(REPLAY_RUN, vec![(1, ASAN_REPLAY), (1, caller.as_str())]);
     let scan = Uuid::new_v4();
     let (a, _b) = seed(&root, &store, scan, &cfg);
@@ -2424,8 +2426,8 @@ async fn a_campaign_replays_confirmation_is_judged_by_the_own_rule() {
     let r = store.reproducers(scan).unwrap().into_iter().find(|r| r.candidate == a).unwrap();
     assert!(r.found_by_campaign() && r.flaky && r.notes.contains("signal did not repeat on the confirmation run"), "{}", r.notes);
     let last = r.runs.last().unwrap();
-    assert!(!last.matched_expected && last.campaign == Some(0) && last.signature.as_ref().is_some_and(|g| g.frames.first().is_some_and(|f| f.starts_with("pkt_load "))), "the confirmation: {last:?}");
-    // The path rule alone would have taken the confirmation's report.
+    assert!(!last.matched_expected && last.campaign == Some(0) && last.signature.as_ref().is_some_and(|g| g.frames.first().is_some_and(|f| f.starts_with("pkt_fill "))), "the confirmation: {last:?}");
+    // A driver's rule would have taken the confirmation's report.
     let target = ngnomes_repro::agent::target_for(&ngnomes_discovery::graph::Graph::of(store.functions(scan).unwrap(), store.call_edges(scan).unwrap()), &ngnomes_context::sources::SourceCache::new(root.clone()), &store.candidates(scan).unwrap().into_iter().find(|x| x.id == a).unwrap(), ngnomes_repro::sanitize::Variant::AddressUndefined);
     assert_eq!(target.place, ngnomes_repro::tools::Place::Path);
     let obs = ngnomes_repro::outcome::Observed { outcome: ReproOutcome::SanitizerError, signature: last.signature.clone(), ..Default::default() };

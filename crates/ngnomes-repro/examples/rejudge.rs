@@ -11,11 +11,16 @@
 //!
 //!   cargo run --release -p ngnomes-repro --example rejudge -- DATA_DIR SCAN_ID TREE [--all] [--stand-in | --stand-in-any] [--pool]
 //!
-//! TREE is the scanned tree (for the candidates' source). Runs judged
-//! under the debugger or the peer's record are reported as they were:
-//! their verdict is not in the log. A run that replays an input a fuzzing
-//! campaign found is judged by the own-place rule, as every layer judges
-//! one, and any other run by the path rule. With --all every run is listed.
+//! TREE is the scanned tree (for the candidates' source, and the lines
+//! that tie a report to a candidate). Runs judged under the debugger or the
+//! peer's record are reported as they were: their verdict is not in the
+//! log. A run that replays an input a fuzzing campaign found is judged by
+//! the own-place rule, as every layer judges one, and any other run by the
+//! path rule and the report's own stacks. A run's coverage is its stored
+//! dump read again for the candidate, as a run reads it today (whether the
+//! dump held the project's counters among it), and the report's frames; a
+//! run that stored no dump keeps the coverage it recorded. With --all every
+//! run is listed.
 //!
 //! `--stand-in` measures what a verdict's predicted report would change
 //! before any verdict has named one: a candidate the verifier did not
@@ -39,10 +44,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ngnomes_core::domain::{ReportKind, ReproOutcome, RunRecord, Verdict, VulnerabilityCandidate};
+use ngnomes_core::domain::{ReachabilitySignals, ReportKind, ReproOutcome, Verdict, VulnerabilityCandidate};
 use ngnomes_repro::outcome::{self, Observed};
 use ngnomes_repro::sanitize::Variant;
-use ngnomes_repro::tools::{judge, judge_went_past, Target, REPRO_DIR};
+use ngnomes_repro::tools::{judge, judge_went_past, ran_by_frames, Target, REPRO_DIR};
+use ngnomes_repro::coverage;
 use ngnomes_sandbox::CommandOutput;
 use ngnomes_store::{FileStore, Store};
 
@@ -135,17 +141,17 @@ fn output_of(log: &str) -> CommandOutput {
 }
 
 /// A run judged as `execute_run` judges it: the report that ended it,
-/// then each misaligned access it went past. Returns the verdict, why,
-/// and the report it matched on.
-fn judged(target: &Target, obs: &Observed, run: &RunRecord) -> (bool, String, Option<Observed>) {
+/// then each misaligned access it went past, with the run's coverage as
+/// `reach` reads it. Returns the verdict, why, and the report it matched on.
+fn judged(target: &Target, obs: &Observed, reach: &ReachabilitySignals) -> (bool, String, Option<Observed>) {
     if obs.outcome == ReproOutcome::NotReproduced {
         return (false, "no signal".into(), None);
     }
-    let (matched, why) = judge(target, obs, &run.reachability);
+    let (matched, why) = judge(target, obs, reach);
     if matched {
         return (true, why, Some(obs.clone()));
     }
-    match judge_went_past(target, obs, &run.reachability) {
+    match judge_went_past(target, obs, reach) {
         Some((k, w)) => (true, format!("{w} (a misaligned access the run went past)"), Some(outcome::went_past(obs, k))),
         None => (false, why, None),
     }
@@ -214,7 +220,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut markers: Vec<&str> = vec!["/work", REPRO_DIR, target.file.as_str()];
             markers.extend(target.facts.files().iter().map(String::as_str));
             let obs = outcome::parse(&out, &markers);
-            let (matched, why, _) = judged(target, &obs, run);
+            // The run's coverage as a run reads it today: the dump it
+            // stored, read for this target, then the report's frames. A
+            // run that stored no dump keeps what it recorded.
+            let mut reach = run.reachability.clone();
+            let dump = run.artifacts.iter().rev().find(|a| kinds.get(*a).map(String::as_str) == Some("coverage")).and_then(|a| store.artifact_bytes(scan, a).ok().flatten());
+            if let Some(r) = dump.and_then(|d| coverage::reachability(&String::from_utf8_lossy(&ngnomes_orchestrator::layer::gunzip(&d)), &target.file, &target.function, target.range, &target.landmark_lines, &target.tree_files())) {
+                reach = r;
+            }
+            ran_by_frames(target, &obs, &mut reach);
+            let (matched, why, _) = judged(target, &obs, &reach);
             runs += 1;
             was += usize::from(run.matched_expected);
             now += usize::from(matched);
@@ -262,7 +277,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(v) = t.candidate.verification.as_mut() {
                         v.predicted_report = k.name();
                     }
-                    if judge(&t, &o, &run.reachability).0 {
+                    if judge(&t, &o, &reach).0 {
                         pooled += 1;
                         println!("POOL    {} run {} ({}, {}){marked}: report `{}` | frames: {}", &r.candidate.to_string()[..8], run.iteration, c.function_name, c.family.as_str(), k.name(), frames(&o));
                     }
@@ -270,7 +285,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             for (k, t) in &with {
                 let t = if run.campaign.is_some() { t.own() } else { t.clone() };
-                let (ok, why, on) = judged(&t, &obs, run);
+                let (ok, why, on) = judged(&t, &obs, &reach);
                 if !ok {
                     continue;
                 }

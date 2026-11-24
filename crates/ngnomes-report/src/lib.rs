@@ -100,7 +100,7 @@ fn record_text(c: &VulnerabilityCandidate, r: Option<&Reproducer>, p: Option<&Pa
         s.push_str(&format!("confirmed at {members} call sites (one root cause)\n"));
     }
     if let Some(r) = r {
-        s.push_str(&format!("reproduced: outcome {:?}{}\n{}\n", r.outcome, r.signature.as_ref().map(|g| format!("; signal {} {}; headline: {}; frames: {}", g.tool, g.kind, g.headline, g.frames.join(" ← "))).unwrap_or_default(), r.build_and_run));
+        s.push_str(&format!("reproduced: outcome {:?}{}\n{}\n", r.outcome, r.signature.as_ref().map(|g| format!("; signal {} {}; headline: {}; frames: {}", g.tool, g.kind, g.headline, ngnomes_repro::outcome::shown(&g.frames))).unwrap_or_default(), r.build_and_run));
     }
     if let Some(p) = p {
         if let Some(rc) = &p.root_cause {

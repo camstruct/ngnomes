@@ -2836,7 +2836,7 @@ mod tests {
             trigger: Default::default(),
             created_at: now(),
         };
-        Target { candidate: c, file: file.into(), function: function.into(), range, landmark_lines: landmarks, scope_functions: vec![function.into()], place: crate::tools::Place::Own, record_use: None, variant: crate::sanitize::Variant::AddressUndefined, facts: Default::default() }
+        Target { candidate: c, file: file.into(), function: function.into(), range, landmark_lines: landmarks, scope_functions: vec![function.into()], place: crate::tools::Place::Own, record_use: None, variant: crate::sanitize::Variant::AddressUndefined, facts: Default::default(), ties: Default::default() }
     }
 
     /// Coverage is read by file and line range: the function's own line,
@@ -4065,8 +4065,9 @@ mod tool_tests {
         r.fuzz.on_stdout("one.log", fixture("rec-candidate-min.check"));
         r.fuzz.with_file(FOUND, bytes("rec-candidate.input"));
         r.fuzz.with_file(SMALL, bytes("rec-candidate.min.input"));
-        // In the sanitized build both inputs fault in the candidate's caller, on its own line.
-        let caller = "=================================================================\n==9==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nWRITE of size 7 at 0x6020 thread T0\n    #0 0x1 in __asan_memcpy ??:?\n    #1 0x2 in rec_parse /work/src/rec.c:48\n    #2 0x3 in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-9dc1a4fc.c:6\n    #3 0x4 in main /work/.ngnomes-repro/ngnomes_replay.c:107\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow /work/src/rec.c:48 in rec_parse\n";
+        // In the sanitized build both inputs fault three calls below the
+        // candidate: the own-place rule refuses that, a driver's takes it.
+        let caller = "=================================================================\n==9==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nWRITE of size 7 at 0x6020 thread T0\n    #0 0x1 in __asan_memcpy ??:?\n    #1 0x2 in rec_hex /work/src/rec.c:90\n    #2 0x3 in rec_utf16 /work/src/rec.c:80\n    #3 0x4 in rec_string /work/src/rec.c:70\n    #4 0x5 in rec_body /work/src/rec.c:12\n    #5 0x6 in LLVMFuzzerTestOneInput /work/.ngnomes-repro/fuzz-9dc1a4fc.c:6\n    #6 0x7 in main /work/.ngnomes-repro/ngnomes_replay.c:107\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow /work/src/rec.c:90 in rec_hex\n";
         r.repro.on(REPLAY_RUN, 1, caller);
         for run in ["mine .ngnomes-repro/mine.hex", "other in.bin"] {
             r.repro.on(run, 1, caller);
@@ -4074,7 +4075,7 @@ mod tool_tests {
         let text = r.call(harness_call()).await;
         assert!(text.contains("did not show it there"), "{text}");
         let target = Arc::new(Target { place: Place::Path, ..(*r.tool.target).clone() });
-        // The path rule takes a fault in the candidate's file.
+        // The path rule takes a fault under the candidate, at any depth.
         let obs = outcome::parse(&ngnomes_sandbox::CommandOutput { command: String::new(), exit_code: Some(1), timed_out: false, refused: false, stdout: String::new(), stderr: caller.into(), duration_ms: 1 }, &crate::tools::tree_markers("/work", &target));
         assert!(crate::tools::judge(&target, &obs, &Default::default()).0);
         let runner = RunReproducer { sandbox: r.repro.clone(), state: Arc::clone(&r.tool.state), target: Arc::clone(&target), settings: r.tool.settings.clone(), evidence: r.tool.evidence.clone() };

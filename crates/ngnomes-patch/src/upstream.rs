@@ -453,41 +453,57 @@ fn moved(diff: &str, file: &str, line: u32) -> Moved {
     Moved::To((i64::from(line) + i64::from(new_next) - i64::from(old_next)).max(1) as u32)
 }
 
-/// A replay whose targets are read on the tree with the fix in: each
-/// function's range and landmark lines moved through the fix's hunks, and
-/// whether the fix deleted every landmark line (nothing is then known of
-/// them). The patch layer keeps the scanned tree's lines: there a check
-/// inserted just before the faulty line would read as that line no
-/// longer running, and refuse a common correct patch.
+/// A replay whose targets are read on the tree with the fix in
+/// (`moved_target`), and whether the fix deleted every landmark line of
+/// each (nothing is then known of them). The patch layer keeps the scanned
+/// tree's lines: there a check inserted just before the faulty line would
+/// read as that line no longer running, and refuse a common correct patch.
 fn moved_job(job: &ClusterJob, diff: &str) -> (ClusterJob, Vec<bool>) {
     let mut moved_job = job.clone();
     let mut gone = Vec::new();
     for r in &mut moved_job.reproducers {
-        let t = &r.target;
-        let start = match moved(diff, &t.file, t.range.0) {
+        let (target, lost) = moved_target(&r.target, diff);
+        gone.push(lost);
+        r.target = Arc::new(target);
+    }
+    (moved_job, gone)
+}
+
+/// A target read on the tree with the fix in: its function's range and its
+/// landmark lines moved through the fix's hunks, and so are the lines that
+/// tie a report to the candidate (its callers' calls of it and uses of
+/// what it returned, the range of the function a corrected verdict names).
+/// Says too whether the fix deleted every landmark line.
+fn moved_target(t: &ngnomes_repro::tools::Target, diff: &str) -> (ngnomes_repro::tools::Target, bool) {
+    let range = |file: &str, (from, to): (u32, u32)| {
+        let start = match moved(diff, file, from) {
             Moved::To(n) | Moved::Gone { at: n } => n,
             Moved::Replaced(v) => v[0],
         };
-        let end = match moved(diff, &t.file, t.range.1) {
+        let end = match moved(diff, file, to) {
             Moved::To(n) => n,
             Moved::Replaced(v) => *v.last().unwrap_or(&start),
             Moved::Gone { at } => at.saturating_sub(1),
         };
-        let mut landmarks = Vec::new();
-        for l in &t.landmark_lines {
-            match moved(diff, &t.file, *l) {
-                Moved::To(n) => landmarks.push(n),
-                Moved::Replaced(v) => landmarks.extend(v),
-                Moved::Gone { .. } => {}
-            }
-        }
-        gone.push(!t.landmark_lines.is_empty() && landmarks.is_empty());
-        let mut target = (**t).clone();
-        target.range = (start, end.max(start));
-        target.landmark_lines = landmarks;
-        r.target = Arc::new(target);
+        (start, end.max(start))
+    };
+    let lines = |file: &str, at: u32| match moved(diff, file, at) {
+        Moved::To(n) => vec![n],
+        Moved::Replaced(v) => v,
+        Moved::Gone { .. } => vec![],
+    };
+    let placed = |sites: &[(String, u32)]| sites.iter().flat_map(|(f, l)| lines(f, *l).into_iter().map(move |n| (f.clone(), n))).collect::<Vec<_>>();
+    let landmarks: Vec<u32> = t.landmark_lines.iter().flat_map(|l| lines(&t.file, *l)).collect();
+    let lost = !t.landmark_lines.is_empty() && landmarks.is_empty();
+    let mut target = t.clone();
+    target.range = range(&t.file, t.range);
+    target.landmark_lines = landmarks;
+    target.ties.calls = placed(&t.ties.calls);
+    target.ties.returned = placed(&t.ties.returned);
+    if let Some(c) = target.ties.corrected.as_mut() {
+        c.range = range(&c.file, c.range);
     }
-    (moved_job, gone)
+    (target, lost)
 }
 
 /// Run every replay on the tree with `changes` in; with none, on the
@@ -690,6 +706,31 @@ mod tests {
         assert_eq!(moved(diff, "src/pkt.c", 20), Moved::To(21), "the line a pure addition follows");
         assert_eq!(moved(diff, "src/pkt.c", 30), Moved::To(32), "below both hunks");
         assert_eq!(moved(diff, "src/other.c", 30), Moved::To(30), "another file");
+    }
+
+    /// A target read on the tree with a fix in carries every line that
+    /// places a report through the fix's hunks: its range and landmarks,
+    /// and the lines that tie a report to it (a caller's call of it, a use
+    /// of what it returned, the range of the function a corrected verdict
+    /// names). A line the fix deleted ties nothing.
+    #[test]
+    fn a_targets_ties_are_followed_through_the_fix() {
+        use ngnomes_repro::tools::{Place, Site, Target, Ties};
+        let diff = "--- a/src/pkt.c\n+++ b/src/pkt.c\n@@ -8,7 +8,8 @@ int pkt_parse(pkt_t *p)\n     if (!ok(n)) return -1;\n+    if (n > 64) return -1;\n     memcpy(p->buf, d, n);\n     p->len = n;\n     x = 1;\n-    y = n;\n+    y = n - 1;\n+    z = n;\n     w = 0;\n-    v = 0;\n@@ -20,0 +22,1 @@\n+    added();\n";
+        let ties = Ties { calls: vec![("src/pkt.c".into(), 9), ("src/other.c".into(), 9)], returned: vec![("src/pkt.c".into(), 14), ("src/pkt.c".into(), 30)], corrected: Some(Site { function: "pkt_check".into(), file: "src/pkt.c".into(), range: (20, 30) }), ..Default::default() };
+        use ngnomes_core::domain::{now, CodeLocation, CweFamily, ExpectedSignal, Severity, VulnerabilityCandidate};
+        let candidate = VulnerabilityCandidate {
+            id: uuid::Uuid::new_v4(), title: "t".into(), cwe: None, family: CweFamily::Spatial, severity: Severity::High,
+            primary_location: CodeLocation { file: "src/pkt.c".into(), line_start: 7, line_end: 14 }, function: None, function_name: "pkt_parse".into(),
+            landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![],
+            supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, triage: None, trigger: Default::default(), created_at: now(),
+        };
+        let t = Target { candidate, file: "src/pkt.c".into(), function: "pkt_parse".into(), range: (7, 14), landmark_lines: vec![12], scope_functions: vec![], place: Place::Path, record_use: None, variant: ngnomes_repro::sanitize::Variant::AddressUndefined, facts: Default::default(), ties };
+        let (moved, lost) = moved_target(&t, diff);
+        assert_eq!((moved.range, moved.landmark_lines.clone(), lost), ((7, 15), vec![13, 14], false));
+        assert_eq!(moved.ties.calls, vec![("src/pkt.c".to_string(), 10), ("src/other.c".to_string(), 9)]);
+        assert_eq!(moved.ties.returned, vec![("src/pkt.c".to_string(), 32)], "the deleted line ties nothing");
+        assert_eq!(moved.ties.corrected.map(|c| c.range), Some((21, 32)));
     }
 
     /// The patch layer reads a line of the patched tree back to the tree as

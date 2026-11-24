@@ -95,7 +95,8 @@ pub fn target_for(graph: &Graph, sources: &SourceCache, c: &VulnerabilityCandida
             scope_functions.push(tok.to_string());
         }
     }
-    Target { candidate: c.clone(), file, function: c.function_name.clone(), range, landmark_lines, scope_functions, place: crate::tools::Place::Path, record_use: None, variant, facts: Arc::new(crate::observe::Facts::of(graph)) }
+    let ties = crate::tools::Ties::of(graph, sources, c);
+    Target { candidate: c.clone(), file, function: c.function_name.clone(), range, landmark_lines, scope_functions, place: crate::tools::Place::Path, record_use: None, variant, facts: Arc::new(crate::observe::Facts::of(graph)), ties }
 }
 
 fn runs_summary(state: &ReproState) -> String {

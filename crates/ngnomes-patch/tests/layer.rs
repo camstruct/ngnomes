@@ -1885,8 +1885,12 @@ async fn the_upstream_check_places_a_fuzz_record_by_its_own_rule() {
 
 /// The fixture's overflow as a driver shows it in `pkt_new`: in the
 /// candidate's file, outside its function.
-fn driver_beside() -> String {
-    OVERFLOW_AT_9.replace("pkt_parse /work/src/pkt.c:9", "pkt_new /work/src/pkt.c:6").replace("/work/src/pkt.c:9 in pkt_parse", "/work/src/pkt.c:6 in pkt_new")
+/// The frames of a fault three calls below the candidate, `pkt_parse`.
+const THREE_BELOW: &[&str] = &["pkt_copy /work/src/pkt.c:30", "pkt_body /work/src/pkt.c:20", "pkt_parse /work/src/pkt.c:9"];
+
+/// A driver's run that faults three calls below the candidate.
+fn driver_deep() -> String {
+    OVERFLOW_AT_9.replace("    #1 0x401300 in pkt_parse /work/src/pkt.c:9\n    #2 0x401400 in main", "    #1 0x401300 in pkt_fill /work/src/pkt.c:40\n    #2 0x401310 in pkt_copy /work/src/pkt.c:30\n    #3 0x401320 in pkt_body /work/src/pkt.c:20\n    #4 0x401330 in pkt_parse /work/src/pkt.c:9\n    #5 0x401400 in main").replace("/work/src/pkt.c:9 in pkt_parse", "/work/src/pkt.c:40 in pkt_fill")
 }
 
 /// The frames a replay's report has below the project's: the harness, then code's main.
@@ -1913,11 +1917,12 @@ fn replayed_alone(cmds: &[String], run: &str, build: &str, own: &[&str], other_b
 /// patch layer replays each alone, from an emptied reproducer directory
 /// holding its own files (the harness copy, code's replay main and the
 /// input's hex file; the driver's source) and built and run by its own
-/// commands, and judges each by its own record's rule. A fault in the
-/// candidate's file outside its function still fires for the driver (the
-/// path rule) and not for the replay (the own-place rule), which runs with
-/// the campaign's allocation behaviour while the driver runs with the
-/// variant's own options.
+/// commands, and judges each by its own record's rule. A fault three calls
+/// below the candidate still fires for the driver (whose report's own stack
+/// holds the candidate, at any depth) and not for the replay (the own-place
+/// rule, at most two calls below), which runs with the campaign's
+/// allocation behaviour while the driver runs with the variant's own
+/// options.
 #[tokio::test]
 async fn a_campaigns_replay_and_a_driver_are_each_replayed_alone_by_their_own_rule() {
     use ngnomes_patch::tools::{prepare, run_reproducers};
@@ -1939,8 +1944,9 @@ async fn a_campaigns_replay_and_a_driver_are_each_replayed_alone_by_their_own_ru
     let d = job.reproducers.iter().position(|r| r.repro.id == driver.id).unwrap();
     assert_eq!((job.reproducers[d].target.place, job.reproducers[1 - d].target.place), (Place::Path, Place::Own));
     let job = prepare(sb.as_ref(), &job).await.unwrap();
-    sb.on(RUN, 1, driver_beside());
-    sb.on(REPLAYED, 1, replay_report("pkt_new", 6, REPLAY_BELOW));
+    sb.on(RUN, 1, driver_deep());
+    let below: Vec<&str> = THREE_BELOW.iter().chain(REPLAY_BELOW).copied().collect();
+    sb.on(REPLAYED, 1, replay_report("pkt_fill", 40, &below));
     let evidence = Evidence { store: Arc::new(MemoryStore::new()), scan: c.scan, created_by: "test".into() };
     let rr = run_reproducers(sb.as_ref(), &job, &evidence, 99, "").await.unwrap();
     let line = |i: usize| rr.report.lines().find(|l| l.starts_with(&format!("reproducer {} ", i + 1))).unwrap_or_default().to_string();

@@ -31,10 +31,16 @@ pub struct Observed {
     pub recovered_reports: Vec<String>,
     /// The in-tree frames of the stack AddressSanitizer says released the
     /// block its report is about (`freed by thread T… here:`), innermost
-    /// first, read from the whole output: a use after release faults in
-    /// whichever function next uses the stale pointer, and that stack says
-    /// where the block went back.
+    /// first, read whole from the report itself: a use after release
+    /// faults in whichever function next uses the stale pointer, and that
+    /// stack says where the block went back. Of ThreadSanitizer's use
+    /// after free, the free it reports as the previous write.
     pub released: Vec<String>,
+    /// The in-tree frames of the stack that allocated the block the report
+    /// is about (`previously allocated by thread T… here:`; of
+    /// ThreadSanitizer's use after free, `Location is heap block … allocated
+    /// by …:`), read the same way: where the block came from.
+    pub allocated: Vec<String>,
     /// The other signal of a matched run: the report that ended it, when
     /// what the candidate matched was a misaligned access the run went
     /// past before it, or the misaligned access it went past, when what
@@ -93,9 +99,14 @@ fn parse_signal(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
     let text = format!("{}\n{}", out.stdout, out.stderr);
     let assertion = text.lines().find(|l| is_assertion(l));
     let (primary, recovered) = parse_sanitizer(&text, tree_markers);
+    // Where the report the signature came from begins: every report of a
+    // process can share its first line (ThreadSanitizer's carries only the
+    // process id), so it is found by its place, never by its words.
+    let at = primary.as_ref().and_then(|(_, at)| *at);
     let mut observed = parse_primary(out, &text, assertion, primary);
-    if let Some(sig) = observed.signature.as_ref().filter(|s| s.tool == "asan") {
-        observed.released = release_stack(&text, &sig.headline, tree_markers);
+    if let (Some(sig), Some(at)) = (observed.signature.as_ref(), at) {
+        let (released, allocated) = histories(&text, at, sig, tree_markers);
+        (observed.released, observed.allocated) = (released, allocated);
     }
     let (mut recovered, mut reports): (Vec<CrashSignature>, Vec<String>) = recovered.into_iter().unzip();
     // Nothing ended the run but the misaligned accesses it went past: the
@@ -110,9 +121,10 @@ fn parse_signal(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
 }
 
 /// What ended the run: the first report that does not let a run go on, an
-/// assertion, a timeout or a deadly signal.
-fn parse_primary(out: &CommandOutput, text: &str, assertion: Option<&str>, primary: Option<CrashSignature>) -> Observed {
-    if let Some(mut sig) = primary {
+/// assertion, a timeout or a deadly signal. A sanitizer's report comes
+/// with the line it begins on, when that line was kept.
+fn parse_primary(out: &CommandOutput, text: &str, assertion: Option<&str>, primary: Option<Placed>) -> Observed {
+    if let Some((mut sig, at)) = primary {
         // An assertion that ASan reported as ABRT (handle_abort=1) is an
         // assertion failure with a stack trace, not a sanitizer error.
         if let (Some(line), true) = (assertion, sig.kind == "ABRT" || sig.kind == "SIGABRT") {
@@ -126,7 +138,10 @@ fn parse_primary(out: &CommandOutput, text: &str, assertion: Option<&str>, prima
             let report = excerpt(text, &sig.headline);
             return Observed { outcome: ReproOutcome::AssertionFailure, signature: Some(sig), report, ..Default::default() };
         }
-        let report = excerpt(text, &sig.headline);
+        let report = match at {
+            Some(line) => excerpt_at(text, line_offset(text, line)),
+            None => excerpt(text, &sig.headline),
+        };
         // A deadly signal the runtime reported is a crash with a stack, not a sanitizer's finding.
         let outcome = if sig.tool == "signal" { ReproOutcome::Crash } else { ReproOutcome::SanitizerError };
         return Observed { outcome, signature: Some(sig), report, ..Default::default() };
@@ -257,9 +272,14 @@ fn report_text(lines: &[&str]) -> String {
     s
 }
 
-/// The first report that ends a run, and before it the reports the run
-/// went past (`recoverable`), each with its own text.
-fn parse_sanitizer(text: &str, tree_markers: &[&str]) -> (Option<CrashSignature>, Vec<(CrashSignature, String)>) {
+/// A report's signature and the line it begins on, where that line was
+/// kept: a report known only by its closing line has none.
+type Placed = (CrashSignature, Option<usize>);
+
+/// The first report that ends a run, with the line it begins on, and
+/// before it the reports the run went past (`recoverable`), each with its
+/// own text.
+fn parse_sanitizer(text: &str, tree_markers: &[&str]) -> (Option<Placed>, Vec<(CrashSignature, String)>) {
     let lines: Vec<&str> = text.lines().collect();
     let mut headline_seen = false;
     let mut recovered: Vec<(CrashSignature, String)> = Vec::new();
@@ -284,34 +304,48 @@ fn parse_sanitizer(text: &str, tree_markers: &[&str]) -> (Option<CrashSignature>
             recovered.push((sig, report_text(&lines[i..])));
             continue;
         }
-        return (Some(sig), recovered);
+        return (Some((sig, Some(i))), recovered);
     }
     // Only for a stream the sandbox cut: output a command filtered itself
     // (`| grep SUMMARY`) is what its author chose to show.
     if headline_seen || !lines.iter().any(|l| cut_marker(l)) {
         return (None, recovered);
     }
-    (summary_signature(&lines, tree_markers), recovered)
+    (summary_signature(&lines, tree_markers).map(|sig| (sig, None)), recovered)
 }
 
-/// The in-tree frames of the stack AddressSanitizer says released the
-/// block of the report whose first line is `head`: its `freed by thread
-/// T… here:` section, before the report's closing line or the next
-/// report. None where the report has no such section, or its first line
-/// was not kept.
-fn release_stack(text: &str, head: &str, tree_markers: &[&str]) -> Vec<String> {
+/// The in-tree frames of the stacks a report says released and allocated
+/// the block it is about, read whole, from the report that begins at line
+/// `at` to its closing line or the next report. AddressSanitizer names
+/// them `freed by thread T… here:` and `(previously) allocated by thread T…
+/// here:`. ThreadSanitizer's use after free reports the free as the
+/// previous write to the block and the allocation as the block's
+/// location; the accesses of a data race are no release. Empty where the
+/// report has no such section.
+fn histories(text: &str, at: usize, sig: &CrashSignature, tree_markers: &[&str]) -> (Vec<String>, Vec<String>) {
+    let tsan_free = sig.tool == "tsan" && sig.kind == "heap-use-after-free";
+    if sig.tool != "asan" && !tsan_free {
+        return (Vec::new(), Vec::new());
+    }
     let lines: Vec<&str> = text.lines().collect();
-    let Some(start) = lines.iter().position(|l| l.trim() == head) else { return Vec::new() };
-    for (k, raw) in lines.iter().enumerate().skip(start + 1) {
+    let (mut released, mut allocated) = (Vec::new(), Vec::new());
+    for (k, raw) in lines.iter().enumerate().skip(at + 1) {
         let l = raw.trim();
         if l.starts_with("SUMMARY:") || headline(l).is_some() {
             break;
         }
-        if l.strip_prefix("freed by thread T").is_some_and(|r| r.ends_with("here:")) {
-            return frames_after(&lines[k..], tree_markers, 1);
+        let (freed, from) = if tsan_free {
+            (l.starts_with("Previous write of size") || l.starts_with("Previous atomic write of size"), l.starts_with("Location is heap block") && l.contains("allocated by"))
+        } else {
+            (l.starts_with("freed by thread T") && l.ends_with("here:"), (l.starts_with("previously allocated by thread T") || l.starts_with("allocated by thread T")) && l.ends_with("here:"))
+        };
+        if freed && released.is_empty() {
+            released = frames_after(&lines[k..], tree_markers, 1);
+        } else if from && allocated.is_empty() {
+            allocated = frames_after(&lines[k..], tree_markers, 1);
         }
     }
-    Vec::new()
+    (released, allocated)
 }
 
 /// The line `ngnomes_sandbox::tail` puts where it dropped the start of a stream.
@@ -465,16 +499,33 @@ fn ubsan_location(l: &str) -> Option<String> {
     Some(format!("? {}:{line}", strip_workdir(file)))
 }
 
-/// Sanitizer stack frames (`#N 0x… in func file:line:col`), innermost first,
-/// keeping only in-tree frames. Stops at the first blank line after frames
-/// begin so the allocation/free histories of ASan reports are not mixed in.
 /// True when the ThreadSanitizer report starting at `lines[0]` names a
 /// gcov counter (`__gcov0.fn`) as the racing location.
 fn on_coverage_counter(lines: &[&str]) -> bool {
     lines.iter().skip(1).map(|l| l.trim()).take_while(|l| !l.starts_with("SUMMARY:") && !l.starts_with("WARNING: ThreadSanitizer:")).any(|l| l.starts_with("Location is global '__gcov"))
 }
 
-/// In-tree frames of the first `stacks` stack traces after the headline.
+/// Frames shown to a model, of a stack read whole: the innermost eight
+/// in the tree say where a report is, and a deep stack's outer frames
+/// would fill the prompt. Code reads every frame.
+pub const SHOWN_FRAMES: usize = 8;
+
+/// A stack as a model is shown it: its innermost `SHOWN_FRAMES` frames,
+/// innermost first, and how many more there are.
+pub fn shown(frames: &[String]) -> String {
+    let mut s = frames.iter().take(SHOWN_FRAMES).cloned().collect::<Vec<_>>().join(" ← ");
+    if frames.len() > SHOWN_FRAMES {
+        s.push_str(&format!(" ← … ({} more)", frames.len() - SHOWN_FRAMES));
+    }
+    s
+}
+
+/// Sanitizer stack frames (`#N 0x… in func file:line:col`), innermost first,
+/// keeping only in-tree frames, read whole: the frame that places a report
+/// can lie far from the fault (a leak allocated under a formatting engine,
+/// a callback chain), and a cut stack would read as one that never passes
+/// through it. Stops at the first blank line after the `stacks`th stack, so
+/// the allocation and release histories of an ASan report are not mixed in.
 fn frames_after(lines: &[&str], tree_markers: &[&str], stacks: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut started = false;
@@ -497,9 +548,6 @@ fn frames_after(lines: &[&str], tree_markers: &[&str], stacks: usize) -> Vec<Str
         } else if seen > 0 && !l.is_empty() && !l.starts_with("Previous ") {
             // Past the access stacks: where the threads were created or
             // the memory allocated says nothing about the fault's place.
-            break;
-        }
-        if out.len() >= 8 {
             break;
         }
     }
@@ -694,6 +742,22 @@ pub fn tree_path(path: &str, tree_markers: &[&str]) -> Option<String> {
     }
 }
 
+/// The one of the tree's source files (`files`, relative paths) a path
+/// names, however a build or a tool spelled it, matched as frames are;
+/// `None` for a path that names none of them, and for any path when no
+/// file is listed.
+pub fn tree_file<'m>(path: &str, files: &[&'m str]) -> Option<&'m str> {
+    if files.is_empty() {
+        return None;
+    }
+    placed(path, files).0
+}
+
+/// The path a frame (`function file:line`) lies in, without its line.
+pub fn frame_path(frame: &str) -> Option<&str> {
+    frame_line(frame).map(|(file, _)| file)
+}
+
 /// The in-tree frames of the first stack trace in `text`, innermost
 /// first, as signatures hold them (`function file:line`): a stack a
 /// report's headline does not introduce, such as libFuzzer's own after
@@ -795,7 +859,7 @@ fn same_line(a: &str, b: &str) -> bool {
 
 /// Whether two paths name one file: the same path, or one the end of the
 /// other at a directory boundary.
-fn same_file(a: &str, b: &str) -> bool {
+pub fn same_file(a: &str, b: &str) -> bool {
     a == b || a.strip_suffix(b).is_some_and(|r| r.ends_with('/')) || b.strip_suffix(a).is_some_and(|r| r.ends_with('/'))
 }
 
@@ -811,6 +875,27 @@ fn is_spot(frame: &str, spot: &Spot) -> bool {
 /// its range.
 pub fn ran_in(sig: &CrashSignature, spot: &Spot) -> bool {
     sig.frames.iter().any(|f| !is_driver_frame(f) && is_spot(f, spot))
+}
+
+/// Whether a stack passes through a function: one of its frames that is
+/// not the driver's lies in the function's file (by its name, as
+/// `innermost_in` reads a file) and names the function or, for a static
+/// the compiler inlined into its caller, lies at one of its lines. UBSan's
+/// own `? file:line` frame counts by its line. At any depth.
+pub fn on_stack(frames: &[String], spot: &Spot) -> bool {
+    frames.iter().any(|f| !is_driver_frame(f) && in_file(f, spot.file) && (frame_function(f) == spot.function || frame_line(f).is_some_and(|(_, line)| (spot.range.0..=spot.range.1).contains(&line))))
+}
+
+/// The innermost frame of a stack in the project: the first that is not
+/// the driver's, with UBSan's own `? file:line` left out where the stack's
+/// next frame lies at that line (it is that frame, named).
+pub fn innermost_project(frames: &[String]) -> Option<&str> {
+    let project: Vec<&String> = frames.iter().filter(|f| !is_driver_frame(f)).collect();
+    match project.as_slice() {
+        [first, second, ..] if frame_function(first) == "?" && same_line(first, second) => Some(second),
+        [first, ..] => Some(first),
+        [] => None,
+    }
 }
 
 /// Where the innermost frame of a report in the project lies, against a
@@ -887,7 +972,20 @@ fn strip_workdir(loc: &str) -> String {
 
 /// The report block around `headline`, capped.
 fn excerpt(text: &str, headline: &str) -> String {
-    let start = text.find(headline).unwrap_or(0);
+    excerpt_at(text, text.find(headline).unwrap_or(0))
+}
+
+/// Where line `index` of `text` begins, past its indentation, as a byte
+/// offset; lines are counted as `str::lines` counts them.
+fn line_offset(text: &str, index: usize) -> usize {
+    let start: usize = text.split_inclusive('\n').take(index).map(str::len).sum();
+    let line = text[start..].split('\n').next().unwrap_or("");
+    start + (line.len() - line.trim_start().len())
+}
+
+/// The report block that begins at byte `start`, capped.
+fn excerpt_at(text: &str, start: usize) -> String {
+    let start = char_floor(text, start);
     let slice = &text[start..];
     let end = slice.find("\nSUMMARY:").map(|i| (i + 200).min(slice.len())).unwrap_or(slice.len().min(6000));
     let mut s = slice[..char_floor(slice, end)].to_string();
@@ -1046,19 +1144,24 @@ pub fn is_driver_frame(frame: &str) -> bool {
 /// and sanitizer-runtime frames left out. Where the threads were created
 /// and where the memory was allocated say nothing about the race's place.
 pub fn race_accesses(report: &str) -> Vec<Vec<String>> {
+    access_stacks(report).into_iter().map(|s| s.into_iter().take(2).collect()).collect()
+}
+
+/// The two access stacks of a ThreadSanitizer report (the access and the
+/// previous one), read whole, driver and sanitizer-runtime frames left
+/// out. Of a use after free, the use and the free.
+pub fn access_stacks(report: &str) -> Vec<Vec<String>> {
     let mut stacks: Vec<Vec<String>> = Vec::new();
     let mut current: Option<Vec<String>> = None;
     for raw in report.lines() {
         let l = raw.trim();
         if is_frame_line(l) {
             if let Some(stack) = current.as_mut() {
-                if stack.len() < 2 {
-                    // No tree markers here: a frame with a source line
-                    // that is not the system's or the driver's is the project's.
-                    let located = |f: &String| f.split_whitespace().nth(1).map(|loc| loc.contains(':') && !loc.starts_with('<') && !loc.starts_with("/usr/")).unwrap_or(false);
-                    if let Some(f) = frame(l, &[]).filter(|f| !is_driver_frame(f) && located(f)) {
-                        stack.push(f);
-                    }
+                // No tree markers here: a frame with a source line
+                // that is not the system's or the driver's is the project's.
+                let located = |f: &String| f.split_whitespace().nth(1).map(|loc| loc.contains(':') && !loc.starts_with('<') && !loc.starts_with("/usr/")).unwrap_or(false);
+                if let Some(f) = frame(l, &[]).filter(|f| !is_driver_frame(f) && located(f)) {
+                    stack.push(f);
                 }
             }
             continue;
@@ -1182,7 +1285,9 @@ fn names(frame: &str, functions: &[String]) -> bool {
     functions.iter().any(|g| g == name)
 }
 
-fn in_file(frame: &str, file: &str) -> bool {
+/// Whether a frame lies in `file`, compared by the file's name:
+/// amalgamated units and `#line` directives make full paths unreliable.
+pub fn in_file(frame: &str, file: &str) -> bool {
     let base = file.rsplit('/').next().unwrap_or(file);
     frame.split_whitespace().nth(1).map(|loc| loc.rsplit('/').next().unwrap_or(loc).starts_with(&format!("{base}:"))).unwrap_or(false)
 }
@@ -1742,5 +1847,68 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
             let o = parse(&CommandOutput { stderr: text, ..out.clone() }, &["/work"]);
             assert!(o.report.len() <= 6004, "{}", o.report.len());
         }
+    }
+
+    /// A stack is read whole: the frame that places a report may lie far
+    /// from the fault. A model is shown its innermost eight, and told how
+    /// many more there are.
+    #[test]
+    fn a_stack_is_read_whole_and_a_model_is_shown_its_innermost_frames() {
+        let markers = ["/work", ".ngnomes-repro", "src/rec.c"];
+        let frames: Vec<String> = (0..12).map(|i| format!("    #{i} 0x{i}1 in rec_step{i} /work/src/rec.c:{}:5", 100 + i)).collect();
+        let report = format!("==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1 bp 0x2 sp 0x3\nREAD of size 1 at 0x6020 thread T0\n{}\n    #12 0x99 in main /work/.ngnomes-repro/repro.c:3\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow\n", frames.join("\n"));
+        let sig = parse(&out(Some(1), &report, false), &markers).signature.unwrap();
+        assert_eq!(sig.frames.len(), 13, "{:?}", sig.frames);
+        assert_eq!(sig.frames[11], "rec_step11 src/rec.c:111");
+        let shown = shown(&sig.frames);
+        assert!(shown.starts_with("rec_step0 src/rec.c:100 ← rec_step1") && shown.contains("rec_step7 src/rec.c:107 ← … (5 more)") && !shown.contains("rec_step8"), "{shown}");
+        assert_eq!(super::shown(&sig.frames[..3]), "rec_step0 src/rec.c:100 ← rec_step1 src/rec.c:101 ← rec_step2 src/rec.c:102");
+        // The stack passes through a function at any depth, by its name in its file or at one of its lines.
+        assert!(on_stack(&sig.frames, &Spot { function: "rec_step11", file: "src/rec.c", range: (1, 2) }));
+        assert!(on_stack(&sig.frames, &Spot { function: "rec_inlined", file: "src/rec.c", range: (110, 120) }));
+        assert!(!on_stack(&sig.frames, &Spot { function: "rec_step11", file: "src/other.c", range: (1, 2) }));
+        assert!(!on_stack(&sig.frames, &Spot { function: "main", file: "repro.c", range: (1, 9) }), "the driver's frames are not the project's");
+        assert_eq!(innermost_project(&["? src/rec.c:5".to_string(), "rec_a src/rec.c:5".to_string()]), Some("rec_a src/rec.c:5"));
+        assert_eq!(innermost_project(&["main .ngnomes-repro/r.c:1".to_string(), "? src/rec.c:5".to_string()]), Some("? src/rec.c:5"));
+    }
+
+    /// Every report of a process can begin with the same line (a
+    /// ThreadSanitizer report carries only the process id): the report a
+    /// run is recorded with, and its accesses, are the one the signature
+    /// came from, found by its place, never the first with its words.
+    #[test]
+    fn the_report_a_signature_came_from_is_found_by_its_place() {
+        let report = |location: &str, line: u32| format!("==================\nWARNING: ThreadSanitizer: data race (pid=7)\n  Read of size 4 at 0x7b04 by thread T2:\n    #0 rec_get /work/src/rec.c:{line} (r+0x1)\n    #1 rec_lookup /work/src/rec.c:40 (r+0x2)\n\n  Previous write of size 4 at 0x7b04 by thread T1:\n    #0 rec_set /work/src/rec.c:50 (r+0x3)\n\n  Location is {location}\n\nSUMMARY: ThreadSanitizer: data race /work/src/rec.c:{line} in rec_get\n");
+        let text = format!("{}{}", report("global '__gcov0.rec_get' of size 8 at 0x55 (r+0x9)", 29), report("heap block of size 64 at 0x7b00 allocated by main thread:", 31));
+        let o = parse(&out(Some(66), &text, false), &["/work", ".ngnomes-repro", "src/rec.c"]);
+        assert_eq!(o.signature.as_ref().unwrap().frames[0], "rec_get src/rec.c:31");
+        assert!(o.report.starts_with("WARNING: ThreadSanitizer: data race (pid=7)") && o.report.contains("rec.c:31") && !o.report.contains("__gcov"), "{}", o.report);
+        assert_eq!(race_accesses(&o.report)[0], vec!["rec_get src/rec.c:31".to_string(), "rec_lookup src/rec.c:40".to_string()]);
+        assert_eq!(access_stacks(&o.report), vec![vec!["rec_get src/rec.c:31".to_string(), "rec_lookup src/rec.c:40".to_string()], vec!["rec_set src/rec.c:50".to_string()]]);
+        assert_eq!(line_offset("a\n  bc\nd", 1), 4, "past its indentation");
+    }
+
+    /// The stacks that released and allocated a block are read whole from
+    /// the report itself: AddressSanitizer's history sections, and of
+    /// ThreadSanitizer's use after free the previous write (the free) and
+    /// the block's location. A data race has no release.
+    #[test]
+    fn the_release_and_allocation_stacks_are_read_whole() {
+        let markers = ["/work", ".ngnomes-repro", "src/rec.c"];
+        let stack = |name: &str, n: usize| (0..n).map(|i| format!("    #{} 0x{i}1 in {name}{i} /work/src/rec.c:{}:3", i + 1, 200 + i)).collect::<Vec<_>>().join("\n");
+        let report = format!("==7==ERROR: AddressSanitizer: heap-use-after-free on address 0x5020 at pc 0x55 bp 0x7f sp 0x7f\nREAD of size 8 at 0x5020 thread T0\n    #0 0x1 in rec_read /work/src/rec.c:60:12\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:9\n\n0x5020 is located 8 bytes inside of 16-byte region [0x5020,0x5030)\nfreed by thread T0 here:\n    #0 0x7f1 in free ../../../../src/libsanitizer/asan/asan_malloc_linux.cpp:52\n{}\n\npreviously allocated by thread T0 here:\n    #0 0x7f2 in malloc ../../../../src/libsanitizer/asan/asan_malloc_linux.cpp:69\n{}\n\nSUMMARY: AddressSanitizer: heap-use-after-free /work/src/rec.c:60:12 in rec_read\n", stack("rec_drop", 11), stack("rec_make", 10));
+        let o = parse(&out(Some(1), &report, false), &markers);
+        assert_eq!((o.released.len(), o.allocated.len()), (11, 10));
+        assert_eq!((o.released[10].as_str(), o.allocated[0].as_str()), ("rec_drop10 src/rec.c:210", "rec_make0 src/rec.c:200"));
+        // An overflow's block has its allocation and no release.
+        let overflow = parse(&out(Some(1), ASAN, false), &["/work/"]);
+        assert!(overflow.released.is_empty() && overflow.allocated == vec!["inflateInit2_ inflate.c:200".to_string()], "{:?}", overflow.allocated);
+        let tsan = "WARNING: ThreadSanitizer: heap-use-after-free (pid=7)\n  Read of size 8 at 0x7b0c by thread T2:\n    #0 rec_read /work/src/rec.c:60 (r+0x1)\n    #1 rec_walk /work/src/rec.c:70 (r+0x2)\n    #2 worker /work/.ngnomes-repro/repro.c:12 (r+0x3)\n\n  Previous write of size 8 at 0x7b0c by thread T1:\n    #0 free ../../../../src/libsanitizer/tsan/tsan_interceptors_posix.cpp:800 (libtsan.so.2+0x1)\n    #1 rec_drop /work/src/rec.c:80 (r+0x4)\n\n  Location is heap block of size 16 at 0x7b0c allocated by thread T1:\n    #0 malloc ../../../../src/libsanitizer/tsan/tsan_interceptors_posix.cpp:660 (libtsan.so.2+0x2)\n    #1 rec_make /work/src/rec.c:5 (r+0x5)\n\nSUMMARY: ThreadSanitizer: heap-use-after-free /work/src/rec.c:60 in rec_read\n";
+        let t = parse(&out(Some(66), tsan, false), &markers);
+        assert_eq!((t.released.clone(), t.allocated.clone()), (vec!["rec_drop src/rec.c:80".to_string()], vec!["rec_make src/rec.c:5".to_string()]));
+        assert_eq!(access_stacks(&t.report)[0], vec!["rec_read src/rec.c:60".to_string(), "rec_walk src/rec.c:70".to_string()]);
+        let race = tsan.replace("heap-use-after-free", "data race");
+        let r = parse(&out(Some(66), &race, false), &markers);
+        assert!(r.released.is_empty() && r.allocated.is_empty());
     }
 }

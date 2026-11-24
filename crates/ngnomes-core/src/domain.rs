@@ -1411,6 +1411,14 @@ pub struct ReachabilitySignals {
     pub lines_reached: Vec<u32>,
     /// Landmark lines the layer looked for.
     pub lines_expected: Vec<u32>,
+    /// The coverage dump held counters of a file of the project's own,
+    /// outside the reproducer's: the run linked instrumented project
+    /// code, so the dump's word that a function of it did not run can be
+    /// believed. A run linked against a build without the variant's
+    /// coverage writes counters for the driver alone, and then every
+    /// project file reads as never run. Set by the dump only, never by a
+    /// report's frames; `false` on a record made before it was kept.
+    pub project_counters: bool,
 }
 
 /// A parsed crash/sanitizer signature: what kind of failure, and the

@@ -145,6 +145,12 @@ impl Facts {
         self.deallocators.contains(function)
     }
 
+    /// For tests: the tree's source files.
+    pub fn with_files(mut self, files: &[&str]) -> Self {
+        self.files = files.iter().map(|f| f.to_string()).collect();
+        self
+    }
+
     /// For tests: `function` releases the object it is given.
     pub fn with_deallocator(mut self, function: &str) -> Self {
         self.deallocators.insert(function.to_string());
@@ -1064,7 +1070,7 @@ mod tests {
 
     fn target(function: &str, file: &str, facts: Facts) -> Target {
         let candidate = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "t".into(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: file.into(), line_start: 1, line_end: 9 }, function: None, function_name: function.into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, triage: None, trigger: Default::default(), created_at: now() };
-        Target { candidate, file: file.into(), function: function.into(), range: (1, 9), landmark_lines: vec![], scope_functions: vec![function.into(), "fill".into()], place: Default::default(), record_use: None, variant: Variant::AddressUndefined, facts: Arc::new(facts) }
+        Target { candidate, file: file.into(), function: function.into(), range: (1, 9), landmark_lines: vec![], scope_functions: vec![function.into(), "fill".into()], place: Default::default(), record_use: None, variant: Variant::AddressUndefined, facts: Arc::new(facts), ties: Default::default() }
     }
 
     fn field_plan() -> Plan {
