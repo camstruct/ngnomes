@@ -5,15 +5,18 @@
 //!
 //! DIR is the scanned tree and SCAN_ID one of its scans that ran through
 //! reproduction; DIR must be the tree the scan read, as it read it, or
-//! nothing is run: its recorded root, and every C or C++ source of the
-//! tree (the whole tree's, which the facts were read from, whatever the
-//! scan targeted) by the digest the inventory recorded of each, with no
-//! source added or gone since; or, for an inventory written before those
-//! were kept, in part: the bodies and signatures of the functions its
-//! facts recorded, the sizes of the sources it lists, and the whole content
-//! of every file a stored record holds a digest of. The check says which,
-//! and so does OUT.json (`tree`). A scan with neither digests nor facts,
-//! or with facts and no whole file's digest, is refused. FIXES.json is what `scripts/casegen.py
+//! nothing is run: its recorded root, and every file of the tree a
+//! container receives (the whole tree's, whatever the scan targeted) by
+//! the digest the inventory recorded of each, with no file added or gone
+//! since; for an inventory written before those were kept, in part, every
+//! C or C++ source of the tree by its digest; or, for an inventory written
+//! before any digest was kept, in part: the bodies and signatures of the
+//! functions its facts recorded, the sizes of the sources it lists, and
+//! the whole content of every file a stored record holds a digest of. The
+//! check says which, and so does OUT.json (`tree`). A scan with neither
+//! digests nor facts, or with facts and no whole file's digest, is
+//! refused, and so is a sandbox whose containers are the checkout itself
+//! (a bind mount, the host backend). FIXES.json is what `scripts/casegen.py
 //! fixed` writes for a scan set: per known defect, the files its fix
 //! changes, each as it is in the scanned tree and as it is with the fix in
 //! (`[{"case": "…", "changes": [{"path", "before", "after"}], "base": […]}]`).
@@ -34,7 +37,8 @@
 //! lines shown to run, read where the fix put them (`silenced`), those it
 //! silences with the lines unreached, unknown or deleted by the fix
 //! (`silent_unreached`), those that still fire (`still`) and those that
-//! could not be run with the fix in (did not build, or ran out of time).
+//! could not be run with the fix in (did not build, ran out of time, or did
+//! not end on its own).
 //! OUT.json is written, whole and in place of the last, after the control
 //! and after each fix (`complete` once every fix is read): a check cut
 //! short leaves what it read. The record an earlier check left there is
