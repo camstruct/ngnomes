@@ -811,8 +811,16 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     let hit = |o: &Observed| o.outcome != ReproOutcome::NotReproduced && !o.signature.as_ref().is_some_and(outcome::recoverable);
     let mut went_past_only: Option<(Observed, ngnomes_sandbox::CommandOutput)> = None;
     // The first execution that no report ended and that did not end on
-    // its own: what it would have shown is not known.
+    // its own, or that may never have started the driver: what it would
+    // have shown is not known.
     let mut unfinished: Option<String> = None;
+    // A run that builds (in its command, or in a script it runs) can fail
+    // in its build: an execution of it that exited with a failure and no
+    // report showed nothing of a driver that may never have run.
+    let builds = match screen::runs_build(run) {
+        Some(tool) => Some(tool),
+        None => scripts_run(sandbox, run).await.iter().find_map(|s| screen::runs_build(s)),
+    };
     // A report that is not the predicted one ends its execution, not the
     // run: a defect a stateful family is repeated for may show on a later
     // execution, and a run that stopped at the first other report would
@@ -841,7 +849,7 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
             went_past_only = Some((obs.clone(), out.clone()));
         }
         if unfinished.is_none() && !done {
-            unfinished = outcome::unfinished(&out, &obs);
+            unfinished = outcome::unfinished(&out, &obs).or_else(|| failed_in_build(builds.as_deref(), &out, &obs));
         }
         if done && k + 1 < n && obs.outcome != ReproOutcome::HangTimeout && !predicted_by(target, &obs) {
             if other.is_none() {
@@ -1072,6 +1080,15 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         report.push_str(&ngnomes_agent::truncate(&f.observed.report, 3000));
     }
     Ok((record, Some(obs), report))
+}
+
+/// Why an execution of a run that builds (`tool`, in its command or a
+/// script it runs) shows nothing of its driver: it exited with a failure
+/// and no report, which its build may have been, before the driver ran.
+fn failed_in_build(tool: Option<&str>, out: &ngnomes_sandbox::CommandOutput, obs: &Observed) -> Option<String> {
+    let tool = tool?;
+    let code = out.exit_code.filter(|c| *c != 0)?;
+    (obs.outcome == ReproOutcome::NotReproduced && !out.timed_out).then(|| format!("the run builds (`{tool}`) and exited {code} with no report: its build may have failed before the driver ran, and what the driver would have shown is not known. Build in the build command, and run only the program"))
 }
 
 /// Whether an execution's report is the one the candidate predicts, as far
@@ -2316,6 +2333,35 @@ mod tests {
                 assert!(record.unfinished.as_deref().unwrap().contains(says) && text.contains("unfinished: "), "{text}");
             }
         }
+    }
+
+    /// A run that builds in its own command (or in a script it runs) and
+    /// exits with a failure and no report may never have started its
+    /// driver: with a fix that changed an interface the driver uses, its
+    /// compile fails, and that is no silence. One that exits clean ran it.
+    #[tokio::test]
+    async fn a_run_whose_own_build_may_have_failed_is_recorded_unfinished() {
+        let (ev, _) = evidence();
+        let run = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS && .ngnomes-repro/repro";
+        let sb = ScriptedSandbox::new();
+        sb.on(run, 1, ".ngnomes-repro/repro.c:9:5: error: too few arguments to function 'pkt_parse'\n").on_stdout("gcov", "NO_GCDA");
+        let (record, _, text) = execute_run(&sb, &target(), &settings(), &ev, 0, "", run, None, None, None).await.unwrap();
+        assert!(!record.matched_expected && record.unfinished.as_deref().is_some_and(|w| w.contains("the run builds (`cc`) and exited 1")), "{text}");
+        // A script the run hands to a shell builds too.
+        let sb = ScriptedSandbox::new();
+        sb.on("sh .ngnomes-repro/run.sh", 2, "").on_stdout("gcov", "NO_GCDA").with_file(".ngnomes-repro/run.sh", "make -C .ngnomes-repro driver\n./.ngnomes-repro/driver\n");
+        let (record, _, _) = execute_run(&sb, &target(), &settings(), &ev, 0, "", "sh .ngnomes-repro/run.sh", None, None, None).await.unwrap();
+        assert!(record.unfinished.as_deref().is_some_and(|w| w.contains("(`make`)")), "{:?}", record.unfinished);
+        // Exited clean: the build and the driver ran, and the silence is the driver's.
+        let sb = ScriptedSandbox::new();
+        sb.on(run, 0, "").on_stdout("gcov", "NO_GCDA");
+        let (record, _, _) = execute_run(&sb, &target(), &settings(), &ev, 0, "", run, None, None, None).await.unwrap();
+        assert_eq!(record.unfinished, None);
+        // A run that only runs its program exits 1 of its own.
+        let sb = ScriptedSandbox::new();
+        sb.on(".ngnomes-repro/repro", 1, "").on_stdout("gcov", "NO_GCDA");
+        let (record, _, _) = execute_run(&sb, &target(), &settings(), &ev, 0, "", ".ngnomes-repro/repro", None, None, None).await.unwrap();
+        assert_eq!(record.unfinished, None);
     }
 
     /// A report that is not the predicted one ends its execution, not the

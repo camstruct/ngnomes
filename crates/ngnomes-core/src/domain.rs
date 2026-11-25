@@ -1755,7 +1755,9 @@ pub struct RunRecord {
     /// ended did not end on its own (`outcome::unfinished`): its own bound
     /// (`timeout`'s 124, before the harness's limit), a signal no report
     /// names (the memory limit's SIGKILL, a SIGPIPE, an alarm), or no exit
-    /// status. Such a run showed nothing either way, and a replay reads it
+    /// status; or why it may never have started its driver: it builds, in
+    /// its command or a script it runs, and exited with a failure and no
+    /// report. Such a run showed nothing either way, and a replay reads it
     /// as one that could not be made, never as silence. `None` otherwise,
     /// and on a record made before this was kept.
     #[serde(skip_serializing_if = "Option::is_none")]
