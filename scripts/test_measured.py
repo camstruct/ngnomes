@@ -169,6 +169,38 @@ class Guarded(bench.Scratch):
         self.assertIsNone(kept["files"]["scripts/later.py"])
         self.assertEqual(kept["digest"], measured.digest(self.root, self.listed))
 
+    def test_a_pinned_check_is_held_to_the_list_its_commit_holds(self):
+        # A list that names no check holds the check by its paths and the
+        # list itself, as the pin's commit holds them, read where the list is.
+        self.assertEqual(self.guard("mark", "--note", "read").returncode, 0)
+        path = os.path.join(self.root, "bench", "measured.json")
+        reviewed = read(path)
+        data = json.loads(reviewed)
+        # A commit whose list no longer holds bench/sets.json, and a later one that puts it back as reviewed.
+        write(path, json.dumps(dict(data, paths=["scripts/score.py", "scripts/later.py"])))
+        self.repo.git("commit", "-q", "-am", "drop the sets from the list")
+        dropped = self.repo.git("rev-parse", "HEAD").strip()
+        write(path, reviewed)
+        self.repo.git("commit", "-q", "-am", "list the sets again")
+        self.assertEqual(self.guard("status").returncode, 0, "the checkout is as reviewed")
+        check = self.at("pins", "upstream_check")
+        write(check, "#!/bin/sh\nexit 0\n")
+        with open(check, "rb") as fh:
+            digest = __import__("hashlib").sha256(fh.read()).hexdigest()
+        pin = {"name": "p", "commit": dropped, "dirty": False, "binaries": {"upstream_check": digest}}
+        write(os.path.join(os.path.dirname(check), "pin.json"), json.dumps(pin))
+        # Built where the list did not hold what the review read: not held, though every path it lists is as reviewed.
+        r = self.guard("gate", "--check", check, "--record", self.at("run.measured"))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("whose measured code is not the reviewed:\n  differs from the review: bench/measured.json, the list of measured paths: "
+                      "its paths or its entries\n", r.stderr)
+        # So for a comparison, which names no list: it is read where the checkout keeps it.
+        held, said = measured.pin_held(self.root, json.loads(reviewed), pin, check)
+        self.assertFalse(held, said)
+        # A pin of the reviewed commit is held.
+        reviewed_at = data["reviewed"]["commit"]
+        self.assertTrue(measured.pin_held(self.root, json.loads(reviewed), dict(pin, commit=reviewed_at), check)[0])
+
     def test_a_marker_its_commit_does_not_hold_reviews_nothing(self):
         self.assertEqual(self.guard("mark", "--note", "read").returncode, 0)
         old = self.marker()

@@ -531,9 +531,10 @@ def pin_held(root, data, pin, binary, name=None):
     to say). Where the list names the check (`check`), what is held is the
     check's source closure at the pin's commit (`closure`), to the digest
     the review recorded of it; a list that names none holds its paths, and
-    the list (at `name`, its path in the checkout), as the pin's commit
-    holds them. A list that names no check when its review recorded one's
-    code holds nothing of the check."""
+    the list (at `name`, its path in the checkout: bench/measured.json
+    where none is given), as the pin's commit holds them. A list that names
+    no check when its review recorded one's code holds nothing of the
+    check."""
     paths, mark = listed(data), data.get("reviewed") or {}
     if mark.get("check_digest") and not check_example(data):
         return False, ["measurement code: the review recorded the upstream check's code (`check_digest`), and the list names no check now, so what the "
@@ -541,7 +542,9 @@ def pin_held(root, data, pin, binary, name=None):
     if not isinstance(pin, dict):
         return False, ["measurement code: the upstream check %s has no pin that lists it (scripts/pin.sh): what it was built from is not known, so it "
                        "is not the reviewed code" % binary]
-    commit, name = str(pin.get("commit") or ""), pin.get("name") or "?"
+    commit, pinned = str(pin.get("commit") or ""), pin.get("name") or "?"
+    # The list as a commit holds it is read at its path in the checkout.
+    where = name or os.path.join("bench", "measured.json")
     known = git(root, "cat-file", "-e", "%s^{commit}" % commit).returncode == 0 if commit else False
     held_paths = sorted(check_files(root, data, commit)) if check_example(data) and known else paths
     # A file the commit lacks is in no closure at it, yet a crate builds what lies in it (a build script, a new
@@ -551,27 +554,31 @@ def pin_held(root, data, pin, binary, name=None):
         named = set(pin.get("changed") or []) | set(pin.get("untracked") or [])
         if pin.get("diff_sha256") and "changed" not in pin:
             return False, ["measurement code: the upstream check %s (pin %s) was built from a tree that differed from its commit %s in files its pin does not "
-                           "name, so what it was built from is not known" % (binary, name, commit[:10])]
+                           "name, so what it was built from is not known" % (binary, pinned, commit[:10])]
         touched = sorted(p for p in named if p in held_paths or (check_example(data) and builds_with(p, crates)))
         if touched:
             return False, ["measurement code: the upstream check %s (pin %s) was built from a tree whose %s differed from its commit %s:" % (
-                binary, name, "check code" if check_example(data) else "measured paths", commit[:10])] + ["  changed: %s" % p for p in touched]
+                binary, pinned, "check code" if check_example(data) else "measured paths", commit[:10])] + ["  changed: %s" % p for p in touched]
     wanted = mark.get("check_digest") if check_example(data) else mark.get("digest")
     if not wanted:
         return False, ["measurement code: the upstream check %s cannot be held to a review: none of its code is recorded" % binary]
     if not known:
         return False, ["measurement code: the upstream check %s (pin %s) was built at %s, which this repository does not hold, so it cannot be held to "
-                       "the review" % (binary, name, commit[:10] or "?")]
-    held = check_digest(root, data, commit) if check_example(data) else digest_at(root, commit, data, name or os.path.join("bench", "measured.json"))
+                       "the review" % (binary, pinned, commit[:10] or "?")]
+    held = check_digest(root, data, commit) if check_example(data) else digest_at(root, commit, data, where)
     if held != wanted:
         if check_example(data):
             now, then = check_files(root, data, commit), check_files(root, data, mark.get("commit"))
             differ = [p for p in sorted(set(now) | set(then)) if now.get(p) != then.get(p)]
         else:
-            differ = [p for p in paths if at_commit(root, commit, p) != at_commit(root, mark.get("commit"), p)]
+            # The paths either list holds, and the list itself: the pin's commit's against the review's.
+            built, reviewed = list_at(root, commit, where) or data, list_at(root, mark.get("commit"), where) or data
+            differ = [p for p in sorted(set(listed(built)) | set(listed(reviewed))) if at_commit(root, commit, p) != at_commit(root, mark.get("commit"), p)]
+            if list_part(built) != list_part(reviewed):
+                differ.append("%s, the list of measured paths: its paths or its entries" % where)
         return False, ["measurement code: the upstream check %s (pin %s) was built at %s, whose measured code is not the reviewed:" % (
-            binary, name, commit[:10])] + ["  differs from the review: %s" % p for p in differ]
-    return True, ["measurement code: the upstream check %s (pin %s) was built at %s from the reviewed code" % (binary, name, commit[:10])]
+            binary, pinned, commit[:10])] + ["  differs from the review: %s" % p for p in differ]
+    return True, ["measurement code: the upstream check %s (pin %s) was built at %s from the reviewed code" % (binary, pinned, commit[:10])]
 
 
 def also_held(root, data, path):
