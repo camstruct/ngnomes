@@ -1166,6 +1166,13 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
     if sig.frames.iter().all(|f| outcome::is_driver_frame(f)) {
         return (false, "the signal carries no frames in the project's code, so the location cannot be checked: build with $NGNOMES_CFLAGS/$NGNOMES_LDFLAGS so reports are symbolised, and make the target itself fault".into());
     }
+    // A SEGV on the zero page is a pointer read as NULL (CWE-476), never a
+    // use after free: AddressSanitizer reports a freed block's use as one,
+    // predicted or not, as the own-place rule reads it. An access out of
+    // bounds through a base that is NULL is still the spatial family's.
+    if outcome::zero_page(sig, &obs.report) && c.family == CweFamily::Temporal {
+        return (false, format!("{} {} on the zero page is a NULL dereference, not a use after free: a different defect (side observation)", sig.tool, sig.kind));
+    }
     // A data race is placed by its two accesses, not by whoever called
     // them: a frame of the candidate's file far up one stack is a caller
     // both threads share, and the race under it may be any other code's.
@@ -3213,6 +3220,24 @@ mod tests {
     }
 
     const MAIN: &str = "main /work/.ngnomes-repro/repro.c:9";
+
+    /// A SEGV on the zero page is a NULL dereference: under the path rule
+    /// as under the own-place rule it reproduces no use after free. An
+    /// access out of bounds through a NULL base is still an overflow's.
+    #[test]
+    fn a_segv_on_the_zero_page_is_no_use_after_free() {
+        let report = "==7==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000008 (pc 0x55 bp 0x7f sp 0x7f T0)\n==7==The signal is caused by a READ memory access.\n==7==Hint: address points to the zero page.\n    #0 0x1 in rec_body /work/src/rec.c:12:5\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:9\n\nSUMMARY: AddressSanitizer: SEGV /work/src/rec.c:12:5 in rec_body\n";
+        let obs = read(report);
+        let judged = |family: CweFamily| judge(&rec_target(family, ExpectedSignal::Asan), &obs, &no_coverage());
+        let (ok, why) = judged(CweFamily::Temporal);
+        assert!(!ok && why.contains("on the zero page is a NULL dereference, not a use after free"), "{why}");
+        for family in [CweFamily::Pointer, CweFamily::Resource, CweFamily::Spatial] {
+            assert!(judged(family).0, "{family:?}: {}", judged(family).1);
+        }
+        // A wild address is not the zero page.
+        let wild = read(&report.replace("0x000000000008", "0x602000040000").replace("==7==Hint: address points to the zero page.\n", ""));
+        assert!(judge(&rec_target(CweFamily::Temporal, ExpectedSignal::Asan), &wild, &no_coverage()).0);
+    }
 
     /// A report is placed by the path of the file its frame lies in: in a
     /// tree with two `utils.c`, a fault in the other one, at a line of the
