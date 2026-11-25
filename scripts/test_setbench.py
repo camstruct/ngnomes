@@ -1249,6 +1249,100 @@ class WhatAFixTakes(Scratch):
         live = casegen.live_at(repo.path, base, [case], patches, self.tmp, left)
         self.assertEqual(([c["id"] for c, _, _ in live], left), (["bound"], {}), "its defect is in the tree, whatever later code holds")
 
+    def test_a_name_is_declared_only_where_c_declares_one(self):
+        source = "\n".join([
+            "#define SCALE(v, by) ((v) * (by))",                          # 1: a macro and its parameters
+            "struct span { size_t first; size_t count; unsigned : 2; };",  # 2: a tag and its members, and a bit-field that is no label
+            "enum mode { MODE_PLAIN, MODE_PACKED = 2 };",                  # 3: an enum's constants
+            "static unsigned table_size;",                                 # 4: file scope
+            "static int",                                                  # 5
+            "fill_rows(struct span *rows, size_t row_count,",              # 6: a function, its parameters over two lines
+            "          void (*progress)(int step))",                       # 7: one a pointer to a function, with its own
+            "{",                                                           # 8
+            "    size_t i, row_width = 4, *cursor = NULL;",                # 9: a declaration at block scope
+            "    clear_bytes(rows, 0, planes * row_bytes);",               # 10: a product among a call's arguments
+            "    if (stride * row_height)",                                # 11: in a condition
+            "        total = header +",                                    # 12
+            "                pixels * line_bytes;",                        # 13: a product on a line that goes on an expression
+            "    void *block = alloc_rows(rows,",                          # 14
+            "                             depth * bytes_per,",             # 15: the same, in an initializer
+            "                             sizeof(struct pixel_hdr));",     # 16: a tag the code takes from elsewhere
+            "    for (int row = 0, *mark = NULL; row < row_count; row++)", # 17: the first clause of a `for`
+            "        copy_row(rows, row * scale_by);",                     # 18
+            "    EMIT(fill, int emitted = row_width;)",                    # 19: a macro's argument written as code
+            "    goto done;",                                              # 20
+            "done:",                                                       # 21: a label
+            "    return 0;",                                               # 22
+            "}"])
+        names = lambda lines: casegen.declared_names(source, lines)
+        self.assertEqual(names(range(1, 24)), {"SCALE", "v", "by", "span", "first", "count", "mode", "MODE_PLAIN", "MODE_PACKED", "table_size", "fill_rows",
+                                               "rows", "row_count", "progress", "step", "i", "row_width", "cursor", "block", "row", "mark", "emitted", "done"})
+        # Where C does not declare, a product declares nothing: among a call's arguments, in a condition, on a line an expression goes on over.
+        self.assertEqual(names([10, 11, 13, 15, 16, 18]), set())
+        # A line is read in the statement it is part of: the parameters on line 7, the variables of line 9 alone.
+        self.assertEqual(names([7]), {"progress", "step"})
+        self.assertEqual(names([9]), {"i", "row_width", "cursor"})
+        # A branch of a conditional is read from the state the conditional began in: two branches that each open a brace read as one.
+        branched = "void f(void)\n{\n#if A\n    if (x) {\n#else\n    if (y) {\n#endif\n        int inner = 1;\n    }\n    keep(a * b, n);\n    int after = 2;\n}\n"
+        self.assertEqual(casegen.declared_names(branched, [8, 10, 11]), {"inner", "after"})
+        self.assertEqual(casegen.declared_names(branched, [6]), set())
+        # Nesting as deep as the code goes: no recursion on it.
+        deep = "void f(void)\n" + "{\n" * 2000 + "    int deep_name;\n" + "}\n" * 2000
+        self.assertEqual(casegen.declared_names(deep, [2002]), {"deep_name"})
+
+    def test_what_c_writes_around_a_declaration_is_no_name_it_declares(self):
+        names = lambda source: casegen.declared_names(source, range(1, source.count("\n") + 2))
+        # An unnamed parameter holds a type and no name.
+        self.assertEqual(names("int pack(const size_t, unsigned int, const struct span, span_t);\n"), {"pack"})
+        # A compound literal's braces are part of the expression they stand in, among a call's arguments or not.
+        self.assertEqual(names("void f(void)\n{\n    fill((struct span){ planes * row_bytes });\n    last = (struct span){ depth * bytes_per };\n}\n"), {"f"})
+        # A macro that stands for a statement without its `;` ends where the next statement begins.
+        self.assertEqual(names("void f(void)\n{\n    BEGIN_CHECKS\n    do {\n        int tried = 0;\n    } while (0);\n    TRACE(f)\n    int traced = 1;\n}\n"),
+                         {"f", "tried", "traced"})
+        # A linkage specification holds declarations.
+        self.assertEqual(names('#ifdef __cplusplus\nextern "C" {\n#endif\nint open_span(int flags);\n#ifdef __cplusplus\n}\n#endif\n'), {"open_span", "flags"})
+        # Macros before the name of a function or of its pointer (a calling convention), and after a name (a prototype's
+        # parameters, an attribute's arguments, which no parameter list holds).
+        self.assertEqual(names("extern void (CALLCONV *release_hook)(int code);\n"
+                               "struct ops { int (CALLCONV *start)(void *ctx); };\n"
+                               "static const char * CALLCONV span_name(int n);\n"
+                               "static struct span *span_at __P((struct span *, int));\n"
+                               "static int span_width ATTR(4) = 2;\n"),
+                         {"release_hook", "code", "ops", "start", "ctx", "span_name", "n", "span_at", "span_width"})
+        # After one word alone, a parenthesis is a call's arguments: calling what a call returns declares nothing.
+        self.assertEqual(names("void f(void)\n{\n    handler_for(planes * kind)(code);\n}\n"), {"f"})
+
+    def test_the_branches_of_many_conditionals_are_read_together(self):
+        # Every conditional has a line in each of its branches: all are read, in two readings, not one per branch.
+        source = "".join("#if HAVE_%d\nint first_%d;\n#else\nlong second_%d;\n#endif\n" % (n, n, n) for n in range(300))
+        self.assertEqual(casegen.declared_names(source, range(1, source.count("\n") + 1)), {"%s_%d" % (w, n) for n in range(300) for w in ("first", "second")})
+        paths = [((n, b),) for n in range(300) for b in (0, 1)] + [()]
+        self.assertEqual(casegen.readings(paths), [{n: 0 for n in range(300)}, {n: 1 for n in range(300)}])
+        # A line of a conditional nested in another's branch is read with that branch.
+        self.assertEqual(casegen.readings([((0, 1), (1, 0)), ((0, 1), (1, 1)), ((0, 0),)]), [{0: 0}, {0: 1, 1: 0}, {0: 1, 1: 1}])
+
+    def test_a_product_among_a_call_s_arguments_is_a_name_taken_from_the_tree(self):
+        # The tree has the helper the fix calls and no `row_width`, which later code declares.
+        repo = Repo(self.at("src", "p"))
+        tree = SOURCE + "\nvoid wipe(int *v, int n)\n{\n    clear_bytes(v, 0, n);\n}\n"
+        base = repo.commit({"lib/a.c": tree}, "the tree")
+        repo.commit({"lib/b.c": "int row_width = 4;\n"}, "Add a row width")
+        # A fix written on that later code: its call multiplies by `row_width`, which it does not declare.
+        later = repo.commit({"lib/a.c": tree.replace("    store_value(total, n);\n", "    clear_bytes(&total, 0, n * row_width);\n    store_value(total, n);\n")},
+                            "Clear the row first")
+        # One on the tree that declares what it multiplies by.
+        repo.git("checkout", "-q", "--detach", base)
+        own = repo.commit({"lib/a.c": tree.replace("    store_value(total, n);\n", "    int row_width = 4;\n    clear_bytes(&total, 0, n * row_width);\n"
+                                                                               "    store_value(total, n);\n")}, "Clear the row first, by its own width")
+        cases = [{"id": "later", "fix": later, "file": "lib/a.c"}, {"id": "own", "fix": own, "file": "lib/a.c"}]
+        self.assertIn("row_width", casegen.taken_words(repo.path, cases[0]))
+        self.assertNotIn("row_width", casegen.taken_words(repo.path, cases[1]))
+        patches = {c["id"]: casegen.fix_patches(repo.path, c) for c in cases}
+        left = {}
+        live = casegen.live_at(repo.path, base, cases, patches, self.tmp, left)
+        self.assertEqual([c["id"] for c, _, _ in live], ["own"])
+        self.assertEqual(left, {"later": "its fix uses row_width, which the tree lacks and no earlier fix writes: it was written for code the tree does not have"})
+
     def test_a_strict_pattern_is_of_code_alone(self):
         repo = Repo(self.at("src", "p"))
         repo.commit({"lib/a.c": SOURCE}, "the tree")

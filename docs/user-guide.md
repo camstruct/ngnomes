@@ -699,7 +699,11 @@ there under another commit), it does not name, as the commit it fixes
 (`Fixes:`), one the tree does not hold, and every name its added code
 takes from the code it was written on is in the tree or written by an
 earlier fix of the project (a name the fix declares itself, a word of a
-comment and a name the C library defines are taken from nowhere). A fix that uses what an earlier fix wrote
+comment and a name the C library defines are taken from nowhere; a
+name is the fix's own only where C declares one: a declaration, a
+parameter list, the first clause of a `for`, a struct's member, an
+enum's constant, a label or a macro, so a product among a call's
+arguments, in a condition or in a compound literal declares nothing). A fix that uses what an earlier fix wrote
 (a variable it declared) is `stacked` on it, even where its text applies
 alone; one whose names no earlier fix writes was written for code the
 tree does not have, and is left out, named with why in the set

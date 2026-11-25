@@ -118,12 +118,14 @@ INCLUDED = re.compile(r"<[^>\n]*>")
 LITERAL = re.compile(r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'')
 
 
-def code_lines(text):
+def code_lines(text, directives=None):
     """A source's lines as code alone, numbered from 1 (index 0 is empty):
     comments blanked, a block comment across every line it spans, the
     contents of string and character literals blanked, and a preprocessor
     directive's own word, what an inclusion names and `defined` left out,
-    so that what is read of a line is its identifiers and operators."""
+    so that what is read of a line is its identifiers and operators. With
+    `directives` (a dict), the word of each directive line goes into it
+    under the line's number."""
     out, in_comment = [""], False
     for line in (text or "").split("\n"):
         code, i = [], 0
@@ -150,6 +152,8 @@ def code_lines(text):
             i += 1
         s = "".join(code)
         if DIRECTIVE.match(s):
+            if directives is not None:
+                directives[len(out)] = DIRECTIVE.match(s).group(0).strip().lstrip("#").strip()
             s = INCLUDED.sub(" ", DIRECTIVE.sub(" ", s, count=1))
             s = re.sub(r"\bdefined\b", " ", s)
         out.append(s)
@@ -640,29 +644,496 @@ strtoull qsort bsearch abs labs getenv EXIT_SUCCESS EXIT_FAILURE memcpy memmove 
 strcat strncat strcmp strncmp strchr strrchr strstr strdup strndup strerror strspn strcspn strtok assert static_assert isalpha isdigit
 isspace isalnum isxdigit isupper islower isprint toupper tolower PRId8 PRId16 PRId32 PRId64 PRIu8 PRIu16 PRIu32 PRIu64 PRIx8 PRIx16
 PRIx32 PRIx64 PRIdMAX PRIuMAX PRIdPTR PRIuPTR""".split())
-# What a declaration of code reads as, comments and literals blanked: a type
-# (its qualifiers before it), and the name it declares before `=`, `;`,
-# `,`, `[` or `)`; a definition of a function; a macro.
-QUALIFIERS = r"(?:(?:const|volatile|static|extern|register|inline|unsigned|signed|short|long|struct|union|enum)\s+)*"
-DECLARES = re.compile(r"(?:^|[;{(,])\s*" + QUALIFIERS + r"([A-Za-z_]\w*)(?:\s+|\s*\*[\s*]*)(?:const\s+)?([A-Za-z_]\w*)\s*(?=[=;,\[)])", re.M)
-DEFINES = re.compile(r"^\s*(?:(?:static|inline|extern)\s+)*" + QUALIFIERS + r"([A-Za-z_]\w*)[\s*]+([A-Za-z_]\w*)\s*\(", re.M)
-MACRO = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)", re.M)
-# The words that begin a statement, never a type.
-STATEMENT = frozenset("return goto case sizeof else do if while for switch break continue default typedef".split())
+# How the reader of declarations takes code, comments and literals blanked
+# (`code_lines`): identifiers, numbers, the operators that hold an `=` or a
+# second `:` (`==` is no initializer, `::` no label) and any other character
+# alone.
+CTOKEN = re.compile(r"[A-Za-z_]\w*|\.?\d(?:[eEpP][+-]|[\w.])*|->|<<=|>>=|[-+*/%&^|!<>=]=|&&|\|\||\+\+|--|<<|>>|::|\.\.\.|\S")
+IDENTIFIER = re.compile(r"[A-Za-z_]\w*$")
+# The words that begin a statement, never a declaration.
+NOT_DECLARING = frozenset("return goto case default if else while for do switch break continue sizeof _Alignof alignof".split())
+# What stands among a declaration's specifiers, or after a declarator, with arguments of its own.
+ATTRIBUTES = frozenset("__attribute__ __attribute __declspec _Alignas alignas asm __asm __asm__".split())
+# What may stand between a declarator's `*` and its name.
+POINTER_QUALIFIERS = frozenset("const volatile restrict __restrict __restrict__ _Atomic".split())
+# The words of a type that are never a declarator's name, and those that
+# qualify a type and name none (`const size_t`, an unnamed parameter, holds
+# a type and no name).
+TYPE_WORDS = frozenset("void char short int long float double signed unsigned _Bool bool _Complex _Imaginary __int128".split())
+QUALIFIER_WORDS = POINTER_QUALIFIERS | {"register"}
+# What no expression holds outside its parentheses: the words that begin a
+# statement or a declaration. One of them ends a statement that a macro
+# stands for without its `;` (`BEGIN_TEST` before `do {…}` or `int n;`).
+ENDS_EXPRESSION = (NOT_DECLARING - {"sizeof", "_Alignof", "alignof"}) | TYPE_WORDS | QUALIFIER_WORDS | frozenset(
+    "static extern typedef inline auto struct union enum".split())
+OPENS, CLOSES = {"(": ")", "[": "]", "{": "}"}, {")": "(", "]": "[", "}": "{"}
+MACRO = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)(\()?")
 
 
-def declared_names(code, raw=""):
-    """The names some code declares itself: a variable or a parameter
-    (`int n = …`, `char *s;`, `size_t i, j`), a function it defines, a
-    macro it defines (read from `raw`, the lines as written). Read by the
-    shape of a declaration, comments and literals blanked."""
-    out = {m.group(1) for m in MACRO.finditer(raw)}
-    for pattern in (DECLARES, DEFINES):
-        out |= {m.group(2) for m in pattern.finditer(code) if m.group(1) not in STATEMENT}
-    # The further names of a list of declarators: `int i, j;`.
-    for m in re.finditer(r"(?:^|[;{(])\s*" + QUALIFIERS + r"([A-Za-z_]\w*)\s+[^;=()]*?;", code, re.M):
-        if m.group(1) not in STATEMENT and m.group(1) in KEYWORDS:
-            out |= set(re.findall(r"(?:^|,)\s*\**\s*([A-Za-z_]\w*)\s*(?=[,;\[]|$)", m.group(0).split(m.group(1), 1)[1].rstrip(";")))
+class Declarations:
+    """The names a stretch of C code declares, read where C declares them:
+    a declaration at block or file scope (its declarators: `int n = …`,
+    `char *s, **t;`, a function, a type a `typedef` names; the tag of a
+    struct, union or enum it defines or declares alone, and an enum's
+    constants), a member of a struct or union, a parameter of a function a
+    declarator declares, the first clause of a `for`, and a label. Read by
+    the grammar of a declaration over the code's tokens, brackets matched:
+    a statement that is no declaration is an expression, and nothing in
+    one is read, so a product among a call's arguments (`f(a * b)`), in a
+    condition, in an initializer or in a compound literal's braces
+    declares nothing. Code a parenthesis holds (a `;` stands in it: a
+    statement expression, or a macro's argument written as code,
+    `CASE(X, for (int i = 0; …) {…})`) is read as statements, an argument
+    each. A name counts where it stands on a line of `keep` (`out`), and a
+    block or a parameter list that holds none of them is not read. What a
+    range holds inside (a block, a parameter list, an enum's body) is put
+    on a list and read in its turn, so the reading never recurses on how
+    deep the code nests."""
+
+    def __init__(self, tokens, keep):
+        self.t = [t for t, _ in tokens]
+        # How many tokens on a line of `keep`, and how many `;`, stand before each index.
+        self.kept, self.semis, n, s = [0], [0], 0, 0
+        for t, line in tokens:
+            n, s = n + (line in keep), s + (t == ";")
+            self.kept.append(n)
+            self.semis.append(s)
+        self.out, self.match, self.opened, self.todo, stack = set(), {}, {}, [], []
+        # Where on the stack each kind of opener stands, so a closer finds its own at once.
+        places = {o: [] for o in OPENS}
+        for i, t in enumerate(self.t):
+            if t in OPENS:
+                places[t].append(len(stack))
+                stack.append(i)
+            elif t in CLOSES and places[CLOSES[t]]:
+                # A closer pairs with the nearest opener of its kind; the openers above that one stay unpaired.
+                d = places[CLOSES[t]].pop()
+                self.match[stack[d]], self.opened[i] = i, stack[d]
+                for above in stack[d + 1:]:
+                    places[self.t[above]].pop()
+                del stack[d:]
+
+    def read(self, i, end):
+        """The statements between i and end, and every range they open."""
+        self.todo.append((self.statements, i, end))
+        while self.todo:
+            what, i, end = self.todo.pop()
+            what(i, end)
+        return self.out
+
+    def inside(self, what, i, j):
+        """A range for later: between the opener at i and its closer at j, where a kept line is."""
+        if j > i and self.kept[j + 1] > self.kept[i]:
+            self.todo.append((what, i + 1, j))
+
+    def close(self, i, end):
+        """The closer of the opener at i within the range, or i where it has none there."""
+        j = self.match.get(i)
+        return j if j is not None and j < end else i
+
+    def record(self, i):
+        if self.kept[i + 1] > self.kept[i]:
+            self.out.add(self.t[i])
+
+    def statements(self, i, end):
+        while i < end:
+            i = self.statement(i, end)
+
+    def members(self, i, end):
+        """A struct's or a union's body: declarations alone, so no label
+        (`unsigned : 4;` is a bit-field) and the words before a parenthesis
+        a type (`int (CALLCONV *op)(void);`)."""
+        while i < end:
+            i = self.statement(i, end, members=True)
+
+    def statement(self, i, end, members=False):
+        """One statement from i (with `members`, of a struct's body): the index after it."""
+        t, nxt = self.t[i], self.t[i + 1] if i + 1 < end else None
+        if t == "{":
+            j = self.close(i, end)
+            self.inside(self.statements, i, j)
+            return j + 1
+        if t in (";", "}", ")", "]", "else", "do"):
+            return i + 1
+        if t in ("if", "while", "switch"):
+            return self.close(i + 1, end) + 1 if nxt == "(" else i + 1
+        if t == "for" and nxt == "(":
+            j, k = self.close(i + 1, end), i + 2
+            while k < j and self.t[k] != ";":
+                k = self.close(k, j) + 1 if self.t[k] in OPENS else k + 1
+            self.declaration(i + 2, k)
+            return j + 1
+        if t in ("case", "default"):
+            k = i + 1
+            while k < end and self.t[k] not in (":", ";", "{", "}"):
+                k = self.close(k, end) + 1 if self.t[k] in OPENS else k + 1
+            return k + 1 if k < end and self.t[k] == ":" else max(k, i + 1)
+        if not members and IDENTIFIER.match(t) and nxt == ":" and t not in NOT_DECLARING:
+            # A label.
+            self.record(i)
+            return i + 2
+        if t == "extern" and nxt == '"':
+            # A linkage specification (`extern "C" {`, `extern "C" int f(void);`): what it holds is read as it is.
+            k = i + 1
+            while k < end and self.t[k] == '"':
+                k += 1
+            return k
+        k = self.declaration(i, end, declares=members)
+        return k if k is not None and k > i else self.expression(i, end)
+
+    def declaration(self, i, end, single=False, bodies=True, declares=False):
+        """A declaration from i (with `single`, a parameter: one declarator,
+        named or not, to the end of the range): its names recorded, and
+        the index after it; None where what stands at i declares nothing.
+        With `bodies` a function it declares may have its body after it.
+        `declares`: only a declaration stands here (a struct's body), as in
+        a parameter list."""
+        k, tagged, tag, run, specified = i, False, None, [], i
+        while k < end:
+            t = self.t[k]
+            if t in ("struct", "union", "enum"):
+                tagged, tag, k = True, None, k + 1
+                if k < end and IDENTIFIER.match(self.t[k]):
+                    tag, k = k, k + 1
+                if k < end and self.t[k] == "{":
+                    # A definition declares its tag; a struct's or a union's members are declarations of their own, an enum's constants its own.
+                    if tag is not None:
+                        self.record(tag)
+                    j = self.close(k, end)
+                    self.inside(self.enumerators if t == "enum" else self.members, k, j)
+                    k = j + 1
+                # A name comes after the specifier: the words before it qualify the type.
+                specified = k
+            elif t in ATTRIBUTES and k + 1 < end and self.t[k + 1] == "(":
+                k = self.close(k + 1, end) + 1
+            elif IDENTIFIER.match(t) and t not in NOT_DECLARING:
+                run.append(k)
+                k += 1
+            else:
+                break
+        nxt = self.t[k] if k < end else None
+        # The words are a type for certain where only a declaration stands,
+        # and where no expression begins with them: two words, a tag, a word of a type.
+        typed = single or declares or tagged or len(run) > 1 or bool(run and self.t[run[-1]] in TYPE_WORDS)
+        if nxt == "*" or (nxt == "(" and self.grouped(k, end, typed) is not None):
+            # The words before are the type, and the declarator follows them.
+            if not run and not tagged:
+                return None
+            start = k
+        elif nxt in ("=", ";", ",", "[", "(", ":", None):
+            # The last word is the declarator's name, and the words before it the type.
+            if not run or run[-1] < specified:
+                # `struct s;` declares its tag alone; `const struct s`, an unnamed parameter, names nothing.
+                if not tagged or nxt not in (";", None):
+                    return None
+                if tag is not None and nxt == ";" and not run:
+                    self.record(tag)
+                return k + 1 if nxt == ";" else k
+            if len(run) == 1 and not tagged:
+                return None
+            # Unless it is a word of the type, or the words before it only
+            # qualify a type: an unnamed parameter (`unsigned int`, `const
+            # size_t`) holds a type and names nothing.
+            if self.t[run[-1]] in TYPE_WORDS or (single and not tagged and all(self.t[r] in QUALIFIER_WORDS for r in run[:-1])):
+                return end if single else None
+            start = run[-1]
+            # Before a macro's arguments rather than parameters (`int width ATTR(4);`, `int count __P((int));`), the
+            # name is the word before the macro's.
+            if nxt == "(" and not self.parameter_list(k, end) and (len(run) > 2 or (tagged and len(run) > 1 and run[-2] >= specified)):
+                start = run[-2]
+        else:
+            return None
+        return self.declarators(start, end, single, bodies)
+
+    def grouped(self, k, end, typed=True):
+        """Where the declarator that the parenthesis at k holds begins, when
+        it holds one of a pointer to a function or to an array
+        (`(*handler)(int)`, `(*rows)[4]`): a `*`, a name, the suffixes of its
+        own, and a suffix after the parenthesis. After words that are a
+        type for certain (`typed`), macros may stand before the `*` (a
+        calling convention: `void (CALLCONV *fn)(int)`); after one word
+        alone they would be a call's arguments (`f(a * b)(c)`). None where
+        it holds no such declarator."""
+        j = self.close(k, end)
+        if j == k:
+            return None
+        m = k + 1
+        while typed and m < j and IDENTIFIER.match(self.t[m]) and self.t[m] not in NOT_DECLARING:
+            m += 1
+        if m >= j or self.t[m] != "*":
+            return None
+        star = m
+        while m < j and (self.t[m] == "*" or self.t[m] in POINTER_QUALIFIERS):
+            m += 1
+        if m < j and IDENTIFIER.match(self.t[m]):
+            m += 1
+        while m < j and self.t[m] in ("[", "("):
+            m = self.close(m, j) + 1
+        return star if m == j and j + 1 < end and self.t[j + 1] in ("(", "[") else None
+
+    def parameter_list(self, k, end):
+        """Whether the parenthesis at k may hold a function's parameters: a
+        parameter list holds declarations, so it neither begins with a
+        parenthesis (`__P((int a))`) nor holds a number or a literal at its
+        own depth (`ATTR(1)`, `FORMAT(printf, 1, 2)`), which a macro's
+        arguments may."""
+        j = self.close(k, end)
+        if j == k or self.t[k + 1] == "(":
+            return False
+        m = k + 1
+        while m < j:
+            t = self.t[m]
+            if t[0].isdigit() or t[0] in "\"'.":
+                return t == "..."
+            m = self.close(m, j) + 1 if t in OPENS else m + 1
+        return True
+
+    def declarators(self, k, end, single, bodies):
+        """The declarators of a declaration from k, each name recorded: the
+        index after the declaration, or None where the first is no
+        declarator (what follows it is no `=`, `,`, `;`, a bit-field's `:`
+        or a function's body)."""
+        first = True
+        while True:
+            k, name, function = self.declarator(k, end)
+            # A function's declarator may be followed by an old-style definition's parameters, read below.
+            k = self.attributes(k, end, words=single or not function)
+            t = self.t[k] if k < end else None
+            body = function and first and bodies and not single and t is not None and (t == "{" or bool(IDENTIFIER.match(t)))
+            if (t not in ("=", ":", ",", ";", None) and not body) or (name is None and not single):
+                return None if first else k
+            if name is not None:
+                self.record(name)
+            if single:
+                return end
+            if t in ("=", ":"):
+                k = self.initializer(k + 1, end)
+                t = self.t[k] if k < end else None
+            if t == ",":
+                k, first = k + 1, False
+                continue
+            if t == ";":
+                return k + 1
+            if body:
+                # An old-style definition declares its parameters before its body.
+                while k < end and self.t[k] != "{":
+                    j = self.declaration(k, end, bodies=False)
+                    if j is None or j <= k:
+                        break
+                    k = j
+                if k < end and self.t[k] == "{":
+                    j = self.close(k, end)
+                    self.inside(self.statements, k, j)
+                    return j + 1
+            return k
+
+    def attributes(self, k, end, words):
+        """The index after the attributes that follow a declarator at k:
+        `__attribute__((…))` and its like and, with `words`, attribute
+        macros (`void *ctx UNUSED`, `char buf[8] ATTR(x)`) where the
+        declaration goes on after them. After a name alone (`int n
+        UNUSED`) such a macro reads as the name: C's grammar does not tell
+        it from `unsigned long n` without the macro's definition."""
+        while k + 1 < end and self.t[k] in ATTRIBUTES and self.t[k + 1] == "(":
+            k = self.close(k + 1, end) + 1
+        m = k
+        while words and m < end and IDENTIFIER.match(self.t[m]) and self.t[m] not in NOT_DECLARING:
+            m += 1
+            if m < end and self.t[m] == "(":
+                m = self.close(m, end) + 1
+        return m if m > k and (m == end or self.t[m] in ("=", ":", ",", ";")) else k
+
+    def declarator(self, k, end):
+        """One declarator from k: (the index after it, the index of its name,
+        or None for one that names nothing, whether it has a parameter
+        list). A declarator in parentheses holds another one: each is
+        entered in turn, and its suffixes are read on the way out."""
+        name, function, around = None, False, []
+        while True:
+            while k < end and (self.t[k] == "*" or self.t[k] in POINTER_QUALIFIERS):
+                k += 1
+            star = self.grouped(k, end) if k < end and self.t[k] == "(" else None
+            if star is None:
+                break
+            around.append((k, end))
+            k, end = star, self.close(k, end)
+        m = k
+        while m < end and IDENTIFIER.match(self.t[m]) and self.t[m] not in NOT_DECLARING and self.t[m] not in ATTRIBUTES:
+            m += 1
+        if m > k + 1 and m < end and self.t[m] == "(" and self.parameter_list(m, end):
+            # Macros stand before a function's name (`char * CALLCONV get_name(void)`): its name is the word
+            # before its parameters. Before a macro's arguments (`*node_at __P((struct tree *))`) it is the first.
+            k = m - 1
+        if k < end and IDENTIFIER.match(self.t[k]) and self.t[k] not in NOT_DECLARING:
+            name, k = k, k + 1
+        while True:
+            while k < end and self.t[k] in ("[", "("):
+                j = self.close(k, end)
+                if self.t[k] == "(":
+                    function = True
+                    self.inside(self.parameters, k, j)
+                k = max(j, k) + 1
+            if not around:
+                return k, name, function
+            opened, end = around.pop()
+            k = self.close(opened, end) + 1
+
+    def parameters(self, i, j):
+        """The parameters between i and j: each a declaration of one
+        declarator. A list a macro's parentheses hold (`NAME((int a))`) is
+        read as one."""
+        start = k = i
+        while k <= j:
+            if k == j or self.t[k] == ",":
+                if k > start:
+                    if self.t[start] == "(" and self.close(start, k) == k - 1:
+                        self.inside(self.parameters, start, k - 1)
+                    else:
+                        self.declaration(start, k, single=True)
+                start = k = k + 1
+            elif self.t[k] in OPENS:
+                k = self.close(k, j) + 1
+            else:
+                k += 1
+
+    def enumerators(self, i, j):
+        """The constants an enum's body declares: the name an item begins
+        with, followed by its value's `=`, the next item's `,` or the end
+        (a macro the body invokes for an item, `ITEM(NAME, 3),`, is none)."""
+        k, item = i, True
+        while k < j:
+            if item and IDENTIFIER.match(self.t[k]) and (k + 1 == j or self.t[k + 1] in ("=", ",")):
+                self.record(k)
+            item = self.t[k] == ","
+            k = self.close(k, j) + 1 if self.t[k] in OPENS else k + 1
+
+    def arguments(self, i, j):
+        """The arguments between i and j, split as the preprocessor splits
+        a macro's, each read as statements."""
+        start = k = i
+        while k <= j:
+            if k == j or self.t[k] == ",":
+                self.todo.append((self.statements, start, k))
+                start = k = k + 1
+            else:
+                k = self.close(k, j) + 1 if self.t[k] in OPENS else k + 1
+
+    def group(self, k, end):
+        """The index after the bracket at k. A parenthesis that holds a `;`
+        holds code (a statement expression, `({ int t = f(x); t; })`, or a
+        macro's argument written as code), read as its arguments; one that
+        holds none holds expressions alone, a compound literal's braces
+        among them (`f((struct span){ a * b })`)."""
+        j = self.close(k, end)
+        if self.t[k] == "(" and j > k and self.semis[j] > self.semis[k]:
+            self.inside(self.arguments, k, j)
+        return j + 1
+
+    def initializer(self, k, end):
+        """The index of the `,` or `;` that ends an initializer from k, or the range's end."""
+        while k < end and self.t[k] not in (",", ";"):
+            k = self.group(k, end) if self.t[k] in OPENS else k + 1
+        return k
+
+    def expression(self, i, end):
+        """The index after an expression statement from i: past its `;`; at
+        a word no expression holds (`ENDS_EXPRESSION`: what went before was
+        a macro that stands for a statement); or at a `{` that opens a
+        block after a macro's name and arguments (`list_for_each(pos,
+        head) {`, `FOREVER {`: a macro that stands for a loop's head).
+        Braces after anything else (a cast, an operator) are a compound
+        literal's or an initializer's, part of the expression."""
+        k = i
+        while k < end:
+            t = self.t[k]
+            if t == ";":
+                return k + 1
+            if k > i and (t in ENDS_EXPRESSION or (t == "{" and self.after_head(k, i))):
+                return k
+            k = self.group(k, end) if t in OPENS else k + 1
+        return max(k, i + 1)
+
+    def after_head(self, k, i):
+        """Whether the `{` at k follows, in the statement from i, a macro's
+        name, or its name and its arguments."""
+        p = k - 1
+        if self.t[p] == ")":
+            p = self.opened.get(p, i) - 1
+        return p >= i and bool(IDENTIFIER.match(self.t[p])) and self.t[p] not in NOT_DECLARING
+
+
+def readings(paths):
+    """As few readings of a source as cover the lines whose conditional
+    branches `paths` gives (each a tuple of (conditional, branch) pairs,
+    every conditional a line stands in): each a choice of one branch per
+    conditional, the first where it names none. A line goes into the first
+    reading whose choices agree with its own, so lines in the later
+    branches of many conditionals are read together, not once each."""
+    out = []
+    for want in sorted(set(paths)):
+        for choice in out:
+            if all(choice.get(c, b) == b for c, b in want):
+                choice.update(want)
+                break
+        else:
+            out.append(dict(want))
+    return out
+
+
+def declared_names(text, lines):
+    """The names that the lines `lines` (numbered from 1) of a C source
+    declare themselves: a variable, a parameter, a function, a type or a
+    member a declaration there names (`Declarations`), and a macro a
+    directive there defines, with its parameters and what its body
+    declares. The source is read as code (`code_lines`), whole, so a
+    line is read in the statement it is part of: a line that continues
+    an expression declares nothing. A directive and the lines it
+    continues on are no code of the file. A reading takes one branch of
+    every conditional (`readings`): one that holds a line where it can,
+    else the first, so two branches that each open a brace read as one."""
+    directives = {}
+    code = code_lines(text, directives)
+    raw = (text or "").split("\n")
+    keep = {n for n in lines if 0 < n < len(code)}
+    ends = lambda n: n <= len(raw) and raw[n - 1].rstrip().endswith("\\")
+    out, path, inside, cond, n = set(), {}, [], 0, 1
+    while n < len(code):
+        word = directives.get(n)
+        if word is None:
+            path[n] = tuple((c, b) for c, b in inside)
+            n += 1
+            continue
+        span = [n]
+        while ends(span[-1]) and span[-1] + 1 < len(code):
+            span.append(span[-1] + 1)
+        if word in ("if", "ifdef", "ifndef"):
+            inside.append([cond, 0])
+            cond += 1
+        elif word in ("elif", "elifdef", "elifndef", "else") and inside:
+            inside[-1][1] += 1
+        elif word == "endif" and inside:
+            inside.pop()
+        elif word == "define" and keep & set(span):
+            # A macro: its name and parameters where the directive stands, and what its body declares.
+            m = MACRO.match(raw[n - 1])
+            tokens = [(t, s) for s in span for t in CTOKEN.findall(code[s]) if t != "\\"]
+            if m and tokens and tokens[0][0] == m.group(1):
+                reader = Declarations(tokens, keep)
+                body = reader.close(1, len(tokens)) + 1 if m.group(2) and len(tokens) > 1 and tokens[1][0] == "(" else 1
+                if n in keep:
+                    out.add(m.group(1))
+                    out |= {t for t, _ in tokens[2:body - 1] if IDENTIFIER.match(t)} if body > 1 else set()
+                out |= reader.read(body, len(tokens))
+        n = span[-1] + 1
+    order, tokens_of = sorted(path), {}
+    for choice in readings(path[n] for n in keep if n in path):
+        tokens = []
+        for s in order:
+            if all(choice.get(c, 0) == b for c, b in path[s]):
+                if s not in tokens_of:
+                    tokens_of[s] = CTOKEN.findall(code[s])
+                tokens.extend((t, s) for t in tokens_of[s])
+        out |= Declarations(tokens, keep).read(0, len(tokens))
     return out
 
 
@@ -671,8 +1142,8 @@ def added_words(repo, sha):
     """The identifiers of the code one fixing commit adds to the product's
     sources and headers, read as code in the files it writes (`code_lines`:
     a line in a block comment is no code wherever the comment opened), and
-    of them the names that code declares itself (`declared_names`):
-    (words, declared)."""
+    of them the names that code declares itself, each read in the file it
+    is written in (`declared_names`): (words, declared)."""
     names = fix_files(repo, sha)
     if not names:
         return frozenset(), frozenset()
@@ -681,10 +1152,10 @@ def added_words(repo, sha):
         if f["deleted"]:
             continue
         text = git(repo, "show", "%s:%s" % (sha, path))
-        code, raw = code_lines(text), text.split("\n")
+        code = code_lines(text)
         added = "\n".join(code[n] for n in f["added"] if n < len(code))
         words |= set(WORD.findall(added)) - KEYWORDS
-        declared |= declared_names(added, "\n".join(raw[n - 1] for n in f["added"] if 0 < n <= len(raw)))
+        declared |= declared_names(text, f["added"])
     return frozenset(words), frozenset(declared)
 
 
@@ -740,9 +1211,10 @@ def taken_words(repo, case, patches=None):
     identifiers of the code its commits add (`added_words`, comments aside)
     that the tree it was written on (the parent of its first commit)
     holds. A name the fix brings in itself (a variable, a parameter, a
-    function or a macro it declares) is not one, and nor is a name the C
-    standard library defines (`LIBC`), which no code of the tree need
-    hold. A tree that holds none of one of them does not hold the code the
+    function, a type, a member, an enum's constant, a label or a macro it
+    declares, where C declares it: `declared_names`) is not one, and nor
+    is a name the C standard library defines (`LIBC`), which no code of
+    the tree need hold. A tree that holds none of one of them does not hold the code the
     fix was written for. The lines around the change are not read as the
     tree's: they are the tree the fix was written on, which may be later
     code."""
