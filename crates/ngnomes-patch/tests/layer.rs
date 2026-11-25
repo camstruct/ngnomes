@@ -1126,6 +1126,36 @@ fn every_replay_alone(cmds: &[String]) -> usize {
 /// emptied reproducer directory holding its own files alone, so one whose
 /// build makes nothing runs nothing, never its sibling's binary. The
 /// directory is left with every reproducer's files, as `prepare` left it.
+/// A record an earlier version stored with a header before each source
+/// and script is replayed as it ran: the header taken off, a script's `#!`
+/// line its first again and every line where the commands that edit it by
+/// number put it. A file stored as it ran is replayed byte for byte.
+#[tokio::test]
+async fn a_record_is_replayed_as_it_ran_whatever_header_it_was_stored_with() {
+    use ngnomes_patch::upstream::replays;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), scripted());
+    seed(&root, &store, c.scan, &cfg);
+    let mut r = store.reproducers(c.scan).unwrap().remove(0);
+    let cand = store.candidates(c.scan).unwrap().remove(0);
+    let (source, script) = ("#include \"pkt.h\"\nint main(void){ unsigned char d[80]={0}; pkt_t *p = pkt_new(); return pkt_parse(p, d, 65); }\n", "#!/bin/bash\nset -euo pipefail\nexec ./.ngnomes-repro/repro\n");
+    let head = |shell: bool| ngnomes_repro::agent::header(&cand, &r, "$NGNOMES_CFLAGS", shell, false);
+    let stored = [format!("{}{source}", head(false)), format!("{}{script}", head(true))];
+    r.files = vec![".ngnomes-repro/repro.c".into(), ".ngnomes-repro/run.sh".into()];
+    r.artifacts = stored.iter().map(|s| store.put_artifact(c.scan, "reproducer-source", "test", s.as_bytes()).unwrap().id).collect();
+    store.replace_reproducers(c.scan, vec![r.clone()]).unwrap();
+    let job = replays(&c).await.unwrap().remove(0);
+    let files: Vec<(String, String)> = job.reproducers[0].files.clone();
+    assert_eq!(files, vec![(".ngnomes-repro/repro.c".to_string(), source.to_string()), (".ngnomes-repro/run.sh".to_string(), script.to_string())]);
+    // Stored as it ran: replayed byte for byte.
+    r.artifacts = [source, script].iter().map(|s| store.put_artifact(c.scan, "reproducer-source", "test", s.as_bytes()).unwrap().id).collect();
+    store.replace_reproducers(c.scan, vec![r]).unwrap();
+    assert_eq!(replays(&c).await.unwrap().remove(0).reproducers[0].files, files);
+    fs::remove_dir_all(&root).ok();
+}
+
 #[tokio::test]
 async fn a_patch_is_validated_without_the_plain_build_and_each_reproducer_alone() {
     use ngnomes_patch::upstream::replays;

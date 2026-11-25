@@ -51,16 +51,18 @@ impl PatchLayer {
     }
 }
 
-/// Reproducer files from the artifact store (headers included; they are
-/// comments). Artifacts of kind `reproducer-source` follow `files` order.
+/// Reproducer files from the artifact store, as they ran: an earlier
+/// version stored each source and script with a header before its text
+/// (one that pushed a script's `#!` line off the first, and shifted every
+/// line a command edits by number), which is taken off
+/// (`agent::without_header`). Artifacts of kind `reproducer-source` follow
+/// `files` order.
 pub(crate) fn reproducer_files(ctx: &LayerContext, kinds: &HashMap<String, String>, r: &Reproducer) -> Vec<(String, String)> {
     let sources: Vec<&String> = r.artifacts.iter().filter(|id| kinds.get(*id).map(|k| k == "reproducer-source").unwrap_or(false)).collect();
     r.files
         .iter()
         .zip(sources.iter())
-        // A header written before `*/` in a command was escaped ends its
-        // comment early; such a file never compiled here.
-        .filter_map(|(path, id)| ctx.store.artifact_bytes(ctx.scan, id).ok().flatten().map(|b| (path.clone(), ngnomes_repro::agent::repair_header(&String::from_utf8_lossy(&b)))))
+        .filter_map(|(path, id)| ctx.store.artifact_bytes(ctx.scan, id).ok().flatten().map(|b| (path.clone(), ngnomes_repro::agent::without_header(&String::from_utf8_lossy(&b)))))
         .collect()
 }
 

@@ -445,7 +445,7 @@ impl Layer for ReportLayer {
                 }
                 if let Some(b) = ctx.store.artifact_bytes(ctx.scan, id)? {
                     let name = path.rsplit('/').next().unwrap_or(path);
-                    write_dir(&dir.join("reproducer"), name, &portable_source(&b, &c, &r, &flags))?;
+                    write_dir(&dir.join("reproducer"), name, &portable_source(&b, &c, &r, &flags, Some(path)))?;
                     copied.push((*id).clone());
                     if input.as_deref() == Some(path.as_str()) {
                         if let Ok(raw) = ngnomes_repro::fuzz::unhex(&String::from_utf8_lossy(&b)) {
@@ -640,14 +640,19 @@ pub fn sanitized_build_commands(profile: &ngnomes_core::domain::BuildProfile, sa
 /// A reproducer source for the report: the code-generated header the
 /// reproduction stage wrote (harness variables, container paths) replaced
 /// by one whose commands a maintainer can run.
-pub fn portable_source(bytes: &[u8], c: &VulnerabilityCandidate, r: &Reproducer, flags: &str) -> Vec<u8> {
+pub fn portable_source(bytes: &[u8], c: &VulnerabilityCandidate, r: &Reproducer, flags: &str, path: Option<&str>) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(bytes) else { return bytes.to_vec() };
-    let shell = text.starts_with("# nGnomes minimal reproducer");
-    if !shell && !text.starts_with("/* nGnomes minimal reproducer") {
-        return bytes.to_vec();
-    }
-    let body = without_coverage_calls(strip_header(text, shell));
-    format!("{}{body}", ngnomes_repro::agent::header(c, r, flags, shell, true)).into_bytes()
+    // The file as it ran: a header an earlier version stored, or one the
+    // report put on before, is taken off and put on again.
+    let body = ngnomes_repro::agent::without_header(text);
+    let shell = match (path.and_then(ngnomes_repro::agent::headed_as), body.len() != text.len()) {
+        (Some(shell), _) => shell,
+        (None, true) => text.starts_with("# nGnomes minimal reproducer") || text.starts_with("#!"),
+        // A file of another kind, or one with no header that the report
+        // did not put there (the peer, the observer): as it is.
+        (None, false) => return bytes.to_vec(),
+    };
+    ngnomes_repro::agent::headed(&without_coverage_calls(&body), &ngnomes_repro::agent::header(c, r, flags, shell, true)).into_bytes()
 }
 
 /// Evidence text with the container's workdir prefix removed, so frames
@@ -677,18 +682,6 @@ fn without_coverage_calls(text: &str) -> String {
 
 /// The source after its code-generated header: past the first `*/` line
 /// for C, past the leading `#` lines for shell.
-fn strip_header(text: &str, shell: bool) -> &str {
-    if shell {
-        let mut rest = text;
-        while rest.starts_with('#') {
-            rest = rest.split_once('\n').map(|(_, r)| r).unwrap_or("");
-        }
-        rest
-    } else {
-        text.split_once("*/\n").map(|(_, r)| r).unwrap_or(text)
-    }
-}
-
 /// The allocation failure a stored record's reproduction injects, read
 /// as Layer 4 reads it: a replay of a campaign's input from the files its
 /// commands name and the requests its own cap refused (`texts` are the
@@ -753,16 +746,40 @@ mod injection_tests {
 
 #[cfg(test)]
 mod portable_tests {
-    use super::strip_header;
+    use super::portable_source;
+    use ngnomes_core::domain::{now, CodeLocation, CweFamily, ExpectedSignal, Reproducer, Severity, VulnerabilityCandidate};
 
+    fn candidate() -> VulnerabilityCandidate {
+        VulnerabilityCandidate {
+            id: uuid::Uuid::new_v4(), title: "t".into(), cwe: None, family: CweFamily::Spatial, severity: Severity::High,
+            primary_location: CodeLocation { file: "src/pkt.c".into(), line_start: 7, line_end: 14 }, function: None, function_name: "pkt_parse".into(),
+            landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![],
+            supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, triage: None, trigger: Default::default(), created_at: now(),
+        }
+    }
 
+    /// A reproducer's own source or script is headed for its reader with
+    /// its commands, whether it was stored as it ran or, by an earlier
+    /// version, with a header before its text: a header is never put on
+    /// twice, a script's `#!` line stays its first, and a file of another
+    /// kind is left as it is.
     #[test]
-    fn the_generated_header_is_stripped_and_the_body_kept() {
-        let c = "/* nGnomes minimal reproducer — t (candidate x)\n * Build: cc $NGNOMES_CFLAGS a.c\n */\n#include <stdio.h>\nint main(void) { return 0; }\n";
-        assert_eq!(strip_header(c, false), "#include <stdio.h>\nint main(void) { return 0; }\n");
-        let sh = "# nGnomes minimal reproducer — t (candidate x)\n# Run:   sh run.sh\n#\nset -e\n./bin < input\n";
-        assert_eq!(strip_header(sh, true), "set -e\n./bin < input\n");
-        assert_eq!(strip_header("int x;\n", false), "int x;\n");
+    fn a_reproducer_file_is_headed_once_for_its_reader() {
+        let (c, mut r) = (candidate(), Reproducer::new(uuid::Uuid::nil()));
+        r.build_and_run = "Build: cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c -o .ngnomes-repro/repro\nRun:   sh .ngnomes-repro/run.sh".into();
+        let render = |text: &str, path: Option<&str>| String::from_utf8(portable_source(text.as_bytes(), &c, &r, "-g", path)).unwrap();
+        let source = "#include <stdio.h>\nint main(void) { return 0; }\n";
+        let headed = render(source, Some(".ngnomes-repro/repro.c"));
+        assert!(headed.starts_with("/* nGnomes minimal reproducer — t") && headed.ends_with(source) && headed.contains("Build: cc -g"), "{headed}");
+        assert_eq!(render(&headed, None), headed, "headed again, once");
+        let stored = format!("{}{source}", ngnomes_repro::agent::header(&c, &r, "$NGNOMES_CFLAGS", false, false));
+        assert_eq!(render(&stored, Some(".ngnomes-repro/repro.c")), headed, "an earlier version's stored header is taken off");
+        let script = "#!/bin/bash\nset -e\n./bin < input\n";
+        let headed = render(script, Some(".ngnomes-repro/run.sh"));
+        assert!(headed.starts_with("#!/bin/bash\n# nGnomes minimal reproducer — t") && headed.ends_with("set -e\n./bin < input\n"), "{headed}");
+        assert_eq!(render(&headed, None), headed);
+        assert_eq!(render("41 42 43\n", Some(".ngnomes-repro/input.hex")), "41 42 43\n");
+        assert_eq!(render("int peer;\n", None), "int peer;\n", "a file the report did not head");
     }
 
     #[test]

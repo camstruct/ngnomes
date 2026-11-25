@@ -122,10 +122,12 @@ fn runs_summary(state: &ReproState) -> String {
         .join("\n")
 }
 
-/// Code-generated header for a reproducer file.
+/// Code-generated header for a reproducer file, for its reader: the
+/// report heads each of the reproducer's own sources and scripts with it
+/// (`headed`). The record's files are stored as they ran, byte for byte.
 /// `portable` renders the commands for a reader outside the container
 /// (flags spelled out, coverage dropped, paths relative to the project
-/// root; see `portable`); the stored reproducer keeps what actually ran.
+/// root; see `portable`).
 pub fn header(c: &VulnerabilityCandidate, rep: &Reproducer, flags: &str, shell: bool, portable: bool) -> String {
     let (open, line, close) = if shell { ("#", "# ", "") } else { ("/*", " * ", " */") };
     let mut s = format!("{line}Defect: {} in {}() at {} (family {})\n", c.cwe.as_ref().map(|x| x.0.as_str()).unwrap_or("CWE-?"), c.function_name, c.primary_location.file.display(), c.family.as_str());
@@ -154,15 +156,52 @@ pub fn header(c: &VulnerabilityCandidate, rep: &Reproducer, flags: &str, shell: 
 
 const PURPOSE: &str = "Purpose: demonstrate the defect for triage and patch verification only.";
 
-/// A stored C reproducer whose header comment ends early (a `*/` inside a
-/// recorded command) made compilable again. Other text is returned as is.
-pub fn repair_header(text: &str) -> String {
-    if !text.starts_with("/* nGnomes minimal reproducer") {
-        return text.to_string();
+/// Whether a reproducer file is one `header` is for, and how: a C or C++
+/// source (`Some(false)`) or a shell script (`Some(true)`); `None` for any
+/// other file (an input, a header file), which no header is put on.
+pub fn headed_as(path: &str) -> Option<bool> {
+    if [".c", ".cc", ".cpp", ".cxx"].iter().any(|e| path.ends_with(e)) {
+        Some(false)
+    } else if path.ends_with(".sh") {
+        Some(true)
+    } else {
+        None
     }
-    let Some(purpose) = text.find(&format!("\n * {PURPOSE}\n")) else { return text.to_string() };
-    let (head, rest) = text.split_at(purpose);
-    format!("/*{}{rest}", head[2..].replace("*/", "*\\/"))
+}
+
+/// A reproducer file with `header` put on it for its reader: before its
+/// text, or a script's after its `#!` line, which must stay the first.
+pub fn headed(content: &str, header: &str) -> String {
+    match content.strip_prefix("#!").and_then(|_| content.split_once('\n')) {
+        Some((shebang, rest)) => format!("{shebang}\n{header}{rest}"),
+        None => format!("{header}{content}"),
+    }
+}
+
+/// A reproducer file without the header code put on it, as it ran: an
+/// earlier version stored each source and script with one before its text
+/// (where it pushed a script's `#!` line off the first), and the report
+/// puts one after a script's `#!` line. A replay runs the file as it ran,
+/// whichever it is given; a file with no such header is returned as is.
+pub fn without_header(text: &str) -> String {
+    let (shebang, rest) = match text.strip_prefix("#!").and_then(|_| text.split_once('\n')) {
+        Some((line, rest)) if rest.starts_with("# nGnomes minimal reproducer") => (Some(line), rest),
+        _ => (None, text),
+    };
+    let body = if rest.starts_with("/* nGnomes minimal reproducer") {
+        // To the close after the last line, wherever a recorded command's
+        // own `*/` ended the comment before it.
+        rest.split_once(&format!("\n * {PURPOSE}\n */\n")).map(|(_, body)| body)
+    } else if rest.starts_with("# nGnomes minimal reproducer") {
+        rest.split_once(&format!("\n# {PURPOSE}\n")).map(|(_, body)| body.strip_prefix('\n').unwrap_or(body))
+    } else {
+        None
+    };
+    match (shebang, body) {
+        (Some(line), Some(body)) => format!("{line}\n{body}"),
+        (None, Some(body)) => body.to_string(),
+        _ => text.to_string(),
+    }
 }
 
 trait Short {
@@ -601,14 +640,10 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
         }
         reproducer.approach = Some(approach);
     }
-    for (p, content) in &files {
-        let shell = !(p.ends_with(".c") || p.ends_with(".cc") || p.ends_with(".cpp") || p.ends_with(".cxx") || p.ends_with(".h"));
-        let bytes = if p.ends_with(".c") || p.ends_with(".cc") || p.ends_with(".cpp") || p.ends_with(".cxx") || p.ends_with(".sh") {
-            format!("{}{content}", header(rep, &reproducer, &flags, shell, false))
-        } else {
-            content.clone()
-        };
-        if let Some(id) = evidence.put("reproducer-source", bytes.as_bytes()) {
+    // The files as they ran, byte for byte: what the confirmation ran, and
+    // what a replay runs. The report heads them for their reader.
+    for (_, content) in &files {
+        if let Some(id) = evidence.put("reproducer-source", content.as_bytes()) {
             reproducer.artifacts.push(id);
         }
     }

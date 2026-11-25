@@ -3171,13 +3171,22 @@ mod tests {
         assert_eq!(h.matches("*/").count(), 1, "{h}");
         assert!(h.ends_with(" */\n") && h.contains("/usr/lib/*\\/libfoo.so*"), "{h}");
         // A script's header is line comments: nothing to protect.
-        assert!(crate::agent::header(&c, &r, "-g", true, false).contains("/usr/lib/*/libfoo.so*"));
-        // A stored file written before is made compilable again, once.
-        let broken = format!("{}int main(void) {{ return 0; }} /* done */\n", h.replace("*\\/", "*/"));
-        let fixed = crate::agent::repair_header(&broken);
-        assert_eq!(fixed, format!("{h}int main(void) {{ return 0; }} /* done */\n"));
-        assert_eq!(crate::agent::repair_header(&fixed), fixed);
-        assert_eq!(crate::agent::repair_header("int x;\n"), "int x;\n");
+        let sh = crate::agent::header(&c, &r, "-g", true, false);
+        assert!(sh.contains("/usr/lib/*/libfoo.so*"));
+        // A file an earlier version stored with a header is the file as it ran
+        // without it, a header whose comment a command's `*/` ended early too.
+        let body = "int main(void) { return 0; } /* done */\n";
+        for stored in [format!("{h}{body}"), format!("{}{body}", h.replace("*\\/", "*/"))] {
+            assert_eq!(crate::agent::without_header(&stored), body);
+        }
+        // A script's: its `#!` line, which the header pushed off the first, is its first again.
+        let script = "#!/bin/bash\nset -e\n\n./r\n";
+        assert_eq!(crate::agent::without_header(&format!("{sh}{script}")), script);
+        assert_eq!(crate::agent::without_header(&crate::agent::headed(script, &sh)), script, "a header after its `#!` line");
+        assert!(crate::agent::headed(script, &sh).starts_with("#!/bin/bash\n# nGnomes minimal reproducer"));
+        for plain in ["int x;\n", "#!/bin/sh\n./r\n", "# a comment of the script's own\n./r\n"] {
+            assert_eq!(crate::agent::without_header(plain), plain);
+        }
     }
 
     #[tokio::test]
