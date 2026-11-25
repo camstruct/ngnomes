@@ -143,7 +143,7 @@ class Quotes(unittest.TestCase):
         # Quoted with its escapes written once more, it could be any of them.
         self.assertEqual(setscore.quoted_lines('emit: write_text(out_stream, \\"\\\\n\\");', lines, 1, 3), [])
 
-    def test_a_line_is_found_whole_never_as_the_head_or_tail_of_a_longer_one(self):
+    def test_a_line_is_found_whole_by_the_quote_s_tokens(self):
         # A statement written over two lines (11 and 12) whose first line is
         # the head of line 3: a quote of line 3 quotes neither 11 nor 12.
         lines = ["int set_name(struct obj *o, const unsigned char *p)", "{", "    o->body.data_len = read_u16(p);", "    p += 2;",
@@ -156,6 +156,15 @@ class Quotes(unittest.TestCase):
         lines = ["void f(void)", "{", "    count_bytes(buf, n);", "}"]
         self.assertEqual(setscore.quoted_lines("f: recount_bytes(buf, n);", lines, 1, 4), [])
         self.assertEqual(setscore.quoted_lines("f: if (k) count_bytes(buf, n);", lines, 1, 4), [3])
+        # What tokens cannot tell apart: a line that is the whole-token tail
+        # of a longer line of its function is read as quoted too. Line 12,
+        # the second half of the statement split over 11 and 12, stands
+        # whole in a quote of line 3; a function can hold the same code
+        # split and whole, where this reading is the right one.
+        lines = ["int set_name(struct obj *o, const unsigned char *p)", "{", "    o->hdr = alloc_body(o);", "    p += 2;",
+                 "    skip_padding(&p);", "    check_magic(o, p);", "    log_change(o, 1);", "    note_length(o);", "    validate_body(o);",
+                 "    reset_cursor(o);", "    o->body.data", "        = alloc_body(o);", "    copy_body(o->body.data, p, o->body.count);", "    return 0;", "}"]
+        self.assertEqual(setscore.quoted_lines("set_name: o->hdr = alloc_body(o);", lines, 1, 15), [3, 12])
 
     def test_a_line_that_begins_or_ends_with_an_operator_is_found_whole_too(self):
         # Two statements written over two lines each, split at their `=`:

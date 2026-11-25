@@ -576,15 +576,19 @@ def stands_in(line, text):
     """Whether a line of code stands whole in a quote's text: at an
     occurrence that begins where a token of the text begins and ends where
     one ends (`token_bounds`), so the characters around it are none the
-    line could continue into. A line is then never found as the head or
-    the tail of a longer one, whatever it begins or ends with: not
-    `o->body.data` in `o->body.data_len = n;` (an identifier the line's
-    last one runs into), `o->body.data =` in `o->body.data == n` nor
-    `= read(p);` in `o->len += read(p);` (an operator its `=` is part
-    of), the first line of a statement written over two in the tail of
-    another. Where the quote runs two lines together with an escape it
-    writes out (`…;\\nnext(x);`), the escape is a token of its own: the
-    line after it stands whole, and none begins inside it."""
+    line could continue into. A line is then never found inside a token
+    of the quote, whatever it begins or ends with: not `o->body.data` in
+    `o->body.data_len = n;` (an identifier the line's last one runs
+    into), `o->body.data =` in `o->body.data == n` nor `= read(p);` in
+    `o->len += read(p);` (an operator its `=` is part of). What tokens
+    cannot tell apart is a line that is the whole-token head or tail of
+    a longer line of its function: half of a statement written over two
+    lines (`= alloc_body(o);`) is found in a quote of
+    `o->hdr = alloc_body(o);`, which is right where a function holds the
+    same code split and whole, and is read as quoted. Where the quote
+    runs two lines together with an escape it writes out
+    (`…;\\nnext(x);`), the escape is a token of its own: the line after
+    it stands whole, and none begins inside it."""
     if not line:
         return False
     starts, ends = token_bounds(text)
