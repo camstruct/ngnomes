@@ -1024,7 +1024,12 @@ memory role that does not call the allocator.
 A prediction that holds is recorded as an assertion failure with a `watchpoint`,
 `breakpoint` or `peer` signature. A run that could not be observed (no debugger, the
 object optimised out, no hardware watchpoint) is recorded as *unobserved*, which is
-neither a match nor silence. Code installs the debugger into the variant image when
+neither a match nor silence. So is a triggering run that shows the state while its
+control does not set it apart (the control never reached the watch, ended on a
+signal, was cut short, or shows the same state), and a credential that leaked with
+no coverage to say whose code sent it: nothing was decided, and with a fix in, a
+replay whose triggering run still shows the state reads as one that could not run,
+never as the state gone. Code installs the debugger into the variant image when
 it is missing.
 
 **Fuzzing** serves a defect reached through bytes the target parses, whose exact

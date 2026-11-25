@@ -1708,7 +1708,10 @@ pub enum ObservationStatus {
     #[default]
     NotHeld,
     /// The run could not be observed (no debugger, the program died
-    /// first, the object could not be located): nothing is known.
+    /// first, the object could not be located), or what it showed could
+    /// not be decided (a control that does not set the state apart, a
+    /// credential leaked with no coverage to say whose code sent it):
+    /// nothing is known.
     Unobserved,
 }
 
