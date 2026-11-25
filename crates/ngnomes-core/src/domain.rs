@@ -2872,6 +2872,15 @@ pub struct SourceInventory {
     /// inventory written before they were kept, and not written then.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub digests: std::collections::BTreeMap<PathBuf, String>,
+    /// The SHA-256 of every file of the tree a container's copy receives,
+    /// as the inventory layer read it: ignored and hidden files included,
+    /// `.git`, the data directory and the project's `.ngnomes` aside, a
+    /// link by its target. What a build reads is all of it, not the
+    /// sources alone: a table a source includes, a template a configure
+    /// step fills, a header the ignore rules hide. Empty in an inventory
+    /// written before they were kept.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub files: std::collections::BTreeMap<PathBuf, String>,
 }
 
 #[cfg(test)]

@@ -1738,7 +1738,11 @@ async fn a_check_refuses_a_tree_the_scan_did_not_read() {
     inventory::InventoryLayer.run(&ct).await.unwrap();
     let one = store.inventory(c.scan).unwrap().unwrap();
     assert_eq!(one.sources, vec![PathBuf::from("src/pkt.c")]);
-    assert_eq!(same_tree(&c), Ok(Compared::Digests { sources: inv.sources.len() }));
+    // And of every file a container receives, which the check compares whole.
+    let files = one.files.len();
+    assert!(one.files.contains_key(&PathBuf::from("Makefile")) && files > inv.sources.len(), "{:?}", one.files.keys());
+    assert_eq!(same_tree(&c), Ok(Compared::Files { files }));
+    assert!(same_tree(&c).unwrap().whole());
     // An edit of a source outside the scanned file, which keeps its size.
     let main = fs::read_to_string(root.join("src/main.c")).unwrap();
     fs::write(root.join("src/main.c"), main.replace("\"x\", 1", "\"y\", 1")).unwrap();
@@ -1753,7 +1757,12 @@ async fn a_check_refuses_a_tree_the_scan_did_not_read() {
     fs::remove_file(root.join("test/test_pkt.c")).unwrap();
     assert!(same_tree(&c).unwrap_err().contains("test/test_pkt.c is not in"));
     fs::write(root.join("test/test_pkt.c"), TEST_C).unwrap();
-    assert_eq!(same_tree(&c), Ok(Compared::Digests { sources: inv.sources.len() }));
+    assert_eq!(same_tree(&c), Ok(Compared::Files { files }));
+    // A file that is no source: what a build reads is all of it.
+    fs::write(root.join("Makefile"), "all:\n\tcc -Iinclude -Isrc -DLIMIT=9 src/pkt.c src/main.c -o pkt\n").unwrap();
+    assert!(same_tree(&c).unwrap_err().contains("Makefile in"));
+    fs::write(root.join("Makefile"), "all:\n\tcc -Iinclude -Isrc src/pkt.c src/main.c -o pkt\ntest:\n\tcc -Iinclude -Isrc src/pkt.c test/test_pkt.c -o t && ./t\n").unwrap();
+    assert_eq!(same_tree(&c), Ok(Compared::Files { files }));
     store.put_inventory(c.scan, inv.clone()).unwrap();
     // Neither digests nor facts: nothing shows what the scan read.
     let bare = Arc::new(MemoryStore::new());

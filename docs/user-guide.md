@@ -780,10 +780,14 @@ then says nothing, and a base that does not apply or build leaves the
 case unchecked; the record holds what the base did. The check refuses
 a tree other than the one the scan read: its recorded root, the sources
 its inventory lists, and what the tree holds, by the digest the
-inventory recorded of every C and C++ source of the tree, whatever the
-scan targeted (the facts were read from all of them, and each container
-copies the whole tree; an edit that keeps a file's size, as a fix's
-often does, is seen, and so is a source added or gone), or, in a scan
+inventory recorded of every file of the tree a container receives
+(ignored and hidden ones included, `.git`, the data directory and the
+project's `.ngnomes` aside),
+whatever the scan targeted (the facts were read from all of them, and
+each container copies the whole tree; an edit that keeps a file's size,
+as a fix's often does, is seen, and so is a file added or gone); in a
+scan whose inventory recorded the digests of its C and C++ sources
+alone, in part, by those; or, in a scan
 whose inventory was written before those were kept, in part: by the
 bodies and signatures of the functions its facts recorded, the sizes of
 the sources it lists, and the whole content of every file a record of

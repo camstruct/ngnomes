@@ -307,8 +307,104 @@ pub fn with_digests(scope: &ScanScope) -> Result<SourceInventory> {
     Ok(inv)
 }
 
+/// The SHA-256 of every file of the tree at `root` a container's copy of
+/// it receives (`docker cp` takes the tree whole): ignored and hidden files
+/// included, `.git` and nGnomes' own directories aside (the data directory
+/// `data_dir`, and the project's `.ngnomes`, which holds its configuration
+/// and, by default, its data), which change as a scan runs and which no
+/// build reads. A link is digested by its target's path, and a file that
+/// cannot be read as unreadable. Each file is read in pieces, so a large
+/// one never sits whole in memory.
+pub fn file_digests(root: &Path, data_dir: Option<&Path>) -> Result<std::collections::BTreeMap<PathBuf, String>> {
+    use sha2::{Digest, Sha256};
+    let root = root.canonicalize().map_err(|e| Error::Other(format!("project root {}: {e}", root.display())))?;
+    let data = data_dir.map(|d| d.canonicalize().unwrap_or_else(|_| d.to_path_buf()));
+    let own = root.join(ngnomes_core::config::PROJECT_DATA_DIR);
+    let mut out = std::collections::BTreeMap::new();
+    let walker = WalkBuilder::new(&root).standard_filters(false).follow_links(false).filter_entry(move |e| e.file_name() != ".git" && e.path() != own && data.as_deref().is_none_or(|d| e.path() != d)).build();
+    let digest_of = |path: &Path| -> std::io::Result<String> {
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut std::fs::File::open(path)?, &mut hasher)?;
+        Ok(format!("{:x}", hasher.finalize()))
+    };
+    for entry in walker {
+        let entry = entry.map_err(|e| Error::Other(format!("walking {}: {e}", root.display())))?;
+        let Some(kind) = entry.file_type() else { continue };
+        let rel = entry.path().strip_prefix(&root).unwrap_or(entry.path()).to_path_buf();
+        let digest = if kind.is_symlink() {
+            std::fs::read_link(entry.path()).map(|t| format!("link:{:x}", Sha256::digest(t.to_string_lossy().as_bytes()))).unwrap_or_else(|_| "unreadable".into())
+        } else if kind.is_file() {
+            digest_of(entry.path()).unwrap_or_else(|_| "unreadable".into())
+        } else {
+            continue;
+        };
+        out.insert(rel, digest);
+    }
+    Ok(out)
+}
+
+/// How a tree was found to hold what a scan read (`held`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// Every file a container receives, by its digest, with none added or
+    /// gone (`SourceInventory::files`).
+    Files { files: usize },
+    /// Every C and C++ source of the tree, by its digest, with none added
+    /// or gone; the other files were not digested when the inventory was
+    /// read (`SourceInventory::digests`).
+    Sources { sources: usize },
+}
+
+/// Whether the tree at `scope`'s root holds what the scan whose inventory
+/// is `inv` read, by the digests the inventory recorded: of every file a
+/// container receives where it kept them, else of every source of the
+/// tree. `Ok(None)`: the inventory recorded no digests, which says
+/// nothing. `Err` says what differs. `data_dir` is the scan's data
+/// directory, which no container receives.
+pub fn held(scope: &ScanScope, inv: &SourceInventory, data_dir: Option<&Path>) -> std::result::Result<Option<Held>, String> {
+    let root = &scope.root;
+    if !inv.files.is_empty() {
+        let now = file_digests(root, data_dir).map_err(|e| e.to_string())?;
+        for (path, recorded) in &inv.files {
+            match now.get(path) {
+                None => return Err(format!("{} is not in {}, and was when the scan read the tree", path.display(), root.display())),
+                Some(d) if d != recorded => return Err(format!("{} in {} does not hold what the scan read: its digest differs from the one its inventory recorded", path.display(), root.display())),
+                Some(_) => {}
+            }
+        }
+        if let Some(path) = now.keys().find(|p| !inv.files.contains_key(*p)) {
+            return Err(format!("{} is in {}, and was not when the scan read the tree", path.display(), root.display()));
+        }
+        return Ok(Some(Held::Files { files: inv.files.len() }));
+    }
+    if inv.digests.is_empty() {
+        return Ok(None);
+    }
+    if let Some(path) = inv.sources.iter().find(|p| !inv.digests.contains_key(*p)) {
+        return Err(format!("the scan's inventory holds no digest of {}", path.display()));
+    }
+    // Every source of the tree the inventory read, the ones it lists among them.
+    for (path, recorded) in &inv.digests {
+        let now = match std::fs::read(root.join(path)) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(format!("{} is not in {}, and the scan read it", path.display(), root.display())),
+            Err(e) => return Err(format!("{} could not be read in {}: {e}", path.display(), root.display())),
+        };
+        use sha2::{Digest, Sha256};
+        if format!("{:x}", Sha256::digest(&now)) != *recorded {
+            return Err(format!("{} in {} does not hold what the scan read: its digest differs from the one its inventory recorded", path.display(), root.display()));
+        }
+    }
+    // And nothing beside them: a source added since (a header found first on an include path) changes what is built.
+    if let Some(path) = whole_tree(scope).map_err(|e| e.to_string())?.sources.iter().find(|p| !inv.digests.contains_key(*p)) {
+        return Err(format!("{} is in {}, and was not when the scan read the tree", path.display(), root.display()));
+    }
+    Ok(Some(Held::Sources { sources: inv.digests.len() }))
+}
+
 /// The always-first layer: resolves and persists the inventory, with the
-/// digest of every source of the tree (`with_digests`).
+/// digest of every source of the tree (`with_digests`) and of every file a
+/// container receives (`file_digests`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct InventoryLayer;
 
@@ -320,7 +416,14 @@ impl Layer for InventoryLayer {
 
     async fn run(&self, ctx: &LayerContext) -> Result<LayerReport> {
         let scope = ctx.scope.clone();
-        let inv = tokio::task::spawn_blocking(move || with_digests(&scope)).await.map_err(|e| Error::Other(format!("inventory task failed: {e}")))??;
+        let data_dir = ctx.config.data_dir_for(&ctx.scope.root);
+        let inv = tokio::task::spawn_blocking(move || -> Result<SourceInventory> {
+            let mut inv = with_digests(&scope)?;
+            inv.files = file_digests(&scope.root, Some(&data_dir))?;
+            Ok(inv)
+        })
+        .await
+        .map_err(|e| Error::Other(format!("inventory task failed: {e}")))??;
         let summary = format!(
             "{} source file(s), {} build file(s), {} evidence file(s), {} KiB",
             inv.sources.len(),
@@ -375,6 +478,49 @@ pub(crate) mod tests {
             kind,
             operator: "cam".into(),
         }
+    }
+
+    /// The tree is compared by every file a container receives: a table a
+    /// source includes, a header the ignore rules hide, a file added where
+    /// they hide it, are what a build reads as much as a source. `.git` and
+    /// the data directory are no container's.
+    #[test]
+    fn a_tree_is_held_by_every_file_a_container_receives() {
+        let root = fixture_project();
+        for (p, body) in [("src/table.inc", "1, 2, 3, 4,"), ("vendor/limits.h", "#define LIMIT 4\n")] {
+            fs::write(root.join(p), body).unwrap();
+        }
+        let data = root.join(".ngnomes");
+        let sc = scope(&root, ScanKind::Full);
+        let mut inv = with_digests(&sc).unwrap();
+        inv.files = file_digests(&root, Some(&data)).unwrap();
+        let has = |p: &str| inv.files.contains_key(&PathBuf::from(p));
+        assert!(has("src/table.inc") && has("vendor/limits.h") && has("vendor/dep.c") && has(".gitignore") && has(".github/workflows/ci.yml"), "{:?}", inv.files.keys());
+        assert!(!has(".git/config") && !has(".ngnomes/config.toml"), "{:?}", inv.files.keys());
+        // The project's own `.ngnomes` holds its configuration wherever the data directory is.
+        let elsewhere = file_digests(&root, Some(&std::env::temp_dir().join("ngnomes-data-elsewhere"))).unwrap();
+        assert_eq!(elsewhere, inv.files);
+        assert_eq!(held(&sc, &inv, Some(&data)), Ok(Some(Held::Files { files: inv.files.len() })));
+        // The scan's own data changes as it runs: never compared.
+        fs::write(data.join("events.jsonl"), "{}\n").unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(held(&sc, &inv, Some(&data)).is_ok());
+        for (p, body) in [("src/table.inc", "1, 2,"), ("vendor/limits.h", "#define LIMIT 9\n")] {
+            let before = fs::read_to_string(root.join(p)).unwrap();
+            fs::write(root.join(p), body).unwrap();
+            assert!(held(&sc, &inv, Some(&data)).unwrap_err().contains(&format!("{p} in")), "{p}");
+            fs::write(root.join(p), before).unwrap();
+        }
+        fs::write(root.join("vendor/extra.c"), "int extra;\n").unwrap();
+        assert!(held(&sc, &inv, Some(&data)).unwrap_err().contains("vendor/extra.c is in"));
+        fs::remove_file(root.join("vendor/extra.c")).unwrap();
+        // An inventory of the sources' digests alone compares the sources: the table is not one.
+        inv.files.clear();
+        fs::write(root.join("src/table.inc"), "9, 9,").unwrap();
+        assert_eq!(held(&sc, &inv, Some(&data)), Ok(Some(Held::Sources { sources: inv.digests.len() })));
+        inv.digests.clear();
+        assert_eq!(held(&sc, &inv, Some(&data)), Ok(None));
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
