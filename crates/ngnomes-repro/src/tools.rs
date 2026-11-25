@@ -813,7 +813,14 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     // The first execution that no report ended and that did not end on
     // its own: what it would have shown is not known.
     let mut unfinished: Option<String> = None;
-    for _ in 0..n {
+    // A report that is not the predicted one ends its execution, not the
+    // run: a defect a stateful family is repeated for may show on a later
+    // execution, and a run that stopped at the first other report would
+    // read as silence it never showed. The first such report is kept, with
+    // the coverage of its own execution, for a run in which no execution
+    // shows the predicted one. A timeout ends the run, as before.
+    let mut other: Option<(Observed, ngnomes_sandbox::CommandOutput, Option<String>)> = None;
+    for k in 0..n {
         if settings.coverage {
             let _ = sandbox.exec(&coverage::reset_command(), &ExecOptions::timeout(120)).await;
         }
@@ -836,15 +843,38 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         if unfinished.is_none() && !done {
             unfinished = outcome::unfinished(&out, &obs);
         }
+        if done && k + 1 < n && obs.outcome != ReproOutcome::HangTimeout && !predicted_by(target, &obs) {
+            if other.is_none() {
+                let coverage = if settings.coverage { Some(dumped(sandbox, target).await?) } else { None };
+                other = Some((obs, out, coverage));
+            }
+            continue;
+        }
         last_out = Some(out);
         observed = Some(obs);
         if done {
             break;
         }
     }
-    if !observed.as_ref().is_some_and(hit) {
-        if let Some((obs, out)) = went_past_only {
-            (observed, last_out) = (Some(obs), Some(out));
+    // Coverage after the last execution: the predicted report there is the
+    // run's, by the same judge the record is made with.
+    let mut dump = if settings.coverage { Some(dumped(sandbox, target).await?) } else { None };
+    let last_matched = observed.as_ref().is_some_and(|o| hit(o) && {
+        let mut reach = dump.as_deref().and_then(|text| coverage::reachability(text, &target.file, &target.function, target.range, &target.coverage_lines(), &target.tree_files())).unwrap_or_default();
+        ran_by_frames(target, o, &mut reach);
+        judge(target, o, &reach).0 || judge_went_past(target, o, &reach).is_some()
+    });
+    // No execution showed the predicted report: the first other report is
+    // what the run showed, with its own execution's coverage; else, where
+    // the last execution showed no report, the first that only went past
+    // misaligned accesses.
+    if !last_matched {
+        if let Some((obs, out, coverage)) = other.take() {
+            (observed, last_out, dump) = (Some(obs), Some(out), coverage);
+        } else if !observed.as_ref().is_some_and(hit) {
+            if let Some((obs, out)) = went_past_only {
+                (observed, last_out) = (Some(obs), Some(out));
+            }
         }
     }
     record.exit_code = last_out.as_ref().and_then(|o| o.exit_code);
@@ -888,11 +918,9 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
             record.artifacts.push(id);
         }
     }
-    // Coverage after the last execution.
-    if settings.coverage {
-        let dump = sandbox.exec(&coverage::dump_command(&target.file), &ExecOptions::timeout(300)).await?;
-        let text = if dump.stdout.contains("DUMPED") { sandbox.read_file(coverage::DUMP_PATH).await.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default() } else { String::new() };
-        if let Some(r) = coverage::reachability(&text, &target.file, &target.function, target.range, &target.coverage_lines(), &target.tree_files()) {
+    // The coverage of the execution the run is recorded as.
+    if let Some(text) = &dump {
+        if let Some(r) = coverage::reachability(text, &target.file, &target.function, target.range, &target.coverage_lines(), &target.tree_files()) {
             if let Some(id) = evidence.put("coverage", text.as_bytes()) {
                 record.artifacts.push(id);
             }
@@ -920,6 +948,21 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
                 obs.recovered_reports.remove(k);
             }
             (obs.outcome, obs.signature, obs.report) = (went_past.outcome, went_past.signature, went_past.report);
+        }
+    }
+    // A matched run an earlier execution of which ended on another report:
+    // that report is a signal of its own, kept with its own evidence, as it
+    // would have been had the run ended there.
+    let mut went_on = None;
+    if let Some((o, out, _)) = other.take() {
+        went_on = o.signature.as_ref().map(|s| format!("{} {}", s.tool, s.kind));
+        if obs.further.is_none() {
+            let mut artifacts = record.artifacts.clone();
+            artifacts.extend(evidence.put("run-log", out.describe().as_bytes()));
+            if !o.report.is_empty() {
+                artifacts.extend(evidence.put("sanitizer-report", o.report.as_bytes()));
+            }
+            obs.further = Some(Box::new(outcome::Further { observed: o, artifacts }));
         }
     }
     // A defect no sanitizer reports: the run is repeated under the
@@ -986,6 +1029,9 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     if let Some(note) = last_out.as_ref().and_then(|o| own_timeout_note(o, run, limit)) {
         report.push_str(&note);
     }
+    if let Some(other) = &went_on {
+        report.push_str(&format!("note: an earlier execution ended on {other}, which is not the predicted report: the run went on to its next execution, and that report is kept as a signal of its own\n"));
+    }
     if let Some(why) = &record.unfinished {
         report.push_str(&format!("unfinished: {why}; a run that did not end on its own shows nothing either way, and is never read as silence\n"));
     }
@@ -1026,6 +1072,23 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         report.push_str(&ngnomes_agent::truncate(&f.observed.report, 3000));
     }
     Ok((record, Some(obs), report))
+}
+
+/// Whether an execution's report is the one the candidate predicts, as far
+/// as the judge can say without the coverage only the run's end dumps: an
+/// execution that it is not is no reason to end a run whose executions are
+/// there because the defect may show only on some of them.
+fn predicted_by(target: &Target, obs: &Observed) -> bool {
+    let mut reach = ngnomes_core::domain::ReachabilitySignals::default();
+    ran_by_frames(target, obs, &mut reach);
+    judge(target, obs, &reach).0 || judge_went_past(target, obs, &reach).is_some()
+}
+
+/// The coverage dump of the execution just made, as text: empty where the
+/// build wrote none.
+async fn dumped(sandbox: &dyn Sandbox, target: &Target) -> Result<String> {
+    let dump = sandbox.exec(&coverage::dump_command(&target.file), &ExecOptions::timeout(300)).await?;
+    Ok(if dump.stdout.contains("DUMPED") { sandbox.read_file(coverage::DUMP_PATH).await.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default() } else { String::new() })
 }
 
 /// What an execution of a sampled run showed (`hang::command`): a run the
@@ -2253,6 +2316,41 @@ mod tests {
                 assert!(record.unfinished.as_deref().unwrap().contains(says) && text.contains("unfinished: "), "{text}");
             }
         }
+    }
+
+    /// A report that is not the predicted one ends its execution, not the
+    /// run: a stateful defect that shows on a later execution is the run's,
+    /// and the other report a signal of its own. A run in which no
+    /// execution shows the predicted report is recorded as the first other
+    /// one, once every execution was made; a run of one execution ends on
+    /// its report, as ever.
+    #[tokio::test]
+    async fn a_report_that_is_not_the_predicted_one_ends_no_run() {
+        let (ev, _) = evidence();
+        let run = ".ngnomes-repro/repro";
+        let mut temporal = (*target()).clone();
+        temporal.candidate.family = CweFamily::Temporal;
+        let uaf = "==1==ERROR: AddressSanitizer: heap-use-after-free on address 0x6\nREAD of size 1\n    #0 0x1 in inflate /work/inflate.c:1234:9\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:20\n\nSUMMARY: AddressSanitizer: heap-use-after-free\n";
+        let leak = "==1==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 8 byte(s) in 1 object(s) allocated from:\n    #0 0x1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x2 in inflate /work/inflate.c:700:3\n    #2 0x3 in main /work/.ngnomes-repro/repro.c:5\n\nSUMMARY: AddressSanitizer: 8 byte(s) leaked in 1 allocation(s).\n";
+        let made = |answers: Vec<(i32, &'static str)>, repeat: u32| {
+            let (temporal, ev) = (temporal.clone(), ev.clone());
+            async move {
+                let sb = ScriptedSandbox::new();
+                sb.on_sequence(run, answers).on_stdout("gcov", "NO_GCDA");
+                execute_run(&sb, &temporal, &settings(), &ev, 0, "", run, Some(repeat), None, None).await.unwrap()
+            }
+        };
+        // A leak at exit, then the use after free: the run's, and the leak a signal of its own.
+        let (record, obs, text) = made(vec![(1, leak), (1, uaf)], 3).await;
+        assert!(record.matched_expected && record.executions == 2 && record.signature.as_ref().is_some_and(|s| s.kind == "heap-use-after-free"), "{text}");
+        assert_eq!(obs.and_then(|o| o.further).and_then(|f| f.observed.signature).map(|s| s.tool), Some("lsan".into()));
+        assert!(text.contains("note: an earlier execution ended on lsan leak"), "{text}");
+        // A leak at exit, and nothing after it: every execution made, recorded as the leak.
+        let (record, _, text) = made(vec![(1, leak), (0, ""), (0, "")], 3).await;
+        assert!(!record.matched_expected && record.executions == 3 && record.signature.as_ref().is_some_and(|s| s.tool == "lsan") && record.unfinished.is_none(), "{text}");
+        // One execution allowed: it ends the run.
+        let (record, _, _) = made(vec![(1, leak), (1, uaf)], 1).await;
+        assert!(!record.matched_expected && record.executions == 1);
     }
 
     #[test]
