@@ -297,19 +297,10 @@ async fn live_a_campaign_finds_the_planted_overflow_and_its_replay_is_judged() {
     let (again, _, report) = execute_run(live.repro.as_ref(), &own, &live.tool.settings, &live.tool.evidence, 1, "", &run, None, None, None).await.unwrap();
     assert!(again.matched_expected, "{report}");
 
-    // The record's files as Layer 4 stores them, a C source headed by its
-    // build and run, and its commands, in a fresh container.
-    let mut rep = ngnomes_core::domain::Reproducer::new(live.target.candidate.id);
-    rep.sanitizer = Variant::AddressUndefined.name().into();
-    rep.build_and_run = format!("Build: {build}\nRun:   {run}\nExecutions: 1");
-    rep.signature = again.signature.clone();
-    let flags = Variant::AddressUndefined.flags(true);
-    let stored: Vec<(String, String)> = files
-        .iter()
-        .filter(|(p, _)| fuzz::in_replay(p, &build, &run))
-        .map(|(p, c)| (p.clone(), if p.ends_with(".c") { format!("{}{c}", ngnomes_repro::agent::header(&live.target.candidate, &rep, &flags, false, false)) } else { c.clone() }))
-        .collect();
-    assert!(stored.iter().any(|(p, c)| p.ends_with(".c") && c.starts_with("/* nGnomes minimal reproducer")) && stored.iter().any(|(p, _)| p.ends_with(".hex")), "{stored:?}");
+    // The record's files as Layer 4 stores them, as they ran, and its
+    // commands, in a fresh container.
+    let stored: Vec<(String, String)> = files.iter().filter(|(p, _)| fuzz::in_replay(p, &build, &run)).cloned().collect();
+    assert!(stored.iter().any(|(p, _)| p.ends_with(".c")) && stored.iter().any(|(p, _)| p.ends_with(".hex")), "{stored:?}");
     let fresh = live.provider.create(&SandboxSpec::new(live.tree.0.clone(), Some(live.image.clone()), false, "fuzz-live-fresh")).await.unwrap();
     let settings = standard_settings(fresh.as_ref()).await;
     build_rec(fresh.as_ref(), "cc", &Variant::AddressUndefined.flags(true)).await;

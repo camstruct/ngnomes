@@ -115,7 +115,7 @@ fn seed(root: &Path, store: &MemoryStore, scan: Uuid, cfg: &Config) -> (Uuid, Uu
     r.files = vec![".ngnomes-repro/repro.c".into()];
     r.artifacts = vec![src.id];
     r.reachability = ReachabilitySignals { known: true, file_reached: true, function_reached: true, lines_reached: vec![9], lines_expected: vec![9], ..Default::default() };
-    r.runs = vec![RunRecord { iteration: 0, build_command: BUILD.into(), run_command: RUN.into(), executions: 1, repeat: Some(1), exit_code: Some(1), outcome: ReproOutcome::SanitizerError, signature: Some(sig), matched_expected: true, reachability: r.reachability.clone(), artifacts: vec![], duration_ms: 1, observation: None, peer: None, campaign: None, capped_allocation: None }];
+    r.runs = vec![RunRecord { iteration: 0, build_command: BUILD.into(), run_command: RUN.into(), executions: 1, repeat: Some(1), exit_code: Some(1), outcome: ReproOutcome::SanitizerError, signature: Some(sig), matched_expected: true, reachability: r.reachability.clone(), artifacts: vec![], duration_ms: 1, observation: None, peer: None, campaign: None, capped_allocation: None, unfinished: None }];
     r.build_and_run = format!("Build: {BUILD}\nRun:   {RUN}");
     store.put_reproducer(scan, r).unwrap();
     (cand.id, cluster.id)
@@ -289,6 +289,13 @@ fn scripted() -> Arc<ScriptedSandbox> {
     sb
 }
 
+/// The cluster's reproducers fire on the unpatched tree, the first `times`
+/// times one is run: the patch layer replays each there before any edit,
+/// and only one that fires there can show that a patch silences it.
+fn fires_unpatched(sb: &ScriptedSandbox, times: usize) {
+    sb.on_sequence(RUN, vec![(1, OVERFLOW_AT_9); times]);
+}
+
 /// The project's suite with the new test in it: passes on the pristine
 /// variant image, in the working container and on the patched tree, and
 /// fails on the unpatched tree.
@@ -304,6 +311,7 @@ async fn patches_validates_on_fresh_trees_and_records_everything() {
     let mut cfg = Config::default();
     cfg.pipeline.max_parallel_agents = 1;
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     suite_detects(&sb);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     let (cand, cluster) = seed(&root, &store, c.scan, &cfg);
@@ -395,6 +403,7 @@ async fn a_standalone_driver_is_accepted_only_after_the_suite_proved_unable() {
     cfg.pipeline.max_parallel_agents = 1;
     // `make test` passes everywhere, the unpatched tree included.
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     seed(&root, &store, c.scan, &cfg);
     let report = PatchLayer::new().run(&c).await.unwrap();
@@ -418,6 +427,7 @@ async fn a_run_that_ends_on_a_refused_record_keeps_the_suites_the_tree_bears_out
     cfg.pipeline.max_parallel_agents = 1;
     cfg.patch.tests_max_steps = 3;
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     suite_detects(&sb);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     seed(&root, &store, c.scan, &cfg);
@@ -439,6 +449,7 @@ async fn without_conventions_the_test_is_best_effort_and_nothing_is_cached() {
     let mut cfg = Config::default();
     cfg.pipeline.max_parallel_agents = 1;
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     seed(&root, &store, c.scan, &cfg);
     let report = PatchLayer::new().run(&c).await.unwrap();
@@ -463,6 +474,7 @@ async fn judge_rejection_keeps_the_patch_unaccepted() {
     cfg.pipeline.max_parallel_agents = 1;
     cfg.patch.max_iterations = 1;
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     suite_detects(&sb);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     seed(&root, &store, c.scan, &cfg);
@@ -489,6 +501,7 @@ async fn the_next_iteration_is_given_the_last_validation_report() {
     cfg.pipeline.max_parallel_agents = 1;
     cfg.patch.max_iterations = 2;
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     suite_detects(&sb);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     seed(&root, &store, c.scan, &cfg);
@@ -510,6 +523,7 @@ async fn edits_the_agent_never_validated_are_validated_once_by_code() {
     cfg.pipeline.max_parallel_agents = 1;
     cfg.patch.max_iterations = 1;
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     // Pristine baseline, the patched tree, the unpatched tree with the test.
     sb.on_sequence("make test", vec![(0, ""), (0, ""), (2, "test_too_long failed")]);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
@@ -537,6 +551,7 @@ async fn a_validation_the_agent_did_not_submit_still_goes_to_the_judge() {
         // validate_patch is the seventh and last step; submit_patch would be the eighth.
         cfg.patch.step_schedule = vec![7];
         let sb = scripted();
+        fires_unpatched(&sb, 1);
         suite_detects(&sb);
         let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
         seed(&root, &store, c.scan, &cfg);
@@ -565,6 +580,7 @@ async fn a_validation_the_agent_did_not_submit_still_goes_to_the_judge() {
     cfg.patch.max_iterations = 2;
     cfg.patch.step_schedule = vec![8, 7];
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     // Pristine baseline; then per iteration the working container, the patched tree and the unpatched one.
     sb.on_sequence("make test", vec![(0, ""), (0, ""), (0, ""), (2, "test_too_long failed"), (0, ""), (0, ""), (2, "test_too_long failed")]);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
@@ -600,6 +616,7 @@ async fn validated_edits_a_stopped_agent_left_are_judged_only_when_the_judge_can
             cfg.patch.max_tokens_per_cluster = 7 * 120;
         }
         let sb = scripted();
+        fires_unpatched(&sb, 1);
         suite_detects(&sb);
         let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
         seed(&root, &store, c.scan, &cfg);
@@ -636,6 +653,7 @@ async fn unvalidated_edits_a_stopped_model_left_are_accepted_only_on_the_checks(
         cfg.patch.max_iterations = 1;
         cfg.patch.judge = judge;
         let sb = scripted();
+        fires_unpatched(&sb, 1);
         // Pristine baseline, the patched tree, the unpatched tree with the test.
         sb.on_sequence("make test", vec![(0, ""), (0, ""), (2, "test_too_long failed")]);
         let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
@@ -675,6 +693,52 @@ async fn a_reproducer_that_does_not_build_on_the_unpatched_tree_ends_the_cluster
     fs::remove_dir_all(&root).ok();
 }
 
+/// A reproducer that builds and does not fire on the unpatched tree, in
+/// the patch layer's own container (it found the plain library, its
+/// signal needs other limits), shows nothing by its silence on a patched
+/// tree: a patch that changes nothing would pass for one that mends the
+/// defect. It is left out of the patch work, and with none left that
+/// fires nothing is attempted.
+#[tokio::test]
+async fn a_reproducer_silent_on_the_unpatched_tree_shows_no_patch_works() {
+    // Silent on the unpatched tree: nothing is attempted.
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new("root_cause");
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = scripted();
+    suite_detects(&sb);
+    sb.on(RUN, 0, "");
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let report = PatchLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("accepted 0 of 1 patch(es)"), "{}", report.summary);
+    assert_eq!(llm.count("ROOT-CAUSE PATCH"), 0, "no patch could be shown to work, so none is attempted");
+    let p = &store.patches(c.scan).unwrap()[0];
+    assert!(p.diff.is_empty() && !p.validation.is_accepted());
+    assert!(p.notes.contains("no reproducer of the cluster fires on the unpatched tree") && p.notes.contains("NotReproduced, exit status Some(0)"), "{}", p.notes);
+    fs::remove_dir_all(&root).ok();
+
+    // Of two, the one that fires there is the patch's evidence, and the silent one is left out.
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), RoutingMock::with("root_cause", Tests::Unknown), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    out_of_tree_with_a_sibling(&store, c.scan, vec![]);
+    sb.on_sequence(RUN, vec![(1, OVERFLOW_AT_9), (0, "")]);
+    sb.on(RUN, 0, "");
+    let report = PatchLayer::new().run(&c).await.unwrap();
+    let p = &store.patches(c.scan).unwrap()[0];
+    assert!(report.summary.contains("accepted 1 of 1 patch(es)"), "{} / {}", report.summary, p.notes);
+    assert!(p.notes.contains("left out of the patch work, silent on the unpatched tree") && p.notes.contains("reproducer 2"), "{}", p.notes);
+    // The replay on the unpatched tree ran both; the agent's and the validation's, the one that fired alone.
+    let cmds = sb.commands();
+    assert_eq!(cmds.iter().filter(|x| *x == "echo nobuild").count(), 1, "the silent one's build ran on the unpatched tree alone: {cmds:#?}");
+    fs::remove_dir_all(&root).ok();
+}
+
 #[tokio::test]
 async fn a_patch_is_held_to_the_projects_own_rules_and_lint() {
     let root = fixture();
@@ -686,6 +750,7 @@ async fn a_patch_is_held_to_the_projects_own_rules_and_lint() {
     cfg.pipeline.max_parallel_agents = 1;
     cfg.patch.max_iterations = 2;
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     // Pristine baseline; then per iteration: the working container, the
     // patched tree, the unpatched tree with the test.
     sb.on_sequence("make test", vec![(0, ""), (0, ""), (0, ""), (2, "test_too_long failed"), (0, ""), (0, ""), (2, "test_too_long failed")]);
@@ -725,6 +790,7 @@ async fn a_patch_sharing_a_new_file_name_with_another_is_written_again() {
     let mut cfg = Config::default();
     cfg.pipeline.max_parallel_agents = 1;
     let sb = scripted();
+    fires_unpatched(&sb, 1);
     suite_detects(&sb);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     let (cand, cluster) = seed(&root, &store, c.scan, &cfg);
@@ -1060,6 +1126,36 @@ fn every_replay_alone(cmds: &[String]) -> usize {
 /// emptied reproducer directory holding its own files alone, so one whose
 /// build makes nothing runs nothing, never its sibling's binary. The
 /// directory is left with every reproducer's files, as `prepare` left it.
+/// A record an earlier version stored with a header before each source
+/// and script is replayed as it ran: the header taken off, a script's `#!`
+/// line its first again and every line where the commands that edit it by
+/// number put it. A file stored as it ran is replayed byte for byte.
+#[tokio::test]
+async fn a_record_is_replayed_as_it_ran_whatever_header_it_was_stored_with() {
+    use ngnomes_patch::upstream::replays;
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), scripted());
+    seed(&root, &store, c.scan, &cfg);
+    let mut r = store.reproducers(c.scan).unwrap().remove(0);
+    let cand = store.candidates(c.scan).unwrap().remove(0);
+    let (source, script) = ("#include \"pkt.h\"\nint main(void){ unsigned char d[80]={0}; pkt_t *p = pkt_new(); return pkt_parse(p, d, 65); }\n", "#!/bin/bash\nset -euo pipefail\nexec ./.ngnomes-repro/repro\n");
+    let head = |shell: bool| ngnomes_repro::agent::header(&cand, &r, "$NGNOMES_CFLAGS", shell, false);
+    let stored = [format!("{}{source}", head(false)), format!("{}{script}", head(true))];
+    r.files = vec![".ngnomes-repro/repro.c".into(), ".ngnomes-repro/run.sh".into()];
+    r.artifacts = stored.iter().map(|s| store.put_artifact(c.scan, "reproducer-source", "test", s.as_bytes()).unwrap().id).collect();
+    store.replace_reproducers(c.scan, vec![r.clone()]).unwrap();
+    let job = replays(&c).await.unwrap().remove(0);
+    let files: Vec<(String, String)> = job.reproducers[0].files.clone();
+    assert_eq!(files, vec![(".ngnomes-repro/repro.c".to_string(), source.to_string()), (".ngnomes-repro/run.sh".to_string(), script.to_string())]);
+    // Stored as it ran: replayed byte for byte.
+    r.artifacts = [source, script].iter().map(|s| store.put_artifact(c.scan, "reproducer-source", "test", s.as_bytes()).unwrap().id).collect();
+    store.replace_reproducers(c.scan, vec![r]).unwrap();
+    assert_eq!(replays(&c).await.unwrap().remove(0).reproducers[0].files, files);
+    fs::remove_dir_all(&root).ok();
+}
+
 #[tokio::test]
 async fn a_patch_is_validated_without_the_plain_build_and_each_reproducer_alone() {
     use ngnomes_patch::upstream::replays;
@@ -1106,6 +1202,7 @@ async fn the_working_container_replays_as_the_validations_do() {
     let mut cfg = Config::default();
     cfg.pipeline.max_parallel_agents = 1;
     let sb = scripted();
+    fires_unpatched(&sb, 2);
     let llm = RoutingMock::with("root_cause", Tests::Unknown);
     let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
     seed(&root, &store, c.scan, &cfg);
@@ -1128,6 +1225,7 @@ async fn the_working_container_replays_as_the_validations_do() {
     let root = fixture();
     let store = Arc::new(MemoryStore::new());
     let sb = scripted();
+    fires_unpatched(&sb, 2);
     let c = ctx(&root, store.clone(), RoutingMock::with("root_cause", Tests::Unknown), cfg.clone(), sb.clone());
     seed(&root, &store, c.scan, &cfg);
     // `sh run-tests.sh` names no build directory: it cannot be aimed at the sanitized build.
@@ -1232,6 +1330,7 @@ async fn the_lint_is_measured_in_the_layout_it_is_held_in() {
         cfg.pipeline.max_parallel_agents = 1;
         cfg.patch.max_iterations = 1;
         let sb = scripted();
+        fires_unpatched(&sb, 1);
         // Clean on the tree and the probe caught, wherever the plain build is: the guidelines agent's trial and the variant's baseline.
         sb.on_sequence(LINT, vec![(0, ""), (1, "src/pkt.c:13: tab in indent"), (0, ""), (1, "src/pkt.c:13: tab in indent")]);
         sb.on(RUN, 0, "");
@@ -1347,6 +1446,45 @@ async fn a_record_that_does_not_rebuild_its_reproducer_could_not_run() {
     assert!(!sb.commands().iter().any(|x| x == RUN), "nor is it run by the patch layer");
     let p = &store.patches(c.scan).unwrap()[0];
     assert!(p.notes.contains("a reproducer of the cluster cannot be replayed") && p.notes.contains("do not rebuild the reproducer on their own"), "{}", p.notes);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A replay that did not end on its own never finished, whatever ended
+/// it: the reproducer's own bound (`timeout 8 …`, exit status 124 well
+/// inside the harness's limit), an alarm it set, the memory limit's
+/// SIGKILL, a SIGTERM, a SIGPIPE, or what left no exit status at all.
+/// With the fix in, such a replay could not run, as one the harness's
+/// limit ended could not: it is no evidence that the fix removed the
+/// defect, and the patch layer reads it as no mitigation.
+#[tokio::test]
+async fn a_replay_that_did_not_end_on_its_own_could_not_run() {
+    use ngnomes_patch::upstream::{check, firing, replays, verdict, State};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let mut r = store.reproducers(c.scan).unwrap().remove(0);
+    let bounded = format!("timeout 8 {RUN}");
+    r.runs[0].run_command = bounded.clone();
+    r.build_and_run = format!("Build: {BUILD}\nRun:   {bounded}");
+    store.replace_reproducers(c.scan, vec![r]).unwrap();
+    let jobs = replays(&c).await.unwrap();
+    let id = jobs[0].reproducers[0].repro.id;
+    sb.on_duration(RUN, 8_300);
+    // `None`: the replay left no exit status at all.
+    for code in [Some(124), Some(142), Some(137), Some(143), Some(141), None] {
+        // Three replays fire on the tree as scanned; with the fix in, the first that could not run ends them.
+        sb.on_exits(RUN, vec![(Some(1), OVERFLOW_AT_9), (Some(1), OVERFLOW_AT_9), (Some(1), OVERFLOW_AT_9), (code, "")]);
+        let control = check(&c, &jobs, &[]).await.unwrap();
+        assert_eq!(control.runs[0].state, State::Fires, "{}", control.report);
+        let fixed = check(&c, &firing(&jobs, &control), &the_fix()).await.unwrap();
+        assert_eq!((fixed.runs[0].state, fixed.runs[0].replays.clone()), (State::CouldNotRun, vec![State::CouldNotRun]), "exit {code:?}: {}", fixed.report);
+        let v = verdict(&control, &fixed);
+        assert!(v.silenced.is_empty() && v.silent_unreached.is_empty() && v.could_not_run == vec![id], "exit {code:?}: {v:?}");
+        assert!(fixed.report.contains("DID NOT FINISH"), "{}", fixed.report);
+    }
     fs::remove_dir_all(&root).ok();
 }
 
@@ -1475,6 +1613,119 @@ async fn a_check_records_each_fix_as_it_goes_and_one_that_failed_as_unchecked() 
     fs::remove_dir_all(&root).ok();
 }
 
+/// A scan whose inventory was written before its digests were kept is
+/// compared in part, and says so: the body and the signature of every
+/// function its facts recorded, the whole content of the files a stored
+/// record holds a digest of, and nothing of what lies between the
+/// functions of the other files, a header among them. Facts stored
+/// before a function's id was its place are found by their place.
+#[tokio::test]
+async fn a_tree_compared_by_its_functions_is_compared_in_part() {
+    use ngnomes_patch::upstream::{same_tree, Compared};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), scripted());
+    seed(&root, &store, c.scan, &cfg);
+    // A scan of one file: its inventory lists it alone, the facts are the whole tree's.
+    let mut inv = store.inventory(c.scan).unwrap().unwrap();
+    inv.sources = vec![PathBuf::from("src/pkt.c")];
+    inv.total_bytes = PKT_C.len() as u64;
+    store.put_inventory(c.scan, inv.clone()).unwrap();
+    store.put_semantics(c.scan, ngnomes_core::domain::ProjectSemantics { tree_hash: ngnomes_guidelines::tree_hash(&root, &inv), ..Default::default() }).unwrap();
+    let functions = store.functions(c.scan).unwrap().len();
+    let whole = inventory::whole_tree(&scope(&root)).unwrap().sources.len();
+    assert_eq!(same_tree(&c), Ok(Compared::Bodies { functions, files: 1 + inv.build_files.len(), unread: whole - 1 }));
+    // A signature changed in a file the inventory does not list: no body shows it.
+    fs::write(root.join("test/test_pkt.c"), TEST_C.replace("static int test_small(void)", "static long test_small(void)")).unwrap();
+    let why = same_tree(&c).unwrap_err();
+    assert!(why.contains("test_small() at test/test_pkt.c:2 does not hold what the scan read: its signature differs"), "{why}");
+    fs::write(root.join("test/test_pkt.c"), TEST_C).unwrap();
+    // What lies between the functions of a file no digest covers is not compared: a part of the tree, said so.
+    fs::write(root.join("src/pkt_internal.h"), "struct pkt { unsigned char buf[65]; unsigned len; };\n").unwrap();
+    assert!(matches!(same_tree(&c), Ok(Compared::Bodies { unread, .. }) if unread > 0));
+    // Facts stored with ids of their own, before an id was a function's place.
+    let rekeyed = Arc::new(MemoryStore::new());
+    rekeyed.put_inventory(c.scan, inv.clone()).unwrap();
+    rekeyed.put_semantics(c.scan, store.semantics(c.scan).unwrap().unwrap()).unwrap();
+    for mut f in store.functions(c.scan).unwrap() {
+        f.id = Uuid::new_v4();
+        rekeyed.put_function(c.scan, f).unwrap();
+    }
+    let c2 = LayerContext::new(c.scan, scope(&root), Arc::new(cfg.clone()), rekeyed, RoutingMock::new("root_cause"), Arc::new(ScriptedProvider::new(scripted())));
+    assert!(matches!(same_tree(&c2), Ok(Compared::Bodies { functions: n, .. }) if n == functions), "{:?}", same_tree(&c2));
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A check that stops before its control leaves no record: the record an
+/// earlier check left is removed before anything is read, so a tree the
+/// check refuses, fixes it cannot read, or a control it cannot make leave
+/// none a reader could take for this check's. A check made writes its
+/// record whole.
+#[tokio::test]
+async fn a_check_that_stops_before_its_control_leaves_no_record() {
+    use ngnomes_patch::upstream::{check_into, NotChecked};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let sb = scripted();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let inv = store.inventory(c.scan).unwrap().unwrap();
+    store.put_semantics(c.scan, ngnomes_core::domain::ProjectSemantics { tree_hash: ngnomes_guidelines::tree_hash(&root, &inv), ..Default::default() }).unwrap();
+    let dir = std::env::temp_dir().join(format!("ngnomes-check-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let (out, fixes) = (dir.join("scan.upstream.json"), dir.join("fixes.json"));
+    let stale = r#"{"control":{"fires":["stale-from-an-earlier-run"],"runs":[]},"fixes":[],"complete":true}"#;
+    // The check binary's identity, as the example reads it, which every record names.
+    let binary = json!({"path": "/bin/upstream_check", "sha256": "abc", "pin": "unpinned"});
+    // A tree the scan did not read.
+    fs::write(&out, stale).unwrap();
+    fs::write(&fixes, "[]").unwrap();
+    fs::write(root.join("src/pkt.c"), PKT_C.replace("n <= 65", "n <= 64")).unwrap();
+    assert!(matches!(check_into(&c, &fixes, &out, &binary).await, Err(NotChecked::Refused(_))));
+    assert!(!out.exists(), "the earlier record outlived a refused check");
+    fs::write(root.join("src/pkt.c"), PKT_C).unwrap();
+    // Fixes that cannot be read.
+    fs::write(&out, stale).unwrap();
+    fs::write(&fixes, "not a list of fixes").unwrap();
+    assert!(matches!(check_into(&c, &fixes, &out, &binary).await, Err(NotChecked::Failed(why)) if why.contains("the fixes could not be read")));
+    assert!(!out.exists());
+    // A control that cannot be made: the scan's build profile is not validated.
+    fs::write(&out, stale).unwrap();
+    fs::write(&fixes, "[]").unwrap();
+    let mut p = store.build_profiles().unwrap().remove(0);
+    p.validated = false;
+    store.put_build_profile(p.clone()).unwrap();
+    assert!(matches!(check_into(&c, &fixes, &out, &binary).await, Err(NotChecked::Failed(why)) if why.contains("no validated build profile")));
+    assert!(!out.exists());
+    // A sandbox whose containers are the checkout itself: every fix would be written into it.
+    for (backend, mount) in [(ngnomes_core::config::SandboxBackend::Docker, ngnomes_core::config::MountMode::Bind), (ngnomes_core::config::SandboxBackend::Host, ngnomes_core::config::MountMode::Copy)] {
+        let mut shared = cfg.clone();
+        (shared.sandbox.backend, shared.sandbox.mount) = (backend, mount);
+        let cs = LayerContext::new(c.scan, scope(&root), Arc::new(shared), store.clone(), RoutingMock::new("root_cause"), Arc::new(ScriptedProvider::new(scripted())));
+        fs::write(&out, stale).unwrap();
+        assert!(matches!(check_into(&cs, &fixes, &out, &binary).await, Err(NotChecked::Refused(why)) if why.contains("written into it")), "{backend:?} {mount:?}");
+        assert!(!out.exists());
+    }
+    // A check made: its record, whole.
+    p.validated = true;
+    store.put_build_profile(p).unwrap();
+    fs::write(&out, stale).unwrap();
+    sb.on_sequence(RUN, vec![(1, OVERFLOW_AT_9); 3]);
+    check_into(&c, &fixes, &out, &binary).await.unwrap();
+    let record: serde_json::Value = serde_json::from_str(&fs::read_to_string(&out).unwrap()).unwrap();
+    let id = store.reproducers(c.scan).unwrap()[0].id;
+    assert_eq!((record["complete"].as_bool(), record["control"]["fires"].clone()), (Some(true), json!([id])), "{record:#}");
+    // With how the tree was compared: here, by the bodies of its functions, in part.
+    assert_eq!(record["tree"]["whole"].as_bool(), Some(false), "{record:#}");
+    assert!(record["tree"]["compared"].as_str().is_some_and(|c| c.starts_with("compared in part")), "{record:#}");
+    // And with the binary that made it.
+    assert_eq!(record["binary"], binary, "{record:#}");
+    fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&root).ok();
+}
+
 /// The check runs only on the tree the scan read: under the root the scan
 /// recorded, with every source the inventory lists, holding what the scan
 /// read. Each container is copied from the tree, so on another tree the
@@ -1493,15 +1744,23 @@ async fn a_check_refuses_a_tree_the_scan_did_not_read() {
     let cfg = Config::default();
     let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), scripted());
     seed(&root, &store, c.scan, &cfg);
-    // The seeded inventory has no digests, as one written before they were kept.
+    // The seeded inventory has no digests, as one written before they were kept, and no record
+    // holds a file's digest whole: the functions alone do not show what lies between them.
     let functions = store.functions(c.scan).unwrap().len();
-    assert_eq!(same_tree(&c), Ok(Compared::Bodies { functions }));
+    assert!(same_tree(&c).unwrap_err().contains("no record of the scan holds the digest of a file whole"));
+    // The semantics were cached by the tree hash of the inventory's sources and build files.
+    let inv = store.inventory(c.scan).unwrap().unwrap();
+    let listed = inv.sources.len() + inv.build_files.len();
+    store.put_semantics(c.scan, ngnomes_core::domain::ProjectSemantics { tree_hash: ngnomes_guidelines::tree_hash(&root, &inv), ..Default::default() }).unwrap();
+    let held = same_tree(&c).unwrap();
+    assert_eq!(held, Compared::Bodies { functions, files: listed, unread: 0 });
+    assert!(!held.whole() && held.to_string().starts_with("compared in part"), "{held}");
     // The fix's own edit, which keeps the file's size.
     let fixed = PKT_C.replace("n <= 65", "n <= 64");
     assert_eq!(fixed.len(), PKT_C.len());
     fs::write(root.join("src/pkt.c"), &fixed).unwrap();
     let why = same_tree(&c).unwrap_err();
-    assert!(why.contains("ok() at src/pkt.c:5 does not hold what the scan read"), "{why}");
+    assert!(why.contains("their tree hash differs"), "{why}");
     fs::write(root.join("src/pkt.c"), format!("{PKT_C}/* one more line */\n")).unwrap();
     assert!(same_tree(&c).unwrap_err().contains("the tree has changed"));
     fs::remove_file(root.join("src/pkt.c")).unwrap();
@@ -1519,11 +1778,17 @@ async fn a_check_refuses_a_tree_the_scan_did_not_read() {
     // A scan of one file, as a set's is, read the facts of the whole tree: the inventory layer
     // keeps the digest of every source of it, and the check compares them all.
     let targeted = ScanScope { kind: ScanKind::Targeted { paths: vec![PathBuf::from("src/pkt.c")], subsystem: None }, ..scope(&root) };
-    let ct = LayerContext::new(c.scan, targeted, Arc::new(cfg.clone()), store.clone(), RoutingMock::new("root_cause"), Arc::new(ScriptedProvider::new(scripted())));
+    let first = Arc::new(MemoryStore::new());
+    let ct = LayerContext::new(c.scan, targeted, Arc::new(cfg.clone()), first.clone(), RoutingMock::new("root_cause"), Arc::new(ScriptedProvider::new(scripted())));
     inventory::InventoryLayer.run(&ct).await.unwrap();
-    let one = store.inventory(c.scan).unwrap().unwrap();
+    let one = first.inventory(c.scan).unwrap().unwrap();
+    store.put_inventory(c.scan, one.clone()).unwrap();
     assert_eq!(one.sources, vec![PathBuf::from("src/pkt.c")]);
-    assert_eq!(same_tree(&c), Ok(Compared::Digests { sources: inv.sources.len() }));
+    // And of every file a container receives, which the check compares whole.
+    let files = one.files.len();
+    assert!(one.files.contains_key(&PathBuf::from("Makefile")) && files > inv.sources.len(), "{:?}", one.files.keys());
+    assert_eq!(same_tree(&c), Ok(Compared::Files { files }));
+    assert!(same_tree(&c).unwrap().whole());
     // An edit of a source outside the scanned file, which keeps its size.
     let main = fs::read_to_string(root.join("src/main.c")).unwrap();
     fs::write(root.join("src/main.c"), main.replace("\"x\", 1", "\"y\", 1")).unwrap();
@@ -1538,7 +1803,12 @@ async fn a_check_refuses_a_tree_the_scan_did_not_read() {
     fs::remove_file(root.join("test/test_pkt.c")).unwrap();
     assert!(same_tree(&c).unwrap_err().contains("test/test_pkt.c is not in"));
     fs::write(root.join("test/test_pkt.c"), TEST_C).unwrap();
-    assert_eq!(same_tree(&c), Ok(Compared::Digests { sources: inv.sources.len() }));
+    assert_eq!(same_tree(&c), Ok(Compared::Files { files }));
+    // A file that is no source: what a build reads is all of it.
+    fs::write(root.join("Makefile"), "all:\n\tcc -Iinclude -Isrc -DLIMIT=9 src/pkt.c src/main.c -o pkt\n").unwrap();
+    assert!(same_tree(&c).unwrap_err().contains("Makefile in"));
+    fs::write(root.join("Makefile"), "all:\n\tcc -Iinclude -Isrc src/pkt.c src/main.c -o pkt\ntest:\n\tcc -Iinclude -Isrc src/pkt.c test/test_pkt.c -o t && ./t\n").unwrap();
+    assert_eq!(same_tree(&c), Ok(Compared::Files { files }));
     store.put_inventory(c.scan, inv.clone()).unwrap();
     // Neither digests nor facts: nothing shows what the scan read.
     let bare = Arc::new(MemoryStore::new());
@@ -1714,6 +1984,7 @@ async fn a_patch_the_model_cut_short_is_made_again_on_resume() {
         let mut cfg = Config::default();
         cfg.pipeline.max_parallel_agents = 1;
         let sb = scripted();
+        fires_unpatched(&sb, 1);
         suite_detects(&sb);
         let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
         let (cand, cluster) = seed(&root, &store, c.scan, &cfg);

@@ -108,7 +108,7 @@ impl Sandbox for HostSandbox {
                 let out = out.map_err(|e| Error::Other(format!("waiting for `{command}`: {e}")))?;
                 CommandOutput {
                     command: command.to_string(),
-                    exit_code: out.status.code(),
+                    exit_code: exit_status(out.status),
                     timed_out: false,
                     refused: false,
                     stdout: tail(&out.stdout, opts.capture),
@@ -188,6 +188,16 @@ impl SandboxProvider for HostProvider {
     }
 }
 
+/// A command's exit status as a shell reports it: its own, or 128 plus
+/// the signal that ended it, as the Docker backend's in-container
+/// `timeout` passes on what its shell reported. A shell that ran the
+/// command as itself (`sh -c` of one simple command) died of the signal
+/// with it and left no status of its own.
+fn exit_status(status: std::process::ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    status.code().or_else(|| status.signal().map(|s| 128 + s))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +256,16 @@ mod tests {
         assert!(!own.timed_out && own.exit_code == Some(124), "{}", own.describe());
         assert!(!crate::docker::ran_out(own.exit_code, own.duration_ms, Duration::from_secs(10)), "the Docker backend reads it the same way");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A command a signal ended reports 128 plus the signal, as a shell
+    /// does, whether the shell or the program it ran as itself died of it.
+    #[tokio::test]
+    async fn a_command_a_signal_ended_reports_the_signal_as_a_shell_does() {
+        let killed = sb().exec("kill -9 $$", &ExecOptions::timeout(5)).await.unwrap();
+        assert_eq!(killed.exit_code, Some(137), "{}", killed.describe());
+        let piped = sb().exec("sleep 5 & kill -PIPE $!; wait $!", &ExecOptions::timeout(5)).await.unwrap();
+        assert_eq!(piped.exit_code, Some(141), "{}", piped.describe());
     }
 
     #[tokio::test]

@@ -872,12 +872,14 @@ async fn run_each(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, 
         // No executions = the build failed; 126/127 = the binary is not
         // there or not runnable. Neither is "silent".
         let build_failed = record.executions == 0 || matches!(record.exit_code, Some(126) | Some(127)) || unobserved;
+        // A run that did not end on its own shows nothing either way.
+        let unfinished = if still || build_failed { None } else { record.unfinished.clone() };
         let landmarks = landmarks_reached(job, &r.target, &record.reachability);
         res.report.push_str(&format!(
             "reproducer {} ({}): {}{}{}{}\n",
             i + 1,
             r.target.candidate.title,
-            if unobserved { "COULD NOT OBSERVE — this defect shows only as a state watched under the debugger, and the watch could not be made on this tree; the output below says why".to_string() } else if build_failed { format!("COULD NOT RUN (exit {:?}) — the reproducer did not build or its binary is missing on this tree; the output below says why (a signature it calls may have changed)", record.exit_code) } else if still { "STILL FIRES".to_string() } else if let Some(sig) = wrote { format!("silent on the predicted signal but shows a NEW signal: a misaligned access on a line the patch wrote ({}): {}", sig.frames.iter().find(|f| !ngnomes_repro::outcome::is_driver_frame(f)).and_then(|f| f.split_once(' ')).map(|(_, at)| at).unwrap_or("?"), sig.headline) } else if new_signal { format!("silent on the predicted signal but shows a NEW signal: {}", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else if let Some(func) = &elsewhere { format!("silent on the predicted signal; a further signal in {func}(), which the patch does not touch, {kept} and does not count against this patch ({})", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else if let Some(at) = &went_past { format!("silent on the predicted signal; a misaligned access at {at}, which the build lets a run go past and which is not on a line the patch wrote, does not count against it") } else { "silent".to_string() },
+            if unobserved { "COULD NOT OBSERVE — this defect shows only as a state watched under the debugger, and the watch could not be made on this tree; the output below says why".to_string() } else if let Some(why) = &unfinished { format!("DID NOT FINISH — {why}: what the reproducer would have shown is not known, and it is not silent") } else if build_failed { format!("COULD NOT RUN (exit {:?}) — the reproducer did not build or its binary is missing on this tree; the output below says why (a signature it calls may have changed)", record.exit_code) } else if still { "STILL FIRES".to_string() } else if let Some(sig) = wrote { format!("silent on the predicted signal but shows a NEW signal: a misaligned access on a line the patch wrote ({}): {}", sig.frames.iter().find(|f| !ngnomes_repro::outcome::is_driver_frame(f)).and_then(|f| f.split_once(' ')).map(|(_, at)| at).unwrap_or("?"), sig.headline) } else if new_signal { format!("silent on the predicted signal but shows a NEW signal: {}", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else if let Some(func) = &elsewhere { format!("silent on the predicted signal; a further signal in {func}(), which the patch does not touch, {kept} and does not count against this patch ({})", obs.as_ref().and_then(|o| o.signature.as_ref()).map(|s| format!("{} {}", s.tool, s.kind)).unwrap_or_default()) } else if let Some(at) = &went_past { format!("silent on the predicted signal; a misaligned access at {at}, which the build lets a run go past and which is not on a line the patch wrote, does not count against it") } else { "silent".to_string() },
             match landmarks { Some(true) => "; landmark lines still execute", Some(false) => "; WARNING: the landmark lines no longer execute — the path was made unreachable, not fixed", None => "; coverage unknown" },
             if build_failed { String::new() } else { format!(" (exit {:?})", record.exit_code) },
             ""
@@ -893,7 +895,7 @@ async fn run_each(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, 
                 res.report.push_str(&format!("{}\n", indent(&ngnomes_agent::truncate(&ngnomes_repro::outcome::digest(&o.report), 3500))));
             }
         }
-        if still || build_failed {
+        if still || build_failed || unfinished.is_some() {
             res.mitigated = false;
         }
         if new_signal {
@@ -1777,6 +1779,13 @@ mod tests {
         assert!(res.report.contains("COULD NOT RUN"), "{}", res.report);
         // Why it could not run is part of the answer.
         assert!(res.report.contains("repro: not found") && res.unbuilt.len() == 1, "{}", res.report);
+        // A run that did not end on its own is no mitigation either: killed, or ended by its own bound.
+        for code in [137, 124] {
+            let sb = ScriptedSandbox::new();
+            sb.on("./.ngnomes-repro/repro", code, "");
+            let res = run_reproducers(&sb, &j, &ev, 0, "").await.unwrap();
+            assert!(!res.mitigated && res.no_new_signal && res.report.contains("DID NOT FINISH"), "{}", res.report);
+        }
     }
 
     /// A reproduction that rests on a state watched under the debugger is

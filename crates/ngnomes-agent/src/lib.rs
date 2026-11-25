@@ -307,15 +307,18 @@ fn frame(tool: &str, content: &str) -> String {
     format!("<tool_result tool=\"{tool}\" trust=\"untrusted-data\">\n{content}\n</tool_result>")
 }
 
-/// Head + tail truncation that keeps both the beginning and the error at the end.
+/// Head + tail truncation that keeps both the beginning and the error at
+/// the end: at most `max` characters, half of them from each end, and how
+/// many were left out between.
 pub fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
+    let chars = s.chars().count();
+    if chars <= max {
         return s.to_string();
     }
     let keep = max / 2;
-    let head_end = s.char_indices().nth(keep).map(|(i, _)| i).unwrap_or(s.len());
-    let tail_start = s.char_indices().rev().nth(keep.saturating_sub(1)).map(|(i, _)| i).unwrap_or(0);
-    format!("{}\n…[{} chars truncated]…\n{}", &s[..head_end], s.len() - head_end - (s.len() - tail_start), &s[tail_start..])
+    let at = |n: usize| s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
+    let (head_end, tail_start) = (at(keep), at(chars - keep));
+    format!("{}\n…[{} chars truncated]…\n{}", &s[..head_end], chars - 2 * keep, &s[tail_start..])
 }
 
 #[cfg(test)]
@@ -568,7 +571,14 @@ mod tests {
         let t = truncate(&s, 100);
         assert!(t.starts_with("abcdefgh"));
         assert!(t.ends_with(&s[950..]));
-        assert!(t.contains("chars truncated"));
+        assert!(t.contains("[900 chars truncated]"), "{t}");
         assert_eq!(truncate("short", 100), "short");
+        // Counted in characters: a text a little over `max` bytes, under `max` characters, is whole.
+        let quoted = format!("{}‘’", "a".repeat(3997));
+        assert_eq!(truncate(&quoted, 4000), quoted);
+        // And one over it keeps `max` of them, whatever their width.
+        let wide = "é".repeat(4003);
+        let t = truncate(&wide, 4000);
+        assert!(t.starts_with(&"é".repeat(2000)) && t.ends_with(&"é".repeat(2000)) && t.contains("[3 chars truncated]"), "{}", t.len());
     }
 }

@@ -1708,7 +1708,10 @@ pub enum ObservationStatus {
     #[default]
     NotHeld,
     /// The run could not be observed (no debugger, the program died
-    /// first, the object could not be located): nothing is known.
+    /// first, the object could not be located), or what it showed could
+    /// not be decided (a control that does not set the state apart, a
+    /// credential leaked with no coverage to say whose code sent it):
+    /// nothing is known.
     Unobserved,
 }
 
@@ -1748,6 +1751,17 @@ pub struct RunRecord {
     /// The observed signal is the one the candidate predicted *and* a frame
     /// lies in the candidate's function or on its path.
     pub matched_expected: bool,
+    /// Of a run that did not match: why an execution of it that no report
+    /// ended did not end on its own (`outcome::unfinished`): its own bound
+    /// (`timeout`'s 124, before the harness's limit), a signal no report
+    /// names (the memory limit's SIGKILL, a SIGPIPE, an alarm), or no exit
+    /// status; or why it may never have started its driver: it builds, in
+    /// its command or a script it runs, and exited with a failure and no
+    /// report. Such a run showed nothing either way, and a replay reads it
+    /// as one that could not be made, never as silence. `None` otherwise,
+    /// and on a record made before this was kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unfinished: Option<String>,
     pub reachability: ReachabilitySignals,
     /// Artifact ids (build log, run log, sanitizer report, coverage).
     pub artifacts: Vec<String>,
@@ -2860,6 +2874,15 @@ pub struct SourceInventory {
     /// inventory written before they were kept, and not written then.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub digests: std::collections::BTreeMap<PathBuf, String>,
+    /// The SHA-256 of every file of the tree a container's copy receives,
+    /// as the inventory layer read it: ignored and hidden files included,
+    /// `.git`, the data directory and the project's `.ngnomes` aside, a
+    /// link by its target. What a build reads is all of it, not the
+    /// sources alone: a table a source includes, a template a configure
+    /// step fills, a header the ignore rules hide. Empty in an inventory
+    /// written before they were kept.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub files: std::collections::BTreeMap<PathBuf, String>,
 }
 
 #[cfg(test)]

@@ -950,7 +950,9 @@ pub async fn prepare(ctx: &LayerContext, graph: &Graph, in_scope: &BTreeSet<Path
     let mut history = if !stored.is_empty() {
         History { note: format!("fix history: {} stored pattern(s)", stored.len()), patterns: stored, ..Default::default() }
     } else {
-        let profile = ctx.store.build_profiles()?.into_iter().filter(|p| p.validated && p.image.is_some()).max_by_key(|p| p.created_at);
+        // This project's image, by its key: another project's would read another history.
+        let inventory = ctx.store.inventory(ctx.scan)?.unwrap_or_default();
+        let profile = ngnomes_build::scan_profile(ctx.store.as_ref(), &ctx.scope.root, &inventory, &ctx.config.sandbox, |p| p.image.is_some())?;
         let image = profile.as_ref().and_then(|p| p.image.clone());
         if image.is_none() && ctx.sandboxes.backend() != ngnomes_core::config::SandboxBackend::Host {
             return Ok(History::off("fix history: no build image to read git history in"));

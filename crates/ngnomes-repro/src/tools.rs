@@ -72,8 +72,10 @@ pub struct Site {
 }
 
 impl Site {
-    pub fn spot(&self) -> outcome::Spot<'_> {
-        outcome::Spot { function: &self.function, file: &self.file, range: self.range }
+    /// Where the function is, for `outcome::on_stack`; `files` are the
+    /// tree's source files.
+    pub fn spot<'a>(&'a self, files: &'a [String]) -> outcome::Spot<'a> {
+        outcome::Spot { function: &self.function, file: &self.file, range: self.range, files }
     }
 }
 
@@ -402,14 +404,14 @@ impl Target {
 
     /// Where the candidate is, for `outcome::at_candidate`.
     pub fn spot(&self) -> outcome::Spot<'_> {
-        outcome::Spot { function: &self.function, file: &self.file, range: self.range }
+        outcome::Spot { function: &self.function, file: &self.file, range: self.range, files: self.facts.files() }
     }
 
     /// The candidate's place and, where the verifier corrected the claim
     /// to another function, that function's: a frame of either is the
     /// candidate's on a driver's report.
     pub fn places(&self) -> Vec<outcome::Spot<'_>> {
-        std::iter::once(self.spot()).chain(self.ties.corrected.as_ref().map(Site::spot)).collect()
+        std::iter::once(self.spot()).chain(self.ties.corrected.as_ref().map(|c| c.spot(self.facts.files()))).collect()
     }
 
     /// The lines of the candidate's file a run's coverage reports on: its
@@ -434,8 +436,7 @@ impl Target {
     /// for), and the claim was not corrected to a function in another
     /// file, of which the candidate's file says nothing.
     pub fn coverage_valid(&self, reach: &ngnomes_core::domain::ReachabilitySignals) -> bool {
-        let base = |f: &str| f.rsplit('/').next().unwrap_or(f).to_string();
-        reach.known && reach.project_counters && !self.ties.promoted && self.ties.corrected.as_ref().is_none_or(|c| base(&c.file) == base(&self.file))
+        reach.known && reach.project_counters && !self.ties.promoted && self.ties.corrected.as_ref().is_none_or(|c| c.file == self.file)
     }
 }
 
@@ -809,25 +810,92 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     // first such execution is what the run showed.
     let hit = |o: &Observed| o.outcome != ReproOutcome::NotReproduced && !o.signature.as_ref().is_some_and(outcome::recoverable);
     let mut went_past_only: Option<(Observed, ngnomes_sandbox::CommandOutput)> = None;
-    for _ in 0..n {
+    // The first execution that no report ended and that did not end on
+    // its own, or that may never have started the driver: what it would
+    // have shown is not known.
+    let mut unfinished: Option<String> = None;
+    // A run that builds (in its command, or in a script it runs) can fail
+    // in its build: an execution of it that exited with a failure and no
+    // report showed nothing of a driver that may never have run.
+    let scripts = scripts_run(sandbox, run).await;
+    let builds = screen::runs_build(run).or_else(|| scripts.iter().find_map(|s| screen::runs_build(s)));
+    // A report that is not the predicted one ends its execution, not the
+    // run: a defect a stateful family is repeated for may show on a later
+    // execution, and a run that stopped at the first other report would
+    // read as silence it never showed. The first such report is kept, with
+    // the coverage of its own execution, for a run in which no execution
+    // shows the predicted one. A timeout ends the run, as before.
+    let mut other: Option<(Observed, ngnomes_sandbox::CommandOutput, Option<String>)> = None;
+    // Where the run's environment carries a sanitizer's options, the
+    // runtimes write their reports to a log of the harness's, a directory
+    // drawn for this run and emptied before each execution, and a report
+    // counts only there: one the program prints, or a command of the run
+    // does, is its own words (`outcome::parse_logged`).
+    // A run whose commands or scripts set the runtimes' options themselves
+    // (a stored record's, made before that was refused) gives its runtimes
+    // no log of the harness's, and is read as it was made: from its output.
+    let own_options = screen::runtime_options(&format!("{build}\n{run}")).is_some() || scripts.iter().any(|s| screen::runtime_options(s).is_some());
+    let log_dir = (logged(&env) && !own_options).then(|| format!("/tmp/.ngnomes-runtime-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]));
+    let run_env = match &log_dir {
+        Some(dir) => with_log_path(&env, dir),
+        None => env.clone(),
+    };
+    // The first line of the program's own output that reads as a report
+    // no runtime wrote, for the agent.
+    let mut printed: Option<String> = None;
+    for k in 0..n {
         if settings.coverage {
             let _ = sandbox.exec(&coverage::reset_command(), &ExecOptions::timeout(120)).await;
         }
+        if let Some(dir) = &log_dir {
+            sandbox.exec(&format!("rm -rf -- '{dir}' && mkdir -p -- '{dir}'"), &ExecOptions::timeout(30)).await?;
+        }
         // The run's output is read as data: a sanitizer's report is known by
         // its first line, which is the first thing a kept tail would drop.
-        let out = sandbox.exec(&command, &ExecOptions::timeout(allowed).with_env(env.clone()).capturing(RUN_CAPTURE)).await?;
+        let out = sandbox.exec(&command, &ExecOptions::timeout(allowed).with_env(run_env.clone()).capturing(RUN_CAPTURE)).await?;
         record.executions += 1;
         record.duration_ms += out.duration_ms;
+        let log = match &log_dir {
+            // From its start, where the report that ended the run is.
+            Some(dir) => Some(sandbox.exec(&format!("cat -- '{dir}'/r.* 2>/dev/null | head -c {RUN_CAPTURE}; true"), &ExecOptions::timeout(60).capturing(RUN_CAPTURE)).await?.stdout),
+            None => None,
+        };
         let obs = if sampled {
-            let (obs, text) = sampled_outcome(sandbox, &out, &markers, limit).await;
+            let (obs, text) = sampled_outcome(sandbox, &out, log.as_deref(), &markers, limit).await;
             hang_record = text.or(hang_record);
             obs
         } else {
-            outcome::parse(&out, &markers)
+            match &log {
+                Some(log) => outcome::parse_logged(&out, log, &markers),
+                None => outcome::parse(&out, &markers),
+            }
+        };
+        if log.is_some() {
+            if printed.is_none() && obs.signature.is_none() {
+                printed = outcome::report_printed(&out);
+            }
+            if unfinished.is_none() && obs.outcome == ReproOutcome::NotReproduced && outcome::log_unwritable(&out) {
+                unfinished = Some("the sanitizers' runtimes could not open the log the harness gave them, and a report they would have written is not known".into());
+            }
+        }
+        // The output kept of the execution: the program's, and the log.
+        let out = match &log {
+            Some(log) => outcome::with_log(out, log),
+            None => out,
         };
         let done = hit(&obs);
         if went_past_only.is_none() && obs.outcome != ReproOutcome::NotReproduced && !done {
             went_past_only = Some((obs.clone(), out.clone()));
+        }
+        if unfinished.is_none() && !done {
+            unfinished = outcome::unfinished(&out, &obs).or_else(|| failed_in_build(builds.as_deref(), &out, &obs));
+        }
+        if done && k + 1 < n && obs.outcome != ReproOutcome::HangTimeout && !predicted_by(target, &obs) {
+            if other.is_none() {
+                let coverage = if settings.coverage { Some(dumped(sandbox, target).await?) } else { None };
+                other = Some((obs, out, coverage));
+            }
+            continue;
         }
         last_out = Some(out);
         observed = Some(obs);
@@ -835,9 +903,28 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
             break;
         }
     }
-    if !observed.as_ref().is_some_and(hit) {
-        if let Some((obs, out)) = went_past_only {
-            (observed, last_out) = (Some(obs), Some(out));
+    if let Some(dir) = &log_dir {
+        let _ = sandbox.exec(&format!("rm -rf -- '{dir}'"), &ExecOptions::timeout(30)).await;
+    }
+    // Coverage after the last execution: the predicted report there is the
+    // run's, by the same judge the record is made with.
+    let mut dump = if settings.coverage { Some(dumped(sandbox, target).await?) } else { None };
+    let last_matched = observed.as_ref().is_some_and(|o| hit(o) && {
+        let mut reach = dump.as_deref().and_then(|text| coverage::reachability(text, &target.file, &target.function, target.range, &target.coverage_lines(), &target.tree_files(), sandbox.workdir())).unwrap_or_default();
+        ran_by_frames(target, o, &mut reach);
+        judge(target, o, &reach).0 || judge_went_past(target, o, &reach).is_some()
+    });
+    // No execution showed the predicted report: the first other report is
+    // what the run showed, with its own execution's coverage; else, where
+    // the last execution showed no report, the first that only went past
+    // misaligned accesses.
+    if !last_matched {
+        if let Some((obs, out, coverage)) = other.take() {
+            (observed, last_out, dump) = (Some(obs), Some(out), coverage);
+        } else if !observed.as_ref().is_some_and(hit) {
+            if let Some((obs, out)) = went_past_only {
+                (observed, last_out) = (Some(obs), Some(out));
+            }
         }
     }
     record.exit_code = last_out.as_ref().and_then(|o| o.exit_code);
@@ -881,11 +968,9 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
             record.artifacts.push(id);
         }
     }
-    // Coverage after the last execution.
-    if settings.coverage {
-        let dump = sandbox.exec(&coverage::dump_command(&target.file), &ExecOptions::timeout(300)).await?;
-        let text = if dump.stdout.contains("DUMPED") { sandbox.read_file(coverage::DUMP_PATH).await.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default() } else { String::new() };
-        if let Some(r) = coverage::reachability(&text, &target.file, &target.function, target.range, &target.coverage_lines(), &target.tree_files()) {
+    // The coverage of the execution the run is recorded as.
+    if let Some(text) = &dump {
+        if let Some(r) = coverage::reachability(text, &target.file, &target.function, target.range, &target.coverage_lines(), &target.tree_files(), sandbox.workdir()) {
             if let Some(id) = evidence.put("coverage", text.as_bytes()) {
                 record.artifacts.push(id);
             }
@@ -913,6 +998,21 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
                 obs.recovered_reports.remove(k);
             }
             (obs.outcome, obs.signature, obs.report) = (went_past.outcome, went_past.signature, went_past.report);
+        }
+    }
+    // A matched run an earlier execution of which ended on another report:
+    // that report is a signal of its own, kept with its own evidence, as it
+    // would have been had the run ended there.
+    let mut went_on = None;
+    if let Some((o, out, _)) = other.take() {
+        went_on = o.signature.as_ref().map(|s| format!("{} {}", s.tool, s.kind));
+        if obs.further.is_none() {
+            let mut artifacts = record.artifacts.clone();
+            artifacts.extend(evidence.put("run-log", out.describe().as_bytes()));
+            if !o.report.is_empty() {
+                artifacts.extend(evidence.put("sanitizer-report", o.report.as_bytes()));
+            }
+            obs.further = Some(Box::new(outcome::Further { observed: o, artifacts }));
         }
     }
     // A defect no sanitizer reports: the run is repeated under the
@@ -971,10 +1071,22 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     record.outcome = obs.outcome.clone();
     record.signature = obs.signature.clone();
     record.matched_expected = matched;
+    // A run that did not match, an execution of which did not end on its
+    // own, is no silence: what it would have shown is not known.
+    record.unfinished = unfinished.filter(|_| !matched);
 
     report.push_str(&format!("outcome: {:?} (exit status {:?}, {} execution(s))\n", obs.outcome, record.exit_code, record.executions));
     if let Some(note) = last_out.as_ref().and_then(|o| own_timeout_note(o, run, limit)) {
         report.push_str(&note);
+    }
+    if let Some(other) = &went_on {
+        report.push_str(&format!("note: an earlier execution ended on {other}, which is not the predicted report: the run went on to its next execution, and that report is kept as a signal of its own\n"));
+    }
+    if let Some(line) = printed.as_ref().filter(|_| obs.signature.is_none()) {
+        report.push_str(&format!("note: the program's output carries `{line}`, which reads as a report's first line, but no sanitizer's runtime wrote it: the runtimes write their reports to the harness's own log, and a run is judged on those alone\n"));
+    }
+    if let Some(why) = &record.unfinished {
+        report.push_str(&format!("unfinished: {why}; a run that did not end on its own shows nothing either way, and is never read as silence\n"));
     }
     if let Some(sig) = &obs.signature {
         report.push_str(&format!("signal: {} {} — {}\nframes: {}\n", sig.tool, sig.kind, sig.headline, if sig.frames.is_empty() { "(none in tree)".to_string() } else { outcome::shown(&sig.frames) }));
@@ -1015,6 +1127,58 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     Ok((record, Some(obs), report))
 }
 
+/// Why an execution of a run that builds (`tool`, in its command or a
+/// script it runs) shows nothing of its driver: it exited with a failure
+/// and no report, which its build may have been, before the driver ran.
+fn failed_in_build(tool: Option<&str>, out: &ngnomes_sandbox::CommandOutput, obs: &Observed) -> Option<String> {
+    let tool = tool?;
+    let code = out.exit_code.filter(|c| *c != 0)?;
+    (obs.outcome == ReproOutcome::NotReproduced && !out.timed_out).then(|| format!("the run builds (`{tool}`) and exited {code} with no report: its build may have failed before the driver ran, and what the driver would have shown is not known. Build in the build command, and run only the program"))
+}
+
+/// The sanitizers' options a run's environment may carry: each runtime
+/// reads its own, and the common ones (`log_path` among them) from any.
+const RUNTIME_OPTIONS: &[&str] = &["ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS", "TSAN_OPTIONS", "MSAN_OPTIONS"];
+
+/// Whether a run's environment carries a sanitizer's options, as every
+/// reproducer's run does (`Variant::run_env`): its runtimes can then be
+/// given a log of the harness's.
+fn logged(env: &BTreeMap<String, String>) -> bool {
+    RUNTIME_OPTIONS.iter().any(|k| env.contains_key(*k))
+}
+
+/// The environment with each sanitizer's runtime told to write its
+/// reports to `dir` (`log_path`, the file `r.<pid>` of each process), in
+/// every option set of the address build (address, undefined, leak) or of
+/// the thread one, and in none it does not have.
+fn with_log_path(env: &BTreeMap<String, String>, dir: &str) -> BTreeMap<String, String> {
+    let mut out = env.clone();
+    let keys: &[&str] = if env.contains_key("TSAN_OPTIONS") { &["TSAN_OPTIONS"] } else { &["ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS"] };
+    for key in keys.iter().copied().chain(RUNTIME_OPTIONS.iter().copied().filter(|k| env.contains_key(*k))) {
+        let kept: Vec<&str> = out.get(key).map(String::as_str).unwrap_or("").split(':').filter(|o| !o.is_empty() && !o.starts_with("log_path=")).collect();
+        let value = std::iter::once(format!("log_path={dir}/r")).chain(kept.into_iter().map(str::to_string)).collect::<Vec<_>>().join(":");
+        out.insert(key.to_string(), value);
+    }
+    out
+}
+
+/// Whether an execution's report is the one the candidate predicts, as far
+/// as the judge can say without the coverage only the run's end dumps: an
+/// execution that it is not is no reason to end a run whose executions are
+/// there because the defect may show only on some of them.
+fn predicted_by(target: &Target, obs: &Observed) -> bool {
+    let mut reach = ngnomes_core::domain::ReachabilitySignals::default();
+    ran_by_frames(target, obs, &mut reach);
+    judge(target, obs, &reach).0 || judge_went_past(target, obs, &reach).is_some()
+}
+
+/// The coverage dump of the execution just made, as text: empty where the
+/// build wrote none.
+async fn dumped(sandbox: &dyn Sandbox, target: &Target) -> Result<String> {
+    let dump = sandbox.exec(&coverage::dump_command(&target.file), &ExecOptions::timeout(300)).await?;
+    Ok(if dump.stdout.contains("DUMPED") { sandbox.read_file(coverage::DUMP_PATH).await.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default() } else { String::new() })
+}
+
 /// What an execution of a sampled run showed (`hang::command`): a run the
 /// sampler stopped at its limit is a timeout with the stacks it took, one
 /// whose program ended first is read as any run, and one that ran out of
@@ -1022,15 +1186,19 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
 /// the program was stopped counts only for a run that lasted until the
 /// timer's first stop, a gap before the limit: a stop the program made
 /// itself is no timer's. With the script's record, as it wrote it.
-async fn sampled_outcome(sandbox: &dyn Sandbox, out: &ngnomes_sandbox::CommandOutput, markers: &[&str], limit: u64) -> (Observed, Option<String>) {
+async fn sampled_outcome(sandbox: &dyn Sandbox, out: &ngnomes_sandbox::CommandOutput, log: Option<&str>, markers: &[&str], limit: u64) -> (Observed, Option<String>) {
     let text = sandbox.read_file(&hang::record_path()).await.ok().map(|b| String::from_utf8_lossy(&b).into_owned());
     let first_stop_ms = limit.saturating_sub(hang::gap(limit)) * 1000;
+    let parse = |out: &ngnomes_sandbox::CommandOutput| match log {
+        Some(log) => outcome::parse_logged(out, log, markers),
+        None => outcome::parse(out, markers),
+    };
     match text.as_deref().and_then(hang::parse) {
         // Stopped by the timer, at least once: the run reached its limit.
-        Some(raw) if (raw.stopped() || (raw.end.is_none() && !raw.samples.is_empty())) && out.duration_ms >= first_stop_ms => (outcome::stalled(out, markers, hang::stall(&raw, markers, hang::gap(limit))), text),
-        Some(_) => (outcome::parse(out, markers), text),
+        Some(raw) if (raw.stopped() || (raw.end.is_none() && !raw.samples.is_empty())) && out.duration_ms >= first_stop_ms => (outcome::stalled(out, log, markers, hang::stall(&raw, markers, hang::gap(limit))), text),
+        Some(_) => (parse(out), text),
         None => {
-            let mut obs = outcome::parse(out, markers);
+            let mut obs = parse(out);
             if obs.outcome == ReproOutcome::HangTimeout {
                 let why = sandbox.read_file(&hang::unsampled_path()).await.ok().map(|b| String::from_utf8_lossy(&b).trim().to_string()).filter(|w| !w.is_empty()).unwrap_or_else(|| "the debugger left no record".into());
                 obs.stall = Some(hang::Stall::unsampled(why));
@@ -1153,17 +1321,24 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
     if sig.frames.iter().all(|f| outcome::is_driver_frame(f)) {
         return (false, "the signal carries no frames in the project's code, so the location cannot be checked: build with $NGNOMES_CFLAGS/$NGNOMES_LDFLAGS so reports are symbolised, and make the target itself fault".into());
     }
+    // A SEGV on the zero page is a pointer read as NULL (CWE-476), never a
+    // use after free: AddressSanitizer reports a freed block's use as one,
+    // predicted or not, as the own-place rule reads it. An access out of
+    // bounds through a base that is NULL is still the spatial family's.
+    if outcome::zero_page(sig, &obs.report) && c.family == CweFamily::Temporal {
+        return (false, format!("{} {} on the zero page is a NULL dereference, not a use after free: a different defect (side observation)", sig.tool, sig.kind));
+    }
     // A data race is placed by its two accesses, not by whoever called
     // them: a frame of the candidate's file far up one stack is a caller
     // both threads share, and the race under it may be any other code's.
-    let accesses = if sig.tool == "tsan" && sig.kind.contains("race") { outcome::race_accesses(&obs.report) } else { Vec::new() };
-    if !accesses.is_empty() && !outcome::access_in(&accesses, &target.scope_functions, &target.file) {
+    let accesses: Vec<Vec<String>> = if sig.tool == "tsan" && sig.kind.contains("race") { outcome::accesses_of(obs).into_iter().map(|s| s.into_iter().take(2).collect()).collect() } else { Vec::new() };
+    if !accesses.is_empty() && !outcome::access_in(&accesses, &target.scope_functions, &target.file, target.facts.files()) {
         let racing: Vec<&str> = accesses.iter().filter_map(|a| a.first()).map(String::as_str).collect();
         return (false, format!("{} {} fits the prediction, but neither racing access ({}) is in {}, in its file or on its path: this race is between other code, not the predicted defect (side observation). Make the candidate's own unsynchronised access race", sig.tool, sig.kind, racing.join(" and "), target.function));
     }
     // The function a corrected verdict names is in the predicted place too.
-    let corrected = target.ties.corrected.as_ref().is_some_and(|s| outcome::on_stack(&sig.frames, &s.spot()));
-    let in_place = outcome::frame_in(sig, &target.scope_functions) || outcome::frame_in_file(sig, &target.file) || corrected;
+    let corrected = target.ties.corrected.as_ref().is_some_and(|s| outcome::on_stack(&sig.frames, &s.spot(target.facts.files())));
+    let in_place = outcome::frame_in(sig, &target.scope_functions) || outcome::frame_in_file(sig, &target.file, target.facts.files()) || corrected;
     let family_ok = outcome::family_matches(c.family, obs);
     // The report the verified claim predicts, named before reproduction:
     // that report, and no other, counts whether or not the family's kinds
@@ -1175,7 +1350,7 @@ pub fn judge(target: &Target, obs: &Observed, reach: &ngnomes_core::domain::Reac
     // shown by its rule's assertion alone.
     let predicted = c.verification.as_ref().and_then(Verification::predicts);
     let as_predicted = c.family != CweFamily::Logic && predicted.is_some_and(|k| k.is(sig));
-    let own = outcome::innermost_in(sig, &target.function, &target.file, target.range);
+    let own = outcome::innermost_in(sig, &target.function, &target.file, target.range, target.facts.files());
     let accepted = "submit_reproducer will be accepted for this exact build/run";
     let placed = |what: String| match placed_by_stacks(target, obs, sig, reach) {
         Ok(None) => (true, format!("MATCH: {what}; {accepted}")),
@@ -1244,7 +1419,7 @@ fn never_ran(target: &Target, obs: &Observed, sig: &CrashSignature, reach: &ngno
     if target.places().iter().any(|p| stacks.iter().any(|s| outcome::on_stack(s, p))) {
         return None;
     }
-    if !reach.file_reached && stacks.iter().any(|s| s.iter().any(|f| !outcome::is_driver_frame(f) && outcome::in_file(f, &target.file))) {
+    if !reach.file_reached && stacks.iter().any(|s| s.iter().any(|f| !outcome::is_driver_frame(f) && outcome::in_file(f, &target.file, target.facts.files()))) {
         return None;
     }
     let how = if reach.file_reached { "its file ran and the function did not" } else { "its file never ran" };
@@ -1257,14 +1432,14 @@ fn never_ran(target: &Target, obs: &Observed, sig: &CrashSignature, reach: &ngno
 /// A function on `frames` that reads a member the candidate's code
 /// writes, by the facts, and the member.
 fn reader_on<'a>(target: &'a Target, frames: &[String]) -> Option<&'a Reader> {
-    frames.iter().filter(|f| !outcome::is_driver_frame(f)).find_map(|f| target.ties.readers.iter().find(|r| outcome::frame_function(f) == r.function && outcome::in_file(f, &r.file)))
+    frames.iter().filter(|f| !outcome::is_driver_frame(f)).find_map(|f| target.ties.readers.iter().find(|r| outcome::frame_function(f) == r.function && outcome::in_file(f, &r.file, target.facts.files())))
 }
 
 /// The stack a use after free used the block on: AddressSanitizer's own
 /// stack, ThreadSanitizer's first access.
 fn use_stack(obs: &Observed, sig: &CrashSignature) -> Vec<String> {
     if sig.tool == "tsan" {
-        if let Some(first) = outcome::access_stacks(&obs.report).into_iter().next() {
+        if let Some(first) = outcome::accesses_of(obs).into_iter().next() {
             return first;
         }
     }
@@ -2201,6 +2376,178 @@ mod tests {
         sb.on("timeout 3", 124, "").on_stdout("gcov", "NO_GCDA");
         let (record, obs, text, _) = run(sb, "timeout 3 .ngnomes-repro/repro").await;
         assert!(obs.outcome == ReproOutcome::NotReproduced && !record.matched_expected && text.contains("note: exit status 124 after 1 ms, well under the run's 10 s limit, is what the reproducer's own `timeout` returns"), "{text}");
+        // And the record says it did not end on its own: no replay reads it as silence.
+        assert!(record.unfinished.as_deref().is_some_and(|w| w.contains("exit status 124")), "{record:?}");
+    }
+
+    /// A run an execution of which no report ended and that did not end on
+    /// its own (its own bound, a signal no report names, no exit status) is
+    /// recorded so: what it would have shown is not known. One that exited
+    /// silent on every execution is not, and neither is one that matched,
+    /// whatever an earlier execution did.
+    #[tokio::test]
+    async fn a_run_that_did_not_end_on_its_own_is_recorded_unfinished() {
+        let (ev, _) = evidence();
+        let run = ".ngnomes-repro/repro";
+        let mut temporal = (*target()).clone();
+        temporal.candidate.family = CweFamily::Temporal;
+        let uaf = "==1==ERROR: AddressSanitizer: heap-use-after-free on address 0x6\nREAD of size 1\n    #0 0x1 in inflate /work/inflate.c:1234:9\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:20\n\nSUMMARY: AddressSanitizer: heap-use-after-free\n";
+        for (answers, unfinished, matched) in [
+            (vec![(Some(137), ""), (Some(0), ""), (Some(0), "")], Some("SIGKILL"), false),
+            (vec![(Some(0), ""), (Some(143), ""), (Some(0), "")], Some("SIGTERM"), false),
+            (vec![(Some(0), ""), (Some(0), ""), (Some(124), "")], Some("exit status 124"), false),
+            (vec![(Some(0), ""), (None, ""), (Some(0), "")], Some("no exit status"), false),
+            (vec![(None, "")], Some("no exit status"), false),
+            (vec![(Some(0), ""), (Some(0), ""), (Some(0), "")], None, false),
+            (vec![(Some(141), ""), (Some(1), uaf)], None, true),
+            (vec![(None, ""), (Some(1), uaf)], None, true),
+        ] {
+            let sb = ScriptedSandbox::new();
+            sb.on_exits(run, answers.clone()).on_stdout("gcov", "NO_GCDA");
+            let (record, _, text) = execute_run(&sb, &temporal, &settings(), &ev, 0, "", run, Some(3), None, None).await.unwrap();
+            assert_eq!(record.matched_expected, matched, "{answers:?}: {text}");
+            assert_eq!(record.unfinished.is_some(), unfinished.is_some(), "{answers:?}: {:?}", record.unfinished);
+            if let Some(says) = unfinished {
+                assert!(record.unfinished.as_deref().unwrap().contains(says) && text.contains("unfinished: "), "{text}");
+            }
+        }
+    }
+
+    /// Where the run's environment carries the sanitizers' options, as
+    /// every reproducer's does, their runtimes write to a log of the
+    /// harness's and a report counts only there: one the program or a
+    /// command of the run prints is its own words. An assertion's message
+    /// counts with the runtime's report of the abort after it, and a log
+    /// the runtimes could not open leaves the run unfinished, not silent.
+    #[tokio::test]
+    async fn a_report_counts_only_where_a_runtime_wrote_it() {
+        let (ev, store) = evidence();
+        let run = ".ngnomes-repro/repro";
+        let mut logged = settings();
+        logged.env = Variant::AddressUndefined.run_env();
+        let made = |runtime: Option<&'static str>, stderr: &'static str, code: i32| {
+            let (ev, logged) = (ev.clone(), logged.clone());
+            async move {
+                let sb = ScriptedSandbox::new();
+                sb.on(run, code, stderr).on_stdout("gcov", "NO_GCDA");
+                if let Some(text) = runtime {
+                    sb.on_runtime_log(run, text);
+                }
+                let out = execute_run(&sb, &target(), &logged, &ev, 0, "", run, None, None, None).await.unwrap();
+                (out, sb)
+            }
+        };
+        // The runtime's report, in its log.
+        let ((record, _, text), sb) = made(None, ASAN, 1).await;
+        assert!(record.matched_expected, "{text}");
+        let (_, opts) = sb.executed().into_iter().find(|(c, _)| c == run).unwrap();
+        assert!(["ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS"].iter().all(|k| opts.env[*k].starts_with("log_path=/tmp/.ngnomes-runtime-")), "{:?}", opts.env);
+        // The same words the program printed, with nothing in the runtimes' log.
+        let ((record, obs, text), _) = made(Some(""), ASAN, 1).await;
+        assert!(!record.matched_expected && obs.is_some_and(|o| o.signature.is_none()), "{text}");
+        assert!(text.contains("no sanitizer's runtime wrote it"), "{text}");
+        // An assertion's message with no abort the runtime reported is the program's words too.
+        let message = "repro: inflate.c:700: inflate: Assertion `n <= 64' failed.\n";
+        let ((record, _, text), _) = made(Some(""), message, 1).await;
+        assert!(record.signature.is_none() && record.outcome == ReproOutcome::NotReproduced, "{text}");
+        let abort = "==1==ERROR: AddressSanitizer: ABRT on unknown address 0x0 (pc 0x1)\n    #0 0x1 in abort /lib/x.c:1\n    #1 0x2 in __assert_fail /lib/x.c:2\n    #2 0x3 in inflate /work/inflate.c:700:5\n    #3 0x4 in main /work/.ngnomes-repro/repro.c:3\n";
+        let ((record, _, text), _) = made(Some(abort), message, 1).await;
+        assert!(record.outcome == ReproOutcome::AssertionFailure && record.signature.as_ref().is_some_and(|s| s.frames.first().is_some_and(|f| f == "inflate inflate.c:700")), "{text}");
+        // A log the runtimes could not open.
+        let ((record, _, _), _) = made(Some(""), "==1==ERROR: Can't open file: /tmp/.ngnomes-runtime-x/r.1\n", 1).await;
+        assert!(record.unfinished.as_deref().is_some_and(|w| w.contains("could not open the log")), "{:?}", record.unfinished);
+        // The kept output holds both, marked apart, and the log is removed after the run.
+        let ((record, _, _), sb) = made(None, ASAN, 1).await;
+        let kept = record.artifacts.iter().filter_map(|id| store.artifact_bytes(ev.scan, id).ok().flatten()).map(|b| String::from_utf8_lossy(&b).into_owned()).find(|t| t.starts_with("$ "));
+        let (program, log) = kept.as_deref().and_then(|t| t.split_once(outcome::LOG_MARK)).unwrap();
+        assert!(program.contains("ERROR: AddressSanitizer") && log.contains("ERROR: AddressSanitizer"), "the double's runtime printed it too, and wrote it");
+        assert!(sb.commands().iter().any(|c| c.starts_with("rm -rf -- '/tmp/.ngnomes-runtime-") && !c.contains("mkdir")), "the log is removed after the run");
+    }
+
+    /// The runtimes' log is read from its start, where the report that
+    /// ended the run is: a log longer than a run keeps (the predicted
+    /// report, then more than `RUN_CAPTURE` of other processes' reports
+    /// of another function) is judged by its first report, never by the
+    /// ones its end holds.
+    #[tokio::test]
+    async fn a_runtime_log_longer_than_a_run_keeps_is_read_from_its_start() {
+        let (ev, _) = evidence();
+        let run = ".ngnomes-repro/repro";
+        let mut logged = settings();
+        logged.env = Variant::AddressUndefined.run_env();
+        let mut log = ASAN.to_string();
+        while log.len() <= RUN_CAPTURE {
+            log.push_str(SEGV);
+        }
+        let sb = ScriptedSandbox::new();
+        sb.on(run, 1, "").on_stdout("gcov", "NO_GCDA").on_runtime_log(run, log);
+        let (record, _, text) = execute_run(&sb, &target(), &logged, &ev, 0, "", run, None, None, None).await.unwrap();
+        let sig = record.signature.as_ref().map(|s| (s.kind.as_str(), s.frames.first().map(String::as_str)));
+        assert!(record.matched_expected && sig == Some(("heap-buffer-overflow", Some("inflate inflate.c:1234"))), "{sig:?}: {}", ngnomes_agent::truncate(&text, 3000));
+    }
+
+    /// A run that builds in its own command (or in a script it runs) and
+    /// exits with a failure and no report may never have started its
+    /// driver: with a fix that changed an interface the driver uses, its
+    /// compile fails, and that is no silence. One that exits clean ran it.
+    #[tokio::test]
+    async fn a_run_whose_own_build_may_have_failed_is_recorded_unfinished() {
+        let (ev, _) = evidence();
+        let run = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS && .ngnomes-repro/repro";
+        let sb = ScriptedSandbox::new();
+        sb.on(run, 1, ".ngnomes-repro/repro.c:9:5: error: too few arguments to function 'pkt_parse'\n").on_stdout("gcov", "NO_GCDA");
+        let (record, _, text) = execute_run(&sb, &target(), &settings(), &ev, 0, "", run, None, None, None).await.unwrap();
+        assert!(!record.matched_expected && record.unfinished.as_deref().is_some_and(|w| w.contains("the run builds (`cc`) and exited 1")), "{text}");
+        // A script the run hands to a shell builds too.
+        let sb = ScriptedSandbox::new();
+        sb.on("sh .ngnomes-repro/run.sh", 2, "").on_stdout("gcov", "NO_GCDA").with_file(".ngnomes-repro/run.sh", "make -C .ngnomes-repro driver\n./.ngnomes-repro/driver\n");
+        let (record, _, _) = execute_run(&sb, &target(), &settings(), &ev, 0, "", "sh .ngnomes-repro/run.sh", None, None, None).await.unwrap();
+        assert!(record.unfinished.as_deref().is_some_and(|w| w.contains("(`make`)")), "{:?}", record.unfinished);
+        // Exited clean: the build and the driver ran, and the silence is the driver's.
+        let sb = ScriptedSandbox::new();
+        sb.on(run, 0, "").on_stdout("gcov", "NO_GCDA");
+        let (record, _, _) = execute_run(&sb, &target(), &settings(), &ev, 0, "", run, None, None, None).await.unwrap();
+        assert_eq!(record.unfinished, None);
+        // A run that only runs its program exits 1 of its own.
+        let sb = ScriptedSandbox::new();
+        sb.on(".ngnomes-repro/repro", 1, "").on_stdout("gcov", "NO_GCDA");
+        let (record, _, _) = execute_run(&sb, &target(), &settings(), &ev, 0, "", ".ngnomes-repro/repro", None, None, None).await.unwrap();
+        assert_eq!(record.unfinished, None);
+    }
+
+    /// A report that is not the predicted one ends its execution, not the
+    /// run: a stateful defect that shows on a later execution is the run's,
+    /// and the other report a signal of its own. A run in which no
+    /// execution shows the predicted report is recorded as the first other
+    /// one, once every execution was made; a run of one execution ends on
+    /// its report, as ever.
+    #[tokio::test]
+    async fn a_report_that_is_not_the_predicted_one_ends_no_run() {
+        let (ev, _) = evidence();
+        let run = ".ngnomes-repro/repro";
+        let mut temporal = (*target()).clone();
+        temporal.candidate.family = CweFamily::Temporal;
+        let uaf = "==1==ERROR: AddressSanitizer: heap-use-after-free on address 0x6\nREAD of size 1\n    #0 0x1 in inflate /work/inflate.c:1234:9\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:20\n\nSUMMARY: AddressSanitizer: heap-use-after-free\n";
+        let leak = "==1==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 8 byte(s) in 1 object(s) allocated from:\n    #0 0x1 in malloc (/usr/lib/libasan.so.8+0xfd)\n    #1 0x2 in inflate /work/inflate.c:700:3\n    #2 0x3 in main /work/.ngnomes-repro/repro.c:5\n\nSUMMARY: AddressSanitizer: 8 byte(s) leaked in 1 allocation(s).\n";
+        let made = |answers: Vec<(i32, &'static str)>, repeat: u32| {
+            let (temporal, ev) = (temporal.clone(), ev.clone());
+            async move {
+                let sb = ScriptedSandbox::new();
+                sb.on_sequence(run, answers).on_stdout("gcov", "NO_GCDA");
+                execute_run(&sb, &temporal, &settings(), &ev, 0, "", run, Some(repeat), None, None).await.unwrap()
+            }
+        };
+        // A leak at exit, then the use after free: the run's, and the leak a signal of its own.
+        let (record, obs, text) = made(vec![(1, leak), (1, uaf)], 3).await;
+        assert!(record.matched_expected && record.executions == 2 && record.signature.as_ref().is_some_and(|s| s.kind == "heap-use-after-free"), "{text}");
+        assert_eq!(obs.and_then(|o| o.further).and_then(|f| f.observed.signature).map(|s| s.tool), Some("lsan".into()));
+        assert!(text.contains("note: an earlier execution ended on lsan leak"), "{text}");
+        // A leak at exit, and nothing after it: every execution made, recorded as the leak.
+        let (record, _, text) = made(vec![(1, leak), (0, ""), (0, "")], 3).await;
+        assert!(!record.matched_expected && record.executions == 3 && record.signature.as_ref().is_some_and(|s| s.tool == "lsan") && record.unfinished.is_none(), "{text}");
+        // One execution allowed: it ends the run.
+        let (record, _, _) = made(vec![(1, leak), (1, uaf)], 1).await;
+        assert!(!record.matched_expected && record.executions == 1);
     }
 
     #[test]
@@ -2975,13 +3322,22 @@ mod tests {
         assert_eq!(h.matches("*/").count(), 1, "{h}");
         assert!(h.ends_with(" */\n") && h.contains("/usr/lib/*\\/libfoo.so*"), "{h}");
         // A script's header is line comments: nothing to protect.
-        assert!(crate::agent::header(&c, &r, "-g", true, false).contains("/usr/lib/*/libfoo.so*"));
-        // A stored file written before is made compilable again, once.
-        let broken = format!("{}int main(void) {{ return 0; }} /* done */\n", h.replace("*\\/", "*/"));
-        let fixed = crate::agent::repair_header(&broken);
-        assert_eq!(fixed, format!("{h}int main(void) {{ return 0; }} /* done */\n"));
-        assert_eq!(crate::agent::repair_header(&fixed), fixed);
-        assert_eq!(crate::agent::repair_header("int x;\n"), "int x;\n");
+        let sh = crate::agent::header(&c, &r, "-g", true, false);
+        assert!(sh.contains("/usr/lib/*/libfoo.so*"));
+        // A file an earlier version stored with a header is the file as it ran
+        // without it, a header whose comment a command's `*/` ended early too.
+        let body = "int main(void) { return 0; } /* done */\n";
+        for stored in [format!("{h}{body}"), format!("{}{body}", h.replace("*\\/", "*/"))] {
+            assert_eq!(crate::agent::without_header(&stored), body);
+        }
+        // A script's: its `#!` line, which the header pushed off the first, is its first again.
+        let script = "#!/bin/bash\nset -e\n\n./r\n";
+        assert_eq!(crate::agent::without_header(&format!("{sh}{script}")), script);
+        assert_eq!(crate::agent::without_header(&crate::agent::headed(script, &sh)), script, "a header after its `#!` line");
+        assert!(crate::agent::headed(script, &sh).starts_with("#!/bin/bash\n# nGnomes minimal reproducer"));
+        for plain in ["int x;\n", "#!/bin/sh\n./r\n", "# a comment of the script's own\n./r\n"] {
+            assert_eq!(crate::agent::without_header(plain), plain);
+        }
     }
 
     #[tokio::test]
@@ -3168,6 +3524,58 @@ mod tests {
     }
 
     const MAIN: &str = "main /work/.ngnomes-repro/repro.c:9";
+
+    /// A SEGV on the zero page is a NULL dereference: under the path rule
+    /// as under the own-place rule it reproduces no use after free. An
+    /// access out of bounds through a NULL base is still an overflow's.
+    #[test]
+    fn a_segv_on_the_zero_page_is_no_use_after_free() {
+        let report = "==7==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000008 (pc 0x55 bp 0x7f sp 0x7f T0)\n==7==The signal is caused by a READ memory access.\n==7==Hint: address points to the zero page.\n    #0 0x1 in rec_body /work/src/rec.c:12:5\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:9\n\nSUMMARY: AddressSanitizer: SEGV /work/src/rec.c:12:5 in rec_body\n";
+        let obs = read(report);
+        let judged = |family: CweFamily| judge(&rec_target(family, ExpectedSignal::Asan), &obs, &no_coverage());
+        let (ok, why) = judged(CweFamily::Temporal);
+        assert!(!ok && why.contains("on the zero page is a NULL dereference, not a use after free"), "{why}");
+        for family in [CweFamily::Pointer, CweFamily::Resource, CweFamily::Spatial] {
+            assert!(judged(family).0, "{family:?}: {}", judged(family).1);
+        }
+        // A wild address is not the zero page.
+        let wild = read(&report.replace("0x000000000008", "0x602000040000").replace("==7==Hint: address points to the zero page.\n", ""));
+        assert!(judge(&rec_target(CweFamily::Temporal, ExpectedSignal::Asan), &wild, &no_coverage()).0);
+    }
+
+    /// A report is placed by the path of the file its frame lies in: in a
+    /// tree with two `utils.c`, a fault in the other one, at a line of the
+    /// candidate's range or in a function of its name, is no frame of the
+    /// candidate, by the path rule or the own-place rule, and does not show
+    /// that the candidate ran. Moved through a fix's hunks, the candidate's
+    /// range would no longer cover that line and the same report, which the
+    /// fix never touched, would read as silenced.
+    #[test]
+    fn a_report_in_a_namesake_file_is_not_the_candidates() {
+        let mut t = rec_target(CweFamily::Spatial, ExpectedSignal::Asan);
+        (t.candidate.function_name, t.candidate.primary_location.file) = ("avcodec_align_dimensions2".into(), PathBuf::from("libavcodec/utils.c"));
+        (t.file, t.function, t.range, t.scope_functions) = ("libavcodec/utils.c".into(), "avcodec_align_dimensions2".into(), (500, 600), vec!["avcodec_align_dimensions2".into()]);
+        t.facts = Arc::new(crate::observe::Facts::default().with_files(&["libavcodec/utils.c", "libavformat/utils.c"]));
+        let markers = tree_markers("/work", &t);
+        let run = |frame: &str| {
+            let out = ngnomes_sandbox::CommandOutput { command: "./r".into(), exit_code: Some(1), timed_out: false, refused: false, stdout: String::new(), stderr: asan("heap-buffer-overflow", &[frame, MAIN]), duration_ms: 1 };
+            outcome::parse(&out, &markers)
+        };
+        let other = run("ff_read_frame_flush /work/libavformat/utils.c:550");
+        let (ok, why) = judge(&t, &other, &no_coverage());
+        assert!(!ok && why.contains("no project frame is in avcodec_align_dimensions2"), "{why}");
+        let mut reach = no_coverage();
+        ran_by_frames(&t, &other, &mut reach);
+        assert!(!reach.function_reached && !reach.known, "a namesake's frame shows nothing of the candidate");
+        let own = run("avcodec_align_dimensions2 /work/libavcodec/utils.c:550");
+        assert!(judge(&t, &own, &no_coverage()).0, "{}", judge(&t, &own, &no_coverage()).1);
+        // By the own-place rule too: a static of the candidate's name in another file.
+        let mut decode = t.own();
+        (decode.function, decode.file, decode.range) = ("decode_frame".into(), "libavcodec/utils.c".into(), (100, 200));
+        let static_elsewhere = run("decode_frame /work/libavformat/utils.c:900");
+        let (ok, why) = judge(&decode, &static_elsewhere, &no_coverage());
+        assert!(!ok && why.contains("which is not decode_frame()"), "{why}");
+    }
 
     /// A driver is written for one claim: its report is the claim's where
     /// the candidate's function is on the report's own stack, at any depth,
@@ -3493,6 +3901,25 @@ mod tests {
         assert!(!o.report.contains("__gcov") && o.report.contains("rec_store"), "{}", o.report);
         assert_eq!(outcome::race_accesses(&o.report)[1], vec!["rec_set src/rec.c:50".to_string(), "rec_store src/rec_util.c:20".to_string()]);
         assert!(judge(&t, &o, &no_coverage()).0);
+    }
+
+    /// A race's two accesses are read whole from the run's own output: the
+    /// report kept for the record is capped, and a deep first stack pushes
+    /// the second access, the candidate's, past the cap.
+    #[test]
+    fn a_race_is_placed_by_accesses_read_past_the_kept_report() {
+        let mut t = rec_target(CweFamily::Concurrency, ExpectedSignal::Tsan);
+        t.variant = Variant::Thread;
+        (t.function, t.range, t.scope_functions) = ("rec_set".into(), (45, 55), vec!["rec_set".into()]);
+        t.candidate.function_name = "rec_set".into();
+        let worker = "worker /work/.ngnomes-repro/repro.c:12";
+        let deep: Vec<String> = (0..120).map(|i| format!("parse_level{i} /work/src/parse.c:{}", 100 + i)).collect();
+        let first: Vec<&str> = deep.iter().map(String::as_str).chain([worker]).collect();
+        let o = read(&race(&first, &["rec_set /work/src/rec.c:50", worker]));
+        assert!(!o.report.contains("rec_set"), "the second access is past the kept report: {} bytes", o.report.len());
+        assert_eq!(outcome::accesses_of(&o).get(1).and_then(|s| s.first()).map(String::as_str), Some("rec_set src/rec.c:50"));
+        let (ok, why) = judge(&t, &o, &no_coverage());
+        assert!(ok, "{why}");
     }
 
     /// Coverage from a dump that held the project's counters, saying the

@@ -45,6 +45,38 @@ pub fn repro_summary(job: &ClusterJob) -> String {
     s
 }
 
+/// What the replay on the unpatched tree leaves the cluster's patch work:
+/// the job with the reproducers that fire there, why nothing can be
+/// attempted (a reproducer that does not build or cannot be replayed, or
+/// none that fires), and a note of those left out for being silent there.
+fn baseline_firing(job: &Arc<ClusterJob>, baseline: &crate::tools::ReproResults) -> (Arc<ClusterJob>, Option<String>, String) {
+    if let Some(why) = baseline.unbuilt.first() {
+        let reason = if why == crate::tools::NOT_SELF_CONTAINED {
+            format!("a reproducer of the cluster cannot be replayed: {why}")
+        } else {
+            let last = why.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+            format!("the reproducer does not build on the unpatched tree ({})", ngnomes_agent::truncate(last, 300))
+        };
+        return (Arc::clone(job), Some(reason), String::new());
+    }
+    let fires: Vec<bool> = job.reproducers.iter().enumerate().map(|(i, _)| baseline.records.get(i).is_some_and(|r| r.matched_expected)).collect();
+    let showed = |i: usize| {
+        let r = &baseline.records[i];
+        let what = r.unfinished.clone().or_else(|| r.signature.as_ref().map(|s| format!("it raised {} {}", s.tool, s.kind))).unwrap_or_else(|| format!("{:?}, exit status {:?}", r.outcome, r.exit_code));
+        format!("reproducer {} ({}: {what})", i + 1, job.reproducers[i].target.candidate.title)
+    };
+    let silent: Vec<String> = (0..fires.len()).filter(|i| !fires[*i] && *i < baseline.records.len()).map(showed).collect();
+    if !fires.iter().any(|f| *f) {
+        return (Arc::clone(job), Some(format!("no reproducer of the cluster fires on the unpatched tree in the patch layer's container ({}): its silence on a patched tree would show nothing", silent.join("; "))), String::new());
+    }
+    if silent.is_empty() {
+        return (Arc::clone(job), None, String::new());
+    }
+    let mut kept = (**job).clone();
+    kept.reproducers = job.reproducers.iter().zip(&fires).filter(|(_, f)| **f).map(|(r, _)| r.clone()).collect();
+    (Arc::new(kept), None, format!("left out of the patch work, silent on the unpatched tree in the patch layer's container, where silence on a patched tree would show nothing: {}; ", silent.join("; ")))
+}
+
 /// The function whose source the patch prompt shows: the candidate's
 /// own when the root cause is in its function, else the definition the
 /// root cause's creation site names, the one in the candidate's file
@@ -89,6 +121,18 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
         std::borrow::Cow::Borrowed(_) => Arc::clone(job),
         std::borrow::Cow::Owned(j) => Arc::new(j),
     };
+    // A reproducer that does not build on the unpatched tree can never be
+    // shown silent on a patched one: no patch would be accepted, whatever
+    // it changed. Nor can one whose record does not rebuild it on its own.
+    // And one that builds and does not fire on the unpatched tree, here,
+    // shows nothing by its silence on a patched one: any patch, one that
+    // changes nothing among them, would read as mitigating it. Such a one
+    // is left out of the cluster's patch work; with none left that fires,
+    // nothing could show a patch works. Say so instead of spending the
+    // iterations.
+    let baseline = run_reproducers(sandbox.as_ref(), job, evidence, 0, "").await?;
+    let (job, stop, left_out) = baseline_firing(job, &baseline);
+    let job = &job;
     let state: SharedState = Arc::new(Mutex::new(PatchState::default()));
     let root = ctx.scope.root.clone();
     let tools: Vec<Arc<dyn Tool>> = vec![
@@ -128,22 +172,12 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn ngnomes_sandbox::Sandbox>,
     // Writing an accepted patch again is a small job; it does not get the
     // budget of an open one.
     let mut max_iterations = if job.prior.is_some() { cfg.max_iterations.clamp(1, 2) } else { cfg.max_iterations.max(1) };
-    // A reproducer that does not build on the unpatched tree can never be
-    // shown silent on a patched one: no patch would be accepted, whatever
-    // it changed. Nor can one whose record does not rebuild it on its own.
-    // Say so instead of spending the iterations.
-    let baseline = run_reproducers(sandbox.as_ref(), job, evidence, 0, "").await?;
-    if let Some(why) = baseline.unbuilt.first() {
-        let reason = if why == crate::tools::NOT_SELF_CONTAINED {
-            format!("a reproducer of the cluster cannot be replayed: {why}")
-        } else {
-            let last = why.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-            format!("the reproducer does not build on the unpatched tree ({})", ngnomes_agent::truncate(last, 300))
-        };
+    if let Some(reason) = &stop {
         ctx.note(format!("{}: {reason}, so no patch could be validated; nothing was attempted", job.candidate.function_name));
         note.push_str(&format!("{reason}, so no patch could be validated and none was attempted; "));
         max_iterations = 0;
     }
+    note.push_str(&left_out);
     // The model stopped answering, or a token budget stopped the agent.
     let mut stopped = false;
     // A stop that binds the judge too: the model is down, or the scan's

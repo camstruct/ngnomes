@@ -179,6 +179,20 @@ pub fn ran_out(exit_code: Option<i32>, duration_ms: u64, limit: Duration) -> boo
     matches!(exit_code, Some(124) | Some(137) | Some(143)) && duration_ms >= limit.as_millis() as u64 * 9 / 10
 }
 
+/// Why a container is no longer there to run commands, read from `docker
+/// inspect -f {{.State.Running}}`: the daemon could not be reached, the
+/// container is gone, or it stopped. `None` while it runs. The client's own
+/// failure comes back as an exit status (1 when it cannot reach the daemon
+/// or find the container), which read as the command's would be a run that
+/// built and was silent.
+pub fn container_gone(inspect: &CommandOutput) -> Option<String> {
+    if inspect.success() && inspect.stdout.trim() == "true" {
+        return None;
+    }
+    let said = inspect.stderr.trim().lines().next().unwrap_or("").trim();
+    Some(if inspect.success() { "the container is no longer running".to_string() } else if said.is_empty() { format!("docker could not say whether the container runs (exit status {:?})", inspect.exit_code) } else { format!("docker could not say whether the container runs: {said}") })
+}
+
 pub struct DockerSandbox {
     name: String,
     workdir: String,
@@ -213,6 +227,15 @@ impl Sandbox for DockerSandbox {
         // Backstop: the in-container `timeout` should fire first.
         let mut out = docker_with_stdin(&args, stdin, opts.timeout + Duration::from_secs(30), opts.capture).await?;
         out.command = command.to_string();
+        // A command that failed may not have run at all: the client exits
+        // 1 of its own when it cannot reach the daemon or find the
+        // container. That is no exit of the command's, and is an error.
+        if !out.success() {
+            let inspect = docker(&["inspect".to_string(), "-f".to_string(), "{{.State.Running}}".to_string(), self.name.clone()], Duration::from_secs(60)).await?;
+            if let Some(why) = container_gone(&inspect) {
+                return Err(Error::Other(format!("`{}` did not run in container {}: {why} (the client said: {})", command.lines().next().unwrap_or(command), self.name, out.stderr.trim().lines().last().unwrap_or("nothing"))));
+            }
+        }
         if ran_out(out.exit_code, out.duration_ms, opts.timeout) {
             out.timed_out = true;
             if out.stderr.trim().is_empty() {
@@ -451,6 +474,20 @@ mod tests {
         assert!(!ran_out(Some(124), 10_053, limit), "the command's own `timeout 10` ended what it bounded");
         assert!(!ran_out(Some(143), 2_000, limit), "a SIGTERM from elsewhere");
         assert!(!ran_out(Some(0), 60_100, limit) && !ran_out(None, 60_100, limit));
+    }
+
+    /// A failed command is the command's only while its container runs:
+    /// a client that cannot reach the daemon, or a container that is gone,
+    /// exits 1 of its own, and a replay would read that as a silent run.
+    #[test]
+    fn a_failed_command_is_the_commands_only_while_its_container_runs() {
+        let inspect = |code: Option<i32>, stdout: &str, stderr: &str| CommandOutput { command: "docker inspect".into(), exit_code: code, timed_out: code.is_none(), refused: false, stdout: stdout.into(), stderr: stderr.into(), duration_ms: 5 };
+        assert_eq!(container_gone(&inspect(Some(0), "true\n", "")), None);
+        let unreachable = container_gone(&inspect(Some(1), "", "failed to connect to the docker API at unix:///nonexistent; check if the path is correct and if the daemon is running: dial unix /nonexistent: connect: no such file or directory\n"));
+        assert!(unreachable.as_deref().is_some_and(|w| w.contains("failed to connect to the docker API")), "{unreachable:?}");
+        assert!(container_gone(&inspect(Some(1), "", "Error: No such object: ngnomes-upstream-check-1\n")).is_some_and(|w| w.contains("No such object")));
+        assert_eq!(container_gone(&inspect(Some(0), "false\n", "")).as_deref(), Some("the container is no longer running"));
+        assert!(container_gone(&inspect(None, "", "")).is_some(), "an inspect that did not answer says nothing of the command");
     }
 
     #[test]

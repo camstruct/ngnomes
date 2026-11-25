@@ -5,13 +5,18 @@
 //!
 //! DIR is the scanned tree and SCAN_ID one of its scans that ran through
 //! reproduction; DIR must be the tree the scan read, as it read it, or
-//! nothing is run: its recorded root, and every C or C++ source of the
-//! tree (the whole tree's, which the facts were read from, whatever the
-//! scan targeted) by the digest the inventory recorded of each, with no
-//! source added or gone since; or, for an inventory written before those
-//! were kept, the bodies of the functions its facts recorded and the sizes
-//! of the sources it lists. The check says which. A scan with neither
-//! digests nor facts is refused. FIXES.json is what `scripts/casegen.py
+//! nothing is run: its recorded root, and every file of the tree a
+//! container receives (the whole tree's, whatever the scan targeted) by
+//! the digest the inventory recorded of each, with no file added or gone
+//! since; for an inventory written before those were kept, in part, every
+//! C or C++ source of the tree by its digest; or, for an inventory written
+//! before any digest was kept, in part: the bodies and signatures of the
+//! functions its facts recorded, the sizes of the sources it lists, and
+//! the whole content of every file a stored record holds a digest of. The
+//! check says which, and so does OUT.json (`tree`). A scan with neither
+//! digests nor facts, or with facts and no whole file's digest, is
+//! refused, and so is a sandbox whose containers are the checkout itself
+//! (a bind mount, the host backend). FIXES.json is what `scripts/casegen.py
 //! fixed` writes for a scan set: per known defect, the files its fix
 //! changes, each as it is in the scanned tree and as it is with the fix in
 //! (`[{"case": "…", "changes": [{"path", "before", "after"}], "base": […]}]`).
@@ -32,60 +37,28 @@
 //! lines shown to run, read where the fix put them (`silenced`), those it
 //! silences with the lines unreached, unknown or deleted by the fix
 //! (`silent_unreached`), those that still fire (`still`) and those that
-//! could not be run with the fix in (did not build, or ran out of time).
+//! could not be run with the fix in (did not build, ran out of time, or did
+//! not end on its own).
 //! OUT.json is written, whole and in place of the last, after the control
 //! and after each fix (`complete` once every fix is read): a check cut
-//! short leaves what it read. A fix whose check failed in the sandbox is
+//! short leaves what it read. The record an earlier check left there is
+//! removed before anything is read, so a check that stops before its
+//! control (a tree it refuses, fixes it cannot read, a sandbox it cannot
+//! reach) leaves none. A fix whose check failed in the sandbox is
 //! recorded unchecked, with the error. The record names the binary that
 //! wrote it (`binary`: its path, its SHA-256 and the pin beside it that
 //! lists it, `ngnomes_patch::upstream::identity`), so a score of it is held
 //! to the check its run was given. Needs Docker and the scan's images;
 //! asks no model and writes nothing to the scan's store.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ngnomes_core::config::Config;
 use ngnomes_core::scope::{ScanKind, ScanScope};
 use ngnomes_orchestrator::LayerContext;
-use ngnomes_patch::diff::FileChange;
-use ngnomes_patch::upstream::{check_all, identity, same_tree, KnownFix};
+use ngnomes_patch::upstream::{check_into, clear_record, identity, NotChecked};
 use ngnomes_store::{FileStore, Store};
-use serde::Deserialize;
-
-#[derive(Deserialize)]
-struct Change {
-    path: String,
-    #[serde(default)]
-    before: Option<String>,
-    after: String,
-}
-
-#[derive(Deserialize)]
-struct Fix {
-    case: String,
-    #[serde(default)]
-    changes: Vec<Change>,
-    #[serde(default)]
-    base: Vec<Change>,
-}
-
-fn changes(of: &[Change]) -> Vec<FileChange> {
-    of.iter().map(|c| FileChange { path: c.path.clone(), before: c.before.clone(), after: c.after.clone() }).collect()
-}
-
-/// Write the record whole, beside its place and then into it: a reader
-/// never sees half of it, and a check cut short leaves what it had read.
-/// It names the binary that wrote it (`binary`).
-fn write(out: &Path, record: &serde_json::Value, binary: &serde_json::Value) -> std::io::Result<()> {
-    let mut record = record.clone();
-    if let Some(fields) = record.as_object_mut() {
-        fields.insert("binary".into(), binary.clone());
-    }
-    let aside = out.with_extension("json.part");
-    std::fs::write(&aside, serde_json::to_string_pretty(&record)?)?;
-    std::fs::rename(&aside, out)
-}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -94,9 +67,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("usage: upstream_check DIR SCAN_ID FIXES.json OUT.json [CONFIG.toml]");
         std::process::exit(2);
     };
+    // Before anything can fail: no earlier record outlives a check that stopped.
+    let out = PathBuf::from(out);
+    clear_record(&out)?;
     let root = std::fs::canonicalize(PathBuf::from(dir))?;
     let scan = uuid::Uuid::parse_str(scan)?;
-    let out = PathBuf::from(out);
     let config = Config::resolve(&root, rest.first().map(PathBuf::from).as_deref())?;
     let store: Arc<dyn Store> = Arc::new(FileStore::open(&config.data_dir_for(&root))?);
     let sandboxes = ngnomes_sandbox::provider_for(&config.sandbox);
@@ -104,17 +79,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // No model is called, so none is set up: a call would fail, loudly.
     let llm: Arc<dyn ngnomes_llm::LlmProvider> = Arc::new(ngnomes_llm::UnavailableProvider::new("the upstream check asks no model"));
     let ctx = LayerContext::new(scan, scope, Arc::new(config), Arc::clone(&store), llm, sandboxes);
-    match same_tree(&ctx) {
-        Ok(how) => eprintln!("{} holds what scan {scan} read ({how})", root.display()),
-        Err(why) => {
+    // What this check is, as its record names it: read once, before anything runs.
+    let binary = identity(&std::env::current_exe()?);
+    match check_into(&ctx, &PathBuf::from(fixes), &out, &binary).await {
+        Ok(_) => Ok(()),
+        Err(NotChecked::Refused(why)) => {
             eprintln!("refusing to check scan {scan} against {}: {why}", root.display());
             std::process::exit(2);
         }
+        Err(NotChecked::Failed(why)) => {
+            eprintln!("the check of scan {scan} could not be made: {why}");
+            std::process::exit(1);
+        }
     }
-    let fixes: Vec<Fix> = serde_json::from_str(&std::fs::read_to_string(fixes)?)?;
-    let fixes: Vec<KnownFix> = fixes.iter().map(|f| KnownFix { case: f.case.clone(), changes: changes(&f.changes), base: changes(&f.base) }).collect();
-    // What this check is, as the record names it: read once, before anything runs.
-    let binary = identity(&std::env::current_exe()?);
-    check_all(&ctx, &fixes, |record| write(&out, record, &binary)).await?;
-    Ok(())
 }

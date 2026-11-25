@@ -52,23 +52,43 @@ pub const REPLAYS: u32 = 3;
 /// How `same_tree` found the tree to hold what the scan read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compared {
+    /// By the SHA-256 of every file of the tree a container receives,
+    /// recorded as the scan's inventory read them (ignored and hidden ones
+    /// included); and no file is in the tree now that was not then.
+    Files { files: usize },
     /// By the SHA-256 of every source of the tree, recorded as the scan's
     /// inventory read them: those it lists and, for a targeted scan, every
     /// other source the facts were read from; and no source is in the tree
-    /// now that was not then.
+    /// now that was not then. The inventory was written before the digests
+    /// of the other files were kept: a table a source includes, a template
+    /// a configure step fills, an ignored header, are not compared.
     Digests { sources: usize },
     /// The inventory was written before its digests were kept: by the body
-    /// of every function the scan's facts recorded, extracted again from
-    /// the tree as the facts were, and by the sizes of the sources the
-    /// inventory lists, since what lies between functions is in no body.
-    Bodies { functions: usize },
+    /// and the signature of every function the scan's facts recorded,
+    /// extracted again from the tree as the facts were, the sizes of the
+    /// sources the inventory lists, and the whole content of each file a
+    /// stored record holds a digest of (`files`: the tree hash of the
+    /// sources and build files the inventory lists, a briefed file's own).
+    /// The rest of the tree (`unread`: its other sources, between their
+    /// functions, and every header without one) nothing compares: this is
+    /// a part of the tree, and the check's record says so.
+    Bodies { functions: usize, files: usize, unread: usize },
+}
+
+impl Compared {
+    /// Whether every file of the tree a container receives was compared
+    /// whole: by the digest of each, not by its functions alone.
+    pub fn whole(&self) -> bool {
+        matches!(self, Compared::Files { .. })
+    }
 }
 
 impl std::fmt::Display for Compared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Compared::Digests { sources } => write!(f, "compared by the digest of each of the {sources} source(s) of the tree, recorded as its inventory read them, and no source added since"),
-            Compared::Bodies { functions } => write!(f, "compared by the body of each of the {functions} function(s) its facts recorded, read again from the tree, and by the sizes of the sources its inventory lists: the inventory was written before the digests of its sources were kept"),
+            Compared::Files { files } => write!(f, "compared by the digest of each of the {files} file(s) of the tree a container receives, recorded as its inventory read them, and no file added since"),
+            Compared::Digests { sources } => write!(f, "compared in part: by the digest of each of the {sources} source(s) of the tree, recorded as its inventory read them, and no source added since; its other files are not compared: the inventory was written before their digests were kept"),
+            Compared::Bodies { functions, files, unread } => write!(f, "compared in part: by the body and signature of each of the {functions} function(s) its facts recorded, read again from the tree, the sizes of the sources its inventory lists and the whole content of {files} file(s) a stored record holds a digest of; {unread} other source(s) of the tree are compared by their functions alone, and what lies between them by nothing: the inventory was written before the digests of its sources were kept"),
         }
     }
 }
@@ -100,10 +120,13 @@ pub fn identity(exe: &std::path::Path) -> serde_json::Value {
 /// would be whatever that tree holds. The scan's recorded root, where the
 /// store holds its run, must be this one, every source its inventory
 /// lists must be here, and the tree must hold what the scan read: by the
-/// digest of every source of the tree, recorded when the inventory was
-/// read (those it lists and, for a targeted scan, every other source,
-/// which the facts were read from), with no source added since; or, for
-/// an inventory written before digests were kept, by the body of every
+/// digest of every file of the tree a container receives, recorded when
+/// the inventory was read, with no file added since (`inventory::held`);
+/// for an inventory written before those were kept, in part, by the
+/// digest of every source of the tree (those it lists and, for a targeted
+/// scan, every other source, which the facts were read from), with no
+/// source added since; or, for an inventory written before any digest was
+/// kept, in part, by the body of every
 /// function the scan's facts recorded, extracted again from the tree as
 /// the facts were extracted (a definition clang alone found is its lines),
 /// with the listed sources' sizes beside them. A scan with no digests and
@@ -127,26 +150,10 @@ pub fn same_tree(ctx: &LayerContext) -> std::result::Result<Compared, String> {
     }
     // The facts cover the whole tree, whatever the scan targeted, and every container copies it.
     let whole = || ngnomes_orchestrator::inventory::whole_tree(&ctx.scope).map_err(|e| e.to_string());
-    if !inventory.digests.is_empty() {
-        if let Some(path) = inventory.sources.iter().find(|p| !inventory.digests.contains_key(*p)) {
-            return Err(format!("the scan's inventory holds no digest of {}", path.display()));
-        }
-        // Every source of the tree the inventory read, the ones it lists among them.
-        for (path, recorded) in &inventory.digests {
-            let now = match std::fs::read(root.join(path)) {
-                Ok(b) => b,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(format!("{} is not in {}, and the scan read it", path.display(), root.display())),
-                Err(e) => return Err(format!("{} could not be read in {}: {e}", path.display(), root.display())),
-            };
-            if sha256(&now) != *recorded {
-                return Err(format!("{} in {} does not hold what the scan read: its digest differs from the one its inventory recorded", path.display(), root.display()));
-            }
-        }
-        // And nothing beside them: a source added since (a header found first on an include path) changes what is built.
-        if let Some(path) = whole()?.sources.iter().find(|p| !inventory.digests.contains_key(*p)) {
-            return Err(format!("{} is in {}, and was not when the scan read the tree", path.display(), root.display()));
-        }
-        return Ok(Compared::Digests { sources: inventory.digests.len() });
+    match ngnomes_orchestrator::inventory::held(&ctx.scope, &inventory, Some(&ctx.config.data_dir_for(root)))? {
+        Some(ngnomes_orchestrator::inventory::Held::Files { files }) => return Ok(Compared::Files { files }),
+        Some(ngnomes_orchestrator::inventory::Held::Sources { sources }) => return Ok(Compared::Digests { sources }),
+        None => {}
     }
     if bytes != inventory.total_bytes {
         return Err(format!("the {} source(s) the scan read hold {bytes} bytes in {}, and {} when it read them: the tree has changed", inventory.sources.len(), root.display(), inventory.total_bytes));
@@ -155,15 +162,48 @@ pub fn same_tree(ctx: &LayerContext) -> std::result::Result<Compared, String> {
     if stored.is_empty() {
         return Err("the scan's inventory was written before the digests of its sources were kept, and the scan holds no facts to read them by: nothing shows that this is the tree it read".into());
     }
+    // What lies between the functions is in no body: the whole content of
+    // every file a stored record holds a digest of. The tree hash the
+    // semantics, the test conventions and the guidelines were cached by
+    // covers the sources and build files the inventory lists, and a
+    // briefing holds its own file's.
+    let mut files = 0;
+    let tree_hash = [ctx.store.semantics(ctx.scan).ok().flatten().map(|s| s.tree_hash), ctx.store.test_conventions(ctx.scan).ok().flatten().map(|t| t.tree_hash), ctx.store.guidelines(ctx.scan).ok().flatten().map(|g| g.tree_hash)].into_iter().flatten().find(|h| !h.is_empty());
+    if let Some(recorded) = &tree_hash {
+        if ngnomes_guidelines::tree_hash(root, &inventory) != *recorded {
+            return Err(format!("the sources and build files the scan's inventory lists do not hold, in {}, what the scan read: their tree hash differs from the one its records were made for", root.display()));
+        }
+        files += inventory.sources.len() + inventory.build_files.len();
+    }
+    let mut briefed: Vec<(std::path::PathBuf, String)> = ctx.store.units(ctx.scan).unwrap_or_default().into_iter().filter(|u| !u.file_hash.is_empty()).map(|u| (u.location.file, u.file_hash)).collect();
+    briefed.sort();
+    briefed.dedup();
+    for (file, recorded) in &briefed {
+        match std::fs::read(root.join(file)) {
+            Ok(b) if sha256(&b) == *recorded => {}
+            Ok(_) => return Err(format!("{} in {} does not hold what the scan read: its digest differs from the one its briefing recorded", file.display(), root.display())),
+            Err(_) => return Err(format!("{} is not in {}, and the scan read it", file.display(), root.display())),
+        }
+    }
+    let covered: std::collections::HashSet<&std::path::PathBuf> = briefed.iter().map(|(f, _)| f).chain(if tree_hash.is_some() { inventory.sources.iter().chain(inventory.build_files.iter()).collect::<Vec<_>>() } else { vec![] }).collect();
+    files = files.max(covered.len());
+    if covered.is_empty() {
+        return Err("the scan's inventory was written before the digests of its sources were kept, and no record of the scan holds the digest of a file whole: the functions alone cannot show what lies between them".into());
+    }
     // Read every source of the tree again, as the facts were read.
-    let facts = ngnomes_analysis::extract_raw(root, &whole()?).map_err(|e| format!("the tree's functions could not be read again: {e}"))?;
-    let now: HashMap<Uuid, &str> = facts.functions.iter().map(|f| (f.id, f.body_hash.as_str())).collect();
+    let tree = whole()?;
+    let facts = ngnomes_analysis::extract_raw(root, &tree).map_err(|e| format!("the tree's functions could not be read again: {e}"))?;
+    let now: HashMap<Uuid, &ngnomes_core::domain::FunctionRecord> = facts.functions.iter().map(|f| (f.id, f)).collect();
     let mut lines: HashMap<std::path::PathBuf, Vec<String>> = HashMap::new();
     for f in &stored {
         let at = format!("{}() at {}:{}", f.name, f.file.display(), f.line_start);
-        match now.get(&f.id) {
-            Some(h) if *h == f.body_hash => {}
-            Some(_) => return Err(format!("{at} does not hold what the scan read: its body differs from the one the facts recorded")),
+        // Facts stored before a function's id was its place carry ids of
+        // their own: such a record is found by its place.
+        match now.get(&f.id).or_else(|| now.get(&ngnomes_analysis::function_id(&f.file, &f.name, f.line_start))) {
+            Some(n) if n.body_hash != f.body_hash => return Err(format!("{at} does not hold what the scan read: its body differs from the one the facts recorded")),
+            // A signature the facts recorded whole: its return type and its parameters are no body's.
+            Some(n) if balanced(&f.signature) && squeezed(&n.signature) != squeezed(&f.signature) => return Err(format!("{at} does not hold what the scan read: its signature differs from the one the facts recorded")),
+            Some(_) => {}
             None => {
                 // A definition the facts took from clang alone: its body is its lines.
                 let text = lines.entry(f.file.clone()).or_insert_with(|| std::fs::read_to_string(root.join(&f.file)).map(|s| s.lines().map(String::from).collect()).unwrap_or_default());
@@ -174,7 +214,21 @@ pub fn same_tree(ctx: &LayerContext) -> std::result::Result<Compared, String> {
             }
         }
     }
-    Ok(Compared::Bodies { functions: stored.len() })
+    let unread = tree.sources.iter().filter(|p| !covered.contains(p)).count();
+    Ok(Compared::Bodies { functions: stored.len(), files, unread })
+}
+
+/// A declarator's text without the blanks between its words: how a line
+/// break or an indent spells it says nothing of its types.
+fn squeezed(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a signature's parentheses close: one recorded in part (cut at
+/// its first line) says nothing of its last parameters.
+fn balanced(text: &str) -> bool {
+    let (opens, closes) = (text.matches('(').count(), text.matches(')').count());
+    opens > 0 && opens == closes
 }
 
 /// Every cluster of the scan with a matched reproducer whose sanitizer
@@ -262,9 +316,11 @@ pub enum State {
     /// replay.
     Silent,
     /// It did not build, its binary did not run, it ran out of time
-    /// without predicting a hang, or the state it watches for could not be
-    /// observed: that says nothing either way. A reproducer that never
-    /// finished is no evidence that the fix removed its defect. So is a
+    /// without predicting a hang, it did not end on its own (its own bound
+    /// or a signal no report names ended it), or the state it watches for
+    /// could not be observed: that says nothing either way. A reproducer
+    /// that never finished is no evidence that the fix removed its defect.
+    /// So is a
     /// record whose files and commands do not rebuild its reproducer on
     /// their own (`Reproducer::not_self_contained`), and it is not run.
     CouldNotRun,
@@ -390,10 +446,13 @@ async fn container(ctx: &LayerContext, job: &ClusterJob) -> Result<Arc<dyn Sandb
     ctx.sandboxes.create(&SandboxSpec::new(ctx.scope.root.clone(), Some(job.image.clone()), false, "upstream-check").with_limits(limits)).await
 }
 
-/// What a replay of one record showed, as a state.
+/// What a replay of one record showed, as a state. A run that did not end
+/// on its own (`RunRecord::unfinished`: its own bound, a signal no report
+/// names, no exit status) never finished, whatever ended it, as one the
+/// harness's limit ended did not.
 fn state_of(record: &ngnomes_core::domain::RunRecord) -> State {
     let unobserved = record.observation.as_ref().is_some_and(|o| o.status == ngnomes_core::domain::ObservationStatus::Unobserved);
-    let ran_out = record.outcome == ngnomes_core::domain::ReproOutcome::HangTimeout && !record.matched_expected;
+    let ran_out = (record.outcome == ngnomes_core::domain::ReproOutcome::HangTimeout || record.unfinished.is_some()) && !record.matched_expected;
     if record.executions == 0 || matches!(record.exit_code, Some(126) | Some(127)) || unobserved || ran_out {
         State::CouldNotRun
     } else if record.matched_expected {
@@ -686,6 +745,109 @@ pub async fn fix_record(ctx: &LayerContext, live: &[Arc<ClusterJob>], control: &
 pub fn check_record(control: &Checked, fixes: &[serde_json::Value], complete: bool) -> serde_json::Value {
     let live: Vec<Uuid> = control.runs.iter().filter(|r| r.state == State::Fires).map(|r| r.reproducer).collect();
     serde_json::json!({"control": {"fires": live, "runs": control.runs}, "fixes": fixes, "complete": complete})
+}
+
+/// A known fix as `scripts/casegen.py fixed` writes it.
+#[derive(serde::Deserialize)]
+struct FixRecord {
+    case: String,
+    #[serde(default)]
+    changes: Vec<ChangeRecord>,
+    #[serde(default)]
+    base: Vec<ChangeRecord>,
+}
+
+#[derive(serde::Deserialize)]
+struct ChangeRecord {
+    path: String,
+    #[serde(default)]
+    before: Option<String>,
+    after: String,
+}
+
+/// The known fixes of a fixes file (`[{"case", "changes": [{"path",
+/// "before", "after"}], "base": […]}]`).
+pub fn known_fixes(text: &str) -> std::result::Result<Vec<KnownFix>, String> {
+    let fixes: Vec<FixRecord> = serde_json::from_str(text).map_err(|e| format!("the fixes could not be read: {e}"))?;
+    let changes = |of: &[ChangeRecord]| of.iter().map(|c| FileChange { path: c.path.clone(), before: c.before.clone(), after: c.after.clone() }).collect();
+    Ok(fixes.iter().map(|f| KnownFix { case: f.case.clone(), changes: changes(&f.changes), base: changes(&f.base) }).collect())
+}
+
+/// Write a check's record whole, beside its place and then into it: a
+/// reader never sees half of it, and a check cut short leaves what it had
+/// read.
+pub fn write_record(out: &std::path::Path, record: &serde_json::Value) -> std::io::Result<()> {
+    let aside = out.with_extension("json.part");
+    std::fs::write(&aside, serde_json::to_string_pretty(record)?)?;
+    std::fs::rename(&aside, out)
+}
+
+/// Why the sandbox cannot give the check fresh containers, if it cannot:
+/// each fix is written into its container, and the next fix is read in
+/// another made from the tree as scanned. With the tree bind-mounted, or
+/// with the host backend, a container is the checkout itself: every fix
+/// would be written into it and stay there for the fixes after it.
+pub fn not_fresh(cfg: &ngnomes_core::config::SandboxConfig) -> Option<String> {
+    use ngnomes_core::config::{MountMode, SandboxBackend};
+    match (cfg.backend, cfg.mount) {
+        (SandboxBackend::Host, _) => Some("the host backend runs in the checkout itself: each fix would be written into it, and every fix after it read on a tree with the earlier ones in".into()),
+        (SandboxBackend::Docker, MountMode::Bind) => Some("with `sandbox.mount = \"bind\"` every container holds the checkout itself: each fix would be written into it, and every fix after it read on a tree with the earlier ones in; check with the tree copied into each container (`mount = \"copy\"`)".into()),
+        _ => None,
+    }
+}
+
+/// Remove the record an earlier check left at `out`, and the part of one
+/// it was writing: whatever stops the check before its control then leaves
+/// no record a reader could take for its own.
+pub fn clear_record(out: &std::path::Path) -> std::io::Result<()> {
+    for stale in [out.to_path_buf(), out.with_extension("json.part")] {
+        match std::fs::remove_file(&stale) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Why a check of a scan was not made.
+#[derive(Debug)]
+pub enum NotChecked {
+    /// The tree is not the one the scan read: nothing was run.
+    Refused(String),
+    /// The check could not be made: the record could not be cleared, the
+    /// fixes could not be read, or what the control needs is missing.
+    Failed(String),
+}
+
+/// The whole check of a scan into `out` (`check_all`), from the fixes file
+/// at `fixes`, on the tree the scan read (`same_tree`). The record an
+/// earlier check left at `out` is removed before anything is read: a check
+/// that stops before its control (a tree it refuses, fixes it cannot read,
+/// a sandbox it cannot reach, an image that is gone) leaves no record, and
+/// none a reader could take for its own. Every record it writes names the
+/// binary that made the check (`binary`, from `identity`), so a score of it
+/// is held to the check its run was given. Returns how the tree was compared.
+pub async fn check_into(ctx: &LayerContext, fixes: &std::path::Path, out: &std::path::Path, binary: &serde_json::Value) -> std::result::Result<Compared, NotChecked> {
+    clear_record(out).map_err(|e| NotChecked::Failed(format!("the record an earlier check left at {} could not be removed: {e}", out.display())))?;
+    if let Some(why) = not_fresh(&ctx.config.sandbox) {
+        return Err(NotChecked::Refused(why));
+    }
+    let how = same_tree(ctx).map_err(NotChecked::Refused)?;
+    eprintln!("{} holds what scan {} read ({how})", ctx.scope.root.display(), ctx.scan);
+    let text = std::fs::read_to_string(fixes).map_err(|e| NotChecked::Failed(format!("{} could not be read: {e}", fixes.display())))?;
+    let fixes = known_fixes(&text).map_err(NotChecked::Failed)?;
+    // The record says how the tree was compared, and whether whole: a
+    // reader can tell a check made on a tree compared in part.
+    let tree = serde_json::json!({"compared": how.to_string(), "whole": how.whole()});
+    check_all(ctx, &fixes, |record| {
+        let mut record = record.clone();
+        record["tree"] = tree.clone();
+        record["binary"] = binary.clone();
+        write_record(out, &record)
+    })
+    .await
+    .map_err(|e| NotChecked::Failed(e.to_string()))?;
+    Ok(how)
 }
 
 /// The whole check of a scan: the control, then every known fix in turn,

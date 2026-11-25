@@ -6,7 +6,10 @@
 //! definitions and calls it missed and marks what was compiled.
 //!
 //! No model is involved. The JSON walk is sequential because clang omits
-//! `loc.file` when it equals the previous node's.
+//! `loc.file` when it equals the previous node's. Neither the dump's
+//! reading nor its walk recurses on its depth: a parser's `else if`
+//! ladder or a long chain of `+` nests a unit's dump past any fixed limit
+//! (`read_json`, and every walk keeps its own list of nodes).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -57,11 +60,126 @@ pub fn parse_ast(json: &str) -> Vec<ClangFunction> {
 
 /// Functions and file-scope dispatch tables from an `-ast-dump=json` dump.
 pub fn parse_ast_full(json: &str) -> ClangAst {
-    let Ok(root) = serde_json::from_str::<Value>(json) else { return ClangAst::default() };
+    let Some(root) = read_json(json) else { return ClangAst::default() };
     let mut out = ClangAst { well_formed: root.get("kind").and_then(Value::as_str) == Some("TranslationUnitDecl"), ..Default::default() };
     let mut file = String::new();
     walk(&root, &mut file, &mut out);
+    dismantle(root);
     out
+}
+
+/// A JSON document, however deep it nests. serde_json reads one by
+/// recursion and refuses past 128 levels, two to each level of a clang
+/// AST: about sixty nested statements (an `else if` ladder of a parser)
+/// would drop the whole unit's facts. A document within the limit is read
+/// by serde_json; a deeper one by `read_deep`, which keeps its own list of
+/// what is open. `None` for text that is not one JSON document.
+pub fn read_json(text: &str) -> Option<Value> {
+    match serde_json::from_str::<Value>(text) {
+        Ok(v) => Some(v),
+        Err(e) if e.to_string().contains("recursion limit") => read_deep(text),
+        Err(_) => None,
+    }
+}
+
+/// `read_json` without recursion: containers are kept on a list of their
+/// own, and strings, numbers and literals are each read by serde_json.
+fn read_deep(text: &str) -> Option<Value> {
+    enum Open {
+        Array(Vec<Value>),
+        Object(serde_json::Map<String, Value>, Option<String>),
+    }
+    let b = text.as_bytes();
+    let (mut i, mut open, mut root): (usize, Vec<Open>, Option<Value>) = (0, Vec::new(), None);
+    // A value of an object where it has its key; any key where it has none.
+    let wants_key = |open: &[Open]| matches!(open.last(), Some(Open::Object(_, None)));
+    loop {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let Some(&c) = b.get(i) else { break };
+        let value = match c {
+            b'{' | b'[' => {
+                open.push(if c == b'{' { Open::Object(serde_json::Map::new(), None) } else { Open::Array(Vec::new()) });
+                i += 1;
+                continue;
+            }
+            b'}' => match open.pop()? {
+                Open::Object(m, None) => Value::Object(m),
+                _ => return None,
+            },
+            b']' => match open.pop()? {
+                Open::Array(a) => Value::Array(a),
+                _ => return None,
+            },
+            b',' | b':' => {
+                i += 1;
+                continue;
+            }
+            b'"' => {
+                let mut j = i + 1;
+                while j < b.len() && b[j] != b'"' {
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+                let s: String = serde_json::from_str(text.get(i..=j)?).ok()?;
+                i = j + 1;
+                if wants_key(&open) {
+                    if let Some(Open::Object(_, key)) = open.last_mut() {
+                        *key = Some(s);
+                    }
+                    continue;
+                }
+                Value::String(s)
+            }
+            _ => {
+                let mut j = i;
+                while j < b.len() && !matches!(b[j], b',' | b']' | b'}' | b':') && !b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let v: Value = serde_json::from_str(text.get(i..j)?).ok()?;
+                i = j;
+                v
+            }
+        };
+        if matches!(c, b'}' | b']') {
+            i += 1;
+        }
+        match open.last_mut() {
+            None if root.is_none() => root = Some(value),
+            None => return None,
+            Some(Open::Array(a)) => a.push(value),
+            Some(Open::Object(m, key)) => {
+                m.insert(key.take()?, value);
+            }
+        }
+    }
+    if open.is_empty() {
+        root
+    } else {
+        None
+    }
+}
+
+/// Drop a value with a list of its own, not by the recursion of its
+/// destructor, which a deep document would take past the stack.
+fn dismantle(root: Value) {
+    let mut left = vec![root];
+    while let Some(v) = left.pop() {
+        match v {
+            Value::Array(a) => left.extend(a),
+            Value::Object(m) => left.extend(m.into_iter().map(|(_, v)| v)),
+            _ => {}
+        }
+    }
+}
+
+/// A node's children, as the dump lists them.
+fn children(node: &Value) -> &[Value] {
+    node.get("inner").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+}
+
+fn kind(node: &Value) -> Option<&str> {
+    node.get("kind").and_then(Value::as_str)
 }
 
 fn update_file(node: &Value, file: &mut String) {
@@ -96,97 +214,115 @@ fn line_of(loc: Option<&Value>) -> Option<u32> {
     None
 }
 
-fn walk(node: &Value, file: &mut String, out: &mut ClangAst) {
-    update_file(node, file);
-    let kind = node.get("kind").and_then(Value::as_str);
-    if kind == Some("VarDecl") {
-        // Only reached at file scope: function bodies are not descended into.
-        if let Some(name) = node.get("name").and_then(Value::as_str) {
-            let mut functions = Vec::new();
-            collect_refs(node, &mut functions, None);
-            if !functions.is_empty() {
-                out.tables.push(ClangTable { name: name.to_string(), file: file.clone(), functions });
+/// The dump's nodes in document order, each once (`update_file` is read
+/// in that order): a variable at file scope gives a table of the
+/// functions its initializer names, and a function definition its calls
+/// and the functions it takes the address of. A definition's body and a
+/// variable's initializer are not walked further.
+fn walk(root: &Value, file: &mut String, out: &mut ClangAst) {
+    let mut left = vec![root];
+    while let Some(node) = left.pop() {
+        update_file(node, file);
+        let kind = kind(node);
+        if kind == Some("VarDecl") {
+            // Only reached at file scope: function bodies are not descended into.
+            if let Some(name) = node.get("name").and_then(Value::as_str) {
+                let mut functions = Vec::new();
+                collect_refs(node, &mut functions);
+                if !functions.is_empty() {
+                    out.tables.push(ClangTable { name: name.to_string(), file: file.clone(), functions });
+                }
+            }
+            continue;
+        }
+        if kind == Some("FunctionDecl") && node.get("isImplicit").and_then(Value::as_bool) != Some(true) {
+            let body = children(node).iter().find(|c| self::kind(c) == Some("CompoundStmt"));
+            if let (Some(body), Some(name)) = (body, node.get("name").and_then(Value::as_str)) {
+                let start = line_of(node.get("loc")).or_else(|| line_of(node.get("range").and_then(|r| r.get("begin")))).unwrap_or(0);
+                let end = line_of(node.get("range").and_then(|r| r.get("end"))).or_else(|| line_of(body.get("range").and_then(|r| r.get("end")))).unwrap_or(start);
+                let mut calls = Vec::new();
+                collect_calls(body, &mut calls);
+                let mut refs = Vec::new();
+                collect_refs(body, &mut refs);
+                out.functions.push(ClangFunction { name: name.to_string(), file: file.clone(), line_start: start, line_end: end.max(start), is_static: node.get("storageClass").and_then(Value::as_str) == Some("static"), calls, refs });
+                // Parameters' default/initialisers do not contain calls worth walking; done.
+                continue;
             }
         }
-        return;
-    }
-    if kind == Some("FunctionDecl") && node.get("isImplicit").and_then(Value::as_bool) != Some(true) {
-        let inner = node.get("inner").and_then(Value::as_array);
-        let body = inner.and_then(|v| v.iter().find(|c| c.get("kind").and_then(Value::as_str) == Some("CompoundStmt")));
-        if let (Some(body), Some(name)) = (body, node.get("name").and_then(Value::as_str)) {
-            let start = line_of(node.get("loc")).or_else(|| line_of(node.get("range").and_then(|r| r.get("begin")))).unwrap_or(0);
-            let end = line_of(node.get("range").and_then(|r| r.get("end"))).or_else(|| line_of(body.get("range").and_then(|r| r.get("end")))).unwrap_or(start);
-            let mut calls = Vec::new();
-            collect_calls(body, &mut calls);
-            let mut refs = Vec::new();
-            collect_refs(body, &mut refs, None);
-            out.functions.push(ClangFunction { name: name.to_string(), file: file.clone(), line_start: start, line_end: end.max(start), is_static: node.get("storageClass").and_then(Value::as_str) == Some("static"), calls, refs });
-            // Parameters' default/initialisers do not contain calls worth walking; done.
-            return;
-        }
-    }
-    if let Some(children) = node.get("inner").and_then(Value::as_array) {
-        for c in children {
-            walk(c, file, out);
-        }
+        left.extend(children(node).iter().rev());
     }
 }
 
 /// Callee of a CallExpr: the first DeclRefExpr under its first child
-/// (through implicit casts / parens); nested calls are collected too.
-fn collect_calls(node: &Value, out: &mut Vec<String>) {
-    if node.get("kind").and_then(Value::as_str) == Some("CallExpr") {
-        if let Some(callee) = node.get("inner").and_then(Value::as_array).and_then(|v| v.first()).and_then(first_declref) {
-            if !out.contains(&callee) {
-                out.push(callee);
+/// (through implicit casts / parens); nested calls are collected too, in
+/// body order.
+fn collect_calls(root: &Value, out: &mut Vec<String>) {
+    let mut left = vec![root];
+    while let Some(node) = left.pop() {
+        if kind(node) == Some("CallExpr") {
+            if let Some(callee) = children(node).first().and_then(first_declref) {
+                if !out.contains(&callee) {
+                    out.push(callee);
+                }
             }
         }
-    }
-    if let Some(children) = node.get("inner").and_then(Value::as_array) {
-        for c in children {
-            collect_calls(c, out);
-        }
+        left.extend(children(node).iter().rev());
     }
 }
 
 /// Functions referenced outside a callee position: the address-taken
-/// ones. `skip` is the callee DeclRefExpr of the enclosing call.
-fn collect_refs(node: &Value, out: &mut Vec<String>, skip: Option<&Value>) {
-    if node.get("kind").and_then(Value::as_str) == Some("DeclRefExpr") {
-        if skip.map(|s| std::ptr::eq(s, node)).unwrap_or(false) {
-            return;
-        }
-        let decl = node.get("referencedDecl");
-        if decl.and_then(|d| d.get("kind")).and_then(Value::as_str) == Some("FunctionDecl") {
-            if let Some(name) = decl.and_then(|d| d.get("name")).and_then(Value::as_str) {
-                if !out.contains(&name.to_string()) {
-                    out.push(name.to_string());
+/// ones. Each node is walked with the callee DeclRefExpr of the call it
+/// is in, which is no reference of that kind.
+fn collect_refs(root: &Value, out: &mut Vec<String>) {
+    let mut left: Vec<(&Value, Option<&Value>)> = vec![(root, None)];
+    while let Some((node, skip)) = left.pop() {
+        if kind(node) == Some("DeclRefExpr") {
+            if skip.is_some_and(|s| std::ptr::eq(s, node)) {
+                continue;
+            }
+            let decl = node.get("referencedDecl");
+            if decl.and_then(|d| d.get("kind")).and_then(Value::as_str) == Some("FunctionDecl") {
+                if let Some(name) = decl.and_then(|d| d.get("name")).and_then(Value::as_str) {
+                    if !out.iter().any(|n| n == name) {
+                        out.push(name.to_string());
+                    }
                 }
             }
+            continue;
         }
-        return;
-    }
-    let children = node.get("inner").and_then(Value::as_array);
-    let callee = if node.get("kind").and_then(Value::as_str) == Some("CallExpr") { children.and_then(|v| v.first()).and_then(first_declref_node) } else { None };
-    if let Some(children) = children {
-        for c in children {
-            collect_refs(c, out, callee.or(skip));
-        }
+        let callee = if kind(node) == Some("CallExpr") { children(node).first().and_then(first_declref_node) } else { None };
+        let skip = callee.or(skip);
+        left.extend(children(node).iter().rev().map(|c| (c, skip)));
     }
 }
 
-fn first_declref_node(node: &Value) -> Option<&Value> {
-    if node.get("kind").and_then(Value::as_str) == Some("DeclRefExpr") {
-        return Some(node);
+/// The first DeclRefExpr under a node, in document order, the node
+/// itself included; a DeclRefExpr's own children are not looked in.
+fn first_declref_node(root: &Value) -> Option<&Value> {
+    let mut left = vec![root];
+    while let Some(node) = left.pop() {
+        if kind(node) == Some("DeclRefExpr") {
+            return Some(node);
+        }
+        left.extend(children(node).iter().rev());
     }
-    node.get("inner").and_then(Value::as_array).and_then(|v| v.iter().find_map(first_declref_node))
+    None
 }
 
-fn first_declref(node: &Value) -> Option<String> {
-    if node.get("kind").and_then(Value::as_str) == Some("DeclRefExpr") {
-        return node.get("referencedDecl").and_then(|d| d.get("name")).and_then(Value::as_str).map(String::from);
+/// The name of the first DeclRefExpr under a node that names what it
+/// refers to, in document order.
+fn first_declref(root: &Value) -> Option<String> {
+    let mut left = vec![root];
+    while let Some(node) = left.pop() {
+        if kind(node) == Some("DeclRefExpr") {
+            if let Some(name) = node.get("referencedDecl").and_then(|d| d.get("name")).and_then(Value::as_str) {
+                return Some(name.to_string());
+            }
+            continue;
+        }
+        left.extend(children(node).iter().rev());
     }
-    node.get("inner").and_then(Value::as_array).and_then(|v| v.iter().find_map(first_declref))
+    None
 }
 
 // ---- compile database ------------------------------------------------------------
@@ -651,6 +787,50 @@ static int PREFIX(scanLt)(int n) {
         assert!(fns[0].is_static);
         assert_eq!(fns[1].calls, vec!["helper", "memcpy"]);
         assert_eq!((fns[1].line_start, fns[1].line_end), (5, 10));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A unit's dump that nests past serde_json's limit of 128 (an `else
+    /// if` ladder of 70 branches) is read whole, every function and call
+    /// of it, and walked without recursion however deep it is.
+    #[test]
+    fn a_dump_deeper_than_any_limit_is_read_whole() {
+        let call = |name: &str| format!(r#"{{"kind":"CallExpr","inner":[{{"kind":"ImplicitCastExpr","inner":[{{"kind":"DeclRefExpr","referencedDecl":{{"kind":"FunctionDecl","name":"{name}"}}}}]}}]}}"#);
+        let deep = |levels: usize| {
+            let mut body = call("leaf");
+            for _ in 0..levels {
+                body = format!(r#"{{"kind":"IfStmt","inner":[{},{body}]}}"#, call("test"));
+            }
+            body
+        };
+        let function = |name: &str, line: u32, body: &str| format!(r#"{{"kind":"FunctionDecl","name":"{name}","loc":{{"file":"/work/src/ladder.c","line":{line}}},"range":{{"begin":{{"line":{line}}},"end":{{"line":{}}}}},"inner":[{{"kind":"CompoundStmt","inner":[{body}]}}]}}"#, line + 1);
+        for levels in [70, 5000] {
+            let dump = format!(r#"{{"kind":"TranslationUnitDecl","inner":[{},{}]}}"#, function("small", 1, &call("other")), function("ladder", 3, &deep(levels)));
+            assert!(serde_json::from_str::<Value>(&dump).unwrap_err().to_string().contains("recursion limit"), "deeper than serde_json reads");
+            let ast = parse_ast_full(&dump);
+            assert!(ast.well_formed);
+            let found: Vec<(&str, Vec<String>)> = ast.functions.iter().map(|f| (f.name.as_str(), f.calls.clone())).collect();
+            assert_eq!(found, vec![("small", vec!["other".to_string()]), ("ladder", vec!["test".to_string(), "leaf".to_string()])], "{levels}");
+        }
+        assert!(read_json("{\"a\": [1, 2,").is_none() && read_json("{} {}").is_none() && read_json(&format!("{}{}", "[".repeat(200), "]".repeat(199))).is_none(), "no document");
+        assert_eq!(read_json(&format!("{}\"x\\u00e9\"{}", "[".repeat(200), "]".repeat(200))).map(|v| v.to_string().contains("xé")), Some(true));
+        // As clang dumps one, where a host clang can.
+        let Ok(out) = std::process::Command::new("clang").arg("--version").output() else { return };
+        if !out.status.success() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ngnomes-clang-deep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("ladder.c");
+        let ladder: String = (1..70).map(|k| format!("    else if (c == {k}) return small({k});\n")).collect();
+        std::fs::write(&src, format!("int small(int x) {{ return x + 1; }}\nint ladder(int c)\n{{\n    if (c == 0) return small(0);\n{ladder}    return -1;\n}}\n")).unwrap();
+        let cmd = CompileCommand { directory: dir.to_string_lossy().into_owned(), file: src.to_string_lossy().into_owned(), args: vec!["cc".into(), "-c".into(), src.to_string_lossy().into_owned()] };
+        let args = ast_dump_args(&cmd);
+        let out = std::process::Command::new(&args[0]).args(&args[1..]).output().unwrap();
+        let dump = String::from_utf8_lossy(&out.stdout);
+        assert!(serde_json::from_str::<Value>(&dump).is_err(), "the ladder nests past serde_json's limit");
+        let fns = parse_ast(&dump);
+        assert_eq!(fns.iter().map(|f| (f.name.as_str(), f.calls.clone())).collect::<Vec<_>>(), vec![("small", vec![]), ("ladder", vec!["small".to_string()])]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -3622,7 +3622,9 @@ mod tool_tests {
         };
         // The replay runs with the campaign's allocation behaviour, given by code, not by its command.
         let (_, ran) = r.repro.executed().into_iter().find(|(c, _)| *c == run).unwrap();
-        assert_eq!(ran.env["ASAN_OPTIONS"], "detect_leaks=0:allocator_may_return_null=1:max_allocation_size_mb=256");
+        // With its runtime's reports written to the harness's own log.
+        let (log, options) = ran.env["ASAN_OPTIONS"].strip_prefix("log_path=").and_then(|o| o.split_once(':')).unwrap();
+        assert!(options == "detect_leaks=0:allocator_may_return_null=1:max_allocation_size_mb=256" && log.starts_with("/tmp/.ngnomes-runtime-"), "{}", ran.env["ASAN_OPTIONS"]);
         assert_eq!(r.artifact("fuzz-input").unwrap(), bytes("rec-candidate.input"));
         assert_eq!(r.artifact("fuzz-minimized").unwrap(), small);
         let log = String::from_utf8(r.artifact("fuzz-log").unwrap()).unwrap();

@@ -101,6 +101,24 @@ impl Orchestrator {
             .store
             .scan_run(scan)?
             .ok_or_else(|| Error::Other(format!("no scan {scan} in this data directory")))?;
+        // A resumed layer reads the tree as it is now, beside the facts,
+        // reproducers and patches the earlier layers made of the tree as the
+        // inventory read it: the two must be one tree. Where the containers
+        // copy the tree (a bind mount or the host backend builds in the
+        // checkout, which then changes as the scan runs), it is compared
+        // with the digests the inventory recorded, whatever the resume
+        // runs: an inventory read again keeps the first read's digests
+        // (`InventoryLayer`), so a tree that no longer holds them is
+        // another tree, for a new scan.
+        let copied = self.config.sandbox.backend == ngnomes_core::config::SandboxBackend::Docker && self.config.sandbox.mount == ngnomes_core::config::MountMode::Copy;
+        if copied {
+            if let Some(inv) = self.store.inventory(scan)? {
+                let data = self.config.data_dir_for(&pipeline.scope.root);
+                if let Err(why) = crate::inventory::held(&pipeline.scope, &inv, Some(&data)) {
+                    return Err(Error::Other(format!("scan {scan} cannot be resumed on {}: {why}. Its layers so far read the tree its inventory recorded; a new scan reads the tree as it is now", pipeline.scope.root.display())));
+                }
+            }
+        }
         run.scope = pipeline.scope.clone();
         run.finished_at = None;
         self.execute(run, pipeline, only).await
@@ -409,6 +427,46 @@ mod tests {
         assert_eq!(*order3.lock().unwrap(), vec!["c"]);
         assert_eq!(again.stages.len(), 6);
         assert!(orch3.resume(uuid::Uuid::new_v4(), PipelineContext::new(scope(&root, ScanKind::Full)), &[]).await.is_err());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A resumed layer would read the tree as it is now beside what the
+    /// earlier layers made of the tree as the inventory read it: a tree
+    /// that no longer holds what the inventory read is not resumed on,
+    /// whatever the resume runs. Reading the inventory again would not
+    /// make it the scan's tree: the layers before it read the other one.
+    #[tokio::test]
+    async fn a_scan_is_resumed_only_on_the_tree_it_read() {
+        let store = Arc::new(MemoryStore::new());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let root = fixture_project();
+        let failing = Probe { fail: true, ..Probe::new("b", &order) };
+        let orch = orchestrator(&store).with_layer(InventoryLayer).with_layer(Probe::new("a", &order)).with_layer(failing);
+        let run = orch.run(PipelineContext::new(scope(&root, ScanKind::Full))).await.unwrap();
+        let first = store.inventory(run.id).unwrap().unwrap();
+        assert!(!first.files.is_empty());
+        // A file that is no source, changed since: a resume is refused, and nothing runs.
+        std::fs::write(root.join("docs/notes.md"), "# notes, edited\n").unwrap();
+        let order2 = Arc::new(Mutex::new(Vec::new()));
+        let orch2 = orchestrator(&store).with_layer(InventoryLayer).with_layer(Probe::new("a", &order2)).with_layer(Probe::new("b", &order2));
+        for only in [vec![], vec!["inventory".to_string()], vec!["inventory".to_string(), "b".to_string()]] {
+            let why = orch2.resume(run.id, PipelineContext::new(scope(&root, ScanKind::Full)), &only).await.unwrap_err().to_string();
+            assert!(why.contains("docs/notes.md in") && why.contains("a new scan"), "{only:?}: {why}");
+        }
+        assert!(order2.lock().unwrap().is_empty());
+        assert_eq!(store.scan_run(run.id).unwrap().unwrap().stages.len(), 3, "the record is as it was");
+        // The tree as the scan read it: the rest is resumed on it.
+        std::fs::write(root.join("docs/notes.md"), "# notes").unwrap();
+        let resumed = orch2.resume(run.id, PipelineContext::new(scope(&root, ScanKind::Full)), &[]).await.unwrap();
+        assert_eq!((resumed.status, order2.lock().unwrap().clone()), (ScanStatus::Completed, vec!["b"]));
+        // Under a bind mount the containers build in the checkout, which changes as the scan runs: not compared.
+        let mut bind = Config::default();
+        bind.sandbox.mount = ngnomes_core::config::MountMode::Bind;
+        std::fs::write(root.join("docs/notes.md"), "# notes, edited\n").unwrap();
+        let orch3 = Orchestrator::new(bind, Arc::clone(&store) as Arc<dyn Store>, Arc::new(MockProvider::always("{}")), Arc::new(ngnomes_sandbox::ScriptedProvider::new(Arc::new(ngnomes_sandbox::ScriptedSandbox::new())))).with_layer(InventoryLayer);
+        orch3.resume(run.id, PipelineContext::new(scope(&root, ScanKind::Full)), &["inventory".to_string()]).await.unwrap();
+        // An inventory read again keeps the digests the first read recorded: the tree the earlier layers read.
+        assert_eq!(store.inventory(run.id).unwrap().unwrap().files, first.files);
         std::fs::remove_dir_all(&root).ok();
     }
 

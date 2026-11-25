@@ -252,7 +252,7 @@ async fn clusters_builds_variant_reproduces_and_records_evidence() {
     assert!(r.build_and_run.contains(BUILD) && r.build_and_run.contains(RUN));
     assert!(r.notes.is_empty(), "{}", r.notes);
 
-    // Artifacts: logs, report, coverage, reproducer source with a code-generated header, transcript.
+    // Artifacts: logs, report, coverage, the reproducer's source as it ran, transcript.
     let arts = store.artifacts(c.scan).unwrap();
     let kinds: std::collections::BTreeSet<&str> = arts.iter().map(|a| a.kind.as_str()).collect();
     for k in ["build-log", "run-log", "sanitizer-report", "coverage", "reproducer-source", "transcript"] {
@@ -261,9 +261,8 @@ async fn clusters_builds_variant_reproduces_and_records_evidence() {
     let src = arts.iter().find(|a| a.kind == "reproducer-source").unwrap();
     let bytes = store.artifact_bytes(c.scan, &src.id).unwrap().unwrap();
     let text = String::from_utf8(bytes).unwrap();
-    assert!(text.starts_with("/* nGnomes minimal reproducer — memcpy into p->buf overflows by one"), "{text}");
-    assert!(text.contains(" * Build: cc $NGNOMES_CFLAGS") && text.contains(" * Observed: ==7==ERROR: AddressSanitizer: heap-buffer-overflow"), "{text}");
-    assert!(text.contains("int main(void)"));
+    let wrote = sb.commands().into_iter().find(|c| c.contains("cat > '.ngnomes-repro/repro.c'")).unwrap();
+    assert!(text.starts_with("#include") && wrote.contains(&text), "the file byte for byte as it was written and ran: {text}");
     assert!(r.artifacts.iter().all(|id| arts.iter().any(|a| &a.id == id)));
     assert!(c.tokens_used().calls >= 4);
     fs::remove_dir_all(&root).ok();
@@ -1741,7 +1740,8 @@ async fn a_write_inside_the_object_is_reproduced_by_an_observed_state() {
     let arts = store.artifacts(c.scan).unwrap();
     let src = arts.iter().find(|a| a.kind == "reproducer-source").unwrap();
     let text = String::from_utf8(store.artifact_bytes(c.scan, &src.id).unwrap().unwrap()).unwrap();
-    assert!(text.contains(" * Observed state: while pkt_parse() runs") && text.contains(" * Observed: write outside an object: pkt_parse() at src/pkt.c:9"), "{text}");
+    assert!(!text.starts_with("/* nGnomes minimal reproducer"), "the file as it ran: {text}");
+    assert!(r.build_and_run.contains("Observed state: while pkt_parse() runs") && r.signature.as_ref().is_some_and(|s| s.headline.starts_with("write outside an object: pkt_parse() at src/pkt.c:9")), "the record says what was watched: {}", r.build_and_run);
     fs::remove_dir_all(&root).ok();
 }
 
@@ -2392,11 +2392,11 @@ async fn a_cluster_is_reproduced_by_a_fuzzing_campaign() {
     assert!(r.allocation_failure_injected.is_none() && r.runs.iter().all(|run| run.capped_allocation.is_none()), "no allocation failed");
     assert!(r.tokens > 0 && r.wall_secs >= 1, "{} {}", r.tokens, r.wall_secs);
     assert!(r.approach.as_ref().is_some_and(|a| a.through_interface()), "{:?}", r.approach);
-    // The input is stored as code wrote it; the harness and code's main with the reproducer's header.
+    // The input is stored as code wrote it, and the harness and code's main as they ran.
     let kinds: std::collections::HashMap<String, String> = store.artifacts(scan).unwrap().into_iter().map(|a| (a.id, a.kind)).collect();
     let sources: Vec<String> = r.artifacts.iter().filter(|id| kinds.get(*id).is_some_and(|k| k == "reproducer-source")).map(|id| String::from_utf8(store.artifact_bytes(scan, id).unwrap().unwrap()).unwrap()).collect();
     assert!(sources.iter().any(|s| s.starts_with("# nGnomes fuzz input: 65 byte(s)")), "{sources:?}");
-    assert!(sources.iter().filter(|s| s.starts_with("/* nGnomes minimal reproducer")).count() == 2, "{sources:?}");
+    assert!(sources.iter().all(|s| !s.starts_with("/* nGnomes minimal reproducer")) && sources.iter().any(|s| s == ngnomes_repro::fuzz::REPLAY_SOURCE), "{sources:?}");
     for kind in ["fuzz-log", "fuzz-input"] {
         assert!(kinds.values().any(|k| k == kind), "{kind}");
     }

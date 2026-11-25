@@ -66,7 +66,7 @@ Run it only on code you are permitted to test; nGnomes does not check.
 | `--max-parallel <n>` | Agents running at once within a layer |
 | `--sandbox docker\|host` | Where commands run. `host` has no isolation and refuses to install anything |
 | `--no-build` | Skip the build layer: analysis only, nothing can be reproduced or patched |
-| `--resume <scan-id>` | Continue a scan. Layers that succeeded are skipped; an interrupted discovery does only what it had not stored |
+| `--resume <scan-id>` | Continue a scan. Layers that succeeded are skipped; an interrupted discovery does only what it had not stored. With the tree copied into the containers, a tree that no longer holds what the scan's inventory read (a file edited, added or gone since) is refused, whatever the resume runs: scan it anew |
 | `--only <layer>` | With `--resume`: run exactly these layers; repeatable |
 | `--until <layer>` | Stop after this layer |
 | `--tui` | Run inside the terminal UI |
@@ -370,7 +370,7 @@ step_schedule = [8, 12, 16, 20, 24]   # tool-calling steps per episode
 give_up_after_unreached = 2     # iterations without file-level reachability before giving up
 run_timeout_secs = 60           # one execution of a reproducer; a hang is placed by the stacks taken at this limit (gdb, installed by code)
 compile_timeout_secs = 600
-repeat_runs = 3                 # executions for temporal and resource families when nothing shows
+repeat_runs = 3                 # executions for temporal and resource families until the predicted report shows
 tsan_repeat_runs = 20
 coverage = true                 # --coverage in the sanitizer build; gcov reachability after runs
 observe = true                  # look for predicted states where no sanitizer fires (gdb observer, loopback peer)
@@ -787,14 +787,27 @@ then says nothing, and a base that does not apply or build leaves the
 case unchecked; the record holds what the base did. The check refuses
 a tree other than the one the scan read: its recorded root, the sources
 its inventory lists, and what the tree holds, by the digest the
-inventory recorded of every C and C++ source of the tree, whatever the
-scan targeted (the facts were read from all of them, and each container
-copies the whole tree; an edit that keeps a file's size, as a fix's
-often does, is seen, and so is a source added or gone), or, in a scan
-whose inventory was written before those were kept, by the bodies of
-the functions its facts recorded and the sizes of the sources it lists.
-It says which on its first line, and refuses a scan with neither
-digests nor facts. It writes its record after
+inventory recorded of every file of the tree a container receives
+(ignored and hidden ones included, `.git`, the data directory and the
+project's `.ngnomes` aside),
+whatever the scan targeted (the facts were read from all of them, and
+each container copies the whole tree; an edit that keeps a file's size,
+as a fix's often does, is seen, and so is a file added or gone); in a
+scan whose inventory recorded the digests of its C and C++ sources
+alone, in part, by those; or, in a scan
+whose inventory was written before those were kept, in part: by the
+bodies and signatures of the functions its facts recorded, the sizes of
+the sources it lists, and the whole content of every file a record of
+the scan holds a digest of (the sources and build files its inventory
+lists, by the tree hash the patch layer's records were cached by, and
+each briefed file). What lies between the functions of the other files,
+a header's macros among them, is not compared. It says which on its
+first line, and the record says it too (`tree`, with `whole` false for a
+comparison in part); it refuses a scan with neither digests nor facts,
+and one none of whose records holds a whole file's digest. It refuses a
+sandbox whose containers are the checkout itself (`sandbox.mount =
+"bind"`, the host backend): each fix would stay in the checkout for the
+fixes after it. It writes its record after
 the control and after each fix (`complete` once all are read), and
 records a fix whose check failed in the sandbox as unchecked, with the
 error, and goes on.
@@ -806,8 +819,9 @@ run was made for another point), so it neither can be silenced nor
 leaves anything unchecked. A reproducer the check did not run on the
 tree as scanned, one that could not run or was intermittent there, one
 it could not run with a fix in (it did not build, the build with the fix
-failed, it ran out of time, or the base beneath a stacked fix kept it
-from running), and every
+failed, it ran out of time, it did not end on its own: its own `timeout`
+or a signal no report names ended it, or it left no exit status; or the
+base beneath a stacked fix kept it from running), and every
 reproducer of a fix it did not run (`checked: false`, whatever the
 control said of it) is unchecked; one that is silent with a stacked
 fix's earlier fixes alone is theirs, and neither still fires nor is
@@ -1351,7 +1365,7 @@ Helpers that call no model, for looking at what the code sees:
 | `cargo run -p ngnomes-discovery --example policy_report -- DIR` | what the tree's security policy comes to |
 | `cargo run -p ngnomes-discovery --example rank_eval -- DATA_DIR SCAN_ID` | a stored scan's verification queue replayed under two orderings |
 | `cargo run --release -p ngnomes-discovery --example dedup_replay -- DATA_DIR SCAN_ID [FUNCTION]` | a stored scan's raw points, read back from the answers it kept, folded again: how many points dedup keeps, how many raw points its largest survivors stand for and from how many functions |
-| `cargo run --release -p ngnomes-patch --example upstream_check -- DIR SCAN_ID FIXES.json OUT.json [CONFIG]` | which of a scan's reproducers each known fix silences: the reproducers are run on the tree as scanned (the control), then with each fix in the sanitizer build (what `setbench.sh` runs after reproduction; needs Docker) |
+| `cargo run --release -p ngnomes-patch --example upstream_check -- DIR SCAN_ID FIXES.json OUT.json [CONFIG]` | which of a scan's reproducers each known fix silences: the reproducers are run on the tree as scanned (the control), then with each fix in the sanitizer build (what `setbench.sh` runs after reproduction; needs Docker). OUT.json is removed first: a check that stops before its control leaves no record |
 
 Helpers that call a model:
 

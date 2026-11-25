@@ -29,6 +29,6 @@ pub mod tools;
 
 pub use agent::{BuildAgent, BuildResult};
 pub use detect::{detect, BuildSystem, Detection};
-pub use key::project_key;
+pub use key::{project_key, scan_profile};
 pub use layer::BuildLayer;
 pub use proposal::Proposal;

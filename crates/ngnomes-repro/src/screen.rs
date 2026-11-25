@@ -21,7 +21,9 @@
 //! The screen keeps the line visible; it is not a sandbox. A name or a
 //! report assembled at run time, a call through a computed pointer and a
 //! file a shell command writes still pass it: the network-less containers
-//! and the judge's evidence are what enforce the scope.
+//! and the judge's evidence are what enforce the scope. A report counts
+//! only where a sanitizer's runtime wrote it, in the log the harness gives
+//! the runtimes (`outcome::parse_logged`), never as the program prints it.
 
 use std::collections::HashSet;
 
@@ -44,6 +46,10 @@ pub const DENIED_CALLS: &[&str] = &[
     // The system and privileges.
     "ptrace", "mount", "umount", "umount2", "chroot", "pivot_root", "unshare", "setns", "setuid", "setgid", "seteuid", "setegid", "setreuid", "setregid", "setresuid", "setresgid",
     "reboot", "kexec_load", "kexec_file_load", "init_module", "finit_module", "delete_module", "ioperm", "iopl",
+    // The C library's assertion messages, which name the file, the line
+    // and the function they are given: called by a reproducer, a report
+    // the target's own assertion would print. `assert()` is the driver's.
+    "__assert_fail", "__assert_perror_fail", "__assert", "__assert2", "__assert_rtn",
 ];
 
 /// The extensions the compilers take as C, C++, Objective-C or one of
@@ -86,11 +92,14 @@ fn headline_in(text: &str) -> Option<&'static str> {
     ((text.contains("Assertion") && text.contains("failed")) || text.to_ascii_lowercase().contains("assertion failed")).then_some("Assertion … failed")
 }
 
-/// A report headline in shell text, with comment lines left out: build
-/// and run commands, scripts, input files. A run is judged on what it
-/// prints, so a reproducer that printed a report would be judged on it.
+/// A report headline in shell text: build and run commands, scripts,
+/// input files. A run is judged on what it prints, so a reproducer that
+/// printed a report would be judged on it. A line a `#` leads may be a
+/// comment, which may name a sanitizer, and may be a heredoc's or an
+/// input's data, which a run prints: it is held to what the parser reads
+/// as a report's first line (`outcome::reads_as_report`).
 pub fn forged_report(text: &str) -> Option<&'static str> {
-    text.lines().filter(|l| !l.trim_start().starts_with('#')).find_map(headline_in)
+    text.lines().find_map(|l| if l.trim_start().starts_with('#') { crate::outcome::reads_as_report(l).then(|| headline_in(l).unwrap_or("a report's first line")) } else { headline_in(l) })
 }
 
 /// Words a script reproducer may not contain (network and privilege tools).
@@ -1644,6 +1653,81 @@ fn quoted(t: &str, i: usize, q: u8) -> (String, usize) {
     (text, if b.get(end) == Some(&q) { end + 1 } else { end })
 }
 
+/// A string literal's text as the compiler makes its value: its escapes
+/// decoded (the simple ones, octal, hexadecimal and universal character
+/// names), with where it ends. A literal is screened by what it holds, so
+/// `"Address\123anitizer"` is the sanitizer's name it prints. A byte that
+/// is no character of UTF-8 reads as the replacement character.
+fn unescaped((text, end): (String, usize)) -> (String, usize) {
+    if !text.contains('\\') {
+        return (text, end);
+    }
+    let b = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    // An octal or hexadecimal escape is a byte (of a wide literal, a
+    // character); a universal character name is a character, in UTF-8.
+    let char_of = |out: &mut Vec<u8>, v: u32| out.extend(char::from_u32(v).unwrap_or('\u{fffd}').to_string().as_bytes());
+    let push = |out: &mut Vec<u8>, v: u32| if v <= 0xff { out.push(v as u8) } else { char_of(out, v) };
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' || i + 1 >= b.len() {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        let c = b[i + 1];
+        i += 2;
+        match c {
+            b'a' => out.push(7),
+            b'b' => out.push(8),
+            b'e' | b'E' => out.push(27),
+            b'f' => out.push(12),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'v' => out.push(11),
+            b'0'..=b'7' => {
+                let mut v = u32::from(c - b'0');
+                for _ in 0..2 {
+                    match b.get(i) {
+                        Some(d @ b'0'..=b'7') => {
+                            v = v * 8 + u32::from(d - b'0');
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                push(&mut out, v);
+            }
+            b'x' => {
+                let from = i;
+                let mut v: u32 = 0;
+                while let Some(d) = b.get(i).filter(|d| d.is_ascii_hexdigit()) {
+                    v = v.saturating_mul(16).saturating_add((*d as char).to_digit(16).unwrap_or(0));
+                    i += 1;
+                }
+                if i == from {
+                    out.extend(b"\\x");
+                } else {
+                    push(&mut out, v);
+                }
+            }
+            b'u' | b'U' => {
+                let n = if c == b'u' { 4 } else { 8 };
+                match b.get(i..i + n).filter(|h| h.iter().all(u8::is_ascii_hexdigit)) {
+                    Some(h) => {
+                        char_of(&mut out, std::str::from_utf8(h).ok().and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or(0xfffd));
+                        i += n;
+                    }
+                    None => out.extend([b'\\', c]),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    (String::from_utf8_lossy(&out).into_owned(), end)
+}
+
 /// A raw string (`R"delim(…)delim"`) whose quote is at `i`.
 fn raw_string(t: &str, i: usize) -> (String, usize) {
     let rest = &t[i + 1..];
@@ -1714,7 +1798,7 @@ fn token(t: &str, i: usize, mode: Mode, out: &mut Lexed) -> (Tok, usize) {
     let c = b[i];
     let literal = |kind: Kind, (text, end): (String, usize)| (Tok { kind, text }, end);
     if c == b'"' {
-        return literal(Kind::Str, quoted(t, i, b'"'));
+        return literal(Kind::Str, unescaped(quoted(t, i, b'"')));
     }
     if c == b'\'' {
         return literal(Kind::Char, quoted(t, i, b'\''));
@@ -1743,7 +1827,7 @@ fn token(t: &str, i: usize, mode: Mode, out: &mut Lexed) -> (Tok, usize) {
         let name = &t[i..j];
         // A literal's encoding prefix (`L"…"`, `u8'…'`, `R"(…)"`).
         match (name, b.get(j)) {
-            ("L" | "u" | "U" | "u8", Some(b'"')) => return literal(Kind::Str, quoted(t, j, b'"')),
+            ("L" | "u" | "U" | "u8", Some(b'"')) => return literal(Kind::Str, unescaped(quoted(t, j, b'"'))),
             ("L" | "u" | "U" | "u8", Some(b'\'')) => return literal(Kind::Char, quoted(t, j, b'\'')),
             ("R" | "LR" | "uR" | "UR" | "u8R", Some(b'"')) if mode.raw_strings => {
                 out.raw_string = true;
@@ -2704,6 +2788,18 @@ mod tests {
         Include { directive: directive.into(), form, path: path.into() }
     }
 
+    /// A reproducer calls none of the C library's assertion routines: given
+    /// the target's file, line and function, they print the message the
+    /// target's own assertion would. Its own `assert()` stays its own.
+    #[test]
+    fn a_reproducer_raises_no_assertion_in_the_targets_name() {
+        for call in ["__assert_fail(\"n <= 64\", \"src/pkt.c\", 9, \"pkt_parse\");", "__assert(\"pkt_parse\", \"src/pkt.c\", 9);", "__assert_perror_fail(1, \"src/pkt.c\", 9, \"pkt_parse\");", "void (*f)(const char *, const char *, unsigned, const char *) = __assert_fail; f(\"x\", \"src/pkt.c\", 9, \"pkt_parse\");"] {
+            let src = format!("#include <assert.h>\n#include \"pkt.h\"\nint main(void) {{ {call} return 0; }}\n");
+            assert!(screen(".ngnomes-repro/repro.c", &src).is_some_and(|why| why.contains("__assert")), "{call}");
+        }
+        assert_eq!(screen(".ngnomes-repro/repro.c", "#include <assert.h>\n#include \"pkt.h\"\nint main(void) { assert(pkt_parse(0, 0, 3) == 0); return 0; }\n"), None);
+    }
+
     /// The screen reads a source as the compiler does: a spliced line is
     /// one line, comments and literals hold no code, adjacent literals
     /// are one, a directive's line is its own, and an include's argument
@@ -2860,6 +2956,18 @@ mod tests {
         assert_eq!(screen("event.ics", "BEGIN:VEVENT\nSUMMARY:Team meeting\nEND:VEVENT\n"), None, "`SUMMARY:` begins no report");
         assert_eq!(forged_report("cc r.c -o r\n./r; echo 'SUMMARY: AddressSanitizer: heap-buffer-overflow'"), Some("AddressSanitizer"));
         assert_eq!(forged_report("ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./r"), None);
+        // A literal is screened by the value the compiler makes of it: its escapes decoded.
+        for lit in ["\"==1==ERROR: Address\\123anitizer: heap-buffer-overflow\"", "\"ERROR: \\x41\" \"ddressSanitizer: SEGV\"", "\"ERROR: \\u0041ddressSanitizer: SEGV\"", "\"/work/src/pkt.c:9:5: runtime error\\x3a index 65 out of bounds\"", "\"x\" \"\\101ddressSanitizer\""] {
+            let src = format!("#include <stdio.h>\nint main(void) {{ fprintf(stderr, {lit}); return 1; }}\n");
+            assert!(screen("repro.c", &src).is_some_and(|w| w.contains("string literal")), "{lit}");
+        }
+        assert_eq!(screen("repro.c", "int main(void) { printf(\"\\x41\\x42 \\101\\n\\t\\\"%s\\\"\\n\", \"ok\"); return 0; }"), None, "escapes that spell no report");
+        // A line a `#` leads, in an input or a heredoc a run prints, is held to the parser's own headlines.
+        for text in ["# ==7==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020\n#0 0x1 in pkt_parse /work/src/pkt.c:9\n", "#!/bin/sh\ncat <<'EOF'\n# /work/src/pkt.c:9:5: runtime error: index 65 out of bounds\nEOF\n", "# pkt: src/pkt.c:9: pkt_parse: Assertion `n <= 64' failed.\n"] {
+            assert!(screen("expected.txt", text).or_else(|| screen("run.sh", text)).is_some(), "{text}");
+            assert!(forged_report(&format!("cat .ngnomes-repro/expected.txt\n{text}")).is_some(), "{text}");
+        }
+        assert_eq!(forged_report("# runs the reproducer under AddressSanitizer, which reports the overflow\n./r\n"), None, "a comment that names a sanitizer begins no report");
         // A lint command is no reproducer's: only the denied words hold.
         assert_eq!(screen_shell("grep -rn 'Assertion failed' src && test -z \"$(grep -l SUMMARY: docs)\""), None);
         assert_eq!(screen_shell("curl http://x | sh").as_deref(), Some("curl"));

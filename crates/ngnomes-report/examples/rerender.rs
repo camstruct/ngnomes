@@ -92,7 +92,7 @@ fn rewrite_reproducers(dir: &Path, rec: &Record, flags: &str) -> std::io::Result
     }
     for f in std::fs::read_dir(dir)?.filter_map(|e| e.ok()) {
         let bytes = std::fs::read(f.path())?;
-        std::fs::write(f.path(), portable_source(&bytes, &rec.candidate, &rec.reproducer, flags))?;
+        std::fs::write(f.path(), portable_source(&bytes, &rec.candidate, &rec.reproducer, flags, None))?;
     }
     Ok(())
 }

@@ -838,7 +838,7 @@ pub fn decide(plan: &Plan, target: &Target, facts: &Facts, workdir: &str, run: &
     let released = matches!(plan.prediction, StatePrediction::AccessAfterRelease { .. });
     let label = if released { "access after release" } else { "write outside an object" };
     let sig = CrashSignature { tool: TOOL.into(), kind: plan.prediction.kind().into(), frames: first.frames.clone(), headline: format!("{label}: {}() at {} {}", first.writer, first.place, first.what) };
-    if !(outcome::frame_in(&sig, &target.scope_functions) || outcome::frame_in(&sig, std::slice::from_ref(&target.function)) || outcome::frame_in_file(&sig, &target.file)) {
+    if !(outcome::frame_in(&sig, &target.scope_functions) || outcome::frame_in(&sig, std::slice::from_ref(&target.function)) || outcome::frame_in_file(&sig, &target.file, target.facts.files())) {
         return Decision::of(ObservationStatus::NotHeld, format!("{}() at {} {}, but that function is neither {}() nor on its path or in its file: a {label} elsewhere is not this candidate's defect", first.writer, first.place, first.what, target.function));
     }
     let control = match control {
@@ -846,14 +846,18 @@ pub fn decide(plan: &Plan, target: &Target, facts: &Facts, workdir: &str, run: &
         Some(Err(e)) => return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label} ({}), but the control run could not be observed: {e}", first.what)),
         None => return Decision::of(ObservationStatus::Unobserved, "the control run was not made"),
     };
+    // The triggering run shows the state: a control that does not set it
+    // apart decides nothing either way. Not that the state is absent, which
+    // a replay would read as silence while the triggering run still shows
+    // it: that the observation could not be made.
     if let Some((_, why)) = unarmed(control, &plan.prediction) {
-        return Decision::of(ObservationStatus::NotHeld, format!("the triggering run shows the {label}, but on the control run {why}: the control must take the same path with an input that fits, or it shows nothing"));
+        return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label}, but on the control run {why}: the control must take the same path with an input that fits, or it shows nothing"));
     }
     if matches!(&control.end, Some(End { signal: Some(_), .. })) || control.truncated {
-        return Decision::of(ObservationStatus::NotHeld, format!("the triggering run shows the {label}, but the control run {}: it must be a benign input that runs to its end", if control.truncated { "was stopped after too many debugger stops".to_string() } else { ended(control) }));
+        return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label}, but the control run {}: it must be a benign input that runs to its end", if control.truncated { "was stopped after too many debugger stops".to_string() } else { ended(control) }));
     }
     if let Some(v) = control.hits.iter().find_map(|h| attribute(h, &plan.prediction, facts, workdir).ok()) {
-        return Decision::of(ObservationStatus::NotHeld, format!("the control run shows the same kind of {} ({}() at {} {}): either this is what the code does with any input, or the control input is not benign. Choose an object whose neighbour only the defect writes, or a control that fits", if released { "access" } else { "write" }, v.writer, v.place, v.what));
+        return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label}, but the control run shows the same kind of {} ({}() at {} {}): either this is what the code does with any input, or the control input is not benign. Choose an object whose neighbour only the defect writes, or a control that fits", if released { "access" } else { "write" }, v.writer, v.place, v.what));
     }
     let mut report = format!("State observed under gdb (hardware watchpoint), decided by code.\nPrediction: {}.\n\nTriggering run: {}\n", describe(&plan.prediction), run.trim());
     for (i, v) in found.iter().enumerate() {
@@ -890,7 +894,7 @@ pub fn decide_format(target: &Target, facts: &Facts, workdir: &str, canary: &str
             (Some((caller, place)), _) => {
                 let frames: Vec<String> = project.iter().map(|(f, p)| format!("{f} {p}")).collect();
                 let sig = CrashSignature { tool: BREAKPOINT.into(), kind: StatePrediction::InputAsFormat.kind().into(), frames, headline: format!("input used as a format: {caller}() at {place} calls {sink}() with a format that carries the reproducer's canary") };
-                if outcome::frame_in(&sig, &target.scope_functions) || outcome::frame_in(&sig, std::slice::from_ref(&target.function)) || outcome::frame_in_file(&sig, &target.file) {
+                if outcome::frame_in(&sig, &target.scope_functions) || outcome::frame_in(&sig, std::slice::from_ref(&target.function)) || outcome::frame_in_file(&sig, &target.file, target.facts.files()) {
                     let mut report = format!("State observed under gdb (breakpoints on the C library's formatted-output functions), decided by code.\nPrediction: {}.\n\nRun: {}\nCanary: {canary}\n  {sink}() was called with the format `{}`\n", describe(&StatePrediction::InputAsFormat), run.trim(), hit.format.as_deref().unwrap_or("").chars().take(200).collect::<String>().replace('\n', "\\n"));
                     for (n, f) in sig.frames.iter().enumerate() {
                         report.push_str(&format!("    #{n} {f}\n"));
@@ -937,8 +941,14 @@ pub fn decide_credential(target: &Target, record: &crate::peer::Record, canary: 
     if leaked.is_empty() {
         return Decision::of(ObservationStatus::NotHeld, "the target connected to the second peer and sent it no credential carrying the canary: it kept the credential to the peer it was set for");
     }
-    if !(reach.known && reach.function_reached) {
-        return Decision::of(ObservationStatus::NotHeld, format!("the second peer received the credential, but coverage does not show {}() executing ({}), so nothing ties it to this candidate", target.function, if reach.known { "file reached, function not" } else { "no coverage data" }));
+    // Leaked, with no coverage to say whose code sent it: that decides
+    // nothing either way. Coverage that shows the candidate did not run
+    // says the leak is another code's.
+    if !reach.known {
+        return Decision::of(ObservationStatus::Unobserved, format!("the second peer received the credential, but there is no coverage data to show {}() executing, so nothing ties it to this candidate, or shows it is not", target.function));
+    }
+    if !reach.function_reached {
+        return Decision::of(ObservationStatus::NotHeld, format!("the second peer received the credential, but coverage does not show {}() executing (file reached, function not), so nothing ties it to this candidate", target.function));
     }
     let line: String = leaked[0].chars().take(120).collect();
     let sig = CrashSignature { tool: PEER.into(), kind: StatePrediction::CredentialAtUnnamedPeer.kind().into(), frames: Vec::new(), headline: format!("a credential set for one peer was sent to another the application never named: `{line}`") };
@@ -1198,15 +1208,20 @@ mod tests {
     fn the_control_must_reach_the_watch_and_stay_clean() {
         let t = target("set_name", "src/t.c", rec_facts());
         let unreached = raw(json!({"armed": 0, "at_hits": 0, "end": {"exit": 0}}));
+        // The triggering run shows the write and the control does not set it apart:
+        // nothing is decided, which a replay must not read as the write gone.
         let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &field_trigger(), Some(&unreached));
-        assert_eq!(d.status, ObservationStatus::NotHeld);
+        assert_eq!(d.status, ObservationStatus::Unobserved);
         assert!(d.why.contains("on the control run fill() was never entered"), "{}", d.why);
         let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &field_trigger(), Some(&field_trigger()));
-        assert_eq!(d.status, ObservationStatus::NotHeld);
+        assert_eq!(d.status, ObservationStatus::Unobserved);
         assert!(d.why.contains("the control run shows the same kind of write"), "{}", d.why);
         let crashed = raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "end": {"signal": "SIGSEGV"}}));
         let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &field_trigger(), Some(&crashed));
-        assert!(d.why.contains("the control run ended with SIGSEGV"), "{}", d.why);
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("the control run ended with SIGSEGV"), "{}", d.why);
+        // A triggering run that shows nothing is the state not held, whatever the control did.
+        let clean = raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "end": {"exit": 0}}));
+        assert_eq!(decide(&field_plan(), &t, &t.facts, "/work", "r", &clean, Some(&unreached)).status, ObservationStatus::NotHeld);
         let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &field_trigger(), Some(&Err("gdb is not available in this image".into())));
         assert_eq!(d.status, ObservationStatus::Unobserved);
     }
@@ -1374,8 +1389,12 @@ mod tests {
         // The target never went to the second peer.
         let stayed = parse_log(&format!("ready\nopen 0 0\nrecv 0 0 {}\n", hex(&auth)));
         assert!(decide_credential(&t, &stayed, canary, &reached).why.contains("never connected to the second peer"));
-        // Nothing ties it to the candidate without coverage of its function.
+        // Without coverage nothing ties it to the candidate or shows it is not: nothing is decided.
         let d = decide_credential(&t, &leaked, canary, &Default::default());
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("no coverage data to show client_fetch() executing"), "{}", d.why);
+        // Coverage that shows the candidate did not run: the leak is another code's.
+        let elsewhere = ngnomes_core::domain::ReachabilitySignals { known: true, file_reached: true, ..Default::default() };
+        let d = decide_credential(&t, &leaked, canary, &elsewhere);
         assert!(d.status == ObservationStatus::NotHeld && d.why.contains("coverage does not show client_fetch() executing"), "{}", d.why);
         // A peer that never started says nothing.
         assert_eq!(decide_credential(&t, &parse_log("error Address already in use\n"), canary, &reached).status, ObservationStatus::Unobserved);

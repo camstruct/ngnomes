@@ -9,7 +9,9 @@ use ngnomes_core::error::Result;
 use crate::output::CommandOutput;
 use crate::{ExecOptions, Sandbox, SandboxProvider, SandboxSpec, EVIDENCE_PREFIX};
 
-type Answers = std::collections::VecDeque<(i32, String)>;
+/// (exit status, stderr) answers in order; `None` is a command that left
+/// no exit status.
+type Answers = std::collections::VecDeque<(Option<i32>, String)>;
 
 #[derive(Debug, Default)]
 pub struct ScriptedSandbox {
@@ -17,8 +19,9 @@ pub struct ScriptedSandbox {
     rules: Mutex<Vec<(String, i32, String)>>,
     /// (command substring, stdout) served for matching commands.
     stdout_rules: Mutex<Vec<(String, String)>>,
-    /// (command substring, queue of (exit code, stderr)) consumed in order;
-    /// checked before `rules`, so a command can fail once then succeed.
+    /// (command substring, queue of (exit code or none, stderr)) consumed
+    /// in order; checked before `rules`, so a command can fail once then
+    /// succeed.
     seq_rules: Mutex<Vec<(String, Answers)>>,
     /// (path, contents) served by `read_file`.
     files: Mutex<Vec<(String, Vec<u8>)>>,
@@ -33,6 +36,12 @@ pub struct ScriptedSandbox {
     options: Mutex<Vec<ExecOptions>>,
     /// The paths `read_file` was asked for.
     reads: Mutex<Vec<String>>,
+    /// (command substring, text): what a sanitizer's runtime writes to its
+    /// log for a matching command run with one (`on_runtime_log`).
+    runtime_rules: Mutex<Vec<(String, String)>>,
+    /// (directory, text): what the runtimes of the last command run with a
+    /// log in that directory wrote there.
+    runtime_logs: Mutex<Vec<(String, String)>>,
     snapshots: Mutex<Vec<String>>,
     destroyed: Mutex<bool>,
     pub allow_system_changes: bool,
@@ -50,6 +59,12 @@ impl ScriptedSandbox {
     /// Commands containing `pattern` get these (exit code, stderr) answers
     /// in order, one per call; afterwards the ordinary rules apply.
     pub fn on_sequence(&self, pattern: impl Into<String>, answers: Vec<(i32, &str)>) -> &Self {
+        self.on_exits(pattern, answers.into_iter().map(|(c, e)| (Some(c), e)).collect())
+    }
+    /// `on_sequence` with the exit status of each answer optional: `None`
+    /// is a command that ended without one, as the Docker backend reports
+    /// a client a signal ended, and did not run out of its time.
+    pub fn on_exits(&self, pattern: impl Into<String>, answers: Vec<(Option<i32>, &str)>) -> &Self {
         self.seq_rules.lock().unwrap().push((pattern.into(), answers.into_iter().map(|(c, e)| (c, e.to_string())).collect()));
         self
     }
@@ -66,6 +81,18 @@ impl ScriptedSandbox {
     /// Commands containing `pattern` print `stdout`.
     pub fn on_stdout(&self, pattern: impl Into<String>, stdout: impl Into<String>) -> &Self {
         self.stdout_rules.lock().unwrap().push((pattern.into(), stdout.into()));
+        self
+    }
+    /// Commands containing `pattern`, run with a sanitizer's runtime told
+    /// to write its reports to a log (`log_path` in its options), have
+    /// their runtimes write `text` there. Without such a rule a runtime
+    /// writes what the command's scripted standard error holds, which in
+    /// this double stands for what the runtimes print; a test of what a
+    /// program prints itself says what its runtimes wrote. A later command
+    /// that `cat`s the directory prints the log, and only its first N
+    /// bytes where it pipes it to a `head -c N`.
+    pub fn on_runtime_log(&self, pattern: impl Into<String>, text: impl Into<String>) -> &Self {
+        self.runtime_rules.lock().unwrap().push((pattern.into(), text.into()));
         self
     }
     /// Commands recorded, excluding nGnomes' own evidence-collection commands.
@@ -115,8 +142,8 @@ impl Sandbox for ScriptedSandbox {
         self.options.lock().unwrap().push(opts.clone());
         let seq = self.seq_rules.lock().unwrap().iter_mut().find(|(p, q)| command.contains(p.as_str()) && !q.is_empty()).and_then(|(_, q)| q.pop_front());
         let rule = self.rules.lock().unwrap().iter().find(|(p, _, _)| command.contains(p.as_str())).cloned();
-        let (code, stderr) = seq.or_else(|| rule.map(|(_, c, e)| (c, e))).unwrap_or((0, String::new()));
-        let stdout = self
+        let (code, stderr) = seq.or_else(|| rule.map(|(_, c, e)| (Some(c), e))).unwrap_or((Some(0), String::new()));
+        let mut stdout = self
             .stdout_rules
             .lock()
             .unwrap()
@@ -124,6 +151,26 @@ impl Sandbox for ScriptedSandbox {
             .find(|(p, _)| command.contains(p.as_str()))
             .map(|(_, o)| o.clone())
             .unwrap_or_default();
+        // A sanitizer's runtime told to write a log writes there; a later
+        // command that names the log's directory reads it back.
+        match log_dir(opts) {
+            Some(dir) => {
+                let text = self.runtime_rules.lock().unwrap().iter().find(|(p, _)| command.contains(p.as_str())).map(|(_, t)| t.clone()).unwrap_or_else(|| stderr.clone());
+                let mut logs = self.runtime_logs.lock().unwrap();
+                logs.retain(|(d, _)| *d != dir);
+                logs.push((dir, text));
+            }
+            None => {
+                if let Some((_, text)) = self.runtime_logs.lock().unwrap().iter().find(|(d, _)| command.contains(d.as_str()) && command.contains("cat ")) {
+                    // The log as the command prints it: through a `head
+                    // -c N` it pipes it to, its first N bytes.
+                    stdout = match head_bytes(command) {
+                        Some(n) => text[..floor_boundary(text, n)].to_string(),
+                        None => text.clone(),
+                    };
+                }
+            }
+        }
         // What a real sandbox would hand back: the end of the stream,
         // as much of it as the caller asked to keep.
         let stdout = crate::output::tail(stdout.as_bytes(), opts.capture);
@@ -132,7 +179,7 @@ impl Sandbox for ScriptedSandbox {
         let duration_ms = self.durations.lock().unwrap().iter().find(|(p, _)| command.contains(p.as_str())).map_or(1, |(_, ms)| *ms);
         Ok(CommandOutput {
             command: command.to_string(),
-            exit_code: if timed_out { None } else { Some(code) },
+            exit_code: if timed_out { None } else { code },
             timed_out,
             refused: false,
             stdout,
@@ -158,6 +205,27 @@ impl Sandbox for ScriptedSandbox {
         *self.destroyed.lock().unwrap() = true;
         Ok(())
     }
+}
+
+/// The byte count of a `head -c N` a command pipes its output to.
+fn head_bytes(command: &str) -> Option<usize> {
+    let rest = command.split("| head -c ").nth(1)?;
+    rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// The largest character boundary of `text` at or below `n`.
+fn floor_boundary(text: &str, n: usize) -> usize {
+    let mut at = n.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// The directory a sanitizer's runtime is told to write its log in, by
+/// the options a command runs with (`log_path=DIR/name`).
+fn log_dir(opts: &ExecOptions) -> Option<String> {
+    opts.env.iter().filter(|(k, _)| k.ends_with("SAN_OPTIONS")).find_map(|(_, v)| v.split(':').find_map(|o| o.strip_prefix("log_path="))).map(|p| p.rsplit_once('/').map_or(p, |(d, _)| d).to_string())
 }
 
 /// Hands out one shared [`ScriptedSandbox`] so tests can inspect it, or,
@@ -233,5 +301,22 @@ mod tests {
         a.snapshot("ngnomes/x-fuzz:1").await.unwrap();
         assert!(provider.image_exists("ngnomes/x-fuzz:1").await.unwrap(), "a routed sandbox's snapshot exists");
         assert!(!provider.image_exists("ngnomes/x:1").await.unwrap());
+    }
+
+    /// A runtime's log is read back as the reading command prints it:
+    /// whole, or its first N bytes through a `head -c N`; and a command can
+    /// end with no exit status.
+    #[tokio::test]
+    async fn a_log_is_read_as_its_reader_prints_it_and_a_command_may_leave_no_status() {
+        let sb = ScriptedSandbox::new();
+        sb.on_runtime_log("./repro", "==1==ERROR: first\n==2==ERROR: second\n").on_exits("./repro", vec![(None, "")]);
+        let env = [("ASAN_OPTIONS".to_string(), "log_path=/tmp/logs/r:detect_leaks=1".to_string())].into_iter().collect();
+        let ran = sb.exec("./repro", &ExecOptions::timeout(5).with_env(env)).await.unwrap();
+        assert!(ran.exit_code.is_none() && !ran.timed_out, "{ran:?}");
+        let whole = sb.exec("cat -- '/tmp/logs'/r.* 2>/dev/null; true", &ExecOptions::timeout(5)).await.unwrap();
+        assert_eq!(whole.stdout, "==1==ERROR: first\n==2==ERROR: second\n");
+        let head = sb.exec("cat -- '/tmp/logs'/r.* 2>/dev/null | head -c 18; true", &ExecOptions::timeout(5)).await.unwrap();
+        assert_eq!(head.stdout, "==1==ERROR: first\n");
+        assert_eq!(sb.exec("./repro", &ExecOptions::timeout(5)).await.unwrap().exit_code, Some(0), "the ordinary rules after the answers");
     }
 }
