@@ -60,6 +60,19 @@ pub fn project_key(root: &Path, inventory: &SourceInventory, env_fingerprint: &s
     Ok(ProjectKey { name, content_hash })
 }
 
+/// The validated build profile a scan of `root` reads, among those for
+/// which `wanted` holds: the one of its own project key (`project_key` of
+/// its inventory in this environment), else the most recent of an earlier
+/// version of the same project (the same key name). Never another
+/// project's, whichever was made last in a data directory several share.
+pub fn scan_profile(store: &dyn ngnomes_store::Store, root: &Path, inventory: &SourceInventory, sandbox: &ngnomes_core::config::SandboxConfig, wanted: impl Fn(&ngnomes_core::domain::BuildProfile) -> bool) -> Result<Option<ngnomes_core::domain::BuildProfile>> {
+    let key = project_key(root, inventory, &crate::layer::env_fingerprint(sandbox))?;
+    if let Some(own) = store.build_profile(&key)?.filter(|p| p.validated && wanted(p)) {
+        return Ok(Some(own));
+    }
+    Ok(store.build_profiles()?.into_iter().filter(|p| p.validated && p.key.name == key.name && wanted(p)).max_by_key(|p| p.created_at))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -324,8 +324,11 @@ flowchart TD
 **Purpose.** Build the context every later layer reasons over. Facts come from
 static analysis; the model annotates on top and is checked against them.
 
-**Reads** the sources, the compile database and the snapshot image. **Writes** what
-the table lists.
+**Reads** the sources, the compile database and the snapshot image: those of this
+project's validated profile, by its project key (or of an earlier version of the
+project where its own has none), never another project's in a data directory
+several share; the facts pass names the profile it read. **Writes** what the table
+lists.
 
 | Pass | Tier | Produces | Cached by |
 |---|---|---|---|

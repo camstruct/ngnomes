@@ -150,8 +150,9 @@ async fn clang_pass(ctx: &LayerContext, facts: &mut Facts, inventory: &SourceInv
 }
 
 pub async fn run(ctx: &LayerContext, inventory: &SourceInventory) -> Result<(Facts, ClangOutcome)> {
-    // Compile database: from the most recent validated profile of this project.
-    let profile = ctx.store.build_profiles()?.into_iter().filter(|p| p.validated && p.compile_db_export.is_some()).max_by_key(|p| p.created_at);
+    // Compile database: from this project's validated profile, by its key
+    // (`ngnomes_build::scan_profile`), never another project's.
+    let profile = ngnomes_build::scan_profile(ctx.store.as_ref(), &ctx.scope.root, inventory, &ctx.config.sandbox, |p| p.compile_db_export.is_some())?;
     let db_bytes = profile.as_ref().and_then(|p| std::fs::read(p.compile_db_export.clone().unwrap()).ok());
     let image = profile.as_ref().and_then(|p| p.image.clone());
     let compiled = db_bytes.as_ref().map(|bytes| compiled_files(bytes, &ctx.config.sandbox.workdir));
@@ -169,12 +170,16 @@ pub async fn run(ctx: &LayerContext, inventory: &SourceInventory) -> Result<(Fac
     let mut facts = tokio::task::spawn_blocking(move || extract_raw(&root2, &inv2))
         .await
         .map_err(|e| Error::Other(format!("facts task failed: {e}")))??;
-    let clang_outcome = match (&db_bytes, ctx.config.context.clang, image.is_some() || ctx.sandboxes.backend() == ngnomes_core::config::SandboxBackend::Host) {
+    let mut clang_outcome = match (&db_bytes, ctx.config.context.clang, image.is_some() || ctx.sandboxes.backend() == ngnomes_core::config::SandboxBackend::Host) {
         (Some(db), true, true) => clang_pass(ctx, &mut facts, &inv, image, db).await,
         (None, true, _) => ClangOutcome { note: "no compile database (Layer 1 did not record one)".into(), ..Default::default() },
         (_, false, _) => ClangOutcome { note: "disabled (context.clang = false)".into(), ..Default::default() },
         _ => ClangOutcome { note: "no build image to run clang in".into(), ..Default::default() },
     };
+    // What the facts were read with: the profile whose database says what compiles.
+    if let Some(p) = profile.as_ref().filter(|_| db_bytes.is_some()) {
+        clang_outcome.note.push_str(&format!("; compile database of profile {}:{}", p.key.name, &p.key.content_hash[..p.key.content_hash.len().min(12)]));
+    }
     finalize(&mut facts, &inv, &opts);
 
     for f in &facts.functions {
