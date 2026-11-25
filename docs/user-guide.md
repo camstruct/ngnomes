@@ -674,7 +674,7 @@ NGNOMES_PROVIDER=claude-code scripts/bench.sh --file bench/known.json --cases cu
 
 `bench/known.json` (261 cases in nine projects, one per fixing commit,
 from the 269 published records of defects another audit found) and
-`bench/sets.json` (13 scan sets made from them, 120 defects) are in the
+`bench/sets.json` (13 scan sets made from them, 121 defects) are in the
 repository ([Evaluation](evaluation.md#replicating-published-findings)).
 `bench/sets-history.json` is made from `bench/cases-history.json`, which
 is in the repository too (`setbench.sh --generate --cases
@@ -698,7 +698,12 @@ history, it applies to the tree (a merge that changes nothing finds it
 there under another commit), it does not name, as the commit it fixes
 (`Fixes:`), one the tree does not hold, and every name its added code
 takes from the code it was written on is in the tree or written by an
-earlier fix of the project. A fix that uses what an earlier fix wrote
+earlier fix of the project (a name the fix declares itself, a word of a
+comment and a name the C library defines are taken from nowhere; a
+name is the fix's own only where C declares one: a declaration, a
+parameter list, the first clause of a `for`, a struct's member, an
+enum's constant, a label or a macro, so a product among a call's
+arguments, in a condition or in a compound literal declares nothing). A fix that uses what an earlier fix wrote
 (a variable it declared) is `stacked` on it, even where its text applies
 alone; one whose names no earlier fix writes was written for code the
 tree does not have, and is left out, named with why in the set
@@ -733,13 +738,15 @@ commits its case lists as `on`, which are those beneath it that change
 one of its files and, in turn, those that change a file one of these
 changes, since a commit a fix was written on may itself apply only on
 what it was written on. They need not be cases of any set, so a control
-can hold fixes the scoreboard does not count. `ffmpeg-fd9a8f25a0`'s
-holds three, 50e9ef29be, f58a677654 and 838c660bb3, fixes no case of
-the set names. The set's fix of CVE-2026-125251 (053660fdb0, in
+can hold fixes the scoreboard does not count. `ffmpeg-b3f35ef8e5`'s
+holds four, 50e9ef29be, f58a677654, eac2bedcf6 and 838c660bb3, fixes no
+case of the set names. The set's fix of CVE-2026-125251 (053660fdb0, in
 `vvc/refs.c`) was written on 838c660bb3, which changes eight files,
-`refs.c` and `vp9.c` of the set among them, and which was written on
-f58a677654 and that on 50e9ef29be, both in `mjpegdec.c`; the four were
-committed in one second, and go in in the order they were written. That fix would also go in on the set's
+`refs.c` and `vp9.c` of the set among them, and `hwaccel_internal.h`,
+which eac2bedcf6 changes, and `mjpegdec.c`, which f58a677654 and
+50e9ef29be change; the series was committed in one second, and goes in
+in the order it was written, beside the set's own a13e27336a and
+bcce323201, which 053660fdb0 was written on too. That fix would also go in on the set's
 earlier fixes alone, so there the rule changes only what else the
 control holds: its `refs.c` and `vp9.c` carry 838c660bb3's changes
 beside the set's, and the defect that commit fixes is gone from the
@@ -752,8 +759,8 @@ The scoreboard gives, per known defect, the last stage the scan reached:
 
 | Stage | Decided by |
 |---|---|
-| never raised, not verified, rejected | the points in the functions the fix changes, and their verdicts. A placeholder verdict (the verifier ran out of steps or answered in prose: no evidence) is no verdict |
-| elsewhere | a point there was upheld, but none quotes code within three lines of a line the fix changes (spaces aside, and the escapes of a string where that leaves the line unique in its function) |
+| never raised, not verified, rejected | the points in the functions the fix changes, and their verdicts. A placeholder verdict (the verifier ran out of steps or answered in prose: no evidence) is no verdict, and a point found by execution there (a signal a reproducer ran into, which no hunter raised and no verifier upheld) decides none of these stages nor `elsewhere`, and is counted apart |
+| elsewhere | a point there was upheld, but none quotes code within three lines of a line the fix changes (spaces aside, and the escapes of a string where that leaves the line unique in its function; a line is quoted only where it stands whole by the quote's tokens, never inside a token; a line that is the whole-token head or tail of another line of its function, such as one half of a statement written over two lines, is read as quoted too) |
 | at the fix | an upheld point quotes such code: its evidence names the function (`NAME:`, or the name and a qualifier before the colon, `NAME (file.c:12):`) and holds one of its lines. A statement about place: two defects in the same lines are not told apart |
 | reproduced | a reproducer matched for a point at the fix |
 | **silenced** | a reproducer of one of the defect's own points (at the fix, or in a function the fix changes) that still fires on the tree as scanned stops firing when the upstream fix is put into the tree and the tree rebuilt in the sandbox. This is the stage that says "found": the reproduced defect is the one the fix removes. It does not need a point at the fix: one filed in the fixed function and upheld by a verifier can be silenced. A point found by execution cannot: its record keeps only the run it was found in, made for another point's prediction, and the check replays a reproducer only by a run of its own that matched |
@@ -814,6 +821,12 @@ with them, whatever made them silent). The line under the scoreboard
 says how many of the matched reproducers the check can run, and how
 many it ran.
 
+A defect in code the scan's build does not compile (its compile
+database names no file of the functions the fix changes, or the
+preprocessor leaves them out: a platform's file, an optional library's)
+is marked "not in the scan's build" and named under the scoreboard: it
+can be raised and never reproduced.
+
 A defect whose point at the fix sits in a cluster the provider's
 safeguards refused to reproduce keeps the stage it reached and is
 marked "refused by the provider"; such defects are counted beside the
@@ -824,7 +837,11 @@ fix: a point whose reproducer a known fix silenced is credited to that
 defect, wherever it was filed) and the tokens and other upheld points
 per defect reached, so a change that finds more by reporting more shows
 as that. `at the fix` is counted the same way in every line (by class,
-by half, before and after the cutoff). A scan of the run that failed,
+by half, before and after the cutoff). A summary of records some of
+which were checked against the fixes and some not counts silenced and
+patched over the checked records' defects alone, names the others, and
+reads each record's cost by its own measure: per defect silenced over
+the checked records, per defect at its fix over the rest, each apart. A scan of the run that failed,
 was cancelled or stopped before its last layer is neither checked nor
 scored, and the summary of several records leaves out, by name, any
 whose scan did not complete (its defects would read as missed and its
@@ -832,7 +849,10 @@ tokens as spent on them), and passes over, by name, a file that is no
 scored record. A scan whose reproduction left clusters untried, cut
 short or stopped before they concluded is said to be so under its
 scoreboard, and its record says how its reproduction ended
-(`reproduction`), which a comparison reads. A stored cluster with no
+(`reproduction`), which a comparison reads; one whose patch layer left
+clusters untried or cut short is said to be so apart (`patch`: they
+read as not patched, and its reproduction may have tried every
+cluster). A stored cluster with no
 record of its own each of whose candidates a cluster stored after it, or
 one with its representative's record, holds was made again
 (`made_again`), and is no cluster to do. An earlier version's resumed
@@ -850,10 +870,15 @@ were reproduced by a reproducer of their own (and with which signals),
 how many were themselves found by execution while another point was
 reproduced (promoted signals, which no verifier upheld), how many only
 through their cluster (a record made for another member or the
-representative), refused by the provider, cut short by the model, never
-reaching their file (non-viable), tried without a match, never tried,
-and documented behaviour (a misuse of the interface its documentation
-describes, which reproduction never takes). A run limited to what the
+representative), refused by the provider, cut short by the model,
+stopped before they concluded (by the scan's token budget or the
+operator's skip), never reaching their file (non-viable), tried without
+a match, never tried,
+a misuse of the interface no documentation describes that the intake
+left out (misuse only: it takes one only with
+`reproduction.include_misuse`, so `--reproduce-all` would not try it
+either), and documented behaviour (a misuse of the interface its
+documentation describes, which reproduction never takes). A run limited to what the
 scoreboard credits tries few of them; run with `--reproduce-all` when
 the proxy is what you want to read. A check record that ran none of the
 scan's matched reproducers, made before a resume replaced them, is read
@@ -897,7 +922,9 @@ it is built from: its example, its crate and every crate of the
 workspace that one depends on, each crate's manifest and everything
 under its `src/`, and the workspace's manifest and lock file, so that no
 file a replay goes through can be left off a list. The review records
-the digest of both. A run of `setbench.sh` starts only while the listed
+the digest of both, and the first holds the list itself, its paths and
+the check it names (all but its comment and the marker): a list that
+names no check, or another one, is not the list reviewed. A run of `setbench.sh` starts only while the listed
 paths are as reviewed, and otherwise stops before it builds or scans
 anything, naming what changed since the reviewed commit; `--generate`
 and `--score` are never stopped, and `--score` says under its scoreboard
@@ -909,7 +936,9 @@ upstream check: a pinned one, whose `pin.json` must name a commit whose
 check code is the code the review read, with none of it changed in the
 tree it was built from (an unpinned check given by path is not as
 reviewed), or the check's code in this checkout, for the one
-`setbench.sh` builds here. A run that stops at discovery runs no check,
+`setbench.sh` builds here, and that binary by its hash once it is built
+(a check built again in the target directory during the run is a change
+of it). A run that stops at discovery runs no check,
 so the pipeline it measures may change without a review of its own; a
 comparison that changes the pipeline beyond discovery gives both arms
 the check pinned at the reviewed commit. The run then reads that code as it started on it: before each
@@ -930,7 +959,11 @@ upstream check and each score, keeps `<label>.measured`, and takes
 and a comparison refuses a record held to no review unless told: not by
 its run's gate, nor, against the checkout's review, by the code that
 scored it, the check its manifest names (by its pin) and the sets file
-it read. A record scored by hand (`--score`, or `setscore.py` itself)
+it read. A record whose gate said why it was not held in a way no later
+review answers (code changed during the run, which the steps before the
+score read as it was; a sets file or a check record the gate did not
+hold; a gate record that could not be read) is not held by the
+checkout's review either. A record scored by hand (`--score`, or `setscore.py` itself)
 has no gate's verdict, so its check is held by its manifest's pin; pass
 the run's `<run>.measured` with `--gate` to score it as the run would.
 
@@ -961,7 +994,7 @@ one way of running show among themselves. Four scripts make it so:
 | Script | Does |
 |---|---|
 | `scripts/pin.sh NAME [workdir]` | builds the release binaries a bench run uses (the CLI, `upstream_check`, `fix_functions`, `grade`) and copies them to `<workdir>/bin/NAME/` with `pin.json`: the commit, whether the tree differed from it and, when it did, the hash of `git diff HEAD` with the tracked paths it changes and of the files git neither tracks nor ignores (a new module is compiled all the same; another checkout nested in the tree is not counted), the time, each binary's hash. The binaries are taken from the target directory Cargo reports. A name that exists is refused, and so is a tree that changed during the build |
-| `scripts/manifest.py` | the manifest beside every result, `X.manifest.json` beside `X.json` (`setbench.sh` and `stagebench.sh` write it). Before the run: the binaries with their pins, the configuration as the binary prints it (your own `~/.config/ngnomes/config.toml` included) with the files it was read from, the models per layer and tier, what the bench was told beyond the configuration (the layers it runs, the paths a staged run is resumed with), the set, the tree (what it holds beyond its commit, files git ignores included: a configure run in the tree leaves them, and the sandbox copies the whole tree), the base scan, the measurement code's digest, the Docker and claude CLI versions. After the run, once its record is scored: the models the run called, the sanitizer images of the variants its reproduction took, by their ids after the run (the fuzzing image its campaigns ran in among them, with the UBSan checks, the checks left out and the symbolizer the profile records for its toolchain), what the patch layer read, the measurement code's digest again, and whether a binary changed while it ran. `manifest.py diff A B` names the fields in which two manifests differ |
+| `scripts/manifest.py` | the manifest beside every result, `X.manifest.json` beside `X.json` (`setbench.sh` and `stagebench.sh` write it). Before the run: the binaries with their pins, the configuration as the binary prints it (your own `~/.config/ngnomes/config.toml` included) with the files it was read from, the models per layer and tier, what the bench was told beyond the configuration (the layers it runs, the paths a staged run is resumed with), the set, the tree (what it holds beyond its commit, files git ignores included: a configure run in the tree leaves them, and the sandbox copies the whole tree), the base scan, the measurement code's digest, the Docker and claude CLI versions. After the run, once its record is scored: the models the run called, the sanitizer images of the variants its reproduction took, by their ids after the run (the fuzzing image its campaigns ran in among them, with the UBSan checks, the checks left out and the symbolizer the profile records for its toolchain), what the patch layer read, the measurement code's digest again, whether a binary changed while it ran, and the files the configuration was read from, hashed again: a later step and the upstream check read the configuration again, so a change of your own file or the tree's during the run makes `compare.py` refuse the manifest (the file the bench gives is rewritten by design where it limits a later step, and is recorded). `manifest.py diff A B` names the fields in which two manifests differ |
 | `scripts/stagebench.sh` | reproduction (with `--with-patch`, patching too) run N times, one after another, on one completed scan's discovery output (the base), each repeat a scan of its own |
 | `scripts/compare.py` | two arms of scored records compared, one factor at a time |
 
@@ -1092,7 +1125,15 @@ configuration given. A smaller
 `reproduction.max_clusters` makes a cheaper comparison of the clusters
 first in line.
 
-**Reading a comparison.** `compare.py` refuses, with exit status 2 and
+**Reading a comparison.** `compare.py` is measured code itself, with
+`manifest.py` and `measured.py`: it first holds its own checkout to the
+review, prints the digest of that code and whether the review holds it
+(at the top and again under the verdicts), and refuses with exit status
+2 when the listed paths are not as reviewed, unless `--unreviewed`,
+which it then says. `setscore.py --summary` says under its sums which
+code summed them (with `--gate`, as `setbench.sh` and `stagebench.sh`
+pass it, whether that is the code the run started on), and refuses
+nothing. Then `compare.py` refuses, with exit status 2 and
 the reason named, a record or a manifest that cannot be read whole, a
 record without a manifest observed after its run, a record given twice
 or two records of one scan, a manifest of another scan than its record,
@@ -1102,18 +1143,33 @@ by other measurement code than its manifest observed (scored again
 since) or before records named that code, a record held to no review
 (above; unless `--unreviewed`, which the output then says), a record
 whose run's gate held another upstream check than its manifest names,
+a record whose check record was written by another binary than its
+manifest names, or names none (the check record names the binary that
+wrote it: run the check the manifest names and score the record again;
+a record whose reproduction left no reproducer the check can run read
+no check record, and is compared),
 records scored with different windows around a changed line (`at the
 fix` is one rule in a comparison), a staged repeat's record without
 what its staged layers did, a record of
 a run that left clusters untried or cut short or that ran reproduction
 with no word of how it ended (a staged repeat's `staged`, a scan's
-`reproduction`), a record of a run that reproduced whose reproducers
+`reproduction`), a record of a scan whose patch layer left clusters
+untried or cut short (its `patch`), a record of a run that reproduced whose reproducers
 were not run with the fixes in (one such record would turn the whole
 comparison from `silenced` to the place of the fix), any field in which
 two manifests of one arm differ, and any field in which the arms differ
 outside the factors named with `--factor`; a manifest or a run report
 named among the records, as a glob of a run's results gives them, is
-left out. A factor is a manifest path and covers what is under it:
+left out. An arm is read by every run it made: a manifest given with no
+record beside it, the manifest of another repeat of a staged record's
+label whose record was not written or not given, and a record of a scan
+that did not complete are runs made and not compared, and an arm with
+any is refused (a factor that keeps runs from finishing, a costlier
+configuration that the scan's cap stops more often, would be judged on
+its survivors), unless `--partial`, which compares the rest and names
+them; each arm's runs made and compared are printed, and `stagebench.sh`
+names its repeats made and not scored beside the records it hands on. A
+factor is a manifest path and covers what is under it:
 `binaries.ngnomes` (two scanners), `config.reproduction.model`,
 `config.reproduction.only_functions` (two seeds), `options.layers` (with
 and without the patch layer, and so what the patch layer read). The

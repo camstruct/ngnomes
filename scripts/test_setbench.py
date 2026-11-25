@@ -143,6 +143,57 @@ class Quotes(unittest.TestCase):
         # Quoted with its escapes written once more, it could be any of them.
         self.assertEqual(setscore.quoted_lines('emit: write_text(out_stream, \\"\\\\n\\");', lines, 1, 3), [])
 
+    def test_a_line_is_found_whole_by_the_quote_s_tokens(self):
+        # A statement written over two lines (11 and 12) whose first line is
+        # the head of line 3: a quote of line 3 quotes neither 11 nor 12.
+        lines = ["int set_name(struct obj *o, const unsigned char *p)", "{", "    o->body.data_len = read_u16(p);", "    p += 2;",
+                 "    skip_padding(&p);", "    check_magic(o, p);", "    log_change(o, 1);", "    note_length(o);", "    validate_body(o);",
+                 "    reset_cursor(o);", "    o->body.data", "        = alloc_body(o);", "    copy_body(o->body.data, p, o->body.count);", "    return 0;", "}"]
+        self.assertEqual(setscore.quoted_lines("set_name: o->body.data_len = read_u16(p);", lines, 1, 15), [3])
+        # The statement quoted whole quotes both of its lines.
+        self.assertEqual(setscore.quoted_lines("set_name: o->body.data = alloc_body(o);", lines, 1, 15), [11, 12])
+        # A line is no tail of a longer one either: `count_bytes(buf, n);` is not in `recount_bytes(buf, n);`.
+        lines = ["void f(void)", "{", "    count_bytes(buf, n);", "}"]
+        self.assertEqual(setscore.quoted_lines("f: recount_bytes(buf, n);", lines, 1, 4), [])
+        self.assertEqual(setscore.quoted_lines("f: if (k) count_bytes(buf, n);", lines, 1, 4), [3])
+        # What tokens cannot tell apart: a line that is the whole-token tail
+        # of a longer line of its function is read as quoted too. Line 12,
+        # the second half of the statement split over 11 and 12, stands
+        # whole in a quote of line 3; a function can hold the same code
+        # split and whole, where this reading is the right one.
+        lines = ["int set_name(struct obj *o, const unsigned char *p)", "{", "    o->hdr = alloc_body(o);", "    p += 2;",
+                 "    skip_padding(&p);", "    check_magic(o, p);", "    log_change(o, 1);", "    note_length(o);", "    validate_body(o);",
+                 "    reset_cursor(o);", "    o->body.data", "        = alloc_body(o);", "    copy_body(o->body.data, p, o->body.count);", "    return 0;", "}"]
+        self.assertEqual(setscore.quoted_lines("set_name: o->hdr = alloc_body(o);", lines, 1, 15), [3, 12])
+
+    def test_a_line_that_begins_or_ends_with_an_operator_is_found_whole_too(self):
+        # Two statements written over two lines each, split at their `=`:
+        # one whose first line ends with it (5, 6), one whose second line
+        # begins with it (7, 8).
+        lines = ["int set_name(struct obj *o, const unsigned char *p)", "{", "    if (o->body.data == saved_body(o))", "        return -1;",
+                 "    o->body.data =", "        alloc_body(o, p);", "    o->body.total", "        = read_u16(p);", "    o->body.count += read_u16(p);",
+                 "    return 0;", "}"]
+        # A quote of the comparison quotes no line that ends with an `=` its `==` begins.
+        self.assertEqual(setscore.quoted_lines("set_name: if (o->body.data == saved_body(o))", lines, 1, 11), [3])
+        # A quote of the compound assignment quotes no line that begins with the `=` its `+=` ends.
+        self.assertEqual(setscore.quoted_lines("set_name: o->body.count += read_u16(p);", lines, 1, 11), [9])
+        # Each statement quoted whole quotes both of its lines.
+        self.assertEqual(setscore.quoted_lines("set_name: o->body.data = alloc_body(o, p);", lines, 1, 11), [5, 6])
+        self.assertEqual(setscore.quoted_lines("set_name: o->body.total = read_u16(p);", lines, 1, 11), [7, 8])
+        # And a line that ends with a number is no head of a longer one: `1.5` is one token.
+        lines = ["void f(void)", "{", "    o->scale = base + 1", "        ;", "}"]
+        self.assertEqual(setscore.quoted_lines("f: o->scale = base + 1.5;", lines, 1, 5), [])
+        self.assertEqual(setscore.quoted_lines("f: o->scale = base + 1 ;", lines, 1, 5), [3])
+
+    def test_a_line_a_quote_runs_on_from_another_with_a_written_line_break_stands_whole(self):
+        # The quote writes `\n` between two lines: the escape's letter is no
+        # part of the second line's first word, as written or with escapes read.
+        lines = ['    flush(out_stream);', '    write_text(out_stream, "\\n");', '    write_text(out_stream, "\\t");']
+        self.assertEqual(setscore.quoted_lines('emit: flush(out_stream);\\nwrite_text(out_stream, "\\n");', lines, 1, 3), [1, 2])
+        # Nor is a line found from the escape's own letter on: `nflush(…)` is not in `\nflush(…)`.
+        lines = ['    nflush(out_stream);', '    write_text(out_stream, "\\t");']
+        self.assertEqual(setscore.quoted_lines('emit: x = 1;\\nflush(out_stream);', lines, 1, 2), [])
+
 
 class InControl(unittest.TestCase):
     def test_a_place_gets_its_own_fix_s_lines_not_every_fix_s_in_the_function(self):
@@ -454,6 +505,24 @@ class Scoreboard(ScanSet):
         rows, _ = self.rows(checked=theirs)
         self.assertEqual((rows["in-fill"]["still_fires"], rows["in-fill"]["unchecked_reproducers"]), (0, 0))
 
+    def test_a_check_record_that_lists_no_runs_speaks_only_for_what_fired(self):
+        # The check ran r-elsewhere and r-other, and both fired; r-fill was
+        # made after it, by a resume. Without the control's runs the record
+        # says nothing of r-fill: it is unchecked, not silent.
+        path = self.checked([{"case": "in-fill", "silenced": [], "silent_unreached": []}, {"case": "in-copy", "silenced": [], "silent_unreached": []}],
+                            fires=("r-elsewhere", "r-other"))
+        listed, total = self.rows(checked=path)
+        self.assertEqual((listed["in-fill"]["still_fires"], listed["in-fill"]["unchecked_reproducers"], total["reproducers_run_by_check"]), (None, 1, 2))
+        with open(path) as fh:
+            record = json.load(fh)
+        del record["control"]["runs"]
+        with open(path, "w") as fh:
+            json.dump(record, fh)
+        rows, total = self.rows(checked=path)
+        self.assertEqual((rows["in-fill"]["still_fires"], rows["in-fill"]["unchecked_reproducers"], total["reproducers_run_by_check"], total["check"]),
+                         (None, 1, 2, "run"))
+        self.assertEqual(rows["in-copy"]["still_fires"], listed["in-copy"]["still_fires"])
+
     def test_a_check_cut_short_says_so(self):
         # Written after the control and after each fix: one stopped before the last fix leaves that fix's defect unchecked.
         path = self.checked([{"case": "in-fill", "silenced": [], "silent_unreached": []}])
@@ -587,7 +656,8 @@ class Scoreboard(ScanSet):
         jsonl(os.path.join(self.scan, "reproducers.jsonl"), [])
         self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}, {"stage": "reproduction", "outcome": "Succeeded", "summary": "3 candidate(s)"}]})
         rows, total = self.rows()
-        self.assertEqual((total["check"], total["reproducers_firing_again"]), ("nothing to check", 0))
+        # No check's findings were read: no binary wrote what decided `silenced` (compare.py compares it).
+        self.assertEqual((total["check"], total["reproducers_firing_again"], total["check_binary"]), ("nothing to check", 0, None))
         self.assertEqual({r["still_fires"] for r in rows.values()}, {0})
         # Without a reproduction there is nothing to say either way.
         self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}]})
@@ -616,6 +686,25 @@ class Scoreboard(ScanSet):
         self.ran({"status": "Completed", "stages": stages + [{"stage": "patch", "outcome": "Succeeded", "summary": "2 cluster(s) to patch; accepted 1, 1 skipped for time"}]})
         o = setscore.outcomes(self.scan)
         self.assertEqual((o["patch_untried"], o["patch_to_do"]), (1, 2))
+
+    def test_a_patch_layer_that_left_a_cluster_says_so_apart_from_the_reproduction(self):
+        # Every cluster reproduced; the patch layer skipped one for time.
+        jsonl(os.path.join(self.scan, "clusters.jsonl"), [{"id": "k-shared", "representative": "elsewhere", "members": ["elsewhere", "copy-at"]},
+                                                          {"id": "k-fill", "representative": "fill-at", "members": ["fill-at"]},
+                                                          {"id": "k-other", "representative": "copy-other", "members": ["copy-other"]}])
+        self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}, {"stage": "reproduction", "outcome": "Succeeded"},
+                                                    {"stage": "patch", "outcome": "Succeeded",
+                                                     "summary": "3 cluster(s) to patch; accepted 2 of 2 patch(es), 1 skipped for time"}]})
+        _, total = self.rows()
+        self.assertEqual(total["reproduction"], {"clusters": 3, "made_again": 0, "to_do": 3, "tried": 3, "beyond_max_clusters": 0, "complete": True, "incomplete": None})
+        self.assertEqual(total["patch"], {"to_do": 3, "untried": 1, "cut_short": 0, "complete": False, "incomplete": "of 3 cluster(s) to patch, 1 not tried"})
+        table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path)
+        self.assertIn("the patch layer of scan scan left clusters unpatched (of 3 cluster(s) to patch, 1 not tried): they read as not patched\n", table)
+        self.assertNotIn("the reproduction of scan scan left clusters unfinished", table)
+        # Without its patch layer the record says nothing of patching.
+        self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}, {"stage": "reproduction", "outcome": "Succeeded"}]})
+        _, total = self.rows()
+        self.assertNotIn("patch", total)
 
     def test_at_the_fix_is_counted_by_the_points_at_it_everywhere(self):
         # in-copy is silenced through a point filed in the fixed function
@@ -699,6 +788,69 @@ class Scoreboard(ScanSet):
         os.remove(os.path.join(self.scan, "run.json"))
         self.assertEqual(setscore.ended(self.scan), "unrecorded")
 
+    def test_a_point_found_by_execution_decides_none_of_the_stages_below_the_fix(self):
+        points = setscore.load(os.path.join(self.scan, "candidates.jsonl"))
+        for p in points:
+            if p["id"] == "fill-at":
+                p["verification"] = {"verdict": "rejected", "evidence": ["fill: if (n < 0)"], "reasoning": "guarded"}
+        # Reproducing another point ran into a signal in `fill`: promoted,
+        # confirmed by that run and by no verifier, filed in the fixed function.
+        promoted = {"id": "promoted", "function_name": "fill", "primary_location": {"file": "lib/a.c"}, "title": "a signal in fill",
+                    "sources": ["reproduction"], "verification": {"verdict": "confirmed", "evidence": ["==1==ERROR: AddressSanitizer: heap-buffer-overflow"],
+                                                                   "model": "execution"}}
+        jsonl(os.path.join(self.scan, "candidates.jsonl"), points + [promoted])
+        rows, total = self.rows()
+        fill = rows["in-fill"]
+        self.assertEqual((fill["stage"], fill["raised"], fill["verified"], fill["upheld"], fill["found_by_execution"]), ("rejected", 1, 1, 0, 1))
+        # Alone there, it leaves the defect never raised.
+        jsonl(os.path.join(self.scan, "candidates.jsonl"), [p for p in points if p["id"] != "fill-at"] + [promoted])
+        rows, _ = self.rows()
+        self.assertEqual((rows["in-fill"]["stage"], rows["in-fill"]["raised"], rows["in-fill"]["found_by_execution"]), ("never raised", 0, 1))
+        table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path)
+        self.assertRegex(table, r"in-fill +- +- +never raised +0 +0  1 found by execution there; \n")
+
+    def test_a_defect_in_code_the_scan_s_build_does_not_compile_is_said_apart(self):
+        # The facts mark each definition by the build's compile database: `copy`'s file is not compiled.
+        fact = lambda name, compiled, excluded=False: {"file": "lib/a.c", "name": name, "params": [{"name": "n"}], "compiled": compiled, "excluded": excluded}
+        jsonl(os.path.join(self.scan, "functions.jsonl"), [fact("fill", True), fact("copy", False), fact("other", True)])
+        rows, _ = self.rows()
+        self.assertEqual((rows["in-fill"]["built"], rows["in-copy"]["built"]), (True, False))
+        table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path)
+        self.assertRegex(table, r"\nin-copy .* not in the scan's build; ")
+        self.assertIn("\nin code the scan's build does not compile (its compile database names no file of the functions the fix changes, or the preprocessor "
+                      "left them out): 1, which can be raised and never reproduced: in-copy\n", table)
+        # A definition the preprocessor left out of a compiled unit is not built; another definition of the name that is, is.
+        jsonl(os.path.join(self.scan, "functions.jsonl"), [fact("fill", True, excluded=True), fact("copy", True, excluded=True), fact("copy", True)])
+        rows, _ = self.rows()
+        self.assertEqual((rows["in-fill"]["built"], rows["in-copy"]["built"]), (False, True))
+        # Facts read without a compile database say nothing, and nor do none.
+        jsonl(os.path.join(self.scan, "functions.jsonl"), [fact("fill", None), fact("copy", None)])
+        self.assertEqual({r["built"] for r in self.rows()[0].values()}, {None})
+        os.remove(os.path.join(self.scan, "functions.jsonl"))
+        self.assertEqual({r["built"] for r in self.rows()[0].values()}, {None})
+
+    def test_a_summary_reads_each_record_by_its_own_measure(self):
+        # One scan checked against the fixes, another (a copy) not: what a
+        # fix silenced is known of the first alone, and each record's cost
+        # per defect is read by its own measure.
+        script = os.path.join(HERE, "setscore.py")
+        checked = self.checked([{"case": "in-fill", "silenced": ["r-fill"], "silent_unreached": []}, {"case": "in-copy", "silenced": [], "silent_unreached": []}])
+        other = self.at("other-scan")
+        shutil.copytree(self.scan, other)
+        a, b = self.at("a.json"), self.at("b.json")
+        run(sys.executable, "-I", script, self.sets, "s", self.scan, self.repo.path, "--checked", checked, "--json", a, "--quiet")
+        run(sys.executable, "-I", script, self.sets, "s", other, self.repo.path, "--json", b, "--quiet")
+        alone = run(sys.executable, "-I", script, "--summary", a)
+        self.assertIn("per defect silenced: 1.0 M tokens, 2 other upheld point(s)\n", alone)
+        both = run(sys.executable, "-I", script, "--summary", a, b)
+        self.assertIn("4 known defect(s): at the fix 4, reproduced 2, silenced by its fix 1 (of the 2 defect(s) checked; 2 in 1 record(s) had no check), "
+                      "patched 1 (of the 2 defect(s) checked; 2 in 1 record(s) had no check)", both)
+        self.assertIn("reproducers: 3 matched in the checked scan(s); on the tree as scanned the check ran 3 of them", both)
+        self.assertIn("not checked: 1 record(s) (other-scan), with 2 known defect(s) and 3 matched reproducer(s), which no check was put against\n", both)
+        self.assertIn("recall by execution: 1 of 4 known defect(s) silenced by their fix; 2 of them in 1 record(s) with no check\n", both)
+        self.assertIn("per defect silenced over the 1 record(s) checked: 1.0 M tokens, 2 other upheld point(s); "
+                      "per defect at its fix over the 1 record(s) with no check: 0.5 M tokens, 1 other upheld point(s)\n", both)
+
     def test_a_scan_that_did_not_complete_is_labelled_and_left_out_of_a_summary(self):
         script = os.path.join(HERE, "setscore.py")
         done = self.at("done.json")
@@ -734,6 +886,15 @@ class Scoreboard(ScanSet):
         self.assertEqual(total["not_in_control"], ["in-fill"])
         # The fix's own lines there, numbered in the control.
         self.assertEqual(st["cases"][0]["places"][0]["changed"], [13, 14])
+        # A control's scoreboard says which measurement code scored it, and
+        # whether a review held that code, as a scan's does.
+        script, scored = os.path.join(HERE, "setscore.py"), self.at("control-scored.json")
+        table = run(sys.executable, "-I", script, self.sets, "s", self.scan, self.repo.path, "--control-of", control, record, "--json", scored)
+        with open(scored) as fh:
+            digest = json.load(fh)["total"]["measured"]
+        self.assertIn("on the control tree(s), with the fixes in: 1 of 1 defect(s) still at the fix (in-copy)\n", table)
+        self.assertIn("scored by measurement code %s (scripts/measured.py digest)" % digest[:12], table)
+        self.assertIn("scored by measurement code %s (scripts/measured.py digest)" % digest[:12], run(sys.executable, "-I", script, "--summary", scored))
 
 
 # A function and three fixes of it, one after the other: a bound, then a
@@ -1071,6 +1232,182 @@ class WhatAFixNeeds(Scratch):
         self.assertEqual(casegen.live_at(repo.path, release, cases, patches, self.tmp), [])
 
 
+class WhatAFixTakes(Scratch):
+    """What a fix takes from the code it was written on is code of that
+    tree: not a name it declares itself, not a word of a comment, not a
+    name the C library defines."""
+
+    def test_a_name_the_fix_declares_or_the_c_library_defines_or_a_comment_holds_is_not_taken(self):
+        repo = Repo(self.at("src", "p"))
+        base = repo.commit({"lib/a.c": SOURCE}, "the tree")
+        # Later code elsewhere uses the words the fix will use, which the tree does not hold.
+        repo.commit({"lib/b.c": "int sum(int *v, int n)\n{\n    int running = 0;\n    while (n--)\n        running += v[n] < SIZE_MAX ? v[n] : 0;\n    return running;\n}\n"},
+                    "Add a sum")
+        # The fix declares `running` itself, bounds by SIZE_MAX, and says why in a comment whose lines start with no `*`.
+        fixed = SOURCE.replace("    store_value(total, n);\n",
+                               "    /* the value is stored\n       unchecked otherwise */\n    int running = total;\n    if ((size_t)running < SIZE_MAX)\n"
+                               "        store_value(running, n);\n")
+        fix = repo.commit({"lib/a.c": fixed}, "Bound the stored value")
+        case = {"id": "bound", "fix": fix, "file": "lib/a.c"}
+        words, declared = casegen.added_words(repo.path, fix)
+        self.assertIn("running", declared)
+        self.assertNotIn("unchecked", words, "a word of a block comment")
+        self.assertEqual(casegen.taken_words(repo.path, case), {"total", "store_value", "n"})
+        patches = {"bound": casegen.fix_patches(repo.path, case)}
+        left = {}
+        live = casegen.live_at(repo.path, base, [case], patches, self.tmp, left)
+        self.assertEqual(([c["id"] for c, _, _ in live], left), (["bound"], {}), "its defect is in the tree, whatever later code holds")
+
+    def test_a_name_is_declared_only_where_c_declares_one(self):
+        source = "\n".join([
+            "#define SCALE(v, by) ((v) * (by))",                          # 1: a macro and its parameters
+            "struct span { size_t first; size_t count; unsigned : 2; };",  # 2: a tag and its members, and a bit-field that is no label
+            "enum mode { MODE_PLAIN, MODE_PACKED = 2 };",                  # 3: an enum's constants
+            "static unsigned table_size;",                                 # 4: file scope
+            "static int",                                                  # 5
+            "fill_rows(struct span *rows, size_t row_count,",              # 6: a function, its parameters over two lines
+            "          void (*progress)(int step))",                       # 7: one a pointer to a function, with its own
+            "{",                                                           # 8
+            "    size_t i, row_width = 4, *cursor = NULL;",                # 9: a declaration at block scope
+            "    clear_bytes(rows, 0, planes * row_bytes);",               # 10: a product among a call's arguments
+            "    if (stride * row_height)",                                # 11: in a condition
+            "        total = header +",                                    # 12
+            "                pixels * line_bytes;",                        # 13: a product on a line that goes on an expression
+            "    void *block = alloc_rows(rows,",                          # 14
+            "                             depth * bytes_per,",             # 15: the same, in an initializer
+            "                             sizeof(struct pixel_hdr));",     # 16: a tag the code takes from elsewhere
+            "    for (int row = 0, *mark = NULL; row < row_count; row++)", # 17: the first clause of a `for`
+            "        copy_row(rows, row * scale_by);",                     # 18
+            "    EMIT(fill, int emitted = row_width;)",                    # 19: a macro's argument written as code
+            "    goto done;",                                              # 20
+            "done:",                                                       # 21: a label
+            "    return 0;",                                               # 22
+            "}"])
+        names = lambda lines: casegen.declared_names(source, lines)
+        self.assertEqual(names(range(1, 24)), {"SCALE", "v", "by", "span", "first", "count", "mode", "MODE_PLAIN", "MODE_PACKED", "table_size", "fill_rows",
+                                               "rows", "row_count", "progress", "step", "i", "row_width", "cursor", "block", "row", "mark", "emitted", "done"})
+        # Where C does not declare, a product declares nothing: among a call's arguments, in a condition, on a line an expression goes on over.
+        self.assertEqual(names([10, 11, 13, 15, 16, 18]), set())
+        # A line is read in the statement it is part of: the parameters on line 7, the variables of line 9 alone.
+        self.assertEqual(names([7]), {"progress", "step"})
+        self.assertEqual(names([9]), {"i", "row_width", "cursor"})
+        # A branch of a conditional is read from the state the conditional began in: two branches that each open a brace read as one.
+        branched = "void f(void)\n{\n#if A\n    if (x) {\n#else\n    if (y) {\n#endif\n        int inner = 1;\n    }\n    keep(a * b, n);\n    int after = 2;\n}\n"
+        self.assertEqual(casegen.declared_names(branched, [8, 10, 11]), {"inner", "after"})
+        self.assertEqual(casegen.declared_names(branched, [6]), set())
+        # Nesting as deep as the code goes: no recursion on it.
+        deep = "void f(void)\n" + "{\n" * 2000 + "    int deep_name;\n" + "}\n" * 2000
+        self.assertEqual(casegen.declared_names(deep, [2002]), {"deep_name"})
+
+    def test_what_c_writes_around_a_declaration_is_no_name_it_declares(self):
+        names = lambda source: casegen.declared_names(source, range(1, source.count("\n") + 2))
+        # An unnamed parameter holds a type and no name.
+        self.assertEqual(names("int pack(const size_t, unsigned int, const struct span, span_t);\n"), {"pack"})
+        # A compound literal's braces are part of the expression they stand in, among a call's arguments or not.
+        self.assertEqual(names("void f(void)\n{\n    fill((struct span){ planes * row_bytes });\n    last = (struct span){ depth * bytes_per };\n}\n"), {"f"})
+        # A macro that stands for a statement without its `;` ends where the next statement begins.
+        self.assertEqual(names("void f(void)\n{\n    BEGIN_CHECKS\n    do {\n        int tried = 0;\n    } while (0);\n    TRACE(f)\n    int traced = 1;\n}\n"),
+                         {"f", "tried", "traced"})
+        # A linkage specification holds declarations.
+        self.assertEqual(names('#ifdef __cplusplus\nextern "C" {\n#endif\nint open_span(int flags);\n#ifdef __cplusplus\n}\n#endif\n'), {"open_span", "flags"})
+        # Macros before the name of a function or of its pointer (a calling convention), and after a name (a prototype's
+        # parameters, an attribute's arguments, which no parameter list holds).
+        self.assertEqual(names("extern void (CALLCONV *release_hook)(int code);\n"
+                               "struct ops { int (CALLCONV *start)(void *ctx); };\n"
+                               "static const char * CALLCONV span_name(int n);\n"
+                               "static struct span *span_at __P((struct span *, int));\n"
+                               "static int span_width ATTR(4) = 2;\n"),
+                         {"release_hook", "code", "ops", "start", "ctx", "span_name", "n", "span_at", "span_width"})
+        # After one word alone, a parenthesis is a call's arguments: calling what a call returns declares nothing.
+        self.assertEqual(names("void f(void)\n{\n    handler_for(planes * kind)(code);\n}\n"), {"f"})
+
+    def test_the_branches_of_many_conditionals_are_read_together(self):
+        # Every conditional has a line in each of its branches: all are read, in two readings, not one per branch.
+        source = "".join("#if HAVE_%d\nint first_%d;\n#else\nlong second_%d;\n#endif\n" % (n, n, n) for n in range(300))
+        self.assertEqual(casegen.declared_names(source, range(1, source.count("\n") + 1)), {"%s_%d" % (w, n) for n in range(300) for w in ("first", "second")})
+        paths = [((n, b),) for n in range(300) for b in (0, 1)] + [()]
+        self.assertEqual(casegen.readings(paths), [{n: 0 for n in range(300)}, {n: 1 for n in range(300)}])
+        # A line of a conditional nested in another's branch is read with that branch.
+        self.assertEqual(casegen.readings([((0, 1), (1, 0)), ((0, 1), (1, 1)), ((0, 0),)]), [{0: 0}, {0: 1, 1: 0}, {0: 1, 1: 1}])
+
+    def test_a_product_among_a_call_s_arguments_is_a_name_taken_from_the_tree(self):
+        # The tree has the helper the fix calls and no `row_width`, which later code declares.
+        repo = Repo(self.at("src", "p"))
+        tree = SOURCE + "\nvoid wipe(int *v, int n)\n{\n    clear_bytes(v, 0, n);\n}\n"
+        base = repo.commit({"lib/a.c": tree}, "the tree")
+        repo.commit({"lib/b.c": "int row_width = 4;\n"}, "Add a row width")
+        # A fix written on that later code: its call multiplies by `row_width`, which it does not declare.
+        later = repo.commit({"lib/a.c": tree.replace("    store_value(total, n);\n", "    clear_bytes(&total, 0, n * row_width);\n    store_value(total, n);\n")},
+                            "Clear the row first")
+        # One on the tree that declares what it multiplies by.
+        repo.git("checkout", "-q", "--detach", base)
+        own = repo.commit({"lib/a.c": tree.replace("    store_value(total, n);\n", "    int row_width = 4;\n    clear_bytes(&total, 0, n * row_width);\n"
+                                                                               "    store_value(total, n);\n")}, "Clear the row first, by its own width")
+        cases = [{"id": "later", "fix": later, "file": "lib/a.c"}, {"id": "own", "fix": own, "file": "lib/a.c"}]
+        self.assertIn("row_width", casegen.taken_words(repo.path, cases[0]))
+        self.assertNotIn("row_width", casegen.taken_words(repo.path, cases[1]))
+        patches = {c["id"]: casegen.fix_patches(repo.path, c) for c in cases}
+        left = {}
+        live = casegen.live_at(repo.path, base, cases, patches, self.tmp, left)
+        self.assertEqual([c["id"] for c, _, _ in live], ["own"])
+        self.assertEqual(left, {"later": "its fix uses row_width, which the tree lacks and no earlier fix writes: it was written for code the tree does not have"})
+
+    def test_a_strict_pattern_is_of_code_alone(self):
+        repo = Repo(self.at("src", "p"))
+        repo.commit({"lib/a.c": SOURCE}, "the tree")
+        fixed = ("#include <stdint.h>\n" + SOURCE).replace("    store_value(total, n);\n",
+                                                         "    /* a value past the mask\n       would wrap around */\n    store_value(total & 0x570091d, n);\n")
+        fix = repo.commit({"lib/a.c": fixed}, "Mask the stored value")
+        placer = self.at("placer.py")
+        with open(placer, "w") as fh:
+            fh.write(PLACER)
+        functions = casegen.Functions([sys.executable, "-I", placer])
+        self.addCleanup(lambda: functions.child and functions.child.kill())
+        case, why = casegen.case_from(repo.path, fix, functions)
+        self.assertEqual(case["strict"], r"\b(store_value|total)\b", why)
+
+
+class PartialCases(Scratch):
+    def test_a_case_of_several_commits_that_names_only_one_is_refused(self):
+        # A case written with a vulnerable and a fixed tree, and no `fixes`: read as its first commit alone.
+        with open(self.at("cases.json"), "w") as fh:
+            json.dump({"cases": [{"id": "p-two", "project": "p", "repo": "r", "fix": "a" * 40, "vulnerable": "a" * 40 + "^", "fixed": "b" * 40,
+                                  "file": "lib/a.c", "function": "fill", "family": "any"}]}, fh)
+        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "casegen.py"), "sets", self.at("cases.json"), self.at("sets.json"), self.at("src"), "{}",
+                            "--", sys.executable, "-c", "pass"], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("1 case(s) name a vulnerable or a fixed tree and not their fixing commits (`fixes`): p-two", r.stderr)
+        self.assertFalse(os.path.exists(self.at("sets.json")))
+
+
+class SetIds(Scratch):
+    def test_two_sets_of_one_tree_in_one_file_have_two_ids(self):
+        # Four fixes, each of its own file, made on one tree; a set holds two files.
+        repo = Repo(self.at("src", "p"))
+        names = ["f%d" % i for i in range(1, 5)]
+        base = repo.commit({"lib/%s.c" % n: "int %s(int n)\n{\n    return table[n];\n}\n" % n for n in names}, "the tree")
+        cases = []
+        for i, n in enumerate(names, 1):
+            repo.git("checkout", "-q", "--detach", base)
+            fix = repo.commit({"lib/%s.c" % n: "int %s(int n)\n{\n    return n < LIMIT ? table[n] : 0;\n}\n" % n}, "Bound %s" % n)
+            cases.append({"id": "p-%d" % i, "project": "p", "repo": repo.path, "fix": fix, "fixed_on": "2026-02-0%d" % i, "file": "lib/%s.c" % n,
+                          "function": n, "family": "any"})
+        with open(self.at("cases.json"), "w") as fh:
+            json.dump({"cases": cases}, fh)
+        placer = self.at("placer.py")
+        with open(placer, "w") as fh:
+            fh.write(PLACER)
+        out = self.at("sets.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            casegen.scan_sets(self.at("cases.json"), out, self.at("src"), {"max_files": 2, "per_project": 2, "min_cases": 2},
+                              casegen.Functions([sys.executable, "-I", placer]))
+        made = json.load(open(out))["sets"]
+        self.assertEqual([s["commit"] for s in made], [base, base])
+        self.assertEqual(len({s["id"] for s in made}), 2, [s["id"] for s in made])
+        self.assertEqual(made[0]["id"], "p-%s" % base[:10])
+        self.assertTrue(made[1]["id"].startswith("p-%s-" % base[:10]), made[1]["id"])
+
+
 class Places(Scratch):
     def test_lines_put_above_or_below_a_function_are_not_its_own(self):
         repo = Repo(self.at("src", "p"))
@@ -1092,6 +1429,48 @@ class Places(Scratch):
         case = {"id": "mask", "fix": fix, "file": "lib/a.c"}
         got = casegen.places(Placer(), repo.path, base, base, casegen.fix_patches(repo.path, case), case, ["lib/a.c", "lib/b.c"], self.tmp)
         self.assertEqual([(p["file"], p["function"], p["changed"]) for p in got], [("lib/a.c", "second", [9]), ("lib/b.c", "list_devices", [7])])
+
+
+# A test driver: the program's entry point runs the tests.
+DRIVER = """int test_store(void)
+{
+    return store_value(1, 2) == 0;
+}
+
+int main(void)
+{
+    int failed = 0;
+    failed += !test_store();
+    return failed;
+}
+"""
+
+
+class Drivers(Scratch):
+    def test_a_test_the_fix_adds_and_runs_from_main_is_no_place_of_the_defect(self):
+        repo = Repo(self.at("src", "p"))
+        base = repo.commit({"lib/a.c": SOURCE, "lib/t_a.c": DRIVER}, "the tree")
+        # The fix bounds `fill` in two lines and adds a longer test of it, called from `main`.
+        test = "int test_fill_bound(void)\n{\n    int got = fill(-1);\n    if (got != -1)\n        return 0;\n    got = fill(1 << 30);\n    return got == -1;\n}\n\n"
+        driver = DRIVER.replace("int main(void)\n", test + "int main(void)\n").replace(
+            "    return failed;\n", "    failed += !test_fill_bound();\n    failed += !test_fill_bound();\n    return failed;\n")
+        fix = repo.commit({"lib/a.c": SOURCE.replace("    if (n < 0)\n        return -1;\n", "    if (n < 0 || n > LIMIT)\n        return -2;\n"),
+                           "lib/t_a.c": driver}, "Bound the fill, with a test")
+        placer = self.at("placer.py")
+        with open(placer, "w") as fh:
+            fh.write(PLACER)
+        functions = casegen.Functions([sys.executable, "-I", placer])
+        self.addCleanup(lambda: functions.child and functions.child.kill())
+        for spread in (False, True):
+            case, why = casegen.case_from(repo.path, fix, functions, spread=spread)
+            self.assertEqual((case["file"], case["function"]), ("lib/a.c", "fill"), (spread, why))
+        # Read in a set of both files, the driver is no place of the defect either.
+        got = casegen.places(functions, repo.path, base, base, casegen.fix_patches(repo.path, {"fix": fix}), {"id": "bound", "fix": fix}, ["lib/a.c", "lib/t_a.c"], self.tmp)
+        self.assertEqual([(p["file"], p["function"]) for p in got], [("lib/a.c", "fill")])
+        # A fix that changes nothing but the driver still names it: there is nowhere else.
+        only = repo.commit({"lib/t_a.c": driver.replace("    return failed;\n", "    failed += !test_store();\n    return failed;\n")}, "Run the store test twice")
+        case, _ = casegen.case_from(repo.path, only, functions)
+        self.assertEqual((case["file"], case["function"]), ("lib/t_a.c", "main"))
 
 
 class OnePerFix(unittest.TestCase):
@@ -1173,6 +1552,29 @@ class OnePerFixBothWaysIn(Scratch):
         self.assertEqual([p["function"] for p in made[0]["cases"][0]["places"]], ["fill"])
 
 
+class KnownOrder(Scratch):
+    def test_a_record_s_commits_are_taken_in_the_order_they_were_written(self):
+        self.repo = Repo(self.at("src", "p"))
+        self.repo.commit({"lib/a.c": SOURCE}, "the tree")
+        self.placer = self.at("placer.py")
+        with open(self.placer, "w") as fh:
+            fh.write(PLACER)
+        self.casegen = lambda *args: OnePerFixBothWaysIn.casegen(self, *args)
+        # Two commits of one fix made in the same second, the record naming the later first.
+        first = self.repo.commit({"lib/a.c": SOURCE.replace("    store_value(total, n);\n", "    store_value(total, n < 0 ? 0 : n);\n")}, "Clamp the store")
+        second = self.repo.commit({"lib/a.c": SOURCE.replace("    store_value(total, n);\n", "    store_value(total, n < 0 ? 0 : n);\n").replace(
+            "    copy_bytes(buffer, s, length);\n", "    copy_bytes(buffer, s, length < LIMIT ? length : LIMIT);\n")}, "Clamp the copy", same_time=True)
+        records, cases = self.at("records.json"), self.at("cases.json")
+        with open(records, "w") as fh:
+            json.dump({"cases": [{"cve": "CVE-3", "project": "p", "repo": self.repo.path, "fix_commits": [second, first], "summary": "two clamps"}]}, fh)
+        said = self.casegen("known", records, cases, self.at("src"), "{}")
+        got = json.load(open(cases))["cases"]
+        self.assertEqual([(c["fixes"], c["vulnerable"], c["fixed"]) for c in got], [([first, second], first + "^", second)], said)
+        self.assertEqual(got[0]["fix"], first, "the case is named by the first commit written")
+        # And made of both: the defect's change may be in either.
+        self.assertEqual((got[0]["file"], got[0]["function"]), ("lib/a.c", "fill,copy"))
+
+
 class BenchSplit(unittest.TestCase):
     def test_bench_sh_reads_a_case_s_split_from_its_project(self):
         data = {"dev_by_layer": {"discovery": ["tuned"], "reproduction": ["tuned", "read"]}}
@@ -1223,6 +1625,23 @@ class DataFiles(unittest.TestCase):
         sets = json.load(open(os.path.join(self.BENCH, "sets.json")))
         for st in sets["sets"]:
             self.assertEqual(st["splits"]["discovery"], casegen.project_split(st["project"], sets), st["id"])
+
+    def test_a_case_of_several_commits_names_them_all_and_its_sets_put_them_all_in(self):
+        # Every reader of a fix takes `fixes`, else its one `fix`: a case of
+        # several commits that named only its trees would be read as its first.
+        cases = {}
+        for name in ("known.json", "cases-history.json", "cases-capstone.json"):
+            path = os.path.join(self.BENCH, name)
+            for c in (json.load(open(path))["cases"] if os.path.exists(path) else []):
+                if c.get("vulnerable") or c.get("fixed"):
+                    self.assertTrue(c.get("fixes"), "%s %s" % (name, c["id"]))
+                    self.assertEqual((c["vulnerable"], c["fixed"]), (c["fixes"][0] + "^", c["fixes"][-1]), "%s %s" % (name, c["id"]))
+                cases.setdefault(c["id"], c.get("fixes") or [c["fix"]])
+        for name, data in self.sets_files().items():
+            for st in data["sets"]:
+                for c in st["cases"]:
+                    if c["id"] in cases:
+                        self.assertEqual(c["fixes"], cases[c["id"]], "%s %s %s" % (name, st["id"], c["id"]))
 
     def test_a_case_file_holds_one_case_per_fixing_commit(self):
         for name in ("known.json", "cases-history.json"):
@@ -1460,6 +1879,23 @@ class OtherUpheld(ScanSet):
         table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path)
         self.assertIn("not reproduced 2, not tried 1; documented behaviour, never reproduced, 1\n", table)
 
+    def test_a_misuse_the_intake_left_out_is_listed_apart_from_what_was_not_tried(self):
+        # A misuse of the interface no documentation describes: the intake
+        # takes it only with reproduction.include_misuse, so with no record
+        # and no stored cluster it was left out by the intake, not by the
+        # limit, and reproducing everything would not have tried it.
+        misuse = lambda pid: {"id": pid, "function_name": "other", "primary_location": {"file": "lib/b.c"}, "title": pid, "family": "spatial",
+                              "verification": {"verdict": "plausible", "evidence": ["other: %s();" % pid], "api_misuse_only": True}}
+        jsonl(os.path.join(self.scan, "candidates.jsonl"), setscore.load(os.path.join(self.scan, "candidates.jsonl")) + [misuse("misused"), misuse("taken")])
+        # One a stored cluster holds was taken in (include_misuse on), and with no record is not tried.
+        jsonl(os.path.join(self.scan, "clusters.jsonl"), setscore.load(os.path.join(self.scan, "clusters.jsonl")) +
+              [{"id": "k-taken", "members": ["taken"], "representative": "taken"}])
+        _, _, total = setscore.score(self.sets, "s", self.scan, self.repo.path)
+        got = {o["id"]: o["reproduction"] for o in total["other_upheld"]}
+        self.assertEqual((got["misused"], got["taken"], got["never"]), ("misuse only", "not tried", "not tried"))
+        table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path)
+        self.assertIn("not reproduced 2, not tried 2; misuse only, which the intake leaves out unless reproduction.include_misuse, 1\n", table)
+
     def test_a_refusal_and_an_interruption_are_read_as_the_records_define_them(self):
         refused = setscore.was_refused
         self.assertTrue(refused({"refused": True, "iterations": 6}))
@@ -1483,7 +1919,7 @@ class OtherUpheld(ScanSet):
                       "their fix, or not with every reproducer of theirs)\n"
                       "precision by execution (a proxy): other upheld: 11; reproduced by their own reproducer 2 (asan heap-buffer-overflow 1, "
                       "ubsan null-pointer 1), found by execution while reproducing another 1 (asan heap-use-after-free 1), through their cluster 1, "
-                      "refused 2, interrupted 1, non-viable 1, not reproduced 2, not tried 1\n", table)
+                      "refused 2, interrupted 1, stopped before they concluded 0, non-viable 1, not reproduced 2, not tried 1\n", table)
         self.assertIn("what else the scan(s) upheld: 11 point(s) at no known fix", table)
         # The record carries it per point, and a summary of records reads it back.
         with open(record) as fh:
@@ -1557,6 +1993,32 @@ class OtherUpheld(ScanSet):
         self.assertEqual(ending({"interrupted": True, "refused": True}), "interrupted")
         self.assertEqual(ending({"iterations": 2, "notes": refusals(1, 2)}), "refused")
         self.assertEqual(ending({"iterations": 6, "outcome": "NotReproduced"}), "not reproduced")
+        # Stopped before it concluded, as `outcomes` reads it: by the scan's
+        # token budget, by the operator's skip, or (an earlier version's
+        # record) by the layer's deadline.
+        for notes in (setscore.SCAN_BUDGET_NOTE + ": 5000001 of 5000000 fresh tokens used this scan; ", "skipped by the operator; ",
+                      "layer deadline reached; "):
+            self.assertEqual(ending({"iterations": 1, "outcome": "NotReproduced", "notes": notes}), "stopped", notes)
+
+    def test_a_point_whose_attempt_was_stopped_before_it_concluded_is_not_read_as_tried(self):
+        # `failed` stopped by the scan's token budget, `one-refusal` by the
+        # operator's skip: neither concluded anything, as `outcomes` says.
+        records = setscore.load(os.path.join(self.scan, "reproducers.jsonl"))
+        notes = {"r-failed": "stopped: token budget exhausted: 5000001 of 5000000 fresh tokens used this scan (pipeline.max_tokens_per_scan); ",
+                 "r-one": "skipped by the operator; "}
+        jsonl(os.path.join(self.scan, "reproducers.jsonl"), [dict(r, notes=notes[r["id"]], iterations=1) if r["id"] in notes else r for r in records])
+        self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}, {"stage": "reproduction", "outcome": "Succeeded"}]})
+        o = setscore.outcomes(self.scan)
+        self.assertEqual((o["stopped_by_budget"], o["stopped"]), (["k-failed"], ["k-one-refusal"]))
+        _, _, total = setscore.score(self.sets, "s", self.scan, self.repo.path)
+        got = {x["id"]: x["reproduction"] for x in total["other_upheld"]}
+        self.assertEqual((got["failed"], got["one-refusal"]), ("stopped", "stopped"))
+        table = run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path)
+        self.assertIn("refused 2, interrupted 1, stopped before they concluded 2, non-viable 1, not reproduced 0, not tried 1\n", table)
+        queue = self.at("queue.jsonl")
+        run(sys.executable, "-I", os.path.join(HERE, "setscore.py"), self.sets, "s", self.scan, self.repo.path, "--review-queue", queue, "--quiet")
+        with open(queue) as fh:
+            self.assertEqual({l["id"]: l["reproduction"] for l in map(json.loads, fh)}["failed"], "stopped")
 
 
 class StaleCheck(ScanSet):

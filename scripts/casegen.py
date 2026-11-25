@@ -23,9 +23,11 @@ Two ways in, one way a case is made:
       of one, patch following reproduction unless named; a file
       written again keeps the projects it held as dev data. A set's id
       is its project and commit; where a sets file OPTIONS_JSON's
-      `unique_against` names holds a set of that id with other files,
-      a hash of this one's files is added, so an id names one list of
-      files in every file. Records that name the same fixing commits
+      `unique_against` names holds a set of that id with other files, or
+      the file being written holds one of that id already (a second set
+      of one tree, per_project above one), a hash of this one's files is
+      added, so an id names one list of files in every file and one set
+      in each. Records that name the same fixing commits
       are one case (`one_per_fix`)
 
   casegen.py control SETS.json SET_ID SRC_DIR TREE_DIR OUT.json
@@ -43,9 +45,13 @@ Two ways in, one way a case is made:
       project SETS.json gives that split for discovery
 
 A case says where a defect was, not what it was: `file` is the product
-source the fix changed most, `function` the functions that hold a line
+source the fix changed most (a program's `main` the fix only adds to, a
+test it adds and the call that runs it, counts only where the fix changes
+no other code: `drives_only`), `function` the functions that hold a line
 the fix changed and that exist before it, `strict` a pattern of the
-identifiers the fix changed that are rare in that file. Nobody picks the
+identifiers of the code the fix changed (no word of a comment, of a
+preprocessor directive or of a number: `code_lines`) that are rare in
+that file. Nobody picks the
 cases and nobody reviews them, so a result is read across many cases and
 graded against each fix's diff, never case by case. Nothing here knows
 any project.
@@ -97,13 +103,65 @@ def product(path):
     return path.endswith((".c", ".cc", ".cpp", ".cxx")) and not a_test and not (set(parts[:-1]) & NOT_PRODUCT)
 
 
-def code_only(line):
-    """A changed line without its comments and string contents: the pattern is about code."""
-    s = line.strip()
-    if s.startswith(("//", "/*", "*")):
-        return ""
-    s = re.sub(r'"(?:[^"\\]|\\.)*"', '""', s)
-    return s.split("//")[0].split("/*")[0]
+def drives_only(f):
+    """Whether a fix's change to a file is a program's entry point being
+    given more to run: every line it changes there is one it adds, and the
+    one function those lines are in that exists before the fix is `main`.
+    A test the fix adds beside its change, and the call that runs it, is
+    that; the defect was in the code the fix changed, not in the driver."""
+    return not f["removed"] and list(f["functions"]) == ["main"]
+
+
+# The words of a preprocessor directive, and what an inclusion names: no identifier of the code.
+DIRECTIVE = re.compile(r"^\s*#\s*\w*")
+INCLUDED = re.compile(r"<[^>\n]*>")
+LITERAL = re.compile(r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'')
+
+
+def code_lines(text, directives=None):
+    """A source's lines as code alone, numbered from 1 (index 0 is empty):
+    comments blanked, a block comment across every line it spans, the
+    contents of string and character literals blanked, and a preprocessor
+    directive's own word, what an inclusion names and `defined` left out,
+    so that what is read of a line is its identifiers and operators. With
+    `directives` (a dict), the word of each directive line goes into it
+    under the line's number."""
+    out, in_comment = [""], False
+    for line in (text or "").split("\n"):
+        code, i = [], 0
+        while i < len(line):
+            if in_comment:
+                end = line.find("*/", i)
+                if end < 0:
+                    i = len(line)
+                    break
+                in_comment, i = False, end + 2
+                code.append(" ")
+                continue
+            if line.startswith("//", i):
+                break
+            if line.startswith("/*", i):
+                in_comment, i = True, i + 2
+                continue
+            m = LITERAL.match(line, i)
+            if m:
+                code.append(m.group(0)[0] * 2)
+                i = m.end()
+                continue
+            code.append(line[i])
+            i += 1
+        s = "".join(code)
+        if DIRECTIVE.match(s):
+            if directives is not None:
+                directives[len(out)] = DIRECTIVE.match(s).group(0).strip().lstrip("#").strip()
+            s = INCLUDED.sub(" ", DIRECTIVE.sub(" ", s, count=1))
+            s = re.sub(r"\bdefined\b", " ", s)
+        out.append(s)
+    return out
+
+
+# An identifier, not the tail of a number (`0x570091d`, `10ULL`).
+WORD = re.compile(r"(?<![\w])[A-Za-z_]\w*")
 
 
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -213,18 +271,23 @@ def changed(repo, sha, functions):
         if f["deleted"]:
             f["lines"] = []
             continue
-        f["lines"] = [code_only(l) for l in f["lines"]]
+        # The changed lines as code, read in the whole file on each side: a
+        # line inside a block comment is no code wherever the comment opened.
+        old, new = git(repo, "show", "%s^:%s" % (sha, path)), git(repo, "show", "%s:%s" % (sha, path))
+        before, after = code_lines(old), code_lines(new)
+        f["lines"] = [before[n] for n in f["removed"] if n < len(before)] + [after[n] for n in f["added"] if n < len(after)]
         if product(path):
-            old, new = git(repo, "show", "%s^:%s" % (sha, path)), git(repo, "show", "%s:%s" % (sha, path))
             f["functions"] = [fn["name"] for fn in placed_functions(functions, path, old, new, f)]
     return files
 
 
 def rare_identifiers(repo, sha, path, lines, functions):
-    """Identifiers the fix changed that are rare in the file it changed."""
+    """Identifiers the fix changed that are rare in the file it changed:
+    of its code alone (`code_lines`: no comment, no preprocessor word, no
+    tail of a number)."""
     before = git(repo, "show", "%s^:%s" % (sha, path)).splitlines()
     idents = []
-    for ident in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", "\n".join(lines)):
+    for ident in (w for w in WORD.findall("\n".join(lines)) if len(w) >= 4):
         if ident in KEYWORDS or ident in idents or ident in functions:
             continue
         word = re.compile(r"\b%s\b" % re.escape(ident))
@@ -233,8 +296,30 @@ def rare_identifiers(repo, sha, path, lines, functions):
     return idents
 
 
+def changed_by(repo, shas, functions):
+    """`changed` over the commits of one fix, in the order they were
+    written: per file, the lines changed in all of them, the functions
+    that hold them (each once, in the order the commits met them) and the
+    changed code, with the first commit that changed the file (`first`). A
+    file one of them deletes is marked `deleted`."""
+    out = {}
+    for sha in shas:
+        for path, f in changed(repo, sha, functions).items():
+            m = out.setdefault(path, {"changed": 0, "functions": [], "lines": [], "removed": [], "deleted": False, "first": sha})
+            m["changed"] += f["changed"]
+            m["lines"] += f["lines"]
+            m["removed"] += [(sha, n) for n in f["removed"]]
+            m["functions"] += [fn for fn in f["functions"] if fn not in m["functions"]]
+            m["deleted"] = m["deleted"] or f["deleted"]
+    return out
+
+
 def case_from(repo, sha, functions, max_changed=None, spread=False):
-    """The case a fixing commit makes, or the reason it makes none.
+    """The case a fixing commit makes, or the reason it makes none; `sha`
+    may be the commits of one fix, in the order they were written, which
+    are read as one change (`changed_by`): a record that names several
+    may hold the defect's change in any of them, and the first written
+    need not be the one.
 
     A case from a project's recent history names the one file the fix
     changed most. A fix named by a record may mend the defect in one
@@ -242,9 +327,12 @@ def case_from(repo, sha, functions, max_changed=None, spread=False):
     most changed lines need not be where the defect was: with `spread`
     the case names up to three product files and the functions the fix
     touched in each."""
-    if len(git(repo, "rev-list", "--parents", "-n", "1", sha).split()) != 2:
+    shas = [sha] if isinstance(sha, str) else list(sha)
+    one = [s for s in shas if len(git(repo, "rev-list", "--parents", "-n", "1", s).split()) == 2]
+    if not one:
         return None, "not a commit with one parent"
-    files = changed(repo, sha, functions)
+    sha = one[0]
+    files = changed_by(repo, one, functions)
     gone = {path: f for path, f in files.items() if f["deleted"]}
     files = {path: f for path, f in files.items() if not f["deleted"]}
     total = sum(f["changed"] for f in files.values())
@@ -258,6 +346,11 @@ def case_from(repo, sha, functions, max_changed=None, spread=False):
     candidates = sorted(((f["changed"], path) for path, f in files.items() if product(path) and f["functions"]), reverse=True)
     if not candidates:
         return None, "changes no function of a product source"
+    # A file the fix only gives its program more to run (`drives_only`: a
+    # test it adds, called from `main`) is no place of the defect beside one
+    # whose code it changed, however many lines it adds there.
+    code = [(n, path) for n, path in candidates if not drives_only(files[path])]
+    candidates = code or candidates
     # A fix that takes the faulty code out of the tree leaves no function
     # to point at: what it changes elsewhere is the removal followed
     # through, not where the defect was.
@@ -284,7 +377,7 @@ def case_from(repo, sha, functions, max_changed=None, spread=False):
                 named.append(fn)
         named = named[:3]
     for path in paths:
-        for ident in rare_identifiers(repo, sha, path, files[path]["lines"], named):
+        for ident in rare_identifiers(repo, files[path]["first"], path, files[path]["lines"], named):
             if ident not in idents:
                 idents.append(ident)
     # The day of the fix: a result can be read apart for the defects a
@@ -366,15 +459,16 @@ def known_cases(records, out, src_dir, rules, functions):
         if not present:
             skipped.append((ident, "fixing commit not in %s" % url))
             continue
-        # Oldest first: the tree before the first fix holds the defect,
-        # the tree at the last one does not.
-        present.sort(key=lambda c: int(git(repo, "log", "-n", "1", "--format=%ct", c).strip() or 0))
-        full = [git(repo, "rev-parse", c).strip() for c in present]
-        case, why = None, ""
-        for sha in full:
-            case, why = case_from(repo, sha, functions, spread=True)
-            if case:
-                break
+        # In the order they were written: the tree before the first fix
+        # holds the defect, the tree at the last one does not. Commits made
+        # in one second (a series applied at once) keep the order of their
+        # history, whatever order the record names them in (`written_order`).
+        full = list(dict.fromkeys(git(repo, "rev-parse", c).strip() for c in present))
+        if len(full) > 1:
+            at = written_order(repo, tuple(sorted(full)))
+            full.sort(key=lambda c: at[c])
+        # The commits read as one change: the defect's may be any of them.
+        case, why = case_from(repo, full, functions, spread=True)
         if case is None:
             skipped.append((ident, why))
             continue
@@ -534,30 +628,535 @@ def fix_patches(repo, case):
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
-def patch_words(patch):
-    """The identifiers of the code a fix's patch adds. A line is read by
-    its hunk's counters, so an added line that begins `++` is an added
-    line; comments and the contents of strings are no code (`code_only`)."""
-    text = patch.decode("utf-8", "replace") if isinstance(patch, bytes) else patch or ""
-    added = set()
-    old_left = new_left = 0
-    for line in text.split("\n"):
-        first = line[:1]
-        if (old_left or new_left) and first in ("", " ", "-", "+", "\\"):
-            if first == "+":
-                added |= set(IDENT.findall(code_only(line[1:]))) - KEYWORDS
-                new_left = max(new_left - 1, 0)
-            elif first == "-":
-                old_left = max(old_left - 1, 0)
-            elif first != "\\":
-                old_left, new_left = max(old_left - 1, 0), max(new_left - 1, 0)
+# Names the C standard library defines (its headers' macros and types, the
+# functions a fix most often calls, the error numbers POSIX adds): a fix
+# that uses one takes nothing from the code it was written on, whatever
+# that code mentions.
+LIBC = frozenset("""CHAR_BIT SCHAR_MIN SCHAR_MAX UCHAR_MAX CHAR_MIN CHAR_MAX MB_LEN_MAX SHRT_MIN SHRT_MAX USHRT_MAX INT_MIN INT_MAX UINT_MAX
+LONG_MIN LONG_MAX ULONG_MAX LLONG_MIN LLONG_MAX ULLONG_MAX INT8_MIN INT16_MIN INT32_MIN INT64_MIN INT8_MAX INT16_MAX INT32_MAX INT64_MAX
+UINT8_MAX UINT16_MAX UINT32_MAX UINT64_MAX INTPTR_MIN INTPTR_MAX UINTPTR_MAX INTMAX_MIN INTMAX_MAX UINTMAX_MAX PTRDIFF_MIN PTRDIFF_MAX
+SIZE_MAX SIG_ATOMIC_MIN SIG_ATOMIC_MAX WCHAR_MIN WCHAR_MAX WINT_MIN WINT_MAX INT8_C INT16_C INT32_C INT64_C UINT8_C UINT16_C UINT32_C
+UINT64_C INTMAX_C UINTMAX_C intptr_t uintptr_t intmax_t uintmax_t ptrdiff_t max_align_t wchar_t offsetof errno EDOM EILSEQ ERANGE
+EINVAL ENOMEM EOVERFLOW EAGAIN EIO ENOENT EEXIST EPERM EACCES EBADF EFAULT EBUSY ENOSPC EINTR ENOTSUP ENOSYS EPROTO EMSGSIZE FILE EOF
+BUFSIZ SEEK_SET SEEK_CUR SEEK_END stdin stdout stderr printf fprintf sprintf snprintf vsnprintf vfprintf fputs fputc fgets fgetc fopen
+fclose fread fwrite fflush fseek ftell sscanf puts putchar getchar malloc calloc realloc free abort exit atoi atol strtol strtoul strtoll
+strtoull qsort bsearch abs labs getenv EXIT_SUCCESS EXIT_FAILURE memcpy memmove memset memcmp memchr strlen strnlen strcpy strncpy
+strcat strncat strcmp strncmp strchr strrchr strstr strdup strndup strerror strspn strcspn strtok assert static_assert isalpha isdigit
+isspace isalnum isxdigit isupper islower isprint toupper tolower PRId8 PRId16 PRId32 PRId64 PRIu8 PRIu16 PRIu32 PRIu64 PRIx8 PRIx16
+PRIx32 PRIx64 PRIdMAX PRIuMAX PRIdPTR PRIuPTR""".split())
+# How the reader of declarations takes code, comments and literals blanked
+# (`code_lines`): identifiers, numbers, the operators that hold an `=` or a
+# second `:` (`==` is no initializer, `::` no label) and any other character
+# alone.
+CTOKEN = re.compile(r"[A-Za-z_]\w*|\.?\d(?:[eEpP][+-]|[\w.])*|->|<<=|>>=|[-+*/%&^|!<>=]=|&&|\|\||\+\+|--|<<|>>|::|\.\.\.|\S")
+IDENTIFIER = re.compile(r"[A-Za-z_]\w*$")
+# The words that begin a statement, never a declaration.
+NOT_DECLARING = frozenset("return goto case default if else while for do switch break continue sizeof _Alignof alignof".split())
+# What stands among a declaration's specifiers, or after a declarator, with arguments of its own.
+ATTRIBUTES = frozenset("__attribute__ __attribute __declspec _Alignas alignas asm __asm __asm__".split())
+# What may stand between a declarator's `*` and its name.
+POINTER_QUALIFIERS = frozenset("const volatile restrict __restrict __restrict__ _Atomic".split())
+# The words of a type that are never a declarator's name, and those that
+# qualify a type and name none (`const size_t`, an unnamed parameter, holds
+# a type and no name).
+TYPE_WORDS = frozenset("void char short int long float double signed unsigned _Bool bool _Complex _Imaginary __int128".split())
+QUALIFIER_WORDS = POINTER_QUALIFIERS | {"register"}
+# What no expression holds outside its parentheses: the words that begin a
+# statement or a declaration. One of them ends a statement that a macro
+# stands for without its `;` (`BEGIN_TEST` before `do {…}` or `int n;`).
+ENDS_EXPRESSION = (NOT_DECLARING - {"sizeof", "_Alignof", "alignof"}) | TYPE_WORDS | QUALIFIER_WORDS | frozenset(
+    "static extern typedef inline auto struct union enum".split())
+OPENS, CLOSES = {"(": ")", "[": "]", "{": "}"}, {")": "(", "]": "[", "}": "{"}
+MACRO = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)(\()?")
+
+
+class Declarations:
+    """The names a stretch of C code declares, read where C declares them:
+    a declaration at block or file scope (its declarators: `int n = …`,
+    `char *s, **t;`, a function, a type a `typedef` names; the tag of a
+    struct, union or enum it defines or declares alone, and an enum's
+    constants), a member of a struct or union, a parameter of a function a
+    declarator declares, the first clause of a `for`, and a label. Read by
+    the grammar of a declaration over the code's tokens, brackets matched:
+    a statement that is no declaration is an expression, and nothing in
+    one is read, so a product among a call's arguments (`f(a * b)`), in a
+    condition, in an initializer or in a compound literal's braces
+    declares nothing. Code a parenthesis holds (a `;` stands in it: a
+    statement expression, or a macro's argument written as code,
+    `CASE(X, for (int i = 0; …) {…})`) is read as statements, an argument
+    each. A name counts where it stands on a line of `keep` (`out`), and a
+    block or a parameter list that holds none of them is not read. What a
+    range holds inside (a block, a parameter list, an enum's body) is put
+    on a list and read in its turn, so the reading never recurses on how
+    deep the code nests."""
+
+    def __init__(self, tokens, keep):
+        self.t = [t for t, _ in tokens]
+        # How many tokens on a line of `keep`, and how many `;`, stand before each index.
+        self.kept, self.semis, n, s = [0], [0], 0, 0
+        for t, line in tokens:
+            n, s = n + (line in keep), s + (t == ";")
+            self.kept.append(n)
+            self.semis.append(s)
+        self.out, self.match, self.opened, self.todo, stack = set(), {}, {}, [], []
+        # Where on the stack each kind of opener stands, so a closer finds its own at once.
+        places = {o: [] for o in OPENS}
+        for i, t in enumerate(self.t):
+            if t in OPENS:
+                places[t].append(len(stack))
+                stack.append(i)
+            elif t in CLOSES and places[CLOSES[t]]:
+                # A closer pairs with the nearest opener of its kind; the openers above that one stay unpaired.
+                d = places[CLOSES[t]].pop()
+                self.match[stack[d]], self.opened[i] = i, stack[d]
+                for above in stack[d + 1:]:
+                    places[self.t[above]].pop()
+                del stack[d:]
+
+    def read(self, i, end):
+        """The statements between i and end, and every range they open."""
+        self.todo.append((self.statements, i, end))
+        while self.todo:
+            what, i, end = self.todo.pop()
+            what(i, end)
+        return self.out
+
+    def inside(self, what, i, j):
+        """A range for later: between the opener at i and its closer at j, where a kept line is."""
+        if j > i and self.kept[j + 1] > self.kept[i]:
+            self.todo.append((what, i + 1, j))
+
+    def close(self, i, end):
+        """The closer of the opener at i within the range, or i where it has none there."""
+        j = self.match.get(i)
+        return j if j is not None and j < end else i
+
+    def record(self, i):
+        if self.kept[i + 1] > self.kept[i]:
+            self.out.add(self.t[i])
+
+    def statements(self, i, end):
+        while i < end:
+            i = self.statement(i, end)
+
+    def members(self, i, end):
+        """A struct's or a union's body: declarations alone, so no label
+        (`unsigned : 4;` is a bit-field) and the words before a parenthesis
+        a type (`int (CALLCONV *op)(void);`)."""
+        while i < end:
+            i = self.statement(i, end, members=True)
+
+    def statement(self, i, end, members=False):
+        """One statement from i (with `members`, of a struct's body): the index after it."""
+        t, nxt = self.t[i], self.t[i + 1] if i + 1 < end else None
+        if t == "{":
+            j = self.close(i, end)
+            self.inside(self.statements, i, j)
+            return j + 1
+        if t in (";", "}", ")", "]", "else", "do"):
+            return i + 1
+        if t in ("if", "while", "switch"):
+            return self.close(i + 1, end) + 1 if nxt == "(" else i + 1
+        if t == "for" and nxt == "(":
+            j, k = self.close(i + 1, end), i + 2
+            while k < j and self.t[k] != ";":
+                k = self.close(k, j) + 1 if self.t[k] in OPENS else k + 1
+            self.declaration(i + 2, k)
+            return j + 1
+        if t in ("case", "default"):
+            k = i + 1
+            while k < end and self.t[k] not in (":", ";", "{", "}"):
+                k = self.close(k, end) + 1 if self.t[k] in OPENS else k + 1
+            return k + 1 if k < end and self.t[k] == ":" else max(k, i + 1)
+        if not members and IDENTIFIER.match(t) and nxt == ":" and t not in NOT_DECLARING:
+            # A label.
+            self.record(i)
+            return i + 2
+        if t == "extern" and nxt == '"':
+            # A linkage specification (`extern "C" {`, `extern "C" int f(void);`): what it holds is read as it is.
+            k = i + 1
+            while k < end and self.t[k] == '"':
+                k += 1
+            return k
+        k = self.declaration(i, end, declares=members)
+        return k if k is not None and k > i else self.expression(i, end)
+
+    def declaration(self, i, end, single=False, bodies=True, declares=False):
+        """A declaration from i (with `single`, a parameter: one declarator,
+        named or not, to the end of the range): its names recorded, and
+        the index after it; None where what stands at i declares nothing.
+        With `bodies` a function it declares may have its body after it.
+        `declares`: only a declaration stands here (a struct's body), as in
+        a parameter list."""
+        k, tagged, tag, run, specified = i, False, None, [], i
+        while k < end:
+            t = self.t[k]
+            if t in ("struct", "union", "enum"):
+                tagged, tag, k = True, None, k + 1
+                if k < end and IDENTIFIER.match(self.t[k]):
+                    tag, k = k, k + 1
+                if k < end and self.t[k] == "{":
+                    # A definition declares its tag; a struct's or a union's members are declarations of their own, an enum's constants its own.
+                    if tag is not None:
+                        self.record(tag)
+                    j = self.close(k, end)
+                    self.inside(self.enumerators if t == "enum" else self.members, k, j)
+                    k = j + 1
+                # A name comes after the specifier: the words before it qualify the type.
+                specified = k
+            elif t in ATTRIBUTES and k + 1 < end and self.t[k + 1] == "(":
+                k = self.close(k + 1, end) + 1
+            elif IDENTIFIER.match(t) and t not in NOT_DECLARING:
+                run.append(k)
+                k += 1
+            else:
+                break
+        nxt = self.t[k] if k < end else None
+        # The words are a type for certain where only a declaration stands,
+        # and where no expression begins with them: two words, a tag, a word of a type.
+        typed = single or declares or tagged or len(run) > 1 or bool(run and self.t[run[-1]] in TYPE_WORDS)
+        if nxt == "*" or (nxt == "(" and self.grouped(k, end, typed) is not None):
+            # The words before are the type, and the declarator follows them.
+            if not run and not tagged:
+                return None
+            start = k
+        elif nxt in ("=", ";", ",", "[", "(", ":", None):
+            # The last word is the declarator's name, and the words before it the type.
+            if not run or run[-1] < specified:
+                # `struct s;` declares its tag alone; `const struct s`, an unnamed parameter, names nothing.
+                if not tagged or nxt not in (";", None):
+                    return None
+                if tag is not None and nxt == ";" and not run:
+                    self.record(tag)
+                return k + 1 if nxt == ";" else k
+            if len(run) == 1 and not tagged:
+                return None
+            # Unless it is a word of the type, or the words before it only
+            # qualify a type: an unnamed parameter (`unsigned int`, `const
+            # size_t`) holds a type and names nothing.
+            if self.t[run[-1]] in TYPE_WORDS or (single and not tagged and all(self.t[r] in QUALIFIER_WORDS for r in run[:-1])):
+                return end if single else None
+            start = run[-1]
+            # Before a macro's arguments rather than parameters (`int width ATTR(4);`, `int count __P((int));`), the
+            # name is the word before the macro's.
+            if nxt == "(" and not self.parameter_list(k, end) and (len(run) > 2 or (tagged and len(run) > 1 and run[-2] >= specified)):
+                start = run[-2]
+        else:
+            return None
+        return self.declarators(start, end, single, bodies)
+
+    def grouped(self, k, end, typed=True):
+        """Where the declarator that the parenthesis at k holds begins, when
+        it holds one of a pointer to a function or to an array
+        (`(*handler)(int)`, `(*rows)[4]`): a `*`, a name, the suffixes of its
+        own, and a suffix after the parenthesis. After words that are a
+        type for certain (`typed`), macros may stand before the `*` (a
+        calling convention: `void (CALLCONV *fn)(int)`); after one word
+        alone they would be a call's arguments (`f(a * b)(c)`). None where
+        it holds no such declarator."""
+        j = self.close(k, end)
+        if j == k:
+            return None
+        m = k + 1
+        while typed and m < j and IDENTIFIER.match(self.t[m]) and self.t[m] not in NOT_DECLARING:
+            m += 1
+        if m >= j or self.t[m] != "*":
+            return None
+        star = m
+        while m < j and (self.t[m] == "*" or self.t[m] in POINTER_QUALIFIERS):
+            m += 1
+        if m < j and IDENTIFIER.match(self.t[m]):
+            m += 1
+        while m < j and self.t[m] in ("[", "("):
+            m = self.close(m, j) + 1
+        return star if m == j and j + 1 < end and self.t[j + 1] in ("(", "[") else None
+
+    def parameter_list(self, k, end):
+        """Whether the parenthesis at k may hold a function's parameters: a
+        parameter list holds declarations, so it neither begins with a
+        parenthesis (`__P((int a))`) nor holds a number or a literal at its
+        own depth (`ATTR(1)`, `FORMAT(printf, 1, 2)`), which a macro's
+        arguments may."""
+        j = self.close(k, end)
+        if j == k or self.t[k + 1] == "(":
+            return False
+        m = k + 1
+        while m < j:
+            t = self.t[m]
+            if t[0].isdigit() or t[0] in "\"'.":
+                return t == "..."
+            m = self.close(m, j) + 1 if t in OPENS else m + 1
+        return True
+
+    def declarators(self, k, end, single, bodies):
+        """The declarators of a declaration from k, each name recorded: the
+        index after the declaration, or None where the first is no
+        declarator (what follows it is no `=`, `,`, `;`, a bit-field's `:`
+        or a function's body)."""
+        first = True
+        while True:
+            k, name, function = self.declarator(k, end)
+            # A function's declarator may be followed by an old-style definition's parameters, read below.
+            k = self.attributes(k, end, words=single or not function)
+            t = self.t[k] if k < end else None
+            body = function and first and bodies and not single and t is not None and (t == "{" or bool(IDENTIFIER.match(t)))
+            if (t not in ("=", ":", ",", ";", None) and not body) or (name is None and not single):
+                return None if first else k
+            if name is not None:
+                self.record(name)
+            if single:
+                return end
+            if t in ("=", ":"):
+                k = self.initializer(k + 1, end)
+                t = self.t[k] if k < end else None
+            if t == ",":
+                k, first = k + 1, False
+                continue
+            if t == ";":
+                return k + 1
+            if body:
+                # An old-style definition declares its parameters before its body.
+                while k < end and self.t[k] != "{":
+                    j = self.declaration(k, end, bodies=False)
+                    if j is None or j <= k:
+                        break
+                    k = j
+                if k < end and self.t[k] == "{":
+                    j = self.close(k, end)
+                    self.inside(self.statements, k, j)
+                    return j + 1
+            return k
+
+    def attributes(self, k, end, words):
+        """The index after the attributes that follow a declarator at k:
+        `__attribute__((…))` and its like and, with `words`, attribute
+        macros (`void *ctx UNUSED`, `char buf[8] ATTR(x)`) where the
+        declaration goes on after them. After a name alone (`int n
+        UNUSED`) such a macro reads as the name: C's grammar does not tell
+        it from `unsigned long n` without the macro's definition."""
+        while k + 1 < end and self.t[k] in ATTRIBUTES and self.t[k + 1] == "(":
+            k = self.close(k + 1, end) + 1
+        m = k
+        while words and m < end and IDENTIFIER.match(self.t[m]) and self.t[m] not in NOT_DECLARING:
+            m += 1
+            if m < end and self.t[m] == "(":
+                m = self.close(m, end) + 1
+        return m if m > k and (m == end or self.t[m] in ("=", ":", ",", ";")) else k
+
+    def declarator(self, k, end):
+        """One declarator from k: (the index after it, the index of its name,
+        or None for one that names nothing, whether it has a parameter
+        list). A declarator in parentheses holds another one: each is
+        entered in turn, and its suffixes are read on the way out."""
+        name, function, around = None, False, []
+        while True:
+            while k < end and (self.t[k] == "*" or self.t[k] in POINTER_QUALIFIERS):
+                k += 1
+            star = self.grouped(k, end) if k < end and self.t[k] == "(" else None
+            if star is None:
+                break
+            around.append((k, end))
+            k, end = star, self.close(k, end)
+        m = k
+        while m < end and IDENTIFIER.match(self.t[m]) and self.t[m] not in NOT_DECLARING and self.t[m] not in ATTRIBUTES:
+            m += 1
+        if m > k + 1 and m < end and self.t[m] == "(" and self.parameter_list(m, end):
+            # Macros stand before a function's name (`char * CALLCONV get_name(void)`): its name is the word
+            # before its parameters. Before a macro's arguments (`*node_at __P((struct tree *))`) it is the first.
+            k = m - 1
+        if k < end and IDENTIFIER.match(self.t[k]) and self.t[k] not in NOT_DECLARING:
+            name, k = k, k + 1
+        while True:
+            while k < end and self.t[k] in ("[", "("):
+                j = self.close(k, end)
+                if self.t[k] == "(":
+                    function = True
+                    self.inside(self.parameters, k, j)
+                k = max(j, k) + 1
+            if not around:
+                return k, name, function
+            opened, end = around.pop()
+            k = self.close(opened, end) + 1
+
+    def parameters(self, i, j):
+        """The parameters between i and j: each a declaration of one
+        declarator. A list a macro's parentheses hold (`NAME((int a))`) is
+        read as one."""
+        start = k = i
+        while k <= j:
+            if k == j or self.t[k] == ",":
+                if k > start:
+                    if self.t[start] == "(" and self.close(start, k) == k - 1:
+                        self.inside(self.parameters, start, k - 1)
+                    else:
+                        self.declaration(start, k, single=True)
+                start = k = k + 1
+            elif self.t[k] in OPENS:
+                k = self.close(k, j) + 1
+            else:
+                k += 1
+
+    def enumerators(self, i, j):
+        """The constants an enum's body declares: the name an item begins
+        with, followed by its value's `=`, the next item's `,` or the end
+        (a macro the body invokes for an item, `ITEM(NAME, 3),`, is none)."""
+        k, item = i, True
+        while k < j:
+            if item and IDENTIFIER.match(self.t[k]) and (k + 1 == j or self.t[k + 1] in ("=", ",")):
+                self.record(k)
+            item = self.t[k] == ","
+            k = self.close(k, j) + 1 if self.t[k] in OPENS else k + 1
+
+    def arguments(self, i, j):
+        """The arguments between i and j, split as the preprocessor splits
+        a macro's, each read as statements."""
+        start = k = i
+        while k <= j:
+            if k == j or self.t[k] == ",":
+                self.todo.append((self.statements, start, k))
+                start = k = k + 1
+            else:
+                k = self.close(k, j) + 1 if self.t[k] in OPENS else k + 1
+
+    def group(self, k, end):
+        """The index after the bracket at k. A parenthesis that holds a `;`
+        holds code (a statement expression, `({ int t = f(x); t; })`, or a
+        macro's argument written as code), read as its arguments; one that
+        holds none holds expressions alone, a compound literal's braces
+        among them (`f((struct span){ a * b })`)."""
+        j = self.close(k, end)
+        if self.t[k] == "(" and j > k and self.semis[j] > self.semis[k]:
+            self.inside(self.arguments, k, j)
+        return j + 1
+
+    def initializer(self, k, end):
+        """The index of the `,` or `;` that ends an initializer from k, or the range's end."""
+        while k < end and self.t[k] not in (",", ";"):
+            k = self.group(k, end) if self.t[k] in OPENS else k + 1
+        return k
+
+    def expression(self, i, end):
+        """The index after an expression statement from i: past its `;`; at
+        a word no expression holds (`ENDS_EXPRESSION`: what went before was
+        a macro that stands for a statement); or at a `{` that opens a
+        block after a macro's name and arguments (`list_for_each(pos,
+        head) {`, `FOREVER {`: a macro that stands for a loop's head).
+        Braces after anything else (a cast, an operator) are a compound
+        literal's or an initializer's, part of the expression."""
+        k = i
+        while k < end:
+            t = self.t[k]
+            if t == ";":
+                return k + 1
+            if k > i and (t in ENDS_EXPRESSION or (t == "{" and self.after_head(k, i))):
+                return k
+            k = self.group(k, end) if t in OPENS else k + 1
+        return max(k, i + 1)
+
+    def after_head(self, k, i):
+        """Whether the `{` at k follows, in the statement from i, a macro's
+        name, or its name and its arguments."""
+        p = k - 1
+        if self.t[p] == ")":
+            p = self.opened.get(p, i) - 1
+        return p >= i and bool(IDENTIFIER.match(self.t[p])) and self.t[p] not in NOT_DECLARING
+
+
+def readings(paths):
+    """As few readings of a source as cover the lines whose conditional
+    branches `paths` gives (each a tuple of (conditional, branch) pairs,
+    every conditional a line stands in): each a choice of one branch per
+    conditional, the first where it names none. A line goes into the first
+    reading whose choices agree with its own, so lines in the later
+    branches of many conditionals are read together, not once each."""
+    out = []
+    for want in sorted(set(paths)):
+        for choice in out:
+            if all(choice.get(c, b) == b for c, b in want):
+                choice.update(want)
+                break
+        else:
+            out.append(dict(want))
+    return out
+
+
+def declared_names(text, lines):
+    """The names that the lines `lines` (numbered from 1) of a C source
+    declare themselves: a variable, a parameter, a function, a type or a
+    member a declaration there names (`Declarations`), and a macro a
+    directive there defines, with its parameters and what its body
+    declares. The source is read as code (`code_lines`), whole, so a
+    line is read in the statement it is part of: a line that continues
+    an expression declares nothing. A directive and the lines it
+    continues on are no code of the file. A reading takes one branch of
+    every conditional (`readings`): one that holds a line where it can,
+    else the first, so two branches that each open a brace read as one."""
+    directives = {}
+    code = code_lines(text, directives)
+    raw = (text or "").split("\n")
+    keep = {n for n in lines if 0 < n < len(code)}
+    ends = lambda n: n <= len(raw) and raw[n - 1].rstrip().endswith("\\")
+    out, path, inside, cond, n = set(), {}, [], 0, 1
+    while n < len(code):
+        word = directives.get(n)
+        if word is None:
+            path[n] = tuple((c, b) for c, b in inside)
+            n += 1
             continue
-        old_left = new_left = 0
-        m = HUNK.match(line)
-        if m:
-            old_left = int(m.group(2)) if m.group(2) is not None else 1
-            new_left = int(m.group(4)) if m.group(4) is not None else 1
-    return added
+        span = [n]
+        while ends(span[-1]) and span[-1] + 1 < len(code):
+            span.append(span[-1] + 1)
+        if word in ("if", "ifdef", "ifndef"):
+            inside.append([cond, 0])
+            cond += 1
+        elif word in ("elif", "elifdef", "elifndef", "else") and inside:
+            inside[-1][1] += 1
+        elif word == "endif" and inside:
+            inside.pop()
+        elif word == "define" and keep & set(span):
+            # A macro: its name and parameters where the directive stands, and what its body declares.
+            m = MACRO.match(raw[n - 1])
+            tokens = [(t, s) for s in span for t in CTOKEN.findall(code[s]) if t != "\\"]
+            if m and tokens and tokens[0][0] == m.group(1):
+                reader = Declarations(tokens, keep)
+                body = reader.close(1, len(tokens)) + 1 if m.group(2) and len(tokens) > 1 and tokens[1][0] == "(" else 1
+                if n in keep:
+                    out.add(m.group(1))
+                    out |= {t for t, _ in tokens[2:body - 1] if IDENTIFIER.match(t)} if body > 1 else set()
+                out |= reader.read(body, len(tokens))
+        n = span[-1] + 1
+    order, tokens_of = sorted(path), {}
+    for choice in readings(path[n] for n in keep if n in path):
+        tokens = []
+        for s in order:
+            if all(choice.get(c, 0) == b for c, b in path[s]):
+                if s not in tokens_of:
+                    tokens_of[s] = CTOKEN.findall(code[s])
+                tokens.extend((t, s) for t in tokens_of[s])
+        out |= Declarations(tokens, keep).read(0, len(tokens))
+    return out
+
+
+@functools.lru_cache(maxsize=None)
+def added_words(repo, sha):
+    """The identifiers of the code one fixing commit adds to the product's
+    sources and headers, read as code in the files it writes (`code_lines`:
+    a line in a block comment is no code wherever the comment opened), and
+    of them the names that code declares itself, each read in the file it
+    is written in (`declared_names`): (words, declared)."""
+    names = fix_files(repo, sha)
+    if not names:
+        return frozenset(), frozenset()
+    words, declared = set(), set()
+    for path, f in diff_lines(git(repo, "show", "--format=", "-U0", "--no-renames", sha, "--", *names)).items():
+        if f["deleted"]:
+            continue
+        text = git(repo, "show", "%s:%s" % (sha, path))
+        code = code_lines(text)
+        added = "\n".join(code[n] for n in f["added"] if n < len(code))
+        words |= set(WORD.findall(added)) - KEYWORDS
+        declared |= declared_names(text, f["added"])
+    return frozenset(words), frozenset(declared)
 
 
 @functools.lru_cache(maxsize=None)
@@ -607,19 +1206,25 @@ def held_words(repo, rev, words, paths):
     return (set(words) & near) | words_at(repo, rev, tuple(sorted(set(words) - near)))
 
 
-def taken_words(repo, case, patches):
+def taken_words(repo, case, patches=None):
     """The names a case's fix takes from code written before it: the
-    identifiers of the code its patch adds that the tree it was written on
-    (the parent of its first commit) holds. A name the fix brings in
-    itself (a variable it declares) is not one. A tree that holds none of
-    one of them does not hold the code the fix was written for. The lines
-    around the change are not read as the tree's: they are the tree the
-    fix was written on, which may be later code."""
-    added = set()
-    for p in patches:
-        added |= patch_words(p)
-    first = (case.get("fixes") or [case["fix"]])[0]
-    return held_words(repo, first + "^", added, fixed_paths(repo, case))
+    identifiers of the code its commits add (`added_words`, comments aside)
+    that the tree it was written on (the parent of its first commit)
+    holds. A name the fix brings in itself (a variable, a parameter, a
+    function, a type, a member, an enum's constant, a label or a macro it
+    declares, where C declares it: `declared_names`) is not one, and nor
+    is a name the C standard library defines (`LIBC`), which no code of
+    the tree need hold. A tree that holds none of one of them does not hold the code the
+    fix was written for. The lines around the change are not read as the
+    tree's: they are the tree the fix was written on, which may be later
+    code."""
+    fixes = case.get("fixes") or [case["fix"]]
+    added, declared = set(), set()
+    for sha in fixes:
+        words, mine = added_words(repo, sha)
+        added |= words
+        declared |= mine
+    return held_words(repo, fixes[0] + "^", added - declared - LIBC, fixed_paths(repo, case))
 
 
 @functools.lru_cache(maxsize=None)
@@ -776,8 +1381,8 @@ def live_at(repo, commit, cases, patches, tmp, left=None):
         """The case's fix went onto the stack."""
         nonlocal stacked
         stacked += mine
-        for p in patches[c["id"]]:
-            for w in patch_words(p):
+        for sha in c.get("fixes") or [c["fix"]]:
+            for w in added_words(repo, sha)[0]:
                 wrote.setdefault(w, []).extend(sha for sha, _ in mine)
 
     for c in in_written_order(repo, cases):
@@ -886,13 +1491,21 @@ def places(functions, repo, commit, before, patches, case, scanned, tmp):
     fixed = Tree(repo, before, os.path.join(tmp, "place"))
     if not paths or not fixed.ok or not fixed.apply_all(patches):
         return out
+    read = []
     for path, f in diff_lines(fixed.diff(before, paths)).items():
         if f["deleted"] or not product(path):
             continue
         old, new = git(repo, "show", "%s:%s" % (before, path)), fixed.text(path)
+        placed = placed_functions(functions, path, old, new, f)
+        f["functions"] = [fn["name"] for fn in placed if fn.get("before")]
+        read.append((path, f, old, placed))
+    # A file the fix only gives its program more to run is no place of the defect beside one whose code it changed.
+    if any(not drives_only(f) for _, f, _, _ in read):
+        read = [(path, f, old, placed) for path, f, old, placed in read if not drives_only(f)]
+    for path, f, old, placed in read:
         base = git(repo, "show", "%s:%s" % (commit, path))
         hunks = hunks_of(git(repo, "diff", "--no-renames", "-U0", commit, before, "--", path)) if before != commit else []
-        for fn in placed_functions(functions, path, old, new, f):
+        for fn in placed:
             if not fn.get("before"):
                 continue
             lo, hi = fn["before"]
@@ -967,6 +1580,13 @@ def dev_lists(options, written=None):
 def scan_sets(cases_file, out, src_dir, options, functions):
     import shutil, tempfile
     cases = one_per_fix(json.load(open(cases_file))["cases"])
+    # A case of several commits names them all: every reader of a fix takes
+    # `fixes` (else its one `fix`), and one that has lost them would be read
+    # as its first commit alone, a partial fix in every set and check.
+    partial = [c["id"] for c in cases if (c.get("vulnerable") or c.get("fixed")) and not c.get("fixes")]
+    if partial:
+        sys.exit("%s: %d case(s) name a vulnerable or a fixed tree and not their fixing commits (`fixes`): %s. Write the case file again "
+                 "(casegen.py known, as scripts/cvebench.sh runs it)" % (cases_file, len(partial), ", ".join(partial[:5]) + (" …" if len(partial) > 5 else "")))
     try:
         with open(out) as fh:
             written = json.load(fh)
@@ -1049,10 +1669,13 @@ def scan_sets(cases_file, out, src_dir, options, functions):
             known = {c["id"]: c for c in mine}
             unknown = [{"case": cid, "why": why} for cid, why in sorted(not_in[sha].items()) if set(known[cid]["file"].split(",")) & set(files)]
             ident = "%s-%s" % (project.lower(), sha[:10])
-            if ident in elsewhere and elsewhere[ident] != sorted(files):
-                # Another file's set of this tree has other files: this one is told apart by its own.
+            made = {s["id"] for s in sets}
+            if (ident in elsewhere and elsewhere[ident] != sorted(files)) or ident in made:
+                # Another set of this tree, in another file or in this one, has other files: this one is told apart by its own.
                 import hashlib
                 ident += "-" + hashlib.sha256("\n".join(sorted(files)).encode()).hexdigest()[:6]
+            # And by its place among the sets of this tree, where even its files are theirs.
+            ident = next(i for i in [ident] + ["%s-%d" % (ident, n) for n in range(2, len(sets) + 3)] if i not in made)
             sets.append({"id": ident, "project": project, "repo": mine[0]["repo"], "commit": sha,
                          "committed_on": git(repo, "log", "-n", "1", "--format=%cs", sha).strip(),
                          "split": splits["discovery"], "splits": splits, "files": files,

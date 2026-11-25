@@ -100,7 +100,7 @@
       "file": "arch/EVM/EVMDisassembler.c",
       "function": "EVM_getInstruction",
       "family": "any",
-      "strict": "\\b(EVM_INS_SHL|EVM_INS_SHR|EVM_INS_SAR|EVM_INS_CHAINID|EVM_INS_SELFBALANCE|EVM_INS_BASEFEE|EVM_INS_BLOBHASH|EVM_INS_BLOBBASEFEE)\\b",
+      "strict": "\\b(EVM_INS_CALLBLACKBOX|EVM_INS_SUICIDE|EVM_INS_SHL|EVM_INS_SHR|EVM_INS_SAR|EVM_INS_CHAINID|EVM_INS_SELFBALANCE|EVM_INS_BASEFEE)\\b",
       "kind": "security",
       "note": "Apply new EVM opcode updates (#2602)"
     },
@@ -139,7 +139,7 @@
       "file": "arch/Mips/MipsMapping.c",
       "function": "Mips_set_detail_op_branch,Mips_add_cs_detail",
       "family": "any",
-      "strict": "\\b(Mips_set_detail_op_jump|cs_op_type|map_get_op_type|CS_OP_MEM|CS_OP_IMM|Base|x0fffffffull|CS_OP_REG)\\b",
+      "strict": "\\b(Mips_OP_GROUP_JumpOperand|Mips_set_detail_op_jump|cs_op_type|map_get_op_type|CS_OP_MEM|CS_OP_IMM|Base|CS_OP_REG)\\b",
       "kind": "found by tooling",
       "note": "Fix jumps and branches on a non-zero PC (#2479)"
     },
@@ -202,7 +202,7 @@
       "file": "cs.c",
       "function": "str_replace",
       "family": "any",
-      "strict": "\\b(target_len|strlen|str1_len|strcpy|strcat|snprintf)\\b",
+      "strict": "\\b(strlen|strcpy|strcat|target_len|str1_len|snprintf)\\b",
       "kind": "security",
       "note": "Rewrite str_replace using snprintf for security and fix clang-tidy (#2350)"
     },
@@ -228,7 +228,7 @@
       "file": "arch/SH/SHDisassembler.c",
       "function": "op4xx0,opMOVx,sh_disassemble",
       "family": "any",
-      "strict": "\\b(CS_ASSERT_RET|CS_ASSERT_RET_VAL|CMP_STR|XTRCT|MULU_W|MULS_W|CMP_EQ|CMP_HI)\\b",
+      "strict": "\\b(CMP_STR|XTRCT|MULU_W|MULS_W|CMP_EQ|CMP_HI|CMP_HS|CMP_GE)\\b",
       "kind": "memory",
       "note": "Merge commit from fork"
     },
@@ -267,7 +267,7 @@
       "file": "arch/M68K/M68KDisassembler.c",
       "function": "build_regs_read_write_counts,d68000_btst_r,d68000_bchg_r",
       "family": "any",
-      "strict": "\\b(define|CS_M68K_EA_MODE_FIELD_MASK|bit_op_size|M68K_INS_BCHG|M68K_INS_BCLR|M68K_INS_BSET|ISIZE|M68K_INS_BTST)\\b",
+      "strict": "\\b(M68K_INS_BCHG|M68K_INS_BCLR|M68K_INS_BSET|ISIZE|M68K_INS_BTST|CS_M68K_EA_MODE_FIELD_MASK|bit_op_size|MCInst_getOpcode)\\b",
       "kind": "fix",
       "note": "M68K: Fix operand size and write reports for the BTST/BCHG/BCLR/BSET instructions (#3099)"
     },
@@ -292,7 +292,7 @@
       "file": "arch/PowerPC/PPCDisassembler.c",
       "function": "decodeRegisterClass,DecodeCRRCRegisterClass,DecodeCRRC0RegisterClass",
       "family": "any",
-      "strict": "\\b(Regs|RegsLen|CRBITRegs|FRegs|VFRegs|VRegs|VSRegs|VSFRegs)\\b",
+      "strict": "\\b(Regs|CRBITRegs|FRegs|VFRegs|VRegs|VSRegs|VSFRegs|VSSRegs)\\b",
       "kind": "found by tooling",
       "note": "ppc: fix registers overflow (#1688)"
     },
@@ -355,7 +355,7 @@
       "file": "arch/ARM/ARMInstPrinter.c",
       "function": "printInst",
       "family": "any",
-      "strict": "\\b(ARM_AM_ShiftOpc|flat_insn|alias_id|ARM_INS_ALIAS_ASR|ARM_AM_asr|ARM_AM_rrx|ARM_AM_getSORegOffset)\\b",
+      "strict": "\\b(ARM_AM_rrx|ARM_AM_getSORegOffset|ARM_AM_ShiftOpc|flat_insn|alias_id|ARM_INS_ALIAS_ASR|ARM_AM_asr)\\b",
       "kind": "fix",
       "note": "ARM: Fix shift alias for MOVsi and MOVsr (#3098)"
     },

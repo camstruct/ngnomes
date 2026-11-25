@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Two arms of bench runs compared, one factor at a time.
 
-  compare.py [--factor PATH]… [--allow-host] [--unreviewed] [--level P] A.json… -- B.json…
+  compare.py [--factor PATH]… [--allow-host] [--unreviewed] [--partial] [--level P] A.json… -- B.json…
 
 Each argument is a scored record (setscore.py --json, as setbench.sh and
 stagebench.sh write them) with its manifest beside it (A.manifest.json
@@ -17,22 +17,32 @@ fields):
     manifest, or with one not observed after its run;
   - a record given twice, two records of one scan, and a manifest that
     is of another scan than its record;
-  - a manifest whose binaries changed during the run, or whose
-    measurement code's digest differs after the run from before it, and
+  - a manifest whose binaries changed during the run, whose user's or
+    tree's configuration file did (a later step and the upstream check
+    read the configuration again), or whose measurement code's digest
+    differs after the run from before it, and
     a record scored by other measurement code than its manifest observed
     (scored again since), or scored before records named that code;
   - a record held to no review, unless --unreviewed, which the output
     then says. A record is held when its run scored it under a gate that
     let the run start on reviewed code, the upstream check it was given
     and the sets file it reads included (setscore.py --gate: `review.by`
-    gate and `reviewed`); else when, against this checkout's review, the
+    gate and `reviewed`); never when that gate's record says why not in a
+    way no later review answers (code changed during the run, a sets file
+    or a check record the gate did not hold, a gate record that could not
+    be read); else when, against this checkout's review, the
     code that scored it is the reviewed code (or, scored without a gate,
     was as reviewed then), the upstream check its manifest names was built,
     by its pin, at a commit whose check code (the source closure of the
     check the list names) is the reviewed code, and the sets file it read
     holds a listed path's reviewed contents;
   - a record scored by a run whose gate held another upstream check than
-    its manifest names;
+    its manifest names, and one checked by another binary than its
+    manifest names, or by a check record that names no binary (written
+    before the check named itself): the binary that decided `silenced` is
+    then not the one recorded. A record whose reproduction left nothing
+    to check (no reproducer the check can run) read no check's findings:
+    nothing was silenced and nothing could be, and it is compared;
   - records scored with different windows around a changed line
     (setscore.py --window): `at the fix` is one rule in a comparison;
   - a staged repeat's record without what its staged layers did (its
@@ -40,11 +50,14 @@ fields):
   - a record of a run that left clusters untried, cut short or stopped
     before they concluded (a staged run's `staged.complete`, a scan's
     `reproduction.complete`, both setscore.py's `outcomes`), or one that
-    ran reproduction and says nothing of how it ended;
+    ran reproduction and says nothing of how it ended; and one of a scan
+    whose patch layer left clusters untried or cut short (its
+    `patch.complete`), which read as not patched;
   - a record of a run that reproduced whose reproducers were not run with
     the fixes in (no check, a check made before its reproducers, or one
-    that could run none of them): one such record would turn the whole
-    comparison from `silenced` to the place of the fix;
+    that could run none of them, where the reproduction left some the
+    check can run): one such record would turn the whole comparison from
+    `silenced` to the place of the fix;
   - any field in which two manifests of one arm differ;
   - any field in which a manifest of one arm differs from one of the
     other outside the named factors. A factor is a manifest path
@@ -75,12 +88,28 @@ where the files it was read from are the same. A tier or an image that
 one run used and another did not is no difference; the same one under
 two names is.
 
-A record of a scan that did not complete is left out, by name, and so
-is an argument named as what lies beside a record (X.manifest.json, a
-run report's X.report.json), as a glob of a run's results gives them.
+An argument named as what lies beside a record (X.manifest.json, a run
+report's X.report.json), as a glob of a run's results gives them, is
+left out, by name, and so is a record of a scan that did not complete.
+An arm is read by every run it made: a manifest given with no record
+beside it (a run made and not scored), the manifests of the other
+repeats of a staged record's label (`LABEL-J.manifest.json` beside it,
+whose records were not written or not given) and a record of a scan
+that did not complete are runs made and not compared, and the
+comparison refuses an arm with any (a factor that keeps runs from
+finishing would be judged on its survivors), unless --partial, which
+compares the rest and names them. Each arm's runs made and compared are
+printed.
 When every run of one arm was made before every run of the other, the
 output says so: whatever drifted between the two blocks is read as the
 factor's, so alternate the arms' runs.
+
+The comparison is made by code that decides what it shows (this file,
+manifest.py and measured.py are listed paths of bench/measured.json): it
+holds its own checkout to the review first, prints the digest of that
+code and whether the review holds it, and refuses (exit 2) when the
+listed paths are not as reviewed, unless --unreviewed, which the output
+then says.
 
 Then, per metric (known defects at the fix, reproduced, silenced by the
 fix, patched, and refused by the provider: held at the fix by a cluster
@@ -450,17 +479,22 @@ def pairs(items):
 
 
 def review_now():
-    """This checkout's review of the measurement code: its root, its list
-    and the digest and commit of its marker (bench/measured.json, when the
-    marker's commit holds those contents: scripts/measured.py), or None
-    where there is none."""
+    """This checkout's review of the measurement code: its root, the list
+    as the review read it (as the marker's commit holds it, with this
+    checkout's marker: the paths and the check it names are those
+    reviewed, whatever the checkout's list says now) and the digest and
+    commit of its marker (bench/measured.json, when the marker's commit
+    holds those contents: scripts/measured.py), or None where there is
+    none."""
     try:
         import measured
-        with open(os.path.join(ROOT, "bench", "measured.json")) as fh:
+        name = os.path.join("bench", "measured.json")
+        with open(os.path.join(ROOT, name)) as fh:
             data = json.load(fh)
         mark = data.get("reviewed") or {}
-        if mark.get("digest") and measured.digest_at(ROOT, mark.get("commit"), measured.listed(data)) == mark["digest"]:
-            return {"root": ROOT, "data": data, "digest": mark["digest"], "commit": mark["commit"]}
+        if mark.get("digest") and measured.digest_at(ROOT, mark.get("commit"), data, name) == mark["digest"]:
+            then = measured.list_at(ROOT, mark["commit"], name) or data
+            return {"root": ROOT, "data": dict(then, reviewed=mark), "digest": mark["digest"], "commit": mark["commit"]}
     except (Exception, SystemExit):
         pass
     return None
@@ -479,11 +513,28 @@ def held(total, man, now):
     closure of the check the list names, is what the review read, with none
     of it changed in the tree it was built from: measured.pin_held; an
     unpinned check is not held), and the sets file it read (its hash is
-    that of a listed path at the review's commit)."""
+    that of a listed path at the review's commit). A record its run's gate
+    scored as not held for a reason the checkout's review cannot answer is
+    not held by it: listed code changed during the run (the steps before
+    the score read the earlier code), a sets file the gate did not hold, a
+    check record another check wrote, or a gate record that could not be
+    read."""
     review = total.get("review") or {}
     gated = review.get("by") == "gate"
     if gated and total.get("reviewed") is True:
         return True, None
+    if gated:
+        against = []
+        if review.get("changed"):
+            against.append("the measurement code changed during its run (%s), and the steps before its score read the earlier code" % ", ".join(review["changed"][:3]))
+        if review.get("sets_held") is False:
+            against.append("it was scored with a sets file its run's gate did not hold")
+        if review.get("check_record_held") is False:
+            against.append("its check record was not written by the check its run's gate held")
+        if review.get("unreadable"):
+            against.append("its run's record of its gate could not be read when it was scored (%s)" % manifest.shown(review["unreadable"], 80))
+        if against:
+            return False, "its run's gate says so: " + "; ".join(against)
     if now is None:
         return False, "this checkout holds no review to hold it to (no marker in bench/measured.json that its commit holds)"
     import measured
@@ -514,8 +565,10 @@ def own_refusals(name, path, rec, man):
     manifest observed (or scored before records named it); it is a staged
     repeat's record without what its staged layers did; its run left
     clusters untried or cut short, or ran reproduction with no word of how
-    it ended; or its reproduction ran and its reproducers were not run with
-    the fixes in."""
+    it ended, or its patch layer left clusters untried or cut short; or its
+    reproduction ran and its reproducers were not run with the fixes in. A
+    record whose reproduction left nothing to check is checked, by no
+    binary."""
     out = []
     total = rec["total"]
     seen = man["observed"].get("scan")
@@ -525,6 +578,12 @@ def own_refusals(name, path, rec, man):
     changed = man["observed"].get("binaries_changed") or []
     if changed:
         out.append("%s: %s changed during the run of %s: what ran is not what the manifest names" % (name, ", ".join(changed), path))
+    # A later step resolved the configuration again from its files: the user's or the tree's changed, and it read another one.
+    moved = [r for r in man["observed"].get("config_changed") or [] if r in ("user", "tree")]
+    if moved:
+        out.append("%s: the %s configuration file changed during the run of %s: its later steps and its upstream check read another configuration "
+                   "than its manifest names (%s)" % (name, " and the ".join("user's" if r == "user" else "tree's" for r in moved), path,
+                                                     ", ".join(str((man.get("config_files") or {}).get(r, {}).get("path")) for r in moved)))
     if "measurement" in man["observed"] and man["observed"]["measurement"] != man.get("measurement"):
         out.append("%s: the measurement code changed between the start of %s and its scoring (%s | %s)" % (
             name, path, manifest.shown(man.get("measurement"), 24), manifest.shown(man["observed"]["measurement"], 24)))
@@ -536,10 +595,26 @@ def own_refusals(name, path, rec, man):
                        name, path, manifest.shown(total["measured"], 24), manifest.shown(man["observed"]["measurement"], 24)))
     # The check a run's gate held is the one its manifest names, or the record is of another check's findings.
     gate_check = (total.get("review") or {}).get("check")
-    named = ((man.get("binaries") or {}).get("upstream_check") or {}).get("sha256")
+    given = (man.get("binaries") or {}).get("upstream_check") or {}
+    named = given.get("sha256")
     if gate_check and gate_check != named:
         out.append("%s: %s was scored by a run whose gate held another upstream check (%s) than its manifest names (%s): the check that decided its "
                    "`silenced` is not the one recorded" % (name, path, manifest.shown(gate_check, 16), manifest.shown(named, 16)))
+    # And the binary that wrote the check record a checked record read is
+    # that check. A record whose reproduction left no reproducer the check
+    # can run read no check's findings, whatever record it was scored
+    # with: nothing was silenced, and nothing could be.
+    if checked(total) and total.get("check") != "nothing to check":
+        wrote = (total.get("check_binary") or {}).get("sha256") if isinstance(total.get("check_binary"), dict) else None
+        run = "run the check its manifest names (%s) on its scan and score it again with --checked" % (given.get("path") or "none named")
+        if not named:
+            out.append("%s: %s was checked against the fixes, and its manifest names no upstream check: what decided its `silenced` is not recorded" % (name, path))
+        elif not wrote:
+            out.append("%s: the check record %s was scored with names no binary (written before the check named itself, or not by upstream_check), so "
+                       "what decided its `silenced` is not known: %s" % (name, path, run))
+        elif wrote != named:
+            out.append("%s: %s was checked by another binary (%s) than its manifest names (%s): %s" % (
+                name, path, manifest.shown(wrote, 16), manifest.shown(named, 16), run))
     staged = total.get("staged")
     if man.get("base") and not staged:
         out.append("%s: %s is a staged repeat's record without what its staged layers did (stagebench.py annotate): its tokens would be read as the "
@@ -553,10 +628,15 @@ def own_refusals(name, path, rec, man):
             out.append("%s: %s ran reproduction and does not say how its clusters ended (scored before records did): score it again" % (name, path))
         elif ended.get("complete") is not True:
             out.append("%s: %s is of a run that left clusters untried or cut short (%s)" % (name, path, ended.get("incomplete") or "see its counts"))
+        # Its patch layer, apart: a cluster it left untried or cut short reads as not patched.
+        patched = total.get("patch")
+        if isinstance(patched, dict) and patched.get("complete") is not True:
+            out.append("%s: %s is of a run whose patch layer left clusters untried or cut short (%s): they read as not patched" % (
+                name, path, patched.get("incomplete") or "see its counts"))
     if (staged or ran_reproduction(man)) and not checked(total):
         out.append("%s: the reproducers of %s were not run with the fixes in (check: %s): every record of a run that reproduced is checked, or "
-                   "the comparison would read some by the fix and some by place. Run upstream_check, score it again with --checked and, for a "
-                   "staged repeat, annotate it" % (name, path, total.get("check") or "none"))
+                   "the comparison would read some by the fix and some by place. Run the check its manifest names (%s) on its scan, score it "
+                   "again with --checked and, for a staged repeat, annotate it" % (name, path, total.get("check") or "none", given.get("path") or "none named"))
     return out
 
 
@@ -623,18 +703,55 @@ def defects_spoken_for(records):
     return {c for c in cases if c not in missing}, missing
 
 
-def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LEVEL, unreviewed=False):
+def record_beside(manifest_path):
+    """The record a manifest lies beside: X.json beside X.manifest.json."""
+    return manifest_path[: -len(".manifest.json")] + ".json"
+
+
+def repeats_beside(path, man):
+    """The manifests of every repeat of a staged run's label, the record's
+    own among them: a staged repeat's manifest names its base and its label
+    `LABEL-I`, and stagebench.sh writes each repeat's manifest,
+    `LABEL-J.manifest.json`, beside its record, whether or not the repeat
+    was scored. None for a record of no staged run."""
+    m = re.fullmatch(r"(.+)-(\d+)", str(man.get("label") or ""))
+    if not man.get("base") or not m:
+        return []
+    where = os.path.dirname(os.path.abspath(path))
+    pattern = re.compile(re.escape(m.group(1)) + r"-\d+\.manifest\.json")
+    try:
+        return sorted(os.path.join(where, f) for f in os.listdir(where) if pattern.fullmatch(f))
+    except OSError:
+        return []
+
+
+def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LEVEL, unreviewed=False, partial=False):
     """Prints the comparison; returns its exit status."""
     w = out.write
     refusals, arms, given, scans = [], [], {}, {}
     now = review_now()
     loose = []
+    # Per arm, every run made, by its manifest's real path: what became of it
+    # ("compared", "not scored", "scored, not given", "did not complete").
+    made = []
+    records_given = {os.path.realpath(p) for p in list(arm_a) + list(arm_b) if not any(p.endswith(end) for end, _ in BESIDE)}
     for name, paths in (("A", arm_a), ("B", arm_b)):
         kept = []
+        runs = {}
+        made.append(runs)
         for path in paths:
             beside = next((what for end, what in BESIDE if path.endswith(end)), None)
             if beside:
-                w("left out of %s: %s (%s, read beside its record)\n" % (name, path, beside))
+                record = record_beside(path) if path.endswith(".manifest.json") else None
+                if record is not None and not os.path.exists(record):
+                    # A run made whose record was never written: it was not scored.
+                    runs.setdefault(os.path.realpath(path), "not scored")
+                    w("left out of %s: %s (a manifest with no record beside it: a run made and not scored)\n" % (name, path))
+                elif record is not None and os.path.realpath(record) not in records_given:
+                    runs.setdefault(os.path.realpath(path), "scored, not given")
+                    w("left out of %s: %s (a manifest, whose record %s lies beside it and is not given)\n" % (name, path, record))
+                else:
+                    w("left out of %s: %s (%s, read beside its record)\n" % (name, path, beside))
                 continue
             real = os.path.realpath(path)
             if real in given:
@@ -650,6 +767,8 @@ def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LE
                 continue
             status = rec["total"].get("status")
             if status != "Completed":
+                # A run made that did not finish: no measurement, and one its arm made all the same.
+                runs[os.path.realpath(manifest_of(path))] = "did not complete"
                 w("left out of %s: %s (its scan did not complete: %s)\n" % (name, path, manifest.shown(status, 60)))
                 continue
             mpath = manifest_of(path)
@@ -676,9 +795,24 @@ def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LE
             elif scan:
                 scans[scan] = path
             kept.append((path, rec, man))
+            runs[os.path.realpath(mpath)] = "compared"
+            # The other repeats of its staged run's label: each a run its arm made.
+            for other in repeats_beside(path, man):
+                record = record_beside(other)
+                if os.path.realpath(other) not in runs:
+                    runs[os.path.realpath(other)] = "not scored" if not os.path.exists(record) else (
+                        "compared" if os.path.realpath(record) in records_given else "scored, not given")
         if not kept:
             refusals.append("%s: no record to compare" % name)
         arms.append(kept)
+    # An arm is measured by every run it made: a factor that keeps runs from
+    # finishing would otherwise be judged on its survivors.
+    for name, runs in zip("AB", made):
+        apart = sorted((state, path) for path, state in runs.items() if state != "compared")
+        if apart and not partial:
+            refusals.append("%s: %d of the %d run(s) it made not compared (%s): an arm is read by every run it made, or a factor that keeps runs "
+                            "from finishing is judged on those that did; give every scored record, or --partial compares the rest and says so" % (
+                                name, len(apart), len(runs), "; ".join("%s %s" % (os.path.basename(p), s) for s, p in apart)))
     # One rule for `at the fix` in every record: the window around a changed line each was scored with.
     windows = {}
     for kept in arms:
@@ -698,6 +832,10 @@ def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LE
     a, b = arms
     w("A: %d record(s): %s\n" % (len(a), " ".join(p for p, _, _ in a)))
     w("B: %d record(s): %s\n" % (len(b), " ".join(p for p, _, _ in b)))
+    for name, runs in zip("AB", made):
+        apart = sorted((state, path) for path, state in runs.items() if state != "compared")
+        w("%s: %d run(s) made, %d compared%s\n" % (name, len(runs), len(runs) - len(apart), (
+            ": not compared (--partial): %s" % "; ".join("%s %s" % (os.path.basename(p), s) for s, p in apart)) if apart else ""))
     differ = [(k, x, y) for k, x, y in manifest.differing(a[0][2], b[0][2]) if not manifest.ignored(k)]
     fields = set(manifest.flatten(a[0][2])) | set(manifest.flatten(b[0][2]))
     for f in factors:
@@ -785,9 +923,27 @@ def compare(arm_a, arm_b, factors=(), allow_host=False, out=sys.stdout, level=LE
     return 0
 
 
-def main(argv):
-    usage = "usage: compare.py [--factor PATH]… [--allow-host] [--unreviewed] [--level P] A.json… -- B.json…"
-    factors, allow_host, unreviewed, level, i = [], False, False, LEVEL, 0
+def own_review(root=None):
+    """Whether the code that compares is as reviewed: this checkout's
+    measured paths (compare.py, manifest.py and measured.py among them,
+    bench/measured.json), as `measured.py status` reads them, without the
+    upstream check's code, which a comparison does not run. (as reviewed,
+    what to say, the digest of that code, None where it cannot be read)."""
+    root = root or ROOT
+    listing = os.path.join(root, "bench", "measured.json")
+    try:
+        import measured
+        ok, lines = measured.status(root, listing, with_check=False)
+        with open(listing) as fh:
+            digest = measured.digest(root, json.load(fh))
+    except (Exception, SystemExit) as e:
+        return False, ["measurement code: the review of the code that compares could not be read (%s)" % (str(e) or type(e).__name__)], None
+    return ok, lines, digest
+
+
+def main(argv, out=sys.stdout):
+    usage = "usage: compare.py [--factor PATH]… [--allow-host] [--unreviewed] [--partial] [--level P] A.json… -- B.json…"
+    factors, allow_host, unreviewed, level, i, partial = [], False, False, LEVEL, 0, False
     while i < len(argv) and argv[i].startswith("--") and argv[i] != "--":
         if argv[i] == "--factor" and i + 1 < len(argv):
             factors += [f for f in argv[i + 1].split(",") if f]
@@ -796,6 +952,8 @@ def main(argv):
             allow_host, i = True, i + 1
         elif argv[i] == "--unreviewed":
             unreviewed, i = True, i + 1
+        elif argv[i] == "--partial":
+            partial, i = True, i + 1
         elif argv[i] == "--level" and i + 1 < len(argv):
             try:
                 level = float(argv[i + 1])
@@ -817,7 +975,21 @@ def main(argv):
         if not os.path.exists(path):
             sys.stderr.write("compare: no record %s\n" % path)
             return 2
-    return compare(arm_a, arm_b, factors, allow_host, level=level, unreviewed=unreviewed)
+    # The code that compares is held to the review as the records are.
+    ok, said, digest = own_review()
+    w = out.write
+    verdict = "as reviewed" if ok else "UNREVIEWED"
+    w("compared by measurement code %s (scripts/measured.py digest of this checkout), %s\n" % ((digest or "unreadable")[:16], verdict))
+    w("".join("  %s\n" % l for l in said))
+    if not ok and not unreviewed:
+        w("refused: the code that compares is not as reviewed: read what changed, record the review (scripts/measured.py mark), or --unreviewed "
+          "compares all the same and says so\n")
+        return 2
+    if not ok:
+        w("the code that compares: UNREVIEWED, and this comparison goes ahead (--unreviewed): what it shows rests on code nobody reviewed\n")
+    status = compare(arm_a, arm_b, factors, allow_host, out=out, level=level, unreviewed=unreviewed, partial=partial)
+    w("compared by measurement code %s, %s\n" % ((digest or "unreadable")[:16], verdict))
+    return status
 
 
 if __name__ == "__main__":

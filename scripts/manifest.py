@@ -68,9 +68,16 @@ leaves out, the symbolizer), and what the patch layer read (`patch_inputs`:
 the hash of the semantics, test conventions and guidelines the scan
 holds, which the data directory caches by tree). It also takes the
 measurement code's digest again (`measurement`), since the record was
-scored with the code as it is now, and hashes each binary again
+scored with the code as it is now, hashes each binary again
 (`binaries_changed` names one whose file is no longer what `make`
-recorded): compare.py refuses a manifest in which either changed.
+recorded), and hashes again each file the configuration was read from
+(`config_files`, and `config_changed`, the roles whose file is no
+longer what `make` recorded): a later step of the run (setbench.sh's
+resumed reproduction, the upstream check) resolved the configuration
+again from those files. compare.py refuses a manifest whose measurement
+code or binaries changed, or whose user's or tree's configuration file
+did; the given file is rewritten by design where a bench limits a later
+step (setbench.sh's `reproduction.only_functions`), and is recorded.
 
 With the claude-code provider a model call records the name it asked
 for, so a configuration that names a model by an alias (`opus`) says
@@ -565,11 +572,27 @@ def observe(scan_dir, path):
         held = os.path.join(scan_dir, name + ".json")
         if os.path.isfile(held):
             inputs[name] = sha256_file(held)
+    files, moved = files_again(manifest.get("config_files"))
     manifest["observed"] = {"scan": run.get("id") or os.path.basename(os.path.abspath(scan_dir)), "path": os.path.abspath(scan_dir), "observed_at": now(),
                             "layers": layers, "models": models_seen(scan_dir), "profile": (profile or {}).get("key", {}).get("content_hash"), "images": images,
-                            "patch_inputs": inputs, "measurement": measurement_digest(), "binaries_changed": changed_binaries(manifest)}
+                            "patch_inputs": inputs, "measurement": measurement_digest(), "binaries_changed": changed_binaries(manifest),
+                            "config_files": files, "config_changed": moved}
     write_json(path, manifest)
     return manifest
+
+
+def files_again(made):
+    """The files the configuration was read from, hashed again as the run
+    ended, and the roles whose file is no longer what `make` recorded (one
+    made, gone or rewritten)."""
+    files, moved = {}, []
+    for role, rec in sorted((made or {}).items()):
+        path = (rec or {}).get("path") if isinstance(rec, dict) else None
+        digest = sha256_file(path) if path and os.path.isfile(path) else None
+        files[role] = {"path": path, "sha256": digest}
+        if digest != (rec or {}).get("sha256"):
+            moved.append(role)
+    return files, moved
 
 
 def changed_binaries(manifest):
@@ -620,8 +643,10 @@ def ignored(path):
         return "a location"
     if path.startswith("set.file."):
         return "the set file; the set's own entry is weighed"
-    if path.startswith("config_files."):
+    if path.startswith("config_files.") or path.startswith("observed.config_files."):
         return "a file the configuration was read from; the effective configuration is weighed"
+    if path == "observed.config_changed":
+        return "what of the configuration's files changed during the run; a change of the user's or the tree's refuses its manifest"
     return None
 
 

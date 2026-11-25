@@ -78,6 +78,23 @@ fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// What a check binary is, for the record it writes (`binary`): its path,
+/// the SHA-256 of its file, and the `pin.json` beside it
+/// (`scripts/pin.sh`) where that pin lists this very file by its hash,
+/// else "unpinned". A score of the record is held to the check a run was
+/// given by it: a record written by another binary is not that check's.
+/// A file that cannot be read has no hash, and so names no binary.
+pub fn identity(exe: &std::path::Path) -> serde_json::Value {
+    let hash = std::fs::read(exe).ok().map(|b| sha256(&b));
+    let pin = hash.as_deref().and_then(|hash| {
+        let name = exe.file_name()?.to_str()?;
+        let text = std::fs::read_to_string(exe.parent()?.join("pin.json")).ok()?;
+        let pin: serde_json::Value = serde_json::from_str(&text).ok()?;
+        (pin.get("binaries")?.get(name)?.as_str()? == hash).then_some(pin)
+    });
+    serde_json::json!({"path": exe.display().to_string(), "sha256": hash, "pin": pin.unwrap_or_else(|| serde_json::Value::from("unpinned"))})
+}
+
 /// Whether a stored scan's records were made on this tree. A replay
 /// copies the tree into each container, so on another tree the "control"
 /// would be whatever that tree holds. The scan's recorded root, where the
@@ -715,6 +732,26 @@ pub async fn check_all(ctx: &LayerContext, fixes: &[KnownFix], mut write: impl F
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_check_names_itself_by_its_hash_and_the_pin_that_lists_it() {
+        let dir = std::env::temp_dir().join(format!("ngnomes-identity-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("upstream_check");
+        std::fs::write(&exe, b"the check").unwrap();
+        let hash = sha256(b"the check");
+        let named = identity(&exe);
+        assert_eq!((named["sha256"].as_str(), named["pin"].as_str()), (Some(hash.as_str()), Some("unpinned")), "no pin beside it");
+        // A pin speaks for the binary only while it lists this file's hash.
+        std::fs::write(dir.join("pin.json"), serde_json::json!({"name": "p", "commit": "c", "binaries": {"upstream_check": "another"}}).to_string()).unwrap();
+        assert_eq!(identity(&exe)["pin"].as_str(), Some("unpinned"));
+        std::fs::write(dir.join("pin.json"), serde_json::json!({"name": "p", "commit": "c", "binaries": {"upstream_check": hash}}).to_string()).unwrap();
+        assert_eq!(identity(&exe)["pin"]["commit"].as_str(), Some("c"));
+        assert_eq!(identity(&exe)["path"].as_str(), Some(exe.display().to_string().as_str()));
+        // A file that cannot be read names no binary.
+        assert!(identity(&dir.join("gone"))["sha256"].is_null());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A line of the scanned tree is read on the fixed tree where the fix
     /// put it: moved by the hunks above it, the lines a rewrite wrote in

@@ -154,7 +154,7 @@ sys.exit(1 if o.get("fail") else 0)
 # (a run of its own matched the prediction) fires on the tree as scanned,
 # and a fix silences those of the candidates the test names for its case.
 CHECK = r'''#!/usr/bin/env python3
-import json, os, sys, tomllib
+import hashlib, json, os, sys, tomllib
 tree, sid, fixes, out, cfg = sys.argv[1:6]
 scan = os.path.join(tomllib.loads(open(cfg).read())["data_dir"], "scans", sid)
 repros = [json.loads(l) for l in open(os.path.join(scan, "reproducers.jsonl")) if l.strip()]
@@ -164,7 +164,9 @@ records = []
 for fix in json.load(open(fixes)):
     gone = [r["id"] for r in repros if r["id"] in fires and r.get("candidate") in silences.get(fix["case"], [])]
     records.append({"case": fix["case"], "checked": bool(fires), "silenced": gone, "silent_unreached": [], "still": [f for f in fires if f not in gone], "could_not_run": []})
-json.dump({"control": {"fires": fires}, "fixes": records}, open(out, "w"))
+me = os.path.realpath(sys.argv[0])
+binary = {"path": me, "sha256": hashlib.sha256(open(me, "rb").read()).hexdigest(), "pin": "unpinned"}
+json.dump({"control": {"fires": fires, "runs": [{"reproducer": f, "state": "fires"} for f in fires]}, "fixes": records, "binary": binary}, open(out, "w"))
 '''
 
 # The configuration the runs are given: its own data directory, and a
@@ -925,6 +927,13 @@ class Staged(Base):
         self.assertNotIn("t-4: not scored", r.stderr)
         self.assertEqual(r.returncode, 0)
         self.assertEqual([os.path.exists(self.results("t-%d.json" % i)) for i in (1, 2, 3, 4)], [False, False, False, True])
+        # Beside the records to hand on, the repeats made and not scored, which a comparison counts.
+        self.assertIn("\nmade and not scored: %s (compare.py counts each among the runs of the arm, and refuses the arm unless --partial)\n" % " ".join(
+            self.results("t-%d.manifest.json" % i) for i in (1, 2, 3)), r.stdout)
+        out = io.StringIO()
+        self.assertEqual(compare.compare([self.results("t-4.json")], [self.results("t-4.json")], out=out), 2)
+        self.assertIn("A: 3 of the 4 run(s) it made not compared (t-1.manifest.json not scored; t-2.manifest.json not scored; t-3.manifest.json not scored)",
+                      out.getvalue())
         staged = json.load(open(self.results("t-4.json")))["total"]["staged"]
         self.assertEqual((staged["clusters_to_do"], staged["clusters_tried"], staged["clusters_reproduced"], staged["complete"]), (2, 2, 1, True))
         # A cluster beyond reproduction.max_clusters is not to do.
@@ -1205,7 +1214,7 @@ class GuardedStage(Base):
 
 
 def scored(stages, upheld=5, at_known=2, tokens=10_000_000, checked=True, staged=None, status="Completed", refused=None, held=(), measured="d1",
-           reviewed=True, unchecked=(), found=None, review="gate", window=3, by_discovery=None):
+           reviewed=True, unchecked=(), found=None, review="gate", window=3, by_discovery=None, check_binary="cccc", nothing=False):
     """A scored record whose defects reached the stages given, in order, as
     setscore.py writes one for a staged repeat: checked against the fixes
     (the check spoke for every defect but those `unchecked` names, by
@@ -1217,7 +1226,12 @@ def scored(stages, upheld=5, at_known=2, tokens=10_000_000, checked=True, staged
     refusals: the refused clusters, and on each row the points at the fix
     in one (1 for the defects `held` names, by position); without it, a
     record scored before the scoreboard counted them. `found`: the points
-    found by execution; `by_discovery`: what discovery upheld at no fix."""
+    found by execution; `by_discovery`: what discovery upheld at no fix;
+    `check_binary`: the hash of the binary that wrote the check record it
+    read (MANIFEST's check), None for a record that names none. `nothing`:
+    its reproduction left no reproducer the check can run (setscore's
+    "nothing to check": every defect spoken for, none silenced, and no
+    binary named)."""
     rows = []
     for n, stage in enumerate(stages):
         rows.append({"case": "case-%d" % n, "stage": stage, "at_fix": [{"id": "p%d" % n}] if stage in ("at the fix", "reproduced", "silenced", "patched") else [],
@@ -1226,8 +1240,9 @@ def scored(stages, upheld=5, at_known=2, tokens=10_000_000, checked=True, staged
         if refused is not None:
             rows[-1]["refused"] = int(n in held)
     total = {"status": status, "upheld": upheld, "upheld_at_a_known_fix": at_known, "tokens": tokens, "fresh_tokens": tokens // 2,
-             "reproducers_firing_again": 0 if checked else None, "check": "run" if checked else None, "measured": measured, "reviewed": reviewed,
-             "window": window}
+             "reproducers_firing_again": 0 if checked else None, "check": ("nothing to check" if nothing else "run") if checked else None, "measured": measured,
+             "reviewed": reviewed, "window": window,
+             "check_binary": {"path": "/pins/one/upstream_check", "sha256": check_binary, "pin": "unpinned"} if checked and not nothing else None}
     if review:
         total["review"] = {"by": review}
     if by_discovery is not None:
@@ -1424,7 +1439,7 @@ class Compare(ts.Scratch):
         # Each arm checked with its own pin's check: `binaries` covers the scanner only.
         two = changed(MANIFEST, binaries__ngnomes__sha256="bbbb", binaries__upstream_check__sha256="dddd", binaries__ngnomes__pin="unpinned")
         a = self.arm("a", [scored(["silenced"])] * 2, [MANIFEST] * 2)
-        b = self.arm("b", [scored(["silenced"])] * 2, [two] * 2)
+        b = self.arm("b", [scored(["silenced"], check_binary="dddd")] * 2, [two] * 2)
         status, text = self.compared(a, b, ["binaries"])
         self.assertEqual(status, 2)
         self.assertIn("between the arms, outside the factors, binaries.upstream_check.sha256: A cccc | B dddd", text)
@@ -1442,6 +1457,54 @@ class Compare(ts.Scratch):
         self.assertEqual(status, 0, text)
         _, text = self.compared(a, self.arm("e", [scored(["silenced"])] * 2, [MANIFEST] * 2), ["binaries.upstream_check"])
         self.assertIn("factor binaries.upstream_check: the arms do not differ in it", text)
+
+    def test_a_record_is_held_to_the_check_binary_that_wrote_its_check_record(self):
+        # The check record a record was scored with names the binary that
+        # wrote it: that must be the check its manifest names.
+        a = self.arm("a", [scored(["silenced"])] * 2, [MANIFEST] * 2)
+        b = self.arm("b", [scored(["silenced"])] * 2, [MANIFEST] * 2)
+        self.assertEqual(self.compared(a, b)[0], 0)
+        other = self.arm("c", [scored(["silenced"], check_binary="eeee"), scored(["silenced"])], [MANIFEST] * 2)
+        status, text = self.compared(other, b)
+        self.assertEqual(status, 2)
+        self.assertIn("%s was checked by another binary (eeee) than its manifest names (cccc): run the check its manifest names "
+                      "(/pins/one/upstream_check) on its scan and score it again with --checked" % other[0], text)
+        # A check record that names no binary was written before the check named itself.
+        unnamed = self.arm("d", [scored(["silenced"], check_binary=None), scored(["silenced"])], [MANIFEST] * 2)
+        status, text = self.compared(unnamed, b)
+        self.assertEqual(status, 2)
+        self.assertIn("A: the check record %s was scored with names no binary" % unnamed[0], text)
+        # A record checked with no check named in its manifest.
+        bare = self.arm("e", [scored(["silenced"])] * 2, [changed(MANIFEST, binaries__upstream_check=None)] * 2)
+        status, text = self.compared(bare, b)
+        self.assertEqual(status, 2)
+        self.assertIn("was checked against the fixes, and its manifest names no upstream check", text)
+
+    def test_a_record_whose_reproduction_left_nothing_to_check_is_compared(self):
+        # Its reproduction matched no reproducer the check can run: it read
+        # no check's findings, and names no binary that wrote them.
+        nothing = scored(["at the fix", "at the fix"], nothing=True)
+        self.assertEqual((nothing["total"]["check"], nothing["total"]["check_binary"]), ("nothing to check", None))
+        checked_arm = self.arm("b", [scored(["silenced", "at the fix"])] * 2, [MANIFEST] * 2)
+        status, text = self.compared(self.arm("a", [nothing] * 2, [MANIFEST] * 2), checked_arm)
+        self.assertEqual(status, 0, text)
+        self.assertIn("its fix silenced a reproducer of it: every record was checked", text)
+        self.assertRegex(self.line(text, "silenced by its fix"), r"0 \[0–0\] +1 \[1–1\]")
+        # Nor does it need a check named in its manifest.
+        bare = changed(MANIFEST, binaries__upstream_check=None)
+        status, text = self.compared(self.arm("c", [nothing] * 2, [bare] * 2), self.arm("d", [nothing] * 2, [bare] * 2))
+        self.assertEqual(status, 0, text)
+        # A scan through reproduction, no staged run, likewise.
+        scan = changed(MANIFEST, base=None)
+        whole = dict(scored(["at the fix"], nothing=True, staged=False))
+        whole["total"] = dict(whole["total"], reproduction={"complete": True})
+        status, text = self.compared(self.arm("e", [whole] * 2, [scan] * 2), self.arm("f", [whole] * 2, [scan] * 2))
+        self.assertEqual(status, 0, text)
+        # One whose reproducers the check could run and did not is refused still.
+        status, text = self.compared(self.arm("g", [nothing, scored(["at the fix"], checked=False)], [MANIFEST] * 2), checked_arm)
+        self.assertEqual(status, 2)
+        self.assertIn("were not run with the fixes in (check: none)", text)
+        self.assertNotIn("names no binary", text)
 
     def test_the_scanner_s_own_defaults_follow_it_only_where_the_files_are_the_same(self):
         two = changed(MANIFEST, binaries__ngnomes__sha256="bbbb", config__reproduction__retry_refused=False, config_text="the new text", config_sha256="t2")
@@ -1504,12 +1567,56 @@ class Compare(ts.Scratch):
         self.assertEqual(status, 2)
         self.assertIn("A: no manifest beside %s" % a[1], text)
         self.assertIn("was not observed after its run", text)
+        # A run that did not finish is a run its arm made: refused, unless --partial, which names it.
         a = self.arm("c", [scored(["silenced"]), scored(["silenced"], status={"Failed": {"reason": "cancelled"}})], [MANIFEST, None])
         b = self.arm("d", [scored(["silenced"])] * 2, [MANIFEST] * 2)
         status, text = self.compared(a, b)
-        self.assertEqual(status, 0, text)
+        self.assertEqual(status, 2, text)
         self.assertIn("left out of A: %s (its scan did not complete" % a[1], text)
-        self.assertIn("A: 1 record(s)", text)
+        self.assertIn("A: 1 of the 2 run(s) it made not compared (c-1.manifest.json did not complete)", text)
+        out = io.StringIO()
+        self.assertEqual(compare.compare(a, b, out=out, partial=True), 0, out.getvalue())
+        self.assertIn("A: 1 record(s)", out.getvalue())
+        self.assertIn("A: 2 run(s) made, 1 compared: not compared (--partial): c-1.manifest.json did not complete\n", out.getvalue())
+        self.assertIn("B: 2 run(s) made, 2 compared\n", out.getvalue())
+
+    def test_an_arm_is_read_by_every_run_it_made(self):
+        # A staged run of six repeats, of which two were made and not scored
+        # (a cluster cut short, the scan's cap): their manifests lie beside
+        # the records, and no record beside them.
+        def repeats(label, scored_at, made=6):
+            paths = []
+            for i in range(1, made + 1):
+                man = changed(MANIFEST, label="%s-%d" % (label, i), observed__scan="%s-%d" % (label, i))
+                path = self.at("%s-%d.json" % (label, i))
+                write_json(compare.manifest_of(path), man)
+                if i in scored_at:
+                    rec = scored(["silenced"])
+                    rec["total"]["scan"] = "%s-%d" % (label, i)
+                    write_json(path, rec)
+                    paths.append(path)
+            return paths
+
+        off = repeats("off", {1, 2, 3, 4}, made=4)
+        on = repeats("on", {1, 3, 4, 6})
+        status, text = self.compared(off, on)
+        self.assertEqual(status, 2, text)
+        self.assertIn("B: 2 of the 6 run(s) it made not compared (on-2.manifest.json not scored; on-5.manifest.json not scored)", text)
+        # Given by a glob of the results, the manifests among them: named as runs made and not scored.
+        everything = sorted(on + [compare.manifest_of(p) for p in on] + [self.at("on-2.manifest.json"), self.at("on-5.manifest.json")])
+        status, text = self.compared(off, everything)
+        self.assertEqual(status, 2, text)
+        self.assertIn("left out of B: %s (a manifest with no record beside it: a run made and not scored)" % self.at("on-2.manifest.json"), text)
+        self.assertIn("left out of B: %s (a manifest, read beside its record)" % compare.manifest_of(on[0]), text)
+        # A repeat scored and not given is one too.
+        status, text = self.compared(off[:3], on)
+        self.assertEqual(status, 2, text)
+        self.assertIn("A: 1 of the 4 run(s) it made not compared (off-4.manifest.json scored, not given)", text)
+        # --partial compares the rest, and says what it left.
+        out = io.StringIO()
+        self.assertEqual(compare.compare(off, on, out=out, partial=True), 0, out.getvalue())
+        self.assertIn("B: 6 run(s) made, 4 compared: not compared (--partial): on-2.manifest.json not scored; on-5.manifest.json not scored\n",
+                      out.getvalue())
 
     def test_host_versions_differ_only_when_allowed_and_are_named_when_they_do(self):
         a = self.arm("a", [scored(["silenced"])] * 2, [MANIFEST] * 2)
@@ -1545,6 +1652,28 @@ class Compare(ts.Scratch):
         self.assertNotIn("silenced by its fix", text.split("per record")[0].split("each metric")[0], "not measured by any record")
         self.assertIn("the headline is `known defects at the fix`", text)
         self.assertNotIn("clusters reproduced", text)
+
+    def test_a_scan_whose_patch_layer_left_a_cluster_is_refused_by_the_patch_layer_s_word(self):
+        # Scans through the patch layer (no base): every cluster reproduced,
+        # and in one record the patch layer skipped a cluster for time.
+        scan = changed(MANIFEST, base=None, options={"until": "patch", "reproduce_all": "no"},
+                       observed__layers=["inventory", "build", "context", "discovery", "reproduction", "patch"])
+        done = {"to_do": 3, "tried": 3, "complete": True, "incomplete": None}
+
+        def through_patch(patch):
+            rec = scored(["patched"], staged=False)
+            rec["total"]["reproduction"] = dict(done)
+            rec["total"]["patch"] = patch
+            return rec
+
+        whole = through_patch({"to_do": 3, "untried": 0, "cut_short": 0, "complete": True, "incomplete": None})
+        left = through_patch({"to_do": 3, "untried": 1, "cut_short": 0, "complete": False, "incomplete": "of 3 cluster(s) to patch, 1 not tried"})
+        status, text = self.compared(self.arm("a", [whole] * 2, [scan] * 2), self.arm("b", [whole] * 2, [scan] * 2))
+        self.assertEqual(status, 0, text)
+        status, text = self.compared(self.arm("c", [whole, left], [scan] * 2), self.arm("d", [whole] * 2, [scan] * 2))
+        self.assertEqual(status, 2, text)
+        self.assertIn("is of a run whose patch layer left clusters untried or cut short (of 3 cluster(s) to patch, 1 not tried): they read as not patched", text)
+        self.assertNotIn("is of a run that left clusters untried or cut short", text, "its reproduction tried every cluster")
 
     def test_staged_records_are_read_by_their_own_layers_tokens(self):
         staged = {"tokens": 2_000_000, "fresh_tokens": 1_000_000, "clusters_reproduced": 2, "clusters_refused": 1, "complete": True}
@@ -1678,6 +1807,22 @@ class Compare(ts.Scratch):
             self.assertIn("A: %s is held to no review: %s" % (self.at("%s-0.json" % name), said), text, name)
         # Scored by hand on code as reviewed then, with a check pinned at the review and a sets file it read: held.
         self.assertEqual(self.compared(self.arm("by-hand", [scored(["silenced"], review="status", measured=digest)] * 2, [pinned] * 2), good)[0], 0)
+        # Not held by its run's gate for a reason no later review answers: the
+        # checkout's review does not hold it either, though every part of it
+        # is the reviewed code now.
+        for name, review, said in (
+                ("changed", {"unreviewed": True, "changed": ["scripts/setscore.py"]},
+                 "the measurement code changed during its run (scripts/setscore.py), and the steps before its score read the earlier code"),
+                ("sets", {"changed": [], "sets_held": False}, "it was scored with a sets file its run's gate did not hold"),
+                ("record", {"changed": [], "check_record_held": False}, "its check record was not written by the check its run's gate held"),
+                ("unread", {"unreadable": "no such file"}, "its run's record of its gate could not be read when it was scored (no such file)")):
+            record = scored(["silenced"], reviewed=False, measured=digest)
+            record["total"]["review"].update(review)
+            status, text = self.compared(self.arm(name, [record] * 2, [pinned] * 2), good)
+            self.assertEqual(status, 2, (name, text))
+            self.assertIn("A: %s is held to no review: its run's gate says so: %s" % (self.at("%s-0.json" % name), said), text, name)
+            out = io.StringIO()
+            self.assertEqual(compare.compare(self.arm(name + "-told", [record] * 2, [pinned] * 2), good, out=out, unreviewed=True), 0, out.getvalue())
         # With no review here, only a gate's verdict holds a record.
         compare.ROOT = self.at("nowhere")
         status, text = self.compared(self.arm("none", [scored(["silenced"], review="status", measured=digest)] * 2, [pinned] * 2), good)
@@ -1725,6 +1870,7 @@ class Compare(ts.Scratch):
         status, text = self.compared(unchecked, self.arm("b", good, [MANIFEST] * 2))
         self.assertEqual(status, 2)
         self.assertIn("A: the reproducers of %s were not run with the fixes in (check: none)" % unchecked[1], text)
+        self.assertIn("Run the check its manifest names (/pins/one/upstream_check) on its scan", text)
         # Scored by hand without what its staged layers did.
         bare = scored(["silenced"], staged=False)
         status, text = self.compared(self.arm("c", [scored(["silenced"]), bare], [MANIFEST] * 2), self.arm("d", good, [MANIFEST] * 2))
@@ -1790,16 +1936,53 @@ class Compare(ts.Scratch):
             text = fh.read()
         with open(compare.manifest_of(b[1]), "w") as fh:
             fh.write(text[:300])
-        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "compare.py"), *a, "--", *b], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "compare.py"), "--unreviewed", *a, "--", *b], capture_output=True, text=True)
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("B: the manifest %s is not whole JSON" % compare.manifest_of(b[1]), r.stdout)
         self.assertNotIn("Traceback", r.stderr)
+
+    def test_the_code_that_compares_is_held_to_the_review_of_its_checkout(self):
+        # compare.py in a checkout of its own whose measured paths are it,
+        # manifest.py and measured.py, reviewed at its one commit.
+        root = self.at("comparing")
+        files = {"scripts/" + n: open(os.path.join(HERE, n)).read() for n in ("compare.py", "manifest.py", "measured.py")}
+        files["bench/measured.json"] = json.dumps({"paths": sorted(files)})
+        ts.Repo(root).commit(files, "the comparing code")
+        script = os.path.join(root, "scripts", "compare.py")
+        r = subprocess.run([sys.executable, "-I", script.replace("compare.py", "measured.py"), "mark", "--note", "read by a test"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        digest = subprocess.run([sys.executable, "-I", script.replace("compare.py", "measured.py"), "digest"], capture_output=True, text=True).stdout.strip()
+        a = self.arm("a", [scored(["at the fix"] * 3)] * 3, [MANIFEST] * 3)
+        b = self.arm("b", [scored(["silenced"] * 3)] * 3, [MANIFEST] * 3)
+        compared = lambda *flags: subprocess.run([sys.executable, "-I", script, *flags, *a, "--", *b], capture_output=True, text=True)
+        r = compared()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(r.stdout.startswith("compared by measurement code %s (scripts/measured.py digest of this checkout), as reviewed\n" % digest[:16]), r.stdout)
+        self.assertTrue(r.stdout.endswith("compared by measurement code %s, as reviewed\n" % digest[:16]), r.stdout[-200:])
+        self.assertIn("no difference shown (p = 0.100", self.line(r.stdout, "silenced by its fix"))
+        # The level edited after the review: no verdict, unless told, and then it says so.
+        with open(script) as fh:
+            text = fh.read()
+        with open(script, "w") as fh:
+            fh.write(text.replace("LEVEL = 0.05", "LEVEL = 0.2"))
+        r = compared()
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("  changed: scripts/compare.py\n", r.stdout)
+        self.assertIn("refused: the code that compares is not as reviewed", r.stdout)
+        self.assertNotIn("B better", r.stdout)
+        r = compared("--unreviewed")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("the code that compares: UNREVIEWED, and this comparison goes ahead (--unreviewed)", r.stdout)
+        self.assertIn("B better (p = 0.100)", self.line(r.stdout, "silenced by its fix"))
+        self.assertTrue(r.stdout.rstrip().endswith(", UNREVIEWED"), r.stdout[-200:])
 
     def test_the_command_line(self):
         a = self.arm("a", [scored(["silenced"])], [MANIFEST])
         b = self.arm("b", [scored(["silenced"])], [MANIFEST])
         script = os.path.join(HERE, "compare.py")
-        r = subprocess.run([sys.executable, "-I", script, "--factor", "binaries,options.layers", "--level", "0.1", *a, "--", *b], capture_output=True, text=True)
+        # This checkout's review, whatever it holds, is not what the test is about: --unreviewed compares all the same.
+        r = subprocess.run([sys.executable, "-I", script, "--unreviewed", "--factor", "binaries,options.layers", "--level", "0.1", *a, "--", *b],
+                           capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("factor binaries: the arms do not differ in it", r.stdout)
         self.assertIn("factor options.layers: the arms do not differ in it", r.stdout)
@@ -1972,6 +2155,37 @@ class Manifest(Base):
         finally:
             manifest.measurement_digest = was
         self.assertEqual(seen["measurement"], "after")
+
+    def test_observe_hashes_the_configuration_s_files_again(self):
+        # The user's own file, edited while the run went on (as when a model's allowance ran out).
+        user = self.at("xdg", "ngnomes", "config.toml")
+        os.makedirs(os.path.dirname(user))
+        with open(user, "w") as fh:
+            fh.write('[reproduction]\nmax_iterations = 4\n')
+        out = self.at("m.manifest.json")
+        env = {"XDG_CONFIG_HOME": self.at("xdg")}
+        self.assertEqual(self.make(out, env=env).returncode, 0)
+        self.assertEqual(self.observe(out, env=env).returncode, 0)
+        seen = json.load(open(out))["observed"]
+        self.assertEqual((seen["config_changed"], seen["config_files"]["user"]["sha256"]), ([], sha256(user)))
+        with open(user, "w") as fh:
+            fh.write('[reproduction]\nmax_iterations = 9\n')
+        self.assertEqual(self.observe(out, env=env).returncode, 0)
+        made = json.load(open(out))
+        self.assertEqual((made["observed"]["config_changed"], made["observed"]["config_files"]["user"]["sha256"]), (["user"], sha256(user)))
+        self.assertEqual(made["config_files"]["user"]["sha256"] != sha256(user), True, "what make recorded stays")
+        # A comparison refuses it; neither field is weighed between two manifests.
+        rec = scored(["silenced"])
+        rec["total"]["scan"] = made["observed"]["scan"]
+        path = self.at("m.json")
+        write_json(path, rec)
+        refusals = compare.own_refusals("A", path, rec, made)
+        self.assertIn("A: the user's configuration file changed during the run of %s: its later steps and its upstream check read another configuration than "
+                      "its manifest names (%s)" % (path, user), refusals)
+        self.assertEqual([k for k, _, _ in compare.unexplained(changed(MANIFEST, observed__config_changed=["given"],
+                                                                       observed__config_files={"given": {"path": "/g", "sha256": "g2"}}), MANIFEST)], [])
+        # The given file, rewritten by a bench's later step, is recorded and refuses nothing.
+        self.assertEqual([r for r in compare.own_refusals("A", path, rec, changed(made, observed__config_changed=["given"])) if "configuration file" in r], [])
 
     def test_diff_names_the_fields_that_differ_and_why_one_is_not_weighed(self):
         a, b = self.at("a.json"), self.at("b.json")

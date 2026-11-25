@@ -14,6 +14,7 @@ import contextlib, io, json, os, re, stat, subprocess, sys, unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import casegen  # noqa: E402
+import compare  # noqa: E402
 import measured  # noqa: E402
 import setscore  # noqa: E402
 # The scan-set fixtures; importing them also gives every git run here a fixed identity and no machine configuration.
@@ -167,6 +168,38 @@ class Guarded(bench.Scratch):
         self.assertEqual(sorted(kept["files"]), sorted(self.listed["paths"]))
         self.assertIsNone(kept["files"]["scripts/later.py"])
         self.assertEqual(kept["digest"], measured.digest(self.root, self.listed))
+
+    def test_a_pinned_check_is_held_to_the_list_its_commit_holds(self):
+        # A list that names no check holds the check by its paths and the
+        # list itself, as the pin's commit holds them, read where the list is.
+        self.assertEqual(self.guard("mark", "--note", "read").returncode, 0)
+        path = os.path.join(self.root, "bench", "measured.json")
+        reviewed = read(path)
+        data = json.loads(reviewed)
+        # A commit whose list no longer holds bench/sets.json, and a later one that puts it back as reviewed.
+        write(path, json.dumps(dict(data, paths=["scripts/score.py", "scripts/later.py"])))
+        self.repo.git("commit", "-q", "-am", "drop the sets from the list")
+        dropped = self.repo.git("rev-parse", "HEAD").strip()
+        write(path, reviewed)
+        self.repo.git("commit", "-q", "-am", "list the sets again")
+        self.assertEqual(self.guard("status").returncode, 0, "the checkout is as reviewed")
+        check = self.at("pins", "upstream_check")
+        write(check, "#!/bin/sh\nexit 0\n")
+        with open(check, "rb") as fh:
+            digest = __import__("hashlib").sha256(fh.read()).hexdigest()
+        pin = {"name": "p", "commit": dropped, "dirty": False, "binaries": {"upstream_check": digest}}
+        write(os.path.join(os.path.dirname(check), "pin.json"), json.dumps(pin))
+        # Built where the list did not hold what the review read: not held, though every path it lists is as reviewed.
+        r = self.guard("gate", "--check", check, "--record", self.at("run.measured"))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("whose measured code is not the reviewed:\n  differs from the review: bench/measured.json, the list of measured paths: "
+                      "its paths or its entries\n", r.stderr)
+        # So for a comparison, which names no list: it is read where the checkout keeps it.
+        held, said = measured.pin_held(self.root, json.loads(reviewed), pin, check)
+        self.assertFalse(held, said)
+        # A pin of the reviewed commit is held.
+        reviewed_at = data["reviewed"]["commit"]
+        self.assertTrue(measured.pin_held(self.root, json.loads(reviewed), dict(pin, commit=reviewed_at), check)[0])
 
     def test_a_marker_its_commit_does_not_hold_reviews_nothing(self):
         self.assertEqual(self.guard("mark", "--note", "read").returncode, 0)
@@ -372,10 +405,66 @@ class CheckCode(bench.Scratch):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("was built from a tree whose check code differed from its commit", r.stderr)
         self.assertIn("  changed: crates/d/src/lib.rs", r.stderr)
+        # A file the pin's commit lacks is in no closure at it, yet a crate
+        # builds what lies in it, and Cargo reads its configuration and the
+        # toolchain file at the root: a pin built with one there is not held.
+        for new in ("crates/b/build.rs", "crates/a/src/extra.rs", ".cargo/config.toml", "rust-toolchain.toml", "rust-toolchain"):
+            r = self.guard("gate", "--check", self.pin(reviewed, dirty=True, untracked=[new]), "--record", self.at("new.measured"))
+            self.assertEqual(r.returncode, 1, (new, r.stdout))
+            self.assertIn("  changed: %s" % new, r.stderr)
+        # One beside a crate the check is not built from, or outside the crates, changes nothing.
+        for new in ("crates/c/build.rs", "notes.txt"):
+            self.assertEqual(self.guard("gate", "--check", self.pin(reviewed, dirty=True, untracked=[new]), "--record", self.at("other.measured")).returncode, 0, new)
         # The crate the check is not built from changes nothing.
         self.change("crates/b/src/lib.rs", "pub fn b() {}\n")
         self.change("crates/c/src/lib.rs", "pub fn c() { other() }\n")
         self.assertEqual(self.guard("gate", "--check-here", "--record", self.at("c.measured")).returncode, 0)
+
+    def test_the_check_the_list_names_is_part_of_what_is_reviewed(self):
+        self.assertEqual(self.guard("mark", "--note", "read").returncode, 0)
+        path = os.path.join(self.root, "bench", "measured.json")
+        reviewed_list = read(path)
+        data = json.loads(reviewed_list)
+        pinned = self.pin(data["reviewed"]["commit"])
+        self.assertEqual(self.guard("gate", "--check", pinned, "--record", self.at("held.measured")).returncode, 0)
+        # The list's own entries are in the digest, as its paths are: a list
+        # that names no check, a blank one or another one is not the list reviewed.
+        for check in (None, {}, {"example": ""}, {"example": "crates/c/examples/other.rs"}):
+            edited = {k: v for k, v in data.items() if k != "check"}
+            if check is not None:
+                edited["check"] = check
+            write(path, json.dumps(edited))
+            self.assertNotEqual(measured.digest(self.root, edited), data["reviewed"]["digest"], check)
+            r = self.guard("status")
+            self.assertEqual(r.returncode, 1, (check, r.stdout))
+            self.assertIn("  changed in the list since the review: `check` ({\"example\": \"crates/a/examples/check.rs\"}, now %s)" % (
+                "absent" if check is None else json.dumps(check, sort_keys=True)), r.stdout)
+            for gate in (("--check-here",), ("--check", pinned)):
+                r = self.guard("gate", *gate, "--record", self.at("edited.measured"))
+                self.assertEqual(r.returncode, 1, (check, gate, r.stdout, r.stderr))
+            # Nor is a review marked on a list that differs from HEAD's in what it holds.
+            r = self.guard("mark", "--note", "read again")
+            self.assertNotEqual(r.returncode, 0, check)
+            self.assertIn("differs from HEAD's in `check`", r.stderr)
+        # The review recorded the check's code: a list that names no check holds none of it.
+        self.assertFalse(measured.pin_held(self.root, {k: v for k, v in data.items() if k != "check"}, measured.pin_of(pinned), pinned)[0])
+        write(path, reviewed_list)
+        self.assertEqual(self.guard("status").returncode, 0)
+        # A run is held to the list it started on: one that names no check by its next step is refused there.
+        record = self.at("run.measured")
+        self.assertEqual(self.guard("gate", "--check", pinned, "--record", record).returncode, 0)
+        write(path, json.dumps({k: v for k, v in data.items() if k != "check"}))
+        r = self.guard("since", record, "--before", "the upstream check of s")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("  changed: bench/measured.json, the list of measured paths: its paths or the check it names\n", r.stderr)
+        # A comparison holds a record to the list its review read, whatever the checkout's list says now.
+        saved = compare.ROOT
+        compare.ROOT = self.root
+        try:
+            now = compare.review_now()
+        finally:
+            compare.ROOT = saved
+        self.assertEqual((now["data"]["check"], now["data"]["reviewed"]), (data["check"], data["reviewed"]))
 
     def test_a_run_that_builds_its_check_here_is_held_to_the_check_s_code_it_started_on(self):
         self.assertEqual(self.guard("mark", "--note", "read").returncode, 0)
@@ -386,6 +475,30 @@ class CheckCode(bench.Scratch):
         r = self.guard("since", record, "--before", "the upstream check of s")
         self.assertEqual(r.returncode, 1)
         self.assertIn("  changed: crates/d/src/new.rs (new since)\nrefusing the upstream check of s", r.stderr)
+
+    def test_a_check_built_here_is_held_by_its_hash_once_built(self):
+        self.assertEqual(self.guard("mark", "--note", "read").returncode, 0)
+        record = self.at("run.measured")
+        self.assertEqual(self.guard("gate", "--check-here", "--record", record).returncode, 0)
+        binary = self.at("target", "release", "examples", "upstream_check")
+        write(binary, "#!/bin/sh\nexit 0\n")
+        r = self.guard("built", record, "--check", binary)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        kept = json.loads(read(record))
+        self.assertEqual((kept["check"]["path"], kept["check"]["sha256"]), (binary, measured.sha(b"#!/bin/sh\nexit 0\n")))
+        self.assertEqual(self.guard("since", record, "--before", "the upstream check of s").returncode, 0)
+        # Built again in the target directory during the run, from code changed and put back: what checks is not what the run started with.
+        write(binary, "#!/bin/sh\nexit 1\n")
+        r = self.guard("since", record, "--before", "the upstream check of s")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("  changed: the upstream check %s\nrefusing the upstream check of s" % binary, r.stderr)
+        self.assertIn("the upstream check built here from that code: %s" % binary, self.guard("said", record).stdout)
+        # A run given its check builds none.
+        given = self.at("given.measured")
+        self.assertEqual(self.guard("gate", "--unreviewed", "--check", binary, "--record", given).returncode, 0)
+        r = self.guard("built", given, "--check", binary)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("held an upstream check it was given", r.stderr)
 
 
 class GuardedRun(bench.ScanSet):
@@ -458,6 +571,17 @@ class GuardedRun(bench.ScanSet):
         self.assertEqual(len(queues), 1, os.listdir(results))
         self.assertIn('"id": "elsewhere"', read(os.path.join(results, queues[0])))
         self.assertIn("measurement code: as reviewed", self.said())
+        # Under the sums, which code summed them: the code the run started on, which a review held.
+        digest = measured.digest(self.root, {"paths": ["bench/sets.json", "scripts/setscore.py", "scripts/setbench.sh"]})
+        self.assertIn("\nsummed by measurement code %s (scripts/measured.py digest), as its run started on it, which a review held\n" % digest[:12], r.stdout)
+        # Summed by hand, by code changed since the review: said, never refused.
+        record = next(os.path.join(results, f) for f in os.listdir(results) if f.endswith("-s.json"))
+        with open(os.path.join(self.root, "scripts", "setscore.py"), "a") as fh:
+            fh.write("# changed after the review\n")
+        r = python(os.path.join(self.root, "scripts", "setscore.py"), "--summary", record)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("(scripts/measured.py digest), which no review holds now (scripts/measured.py status says what changed)\n", r.stdout)
+        self.assertTrue(r.stdout.splitlines()[-1].startswith("summed by measurement code "), r.stdout)
 
     def test_a_run_on_changed_measurement_code_is_refused_unless_told_and_then_says_so(self):
         with open(os.path.join(self.root, "scripts", "setscore.py"), "a") as fh:
@@ -582,7 +706,36 @@ class GuardedRun(bench.ScanSet):
         r = self.setbench("--until", "reproduction", "--unreviewed", env={"NGNOMES_UPSTREAM_CHECK": unpinned})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.recorded_review(), (False, {"by": "gate", "unreviewed": True, "check": self.hash_of(unpinned)}))
-        self.assertIn("which no review held when it scored them (or its run's gate did not hold the upstream check or the sets file to it)", r.stdout)
+        self.assertIn("which no review held when it scored them (or its run's gate did not hold the upstream check, the check record read or the sets file to it)", r.stdout)
+
+    def test_a_score_is_held_only_to_a_check_record_the_gate_s_check_wrote(self):
+        pinned = self.pinned_check()
+        r = self.setbench("--until", "reproduction", env={"NGNOMES_UPSTREAM_CHECK": pinned})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        results = os.path.join(self.work, "results")
+        gate = next(os.path.join(results, f) for f in os.listdir(results) if f.endswith(".measured"))
+        record = self.checked([{"case": "in-fill", "silenced": ["r-fill"], "silent_unreached": []}, {"case": "in-copy", "silenced": [], "silent_unreached": []}])
+
+        def score(binary):
+            with open(record) as fh:
+                data = json.load(fh)
+            data.pop("binary", None)
+            if binary is not None:
+                data["binary"] = binary
+            with open(record, "w") as fh:
+                json.dump(data, fh)
+            r = python(os.path.join(self.root, "scripts", "setscore.py"), self.sets, "s", self.scan, os.path.join(self.work, "src", "p"), "--checked", record,
+                       "--gate", gate, "--json", self.at("by-hand.json"), "--quiet")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(self.at("by-hand.json")) as fh:
+                total = json.load(fh)["total"]
+            return total["reviewed"], total["review"].get("check_record_held"), (total["check_binary"] or {}).get("sha256")
+
+        # Written by the check the gate held: held, and the record names it.
+        self.assertEqual(score({"path": pinned, "sha256": self.hash_of(pinned), "pin": "unpinned"}), (True, True, self.hash_of(pinned)))
+        # Written by another binary, or by one that named none: what decided `silenced` is not the check the gate held.
+        self.assertEqual(score({"path": "/elsewhere/upstream_check", "sha256": "f" * 64, "pin": "unpinned"}), (False, False, "f" * 64))
+        self.assertEqual(score(None), (False, False, None))
 
     def hash_of(self, path):
         with open(path, "rb") as fh:
@@ -650,6 +803,21 @@ class GuardedRun(bench.ScanSet):
         made = next((f for f in os.listdir(results) if f.endswith("-s.manifest.json")), None)
         self.assertIsNotNone(made, r.stderr + str(os.listdir(results)))
         self.assertEqual(json.loads(read(os.path.join(results, made)))["binaries"]["ngnomes"]["path"], os.path.join(built, "release", "ngnomes"))
+
+    def test_a_check_built_here_is_named_by_its_hash_in_the_run_s_gate_record(self):
+        # A cargo that builds the scanner's stand-in and a stand-in check in a target directory of its own.
+        built, tools = self.at("cargo-target"), self.at("tools")
+        write(os.path.join(tools, "cargo"), "#!/bin/sh\nif [ \"$1\" = metadata ]; then printf '{\"target_directory\": \"%s\"}\\n'; exit 0; fi\n"
+              "case \"$*\" in *upstream_check*) mkdir -p '%s/release/examples' && printf '#!/bin/sh\\nexit 0\\n' > '%s/release/examples/upstream_check' "
+              "&& chmod +x '%s/release/examples/upstream_check' ;; esac\n" % (built, built, built, built))
+        os.chmod(os.path.join(tools, "cargo"), 0o755)
+        r = self.setbench("--until", "reproduction", env=dict(os.environ, PATH=tools + os.pathsep + os.environ["PATH"], NGNOMES_UPSTREAM_CHECK=""))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        check = os.path.join(built, "release", "examples", "upstream_check")
+        results = os.path.join(self.work, "results")
+        kept = json.loads(read(next(os.path.join(results, f) for f in os.listdir(results) if f.endswith(".measured"))))
+        self.assertEqual((kept["check"]["path"], kept["check"]["sha256"]), (check, self.hash_of(check)))
+        self.assertEqual(self.recorded_review(), (True, {"by": "gate", "unreviewed": False, "check": self.hash_of(check)}))
 
     def test_a_limit_on_reproduction_read_from_changed_code_is_refused(self):
         r = self.setbench("--until", "reproduction", env=dict(self.editing(), NGNOMES_UPSTREAM_CHECK=self.pinned_check()))

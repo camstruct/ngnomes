@@ -1,5 +1,5 @@
 {
-  "_comment": "The cases bench/sets-history.json is generated from (scripts/setbench.sh --generate --cases bench/cases-history.json --dev libxi --per-project 2 --unique-against bench/sets.json -o bench/sets-history.json): bench/known.json's cases of gnutls, krb5 and libxi, and the cases scripts/selfbench.sh -n 24 wrote from each of those projects' own history on 2026-11-16, each project's clone at the commit that day. A self case whose fixing commit a known case names is left out, and records that name one fixing commit are one case (`also`, `cves`). A `\u2026-self-\u2026` case is a commit nobody reviewed.",
+  "_comment": "The cases bench/sets-history.json is generated from (scripts/setbench.sh --generate --cases bench/cases-history.json --dev libxi --per-project 2 --unique-against bench/sets.json -o bench/sets-history.json): bench/known.json's cases of gnutls, krb5 and libxi, and the cases scripts/selfbench.sh -n 24 wrote from each of those projects' own history on 2026-11-16, each project's clone at the commit that day. A self case whose fixing commit is one a known case names (any of its `fixes`) is left out, and records that name one fixing commit are one case (`also`, `cves`). A `\u2026-self-\u2026` case is a commit nobody reviewed.",
   "cases": [
     {
       "id": "gnutls-cve-2025-9820",
@@ -52,14 +52,18 @@
       "repo": "https://gitlab.com/gnutls/gnutls",
       "fix": "77228f2d1ac207d2f894e5a168fbb47e5378e42f",
       "fixed_on": "2026-04-29",
-      "file": "lib/auth/rsa_psk.c,lib/auth/rsa.c",
-      "function": "_gnutls_proc_rsa_psk_client_kx,proc_rsa_client_kx",
+      "file": "lib/auth/rsa_psk.c,lib/auth/rsa.c,lib/pkcs11_privkey.c",
+      "function": "_gnutls_proc_rsa_psk_client_kx,proc_rsa_client_kx,_gnutls_pkcs11_privkey_decrypt_data2",
       "family": "any",
       "strict": "\\b(rsa_key_bits|gnutls_privkey_get_pk_algorithm|selected_key|gnutls_assert_val|GNUTLS_E_DECRYPTION_FAILED|key_bits)\\b",
       "cve": "CVE-2026-5260",
       "note": "Gnutls: gnutls: information disclosure via heap overread in rsa key exchange: A remote attacker, by sending an extremely short premaster secret during an RSA key exchange to a server using an RSA key backed by a PKCS#11 token, could trigger a short heap overread.",
       "vulnerable": "77228f2d1ac207d2f894e5a168fbb47e5378e42f^",
       "fixed": "cf6bdc5e4df49e5583d3fb4d2296779785f10683",
+      "fixes": [
+        "77228f2d1ac207d2f894e5a168fbb47e5378e42f",
+        "cf6bdc5e4df49e5583d3fb4d2296779785f10683"
+      ],
       "cwe": "CWE-126",
       "severity": "high"
     },
@@ -84,12 +88,16 @@
       "fix": "f01e21441e29052a6f0963840794c41d3b3ee66d",
       "fixed_on": "2026-04-29",
       "file": "lib/buffers.c",
-      "function": "merge_handshake_packet",
+      "function": "merge_handshake_packet,handshake_compare",
       "family": "any",
       "cve": "CVE-2026-42009",
       "note": "Gnutls: gnutls: denial of service via dtls packet reordering vulnerability: A remote attacker could exploit an issue in the Datagram Transport Layer Security (DTLS) packet reordering logic.",
       "vulnerable": "f01e21441e29052a6f0963840794c41d3b3ee66d^",
       "fixed": "f341441fad91142897d83b44a175ffc8f925b76f",
+      "fixes": [
+        "f01e21441e29052a6f0963840794c41d3b3ee66d",
+        "f341441fad91142897d83b44a175ffc8f925b76f"
+      ],
       "cwe": "CWE-475",
       "severity": "high"
     },
@@ -192,7 +200,7 @@
       "file": "src/lib/kdb/keytab.c",
       "function": "krb5_ktkdb_get_entry",
       "family": "any",
-      "strict": "\\b(krb5_keyblock|krb5_dbe_decrypt_key_data|key_data|krb5_c_enctype_compare|similar|memset|krb5_free_keyblock_contents)\\b",
+      "strict": "\\b(krb5_dbe_decrypt_key_data|key_data|krb5_c_enctype_compare|similar|krb5_keyblock|memset|krb5_free_keyblock_contents)\\b",
       "cve": "CVE-2026-112317",
       "note": "Krb5: mit krb5 kdc unauthenticated memory leak dos in kdb keytab key decryption error path: krb5_ktkdb_get_entry() in lib/kdb/keytab.c in MIT Kerberos 5 (aka krb5) 1.2.8 and later does not free decrypted key material when a post-decryption check fails, which allows remote attackers to cause a denial of service (memory leak in the KDC or kadmind) via requests that repeatedly trigger key decryption ",
       "cwe": "CWE-772",
@@ -222,7 +230,7 @@
       "file": "src/lib/kadm5/kadm_rpc_xdr.c,src/lib/rpc/authgss_prot.c,src/lib/rpc/auth_gssapi_misc.c",
       "function": "xdr_krb5_tl_data,xdr_rpc_gss_wrap_data,xdr_gss_buf,xdr_setkey3_arg,xdr_rpc_gss_unwrap_data,auth_gssapi_unwrap_data,xdr_nullstring,xdr_krb5_key_data_nocontents,xdr_cprinc3_arg,xdr_chpass3_arg,xdr_setkey_arg,xdr_setkey4_arg",
       "family": "any",
-      "strict": "\\b(GSSRPC_MAX_ELEMENT_SIZE|tl_data_contents|GSSRPC_MAX_ARRAY_COUNT|n_keys|length|salt|mem_budget|GSSRPC_MAX_MESSAGE_SIZE)\\b",
+      "strict": "\\b(tl_data_contents|n_keys|length|salt|GSSRPC_MAX_ELEMENT_SIZE|GSSRPC_MAX_ARRAY_COUNT|mem_budget|GSSRPC_MAX_MESSAGE_SIZE)\\b",
       "cve": "CVE-2026-112319",
       "note": "Krb5: mit krb5 kadmind authenticated memory exhaustion dos via unbounded rpc xdr allocation: The GSS-RPC layer in MIT Kerberos 5 (aka krb5) does not enforce size limits on XDR-decoded data, which allows remote authenticated users to cause a denial of service (memory exhaustion or excessive CPU consumption in kadmind) via crafted RPC requests that trigger unbounded memory allocations during XDR dec",
       "cwe": "CWE-770",
@@ -288,7 +296,7 @@
       "file": "src/lib/krb5/asn.1/asn1_encode.c",
       "function": "decode_sequence_of",
       "family": "any",
-      "strict": "\\b(ASN1_BAD_ID|k5calloc|realloc|memset)\\b",
+      "strict": "\\b(ASN1_BAD_ID|realloc|memset|k5calloc)\\b",
       "cve": "CVE-2026-119079",
       "note": "Krb5: mit krb5 kdc unauthenticated cpu dos via quadratic asn.1 sequence of decoding: decode_sequence_of() in lib/krb5/asn.1/asn1_encode.c in MIT Kerberos 5 (aka krb5) 1.11 and later grows the decoded element array one entry at a time, which allows remote attackers to cause a denial of service (CPU consumption in the KDC) by sending an unauthenticated AS-REQ or TGS-REQ with a large number of elemen",
       "cwe": "CWE-408",
@@ -303,7 +311,7 @@
       "file": "src/XQueryDv.c",
       "function": "XQueryDeviceState",
       "family": "any",
-      "strict": "\\b(xKeyState|xButtonState|nvals|needed|xValuatorState|XValuatorState|CARD32|UnlockDisplay)\\b",
+      "strict": "\\b(XValuatorState|xKeyState|xButtonState|nvals|needed|xValuatorState|CARD32|UnlockDisplay)\\b",
       "cve": "CVE-2026-93541",
       "note": "Out-of-bounds read in libXi's XQueryDeviceState(): An out-of-bounds read in libXi's XQueryDeviceState() in libXi before 1.8.4 could be used by a.",
       "cwe": "CWE-125",
@@ -333,7 +341,7 @@
       "file": "src/XExtInt.c",
       "function": "size_classes,wireToDeviceChangedEvent,copy_classes",
       "family": "any",
-      "strict": "\\b(limits|validate_class_payload|cls_len|xXIButtonInfo|mask_size|need|SIZE_MAX|xXIKeyInfo)\\b",
+      "strict": "\\b(validate_class_payload|cls_len|xXIButtonInfo|mask_size|need|SIZE_MAX|xXIKeyInfo|xXIValuatorInfo)\\b",
       "cve": "CVE-2026-93543",
       "note": "Out-of-bounds read in libXi's XI2 class parser: An out-of-bounds read in libXi's XI2 class parser in libXi before 1.8.4 could be used by malicious X servers to crash an attached X client.",
       "cwe": "CWE-125",
@@ -363,7 +371,7 @@
       "file": "src/XListDev.c",
       "function": "XListInputDevices",
       "family": "any",
-      "strict": "\\b(Bool|free_sclist|False|name_len|True|memcpy|XFree)\\b",
+      "strict": "\\b(memcpy|Bool|free_sclist|False|name_len|True|XFree)\\b",
       "cve": "CVE-2026-93545",
       "note": "Out-of-bounds read in libXi's XListInputDevices(): An out-of-bounds read in libXi's XListInputDevices() in libXi before 1.8.4 could be used by malicious X servers to crash an attached X client.",
       "cwe": "CWE-125",
@@ -393,7 +401,7 @@
       "file": "src/XExtInt.c",
       "function": "wireToDeviceEvent,XInputWireToCookie,wireToRawEvent,wireToHierarchyChangedEvent,wireToEnterLeave,wireToBarrierEvent,wireToDeviceChangedEvent,wireToTouchOwnershipEvent,wireToPinchEvent,wireToSwipeEvent",
       "family": "any",
-      "strict": "\\b(xXIDeviceEvent|event_bytes|xXIHierarchyEvent|xXIRawEvent|xXIEnterEvent|xXITouchOwnershipEvent|xXIBarrierEvent|xXIGesturePinchEvent)\\b",
+      "strict": "\\b(xXIDeviceEvent|xXIHierarchyEvent|xXIRawEvent|xXIEnterEvent|xXITouchOwnershipEvent|xXIBarrierEvent|xXIGesturePinchEvent|xXIGestureSwipeEvent)\\b",
       "cve": "CVE-2026-94282",
       "note": "Out-of-bounds read in libXi's XI2 enter/leave/focus cookie conversion: An out-of-bounds read in libXi's XI2 enter/leave/focus cookie conversion in libXi before 1.8.4 could be used by malicious X server to crash an attached X client.",
       "cwe": "CWE-125",
@@ -434,7 +442,7 @@
       "file": "src/plugins/preauth/pkinit/pkinit_crypto_openssl.c",
       "function": "crypto_retrieve_X509_sans",
       "family": "any",
-      "strict": "\\b(otype|ASN1_TYPE|ovalue|asn1string_to_data|otherName|sequence|type_id|V_ASN1_SEQUENCE)\\b",
+      "strict": "\\b(asn1string_to_data|otherName|sequence|type_id|otype|ASN1_TYPE|ovalue|V_ASN1_SEQUENCE)\\b",
       "kind": "found by tooling",
       "note": "Check type of otherName value in PKINIT SAN code"
     },
@@ -469,10 +477,10 @@
       "repo": "https://github.com/krb5/krb5",
       "fix": "ffb49b20a30c01ac799e2444542fc9dc748ff8db",
       "fixed_on": "2026-11-05",
-      "file": "src/lib/krb5/krb/t_pac.c",
-      "function": "main",
+      "file": "src/lib/krb5/krb/pac.c",
+      "function": "krb5_pac_verify_ext,verify_pac_checksums",
       "family": "any",
-      "strict": "\\b(include|test_pac_verify_marks_verified|krb5_const_principal|wrong|verified|KRB5KRB_AP_ERR_MODIFIED|KRB5KRB_AP_WRONG_PRINC|nbuffers)\\b",
+      "strict": "\\b(k5_pac_validate_client)\\b",
       "kind": "security",
       "note": "Check PAC server checksum verification result"
     },
@@ -485,7 +493,7 @@
       "file": "src/lib/krb5/ccache/cc_mslsa.c",
       "function": "KerbExternalNameToMITPrinc,UnicodeStringToMITPrinc,MSCredToMITCred",
       "family": "any",
-      "strict": "\\b(wcsncpy_s|wcscat_s|Names)\\b",
+      "strict": "\\b(Names|wcsncpy_s|wcscat_s)\\b",
       "kind": "memory",
       "note": "Use safe string copies in MSLSA ccache type"
     },
@@ -498,7 +506,7 @@
       "file": "src/lib/krb5/os/dnsglue.c",
       "function": "k5_try_realm_txt_rr",
       "family": "any",
-      "strict": "\\b(PDNS_RECORD|records|ERROR_SUCCESS|pNext|wType|DNS_TYPE_TEXT|Data|dwStringCount)\\b",
+      "strict": "\\b(PDNS_RECORD|ERROR_SUCCESS|DnsRecordListFree|DnsFreeRecordList|records|pNext|wType|DNS_TYPE_TEXT)\\b",
       "kind": "found by tooling",
       "note": "Check TXT lookup results on Windows"
     },
@@ -511,7 +519,7 @@
       "file": "src/kadmin/server/misc.c",
       "function": "schpw_util_wrapper",
       "family": "any",
-      "strict": "\\b(kadm5_principal_ent_rec|lockdown|auth|OP_CPW|kadm5_chpass_principal_util|new_pw|ret_pw|KADM5_AUTH_CHANGEPW)\\b",
+      "strict": "\\b(auth|OP_CPW|kadm5_chpass_principal_util|new_pw|ret_pw|KADM5_AUTH_CHANGEPW|kadm5_principal_ent_rec|lockdown)\\b",
       "kind": "fix",
       "note": "Enforce lockdown bit in password change server"
     },
@@ -524,7 +532,7 @@
       "file": "src/kdc/kdc_util.c",
       "function": "asn1length,fetch_asn1_field",
       "family": "any",
-      "strict": "\\b(sublen|savelen|asn1_id_tag|ASN1_ID_TAG|terminating|octets|returned|since)\\b",
+      "strict": "\\b(sublen|savelen|asn1_id_tag|ASN1_ID_TAG)\\b",
       "kind": "security",
       "note": "Prevent KDC read overrun in ASN.1 decoder"
     },
@@ -550,7 +558,7 @@
       "file": "src/lib/krb5/os/lock_file.c",
       "function": "ofdlock,krb5_lock_file",
       "family": "any",
-      "strict": "\\b(defined|__linux__|__WORDSIZE|syscall|SYS_fcntl64|USE_FCNTL64|fcntl|flock64)\\b",
+      "strict": "\\b(__linux__|__WORDSIZE|SYS_fcntl64|USE_FCNTL64|fcntl|syscall|flock64|fcntl_lock_st)\\b",
       "kind": "concurrency",
       "note": "Work around glibc OFD lock bug on 32-bit Linux"
     },
@@ -589,7 +597,7 @@
       "file": "src/windows/leashdll/krb5routines.c",
       "function": "MultiInputDialog",
       "family": "any",
-      "strict": "\\b(TEMPLATE_SIZE|CHECK_SPACE|base|BYTE|ptrdiff_t|error|CHECK_SPACE_WORDS|WORD)\\b",
+      "strict": "\\b(GlobalAlloc|GMEM_ZEROINIT|LPDLGTEMPLATE|GlobalLock|TEMPLATE_SIZE|CHECK_SPACE|base|BYTE)\\b",
       "kind": "memory",
       "note": "Add space checks in Leash_krb5_kinit() prompter"
     },
@@ -602,7 +610,7 @@
       "file": "src/lib/krb5/ccache/cc_api_macos.c",
       "function": "api_macos_ptcursor_free,api_macos_close,get_primary_name",
       "family": "any",
-      "strict": "\\b(k5_once_t|first_use_once|K5_ONCE_INIT|pid_t|first_use_pid|record_first_use|getpid|krb5_boolean)\\b",
+      "strict": "\\b(cc_credentials_iterator_release|cc_ccache_iterator_release|k5_once_t|first_use_once|K5_ONCE_INIT|pid_t|first_use_pid|record_first_use)\\b",
       "kind": "found by tooling",
       "note": "Avoid the macOS API ccache in forked children"
     },
@@ -628,7 +636,7 @@
       "file": "src/lib/rpc/svc_auth_gss.c",
       "function": "svcauth_gss_accept_sec_context,gssrpc__svcauth_gss",
       "family": "any",
-      "strict": "\\b(gss_release_name|GSS_C_NO_NAME|GSS_C_NO_CONTEXT)\\b",
+      "strict": "\\b(GSS_C_NO_CONTEXT|gss_release_name|GSS_C_NO_NAME)\\b",
       "kind": "fix",
       "note": "Fix leaks in lifecycle of RPCSEC_GSS context"
     },
@@ -767,7 +775,7 @@
       "file": "lib/str-iconv.c",
       "function": "change_u16_endianness,_gnutls_ucs2_to_utf8,_gnutls_utf8_to_ucs2",
       "family": "any",
-      "strict": "\\b(units|memcpy|nrm_size)\\b",
+      "strict": "\\b(memcpy|units|nrm_size)\\b",
       "kind": "fix",
       "note": "str-iconv: convert the NFC-normalized UTF-16 in _gnutls_utf8_to_ucs2"
     },
@@ -836,18 +844,6 @@
       "note": "lib/pkcs11: Fix DSA private key type fetching"
     },
     {
-      "id": "gnutls-self-cf6bdc5e",
-      "project": "gnutls",
-      "repo": "https://gitlab.com/gnutls/gnutls",
-      "fix": "cf6bdc5e4df49e5583d3fb4d2296779785f10683",
-      "fixed_on": "2026-04-29",
-      "file": "lib/pkcs11_privkey.c",
-      "function": "_gnutls_pkcs11_privkey_decrypt_data2",
-      "family": "any",
-      "kind": "security",
-      "note": "lib/pkcs11_privkey: guard against overreading on short ciphertexts"
-    },
-    {
       "id": "gnutls-self-d908ba05",
       "project": "gnutls",
       "repo": "https://gitlab.com/gnutls/gnutls",
@@ -894,7 +890,7 @@
       "file": "lib/ext/pre_shared_key.c",
       "function": "server_recv_params,client_send_params",
       "family": "any",
-      "strict": "\\b(_gnutls_free_temp_key_datum|_gnutls_free_key_datum|_gnutls_free_datum)\\b",
+      "strict": "\\b(_gnutls_free_temp_key_datum|_gnutls_free_datum|_gnutls_free_key_datum)\\b",
       "kind": "leak",
       "note": "pre_shared_key: fix memleak when retrying with different binder algo"
     },
@@ -1032,7 +1028,7 @@
       "file": "src/XExtInt.c",
       "function": "XInputWireToEvent,_XiCheckExtInit",
       "family": "any",
-      "strict": "\\b(XPointer|Xmalloc|Xcalloc|find_class|which|current|ValuatorClass|KeyClass)\\b",
+      "strict": "\\b(XPointer|Xmalloc|ValuatorClass|KeyClass|bstev|ButtonClass|Xcalloc|find_class)\\b",
       "kind": "memory",
       "note": "Discard Valuator/Key/ButtonStateNotify without the preceeding events"
     },
