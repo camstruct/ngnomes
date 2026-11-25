@@ -112,7 +112,7 @@ fn parse_signal(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
     // process can share its first line (ThreadSanitizer's carries only the
     // process id), so it is found by its place, never by its words.
     let at = primary.as_ref().and_then(|(_, at)| *at);
-    let mut observed = parse_primary(out, &text, assertion, primary);
+    let mut observed = parse_primary(out, &text, assertion, primary, tree_markers);
     if let (Some(sig), Some(at)) = (observed.signature.as_ref(), at) {
         let (released, allocated) = histories(&text, at, sig, tree_markers);
         (observed.released, observed.allocated) = (released, allocated);
@@ -136,14 +136,21 @@ fn parse_signal(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
 /// What ended the run: the first report that does not let a run go on, an
 /// assertion, a timeout or a deadly signal. A sanitizer's report comes
 /// with the line it begins on, when that line was kept.
-fn parse_primary(out: &CommandOutput, text: &str, assertion: Option<&str>, primary: Option<Placed>) -> Observed {
+fn parse_primary(out: &CommandOutput, text: &str, assertion: Option<&str>, primary: Option<Placed>, tree_markers: &[&str]) -> Observed {
     if let Some((mut sig, at)) = primary {
         // An assertion that ASan reported as ABRT (handle_abort=1) is an
         // assertion failure with a stack trace, not a sanitizer error.
         if let (Some(line), true) = (assertion, sig.kind == "ABRT" || sig.kind == "SIGABRT") {
-            let mut frames = assertion_frame(line).into_iter().collect::<Vec<_>>();
-            for f in sig.frames.drain(..) {
-                if !frames.contains(&f) && !f.starts_with("abort ") && !f.starts_with("__assert") {
+            let stack: Vec<String> = sig.frames.drain(..).filter(|f| !f.starts_with("abort ") && !f.starts_with("__assert")).collect();
+            let message = assertion_frame(line);
+            // The message's place is what its words say; the abort's own
+            // stack says who raised it. One whose words name a file of the
+            // tree and whose stack's innermost frame is the reproducer's
+            // own was raised by the reproducer, whatever place it names.
+            let named_in_tree = message.as_deref().and_then(frame_path).is_some_and(|p| tree_markers.is_empty() || placed(p, tree_markers).0.is_some());
+            let mut frames = if named_in_tree && stack.first().is_some_and(|f| is_driver_frame(f)) { Vec::new() } else { message.into_iter().collect::<Vec<_>>() };
+            for f in stack {
+                if !frames.contains(&f) {
                     frames.push(f);
                 }
             }
@@ -1689,6 +1696,31 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         let uaf = CrashSignature { tool: "asan".into(), kind: "heap-use-after-free".into(), frames: vec!["suffix_object cJSON.c:2001".into(), "main .ngnomes-repro/repro.c:8".into()], headline: String::new() };
         assert!(!driver_raised(&uaf));
         assert!(family_matches(CweFamily::Pointer, &Observed { outcome: ReproOutcome::SanitizerError, signature: Some(uaf), report: String::new(), ..Default::default() }), "dangling pointers are in the pointer family");
+    }
+
+    /// An assertion's message says what place its words give; the abort's
+    /// own stack says who raised it. A message that names a file of the
+    /// tree, raised where the reproducer's own code is the innermost frame,
+    /// is the reproducer's, whatever function it names; the target's own
+    /// assertion keeps its place, and one raised outside the tree keeps the
+    /// message's.
+    #[test]
+    fn an_assertion_the_driver_raised_is_the_drivers_whatever_its_words_name() {
+        let markers = ["/work", ".ngnomes-repro", "src/pkt.c"];
+        let abort = |stack: &str| format!("assertfail: src/pkt.c:9: pkt_parse: Assertion `n <= 64' failed.\n==7==ERROR: AddressSanitizer: ABRT on unknown address 0x03e80000002a (pc 0x7f1 bp 0x7f sp 0x7f T0)\n    #0 0x7f1 in __pthread_kill_implementation (/usr/lib/libc.so.6+0x1)\n    #1 0x7f2 in raise (/usr/lib/libc.so.6+0x2)\n    #2 0x7f3 in abort (/usr/lib/libc.so.6+0x3)\n    #3 0x7f4 in __assert_fail (/usr/lib/libc.so.6+0x4)\n{stack}\nSUMMARY: AddressSanitizer: ABRT (/usr/lib/libc.so.6+0x1) in __pthread_kill_implementation\n");
+        // A driver that called the C library's assertion routine itself, naming the target's place.
+        let o = parse(&out(Some(1), &abort("    #4 0x55 in main /work/.ngnomes-repro/repro.c:5:3\n"), false), &markers);
+        let s = o.signature.unwrap();
+        assert_eq!((o.outcome, s.frames.clone()), (ReproOutcome::AssertionFailure, vec!["main .ngnomes-repro/repro.c:5".to_string()]));
+        assert!(driver_raised(&s), "{s:?}");
+        // The target's own assertion: its stack holds its place.
+        let o = parse(&out(Some(1), &abort("    #4 0x55 in pkt_parse /work/src/pkt.c:9:5\n    #5 0x56 in main /work/.ngnomes-repro/repro.c:5:3\n"), false), &markers);
+        let s = o.signature.unwrap();
+        assert!(!driver_raised(&s) && s.frames.first().map(String::as_str) == Some("pkt_parse src/pkt.c:9"), "{s:?}");
+        // One a library outside the tree raised keeps the message's place.
+        let outside = abort("    #4 0x55 in main /work/.ngnomes-repro/repro.c:5:3\n").replace("src/pkt.c:9: pkt_parse", "/usr/include/lib/list.h:40: list_check");
+        let s = parse(&out(Some(1), &outside, false), &markers).signature.unwrap();
+        assert_eq!(s.frames.first().map(String::as_str), Some("list_check /usr/include/lib/list.h:40"), "{s:?}");
     }
 
     /// A use after free's report names the stack that released the block,

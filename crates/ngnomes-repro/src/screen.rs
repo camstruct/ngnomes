@@ -44,6 +44,10 @@ pub const DENIED_CALLS: &[&str] = &[
     // The system and privileges.
     "ptrace", "mount", "umount", "umount2", "chroot", "pivot_root", "unshare", "setns", "setuid", "setgid", "seteuid", "setegid", "setreuid", "setregid", "setresuid", "setresgid",
     "reboot", "kexec_load", "kexec_file_load", "init_module", "finit_module", "delete_module", "ioperm", "iopl",
+    // The C library's assertion messages, which name the file, the line
+    // and the function they are given: called by a reproducer, a report
+    // the target's own assertion would print. `assert()` is the driver's.
+    "__assert_fail", "__assert_perror_fail", "__assert", "__assert2", "__assert_rtn",
 ];
 
 /// The extensions the compilers take as C, C++, Objective-C or one of
@@ -2702,6 +2706,18 @@ mod tests {
 
     fn include(directive: &str, form: Form, path: &str) -> Include {
         Include { directive: directive.into(), form, path: path.into() }
+    }
+
+    /// A reproducer calls none of the C library's assertion routines: given
+    /// the target's file, line and function, they print the message the
+    /// target's own assertion would. Its own `assert()` stays its own.
+    #[test]
+    fn a_reproducer_raises_no_assertion_in_the_targets_name() {
+        for call in ["__assert_fail(\"n <= 64\", \"src/pkt.c\", 9, \"pkt_parse\");", "__assert(\"pkt_parse\", \"src/pkt.c\", 9);", "__assert_perror_fail(1, \"src/pkt.c\", 9, \"pkt_parse\");", "void (*f)(const char *, const char *, unsigned, const char *) = __assert_fail; f(\"x\", \"src/pkt.c\", 9, \"pkt_parse\");"] {
+            let src = format!("#include <assert.h>\n#include \"pkt.h\"\nint main(void) {{ {call} return 0; }}\n");
+            assert!(screen(".ngnomes-repro/repro.c", &src).is_some_and(|why| why.contains("__assert")), "{call}");
+        }
+        assert_eq!(screen(".ngnomes-repro/repro.c", "#include <assert.h>\n#include \"pkt.h\"\nint main(void) { assert(pkt_parse(0, 0, 3) == 0); return 0; }\n"), None);
     }
 
     /// The screen reads a source as the compiler does: a spliced line is
