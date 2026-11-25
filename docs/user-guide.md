@@ -1141,7 +1141,9 @@ since) or before records named that code, a record held to no review
 whose run's gate held another upstream check than its manifest names,
 a record whose check record was written by another binary than its
 manifest names, or names none (the check record names the binary that
-wrote it: run the check the manifest names and score the record again),
+wrote it: run the check the manifest names and score the record again;
+a record whose reproduction left no reproducer the check can run read
+no check record, and is compared),
 records scored with different windows around a changed line (`at the
 fix` is one rule in a comparison), a staged repeat's record without
 what its staged layers did, a record of

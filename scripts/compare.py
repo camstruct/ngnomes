@@ -40,7 +40,9 @@ fields):
     its manifest names, and one checked by another binary than its
     manifest names, or by a check record that names no binary (written
     before the check named itself): the binary that decided `silenced` is
-    then not the one recorded;
+    then not the one recorded. A record whose reproduction left nothing
+    to check (no reproducer the check can run) read no check's findings:
+    nothing was silenced and nothing could be, and it is compared;
   - records scored with different windows around a changed line
     (setscore.py --window): `at the fix` is one rule in a comparison;
   - a staged repeat's record without what its staged layers did (its
@@ -53,8 +55,9 @@ fields):
     `patch.complete`), which read as not patched;
   - a record of a run that reproduced whose reproducers were not run with
     the fixes in (no check, a check made before its reproducers, or one
-    that could run none of them): one such record would turn the whole
-    comparison from `silenced` to the place of the fix;
+    that could run none of them, where the reproduction left some the
+    check can run): one such record would turn the whole comparison from
+    `silenced` to the place of the fix;
   - any field in which two manifests of one arm differ;
   - any field in which a manifest of one arm differs from one of the
     other outside the named factors. A factor is a manifest path
@@ -563,7 +566,9 @@ def own_refusals(name, path, rec, man):
     repeat's record without what its staged layers did; its run left
     clusters untried or cut short, or ran reproduction with no word of how
     it ended, or its patch layer left clusters untried or cut short; or its
-    reproduction ran and its reproducers were not run with the fixes in."""
+    reproduction ran and its reproducers were not run with the fixes in. A
+    record whose reproduction left nothing to check is checked, by no
+    binary."""
     out = []
     total = rec["total"]
     seen = man["observed"].get("scan")
@@ -595,8 +600,11 @@ def own_refusals(name, path, rec, man):
     if gate_check and gate_check != named:
         out.append("%s: %s was scored by a run whose gate held another upstream check (%s) than its manifest names (%s): the check that decided its "
                    "`silenced` is not the one recorded" % (name, path, manifest.shown(gate_check, 16), manifest.shown(named, 16)))
-    # And the binary that wrote the check record a checked record read is that check.
-    if checked(total):
+    # And the binary that wrote the check record a checked record read is
+    # that check. A record whose reproduction left no reproducer the check
+    # can run read no check's findings, whatever record it was scored
+    # with: nothing was silenced, and nothing could be.
+    if checked(total) and total.get("check") != "nothing to check":
         wrote = (total.get("check_binary") or {}).get("sha256") if isinstance(total.get("check_binary"), dict) else None
         run = "run the check its manifest names (%s) on its scan and score it again with --checked" % (given.get("path") or "none named")
         if not named:

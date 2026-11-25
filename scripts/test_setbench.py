@@ -628,7 +628,8 @@ class Scoreboard(ScanSet):
         jsonl(os.path.join(self.scan, "reproducers.jsonl"), [])
         self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}, {"stage": "reproduction", "outcome": "Succeeded", "summary": "3 candidate(s)"}]})
         rows, total = self.rows()
-        self.assertEqual((total["check"], total["reproducers_firing_again"]), ("nothing to check", 0))
+        # No check's findings were read: no binary wrote what decided `silenced` (compare.py compares it).
+        self.assertEqual((total["check"], total["reproducers_firing_again"], total["check_binary"]), ("nothing to check", 0, None))
         self.assertEqual({r["still_fires"] for r in rows.values()}, {0})
         # Without a reproduction there is nothing to say either way.
         self.ran({"status": "Completed", "stages": [{"stage": "discovery", "outcome": "Succeeded"}]})

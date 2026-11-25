@@ -1214,7 +1214,7 @@ class GuardedStage(Base):
 
 
 def scored(stages, upheld=5, at_known=2, tokens=10_000_000, checked=True, staged=None, status="Completed", refused=None, held=(), measured="d1",
-           reviewed=True, unchecked=(), found=None, review="gate", window=3, by_discovery=None, check_binary="cccc"):
+           reviewed=True, unchecked=(), found=None, review="gate", window=3, by_discovery=None, check_binary="cccc", nothing=False):
     """A scored record whose defects reached the stages given, in order, as
     setscore.py writes one for a staged repeat: checked against the fixes
     (the check spoke for every defect but those `unchecked` names, by
@@ -1228,7 +1228,10 @@ def scored(stages, upheld=5, at_known=2, tokens=10_000_000, checked=True, staged
     record scored before the scoreboard counted them. `found`: the points
     found by execution; `by_discovery`: what discovery upheld at no fix;
     `check_binary`: the hash of the binary that wrote the check record it
-    read (MANIFEST's check), None for a record that names none."""
+    read (MANIFEST's check), None for a record that names none. `nothing`:
+    its reproduction left no reproducer the check can run (setscore's
+    "nothing to check": every defect spoken for, none silenced, and no
+    binary named)."""
     rows = []
     for n, stage in enumerate(stages):
         rows.append({"case": "case-%d" % n, "stage": stage, "at_fix": [{"id": "p%d" % n}] if stage in ("at the fix", "reproduced", "silenced", "patched") else [],
@@ -1237,8 +1240,9 @@ def scored(stages, upheld=5, at_known=2, tokens=10_000_000, checked=True, staged
         if refused is not None:
             rows[-1]["refused"] = int(n in held)
     total = {"status": status, "upheld": upheld, "upheld_at_a_known_fix": at_known, "tokens": tokens, "fresh_tokens": tokens // 2,
-             "reproducers_firing_again": 0 if checked else None, "check": "run" if checked else None, "measured": measured, "reviewed": reviewed,
-             "window": window, "check_binary": {"path": "/pins/one/upstream_check", "sha256": check_binary, "pin": "unpinned"} if checked else None}
+             "reproducers_firing_again": 0 if checked else None, "check": ("nothing to check" if nothing else "run") if checked else None, "measured": measured,
+             "reviewed": reviewed, "window": window,
+             "check_binary": {"path": "/pins/one/upstream_check", "sha256": check_binary, "pin": "unpinned"} if checked and not nothing else None}
     if review:
         total["review"] = {"by": review}
     if by_discovery is not None:
@@ -1475,6 +1479,32 @@ class Compare(ts.Scratch):
         status, text = self.compared(bare, b)
         self.assertEqual(status, 2)
         self.assertIn("was checked against the fixes, and its manifest names no upstream check", text)
+
+    def test_a_record_whose_reproduction_left_nothing_to_check_is_compared(self):
+        # Its reproduction matched no reproducer the check can run: it read
+        # no check's findings, and names no binary that wrote them.
+        nothing = scored(["at the fix", "at the fix"], nothing=True)
+        self.assertEqual((nothing["total"]["check"], nothing["total"]["check_binary"]), ("nothing to check", None))
+        checked_arm = self.arm("b", [scored(["silenced", "at the fix"])] * 2, [MANIFEST] * 2)
+        status, text = self.compared(self.arm("a", [nothing] * 2, [MANIFEST] * 2), checked_arm)
+        self.assertEqual(status, 0, text)
+        self.assertIn("its fix silenced a reproducer of it: every record was checked", text)
+        self.assertRegex(self.line(text, "silenced by its fix"), r"0 \[0–0\] +1 \[1–1\]")
+        # Nor does it need a check named in its manifest.
+        bare = changed(MANIFEST, binaries__upstream_check=None)
+        status, text = self.compared(self.arm("c", [nothing] * 2, [bare] * 2), self.arm("d", [nothing] * 2, [bare] * 2))
+        self.assertEqual(status, 0, text)
+        # A scan through reproduction, no staged run, likewise.
+        scan = changed(MANIFEST, base=None)
+        whole = dict(scored(["at the fix"], nothing=True, staged=False))
+        whole["total"] = dict(whole["total"], reproduction={"complete": True})
+        status, text = self.compared(self.arm("e", [whole] * 2, [scan] * 2), self.arm("f", [whole] * 2, [scan] * 2))
+        self.assertEqual(status, 0, text)
+        # One whose reproducers the check could run and did not is refused still.
+        status, text = self.compared(self.arm("g", [nothing, scored(["at the fix"], checked=False)], [MANIFEST] * 2), checked_arm)
+        self.assertEqual(status, 2)
+        self.assertIn("were not run with the fixes in (check: none)", text)
+        self.assertNotIn("names no binary", text)
 
     def test_the_scanner_s_own_defaults_follow_it_only_where_the_files_are_the_same(self):
         two = changed(MANIFEST, binaries__ngnomes__sha256="bbbb", config__reproduction__retry_refused=False, config_text="the new text", config_sha256="t2")
