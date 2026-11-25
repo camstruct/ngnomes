@@ -1582,6 +1582,50 @@ async fn a_check_records_each_fix_as_it_goes_and_one_that_failed_as_unchecked() 
     fs::remove_dir_all(&root).ok();
 }
 
+/// A scan whose inventory was written before its digests were kept is
+/// compared in part, and says so: the body and the signature of every
+/// function its facts recorded, the whole content of the files a stored
+/// record holds a digest of, and nothing of what lies between the
+/// functions of the other files, a header among them. Facts stored
+/// before a function's id was its place are found by their place.
+#[tokio::test]
+async fn a_tree_compared_by_its_functions_is_compared_in_part() {
+    use ngnomes_patch::upstream::{same_tree, Compared};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), scripted());
+    seed(&root, &store, c.scan, &cfg);
+    // A scan of one file: its inventory lists it alone, the facts are the whole tree's.
+    let mut inv = store.inventory(c.scan).unwrap().unwrap();
+    inv.sources = vec![PathBuf::from("src/pkt.c")];
+    inv.total_bytes = PKT_C.len() as u64;
+    store.put_inventory(c.scan, inv.clone()).unwrap();
+    store.put_semantics(c.scan, ngnomes_core::domain::ProjectSemantics { tree_hash: ngnomes_guidelines::tree_hash(&root, &inv), ..Default::default() }).unwrap();
+    let functions = store.functions(c.scan).unwrap().len();
+    let whole = inventory::whole_tree(&scope(&root)).unwrap().sources.len();
+    assert_eq!(same_tree(&c), Ok(Compared::Bodies { functions, files: 1 + inv.build_files.len(), unread: whole - 1 }));
+    // A signature changed in a file the inventory does not list: no body shows it.
+    fs::write(root.join("test/test_pkt.c"), TEST_C.replace("static int test_small(void)", "static long test_small(void)")).unwrap();
+    let why = same_tree(&c).unwrap_err();
+    assert!(why.contains("test_small() at test/test_pkt.c:2 does not hold what the scan read: its signature differs"), "{why}");
+    fs::write(root.join("test/test_pkt.c"), TEST_C).unwrap();
+    // What lies between the functions of a file no digest covers is not compared: a part of the tree, said so.
+    fs::write(root.join("src/pkt_internal.h"), "struct pkt { unsigned char buf[65]; unsigned len; };\n").unwrap();
+    assert!(matches!(same_tree(&c), Ok(Compared::Bodies { unread, .. }) if unread > 0));
+    // Facts stored with ids of their own, before an id was a function's place.
+    let rekeyed = Arc::new(MemoryStore::new());
+    rekeyed.put_inventory(c.scan, inv.clone()).unwrap();
+    rekeyed.put_semantics(c.scan, store.semantics(c.scan).unwrap().unwrap()).unwrap();
+    for mut f in store.functions(c.scan).unwrap() {
+        f.id = Uuid::new_v4();
+        rekeyed.put_function(c.scan, f).unwrap();
+    }
+    let c2 = LayerContext::new(c.scan, scope(&root), Arc::new(cfg.clone()), rekeyed, RoutingMock::new("root_cause"), Arc::new(ScriptedProvider::new(scripted())));
+    assert!(matches!(same_tree(&c2), Ok(Compared::Bodies { functions: n, .. }) if n == functions), "{:?}", same_tree(&c2));
+    fs::remove_dir_all(&root).ok();
+}
+
 /// A check that stops before its control leaves no record: the record an
 /// earlier check left is removed before anything is read, so a tree the
 /// check refuses, fixes it cannot read, or a control it cannot make leave
@@ -1596,6 +1640,8 @@ async fn a_check_that_stops_before_its_control_leaves_no_record() {
     let sb = scripted();
     let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), sb.clone());
     seed(&root, &store, c.scan, &cfg);
+    let inv = store.inventory(c.scan).unwrap().unwrap();
+    store.put_semantics(c.scan, ngnomes_core::domain::ProjectSemantics { tree_hash: ngnomes_guidelines::tree_hash(&root, &inv), ..Default::default() }).unwrap();
     let dir = std::env::temp_dir().join(format!("ngnomes-check-{}", Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
     let (out, fixes) = (dir.join("scan.upstream.json"), dir.join("fixes.json"));
@@ -1629,6 +1675,9 @@ async fn a_check_that_stops_before_its_control_leaves_no_record() {
     let record: serde_json::Value = serde_json::from_str(&fs::read_to_string(&out).unwrap()).unwrap();
     let id = store.reproducers(c.scan).unwrap()[0].id;
     assert_eq!((record["complete"].as_bool(), record["control"]["fires"].clone()), (Some(true), json!([id])), "{record:#}");
+    // With how the tree was compared: here, by the bodies of its functions, in part.
+    assert_eq!(record["tree"]["whole"].as_bool(), Some(false), "{record:#}");
+    assert!(record["tree"]["compared"].as_str().is_some_and(|c| c.starts_with("compared in part")), "{record:#}");
     fs::remove_dir_all(&dir).ok();
     fs::remove_dir_all(&root).ok();
 }
@@ -1651,15 +1700,23 @@ async fn a_check_refuses_a_tree_the_scan_did_not_read() {
     let cfg = Config::default();
     let c = ctx(&root, store.clone(), RoutingMock::new("root_cause"), cfg.clone(), scripted());
     seed(&root, &store, c.scan, &cfg);
-    // The seeded inventory has no digests, as one written before they were kept.
+    // The seeded inventory has no digests, as one written before they were kept, and no record
+    // holds a file's digest whole: the functions alone do not show what lies between them.
     let functions = store.functions(c.scan).unwrap().len();
-    assert_eq!(same_tree(&c), Ok(Compared::Bodies { functions }));
+    assert!(same_tree(&c).unwrap_err().contains("no record of the scan holds the digest of a file whole"));
+    // The semantics were cached by the tree hash of the inventory's sources and build files.
+    let inv = store.inventory(c.scan).unwrap().unwrap();
+    let listed = inv.sources.len() + inv.build_files.len();
+    store.put_semantics(c.scan, ngnomes_core::domain::ProjectSemantics { tree_hash: ngnomes_guidelines::tree_hash(&root, &inv), ..Default::default() }).unwrap();
+    let held = same_tree(&c).unwrap();
+    assert_eq!(held, Compared::Bodies { functions, files: listed, unread: 0 });
+    assert!(!held.whole() && held.to_string().starts_with("compared in part"), "{held}");
     // The fix's own edit, which keeps the file's size.
     let fixed = PKT_C.replace("n <= 65", "n <= 64");
     assert_eq!(fixed.len(), PKT_C.len());
     fs::write(root.join("src/pkt.c"), &fixed).unwrap();
     let why = same_tree(&c).unwrap_err();
-    assert!(why.contains("ok() at src/pkt.c:5 does not hold what the scan read"), "{why}");
+    assert!(why.contains("their tree hash differs"), "{why}");
     fs::write(root.join("src/pkt.c"), format!("{PKT_C}/* one more line */\n")).unwrap();
     assert!(same_tree(&c).unwrap_err().contains("the tree has changed"));
     fs::remove_file(root.join("src/pkt.c")).unwrap();

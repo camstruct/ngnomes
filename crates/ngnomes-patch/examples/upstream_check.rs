@@ -9,9 +9,11 @@
 //! tree (the whole tree's, which the facts were read from, whatever the
 //! scan targeted) by the digest the inventory recorded of each, with no
 //! source added or gone since; or, for an inventory written before those
-//! were kept, the bodies of the functions its facts recorded and the sizes
-//! of the sources it lists. The check says which. A scan with neither
-//! digests nor facts is refused. FIXES.json is what `scripts/casegen.py
+//! were kept, in part: the bodies and signatures of the functions its
+//! facts recorded, the sizes of the sources it lists, and the whole content
+//! of every file a stored record holds a digest of. The check says which,
+//! and so does OUT.json (`tree`). A scan with neither digests nor facts,
+//! or with facts and no whole file's digest, is refused. FIXES.json is what `scripts/casegen.py
 //! fixed` writes for a scan set: per known defect, the files its fix
 //! changes, each as it is in the scanned tree and as it is with the fix in
 //! (`[{"case": "…", "changes": [{"path", "before", "after"}], "base": […]}]`).

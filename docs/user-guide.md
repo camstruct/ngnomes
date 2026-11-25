@@ -784,10 +784,16 @@ inventory recorded of every C and C++ source of the tree, whatever the
 scan targeted (the facts were read from all of them, and each container
 copies the whole tree; an edit that keeps a file's size, as a fix's
 often does, is seen, and so is a source added or gone), or, in a scan
-whose inventory was written before those were kept, by the bodies of
-the functions its facts recorded and the sizes of the sources it lists.
-It says which on its first line, and refuses a scan with neither
-digests nor facts. It writes its record after
+whose inventory was written before those were kept, in part: by the
+bodies and signatures of the functions its facts recorded, the sizes of
+the sources it lists, and the whole content of every file a record of
+the scan holds a digest of (the sources and build files its inventory
+lists, by the tree hash the patch layer's records were cached by, and
+each briefed file). What lies between the functions of the other files,
+a header's macros among them, is not compared. It says which on its
+first line, and the record says it too (`tree`, with `whole` false for a
+comparison in part); it refuses a scan with neither digests nor facts,
+and one none of whose records holds a whole file's digest. It writes its record after
 the control and after each fix (`complete` once all are read), and
 records a fix whose check failed in the sandbox as unchecked, with the
 error, and goes on.

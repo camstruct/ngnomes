@@ -58,17 +58,30 @@ pub enum Compared {
     /// now that was not then.
     Digests { sources: usize },
     /// The inventory was written before its digests were kept: by the body
-    /// of every function the scan's facts recorded, extracted again from
-    /// the tree as the facts were, and by the sizes of the sources the
-    /// inventory lists, since what lies between functions is in no body.
-    Bodies { functions: usize },
+    /// and the signature of every function the scan's facts recorded,
+    /// extracted again from the tree as the facts were, the sizes of the
+    /// sources the inventory lists, and the whole content of each file a
+    /// stored record holds a digest of (`files`: the tree hash of the
+    /// sources and build files the inventory lists, a briefed file's own).
+    /// The rest of the tree (`unread`: its other sources, between their
+    /// functions, and every header without one) nothing compares: this is
+    /// a part of the tree, and the check's record says so.
+    Bodies { functions: usize, files: usize, unread: usize },
+}
+
+impl Compared {
+    /// Whether every file of the tree the scan's records cover was
+    /// compared whole: by the digest of each, not by its functions alone.
+    pub fn whole(&self) -> bool {
+        matches!(self, Compared::Digests { .. })
+    }
 }
 
 impl std::fmt::Display for Compared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Compared::Digests { sources } => write!(f, "compared by the digest of each of the {sources} source(s) of the tree, recorded as its inventory read them, and no source added since"),
-            Compared::Bodies { functions } => write!(f, "compared by the body of each of the {functions} function(s) its facts recorded, read again from the tree, and by the sizes of the sources its inventory lists: the inventory was written before the digests of its sources were kept"),
+            Compared::Bodies { functions, files, unread } => write!(f, "compared in part: by the body and signature of each of the {functions} function(s) its facts recorded, read again from the tree, the sizes of the sources its inventory lists and the whole content of {files} file(s) a stored record holds a digest of; {unread} other source(s) of the tree are compared by their functions alone, and what lies between them by nothing: the inventory was written before the digests of its sources were kept"),
         }
     }
 }
@@ -138,15 +151,48 @@ pub fn same_tree(ctx: &LayerContext) -> std::result::Result<Compared, String> {
     if stored.is_empty() {
         return Err("the scan's inventory was written before the digests of its sources were kept, and the scan holds no facts to read them by: nothing shows that this is the tree it read".into());
     }
+    // What lies between the functions is in no body: the whole content of
+    // every file a stored record holds a digest of. The tree hash the
+    // semantics, the test conventions and the guidelines were cached by
+    // covers the sources and build files the inventory lists, and a
+    // briefing holds its own file's.
+    let mut files = 0;
+    let tree_hash = [ctx.store.semantics(ctx.scan).ok().flatten().map(|s| s.tree_hash), ctx.store.test_conventions(ctx.scan).ok().flatten().map(|t| t.tree_hash), ctx.store.guidelines(ctx.scan).ok().flatten().map(|g| g.tree_hash)].into_iter().flatten().find(|h| !h.is_empty());
+    if let Some(recorded) = &tree_hash {
+        if ngnomes_guidelines::tree_hash(root, &inventory) != *recorded {
+            return Err(format!("the sources and build files the scan's inventory lists do not hold, in {}, what the scan read: their tree hash differs from the one its records were made for", root.display()));
+        }
+        files += inventory.sources.len() + inventory.build_files.len();
+    }
+    let mut briefed: Vec<(std::path::PathBuf, String)> = ctx.store.units(ctx.scan).unwrap_or_default().into_iter().filter(|u| !u.file_hash.is_empty()).map(|u| (u.location.file, u.file_hash)).collect();
+    briefed.sort();
+    briefed.dedup();
+    for (file, recorded) in &briefed {
+        match std::fs::read(root.join(file)) {
+            Ok(b) if sha256(&b) == *recorded => {}
+            Ok(_) => return Err(format!("{} in {} does not hold what the scan read: its digest differs from the one its briefing recorded", file.display(), root.display())),
+            Err(_) => return Err(format!("{} is not in {}, and the scan read it", file.display(), root.display())),
+        }
+    }
+    let covered: std::collections::HashSet<&std::path::PathBuf> = briefed.iter().map(|(f, _)| f).chain(if tree_hash.is_some() { inventory.sources.iter().chain(inventory.build_files.iter()).collect::<Vec<_>>() } else { vec![] }).collect();
+    files = files.max(covered.len());
+    if covered.is_empty() {
+        return Err("the scan's inventory was written before the digests of its sources were kept, and no record of the scan holds the digest of a file whole: the functions alone cannot show what lies between them".into());
+    }
     // Read every source of the tree again, as the facts were read.
-    let facts = ngnomes_analysis::extract_raw(root, &whole()?).map_err(|e| format!("the tree's functions could not be read again: {e}"))?;
-    let now: HashMap<Uuid, &str> = facts.functions.iter().map(|f| (f.id, f.body_hash.as_str())).collect();
+    let tree = whole()?;
+    let facts = ngnomes_analysis::extract_raw(root, &tree).map_err(|e| format!("the tree's functions could not be read again: {e}"))?;
+    let now: HashMap<Uuid, &ngnomes_core::domain::FunctionRecord> = facts.functions.iter().map(|f| (f.id, f)).collect();
     let mut lines: HashMap<std::path::PathBuf, Vec<String>> = HashMap::new();
     for f in &stored {
         let at = format!("{}() at {}:{}", f.name, f.file.display(), f.line_start);
-        match now.get(&f.id) {
-            Some(h) if *h == f.body_hash => {}
-            Some(_) => return Err(format!("{at} does not hold what the scan read: its body differs from the one the facts recorded")),
+        // Facts stored before a function's id was its place carry ids of
+        // their own: such a record is found by its place.
+        match now.get(&f.id).or_else(|| now.get(&ngnomes_analysis::function_id(&f.file, &f.name, f.line_start))) {
+            Some(n) if n.body_hash != f.body_hash => return Err(format!("{at} does not hold what the scan read: its body differs from the one the facts recorded")),
+            // A signature the facts recorded whole: its return type and its parameters are no body's.
+            Some(n) if balanced(&f.signature) && squeezed(&n.signature) != squeezed(&f.signature) => return Err(format!("{at} does not hold what the scan read: its signature differs from the one the facts recorded")),
+            Some(_) => {}
             None => {
                 // A definition the facts took from clang alone: its body is its lines.
                 let text = lines.entry(f.file.clone()).or_insert_with(|| std::fs::read_to_string(root.join(&f.file)).map(|s| s.lines().map(String::from).collect()).unwrap_or_default());
@@ -157,7 +203,21 @@ pub fn same_tree(ctx: &LayerContext) -> std::result::Result<Compared, String> {
             }
         }
     }
-    Ok(Compared::Bodies { functions: stored.len() })
+    let unread = tree.sources.iter().filter(|p| !covered.contains(p)).count();
+    Ok(Compared::Bodies { functions: stored.len(), files, unread })
+}
+
+/// A declarator's text without the blanks between its words: how a line
+/// break or an indent spells it says nothing of its types.
+fn squeezed(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a signature's parentheses close: one recorded in part (cut at
+/// its first line) says nothing of its last parameters.
+fn balanced(text: &str) -> bool {
+    let (opens, closes) = (text.matches('(').count(), text.matches(')').count());
+    opens > 0 && opens == closes
 }
 
 /// Every cluster of the scan with a matched reproducer whose sanitizer
@@ -746,7 +806,16 @@ pub async fn check_into(ctx: &LayerContext, fixes: &std::path::Path, out: &std::
     eprintln!("{} holds what scan {} read ({how})", ctx.scope.root.display(), ctx.scan);
     let text = std::fs::read_to_string(fixes).map_err(|e| NotChecked::Failed(format!("{} could not be read: {e}", fixes.display())))?;
     let fixes = known_fixes(&text).map_err(NotChecked::Failed)?;
-    check_all(ctx, &fixes, |record| write_record(out, record)).await.map_err(|e| NotChecked::Failed(e.to_string()))?;
+    // The record says how the tree was compared, and whether whole: a
+    // reader can tell a check made on a tree compared in part.
+    let tree = serde_json::json!({"compared": how.to_string(), "whole": how.whole()});
+    check_all(ctx, &fixes, |record| {
+        let mut record = record.clone();
+        record["tree"] = tree.clone();
+        write_record(out, &record)
+    })
+    .await
+    .map_err(|e| NotChecked::Failed(e.to_string()))?;
     Ok(how)
 }
 
