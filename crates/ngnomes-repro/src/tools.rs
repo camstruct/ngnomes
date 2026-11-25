@@ -856,7 +856,8 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         record.executions += 1;
         record.duration_ms += out.duration_ms;
         let log = match &log_dir {
-            Some(dir) => Some(sandbox.exec(&format!("cat -- '{dir}'/r.* 2>/dev/null; true"), &ExecOptions::timeout(60).capturing(RUN_CAPTURE)).await?.stdout),
+            // From its start, where the report that ended the run is.
+            Some(dir) => Some(sandbox.exec(&format!("cat -- '{dir}'/r.* 2>/dev/null | head -c {RUN_CAPTURE}; true"), &ExecOptions::timeout(60).capturing(RUN_CAPTURE)).await?.stdout),
             None => None,
         };
         let obs = if sampled {
