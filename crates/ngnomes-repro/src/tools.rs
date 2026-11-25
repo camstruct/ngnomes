@@ -2393,14 +2393,17 @@ mod tests {
         temporal.candidate.family = CweFamily::Temporal;
         let uaf = "==1==ERROR: AddressSanitizer: heap-use-after-free on address 0x6\nREAD of size 1\n    #0 0x1 in inflate /work/inflate.c:1234:9\n    #1 0x2 in main /work/.ngnomes-repro/repro.c:20\n\nSUMMARY: AddressSanitizer: heap-use-after-free\n";
         for (answers, unfinished, matched) in [
-            (vec![(137, ""), (0, ""), (0, "")], Some("SIGKILL"), false),
-            (vec![(0, ""), (143, ""), (0, "")], Some("SIGTERM"), false),
-            (vec![(0, ""), (0, ""), (124, "")], Some("exit status 124"), false),
-            (vec![(0, ""), (0, ""), (0, "")], None, false),
-            (vec![(141, ""), (1, uaf)], None, true),
+            (vec![(Some(137), ""), (Some(0), ""), (Some(0), "")], Some("SIGKILL"), false),
+            (vec![(Some(0), ""), (Some(143), ""), (Some(0), "")], Some("SIGTERM"), false),
+            (vec![(Some(0), ""), (Some(0), ""), (Some(124), "")], Some("exit status 124"), false),
+            (vec![(Some(0), ""), (None, ""), (Some(0), "")], Some("no exit status"), false),
+            (vec![(None, "")], Some("no exit status"), false),
+            (vec![(Some(0), ""), (Some(0), ""), (Some(0), "")], None, false),
+            (vec![(Some(141), ""), (Some(1), uaf)], None, true),
+            (vec![(None, ""), (Some(1), uaf)], None, true),
         ] {
             let sb = ScriptedSandbox::new();
-            sb.on_sequence(run, answers.clone()).on_stdout("gcov", "NO_GCDA");
+            sb.on_exits(run, answers.clone()).on_stdout("gcov", "NO_GCDA");
             let (record, _, text) = execute_run(&sb, &temporal, &settings(), &ev, 0, "", run, Some(3), None, None).await.unwrap();
             assert_eq!(record.matched_expected, matched, "{answers:?}: {text}");
             assert_eq!(record.unfinished.is_some(), unfinished.is_some(), "{answers:?}: {:?}", record.unfinished);

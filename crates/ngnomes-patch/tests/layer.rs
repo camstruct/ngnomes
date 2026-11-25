@@ -1452,10 +1452,10 @@ async fn a_record_that_does_not_rebuild_its_reproducer_could_not_run() {
 /// A replay that did not end on its own never finished, whatever ended
 /// it: the reproducer's own bound (`timeout 8 …`, exit status 124 well
 /// inside the harness's limit), an alarm it set, the memory limit's
-/// SIGKILL, a SIGTERM or a SIGPIPE. With the fix in, such a replay could
-/// not run, as one the harness's limit ended could not: it is no evidence
-/// that the fix removed the defect, and the patch layer reads it as no
-/// mitigation.
+/// SIGKILL, a SIGTERM, a SIGPIPE, or what left no exit status at all.
+/// With the fix in, such a replay could not run, as one the harness's
+/// limit ended could not: it is no evidence that the fix removed the
+/// defect, and the patch layer reads it as no mitigation.
 #[tokio::test]
 async fn a_replay_that_did_not_end_on_its_own_could_not_run() {
     use ngnomes_patch::upstream::{check, firing, replays, verdict, State};
@@ -1473,15 +1473,16 @@ async fn a_replay_that_did_not_end_on_its_own_could_not_run() {
     let jobs = replays(&c).await.unwrap();
     let id = jobs[0].reproducers[0].repro.id;
     sb.on_duration(RUN, 8_300);
-    for code in [124, 142, 137, 143, 141] {
+    // `None`: the replay left no exit status at all.
+    for code in [Some(124), Some(142), Some(137), Some(143), Some(141), None] {
         // Three replays fire on the tree as scanned; with the fix in, the first that could not run ends them.
-        sb.on_sequence(RUN, vec![(1, OVERFLOW_AT_9), (1, OVERFLOW_AT_9), (1, OVERFLOW_AT_9), (code, "")]);
+        sb.on_exits(RUN, vec![(Some(1), OVERFLOW_AT_9), (Some(1), OVERFLOW_AT_9), (Some(1), OVERFLOW_AT_9), (code, "")]);
         let control = check(&c, &jobs, &[]).await.unwrap();
         assert_eq!(control.runs[0].state, State::Fires, "{}", control.report);
         let fixed = check(&c, &firing(&jobs, &control), &the_fix()).await.unwrap();
-        assert_eq!((fixed.runs[0].state, fixed.runs[0].replays.clone()), (State::CouldNotRun, vec![State::CouldNotRun]), "exit {code}: {}", fixed.report);
+        assert_eq!((fixed.runs[0].state, fixed.runs[0].replays.clone()), (State::CouldNotRun, vec![State::CouldNotRun]), "exit {code:?}: {}", fixed.report);
         let v = verdict(&control, &fixed);
-        assert!(v.silenced.is_empty() && v.silent_unreached.is_empty() && v.could_not_run == vec![id], "exit {code}: {v:?}");
+        assert!(v.silenced.is_empty() && v.silent_unreached.is_empty() && v.could_not_run == vec![id], "exit {code:?}: {v:?}");
         assert!(fixed.report.contains("DID NOT FINISH"), "{}", fixed.report);
     }
     fs::remove_dir_all(&root).ok();

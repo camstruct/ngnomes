@@ -344,7 +344,10 @@ fn signal_from_exit(code: Option<i32>, text: &str) -> Option<CrashSignature> {
         Some(132) => "SIGILL",
         Some(135) => "SIGBUS",
         Some(133) => "SIGTRAP",
-        None => NO_STATUS,
+        // No exit status at all: nothing says what ended the process, and
+        // no crash is read into it, nor into words of its output. It did
+        // not end on its own (`unfinished`).
+        None => return None,
         _ => {
             let t = text.to_ascii_lowercase();
             if t.contains("segmentation fault") {
@@ -363,10 +366,6 @@ fn signal_from_exit(code: Option<i32>, text: &str) -> Option<CrashSignature> {
     Some(CrashSignature { tool: "signal".into(), kind: kind.into(), frames: vec![], headline: format!("process died with {kind} (exit status {code:?})") })
 }
 
-/// The kind `signal_from_exit` gives a process that ended with no exit
-/// status at all: which signal ended it is not known.
-const NO_STATUS: &str = "signal";
-
 /// Why an execution that no report ended did not end on its own, read
 /// from its exit status: `timeout`'s 124, which a bound of the run's own
 /// returns when it ends what it bounds before the harness's limit; death
@@ -381,7 +380,7 @@ pub fn unfinished(out: &CommandOutput, obs: &Observed) -> Option<String> {
         return None;
     }
     // A misaligned access the run went past did not end it.
-    let reported = obs.outcome != ReproOutcome::NotReproduced && !obs.signature.as_ref().is_some_and(|s| recoverable(s) || (s.tool == "signal" && s.kind == NO_STATUS && out.exit_code.is_none()));
+    let reported = obs.outcome != ReproOutcome::NotReproduced && !obs.signature.as_ref().is_some_and(recoverable);
     if reported {
         return None;
     }
@@ -1768,6 +1767,14 @@ SUMMARY: AddressSanitizer: heap-buffer-overflow /work/inflate.c:1234:9 in inflat
         }
         assert_eq!(why(None, "", true), None, "the harness's own limit is a timeout");
         assert_eq!(parse(&out(None, "", true), &[]).outcome, ReproOutcome::HangTimeout);
+        // No exit status is no crash, whatever words its output holds:
+        // nothing says what ended the process.
+        for stderr in ["", "Segmentation fault (core dumped)\n"] {
+            let o = parse(&out(None, stderr, false), &["/work/"]);
+            assert!(o.outcome == ReproOutcome::NotReproduced && o.signature.is_none(), "{o:?}");
+            assert!(why(None, stderr, false).is_some_and(|w| w.contains("no exit status")));
+        }
+        assert_eq!(why(None, ASAN, false), None, "a report ended it, status or none");
         for code in [0, 1, 2, 23, 66, 255] {
             assert_eq!(why(Some(code), "done\n", false), None, "exit {code} ended on its own");
         }

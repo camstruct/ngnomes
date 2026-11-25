@@ -431,8 +431,8 @@ async fn container(ctx: &LayerContext, job: &ClusterJob) -> Result<Arc<dyn Sandb
 
 /// What a replay of one record showed, as a state. A run that did not end
 /// on its own (`RunRecord::unfinished`: its own bound, a signal no report
-/// names) never finished, whatever ended it, as one the harness's limit
-/// ended did not.
+/// names, no exit status) never finished, whatever ended it, as one the
+/// harness's limit ended did not.
 fn state_of(record: &ngnomes_core::domain::RunRecord) -> State {
     let unobserved = record.observation.as_ref().is_some_and(|o| o.status == ngnomes_core::domain::ObservationStatus::Unobserved);
     let ran_out = (record.outcome == ngnomes_core::domain::ReproOutcome::HangTimeout || record.unfinished.is_some()) && !record.matched_expected;

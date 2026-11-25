@@ -9,7 +9,9 @@ use ngnomes_core::error::Result;
 use crate::output::CommandOutput;
 use crate::{ExecOptions, Sandbox, SandboxProvider, SandboxSpec, EVIDENCE_PREFIX};
 
-type Answers = std::collections::VecDeque<(i32, String)>;
+/// (exit status, stderr) answers in order; `None` is a command that left
+/// no exit status.
+type Answers = std::collections::VecDeque<(Option<i32>, String)>;
 
 #[derive(Debug, Default)]
 pub struct ScriptedSandbox {
@@ -17,8 +19,9 @@ pub struct ScriptedSandbox {
     rules: Mutex<Vec<(String, i32, String)>>,
     /// (command substring, stdout) served for matching commands.
     stdout_rules: Mutex<Vec<(String, String)>>,
-    /// (command substring, queue of (exit code, stderr)) consumed in order;
-    /// checked before `rules`, so a command can fail once then succeed.
+    /// (command substring, queue of (exit code or none, stderr)) consumed
+    /// in order; checked before `rules`, so a command can fail once then
+    /// succeed.
     seq_rules: Mutex<Vec<(String, Answers)>>,
     /// (path, contents) served by `read_file`.
     files: Mutex<Vec<(String, Vec<u8>)>>,
@@ -56,6 +59,12 @@ impl ScriptedSandbox {
     /// Commands containing `pattern` get these (exit code, stderr) answers
     /// in order, one per call; afterwards the ordinary rules apply.
     pub fn on_sequence(&self, pattern: impl Into<String>, answers: Vec<(i32, &str)>) -> &Self {
+        self.on_exits(pattern, answers.into_iter().map(|(c, e)| (Some(c), e)).collect())
+    }
+    /// `on_sequence` with the exit status of each answer optional: `None`
+    /// is a command that ended without one, as the Docker backend reports
+    /// a client a signal ended, and did not run out of its time.
+    pub fn on_exits(&self, pattern: impl Into<String>, answers: Vec<(Option<i32>, &str)>) -> &Self {
         self.seq_rules.lock().unwrap().push((pattern.into(), answers.into_iter().map(|(c, e)| (c, e.to_string())).collect()));
         self
     }
@@ -131,7 +140,7 @@ impl Sandbox for ScriptedSandbox {
         self.options.lock().unwrap().push(opts.clone());
         let seq = self.seq_rules.lock().unwrap().iter_mut().find(|(p, q)| command.contains(p.as_str()) && !q.is_empty()).and_then(|(_, q)| q.pop_front());
         let rule = self.rules.lock().unwrap().iter().find(|(p, _, _)| command.contains(p.as_str())).cloned();
-        let (code, stderr) = seq.or_else(|| rule.map(|(_, c, e)| (c, e))).unwrap_or((0, String::new()));
+        let (code, stderr) = seq.or_else(|| rule.map(|(_, c, e)| (Some(c), e))).unwrap_or((Some(0), String::new()));
         let mut stdout = self
             .stdout_rules
             .lock()
@@ -163,7 +172,7 @@ impl Sandbox for ScriptedSandbox {
         let duration_ms = self.durations.lock().unwrap().iter().find(|(p, _)| command.contains(p.as_str())).map_or(1, |(_, ms)| *ms);
         Ok(CommandOutput {
             command: command.to_string(),
-            exit_code: if timed_out { None } else { Some(code) },
+            exit_code: if timed_out { None } else { code },
             timed_out,
             refused: false,
             stdout,
