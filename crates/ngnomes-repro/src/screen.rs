@@ -21,7 +21,9 @@
 //! The screen keeps the line visible; it is not a sandbox. A name or a
 //! report assembled at run time, a call through a computed pointer and a
 //! file a shell command writes still pass it: the network-less containers
-//! and the judge's evidence are what enforce the scope.
+//! and the judge's evidence are what enforce the scope. A report counts
+//! only where a sanitizer's runtime wrote it, in the log the harness gives
+//! the runtimes (`outcome::parse_logged`), never as the program prints it.
 
 use std::collections::HashSet;
 

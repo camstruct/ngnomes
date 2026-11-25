@@ -241,13 +241,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let out = output_of(&text, run.exit_code);
             let mut markers: Vec<&str> = vec!["/work", REPRO_DIR, target.file.as_str()];
             markers.extend(target.facts.files().iter().map(String::as_str));
-            let mut obs = outcome::parse(&out, &markers);
+            // A run made with the runtimes' log is read as it was: its
+            // reports from the log alone.
+            let (out, log) = match outcome::split_log(&out) {
+                Some((out, log)) => (out, Some(log)),
+                None => (out, None),
+            };
+            let mut obs = match &log {
+                Some(log) => outcome::parse_logged(&out, log, &markers),
+                None => outcome::parse(&out, &markers),
+            };
             // A hang as a run reads it today: the stacks its sampler took,
             // where the run stored them, and what its command waited on.
             if obs.outcome == ReproOutcome::HangTimeout {
                 let raw = run.artifacts.iter().find(|a| kinds.get(*a).map(String::as_str) == Some("hang-record")).and_then(|a| store.artifact_bytes(scan, a).ok().flatten()).and_then(|b| hang::parse(&String::from_utf8_lossy(&ngnomes_orchestrator::layer::gunzip(&b))));
                 if let Some(raw) = raw {
-                    obs = outcome::stalled(&out, &markers, hang::stall(&raw, &markers, hang::gap(60)));
+                    obs = outcome::stalled(&out, log.as_deref(), &markers, hang::stall(&raw, &markers, hang::gap(60)));
                 }
                 if let Some(stall) = obs.stall.as_mut() {
                     stall.waiting = hang::waiting_elsewhere(&run.run_command, &[], None, None);

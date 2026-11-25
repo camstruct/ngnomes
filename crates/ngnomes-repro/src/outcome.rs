@@ -85,13 +85,39 @@ pub fn went_past(obs: &Observed, k: usize) -> Observed {
 /// the reproducer's directory) matches as a fragment of the path. Frames
 /// from the sanitizer runtime, libc and the reproducer driver are dropped.
 pub fn parse(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
-    let mut observed = parse_signal(out, tree_markers);
+    parse_from(out, None, tree_markers)
+}
+
+/// Parse one execution of a run made with the runtimes' log: the files
+/// the harness told the sanitizers' runtimes to write their reports to
+/// (`log`, read whole after the execution), which the program does not
+/// write. A report counts only where a runtime wrote it: one the program
+/// printed, or a command of the run did, is the program's own words, and
+/// nothing the judge reads. Two things a runtime does not write there are
+/// read from the program's output: an UndefinedBehaviorSanitizer report
+/// where the log holds none (gcc's runtime, linked beside the address
+/// sanitizer's, writes them to the program's standard error whatever its
+/// options say), and an assertion's message, which the C library prints;
+/// that message counts only with the report the runtime made of the
+/// abort that follows it, whose stack places it.
+pub fn parse_logged(out: &CommandOutput, log: &str, tree_markers: &[&str]) -> Observed {
+    parse_from(out, Some(log), tree_markers)
+}
+
+fn parse_from(out: &CommandOutput, log: Option<&str>, tree_markers: &[&str]) -> Observed {
+    let mut observed = parse_signal(out, log, tree_markers);
     // Each stream on its own: LeakSanitizer prints at exit, at the end of
     // the stream it writes to, so a cut at the start of that stream has
     // most often left the report whole, and a cut in the other stream
     // removed none of its records. Known by its records too: a stream
-    // the sandbox cut may have lost the headline.
-    for text in [&out.stdout, &out.stderr] {
+    // the sandbox cut may have lost the headline. Of a run made with the
+    // runtimes' log, the log is the one stream.
+    let streams: Vec<&String> = match log {
+        Some(_) => Vec::new(),
+        None => vec![&out.stdout, &out.stderr],
+    };
+    let logged = log.map(str::to_string);
+    for text in streams.into_iter().chain(logged.as_ref()) {
         if !(text.contains("LeakSanitizer") || text.contains("leak of ")) {
             continue;
         }
@@ -104,15 +130,40 @@ pub fn parse(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
     observed
 }
 
-fn parse_signal(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
-    let text = format!("{}\n{}", out.stdout, out.stderr);
-    let assertion = text.lines().find(|l| is_assertion(l));
-    let (primary, recovered) = parse_sanitizer(&text, tree_markers);
+fn parse_signal(out: &CommandOutput, log: Option<&str>, tree_markers: &[&str]) -> Observed {
+    let program = format!("{}\n{}", out.stdout, out.stderr);
+    let assertion = program.lines().find(|l| is_assertion(l));
+    // Where the reports are read (`text`): the program's output, or the
+    // runtimes' log and, where it holds no UndefinedBehaviorSanitizer
+    // report, that sanitizer's reports in the output.
+    let (text, primary, recovered) = match log {
+        None => {
+            let (primary, recovered) = parse_sanitizer(&program, tree_markers, &|_| true);
+            (program.clone(), primary, recovered)
+        }
+        Some(log) => {
+            let (primary, mut recovered) = parse_sanitizer(log, tree_markers, &|_| true);
+            if log.lines().any(|l| headline(l.trim()).is_some_and(|(tool, _)| tool == "ubsan")) {
+                (log.to_string(), primary, recovered)
+            } else {
+                let (ubsan, also) = parse_sanitizer(&program, tree_markers, &|tool| tool == "ubsan");
+                recovered.extend(also);
+                match primary {
+                    Some(p) => (log.to_string(), Some(p), recovered),
+                    None => (program.clone(), ubsan, recovered),
+                }
+            }
+        }
+    };
+    // Of a run made with the runtimes' log, an assertion's message is the
+    // program's own words unless the runtime reported the abort after it.
+    let aborted = primary.as_ref().is_some_and(|(sig, _)| sig.kind == "ABRT" || sig.kind == "SIGABRT");
+    let assertion = assertion.filter(|_| log.is_none() || aborted);
     // Where the report the signature came from begins: every report of a
     // process can share its first line (ThreadSanitizer's carries only the
     // process id), so it is found by its place, never by its words.
     let at = primary.as_ref().and_then(|(_, at)| *at);
-    let mut observed = parse_primary(out, &text, assertion, primary, tree_markers);
+    let mut observed = parse_primary(out, &text, &program, assertion, primary, tree_markers);
     if let (Some(sig), Some(at)) = (observed.signature.as_ref(), at) {
         let (released, allocated) = histories(&text, at, sig, tree_markers);
         (observed.released, observed.allocated) = (released, allocated);
@@ -136,7 +187,7 @@ fn parse_signal(out: &CommandOutput, tree_markers: &[&str]) -> Observed {
 /// What ended the run: the first report that does not let a run go on, an
 /// assertion, a timeout or a deadly signal. A sanitizer's report comes
 /// with the line it begins on, when that line was kept.
-fn parse_primary(out: &CommandOutput, text: &str, assertion: Option<&str>, primary: Option<Placed>, tree_markers: &[&str]) -> Observed {
+fn parse_primary(out: &CommandOutput, text: &str, program: &str, assertion: Option<&str>, primary: Option<Placed>, tree_markers: &[&str]) -> Observed {
     if let Some((mut sig, at)) = primary {
         // An assertion that ASan reported as ABRT (handle_abort=1) is an
         // assertion failure with a stack trace, not a sanitizer error.
@@ -155,7 +206,9 @@ fn parse_primary(out: &CommandOutput, text: &str, assertion: Option<&str>, prima
                 }
             }
             let sig = CrashSignature { tool: "assertion".into(), kind: "assertion".into(), frames, headline: line.trim().to_string() };
-            let report = excerpt(text, &sig.headline);
+            // The message where the program printed it, and the runtime's
+            // report of the abort where that is elsewhere.
+            let report = if text == program { excerpt(text, &sig.headline) } else { format!("{}\n{}", sig.headline, at.map(|a| excerpt_at(text, line_offset(text, a))).unwrap_or_default()) };
             return Observed { outcome: ReproOutcome::AssertionFailure, signature: Some(sig), report, ..Default::default() };
         }
         let report = match at {
@@ -168,7 +221,7 @@ fn parse_primary(out: &CommandOutput, text: &str, assertion: Option<&str>, prima
     }
     if let Some(line) = assertion {
         let sig = CrashSignature { tool: "assertion".into(), kind: "assertion".into(), frames: assertion_frame(line).into_iter().collect(), headline: line.trim().to_string() };
-        let report = excerpt(text, &sig.headline);
+        let report = excerpt(program, &sig.headline);
         return Observed { outcome: ReproOutcome::AssertionFailure, signature: Some(sig), report, ..Default::default() };
     }
     if out.timed_out {
@@ -182,8 +235,8 @@ fn parse_primary(out: &CommandOutput, text: &str, assertion: Option<&str>, prima
             ..Default::default()
         };
     }
-    if let Some(sig) = signal_from_exit(out.exit_code, text) {
-        let report = excerpt(text, &sig.headline);
+    if let Some(sig) = signal_from_exit(out.exit_code, program) {
+        let report = excerpt(program, &sig.headline);
         return Observed { outcome: ReproOutcome::Crash, signature: Some(sig), report, ..Default::default() };
     }
     Observed { outcome: ReproOutcome::NotReproduced, signature: None, report: String::new(), ..Default::default() }
@@ -192,12 +245,50 @@ fn parse_primary(out: &CommandOutput, text: &str, assertion: Option<&str>, prima
 /// The headline of a run that ran out of time.
 pub const TIMEOUT_HEADLINE: &str = "execution exceeded its time limit";
 
+/// The line the harness puts between a run's own standard error and what
+/// the sanitizers' runtimes wrote to their log, in the output it keeps of
+/// a run made with one (`with_log`, read back by `split_log`).
+pub const LOG_MARK: &str = "--- the sanitizers' log: what their runtimes wrote, not the program ---";
+
+/// The output the harness keeps of an execution made with the runtimes'
+/// log: the program's own, and after its standard error the log, marked,
+/// so a reader of the record sees the reports and a re-reading tells the
+/// two apart.
+pub fn with_log(out: CommandOutput, log: &str) -> CommandOutput {
+    let stderr = format!("{}{}{LOG_MARK}\n{log}", out.stderr, if out.stderr.is_empty() || out.stderr.ends_with('\n') { "" } else { "\n" });
+    CommandOutput { stderr, ..out }
+}
+
+/// An output `with_log` kept, as the program's own and the log: split at
+/// the last mark, which the harness wrote after whatever the program did.
+/// `None` for an output kept of a run made without one.
+pub fn split_log(out: &CommandOutput) -> Option<(CommandOutput, String)> {
+    let at = out.stderr.rfind(LOG_MARK)?;
+    let log = out.stderr[at + LOG_MARK.len()..].trim_start_matches('\n').to_string();
+    Some((CommandOutput { stderr: out.stderr[..at].to_string(), ..out.clone() }, log))
+}
+
+/// Of a run made with the runtimes' log: whether a runtime said it could
+/// not open its log file (it then dies at its first report, which no log
+/// holds).
+pub fn log_unwritable(out: &CommandOutput) -> bool {
+    out.stderr.contains("ERROR: Can't open file:") || out.stdout.contains("ERROR: Can't open file:")
+}
+
+/// Of a run made with the runtimes' log: the first line of the program's
+/// own output that reads as a sanitizer's report other than the
+/// UndefinedBehaviorSanitizer's (which gcc's runtime writes there): words
+/// no runtime wrote, which the judge does not read.
+pub fn report_printed(out: &CommandOutput) -> Option<String> {
+    format!("{}\n{}", out.stdout, out.stderr).lines().find(|l| headline(l.trim()).is_some_and(|(tool, _)| tool != "ubsan")).map(|l| l.trim().chars().take(160).collect())
+}
+
 /// A run the harness's sampler stopped at its limit (`hang::command`):
 /// the run's output read as a timeout's, with the stacks taken there. The
 /// signature shows the in-tree frames of the thread the stacks put first
 /// (`hang::Stall::principal`), and the report is the stacks themselves.
-pub fn stalled(out: &CommandOutput, tree_markers: &[&str], stall: crate::hang::Stall) -> Observed {
-    let mut obs = parse(&CommandOutput { timed_out: true, ..out.clone() }, tree_markers);
+pub fn stalled(out: &CommandOutput, log: Option<&str>, tree_markers: &[&str], stall: crate::hang::Stall) -> Observed {
+    let mut obs = parse_from(&CommandOutput { timed_out: true, ..out.clone() }, log, tree_markers);
     if obs.outcome != ReproOutcome::HangTimeout {
         return obs;
     }
@@ -374,13 +465,13 @@ type Placed = (CrashSignature, Option<usize>);
 /// The first report that ends a run, with the line it begins on, and
 /// before it the reports the run went past (`recoverable`), each with its
 /// own text.
-fn parse_sanitizer(text: &str, tree_markers: &[&str]) -> (Option<Placed>, Vec<(CrashSignature, String)>) {
+fn parse_sanitizer(text: &str, tree_markers: &[&str], accept: &dyn Fn(&str) -> bool) -> (Option<Placed>, Vec<(CrashSignature, String)>) {
     let lines: Vec<&str> = text.lines().collect();
     let mut headline_seen = false;
     let mut recovered: Vec<(CrashSignature, String)> = Vec::new();
     for (i, raw) in lines.iter().enumerate() {
         let l = raw.trim();
-        let Some((tool, kind)) = headline(l) else { continue };
+        let Some((tool, kind)) = headline(l).filter(|(tool, _)| accept(tool)) else { continue };
         headline_seen = true;
         // A race on a gcov counter is the coverage instrumentation racing
         // with itself, not the project: look for the next report.
@@ -402,8 +493,9 @@ fn parse_sanitizer(text: &str, tree_markers: &[&str]) -> (Option<Placed>, Vec<(C
         return (Some((sig, Some(i))), recovered);
     }
     // Only for a stream the sandbox cut: output a command filtered itself
-    // (`| grep SUMMARY`) is what its author chose to show.
-    if headline_seen || !lines.iter().any(|l| cut_marker(l)) {
+    // (`| grep SUMMARY`) is what its author chose to show. Not where only
+    // some of the sanitizers' reports are read.
+    if headline_seen || !accept("asan") || !lines.iter().any(|l| cut_marker(l)) {
         return (None, recovered);
     }
     (summary_signature(&lines, tree_markers).map(|sig| (sig, None)), recovered)

@@ -817,10 +817,8 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     // A run that builds (in its command, or in a script it runs) can fail
     // in its build: an execution of it that exited with a failure and no
     // report showed nothing of a driver that may never have run.
-    let builds = match screen::runs_build(run) {
-        Some(tool) => Some(tool),
-        None => scripts_run(sandbox, run).await.iter().find_map(|s| screen::runs_build(s)),
-    };
+    let scripts = scripts_run(sandbox, run).await;
+    let builds = screen::runs_build(run).or_else(|| scripts.iter().find_map(|s| screen::runs_build(s)));
     // A report that is not the predicted one ends its execution, not the
     // run: a defect a stateful family is repeated for may show on a later
     // execution, and a run that stopped at the first other report would
@@ -828,21 +826,61 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     // the coverage of its own execution, for a run in which no execution
     // shows the predicted one. A timeout ends the run, as before.
     let mut other: Option<(Observed, ngnomes_sandbox::CommandOutput, Option<String>)> = None;
+    // Where the run's environment carries a sanitizer's options, the
+    // runtimes write their reports to a log of the harness's, a directory
+    // drawn for this run and emptied before each execution, and a report
+    // counts only there: one the program prints, or a command of the run
+    // does, is its own words (`outcome::parse_logged`).
+    // A run whose commands or scripts set the runtimes' options themselves
+    // (a stored record's, made before that was refused) gives its runtimes
+    // no log of the harness's, and is read as it was made: from its output.
+    let own_options = screen::runtime_options(&format!("{build}\n{run}")).is_some() || scripts.iter().any(|s| screen::runtime_options(s).is_some());
+    let log_dir = (logged(&env) && !own_options).then(|| format!("/tmp/.ngnomes-runtime-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]));
+    let run_env = match &log_dir {
+        Some(dir) => with_log_path(&env, dir),
+        None => env.clone(),
+    };
+    // The first line of the program's own output that reads as a report
+    // no runtime wrote, for the agent.
+    let mut printed: Option<String> = None;
     for k in 0..n {
         if settings.coverage {
             let _ = sandbox.exec(&coverage::reset_command(), &ExecOptions::timeout(120)).await;
         }
+        if let Some(dir) = &log_dir {
+            sandbox.exec(&format!("rm -rf -- '{dir}' && mkdir -p -- '{dir}'"), &ExecOptions::timeout(30)).await?;
+        }
         // The run's output is read as data: a sanitizer's report is known by
         // its first line, which is the first thing a kept tail would drop.
-        let out = sandbox.exec(&command, &ExecOptions::timeout(allowed).with_env(env.clone()).capturing(RUN_CAPTURE)).await?;
+        let out = sandbox.exec(&command, &ExecOptions::timeout(allowed).with_env(run_env.clone()).capturing(RUN_CAPTURE)).await?;
         record.executions += 1;
         record.duration_ms += out.duration_ms;
+        let log = match &log_dir {
+            Some(dir) => Some(sandbox.exec(&format!("cat -- '{dir}'/r.* 2>/dev/null; true"), &ExecOptions::timeout(60).capturing(RUN_CAPTURE)).await?.stdout),
+            None => None,
+        };
         let obs = if sampled {
-            let (obs, text) = sampled_outcome(sandbox, &out, &markers, limit).await;
+            let (obs, text) = sampled_outcome(sandbox, &out, log.as_deref(), &markers, limit).await;
             hang_record = text.or(hang_record);
             obs
         } else {
-            outcome::parse(&out, &markers)
+            match &log {
+                Some(log) => outcome::parse_logged(&out, log, &markers),
+                None => outcome::parse(&out, &markers),
+            }
+        };
+        if log.is_some() {
+            if printed.is_none() && obs.signature.is_none() {
+                printed = outcome::report_printed(&out);
+            }
+            if unfinished.is_none() && obs.outcome == ReproOutcome::NotReproduced && outcome::log_unwritable(&out) {
+                unfinished = Some("the sanitizers' runtimes could not open the log the harness gave them, and a report they would have written is not known".into());
+            }
+        }
+        // The output kept of the execution: the program's, and the log.
+        let out = match &log {
+            Some(log) => outcome::with_log(out, log),
+            None => out,
         };
         let done = hit(&obs);
         if went_past_only.is_none() && obs.outcome != ReproOutcome::NotReproduced && !done {
@@ -863,6 +901,9 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         if done {
             break;
         }
+    }
+    if let Some(dir) = &log_dir {
+        let _ = sandbox.exec(&format!("rm -rf -- '{dir}'"), &ExecOptions::timeout(30)).await;
     }
     // Coverage after the last execution: the predicted report there is the
     // run's, by the same judge the record is made with.
@@ -1040,6 +1081,9 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     if let Some(other) = &went_on {
         report.push_str(&format!("note: an earlier execution ended on {other}, which is not the predicted report: the run went on to its next execution, and that report is kept as a signal of its own\n"));
     }
+    if let Some(line) = printed.as_ref().filter(|_| obs.signature.is_none()) {
+        report.push_str(&format!("note: the program's output carries `{line}`, which reads as a report's first line, but no sanitizer's runtime wrote it: the runtimes write their reports to the harness's own log, and a run is judged on those alone\n"));
+    }
     if let Some(why) = &record.unfinished {
         report.push_str(&format!("unfinished: {why}; a run that did not end on its own shows nothing either way, and is never read as silence\n"));
     }
@@ -1091,6 +1135,32 @@ fn failed_in_build(tool: Option<&str>, out: &ngnomes_sandbox::CommandOutput, obs
     (obs.outcome == ReproOutcome::NotReproduced && !out.timed_out).then(|| format!("the run builds (`{tool}`) and exited {code} with no report: its build may have failed before the driver ran, and what the driver would have shown is not known. Build in the build command, and run only the program"))
 }
 
+/// The sanitizers' options a run's environment may carry: each runtime
+/// reads its own, and the common ones (`log_path` among them) from any.
+const RUNTIME_OPTIONS: &[&str] = &["ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS", "TSAN_OPTIONS", "MSAN_OPTIONS"];
+
+/// Whether a run's environment carries a sanitizer's options, as every
+/// reproducer's run does (`Variant::run_env`): its runtimes can then be
+/// given a log of the harness's.
+fn logged(env: &BTreeMap<String, String>) -> bool {
+    RUNTIME_OPTIONS.iter().any(|k| env.contains_key(*k))
+}
+
+/// The environment with each sanitizer's runtime told to write its
+/// reports to `dir` (`log_path`, the file `r.<pid>` of each process), in
+/// every option set of the address build (address, undefined, leak) or of
+/// the thread one, and in none it does not have.
+fn with_log_path(env: &BTreeMap<String, String>, dir: &str) -> BTreeMap<String, String> {
+    let mut out = env.clone();
+    let keys: &[&str] = if env.contains_key("TSAN_OPTIONS") { &["TSAN_OPTIONS"] } else { &["ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS"] };
+    for key in keys.iter().copied().chain(RUNTIME_OPTIONS.iter().copied().filter(|k| env.contains_key(*k))) {
+        let kept: Vec<&str> = out.get(key).map(String::as_str).unwrap_or("").split(':').filter(|o| !o.is_empty() && !o.starts_with("log_path=")).collect();
+        let value = std::iter::once(format!("log_path={dir}/r")).chain(kept.into_iter().map(str::to_string)).collect::<Vec<_>>().join(":");
+        out.insert(key.to_string(), value);
+    }
+    out
+}
+
 /// Whether an execution's report is the one the candidate predicts, as far
 /// as the judge can say without the coverage only the run's end dumps: an
 /// execution that it is not is no reason to end a run whose executions are
@@ -1115,15 +1185,19 @@ async fn dumped(sandbox: &dyn Sandbox, target: &Target) -> Result<String> {
 /// the program was stopped counts only for a run that lasted until the
 /// timer's first stop, a gap before the limit: a stop the program made
 /// itself is no timer's. With the script's record, as it wrote it.
-async fn sampled_outcome(sandbox: &dyn Sandbox, out: &ngnomes_sandbox::CommandOutput, markers: &[&str], limit: u64) -> (Observed, Option<String>) {
+async fn sampled_outcome(sandbox: &dyn Sandbox, out: &ngnomes_sandbox::CommandOutput, log: Option<&str>, markers: &[&str], limit: u64) -> (Observed, Option<String>) {
     let text = sandbox.read_file(&hang::record_path()).await.ok().map(|b| String::from_utf8_lossy(&b).into_owned());
     let first_stop_ms = limit.saturating_sub(hang::gap(limit)) * 1000;
+    let parse = |out: &ngnomes_sandbox::CommandOutput| match log {
+        Some(log) => outcome::parse_logged(out, log, markers),
+        None => outcome::parse(out, markers),
+    };
     match text.as_deref().and_then(hang::parse) {
         // Stopped by the timer, at least once: the run reached its limit.
-        Some(raw) if (raw.stopped() || (raw.end.is_none() && !raw.samples.is_empty())) && out.duration_ms >= first_stop_ms => (outcome::stalled(out, markers, hang::stall(&raw, markers, hang::gap(limit))), text),
-        Some(_) => (outcome::parse(out, markers), text),
+        Some(raw) if (raw.stopped() || (raw.end.is_none() && !raw.samples.is_empty())) && out.duration_ms >= first_stop_ms => (outcome::stalled(out, log, markers, hang::stall(&raw, markers, hang::gap(limit))), text),
+        Some(_) => (parse(out), text),
         None => {
-            let mut obs = outcome::parse(out, markers);
+            let mut obs = parse(out);
             if obs.outcome == ReproOutcome::HangTimeout {
                 let why = sandbox.read_file(&hang::unsampled_path()).await.ok().map(|b| String::from_utf8_lossy(&b).trim().to_string()).filter(|w| !w.is_empty()).unwrap_or_else(|| "the debugger left no record".into());
                 obs.stall = Some(hang::Stall::unsampled(why));
@@ -2333,6 +2407,57 @@ mod tests {
                 assert!(record.unfinished.as_deref().unwrap().contains(says) && text.contains("unfinished: "), "{text}");
             }
         }
+    }
+
+    /// Where the run's environment carries the sanitizers' options, as
+    /// every reproducer's does, their runtimes write to a log of the
+    /// harness's and a report counts only there: one the program or a
+    /// command of the run prints is its own words. An assertion's message
+    /// counts with the runtime's report of the abort after it, and a log
+    /// the runtimes could not open leaves the run unfinished, not silent.
+    #[tokio::test]
+    async fn a_report_counts_only_where_a_runtime_wrote_it() {
+        let (ev, store) = evidence();
+        let run = ".ngnomes-repro/repro";
+        let mut logged = settings();
+        logged.env = Variant::AddressUndefined.run_env();
+        let made = |runtime: Option<&'static str>, stderr: &'static str, code: i32| {
+            let (ev, logged) = (ev.clone(), logged.clone());
+            async move {
+                let sb = ScriptedSandbox::new();
+                sb.on(run, code, stderr).on_stdout("gcov", "NO_GCDA");
+                if let Some(text) = runtime {
+                    sb.on_runtime_log(run, text);
+                }
+                let out = execute_run(&sb, &target(), &logged, &ev, 0, "", run, None, None, None).await.unwrap();
+                (out, sb)
+            }
+        };
+        // The runtime's report, in its log.
+        let ((record, _, text), sb) = made(None, ASAN, 1).await;
+        assert!(record.matched_expected, "{text}");
+        let (_, opts) = sb.executed().into_iter().find(|(c, _)| c == run).unwrap();
+        assert!(["ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS"].iter().all(|k| opts.env[*k].starts_with("log_path=/tmp/.ngnomes-runtime-")), "{:?}", opts.env);
+        // The same words the program printed, with nothing in the runtimes' log.
+        let ((record, obs, text), _) = made(Some(""), ASAN, 1).await;
+        assert!(!record.matched_expected && obs.is_some_and(|o| o.signature.is_none()), "{text}");
+        assert!(text.contains("no sanitizer's runtime wrote it"), "{text}");
+        // An assertion's message with no abort the runtime reported is the program's words too.
+        let message = "repro: inflate.c:700: inflate: Assertion `n <= 64' failed.\n";
+        let ((record, _, text), _) = made(Some(""), message, 1).await;
+        assert!(record.signature.is_none() && record.outcome == ReproOutcome::NotReproduced, "{text}");
+        let abort = "==1==ERROR: AddressSanitizer: ABRT on unknown address 0x0 (pc 0x1)\n    #0 0x1 in abort /lib/x.c:1\n    #1 0x2 in __assert_fail /lib/x.c:2\n    #2 0x3 in inflate /work/inflate.c:700:5\n    #3 0x4 in main /work/.ngnomes-repro/repro.c:3\n";
+        let ((record, _, text), _) = made(Some(abort), message, 1).await;
+        assert!(record.outcome == ReproOutcome::AssertionFailure && record.signature.as_ref().is_some_and(|s| s.frames.first().is_some_and(|f| f == "inflate inflate.c:700")), "{text}");
+        // A log the runtimes could not open.
+        let ((record, _, _), _) = made(Some(""), "==1==ERROR: Can't open file: /tmp/.ngnomes-runtime-x/r.1\n", 1).await;
+        assert!(record.unfinished.as_deref().is_some_and(|w| w.contains("could not open the log")), "{:?}", record.unfinished);
+        // The kept output holds both, marked apart, and the log is removed after the run.
+        let ((record, _, _), sb) = made(None, ASAN, 1).await;
+        let kept = record.artifacts.iter().filter_map(|id| store.artifact_bytes(ev.scan, id).ok().flatten()).map(|b| String::from_utf8_lossy(&b).into_owned()).find(|t| t.starts_with("$ "));
+        let (program, log) = kept.as_deref().and_then(|t| t.split_once(outcome::LOG_MARK)).unwrap();
+        assert!(program.contains("ERROR: AddressSanitizer") && log.contains("ERROR: AddressSanitizer"), "the double's runtime printed it too, and wrote it");
+        assert!(sb.commands().iter().any(|c| c.starts_with("rm -rf -- '/tmp/.ngnomes-runtime-") && !c.contains("mkdir")), "the log is removed after the run");
     }
 
     /// A run that builds in its own command (or in a script it runs) and

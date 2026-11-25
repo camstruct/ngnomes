@@ -33,6 +33,12 @@ pub struct ScriptedSandbox {
     options: Mutex<Vec<ExecOptions>>,
     /// The paths `read_file` was asked for.
     reads: Mutex<Vec<String>>,
+    /// (command substring, text): what a sanitizer's runtime writes to its
+    /// log for a matching command run with one (`on_runtime_log`).
+    runtime_rules: Mutex<Vec<(String, String)>>,
+    /// (directory, text): what the runtimes of the last command run with a
+    /// log in that directory wrote there.
+    runtime_logs: Mutex<Vec<(String, String)>>,
     snapshots: Mutex<Vec<String>>,
     destroyed: Mutex<bool>,
     pub allow_system_changes: bool,
@@ -66,6 +72,16 @@ impl ScriptedSandbox {
     /// Commands containing `pattern` print `stdout`.
     pub fn on_stdout(&self, pattern: impl Into<String>, stdout: impl Into<String>) -> &Self {
         self.stdout_rules.lock().unwrap().push((pattern.into(), stdout.into()));
+        self
+    }
+    /// Commands containing `pattern`, run with a sanitizer's runtime told
+    /// to write its reports to a log (`log_path` in its options), have
+    /// their runtimes write `text` there. Without such a rule a runtime
+    /// writes what the command's scripted standard error holds, which in
+    /// this double stands for what the runtimes print; a test of what a
+    /// program prints itself says what its runtimes wrote.
+    pub fn on_runtime_log(&self, pattern: impl Into<String>, text: impl Into<String>) -> &Self {
+        self.runtime_rules.lock().unwrap().push((pattern.into(), text.into()));
         self
     }
     /// Commands recorded, excluding nGnomes' own evidence-collection commands.
@@ -116,7 +132,7 @@ impl Sandbox for ScriptedSandbox {
         let seq = self.seq_rules.lock().unwrap().iter_mut().find(|(p, q)| command.contains(p.as_str()) && !q.is_empty()).and_then(|(_, q)| q.pop_front());
         let rule = self.rules.lock().unwrap().iter().find(|(p, _, _)| command.contains(p.as_str())).cloned();
         let (code, stderr) = seq.or_else(|| rule.map(|(_, c, e)| (c, e))).unwrap_or((0, String::new()));
-        let stdout = self
+        let mut stdout = self
             .stdout_rules
             .lock()
             .unwrap()
@@ -124,6 +140,21 @@ impl Sandbox for ScriptedSandbox {
             .find(|(p, _)| command.contains(p.as_str()))
             .map(|(_, o)| o.clone())
             .unwrap_or_default();
+        // A sanitizer's runtime told to write a log writes there; a later
+        // command that names the log's directory reads it back.
+        match log_dir(opts) {
+            Some(dir) => {
+                let text = self.runtime_rules.lock().unwrap().iter().find(|(p, _)| command.contains(p.as_str())).map(|(_, t)| t.clone()).unwrap_or_else(|| stderr.clone());
+                let mut logs = self.runtime_logs.lock().unwrap();
+                logs.retain(|(d, _)| *d != dir);
+                logs.push((dir, text));
+            }
+            None => {
+                if let Some((_, text)) = self.runtime_logs.lock().unwrap().iter().find(|(d, _)| command.contains(d.as_str()) && command.contains("cat ")) {
+                    stdout = text.clone();
+                }
+            }
+        }
         // What a real sandbox would hand back: the end of the stream,
         // as much of it as the caller asked to keep.
         let stdout = crate::output::tail(stdout.as_bytes(), opts.capture);
@@ -158,6 +189,12 @@ impl Sandbox for ScriptedSandbox {
         *self.destroyed.lock().unwrap() = true;
         Ok(())
     }
+}
+
+/// The directory a sanitizer's runtime is told to write its log in, by
+/// the options a command runs with (`log_path=DIR/name`).
+fn log_dir(opts: &ExecOptions) -> Option<String> {
+    opts.env.iter().filter(|(k, _)| k.ends_with("SAN_OPTIONS")).find_map(|(_, v)| v.split(':').find_map(|o| o.strip_prefix("log_path="))).map(|p| p.rsplit_once('/').map_or(p, |(d, _)| d).to_string())
 }
 
 /// Hands out one shared [`ScriptedSandbox`] so tests can inspect it, or,
