@@ -578,8 +578,9 @@ impl Graph {
     /// definitions: one per branch of a conditional in a file (the
     /// implementation, and a stub for the build without it), or a static
     /// helper of that name in more than one file. The one that is in this
-    /// build stands for the name, and among those the longest, since a
-    /// stub is short; the first of equals.
+    /// build stands for the name (neither `excluded` nor in a file the
+    /// build does not compile, `compiled == Some(false)`), and among those
+    /// the longest, since a stub is short; the first of equals.
     pub fn find(&self, name: &str) -> Option<&FunctionRecord> {
         self.named(name).into_iter().next()
     }
@@ -587,7 +588,7 @@ impl Graph {
     /// Every definition of a name, the one that stands for it first.
     pub fn named(&self, name: &str) -> Vec<&FunctionRecord> {
         let mut all: Vec<&FunctionRecord> = self.by_name.get(name).into_iter().flatten().map(|&i| &self.functions[i]).collect();
-        all.sort_by_key(|f| (f.excluded, std::cmp::Reverse(f.line_end.saturating_sub(f.line_start))));
+        all.sort_by_key(|f| (f.excluded || f.compiled == Some(false), std::cmp::Reverse(f.line_end.saturating_sub(f.line_start))));
         all
     }
 
@@ -684,6 +685,25 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name stands for its definition in this build: a longer one in a
+    /// file the build never compiles (a program shipped beside the
+    /// library, an example) does not stand for it, as one the build
+    /// excludes does not.
+    #[test]
+    fn a_name_stands_for_its_definition_in_this_build() {
+        let def = |file: &str, lines: (u32, u32), compiled: Option<bool>, excluded: bool| FunctionRecord { id: Uuid::new_v4(), file: file.into(), name: "free_list".into(), signature: String::new(), params: vec![], return_type: String::new(), line_start: lines.0, line_end: lines.1, body_hash: String::new(), is_static: false, calls: vec![], entry: None, reachable: true, call_depth: None, compiled, excluded, touches: vec![], arm_differences: vec![] };
+        let (unbuilt, built) = (def("src/extra/free.c", (1, 40), Some(false), false), def("src/list.c", (10, 20), Some(true), false));
+        let graph = Graph::of(vec![unbuilt.clone(), built.clone()], vec![]);
+        assert_eq!(graph.find("free_list").map(|f| f.id), Some(built.id));
+        assert_eq!(graph.named("free_list").iter().map(|f| f.id).collect::<Vec<_>>(), vec![built.id, unbuilt.id]);
+        // What compiles is not known: the longest stands for it.
+        let unknown = def("src/other.c", (1, 60), None, false);
+        let graph = Graph::of(vec![built.clone(), unknown.clone()], vec![]);
+        assert_eq!(graph.find("free_list").map(|f| f.id), Some(unknown.id));
+        let excluded = def("src/stub.c", (1, 80), None, true);
+        assert_eq!(Graph::of(vec![excluded, built.clone()], vec![]).find("free_list").map(|f| f.id), Some(built.id));
+    }
 
     /// A bound is judged against a number, and the number is in a
     /// definition the function's source does not hold.
