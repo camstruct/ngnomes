@@ -1734,9 +1734,11 @@ async fn a_check_refuses_a_tree_the_scan_did_not_read() {
     // A scan of one file, as a set's is, read the facts of the whole tree: the inventory layer
     // keeps the digest of every source of it, and the check compares them all.
     let targeted = ScanScope { kind: ScanKind::Targeted { paths: vec![PathBuf::from("src/pkt.c")], subsystem: None }, ..scope(&root) };
-    let ct = LayerContext::new(c.scan, targeted, Arc::new(cfg.clone()), store.clone(), RoutingMock::new("root_cause"), Arc::new(ScriptedProvider::new(scripted())));
+    let first = Arc::new(MemoryStore::new());
+    let ct = LayerContext::new(c.scan, targeted, Arc::new(cfg.clone()), first.clone(), RoutingMock::new("root_cause"), Arc::new(ScriptedProvider::new(scripted())));
     inventory::InventoryLayer.run(&ct).await.unwrap();
-    let one = store.inventory(c.scan).unwrap().unwrap();
+    let one = first.inventory(c.scan).unwrap().unwrap();
+    store.put_inventory(c.scan, one.clone()).unwrap();
     assert_eq!(one.sources, vec![PathBuf::from("src/pkt.c")]);
     // And of every file a container receives, which the check compares whole.
     let files = one.files.len();

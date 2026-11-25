@@ -404,7 +404,11 @@ pub fn held(scope: &ScanScope, inv: &SourceInventory, data_dir: Option<&Path>) -
 
 /// The always-first layer: resolves and persists the inventory, with the
 /// digest of every source of the tree (`with_digests`) and of every file a
-/// container receives (`file_digests`).
+/// container receives (`file_digests`). An inventory read again, in a
+/// resume that runs this layer once more, keeps the digests the first read
+/// recorded, and records none it did not: they describe the tree the
+/// scan's other layers read, which a resume holds the tree to (`held`),
+/// and digests read later would vouch for records made of another tree.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct InventoryLayer;
 
@@ -417,7 +421,11 @@ impl Layer for InventoryLayer {
     async fn run(&self, ctx: &LayerContext) -> Result<LayerReport> {
         let scope = ctx.scope.clone();
         let data_dir = ctx.config.data_dir_for(&ctx.scope.root);
+        let first = ctx.store.inventory(ctx.scan)?;
         let inv = tokio::task::spawn_blocking(move || -> Result<SourceInventory> {
+            if let Some(first) = first {
+                return Ok(SourceInventory { digests: first.digests, files: first.files, ..resolve(&scope)? });
+            }
             let mut inv = with_digests(&scope)?;
             inv.files = file_digests(&scope.root, Some(&data_dir))?;
             Ok(inv)

@@ -66,7 +66,7 @@ Run it only on code you are permitted to test; nGnomes does not check.
 | `--max-parallel <n>` | Agents running at once within a layer |
 | `--sandbox docker\|host` | Where commands run. `host` has no isolation and refuses to install anything |
 | `--no-build` | Skip the build layer: analysis only, nothing can be reproduced or patched |
-| `--resume <scan-id>` | Continue a scan. Layers that succeeded are skipped; an interrupted discovery does only what it had not stored |
+| `--resume <scan-id>` | Continue a scan. Layers that succeeded are skipped; an interrupted discovery does only what it had not stored. With the tree copied into the containers, a tree that no longer holds what the scan's inventory read (a file edited, added or gone since) is refused, whatever the resume runs: scan it anew |
 | `--only <layer>` | With `--resume`: run exactly these layers; repeatable |
 | `--until <layer>` | Stop after this layer |
 | `--tui` | Run inside the terminal UI |
