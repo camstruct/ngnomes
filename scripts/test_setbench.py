@@ -157,6 +157,25 @@ class Quotes(unittest.TestCase):
         self.assertEqual(setscore.quoted_lines("f: recount_bytes(buf, n);", lines, 1, 4), [])
         self.assertEqual(setscore.quoted_lines("f: if (k) count_bytes(buf, n);", lines, 1, 4), [3])
 
+    def test_a_line_that_begins_or_ends_with_an_operator_is_found_whole_too(self):
+        # Two statements written over two lines each, split at their `=`:
+        # one whose first line ends with it (5, 6), one whose second line
+        # begins with it (7, 8).
+        lines = ["int set_name(struct obj *o, const unsigned char *p)", "{", "    if (o->body.data == saved_body(o))", "        return -1;",
+                 "    o->body.data =", "        alloc_body(o, p);", "    o->body.total", "        = read_u16(p);", "    o->body.count += read_u16(p);",
+                 "    return 0;", "}"]
+        # A quote of the comparison quotes no line that ends with an `=` its `==` begins.
+        self.assertEqual(setscore.quoted_lines("set_name: if (o->body.data == saved_body(o))", lines, 1, 11), [3])
+        # A quote of the compound assignment quotes no line that begins with the `=` its `+=` ends.
+        self.assertEqual(setscore.quoted_lines("set_name: o->body.count += read_u16(p);", lines, 1, 11), [9])
+        # Each statement quoted whole quotes both of its lines.
+        self.assertEqual(setscore.quoted_lines("set_name: o->body.data = alloc_body(o, p);", lines, 1, 11), [5, 6])
+        self.assertEqual(setscore.quoted_lines("set_name: o->body.total = read_u16(p);", lines, 1, 11), [7, 8])
+        # And a line that ends with a number is no head of a longer one: `1.5` is one token.
+        lines = ["void f(void)", "{", "    o->scale = base + 1", "        ;", "}"]
+        self.assertEqual(setscore.quoted_lines("f: o->scale = base + 1.5;", lines, 1, 5), [])
+        self.assertEqual(setscore.quoted_lines("f: o->scale = base + 1 ;", lines, 1, 5), [3])
+
     def test_a_line_a_quote_runs_on_from_another_with_a_written_line_break_stands_whole(self):
         # The quote writes `\n` between two lines: the escape's letter is no
         # part of the second line's first word, as written or with escapes read.

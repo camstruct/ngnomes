@@ -213,7 +213,7 @@ run started on), beside the code that scored them. --status prints how a scan en
 that layer and did not skip it (a layer that could not run records
 itself as `skipped: …`). Nothing here knows any project.
 """
-import hashlib, json, os, re, subprocess, sys
+import functools, hashlib, json, os, re, subprocess, sys
 
 STAGES = ["never raised", "not verified", "rejected", "elsewhere", "at the fix", "reproduced", "silenced", "patched"]
 UPHELD = ("confirmed", "plausible")
@@ -558,33 +558,39 @@ def plain(s):
     return squeeze(s.replace("\\\\", "\\").replace("\\n", " ").replace('\\"', '"').replace("\\t", " "))
 
 
-WORD = re.compile(r"\w")
-# The letters that end an escape a quote may write out (`\n`, `\t`, `\r`).
-ESCAPE_LETTERS = "ntr"
+# How a quote's text is read where a line of code stands in it: an escape
+# the quote writes out (a backslash and the character after it), C's
+# tokens (a number as the preprocessor reads one, an identifier, a
+# punctuator by the longest match) and any other character alone.
+QUOTE_TOKEN = re.compile(r"\\[^\s\\]|\.?\d(?:[eEpP][+-]|[\w.])*|\w+|\.\.\.|<<=|>>=|->|::|\+\+|--|<<|>>|[-+*/%&^|!<>=]=|&&|\|\||##|\S")
+
+
+@functools.lru_cache(maxsize=4096)
+def token_bounds(text):
+    """Where the tokens of a quote's text (`QUOTE_TOKEN`) begin, and where they end."""
+    found = list(QUOTE_TOKEN.finditer(text))
+    return frozenset(m.start() for m in found), frozenset(m.end() for m in found)
 
 
 def stands_in(line, text):
     """Whether a line of code stands whole in a quote's text: at an
-    occurrence of it with no word character just before, where the line
-    starts with one, and none just after, where it ends with one. A line
-    is then never found as the head or the tail of a longer one, as
-    `o->body.data` is in `o->body.data_len = n;`, the first line of a
-    statement written over two in the tail of another. The letter of an
-    escape the quote writes out where it runs two lines together
-    (`…;\\nnext(x);`) is no word character there, and a backslash just
-    before is no edge: the line's first letter would then be the
-    escape's."""
+    occurrence that begins where a token of the text begins and ends where
+    one ends (`token_bounds`), so the characters around it are none the
+    line could continue into. A line is then never found as the head or
+    the tail of a longer one, whatever it begins or ends with: not
+    `o->body.data` in `o->body.data_len = n;` (an identifier the line's
+    last one runs into), `o->body.data =` in `o->body.data == n` nor
+    `= read(p);` in `o->len += read(p);` (an operator its `=` is part
+    of), the first line of a statement written over two in the tail of
+    another. Where the quote runs two lines together with an escape it
+    writes out (`…;\\nnext(x);`), the escape is a token of its own: the
+    line after it stands whole, and none begins inside it."""
     if not line:
         return False
-    head, tail = bool(WORD.match(line[0])), bool(WORD.match(line[-1]))
+    starts, ends = token_bounds(text)
     at = text.find(line)
     while at >= 0:
-        end = at + len(line)
-        c = text[at - 1] if at else ""
-        before = (not head or not c or (not WORD.match(c) and c != "\\")
-                  or (c in ESCAPE_LETTERS and at >= 2 and text[at - 2] == "\\"))
-        after = not tail or end == len(text) or not WORD.match(text[end])
-        if before and after:
+        if at in starts and at + len(line) in ends:
             return True
         at = text.find(line, at + 1)
     return False
