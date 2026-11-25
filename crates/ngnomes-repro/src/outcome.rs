@@ -209,6 +209,14 @@ pub fn stalled(out: &CommandOutput, tree_markers: &[&str], stall: crate::hang::S
     obs
 }
 
+/// Whether the parser reads a line as the first line of a report: a
+/// sanitizer's headline anywhere in it, or an assertion's message. What
+/// the screen holds a line a `#` leads to, which may be a heredoc's or an
+/// input's data a run prints as much as a comment.
+pub fn reads_as_report(line: &str) -> bool {
+    headline(line.trim()).is_some() || is_assertion(line)
+}
+
 fn is_assertion(l: &str) -> bool {
     let l = l.trim();
     (l.contains("Assertion") && l.contains("failed")) || l.starts_with("assertion failed") || l.contains("Assertion failed:")
