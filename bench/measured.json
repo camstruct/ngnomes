@@ -23,9 +23,10 @@
   "example": "crates/ngnomes-patch/examples/upstream_check.rs"
  },
  "reviewed": {
-  "digest": "c9e09031a125568bfcc15f52753c697d737fbadac480e5c1ae81be1df7a133f9",
-  "commit": "c8707423bc6dd7d3e15a8da4d26e165a628d6ad8",
-  "date": "2026-11-23",
-  "note": "initial: not yet reviewed"
+  "digest": "cc8eb86cc879bab8fac5232c9c4db3ff54c298b09fff929d1dd289b3cc876aab",
+  "commit": "5dbb1343b90ea006f1fb95f3e3d1ea177fe58c63",
+  "date": "2026-11-25",
+  "note": "Every listed path and the upstream check's source closure, read in full before any held-out measured run. Readers by area went through the scoring, case-generation, run, comparison and guard scripts with the bench data (23 findings) and the 133 files of the check's closure (32 findings); each finding was fixed with a test that fails when the fix is undone, and an independent check reverted each fix alone. The two branches' merge, read by the main session, keeps both: the check's record names the binary that wrote it and how the tree was compared (check_into). The sets regenerate byte for byte from their case files; the stored libXi scan still reads 16 at the fix, 13 reproduced, 8 silenced, 6 patched with its old check record; a rejudge of the eight census stores is unchanged but for one run. cargo test (813), the four script suites and clippy pass. Known and left: a whole-token half of a split statement reads as quoted in a quote of another line of its function (no libXi effect); the declaration reader misses a declaration whose type is a macro with arguments; setbench's second step does not re-read the configuration; pin.json names no toolchain; defects in code the build does not compile stay in the counts, named apart; gcc's UBSan reports and runs that set their own sanitizer options are still read from the program's output; a zero-page SEGV still matches spatial and resource claims; every stored inventory predates the digests, so a check of a stored scan compares its tree in part; rejudge, outside the closure, misreads the status line of a run whose command spans lines; reprobench.sh is not a listed path.",
+  "check_digest": "1ac714da4e00b4d28e333ea82116fea5eb291a3ca4dd4c5b56c3bcaddb676fa2"
  }
 }
