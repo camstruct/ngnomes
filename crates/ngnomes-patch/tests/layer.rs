@@ -1666,6 +1666,15 @@ async fn a_check_that_stops_before_its_control_leaves_no_record() {
     store.put_build_profile(p.clone()).unwrap();
     assert!(matches!(check_into(&c, &fixes, &out).await, Err(NotChecked::Failed(why)) if why.contains("no validated build profile")));
     assert!(!out.exists());
+    // A sandbox whose containers are the checkout itself: every fix would be written into it.
+    for (backend, mount) in [(ngnomes_core::config::SandboxBackend::Docker, ngnomes_core::config::MountMode::Bind), (ngnomes_core::config::SandboxBackend::Host, ngnomes_core::config::MountMode::Copy)] {
+        let mut shared = cfg.clone();
+        (shared.sandbox.backend, shared.sandbox.mount) = (backend, mount);
+        let cs = LayerContext::new(c.scan, scope(&root), Arc::new(shared), store.clone(), RoutingMock::new("root_cause"), Arc::new(ScriptedProvider::new(scripted())));
+        fs::write(&out, stale).unwrap();
+        assert!(matches!(check_into(&cs, &fixes, &out).await, Err(NotChecked::Refused(why)) if why.contains("written into it")), "{backend:?} {mount:?}");
+        assert!(!out.exists());
+    }
     // A check made: its record, whole.
     p.validated = true;
     store.put_build_profile(p).unwrap();

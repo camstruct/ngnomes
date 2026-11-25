@@ -797,7 +797,10 @@ each briefed file). What lies between the functions of the other files,
 a header's macros among them, is not compared. It says which on its
 first line, and the record says it too (`tree`, with `whole` false for a
 comparison in part); it refuses a scan with neither digests nor facts,
-and one none of whose records holds a whole file's digest. It writes its record after
+and one none of whose records holds a whole file's digest. It refuses a
+sandbox whose containers are the checkout itself (`sandbox.mount =
+"bind"`, the host backend): each fix would stay in the checkout for the
+fixes after it. It writes its record after
 the control and after each fix (`complete` once all are read), and
 records a fix whose check failed in the sandbox as unchecked, with the
 error, and goes on.

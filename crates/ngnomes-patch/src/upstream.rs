@@ -765,6 +765,20 @@ pub fn write_record(out: &std::path::Path, record: &serde_json::Value) -> std::i
     std::fs::rename(&aside, out)
 }
 
+/// Why the sandbox cannot give the check fresh containers, if it cannot:
+/// each fix is written into its container, and the next fix is read in
+/// another made from the tree as scanned. With the tree bind-mounted, or
+/// with the host backend, a container is the checkout itself: every fix
+/// would be written into it and stay there for the fixes after it.
+pub fn not_fresh(cfg: &ngnomes_core::config::SandboxConfig) -> Option<String> {
+    use ngnomes_core::config::{MountMode, SandboxBackend};
+    match (cfg.backend, cfg.mount) {
+        (SandboxBackend::Host, _) => Some("the host backend runs in the checkout itself: each fix would be written into it, and every fix after it read on a tree with the earlier ones in".into()),
+        (SandboxBackend::Docker, MountMode::Bind) => Some("with `sandbox.mount = \"bind\"` every container holds the checkout itself: each fix would be written into it, and every fix after it read on a tree with the earlier ones in; check with the tree copied into each container (`mount = \"copy\"`)".into()),
+        _ => None,
+    }
+}
+
 /// Remove the record an earlier check left at `out`, and the part of one
 /// it was writing: whatever stops the check before its control then leaves
 /// no record a reader could take for its own.
@@ -796,6 +810,9 @@ pub enum NotChecked {
 /// none a reader could take for its own. Returns how the tree was compared.
 pub async fn check_into(ctx: &LayerContext, fixes: &std::path::Path, out: &std::path::Path) -> std::result::Result<Compared, NotChecked> {
     clear_record(out).map_err(|e| NotChecked::Failed(format!("the record an earlier check left at {} could not be removed: {e}", out.display())))?;
+    if let Some(why) = not_fresh(&ctx.config.sandbox) {
+        return Err(NotChecked::Refused(why));
+    }
     let how = same_tree(ctx).map_err(NotChecked::Refused)?;
     eprintln!("{} holds what scan {} read ({how})", ctx.scope.root.display(), ctx.scan);
     let text = std::fs::read_to_string(fixes).map_err(|e| NotChecked::Failed(format!("{} could not be read: {e}", fixes.display())))?;
