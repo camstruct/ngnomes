@@ -88,7 +88,9 @@ impl ScriptedSandbox {
     /// their runtimes write `text` there. Without such a rule a runtime
     /// writes what the command's scripted standard error holds, which in
     /// this double stands for what the runtimes print; a test of what a
-    /// program prints itself says what its runtimes wrote.
+    /// program prints itself says what its runtimes wrote. A later command
+    /// that `cat`s the directory prints the log, and only its first N
+    /// bytes where it pipes it to a `head -c N`.
     pub fn on_runtime_log(&self, pattern: impl Into<String>, text: impl Into<String>) -> &Self {
         self.runtime_rules.lock().unwrap().push((pattern.into(), text.into()));
         self
@@ -160,7 +162,12 @@ impl Sandbox for ScriptedSandbox {
             }
             None => {
                 if let Some((_, text)) = self.runtime_logs.lock().unwrap().iter().find(|(d, _)| command.contains(d.as_str()) && command.contains("cat ")) {
-                    stdout = text.clone();
+                    // The log as the command prints it: through a `head
+                    // -c N` it pipes it to, its first N bytes.
+                    stdout = match head_bytes(command) {
+                        Some(n) => text[..floor_boundary(text, n)].to_string(),
+                        None => text.clone(),
+                    };
                 }
             }
         }
@@ -198,6 +205,21 @@ impl Sandbox for ScriptedSandbox {
         *self.destroyed.lock().unwrap() = true;
         Ok(())
     }
+}
+
+/// The byte count of a `head -c N` a command pipes its output to.
+fn head_bytes(command: &str) -> Option<usize> {
+    let rest = command.split("| head -c ").nth(1)?;
+    rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// The largest character boundary of `text` at or below `n`.
+fn floor_boundary(text: &str, n: usize) -> usize {
+    let mut at = n.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
 }
 
 /// The directory a sanitizer's runtime is told to write its log in, by
@@ -279,5 +301,22 @@ mod tests {
         a.snapshot("ngnomes/x-fuzz:1").await.unwrap();
         assert!(provider.image_exists("ngnomes/x-fuzz:1").await.unwrap(), "a routed sandbox's snapshot exists");
         assert!(!provider.image_exists("ngnomes/x:1").await.unwrap());
+    }
+
+    /// A runtime's log is read back as the reading command prints it:
+    /// whole, or its first N bytes through a `head -c N`; and a command can
+    /// end with no exit status.
+    #[tokio::test]
+    async fn a_log_is_read_as_its_reader_prints_it_and_a_command_may_leave_no_status() {
+        let sb = ScriptedSandbox::new();
+        sb.on_runtime_log("./repro", "==1==ERROR: first\n==2==ERROR: second\n").on_exits("./repro", vec![(None, "")]);
+        let env = [("ASAN_OPTIONS".to_string(), "log_path=/tmp/logs/r:detect_leaks=1".to_string())].into_iter().collect();
+        let ran = sb.exec("./repro", &ExecOptions::timeout(5).with_env(env)).await.unwrap();
+        assert!(ran.exit_code.is_none() && !ran.timed_out, "{ran:?}");
+        let whole = sb.exec("cat -- '/tmp/logs'/r.* 2>/dev/null; true", &ExecOptions::timeout(5)).await.unwrap();
+        assert_eq!(whole.stdout, "==1==ERROR: first\n==2==ERROR: second\n");
+        let head = sb.exec("cat -- '/tmp/logs'/r.* 2>/dev/null | head -c 18; true", &ExecOptions::timeout(5)).await.unwrap();
+        assert_eq!(head.stdout, "==1==ERROR: first\n");
+        assert_eq!(sb.exec("./repro", &ExecOptions::timeout(5)).await.unwrap().exit_code, Some(0), "the ordinary rules after the answers");
     }
 }

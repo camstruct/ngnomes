@@ -2464,6 +2464,28 @@ mod tests {
         assert!(sb.commands().iter().any(|c| c.starts_with("rm -rf -- '/tmp/.ngnomes-runtime-") && !c.contains("mkdir")), "the log is removed after the run");
     }
 
+    /// The runtimes' log is read from its start, where the report that
+    /// ended the run is: a log longer than a run keeps (the predicted
+    /// report, then more than `RUN_CAPTURE` of other processes' reports
+    /// of another function) is judged by its first report, never by the
+    /// ones its end holds.
+    #[tokio::test]
+    async fn a_runtime_log_longer_than_a_run_keeps_is_read_from_its_start() {
+        let (ev, _) = evidence();
+        let run = ".ngnomes-repro/repro";
+        let mut logged = settings();
+        logged.env = Variant::AddressUndefined.run_env();
+        let mut log = ASAN.to_string();
+        while log.len() <= RUN_CAPTURE {
+            log.push_str(SEGV);
+        }
+        let sb = ScriptedSandbox::new();
+        sb.on(run, 1, "").on_stdout("gcov", "NO_GCDA").on_runtime_log(run, log);
+        let (record, _, text) = execute_run(&sb, &target(), &logged, &ev, 0, "", run, None, None, None).await.unwrap();
+        let sig = record.signature.as_ref().map(|s| (s.kind.as_str(), s.frames.first().map(String::as_str)));
+        assert!(record.matched_expected && sig == Some(("heap-buffer-overflow", Some("inflate inflate.c:1234"))), "{sig:?}: {}", ngnomes_agent::truncate(&text, 3000));
+    }
+
     /// A run that builds in its own command (or in a script it runs) and
     /// exits with a failure and no report may never have started its
     /// driver: with a fix that changed an interface the driver uses, its
