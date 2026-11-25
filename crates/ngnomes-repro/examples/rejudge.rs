@@ -22,7 +22,8 @@
 //! well before its limit is the reproducer's own `timeout`, no timeout of
 //! the sandbox's. A run's coverage is its stored
 //! dump read again for the candidate, as a run reads it today (whether the
-//! dump held the project's counters among it), and the report's frames; a
+//! dump held the project's counters among it, each document's paths read
+//! in the directory its unit was compiled in), and the report's frames; a
 //! run that stored no dump keeps the coverage it recorded. With --all every
 //! run is listed.
 //!
@@ -56,6 +57,10 @@ use ngnomes_repro::tools::{judge, judge_went_past, ran_by_frames, Target, REPRO_
 use ngnomes_repro::coverage;
 use ngnomes_sandbox::CommandOutput;
 use ngnomes_store::{FileStore, Store};
+
+/// Where the tree is in the containers the runs were made in: their
+/// frames name it, and the units of their coverage were compiled there.
+const WORKDIR: &str = "/work";
 
 /// A sanitizer's words for a report, as a claim may use them, and the
 /// report they name.
@@ -239,7 +244,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(log) = run.artifacts.iter().find(|a| kinds.get(*a).map(String::as_str) == Some("run-log")).and_then(|a| store.artifact_bytes(scan, a).ok().flatten()) else { continue };
             let text = String::from_utf8_lossy(&ngnomes_orchestrator::layer::gunzip(&log)).into_owned();
             let out = output_of(&text, run.exit_code);
-            let mut markers: Vec<&str> = vec!["/work", REPRO_DIR, target.file.as_str()];
+            let mut markers: Vec<&str> = vec![WORKDIR, REPRO_DIR, target.file.as_str()];
             markers.extend(target.facts.files().iter().map(String::as_str));
             // A run made with the runtimes' log is read as it was: its
             // reports from the log alone.
@@ -267,7 +272,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // run that stored no dump keeps what it recorded.
             let mut reach = run.reachability.clone();
             let dump = run.artifacts.iter().rev().find(|a| kinds.get(*a).map(String::as_str) == Some("coverage")).and_then(|a| store.artifact_bytes(scan, a).ok().flatten());
-            if let Some(r) = dump.and_then(|d| coverage::reachability(&String::from_utf8_lossy(&ngnomes_orchestrator::layer::gunzip(&d)), &target.file, &target.function, target.range, &target.coverage_lines(), &target.tree_files())) {
+            if let Some(r) = dump.and_then(|d| coverage::reachability(&String::from_utf8_lossy(&ngnomes_orchestrator::layer::gunzip(&d)), &target.file, &target.function, target.range, &target.coverage_lines(), &target.tree_files(), WORKDIR)) {
                 reach = r;
             }
             ran_by_frames(target, &obs, &mut reach);

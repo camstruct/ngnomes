@@ -871,7 +871,10 @@ flowchart TD
    a static of one name, shows nothing of it. A file is a file of the tree by
    its path, in the dump as on a stack: the longest file of the tree a path
    names, else the file the path ends, or that ends it, at a directory
-   boundary. Another file with the same name (two `utils.c` in two
+   boundary. A path in the dump is read in the directory its unit was
+   compiled in, which gcov records beside it, and taken relative to the tree:
+   a build that compiles each unit in its own directory names its source by
+   the name alone. Another file with the same name (two `utils.c` in two
    directories) is another file, its counters say nothing of the candidate's
    lines, and a fault in it at a line of the candidate's range is not the
    candidate's: read by the name alone, such a fault matched, and with a fix

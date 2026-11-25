@@ -910,7 +910,7 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     // run's, by the same judge the record is made with.
     let mut dump = if settings.coverage { Some(dumped(sandbox, target).await?) } else { None };
     let last_matched = observed.as_ref().is_some_and(|o| hit(o) && {
-        let mut reach = dump.as_deref().and_then(|text| coverage::reachability(text, &target.file, &target.function, target.range, &target.coverage_lines(), &target.tree_files())).unwrap_or_default();
+        let mut reach = dump.as_deref().and_then(|text| coverage::reachability(text, &target.file, &target.function, target.range, &target.coverage_lines(), &target.tree_files(), sandbox.workdir())).unwrap_or_default();
         ran_by_frames(target, o, &mut reach);
         judge(target, o, &reach).0 || judge_went_past(target, o, &reach).is_some()
     });
@@ -970,7 +970,7 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     }
     // The coverage of the execution the run is recorded as.
     if let Some(text) = &dump {
-        if let Some(r) = coverage::reachability(text, &target.file, &target.function, target.range, &target.coverage_lines(), &target.tree_files()) {
+        if let Some(r) = coverage::reachability(text, &target.file, &target.function, target.range, &target.coverage_lines(), &target.tree_files(), sandbox.workdir()) {
             if let Some(id) = evidence.put("coverage", text.as_bytes()) {
                 record.artifacts.push(id);
             }

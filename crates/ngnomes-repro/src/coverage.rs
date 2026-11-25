@@ -63,6 +63,10 @@ pub fn dump_command(file: &str) -> String {
 struct GcovJson {
     #[serde(default)]
     files: Vec<GcovFile>,
+    /// The directory the unit was compiled in, which a relative source
+    /// path of `files` is the compiler's in (`resolved`).
+    #[serde(default)]
+    current_working_directory: String,
     /// The dump's closing line: a file it does not cover did not run.
     #[serde(default)]
     decisive: bool,
@@ -97,18 +101,30 @@ struct GcovLine {
 /// reached. `project` is the tree's source files, as relative paths: the
 /// dump holds the project's counters when it names one of them outside
 /// the reproducer's own directory (`ReachabilitySignals::project_counters`).
-/// `None` when the JSON is absent or unparseable (reachability unknown,
-/// not "unreached").
-pub fn reachability(json: &str, file: &str, function: &str, range: (u32, u32), landmark_lines: &[u32], project: &[&str]) -> Option<ReachabilitySignals> {
+/// `workdir` is where the tree is in the container the units were compiled
+/// and run in: a document's source path is read in the directory its unit
+/// was compiled in, and taken relative to the tree (`resolved`). `None`
+/// when the JSON is absent or unparseable (reachability unknown, not
+/// "unreached").
+pub fn reachability(json: &str, file: &str, function: &str, range: (u32, u32), landmark_lines: &[u32], project: &[&str], workdir: &str) -> Option<ReachabilitySignals> {
     let json = json.trim();
     if json.is_empty() || json.starts_with("NO_GCDA") {
         return None;
     }
     // One or more JSON documents (several objects' gcda, possibly
     // concatenated); pick the one that covers the candidate's file.
-    let docs: Vec<GcovJson> = serde_json::Deserializer::from_str(json).into_iter::<GcovJson>().filter_map(|d| d.ok()).collect();
+    let mut docs: Vec<GcovJson> = serde_json::Deserializer::from_str(json).into_iter::<GcovJson>().filter_map(|d| d.ok()).collect();
     if docs.is_empty() {
         return None;
+    }
+    // A unit compiled in its own directory names its source by the name
+    // alone (`cd sub && cc -c utils.c`), and one built out of the tree by
+    // a path from the build directory (`../src/a.c`): each is read where
+    // it was compiled, so two files of one name are two files.
+    for d in &mut docs {
+        for f in &mut d.files {
+            f.file = resolved(&f.file, &d.current_working_directory, workdir);
+        }
     }
     // The same source can sit in several objects (a shared and a static
     // library, a test binary): the one that ran is the one that counts.
@@ -139,6 +155,49 @@ pub fn reachability(json: &str, file: &str, function: &str, range: (u32, u32), l
     let function_reached = functions_reached.iter().any(|n| n == function) || in_range;
     let lines_reached: Vec<u32> = landmark_lines.iter().copied().filter(|l| executed.contains(l)).collect();
     Some(ReachabilitySignals { known: true, file_reached, function_reached, functions_reached, lines_reached, lines_expected: landmark_lines.to_vec(), project_counters })
+}
+
+/// A document's source path as the tree names it: a relative path is the
+/// compiler's, joined to the directory the unit was compiled in (`cwd`,
+/// the document's `current_working_directory`), its `.` and `..` steps
+/// read, and a path in `workdir` is taken relative to it. A relative path
+/// with no directory to read it in (a gcov that records none) is left as
+/// the build spelled it, and so is a path outside the work dir.
+fn resolved(file: &str, cwd: &str, workdir: &str) -> String {
+    let joined = if file.starts_with('/') || cwd.is_empty() { file.to_string() } else { format!("{}/{file}", cwd.trim_end_matches('/')) };
+    let path = lexical(&joined);
+    let root = workdir.trim_end_matches('/');
+    match path.strip_prefix(root).and_then(|rest| rest.strip_prefix('/')) {
+        Some(rest) if !root.is_empty() && !rest.is_empty() => rest.to_string(),
+        _ => path,
+    }
+}
+
+/// A path with its `.` steps and empty steps dropped and each `..` taking
+/// the step before it, as far as there is one: `../` steps that lead out
+/// of a relative path are kept, and `/..` is `/`.
+fn lexical(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut steps: Vec<&str> = Vec::new();
+    for step in path.split('/') {
+        match step {
+            "" | "." => {}
+            ".." => match steps.last() {
+                Some(&last) if last != ".." => {
+                    steps.pop();
+                }
+                _ if absolute => {}
+                _ => steps.push(".."),
+            },
+            step => steps.push(step),
+        }
+    }
+    let body = steps.join("/");
+    if absolute {
+        format!("/{body}")
+    } else {
+        body
+    }
 }
 
 /// Lines inside the function body (absolute line numbers) that the
@@ -282,45 +341,45 @@ mod tests {
         let decisive = "{\"files\":[],\"decisive\":true}";
         // The driver, the shim and a system header: decisive, and the candidate's file is absent.
         let plain = format!("{}\n{}\n{}\n{decisive}\n", doc(".ngnomes-repro/repro.c"), doc("./.ngnomes-repro/ngnomes_shim.c"), doc("/usr/include/x86_64-linux-gnu/bits/stdio2.h"));
-        let r = reachability(&plain, "src/inflate.c", "inflate", (600, 1300), &[650], PROJECT).unwrap();
+        let r = reachability(&plain, "src/inflate.c", "inflate", (600, 1300), &[650], PROJECT, "/work").unwrap();
         assert!(r.known && !r.file_reached && !r.project_counters, "{r:?}");
         // Another unit of the tree, named from a build directory outside it: the project's code was linked.
         let other = format!("{}\n{}\n{decisive}\n", doc(".ngnomes-repro/repro.c"), doc("../../../src/other.c"));
-        let r = reachability(&other, "src/inflate.c", "inflate", (600, 1300), &[650], PROJECT).unwrap();
+        let r = reachability(&other, "src/inflate.c", "inflate", (600, 1300), &[650], PROJECT, "/work").unwrap();
         assert!(r.known && !r.file_reached && r.project_counters, "{r:?}");
         // The candidate's own file, by an absolute path in the work dir.
         let own = JSON.replace("\"src/inflate.c\"", "\"/work/src/inflate.c\"");
-        let r = reachability(&own, "src/inflate.c", "inflate", (600, 1300), &[650], PROJECT).unwrap();
+        let r = reachability(&own, "src/inflate.c", "inflate", (600, 1300), &[650], PROJECT, "/work").unwrap();
         assert!(r.function_reached && r.project_counters, "{r:?}");
         // With no list of the tree's files nothing is the project's.
-        assert!(!reachability(JSON, "src/inflate.c", "inflate", (600, 1300), &[650], &[]).unwrap().project_counters);
+        assert!(!reachability(JSON, "src/inflate.c", "inflate", (600, 1300), &[650], &[], "/work").unwrap().project_counters);
     }
 
     #[test]
     fn reachability_levels_are_derived_from_counts() {
-        let r = reachability(JSON, "src/inflate.c", "inflate", (600, 1300), &[650, 700], PROJECT).unwrap();
+        let r = reachability(JSON, "src/inflate.c", "inflate", (600, 1300), &[650, 700], PROJECT, "/work").unwrap();
         assert!(r.known && r.file_reached && r.function_reached);
         assert_eq!(r.functions_reached, vec!["inflate"]);
         assert_eq!(r.lines_reached, vec![650]);
         assert_eq!(r.lines_expected, vec![650, 700]);
-        let r = reachability(JSON, "src/inflate.c", "inflateReset", (1400, 1450), &[], PROJECT).unwrap();
+        let r = reachability(JSON, "src/inflate.c", "inflateReset", (1400, 1450), &[], PROJECT, "/work").unwrap();
         assert!(r.file_reached && !r.function_reached);
-        assert!(reachability("NO_GCDA\n", "a.c", "f", (1, 2), &[], PROJECT).is_none());
-        assert!(reachability("", "a.c", "f", (1, 2), &[], PROJECT).is_none());
-        assert!(reachability("garbage", "a.c", "f", (1, 2), &[], PROJECT).is_none());
+        assert!(reachability("NO_GCDA\n", "a.c", "f", (1, 2), &[], PROJECT, "/work").is_none());
+        assert!(reachability("", "a.c", "f", (1, 2), &[], PROJECT, "/work").is_none());
+        assert!(reachability("garbage", "a.c", "f", (1, 2), &[], PROJECT, "/work").is_none());
         // Several documents, one per object; the right file is picked.
         let other = r#"{"files":[{"file":"src/other.c","functions":[],"lines":[{"line_number":1,"count":1}]}]}"#;
-        let r = reachability(&format!("{other}\n{JSON}\n"), "src/inflate.c", "inflate", (600, 1300), &[650], PROJECT).unwrap();
+        let r = reachability(&format!("{other}\n{JSON}\n"), "src/inflate.c", "inflate", (600, 1300), &[650], PROJECT, "/work").unwrap();
         assert_eq!(r.lines_reached, vec![650]);
-        let r = reachability(&format!("{other}{JSON}"), "src/inflate.c", "inflate", (600, 1300), &[650], PROJECT).unwrap();
+        let r = reachability(&format!("{other}{JSON}"), "src/inflate.c", "inflate", (600, 1300), &[650], PROJECT, "/work").unwrap();
         assert_eq!(r.lines_reached, vec![650], "concatenated documents");
-        assert!(reachability(&format!("{other}\n{other}\n"), "src/inflate.c", "inflate", (600, 1300), &[], PROJECT).is_none(), "ambiguous: no doc for the file");
+        assert!(reachability(&format!("{other}\n{other}\n"), "src/inflate.c", "inflate", (600, 1300), &[], PROJECT, "/work").is_none(), "ambiguous: no doc for the file");
         // The dump says it can tell: the file was not in this run.
-        let r = reachability(&format!("{other}\n{other}\n{{\"files\":[],\"decisive\":true}}\n"), "src/inflate.c", "inflate", (600, 1300), &[650], PROJECT).unwrap();
+        let r = reachability(&format!("{other}\n{other}\n{{\"files\":[],\"decisive\":true}}\n"), "src/inflate.c", "inflate", (600, 1300), &[650], PROJECT, "/work").unwrap();
         assert!(r.known && !r.file_reached && !r.function_reached && r.lines_expected == vec![650]);
         // Two objects hold the file; the one that ran is read.
         let idle = JSON.replace("\"execution_count\":1", "\"execution_count\":0").replace("\"count\":1", "\"count\":0").replace("\"count\":3", "\"count\":0");
-        let r = reachability(&format!("{idle}\n{JSON}\n"), "src/inflate.c", "inflate", (600, 1300), &[650], PROJECT).unwrap();
+        let r = reachability(&format!("{idle}\n{JSON}\n"), "src/inflate.c", "inflate", (600, 1300), &[650], PROJECT, "/work").unwrap();
         assert!(r.function_reached, "{r:?}");
         let cmd = dump_command("lib/urlapi.c");
         assert!(cmd.contains("-name 'urlapi.gcda' -o -name 'urlapi.*.gcda'") && cmd.contains("-name 'urlapi.*.gcno'"), "{cmd}");
@@ -339,16 +398,69 @@ mod tests {
         let codec = doc("libavcodec/utils.c", &[(120, 1), (130, 1)]);
         let format = doc("libavformat/utils.c", &[(120, 0), (130, 0)]);
         for dump in [format!("{codec}\n{format}\n"), format!("{format}\n{codec}\n")] {
-            let r = reachability(&dump, "libavformat/utils.c", "ff_read_frame", (100, 140), &[130], project).unwrap();
+            let r = reachability(&dump, "libavformat/utils.c", "ff_read_frame", (100, 140), &[130], project, "/work").unwrap();
             assert!(r.known && !r.file_reached && !r.function_reached && r.lines_reached.is_empty(), "{r:?}");
         }
         // The candidate's file ran line 130; the other, listed first, ran line 10 alone.
         let dump = format!("{}\n{}\n", doc("../../libavcodec/utils.c", &[(10, 1)]), doc("/work/libavformat/utils.c", &[(130, 1)]));
-        let r = reachability(&dump, "libavformat/utils.c", "ff_read_frame", (100, 140), &[130], project).unwrap();
+        let r = reachability(&dump, "libavformat/utils.c", "ff_read_frame", (100, 140), &[130], project, "/work").unwrap();
         assert!(r.function_reached && r.lines_reached == vec![130], "{r:?}");
-        // Named by the file's name alone, from its own directory: the candidate's.
-        let r = reachability(&doc("utils.c", &[(130, 1)]), "libavformat/utils.c", "ff_read_frame", (100, 140), &[130], project).unwrap();
+        // Named by the file's name alone, with no directory to read it in
+        // (a gcov that records none): the candidate's, the two paths
+        // ending one another.
+        let r = reachability(&doc("utils.c", &[(130, 1)]), "libavformat/utils.c", "ff_read_frame", (100, 140), &[130], project, "/work").unwrap();
         assert!(r.function_reached, "{r:?}");
+    }
+
+    /// A unit compiled in its own directory names its source by the name
+    /// alone, and gcov records the directory it was compiled in: each
+    /// document's path is read there, and taken relative to the work dir.
+    /// Two `utils.c` compiled in two directories are two files, whichever
+    /// of them never ran; a bare `xpath.c` compiled in a subdirectory is
+    /// that subdirectory's, never the file of that name at the top of the
+    /// tree; a driver compiled in the reproducer's directory is the
+    /// reproducer's, whatever it is called; and a path from a build
+    /// directory is read through its `..` steps.
+    #[test]
+    fn a_documents_path_is_read_in_the_directory_its_unit_was_compiled_in() {
+        let doc = |cwd: &str, file: &str, lines: &[(u32, u64)]| {
+            let lines: Vec<String> = lines.iter().map(|(l, c)| format!(r#"{{"line_number":{l},"count":{c}}}"#)).collect();
+            format!(r#"{{"format_version":"2","current_working_directory":"{cwd}","data_file":"x.gcda","files":[{{"file":"{file}","functions":[],"lines":[{}]}}]}}"#, lines.join(","))
+        };
+        let decisive = "{\"files\":[],\"decisive\":true}";
+        // Two `utils.c`, each compiled in its own directory: one ran lines 120 and 130, the other never ran.
+        let project: &[&str] = &["libavcodec/utils.c", "libavformat/utils.c"];
+        let codec = doc("/work/libavcodec", "utils.c", &[(120, 1), (130, 1)]);
+        let format = doc("/work/libavformat", "utils.c", &[(120, 0), (130, 0)]);
+        for dump in [format!("{codec}\n{format}\n"), format!("{format}\n{codec}\n")] {
+            let r = reachability(&dump, "libavformat/utils.c", "read_frame", (100, 140), &[130], project, "/work").unwrap();
+            assert!(r.known && !r.file_reached && !r.function_reached && r.lines_reached.is_empty() && r.project_counters, "{r:?}");
+            let r = reachability(&dump, "libavcodec/utils.c", "codec_util", (100, 140), &[130], project, "/work").unwrap();
+            assert!(r.function_reached && r.lines_reached == vec![130], "{r:?}");
+        }
+        // A bare `xpath.c` compiled in `fuzz/`, and the file of that name at the top of the tree.
+        let project: &[&str] = &["xpath.c", "fuzz/xpath.c"];
+        let fuzz = doc("/work/fuzz", "xpath.c", &[(10, 1)]);
+        let r = reachability(&format!("{fuzz}\n{decisive}\n"), "xpath.c", "eval_path", (1, 40), &[10], project, "/work").unwrap();
+        assert!(r.known && !r.file_reached && r.project_counters, "the subdirectory's counters are not the top-level file's: {r:?}");
+        let r = reachability(&format!("{fuzz}\n{decisive}\n"), "fuzz/xpath.c", "fuzz_one", (1, 40), &[10], project, "/work").unwrap();
+        assert!(r.function_reached && r.lines_reached == vec![10], "{r:?}");
+        let top = doc("/work", "xpath.c", &[(10, 0), (20, 1)]);
+        for dump in [format!("{fuzz}\n{top}\n"), format!("{top}\n{fuzz}\n")] {
+            let r = reachability(&dump, "xpath.c", "eval_path", (1, 40), &[10], project, "/work").unwrap();
+            assert!(r.file_reached && r.lines_reached.is_empty(), "the top-level file's own counters: {r:?}");
+        }
+        // A driver compiled in the reproducer's directory is the reproducer's.
+        let driver = doc(&format!("/work/{}", crate::tools::REPRO_DIR), "pkt.c", &[(9, 1)]);
+        let r = reachability(&format!("{driver}\n{decisive}\n"), "src/pkt.c", "pkt_parse", (1, 20), &[9], PROJECT, "/work").unwrap();
+        assert!(r.known && !r.file_reached && !r.project_counters, "{r:?}");
+        // A path from a build directory, and a work dir of another name, as the host backend has.
+        let r = reachability(&doc("/work/build", "../src/./pkt.c", &[(9, 1)]), "src/pkt.c", "pkt_parse", (1, 20), &[9], PROJECT, "/work").unwrap();
+        assert!(r.function_reached && r.lines_reached == vec![9] && r.project_counters, "{r:?}");
+        let project: &[&str] = &["libavcodec/utils.c", "libavformat/utils.c"];
+        let r = reachability(&format!("{}\n{}\n", doc("/home/u/tree/libavcodec", "utils.c", &[(130, 1)]), doc("/home/u/tree/libavformat/", "utils.c", &[(130, 0)])), "libavformat/utils.c", "read_frame", (100, 140), &[130], project, "/home/u/tree/").unwrap();
+        assert!(!r.file_reached && r.project_counters, "{r:?}");
+        assert_eq!((resolved("utils.c", "/work/a", "/work"), resolved("/work/a/../b/c.c", "/elsewhere", "/work"), resolved("x.c", "/opt/build", "/work"), resolved("../x.c", "", "/work")), ("a/utils.c".to_string(), "b/c.c".to_string(), "/opt/build/x.c".to_string(), "../x.c".to_string()));
     }
 
     #[test]
@@ -444,18 +556,18 @@ mod tests {
         // Only the reproducer has notes: nothing is decided.
         let d = run(Some(&with_gcov));
         assert!(!d.contains("decisive"), "{d}");
-        assert!(reachability(&d, "src/pkt.c", "pkt_parse", (1, 20), &[9], PROJECT).is_none());
+        assert!(reachability(&d, "src/pkt.c", "pkt_parse", (1, 20), &[9], PROJECT, "/work").is_none());
         // The file's own note, and no counters for it from this run: it did not run.
         fs::write(tree.join("src/pkt.gcno"), "").unwrap();
         let d = run(Some(&with_gcov));
-        assert!(reachability(&d, "src/pkt.c", "pkt_parse", (1, 20), &[9], PROJECT).is_some_and(|r| r.known && !r.file_reached), "{d}");
+        assert!(reachability(&d, "src/pkt.c", "pkt_parse", (1, 20), &[9], PROJECT, "/work").is_some_and(|r| r.known && !r.file_reached), "{d}");
         // ... unless no gcov could read what the run wrote.
         assert!(!run(None).contains("decisive"));
         // Counters a gcov reads as no files (another compiler's): the
         // candidate's file may be among them, and nothing is decided.
         let d = run_writing(Some(&unreadable), &["src/pkt.gcda"]);
         assert!(!d.contains("decisive") && d.contains("\"files\": []"), "{d}");
-        assert!(reachability(&d, "src/pkt.c", "pkt_parse", (1, 20), &[9], PROJECT).is_none(), "unknown, never \"not executed\": {d}");
+        assert!(reachability(&d, "src/pkt.c", "pkt_parse", (1, 20), &[9], PROJECT, "/work").is_none(), "unknown, never \"not executed\": {d}");
         // An image with only llvm-cov has nothing that writes the JSON.
         assert!(!run_writing(Some(&llvm), &["src/pkt.gcda"]).contains("decisive"));
         fs::remove_file(tree.join("src/pkt.gcda")).unwrap();
