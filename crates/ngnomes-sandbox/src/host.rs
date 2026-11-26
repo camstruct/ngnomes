@@ -139,6 +139,17 @@ impl Sandbox for HostSandbox {
         Ok(None)
     }
 
+    /// The host backend holds commands to no limits, at creation or after.
+    async fn limit(&self, _limits: &crate::ResourceLimits) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// The host's processes are the user's own: none is ended here, and a
+    /// process a command left outlives it.
+    async fn end_processes(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     async fn destroy(&self) -> Result<()> {
         Ok(())
     }

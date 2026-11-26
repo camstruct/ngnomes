@@ -231,7 +231,7 @@ fn parse_primary(out: &CommandOutput, text: &str, program: &str, assertion: Opti
             outcome: ReproOutcome::HangTimeout,
             signature: Some(CrashSignature { tool: "timeout".into(), kind: "hang".into(), frames: vec![], headline: TIMEOUT_HEADLINE.into() }),
             report: String::new(),
-            stall: Some(crate::hang::Stall::unsampled("the run was not stopped under the debugger at its limit")),
+            stall: Some(crate::hang::Stall::unsampled(crate::hang::NOT_STOPPED)),
             ..Default::default()
         };
     }

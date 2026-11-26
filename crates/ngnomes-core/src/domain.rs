@@ -2013,6 +2013,13 @@ pub struct Reproducer {
     /// when set, so a record from before it reads as it did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_self_contained: bool,
+    /// The confirmation run showed nothing either way: it did not finish,
+    /// its state could not be observed, or its timeout's stacks were not
+    /// taken. The signal was neither seen again nor shown not to repeat,
+    /// so the record is not `flaky`, and a replay is made of it as of any.
+    /// Written only when set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unconfirmed: bool,
     /// The attempt was cut short by the model, not ended by the attempt:
     /// the provider stopped answering (an allowance that outlasted the
     /// hold, a call that kept failing). Nothing was concluded about the
@@ -2083,6 +2090,7 @@ impl Reproducer {
             peer: None,
             flaky: false,
             not_self_contained: false,
+            unconfirmed: false,
             interrupted: false,
             refused: false,
             non_viable: false,

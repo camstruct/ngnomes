@@ -7,11 +7,26 @@ use ngnomes_core::config::SandboxBackend;
 use ngnomes_core::error::Result;
 
 use crate::output::CommandOutput;
-use crate::{ExecOptions, Sandbox, SandboxProvider, SandboxSpec, EVIDENCE_PREFIX};
+use crate::{ExecOptions, ResourceLimits, Sandbox, SandboxProvider, SandboxSpec, EVIDENCE_PREFIX};
 
 /// (exit status, stderr) answers in order; `None` is a command that left
 /// no exit status.
 type Answers = std::collections::VecDeque<(Option<i32>, String)>;
+
+/// What makes a command's standard output from the command and the
+/// commands run before it.
+type MakeStdout = dyn Fn(&str, &[String]) -> String + Send + Sync;
+
+/// Standard output a test makes from the command and the commands run
+/// before it (`ScriptedSandbox::on_stdout_fn`).
+#[derive(Clone)]
+pub struct StdoutFn(Arc<MakeStdout>);
+
+impl std::fmt::Debug for StdoutFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StdoutFn")
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct ScriptedSandbox {
@@ -19,6 +34,9 @@ pub struct ScriptedSandbox {
     rules: Mutex<Vec<(String, i32, String)>>,
     /// (command substring, stdout) served for matching commands.
     stdout_rules: Mutex<Vec<(String, String)>>,
+    /// (command substring, stdout made from the command and those before
+    /// it), checked before `stdout_rules`.
+    stdout_fns: Mutex<Vec<(String, StdoutFn)>>,
     /// (command substring, queue of (exit code or none, stderr)) consumed
     /// in order; checked before `rules`, so a command can fail once then
     /// succeed.
@@ -43,6 +61,18 @@ pub struct ScriptedSandbox {
     /// log in that directory wrote there.
     runtime_logs: Mutex<Vec<(String, String)>>,
     snapshots: Mutex<Vec<String>>,
+    /// The limits `limit` was given, each with the number of commands run
+    /// before it.
+    limited: Mutex<Vec<(usize, ResourceLimits)>>,
+    /// What the next calls of `limit` answer, in order (`Ok(true)` holds
+    /// the limits, `Ok(false)` is a backend that holds none, `Err` fails);
+    /// once they are taken, `limit` holds the limits.
+    limit_answers: Mutex<std::collections::VecDeque<std::result::Result<bool, String>>>,
+    /// How many commands had run before each call of `end_processes`.
+    ended: Mutex<Vec<usize>>,
+    /// What the next calls of `end_processes` answer, in order; once they
+    /// are taken, nothing is left.
+    end_answers: Mutex<std::collections::VecDeque<std::result::Result<bool, String>>>,
     destroyed: Mutex<bool>,
     pub allow_system_changes: bool,
     pub fresh: bool,
@@ -83,6 +113,13 @@ impl ScriptedSandbox {
         self.stdout_rules.lock().unwrap().push((pattern.into(), stdout.into()));
         self
     }
+    /// Commands containing `pattern` print what `f` makes of the command and
+    /// of the commands run before it: an answer that depends on what the
+    /// harness wrote earlier (a token it drew), checked before `on_stdout`.
+    pub fn on_stdout_fn(&self, pattern: impl Into<String>, f: impl Fn(&str, &[String]) -> String + Send + Sync + 'static) -> &Self {
+        self.stdout_fns.lock().unwrap().push((pattern.into(), StdoutFn(Arc::new(f))));
+        self
+    }
     /// Commands containing `pattern`, run with a sanitizer's runtime told
     /// to write its reports to a log (`log_path` in its options), have
     /// their runtimes write `text` there. Without such a rule a runtime
@@ -118,6 +155,30 @@ impl ScriptedSandbox {
     pub fn snapshots(&self) -> Vec<String> {
         self.snapshots.lock().unwrap().clone()
     }
+    /// The limits the sandbox was held to after its creation, in order,
+    /// each with how many commands had run before (`commands()[..n]`).
+    pub fn limited(&self) -> Vec<(usize, ResourceLimits)> {
+        self.limited.lock().unwrap().clone()
+    }
+    /// What the next calls of `limit` answer, in order: `Ok(false)` as a
+    /// backend that holds no limits, `Err(why)` as one that failed to give
+    /// them, `Ok(true)` as one that held them.
+    pub fn limit_answers(&self, answers: impl IntoIterator<Item = std::result::Result<bool, String>>) -> &Self {
+        self.limit_answers.lock().unwrap().extend(answers);
+        self
+    }
+    /// When the sandbox's leftover processes were ended, as how many
+    /// commands had run before each time (`commands()[..n]`).
+    pub fn ended(&self) -> Vec<usize> {
+        self.ended.lock().unwrap().clone()
+    }
+    /// What the next calls of `end_processes` answer, in order: `Ok(false)`
+    /// as a backend that ends none, `Err(why)` as one a process outlived,
+    /// `Ok(true)` as one that left none.
+    pub fn end_answers(&self, answers: impl IntoIterator<Item = std::result::Result<bool, String>>) -> &Self {
+        self.end_answers.lock().unwrap().extend(answers);
+        self
+    }
     pub fn is_destroyed(&self) -> bool {
         *self.destroyed.lock().unwrap()
     }
@@ -143,14 +204,17 @@ impl Sandbox for ScriptedSandbox {
         let seq = self.seq_rules.lock().unwrap().iter_mut().find(|(p, q)| command.contains(p.as_str()) && !q.is_empty()).and_then(|(_, q)| q.pop_front());
         let rule = self.rules.lock().unwrap().iter().find(|(p, _, _)| command.contains(p.as_str())).cloned();
         let (code, stderr) = seq.or_else(|| rule.map(|(_, c, e)| (Some(c), e))).unwrap_or((Some(0), String::new()));
-        let mut stdout = self
-            .stdout_rules
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(p, _)| command.contains(p.as_str()))
-            .map(|(_, o)| o.clone())
-            .unwrap_or_default();
+        let made = self.stdout_fns.lock().unwrap().iter().find(|(p, _)| command.contains(p.as_str())).map(|(_, f)| f.clone());
+        let mut stdout = match made {
+            Some(f) => {
+                let before: Vec<String> = {
+                    let calls = self.calls.lock().unwrap();
+                    calls[..calls.len().saturating_sub(1)].to_vec()
+                };
+                (f.0)(command, &before)
+            }
+            None => self.stdout_rules.lock().unwrap().iter().find(|(p, _)| command.contains(p.as_str())).map(|(_, o)| o.clone()).unwrap_or_default(),
+        };
         // A sanitizer's runtime told to write a log writes there; a later
         // command that names the log's directory reads it back.
         match log_dir(opts) {
@@ -200,6 +264,24 @@ impl Sandbox for ScriptedSandbox {
     async fn snapshot(&self, tag: &str) -> Result<Option<String>> {
         self.snapshots.lock().unwrap().push(tag.to_string());
         Ok(Some(tag.to_string()))
+    }
+    async fn limit(&self, limits: &ResourceLimits) -> Result<bool> {
+        let ran = self.calls.lock().unwrap().len();
+        self.limited.lock().unwrap().push((ran, limits.clone()));
+        match self.limit_answers.lock().unwrap().pop_front() {
+            None | Some(Ok(true)) => Ok(true),
+            Some(Ok(false)) => Ok(false),
+            Some(Err(why)) => Err(ngnomes_core::error::Error::Other(why)),
+        }
+    }
+    async fn end_processes(&self) -> Result<bool> {
+        let ran = self.calls.lock().unwrap().len();
+        self.ended.lock().unwrap().push(ran);
+        match self.end_answers.lock().unwrap().pop_front() {
+            None | Some(Ok(true)) => Ok(true),
+            Some(Ok(false)) => Ok(false),
+            Some(Err(why)) => Err(ngnomes_core::error::Error::Other(why)),
+        }
     }
     async fn destroy(&self) -> Result<()> {
         *self.destroyed.lock().unwrap() = true;

@@ -37,6 +37,7 @@ pub mod portable;
 pub mod prompts;
 pub mod sanitize;
 pub mod screen;
+pub mod seal;
 pub mod tools;
 
 use std::collections::{HashMap, HashSet};

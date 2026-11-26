@@ -2,19 +2,36 @@
 # candidate predicts a hang:
 #
 #   NGNOMES_HANG_OUT=record.json NGNOMES_HANG_PID=pid NGNOMES_HANG_WORK=/work \
-#       gdb -q -nx -batch -x hang.py --args sh -c 'exec "$@" >&3 2>&4 3>&- 4>&-' sh PROGRAM [ARGS]
+#   NGNOMES_HANG_TOKEN=token NGNOMES_HANG_TIMES=FIRST_MS,LIMIT_MS \
+#       gdb -q -nx -batch -x hang.py --args sh start.sh PROGRAM [ARGS] 3>&1 4>&2
 #
-# The program runs as the debugger's child, so no permission to attach is
-# needed, with its own output where the run's output goes. The harness's
-# timer interrupts it twice (SIGINT to its process, which the program never
-# receives): each time, every thread's stack is recorded, with the processor
-# time the kernel counts for the thread and the system call it is in. A
-# SIGINT the program sends itself is no stop of the timer's: the kernel says
-# who sent it, and it is delivered to the program. At the first stop, each
-# call a frame of the driver makes into the project's code, each call a
-# frame of the project makes into the driver's (a callback), and each
-# thread's outermost frame of the project, is followed to its end: a call
-# that returns before the second stop is recorded, and so is one whose
+# where start.sh is `exec "$@" >&3 2>&4 3>&- 4>&-`, so every word the
+# debugger is handed is a plain word. The files sit in a directory drawn
+# for the execution, which the script takes out of the program's
+# environment; the record says whether the start script reached the
+# program (`started`). Before the program exists, the script makes the
+# debugger non-dumpable, which closes its memory and environment to every
+# process of the user without a capability, and reads and deletes the
+# execution's token. A debugger the kernel does not hold non-dumpable
+# deletes the token unread. The token is never written again: the first
+# line of the record is the HMAC-SHA256 of the rest under it, and the
+# harness takes no record without a seal that matches. The program runs
+# as the debugger's child, so no permission to attach is needed, with its
+# own output where the run's output goes. The timer is a thread of this
+# script: at each of NGNOMES_HANG_TIMES (milliseconds after the program's
+# pid is given) it stops the program with a SIGSTOP, which no program can
+# block, catch or delay, and records when it sent it. A stop counts as the
+# timer's only where the kernel names this debugger as its sender, which no
+# other process can forge; a SIGSTOP from any other process is not passed
+# on and takes nothing, and every other signal reaches the program without
+# a stop. At each of the timer's stops every thread's stack is recorded,
+# with the processor time the kernel counts for the thread, the system
+# call it is in, and when the stop was seen; a timer held back (a debugger
+# the program paused) sends late, which its times show. At the first stop, each call a frame of
+# the driver makes into the project's code, each call a frame of the
+# project makes into the driver's (a callback), and each thread's
+# outermost frame of the project, is followed to its end: a call that
+# returns before the second stop is recorded, and so is one whose
 # function is entered again from the frame that made the call, which left
 # it some other way (a jump out of it). After the second stop the program
 # is killed. A program that ends first is recorded with how it ended, and
@@ -22,25 +39,37 @@
 #
 # The script records what it saw and decides nothing: whether the run hangs
 # in the candidate is decided by the harness from this record. It changes no
-# memory and no register of the program, passes the program every signal of
-# its own, and calls none of its functions.
+# memory and no register of the program, passes it every signal but a
+# SIGSTOP, which the timer alone uses, and calls none of its functions.
 
+import hashlib
+import hmac
 import json
 import os
+import signal as signals
+import threading
+import time
 
 import gdb
 
 OUT = os.environ["NGNOMES_HANG_OUT"]
 PIDFILE = os.environ["NGNOMES_HANG_PID"]
+# The file of the site's token, which only this script may read (absent
+# when a reader runs the script by hand, whose record is then unsealed).
+TOKEN = os.environ.get("NGNOMES_HANG_TOKEN")
 WORK = os.environ["NGNOMES_HANG_WORK"].rstrip("/") + "/"
+# When the timer stops the program: milliseconds after its pid is given.
+TIMES = [int(t) for t in os.environ.get("NGNOMES_HANG_TIMES", "").split(",") if t.strip()]
 DRIVER = "/.ngnomes-repro/"
 MAX_THREADS = 64
 MAX_FRAMES = 96
 MAX_FOLLOWED = 256
 MAX_STOPS = 1000
 
-res = {"pid": 0, "hz": os.sysconf("SC_CLK_TCK"), "samples": [], "armed": [], "returned": [], "end": None, "errors": []}
-state = {"event": None, "exited": False, "between": False}
+res = {"pid": 0, "hz": os.sysconf("SC_CLK_TCK"), "samples": [], "armed": [], "returned": [], "end": None, "errors": [], "sent": []}
+# The token, kept in the debugger alone; and when the timer was given the
+# program's pid, which its stops are timed from.
+state = {"event": None, "exited": False, "between": False, "first": None, "token": None, "t0": None}
 SI_USER = 0
 # Entry breakpoints by function, for the calls followed into it.
 again = {}
@@ -215,6 +244,8 @@ def follow(lwp, frames, objects):
 
 
 def sample():
+    # When the stop was seen, before any thread is read.
+    at = None if state["t0"] is None else int((time.monotonic() - state["t0"]) * 1000)
     inferior = gdb.selected_inferior()
     first = not res["samples"]
     taken = []
@@ -230,52 +261,116 @@ def sample():
                 follow(lwp, frames, objects)
         except gdb.error as e:
             note(e)
-    res["samples"].append({"threads": taken})
+    res["samples"].append({"threads": taken, "at": at})
+
+
+def timer():
+    """The timer: at each of TIMES, a SIGSTOP to the program from this
+    debugger, which the program can neither block nor delay; when each was
+    sent is recorded."""
+    for at in TIMES:
+        delay = state["t0"] + at / 1000.0 - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            os.kill(res["pid"], signals.SIGSTOP)
+        except OSError as e:
+            note("the timer could not stop the program: %s" % e)
+            return
+        res["sent"].append(int((time.monotonic() - state["t0"]) * 1000))
 
 
 def timer_stop(event):
-    """Whether a SIGINT stop is the harness's timer's: a signal another
-    process sent (SI_USER), not one the program sent itself. A program that
-    raises SIGINT or sends it to its own process is given it."""
+    """Whether a SIGSTOP stop is the timer's: one this debugger sent (the
+    kernel names the sender of a signal, and no process can forge another's
+    name). One that cannot be read is no stop of the timer's."""
     try:
         info = gdb.parse_and_eval("$_siginfo")
-        if int(info["si_code"]) != SI_USER:
-            return False
-        return int(info["_sifields"]["_kill"]["si_pid"]) != gdb.selected_inferior().pid
+        return int(info["si_code"]) == SI_USER and int(info["_sifields"]["_kill"]["si_pid"]) == os.getpid()
     except gdb.error as e:
-        note("who sent a SIGINT could not be read: %s" % e)
-        return True
+        note("who sent a SIGSTOP could not be read: %s" % e)
+        return False
+
+
+def secret():
+    """The site's token, read and deleted before the program exists, in a
+    debugger the kernel holds non-dumpable: its memory and environment are
+    closed to every process of the user without a capability. A debugger
+    that cannot be made so, or whose state the kernel does not confirm,
+    deletes the token unread, and its record carries no seal."""
+    closed = False
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None)
+        # PR_SET_DUMPABLE, then PR_GET_DUMPABLE: 0 is not dumpable.
+        closed = libc.prctl(4, 0, 0, 0, 0) == 0 and libc.prctl(3, 0, 0, 0, 0) == 0
+    except Exception as e:
+        note("the debugger could not be made non-dumpable: %s" % e)
+    if not closed:
+        note("the debugger could not be made non-dumpable, so the token was deleted unread")
+    if not TOKEN:
+        return None
+    try:
+        token = None
+        if closed:
+            with open(TOKEN) as f:
+                token = f.read().strip() or None
+        os.unlink(TOKEN)
+        return token
+    except OSError as e:
+        note("the site's token: %s" % e)
+        return None
+
+
+def sealed(body):
+    """The record as the harness takes it: the HMAC-SHA256 of the body under
+    the token on the first line, then the body. Without a token, the body
+    alone, which the harness takes for no record of the script's."""
+    if not state["token"]:
+        return body
+    return "ngnomes-seal " + hmac.new(state["token"].encode(), body.encode(), hashlib.sha256).hexdigest() + "\n" + body
 
 
 def main():
+    state["token"] = secret()
     for setting in ("pagination off", "confirm off", "startup-with-shell off", "disable-randomization off", "print thread-events off", "print inferior-events off", "width 0", "height 0"):
         try:
             gdb.execute("set " + setting, to_string=True)
         except gdb.error:
             pass
+    # The program is not told where the sampler's files are, and its
+    # environment is the run's: the debugger's Python alone reads no
+    # per-user startup files.
+    for name in ("NGNOMES_HANG_OUT", "NGNOMES_HANG_PID", "NGNOMES_HANG_WORK", "NGNOMES_HANG_TOKEN", "NGNOMES_HANG_TIMES", "PYTHONNOUSERSITE"):
+        gdb.execute("unset environment " + name, to_string=True)
+    # Every signal of the program's reaches it without a stop; a SIGSTOP stops
+    # it under the debugger and is not passed on, the timer's or another's.
     gdb.execute("handle all nostop noprint pass", to_string=True)
-    gdb.execute("handle SIGINT stop print nopass", to_string=True)
+    gdb.execute("handle SIGINT nostop noprint pass", to_string=True)
+    gdb.execute("handle SIGSTOP stop print nopass", to_string=True)
     gdb.events.stop.connect(on_stop)
     gdb.events.exited.connect(on_exit)
     gdb.execute("starti", to_string=True)
+    # The start script, until it becomes the run's program.
+    state["first"] = gdb.current_progspace().filename
     res["pid"] = gdb.selected_inferior().pid
     with open(PIDFILE + ".part", "w") as f:
         f.write("%d\n" % res["pid"])
     os.rename(PIDFILE + ".part", PIDFILE)
+    state["t0"] = time.monotonic()
+    threading.Thread(target=timer, daemon=True).start()
     stops = 0
-    resume = "continue"
     while not state["exited"] and stops < MAX_STOPS:
         stops += 1
         state["event"] = None
-        gdb.execute(resume, to_string=True)
-        resume = "continue"
+        gdb.execute("continue", to_string=True)
         event = state["event"]
         if state["exited"] or event is None:
             break
-        if isinstance(event, gdb.SignalEvent) and event.stop_signal == "SIGINT":
+        if isinstance(event, gdb.SignalEvent) and event.stop_signal == "SIGSTOP":
             if not timer_stop(event):
-                # The program's own: it receives it, and nothing is taken.
-                resume = "signal SIGINT"
+                # Another process's: not passed on, and nothing is taken.
                 continue
             state["between"] = False
             sample()
@@ -309,11 +404,23 @@ except Exception as e:  # the record is written whatever happens
     note("sampler: %s" % e)
 finally:
     code = status()
+    # Whether the start script reached the program: the debugger's program
+    # became another, the run's.
+    try:
+        res["started"] = state["first"] is not None and gdb.current_progspace().filename not in (None, state["first"])
+    except gdb.error as e:
+        note("which program ran: %s" % e)
     try:
         if not state["exited"] and gdb.selected_inferior().pid:
+            # The script's own kill is no end of the program's: a program it
+            # gave up on keeps no end in the record.
+            try:
+                gdb.events.exited.disconnect(on_exit)
+            except Exception:
+                pass
             gdb.execute("kill", to_string=True)
     except gdb.error:
         pass
     with open(OUT, "w") as f:
-        json.dump(res, f)
+        f.write(sealed(json.dumps(res)))
     gdb.execute("quit %d" % code)

@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 
 use crate::outcome;
 use crate::sanitize::Variant;
-use crate::tools::{write_command, RunSettings, Target, REPRO_DIR};
+use crate::tools::{write_command, RunSettings, Target};
 
 /// The gdb script. Fixed text: the prediction reaches it as data.
 pub const SCRIPT: &str = include_str!("observer.py");
@@ -66,8 +66,37 @@ const LOG_MARK: &str = "NGNOMES-GDB-LOG";
 const LIBC_MEMORY: &[&str] = &["malloc", "calloc", "realloc", "reallocarray", "free", "aligned_alloc", "posix_memalign", "memalign", "valloc", "mmap", "munmap", "mremap", "brk", "sbrk"];
 const LIBC_ALLOCATION: &[&str] = &["malloc", "calloc", "realloc", "reallocarray", "aligned_alloc", "posix_memalign", "memalign", "valloc", "mmap", "sbrk"];
 
-fn dir() -> String {
-    format!("{REPRO_DIR}/.observe")
+/// Where the observed runs' directories are drawn. The screen refuses a
+/// reproducer's source or command that names it (`tools::harness_private`).
+pub const SITE_PREFIX: &str = "/tmp/.ngnomes-observe-";
+
+/// The status the observer's script ends the debugger with once its
+/// record is written: one no other end of the debugger gives (gdb's own
+/// SIGTERM and SIGHUP quit 0, an error 1, a signal 128 and more, the
+/// container's `timeout` 124 to 137, the shell 126 and 127).
+pub const DONE: i32 = 3;
+
+/// One observed run's directory, drawn outside the reproducer's, and its
+/// token. The script, the specification and the token are written there
+/// by code just before the run, once nothing of the reproducer's runs in
+/// the container (`Sandbox::end_processes`), the token by a command the
+/// scan's event log keeps no text of, and the directory is removed after
+/// it, so a program cannot leave the next run a script of its own. The
+/// debugger's Python reads no per-user startup files (`PYTHONNOUSERSITE`).
+/// The program is not told where the directory is but can find it (its
+/// debugger's command line names it). What makes a record the observer's
+/// is the token: the script reads and deletes it before the program
+/// exists, in a debugger the kernel holds non-dumpable (one that cannot be
+/// made so deletes it unread), never writes it again, and seals its record
+/// with it (`seal`).
+struct Watch {
+    dir: String,
+    token: String,
+}
+
+fn draw() -> Watch {
+    let fresh = || uuid::Uuid::new_v4().simple().to_string();
+    Watch { dir: format!("{SITE_PREFIX}{}", &fresh()[..16]), token: format!("{}{}", fresh(), fresh()) }
 }
 
 /// What to observe on a run: the prediction and the benign run.
@@ -480,7 +509,45 @@ pub struct Raw {
     pub end: Option<End>,
     pub stops: u64,
     pub truncated: bool,
+    /// The script stopped following the run before the program ended
+    /// (a resume that failed, a stop it could not read, an error of its
+    /// own): what came after was never watched.
+    pub cut: bool,
+    /// Whether the debugger started the program: `Some(false)` where it
+    /// could not, `None` in a record from before it was said.
+    pub started: Option<bool>,
     pub at_hits: u64,
+}
+
+impl Raw {
+    /// The program ended as the record says it did: with an exit status,
+    /// or of a signal the script stopped on. An end with neither (the
+    /// script's own kill, a death by a signal passed on) is no end of the
+    /// run's, and what came before it is all that was watched.
+    pub fn ended(&self) -> bool {
+        self.end.as_ref().is_some_and(|e| e.exit.is_some() || e.signal.is_some())
+    }
+
+    /// The run was watched to its end: started, not stopped early by the
+    /// script, and ended as the record says.
+    pub fn followed(&self) -> bool {
+        self.started != Some(false) && !self.truncated && !self.cut && self.ended()
+    }
+
+    /// Why the run was not watched to its end, where it was not.
+    fn unfollowed(&self, run: &str) -> Option<String> {
+        if self.started == Some(false) {
+            return Some(format!("the debugger could not run the {run}"));
+        }
+        if self.truncated {
+            return Some(format!("the {run} was stopped after too many debugger stops"));
+        }
+        if self.cut {
+            let errors = if self.errors.is_empty() { String::new() } else { format!(" ({})", self.errors.join("; ")) };
+            return Some(format!("the debugger stopped following the {run} before it ended{errors}, and what came after was never watched"));
+        }
+        (!self.ended()).then(|| format!("the {run} {}, and what came after its last stop was never watched", ended(self)))
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -534,58 +601,145 @@ pub struct End {
     pub signal: Option<String>,
 }
 
-/// The shell that observes one run. `tag` keeps the control's record
-/// apart from the trigger's.
-pub fn command(run: &str, tag: &str) -> String {
-    let d = dir();
+/// The shell that observes one run, its script, specification and token
+/// in `d`. `tag` keeps the control's record apart from the trigger's. Its
+/// exit status is the debugger's, and it prints nothing the harness reads:
+/// the program can write into the shell's output. The record and the end
+/// of the debugger's output are read back once the run is over
+/// (`read_command`).
+pub fn command(run: &str, tag: &str, d: &str) -> String {
     format!(
-        "rm -f {d}/{tag}.json; NGNOMES_OBS_SPEC={d}/spec.json NGNOMES_OBS_OUT={d}/{tag}.json gdb -q -nx -batch -x {d}/observer.py --args {run} > {d}/{tag}.log 2>&1; echo; echo {RECORD_MARK}; cat {d}/{tag}.json 2>/dev/null; echo; echo {LOG_MARK}; tail -c 1500 {d}/{tag}.log",
+        "rm -f {d}/{tag}.json; PYTHONNOUSERSITE=1 NGNOMES_OBS_SPEC={d}/spec.json NGNOMES_OBS_OUT={d}/{tag}.json NGNOMES_OBS_TOKEN={d}/token gdb -q -nx -batch -x {d}/observer.py --args {run} > {d}/{tag}.log 2>&1",
         run = run.trim()
     )
 }
 
-/// Parse what `command` printed.
-pub fn parse(stdout: &str) -> std::result::Result<Raw, String> {
-    let (_, rest) = stdout.split_once(RECORD_MARK).ok_or("the debugger was not run")?;
-    let (record, log) = rest.split_once(LOG_MARK).unwrap_or((rest, ""));
-    match serde_json::from_str::<Raw>(record.trim()) {
-        Ok(raw) => Ok(raw),
-        Err(_) => {
-            let log = log.trim();
-            if log.contains("gdb: not found") || log.contains("gdb: command not found") || log.contains("No such file or directory") && log.contains("gdb") {
-                Err("gdb is not available in this image".into())
-            } else if log.contains("Python scripting is not supported") {
-                Err("this image's gdb has no Python support".into())
-            } else {
-                Err(format!("the debugger left no record: {}", ngnomes_agent::truncate(log, 600)))
-            }
-        }
-    }
+/// The command that reads an observed run's record and the end of its
+/// debugger's output back, once the run and its program are over.
+pub fn read_command(tag: &str, d: &str) -> String {
+    format!("echo {RECORD_MARK}; cat -- {d}/{tag}.json 2>/dev/null; echo; echo {LOG_MARK}; tail -c 1500 -- {d}/{tag}.log 2>/dev/null")
 }
 
-async fn observe_once(sandbox: &dyn Sandbox, settings: &RunSettings, with: &Around<'_>, run: &str, tag: &str) -> Result<std::result::Result<Raw, String>> {
+/// What `read_command` prints, for a test's scripted sandbox.
+pub fn read_output(record: &str, log: &str) -> String {
+    format!("{RECORD_MARK}\n{record}\n{LOG_MARK}\n{log}")
+}
+
+/// What `read_command` prints for the run `command` reads, with the
+/// record sealed under the token the commands before it wrote into that
+/// run's directory: for a test's scripted sandbox
+/// (`ScriptedSandbox::on_stdout_fn`), which cannot know the token a run
+/// draws. A record that is no JSON object is given as it is.
+pub fn read_output_for(command: &str, before: &[String], record: &str, log: &str) -> String {
+    let dir = command.split(SITE_PREFIX).nth(1).and_then(|rest| rest.split('/').next()).map(|tail| format!("{SITE_PREFIX}{tail}"));
+    let token = dir.and_then(|d| {
+        let written = format!("cat > '{d}/token' <<'");
+        before.iter().rev().find(|c| c.contains(&written)).and_then(|c| c.lines().nth(1)).map(str::to_string)
+    });
+    let record = match (serde_json::from_str::<serde_json::Value>(record), token) {
+        (Ok(serde_json::Value::Object(_)), Some(token)) => crate::seal::seal(&token, record),
+        _ => record.to_string(),
+    };
+    read_output(&record, log)
+}
+
+/// Read what `read_command` printed of a run whose debugger ended with
+/// `status`. The record is the observer's only where the debugger ended
+/// with the status the script quits with once its record is written
+/// (`DONE`), and under the seal the run's token gives its words, which
+/// only the script could make: a debugger the program killed or ended
+/// (gdb's own SIGTERM quits 0), or a record the program or a process it
+/// left wrote, is no observation.
+pub fn parse(stdout: &str, status: Option<i32>, token: &str) -> std::result::Result<Raw, String> {
+    let (_, rest) = stdout.split_once(RECORD_MARK).ok_or("the debugger's record could not be read back")?;
+    let (record, log) = rest.split_once(LOG_MARK).unwrap_or((rest, ""));
+    let log = log.trim();
+    if status != Some(DONE) {
+        if log.contains("gdb: not found") || log.contains("gdb: command not found") || log.contains("No such file or directory") && log.contains("gdb") {
+            return Err("gdb is not available in this image".into());
+        }
+        if log.contains("Python scripting is not supported") {
+            return Err("this image's gdb has no Python support".into());
+        }
+        let status = status.map(|s| s.to_string()).unwrap_or_else(|| "none".into());
+        return Err(format!("the debugger did not end on its own (status {status}), so what stands in its record's place is not the observer's: {}", ngnomes_agent::truncate(log, 600)));
+    }
+    if record.trim().is_empty() {
+        return Err(format!("the debugger left no record: {}", ngnomes_agent::truncate(log, 600)));
+    }
+    let body = crate::seal::open(token, record).map_err(|why| format!("{why}: the observer's script alone read the run's token, and seals its record with it (one the kernel could not hold non-dumpable seals none), so the script did not write this one"))?;
+    serde_json::from_str::<Raw>(body).map_err(|_| format!("the debugger's sealed record could not be read: {}", ngnomes_agent::truncate(log, 600)))
+}
+
+async fn observe_once(sandbox: &dyn Sandbox, settings: &RunSettings, with: &Around<'_>, run: &str, tag: &str, spec: &str) -> Result<std::result::Result<Raw, String>> {
+    // The run's token is written only once nothing of the reproducer's
+    // runs in the container, which then holds no program until the
+    // script has read it.
+    if let Err(e) = sandbox.end_processes().await {
+        return Ok(Err(format!("what the reproducer left running in the container could not all be ended before the observer's token was written ({e})")));
+    }
+    // The peer, compiled for this run in a place of its own.
+    let place = match with.peer {
+        Some((script, session)) => {
+            let place = crate::peer::Place::draw();
+            if let Err(why) = crate::peer::prepare(sandbox, script, session, &place).await? {
+                let _ = sandbox.exec(&crate::peer::remove_command(&place), &ExecOptions::timeout(30)).await;
+                return Ok(Err(format!("the loopback peer could not be prepared: {why}")));
+            }
+            Some(place)
+        }
+        None => None,
+    };
+    // This run's own directory: its script, specification and token written just before it.
+    let w = draw();
+    let d = w.dir.as_str();
+    let opts = ExecOptions::timeout(60);
+    let mut written = true;
+    for (path, text, secret) in [(format!("{d}/observer.py"), SCRIPT, false), (format!("{d}/spec.json"), spec, false), (format!("{d}/token"), w.token.as_str(), true)] {
+        // The token by a command the scan's event log keeps no text of.
+        let write = write_command(&path, text);
+        let write = if secret { format!("{} {write}", ngnomes_sandbox::SECRET_PREFIX) } else { write };
+        if !sandbox.exec(&write, &opts).await?.success() {
+            written = false;
+            break;
+        }
+    }
+    let raw = if written { observe_in(sandbox, settings, with, run, tag, &w, place.as_ref()).await } else { Ok(Err("the observer's script could not be written into the container".into())) };
+    let _ = sandbox.exec(&format!("rm -rf -- '{d}'"), &opts).await;
+    if let Some(place) = &place {
+        let _ = sandbox.exec(&crate::peer::remove_command(place), &opts).await;
+    }
+    raw
+}
+
+async fn observe_in(sandbox: &dyn Sandbox, settings: &RunSettings, with: &Around<'_>, run: &str, tag: &str, w: &Watch, place: Option<&crate::peer::Place>) -> Result<std::result::Result<Raw, String>> {
+    let d = w.dir.as_str();
     let mut env = with.env.clone();
     // LeakSanitizer cannot run under a tracer and would fail the run.
     let asan = env.get("ASAN_OPTIONS").cloned().unwrap_or_default();
     env.insert("ASAN_OPTIONS".into(), if asan.is_empty() { "detect_leaks=0".into() } else { format!("{asan}:detect_leaks=0") });
     let limit = settings.run_timeout_secs.saturating_mul(3) + 30;
-    let command = command(run, tag);
-    let command = if with.peer { crate::peer::wrap(&command, limit) } else { command };
-    // The observer's record is read out of this output: a target that
-    // prints a great deal must not push its first lines out of it.
-    let out = sandbox.exec(&command, &ExecOptions::timeout(limit + 10).with_env(env).capturing(1 << 20)).await?;
+    let command = command(run, tag, d);
+    let command = match place {
+        Some(place) => crate::peer::wrap(&command, limit, place),
+        None => command,
+    };
+    let out = sandbox.exec(&command, &ExecOptions::timeout(limit + 10).with_env(env)).await?;
     if out.timed_out {
         return Ok(Err("the run exceeded its time limit under the debugger".into()));
     }
-    Ok(parse(&out.stdout))
+    // Read back once the run is over, in a command of its own: what stands
+    // there is the observer's only under its seal.
+    let read = sandbox.exec(&read_command(tag, d), &ExecOptions::timeout(60).capturing(1 << 20)).await?;
+    Ok(parse(&read.stdout, out.exit_code, &w.token))
 }
 
 /// What surrounds an observed run: its environment (the sanitizer's
-/// options, the canary, the peer's address) and whether the loopback
-/// peer is started around it.
+/// options, the canary, the peer's address) and, where the loopback peer
+/// is started around it, the peer's script and the run's session.
 pub struct Around<'a> {
     pub env: &'a std::collections::BTreeMap<String, String>,
-    pub peer: bool,
+    pub peer: Option<(&'a ngnomes_core::domain::PeerScript, &'a crate::peer::Session)>,
     pub canary: &'a str,
 }
 
@@ -739,7 +893,7 @@ pub fn describe(p: &StatePrediction) -> String {
         StatePrediction::WriteOutsideObject { at, object, side } => (at, object, side),
         StatePrediction::AccessAfterRelease { at, release, object, allocator, .. } => return format!("while {at}() runs, the block `{object}` pointed to when {release}() was called is read or written before {allocator}() hands it out again"),
         StatePrediction::InputAsFormat => return "bytes the reproducer supplied as data (its canary) arrive as the format of a printf-family call".into(),
-        StatePrediction::CredentialAtUnnamedPeer => return "a credential set for the peer the reproducer was given arrives, as a credential, at a second peer whose address only the first peer's reply named".into(),
+        StatePrediction::CredentialAtUnnamedPeer => return "a credential set for the peer the reproducer was given arrives, as a credential, at a second peer whose address the first peer named to the target and no reproducer was told".into(),
     };
     let edge = match side {
         WatchSide::After => "past the end of",
@@ -792,6 +946,13 @@ fn trigger_violations(plan: &Plan, facts: &Facts, workdir: &str, trigger: &std::
         Ok(r) => r,
         Err(e) => return Err(Box::new(Decision::of(ObservationStatus::Unobserved, format!("the triggering run could not be observed: {e}")))),
     };
+    // A run not watched to its end that showed nothing decides nothing:
+    // what it would have shown came after.
+    if raw.hits.is_empty() {
+        if let Some(why) = raw.unfollowed("triggering run") {
+            return Err(Box::new(Decision::of(ObservationStatus::Unobserved, why)));
+        }
+    }
     if let Some((status, why)) = unarmed(raw, &plan.prediction) {
         return Err(Box::new(Decision::of(status, format!("on the triggering run {why}"))));
     }
@@ -809,6 +970,9 @@ fn trigger_violations(plan: &Plan, facts: &Facts, workdir: &str, trigger: &std::
     }
     if raw.truncated {
         return Err(Box::new(Decision::of(ObservationStatus::Unobserved, "the triggering run was stopped after too many debugger stops before any write outside the object was seen; watch a function that is entered less often, or shorten the input")));
+    }
+    if let Some(why) = raw.unfollowed("triggering run") {
+        return Err(Box::new(Decision::of(ObservationStatus::Unobserved, why)));
     }
     if let Some(e) = raw.errors.iter().find(|e| e.contains("could not watch")) {
         return Err(Box::new(Decision::of(ObservationStatus::Unobserved, format!("the watchpoint could not be set: {e}"))));
@@ -853,8 +1017,17 @@ pub fn decide(plan: &Plan, target: &Target, facts: &Facts, workdir: &str, run: &
     if let Some((_, why)) = unarmed(control, &plan.prediction) {
         return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label}, but on the control run {why}: the control must take the same path with an input that fits, or it shows nothing"));
     }
-    if matches!(&control.end, Some(End { signal: Some(_), .. })) || control.truncated {
-        return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label}, but the control run {}: it must be a benign input that runs to its end", if control.truncated { "was stopped after too many debugger stops".to_string() } else { ended(control) }));
+    if matches!(&control.end, Some(End { signal: Some(_), .. })) || !control.followed() {
+        let how = if control.started == Some(false) {
+            "could not be run by the debugger".to_string()
+        } else if control.truncated {
+            "was stopped after too many debugger stops".to_string()
+        } else if control.cut {
+            "was not followed to its end".to_string()
+        } else {
+            ended(control)
+        };
+        return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label}, but the control run {how}: it must be a benign input that runs to its end"));
     }
     if let Some(v) = control.hits.iter().find_map(|h| attribute(h, &plan.prediction, facts, workdir).ok()) {
         return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label}, but the control run shows the same kind of {} ({}() at {} {}): either this is what the code does with any input, or the control input is not benign. Choose an object whose neighbour only the defect writes, or a control that fits", if released { "access" } else { "write" }, v.writer, v.place, v.what));
@@ -912,6 +1085,9 @@ pub fn decide_format(target: &Target, facts: &Facts, workdir: &str, canary: &str
     if raw.truncated {
         return Decision::of(ObservationStatus::Unobserved, "the run was stopped after too many debugger stops; shorten what the reproducer makes the target print");
     }
+    if let Some(why) = raw.unfollowed("run") {
+        return Decision::of(ObservationStatus::Unobserved, why);
+    }
     if dismissed.is_empty() {
         return Decision::of(ObservationStatus::NotHeld, format!("{} formatted-output call(s) were seen (the run {}) and none had the canary in its format: where the canary is printed, it is an argument, as it should be. The canary is in $NGNOMES_CANARY (and `{{{{canary}}}}` in a peer's reply)", raw.armed, ended(raw)));
     }
@@ -920,11 +1096,16 @@ pub fn decide_format(target: &Target, facts: &Facts, workdir: &str, canary: &str
 
 /// A credential at a peer the application never named: decided from
 /// the loopback peer's record of the run. The reproducer is given the
-/// first peer's address only; the second's is drawn per run, so the
-/// target can have it from nowhere but the first peer's reply. The
-/// canary must reach the first peer as a credential (which shows it was
-/// set as one, for that peer) and reach the second as a credential too.
-pub fn decide_credential(target: &Target, record: &crate::peer::Record, canary: &str, reach: &ngnomes_core::domain::ReachabilitySignals) -> Decision {
+/// first peer's address only; the second's is drawn per run and told to
+/// no reproducer, and a credential there holds only where what the first
+/// peer sent named it (`{{other}}` in its greeting or in a reply it
+/// sent). The canary must reach the first peer as a credential (which
+/// shows it was set as one, for that peer) and reach the second as a
+/// credential too. A running program can find the second listener in the
+/// container's socket table, which the screen keeps a reproducer's own
+/// text from naming: that it did not point the target there itself is
+/// for its source to show, a known limit.
+pub fn decide_credential(target: &Target, record: &crate::peer::Record, script: &ngnomes_core::domain::PeerScript, canary: &str, reach: &ngnomes_core::domain::ReachabilitySignals) -> Decision {
     use crate::peer::credentials;
     if !record.ready {
         return Decision::of(ObservationStatus::Unobserved, record.describe().trim().to_string());
@@ -935,7 +1116,13 @@ pub fn decide_credential(target: &Target, record: &crate::peer::Record, canary: 
         return Decision::of(ObservationStatus::NotHeld, format!("the peer the reproducer was given received no credential carrying the canary ({carriers}). Give the target $NGNOMES_CANARY as the credential for $NGNOMES_PEER through its API: until it arrives there as one, nothing shows it was set as one"));
     }
     if record.opened(1) == 0 {
-        return Decision::of(ObservationStatus::NotHeld, "the target never connected to the second peer. Only the first peer's reply can send it there: put `{{other}}` where the protocol names another host (a redirect, a referral)");
+        return Decision::of(ObservationStatus::NotHeld, "the target never connected to the second peer. What the first peer sends is the only way it may learn that address: put `{{other}}` where the protocol names another host (a redirect, a referral)");
+    }
+    // The target can have the second peer's address from the protocol only
+    // where the first peer said it: its greeting, or a reply it sent.
+    let said: Vec<&str> = std::iter::once(script.named.greeting.as_str()).chain(script.named.replies.iter().take(record.sent[0]).map(|r| r.send.as_str())).collect();
+    if !said.iter().any(|t| t.contains("{{other}}")) {
+        return Decision::of(ObservationStatus::NotHeld, "the target connected to the second peer, but nothing the first peer sent named it (its greeting and the replies it sent hold no `{{other}}`), so the target did not have its address from the protocol: put `{{other}}` where a reply names another host (a redirect, a referral)");
     }
     let leaked = at(1);
     if leaked.is_empty() {
@@ -953,12 +1140,12 @@ pub fn decide_credential(target: &Target, record: &crate::peer::Record, canary: 
     let line: String = leaked[0].chars().take(120).collect();
     let sig = CrashSignature { tool: PEER.into(), kind: StatePrediction::CredentialAtUnnamedPeer.kind().into(), frames: Vec::new(), headline: format!("a credential set for one peer was sent to another the application never named: `{line}`") };
     let report = format!(
-        "State observed by the harness's loopback peer, decided by code.\nPrediction: {}.\nCanary: {canary}\nThe reproducer was given the first peer's address only; the second peer's address was drawn for this run and appears only in the first peer's reply.\n\n{}\nCredential lines carrying the canary at the second peer:\n{}\n",
+        "State observed by the harness's loopback peer, decided by code.\nPrediction: {}.\nCanary: {canary}\nThe reproducer was given the first peer's address only; the second peer's address was drawn for this run, told to no reproducer, and named to the target by what the first peer sent. The reproducer's source, with this record, shows whether it pointed the target there itself.\n\n{}\nCredential lines carrying the canary at the second peer:\n{}\n",
         describe(&StatePrediction::CredentialAtUnnamedPeer),
         record.describe(),
         leaked.iter().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n")
     );
-    let why = format!("MATCH (observed state): the second peer, which only the first peer's reply named, received the credential (`{line}`), and {}() executed. submit_reproducer will be accepted for this exact build/run", target.function);
+    let why = format!("MATCH (observed state): the second peer, which the first peer named to the target and no reproducer was told, received the credential (`{line}`), and {}() executed. submit_reproducer will be accepted for this exact build/run", target.function);
     Decision { status: ObservationStatus::Held, why, signature: Some(sig), report }
 }
 
@@ -975,19 +1162,16 @@ pub async fn run(sandbox: &dyn Sandbox, target: &Target, settings: &RunSettings,
     if let Err(e) = direct(run).and_then(|_| if control { direct(&plan.control_run) } else { Ok(()) }) {
         return early(e);
     }
-    let d = dir();
-    let opts = ExecOptions::timeout(60);
-    sandbox.exec(&write_command(&format!("{d}/observer.py"), SCRIPT), &opts).await?;
-    sandbox.exec(&write_command(&format!("{d}/spec.json"), &spec.to_string()), &opts).await?;
+    let spec = spec.to_string();
     let workdir = sandbox.workdir().to_string();
-    let trigger = observe_once(sandbox, settings, with, run, "trigger").await?;
+    let trigger = observe_once(sandbox, settings, with, run, "trigger", &spec).await?;
     if !control {
         return Ok(decide_format(target, &target.facts, &workdir, with.canary, run, &trigger));
     }
     if let Err(d) = trigger_violations(plan, &target.facts, &workdir, &trigger) {
         return Ok(*d);
     }
-    let control = observe_once(sandbox, settings, with, &plan.control_run, "control").await?;
+    let control = observe_once(sandbox, settings, with, &plan.control_run, "control", &spec).await?;
     Ok(decide(plan, target, &target.facts, &workdir, run, &trigger, Some(&control)))
 }
 
@@ -1070,7 +1254,7 @@ pub async fn ensure_debugger(ctx: &ngnomes_orchestrator::LayerContext, profile: 
 
 /// Is a debugger with Python scripting present in this container?
 pub async fn available(sandbox: &dyn Sandbox) -> bool {
-    sandbox.exec("command -v gdb >/dev/null 2>&1 && gdb -q -nx -batch -ex 'python print(40 + 2)' 2>/dev/null | grep -q 42", &ExecOptions::timeout(60)).await.map(|o| o.success()).unwrap_or(false)
+    sandbox.exec("command -v gdb >/dev/null 2>&1 && PYTHONNOUSERSITE=1 gdb -q -nx -batch -ex 'python print(40 + 2)' 2>/dev/null | grep -q 42", &ExecOptions::timeout(60)).await.map(|o| o.success()).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -1224,6 +1408,232 @@ mod tests {
         assert_eq!(decide(&field_plan(), &t, &t.facts, "/work", "r", &clean, Some(&unreached)).status, ObservationStatus::NotHeld);
         let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &field_trigger(), Some(&Err("gdb is not available in this image".into())));
         assert_eq!(d.status, ObservationStatus::Unobserved);
+        // A run the observer stopped following before it ended (it killed the
+        // program, which gdb reports as an exit with no status) watched only
+        // part of it: a clean trigger, or a control, so cut decides nothing.
+        let cut = raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "end": {"exit": null}, "cut": true, "errors": ["Couldn't write debug register"]}));
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &cut, Some(&unreached));
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("stopped following the triggering run") && d.why.contains("debug register"), "{}", d.why);
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &field_trigger(), Some(&cut));
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("the control run was not followed to its end"), "{}", d.why);
+        // A trigger that showed the write before it was cut short holds what it showed.
+        let mut shown = field_trigger().unwrap();
+        shown.cut = true;
+        assert_eq!(decide(&field_plan(), &t, &t.facts, "/work", "r", &Ok(shown), Some(&field_control())).status, ObservationStatus::Held);
+        let format_cut = raw(json!({"armed": 2, "hits": [], "end": {"exit": null}, "cut": true}));
+        assert_eq!(decide_format(&t, &t.facts, "/work", "c4n4ry", "r", &format_cut).status, ObservationStatus::Unobserved);
+    }
+
+    /// A stand-in for gdb's Python module, enough of it for the script to
+    /// observe a field: it starts the program at the watched function, sets
+    /// the watch, then, as the scenario says, ends the program (exit 0),
+    /// fails the first resume as a watchpoint the machine cannot hold, lets
+    /// the program run on without a stop, or cannot start the program.
+    const GDB_STAND_IN: &str = r#"import os, sys, types
+
+scenario, script = sys.argv[1], sys.argv[2]
+
+
+class Error(RuntimeError):
+    pass
+
+
+gdb = types.ModuleType("gdb")
+gdb.error = Error
+gdb.MemoryError = type("MemoryError", (Error,), {})
+gdb.BP_BREAKPOINT, gdb.BP_WATCHPOINT, gdb.BP_HARDWARE_WATCHPOINT, gdb.BP_ACCESS_WATCHPOINT = 1, 6, 7, 9
+gdb.WP_WRITE, gdb.WP_ACCESS = 2, 3
+gdb.TYPE_CODE_PTR, gdb.TYPE_CODE_ARRAY, gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION, gdb.TYPE_CODE_INT = 1, 2, 3, 4, 8
+world = {"pid": 0, "breakpoints": [], "next": 1, "continues": 0}
+
+
+class Registry:
+    def __init__(self):
+        self.handlers = []
+
+    def connect(self, f):
+        self.handlers.append(f)
+
+    def disconnect(self, f):
+        self.handlers.remove(f)
+
+    def fire(self, event):
+        for f in list(self.handlers):
+            f(event)
+
+
+class Breakpoint:
+    def __init__(self, spec, kind=None, access=None, internal=False):
+        self.spec, self.number, self.enabled = spec, world["next"], True
+        self.type = gdb.BP_HARDWARE_WATCHPOINT if kind == gdb.BP_WATCHPOINT else gdb.BP_BREAKPOINT
+        world["next"] += 1
+        world["breakpoints"].append(self)
+
+    def is_valid(self):
+        return self in world["breakpoints"]
+
+    def delete(self):
+        world["breakpoints"].remove(self)
+
+
+class FinishBreakpoint(Breakpoint):
+    def __init__(self, frame, internal=False):
+        super().__init__("finish")
+
+
+class Stopped:
+    def __init__(self, breakpoints):
+        self.breakpoints = breakpoints
+
+
+class Type:
+    def __init__(self, code, sizeof, target=None, fields=(), tag=None):
+        self.code, self.sizeof, self.tag, self.name, self.of, self.members = code, sizeof, tag, None, target, list(fields)
+
+    def strip_typedefs(self):
+        return self
+
+    def unqualified(self):
+        return self
+
+    def target(self):
+        return self.of
+
+    def fields(self):
+        return self.members
+
+
+class Field:
+    def __init__(self, name, bitpos, type):
+        self.name, self.bitpos, self.type = name, bitpos, type
+
+
+class Value:
+    def __init__(self, n, type, address=None):
+        self.n, self.type, self.address, self.is_optimized_out = n, type, address, False
+
+    def __int__(self):
+        return self.n
+
+
+class Inferior:
+    @property
+    def pid(self):
+        return world["pid"]
+
+    def read_memory(self, start, n):
+        return bytes(n)
+
+
+INT, NAME = Type(gdb.TYPE_CODE_INT, 4), Type(gdb.TYPE_CODE_ARRAY, 8)
+REC = Type(gdb.TYPE_CODE_STRUCT, 16, fields=[Field("name", 0, NAME), Field("flags", 64, INT), Field("tail", 96, INT)], tag="rec")
+VALUES = {"r->name": Value(0, NAME, address=1000), "r": Value(1000, Type(gdb.TYPE_CODE_PTR, 8, target=REC))}
+
+
+def parse_and_eval(expr):
+    if expr not in VALUES:
+        raise Error("No symbol in current context: " + expr)
+    return VALUES[expr]
+
+
+def exits(code):
+    world["pid"] = 0
+    event = types.SimpleNamespace()
+    if code is not None:
+        event.exit_code = code
+    gdb.events.exited.fire(event)
+
+
+def execute(command, to_string=False):
+    if command.startswith(("set ", "unset ")):
+        return ""
+    if command.startswith("quit"):
+        raise SystemExit(int(command.split()[1]))
+    if command == "kill":
+        exits(None)
+    elif command == "run":
+        if scenario == "unstarted":
+            raise Error("During startup program exited with code 127.")
+        world["pid"] = 4242
+        gdb.events.stop.fire(Stopped([b for b in world["breakpoints"] if b.spec == "fill"]))
+    elif command == "continue":
+        world["continues"] += 1
+        if scenario == "resume fails" and world["continues"] == 1:
+            raise Error("Could not insert hardware watchpoint 2.")
+        if scenario != "given up":
+            exits(0)
+    else:
+        raise Error("not in the stand-in: " + command)
+    return ""
+
+
+def no_stack():
+    raise Error("No stack.")
+
+
+gdb.events = types.SimpleNamespace(stop=Registry(), exited=Registry())
+gdb.Breakpoint, gdb.FinishBreakpoint, gdb.SignalEvent = Breakpoint, FinishBreakpoint, type("SignalEvent", (), {})
+gdb.parse_and_eval, gdb.execute, gdb.selected_inferior, gdb.newest_frame, gdb.lookup_type = parse_and_eval, execute, Inferior, no_stack, lambda name: INT
+sys.modules["gdb"] = gdb
+try:
+    exec(compile(open(script).read(), script, "exec"), {"__name__": "__main__"})
+except SystemExit as e:
+    sys.exit(e.code)
+sys.exit(99)
+"#;
+
+    /// The script itself, run by Python against the stand-in for gdb's
+    /// module: a run it followed to its end decides, and its record says so
+    /// when it did not. A resume that fails with the watch set gives the
+    /// watch up and the program runs on unwatched; a program still running
+    /// when the script stops following it is killed; a program the
+    /// debugger cannot start never ran. Each record is read as the harness
+    /// reads it, sealed under the run's token, which the script deleted.
+    /// Skipped where python3 is not installed.
+    #[test]
+    fn the_script_says_when_it_did_not_follow_a_run_to_its_end() {
+        if !std::process::Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("python3 is not installed: the observer script's own test is skipped");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ngnomes-observer-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("observer.py");
+        std::fs::write(&script, SCRIPT).unwrap();
+        std::fs::write(dir.join("spec.json"), spec(&field_plan().prediction, "c4n4ry").unwrap().to_string()).unwrap();
+        let t = target("set_name", "src/t.c", rec_facts());
+        let observed = |scenario: &str| {
+            let token = format!("{:064x}", uuid::Uuid::new_v4().as_u128());
+            std::fs::write(dir.join("token"), &token).unwrap();
+            let out = dir.join("out.json");
+            let _ = std::fs::remove_file(&out);
+            let run = std::process::Command::new("python3").arg("-I").arg("-c").arg(GDB_STAND_IN).arg(scenario).arg(&script).env("NGNOMES_OBS_SPEC", dir.join("spec.json")).env("NGNOMES_OBS_OUT", &out).env("NGNOMES_OBS_TOKEN", dir.join("token")).output().unwrap();
+            assert_eq!(run.status.code(), Some(DONE), "{scenario}: {}", String::from_utf8_lossy(&run.stderr));
+            assert!(!dir.join("token").exists(), "{scenario}: the script deletes the token it read");
+            let record = std::fs::read_to_string(&out).unwrap();
+            parse(&read_output(&record, ""), Some(DONE), &token).unwrap_or_else(|e| panic!("{scenario}: {e}"))
+        };
+        // Followed to its end, the watch set and never written: the state is not held.
+        let followed = observed("ended");
+        assert!(followed.followed() && followed.armed == 1 && followed.started == Some(true), "{followed:?}");
+        assert_eq!(decide(&field_plan(), &t, &t.facts, "/work", "r", &Ok(followed), Some(&field_control())).status, ObservationStatus::NotHeld);
+        // The watch given up at a resume that failed: the program ran to its end unwatched.
+        let unwatched = observed("resume fails");
+        assert!(unwatched.cut && unwatched.ended() && unwatched.errors.iter().any(|e| e.contains("Could not insert hardware watchpoint")), "{unwatched:?}");
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &Ok(unwatched.clone()), Some(&field_control()));
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("stopped following the triggering run"), "{}", d.why);
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &field_trigger(), Some(&Ok(unwatched)));
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("the control run was not followed to its end"), "{}", d.why);
+        // The script stopped following a program that still ran, and killed it.
+        let killed = observed("given up");
+        assert!(killed.cut && !killed.ended(), "{killed:?}");
+        assert_eq!(decide(&field_plan(), &t, &t.facts, "/work", "r", &Ok(killed), Some(&field_control())).status, ObservationStatus::Unobserved);
+        // The debugger could not start the program: nothing ran, so nothing is decided.
+        let unstarted = observed("unstarted");
+        assert!(unstarted.started == Some(false) && unstarted.armed == 0, "{unstarted:?}");
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &Ok(unstarted), Some(&field_control()));
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("could not run the triggering run"), "{}", d.why);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1300,12 +1710,34 @@ mod tests {
 
     #[test]
     fn the_printed_record_is_parsed_and_a_missing_debugger_is_named() {
-        let out = format!("\n{RECORD_MARK}\n{{\"armed\": 2, \"at_hits\": 1, \"hits\": []}}\n{LOG_MARK}\n[Inferior 1 (process 7) exited normally]\n");
-        assert_eq!(parse(&out).unwrap().armed, 2);
-        let out = format!("\n{RECORD_MARK}\n\n{LOG_MARK}\nsh: 1: gdb: not found\n");
-        assert_eq!(parse(&out).unwrap_err(), "gdb is not available in this image");
-        assert!(parse("").is_err());
-        assert!(command(".ngnomes-repro/repro a", "trigger").contains("-x .ngnomes-repro/.observe/observer.py --args .ngnomes-repro/repro a > "));
+        // The record counts where the debugger ended as the script ends it, under the seal of the run's token.
+        let record = r#"{"armed": 2, "at_hits": 1, "hits": []}"#;
+        let out = read_output(&crate::seal::seal("t0ken", record), "[Inferior 1 (process 7) exited normally]");
+        assert_eq!(parse(&out, Some(DONE), "t0ken").unwrap().armed, 2);
+        // A debugger that did not end on its own (the program killed it, or its SIGTERM quit 0) leaves no record of the observer's.
+        for status in [Some(0), Some(137), Some(124), None] {
+            assert!(parse(&out, status, "t0ken").is_err_and(|e| e.contains("did not end on its own")), "{status:?}");
+        }
+        // A record the program wrote, unsealed, sealed under another token, or
+        // other words under the run's seal, is no observation.
+        let sealed = crate::seal::seal("t0ken", record);
+        let reworded = format!("{}\n{}", sealed.lines().next().unwrap(), record.replace("\"armed\": 2", "\"armed\": 1"));
+        for forged in [record.to_string(), crate::seal::seal("guess", record), reworded] {
+            assert!(parse(&read_output(&forged, ""), Some(DONE), "t0ken").is_err_and(|e| e.contains("seal")), "{forged}");
+        }
+        assert!(parse(&read_output("", "the log"), Some(DONE), "t0ken").is_err_and(|e| e.contains("left no record")));
+        assert_eq!(parse(&read_output("", "sh: 1: gdb: not found"), Some(127), "t0ken").unwrap_err(), "gdb is not available in this image");
+        assert!(parse("", Some(DONE), "t0ken").is_err());
+        // The run prints nothing the harness reads; its status is the debugger's.
+        let c = command(".ngnomes-repro/repro a", "trigger", "/tmp/.ngnomes-observe-t");
+        assert!(c.contains("PYTHONNOUSERSITE=1 NGNOMES_OBS_SPEC=") && c.contains("NGNOMES_OBS_TOKEN=/tmp/.ngnomes-observe-t/token gdb -q -nx -batch -x /tmp/.ngnomes-observe-t/observer.py --args .ngnomes-repro/repro a > /tmp/.ngnomes-observe-t/trigger.log 2>&1") && c.ends_with("2>&1") && !c.contains(RECORD_MARK), "the debugger's Python reads no per-user startup files: {c}");
+        assert!(read_command("trigger", "/tmp/.ngnomes-observe-t").contains("cat -- /tmp/.ngnomes-observe-t/trigger.json"));
+        let (a, b) = (draw(), draw());
+        assert!(a.dir != b.dir && a.token != b.token && a.dir.starts_with(SITE_PREFIX) && !a.dir.contains(crate::tools::REPRO_DIR), "each observed run has a directory and a token of its own, outside the reproducer's");
+        // A test's scripted read is given the token the run wrote into its directory.
+        let wrote = vec![crate::tools::write_command("/tmp/.ngnomes-observe-ab12/token", "s3cret")];
+        let printed = read_output_for(&read_command("trigger", "/tmp/.ngnomes-observe-ab12"), &wrote, r#"{"armed": 1}"#, "");
+        assert_eq!(parse(&printed, Some(DONE), "s3cret").unwrap().armed, 1);
     }
 
     #[test]
@@ -1368,9 +1800,12 @@ mod tests {
         t.candidate.family = CweFamily::Logic;
         let reached = ngnomes_core::domain::ReachabilitySignals { known: true, file_reached: true, function_reached: true, ..Default::default() };
         let auth = format!("GET /start HTTP/1.1\r\nAuthorization: Bearer {canary}\r\n\r\n");
+        use ngnomes_core::domain::{PeerListener, PeerReply, PeerScript};
+        let reply = |send: &str| PeerReply { send: send.into(), ..Default::default() };
+        let script = PeerScript { named: PeerListener { replies: vec![reply("HTTP/1.1 302 Found\r\nLocation: http://{{other}}/next\r\n\r\n")], ..Default::default() }, other: Some(PeerListener::default()), dial: None };
         let log = |second: &str| format!("ready\nopen 0 0\nrecv 0 0 {}\nsent 0 0 80\nopen 1 1\nrecv 1 1 {}\n", hex(&auth), hex(second));
         let leaked = parse_log(&log(&format!("GET /next HTTP/1.1\r\nAuthorization: Bearer {canary}\r\n\r\n")));
-        let d = decide_credential(&t, &leaked, canary, &reached);
+        let d = decide_credential(&t, &leaked, &script, canary, &reached);
         assert!(d.held(), "{}", d.why);
         let sig = d.signature.unwrap();
         assert_eq!((sig.tool.as_str(), sig.kind.as_str(), sig.frames.len()), ("peer", "credential-at-unnamed-peer", 0));
@@ -1378,26 +1813,34 @@ mod tests {
         assert!(d.report.contains("the second peer's address was drawn for this run"), "{}", d.report);
         // The fixed target: the second peer is contacted without the credential.
         let kept = parse_log(&log("GET /next HTTP/1.1\r\nHost: x\r\n\r\n"));
-        let d = decide_credential(&t, &kept, canary, &reached);
+        let d = decide_credential(&t, &kept, &script, canary, &reached);
         assert!(d.status == ObservationStatus::NotHeld && d.why.contains("it kept the credential"), "{}", d.why);
         // The canary in a URL at the second peer is not a credential.
         let in_url = parse_log(&log(&format!("GET /next?q={canary} HTTP/1.1\r\n\r\n")));
-        assert_eq!(decide_credential(&t, &in_url, canary, &reached).status, ObservationStatus::NotHeld);
+        assert_eq!(decide_credential(&t, &in_url, &script, canary, &reached).status, ObservationStatus::NotHeld);
         // Never set as a credential for the named peer: nothing to leak.
         let unset = parse_log(&format!("ready\nopen 0 0\nrecv 0 0 {}\nopen 1 1\nrecv 1 1 {}\n", hex("GET /start HTTP/1.1\r\n\r\n"), hex(&auth)));
-        assert!(decide_credential(&t, &unset, canary, &reached).why.contains("received no credential carrying the canary"));
+        assert!(decide_credential(&t, &unset, &script, canary, &reached).why.contains("received no credential carrying the canary"));
         // The target never went to the second peer.
         let stayed = parse_log(&format!("ready\nopen 0 0\nrecv 0 0 {}\n", hex(&auth)));
-        assert!(decide_credential(&t, &stayed, canary, &reached).why.contains("never connected to the second peer"));
+        assert!(decide_credential(&t, &stayed, &script, canary, &reached).why.contains("never connected to the second peer"));
         // Without coverage nothing ties it to the candidate or shows it is not: nothing is decided.
-        let d = decide_credential(&t, &leaked, canary, &Default::default());
+        let d = decide_credential(&t, &leaked, &script, canary, &Default::default());
         assert!(d.status == ObservationStatus::Unobserved && d.why.contains("no coverage data to show client_fetch() executing"), "{}", d.why);
         // Coverage that shows the candidate did not run: the leak is another code's.
         let elsewhere = ngnomes_core::domain::ReachabilitySignals { known: true, file_reached: true, ..Default::default() };
-        let d = decide_credential(&t, &leaked, canary, &elsewhere);
+        let d = decide_credential(&t, &leaked, &script, canary, &elsewhere);
         assert!(d.status == ObservationStatus::NotHeld && d.why.contains("coverage does not show client_fetch() executing"), "{}", d.why);
+        // A first peer that never named the second: the target could not
+        // have had its address from the protocol, whoever sent it there.
+        let silent = PeerScript { named: PeerListener { replies: vec![reply("HTTP/1.1 200 OK\r\n\r\n")], ..Default::default() }, ..script.clone() };
+        let d = decide_credential(&t, &leaked, &silent, canary, &reached);
+        assert!(d.status == ObservationStatus::NotHeld && d.why.contains("nothing the first peer sent named it"), "{}", d.why);
+        // Nor one that named it only in a reply it never sent.
+        let late = PeerScript { named: PeerListener { replies: vec![reply("HTTP/1.1 200 OK\r\n\r\n"), reply("Location: http://{{other}}/")], ..Default::default() }, ..script.clone() };
+        assert_eq!(decide_credential(&t, &leaked, &late, canary, &reached).status, ObservationStatus::NotHeld);
         // A peer that never started says nothing.
-        assert_eq!(decide_credential(&t, &parse_log("error Address already in use\n"), canary, &reached).status, ObservationStatus::Unobserved);
+        assert_eq!(decide_credential(&t, &parse_log("error Address already in use\n"), &script, canary, &reached).status, ObservationStatus::Unobserved);
     }
 
     #[test]

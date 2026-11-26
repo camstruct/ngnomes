@@ -46,6 +46,8 @@ impl Layer for Probe {
         // A sandbox command.
         let sb = ctx.sandboxes.create(&SandboxSpec::new(ctx.scope.root.clone(), None, false, "probe-box")).await?;
         sb.exec("echo token=abcdefghijklmnop123456", &ExecOptions::timeout(5)).await?;
+        // A command that writes a secret: recorded as run, never its text.
+        sb.exec(&format!("{} cat > /tmp/site/token <<'EOF'\n0123abcd0123abcd0123abcd0123abcd\nEOF\n", ngnomes_sandbox::SECRET_PREFIX), &ExecOptions::timeout(5)).await?;
         sb.destroy().await?;
         ctx.progress("things", 1, 2);
         ctx.finding("candidate", uuid::Uuid::nil(), "a finding");
@@ -128,6 +130,9 @@ async fn every_model_call_tool_call_and_command_becomes_a_redacted_event() {
     assert!(command.contains("token=[REDACTED]"), "{command}");
     assert_eq!(*exit_code, Some(0));
     assert!(output_tail.contains("[REDACTED]"), "{output_tail}");
+    let commands: Vec<&String> = events.iter().filter_map(|e| match &e.event { Event::SandboxExec { command, .. } => Some(command), _ => None }).collect();
+    assert!(commands.iter().any(|c| c.starts_with(ngnomes_sandbox::SECRET_PREFIX) && c.contains("not recorded")), "{commands:?}");
+    assert!(!commands.iter().any(|c| c.contains("0123abcd")), "{commands:?}");
     std::fs::remove_dir_all(&scope.root).ok();
 }
 

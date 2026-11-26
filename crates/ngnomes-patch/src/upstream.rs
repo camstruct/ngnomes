@@ -298,7 +298,9 @@ pub async fn replays(ctx: &LayerContext) -> Result<Vec<Arc<ClusterJob>>> {
             defect_files,
             hang: false,
             settings,
-            build_timeout_secs: ctx.config.patch.build_timeout_secs,
+            // The tree is rebuilt with the image's sanitizer build's
+            // commands: never cut shorter than either layer's build of it.
+            build_timeout_secs: ctx.config.reproduction.sanitizer_build_timeout_secs.max(ctx.config.patch.build_timeout_secs),
             test_timeout_secs: ctx.config.build.test_timeout_secs,
         }));
     }
@@ -437,13 +439,22 @@ pub fn firing(jobs: &[Arc<ClusterJob>], control: &Checked) -> Vec<Arc<ClusterJob
 }
 
 /// A container for replays, of the image a cluster's reproducers were
-/// made in and with the limits they were made under (the reproduction
-/// layer's, not the patch layer's): a signal that depends on memory or on
-/// the schedule is read as it was when the reproducer was accepted.
+/// made in, network-less. It is created under the limits the image's
+/// sanitizer build was made under, the sandbox's own, since the tree is
+/// built in it first (with a fix in, or as scanned): a build under a
+/// reproducer's limits can run out of memory or processes, and then
+/// nothing in the container can be run (`run_limits` hold the runs).
 async fn container(ctx: &LayerContext, job: &ClusterJob) -> Result<Arc<dyn Sandbox>> {
+    ctx.sandboxes.create(&SandboxSpec::new(ctx.scope.root.clone(), Some(job.image.clone()), false, "upstream-check")).await
+}
+
+/// The limits the replays are held to once the tree is built: those the
+/// reproducers were made under (the reproduction layer's, not the patch
+/// layer's), so a signal that depends on memory or on the schedule is read
+/// as it was when the reproducer was accepted.
+pub fn run_limits(ctx: &LayerContext) -> ResourceLimits {
     let r = &ctx.config.reproduction;
-    let limits = ResourceLimits { memory: r.memory.clone(), cpus: r.cpus, pids_limit: r.pids_limit };
-    ctx.sandboxes.create(&SandboxSpec::new(ctx.scope.root.clone(), Some(job.image.clone()), false, "upstream-check").with_limits(limits)).await
+    ResourceLimits { memory: r.memory.clone(), cpus: r.cpus, pids_limit: r.pids_limit }
 }
 
 /// What a replay of one record showed, as a state. A run that did not end
@@ -642,6 +653,10 @@ pub async fn check(ctx: &LayerContext, jobs: &[Arc<ClusterJob>], changes: &[File
             }
             out.applies &= applies;
             out.compiles &= compiles;
+            // Built under a build's limits; replayed under the reproduction's.
+            if applies && compiles && !sb.limit(&run_limits(ctx)).await? {
+                return Err(Error::Other(format!("the {} sandbox cannot hold the replays to the reproduction layer's limits", sb.backend())));
+            }
             for job in group {
                 for r in &job.reproducers {
                     let (reproducer, cluster) = (r.repro.id, job.cluster.id);

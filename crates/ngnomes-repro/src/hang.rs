@@ -5,18 +5,25 @@
 //! build in the run command and the reproducer's own `timeout` all run out
 //! of time with no defect of the target's. So a run of a candidate that
 //! predicts a hang starts its program as the debugger's child (`SCRIPT`),
-//! and code's timer stops it twice before the run's time limit, `gap`
-//! seconds apart; a SIGINT the program sends itself is delivered to it and
-//! stops nothing. Each stop records every thread's stack, its processor
-//! time and the system call it is in. The calls the driver had made into
-//! the project at the first stop, and the project into the driver's code,
-//! are followed to their end: a return, or the function entered again
-//! from the frame that made the call, which a jump out of it leaves.
+//! and code's timer, a thread of the debugger's script, stops it twice,
+//! `gap` seconds before the run's time limit and at it, with a SIGSTOP the
+//! program can neither block nor catch. A stop counts only where the kernel
+//! names the debugger as its sender; every other signal of the program's
+//! reaches it and stops nothing, and a SIGSTOP any other process sends is
+//! not passed on and takes nothing. When the timer sent each stop is
+//! recorded, and when the debugger saw it, so a timer the program held back
+//! (by pausing its debugger), or a stop no thread could take on time, is
+//! seen to be late (`timed`). Each stop records every thread's stack, its
+//! processor time and the system call it is in. The calls the driver had
+//! made into the project at the first stop, and the project into the
+//! driver's code, are followed to their end: a return, or the function
+//! entered again from the frame that made the call, which a jump out of it
+//! leaves.
 //!
 //! `decide` holds the hang only where the stack at the limit has the
 //! candidate on it (`outcome::on_stack`), in a thread that is running: one
-//! that gained at least half the gap's processor time, or that waits for
-//! nothing and gained some; one that waits for input, a timer, another
+//! that gained at least half the processor time of the window between the
+//! stops, or that waits for nothing and gained some; one that waits for input, a timer, another
 //! thread or a peer is waiting, not hanging. For a deadlock or improper
 //! locking (CWE-833, CWE-667, CWE-764) it must be a thread blocked
 //! acquiring a lock, since there the blocked threads are the defect;
@@ -29,32 +36,203 @@
 //! and is added to a refusal the stacks made.
 
 use ngnomes_core::domain::{ExpectedSignal, PeerScript, VulnerabilityCandidate};
+use ngnomes_core::error::Result;
+use ngnomes_sandbox::{ExecOptions, Sandbox};
 use serde::Deserialize;
 
 use crate::observe::Frame;
 use crate::outcome;
 use crate::peer;
-use crate::tools::{Place, Target, REPRO_DIR};
+use crate::seal;
+use crate::tools::{Place, Target};
 
 /// The gdb script. Fixed text: the run reaches it as its arguments only.
 pub const SCRIPT: &str = include_str!("hang.py");
 
-/// The directory, under the reproducer's, of the sampler's own files.
-pub fn dir() -> String {
-    format!("{REPRO_DIR}/.hang")
+/// The program the debugger starts, fixed text: it gives the run's program
+/// the run's own output, which the debugger's output does not take, and
+/// becomes it. The debugger is handed it and the run as plain words, which
+/// every version passes to the program as they are. A command text in
+/// quotes is not: a debugger that escapes its arguments for a shell and
+/// then starts the program without one (gdb 15, with `startup-with-shell`
+/// off) splits that text at its spaces.
+pub const START: &str = "exec \"$@\" >&3 2>&4 3>&- 4>&-\n";
+
+/// Where the sampled runs' directories are drawn. The screen refuses a
+/// reproducer's source or command that names it (`tools::harness_private`).
+pub const SITE_PREFIX: &str = "/tmp/.ngnomes-hang-";
+
+/// Where one sampled execution keeps the sampler's files: a directory
+/// drawn for it outside the reproducer's, written by code just before the
+/// execution (`install`) and removed after it, so that a program cannot
+/// leave the next execution a script of its own. The program is not told
+/// where it is (the script takes its settings out of the program's
+/// environment) but can find it: its debugger's command line names it.
+/// What makes a record the debugger's is the site's token. It is written
+/// beside the scripts only once nothing of the reproducer's runs in the
+/// container (`Sandbox::end_processes`, taken just before `install`, and
+/// refusing where the kernel would let a process trace the ones it
+/// spares), by a command the scan's event log keeps no text of; read and
+/// deleted by the script before the program exists, in a debugger the
+/// kernel holds non-dumpable (whose memory and environment a process of
+/// the same user cannot read without a capability containers do not give;
+/// a debugger that cannot be made so deletes it unread) and whose Python
+/// reads no per-user startup files (`PYTHONNOUSERSITE`, which the user's
+/// home, the reproducer's to write, would hold); and never written again:
+/// the script seals its record with it (`seal`), and a record is the
+/// sampler's only under that seal (`own`). Where there is no debugger,
+/// the token is deleted before the program runs. The system's own
+/// startup files, for gdb and its Python, are files only a write as root
+/// changes, the known limit of replacing the debugger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Site {
+    dir: String,
+    token: String,
 }
 
-/// Where the script writes its record.
-pub fn record_path() -> String {
-    format!("{}/record.json", dir())
+impl Site {
+    pub fn draw() -> Self {
+        let fresh = || uuid::Uuid::new_v4().simple().to_string();
+        Self::at(&format!("{SITE_PREFIX}{}", &fresh()[..16]), &format!("{}{}", fresh(), fresh()))
+    }
+    /// A site at a directory of the caller's, with a token of the caller's,
+    /// for tests and for a reader repeating a run by hand: its path is
+    /// handed to the debugger, so it is plain (letters, digits and `/._-`),
+    /// as a drawn one is.
+    pub fn at(dir: &str, token: &str) -> Self {
+        let dir = dir.trim_end_matches('/');
+        assert!(!dir.is_empty() && dir.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c)), "a sampler's site is a plain path: {dir:?}");
+        Self { dir: dir.to_string(), token: token.to_string() }
+    }
+    pub fn dir(&self) -> &str {
+        &self.dir
+    }
+    /// What only the debugger's own record carries.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+    /// The gdb script.
+    pub fn script_path(&self) -> String {
+        format!("{}/hang.py", self.dir)
+    }
+    /// The start script (`START`).
+    pub fn start_path(&self) -> String {
+        format!("{}/start.sh", self.dir)
+    }
+    /// The token's file, which the script deletes once it has read it.
+    pub fn token_path(&self) -> String {
+        format!("{}/token", self.dir)
+    }
+    /// Where the script writes its record.
+    pub fn record_path(&self) -> String {
+        format!("{}/record.json", self.dir)
+    }
+    /// Where the script writes the pid of the program the timer stops.
+    pub fn pid_path(&self) -> String {
+        format!("{}/pid", self.dir)
+    }
+    /// Where the sampler says why the program ran without the debugger.
+    pub fn unsampled_path(&self) -> String {
+        format!("{}/unsampled", self.dir)
+    }
+    /// The debugger's own output.
+    pub fn log_path(&self) -> String {
+        format!("{}/gdb.log", self.dir)
+    }
 }
 
-/// Where the sampler says why the program ran without the debugger.
-pub fn unsampled_path() -> String {
-    format!("{}/unsampled", dir())
+/// Write the sampler's files, its script, the start script and the
+/// site's token, by code, into the execution's site, before any program of
+/// the execution runs; the token by a command the scan's event log keeps
+/// no text of (`SECRET_PREFIX`). True when all were written.
+pub async fn install(sandbox: &dyn Sandbox, site: &Site) -> Result<bool> {
+    for (path, text, secret) in [(site.script_path(), SCRIPT, false), (site.start_path(), START, false), (site.token_path(), site.token(), true)] {
+        let write = crate::tools::write_command(&path, text);
+        let write = if secret { format!("{} {write}", ngnomes_sandbox::SECRET_PREFIX) } else { write };
+        if !sandbox.exec(&write, &ExecOptions::timeout(30)).await?.success() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
-/// Seconds the sampler waits for the debugger to start the program.
+/// The command that removes an execution's site once it is read.
+pub fn remove_command(site: &Site) -> String {
+    format!("rm -rf -- {}", quoted(site.dir()))
+}
+
+/// What the site says of a debugger that handed the timer no pid.
+pub const NOT_STARTED: &str = "the debugger could not start the program";
+
+/// What a timeout's stall says where no stack was taken and nothing more
+/// is known.
+pub const NOT_STOPPED: &str = "the run was not stopped under the debugger at its limit";
+
+/// What the site says where the container has no debugger to run the
+/// program under: the program ran as it is, and nothing wrote a record
+/// of the sampler's.
+pub const NO_DEBUGGER: &str = "there is no debugger with Python scripting in this container";
+
+/// Bytes of a record read back; one past them is no record.
+pub const RECORD_CAP: usize = 8 << 20;
+
+const READ_PID: &str = "NGNOMES-HANG-PID";
+const READ_UNSAMPLED: &str = "NGNOMES-HANG-UNSAMPLED";
+const READ_LOG: &str = "NGNOMES-HANG-LOG";
+/// The line before the record in what `read_command` prints.
+pub const READ_RECORD: &str = "NGNOMES-HANG-RECORD";
+
+/// The command that reads an execution's site back: the pid the timer was
+/// given, why the program ran without the debugger, the end of the
+/// debugger's output, and the record, in that order.
+pub fn read_command(site: &Site) -> String {
+    format!(
+        "echo {READ_PID}; cat -- {} 2>/dev/null; echo; echo {READ_UNSAMPLED}; cat -- {} 2>/dev/null; echo; echo {READ_LOG}; tail -c 1500 -- {} 2>/dev/null; echo; echo {READ_RECORD}; head -c {} -- {} 2>/dev/null",
+        quoted(&site.pid_path()),
+        quoted(&site.unsampled_path()),
+        quoted(&site.log_path()),
+        RECORD_CAP + 1,
+        quoted(&site.record_path())
+    )
+}
+
+/// What `read_command` read of an execution's site.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Read {
+    pub pid: Option<u64>,
+    pub unsampled: Option<String>,
+    pub log: String,
+    pub record: Option<String>,
+}
+
+/// Read what `read_command` printed.
+pub fn read(stdout: &str) -> Read {
+    let section = |from: &str, to: Option<&str>| -> String {
+        let Some((_, rest)) = stdout.split_once(&format!("{from}\n")) else { return String::new() };
+        match to.and_then(|t| rest.split_once(&format!("\n{t}\n"))) {
+            Some((body, _)) => body.to_string(),
+            None => rest.to_string(),
+        }
+    };
+    let pid = section(READ_PID, Some(READ_UNSAMPLED)).trim().parse().ok();
+    let unsampled = Some(section(READ_UNSAMPLED, Some(READ_LOG)).trim().to_string()).filter(|u| !u.is_empty());
+    let log = section(READ_LOG, Some(READ_RECORD)).trim().to_string();
+    let record = Some(section(READ_RECORD, None)).filter(|r| !r.trim().is_empty() && r.len() <= RECORD_CAP);
+    Read { pid, unsampled, log, record }
+}
+
+/// What `read_command` prints, for a test's scripted sandbox.
+pub fn read_output(pid: Option<u64>, unsampled: Option<&str>, log: &str, record: Option<&str>) -> String {
+    format!(
+        "{READ_PID}\n{}\n{READ_UNSAMPLED}\n{}\n{READ_LOG}\n{log}\n{READ_RECORD}\n{}",
+        pid.map(|p| p.to_string()).unwrap_or_default(),
+        unsampled.unwrap_or(""),
+        record.unwrap_or("")
+    )
+}
+
+/// Seconds a sampled run is given for the debugger to start the program,
+/// beyond the run's own limit.
 pub const START_SECS: u64 = 60;
 
 /// Seconds past the limit for the second stack, the kill and the record.
@@ -65,6 +243,13 @@ pub const AFTER_SECS: u64 = 30;
 /// least that long without returning.
 pub fn gap(limit: u64) -> u64 {
     (limit / 5).clamp(1, 10)
+}
+
+/// When the timer's first stop is due: `gap` seconds before the limit, in
+/// milliseconds after the program's pid is given. The second is due at
+/// the limit.
+pub fn first_stop_ms(limit: u64) -> u64 {
+    limit.saturating_sub(gap(limit)) * 1000
 }
 
 /// The time a sampled run is given in all: the debugger's start, the
@@ -109,32 +294,40 @@ fn quoted(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
-/// The shell that runs `run` (startable) under the debugger, with the
-/// timer that stops it `gap` seconds before the limit and at it. Where the
-/// container has no debugger, or the debugger cannot start the program,
-/// the program runs as it is, and the reason is left for the harness.
-pub fn command(run: &str, workdir: &str, limit: u64) -> String {
-    let d = dir();
-    let gap = gap(limit);
-    let first = limit.saturating_sub(gap);
-    let polls = START_SECS * 5;
+/// The shell that runs `run` (startable) under the debugger, whose script
+/// stops it `gap` seconds before the limit and at it (the times it is
+/// given, `NGNOMES_HANG_TIMES`). The debugger starts the start script (`START`, written into the
+/// execution's `site` by `install`) with the run's words, each a plain
+/// word, and the script's settings name the site, which the script takes
+/// out of the program's environment. Where the container has no debugger
+/// the program runs as it is, and the reason is left in the site for the
+/// harness (`NO_DEBUGGER`), and the token is deleted before it runs.
+/// Where it has one, the program runs only under it, and the run's status
+/// is the debugger's: a program is never started again without the
+/// debugger, which would run it with the debugger's record to read. A
+/// debugger that handed the timer no pid (it could not start the program,
+/// or the program emptied the pid file) leaves the reason in the site
+/// (`NOT_STARTED`), and the execution showed nothing; a program the start
+/// script never reached is said in the record (`Raw::started`). Once the
+/// debugger is done, the token is deleted whatever became of it.
+pub fn command(run: &str, workdir: &str, limit: u64, site: &Site) -> String {
+    // Plain paths (`Site::at`), each a plain word to the debugger too.
+    let d = site.dir();
+    let (script, start, record, pid, unsampled, log, token) = (site.script_path(), site.start_path(), site.record_path(), site.pid_path(), site.unsampled_path(), site.log_path(), site.token_path());
+    let (first_ms, limit_ms) = (first_stop_ms(limit), limit * 1000);
     let run = run.trim();
     let work = quoted(workdir);
     format!(
-        "mkdir -p {d}; rm -f {d}/pid {d}/record.json {d}/unsampled
-if gdb -q -nx -batch -ex 'python print(40 + 2)' 2>/dev/null | grep -q 42; then
-ASAN_OPTIONS=\"${{ASAN_OPTIONS:+$ASAN_OPTIONS:}}detect_leaks=0\" NGNOMES_HANG_OUT={d}/record.json NGNOMES_HANG_PID={d}/pid NGNOMES_HANG_WORK={work} gdb -q -nx -batch -iex 'set debuginfod enabled off' -x {d}/hang.py --args sh -c 'exec \"$@\" >&3 2>&4 3>&- 4>&-' sh {run} 3>&1 4>&2 >{d}/gdb.log 2>&1 &
-ngnomes_gdb=$!
-( n=0; while [ ! -s {d}/pid ] && [ $n -lt {polls} ] && kill -0 $ngnomes_gdb 2>/dev/null; do sleep 0.2; n=$((n+1)); done
-[ -s {d}/pid ] || exit 0
-ngnomes_pid=$(cat {d}/pid)
-for ngnomes_wait in {first} {gap}; do n=0; while [ $n -lt $ngnomes_wait ] && kill -0 $ngnomes_gdb 2>/dev/null; do sleep 1; n=$((n+1)); done; kill -0 $ngnomes_gdb 2>/dev/null && kill -INT $ngnomes_pid 2>/dev/null; done ) </dev/null >/dev/null 2>&1 &
-wait $ngnomes_gdb; ngnomes_status=$?
-[ -s {d}/pid ] && exit $ngnomes_status
-{{ echo 'the debugger could not start the program:'; tail -c 600 {d}/gdb.log; }} > {d}/unsampled 2>/dev/null
-else
-echo 'there is no debugger with Python scripting in this container' > {d}/unsampled
+        "mkdir -p {d}; rm -f {pid} {record} {unsampled}
+if PYTHONNOUSERSITE=1 gdb -q -nx -batch -ex 'python print(40 + 2)' 2>/dev/null | grep -q 42; then
+ASAN_OPTIONS=\"${{ASAN_OPTIONS:+$ASAN_OPTIONS:}}detect_leaks=0\" PYTHONNOUSERSITE=1 NGNOMES_HANG_OUT={record} NGNOMES_HANG_PID={pid} NGNOMES_HANG_TOKEN={token} NGNOMES_HANG_WORK={work} NGNOMES_HANG_TIMES={first_ms},{limit_ms} gdb -q -nx -batch -iex 'set debuginfod enabled off' -x {script} --args sh {start} {run} 3>&1 4>&2 >{log} 2>&1
+ngnomes_status=$?
+rm -f {token}
+[ -s {pid} ] || {{ echo '{NOT_STARTED}:'; tail -c 600 {log}; }} > {unsampled} 2>/dev/null
+exit $ngnomes_status
 fi
+rm -f {token}
+echo '{NO_DEBUGGER}' > {unsampled}
 exec {run}"
     )
 }
@@ -154,13 +347,23 @@ pub struct Raw {
     /// Those of them that returned before the second.
     pub returned: Vec<RawCall>,
     pub end: Option<RawEnd>,
+    /// Whether the start script reached the run's program: `Some(false)`
+    /// when the debugger's program never became another (the start script
+    /// could not run it), `None` in a record that does not say.
+    pub started: Option<bool>,
     pub errors: Vec<String>,
+    /// When the timer sent each of its stops: milliseconds after the
+    /// program's pid was given, as the debugger's own clock read them.
+    pub sent: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct RawSample {
     pub threads: Vec<RawThread>,
+    /// When the debugger saw the stop: milliseconds after it was given the
+    /// program's pid, which the timer's times count from too.
+    pub at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -195,11 +398,114 @@ impl Raw {
     pub fn stopped(&self) -> bool {
         self.end.as_ref().is_some_and(|e| e.stopped)
     }
+
+    /// The program ended or was stopped at the limit, as the record says:
+    /// an end with no exit status and no signal (the script's own kill of
+    /// a program it gave up on, which gdb reports as an exit without a
+    /// status) or no end at all is neither.
+    pub fn ended(&self) -> bool {
+        self.end.as_ref().is_some_and(|e| e.stopped || e.exit.is_some() || e.signal.is_some())
+    }
+
+    /// The status the script ends the debugger with for this record, which
+    /// is the run's: 124 where the timer stopped the program, the
+    /// program's own where it ended, 128 and the signal where one ended
+    /// it, 125 where nothing says.
+    pub fn status(&self) -> i32 {
+        match &self.end {
+            Some(e) if e.stopped => 124,
+            Some(RawEnd { exit: Some(code), .. }) => (code & 0xFF) as i32,
+            Some(RawEnd { signal: Some(signal), .. }) => 128 + *signal as i32,
+            _ => 125,
+        }
+    }
 }
 
-/// The script's record, as it wrote it.
+/// The record, where it is the sampler's own and not one the run's
+/// program or a process it left wrote: its seal is the one the site's
+/// token gives its words, which only the script could make (`Site`), and
+/// it agrees with the run: the command ended with the status the script
+/// gives that record (`Raw::status`), and the record's program is the one
+/// whose pid the timer was given. Where it is not, why.
+pub fn own(read: &Read, out: &ngnomes_sandbox::CommandOutput, site: &Site) -> std::result::Result<Raw, String> {
+    let text = read.record.as_deref().ok_or("the debugger left no record")?;
+    let body = seal::open(site.token(), text).map_err(|why| format!("{why}: the debugger's script alone read the site's token, and seals its record with it (one the kernel could not hold non-dumpable seals none)"))?;
+    let raw = parse(body).ok_or("the sealed record could not be read")?;
+    if out.exit_code != Some(raw.status()) {
+        return Err(format!("the run ended with status {:?}, and the debugger's own end gives this record {}", out.exit_code, raw.status()));
+    }
+    if raw.pid == 0 || read.pid != Some(raw.pid) {
+        return Err(format!("the record's program ({}) is not the one the timer was given ({})", raw.pid, read.pid.map(|p| p.to_string()).unwrap_or_else(|| "none".into())));
+    }
+    Ok(raw)
+}
+
+/// How much earlier than its time a stop of the timer's may be recorded as
+/// sent and still be its: the clock's own granularity. A timer never sends
+/// early.
+pub const STOP_SLACK_MS: u64 = 100;
+
+/// How late the timer's first stop may be sent and still be on time: a
+/// thread's wake-up, never more than a quarter of the gap. A later one was
+/// held back (its debugger paused) while the program ran, and the program
+/// may have begun the call the stops find only after the first was due.
+pub fn first_late_ms(limit: u64) -> u64 {
+    (gap(limit) * 1000 / 4).min(1000)
+}
+
+/// Whether a record's two stops are the timer's at its times: it stops the
+/// program with a SIGSTOP, which the program can neither block nor catch,
+/// sent by the debugger itself, so a stop is the timer's by its sender
+/// (the script takes no other), and the times it was sent are the
+/// debugger's own reading. The first must have been sent on time, no
+/// later than `first_late_ms` after it was due, and the second no earlier
+/// than the limit; a second sent late only widens the window, which
+/// `busy_ticks` asks more of. A stop is seen when a thread of the program
+/// takes it: at once, unless every thread is in a wait no signal
+/// interrupts (a `vfork`, a disk wait). The first must also have been seen
+/// within `first_late_ms` of being sent, so that its stacks, and the
+/// processor time read with them, are at the timer's time whatever kept
+/// them from it. Where they are not, why.
+pub fn timed(raw: &Raw, limit: u64) -> std::result::Result<(), String> {
+    let (first, last) = (first_stop_ms(limit), limit * 1000);
+    if raw.samples.len() < 2 {
+        return Ok(());
+    }
+    let [a, b, ..] = raw.sent.as_slice() else { return Err("the record does not say when the timer sent its stops".into()) };
+    if a + STOP_SLACK_MS < first || *a > first + first_late_ms(limit) {
+        return Err(format!("the timer's first stop was sent {:.1} s after the program started, and was due at {} s: the timer was held back, and what the program did when it was due is not known", *a as f64 / 1000.0, first / 1000));
+    }
+    if b + STOP_SLACK_MS < last {
+        return Err(format!("the timer's second stop was sent {:.1} s after the program started, before the limit of {} s", *b as f64 / 1000.0, limit));
+    }
+    match raw.samples[0].at {
+        None => Err("the record does not say when the debugger saw the timer's first stop".into()),
+        Some(seen) if seen > a + first_late_ms(limit) => Err(format!("the timer's first stop was sent on time but seen {:.1} s after it, every thread of the program being in a wait no signal interrupts: its stacks are not at the timer's time", (seen - a) as f64 / 1000.0)),
+        Some(_) => Ok(()),
+    }
+}
+
+/// What `read_command` prints for the site `command` reads, with the
+/// record sealed under the token the commands before it wrote into that
+/// site: for a test's scripted sandbox (`ScriptedSandbox::on_stdout_fn`),
+/// which cannot know the token a run draws.
+pub fn read_output_for(command: &str, before: &[String], pid: Option<u64>, unsampled: Option<&str>, log: &str, record: Option<&str>) -> String {
+    let site = command.split(SITE_PREFIX).nth(1).and_then(|rest| rest.split('/').next()).map(|tail| format!("{SITE_PREFIX}{tail}"));
+    let token = site.and_then(|site| {
+        let written = format!("cat > '{site}/token' <<'");
+        before.iter().rev().find(|c| c.contains(&written)).and_then(|c| c.lines().nth(1)).map(str::to_string)
+    });
+    let record = record.map(|text| match &token {
+        Some(token) => seal::seal(token, text),
+        None => text.to_string(),
+    });
+    read_output(pid, unsampled, log, record.as_deref())
+}
+
+/// The script's record, as it wrote it: its words, whether or not they
+/// carry a seal, which this does not check (`own` does).
 pub fn parse(text: &str) -> Option<Raw> {
-    serde_json::from_str(text.trim()).ok()
+    serde_json::from_str(seal::body(text)).ok()
 }
 
 // ---- the stacks ------------------------------------------------------------
@@ -216,8 +522,12 @@ pub struct Stall {
     pub armed: Vec<Call>,
     /// Those that returned before the last stop.
     pub returned: Vec<Call>,
-    /// Seconds between the stops.
+    /// Seconds between the timer's stops.
     pub gap_secs: u64,
+    /// Milliseconds between the timer's two stops as it sent them, where the
+    /// record says: a window longer than the gap is judged by its own
+    /// length.
+    pub window_ms: Option<u64>,
     /// Clock ticks per second of the processor time the stops record.
     pub hz: u64,
     /// Why no stack was taken, when none was.
@@ -278,11 +588,12 @@ impl Stall {
     }
 
     /// The processor time, in clock ticks, that a thread running all along
-    /// gains in half the gap between the stops: one that gained at least
-    /// that much was running, whatever call a stop caught it in.
+    /// gains in half the time between the stops (the gap, or the stops' own
+    /// window where that is longer): one that gained at least that much was
+    /// running, whatever call a stop caught it in.
     pub fn busy_ticks(&self) -> u64 {
         let hz = if self.hz == 0 { CLOCK_TICKS } else { self.hz };
-        self.gap_secs * hz / 2
+        (self.gap_secs * 1000).max(self.window_ms.unwrap_or(0)) * hz / 2000
     }
 }
 
@@ -310,7 +621,19 @@ pub fn stall(raw: &Raw, markers: &[&str], gap_secs: u64) -> Stall {
         Some(e) => format!("the debugger took {} of the two stacks ({e})", samples.len()),
         None => format!("the debugger took {} of the two stacks", samples.len()),
     });
-    Stall { samples, armed: raw.armed.iter().map(call).collect(), returned: raw.returned.iter().map(call).collect(), gap_secs, hz: raw.hz.filter(|h| *h > 0).unwrap_or(CLOCK_TICKS), unsampled, waiting: None }
+    // The window the threads' processor time was read over: from when the
+    // first stop was seen to when the second was, and never shorter than
+    // the timer's own.
+    let sent = match raw.sent.as_slice() {
+        [a, b, ..] => Some(b.saturating_sub(*a)),
+        _ => None,
+    };
+    let seen = match raw.samples.as_slice() {
+        [x, y, ..] => x.at.zip(y.at).map(|(x, y)| y.saturating_sub(x)),
+        _ => None,
+    };
+    let window_ms = sent.max(seen);
+    Stall { samples, armed: raw.armed.iter().map(call).collect(), returned: raw.returned.iter().map(call).collect(), gap_secs, window_ms, hz: raw.hz.filter(|h| *h > 0).unwrap_or(CLOCK_TICKS), unsampled, waiting: None }
 }
 
 /// The clock ticks per second Linux counts processor time in, where a
@@ -677,7 +1000,7 @@ mod tests {
     use super::*;
     use crate::observe::Facts;
     use crate::sanitize::Variant;
-    use crate::tools::Ties;
+    use crate::tools::{Ties, REPRO_DIR};
     use ngnomes_core::domain::{now, CodeLocation, Cwe, CweFamily, PeerListener, PeerReply, Severity};
     use std::sync::Arc;
 
@@ -789,6 +1112,10 @@ mod tests {
         assert_eq!(doing(Some(&uncontended(10)), &uncontended(1000), BUSY), Doing::Running, "a loop that takes a free mutex each round runs");
         assert_eq!(Stall { gap_secs: 10, hz: 0, ..Default::default() }.busy_ticks(), 500);
         assert_eq!(Stall { gap_secs: 4, hz: 250, ..Default::default() }.busy_ticks(), 500);
+        // A window the record shows longer than the gap is judged by its own
+        // length; a shorter one (a first stop the debugger saw late) by the gap.
+        assert_eq!(Stall { gap_secs: 10, window_ms: Some(90_000), ..Default::default() }.busy_ticks(), 4500);
+        assert_eq!(Stall { gap_secs: 10, window_ms: Some(9_100), ..Default::default() }.busy_ticks(), 500);
     }
 
     /// A hang is placed where the stack at the limit has the candidate on
@@ -956,14 +1283,127 @@ mod tests {
     /// the limit and at it, and runs it as it is where it cannot.
     #[test]
     fn the_sampler_runs_the_program_under_the_debugger_and_stops_it_twice() {
-        let c = command(".ngnomes-repro/repro in.bin", "/work", 60);
-        assert!(c.contains("gdb -q -nx -batch -iex 'set debuginfod enabled off' -x .ngnomes-repro/.hang/hang.py --args sh -c 'exec \"$@\" >&3 2>&4 3>&- 4>&-' sh .ngnomes-repro/repro in.bin 3>&1 4>&2 >.ngnomes-repro/.hang/gdb.log 2>&1 &"), "{c}");
-        assert!(c.contains("for ngnomes_wait in 50 10;") && c.contains("kill -INT $ngnomes_pid"), "{c}");
-        assert!(c.contains("detect_leaks=0") && c.contains("NGNOMES_HANG_WORK='/work'"), "LeakSanitizer does not run under a tracer");
-        assert!(c.ends_with("exec .ngnomes-repro/repro in.bin") && c.contains("> .ngnomes-repro/.hang/unsampled"), "{c}");
-        assert!(command("x", "/a b/it's", 5).contains("NGNOMES_HANG_WORK='/a b/it'\\''s'"));
+        let site = Site::at("/tmp/.ngnomes-hang-t", "t0ken");
+        let c = command(".ngnomes-repro/repro in.bin", "/work", 60, &site);
+        assert!(c.contains("gdb -q -nx -batch -iex 'set debuginfod enabled off' -x /tmp/.ngnomes-hang-t/hang.py --args sh /tmp/.ngnomes-hang-t/start.sh .ngnomes-repro/repro in.bin 3>&1 4>&2 >/tmp/.ngnomes-hang-t/gdb.log 2>&1\n"), "{c}");
+        // The debugger is handed plain words only: one that escapes its
+        // arguments for a shell it does not use splits a quoted text.
+        let handed = c.split(" --args ").nth(1).and_then(|rest| rest.split(" 3>&1").next()).unwrap();
+        assert!(crate::observe::direct(handed).is_ok() && !handed.contains(['\'', '"']), "{handed}");
+        assert_eq!(START, "exec \"$@\" >&3 2>&4 3>&- 4>&-\n", "the start script gives the program the run's own output and becomes it");
+        // The timer is the debugger's own: it is given its times, and no
+        // process of the shell's stops the program.
+        assert!(c.contains("NGNOMES_HANG_TIMES=50000,60000 gdb ") && !c.contains("kill -INT") && !c.contains("kill -STOP") && !c.contains(" &\n"), "{c}");
+        assert!(c.contains("detect_leaks=0") && c.contains("NGNOMES_HANG_WORK='/work'") && c.contains("NGNOMES_HANG_OUT=/tmp/.ngnomes-hang-t/record.json NGNOMES_HANG_PID=/tmp/.ngnomes-hang-t/pid NGNOMES_HANG_TOKEN=/tmp/.ngnomes-hang-t/token"), "LeakSanitizer does not run under a tracer: {c}");
+        assert!(!c.contains("t0ken"), "the token is written into the site by code, never handed to the debugger: {c}");
+        // Where the debugger has the program, the program never runs again without it.
+        assert!(c.contains(">/tmp/.ngnomes-hang-t/gdb.log 2>&1\nngnomes_status=$?\nrm -f /tmp/.ngnomes-hang-t/token\n[ -s /tmp/.ngnomes-hang-t/pid ] || { echo 'the debugger could not start the program:'; tail -c 600 /tmp/.ngnomes-hang-t/gdb.log; } > /tmp/.ngnomes-hang-t/unsampled 2>/dev/null\nexit $ngnomes_status\nfi\n"), "the token is gone once the debugger is done, whatever became of it: {c}");
+        assert_eq!(c.matches("exec .ngnomes-repro/repro in.bin").count(), 1, "the one plain run is the no-debugger branch's: {c}");
+        // Without a debugger the token is deleted before the program runs.
+        assert!(c.ends_with("fi\nrm -f /tmp/.ngnomes-hang-t/token\necho 'there is no debugger with Python scripting in this container' > /tmp/.ngnomes-hang-t/unsampled\nexec .ngnomes-repro/repro in.bin"), "{c}");
+        assert!(command("x", "/a b/it's", 5, &site).contains("NGNOMES_HANG_WORK='/a b/it'\\''s'"));
+        // Each execution's site is its own, outside the reproducer's directory.
+        let (a, b) = (Site::draw(), Site::draw());
+        assert!(a != b && a.dir().starts_with(SITE_PREFIX) && !a.dir().contains(REPRO_DIR), "{a:?} {b:?}");
+        assert!(std::panic::catch_unwind(|| Site::at("/tmp/a b", "x")).is_err(), "a site the debugger would be handed in pieces");
+        assert!(a.token() != b.token() && a.token().len() == 64, "each site's token is its own");
         assert_eq!((gap(60), gap(4), gap(600)), (10, 1, 10));
         assert_eq!(exec_timeout(60), 150);
+    }
+
+    /// What a site holds is read back as it was written, and a record is
+    /// the sampler's own only under the seal the site's token gives its
+    /// words, with the status its script gives that record, for the program
+    /// the timer was given.
+    #[test]
+    fn a_record_is_the_samplers_only_under_its_seal_with_the_status_and_the_program_it_gives() {
+        let site = Site::at("/tmp/.ngnomes-hang-t", "t0ken");
+        let stopped = r#"{"pid": 7, "samples": [], "end": {"stopped": true}}"#;
+        let sealed = seal::seal("t0ken", stopped);
+        let back = read(&read_output(Some(7), None, "gdb said", Some(&sealed)));
+        assert_eq!((back.pid, back.unsampled.as_deref(), back.log.as_str(), back.record.as_deref()), (Some(7), None, "gdb said", Some(sealed.as_str())));
+        let out = |code: Option<i32>, timed_out: bool| ngnomes_sandbox::CommandOutput { command: String::new(), exit_code: code, timed_out, refused: false, stdout: String::new(), stderr: String::new(), duration_ms: 10_000 };
+        assert!(own(&back, &out(Some(124), false), &site).is_ok_and(|raw| raw.pid == 7 && raw.stopped()));
+        // A run the backend reads as at its limit (a long limit) keeps a record the script wrote.
+        assert!(own(&back, &out(Some(124), true), &site).is_ok());
+        // A record without a seal, sealed under another token, or another
+        // record under this one's seal, is not the script's, whatever else agrees.
+        let reseal = format!("{}\n{}", sealed.lines().next().unwrap(), stopped.replace("\"samples\": []", "\"samples\": [{\"threads\": []}]"));
+        for forged in [stopped.to_string(), seal::seal("guess", stopped), reseal] {
+            let read_back = read(&read_output(Some(7), None, "", Some(&forged)));
+            assert!(own(&read_back, &out(Some(124), false), &site).is_err_and(|e| e.contains("seal")), "{forged}");
+        }
+        // The run's status and the record's program agree with the record, or the run is not the one it records.
+        assert!(own(&back, &out(Some(137), false), &site).is_err_and(|e| e.contains("status Some(137)")));
+        let other = read(&read_output(Some(8), None, "", Some(&sealed)));
+        assert!(own(&other, &out(Some(124), false), &site).is_err_and(|e| e.contains("not the one the timer was given")));
+        let none = read(&read_output(None, None, "", Some(&sealed)));
+        assert!(own(&none, &out(Some(124), false), &site).is_err());
+        assert!(own(&read(&read_output(Some(7), None, "", None)), &out(Some(124), false), &site).is_err_and(|e| e.contains("no record")));
+        // The status each end gives, as the script's own `status()` does.
+        for (text, status) in [(r#"{"pid": 7, "end": {"exit": 1}}"#, 1), (r#"{"pid": 7, "end": {"exit": 257}}"#, 1), (r#"{"pid": 7, "end": {"exit": null, "signal": 9}}"#, 137), (r#"{"pid": 7, "samples": [{"threads": []}]}"#, 125)] {
+            assert_eq!(parse(text).unwrap().status(), status, "{text}");
+        }
+        assert_eq!(parse(r#"{"pid": 7, "started": false}"#).unwrap().started, Some(false));
+        assert_eq!(parse(r#"{"pid": 7}"#).unwrap().started, None, "a record from before it was said");
+        assert_eq!(parse(&sealed).unwrap().pid, 7, "a sealed record's words are read past its seal");
+        // What the site said of a run without the debugger; a record past the cap is none.
+        let r = read(&read_output(None, Some(NO_DEBUGGER), "", None));
+        assert_eq!((r.pid, r.unsampled.as_deref(), r.record), (None, Some(NO_DEBUGGER), None));
+        let long = "x".repeat(RECORD_CAP + 1);
+        assert_eq!(read(&read_output(Some(7), None, "", Some(&long))).record, None);
+        // A test's scripted read is sealed under the token the run wrote into its site.
+        let wrote = vec![crate::tools::write_command("/tmp/.ngnomes-hang-ab12/token", "s3cret")];
+        let printed = read_output_for(&read_command(&Site::at("/tmp/.ngnomes-hang-ab12", "s3cret")), &wrote, Some(7), None, "", Some(r#"{"pid": 7}"#));
+        assert_eq!(seal::open("s3cret", read(&printed).record.as_deref().unwrap()), Ok(r#"{"pid": 7}"#));
+    }
+
+    /// The stops are the timer's, sent by the debugger itself with a
+    /// signal the program cannot hold back; they place a hang only where the
+    /// timer sent its first on time and its second at the limit. A first sent
+    /// late was held back (the program paused its debugger) and says nothing
+    /// of what the program did when it was due; a debugger that saw a stop
+    /// late changes nothing, since the times are the sending's.
+    #[test]
+    fn a_record_is_placed_only_by_stops_the_timer_sent_at_its_times() {
+        let seen_at = |a: u64, b: u64, x: u64, y: u64| Raw { samples: vec![RawSample { at: Some(x), ..Default::default() }, RawSample { at: Some(y), ..Default::default() }], sent: vec![a, b], ..Default::default() };
+        let sent = |a: u64, b: u64| seen_at(a, b, a + 5, b + 5);
+        // A limit of 60 s: the timer stops at 50 s and at 60 s.
+        assert!(timed(&sent(50_002, 60_003), 60).is_ok());
+        assert_eq!((first_stop_ms(60), first_late_ms(60), first_late_ms(4)), (50_000, 1_000, 250));
+        assert!(timed(&sent(50_900, 60_010), 60).is_ok(), "within the first's lateness");
+        // A first held back past it: the program ran while it was due.
+        assert!(timed(&sent(51_200, 60_010), 60).is_err_and(|e| e.contains("51.2 s") && e.contains("held back")));
+        assert!(timed(&sent(59_600, 60_010), 60).is_err());
+        // A second sent late only widens the window.
+        assert!(timed(&sent(50_002, 75_000), 60).is_ok());
+        // Sent early is no timer's.
+        assert!(timed(&sent(49_800, 60_000), 60).is_err());
+        assert!(timed(&sent(50_002, 59_800), 60).is_err_and(|e| e.contains("before the limit")));
+        // A record that does not say when the timer sent its stops, or when the first was seen, places nothing.
+        assert!(timed(&Raw { samples: vec![RawSample::default(), RawSample::default()], ..Default::default() }, 60).is_err_and(|e| e.contains("does not say")));
+        assert!(timed(&Raw { samples: vec![RawSample::default(), RawSample::default()], sent: vec![50_002, 60_003], ..Default::default() }, 60).is_err_and(|e| e.contains("saw the timer's first stop")));
+        // Sent on time and seen late: every thread was in a wait no signal
+        // interrupts when the stop was due (a vfork, a disk wait).
+        assert!(timed(&seen_at(50_002, 60_003, 59_500, 60_010), 60).is_err_and(|e| e.contains("seen 9.5 s after it") && e.contains("no signal interrupts") && e.contains("not at the timer's time")));
+        assert!(timed(&seen_at(50_002, 60_003, 50_900, 60_010), 60).is_ok(), "seen within the first's lateness");
+        // The second seen late widens the window the processor time was read over.
+        assert!(timed(&seen_at(50_002, 60_003, 50_010, 75_000), 60).is_ok());
+        assert_eq!(super::stall(&seen_at(50_002, 60_003, 50_010, 75_010), &["/work"], 10).window_ms, Some(25_000));
+        // Fewer than two stops place nothing anyway.
+        assert!(timed(&Raw { samples: vec![RawSample::default()], ..Default::default() }, 60).is_ok());
+        // A short limit: a gap of 1 s, the first due at 3 s, a quarter second late at most.
+        assert!(timed(&sent(3_010, 4_002), 4).is_ok());
+        assert!(timed(&sent(3_300, 4_002), 4).is_err());
+        assert_eq!(parse(r#"{"pid": 7, "samples": [{"threads": [], "at": 50012}], "sent": [50001]}"#).unwrap().sent, vec![50_001]);
+        // The window between the stops is never shorter than the timer's own.
+        let raw = Raw { samples: vec![RawSample::default(), RawSample::default()], sent: vec![50_000, 70_000], ..Default::default() };
+        assert_eq!(super::stall(&raw, &["/work"], 10).window_ms, Some(20_000));
+        assert_eq!(super::stall(&seen_at(50_000, 60_000, 50_900, 60_005), &["/work"], 10).window_ms, Some(10_000));
+        // What a record says of how the program ended.
+        let ended = |end: &str| parse(&format!(r#"{{"pid": 7, "end": {end}}}"#)).unwrap().ended();
+        assert!(ended(r#"{"stopped": true}"#) && ended(r#"{"exit": 0}"#) && ended(r#"{"exit": null, "signal": 9}"#));
+        assert!(!ended(r#"{"exit": null}"#) && !ended("null"), "the script's own kill of a program it gave up on, which gdb reports as an exit with no status");
     }
 
     fn script(replies: usize) -> PeerScript {

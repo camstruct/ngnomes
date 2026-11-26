@@ -136,6 +136,8 @@ pub fn report_markdown(f: &Facts) -> String {
                 "These files and commands do not rebuild the reproducer on their own: when the reproduction was confirmed, run from them alone in an emptied directory, its build or its run failed, so the signal was not repeated from them, and the run that showed it executed something they did not make. Build and run it from them in the sanitized build before relying on it."
             } else if rep.flaky {
                 "The signal did not repeat on every run (flaky)."
+            } else if rep.unconfirmed {
+                "The confirmation run showed nothing either way (it did not finish, or what it was to show could not be taken): the signal was not seen again, nor shown not to repeat. Run it again before relying on it."
             } else {
                 "The signal repeats on a confirmation run."
             };
@@ -153,7 +155,7 @@ pub fn report_markdown(f: &Facts) -> String {
                     ngnomes_repro::observe::TOOL if g.kind == "access-after-release" => s.push_str(". No sanitizer reports this use: the block was given back to the project's own allocator, not to `free()`, so the memory is still allocated. It was observed with a hardware watchpoint under gdb, set on the block when the release function returned and lifted when the allocator handed the block out again; the control run releases a block the same way and nothing touches it. The record is in `evidence/observation.txt`.\n\n"),
                     ngnomes_repro::observe::TOOL => s.push_str(". No sanitizer reports this write: it stays inside memory the process owns, where AddressSanitizer keeps no guard. It was observed with a hardware write watchpoint under gdb, on the bytes next to the object, and the control run (the same program on an input that fits) reaches the same watch without it. The record is in `evidence/observation.txt`.\n\n"),
                     ngnomes_repro::observe::BREAKPOINT => s.push_str(". Nothing is corrupted until such a format holds a conversion, so no sanitizer reports it. It was observed under gdb with breakpoints on the C library's formatted-output functions: the format handed to one of them carries a canary that the reproducer supplied as data. The record is in `evidence/observation.txt`.\n\n"),
-                    ngnomes_repro::observe::PEER => s.push_str(". No memory is corrupted, so no sanitizer reports it. It was observed by a loopback peer run next to the reproducer: the reproducer is given the address of one listener and sets a canary as the credential for it; a second listener on another loopback host, whose address appears only in the first listener's reply, receives that credential. The record is in `evidence/observation.txt`.\n\n"),
+                    ngnomes_repro::observe::PEER => s.push_str(". No memory is corrupted, so no sanitizer reports it. It was observed by a loopback peer run next to the reproducer: the reproducer is given the address of one listener and sets a canary as the credential for it; a second listener on another loopback host, whose address the reproducer is not given and which the first listener named to the target (in its greeting or a reply it sent), receives that credential. That the target took the address from the reply, and not from the reproducer, is for a reader to check in the reproducer's source in `reproducer/`. The record is in `evidence/observation.txt`.\n\n"),
                     _ => s.push_str(". Sanitizer report in `evidence/`.\n\n"),
                 }
             }
@@ -468,6 +470,13 @@ mod tests {
         rep.not_self_contained = false;
         rep.flaky = true;
         assert!(md(&rep).contains("(flaky)") && crate::severity::compute(&c, Some(&rep)) < confirmed);
+        // A confirmation that showed nothing either way: neither said to
+        // repeat nor called flaky, and its severity is the signal's.
+        rep.flaky = false;
+        rep.unconfirmed = true;
+        let text = md(&rep);
+        assert!(text.contains("The confirmation run showed nothing either way") && !text.contains("repeats on a confirmation run") && !text.contains("flaky"), "{text}");
+        assert_eq!(crate::severity::compute(&c, Some(&rep)), confirmed);
     }
 
     #[test]

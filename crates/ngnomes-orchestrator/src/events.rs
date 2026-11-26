@@ -106,12 +106,26 @@ impl Sandbox for TracingSandbox {
             }
             let tail_n = self.store.as_ref().map(|s| s.2).unwrap_or(400);
             let tail: String = full.chars().rev().take(tail_n).collect::<Vec<_>>().into_iter().rev().collect();
-            self.emitter.emit(Event::SandboxExec { container: self.label.clone(), command: redact(command), exit_code: out.exit_code, timed_out: out.timed_out, duration_ms: out.duration_ms, output_tail: tail.trim().to_string(), artifact });
+            // A command that writes a secret is recorded as having run, without its text.
+            let command = if command.starts_with(ngnomes_sandbox::SECRET_PREFIX) { format!("{} (a secret written; its text is not recorded)", ngnomes_sandbox::SECRET_PREFIX) } else { redact(command) };
+            self.emitter.emit(Event::SandboxExec { container: self.label.clone(), command, exit_code: out.exit_code, timed_out: out.timed_out, duration_ms: out.duration_ms, output_tail: tail.trim().to_string(), artifact });
         }
         Ok(out)
     }
     async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
         self.inner.read_file(path).await
+    }
+    async fn limit(&self, limits: &ngnomes_sandbox::ResourceLimits) -> Result<bool> {
+        let r = self.inner.limit(limits).await;
+        self.emitter.emit(Event::Note { text: match &r { Ok(true) => format!("limits of {}: memory {}, cpus {}, processes {}", self.label, limits.memory, limits.cpus, limits.pids_limit), Ok(false) => format!("limits of {}: backend holds none", self.label), Err(e) => format!("limits of {} failed: {e}", self.label) } });
+        r
+    }
+    async fn end_processes(&self) -> Result<bool> {
+        let r = self.inner.end_processes().await;
+        if let Err(e) = &r {
+            self.emitter.emit(Event::Note { text: format!("the processes {} left could not all be ended: {e}", self.label) });
+        }
+        r
     }
     async fn snapshot(&self, tag: &str) -> Result<Option<String>> {
         let r = self.inner.snapshot(tag).await;

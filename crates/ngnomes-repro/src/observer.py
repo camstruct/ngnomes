@@ -16,8 +16,21 @@
 # It reports what happened and nothing else: whether a recorded event is a
 # defect is decided by the harness from this record and the static facts of
 # the project. It changes no memory and no register of the program and calls
-# none of its functions.
+# none of its functions. It takes its own settings out of the program's
+# environment, makes the debugger non-dumpable (which closes its memory and
+# environment to every process of the user without a capability) and reads
+# and deletes the run's token (NGNOMES_OBS_TOKEN) before the program exists;
+# a debugger the kernel does not hold non-dumpable deletes the token unread.
+# The token is never written again: the first line of the record is the
+# HMAC-SHA256 of the rest under it. The record says whether the debugger
+# started the program, how the program ended, and whether the script stopped
+# following it before then (a resume that failed and gave the watch up, a
+# program it killed): what came after was never watched. The script quits
+# with status 3 once the record is written: the harness reads no record of a
+# debugger that ended otherwise, nor one whose seal does not match.
 
+import hashlib
+import hmac
 import json
 import os
 
@@ -25,14 +38,21 @@ import gdb
 
 SPEC = json.load(open(os.environ["NGNOMES_OBS_SPEC"]))
 OUT = os.environ["NGNOMES_OBS_OUT"]
+# The file of the run's token, which only this script may read (absent
+# when a reader runs the script by hand, whose record is then unsealed).
+TOKEN = os.environ.get("NGNOMES_OBS_TOKEN")
+# The status the script ends the debugger with once its record is written,
+# which no other end of the debugger gives (observe::DONE).
+DONE = 3
 MAX_STOPS = int(SPEC.get("max_stops", 20000))
 MAX_HITS = 8
 MAX_FRAMES = 48
 SLOTS = 4 if SPEC["mode"] in ("block", "released") else 1
 FATAL = {"SIGSEGV", "SIGABRT", "SIGBUS", "SIGFPE", "SIGILL", "SIGSYS"}
 
-res = {"armed": 0, "arm": None, "hits": [], "errors": [], "end": None, "stops": 0, "truncated": False, "at_hits": 0}
-state = {"event": None, "exited": False, "depth": 0}
+res = {"armed": 0, "arm": None, "hits": [], "errors": [], "end": None, "stops": 0, "truncated": False, "cut": False, "started": False, "at_hits": 0}
+# The token is kept in the debugger alone.
+state = {"event": None, "exited": False, "depth": 0, "token": None}
 watches = []
 
 
@@ -338,13 +358,57 @@ at_bp = None
 alloc_bp = None
 
 
+def secret():
+    """The run's token, read and deleted before the program exists, in a
+    debugger the kernel holds non-dumpable: its memory and environment are
+    closed to every process of the user without a capability. A debugger
+    that cannot be made so, or whose state the kernel does not confirm,
+    deletes the token unread, and its record carries no seal."""
+    closed = False
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None)
+        # PR_SET_DUMPABLE, then PR_GET_DUMPABLE: 0 is not dumpable.
+        closed = libc.prctl(4, 0, 0, 0, 0) == 0 and libc.prctl(3, 0, 0, 0, 0) == 0
+    except Exception as e:
+        note("the debugger could not be made non-dumpable: %s" % e)
+    if not closed:
+        note("the debugger could not be made non-dumpable, so the token was deleted unread")
+    if not TOKEN:
+        return None
+    try:
+        token = None
+        if closed:
+            with open(TOKEN) as f:
+                token = f.read().strip() or None
+        os.unlink(TOKEN)
+        return token
+    except OSError as e:
+        note("the run's token: %s" % e)
+        return None
+
+
+def sealed(body):
+    """The record as the harness takes it: the HMAC-SHA256 of the body under
+    the token on the first line, then the body. Without a token, the body
+    alone, which the harness takes for no record of the script's."""
+    if not state["token"]:
+        return body
+    return "ngnomes-seal " + hmac.new(state["token"].encode(), body.encode(), hashlib.sha256).hexdigest() + "\n" + body
+
+
 def main():
     global at_bp, alloc_bp
+    state["token"] = secret()
     for setting in ("pagination off", "confirm off", "breakpoint pending on", "disable-randomization off", "startup-with-shell off", "print thread-events off", "width 0"):
         try:
             gdb.execute("set " + setting)
         except gdb.error:
             pass
+    # The program is not told where the observer's files are.
+    for name in ("NGNOMES_OBS_SPEC", "NGNOMES_OBS_OUT", "NGNOMES_OBS_TOKEN", "PYTHONNOUSERSITE"):
+        gdb.execute("unset environment " + name, to_string=True)
     gdb.events.stop.connect(on_stop)
     gdb.events.exited.connect(on_exit)
     sinks = {}
@@ -361,6 +425,7 @@ def main():
         alloc_bp.enabled = False
     if not step("run"):
         return
+    res["started"] = True
     while alive():
         res["stops"] += 1
         if res["stops"] > MAX_STOPS:
@@ -402,7 +467,11 @@ def main():
                 res["truncated"] = True
                 break
         if not step("continue"):
-            # A watchpoint the machine cannot hold is given up and the run goes on.
+            # A watchpoint the machine cannot hold is given up and the run goes
+            # on, unwatched from here: the record says so.
+            if watches:
+                res["cut"] = True
+                note("the watch was given up after a resume that failed, and the rest of the run was not watched")
             for watch in list(watches):
                 drop(watch)
             if not alive() or not step("continue"):
@@ -416,8 +485,13 @@ except Exception as e:  # the record is written whatever happens
 finally:
     try:
         if alive():
+            # The program still ran: what came after was never watched.
+            res["cut"] = True
             gdb.execute("kill", to_string=True)
     except gdb.error:
         pass
     with open(OUT, "w") as f:
-        json.dump(res, f)
+        f.write(sealed(json.dumps(res)))
+    # The status the harness reads the record by: the debugger ended on its
+    # own, after writing it.
+    gdb.execute("quit %d" % DONE)

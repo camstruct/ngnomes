@@ -1586,14 +1586,17 @@ mod tests {
         repro.outcome = ngnomes_core::domain::ReproOutcome::HangTimeout;
         j.reproducers = vec![ReproInfo { repro, files: vec![], report: String::new(), build: String::new(), run: "./.ngnomes-repro/repro".into(), target, observe: None, peer: None }];
         let thread = |cpu: u32| format!(r#"{{"lwp": 7, "cpu": {cpu}, "syscall": -1, "frames": [{{"function": "g", "file": "/work/src/b.c", "line": 9}}, {{"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}}]}}"#);
-        let record = format!(r#"{{"pid": 7, "samples": [{{"threads": [{}]}}, {{"threads": [{}]}}], "armed": [{{"lwp": 7, "function": "g", "file": "/work/src/b.c", "caller": {{"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}}}}], "returned": [], "end": {{"stopped": true}}, "errors": []}}"#, thread(1), thread(90));
+        // Stopped at the timer's times for the tests' limit of 1 s (the first stop at once, the second at the limit).
+        let record = format!(r#"{{"pid": 7, "samples": [{{"threads": [{}], "at": 10}}, {{"threads": [{}], "at": 1020}}], "sent": [2, 1003], "armed": [{{"lwp": 7, "function": "g", "file": "/work/src/b.c", "caller": {{"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}}}}], "returned": [], "end": {{"stopped": true}}, "errors": []}}"#, thread(1), thread(90));
         let sb = ScriptedSandbox::new();
-        sb.on("/.hang/hang.py --args", 124, "");
-        sb.with_file(ngnomes_repro::hang::record_path(), record);
+        sb.on("/hang.py --args", 124, "");
+        sb.on_stdout_fn(ngnomes_repro::hang::READ_RECORD, move |cmd, before| ngnomes_repro::hang::read_output_for(cmd, before, Some(7), None, "", Some(&record)));
         let store: Arc<dyn Store> = Arc::new(ngnomes_store::MemoryStore::new());
         let ev = Evidence { store, scan: Uuid::new_v4(), created_by: "t".into() };
         let res = run_reproducers(&sb, &j, &ev, 0, "").await.unwrap();
         assert!(res.mitigated && !res.no_new_signal && res.report.contains("NEW signal: timeout hang"), "{}", res.report);
+        // The stacks were read and put the hang in g(), which the patch did not touch: it is still a new signal.
+        assert!(res.report.contains("g src/b.c:9") && res.further.is_empty(), "{}", res.report);
     }
 
     /// A replay on the patched tree is judged on the lines the patch left
@@ -1798,9 +1801,10 @@ mod tests {
         let run = "./.ngnomes-repro/repro 65";
         let plan = ngnomes_repro::observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "f".into(), object: WatchedObject::Field { expr: "p->buf".into() }, side: WatchSide::After }, control_run: "./.ngnomes-repro/repro 3".into() };
         let arm = json!({"address": 4096, "size": 64, "expr": "p->buf", "base": 4096, "type": "pkt", "type_size": 68, "members": [{"name": "buf", "offset": 0, "size": 64}, {"name": "len", "offset": 64, "size": 4}]});
-        let record = |hits: Value| format!("\nNGNOMES-OBSERVATION\n{}\nNGNOMES-GDB-LOG\n", json!({"armed": 1, "at_hits": 1, "arm": arm, "end": {"exit": 0}, "hits": hits}));
+        let record = |hits: Value| json!({"armed": 1, "at_hits": 1, "arm": arm, "end": {"exit": 0}, "hits": hits}).to_string();
         let overrun = json!([{"address": 4160, "length": 8, "changed": [0], "arm": arm, "frames": [{"function": "memcpy", "file": "", "line": 0}, {"function": "f", "file": "/work/src/a.c", "line": 2}]}]);
-        let with = |trigger: String| {
+        // `None`: an image without the debugger.
+        let with = |trigger: Option<String>| {
             let base = job(None);
             let mut j = (*base).clone();
             let cand = j.candidate.clone();
@@ -1810,26 +1814,36 @@ mod tests {
             j.reproducers = vec![ReproInfo { repro, files: vec![], report: String::new(), build: String::new(), run: run.into(), target, observe: Some(plan.clone()), peer: None }];
             j.profile = BuildProfile::empty(ProjectKey { name: "p".into(), content_hash: "h".into() });
             let sb = ScriptedSandbox::new();
-            sb.on_stdout("observe/trigger.json gdb", trigger);
-            sb.on_stdout("observe/control.json gdb", record(json!([])));
+            match trigger {
+                Some(trigger) => {
+                    sb.on("NGNOMES_OBS_TOKEN=/tmp/", ngnomes_repro::observe::DONE, "");
+                    let control = record(json!([]));
+                    sb.on_stdout_fn("/trigger.json 2>/dev/null", move |cmd, before| ngnomes_repro::observe::read_output_for(cmd, before, &trigger, ""));
+                    sb.on_stdout_fn("/control.json 2>/dev/null", move |cmd, before| ngnomes_repro::observe::read_output_for(cmd, before, &control, ""));
+                }
+                None => {
+                    sb.on("NGNOMES_OBS_TOKEN=/tmp/", 127, "");
+                    sb.on_stdout("/trigger.json 2>/dev/null", ngnomes_repro::observe::read_output("", "sh: 1: gdb: not found"));
+                }
+            }
             (sb, j)
         };
         let store: Arc<dyn Store> = Arc::new(ngnomes_store::MemoryStore::new());
         let ev = Evidence { store, scan: Uuid::new_v4(), created_by: "t".into() };
 
-        let (sb, j) = with(record(overrun));
+        let (sb, j) = with(Some(record(overrun)));
         let res = run_reproducers(&sb, &j, &ev, 0, "").await.unwrap();
         assert!(!res.mitigated && res.report.contains("STILL FIRES"), "{}", res.report);
         assert!(res.report.contains("f() at src/a.c:2 changed 1 byte(s) past the end of `p->buf`"), "the agent is shown what was seen: {}", res.report);
 
         // After the fix the copy stops at the member's end.
-        let (sb, j) = with(record(json!([])));
+        let (sb, j) = with(Some(record(json!([]))));
         let res = run_reproducers(&sb, &j, &ev, 0, "").await.unwrap();
         assert!(res.mitigated && res.no_new_signal && res.report.contains("): silent"), "{}", res.report);
-        assert!(!sb.commands().iter().any(|c| c.contains("control.json gdb")), "no control run is needed to see that the write is gone");
+        assert!(!sb.commands().iter().any(|c| c.contains("/control.json")), "no control run is needed to see that the write is gone");
 
         // No debugger in the container: nothing is known, so nothing is claimed.
-        let (sb, j) = with("\nNGNOMES-OBSERVATION\n\nNGNOMES-GDB-LOG\nsh: 1: gdb: not found\n".into());
+        let (sb, j) = with(None);
         let res = run_reproducers(&sb, &j, &ev, 0, "").await.unwrap();
         assert!(!res.mitigated && res.report.contains("COULD NOT OBSERVE") && res.report.contains("gdb is not available in this image"), "{}", res.report);
         assert_eq!(res.unbuilt.len(), 1);

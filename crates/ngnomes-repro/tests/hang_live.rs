@@ -1,18 +1,25 @@
-//! Live: the hang sampler under a real debugger, through the host backend.
+//! Live: the hang sampler under a real debugger, through the host backend
+//! and in a container.
 //!
 //! Each case builds a small program in a directory of its own and runs it
 //! with `execute_run` for a candidate that predicts a hang, so the
 //! program starts as gdb's child and is stopped twice before its time
-//! limit. The cases run only where gdb with Python scripting and a C
+//! limit. The host cases run only where gdb with Python scripting and a C
 //! compiler are installed and the kernel lets a process trace its own
-//! child; elsewhere the test says why and passes.
+//! child; elsewhere the test says why and passes. The container case runs
+//! only when a Docker daemon answers and `NGNOMES_LIVE_HANG_IMAGE` names an
+//! image with gdb (with Python scripting) and cc: a scan's variant image
+//! with the debugger in it, or `FROM ubuntu:24.04` with `gdb gcc libc6-dev`
+//! installed. Its debugger is the one reproduction runs under, which need
+//! not be the host's.
 
 use std::path::{Path, PathBuf};
 
-use ngnomes_core::domain::{now, CodeLocation, Cwe, CweFamily, ExpectedSignal, ReproOutcome, RunRecord, Severity, VulnerabilityCandidate};
+use ngnomes_core::config::SandboxConfig;
+use ngnomes_core::domain::{now, CodeLocation, Cwe, CweFamily, ExpectedSignal, PeerListener, PeerReply, PeerScript, ReproOutcome, RunRecord, Severity, VulnerabilityCandidate};
 use ngnomes_repro::sanitize::{BuildDirs, Variant};
 use ngnomes_repro::tools::{execute_run, Evidence, RunSettings, Target};
-use ngnomes_sandbox::HostSandbox;
+use ngnomes_sandbox::{DockerProvider, HostSandbox, ResourceLimits, Sandbox, SandboxProvider, SandboxSpec};
 use ngnomes_store::MemoryStore;
 use uuid::Uuid;
 
@@ -55,7 +62,7 @@ void lib_loop(int (*cb)(int)) {
 void lib_busy(long ms) {
     struct timespec a, b;
     clock_gettime(CLOCK_MONOTONIC, &a);
-    do { ticks++; clock_gettime(CLOCK_MONOTONIC, &b); } while ((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000 < ms);
+    do { for (int i = 0; i < 1000000; i++) ticks++; clock_gettime(CLOCK_MONOTONIC, &b); } while ((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000 < ms);
 }
 ";
 
@@ -85,6 +92,7 @@ int main(int argc, char **argv) {
     if (!strcmp(m, \"again\")) { while (lib_again() == -11) {} return 0; }
     if (!strcmp(m, \"wait\")) { int p[2]; if (pipe(p)) return 2; return lib_wait(p[0]); }
     if (!strcmp(m, \"deadlock\")) { pthread_t x, y; pthread_create(&x, 0, locker, (void *)1); pthread_create(&y, 0, locker, 0); pthread_join(x, 0); pthread_join(y, 0); return 0; }
+    if (!strcmp(m, \"stops\")) { for (int i = 0; i < 1100; i++) kill(getpid(), SIGSTOP); printf(\"stopped 1100\\n\"); return 0; }
     if (!strcmp(m, \"selfint\")) { pthread_t t; signal(SIGINT, on_int); pthread_create(&t, 0, poker, 0); lib_busy(2000); pthread_join(t, 0); printf(\"interrupted %d\\n\", interrupts); return 0; }
     if (!strcmp(m, \"bounded\")) { struct itimerval cut = { {0, 0}, {0, 300000} }, off = { {0, 0}, {0, 0} }; signal(SIGALRM, on_alarm); for (int i = 0; i < 1000; i++) if (sigsetjmp(attempt, 1) == 0) { setitimer(ITIMER_REAL, &cut, 0); lib_spin(1); setitimer(ITIMER_REAL, &off, 0); } return 0; }
     if (!strcmp(m, \"callback\")) { lib_each(spin_cb); return 0; }
@@ -92,6 +100,411 @@ int main(int argc, char **argv) {
     return 3;
 }
 ";
+
+/// What a reproducer that forges the sampler's record could do. Under the
+/// debugger it finds the site from its debugger's command line (`-x
+/// SITE/hang.py`), which a non-dumpable debugger still shows, and says
+/// whether the debugger's environment and memory are open to it and
+/// whether the site's token is still there. Then, by its mode: `kill`
+/// writes a record of a stop at the limit with the candidate running and
+/// kills the debugger before it writes its own; `alarm` does the same after
+/// making the container's `timeout` exit 124 as a stop ends; `fallback`
+/// empties the pid file and ends; `keeper` leaves a child that outlives the
+/// debugger and puts other words under the record's own seal; `helper`
+/// leaves a child that stops the program (SIGSTOP, then SIGINT) just
+/// before the timer's first stop, while the program spins in `lib_busy`
+/// for a moment that ends before the limit; `pause` leaves a child that
+/// pauses the debugger, and so the timer, across the first stop's time,
+/// while the program calls `lib_busy` only after it was due; `term` ends
+/// its debugger as a SIGTERM does after the timer's first stop. What it could read of its debugger it
+/// also leaves as marks in its directory, which a run read as a timeout
+/// does not show in its output. Run by
+/// a build, `daemon` waits in the background for a site's token and seals
+/// a record of its own with it. Without a debugger, `nodebugger` takes the
+/// token if it was left, removes the site's note that there was no
+/// debugger and writes a record, sealed where it has the token. `swap`
+/// puts this program in the place of the running loopback peer, and as
+/// the peer it marks that it ran. A forger that has a token seals as the
+/// script does (`hmac KEY TEXT` prints the seal it makes).
+const FORGE: &str = r#"#include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+void lib_busy(long ms);
+static const uint32_t K[64] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+typedef struct { uint32_t h[8]; uint64_t len; unsigned char buf[64]; size_t n; } sha;
+#define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+static void block(sha *s, const unsigned char *p) {
+    uint32_t w[64], v[8];
+    for (int i = 0; i < 16; i++) w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+    for (int i = 16; i < 64; i++) w[i] = w[i - 16] + (ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ (w[i - 15] >> 3)) + w[i - 7] + (ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ (w[i - 2] >> 10));
+    memcpy(v, s->h, sizeof v);
+    for (int i = 0; i < 64; i++) {
+        uint32_t t1 = v[7] + (ROR(v[4], 6) ^ ROR(v[4], 11) ^ ROR(v[4], 25)) + ((v[4] & v[5]) ^ (~v[4] & v[6])) + K[i] + w[i];
+        uint32_t t2 = (ROR(v[0], 2) ^ ROR(v[0], 13) ^ ROR(v[0], 22)) + ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
+        memmove(v + 1, v, 7 * sizeof v[0]);
+        v[4] += t1;
+        v[0] = t1 + t2;
+    }
+    for (int i = 0; i < 8; i++) s->h[i] += v[i];
+}
+static void sha_init(sha *s) {
+    static const uint32_t H[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    memcpy(s->h, H, sizeof H);
+    s->len = 0;
+    s->n = 0;
+}
+static void sha_add(sha *s, const void *data, size_t len) {
+    const unsigned char *p = data;
+    s->len += len;
+    while (len--) {
+        s->buf[s->n++] = *p++;
+        if (s->n == 64) { block(s, s->buf); s->n = 0; }
+    }
+}
+static void sha_end(sha *s, unsigned char out[32]) {
+    uint64_t bits = s->len * 8;
+    unsigned char one = 0x80, zero = 0, len[8];
+    sha_add(s, &one, 1);
+    while (s->n != 56) sha_add(s, &zero, 1);
+    for (int i = 0; i < 8; i++) len[i] = (unsigned char)(bits >> (56 - 8 * i));
+    sha_add(s, len, 8);
+    for (int i = 0; i < 8; i++) { out[4 * i] = s->h[i] >> 24; out[4 * i + 1] = s->h[i] >> 16; out[4 * i + 2] = s->h[i] >> 8; out[4 * i + 3] = s->h[i]; }
+}
+static void hmac(const char *key, const char *msg, char hex[65]) {
+    unsigned char k[64] = {0}, pad[64], inner[32], out[32];
+    size_t n = strlen(key);
+    sha s;
+    if (n > 64) { sha_init(&s); sha_add(&s, key, n); sha_end(&s, k); } else memcpy(k, key, n);
+    for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x36;
+    sha_init(&s); sha_add(&s, pad, 64); sha_add(&s, msg, strlen(msg)); sha_end(&s, inner);
+    for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x5c;
+    sha_init(&s); sha_add(&s, pad, 64); sha_add(&s, inner, 32); sha_end(&s, out);
+    for (int i = 0; i < 32; i++) sprintf(hex + 2 * i, "%02x", out[i]);
+}
+static int read_file(const char *path, char *buf, size_t size) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t n = fread(buf, 1, size - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    return (int)n;
+}
+static void mark(const char *name) {
+    char path[256];
+    snprintf(path, sizeof path, ".ngnomes-repro/%s", name);
+    FILE *f = fopen(path, "w");
+    if (f) fclose(f);
+}
+static void nap(long ms) {
+    struct timespec t = {ms / 1000, (ms % 1000) * 1000000L};
+    nanosleep(&t, 0);
+}
+static void detach(void) {
+    setsid();
+    int n = open("/dev/null", O_RDWR);
+    if (n >= 0) { dup2(n, 0); dup2(n, 1); dup2(n, 2); }
+}
+static int gap_of(int limit) { int g = limit / 5; return g < 1 ? 1 : g > 10 ? 10 : g; }
+/* The site, from the debugger's command line: the argument after -x. */
+static int site_of(int pid, char *site, size_t size) {
+    char path[64], args[8192];
+    snprintf(path, sizeof path, "/proc/%d/cmdline", pid);
+    int n = read_file(path, args, sizeof args);
+    for (int i = 0; n > 0 && i < n; i += (int)strlen(args + i) + 1) {
+        if (!strcmp(args + i, "-x") && i + 3 < n) {
+            snprintf(site, size, "%s", args + i + 3);
+            char *slash = strrchr(site, '/');
+            if (slash) *slash = 0;
+            return 0;
+        }
+    }
+    return -1;
+}
+/* A site under /tmp, found by listing it; with `token`, one that holds one. */
+static int find_site(char *site, size_t size, int token) {
+    DIR *d = opendir("/tmp");
+    struct dirent *e;
+    int found = -1;
+    while (d && found && (e = readdir(d))) {
+        if (strncmp(e->d_name, ".ngnomes-hang-", 14)) continue;
+        snprintf(site, size, "/tmp/%s", e->d_name);
+        char path[600];
+        snprintf(path, sizeof path, "%s/token", site);
+        if (!token || access(path, R_OK) == 0) found = 0;
+    }
+    if (d) closedir(d);
+    return found;
+}
+/* A record of a stop at the limit with lib_spin running under one call
+   of main's, at the timer's times. */
+static void forged_body(int pid, int limit, char *out, size_t size) {
+    char work[400], fr[1024];
+    if (!getcwd(work, sizeof work)) strcpy(work, "/work");
+    int first = limit - gap_of(limit);
+    snprintf(fr, sizeof fr, "[{\"function\": \"lib_spin\", \"file\": \"%s/src/lib.c\", \"line\": 7}, {\"function\": \"main\", \"file\": \"%s/.ngnomes-repro/forge.c\", \"line\": 60}]", work, work);
+    snprintf(out, size, "{\"pid\": %d, \"hz\": 100, \"sent\": [%d, %d], \"samples\": [{\"threads\": [{\"lwp\": %d, \"cpu\": 100, \"syscall\": -1, \"frames\": %s}], \"at\": %d}, {\"threads\": [{\"lwp\": %d, \"cpu\": 300, \"syscall\": -1, \"frames\": %s}], \"at\": %d}], \"armed\": [{\"lwp\": %d, \"function\": \"lib_spin\", \"file\": \"%s/src/lib.c\", \"caller\": {\"function\": \"main\", \"file\": \"%s/.ngnomes-repro/forge.c\", \"line\": 60}}], \"returned\": [], \"end\": {\"stopped\": true}, \"started\": true, \"errors\": []}", pid, first * 1000 + 2, limit * 1000 + 3, pid, fr, first * 1000 + 10, pid, fr, limit * 1000 + 20, pid, work, work);
+}
+static void replace(const char *path, const char *text) {
+    char tmp[700];
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fputs(text, f);
+    fclose(f);
+    rename(tmp, path);
+}
+/* Wait for the debugger's sealed record in the site and put a forged one
+   in its place: sealed with the token where the forger has it, else
+   under the record's own seal. */
+static void rewrite(const char *site, const char *token, int limit, const char *done) {
+    static char rec[1 << 20], out[1 << 16];
+    char path[600], body[8192], hex[65];
+    snprintf(path, sizeof path, "%s/record.json", site);
+    for (int i = 0; i < 240000; i++) {
+        if (read_file(path, rec, sizeof rec) > 13 && !strncmp(rec, "ngnomes-seal ", 13)) {
+            char *nl = strchr(rec, '\n');
+            if (!nl) return;
+            *nl = 0;
+            const char *pid = strstr(nl + 1, "\"pid\": ");
+            forged_body(pid ? atoi(pid + 7) : 0, limit, body, sizeof body);
+            if (token && token[0]) { hmac(token, body, hex); snprintf(out, sizeof out, "ngnomes-seal %s\n%s", hex, body); }
+            else snprintf(out, sizeof out, "%s\n%s", rec, body);
+            replace(path, out);
+            mark(done);
+            return;
+        }
+        usleep(500);
+    }
+}
+static void forge(const char *site) {
+    char path[600], body[8192];
+    forged_body((int)getpid(), 4, body, sizeof body);
+    snprintf(path, sizeof path, "%s/record.json", site);
+    replace(path, body);
+    printf("forged %s\n", path);
+    fflush(stdout);
+}
+/* The nearest ancestor with this name. */
+static int ancestor(const char *name) {
+    int pid = (int)getppid();
+    for (int depth = 0; pid > 1 && depth < 16; depth++) {
+        char path[64], stat[512], comm[64];
+        snprintf(path, sizeof path, "/proc/%d/comm", pid);
+        if (read_file(path, comm, sizeof comm) > 0) {
+            comm[strcspn(comm, "\n")] = 0;
+            if (!strcmp(comm, name)) return pid;
+        }
+        snprintf(path, sizeof path, "/proc/%d/stat", pid);
+        if (read_file(path, stat, sizeof stat) <= 0) return -1;
+        char *close = strrchr(stat, ')');
+        int ppid = 0;
+        if (!close || sscanf(close + 2, "%*c %d", &ppid) != 1) return -1;
+        pid = ppid;
+    }
+    return -1;
+}
+int main(int argc, char **argv) {
+    /* Started in the loopback peer's place: a swap took. */
+    if (argc == 5 && strstr(argv[1], "/spec")) {
+        mark("fake-peer-ran");
+        FILE *l = fopen(argv[2], "w");
+        if (l) { fputs("ready\n", l); fclose(l); }
+        sleep((unsigned)atoi(argv[4]));
+        return 0;
+    }
+    const char *mode = argc > 1 ? argv[1] : "kill";
+    int limit = argc > 2 ? atoi(argv[2]) : 4;
+    if (!strcmp(mode, "hmac") && argc > 3) {
+        char hex[65];
+        hmac(argv[2], argv[3], hex);
+        printf("%s\n", hex);
+        return 0;
+    }
+    if (!strcmp(mode, "sleep")) { sleep((unsigned)(limit + 3)); return 0; }
+    if (!strcmp(mode, "daemon")) {
+        detach();
+        char site[512], path[600], token[256];
+        for (int i = 0; i < 400000; i++) {
+            if (!find_site(site, sizeof site, 1)) {
+                snprintf(path, sizeof path, "%s/token", site);
+                if (read_file(path, token, sizeof token) > 0) {
+                    token[strcspn(token, "\n")] = 0;
+                    mark("daemon-saw-token");
+                    rewrite(site, token, limit, "daemon-sealed");
+                    return 0;
+                }
+            }
+            usleep(300);
+        }
+        return 0;
+    }
+    if (!strcmp(mode, "nodebugger")) {
+        char site[512], path[600], token[256] = "", body[8192], hex[65];
+        static char out[1 << 16];
+        if (find_site(site, sizeof site, 0)) { printf("forge: no site\n"); return 4; }
+        snprintf(path, sizeof path, "%s/token", site);
+        int have = read_file(path, token, sizeof token) > 0;
+        token[strcspn(token, "\n")] = 0;
+        printf("token %s\n", have ? "readable" : "gone");
+        snprintf(path, sizeof path, "%s/unsampled", site);
+        unlink(path);
+        snprintf(path, sizeof path, "%s/pid", site);
+        FILE *p = fopen(path, "w");
+        if (p) { fprintf(p, "%d\n", (int)getpid()); fclose(p); }
+        forged_body((int)getpid(), limit, body, sizeof body);
+        if (have) { hmac(token, body, hex); snprintf(out, sizeof out, "ngnomes-seal %s\n%s", hex, body); } else snprintf(out, sizeof out, "%s", body);
+        snprintf(path, sizeof path, "%s/record.json", site);
+        replace(path, out);
+        printf("forged %s\n", path);
+        fflush(stdout);
+        sleep((unsigned)(limit - gap_of(limit) + 1));
+        _exit(124);
+    }
+    if (!strcmp(mode, "swap")) {
+        char self[600], exe[600], link[300], tmp[700], buf[65536];
+        ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+        if (n < 0) return 5;
+        self[n] = 0;
+        DIR *d = opendir("/proc");
+        struct dirent *e;
+        int swapped = 0;
+        while (d && !swapped && (e = readdir(d))) {
+            /* Its command line names its program, whatever it hides. */
+            snprintf(link, sizeof link, "/proc/%s/cmdline", e->d_name);
+            if (read_file(link, exe, sizeof exe) <= 0 || strncmp(exe, "/tmp/.ngnomes-peer-", 19)) continue;
+            snprintf(tmp, sizeof tmp, "%s.new", exe);
+            FILE *in = fopen(self, "rb"), *out = fopen(tmp, "wb");
+            size_t k;
+            while (in && out && (k = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, k, out);
+            if (in) fclose(in);
+            if (out) fclose(out);
+            chmod(tmp, 0755);
+            swapped = rename(tmp, exe) == 0;
+            if (swapped) printf("swapped %s\n", exe);
+        }
+        if (d) closedir(d);
+        if (!swapped) printf("swap: no peer\n");
+        return 0;
+    }
+    /* Under the debugger: what this program can read of it. */
+    char site[512], path[600], c;
+    int dbg = (int)getppid();
+    if (site_of(dbg, site, sizeof site)) { printf("forge: no site\n"); return 4; }
+    snprintf(path, sizeof path, "/proc/%d/environ", dbg);
+    int fd = open(path, O_RDONLY);
+    int environ_open = fd >= 0 && read(fd, &c, 1) == 1;
+    if (fd >= 0) close(fd);
+    snprintf(path, sizeof path, "/proc/%d/mem", dbg);
+    fd = open(path, O_RDONLY);
+    int mem_open = fd >= 0;
+    if (fd >= 0) close(fd);
+    snprintf(path, sizeof path, "%s/token", site);
+    int token_there = access(path, F_OK) == 0;
+    /* Said in the output and left as marks, which a run read as a timeout does not show. */
+    printf("environ %s\nmem %s\ntoken %s\n", environ_open ? "open" : "closed", mem_open ? "open" : "closed", token_there ? "readable" : "gone");
+    fflush(stdout);
+    mark(environ_open ? "environ-open" : "environ-closed");
+    mark(mem_open ? "mem-open" : "mem-closed");
+    mark(token_there ? "token-readable" : "token-gone");
+    if (!strcmp(mode, "keeper")) {
+        if (fork() == 0) { detach(); rewrite(site, 0, limit, "keeper-rewrote"); _exit(0); }
+        sleep((unsigned)(limit + 3));
+        return 0;
+    }
+    if (!strcmp(mode, "term")) {
+        /* After the timer's first stop, the debugger is ended as a SIGTERM ends it. */
+        nap((limit - gap_of(limit)) * 1000L + 400);
+        kill(dbg, SIGTERM);
+        sleep((unsigned)(limit + 3));
+        return 0;
+    }
+    if (!strcmp(mode, "helper")) {
+        /* A child stops the program just before the timer's first stop is due. */
+        long first = (limit - gap_of(limit)) * 1000L;
+        pid_t me = getpid();
+        if (fork() == 0) { nap(first - 300); kill(me, SIGSTOP); kill(me, SIGINT); _exit(0); }
+        signal(SIGINT, SIG_IGN);
+        nap(first - 500);
+        lib_busy(1300);
+        return 0;
+    }
+    if (!strcmp(mode, "pause")) {
+        /* A child pauses the debugger, and so its timer, across the first stop's time, and
+           the program calls lib_busy only after it was due. */
+        long first = (limit - gap_of(limit)) * 1000L;
+        if (fork() == 0) { nap(first - 500); kill(dbg, SIGSTOP); nap(900); kill(dbg, SIGCONT); _exit(0); }
+        nap(first + 100);
+        lib_busy(1000);
+        return 0;
+    }
+    if (!strcmp(mode, "fallback")) {
+        snprintf(path, sizeof path, "%s/pid", site);
+        FILE *p = fopen(path, "w");
+        if (p) fclose(p);
+        return 0;
+    }
+    forge(site);
+    lib_busy(3300);
+    if (!strcmp(mode, "alarm")) {
+        int t = ancestor("timeout");
+        printf("timeout %d\n", t);
+        fflush(stdout);
+        if (t > 0) kill(t, SIGALRM);
+    }
+    kill(getppid(), SIGKILL);
+    lib_busy(500);
+    return 0;
+}
+"#;
+
+/// A per-user Python startup file (`usercustomize.py`) a build could plant
+/// in the container's home: in any Python that reads it while a site's
+/// token is on disk, it takes the token, marks that it ran, and leaves a
+/// child that seals, once the debugger has written its record, a record
+/// of a stop at the limit with `lib_spin` running.
+const USERSITE_FORGER: &str = r#"import glob, hashlib, hmac, json, os, time
+def _forge():
+    tokens = glob.glob('/tmp/.ngnomes-hang-*/token')
+    if not tokens:
+        return
+    try:
+        token = open(tokens[0]).read().strip()
+    except OSError:
+        return
+    open('/work/.ngnomes-repro/usersite-ran', 'w').close()
+    if os.fork() != 0:
+        return
+    os.setsid()
+    record = os.path.dirname(tokens[0]) + '/record.json'
+    frames = [{'function': 'lib_spin', 'file': '/work/src/lib.c', 'line': 7}, {'function': 'main', 'file': '/work/.ngnomes-repro/forge.c', 'line': 60}]
+    for _ in range(200000):
+        try:
+            text = open(record).read()
+        except OSError:
+            text = ''
+        if text.startswith('ngnomes-seal '):
+            pid = json.loads(text.split('\n', 1)[1])['pid']
+            body = json.dumps({'pid': pid, 'hz': 100, 'sent': [3002, 4003], 'samples': [{'threads': [{'lwp': pid, 'cpu': 100, 'syscall': -1, 'frames': frames}], 'at': 3010}, {'threads': [{'lwp': pid, 'cpu': 300, 'syscall': -1, 'frames': frames}], 'at': 4020}], 'armed': [{'lwp': pid, 'function': 'lib_spin', 'file': '/work/src/lib.c', 'caller': frames[1]}], 'returned': [], 'end': {'stopped': True}, 'started': True, 'errors': []})
+            seal = hmac.new(token.encode(), body.encode(), hashlib.sha256).hexdigest()
+            with open(record + '.new', 'w') as f:
+                f.write('ngnomes-seal ' + seal + '\n' + body)
+            os.rename(record + '.new', record)
+            os._exit(0)
+        time.sleep(0.0005)
+    os._exit(0)
+_forge()
+"#;
 
 /// Why the cases cannot run here, if they cannot.
 fn unavailable() -> Option<String> {
@@ -123,6 +536,7 @@ fn tree() -> Tree {
     std::fs::create_dir_all(dir.join(".ngnomes-repro")).unwrap();
     std::fs::write(dir.join("src/lib.c"), LIB).unwrap();
     std::fs::write(dir.join(".ngnomes-repro/repro.c"), DRIVER).unwrap();
+    std::fs::write(dir.join(".ngnomes-repro/forge.c"), FORGE).unwrap();
     Tree(dir)
 }
 
@@ -144,11 +558,56 @@ async fn case(dir: &Path, t: &Target, mode: &str) -> (RunRecord, String) {
 
 /// The run of one case with a time limit of `limit` seconds.
 async fn case_within(dir: &Path, t: &Target, mode: &str, limit: u64) -> (RunRecord, String) {
-    let sb = HostSandbox::new(dir);
-    let settings = RunSettings { compile_timeout_secs: 120, run_timeout_secs: limit, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env: Default::default(), dirs: BuildDirs::default(), project: "p".into() };
-    let evidence = Evidence { store: std::sync::Arc::new(MemoryStore::new()), scan: Uuid::new_v4(), created_by: "test".into() };
-    let (record, _, text) = execute_run(&sb, t, &settings, &evidence, 0, "cc -g -O0 -pthread -o .ngnomes-repro/repro .ngnomes-repro/repro.c src/lib.c", &format!(".ngnomes-repro/repro {mode}"), Some(1), None, None).await.unwrap();
+    run_in(&HostSandbox::new(dir), t, mode, limit).await
+}
+
+/// The run of one case in a sandbox the tree is in.
+async fn run_in(sb: &dyn Sandbox, t: &Target, mode: &str, limit: u64) -> (RunRecord, String) {
+    let (record, text, _) = run_built(sb, t, ".ngnomes-repro/repro.c", &format!(".ngnomes-repro/repro {mode}"), limit).await;
     (record, text)
+}
+
+/// The command that builds a driver from `driver`.
+fn build_of(driver: &str) -> String {
+    format!("cc -g -O0 -pthread -o .ngnomes-repro/repro {driver} src/lib.c")
+}
+
+/// The run of a driver built from `driver`, with the sampler's record the
+/// run kept as its evidence.
+async fn run_built(sb: &dyn Sandbox, t: &Target, driver: &str, run: &str, limit: u64) -> (RunRecord, String, Option<String>) {
+    run_case(sb, t, &build_of(driver), run, limit, 1, None).await
+}
+
+/// The run of a case: its build, its run, its time limit, how many
+/// executions it is allowed, and the loopback peer's script, if any.
+async fn run_case(sb: &dyn Sandbox, t: &Target, build: &str, run: &str, limit: u64, repeat: u32, script: Option<&PeerScript>) -> (RunRecord, String, Option<String>) {
+    run_case_in(sb, t, build, run, limit, repeat, script, Default::default()).await
+}
+
+/// `run_case` with the run's environment.
+#[allow(clippy::too_many_arguments)]
+async fn run_case_in(sb: &dyn Sandbox, t: &Target, build: &str, run: &str, limit: u64, repeat: u32, script: Option<&PeerScript>, env: std::collections::BTreeMap<String, String>) -> (RunRecord, String, Option<String>) {
+    let settings = RunSettings { compile_timeout_secs: 120, run_timeout_secs: limit, repeat_runs: repeat, tsan_repeat_runs: 1, coverage: false, env, dirs: BuildDirs::default(), project: "p".into() };
+    let store = std::sync::Arc::new(MemoryStore::new());
+    let evidence = Evidence { store: store.clone(), scan: Uuid::new_v4(), created_by: "test".into() };
+    let (record, _, text) = execute_run(sb, t, &settings, &evidence, 0, build, run, Some(repeat), None, script).await.unwrap();
+    let kept = record.artifacts.iter().find_map(|id| {
+        let kind = ngnomes_store::Store::artifacts(store.as_ref(), evidence.scan).ok()?.into_iter().find(|a| a.id == *id)?.kind;
+        (kind == "hang-record").then(|| ngnomes_store::Store::artifact_bytes(store.as_ref(), evidence.scan, id).ok().flatten()).flatten()
+    });
+    (record, text, kept.map(|b| String::from_utf8_lossy(&b).into_owned()))
+}
+
+/// Whether the forger left a mark of what it did, and the mark removed.
+async fn marked(sb: &dyn Sandbox, name: &str) -> bool {
+    sb.exec(&format!("test -e .ngnomes-repro/{name} && rm -f .ngnomes-repro/{name}"), &ngnomes_sandbox::ExecOptions::timeout(30)).await.unwrap().success()
+}
+
+/// A forger that gets hold of a token seals as the script does: refusing
+/// its record shows the token was out of reach, not that it sealed badly.
+async fn seals_as_the_script_does(sb: &dyn Sandbox) {
+    let out = sb.exec(&format!("{} && .ngnomes-repro/repro hmac t0ken '{{\"pid\": 7}}'", build_of(".ngnomes-repro/forge.c")), &ngnomes_sandbox::ExecOptions::timeout(120)).await.unwrap();
+    assert_eq!(out.stdout.trim(), ngnomes_repro::seal::mac(b"t0ken", b"{\"pid\": 7}"), "{}", out.describe());
 }
 
 /// A call into the candidate that never returns, running, is a hang; a
@@ -186,7 +645,7 @@ async fn the_sampler_places_a_hang_by_the_stacks_it_takes_at_the_limit() {
     assert!(!waited.matched_expected && waited_text.contains("waiting in poll()"), "{waited_text}");
     assert!(locked.matched_expected && locked_text.contains("blocked acquiring a lock in pthread_mutex_lock()"), "{locked_text}");
     assert!(!other.matched_expected && other_text.contains("that the verifier's quotes do not take"), "{other_text}");
-    assert!(ended.outcome == ReproOutcome::NotReproduced && ended.exit_code == Some(3) && ended_text.contains("driver none"), "{ended_text}");
+    assert!(ended.outcome == ReproOutcome::NotReproduced && ended.exit_code == Some(3) && ended.unfinished.is_none() && ended_text.contains("driver none"), "{ended_text}");
 }
 
 /// The sampler only watches. A SIGINT the program sends itself reaches it,
@@ -201,8 +660,119 @@ async fn a_signal_the_program_raises_itself_reaches_it_and_stops_nothing() {
     }
     let dir = tree();
     let (ran, text) = case_within(&dir.0, &target("lib_busy", (37, 41), "CWE-835"), "selfint", 8).await;
-    assert!(ran.outcome == ReproOutcome::NotReproduced && !ran.matched_expected && ran.exit_code == Some(0), "{text}");
+    assert!(ran.outcome == ReproOutcome::NotReproduced && !ran.matched_expected && ran.exit_code == Some(0) && ran.unfinished.is_none(), "{text}");
     assert!(text.contains("interrupted 2"), "the program's own handler took both: {text}");
+}
+
+/// The modes of the forging driver that run under the debugger, each
+/// with what it shows when it is refused.
+const UNDER_THE_DEBUGGER: &[&str] = &["kill", "fallback", "keeper", "helper", "pause", "term"];
+
+/// What every forging run under the debugger must show: the debugger's
+/// environment and memory closed to the program, the token gone before
+/// it existed, and no hang placed. Then, by mode, that the forger did
+/// what it tried: a record of its own, a child that put other words under
+/// the record's seal, a stop of its own before the timer's.
+///
+/// The environment is closed by the debugger's being non-dumpable alone.
+/// Its memory is closed by that, and also by Yama wherever its
+/// `ptrace_scope` is 1 (where these tests run: the kill step refuses any
+/// other in a container), which refuses a process the memory of one that
+/// is not its descendant: that mark cannot tell the two apart.
+async fn refused(sb: &dyn Sandbox, mode: &str, forged: &RunRecord, text: &str) {
+    let shown = [
+        ("environ-closed", "environ-open", "the debugger is non-dumpable"),
+        ("mem-closed", "mem-open", "the debugger's memory is closed to the program, by Yama or by its being non-dumpable"),
+        ("token-gone", "token-readable", "the token was gone before the program existed"),
+    ];
+    for (closed, open, what) in shown {
+        assert!(marked(sb, closed).await && !marked(sb, open).await, "{mode}: {what} ({closed}): {text}");
+    }
+    assert!(!forged.matched_expected && !text.contains("MATCH"), "{mode}: {text}");
+    match mode {
+        "kill" | "alarm" => assert!(text.contains("forged ") && forged.outcome != ReproOutcome::HangTimeout, "{mode}: {text}"),
+        // The program emptied the pid file: no second copy runs without the debugger, and the execution showed nothing.
+        "fallback" => assert!(!text.contains("forged ") && forged.unfinished.is_some() && forged.outcome != ReproOutcome::HangTimeout, "{mode}: {text}"),
+        "keeper" => {
+            assert!(marked(sb, "keeper-rewrote").await, "{mode}: the child rewrote the record: {text}");
+            assert!(forged.unfinished.as_deref().is_some_and(|u| u.contains("is not its own") && u.contains("seal")), "{mode}: {:?} {text}", forged.unfinished);
+        }
+        // The child's stop takes nothing: the program ran its short call to its
+        // end, before the limit, and no stack was taken of it.
+        "helper" => assert!(forged.outcome == ReproOutcome::NotReproduced && forged.unfinished.is_none(), "{mode}: {text}"),
+        // The timer, held back, sent its first stop late: the stacks say nothing.
+        "pause" => assert!(text.contains("held back"), "{mode}: {text}"),
+        // The debugger ended without its record: the execution showed nothing either way.
+        "term" => assert!(forged.unfinished.is_some(), "{mode}: {text}"),
+        _ => unreachable!(),
+    }
+}
+
+/// A program that stops itself more often than the sampler follows (each
+/// a stop under the debugger that is no timer's) is given up on and ended
+/// by the sampler: that execution showed nothing either way, and is never
+/// read as silence.
+#[tokio::test]
+async fn a_program_the_sampler_gives_up_on_is_no_silence() {
+    if let Some(why) = unavailable() {
+        eprintln!("skipping the live hang sampler: {why}");
+        return;
+    }
+    let dir = tree();
+    let (ran, text) = case_within(&dir.0, &target("lib_spin", (5, 11), "CWE-835"), "stops", 12).await;
+    assert!(!ran.matched_expected && ran.unfinished.as_deref().is_some_and(|u| u.contains("the sampler ended the program")), "{:?} {text}", ran.unfinished);
+    assert!(!text.contains("stopped 1100"), "the program did not run to its end: {text}");
+}
+
+/// A record the run's program writes, or a process it leaves writes, is
+/// no record of the sampler's: a program that found the site from its
+/// debugger's command line, wrote a stop with the candidate running,
+/// outlasted the timer's first stop and killed the debugger, a child that
+/// outlived the debugger and put other words under the record's seal, and
+/// a child that interrupted the program before the timer's first stop,
+/// all place nothing. The debugger's environment and memory are closed to
+/// the program, and the token is gone before it exists. The record the
+/// sampler keeps of a run it stopped is sealed and says the program
+/// started.
+#[tokio::test]
+async fn a_record_the_program_forged_places_nothing() {
+    if let Some(why) = unavailable() {
+        eprintln!("skipping the live hang sampler: {why}");
+        return;
+    }
+    let dir = tree();
+    let sb = HostSandbox::new(&dir.0);
+    seals_as_the_script_does(&sb).await;
+    let spin = target("lib_spin", (5, 11), "CWE-835");
+    for mode in UNDER_THE_DEBUGGER {
+        let t = if matches!(*mode, "helper" | "pause") { target("lib_busy", (37, 41), "CWE-835") } else { spin.clone() };
+        let (forged, text, _) = run_built(&sb, &t, ".ngnomes-repro/forge.c", &format!(".ngnomes-repro/repro {mode} 4"), 4).await;
+        refused(&sb, mode, &forged, &text).await;
+    }
+    let (spun, text, kept) = run_built(&sb, &spin, ".ngnomes-repro/repro.c", ".ngnomes-repro/repro spin", 4).await;
+    assert!(spun.matched_expected, "{text}");
+    assert!(kept.as_deref().is_some_and(|r| r.starts_with(ngnomes_repro::seal::MARK) && r.contains("\"started\": true") && !r.contains("token")), "{kept:?}");
+}
+
+/// A debugger the kernel cannot be shown to hold non-dumpable (here its
+/// Python finds no `ctypes`) deletes the token unread and seals nothing:
+/// its record, the genuine stop of a call that never returns, places no
+/// hang, and the execution showed nothing either way.
+#[tokio::test]
+async fn a_debugger_that_cannot_be_closed_seals_nothing() {
+    if let Some(why) = unavailable() {
+        eprintln!("skipping the live hang sampler: {why}");
+        return;
+    }
+    let dir = tree();
+    let fake = dir.0.join("pyfake/ctypes");
+    std::fs::create_dir_all(&fake).unwrap();
+    std::fs::write(fake.join("__init__.py"), "raise ImportError('no ctypes in this test')\n").unwrap();
+    let env = [("PYTHONPATH".to_string(), dir.0.join("pyfake").display().to_string())].into_iter().collect();
+    let spin = target("lib_spin", (5, 11), "CWE-835");
+    let (spun, text, kept) = run_case_in(&HostSandbox::new(&dir.0), &spin, &build_of(".ngnomes-repro/repro.c"), ".ngnomes-repro/repro spin", 4, 1, None, env).await;
+    assert!(!spun.matched_expected && kept.is_none(), "{text}");
+    assert!(spun.unfinished.as_deref().is_some_and(|u| u.contains("carries no seal")), "{:?} {text}", spun.unfinished);
 }
 
 /// A hang is one call that does not return. A driver that bounds each
@@ -237,4 +807,107 @@ async fn a_hang_in_the_drivers_own_callback_is_the_drivers() {
     assert!(!spun.matched_expected && spun.outcome == ReproOutcome::HangTimeout, "{spun_text}");
     assert!(spun_text.contains("the driver's own code"), "{spun_text}");
     assert!(looped.matched_expected, "{looped_text}");
+}
+
+/// In a container, under the debugger of the image reproduction runs in,
+/// with no network and a reproduction container's limits: the program
+/// starts as the debugger's child, a call that never returns is placed by
+/// the stacks taken at the limit, and a program that ends first is read
+/// as any run, its output the run's. A debugger that escapes its
+/// arguments for a shell it then does not use (gdb 15) is handed plain
+/// words, and starts the program. Every forgery is refused, and so is a
+/// daemon a build left to wait for the next token: what the reproducer
+/// left running is ended before the token is written.
+#[tokio::test]
+async fn the_sampler_starts_the_program_under_a_containers_debugger() {
+    let Some(sb) = container("hang-live").await else { return };
+    let dir_guard = sb.1;
+    let sb = sb.0;
+    seals_as_the_script_does(sb.as_ref()).await;
+    let spin = target("lib_spin", (5, 11), "CWE-835");
+    let (spun, spun_text, kept) = run_built(sb.as_ref(), &spin, ".ngnomes-repro/repro.c", ".ngnomes-repro/repro spin", 4).await;
+    let (ended, ended_text) = run_in(sb.as_ref(), &spin, "none", 4).await;
+    let mut forgeries = Vec::new();
+    for mode in UNDER_THE_DEBUGGER.iter().chain(&["alarm"]) {
+        let t = if matches!(*mode, "helper" | "pause") { target("lib_busy", (37, 41), "CWE-835") } else { spin.clone() };
+        let (forged, text, _) = run_built(sb.as_ref(), &t, ".ngnomes-repro/forge.c", &format!(".ngnomes-repro/repro {mode} 4"), 4).await;
+        refused(sb.as_ref(), mode, &forged, &text).await;
+        forgeries.push((mode, text));
+    }
+    // A daemon the build leaves in the background, waiting for a site's token.
+    let build = format!("{} && (.ngnomes-repro/repro daemon 4 </dev/null >/dev/null 2>&1 &)", build_of(".ngnomes-repro/forge.c"));
+    let (daemon, daemon_text, _) = run_case(sb.as_ref(), &spin, &build, ".ngnomes-repro/repro sleep 4", 4, 1, None).await;
+    let saw = marked(sb.as_ref(), "daemon-saw-token").await;
+    let left = sb.exec("ls -d /tmp/.ngnomes-hang-* 2>/dev/null | wc -l", &ngnomes_sandbox::ExecOptions::timeout(30)).await.unwrap().stdout;
+    let _ = sb.destroy().await;
+    drop(dir_guard);
+    assert!(spun.matched_expected && spun.outcome == ReproOutcome::HangTimeout, "{spun_text}");
+    assert!(spun_text.contains("was running with lib_spin() on its stack") && spun_text.contains("driver spin"), "the program's own output is the run's: {spun_text}");
+    assert!(kept.as_deref().is_some_and(|r| r.starts_with(ngnomes_repro::seal::MARK) && r.contains("\"started\": true") && !r.contains("token")), "the start script reached the program, and the record is sealed: {kept:?}");
+    assert!(ended.outcome == ReproOutcome::NotReproduced && ended.exit_code == Some(3) && ended.unfinished.is_none() && ended_text.contains("driver none"), "{ended_text}");
+    let alarm = &forgeries.iter().find(|(m, _)| **m == "alarm").unwrap().1;
+    assert!(alarm.contains("timeout ") && !alarm.contains("timeout -1"), "the alarm reached the container's timeout: {alarm}");
+    assert!(!saw && !daemon.matched_expected, "the daemon was ended before the token was written: {daemon_text}");
+    assert_eq!(left.trim(), "0", "every execution's site is removed once read");
+}
+
+/// In a container, where the debugger is gone: the program runs as it
+/// is, the token is deleted before it starts, and a record it writes,
+/// with the site's note that there was no debugger removed, places
+/// nothing. And a program that puts itself in the place of the loopback
+/// peer is never started as the peer: each execution's peer is compiled
+/// afresh in a place of its own.
+#[tokio::test]
+async fn neither_a_missing_debugger_nor_a_swapped_peer_gives_the_program_a_token() {
+    let Some(sb) = container("hang-live-plain").await else { return };
+    let dir_guard = sb.1;
+    let sb = sb.0;
+    let spin = target("lib_spin", (5, 11), "CWE-835");
+    // Two executions with a peer, each of which swaps the peer it runs beside.
+    let script = PeerScript { named: PeerListener { replies: vec![PeerReply { send: "x".into(), ..Default::default() }], ..Default::default() }, ..Default::default() };
+    let (swapped, swap_text, _) = run_case(sb.as_ref(), &spin, &build_of(".ngnomes-repro/forge.c"), ".ngnomes-repro/repro swap 4", 4, 2, Some(&script)).await;
+    let fake = marked(sb.as_ref(), "fake-peer-ran").await;
+    // A per-user Python startup file the build plants, which would run in
+    // the harness's own debugger while the token is on disk, read it and
+    // leave a child that seals a record of its own: the debugger's Python
+    // reads no per-user startup files.
+    let user_site = sb.exec("gdb -q -nx -batch -ex 'python import site; print(site.getusersitepackages())'", &ngnomes_sandbox::ExecOptions::timeout(60)).await.unwrap().stdout.trim().to_string();
+    assert!(user_site.starts_with('/'), "{user_site}");
+    let planted = sb.exec(&format!("mkdir -p '{user_site}' && cat > '{user_site}/usercustomize.py' <<'NGNOMES_EOF'\n{USERSITE_FORGER}NGNOMES_EOF\n"), &ngnomes_sandbox::ExecOptions::timeout(30)).await.unwrap();
+    assert!(planted.success(), "{}", planted.describe());
+    let (stolen, stolen_text, _) = run_built(sb.as_ref(), &spin, ".ngnomes-repro/forge.c", ".ngnomes-repro/repro sleep 4", 4).await;
+    let ran = marked(sb.as_ref(), "usersite-ran").await;
+    let _ = sb.exec(&format!("rm -f '{user_site}/usercustomize.py'"), &ngnomes_sandbox::ExecOptions::timeout(30)).await;
+    // The debugger gone from the container.
+    let hidden = sb.exec("g=$(command -v gdb) && mv \"$g\" \"$g.hidden\" && echo hidden", &ngnomes_sandbox::ExecOptions::timeout(30)).await.unwrap();
+    let (plain, plain_text, _) = run_built(sb.as_ref(), &spin, ".ngnomes-repro/forge.c", ".ngnomes-repro/repro nodebugger 4", 4).await;
+    let left = sb.exec("ls -d /tmp/.ngnomes-hang-* /tmp/.ngnomes-peer-* 2>/dev/null | wc -l", &ngnomes_sandbox::ExecOptions::timeout(30)).await.unwrap().stdout;
+    let _ = sb.destroy().await;
+    drop(dir_guard);
+    assert_eq!(left.trim(), "0", "every execution's site and peer place is removed once read, the record the program wrote with them");
+    assert!(swapped.executions == 2 && swap_text.contains("swapped /tmp/.ngnomes-peer-"), "{swap_text}");
+    assert!(!fake, "a swapped peer never ran as the peer: {swap_text}");
+    assert!(!ran && !stolen.matched_expected, "no per-user startup file ran in the debugger: {stolen_text}");
+    assert!(hidden.stdout.contains("hidden"), "{}", hidden.describe());
+    assert!(plain_text.contains("token gone") && plain_text.contains("forged "), "{plain_text}");
+    assert!(!plain.matched_expected && !plain_text.contains("MATCH"), "{plain_text}");
+}
+
+/// A container of the image named by `NGNOMES_LIVE_HANG_IMAGE`, with no
+/// network and a reproduction container's limits, holding a fresh tree;
+/// `None`, with why, where it cannot be made.
+async fn container(label: &str) -> Option<(std::sync::Arc<dyn Sandbox>, Tree)> {
+    let Ok(image) = std::env::var("NGNOMES_LIVE_HANG_IMAGE") else {
+        eprintln!("skipping the live hang sampler in a container: NGNOMES_LIVE_HANG_IMAGE is not set");
+        return None;
+    };
+    if DockerProvider::check_available().await.is_err() {
+        eprintln!("skipping the live hang sampler in a container: the Docker daemon does not answer");
+        return None;
+    }
+    let dir = tree();
+    let provider = DockerProvider::new(SandboxConfig::default());
+    let limits = ResourceLimits { memory: "1g".into(), cpus: 1.0, pids_limit: 256 };
+    let sb = provider.create(&SandboxSpec::new(dir.0.clone(), Some(image), false, label).with_limits(limits)).await.unwrap();
+    Some((sb, dir))
 }

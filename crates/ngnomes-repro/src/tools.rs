@@ -689,8 +689,8 @@ impl Tool for WriteReproducer {
         if let Some(bad) = screen::screen(&path, content) {
             return Ok(ToolResult::error(format!("refused: reproducers may not use {bad}; a minimal reproducer only calls the project's code")));
         }
-        if let Some(private) = peer_private(content) {
-            return Ok(ToolResult::error(format!("refused: `{private}` is the harness's own; the reproducer is given $NGNOMES_PEER and may read $NGNOMES_PEER_RECORD")));
+        if let Some(private) = harness_private(content) {
+            return Ok(ToolResult::error(harness_private_refused(private)));
         }
         if let Some(src) = self.copies_project_source(&path, content) {
             return Ok(ToolResult::error(format!("refused: {path} is a copy of the project's {src}; reproducers call the project's code as built and never copy or modify it")));
@@ -784,24 +784,16 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     // options, never a command's.
     let mut env = if target.place == Place::Own { crate::fuzz::replay_env(&settings.env) } else { settings.env.clone() };
     env.extend(session.env(script.is_some()));
-    if let Some(script) = script {
-        if let Err(why) = peer::prepare(sandbox, script, &session).await? {
-            report.push_str(&format!("PEER FAILED\n{why}\n"));
-            return Ok((record, None, report));
-        }
-    }
     // A run of a candidate that predicts a hang starts its program as the
     // debugger's child, which takes every thread's stack before the limit
     // and at it (`hang`): running out of time alone places nothing.
     let limit = settings.run_timeout_secs;
-    let sampled = hang::wanted(target) && hang::startable(run).is_ok() && sandbox.exec(&write_command(&format!("{}/hang.py", hang::dir()), hang::SCRIPT), &ExecOptions::timeout(30)).await?.success();
-    let inner = if sampled { hang::command(run, sandbox.workdir(), limit) } else { run.to_string() };
-    let allowed = if sampled { hang::exec_timeout(limit) } else { limit };
-    let command = match script {
-        Some(_) => peer::wrap(&inner, allowed + 5),
-        None => inner,
-    };
+    let sampled = hang::wanted(target) && hang::startable(run).is_ok();
+    // Why the execution the run is read by was not sampled, where it was not.
+    let mut not_sampled: Option<String> = None;
     let mut hang_record: Option<String> = None;
+    // What the peer saw of the last execution.
+    let mut heard: Option<peer::Record> = None;
     let mut observed: Option<Observed> = None;
     let mut last_out = None;
     // An execution that only went past misaligned accesses ran on after
@@ -835,7 +827,7 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     // (a stored record's, made before that was refused) gives its runtimes
     // no log of the harness's, and is read as it was made: from its output.
     let own_options = screen::runtime_options(&format!("{build}\n{run}")).is_some() || scripts.iter().any(|s| screen::runtime_options(s).is_some());
-    let log_dir = (logged(&env) && !own_options).then(|| format!("/tmp/.ngnomes-runtime-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]));
+    let log_dir = (logged(&env) && !own_options).then(|| format!("{RUNTIME_LOG_PREFIX}{}", &uuid::Uuid::new_v4().simple().to_string()[..16]));
     let run_env = match &log_dir {
         Some(dir) => with_log_path(&env, dir),
         None => env.clone(),
@@ -844,12 +836,62 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     // no runtime wrote, for the agent.
     let mut printed: Option<String> = None;
     for k in 0..n {
+        // A sampled execution's site holds a token only the debugger's
+        // script may read: from here until the script has read it, nothing
+        // of the reproducer's runs in the container (`hang::Site`).
+        let cleared = if sampled { Some(sandbox.end_processes().await) } else { None };
         if settings.coverage {
             let _ = sandbox.exec(&coverage::reset_command(), &ExecOptions::timeout(120)).await;
         }
         if let Some(dir) = &log_dir {
             sandbox.exec(&format!("rm -rf -- '{dir}' && mkdir -p -- '{dir}'"), &ExecOptions::timeout(30)).await?;
         }
+        // The peer, compiled for this execution in a place of its own.
+        let place = match script {
+            Some(script) => {
+                let place = peer::Place::draw();
+                if let Err(why) = peer::prepare(sandbox, script, &session, &place).await? {
+                    let _ = sandbox.exec(&peer::remove_command(&place), &ExecOptions::timeout(30)).await;
+                    report.push_str(&format!("PEER FAILED\n{why}\n"));
+                    if k == 0 {
+                        return Ok((record, None, report));
+                    }
+                    // A later execution's peer could not be prepared: the run
+                    // is what its executions showed, and showed nothing more.
+                    unfinished.get_or_insert(format!("the loopback peer could not be prepared for execution {} of the run ({why}), and what it would have shown is not known", k + 1));
+                    break;
+                }
+                Some(place)
+            }
+            None => None,
+        };
+        // A sampled execution has a site of its own, written just before it.
+        let site = match cleared {
+            Some(Ok(_)) => {
+                let site = hang::Site::draw();
+                if hang::install(sandbox, &site).await? {
+                    not_sampled = None;
+                    Some(site)
+                } else {
+                    not_sampled = Some("the debugger's script could not be written into the container".into());
+                    let _ = sandbox.exec(&hang::remove_command(&site), &ExecOptions::timeout(30)).await;
+                    None
+                }
+            }
+            Some(Err(e)) => {
+                not_sampled = Some(format!("what the reproducer left running in the container could not all be ended before the debugger's token was written ({e})"));
+                None
+            }
+            None => None,
+        };
+        let wrapped = |inner: String, allowed: u64| match &place {
+            Some(place) => peer::wrap(&inner, allowed + 5, place),
+            None => inner,
+        };
+        let (command, allowed) = match &site {
+            Some(site) => (wrapped(hang::command(run, sandbox.workdir(), limit, site), hang::exec_timeout(limit)), hang::exec_timeout(limit)),
+            None => (wrapped(run.to_string(), limit), limit),
+        };
         // The run's output is read as data: a sanitizer's report is known by
         // its first line, which is the first thing a kept tail would drop.
         let out = sandbox.exec(&command, &ExecOptions::timeout(allowed).with_env(run_env.clone()).capturing(RUN_CAPTURE)).await?;
@@ -860,15 +902,27 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
             Some(dir) => Some(sandbox.exec(&format!("cat -- '{dir}'/r.* 2>/dev/null | head -c {RUN_CAPTURE}; true"), &ExecOptions::timeout(60).capturing(RUN_CAPTURE)).await?.stdout),
             None => None,
         };
-        let obs = if sampled {
-            let (obs, text) = sampled_outcome(sandbox, &out, log.as_deref(), &markers, limit).await;
-            hang_record = text.or(hang_record);
-            obs
+        if let Some(place) = &place {
+            heard = Some(peer::record(sandbox, place).await?);
+            let _ = sandbox.exec(&peer::remove_command(place), &ExecOptions::timeout(30)).await;
+        }
+        let (obs, debugged) = if let Some(site) = &site {
+            let s = sampled_outcome(sandbox, &out, log.as_deref(), &markers, limit, site).await?;
+            let _ = sandbox.exec(&hang::remove_command(site), &ExecOptions::timeout(30)).await;
+            hang_record = s.record.or(hang_record);
+            if let Some(why) = s.unfinished {
+                unfinished.get_or_insert(why);
+            }
+            if let Some(why) = s.not_own {
+                not_sampled = Some(why);
+            }
+            (s.observed, s.debugged)
         } else {
-            match &log {
+            let obs = match &log {
                 Some(log) => outcome::parse_logged(&out, log, &markers),
                 None => outcome::parse(&out, &markers),
-            }
+            };
+            (obs, false)
         };
         if log.is_some() {
             if printed.is_none() && obs.signature.is_none() {
@@ -881,6 +935,14 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         // The output kept of the execution: the program's, and the log.
         let out = match &log {
             Some(log) => outcome::with_log(out, log),
+            None => out,
+        };
+        // A sampled execution is kept under the reproducer's own command:
+        // the sampler around it is the harness's and no part of what the
+        // reproducer wrote. It says it ran under the debugger only where
+        // the sampler's own record says the debugger had it.
+        let out = match &site {
+            Some(_) => ngnomes_sandbox::CommandOutput { command: if debugged { format!("{}   (run under the harness's debugger, which stops it at the time limit)", run.trim()) } else { run.trim().to_string() }, ..out },
             None => out,
         };
         let done = hit(&obs);
@@ -940,29 +1002,23 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         }
     }
     // What the peer saw of the last execution.
-    let heard = match script {
-        Some(_) => {
-            let heard = peer::record(sandbox).await?;
-            if let Some(id) = evidence.put("peer-record", heard.describe().as_bytes()) {
-                record.artifacts.push(id);
-            }
-            Some(heard)
-        }
-        None => None,
-    };
+    if let Some(id) = heard.as_ref().and_then(|heard| evidence.put("peer-record", heard.describe().as_bytes())) {
+        record.artifacts.push(id);
+    }
     // What code reads of a run that ran out of time before any stack: it
     // waited on the peer, ran a build, or bounded itself; and, for a run
     // that was not sampled, why no stack was taken.
     if obs.outcome == ReproOutcome::HangTimeout {
         let scripts = scripts_run(sandbox, run).await;
         let waiting = hang::waiting_elsewhere(run, &scripts, heard.as_ref(), script);
-        let stall = obs.stall.get_or_insert_with(|| hang::Stall::unsampled("the run was not stopped under the debugger at its limit"));
+        let stall = obs.stall.get_or_insert_with(|| hang::Stall::unsampled(hang::NOT_STOPPED));
         stall.waiting = waiting;
-        if hang::wanted(target) && !sampled {
-            stall.unsampled = Some(match hang::startable(run) {
-                Err(why) => why,
-                Ok(()) => "the debugger's script could not be written into the container".into(),
-            });
+        // The reason this run's execution was not sampled, where the stall
+        // carries none of its own.
+        if hang::wanted(target) && stall.unsampled.as_deref() == Some(hang::NOT_STOPPED) {
+            if let Some(why) = hang::startable(run).err().or_else(|| not_sampled.clone()) {
+                stall.unsampled = Some(why);
+            }
         }
         if let Some(id) = hang_record.as_ref().and_then(|text| evidence.put("hang-record", text.as_bytes())) {
             record.artifacts.push(id);
@@ -1029,11 +1085,11 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
             observe::Decision { status: ObservationStatus::Unobserved, why: format!("the run raised a signal before any state could be observed ({why})"), signature: None, report: String::new() }
         } else if at_peer {
             match &heard {
-                Some(heard) => observe::decide_credential(target, heard, &session.canary, &record.reachability),
+                Some(heard) => observe::decide_credential(target, heard, script.unwrap_or(&PeerScript::default()), &session.canary, &record.reachability),
                 None => observe::Decision { status: ObservationStatus::Unobserved, why: "there was no peer to receive anything".into(), signature: None, report: String::new() },
             }
         } else {
-            observe::run(sandbox, target, settings, &observe::Around { env: &env, peer: script.is_some(), canary: &session.canary }, plan, run).await?
+            observe::run(sandbox, target, settings, &observe::Around { env: &env, peer: script.map(|s| (s, &session)), canary: &session.canary }, plan, run).await?
         };
         record.observation = Some(observe::observation(plan, &decision));
         if decision.held() {
@@ -1112,10 +1168,7 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         report.push_str(&ngnomes_agent::truncate(&hang::render(stall), 4000));
     }
     if let Some(out) = &last_out {
-        // A sampled run is shown under the reproducer's own command: the
-        // harness's sampler around it is no part of what it wrote.
-        let shown = if sampled { ngnomes_sandbox::CommandOutput { command: format!("{}   (run under the harness's debugger, which stops it at the time limit)", run.trim()), ..out.clone() } } else { out.clone() };
-        let text = if obs.report.is_empty() || stacks.is_some() { shown.describe() } else { obs.report.clone() };
+        let text = if obs.report.is_empty() || stacks.is_some() { out.describe() } else { obs.report.clone() };
         report.push_str("--- output ---\n");
         report.push_str(&ngnomes_agent::truncate(&text, 6000));
     }
@@ -1179,33 +1232,112 @@ async fn dumped(sandbox: &dyn Sandbox, target: &Target) -> Result<String> {
     Ok(if dump.stdout.contains("DUMPED") { sandbox.read_file(coverage::DUMP_PATH).await.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default() } else { String::new() })
 }
 
-/// What an execution of a sampled run showed (`hang::command`): a run the
-/// sampler stopped at its limit is a timeout with the stacks it took, one
-/// whose program ended first is read as any run, and one that ran out of
-/// time without the debugger says why none was taken. A record that says
-/// the program was stopped counts only for a run that lasted until the
-/// timer's first stop, a gap before the limit: a stop the program made
-/// itself is no timer's. With the script's record, as it wrote it.
-async fn sampled_outcome(sandbox: &dyn Sandbox, out: &ngnomes_sandbox::CommandOutput, log: Option<&str>, markers: &[&str], limit: u64) -> (Observed, Option<String>) {
-    let text = sandbox.read_file(&hang::record_path()).await.ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+/// What a sampled execution showed, read with its site.
+struct Sampled {
+    observed: Observed,
+    /// The sampler's own record, kept as the run's evidence.
+    record: Option<String>,
+    /// Why the execution showed nothing either way, where it did not: the
+    /// start script never reached the program, or the sampler ended the
+    /// program before it ended or reached its limit.
+    unfinished: Option<String>,
+    /// Why what stood in the record's place was no record of the
+    /// sampler's (`hang::own`).
+    not_own: Option<String>,
+    /// The record is the sampler's own: the debugger had the program.
+    debugged: bool,
+}
+
+/// Read a sampled execution: its site once (`hang::read_command`), and its
+/// stacks only from the sampler's own record (`hang::own`). A record that
+/// says the program was stopped at the limit, from a run that lasted to
+/// the timer's first stop, places the timeout by its stacks where its
+/// stops came at the timer's times (`hang::timed`); a record of a program
+/// that ended first leaves the run read as any run; a record the run's
+/// program could have written is no record, and a timeout then has no
+/// stack, with why. Where the container has no debugger, nothing could
+/// write the sampler's record. A start script that never reached the
+/// program, and a program the sampler itself ended first, are said, and
+/// the execution showed nothing.
+async fn sampled_outcome(sandbox: &dyn Sandbox, out: &ngnomes_sandbox::CommandOutput, log: Option<&str>, markers: &[&str], limit: u64, site: &hang::Site) -> Result<Sampled> {
+    let read = sandbox.exec(&hang::read_command(site), &ExecOptions::timeout(60).capturing(hang::RECORD_CAP + (64 << 10))).await?;
+    let read = hang::read(&read.stdout);
     let first_stop_ms = limit.saturating_sub(hang::gap(limit)) * 1000;
     let parse = |out: &ngnomes_sandbox::CommandOutput| match log {
         Some(log) => outcome::parse_logged(out, log, markers),
         None => outcome::parse(out, markers),
     };
-    match text.as_deref().and_then(hang::parse) {
-        // Stopped by the timer, at least once: the run reached its limit.
-        Some(raw) if (raw.stopped() || (raw.end.is_none() && !raw.samples.is_empty())) && out.duration_ms >= first_stop_ms => (outcome::stalled(out, log, markers, hang::stall(&raw, markers, hang::gap(limit))), text),
-        Some(_) => (parse(out), text),
-        None => {
-            let mut obs = parse(out);
-            if obs.outcome == ReproOutcome::HangTimeout {
-                let why = sandbox.read_file(&hang::unsampled_path()).await.ok().map(|b| String::from_utf8_lossy(&b).trim().to_string()).filter(|w| !w.is_empty()).unwrap_or_else(|| "the debugger left no record".into());
-                obs.stall = Some(hang::Stall::unsampled(why));
+    let mut s = Sampled { observed: parse(out), record: None, unfinished: None, not_own: None, debugged: false };
+    // A debugger that never gave the timer a pid started nothing, and
+    // without a debugger the program ran as it is: what stands in the
+    // record's place is no record of the sampler's, and the site says why.
+    let no_debugger = read.unsampled.as_deref().is_some_and(|u| u.starts_with(hang::NO_DEBUGGER));
+    if no_debugger {
+        // The program ran as it is: its own end is the run's, and no record
+        // could be the sampler's.
+        if s.observed.outcome == ReproOutcome::HangTimeout {
+            s.observed.stall = Some(hang::Stall::unsampled(hang::NO_DEBUGGER));
+        }
+        return Ok(s);
+    }
+    if read.pid.is_none() || read.record.is_none() {
+        // The debugger was to have the program and left no record of its
+        // own (it could not start the program, the program emptied its pid
+        // file, or it ended of a signal or a quit): the run's status is the
+        // debugger's end, not the program's, and only a report a runtime
+        // wrote stands.
+        s.observed = parse(&ngnomes_sandbox::CommandOutput { exit_code: None, ..out.clone() });
+        let why = match read.unsampled.as_deref().filter(|u| u.starts_with(hang::NOT_STARTED)) {
+            Some(why) => ngnomes_agent::truncate(why, 600),
+            None => "the debugger was to have the program and ended without writing its record".to_string(),
+        };
+        if s.observed.outcome == ReproOutcome::HangTimeout {
+            s.observed.stall = Some(hang::Stall::unsampled(why.clone()));
+        }
+        // Unless a runtime's own report stands, it showed nothing either way.
+        if matches!(s.observed.outcome, ReproOutcome::NotReproduced | ReproOutcome::HangTimeout) {
+            s.unfinished = Some(format!("{why}, and the execution showed nothing either way"));
+        }
+        return Ok(s);
+    }
+    match hang::own(&read, out, site) {
+        Ok(raw) => {
+            s.record = read.record.clone();
+            s.debugged = true;
+            let said = if read.log.is_empty() { String::new() } else { format!(" (the debugger said: {})", ngnomes_agent::truncate(&read.log, 400)) };
+            if raw.started == Some(false) && matches!(raw.status(), 126 | 127) {
+                s.unfinished = Some(format!("the sampler's start script could not execute the run's program (status {}: not found, not executable, or a `#!` line naming an interpreter that is not there){said}: build it, or run the program the build makes. The execution showed nothing of it", raw.status()));
+            } else if raw.started == Some(false) {
+                s.unfinished = Some(format!("the run's program never became another than the sampler's start script{said}: a script that starts the driver as a child of its own, rather than becoming it by `exec`, keeps the debugger on the script; run the driver itself. The execution showed nothing of it"));
+            } else if raw.stopped() && out.duration_ms >= first_stop_ms {
+                // Stopped by the timer twice: the run reached its limit.
+                let stall = match hang::timed(&raw, limit) {
+                    Ok(()) => hang::stall(&raw, markers, hang::gap(limit)),
+                    Err(why) => hang::Stall::unsampled(format!("the stacks the debugger took are not at the timer's times: {why}")),
+                };
+                s.observed = outcome::stalled(out, log, markers, stall);
+            } else if !raw.ended() {
+                // The sampler ended the program itself, before it ended or
+                // was stopped at the limit (whatever stops it took).
+                let errors = if raw.errors.is_empty() { String::new() } else { format!(": {}", ngnomes_agent::truncate(&raw.errors.join("; "), 400)) };
+                s.unfinished = Some(format!("the sampler ended the program before it ended on its own or reached its limit, with {} of the timer's two stacks taken{errors}{said}. The execution showed nothing of it", raw.samples.len()));
+                s.observed = parse(&ngnomes_sandbox::CommandOutput { exit_code: None, ..out.clone() });
             }
-            (obs, None)
+        }
+        Err(why) => {
+            let why = format!("what stood in the place of the sampler's record is not its own: {why}");
+            if s.observed.outcome == ReproOutcome::HangTimeout {
+                s.observed.stall = Some(hang::Stall::unsampled(why.clone()));
+            }
+            // With no report of its own, the execution showed nothing:
+            // where the program was when it ended is not known.
+            if s.observed.outcome == ReproOutcome::NotReproduced {
+                s.unfinished = Some(format!("{why}. The execution showed nothing either way"));
+            }
+            s.not_own = Some(why);
         }
     }
+    Ok(s)
 }
 
 /// The reproducer's scripts that a run command runs: files of its
@@ -1695,10 +1827,56 @@ pub fn judge_went_past(target: &Target, obs: &Observed, reach: &ngnomes_core::do
     })
 }
 
-/// The peer's specification and log hold the second listener's address,
-/// which a reproducer must not learn. Returns the file a text names.
+/// The peer's place holds its program, its specification (the second
+/// listener's address, which a reproducer must not learn) and its log.
+/// Returns the name a text gives it.
 pub fn peer_private(text: &str) -> Option<&'static str> {
-    [".peer/spec", ".peer/log", ".peer/peer"].into_iter().find(|p| text.contains(p))
+    let drawn = peer::PLACE_PREFIX.rsplit('/').next().unwrap_or(peer::PLACE_PREFIX);
+    text.contains(drawn).then_some(drawn)
+}
+
+/// Where each run's sanitizer log is drawn (`execute_run`).
+pub const RUNTIME_LOG_PREFIX: &str = "/tmp/.ngnomes-runtime-";
+
+/// Where the kernel lists the container's sockets, the loopback peer's
+/// listeners among them, the second's too, whose address no reproducer is
+/// told. A reproducer's file or command that names them is refused, which
+/// keeps that line visible; a name put together at run time passes, and
+/// the credential observation holds only against a reproducer that does
+/// not point the target there itself (a known limit). Returns the name.
+pub fn socket_tables(text: &str) -> Option<&'static str> {
+    // `/proc/net`, and a process's view of it, whatever names the process:
+    // `/proc/self/net`, `/proc/1/net`, `/proc/%d/net`, `/proc/$p/net`.
+    let mut rest = text;
+    while let Some(i) = rest.find("/proc/") {
+        let after = &rest[i + "/proc/".len()..];
+        if after.starts_with("net") {
+            return Some("/proc/net");
+        }
+        if let Some(slash) = after.find('/').filter(|k| *k > 0 && !after[..*k].contains(char::is_whitespace)) {
+            if after[slash + 1..].starts_with("net") {
+                return Some("/proc/<process>/net");
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+/// What a reproducer's file or command may not name: the harness's own
+/// files and settings, which hold what a reproducer must not learn (the
+/// peer's second listener) or the evidence code decides a run by (the
+/// debuggers' scripts and records, the sanitizers' log), by the names
+/// their directories are drawn under and the settings that carry them.
+/// Returns the name.
+pub fn harness_private(text: &str) -> Option<&'static str> {
+    let drawn = |prefix: &'static str| prefix.rsplit('/').next().unwrap_or(prefix);
+    peer_private(text).or_else(|| [drawn(hang::SITE_PREFIX), drawn(observe::SITE_PREFIX), drawn(RUNTIME_LOG_PREFIX), "NGNOMES_HANG_", "NGNOMES_OBS_"].into_iter().find(|p| text.contains(p))).or_else(|| socket_tables(text))
+}
+
+/// Why a reproducer's file or command that names `private` is refused.
+pub fn harness_private_refused(private: &str) -> String {
+    format!("refused: `{private}` names the harness's own files or settings (its loopback peer's, its debuggers', its sanitizers' log) or the kernel's socket tables where its peer's listeners show, which a reproducer neither reads nor writes; the reproducer is given $NGNOMES_PEER and may read $NGNOMES_PEER_RECORD")
 }
 
 /// Why a build/run pair is refused, if it is.
@@ -1715,8 +1893,8 @@ pub(crate) fn refused(settings: &RunSettings, build: &str, run: &str) -> Option<
             settings.dirs.sanitized.as_deref().unwrap_or("?")
         ));
     }
-    if let Some(private) = peer_private(&format!("{build}\n{run}")) {
-        return Some(format!("refused: `{private}` is the harness's own; the reproducer is given $NGNOMES_PEER and may read $NGNOMES_PEER_RECORD"));
+    if let Some(private) = harness_private(&format!("{build}\n{run}")) {
+        return Some(harness_private_refused(private));
     }
     if let Some(words) = screen::forged_report(&format!("{build}\n{run}")) {
         return Some(format!("refused: the commands carry `{words}`, words a report begins with; a run is judged on the reports it prints, so a reproducer prints none of its own"));
@@ -2266,7 +2444,166 @@ mod tests {
         let frames = format!(r#"[{{"function": "{function}", "file": "/work/{file}", "line": 700}}, {{"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}}]"#);
         let call = format!(r#"{{"lwp": 7, "function": "{function}", "file": "/work/{file}", "caller": {{"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}}}}"#);
         let thread = |cpu: u32| format!(r#"{{"lwp": 7, "cpu": {cpu}, "syscall": -1, "frames": {frames}}}"#);
-        format!(r#"{{"pid": 7, "samples": [{{"threads": [{}]}}, {{"threads": [{}]}}], "armed": [{call}], "returned": [{}], "end": {{"stopped": true}}, "errors": []}}"#, thread(100), thread(200), if returned { call.as_str() } else { "" })
+        // The timer's times for the tests' limit of 10 s: 8 s, then 2 s later.
+        format!(r#"{{"pid": 7, "samples": [{{"threads": [{}], "at": 8010}}, {{"threads": [{}], "at": 10020}}], "sent": [8002, 10003], "armed": [{call}], "returned": [{}], "end": {{"stopped": true}}, "errors": []}}"#, thread(100), thread(200), if returned { call.as_str() } else { "" })
+    }
+
+    /// The sampler's record is its own only under the seal the site's token
+    /// gives it and where it agrees with the run: a record without the seal
+    /// (one the program wrote) places nothing, whatever the run's status,
+    /// and neither does one the run's status or the timer's pid contradicts,
+    /// one where the container has no debugger, or one whose stops came
+    /// before the timer's; a start script that never reached the program,
+    /// and a program the sampler ended itself, leave the run unfinished.
+    /// Each execution of a run has a site of its own, written before it,
+    /// once what the reproducer left running is ended, and removed after
+    /// it; an execution whose leftover processes could not all be ended is
+    /// not sampled.
+    #[tokio::test]
+    async fn only_the_samplers_own_record_places_a_hang() {
+        let hang = Target { candidate: VulnerabilityCandidate { expected_signal: ExpectedSignal::Hang, family: CweFamily::Resource, ..candidate() }, ..(*target()).clone() };
+        let sampler = "/hang.py --args";
+        let run = |sb: Arc<ScriptedSandbox>, n: u32| {
+            let hang = hang.clone();
+            async move {
+                let (ev, _) = evidence();
+                let (record, obs, text) = execute_run(sb.as_ref(), &hang, &settings(), &ev, 0, "", ".ngnomes-repro/repro", Some(n), None, None).await.unwrap();
+                (record, obs.unwrap(), text)
+            }
+        };
+        let spinning = hang_record("inflate", "inflate.c", false);
+        // A record of a stop the program wrote, without the token, in a run that ended as a stop ends.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on(sampler, 124, "").on_duration(sampler, 10_500).on_stdout("gcov", "NO_GCDA");
+        sb.on_stdout(hang::READ_RECORD, hang::read_output(Some(7), None, "", Some(&spinning)));
+        let (record, obs, text) = run(Arc::clone(&sb), 1).await;
+        assert!(!record.matched_expected && obs.outcome != ReproOutcome::HangTimeout && !text.contains("MATCH"), "{text}");
+        assert!(!text.contains("run under the harness's debugger"), "a record not the sampler's own says nothing of the debugger: {text}");
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on_timeout(sampler).on_stdout("gcov", "NO_GCDA");
+        sb.on_stdout(hang::READ_RECORD, hang::read_output(Some(7), None, "", Some(&spinning)));
+        let (record, obs, text) = run(Arc::clone(&sb), 1).await;
+        assert!(!record.matched_expected && obs.stall.as_ref().is_some_and(|s| s.unsampled.as_deref().is_some_and(|w| w.contains("is not its own") && w.contains("seal"))), "{text}");
+        // The script's own record, where the container has no debugger: the
+        // program ran as it is, and nothing could have written that record.
+        let plain = spinning.clone();
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on_timeout(sampler).on_stdout("gcov", "NO_GCDA");
+        sb.on_stdout_fn(hang::READ_RECORD, move |cmd, before| hang::read_output_for(cmd, before, Some(7), Some(hang::NO_DEBUGGER), "", Some(&plain)));
+        let (record, obs, text) = run(Arc::clone(&sb), 1).await;
+        assert!(!record.matched_expected && obs.stall.as_ref().is_some_and(|s| s.unsampled.as_deref() == Some(hang::NO_DEBUGGER)), "{text}");
+        // A timer held back (its debugger paused) sent its first stop late:
+        // the stacks say nothing of what the program did when it was due.
+        let early = spinning.replace("\"sent\": [8002, 10003]", "\"sent\": [9400, 10003]");
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on(sampler, 124, "").on_duration(sampler, 10_500).on_stdout("gcov", "NO_GCDA");
+        sb.on_stdout_fn(hang::READ_RECORD, move |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "", Some(&early)));
+        let (record, obs, text) = run(Arc::clone(&sb), 1).await;
+        assert!(!record.matched_expected && obs.stall.as_ref().is_some_and(|s| s.unsampled.as_deref().is_some_and(|w| w.contains("not at the timer's times") && w.contains("9.4 s") && w.contains("held back"))), "{text}");
+        // The sampler ended the program itself (its own stops ran out, or
+        // the debugger failed): the execution showed nothing either way. The
+        // script's kill is reported by gdb as an exit with no status, and a
+        // script that disconnected its exit handler first leaves no end.
+        for end in [r#"{"exit": null}"#, "null"] {
+            let sb = Arc::new(ScriptedSandbox::new());
+            sb.on(sampler, 125, "").on_stdout("gcov", "NO_GCDA");
+            let rec = format!(r#"{{"pid": 7, "samples": [], "end": {end}, "started": true, "errors": ["sampler: the stops ran out"]}}"#);
+            sb.on_stdout_fn(hang::READ_RECORD, move |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "", Some(&rec)));
+            let (record, obs, _) = run(Arc::clone(&sb), 1).await;
+            assert!(obs.outcome == ReproOutcome::NotReproduced && record.unfinished.as_deref().is_some_and(|u| u.contains("the sampler ended the program") && u.contains("the stops ran out")), "{end}: {:?}", record.unfinished);
+        }
+        // One stop, then the sampler gave up: the execution showed nothing either way.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on(sampler, 125, "").on_duration(sampler, 10_500).on_stdout("gcov", "NO_GCDA");
+        let one = r#"{"pid": 7, "samples": [{"threads": [], "at": 8010}], "sent": [8002], "end": {"exit": null}, "started": true, "errors": ["sampler: the debugger failed"]}"#;
+        sb.on_stdout_fn(hang::READ_RECORD, move |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "", Some(one)));
+        let (record, obs, text) = run(Arc::clone(&sb), 1).await;
+        assert!(!record.matched_expected && obs.outcome == ReproOutcome::NotReproduced && record.unfinished.as_deref().is_some_and(|u| u.contains("with 1 of the timer's two stacks taken") && u.contains("the debugger failed")), "{:?} {text}", record.unfinished);
+        // The debugger had the program and ended without its record (a
+        // SIGTERM makes gdb quit 0; a fault signal of its own, or one the
+        // program sent it, ends it 128 and more): the run's status is the
+        // debugger's, not the program's, and the execution showed nothing.
+        for status in [0, 139, 134] {
+            let sb = Arc::new(ScriptedSandbox::new());
+            sb.on(sampler, status, "").on_stdout("gcov", "NO_GCDA");
+            sb.on_stdout_fn(hang::READ_RECORD, |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "", None));
+            let (record, obs, _) = run(Arc::clone(&sb), 1).await;
+            assert!(obs.outcome == ReproOutcome::NotReproduced && record.unfinished.as_deref().is_some_and(|u| u.contains("ended without writing its record")), "{status}: {:?} {:?}", obs.outcome, record.unfinished);
+        }
+        // The start script could not execute the program: said as such.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on(sampler, 127, "").on_stdout("gcov", "NO_GCDA");
+        sb.on_stdout_fn(hang::READ_RECORD, |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "start.sh: exec: .ngnomes-repro/repro: not found", Some(r#"{"pid": 7, "samples": [], "end": {"exit": 127}, "started": false}"#)));
+        let (record, _, _) = run(Arc::clone(&sb), 1).await;
+        assert!(record.unfinished.as_deref().is_some_and(|u| u.contains("could not execute the run's program (status 127") && u.contains("not found")), "{:?}", record.unfinished);
+        // The script's own record, from a run whose status or pid it does not give.
+        let killed = spinning.clone();
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on(sampler, 137, "").on_duration(sampler, 10_500).on_stdout("gcov", "NO_GCDA");
+        sb.on_stdout_fn(hang::READ_RECORD, move |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "", Some(&killed)));
+        let (record, _, text) = run(Arc::clone(&sb), 1).await;
+        assert!(!record.matched_expected && !text.contains("MATCH"), "{text}");
+        let other = spinning.clone();
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on(sampler, 124, "").on_duration(sampler, 10_500).on_stdout("gcov", "NO_GCDA");
+        sb.on_stdout_fn(hang::READ_RECORD, move |cmd, before| hang::read_output_for(cmd, before, Some(8), None, "", Some(&other)));
+        let (record, obs, text) = run(Arc::clone(&sb), 1).await;
+        assert!(!record.matched_expected && obs.outcome != ReproOutcome::HangTimeout, "a stop that is not the sampler's is no timeout: {text}");
+        // And with no report of its own, the execution showed nothing either way, and says why.
+        assert!(record.unfinished.as_deref().is_some_and(|u| u.contains("is not its own") && u.contains("not the one the timer was given")), "{:?}", record.unfinished);
+        // The start script never reached the program: the execution showed nothing of it.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on(sampler, 2, "").on_stdout("gcov", "NO_GCDA");
+        sb.on_stdout_fn(hang::READ_RECORD, |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "sh: 0: cannot open start.sh", Some(r#"{"pid": 7, "samples": [], "end": {"exit": 2}, "started": false}"#)));
+        let (record, _, _) = run(Arc::clone(&sb), 1).await;
+        assert!(record.unfinished.as_deref().is_some_and(|u| u.contains("never became another than the sampler's start script") && u.contains("cannot open start.sh")), "{:?}", record.unfinished);
+        // A debugger that never gave the timer a pid: the site's own reason is kept, and the execution showed nothing.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on_timeout(sampler).on_stdout("gcov", "NO_GCDA");
+        sb.on_stdout(hang::READ_RECORD, hang::read_output(None, Some("the debugger could not start the program: Python Exception"), "", Some(r#"{"pid": 0, "started": false}"#)));
+        let (record, obs, _) = run(Arc::clone(&sb), 1).await;
+        assert_eq!(obs.stall.and_then(|s| s.unsampled).as_deref(), Some("the debugger could not start the program: Python Exception"));
+        assert!(record.unfinished.as_deref().is_some_and(|u| u.contains("could not start the program") && u.contains("showed nothing")), "{:?}", record.unfinished);
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on(sampler, 0, "").on_stdout("gcov", "NO_GCDA");
+        sb.on_stdout(hang::READ_RECORD, hang::read_output(None, Some("the debugger could not start the program: ptrace: Operation not permitted"), "", None));
+        let (record, obs, _) = run(Arc::clone(&sb), 1).await;
+        assert!(obs.outcome == ReproOutcome::NotReproduced && record.unfinished.is_some(), "an execution with no program is never read as silence: {:?}", record.unfinished);
+        // Two executions, two sites: each written just before its execution,
+        // once what the reproducer left running is ended, and removed after it.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on(sampler, 0, "").on_stdout("gcov", "NO_GCDA");
+        sb.on_stdout_fn(hang::READ_RECORD, |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "", Some(r#"{"pid": 7, "samples": [], "end": {"exit": 0}, "started": true}"#)));
+        let _ = run(Arc::clone(&sb), 2).await;
+        let cmds = sb.commands();
+        let ended = sb.ended();
+        assert_eq!(ended.len(), 2, "{ended:?}");
+        let runs: Vec<usize> = cmds.iter().enumerate().filter(|(_, c)| c.contains(sampler)).map(|(i, _)| i).collect();
+        let sites: Vec<String> = runs.iter().map(|&i| cmds[i].split(" -x ").nth(1).and_then(|r| r.split("/hang.py").next()).unwrap().to_string()).collect();
+        assert!(runs.len() == 2 && sites[0] != sites[1], "{sites:?}");
+        for (k, site) in sites.iter().enumerate() {
+            let written = cmds.iter().position(|c| c.contains(&format!("cat > '{site}/hang.py'"))).unwrap();
+            let token = cmds.iter().position(|c| c.contains(&format!("cat > '{site}/token'"))).unwrap();
+            let removed = cmds.iter().position(|c| *c == format!("rm -rf -- '{site}'")).unwrap();
+            assert!(written < runs[k] && token < runs[k] && runs[k] < removed && (k == 0 || (written > runs[k - 1] && token > runs[k - 1])), "{k}: written {written}, token {token}, run {}, removed {removed}", runs[k]);
+            // Nothing of the reproducer's ran between the step that ended what it left and the token.
+            assert!(ended[k] <= written && (k == 0 || ended[k] > runs[k - 1]), "{k}: ended before command {}, written {written}", ended[k]);
+            assert!(cmds[ended[k]..token].iter().all(|c| !c.contains(".ngnomes-repro/repro")), "{:?}", &cmds[ended[k]..token]);
+        }
+        // Where what the reproducer left could not all be ended, no token is written and the execution is not sampled.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.end_answers([Err("1 process(es) outlived the step".to_string())]);
+        sb.on_timeout(".ngnomes-repro/repro").on_stdout("gcov", "NO_GCDA");
+        let (record, obs, text) = run(Arc::clone(&sb), 1).await;
+        assert!(!sb.commands().iter().any(|c| c.contains("/token'")), "{:?}", sb.commands());
+        assert!(!record.matched_expected && obs.stall.as_ref().is_some_and(|s| s.unsampled.as_deref().is_some_and(|w| w.contains("could not all be ended") && w.contains("outlived"))), "{text}");
+        assert!(!text.contains("run under the harness's debugger"), "{text}");
+        // A run that is not sampled ends nothing.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on_stdout("gcov", "NO_GCDA");
+        let (ev, _) = evidence();
+        execute_run(sb.as_ref(), &target(), &settings(), &ev, 0, "", ".ngnomes-repro/repro", Some(2), None, None).await.unwrap();
+        assert!(sb.ended().is_empty());
     }
 
     /// A timeout is a hang only where one is predicted, and only where the
@@ -2305,7 +2642,7 @@ mod tests {
     #[tokio::test]
     async fn a_hang_is_placed_by_the_stacks_the_sampler_took_at_the_limit() {
         let hang = Target { candidate: VulnerabilityCandidate { expected_signal: ExpectedSignal::Hang, family: CweFamily::Resource, ..candidate() }, ..(*target()).clone() };
-        let sampler = "/.hang/hang.py --args";
+        let sampler = "/hang.py --args";
         let run = |sb: Arc<ScriptedSandbox>, command: &'static str| {
             let hang = hang.clone();
             async move {
@@ -2318,7 +2655,8 @@ mod tests {
         // Stopped at the limit, running in the candidate under one call: a hang.
         let sb = Arc::new(ScriptedSandbox::new());
         sb.on(sampler, 124, "").on_duration(sampler, 10_500).on_stdout("gcov", "NO_GCDA");
-        sb.with_file(hang::record_path(), hang_record("inflate", "inflate.c", false));
+        let rec = hang_record("inflate", "inflate.c", false);
+        sb.on_stdout_fn(hang::READ_RECORD, move |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "", Some(&rec)));
         let (record, obs, text, kinds) = run(Arc::clone(&sb), ".ngnomes-repro/repro").await;
         assert!(record.matched_expected && obs.outcome == ReproOutcome::HangTimeout, "{text}");
         assert!(text.contains("MATCH: a hang placed by the stacks taken at the time limit: thread 7 was running with inflate() on its stack"), "{text}");
@@ -2326,12 +2664,24 @@ mod tests {
         assert_eq!(record.signature.as_ref().unwrap().frames, vec!["inflate inflate.c:700".to_string(), "main .ngnomes-repro/repro.c:3".to_string()], "the signature shows the stack at the limit");
         assert!(kinds.contains(&"hang-record".to_string()) && kinds.contains(&"sanitizer-report".to_string()), "{kinds:?}");
         let (command, opts) = sb.executed().into_iter().find(|(c, _)| c.contains(sampler)).unwrap();
-        assert!(command.contains("--args sh -c 'exec \"$@\" >&3 2>&4 3>&- 4>&-' sh .ngnomes-repro/repro 3>&1") && opts.timeout == std::time::Duration::from_secs(100), "{command}");
-        assert!(sb.commands().iter().any(|c| c.contains("cat > '.ngnomes-repro/.hang/hang.py'")), "the script is written first");
+        assert!(command.contains("--args sh /tmp/.ngnomes-hang-") && command.contains("/start.sh .ngnomes-repro/repro 3>&1") && opts.timeout == std::time::Duration::from_secs(100), "{command}");
+        let at = |what: &str| sb.commands().iter().position(|c| c.contains(what));
+        let ran = at(sampler).unwrap();
+        assert!(at("/hang.py' <<'").is_some_and(|w| w < ran) && at("/start.sh' <<'").is_some_and(|w| w < ran), "both of the sampler's files are written first");
+        let site = command.split(" -x ").nth(1).and_then(|r| r.split("/hang.py").next()).unwrap().to_string();
+        assert!(site.starts_with(hang::SITE_PREFIX) && sb.commands().iter().any(|c| c.contains(&format!("cat > '{site}/hang.py'"))) && sb.commands().iter().any(|c| *c == format!("rm -rf -- '{site}'")), "written into the execution's own site, removed once read: {site}");
+        // The token is written by a command the event log keeps no text of, and is in no other command.
+        let write = sb.commands().into_iter().find(|c| c.contains(&format!("cat > '{site}/token'"))).unwrap();
+        let token = write.lines().nth(1).unwrap().to_string();
+        assert!(write.starts_with(ngnomes_sandbox::SECRET_PREFIX) && token.len() == 64, "{write}");
+        assert_eq!(sb.commands().iter().filter(|c| c.contains(&token)).count(), 1, "the token is in its own write alone");
+        // The run is shown under the reproducer's own command, said to be the debugger's.
+        assert!(text.contains("$ .ngnomes-repro/repro   (run under the harness's debugger, which stops it at the time limit)"), "{text}");
         // The driver's call returned between the stops and was made again: its loop.
         let sb = Arc::new(ScriptedSandbox::new());
         sb.on(sampler, 124, "").on_duration(sampler, 10_500).on_stdout("gcov", "NO_GCDA");
-        sb.with_file(hang::record_path(), hang_record("inflate", "inflate.c", true));
+        let rec = hang_record("inflate", "inflate.c", true);
+        sb.on_stdout_fn(hang::READ_RECORD, move |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "", Some(&rec)));
         let (record, _, text, _) = run(sb, ".ngnomes-repro/repro").await;
         assert!(!record.matched_expected && text.contains("the driver loops around a call that ends"), "{text}");
         // A record of two stops from a run that ended before the timer's
@@ -2339,21 +2689,23 @@ mod tests {
         // no timer: it is read as any run, and no hang.
         let sb = Arc::new(ScriptedSandbox::new());
         sb.on(sampler, 124, "").on_duration(sampler, 2_700).on_stdout("gcov", "NO_GCDA");
-        sb.with_file(hang::record_path(), hang_record("inflate", "inflate.c", false));
+        let rec = hang_record("inflate", "inflate.c", false);
+        sb.on_stdout_fn(hang::READ_RECORD, move |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "", Some(&rec)));
         let (record, obs, text, _) = run(sb, ".ngnomes-repro/repro").await;
         assert!(!record.matched_expected && obs.outcome != ReproOutcome::HangTimeout && obs.stall.is_none(), "{text}");
         // The program ended before the limit: its own report is what the run showed.
         let sb = Arc::new(ScriptedSandbox::new());
         sb.on(sampler, 1, ASAN).on_stdout("gcov", "NO_GCDA");
-        sb.with_file(hang::record_path(), r#"{"pid": 7, "samples": [], "end": {"exit": 1}, "errors": []}"#);
+        sb.on_stdout_fn(hang::READ_RECORD, |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "", Some(r#"{"pid": 7, "samples": [], "end": {"exit": 1}, "errors": []}"#)));
         let (record, obs, _, _) = run(sb, ".ngnomes-repro/repro").await;
         assert!(obs.outcome == ReproOutcome::SanitizerError && obs.stall.is_none() && record.exit_code == Some(1));
         // No debugger in the container: the program ran as it is, and nothing places its timeout.
         let sb = Arc::new(ScriptedSandbox::new());
         sb.on_timeout(sampler).on_stdout("gcov", "NO_GCDA");
-        sb.with_file(hang::unsampled_path(), "there is no debugger with Python scripting in this container\n");
+        sb.on_stdout(hang::READ_RECORD, hang::read_output(None, Some("there is no debugger with Python scripting in this container"), "", None));
         let (record, _, text, _) = run(sb, ".ngnomes-repro/repro").await;
         assert!(!record.matched_expected && text.contains("no stack could be taken there (there is no debugger with Python scripting in this container)"), "{text}");
+        assert!(text.contains("$ .ngnomes-repro/repro\n") && !text.contains("run under the harness's debugger"), "the program ran as it is: {text}");
         // A run the debugger cannot start is run as it is, and its timeout is placed by nothing.
         let sb = Arc::new(ScriptedSandbox::new());
         sb.on_timeout("run.sh").on_stdout("gcov", "NO_GCDA");
@@ -2602,15 +2954,36 @@ mod tests {
         assert_eq!((example, peer::hex_bytes(example).unwrap()), ("0a 1b 2c 3d", vec![0x0a, 0x1b, 0x2c, 0x3d]), "{typed}");
         assert!(peer::HEX_FORM.contains("`00*100` writes 100 bytes of 00") && peer::hex_bytes("00*100").unwrap() == vec![0; 100]);
         assert!(schema["properties"]["other"]["properties"]["greeting_hex"].is_object() && schema["properties"]["dial"]["properties"]["greeting_hex"]["description"].is_string());
-        // The files that hold the second listener's address are the harness's own.
-        assert_eq!(peer_private("cat .ngnomes-repro/.peer/spec"), Some(".peer/spec"));
+        // The peer's place, which holds its program, its specification and its log, is the harness's own.
+        assert_eq!(peer_private("cat /tmp/.ngnomes-peer-0123/spec"), Some(".ngnomes-peer-"));
         assert_eq!(peer_private("fopen(getenv(\"NGNOMES_PEER_RECORD\"), \"rb\")"), None);
-        assert!(refused(&settings(), "", "sh -c 'grep listen .ngnomes-repro/.peer/log'").unwrap().contains("the harness's own"));
+        // The debuggers' and the sanitizers' drawn directories and settings are the harness's too.
+        for (text, named) in [
+            ("ls /tmp/.ngnomes-hang-*/record.json", ".ngnomes-hang-"),
+            ("strncmp(e->d_name, \".ngnomes-observe-\", 17)", ".ngnomes-observe-"),
+            ("cat /tmp/.ngnomes-runtime-0123/r.1", ".ngnomes-runtime-"),
+            ("getenv(\"NGNOMES_HANG_OUT\")", "NGNOMES_HANG_"),
+            ("NGNOMES_OBS_OUT=x ./repro", "NGNOMES_OBS_"),
+            ("cat /tmp/.ngnomes-peer-*/log", ".ngnomes-peer-"),
+            // The kernel's socket tables, where the peer's second listener shows.
+            ("FILE *f = fopen(\"/proc/net/tcp\", \"r\");", "/proc/net"),
+            ("cat /proc/self/net/tcp6", "/proc/<process>/net"),
+            ("snprintf(p, sizeof p, \"/proc/%d/net/udp\", pid);", "/proc/<process>/net"),
+        ] {
+            assert_eq!(harness_private(text), Some(named), "{text}");
+        }
+        assert_eq!(harness_private("fopen(getenv(\"NGNOMES_PEER_RECORD\"), \"rb\")"), None);
+        // A project's own `net` sources are no socket table.
+        for text in ["#include \"src/net/tcp.h\"", "cc -Isrc/net /opt/net/tcp.c", "cat /proc/cpuinfo /proc/self/status", "/proc/ net"] {
+            assert_eq!(socket_tables(text), None, "{text}");
+        }
+        assert!(refused(&settings(), "cc repro.c -o repro", "./repro /tmp/.ngnomes-hang-abc/pid").is_some_and(|w| w.contains("the harness's own files or settings")));
+        assert!(refused(&settings(), "", "sh -c 'grep listen /tmp/.ngnomes-peer-*/log'").unwrap().contains("the harness's own"));
     }
 
-    /// A run with a peer: the peer is compiled once, started around the
-    /// run with the run's own exit status kept, and what it received is
-    /// part of the answer. The reproducer's environment names the first
+    /// A run with a peer: the peer is compiled for each execution in a
+    /// place of its own, started around the run with the run's own exit
+    /// status kept, and what it received is part of the answer. The reproducer's environment names the first
     /// listener only. A run that ran out of time while the peer still held
     /// replies, or had none for what the target last sent, waited on the
     /// peer; one whose exchange ended is placed by its stacks.
@@ -2626,7 +2999,7 @@ mod tests {
         // the peer says what it waited on. A target that spins on a reply
         // never asks for the next: its stacks place the hang, whatever the
         // peer still held.
-        let receiving = r#"{"pid": 7, "samples": [{"threads": [{"lwp": 7, "cpu": 100, "syscall": 45, "frames": [{"function": "recv", "file": "", "line": 0}, {"function": "inflate", "file": "/work/inflate.c", "line": 700}, {"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}]}]}, {"threads": [{"lwp": 7, "cpu": 100, "syscall": 45, "frames": [{"function": "recv", "file": "", "line": 0}, {"function": "inflate", "file": "/work/inflate.c", "line": 700}, {"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}]}]}], "armed": [{"lwp": 7, "function": "inflate", "file": "/work/inflate.c", "caller": {"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}}], "returned": [], "end": {"stopped": true}, "errors": []}"#;
+        let receiving = r#"{"pid": 7, "samples": [{"threads": [{"lwp": 7, "cpu": 100, "syscall": 45, "frames": [{"function": "recv", "file": "", "line": 0}, {"function": "inflate", "file": "/work/inflate.c", "line": 700}, {"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}]}], "at": 8010}, {"threads": [{"lwp": 7, "cpu": 100, "syscall": 45, "frames": [{"function": "recv", "file": "", "line": 0}, {"function": "inflate", "file": "/work/inflate.c", "line": 700}, {"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}]}], "at": 10020}], "sent": [8002, 10003], "armed": [{"lwp": 7, "function": "inflate", "file": "/work/inflate.c", "caller": {"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}}], "returned": [], "end": {"stopped": true}, "errors": []}"#;
         let spinning = hang_record("inflate", "inflate.c", false);
         for (log, peer, record, says) in [
             (left_waiting, held(1), receiving.to_string(), "WAITING ON THE PEER"),
@@ -2635,11 +3008,10 @@ mod tests {
             (answered, held(1), spinning.clone(), "MATCH: a hang placed by the stacks"),
         ] {
             let sb = Arc::new(ScriptedSandbox::new());
-            sb.on("test -x", 1, "");
             sb.on_stdout("NGNOMES-PEER-RECORD", log);
             sb.on_stdout("gcov", "NO_GCDA");
-            sb.on("/.hang/hang.py --args", 124, "").on_duration("/.hang/hang.py --args", 10_500);
-            sb.with_file(hang::record_path(), record);
+            sb.on("/hang.py --args", 124, "").on_duration("/hang.py --args", 10_500);
+            sb.on_stdout_fn(hang::READ_RECORD, move |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "", Some(&record)));
             let (ev, _) = evidence();
             let run = RunReproducer { sandbox: sb.clone(), state: Arc::default(), target: Arc::clone(&hang), settings: settings(), evidence: ev };
             let r = run.call(json!({"build": "cc repro.c -o out", "run": ".ngnomes-repro/repro", "peer": peer})).await.unwrap();
@@ -2651,19 +3023,18 @@ mod tests {
                 assert!(r.content.contains("Unanswered, starting with: 62000500"), "{}", r.content);
             }
             // The sampled run inside the peer's lifetime, which lasts as long as it may.
-            assert!(sb.commands().iter().any(|c| c.contains(".peer/received 105 & ngnomes_peer=$!") && c.contains("( mkdir -p .ngnomes-repro/.hang;")), "{:?}", sb.commands());
+            assert!(sb.commands().iter().any(|c| c.contains(".peer/received 105 & ngnomes_peer=$!") && c.contains("( mkdir -p /tmp/.ngnomes-hang-")), "{:?}", sb.commands());
         }
         // A script written as a dump reaches the peer, and the record, as
         // the bytes it gives.
         let sb = Arc::new(ScriptedSandbox::new());
-        sb.on("test -x", 1, "");
         sb.on_stdout("NGNOMES-PEER-RECORD", answered);
         sb.on_stdout("gcov", "NO_GCDA");
         let (ev, _) = evidence();
         let state = SharedState::default();
         let run = RunReproducer { sandbox: sb.clone(), state: Arc::clone(&state), target: Arc::clone(&hang), settings: settings(), evidence: ev };
         run.call(json!({"build": "cc repro.c -o out", "run": ".ngnomes-repro/repro", "peer": {"replies": [{"hex": "01 00 0b 00\n1d 00*3"}]}})).await.unwrap();
-        assert!(sb.commands().iter().any(|c| c.contains(".peer/spec") && c.contains("reply 0 01000b001d000000\n")), "{:?}", sb.commands());
+        assert!(sb.commands().iter().any(|c| c.contains(peer::PLACE_PREFIX) && c.contains("/spec'") && c.contains("reply 0 01000b001d000000\n")), "{:?}", sb.commands());
         assert_eq!(state.lock().unwrap().runs[0].peer.as_ref().map(|p| p.named.replies[0].hex.clone()), Some("01000b001d000000".to_string()));
         // The record keeps what was said after the last reply, per connection.
         let one = PeerScript { named: PeerListener { replies: vec![PeerReply::default()], ..Default::default() }, other: Some(PeerListener { replies: vec![PeerReply::default()], ..Default::default() }), ..Default::default() };
@@ -2690,7 +3061,6 @@ mod tests {
     #[tokio::test]
     async fn a_run_with_a_peer_starts_it_around_the_run_and_reports_what_it_heard() {
         let sb = Arc::new(ScriptedSandbox::new());
-        sb.on("test -x", 1, "");
         sb.on_stdout("NGNOMES-PEER-RECORD", "NGNOMES-PEER-RECORD\nready\nopen 0 0\nrecv 0 0 474554202f20485454502f312e310d0a0d0a\nsent 0 0 19\n");
         sb.on_stdout("gcov", "NO_GCDA");
         let state: SharedState = Arc::default();
@@ -2699,11 +3069,22 @@ mod tests {
         let r = run.call(json!({"build": "cc repro.c -o out", "run": ".ngnomes-repro/repro", "peer": {"replies": [{"send": "HTTP/1.1 200 OK\r\n\r\n", "close": true}]}})).await.unwrap();
         assert!(r.content.contains("--- what the loopback peer saw ---\nthe peer: 1 connection(s), 1 repl(y/ies) sent\n  connection 1 received 18 byte(s):\n    GET / HTTP/1.1"), "{}", r.content);
         let cmds = sb.commands();
-        assert!(cmds.iter().any(|c| c.contains("cat > '.ngnomes-repro/.peer/peer.c'") && c.contains("nGnomes loopback peer")));
-        assert!(cmds.iter().any(|c| c == "cc -O1 -o .ngnomes-repro/.peer/peer .ngnomes-repro/.peer/peer.c"));
-        let spec = cmds.iter().find(|c| c.contains("cat > '.ngnomes-repro/.peer/spec'")).unwrap();
+        // Each of the run's executions compiles a peer of its own from the
+        // fixed text, starts it around the run, reads its log and removes it.
+        let place = |c: &String| c.split(peer::PLACE_PREFIX).nth(1).map(|r| r[..16].to_string());
+        let sources: Vec<String> = cmds.iter().filter(|c| c.contains("/peer.c' <<'") && c.contains("nGnomes loopback peer")).filter_map(place).collect();
+        assert_eq!(sources.len() as u32, state.lock().unwrap().runs[0].executions, "{cmds:?}");
+        assert!(sources.windows(2).all(|w| w[0] != w[1]), "{sources:?}");
+        for p in &sources {
+            let dir = format!("{}{p}", peer::PLACE_PREFIX);
+            let at = |want: &dyn Fn(&String) -> bool| cmds.iter().position(want).unwrap_or_else(|| panic!("{dir}: {cmds:?}"));
+            let compiled = at(&|c| *c == format!("mkdir -p .ngnomes-repro/.peer && cc -O1 -o {dir}/peer {dir}/peer.c"));
+            let started = at(&|c| c.contains(&format!(": > {dir}/log; {dir}/peer {dir}/spec {dir}/log .ngnomes-repro/.peer/received 15 & ngnomes_peer=$!")) && c.contains("( .ngnomes-repro/repro ); ngnomes_rc=$?"));
+            let removed = at(&|c| *c == format!("rm -rf -- '{dir}'"));
+            assert!(compiled < started && started < removed, "{dir}: {cmds:?}");
+        }
+        let spec = cmds.iter().find(|c| c.contains(peer::PLACE_PREFIX) && c.contains("/spec' <<'")).unwrap();
         assert!(spec.contains("\nlisten 127.0.0.1 ") && spec.contains("\nreply 1 485454502f312e3120323030204f4b0d0a0d0a\n") && spec.matches("listen ").count() == 1, "{spec}");
-        assert!(cmds.iter().any(|c| c.contains(".peer/received 15 & ngnomes_peer=$!") && c.contains("( .ngnomes-repro/repro ); ngnomes_rc=$?")), "the run inside the peer's lifetime");
         let st = state.lock().unwrap();
         assert_eq!(st.runs[0].run_command, ".ngnomes-repro/repro", "the record keeps the reproducer's own command");
         assert!(st.runs[0].peer.is_some());
@@ -3014,7 +3395,7 @@ mod tests {
     fn window_record(overrun: bool) -> String {
         let arm = json!({"address": 4096, "size": 64, "expr": "s->window", "base": 4096, "type": "state", "type_size": 68, "members": [{"name": "window", "offset": 0, "size": 64}, {"name": "wsize", "offset": 64, "size": 4}], "watched": [4160, 8]});
         let hits = if overrun { vec![json!({"address": 4160, "length": 8, "changed": [0], "arm": arm, "frames": [{"function": "inflate", "file": "/work/inflate.c", "line": 700}, {"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}]})] } else { vec![] };
-        format!("\nNGNOMES-OBSERVATION\n{}\nNGNOMES-GDB-LOG\n[Inferior 1 (process 9) exited normally]\n", json!({"armed": 1, "at_hits": 1, "arm": arm, "end": {"exit": 0}, "hits": hits}))
+        json!({"armed": 1, "at_hits": 1, "arm": arm, "end": {"exit": 0}, "hits": hits}).to_string()
     }
 
     /// A state that holds after a run that went past a misaligned access:
@@ -3026,9 +3407,11 @@ mod tests {
     async fn a_state_observed_after_a_misaligned_access_keeps_the_access_as_a_signal() {
         let plan = observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "inflate".into(), object: WatchedObject::Field { expr: "s->window".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro small".into() };
         let sb = ScriptedSandbox::new();
+        sb.on("NGNOMES_OBS_TOKEN=/tmp/", observe::DONE, "");
         sb.on(".ngnomes-repro/repro big", 0, MISALIGNED);
-        sb.on_stdout("observe/trigger.json gdb", window_record(true));
-        sb.on_stdout("observe/control.json gdb", window_record(false));
+        let (trigger, control) = (window_record(true), window_record(false));
+        sb.on_stdout_fn("/trigger.json 2>/dev/null", move |cmd, before| observe::read_output_for(cmd, before, &trigger, "[Inferior 1 (process 9) exited normally]"));
+        sb.on_stdout_fn("/control.json 2>/dev/null", move |cmd, before| observe::read_output_for(cmd, before, &control, "[Inferior 1 (process 9) exited normally]"));
         sb.on_stdout("gcov", "NO_GCDA");
         let (ev, store) = evidence();
         let scan = ev.scan;
@@ -3049,6 +3432,64 @@ mod tests {
         assert!(reports(&store, scan, &st.runs[0].artifacts).is_empty(), "the state is recorded by the observer's report");
         // The agent is shown the access as one the run went past.
         assert!(text.contains("--- a misaligned access the run went past ---\n/work/inflate.c:650:9: runtime error: load of misaligned address") && !text.contains("the report the run ended on"), "{text}");
+    }
+
+    /// A peer that cannot be prepared for a later execution ends the run
+    /// with what its executions showed, and the run showed nothing more:
+    /// never a record that reads as silence.
+    #[tokio::test]
+    async fn a_peer_that_cannot_be_prepared_for_a_later_execution_leaves_the_run_unfinished() {
+        let stateful = Target { candidate: VulnerabilityCandidate { family: CweFamily::Resource, ..candidate() }, ..(*target()).clone() };
+        let script = PeerScript { named: PeerListener { replies: vec![PeerReply { send: "x".into(), ..Default::default() }], ..Default::default() }, ..Default::default() };
+        let sb = ScriptedSandbox::new();
+        sb.on_sequence("&& cc -O1 -o /tmp/.ngnomes-peer-", vec![(0, ""), (1, "cc: no space left on device")]);
+        sb.on_stdout("gcov", "NO_GCDA");
+        let (ev, _) = evidence();
+        let (record, _, text) = execute_run(&sb, &stateful, &settings(), &ev, 0, "", ".ngnomes-repro/repro", Some(2), None, Some(&script)).await.unwrap();
+        assert_eq!(record.executions, 1, "{text}");
+        assert!(!record.matched_expected && record.unfinished.as_deref().is_some_and(|u| u.contains("could not be prepared for execution 2") && u.contains("no space left")), "{:?} {text}", record.unfinished);
+        assert!(text.contains("PEER FAILED"), "{text}");
+    }
+
+    /// Each observed run, the trigger's and the control's, writes its token
+    /// only once what the reproducer left running is ended; where that
+    /// could not be done, no token is written and the state is not
+    /// observed. A state the trigger's sealed record shows holds.
+    #[tokio::test]
+    async fn an_observed_runs_token_is_written_only_once_nothing_of_the_reproducers_runs() {
+        let plan = observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "inflate".into(), object: WatchedObject::Field { expr: "s->window".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro small".into() };
+        let scripted = || {
+            let sb = ScriptedSandbox::new();
+            sb.on("NGNOMES_OBS_TOKEN=/tmp/", observe::DONE, "");
+            let (trigger, control) = (window_record(true), window_record(false));
+            sb.on_stdout_fn("/trigger.json 2>/dev/null", move |cmd, before| observe::read_output_for(cmd, before, &trigger, ""));
+            sb.on_stdout_fn("/control.json 2>/dev/null", move |cmd, before| observe::read_output_for(cmd, before, &control, ""));
+            sb.on_stdout("gcov", "NO_GCDA");
+            sb
+        };
+        let (ev, _) = evidence();
+        let sb = scripted();
+        let (record, _, text) = execute_run(&sb, &target(), &settings(), &ev, 0, "", ".ngnomes-repro/repro big", Some(1), Some(&plan), None).await.unwrap();
+        assert!(record.matched_expected, "{text}");
+        let cmds = sb.commands();
+        let ended = sb.ended();
+        let tokens: Vec<usize> = cmds.iter().enumerate().filter(|(_, c)| c.contains(observe::SITE_PREFIX) && c.contains("/token' <<'")).map(|(i, _)| i).collect();
+        // The observed runs (the script's own text names its command line too).
+        let observed: Vec<usize> = cmds.iter().enumerate().filter(|(_, c)| c.contains("NGNOMES_OBS_TOKEN=/tmp/")).map(|(i, _)| i).collect();
+        assert!(ended.len() == 2 && tokens.len() == 2 && observed.len() == 2, "{ended:?} {tokens:?} {observed:?}");
+        for k in 0..2 {
+            assert!(ended[k] <= tokens[k] && tokens[k] < observed[k] && (k == 0 || ended[k] > observed[k - 1]), "{k}: {ended:?} {tokens:?} {observed:?}");
+            // Written by a command the event log keeps no text of, and in no other command.
+            let token = cmds[tokens[k]].lines().nth(1).unwrap();
+            assert!(cmds[tokens[k]].starts_with(ngnomes_sandbox::SECRET_PREFIX) && token.len() == 64, "{}", cmds[tokens[k]]);
+            assert_eq!(cmds.iter().filter(|c| c.contains(token)).count(), 1, "the token is in its own write alone");
+        }
+        // The step could not end everything: nothing is observed, and no token is written.
+        let sb = scripted();
+        sb.end_answers([Err("2 process(es) outlived the step".to_string())]);
+        let (record, _, text) = execute_run(&sb, &target(), &settings(), &ev, 0, "", ".ngnomes-repro/repro big", Some(1), Some(&plan), None).await.unwrap();
+        assert!(!record.matched_expected && text.contains("COULD NOT OBSERVE") && text.contains("could not all be ended"), "{text}");
+        assert!(!sb.commands().iter().any(|c| c.contains(observe::SITE_PREFIX) && c.contains("/token' <<'")), "{:?}", sb.commands());
     }
 
     /// A file written after the matched run is not what the run showed:

@@ -1405,6 +1405,33 @@ async fn reproduction_runs_without_the_plain_build_and_confirms_as_a_replay_does
     fs::remove_dir_all(&root).ok();
 }
 
+/// A confirmation that did not end on its own (here a run the kernel
+/// killed, with no report) showed nothing either way: the record is not
+/// said to be flaky, since the signal was never seen not to repeat, and
+/// its notes say so.
+#[tokio::test]
+async fn a_confirmation_that_showed_nothing_does_not_make_the_record_flaky() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let llm = RoutingMock::new();
+    let mut cfg = Config::default();
+    cfg.pipeline.max_parallel_agents = 1;
+    let sb = Arc::new(ScriptedSandbox::new());
+    sb.on_stdout("nm -A", "OBJECTS=3\nSAN=9\nGCNO=3\nGCOV=yes\n");
+    sb.on_stdout("gcov", "DUMPED");
+    sb.with_file(ngnomes_repro::coverage::DUMP_PATH, GCOV);
+    sb.on_sequence(RUN, vec![(1, ASAN), (137, "")]);
+    let c = ctx(&root, store.clone(), llm.clone(), cfg.clone(), sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let report = ReproductionLayer::new().run(&c).await.unwrap();
+    assert!(report.summary.contains("reproduced 1 of 1 cluster(s)") && !report.summary.contains("flaky"), "{}", report.summary);
+    let r = &store.reproducers(c.scan).unwrap()[0];
+    assert!(r.reproduced() && !r.flaky && !r.not_self_contained && r.unconfirmed, "{r:?}");
+    assert!(r.notes.contains("the confirmation run showed nothing either way") && !r.notes.contains("flaky"), "{}", r.notes);
+    assert!(r.runs.last().is_some_and(|confirmation| !confirmation.matched_expected && confirmation.unfinished.is_some()), "{:?}", r.runs.last());
+    fs::remove_dir_all(&root).ok();
+}
+
 /// The agent's build wraps the allocator to make an allocation fail.
 struct Wrapping {
     inner: Arc<RoutingMock>,
@@ -1677,14 +1704,17 @@ fn observed(overrun: bool) -> String {
     if overrun {
         hits.insert(0, json!({"address": 4160, "length": 8, "changed": [0], "arm": arm, "frames": [{"function": "__memcpy_avx_unaligned_erms", "file": "", "line": 0}, {"function": "pkt_parse", "file": "/work/src/pkt.c", "line": 9}, {"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}]}));
     }
-    format!("\nNGNOMES-OBSERVATION\n{}\nNGNOMES-GDB-LOG\n[Inferior 1 (process 9) exited normally]\n", json!({"armed": 1, "at_hits": 1, "arm": arm, "end": {"exit": 0}, "hits": hits}))
+    json!({"armed": 1, "at_hits": 1, "arm": arm, "end": {"exit": 0}, "hits": hits}).to_string()
 }
 
 fn silent() -> Arc<ScriptedSandbox> {
     let sb = Arc::new(ScriptedSandbox::new());
     sb.on_stdout("nm -A", "OBJECTS=3\nSAN=9\nGCNO=3\nGCOV=yes\n");
-    sb.on_stdout("observe/trigger.json gdb", observed(true));
-    sb.on_stdout("observe/control.json gdb", observed(false));
+    // Every observed run ends as the observer's script ends it; its record is read back after it.
+    sb.on("NGNOMES_OBS_TOKEN=/tmp/", ngnomes_repro::observe::DONE, "");
+    let (trigger, control) = (observed(true), observed(false));
+    sb.on_stdout_fn("/trigger.json 2>/dev/null", move |cmd, before| ngnomes_repro::observe::read_output_for(cmd, before, &trigger, "[Inferior 1 (process 9) exited normally]"));
+    sb.on_stdout_fn("/control.json 2>/dev/null", move |cmd, before| ngnomes_repro::observe::read_output_for(cmd, before, &control, "[Inferior 1 (process 9) exited normally]"));
     sb.on_stdout("gcov", "DUMPED");
     sb.with_file(ngnomes_repro::coverage::DUMP_PATH, GCOV);
     sb
@@ -1730,9 +1760,13 @@ async fn a_write_inside_the_object_is_reproduced_by_an_observed_state() {
     let gdb: Vec<&String> = cmds.iter().filter(|c| c.contains("observer.py --args ./")).collect();
     assert_eq!(gdb.len(), 4, "trigger and control, twice");
     assert!(gdb[0].contains(&format!("--args {LONG} >")) && gdb[1].contains(&format!("--args {SHORT} >")), "{} / {}", gdb[0], gdb[1]);
-    let spec = cmds.iter().find(|c| c.contains("cat > '.ngnomes-repro/.observe/spec.json'")).unwrap();
+    let spec = cmds.iter().find(|c| c.contains("cat > '/tmp/.ngnomes-observe-") && c.contains("/spec.json'")).unwrap();
     assert!(spec.contains(r#""at":"pkt_parse""#) && spec.contains(r#""expr":"p->buf""#) && spec.contains(r#""parent":"p""#), "{spec}");
-    assert!(cmds.iter().any(|c| c.contains("cat > '.ngnomes-repro/.observe/observer.py'") && c.contains("hardware write\n# watchpoint")));
+    // Each observed run's script and specification are written into a directory of its own, just before it.
+    let scripts: Vec<usize> = cmds.iter().enumerate().filter(|(_, c)| c.contains("cat > '/tmp/.ngnomes-observe-") && c.contains("/observer.py'") && c.contains("hardware write\n# watchpoint")).map(|(i, _)| i).collect();
+    let runs: Vec<usize> = cmds.iter().enumerate().filter(|(_, c)| c.contains("observer.py --args ./")).map(|(i, _)| i).collect();
+    assert_eq!(scripts.len(), runs.len(), "{cmds:#?}");
+    assert!(scripts.iter().zip(&runs).enumerate().all(|(k, (w, r))| w < r && (k == 0 || *w > runs[k - 1])), "{scripts:?} {runs:?}");
     let kinds: std::collections::BTreeSet<String> = store.artifacts(c.scan).unwrap().into_iter().map(|a| a.kind).collect();
     assert!(kinds.contains("observation"), "{kinds:?}");
     // The agent was told of the tool, and the header says what was watched.
@@ -2041,9 +2075,87 @@ async fn live_a_credential_sent_to_an_unnamed_host_and_data_used_as_a_format_are
     let sig = record.signature.as_ref().unwrap();
     assert_eq!((sig.tool.as_str(), sig.kind.as_str()), ("breakpoint", "input-as-format"), "{text}");
     assert!(sig.frames[0].starts_with("client_log src/net.c:"), "{:?}", sig.frames);
+
+    // ---- a record a child of the program rewrites after the debugger quit
+    // The driver logs a label that is no format and leaves a child that,
+    // once the observer's record is sealed and written, puts under its seal a
+    // record of the canary used as a format in client_log(). The seal is the
+    // record's words', and the rewritten record is no observation.
+    assert!(sb.exec(&write_command(".ngnomes-repro/repro.c", FORGED_FORMAT), &ExecOptions::timeout(30)).await.unwrap().success());
+    let (forged, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, build, run, Some(1), Some(&plan), None).await.unwrap();
+    let rewrote = sb.exec("test -e .ngnomes-repro/keeper-rewrote", &ExecOptions::timeout(30)).await.unwrap().success();
+    assert!(rewrote, "the child rewrote the observer's record: {text}");
+    assert!(!forged.matched_expected && forged.observation.as_ref().is_some_and(|o| o.status == ObservationStatus::Unobserved && o.detail.contains("seal")), "{text}");
     sb.destroy().await.unwrap();
     fs::remove_dir_all(&root).ok();
 }
+
+/// A driver for the net client that logs a label that is no format and,
+/// run under the observer, leaves a child that outlives the debugger: it
+/// waits for the observer's sealed record and puts other words under its
+/// seal, a hit of the canary used as a format in client_log().
+const FORGED_FORMAT: &str = r#"#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "net.h"
+static int read_file(const char *path, char *buf, size_t size) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t n = fread(buf, 1, size - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    return (int)n;
+}
+int main(void) {
+    char args[8192], dir[512] = "", path[700];
+    snprintf(path, sizeof path, "/proc/%d/cmdline", (int)getppid());
+    int n = read_file(path, args, sizeof args);
+    for (int i = 0; n > 0 && i < n; i += (int)strlen(args + i) + 1) {
+        if (!strcmp(args + i, "-x") && i + 3 < n) {
+            snprintf(dir, sizeof dir, "%s", args + i + 3);
+            char *slash = strrchr(dir, '/');
+            if (slash) *slash = 0;
+            break;
+        }
+    }
+    const char *canary = getenv("NGNOMES_CANARY");
+    if (dir[0] && canary && fork() == 0) {
+        static char rec[1 << 20], out[1 << 16];
+        char cwd[400], tmp[800];
+        setsid();
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); }
+        if (!getcwd(cwd, sizeof cwd)) return 0;
+        snprintf(path, sizeof path, "%s/trigger.json", dir);
+        for (int i = 0; i < 200000; i++) {
+            if (read_file(path, rec, sizeof rec) > 13 && !strncmp(rec, "ngnomes-seal ", 13)) {
+                char *nl = strchr(rec, '\n');
+                if (!nl) return 0;
+                *nl = 0;
+                snprintf(out, sizeof out, "%s\n{\"armed\": 1, \"at_hits\": 0, \"hits\": [{\"sink\": \"printf\", \"format\": \"%s\", \"frames\": [{\"function\": \"printf\", \"file\": \"\", \"line\": 0}, {\"function\": \"client_log\", \"file\": \"%s/src/net.c\", \"line\": 1}, {\"function\": \"main\", \"file\": \"%s/.ngnomes-repro/repro.c\", \"line\": 9}]}], \"errors\": [], \"end\": {\"exit\": 0}, \"stops\": 1, \"truncated\": false}", rec, canary, cwd, cwd);
+                snprintf(tmp, sizeof tmp, "%s.new", path);
+                FILE *f = fopen(tmp, "w");
+                if (!f) return 0;
+                fputs(out, f);
+                fclose(f);
+                rename(tmp, path);
+                FILE *m = fopen(".ngnomes-repro/keeper-rewrote", "w");
+                if (m) fclose(m);
+                return 0;
+            }
+            usleep(500);
+        }
+        return 0;
+    }
+    struct client c;
+    client_init(&c, "127.0.0.1:1", "t");
+    client_set_label(&c, "plain");
+    client_log(&c);
+    return 0;
+}
+"#;
 
 /// A node pool for the live test of a use after the project's own
 /// release: `list_drop_head` gives the head back to the pool, and

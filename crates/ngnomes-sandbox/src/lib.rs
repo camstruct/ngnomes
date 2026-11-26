@@ -37,6 +37,11 @@ pub use scripted::{ScriptedProvider, ScriptedSandbox};
 /// counts) so logs and test doubles can tell them from build steps.
 pub const EVIDENCE_PREFIX: &str = ": ngnomes-evidence;";
 
+/// Prefix of a command whose text holds a secret the harness writes into
+/// a sandbox (a debugger's token): the scan's event log records that the
+/// command ran, never its text.
+pub const SECRET_PREFIX: &str = ": ngnomes-secret;";
+
 /// Per-command options.
 #[derive(Debug, Clone)]
 pub struct ExecOptions {
@@ -160,6 +165,23 @@ pub trait Sandbox: Send + Sync {
     /// Persist the environment as a reusable image. `Ok(None)` when the
     /// backend cannot snapshot.
     async fn snapshot(&self, tag: &str) -> Result<Option<String>>;
+    /// Hold what runs here from now on to `limits`, as a sandbox created
+    /// with them is held (a field left unset is the configured default, as
+    /// at creation), for a sandbox created without limits of its own, under
+    /// the configured defaults: a tree built under the limits a build needs,
+    /// then run under the ones its reproducers were made under. `Ok(false)` where
+    /// the backend holds nothing to limits; an error where the limits
+    /// cannot be given (a memory size of 0, which is no limit and which no
+    /// update can restore) or the sandbox did not outlast them.
+    async fn limit(&self, limits: &ResourceLimits) -> Result<bool>;
+    /// End every process that what ran here left running (a daemon a
+    /// build started, a program's child that outlived it), so that what
+    /// runs next has nothing of an earlier command's beside it: the step
+    /// taken before writing what only the harness's own scripts may read.
+    /// `Ok(true)` when nothing is left; `Ok(false)` where the backend ends
+    /// nothing (the host's processes are the user's own); an error where a
+    /// process outlived the step or the step could not run.
+    async fn end_processes(&self) -> Result<bool>;
     /// Tear the environment down. Idempotent.
     async fn destroy(&self) -> Result<()>;
 }

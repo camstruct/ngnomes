@@ -34,7 +34,8 @@ mod shell;
 /// Functions a reproducer may not use: in C and C++ sources, wherever the
 /// name could be the function (called, its address taken or handed on);
 /// in a patch's test, where it is called. GCC's builtins and the C
-/// library's own names for them are the same functions (`function_of`).
+/// library's own names for them (`__libc_system`, `__fork`) are the same
+/// functions (`function_of`).
 pub const DENIED_CALLS: &[&str] = &[
     // Processes and shells.
     "system", "popen", "wordexp", "execve", "execv", "execvp", "execl", "execlp", "execle", "execvpe", "execveat", "fexecve", "posix_spawn", "posix_spawnp", "pidfd_spawn", "pidfd_spawnp",
@@ -106,7 +107,7 @@ pub fn forged_report(text: &str) -> Option<&'static str> {
 pub const DENIED_WORDS: &[&str] = &["curl", "wget", "nc ", "ncat", "netcat", "ssh", "scp", "sudo", "chmod +s", "nohup", "python -c \"import socket", "/dev/tcp/"];
 
 /// The tools among the denied words: refused where they are run.
-const DENIED_TOOLS: &[&str] = &["curl", "wget", "nc", "ncat", "netcat", "ssh", "scp", "sudo", "nohup"];
+const DENIED_TOOLS: &[&str] = &["curl", "wget", "nc", "ncat", "netcat", "ssh", "scp", "sudo", "nohup", "ss", "netstat", "lsof"];
 /// The rest: refused wherever they appear.
 const DENIED_PHRASES: &[&str] = &["chmod +s", "python -c \"import socket", "/dev/tcp/"];
 /// Words that only introduce the command that follows them.
@@ -485,11 +486,16 @@ fn denied_call(l: &Lexed) -> Option<String> {
     l.streams().find_map(|(_, toks)| (0..toks.len()).find(|k| toks[*k].ident().is_some_and(|n| listed(DENIED_CALLS, n)) && !member(toks, *k) && called(toks, *k)).map(|k| format!("{}()", toks[k].text)))
 }
 
-/// The function a name stands for: GCC's builtins (`__builtin_fork`) and
-/// the C library's own names (`__libc_system`) are the functions they
-/// name.
+/// The function a name stands for: GCC's builtins (`__builtin_fork`), the
+/// C library's own names (`__libc_system`) and the aliases it exports
+/// with two underscores before the name (`__fork`, `__clone`,
+/// `__connect`) are the functions they name, however they are stacked.
 fn function_of(name: &str) -> &str {
-    name.strip_prefix("__builtin_").or_else(|| name.strip_prefix("__libc_")).unwrap_or(name)
+    let mut name = name;
+    while let Some(rest) = ["__builtin_", "__libc_", "__"].iter().find_map(|p| name.strip_prefix(p)).filter(|r| !r.is_empty()) {
+        name = rest;
+    }
+    name
 }
 
 /// Whether a name is one of a list's, or stands for one of its functions.
@@ -621,8 +627,8 @@ fn harness_rules(path: &str, content: &str, kind: HarnessKind, entry: bool) -> O
     if let Some(bad) = screen(path, content) {
         return Some(bad);
     }
-    if let Some(private) = crate::tools::peer_private(content) {
-        return Some(format!("`{private}`: the loopback peer's files are the harness's own"));
+    if let Some(private) = crate::tools::harness_private(content) {
+        return Some(format!("`{private}`: the harness's own files and settings (its loopback peer's, its debuggers', its sanitizers' log) are no harness's to read or write"));
     }
     let l = lex(content, Mode::MODERN);
     let code = &l.code;
@@ -2887,6 +2893,13 @@ mod tests {
             ("int main(void) { return (system)(\"id\"); }", "system()"),
             ("int main(void) { __builtin_fork(); return 0; }", "__builtin_fork()"),
             ("extern int __libc_system(const char *);\nint main(void) { return __libc_system(\"id\"); }", "__libc_system()"),
+            // The C library's exported aliases are the functions too.
+            ("extern int __fork(void);\nint main(void) { return __fork() < 0; }", "__fork()"),
+            ("extern int __vfork(void);\nint main(void) { return __vfork() < 0; }", "__vfork()"),
+            ("extern int __clone(int (*)(void *), void *, int, void *);\nint main(void) { return __clone(0, 0, 0, 0); }", "__clone()"),
+            ("extern int __socket(int, int, int);\nint main(void) { return __socket(2, 1, 0); }", "__socket()"),
+            ("extern int __connect(int, const void *, unsigned);\nint main(void) { return __connect(3, 0, 0); }", "__connect()"),
+            ("int main(void) { return __builtin___libc_fork(); }", "__builtin___libc_fork()"),
             ("#include <wordexp.h>\nint main(void) { wordexp_t w; return wordexp(\"$(id)\", &w, 0); }", "wordexp()"),
             ("#define RUN system\nint main(void) { return RUN(\"id\"); }", "system()"),
             ("struct t { int (*f)(const char *); };\nstatic struct t x = { .f = system };", "system()"),
@@ -3121,6 +3134,11 @@ mod tests {
         assert_eq!(screen_run(".ngnomes/build-asan/src/curl --version", "curl"), None);
         assert_eq!(screen_run(".ngnomes/build-asan/src/curl --version", "zlib"), Some("curl".into()));
         assert_eq!(screen_run("./repro; wget http://x", "curl"), Some("wget".into()));
+        // The tools that list the container's sockets, where the loopback peer's listeners show.
+        for (run, tool) in [("./repro & ss -tln", "ss"), ("netstat -tln; ./repro", "netstat"), ("lsof -i -n", "lsof")] {
+            assert_eq!(screen_run(run, "zlib"), Some(tool.into()), "{run}");
+        }
+        assert_eq!(screen_run(".ngnomes-repro/class --pass", "zlib"), None, "a word that holds a tool's name is no tool");
         assert_eq!(screen_run("exec 3<>/dev/tcp/127.0.0.1/80", "zlib"), Some("/dev/tcp/".into()));
         assert_eq!(screen_run("python3 -c 'import socket'", "zlib"), Some("socket".into()));
     }
@@ -3449,7 +3467,11 @@ mod tests {
         assert!(screen_harness("fuzz.c++", &wrap(""), HarnessKind::Model).is_some_and(|w| w.contains(".cxx")), "a .c++ name");
         assert!(screen_harness("fuzz.C", &wrap(""), HarnessKind::Model).is_some(), "the extensions are exact");
         assert!(screen_harness("fuzz.c", "int f(const unsigned char *d, unsigned long n) { return 0; }", HarnessKind::Model).is_some_and(|w| w.contains("LLVMFuzzerTestOneInput")));
-        assert!(screen_harness("fuzz.c", &wrap("static const char *p = \".ngnomes-repro/.peer/spec\";"), HarnessKind::Model).is_some(), "the peer's files");
+        // The harness's own files and settings, by the names they are drawn under.
+        for private in ["/tmp/.ngnomes-peer-0123/spec", "/tmp/.ngnomes-hang-0123/token", "/tmp/.ngnomes-observe-0123/trigger.json", "/tmp/.ngnomes-runtime-0123/r.1", "NGNOMES_HANG_TOKEN", "NGNOMES_OBS_OUT"] {
+            let refused = screen_harness("fuzz.c", &wrap(&format!("static const char *p = \"{private}\";")), HarnessKind::Model);
+            assert!(refused.as_deref().is_some_and(|w| w.contains("the harness's own")), "{private}: {refused:?}");
+        }
         // A harness that hands the bytes to the interface as an application would.
         let ok = "#include <setjmp.h>\n#include <stdio.h>\nstatic jmp_buf env;\nstatic int my_open(void *p) { (void)p; return 0; }\nstatic void use(struct io *ops) { ops->open(0); }\nstatic struct io cb = { .open = my_open };\nstatic void s(const uint8_t *data, size_t size) {\n  if (setjmp(env)) return;\n  FILE *f = fmemopen((void *)data, size, \"rb\");\n  if (f) fclose(f);\n  use(&cb);\n}";
         assert_eq!(model(ok), None);

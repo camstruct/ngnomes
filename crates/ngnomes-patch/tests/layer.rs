@@ -1011,11 +1011,12 @@ fn ctx_with(root: &Path, store: Arc<MemoryStore>, cfg: &Config, sb: Arc<Scripted
     (c, provider)
 }
 
-/// A replay is read as the reproduction was made: in a container of the
-/// reproduction layer's limits, with the plain build's own directory
-/// dropped, and each reproducer from an emptied directory holding its own
-/// files alone. A record whose build makes nothing then runs nothing:
-/// never the binary another cluster's replay built.
+/// A replay is read as the reproduction was made: in a container held to
+/// the reproduction layer's limits once the tree was built under the
+/// sandbox's own, with the plain build's own directory dropped, and each
+/// reproducer from an emptied directory holding its own files alone. A
+/// record whose build makes nothing then runs nothing: never the binary
+/// another cluster's replay built.
 #[tokio::test]
 async fn a_replay_runs_its_own_files_alone_without_the_plain_build() {
     use ngnomes_core::domain::BuildVariant;
@@ -1024,6 +1025,9 @@ async fn a_replay_runs_its_own_files_alone_without_the_plain_build() {
     let store = Arc::new(MemoryStore::new());
     let mut cfg = Config::default();
     cfg.patch.memory = "4g".into();
+    // A patch build bounded more tightly than the sanitizer build the replays rebuild.
+    cfg.patch.build_timeout_secs = 300;
+    cfg.reproduction.sanitizer_build_timeout_secs = 1500;
     let sb = scripted();
     let (c, provider) = ctx_with(&root, store.clone(), &cfg, sb.clone());
     let (cand, _) = seed(&root, &store, c.scan, &cfg);
@@ -1050,6 +1054,8 @@ async fn a_replay_runs_its_own_files_alone_without_the_plain_build() {
     store.put_reproducer(c.scan, sibling).unwrap();
     let jobs = replays(&c).await.unwrap();
     assert_eq!((jobs.len(), jobs[0].reproducers.len()), (2, 2));
+    // The tree is rebuilt within the longer of the two layers' build timeouts, as the image's sanitizer build was.
+    assert!(jobs.iter().all(|j| j.build_timeout_secs == 1500), "{:?}", jobs.iter().map(|j| j.build_timeout_secs).collect::<Vec<_>>());
     assert_eq!(jobs[0].settings.dirs.plain_apart(&jobs[0].inventory.sources), Some(".ngnomes/build"));
     sb.on(RUN, 1, OVERFLOW_AT_9);
     let control = check(&c, &jobs, &[]).await.unwrap();
@@ -1068,13 +1074,18 @@ async fn a_replay_runs_its_own_files_alone_without_the_plain_build() {
         assert!(cmds[cleared..ran].iter().all(|x| x != BUILD && !x.contains("/* header */")), "{marker} runs what its own commands make: {:#?}", &cmds[cleared..ran]);
         assert!(cmds[cleared..ran].iter().any(|x| x == "echo nobuild"));
     }
-    // Every container of the check has the reproduction layer's limits, not the patch layer's.
+    // Every container of the check is created under the sandbox's own
+    // limits, as the image's sanitizer build was, and builds the tree
+    // under them; it holds the replays to the reproduction layer's limits,
+    // not the patch layer's, from after the build to before the first run.
     let specs = provider.specs();
-    assert!(!specs.is_empty());
-    for s in &specs {
-        let l = s.limits.as_ref().expect("limits");
-        assert_eq!((l.memory.as_str(), l.cpus, l.pids_limit), (cfg.reproduction.memory.as_str(), cfg.reproduction.cpus, cfg.reproduction.pids_limit), "{s:?}");
-    }
+    assert!(!specs.is_empty() && specs.iter().all(|s| s.limits.is_none()), "{specs:?}");
+    let limited = sb.limited();
+    let wanted = ngnomes_sandbox::ResourceLimits { memory: cfg.reproduction.memory.clone(), cpus: cfg.reproduction.cpus, pids_limit: cfg.reproduction.pids_limit };
+    assert_eq!(limited.len(), specs.len(), "{limited:?}");
+    assert!(limited.iter().all(|(_, l)| *l == wanted), "{limited:?}");
+    let first_run = at(&|x| x == RUN);
+    assert!(limited.iter().all(|(n, _)| built < *n && *n <= first_run), "the build before the limits, the runs after them: {limited:?} {cmds:#?}");
     fs::remove_dir_all(&root).ok();
 }
 
@@ -1281,6 +1292,12 @@ impl ngnomes_sandbox::Sandbox for Laid {
     }
     async fn snapshot(&self, tag: &str) -> ngnomes_core::error::Result<Option<String>> {
         self.inner.snapshot(tag).await
+    }
+    async fn limit(&self, limits: &ngnomes_sandbox::ResourceLimits) -> ngnomes_core::error::Result<bool> {
+        self.inner.limit(limits).await
+    }
+    async fn end_processes(&self) -> ngnomes_core::error::Result<bool> {
+        self.inner.end_processes().await
     }
     async fn destroy(&self) -> ngnomes_core::error::Result<()> {
         self.inner.destroy().await
@@ -1610,6 +1627,42 @@ async fn a_check_records_each_fix_as_it_goes_and_one_that_failed_as_unchecked() 
     let checked: Vec<Option<bool>> = records.iter().map(|r| r["checked"].as_bool()).collect();
     assert_eq!(checked, vec![Some(true), Some(false), Some(true)], "{records:#?}");
     assert!(records[1]["error"].as_str().unwrap().contains("emulated failure"), "{:#}", records[1]);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A container the check cannot hold to the reproduction layer's limits
+/// runs no replay: on the tree as scanned the check stops, saying why,
+/// and a fix whose container failed so is recorded unchecked with the
+/// error while the check goes on.
+#[tokio::test]
+async fn a_container_that_cannot_be_held_to_the_limits_runs_no_replay() {
+    use ngnomes_patch::upstream::{check, check_all, replays, KnownFix};
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let sb = scripted();
+    let (c, _) = ctx_with(&root, store.clone(), &cfg, sb.clone());
+    seed(&root, &store, c.scan, &cfg);
+    let jobs = replays(&c).await.unwrap();
+    // A backend that holds no limits: the control is no control.
+    sb.limit_answers([Ok(false)]);
+    let why = check(&c, &jobs, &[]).await.unwrap_err().to_string();
+    assert!(why.contains("cannot hold the replays to the reproduction layer's limits"), "{why}");
+    assert!(!sb.commands().iter().any(|x| x == RUN), "no replay ran: {:#?}", sb.commands());
+    // A failed update: the error is the check's.
+    sb.limit_answers([Err("docker update of container c failed: emulated".to_string())]);
+    let why = check(&c, &jobs, &[]).await.unwrap_err().to_string();
+    assert!(why.contains("emulated"), "{why}");
+    assert!(!sb.commands().iter().any(|x| x == RUN));
+    // The control held, the first fix's container not: that fix is unchecked, the next one checked.
+    let (fires, quiet) = ((1, OVERFLOW_AT_9), (0, ""));
+    sb.on_sequence(RUN, vec![fires, fires, fires, quiet, quiet, quiet]);
+    sb.limit_answers([Ok(true), Err("docker update of container c failed: emulated".to_string())]);
+    let fixes: Vec<KnownFix> = ["first", "second"].iter().map(|case| KnownFix { case: case.to_string(), changes: the_fix(), base: vec![] }).collect();
+    let (_, records) = check_all(&c, &fixes, |_| Ok(())).await.unwrap();
+    let checked: Vec<Option<bool>> = records.iter().map(|r| r["checked"].as_bool()).collect();
+    assert_eq!(checked, vec![Some(false), Some(true)], "{records:#?}");
+    assert!(records[0]["error"].as_str().unwrap().contains("emulated"), "{:#}", records[0]);
     fs::remove_dir_all(&root).ok();
 }
 

@@ -583,23 +583,30 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
             sandbox.exec(&crate::tools::write_command(path, content), &ExecOptions::timeout(30)).await?;
         }
         let confirming = if campaign.is_some() { Arc::new(target.own()) } else { Arc::clone(&target) };
-        let (mut record, _obs, _report) = execute_run(sandbox.as_ref(), &confirming, &settings, &evidence, iterations, &build_cmd, &run_cmd, repeat, plan.as_ref(), script.as_ref()).await?;
+        let (mut record, obs, _report) = execute_run(sandbox.as_ref(), &confirming, &settings, &evidence, iterations, &build_cmd, &run_cmd, repeat, plan.as_ref(), script.as_ref()).await?;
         record.campaign = campaign;
-        let repeated = record.matched_expected;
-        let unrun = record.executions == 0 || matches!(record.exit_code, Some(126) | Some(127));
+        let confirmed = confirmation(&record, obs.as_ref());
         let mut st = state.lock().unwrap();
         st.runs.push(record);
         st.observed.push(None);
         st.run_files.push(files.clone());
         matched_files = Some(files);
-        // A driver its own files and commands did not make was never run
-        // again: that says nothing of the signal, only of the record.
-        if unrun {
-            reproducer.not_self_contained = true;
-            note.push_str("the record does not rebuild its reproducer on its own: the matched run's files and commands alone, in an emptied directory, did not build or run its driver, so the signal was not tried again; ");
-        } else if !repeated {
-            reproducer.flaky = true;
-            note.push_str("signal did not repeat on the confirmation run (flaky); ");
+        match confirmed {
+            Confirmation::Repeated => {}
+            // A driver its own files and commands did not make was never run
+            // again: that says nothing of the signal, only of the record.
+            Confirmation::NotSelfContained => {
+                reproducer.not_self_contained = true;
+                note.push_str("the record does not rebuild its reproducer on its own: the matched run's files and commands alone, in an emptied directory, did not build or run its driver, so the signal was not tried again; ");
+            }
+            Confirmation::ShowedNothing(why) => {
+                reproducer.unconfirmed = true;
+                note.push_str(&format!("the confirmation run showed nothing either way ({}), so the signal was neither seen again nor shown not to repeat; ", ngnomes_agent::truncate(&why, 300)));
+            }
+            Confirmation::DidNotRepeat => {
+                reproducer.flaky = true;
+                note.push_str("signal did not repeat on the confirmation run (flaky); ");
+            }
         }
     }
 
@@ -664,4 +671,71 @@ async fn run_in(ctx: &LayerContext, sandbox: &Arc<dyn Sandbox>, graph: &Arc<Grap
 fn is_content_flag(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
     m.contains("safeguard") || m.contains("flagged") || m.contains("usage policy") || m.contains("/aup")
+}
+
+/// What a confirmation run says of the record it confirms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Confirmation {
+    /// It matched again.
+    Repeated,
+    /// Its files and commands alone, in an emptied directory, did not
+    /// build or run the driver: the signal was not tried again.
+    NotSelfContained,
+    /// It did not finish, its state could not be observed, or it ran out
+    /// of time with no stack taken: it showed nothing either way, and why.
+    ShowedNothing(String),
+    /// It ran and did not show the signal.
+    DidNotRepeat,
+}
+
+/// The confirmation's verdict on its record (`record`) and what it
+/// observed (`obs`): a timeout whose two stacks were taken and placed the
+/// hang elsewhere did not repeat; one with fewer showed nothing.
+pub fn confirmation(record: &ngnomes_core::domain::RunRecord, obs: Option<&Observed>) -> Confirmation {
+    if record.matched_expected {
+        return Confirmation::Repeated;
+    }
+    if record.executions == 0 || matches!(record.exit_code, Some(126) | Some(127)) {
+        return Confirmation::NotSelfContained;
+    }
+    let unobserved = record.observation.as_ref().filter(|o| o.status == ngnomes_core::domain::ObservationStatus::Unobserved).map(|o| o.detail.clone());
+    let unplaced = obs.filter(|o| o.outcome == ReproOutcome::HangTimeout).and_then(|o| o.stall.as_ref()).filter(|s| s.samples.len() < 2).map(|s| s.unsampled.clone().unwrap_or_else(|| "no stack was taken at the limit".into()));
+    match record.unfinished.clone().or(unobserved).or(unplaced) {
+        Some(why) => Confirmation::ShowedNothing(why),
+        None => Confirmation::DidNotRepeat,
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ngnomes_core::domain::{Observation, ObservationStatus, RunRecord, StatePrediction};
+
+    /// A confirmation is the signal again, a record whose files and
+    /// commands do not rebuild its driver, a run that showed nothing either
+    /// way (unfinished, unobserved, or a timeout with no stack taken), or a
+    /// signal that did not repeat (a run that finished silent, or a timeout
+    /// whose stacks were taken and placed it elsewhere).
+    #[test]
+    fn a_confirmation_that_showed_nothing_is_no_failure_to_repeat() {
+        let ran = RunRecord { executions: 1, exit_code: Some(0), ..Default::default() };
+        assert_eq!(confirmation(&RunRecord { matched_expected: true, ..ran.clone() }, None), Confirmation::Repeated);
+        assert_eq!(confirmation(&RunRecord { executions: 0, ..ran.clone() }, None), Confirmation::NotSelfContained);
+        assert_eq!(confirmation(&RunRecord { exit_code: Some(127), ..ran.clone() }, None), Confirmation::NotSelfContained);
+        assert_eq!(confirmation(&ran, None), Confirmation::DidNotRepeat);
+        let unfinished = RunRecord { unfinished: Some("the debugger could not start the program".into()), ..ran.clone() };
+        assert!(matches!(confirmation(&unfinished, None), Confirmation::ShowedNothing(w) if w.contains("could not start")));
+        let unobserved = RunRecord { observation: Some(Observation { prediction: StatePrediction::InputAsFormat, control_run: String::new(), status: ObservationStatus::Unobserved, detail: "the debugger stopped following the run".into() }), ..ran.clone() };
+        assert!(matches!(confirmation(&unobserved, None), Confirmation::ShowedNothing(w) if w.contains("stopped following")));
+        // A timeout: with no stack taken it showed nothing; with stacks that
+        // placed it elsewhere, the hang did not repeat.
+        let timed_out = RunRecord { exit_code: Some(124), ..ran.clone() };
+        let unplaced = Observed { outcome: ReproOutcome::HangTimeout, stall: Some(crate::hang::Stall::unsampled("the stacks the debugger took are not the timer's")), ..Default::default() };
+        assert!(matches!(confirmation(&timed_out, Some(&unplaced)), Confirmation::ShowedNothing(w) if w.contains("not the timer's")));
+        let placed = Observed { outcome: ReproOutcome::HangTimeout, stall: Some(crate::hang::Stall { samples: vec![Default::default(), Default::default()], gap_secs: 10, ..Default::default() }), ..Default::default() };
+        assert_eq!(confirmation(&timed_out, Some(&placed)), Confirmation::DidNotRepeat);
+        let one = Observed { outcome: ReproOutcome::HangTimeout, stall: Some(crate::hang::Stall { samples: vec![Default::default()], gap_secs: 10, unsampled: Some("the debugger took 1 of the two stacks".into()), ..Default::default() }), ..Default::default() };
+        assert!(matches!(confirmation(&timed_out, Some(&one)), Confirmation::ShowedNothing(w) if w.contains("1 of the two")));
+    }
 }

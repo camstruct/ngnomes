@@ -9,18 +9,24 @@
 //! read or a match is decided can then be seen on real runs before it
 //! ships.
 //!
-//!   cargo run --release -p ngnomes-repro --example rejudge -- DATA_DIR SCAN_ID TREE [--all] [--stand-in | --stand-in-any] [--pool]
+//!   cargo run --release -p ngnomes-repro --example rejudge -- DATA_DIR SCAN_ID TREE [--all] [--stand-in | --stand-in-any] [--pool] [--limit SECS]
 //!
 //! TREE is the scanned tree (for the candidates' source, and the lines
 //! that tie a report to a candidate). Runs judged under the debugger or the
 //! peer's record are reported as they were: their verdict is not in the
 //! log. A run that replays an input a fuzzing campaign found is judged by
 //! the own-place rule, as every layer judges one, and any other run by the
-//! path rule and the report's own stacks. A run that ran out of time is
-//! placed by the stacks its sampler stored (`hang-record`), and refused
-//! where it stored none, as a run is today; one whose exit status 124 came
-//! well before its limit is the reproducer's own `timeout`, no timeout of
-//! the sandbox's. A run's coverage is its stored
+//! path rule and the report's own stacks. A run the sampler stopped at
+//! its limit (twice, the run lasting to the first stop; it exits 124 well
+//! within the sandbox's own time) is placed by
+//! the stacks the sampler stored (`hang-record`, kept only once its seal
+//! matched the run's token), read with the gap and held to the timer's
+//! times of the scan's run limit (`--limit`, 60 s by default, the
+//! configuration's own default); a record stored before records were sealed was kept
+//! unchecked and places nothing, as a run today refuses it; a run that ran
+//! out of time and stored none is refused, as a run is today; and one whose exit
+//! status 124 came well before its limit with no record of a stop is the
+//! reproducer's own `timeout`, no timeout of the sandbox's. A run's coverage is its stored
 //! dump read again for the candidate, as a run reads it today (whether the
 //! dump held the project's counters among it, each document's paths read
 //! in the directory its unit was compiled in), and the report's frames; a
@@ -189,10 +195,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let any = args.iter().any(|a| a == "--stand-in-any");
     let stand_in = any || args.iter().any(|a| a == "--stand-in");
     let pool = args.iter().any(|a| a == "--pool");
+    // The run limit the scan's reproductions ran under, which the sampler's times count to.
+    let limit: u64 = args.iter().position(|a| a == "--limit").and_then(|i| args.get(i + 1)).map(|v| v.parse().expect("--limit takes seconds")).unwrap_or(60);
+    let args: Vec<String> = args.iter().enumerate().filter(|(i, _)| args.get(i.wrapping_sub(1)).is_none_or(|p| p != "--limit")).map(|(_, a)| a.clone()).collect();
     let mut pooled = 0usize;
     let args: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let [dir, scan, tree] = args.as_slice() else {
-        eprintln!("usage: rejudge DATA_DIR SCAN_ID TREE [--all] [--stand-in | --stand-in-any] [--pool]");
+        eprintln!("usage: rejudge DATA_DIR SCAN_ID TREE [--all] [--stand-in | --stand-in-any] [--pool] [--limit SECS]");
         std::process::exit(2);
     };
     let store = FileStore::open(&PathBuf::from(dir))?;
@@ -256,13 +265,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(log) => outcome::parse_logged(&out, log, &markers),
                 None => outcome::parse(&out, &markers),
             };
-            // A hang as a run reads it today: the stacks its sampler took,
-            // where the run stored them, and what its command waited on.
+            // A hang as a run reads it today: a run the sampler stopped is
+            // placed by the stacks it stored, whatever its exit status reads
+            // as alone (a stop exits 124 within the sandbox's time), where
+            // the record carries the seal the run found matched and its
+            // stops came at the timer's times; and a timeout by what its
+            // command waited on.
+            let text = run.artifacts.iter().find(|a| kinds.get(*a).map(String::as_str) == Some("hang-record")).and_then(|a| store.artifact_bytes(scan, a).ok().flatten()).map(|b| String::from_utf8_lossy(&ngnomes_orchestrator::layer::gunzip(&b)).into_owned());
+            let raw = text.as_deref().and_then(ngnomes_repro::seal::sealed_body).and_then(hang::parse);
+            // Stopped by the timer twice, in a run that lasted to its first
+            // stop, as `tools::execute_run` reads it: a record the sampler
+            // ended early, with whatever stops it took, places nothing.
+            let first_stop_ms = limit.saturating_sub(hang::gap(limit)) * 1000;
+            if let Some(raw) = raw.filter(|r| r.stopped() && out.duration_ms >= first_stop_ms) {
+                let stall = match hang::timed(&raw, limit) {
+                    Ok(()) => hang::stall(&raw, &markers, hang::gap(limit)),
+                    Err(why) => hang::Stall::unsampled(format!("the stacks the debugger took are not at the timer's times: {why}")),
+                };
+                obs = outcome::stalled(&out, log.as_deref(), &markers, stall);
+            }
             if obs.outcome == ReproOutcome::HangTimeout {
-                let raw = run.artifacts.iter().find(|a| kinds.get(*a).map(String::as_str) == Some("hang-record")).and_then(|a| store.artifact_bytes(scan, a).ok().flatten()).and_then(|b| hang::parse(&String::from_utf8_lossy(&ngnomes_orchestrator::layer::gunzip(&b))));
-                if let Some(raw) = raw {
-                    obs = outcome::stalled(&out, log.as_deref(), &markers, hang::stall(&raw, &markers, hang::gap(60)));
-                }
                 if let Some(stall) = obs.stall.as_mut() {
                     stall.waiting = hang::waiting_elsewhere(&run.run_command, &[], None, None);
                 }

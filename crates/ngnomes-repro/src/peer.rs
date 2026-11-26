@@ -4,16 +4,25 @@
 //! socket (`screen`). A defect that shows only when the target talks to
 //! someone (a reply it parses, a redirect it follows, a credential it
 //! sends) is given a peer owned by the harness instead: `peer.c`, fixed
-//! text compiled in the container and started on loopback addresses for
-//! the length of one run. It sends the canned bytes of a `PeerScript`
-//! and records what it receives. The model supplies those bytes as data
-//! and nothing else; the reproducer is given the first listener's
-//! address in its environment and still opens no socket itself.
+//! text compiled afresh for each execution in a directory drawn for it
+//! (`Place`) and started on loopback addresses for the length of the
+//! execution. It sends the canned bytes of a `PeerScript` and records
+//! what it receives. The model supplies those bytes as data and nothing
+//! else; the reproducer is given the first listener's address in its
+//! environment and still opens no socket itself.
 //!
 //! A second listener sits on another loopback host at an address drawn
-//! per run and given to nobody. The target can only learn it from what
-//! the first listener sends, which is what lets code say that a
-//! credential arriving there went to a party the application never named.
+//! per run and told to no reproducer. A target learns it from what the
+//! first listener sends, which is what lets code say that a credential
+//! arriving there went to a party the application never named: code holds
+//! one there only where the first listener's greeting, or a reply it sent,
+//! named it (`observe::decide_credential`). The run's
+//! program can find it all the same, while the peer runs (the container's
+//! socket table lists both listeners, and the peer's specification is a
+//! file of its place), and can write the peer's log: the credential
+//! observation holds only against a reproducer that does neither and does
+//! not point the target there itself, a known limit. The screen refuses
+//! the plain names of those places (`tools::harness_private`).
 
 use std::collections::BTreeMap;
 
@@ -28,8 +37,64 @@ pub const SOURCE: &str = include_str!("peer.c");
 
 const RECORD_MARK: &str = "NGNOMES-PEER-RECORD";
 
+/// Where the reproducer reads what each listener received
+/// (`received-L.bin`, named in its environment): the peer's only files in
+/// the reproducer's directory, which code never reads.
 pub fn dir() -> String {
     format!("{REPRO_DIR}/.peer")
+}
+
+/// Where each execution's peer is drawn. The screen refuses a
+/// reproducer's source or command that names it (`tools::harness_private`).
+pub const PLACE_PREFIX: &str = "/tmp/.ngnomes-peer-";
+
+/// Where one execution's peer is: a directory drawn for it outside the
+/// reproducer's, its program compiled there from the fixed text just
+/// before the execution (`prepare`), with its specification and its log,
+/// and removed once the log is read. Each is compiled afresh, so a peer
+/// one execution's program swapped is never started again; in a sampled
+/// execution or an observed run, nothing of the reproducer's runs between
+/// the compile and the start (`Sandbox::end_processes`), so the peer that
+/// starts beside a debugger's token is the fixed text's. Elsewhere a
+/// process a build or an earlier execution left can still replace it or
+/// read its specification, which only the credential observation reads,
+/// and which the program can write in any case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    dir: String,
+}
+
+impl Place {
+    pub fn draw() -> Place {
+        Place { dir: format!("{PLACE_PREFIX}{}", &uuid::Uuid::new_v4().simple().to_string()[..16]) }
+    }
+    /// A place at a directory of the caller's, for tests and for a reader
+    /// repeating a run by hand: a plain path, as a drawn one is.
+    pub fn at(dir: &str) -> Place {
+        let dir = dir.trim_end_matches('/');
+        assert!(!dir.is_empty() && dir.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c)), "a peer's place is a plain path: {dir:?}");
+        Place { dir: dir.to_string() }
+    }
+    pub fn dir(&self) -> &str {
+        &self.dir
+    }
+    fn source(&self) -> String {
+        format!("{}/peer.c", self.dir)
+    }
+    fn program(&self) -> String {
+        format!("{}/peer", self.dir)
+    }
+    fn spec(&self) -> String {
+        format!("{}/spec", self.dir)
+    }
+    fn log(&self) -> String {
+        format!("{}/log", self.dir)
+    }
+}
+
+/// The command that removes an execution's peer once its log is read.
+pub fn remove_command(place: &Place) -> String {
+    format!("rm -rf -- '{}'", place.dir)
 }
 
 /// The addresses and the canary of one run.
@@ -287,21 +352,23 @@ pub fn check(script: &PeerScript) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Compile the peer once per container and write this run's specification.
-pub async fn prepare(sandbox: &dyn Sandbox, script: &PeerScript, session: &Session) -> Result<std::result::Result<(), String>> {
-    let d = dir();
-    let opts = ExecOptions::timeout(120);
-    if !sandbox.exec(&format!("test -x {d}/peer"), &opts).await?.success() {
-        sandbox.exec(&write_command(&format!("{d}/peer.c"), SOURCE), &opts).await?;
-        let out = sandbox.exec(&format!("cc -O1 -o {d}/peer {d}/peer.c"), &opts).await?;
-        if !out.success() {
-            return Ok(Err(format!("the loopback peer could not be compiled: {}", ngnomes_agent::truncate(&out.describe(), 600))));
-        }
-    }
+/// Check the script against the session, compile the peer into its
+/// place and write its specification there: one execution's peer.
+pub async fn prepare(sandbox: &dyn Sandbox, script: &PeerScript, session: &Session, place: &Place) -> Result<std::result::Result<(), String>> {
     if let Err(e) = check(script).and_then(|()| filled_fits(script, session)) {
         return Ok(Err(e));
     }
-    sandbox.exec(&write_command(&format!("{d}/spec"), &spec(script, session)), &opts).await?;
+    let opts = ExecOptions::timeout(120);
+    if !sandbox.exec(&write_command(&place.source(), SOURCE), &opts).await?.success() {
+        return Ok(Err("the loopback peer's source could not be written into the container".into()));
+    }
+    let out = sandbox.exec(&format!("mkdir -p {} && cc -O1 -o {} {}", dir(), place.program(), place.source()), &opts).await?;
+    if !out.success() {
+        return Ok(Err(format!("the loopback peer could not be compiled: {}", ngnomes_agent::truncate(&out.describe(), 600))));
+    }
+    if !sandbox.exec(&write_command(&place.spec(), &spec(script, session)), &opts).await?.success() {
+        return Ok(Err("the loopback peer's specification could not be written into the container".into()));
+    }
     Ok(Ok(()))
 }
 
@@ -321,12 +388,12 @@ fn filled_fits(script: &PeerScript, session: &Session) -> std::result::Result<()
     Ok(())
 }
 
-/// `run` with the peer up around it: started, awaited, stopped; the
-/// run's own exit status is kept.
-pub fn wrap(run: &str, seconds: u64) -> String {
-    let d = dir();
+/// `run` with the peer of `place` up around it: started, awaited,
+/// stopped; the run's own exit status is kept.
+pub fn wrap(run: &str, seconds: u64, place: &Place) -> String {
+    let (program, spec, log, received) = (place.program(), place.spec(), place.log(), format!("{}/received", dir()));
     format!(
-        ": > {d}/log; {d}/peer {d}/spec {d}/log {d}/received {seconds} & ngnomes_peer=$!; ngnomes_n=0; while ! grep -q '^ready\\|^error' {d}/log 2>/dev/null && [ $ngnomes_n -lt 50 ]; do sleep 0.1; ngnomes_n=$((ngnomes_n+1)); done; ( {run} ); ngnomes_rc=$?; sleep 0.3; kill $ngnomes_peer 2>/dev/null; wait $ngnomes_peer 2>/dev/null; exit $ngnomes_rc",
+        ": > {log}; {program} {spec} {log} {received} {seconds} & ngnomes_peer=$!; ngnomes_n=0; while ! grep -q '^ready\\|^error' {log} 2>/dev/null && [ $ngnomes_n -lt 50 ]; do sleep 0.1; ngnomes_n=$((ngnomes_n+1)); done; ( {run} ); ngnomes_rc=$?; sleep 0.3; kill $ngnomes_peer 2>/dev/null; wait $ngnomes_peer 2>/dev/null; exit $ngnomes_rc",
         run = run.trim()
     )
 }
@@ -455,8 +522,8 @@ const END_MARK: &str = "NGNOMES-PEER-BYTES";
 
 /// The shell that prints the log as it is read and, after it, how many
 /// bytes there were to read.
-fn record_command() -> String {
-    let log = format!("{}/log", dir());
+fn record_command(place: &Place) -> String {
+    let log = place.log();
     format!("echo {RECORD_MARK}; cut -c1-6000 {log} 2>/dev/null | head -c {LOG_BYTES}; echo; echo {END_MARK} $(cut -c1-6000 {log} 2>/dev/null | wc -c)")
 }
 
@@ -474,13 +541,13 @@ fn parse_record(stdout: &str) -> Record {
     rec
 }
 
-/// Read the log of the run that just ended. Long messages are cut: what
+/// Read the log of the execution that just ended. Long messages are cut: what
 /// is judged (the head of a request, a command line) comes first. The
 /// log is read whole up to [`LOG_BYTES`], since whether the target was
 /// left waiting is decided by its end; a longer one is marked cut.
-pub async fn record(sandbox: &dyn Sandbox) -> Result<Record> {
+pub async fn record(sandbox: &dyn Sandbox, place: &Place) -> Result<Record> {
     // Read whole: kept by its end, a long log would lose the mark and the first lines.
-    let out = sandbox.exec(&record_command(), &ExecOptions::timeout(30).capturing(LOG_BYTES + 4_096)).await?;
+    let out = sandbox.exec(&record_command(place), &ExecOptions::timeout(30).capturing(LOG_BYTES + 4_096)).await?;
     Ok(parse_record(&out.stdout))
 }
 
@@ -684,9 +751,38 @@ mod tests {
 
     #[test]
     fn the_run_keeps_its_exit_status_inside_the_wrapper() {
-        let w = wrap(".ngnomes-repro/repro a", 65);
-        assert!(w.starts_with(": > .ngnomes-repro/.peer/log; .ngnomes-repro/.peer/peer .ngnomes-repro/.peer/spec .ngnomes-repro/.peer/log .ngnomes-repro/.peer/received 65 &"), "{w}");
+        let w = wrap(".ngnomes-repro/repro a", 65, &Place::at("/tmp/.ngnomes-peer-t"));
+        assert!(w.starts_with(": > /tmp/.ngnomes-peer-t/log; /tmp/.ngnomes-peer-t/peer /tmp/.ngnomes-peer-t/spec /tmp/.ngnomes-peer-t/log .ngnomes-repro/.peer/received 65 &"), "{w}");
         assert!(w.contains("( .ngnomes-repro/repro a ); ngnomes_rc=$?") && w.ends_with("exit $ngnomes_rc"), "{w}");
+        // Each execution's peer is its own, outside the reproducer's directory.
+        let (a, b) = (Place::draw(), Place::draw());
+        assert!(a != b && a.dir().starts_with(PLACE_PREFIX) && !a.dir().contains(REPRO_DIR), "{a:?} {b:?}");
+        assert_eq!(remove_command(&a), format!("rm -rf -- '{}'", a.dir()));
+        assert!(std::panic::catch_unwind(|| Place::at("/tmp/a b")).is_err());
+    }
+
+    /// Each execution's peer is compiled afresh into its own place, from
+    /// the fixed text, after its script is checked; the specification is
+    /// written beside it, and the received bytes go where the reproducer
+    /// reads them.
+    #[tokio::test]
+    async fn each_executions_peer_is_compiled_into_its_own_place() {
+        let sb = ngnomes_sandbox::ScriptedSandbox::new();
+        let place = Place::at("/tmp/.ngnomes-peer-ab");
+        let session = Session::fixed(Some(&script()));
+        assert!(prepare(&sb, &script(), &session, &place).await.unwrap().is_ok());
+        let cmds = sb.commands();
+        assert!(cmds[0].contains("cat > '/tmp/.ngnomes-peer-ab/peer.c'") && cmds[0].contains("nGnomes loopback peer"), "{cmds:?}");
+        assert_eq!(cmds[1], "mkdir -p .ngnomes-repro/.peer && cc -O1 -o /tmp/.ngnomes-peer-ab/peer /tmp/.ngnomes-peer-ab/peer.c");
+        assert!(cmds[2].contains("cat > '/tmp/.ngnomes-peer-ab/spec'"), "{cmds:?}");
+        // A script that does not fit is refused before anything is compiled.
+        let sb = ngnomes_sandbox::ScriptedSandbox::new();
+        assert!(prepare(&sb, &PeerScript::default(), &session, &place).await.unwrap().is_err());
+        assert!(sb.commands().is_empty());
+        // One that does not compile says so.
+        let sb = ngnomes_sandbox::ScriptedSandbox::new();
+        sb.on("cc -O1 -o /tmp/.ngnomes-peer-ab/peer", 1, "no compiler");
+        assert!(prepare(&sb, &script(), &session, &place).await.unwrap().is_err_and(|e| e.contains("could not be compiled")));
     }
 
     #[test]
@@ -709,7 +805,8 @@ mod tests {
     fn a_log_cut_inside_its_last_line_is_cut() {
         use std::fs;
         let dir = std::env::temp_dir().join(format!("ngnomes-peerlog-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(dir.join(super::dir())).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let place = Place::at(dir.to_str().unwrap());
         // One reply, then messages nothing answered, then the target's close.
         let mut log = String::from("ready\nopen 0 3\nrecv 0 3 aa\nsent 0 3 1\nopen 0 4\n");
         let fill = format!("recv 0 3 {}\n", "ab".repeat(2000));
@@ -720,16 +817,16 @@ mod tests {
         log.push_str(&format!("recv 0 3 {}\n", "ab".repeat((rest - 10) / 2)));
         assert_eq!(log.len(), LOG_BYTES - 3, "the limit falls three bytes into the last line");
         log.push_str("close 0 3\n");
-        fs::write(dir.join(super::dir()).join("log"), &log).unwrap();
-        let out = std::process::Command::new("/bin/sh").arg("-c").arg(record_command()).current_dir(&dir).output().unwrap();
+        fs::write(place.log(), &log).unwrap();
+        let out = std::process::Command::new("/bin/sh").arg("-c").arg(record_command(&place)).current_dir(&dir).output().unwrap();
         let rec = parse_record(&String::from_utf8_lossy(&out.stdout));
         let one = PeerScript { named: PeerListener { replies: vec![PeerReply::default()], ..Default::default() }, ..Default::default() };
         assert!(parse_log(&log).left_waiting(&one).is_none(), "the whole log: the target closed the connection");
         assert!(rec.ready && rec.cut, "read up to the limit, and cut");
         assert_eq!(rec.left_waiting(&one), None, "a cut log says nothing of its end");
         // A log within the limit is read whole and not cut.
-        fs::write(dir.join(super::dir()).join("log"), "ready\nopen 0 0\nrecv 0 0 aa\nsent 0 0 1\nrecv 0 0 bb\n").unwrap();
-        let out = std::process::Command::new("/bin/sh").arg("-c").arg(record_command()).current_dir(&dir).output().unwrap();
+        fs::write(place.log(), "ready\nopen 0 0\nrecv 0 0 aa\nsent 0 0 1\nrecv 0 0 bb\n").unwrap();
+        let out = std::process::Command::new("/bin/sh").arg("-c").arg(record_command(&place)).current_dir(&dir).output().unwrap();
         let rec = parse_record(&String::from_utf8_lossy(&out.stdout));
         assert!(!rec.cut && rec.left_waiting(&one) == Some((0, &[0xbb][..])));
         let _ = fs::remove_dir_all(&dir);
