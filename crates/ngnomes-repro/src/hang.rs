@@ -11,14 +11,13 @@
 //! names the debugger as its sender; every other signal of the program's
 //! reaches it and stops nothing, and a SIGSTOP any other process sends is
 //! not passed on and takes nothing. When the timer sent each stop is
-//! recorded, and when the debugger saw it, so a timer the program held back
-//! (by pausing its debugger), or a stop no thread could take on time, is
+//! recorded, so a timer the program held back (by pausing its debugger) is
 //! seen to be late (`timed`). Each stop records every thread's stack, its
-//! processor time and the system call it is in. The calls the driver had
-//! made into the project at the first stop, and the project into the
-//! driver's code, are followed to their end: a return, or the function
-//! entered again from the frame that made the call, which a jump out of it
-//! leaves.
+//! processor time, the system call it is in and when the debugger saw it.
+//! The calls the driver had made into the project at the first stop, and
+//! the project into the driver's code, are followed to their end: a
+//! return, or the function entered again from the frame that made the
+//! call, which a jump out of it leaves.
 //!
 //! `decide` holds the hang only where the stack at the limit has the
 //! candidate on it (`outcome::on_stack`), in a thread that is running: one
@@ -460,12 +459,13 @@ pub fn first_late_ms(limit: u64) -> u64 {
 /// debugger's own reading. The first must have been sent on time, no
 /// later than `first_late_ms` after it was due, and the second no earlier
 /// than the limit; a second sent late only widens the window, which
-/// `busy_ticks` asks more of. A stop is seen when a thread of the program
-/// takes it: at once, unless every thread is in a wait no signal
-/// interrupts (a `vfork`, a disk wait). The first must also have been seen
-/// within `first_late_ms` of being sent, so that its stacks, and the
-/// processor time read with them, are at the timer's time whatever kept
-/// them from it. Where they are not, why.
+/// `busy_ticks` asks more of. When the debugger saw a stop decides
+/// nothing: a thread is stopped from when it takes the SIGSTOP, so the
+/// stacks a slow debugger reads late (its first sight of a large program's
+/// symbols) are those of the stop, and a program can delay its taking the
+/// stop only from inside a wait no signal interrupts (a `vfork`, a disk
+/// wait), whose stacks are those it held when the stop was due. Where the
+/// stops are not the timer's, why.
 pub fn timed(raw: &Raw, limit: u64) -> std::result::Result<(), String> {
     let (first, last) = (first_stop_ms(limit), limit * 1000);
     if raw.samples.len() < 2 {
@@ -478,11 +478,7 @@ pub fn timed(raw: &Raw, limit: u64) -> std::result::Result<(), String> {
     if b + STOP_SLACK_MS < last {
         return Err(format!("the timer's second stop was sent {:.1} s after the program started, before the limit of {} s", *b as f64 / 1000.0, limit));
     }
-    match raw.samples[0].at {
-        None => Err("the record does not say when the debugger saw the timer's first stop".into()),
-        Some(seen) if seen > a + first_late_ms(limit) => Err(format!("the timer's first stop was sent on time but seen {:.1} s after it, every thread of the program being in a wait no signal interrupts: its stacks are not at the timer's time", (seen - a) as f64 / 1000.0)),
-        Some(_) => Ok(()),
-    }
+    Ok(())
 }
 
 /// What `read_command` prints for the site `command` reads, with the
@@ -621,9 +617,9 @@ pub fn stall(raw: &Raw, markers: &[&str], gap_secs: u64) -> Stall {
         Some(e) => format!("the debugger took {} of the two stacks ({e})", samples.len()),
         None => format!("the debugger took {} of the two stacks", samples.len()),
     });
-    // The window the threads' processor time was read over: from when the
-    // first stop was seen to when the second was, and never shorter than
-    // the timer's own.
+    // The window the threads' processor time counts: the timer's own, or,
+    // where a stop was taken late (from inside a wait no signal
+    // interrupts) and so read late, the longer one between the stops seen.
     let sent = match raw.sent.as_slice() {
         [a, b, ..] => Some(b.saturating_sub(*a)),
         _ => None,
@@ -1380,14 +1376,13 @@ mod tests {
         // Sent early is no timer's.
         assert!(timed(&sent(49_800, 60_000), 60).is_err());
         assert!(timed(&sent(50_002, 59_800), 60).is_err_and(|e| e.contains("before the limit")));
-        // A record that does not say when the timer sent its stops, or when the first was seen, places nothing.
+        // A record that does not say when the timer sent its stops places nothing.
         assert!(timed(&Raw { samples: vec![RawSample::default(), RawSample::default()], ..Default::default() }, 60).is_err_and(|e| e.contains("does not say")));
-        assert!(timed(&Raw { samples: vec![RawSample::default(), RawSample::default()], sent: vec![50_002, 60_003], ..Default::default() }, 60).is_err_and(|e| e.contains("saw the timer's first stop")));
-        // Sent on time and seen late: every thread was in a wait no signal
-        // interrupts when the stop was due (a vfork, a disk wait).
-        assert!(timed(&seen_at(50_002, 60_003, 59_500, 60_010), 60).is_err_and(|e| e.contains("seen 9.5 s after it") && e.contains("no signal interrupts") && e.contains("not at the timer's time")));
-        assert!(timed(&seen_at(50_002, 60_003, 50_900, 60_010), 60).is_ok(), "seen within the first's lateness");
-        // The second seen late widens the window the processor time was read over.
+        // Sent on time and seen late, by a debugger slow to read a large
+        // program's symbols, or from a program whose every thread was in a
+        // wait no signal interrupts: the stacks are those of the stop.
+        assert!(timed(&seen_at(50_002, 60_003, 53_500, 60_010), 60).is_ok());
+        // The second seen late widens the window the processor time counts.
         assert!(timed(&seen_at(50_002, 60_003, 50_010, 75_000), 60).is_ok());
         assert_eq!(super::stall(&seen_at(50_002, 60_003, 50_010, 75_010), &["/work"], 10).window_ms, Some(25_000));
         // Fewer than two stops place nothing anyway.
