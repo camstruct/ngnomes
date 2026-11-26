@@ -25,7 +25,9 @@
 # HMAC-SHA256 of the rest under it. The record says whether the debugger
 # started the program, how the program ended, and whether the script stopped
 # following it before then (a resume that failed and gave the watch up, a
-# program it killed): what came after was never watched. The script quits
+# stop on a fatal signal, a program it killed): what came after was never
+# watched. A SIGTRAP the program raises itself is counted: the debugger
+# keeps that signal for its breakpoints and cannot hand it on. The script quits
 # with status 3 once the record is written: the harness reads no record of a
 # debugger that ended otherwise, nor one whose seal does not match.
 
@@ -50,7 +52,7 @@ MAX_FRAMES = 48
 SLOTS = 4 if SPEC["mode"] in ("block", "released") else 1
 FATAL = {"SIGSEGV", "SIGABRT", "SIGBUS", "SIGFPE", "SIGILL", "SIGSYS"}
 
-res = {"armed": 0, "arm": None, "hits": [], "errors": [], "end": None, "stops": 0, "truncated": False, "cut": False, "started": False, "at_hits": 0}
+res = {"armed": 0, "arm": None, "hits": [], "errors": [], "end": None, "stops": 0, "truncated": False, "cut": False, "started": False, "at_hits": 0, "traps": 0}
 # The token is kept in the debugger alone.
 state = {"event": None, "exited": False, "depth": 0, "token": None}
 watches = []
@@ -436,8 +438,14 @@ def main():
             break
         if isinstance(event, gdb.SignalEvent):
             if event.stop_signal in FATAL:
+                # Where the script stops following the run: the signal and its
+                # frames are recorded, the program is killed, and the run is cut.
                 res["end"] = {"signal": event.stop_signal, "frames": frames(8)}
                 break
+            if event.stop_signal == "SIGTRAP":
+                # The program's own trap, which gdb keeps for its breakpoints
+                # and cannot hand on: it runs on as it would not have.
+                res["traps"] += 1
         else:
             for bp in getattr(event, "breakpoints", []):
                 try:

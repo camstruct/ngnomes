@@ -1271,12 +1271,12 @@ async fn sampled_outcome(sandbox: &dyn Sandbox, out: &ngnomes_sandbox::CommandOu
     // A debugger that never gave the timer a pid started nothing, and
     // without a debugger the program ran as it is: what stands in the
     // record's place is no record of the sampler's, and the site says why.
-    let no_debugger = read.unsampled.as_deref().is_some_and(|u| u.starts_with(hang::NO_DEBUGGER));
-    if no_debugger {
+    let no_debugger = read.unsampled.as_deref().filter(|u| u.starts_with(hang::NO_DEBUGGER) || u.starts_with(hang::NO_TIMER));
+    if let Some(why) = no_debugger {
         // The program ran as it is: its own end is the run's, and no record
         // could be the sampler's.
         if s.observed.outcome == ReproOutcome::HangTimeout {
-            s.observed.stall = Some(hang::Stall::unsampled(hang::NO_DEBUGGER));
+            s.observed.stall = Some(hang::Stall::unsampled(ngnomes_agent::truncate(why, 300)));
         }
         return Ok(s);
     }
@@ -1305,7 +1305,19 @@ async fn sampled_outcome(sandbox: &dyn Sandbox, out: &ngnomes_sandbox::CommandOu
             s.record = read.record.clone();
             s.debugged = true;
             let said = if read.log.is_empty() { String::new() } else { format!(" (the debugger said: {})", ngnomes_agent::truncate(&read.log, 400)) };
-            if raw.started == Some(false) && matches!(raw.status(), 126 | 127) {
+            if raw.traps > 0 {
+                // A trap the program raised, which the debugger keeps and
+                // cannot hand on: the program ran on past it as it would not
+                // have, so neither its end nor its stacks are the run's.
+                let why = format!("the program raised SIGTRAP {} time(s), which the debugger keeps for its breakpoints and cannot hand on: it ran on past each as it would not have without the debugger, and the execution showed nothing either way", raw.traps);
+                s.observed = parse(&ngnomes_sandbox::CommandOutput { exit_code: None, ..out.clone() });
+                if s.observed.outcome == ReproOutcome::HangTimeout {
+                    s.observed.stall = Some(hang::Stall::unsampled(why.clone()));
+                }
+                if matches!(s.observed.outcome, ReproOutcome::NotReproduced | ReproOutcome::HangTimeout) {
+                    s.unfinished = Some(why);
+                }
+            } else if raw.started == Some(false) && matches!(raw.status(), 126 | 127) {
                 s.unfinished = Some(format!("the sampler's start script could not execute the run's program (status {}: not found, not executable, or a `#!` line naming an interpreter that is not there){said}: build it, or run the program the build makes. The execution showed nothing of it", raw.status()));
             } else if raw.started == Some(false) {
                 s.unfinished = Some(format!("the run's program never became another than the sampler's start script{said}: a script that starts the driver as a child of its own, rather than becoming it by `exec`, keeps the debugger on the script; run the driver itself. The execution showed nothing of it"));
@@ -1326,12 +1338,16 @@ async fn sampled_outcome(sandbox: &dyn Sandbox, out: &ngnomes_sandbox::CommandOu
         }
         Err(why) => {
             let why = format!("what stood in the place of the sampler's record is not its own: {why}");
+            // The run's status is the debugger's end, which no record of its
+            // own explains (a fault of its own, a signal the program sent
+            // it): only a report a runtime wrote stands.
+            s.observed = parse(&ngnomes_sandbox::CommandOutput { exit_code: None, ..out.clone() });
             if s.observed.outcome == ReproOutcome::HangTimeout {
                 s.observed.stall = Some(hang::Stall::unsampled(why.clone()));
             }
             // With no report of its own, the execution showed nothing:
             // where the program was when it ended is not known.
-            if s.observed.outcome == ReproOutcome::NotReproduced {
+            if matches!(s.observed.outcome, ReproOutcome::NotReproduced | ReproOutcome::HangTimeout) {
                 s.unfinished = Some(format!("{why}. The execution showed nothing either way"));
             }
             s.not_own = Some(why);
@@ -2452,9 +2468,11 @@ mod tests {
     /// gives it and where it agrees with the run: a record without the seal
     /// (one the program wrote) places nothing, whatever the run's status,
     /// and neither does one the run's status or the timer's pid contradicts,
-    /// one where the container has no debugger, or one whose stops came
-    /// before the timer's; a start script that never reached the program,
-    /// and a program the sampler ended itself, leave the run unfinished.
+    /// one where the container has no debugger that can run the timer, or
+    /// one whose first stop was sent late; a start script that never reached
+    /// the program, a program the sampler ended itself, a program that
+    /// raised a trap the debugger kept, and a debugger whose end no record
+    /// of its own explains, leave the run unfinished.
     /// Each execution of a run has a site of its own, written before it,
     /// once what the reproducer left running is ended, and removed after
     /// it; an execution whose leftover processes could not all be ended is
@@ -2484,6 +2502,34 @@ mod tests {
         sb.on_stdout(hang::READ_RECORD, hang::read_output(Some(7), None, "", Some(&spinning)));
         let (record, obs, text) = run(Arc::clone(&sb), 1).await;
         assert!(!record.matched_expected && obs.stall.as_ref().is_some_and(|s| s.unsampled.as_deref().is_some_and(|w| w.contains("is not its own") && w.contains("seal"))), "{text}");
+        // A record that is not the sampler's, from a debugger that died of a
+        // fault (139) or was aborted (134): the status is the debugger's,
+        // not the program's crash, and the execution showed nothing.
+        for status in [139, 134] {
+            let sb = Arc::new(ScriptedSandbox::new());
+            sb.on(sampler, status, "").on_stdout("gcov", "NO_GCDA");
+            sb.on_stdout(hang::READ_RECORD, hang::read_output(Some(7), None, "", Some(&spinning)));
+            let (record, obs, text) = run(Arc::clone(&sb), 1).await;
+            assert!(obs.outcome == ReproOutcome::NotReproduced && record.unfinished.as_deref().is_some_and(|u| u.contains("is not its own")), "{status}: {:?} {:?} {text}", obs.outcome, record.unfinished);
+        }
+        // A program that raised SIGTRAP ran on past it as it would not have
+        // without the debugger: neither its stacks nor its end are the run's.
+        let trapped = spinning.replace("\"errors\": []", "\"errors\": [], \"traps\": 2");
+        assert_ne!(trapped, spinning);
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on(sampler, 124, "").on_duration(sampler, 10_500).on_stdout("gcov", "NO_GCDA");
+        sb.on_stdout_fn(hang::READ_RECORD, move |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "", Some(&trapped)));
+        let (record, obs, text) = run(Arc::clone(&sb), 1).await;
+        assert!(!record.matched_expected && record.unfinished.as_deref().is_some_and(|u| u.contains("raised SIGTRAP 2 time(s)")), "{:?} {text}", record.unfinished);
+        assert!(obs.outcome != ReproOutcome::HangTimeout && obs.stall.as_ref().is_none_or(|s| s.samples.is_empty()), "no stack of such a run places anything: {text}");
+        // A debugger whose Python runs no thread while the program runs:
+        // the program ran as it is, and the site says why.
+        let plain = spinning.clone();
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on_timeout(sampler).on_stdout("gcov", "NO_GCDA");
+        sb.on_stdout_fn(hang::READ_RECORD, move |cmd, before| hang::read_output_for(cmd, before, Some(7), Some(hang::NO_TIMER), "", Some(&plain)));
+        let (record, obs, text) = run(Arc::clone(&sb), 1).await;
+        assert!(!record.matched_expected && obs.stall.as_ref().is_some_and(|s| s.unsampled.as_deref() == Some(hang::NO_TIMER)), "{text}");
         // The script's own record, where the container has no debugger: the
         // program ran as it is, and nothing could have written that record.
         let plain = spinning.clone();

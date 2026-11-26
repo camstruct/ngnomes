@@ -20,27 +20,35 @@
 # own output where the run's output goes. The timer is a thread of this
 # script: at each of NGNOMES_HANG_TIMES (milliseconds after the program's
 # pid is given) it stops the program with a SIGSTOP, which no program can
-# block, catch or delay, and records when it sent it. A stop counts as the
-# timer's only where the kernel names this debugger as its sender, which no
-# other process can forge; a SIGSTOP from any other process is not passed
-# on and takes nothing, and every other signal reaches the program without
-# a stop. At each of the timer's stops every thread's stack is recorded,
+# block or catch, and records when it sent it. A stop counts as the
+# timer's only where the kernel names this debugger as its sender; a
+# SIGSTOP from any other process is not passed on and takes nothing, and
+# every other signal reaches the program without a stop but a SIGTRAP,
+# which the debugger keeps for its breakpoints and cannot hand on: one the
+# program raises is counted in the record. The program can name this
+# debugger as the sender of a SIGSTOP it sends itself, and can put off
+# when a stop is taken or seen; the record says when each was sent and
+# seen, and the harness places nothing whose stops are not at the timer's
+# times. At each of the timer's stops every thread's stack is recorded,
 # with the processor time the kernel counts for the thread, the system
-# call it is in, and when the stop was seen; a timer held back (a debugger
-# the program paused) sends late, which its times show. At the first stop, each call a frame of
+# call it is in, and when the stop was seen. At the first stop, each call a frame of
 # the driver makes into the project's code, each call a frame of the
 # project makes into the driver's (a callback), and each thread's
 # outermost frame of the project, is followed to its end: a call that
 # returns before the second stop is recorded, and so is one whose
 # function is entered again from the frame that made the call, which left
-# it some other way (a jump out of it). After the second stop the program
+# it some other way (a jump out of it). A function's entry is watched only
+# until every call followed into it has ended, so a callback called again
+# and again does not hold the program under the debugger at each call.
+# After the second stop the program
 # is killed. A program that ends first is recorded with how it ended, and
 # its exit status is the debugger's.
 #
 # The script records what it saw and decides nothing: whether the run hangs
 # in the candidate is decided by the harness from this record. It changes no
 # memory and no register of the program, passes it every signal but a
-# SIGSTOP, which the timer alone uses, and calls none of its functions.
+# SIGSTOP, which the timer alone uses, and a SIGTRAP, which the debugger
+# keeps, and calls none of its functions.
 
 import hashlib
 import hmac
@@ -66,7 +74,7 @@ MAX_FRAMES = 96
 MAX_FOLLOWED = 256
 MAX_STOPS = 1000
 
-res = {"pid": 0, "hz": os.sysconf("SC_CLK_TCK"), "samples": [], "armed": [], "returned": [], "end": None, "errors": [], "sent": []}
+res = {"pid": 0, "hz": os.sysconf("SC_CLK_TCK"), "samples": [], "armed": [], "returned": [], "end": None, "errors": [], "sent": [], "traps": 0}
 # The token, kept in the debugger alone; and when the timer was given the
 # program's pid, which its stops are timed from.
 state = {"event": None, "exited": False, "between": False, "first": None, "token": None, "t0": None}
@@ -179,9 +187,20 @@ class Again(gdb.Breakpoint):
     def __init__(self, spec):
         super().__init__(spec, internal=True)
         self.calls = []
+        self.retiring = False
 
     def stop(self):
-        if not state["between"] or all(call.get("ended") for call, _ in self.calls):
+        if self.calls and all(call.get("ended") for call, _ in self.calls):
+            # Every call it watches has ended, so it has nothing more to say,
+            # and each entry it traps would hold the thread under the debugger,
+            # which the processor time the harness reads would show. A
+            # breakpoint may not be changed from its own stop: it is retired
+            # once gdb is back in its event loop.
+            if not self.retiring:
+                self.retiring = True
+                gdb.post_event(self.retire)
+            return False
+        if not state["between"]:
             return False
         try:
             lwp = gdb.selected_thread().ptid[1]
@@ -196,6 +215,12 @@ class Again(gdb.Breakpoint):
         except gdb.error:
             pass
         return False
+
+    def retire(self):
+        try:
+            self.enabled = False
+        except (RuntimeError, gdb.error):
+            pass
 
 
 def watch_entry(frame, call, caller):
@@ -281,9 +306,13 @@ def timer():
 
 
 def timer_stop(event):
-    """Whether a SIGSTOP stop is the timer's: one this debugger sent (the
-    kernel names the sender of a signal, and no process can forge another's
-    name). One that cannot be read is no stop of the timer's."""
+    """Whether a SIGSTOP stop is the timer's: one the kernel says this
+    debugger sent. The kernel fills in the sender of a signal from another
+    process, but takes whatever sender a process gives a signal it sends
+    itself, so the program can make a SIGSTOP of its own read so: the
+    harness places a record only where each stop was seen after the timer
+    sent it, and the first soon after (hang::timed). One that cannot be
+    read is no stop of the timer's."""
     try:
         info = gdb.parse_and_eval("$_siginfo")
         return int(info["si_code"]) == SI_USER and int(info["_sifields"]["_kill"]["si_pid"]) == os.getpid()
@@ -346,6 +375,8 @@ def main():
         gdb.execute("unset environment " + name, to_string=True)
     # Every signal of the program's reaches it without a stop; a SIGSTOP stops
     # it under the debugger and is not passed on, the timer's or another's.
+    # SIGTRAP keeps gdb's own handling (its breakpoints use it): one the
+    # program raises stops the debugger and is counted.
     gdb.execute("handle all nostop noprint pass", to_string=True)
     gdb.execute("handle SIGINT nostop noprint pass", to_string=True)
     gdb.execute("handle SIGSTOP stop print nopass", to_string=True)
@@ -368,6 +399,11 @@ def main():
         event = state["event"]
         if state["exited"] or event is None:
             break
+        if isinstance(event, gdb.SignalEvent) and event.stop_signal == "SIGTRAP":
+            # The program's own trap, which gdb cannot hand on: it runs on as
+            # it would not have without the debugger, which the record says.
+            res["traps"] += 1
+            continue
         if isinstance(event, gdb.SignalEvent) and event.stop_signal == "SIGSTOP":
             if not timer_stop(event):
                 # Another process's: not passed on, and nothing is taken.

@@ -835,8 +835,7 @@ mod tests {
         // (Arithmetic, `$((…))`, runs in the shell.)
         assert!(!before_kill.replace("$((", "").contains("$(") && !before_kill.contains('`') && !before_kill.replace("||", "").contains('|'), "{before_kill}");
         assert_eq!(script.matches("sleep").count(), 1);
-        // A name cannot glob its way into the fields, and the state is read
-        // where the kernel escapes the name.
+        // A name cannot glob its way into the fields.
         assert_eq!(script.matches("set -- $s").count(), script.matches("set -f; set -- $s; set +f").count());
     }
 
@@ -874,11 +873,12 @@ mod tests {
             // Only Yama's tracing by ancestry, and nothing else, lets the step hold.
             let gate = sb.exec(&format!("{PROCESS_TABLE}for v in 0 1 2 3; do printf $v > /tmp/scope; ancestry_only /tmp/scope && echo \"$v:yes\" || echo \"$v:no\"; done; rm -f /tmp/scope; ancestry_only /tmp/scope && echo none:yes || echo none:no; current_of && echo \"count:$cur\""), &ExecOptions::timeout(30)).await.unwrap();
             assert!(gate.stdout.contains("0:no\n1:yes\n2:no\n3:no\nnone:no\ncount:"), "{image}: {}", gate.describe());
-            // A session leader, killed first, whose death resumes a stopped
-            // group of its (the kernel's orphaned-group rule), whose leader
-            // ignores the hang-up and forks past the step's first list.
-            let orphaned = "setsid sh -c 'set -m; i=0; while [ $i -lt 40 ]; do sleep 1000 & i=$((i+1)); done; ( trap \"\" HUP; while :; do sleep 1000 & sleep 0.05; done ) & wait' </dev/null >/dev/null 2>&1 &";
-            let left = sb.exec(&format!("{orphaned} setsid sh -c 'while :; do sleep 1; done' </dev/null >/dev/null 2>&1 & printf 'sh /tmp/hop &\\n' > /tmp/hop; (sh /tmp/hop </dev/null >/dev/null 2>&1 &); n=') Z\nx'; ( echo -n \"$n\" > /proc/self/comm; exec </dev/null >/dev/null 2>&1; while :; do sleep 1; done ) & sleep 0.8; echo started"), &ExecOptions::timeout(30)).await.unwrap();
+            // A session leader with many children and a job that ignores the
+            // hang-up and forks. (Without a terminal the shell makes no job
+            // group, so the kernel resumes nothing here: the next test makes
+            // it resume a process.)
+            let jobs = "setsid sh -c 'set -m; i=0; while [ $i -lt 40 ]; do sleep 1000 & i=$((i+1)); done; ( trap \"\" HUP; while :; do sleep 1000 & sleep 0.05; done ) & wait' </dev/null >/dev/null 2>&1 &";
+            let left = sb.exec(&format!("{jobs} setsid sh -c 'while :; do sleep 1; done' </dev/null >/dev/null 2>&1 & printf 'sh /tmp/hop &\\n' > /tmp/hop; (sh /tmp/hop </dev/null >/dev/null 2>&1 &); n=') Z\nx'; ( echo -n \"$n\" > /proc/self/comm; exec </dev/null >/dev/null 2>&1; while :; do sleep 1; done ) & sleep 0.8; echo started"), &ExecOptions::timeout(30)).await.unwrap();
             assert!(left.success(), "{image}: {}", left.describe());
             let busy = sb.exec(count, &ExecOptions::timeout(30)).await.unwrap().stdout;
             assert!(busy.trim().parse::<u32>().unwrap() > quiet.trim().parse::<u32>().unwrap(), "{image}: {quiet} then {busy}");
@@ -889,6 +889,62 @@ mod tests {
             sb.destroy().await.unwrap();
             std::fs::remove_dir_all(&root).ok();
         }
+    }
+
+    /// Live, under ubuntu (setpriv and perl): a process the kernel resumes
+    /// after the step has stopped everything is ended with what it starts.
+    /// Its parent, killed first in the step's list (every pid is made the
+    /// same width, so the glob's order is the pids'), sends it SIGCONT as it
+    /// dies (`--pdeathsig CONT`); it then starts three processes that the
+    /// list does not hold, each of which leaves a mark. The step stops and
+    /// kills again from a fresh list, so nothing is left; with one pass
+    /// alone the three would outlive it. The child must run before the step
+    /// reaches it in the list, so the container has a second CPU and the
+    /// scenario is made again, up to three times, until the marks show the
+    /// kernel resumed it in time; every attempt must end everything.
+    #[tokio::test]
+    async fn live_a_process_the_kernel_resumes_during_the_step_is_ended() {
+        if DockerProvider::check_available().await.is_err() {
+            eprintln!("skipping live docker test: daemon not reachable");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("ngnomes-docker-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let provider = DockerProvider::new(SandboxConfig { image: "ubuntu:24.04".into(), ..SandboxConfig::default() });
+        let run = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sb = provider.create(&SandboxSpec::new(root.clone(), None, false, format!("resumed-{run}")).with_limits(ResourceLimits { memory: "256m".into(), cpus: 2.0, pids_limit: 512 })).await.unwrap();
+        let count = "n=0; for d in /proc/[0-9]*; do n=$((n+1)); done; echo $n";
+        let quiet = sb.exec(count, &ExecOptions::timeout(30)).await.unwrap().stdout;
+        let scenario = r#"while [ "$(sh -c 'echo $$')" -lt 300 ]; do :; done
+rm -f /tmp/resumed-* /tmp/ready
+setsid sh -c '
+  i=0; while [ $i -lt 120 ]; do sleep 1000 & i=$((i+1)); done
+  setpriv --pdeathsig CONT perl -e '"'"'
+    $SIG{HUP} = "IGNORE";
+    $SIG{CONT} = sub { for (1..3) { if (!fork) { open(my $f, ">", "/tmp/resumed-$$"); close $f; sleep 1000 while 1; } } };
+    open(my $r, ">", "/tmp/ready"); close $r;
+    sleep 1000 while 1;
+  '"'"' &
+  wait
+' </dev/null >/dev/null 2>&1 &
+i=0; while [ ! -e /tmp/ready ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+[ -e /tmp/ready ] && echo ready"#;
+        let mut resumed = false;
+        for attempt in 1..=3 {
+            let made = sb.exec(scenario, &ExecOptions::timeout(60)).await.unwrap();
+            assert!(made.stdout.contains("ready"), "{}", made.describe());
+            assert!(sb.end_processes().await.unwrap(), "attempt {attempt}");
+            assert_eq!(sb.exec(count, &ExecOptions::timeout(30)).await.unwrap().stdout, quiet, "attempt {attempt}: as many processes as before anything was left");
+            // The kernel did resume it, and it did start what the first list did not hold.
+            let marks = sb.exec("ls /tmp/resumed-* 2>/dev/null | wc -l", &ExecOptions::timeout(30)).await.unwrap().stdout;
+            if marks.trim() == "3" {
+                resumed = true;
+                break;
+            }
+        }
+        assert!(resumed, "in three attempts the kernel never resumed the child before the step reached it");
+        sb.destroy().await.unwrap();
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// Live: a container created under the configuration's limits and then

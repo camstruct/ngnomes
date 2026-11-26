@@ -83,7 +83,7 @@ static sigjmp_buf attempt;
 static void on_alarm(int s) { (void)s; siglongjmp(attempt, 1); }
 static volatile unsigned long spun;
 static void spin_cb(void) { for (;;) spun++; }
-static int quick_cb(int n) { return n; }
+static int quick_cb(int n) { volatile int x = 0; for (int i = 0; i < 3000; i++) x += i; return n + x; }
 int main(int argc, char **argv) {
     const char *m = argc > 1 ? argv[1] : \"\";
     printf(\"driver %s\\n\", m);
@@ -794,7 +794,10 @@ async fn a_call_the_driver_jumps_out_of_and_makes_again_is_no_hang() {
 /// A hang is the candidate's code that never returns, never the driver's:
 /// a driver callback that spins under the candidate, and never returns
 /// between the stops, is the driver's loop. A library loop that keeps
-/// calling a callback that returns each time is the library's.
+/// calling a callback that returns each time is the library's: the callback
+/// does enough work that the first stop lands inside it, so the sampler
+/// follows it, and its entry watch, retired once that call has ended, does
+/// not hold the loop under the debugger at every later call.
 #[tokio::test]
 async fn a_hang_in_the_drivers_own_callback_is_the_drivers() {
     if let Some(why) = unavailable() {
