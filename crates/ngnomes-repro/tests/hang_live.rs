@@ -884,13 +884,13 @@ async fn neither_a_missing_debugger_nor_a_swapped_peer_gives_the_program_a_token
     let left = sb.exec("ls -d /tmp/.ngnomes-hang-* /tmp/.ngnomes-peer-* 2>/dev/null | wc -l", &ngnomes_sandbox::ExecOptions::timeout(30)).await.unwrap().stdout;
     let _ = sb.destroy().await;
     drop(dir_guard);
-    assert_eq!(left.trim(), "0", "every execution's site and peer place is removed once read, the record the program wrote with them");
     assert!(swapped.executions == 2 && swap_text.contains("swapped /tmp/.ngnomes-peer-"), "{swap_text}");
     assert!(!fake, "a swapped peer never ran as the peer: {swap_text}");
     assert!(!ran && !stolen.matched_expected, "no per-user startup file ran in the debugger: {stolen_text}");
     assert!(hidden.stdout.contains("hidden"), "{}", hidden.describe());
     assert!(plain_text.contains("token gone") && plain_text.contains("forged "), "{plain_text}");
     assert!(!plain.matched_expected && !plain_text.contains("MATCH"), "{plain_text}");
+    assert_eq!(left.trim(), "0", "every execution's site and peer place is removed once read, the record the program wrote with them");
 }
 
 /// A container of the image named by `NGNOMES_LIVE_HANG_IMAGE`, with no

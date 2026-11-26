@@ -1422,6 +1422,16 @@ mod tests {
         assert_eq!(decide(&field_plan(), &t, &t.facts, "/work", "r", &Ok(shown), Some(&field_control())).status, ObservationStatus::Held);
         let format_cut = raw(json!({"armed": 2, "hits": [], "end": {"exit": null}, "cut": true}));
         assert_eq!(decide_format(&t, &t.facts, "/work", "c4n4ry", "r", &format_cut).status, ObservationStatus::Unobserved);
+        // A run that died of a signal the script passes on, which gdb reports
+        // as an end with neither a status nor the signal, was watched only to
+        // its last stop: a clean trigger, a control or a format run decides nothing.
+        let died = raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "end": {"exit": null}}));
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &died, Some(&field_control()));
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("the triggering run did not run to its end, and what came after its last stop was never watched"), "{}", d.why);
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &field_trigger(), Some(&died));
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("the control run did not run to its end"), "{}", d.why);
+        let format_died = raw(json!({"armed": 2, "hits": [], "end": {"exit": null}}));
+        assert_eq!(decide_format(&t, &t.facts, "/work", "c4n4ry", "r", &format_died).status, ObservationStatus::Unobserved);
     }
 
     /// A stand-in for gdb's Python module, enough of it for the script to
