@@ -156,6 +156,7 @@ pub fn report_markdown(f: &Facts) -> String {
                     ngnomes_repro::observe::TOOL => s.push_str(". No sanitizer reports this write: it stays inside memory the process owns, where AddressSanitizer keeps no guard. It was observed with a hardware write watchpoint under gdb, on the bytes next to the object, and the control run (the same program on an input that fits) reaches the same watch without it. The record is in `evidence/observation.txt`.\n\n"),
                     ngnomes_repro::observe::BREAKPOINT => s.push_str(". Nothing is corrupted until such a format holds a conversion, so no sanitizer reports it. It was observed under gdb with breakpoints on the C library's formatted-output functions: the format handed to one of them carries a canary that the reproducer supplied as data. The record is in `evidence/observation.txt`.\n\n"),
                     ngnomes_repro::observe::PEER => s.push_str(". No memory is corrupted, so no sanitizer reports it. It was observed by a loopback peer run next to the reproducer: the reproducer is given the address of one listener and sets a canary as the credential for it; a second listener on another loopback host, whose address the reproducer is not given and which the first listener named to the target (in its greeting or a reply it sent), receives that credential. That the target took the address from what the first listener sent, and not from the reproducer, is for a reader to check in the reproducer's source in `reproducer/`. The record is in `evidence/observation.txt`.\n\n"),
+                    ngnomes_repro::outcome::TIMEOUT_TOOL => s.push_str(". No sanitizer reports a hang. The harness ran the reproducer under gdb, stopped it twice (a gap before its time limit, and at it) and took every thread's stack each time, with the processor time each thread gained between the stops: the hang is a call into the project that did not return in that gap, on a thread that ran there all along. The stacks are in `evidence/hang-stacks.txt`.\n\n"),
                     _ => s.push_str(". Sanitizer report in `evidence/`.\n\n"),
                 }
             }
@@ -488,6 +489,24 @@ mod tests {
         report.description = "The pin is skipped.".into();
         let md = super::report_markdown(&super::Facts { report: &report, candidate: &c, reproducer: None, patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[], fuzz_input: None });
         assert!(md.contains("The pin is skipped.\n\nThe rule this behaviour breaks, as the project states it:\n\n> libcurl aborts the connection if the key does not match.\n>\n> — `docs/opts/PINNEDPUBLICKEY.md`\n\n## Severity"), "{md}");
+    }
+
+    /// A hang is no sanitizer's report: the advisory says how the stacks
+    /// that placed it were taken, and where they are.
+    #[test]
+    fn a_hang_is_reported_with_how_its_stacks_were_taken() {
+        use ngnomes_core::domain::*;
+        let c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "Walk never ends on a cycle".into(), cwe: Some(Cwe("CWE-835".into())), family: CweFamily::Resource, severity: Severity::Medium, primary_location: CodeLocation { file: "src/walk.c".into(), line_start: 3, line_end: 12 }, function: None, function_name: "walk".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Hang, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, triage: None, trigger: Default::default(), created_at: 0 };
+        let mut rep = Reproducer::new(c.id);
+        rep.outcome = ReproOutcome::HangTimeout;
+        rep.expected_matched = true;
+        rep.sanitizer = "address+undefined".into();
+        rep.signature = Some(CrashSignature { tool: ngnomes_repro::outcome::TIMEOUT_TOOL.into(), kind: "hang".into(), frames: vec!["walk src/walk.c:7".into()], headline: "execution exceeded its time limit".into() });
+        rep.runs = vec![RunRecord { run_command: "./.ngnomes-repro/repro".into(), matched_expected: true, ..Default::default() }];
+        let report = DisclosureReport::new(c.id, true);
+        let md = super::report_markdown(&super::Facts { report: &report, candidate: &c, reproducer: Some(&rep), patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[], fuzz_input: None });
+        assert!(md.contains("No sanitizer reports a hang") && md.contains("under gdb") && md.contains("`evidence/hang-stacks.txt`"), "{md}");
+        assert!(!md.contains("Sanitizer report in `evidence/`"), "{md}");
     }
 
     #[test]

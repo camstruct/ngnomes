@@ -10,25 +10,30 @@
 //! program can neither block nor catch. A stop counts only where the kernel
 //! names the debugger as its sender; every other signal of the program's
 //! reaches it and stops nothing but a SIGTRAP, which the debugger keeps for
-//! its breakpoints (one the program raises is counted, and the execution
-//! showed nothing either way), and a SIGSTOP any other process sends is not
-//! passed on and takes nothing. When the timer sent each stop is recorded,
-//! and when the debugger saw it: a record places nothing unless each stop
-//! was seen after it was sent and the first soon after (`timed`), since a
-//! program can hold the timer back or put off when the stacks are read.
-//! Each stop records every thread's stack, its processor time and the
-//! system call it is in.
+//! its breakpoints and does not hand on (the script counts one the program
+//! raises and stops following it there, and the execution showed nothing
+//! either way), and a SIGSTOP any other process sends is not passed on and
+//! takes nothing. When the timer sent each stop is recorded, and when the
+//! debugger saw it: a record places nothing unless the first was sent and
+//! seen soon after it was due and each was seen after it was sent
+//! (`timed`), since a program can hold the timer back or put off when the
+//! stacks are read. Each stop records every thread's stack, each frame
+//! with where it is (its stack pointer, and where it resumes), its
+//! processor time and the system call it is in.
 //! The calls the driver had made into the project at the first stop, and
 //! the project into the driver's code, are followed to their end: a
-//! return, or the function entered again from the frame that made the
-//! call, which a jump out of it leaves.
+//! return, or the frame that made the call making it again by the same
+//! call instruction, which a jump out of it leaves. A call at the limit is
+//! the one followed only where the frame that made it is the same one,
+//! where it was then.
 //!
 //! `decide` holds the hang only where the stack at the limit has the
 //! candidate on it (`outcome::on_stack`), in a thread that is running: one
 //! that gained at least half the processor time of the window between the
 //! stops. One that waits for input, a timer, another thread or a peer is
 //! waiting, not hanging, and one that gained less and waits on nothing ran
-//! there for part of the time at most. For a deadlock or improper
+//! there for part of the time at most, or was held from running (by the
+//! program, or by the debugger at a watch). For a deadlock or improper
 //! locking (CWE-833, CWE-667, CWE-764) it must be a thread blocked
 //! acquiring a lock, since there the blocked threads are the defect;
 //! elsewhere a lock counts only where the verifier quoted the line that
@@ -44,7 +49,6 @@ use ngnomes_core::error::Result;
 use ngnomes_sandbox::{ExecOptions, Sandbox};
 use serde::Deserialize;
 
-use crate::observe::Frame;
 use crate::outcome;
 use crate::peer;
 use crate::seal;
@@ -371,10 +375,32 @@ pub struct Raw {
     /// When the timer sent each of its stops: milliseconds after the
     /// program's pid was given, as the debugger's own clock read them.
     pub sent: Vec<u64>,
-    /// SIGTRAPs the program raised itself, which the debugger keeps for its
-    /// breakpoints and cannot hand on: the program ran on past each as it
-    /// would not have without the debugger.
+    /// A SIGTRAP the program raised itself, which the debugger keeps for its
+    /// breakpoints and does not hand on, or another stop the script does
+    /// not know: it stopped following the program there, which without the
+    /// debugger would not have run on past it.
     pub traps: u64,
+    /// The calls of the driver's own code a project frame made that were
+    /// running at the second stop (callbacks), each followed for a moment
+    /// past the limit to its return.
+    pub after: Vec<RawAfter>,
+    /// How long that moment was given, in milliseconds.
+    pub after_ms: Option<u64>,
+    /// When it began: milliseconds after the program's pid was given.
+    pub after_from: Option<u64>,
+}
+
+/// A call of the driver's own code, running at the second stop.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawAfter {
+    pub lwp: u64,
+    pub function: String,
+    pub file: String,
+    pub caller: RawFrame,
+    /// When it returned, as the debugger saw it: milliseconds after the
+    /// program's pid was given; `None` where it did not.
+    pub returned: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -390,9 +416,33 @@ pub struct RawSample {
 #[serde(default)]
 pub struct RawThread {
     pub lwp: u64,
-    pub frames: Vec<Frame>,
+    pub frames: Vec<RawFrame>,
     pub cpu: Option<u64>,
     pub syscall: Option<i64>,
+}
+
+/// A frame as the script records it: where its code is, and where the
+/// frame is.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RawFrame {
+    pub function: String,
+    pub file: String,
+    pub line: u32,
+    /// Its stack pointer: for a frame that made a call, the one it had at
+    /// the call, which it keeps for as long as the call runs.
+    pub sp: Option<u64>,
+    /// The address it runs at: for a frame that made a call, where it
+    /// resumes once the call returns.
+    pub pc: Option<u64>,
+}
+
+impl RawFrame {
+    /// Where the frame is: its stack pointer and the address it runs or
+    /// resumes at, where the record says both.
+    pub fn place(&self) -> Option<(u64, u64)> {
+        self.sp.zip(self.pc)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -401,7 +451,7 @@ pub struct RawCall {
     pub lwp: u64,
     pub function: String,
     pub file: String,
-    pub caller: Frame,
+    pub caller: RawFrame,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -473,25 +523,30 @@ pub fn first_late_ms(limit: u64) -> u64 {
     (gap(limit) * 1000 / 4).min(1000)
 }
 
-/// Whether a record's two stops are the timer's at its times: it stops the
-/// program with a SIGSTOP, which the program can neither block nor catch,
-/// sent by the debugger itself, so a stop is the timer's by its sender
-/// (the script takes no other), and the times it was sent are the
-/// debugger's own reading. The first must have been sent on time, no
-/// later than `first_late_ms` after it was due, and the second no earlier
-/// than the limit; a second sent late only widens the window, which
-/// `busy_ticks` asks more of. The stacks are read when the debugger sees
-/// a stop, which the program can put off, not when the timer sent it: it
-/// can starve the thread the kernel wakes to take a SIGSTOP sent to the
-/// process, pause the debugger once the stop is taken while its other
-/// threads run on, or send itself a SIGSTOP whose sender field names the
-/// debugger (the kernel takes any sender a process gives a signal to
-/// itself) while the timer's own is lost behind it. So each stop must
-/// have been seen no earlier than it was sent, and the first within
-/// `first_late_ms` of being sent: measured under gdb 15.1, a program of
-/// 46 MB of debug information in one unit is seen 0.23 s after the send,
-/// the first time its symbols are read, against a second at the default
-/// limit. Where the stops are not the timer's, why.
+/// Whether a record's two stops are the timer's at its times. The timer
+/// stops the program with a SIGSTOP, which the program can neither block
+/// nor catch, sent by the debugger itself; the script takes only a stop
+/// the kernel says the debugger sent, which a program can make a SIGSTOP
+/// of its own say (below), and the times it was sent are the debugger's
+/// own reading. The first must have been sent on time, no later than
+/// `first_late_ms` after it was due (a later one was held back: the
+/// program paused its debugger), and the second no earlier than the
+/// limit; a second sent late only widens the window, which `busy_ticks`
+/// asks more of. The stacks are read when the debugger sees a stop, which
+/// the program can put off, not when the timer sent it: it can starve the
+/// thread the kernel wakes to take a SIGSTOP sent to the process, pause
+/// the debugger once the stop is taken while its other threads run on, or
+/// send itself a SIGSTOP whose sender field names the debugger (the kernel
+/// takes any sender a process gives a signal to itself) while the timer's
+/// own is lost behind it. So each stop must have been seen no earlier than
+/// it was sent, and the first no later than `first_late_ms` after it was
+/// due, however late it was sent: the first stacks are read within that
+/// of their time. Measured, a program whose debug information is large is
+/// seen late the first time its symbols are read: under gdb 15.1, 0.23 s
+/// after the send for 46 MB in one unit; under gdb 18.1, 0.25 s for 8 MB
+/// (a quarter of a gap of one second, the gap of any limit under 10 s),
+/// against a second at the default limit. Where the stops are not the
+/// timer's, why.
 pub fn timed(raw: &Raw, limit: u64) -> std::result::Result<(), String> {
     let (first, last) = (first_stop_ms(limit), limit * 1000);
     if raw.samples.len() < 2 {
@@ -508,8 +563,8 @@ pub fn timed(raw: &Raw, limit: u64) -> std::result::Result<(), String> {
     if x + STOP_SLACK_MS < *a || y + STOP_SLACK_MS < *b {
         return Err(format!("a stop was seen before the timer sent it (seen {:.1} s and {:.1} s after the program started, sent at {:.1} s and {:.1} s): the program stopped itself, and its stacks are none of the timer's", x as f64 / 1000.0, y as f64 / 1000.0, *a as f64 / 1000.0, *b as f64 / 1000.0));
     }
-    if x > a + first_late_ms(limit) {
-        return Err(format!("the timer's first stop was sent on time but seen {:.1} s after it: the program kept it from being taken or seen when it was due, and its stacks are not at the timer's time", (x - a) as f64 / 1000.0));
+    if x > first + first_late_ms(limit) {
+        return Err(format!("the timer's first stop was due {} s after the program started but seen {:.1} s after it (sent {:.1} s after it): the program, or the debugger's first reading of a large program's symbols, kept it from being taken or seen when it was due, and its stacks are not at the timer's time", first / 1000, (x - first) as f64 / 1000.0, a.saturating_sub(first) as f64 / 1000.0));
     }
     Ok(())
 }
@@ -553,8 +608,9 @@ pub struct Stall {
     pub returned: Vec<Call>,
     /// Seconds between the timer's stops.
     pub gap_secs: u64,
-    /// Milliseconds between the timer's two stops as it sent them, where the
-    /// record says: a window longer than the gap is judged by its own
+    /// Milliseconds between the timer's two stops, where the record says:
+    /// the longer of the window it sent them in and the one the debugger
+    /// saw them in. A window longer than the gap is judged by its own
     /// length.
     pub window_ms: Option<u64>,
     /// Clock ticks per second of the processor time the stops record.
@@ -564,6 +620,24 @@ pub struct Stall {
     /// What the run was waiting on, by code, when it was not the target:
     /// the peer, a build, its own `timeout`.
     pub waiting: Option<String>,
+    /// The calls of the driver's own code a project frame made that were
+    /// running at the limit (callbacks), and whether each returned in the
+    /// moment past it (`after_ms`) that the script followed it for.
+    pub after: Vec<After>,
+    /// That moment, in milliseconds.
+    pub after_ms: u64,
+}
+
+/// A call of the driver's own code running at the limit, as a callback of
+/// `caller`'s, and whether it returned within the moment past the limit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct After {
+    pub lwp: u64,
+    pub function: String,
+    pub caller: String,
+    /// Where the project frame that made the call was (`RawFrame::place`).
+    pub at: Option<(u64, u64)>,
+    pub returned: bool,
 }
 
 /// One stop: every thread's stack.
@@ -589,6 +663,10 @@ pub struct Thread {
     /// The system call it is in, by number; `None` where it is in none or
     /// the kernel did not say.
     pub syscall: Option<i64>,
+    /// Where each of `frames` is: its stack pointer and the address it runs
+    /// or resumes at (`RawFrame::place`), `None` where the record does not
+    /// say.
+    pub places: Vec<Option<(u64, u64)>>,
 }
 
 /// A call into the project's code: the function the call entered and the
@@ -598,6 +676,10 @@ pub struct Call {
     pub lwp: u64,
     pub function: String,
     pub caller: String,
+    /// Where the frame that made the call was (`RawFrame::place`): a call
+    /// at the limit is this one only where the frame that made it is there
+    /// still.
+    pub at: Option<(u64, u64)>,
 }
 
 impl Stall {
@@ -627,7 +709,7 @@ impl Stall {
 }
 
 /// A frame as reports write them, where it is in the tree.
-fn tree_frame(f: &Frame, markers: &[&str]) -> Option<String> {
+fn tree_frame(f: &RawFrame, markers: &[&str]) -> Option<String> {
     if f.file.is_empty() {
         return None;
     }
@@ -643,16 +725,20 @@ pub fn stall(raw: &Raw, markers: &[&str], gap_secs: u64) -> Stall {
         inner: t.frames.iter().take_while(|f| tree_frame(f, markers).is_none()).map(|f| f.function.clone()).collect(),
         cpu: t.cpu,
         syscall: t.syscall,
+        places: t.frames.iter().filter(|f| tree_frame(f, markers).is_some()).map(RawFrame::place).collect(),
     };
-    let call = |c: &RawCall| Call { lwp: c.lwp, function: outcome::function_name(&c.function), caller: tree_frame(&c.caller, markers).unwrap_or_default() };
+    let call = |c: &RawCall| {
+        let caller = tree_frame(&c.caller, markers).unwrap_or_default();
+        Call { lwp: c.lwp, function: outcome::function_name(&c.function), at: c.caller.place().filter(|_| !caller.is_empty()), caller }
+    };
     let samples: Vec<Sample> = raw.samples.iter().map(|s| Sample { threads: s.threads.iter().map(thread).collect() }).collect();
     let unsampled = (samples.len() < 2).then(|| match raw.errors.first() {
         Some(e) => format!("the debugger took {} of the two stacks ({e})", samples.len()),
         None => format!("the debugger took {} of the two stacks", samples.len()),
     });
-    // The window the threads' processor time counts: the timer's own, or,
-    // where a stop was taken late (from inside a wait no signal
-    // interrupts) and so read late, the longer one between the stops seen.
+    // The window the threads' processor time counts: the timer's own, or
+    // the longer one between the stops as the debugger saw them, where the
+    // second was taken or seen late (`timed` refuses a first seen late).
     let sent = match raw.sent.as_slice() {
         [a, b, ..] => Some(b.saturating_sub(*a)),
         _ => None,
@@ -662,7 +748,23 @@ pub fn stall(raw: &Raw, markers: &[&str], gap_secs: u64) -> Stall {
         _ => None,
     };
     let window_ms = sent.max(seen);
-    Stall { samples, armed: raw.armed.iter().map(call).collect(), returned: raw.returned.iter().map(call).collect(), gap_secs, window_ms, hz: raw.hz.filter(|h| *h > 0).unwrap_or(CLOCK_TICKS), unsampled, waiting: None }
+    // A callback running at the limit returned in the moment past it only
+    // where the debugger saw it return within that moment of its start (a
+    // return it saw later, the program having paused it, does not count).
+    let after_ms = raw.after_ms.unwrap_or(0);
+    let after = raw
+        .after
+        .iter()
+        .map(|a| {
+            let caller = tree_frame(&a.caller, markers).unwrap_or_default();
+            let returned = match (a.returned, raw.after_from) {
+                (Some(r), Some(from)) => r <= from + after_ms + STOP_SLACK_MS,
+                _ => false,
+            };
+            After { lwp: a.lwp, function: outcome::function_name(&a.function), at: a.caller.place().filter(|_| !caller.is_empty()), caller, returned }
+        })
+        .collect();
+    Stall { samples, armed: raw.armed.iter().map(call).collect(), returned: raw.returned.iter().map(call).collect(), gap_secs, window_ms, hz: raw.hz.filter(|h| *h > 0).unwrap_or(CLOCK_TICKS), unsampled, waiting: None, after, after_ms }
 }
 
 /// The clock ticks per second Linux counts processor time in, where a
@@ -797,14 +899,14 @@ pub fn locking(c: &VulnerabilityCandidate) -> bool {
 
 /// The call of the driver's under which a frame of the candidate runs:
 /// walking out from the candidate's frame at `at`, the last of the
-/// project's frames before a frame of the driver's, and that driver frame
-/// (empty when the thread has none above).
-fn entry(frames: &[String], at: usize) -> (String, String) {
+/// project's frames before a frame of the driver's, that driver frame
+/// (empty when the thread has none above) and where it is in `frames`.
+fn entry(frames: &[String], at: usize) -> (String, String, Option<usize>) {
     let mut j = at;
     while j + 1 < frames.len() && !outcome::is_driver_frame(&frames[j + 1]) {
         j += 1;
     }
-    (outcome::frame_function(&frames[j]).to_string(), frames.get(j + 1).cloned().unwrap_or_default())
+    (outcome::frame_function(&frames[j]).to_string(), frames.get(j + 1).cloned().unwrap_or_default(), (j + 1 < frames.len()).then_some(j + 1))
 }
 
 /// Whether the line a thread's innermost frame in the project is on, the
@@ -824,9 +926,10 @@ fn no_stack(name: &str, why: &str) -> String {
 /// candidate on its stack that is running (for the locking classes,
 /// blocked acquiring a lock; elsewhere a lock counts where the verifier
 /// quoted the line that takes it), under one call of the driver's that the
-/// first stop followed and that did not return before the second, and not
-/// inside a call of the driver's own code (a callback) that did not return
-/// either. What code read of what the run waited on (`Stall::waiting`)
+/// first stop followed and that did not return before the second (made by
+/// the same frame, where it was then: a fresh call through the same line
+/// from another frame is another call), and not inside a call of the
+/// driver's own code (a callback) that did not return either. What code read of what the run waited on (`Stall::waiting`)
 /// says why a timeout with no stack has no place, and is added to a
 /// refusal the stacks made: where the stacks place the hang, a client
 /// waiting on its peer is already refused as waiting in its receive.
@@ -856,14 +959,23 @@ pub fn decide(target: &Target, stall: Option<&Stall>) -> std::result::Result<Str
         let did = doing(before, t, stall.busy_ticks());
         let claimed = matches!(did, Doing::Locking(_)) && !lock_class && quoted_lock(target, t);
         let shown = outcome::shown(&t.frames);
-        let (function, caller) = entry(&t.frames, at);
+        let (function, caller, caller_at) = entry(&t.frames, at);
         let same = |c: &Call| c.lwp == t.lwp && c.function == function && c.caller == caller;
+        // Where the frame that made the call at the limit is: the call
+        // followed from the first stop is this one only where its frame was
+        // there then. A thread's outermost call has no such frame.
+        let here = caller_at.and_then(|i| t.places.get(i).copied().flatten());
+        let this = |c: &Call| same(c) && (caller.is_empty() || (c.at.is_some() && c.at == here));
         let from = if caller.is_empty() { "the thread's own start".to_string() } else { caller.clone() };
         let structural = || -> Option<(u8, String)> {
             if stall.returned.iter().any(same) {
                 return Some((0, format!("{name}() is on thread {}'s stack at the limit ({shown}), but the call into {function}() made from {from} ended in the {} s between the two stacks (it returned, or was left by a jump out of it) and was made again: the driver loops around a call that ends, and that loop is the driver's, not a hang of the target. A hang is one call that does not return: make a single call of the target's not return", t.lwp, stall.gap_secs)));
             }
-            if !stall.armed.iter().any(same) {
+            if !stall.armed.iter().any(this) && stall.armed.iter().any(same) {
+                let other = if here.is_none() || stall.armed.iter().filter(|c| same(c)).any(|c| c.at.is_none()) { "the record does not say where the frame that made either was" } else { "the frame that made it is another, or elsewhere: a fresh call through the same line, as a driver makes that left the first by a jump and calls again from a deeper frame" };
+                return Some((1, format!("{name}() is on thread {}'s stack at the limit ({shown}), but the call into {function}() made from {from} there is not the one the first stop followed ({other}), so it is not known to be one call that never returned", t.lwp)));
+            }
+            if !stall.armed.iter().any(this) {
                 let began = before.is_some_and(|b| b.frames.iter().enumerate().any(|(k, f)| outcome::frame_function(f) == function && b.frames.get(k + 1).cloned().unwrap_or_default() == caller));
                 // At the first stop the thread ran the driver's own code alone:
                 // the driver calls the target again and again.
@@ -937,24 +1049,34 @@ pub fn decide(target: &Target, stall: Option<&Stall>) -> std::result::Result<Str
 
 /// Where thread `t`, with the candidate's frame at `at`, sits at the limit
 /// inside a call of the driver's own code that the project made (a
-/// callback) and that did not end between the stops, or whose end could
-/// not be told: what keeps the candidate's call from returning is then the
-/// driver's code. A callback that returned and was called again is the
-/// project's loop.
+/// callback) that keeps the candidate's call from returning: one that did
+/// not end between the stops, or whose end could not be told, or that did
+/// not return in the moment past the limit the script followed it for. A
+/// callback the project calls again and again, returning each time, is the
+/// project's loop: the call running at the limit returns at once. One that
+/// began after the first stop, or after an earlier call of it returned, and
+/// loops is the driver's.
 fn in_drivers_code(stall: &Stall, before: Option<&Thread>, t: &Thread, at: usize) -> Option<String> {
     for i in (0..at).rev() {
         let f = &t.frames[i];
         let Some(caller) = t.frames.get(i + 1).filter(|c| outcome::is_driver_frame(f) && !outcome::is_driver_frame(c)) else { continue };
         let function = outcome::frame_function(f);
         let same = |c: &Call| c.lwp == t.lwp && c.function == function && c.caller == *caller;
-        if stall.returned.iter().any(same) {
-            continue;
+        if !stall.returned.iter().any(same) {
+            if stall.armed.iter().any(same) {
+                return Some(format!("the thread was inside the driver's own code: {function}(), which {caller} called, did not return in the {} s between the two stacks", stall.gap_secs));
+            }
+            if before.is_some_and(|b| b.frames.windows(2).any(|w| outcome::frame_function(&w[0]) == function && w[1] == *caller)) {
+                return Some(format!("the thread was inside the driver's own code: {function}(), which {caller} called, was there at the first stop too, and whether it returned between the two stacks could not be told"));
+            }
         }
-        if stall.armed.iter().any(same) {
-            return Some(format!("the thread was inside the driver's own code: {function}(), which {caller} called, did not return in the {} s between the two stacks", stall.gap_secs));
-        }
-        if before.is_some_and(|b| b.frames.windows(2).any(|w| outcome::frame_function(&w[0]) == function && w[1] == *caller)) {
-            return Some(format!("the thread was inside the driver's own code: {function}(), which {caller} called, was there at the first stop too, and whether it returned between the two stacks could not be told"));
+        // The call running at the limit: the project's loop only where it
+        // returned in the moment past the limit, made by the same frame.
+        let place = t.places.get(i + 1).copied().flatten();
+        match stall.after.iter().find(|a| a.lwp == t.lwp && a.function == function && a.caller == *caller && a.at.is_some() && a.at == place) {
+            Some(a) if a.returned => {}
+            Some(_) => return Some(format!("the thread was inside the driver's own code at the limit: {function}(), which {caller} called, did not return in the {:.1} s after the limit that the debugger followed it for", stall.after_ms as f64 / 1000.0)),
+            None => return Some(format!("the thread was inside the driver's own code at the limit: {function}(), which {caller} called, and the debugger could not follow it past the limit to see whether it returns")),
         }
     }
     None
@@ -1077,12 +1199,19 @@ mod tests {
         Target { candidate: c, file: "src/lib.c".into(), function: "lib_spin".into(), range: (5, 12), landmark_lines: vec![], scope_functions: vec!["lib_spin".into()], place: Place::Path, record_use: None, variant: Variant::AddressUndefined, facts: Arc::new(Facts::default()), ties: Ties::default() }
     }
 
+    /// Where a test's frame is: one frame string, one place, the same at
+    /// both stops (a frame that stays where it was).
+    fn place_of(frame: &str) -> (u64, u64) {
+        let h = frame.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        (0x7ff0_0000_0000 | (h & 0xffff_fff0), 0x5555_0000_0000 | (h >> 32))
+    }
+
     fn thread(lwp: u64, frames: &[&str], inner: &[&str], cpu: u64, syscall: Option<i64>) -> Thread {
-        Thread { lwp, frames: frames.iter().map(|f| f.to_string()).collect(), inner: inner.iter().map(|f| f.to_string()).collect(), cpu: Some(cpu), syscall }
+        Thread { lwp, frames: frames.iter().map(|f| f.to_string()).collect(), inner: inner.iter().map(|f| f.to_string()).collect(), cpu: Some(cpu), syscall, places: frames.iter().map(|f| Some(place_of(f))).collect() }
     }
 
     fn call(lwp: u64, function: &str, caller: &str) -> Call {
-        Call { lwp, function: function.into(), caller: caller.into() }
+        Call { lwp, function: function.into(), caller: caller.into(), at: (!caller.is_empty()).then(|| place_of(caller)) }
     }
 
     const MAIN: &str = "main .ngnomes-repro/repro.c:11";
@@ -1094,18 +1223,21 @@ mod tests {
 
     /// The script's record is read with paths as the tree names them: the
     /// frames outside the tree are left out of the stack and kept, by name,
-    /// as the calls inside its innermost frame in the tree.
+    /// as the calls inside its innermost frame in the tree. Each frame in
+    /// the tree keeps where it is, and a followed call where the frame that
+    /// made it was.
     #[test]
     fn the_record_is_read_with_the_trees_paths() {
-        let raw = parse(r#"{"pid": 7, "samples": [{"threads": [{"lwp": 7, "cpu": 188, "syscall": -1, "frames": [{"function": "poll", "file": "", "line": 0}, {"function": "__interceptor_poll", "file": "/usr/src/libsanitizer/x.cpp", "line": 3}, {"function": "lib_wait", "file": "/work/build/../src/lib.c", "line": 21}, {"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 13}]}]}, {"threads": []}],
-            "armed": [{"lwp": 7, "function": "lib_wait", "file": "/work/src/lib.c", "caller": {"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 13}}], "returned": [], "end": {"stopped": true}, "errors": []}"#).unwrap();
+        let raw = parse(r#"{"pid": 7, "samples": [{"threads": [{"lwp": 7, "cpu": 188, "syscall": -1, "frames": [{"function": "poll", "file": "", "line": 0}, {"function": "__interceptor_poll", "file": "/usr/src/libsanitizer/x.cpp", "line": 3}, {"function": "lib_wait", "file": "/work/build/../src/lib.c", "line": 21, "sp": 4000, "pc": 900}, {"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 13, "sp": 4096, "pc": 700}]}]}, {"threads": []}],
+            "armed": [{"lwp": 7, "function": "lib_wait", "file": "/work/src/lib.c", "caller": {"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 13, "sp": 4096, "pc": 700}}], "returned": [], "end": {"stopped": true}, "errors": []}"#).unwrap();
         assert!(raw.stopped());
         let s = super::stall(&raw, &["/work", REPRO_DIR, "src/lib.c"], 10);
         let t = &s.samples[0].threads[0];
         assert_eq!(t.frames, vec!["lib_wait src/lib.c:21".to_string(), "main .ngnomes-repro/repro.c:13".to_string()]);
         assert_eq!(t.inner, vec!["poll".to_string(), "__interceptor_poll".to_string()]);
         assert_eq!((t.cpu, t.syscall), (Some(188), Some(-1)));
-        assert_eq!(s.armed, vec![call(7, "lib_wait", "main .ngnomes-repro/repro.c:13")]);
+        assert_eq!(t.places, vec![Some((4000, 900)), Some((4096, 700))]);
+        assert_eq!(s.armed, vec![Call { at: Some((4096, 700)), ..call(7, "lib_wait", "main .ngnomes-repro/repro.c:13") }]);
         assert!(s.unsampled.is_none());
         let one = parse(r#"{"samples": [{"threads": []}], "end": {"exit": 0}, "errors": ["the program ended"]}"#).unwrap();
         assert!(!one.stopped() && super::stall(&one, &["/work"], 10).unsampled.is_some_and(|u| u.contains("1 of the two")));
@@ -1232,6 +1364,36 @@ mod tests {
         assert!(why.contains("the driver loops") && why.ends_with("Code also read of the run: the peer still held replies"), "{why}");
     }
 
+    /// A call at the limit is the one the first stop followed only where
+    /// the frame that made it is the same one, where it was then: a driver
+    /// that left the first call by a jump and called again through the same
+    /// line from a deeper frame made another call, which had not run for
+    /// the gap. A record that does not say where the frames were places
+    /// nothing.
+    #[test]
+    fn a_call_at_the_limit_is_the_one_followed_only_from_the_frame_that_made_it() {
+        let t = target("CWE-835");
+        let call_it = "call_it .ngnomes-repro/repro.c:27";
+        let first = thread(7, &["lib_spin src/lib.c:7", call_it, "main .ngnomes-repro/repro.c:50"], &[], 29, Some(-1));
+        let deeper = |places| Thread { places, ..thread(7, &["lib_spin src/lib.c:9", call_it, "call_it .ngnomes-repro/repro.c:24", "main .ngnomes-repro/repro.c:50"], &[], 1027, Some(-1)) };
+        let followed = Call { at: Some((0x7ffd_0100, 0x5555_1000)), ..call(7, "lib_spin", call_it) };
+        // The fresh call's frame is deeper: its stack pointer is another.
+        let fresh = deeper(vec![None, Some((0x7ffd_00c0, 0x5555_1000)), Some((0x7ffd_0100, 0x5555_0f00)), None]);
+        let why = decide(&t, Some(&stall(first.clone(), fresh, vec![followed.clone()], vec![]))).unwrap_err();
+        assert!(why.contains("is not the one the first stop followed") && why.contains("a fresh call through the same line"), "{why}");
+        // The same frame, where it was then: the call followed, running all along.
+        let same = deeper(vec![None, Some((0x7ffd_0100, 0x5555_1000)), None, None]);
+        assert!(decide(&t, Some(&stall(first.clone(), same.clone(), vec![followed.clone()], vec![]))).is_ok());
+        // The same frame resuming elsewhere: another call instruction of it made this call.
+        let elsewhere = deeper(vec![None, Some((0x7ffd_0100, 0x5555_1010)), None, None]);
+        assert!(decide(&t, Some(&stall(first.clone(), elsewhere, vec![followed.clone()], vec![]))).unwrap_err().contains("is not the one the first stop followed"));
+        // A record that does not say where the frames were places nothing.
+        let why = decide(&t, Some(&stall(first.clone(), deeper(vec![None; 4]), vec![followed.clone()], vec![]))).unwrap_err();
+        assert!(why.contains("the record does not say where the frame that made either was"), "{why}");
+        let why = decide(&t, Some(&stall(first, same, vec![Call { at: None, ..followed }], vec![]))).unwrap_err();
+        assert!(why.contains("does not say"), "{why}");
+    }
+
     /// A target that spins in the candidate on a crafted reply never asks
     /// for the peer's next reply, so the peer still holds the rest of its
     /// script: the stacks, which show the candidate running, place the
@@ -1256,8 +1418,11 @@ mod tests {
     /// report is held to: what the driver raised is the driver's. A thread
     /// inside a callback of the driver's that the candidate called and that
     /// did not return between the stops is the driver's loop, or its own
-    /// lock's wait. A callback that returned and was called again is the
-    /// project's loop, and so is one that began after the first stop.
+    /// lock's wait. A callback the project calls again and again is the
+    /// project's loop: the call running at the limit returned in the moment
+    /// past it the script followed it for. One that began after the first
+    /// stop, or after an earlier call of it returned, and did not return
+    /// then, is the driver's loop.
     #[test]
     fn a_hang_inside_the_drivers_own_callback_is_the_drivers() {
         let cb = "spin_cb .ngnomes-repro/repro.c:5";
@@ -1266,10 +1431,22 @@ mod tests {
         let armed = vec![call(7, "lib_spin", MAIN), call(7, "spin_cb", parse)];
         let why = decide(&target("CWE-835"), Some(&stall(inside(188), inside(1100), armed.clone(), vec![]))).unwrap_err();
         assert!(why.contains("inside the driver's own code: spin_cb(), which lib_spin src/lib.c:9 called, did not return"), "{why}");
+        // The callback running at the limit, followed past it.
+        let after = |returned| Stall { after: vec![After { lwp: 7, function: "spin_cb".into(), caller: parse.into(), at: Some(place_of(parse)), returned }], after_ms: 1000, ..Default::default() };
+        let with = |s: Stall, a: Stall| Stall { after: a.after, after_ms: a.after_ms, ..s };
         let again = stall(inside(188), inside(1100), armed.clone(), vec![call(7, "spin_cb", parse)]);
-        assert!(decide(&target("CWE-835"), Some(&again)).is_ok(), "a callback that returned and was called again");
+        assert!(decide(&target("CWE-835"), Some(&with(again.clone(), after(true)))).is_ok(), "a callback that returned, was called again, and returned again at once");
+        let why = decide(&target("CWE-835"), Some(&with(again.clone(), after(false)))).unwrap_err();
+        assert!(why.contains("spin_cb(), which lib_spin src/lib.c:9 called, did not return in the 1.0 s after the limit"), "{why}");
+        assert!(decide(&target("CWE-835"), Some(&again)).unwrap_err().contains("could not follow it past the limit"), "a record that did not follow it says nothing of it");
         let looping = |cpu| thread(7, &[parse, MAIN], &[], cpu, Some(-1));
-        assert!(decide(&target("CWE-835"), Some(&stall(looping(188), inside(1100), vec![call(7, "lib_spin", MAIN)], vec![]))).is_ok(), "a callback that began after the first stop");
+        let began = stall(looping(188), inside(1100), vec![call(7, "lib_spin", MAIN)], vec![]);
+        assert!(decide(&target("CWE-835"), Some(&with(began.clone(), after(true)))).is_ok(), "a callback that began after the first stop and returned at once");
+        let why = decide(&target("CWE-835"), Some(&with(began.clone(), after(false)))).unwrap_err();
+        assert!(why.contains("did not return in the 1.0 s after the limit"), "a callback that began after the first stop and loops: {why}");
+        // Followed past the limit from another frame of the project's: another call.
+        let elsewhere = Stall { after: vec![After { lwp: 7, function: "spin_cb".into(), caller: parse.into(), at: Some((1, 2)), returned: true }], after_ms: 1000, ..Default::default() };
+        assert!(decide(&target("CWE-835"), Some(&with(began, elsewhere))).is_err());
         let unfollowed = decide(&target("CWE-835"), Some(&stall(inside(188), inside(1100), vec![call(7, "lib_spin", MAIN)], vec![]))).unwrap_err();
         assert!(unfollowed.contains("whether it returned between the two stacks could not be told"), "{unfollowed}");
         // The driver's own lock callback, blocked in its semaphore.
@@ -1423,12 +1600,15 @@ mod tests {
         assert_eq!(seal::open("s3cret", read(&printed).record.as_deref().unwrap()), Ok(r#"{"pid": 7}"#));
     }
 
-    /// The stops are the timer's, sent by the debugger itself with a
-    /// signal the program cannot hold back; they place a hang only where the
-    /// timer sent its first on time and its second at the limit. A first sent
-    /// late was held back (the program paused its debugger) and says nothing
-    /// of what the program did when it was due; a debugger that saw a stop
-    /// late changes nothing, since the times are the sending's.
+    /// The stops are the timer's, sent by the debugger itself; they place a
+    /// hang only where the timer sent its first on time and its second at
+    /// the limit, each was seen no earlier than it was sent, and the first
+    /// no later than its lateness after it was due. A first sent late was
+    /// held back (the program paused its debugger); a first seen late was
+    /// put off (a thread kept from taking it, a debugger paused once it was
+    /// taken, a SIGSTOP of the program's own naming the debugger): neither
+    /// says what the program did when it was due. A second seen late only
+    /// widens the window the processor time counts.
     #[test]
     fn a_record_is_placed_only_by_stops_the_timer_sent_at_its_times() {
         let seen_at = |a: u64, b: u64, x: u64, y: u64| Raw { samples: vec![RawSample { at: Some(x), ..Default::default() }, RawSample { at: Some(y), ..Default::default() }], sent: vec![a, b], ..Default::default() };
@@ -1457,9 +1637,17 @@ mod tests {
         // paused the debugger once the stop was taken (59.5 s), or lost the
         // timer's stop behind one it sent itself (59.5 s; 3.5 s of a 4 s limit).
         for (x, y, limit) in [(59_714, 60_002, 60), (59_500, 60_000, 60), (59_492, 60_000, 60)] {
-            assert!(timed(&seen_at(50_000, 60_000, x, y), limit).is_err_and(|e| e.contains("seen on time") || e.contains("sent on time but seen")), "{x}");
+            assert!(timed(&seen_at(50_000, 60_000, x, y), limit).is_err_and(|e| e.contains("due 50 s after the program started but seen")), "{x}");
         }
         assert!(timed(&seen_at(3_000, 4_000, 3_496, 4_000), 4).is_err_and(|e| e.contains("seen 0.5 s after it")));
+        // The lateness is counted from when the first was due, not from when
+        // it was sent: one held back to the edge of its lateness and then put
+        // off as long again was read twice that late.
+        assert!(timed(&seen_at(50_990, 60_000, 51_980, 60_001), 60).is_err_and(|e| e.contains("seen 2.0 s after it (sent 1.0 s after it)")));
+        assert!(timed(&seen_at(50_900, 60_000, 50_950, 60_001), 60).is_ok());
+        // As measured: held back 0.9 s, then the stop put off 0.9 s more.
+        assert!(timed(&seen_at(50_913, 60_000, 51_847, 60_004), 60).is_err());
+        assert!(timed(&seen_at(3_250, 4_000, 3_500, 4_001), 4).is_err());
         // A stop seen before the timer sent it is the program's own.
         assert!(timed(&seen_at(50_002, 60_003, 40_000, 60_004), 60).is_err_and(|e| e.contains("seen before the timer sent it")));
         assert!(timed(&seen_at(50_002, 60_003, 50_010, 58_000), 60).is_err_and(|e| e.contains("seen before the timer sent it")));

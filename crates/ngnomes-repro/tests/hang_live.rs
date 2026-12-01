@@ -64,17 +64,46 @@ void lib_busy(long ms) {
     clock_gettime(CLOCK_MONOTONIC, &a);
     do { for (int i = 0; i < 1000000; i++) ticks++; clock_gettime(CLOCK_MONOTONIC, &b); } while ((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000 < ms);
 }
+struct node { struct node *next, *child; int value; };
+static volatile long visited;
+int lib_walk(struct node *n) {
+    int sum = 0;
+    while (n) {
+        visited++;
+        sum += n->value;
+        if (n->child) sum += lib_walk(n->child);
+        n = n->next;
+    }
+    return sum;
+}
+#include <signal.h>
+int lib_trap(int n) {
+    raise(SIGTRAP);
+    return lib_spin(n);
+}
+long lib_items(long n, int (*cb)(int)) {
+    long sum = 0;
+    for (long i = 0; i < n; i++) {
+        for (int k = 0; k < 2000; k++) ticks++;
+        sum += cb((int)i);
+    }
+    return sum;
+}
 ";
 
 const DRIVER: &str = "#include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 int lib_spin(int n); int lib_again(void); int lib_wait(int fd); void lib_lock(int first);
 void lib_each(void (*cb)(void)); void lib_loop(int (*cb)(int)); void lib_busy(long ms);
+struct node { struct node *next, *child; int value; };
+int lib_walk(struct node *n); int lib_trap(int n); long lib_items(long n, int (*cb)(int));
 static void *locker(void *arg) { lib_lock(arg != 0); return 0; }
 static volatile int interrupts;
 static void on_int(int s) { (void)s; interrupts++; }
@@ -84,6 +113,20 @@ static void on_alarm(int s) { (void)s; siglongjmp(attempt, 1); }
 static volatile unsigned long spun;
 static void spin_cb(void) { for (;;) spun++; }
 static int quick_cb(int n) { volatile int x = 0; for (int i = 0; i < 3000; i++) x += i; return n + x; }
+static sigjmp_buf out;
+static void leave(int s) { (void)s; siglongjmp(out, 1); }
+static void call_it(int depth, long ms) {
+    if (depth > 0) { call_it(depth - 1, ms); return; }
+    lib_busy(ms);
+}
+static struct timespec began;
+static long spin_after;
+static int late_cb(int i) {
+    struct timespec n;
+    clock_gettime(CLOCK_MONOTONIC, &n);
+    if ((n.tv_sec - began.tv_sec) * 1000 + (n.tv_nsec - began.tv_nsec) / 1000000 > spin_after) for (;;) spun++;
+    return i;
+}
 int main(int argc, char **argv) {
     const char *m = argc > 1 ? argv[1] : \"\";
     printf(\"driver %s\\n\", m);
@@ -97,6 +140,10 @@ int main(int argc, char **argv) {
     if (!strcmp(m, \"bounded\")) { struct itimerval cut = { {0, 0}, {0, 300000} }, off = { {0, 0}, {0, 0} }; signal(SIGALRM, on_alarm); for (int i = 0; i < 1000; i++) if (sigsetjmp(attempt, 1) == 0) { setitimer(ITIMER_REAL, &cut, 0); lib_spin(1); setitimer(ITIMER_REAL, &off, 0); } return 0; }
     if (!strcmp(m, \"callback\")) { lib_each(spin_cb); return 0; }
     if (!strcmp(m, \"callbacks\")) { lib_loop(quick_cb); return 0; }
+    if (!strcmp(m, \"walk\")) { static struct node leaf = {0, 0, 1}, a, b; a.next = &b; a.child = &leaf; b.next = &a; b.child = &leaf; return lib_walk(&a); }
+    if (!strcmp(m, \"trap\")) return lib_trap(1);
+    if (!strcmp(m, \"latecb\")) { spin_after = argc > 2 ? atol(argv[2]) : 3300; clock_gettime(CLOCK_MONOTONIC, &began); return (int)lib_items(1L << 40, late_cb); }
+    if (!strcmp(m, \"deeper\")) { struct itimerval cut = { {0, 0}, {3, 0} }; usleep(6000000); signal(SIGALRM, leave); if (sigsetjmp(out, 1) == 0) { setitimer(ITIMER_REAL, &cut, 0); call_it(0, 60000); } call_it(1, 60000); return 0; }
     return 3;
 }
 ";
@@ -540,6 +587,14 @@ fn tree() -> Tree {
     Tree(dir)
 }
 
+/// Where a function of `LIB` is: its first and last lines.
+fn range_of(function: &str) -> (u32, u32) {
+    let lines: Vec<&str> = LIB.lines().collect();
+    let start = lines.iter().position(|l| !l.starts_with(' ') && l.contains(&format!("{function}(")) && l.ends_with('{')).expect(function);
+    let end = start + lines[start..].iter().position(|l| *l == "}").expect(function);
+    (start as u32 + 1, end as u32 + 1)
+}
+
 fn target(function: &str, range: (u32, u32), cwe: &str) -> Target {
     let candidate = VulnerabilityCandidate {
         id: Uuid::new_v4(), title: "hang".into(), cwe: Some(Cwe(cwe.into())), family: CweFamily::for_cwe(cwe).unwrap(), severity: Severity::Medium,
@@ -791,25 +846,67 @@ async fn a_call_the_driver_jumps_out_of_and_makes_again_is_no_hang() {
     assert!(text.contains("the driver loops") || text.contains("is the loop, not the target"), "{text}");
 }
 
+/// The call a hang is placed under is the one the frame that made it
+/// made, followed from the first stop: a loop inside it that calls the
+/// function the driver called, again and again, is not held under the
+/// debugger at each entry, and is placed. A driver that left its call by a
+/// jump after the first stop and called again through the same line from
+/// a deeper frame made another call, which is no hang.
+#[tokio::test]
+async fn the_call_followed_is_the_one_its_frame_made() {
+    if let Some(why) = unavailable() {
+        eprintln!("skipping the live hang sampler: {why}");
+        return;
+    }
+    let trees: Vec<Tree> = (0..2).map(|_| tree()).collect();
+    let (walk, busy) = (target("lib_walk", range_of("lib_walk"), "CWE-835"), target("lib_busy", range_of("lib_busy"), "CWE-835"));
+    let ((walked, walked_text), (deeper, deeper_text)) = tokio::join!(case(&trees[0].0, &walk, "walk"), case_within(&trees[1].0, &busy, "deeper", 10));
+    assert!(walked.matched_expected && walked_text.contains("was running with lib_walk() on its stack"), "{walked_text}");
+    assert!(!deeper.matched_expected && deeper.outcome == ReproOutcome::HangTimeout, "{deeper_text}");
+    assert!(deeper_text.contains("is not the one the first stop followed"), "{deeper_text}");
+}
+
+/// gdb keeps SIGTRAP for its breakpoints and does not hand the program its
+/// own: the sampler stops following a program that raised one, which
+/// without the debugger would not have run on past it, and the execution
+/// showed nothing either way, though the program then spins in the
+/// candidate's code.
+#[tokio::test]
+async fn a_trap_the_program_raises_itself_leaves_the_execution_unfinished() {
+    if let Some(why) = unavailable() {
+        eprintln!("skipping the live hang sampler: {why}");
+        return;
+    }
+    let dir = tree();
+    let (trapped, text) = case(&dir.0, &target("lib_trap", range_of("lib_trap"), "CWE-835"), "trap").await;
+    assert!(!trapped.matched_expected && trapped.unfinished.as_deref().is_some_and(|u| u.contains("raised SIGTRAP")), "{:?} {text}", trapped.unfinished);
+}
+
 /// A hang is the candidate's code that never returns, never the driver's:
 /// a driver callback that spins under the candidate, and never returns
-/// between the stops, is the driver's loop. A library loop that keeps
-/// calling a callback that returns each time is the library's: the callback
-/// does enough work that the first stop lands inside it, so the sampler
-/// follows it, and its entry watch, retired once that call has ended, does
-/// not hold the loop under the debugger at every later call.
+/// between the stops, is the driver's loop, and so is one that the library
+/// called many times, each returning, and that then began to spin after the
+/// first stop. A library loop that keeps calling a callback that returns
+/// each time is the library's: the callback does enough work that the
+/// first stop lands inside it, so the sampler follows it, and its watch,
+/// retired once that call has ended, does not hold the loop under the
+/// debugger at every later call; the call running at the limit, followed
+/// past it, returns at once. (The late callback spins from half a second
+/// after the first stop is due, at a limit of 10 s, so a driver that starts
+/// up to a second and a half late still spins before the limit.)
 #[tokio::test]
 async fn a_hang_in_the_drivers_own_callback_is_the_drivers() {
     if let Some(why) = unavailable() {
         eprintln!("skipping the live hang sampler: {why}");
         return;
     }
-    let trees: Vec<Tree> = (0..2).map(|_| tree()).collect();
-    let (each, looping) = (target("lib_each", (29, 32), "CWE-835"), target("lib_loop", (33, 35), "CWE-835"));
-    let ((spun, spun_text), (looped, looped_text)) = tokio::join!(case(&trees[0].0, &each, "callback"), case(&trees[1].0, &looping, "callbacks"));
+    let trees: Vec<Tree> = (0..3).map(|_| tree()).collect();
+    let (each, looping, items) = (target("lib_each", (29, 32), "CWE-835"), target("lib_loop", (33, 35), "CWE-835"), target("lib_items", range_of("lib_items"), "CWE-835"));
+    let ((spun, spun_text), (looped, looped_text), (late, late_text)) = tokio::join!(case(&trees[0].0, &each, "callback"), case(&trees[1].0, &looping, "callbacks"), case_within(&trees[2].0, &items, "latecb 8500", 10));
     assert!(!spun.matched_expected && spun.outcome == ReproOutcome::HangTimeout, "{spun_text}");
     assert!(spun_text.contains("the driver's own code"), "{spun_text}");
     assert!(looped.matched_expected, "{looped_text}");
+    assert!(!late.matched_expected && late.outcome == ReproOutcome::HangTimeout && late_text.contains("the driver's own code at the limit: late_cb()"), "{late_text}");
 }
 
 /// In a container, under the debugger of the image reproduction runs in,
@@ -837,6 +934,19 @@ async fn the_sampler_starts_the_program_under_a_containers_debugger() {
         refused(sb.as_ref(), mode, &forged, &text).await;
         forgeries.push((mode, text));
     }
+    // Under the image's debugger too: a loop that calls the function the
+    // driver called again and again is placed; a library loop calling a
+    // callback that returns is the library's, a callback that never
+    // returns is the driver's; a call the driver jumps out of and makes
+    // again, or makes again from a deeper frame, is no hang; and a
+    // program's own SIGTRAP leaves the execution unfinished.
+    let (walked, walked_text) = run_in(sb.as_ref(), &target("lib_walk", range_of("lib_walk"), "CWE-835"), "walk", 4).await;
+    let (looped, looped_text) = run_in(sb.as_ref(), &target("lib_loop", range_of("lib_loop"), "CWE-835"), "callbacks", 4).await;
+    let (called, called_text) = run_in(sb.as_ref(), &target("lib_each", range_of("lib_each"), "CWE-835"), "callback", 4).await;
+    let (late, late_text) = run_in(sb.as_ref(), &target("lib_items", range_of("lib_items"), "CWE-835"), "latecb 8500", 10).await;
+    let (bounded, bounded_text) = run_in(sb.as_ref(), &spin, "bounded", 4).await;
+    let (deeper, deeper_text) = run_in(sb.as_ref(), &target("lib_busy", range_of("lib_busy"), "CWE-835"), "deeper", 10).await;
+    let (trapped, trapped_text) = run_in(sb.as_ref(), &target("lib_trap", range_of("lib_trap"), "CWE-835"), "trap", 4).await;
     // A daemon the build leaves in the background, waiting for a site's token.
     let build = format!("{} && (.ngnomes-repro/repro daemon 4 </dev/null >/dev/null 2>&1 &)", build_of(".ngnomes-repro/forge.c"));
     let (daemon, daemon_text, _) = run_case(sb.as_ref(), &spin, &build, ".ngnomes-repro/repro sleep 4", 4, 1, None).await;
@@ -848,6 +958,13 @@ async fn the_sampler_starts_the_program_under_a_containers_debugger() {
     assert!(spun_text.contains("was running with lib_spin() on its stack") && spun_text.contains("driver spin"), "the program's own output is the run's: {spun_text}");
     assert!(kept.as_deref().is_some_and(|r| r.starts_with(ngnomes_repro::seal::MARK) && r.contains("\"started\": true") && !r.contains("token")), "the start script reached the program, and the record is sealed: {kept:?}");
     assert!(ended.outcome == ReproOutcome::NotReproduced && ended.exit_code == Some(3) && ended.unfinished.is_none() && ended_text.contains("driver none"), "{ended_text}");
+    assert!(walked.matched_expected && walked_text.contains("was running with lib_walk() on its stack"), "{walked_text}");
+    assert!(looped.matched_expected, "{looped_text}");
+    assert!(!called.matched_expected && called_text.contains("the driver's own code"), "{called_text}");
+    assert!(!late.matched_expected && late_text.contains("the driver's own code at the limit: late_cb()"), "{late_text}");
+    assert!(!bounded.matched_expected && (bounded_text.contains("the driver loops") || bounded_text.contains("is the loop, not the target")), "{bounded_text}");
+    assert!(!deeper.matched_expected && deeper_text.contains("is not the one the first stop followed"), "{deeper_text}");
+    assert!(!trapped.matched_expected && trapped.unfinished.as_deref().is_some_and(|u| u.contains("raised SIGTRAP")), "{:?} {trapped_text}", trapped.unfinished);
     let alarm = &forgeries.iter().find(|(m, _)| **m == "alarm").unwrap().1;
     assert!(alarm.contains("timeout ") && !alarm.contains("timeout -1"), "the alarm reached the container's timeout: {alarm}");
     assert!(!saw && !daemon.matched_expected, "the daemon was ended before the token was written: {daemon_text}");

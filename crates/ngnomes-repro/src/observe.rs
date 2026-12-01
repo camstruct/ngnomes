@@ -517,8 +517,9 @@ pub struct Raw {
     /// could not, `None` in a record from before it was said.
     pub started: Option<bool>,
     pub at_hits: u64,
-    /// SIGTRAPs the program raised itself, which the debugger keeps for its
-    /// breakpoints and cannot hand on.
+    /// A SIGTRAP the program raised itself, which the debugger keeps for its
+    /// breakpoints and does not hand on (or another stop the script does not
+    /// know): the script stopped following the run there.
     pub traps: u64,
 }
 
@@ -549,7 +550,8 @@ impl Raw {
             return Some(format!("the {run} was stopped after too many debugger stops"));
         }
         if self.traps > 0 {
-            return Some(format!("the {run} raised SIGTRAP {} time(s), which the debugger keeps for its breakpoints and cannot hand on: it ran on past each as it would not have without the debugger", self.traps));
+            let at = self.end.as_ref().and_then(|e| e.frames.iter().find(|f| !f.file.is_empty())).map(|f| format!(" in {} ({}:{})", f.function, f.file.rsplit('/').next().unwrap_or(&f.file), f.line)).unwrap_or_default();
+            return Some(format!("the {run} raised SIGTRAP{at}, which the debugger keeps for its breakpoints and does not hand on: the script stops following a run there, which without the debugger would not have run on past it, and what came after was never watched"));
         }
         if let Some(End { signal: Some(sig), frames, .. }) = self.end.as_ref().filter(|_| self.cut) {
             let at = frames.iter().find(|f| !f.file.is_empty()).or(frames.first()).map(|f| if f.file.is_empty() { format!(" in {}", f.function) } else { format!(" in {} ({}:{})", f.function, f.file.rsplit('/').next().unwrap_or(&f.file), f.line) }).unwrap_or_default();
@@ -1038,7 +1040,7 @@ pub fn decide(plan: &Plan, target: &Target, facts: &Facts, workdir: &str, run: &
         } else if control.truncated {
             "was stopped after too many debugger stops".to_string()
         } else if control.traps > 0 {
-            "raised SIGTRAP, which the debugger keeps and cannot hand on, and ran on as it would not have".to_string()
+            "raised SIGTRAP, which the debugger keeps and does not hand on, and was not followed past it".to_string()
         } else if control.end.as_ref().is_some_and(|e| e.signal.is_some()) {
             ended(control)
         } else if control.cut {
@@ -1454,13 +1456,15 @@ mod tests {
         // A clean trigger stopped on a fatal signal, as the script writes it: where it stopped is said.
         let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &crashed, Some(&field_control()));
         assert!(d.status == ObservationStatus::Unobserved && d.why.contains("the triggering run stopped on SIGSEGV in fill (t.c:12), where the debugger stops following a run"), "{}", d.why);
-        // A run that raised a trap of its own ran on as it would not have: a clean trigger, a control or a format run decides nothing.
-        let trapped = raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "end": {"exit": 0}, "traps": 1}));
+        // A run that raised a trap of its own, where the script stopped
+        // following it (as it writes it: the trap, where it was, cut): a
+        // clean trigger, a control or a format run decides nothing.
+        let trapped = raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "end": {"signal": "SIGTRAP", "frames": [frame("raise", "", 0), frame("fill", "/work/src/t.c", 12)]}, "cut": true, "traps": 1}));
         let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &trapped, Some(&field_control()));
-        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("raised SIGTRAP 1 time(s)"), "{}", d.why);
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("the triggering run raised SIGTRAP in fill (t.c:12)"), "{}", d.why);
         let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &field_trigger(), Some(&trapped));
         assert!(d.status == ObservationStatus::Unobserved && d.why.contains("the control run raised SIGTRAP"), "{}", d.why);
-        let format_trapped = raw(json!({"armed": 2, "hits": [], "end": {"exit": 0}, "traps": 3}));
+        let format_trapped = raw(json!({"armed": 2, "hits": [], "end": {"signal": "SIGTRAP", "frames": []}, "cut": true, "traps": 1}));
         assert_eq!(decide_format(&t, &t.facts, "/work", "c4n4ry", "r", &format_trapped).status, ObservationStatus::Unobserved);
     }
 
@@ -1468,7 +1472,9 @@ mod tests {
     /// observe a field: it starts the program at the watched function, sets
     /// the watch, then, as the scenario says, ends the program (exit 0),
     /// fails the first resume as a watchpoint the machine cannot hold, lets
-    /// the program run on without a stop, or cannot start the program.
+    /// the program run on without a stop, stops it on its own SIGTRAP as
+    /// gdb reports one (an event of no signal and no breakpoint), or cannot
+    /// start the program. The live tests show that gdb does report it so.
     const GDB_STAND_IN: &str = r#"import os, sys, types
 
 scenario, script = sys.argv[1], sys.argv[2]
@@ -1521,7 +1527,11 @@ class FinishBreakpoint(Breakpoint):
         super().__init__("finish")
 
 
-class Stopped:
+class StopEvent:
+    pass
+
+
+class Stopped(StopEvent):
     def __init__(self, breakpoints):
         self.breakpoints = breakpoints
 
@@ -1585,7 +1595,7 @@ def exits(code):
 
 
 def execute(command, to_string=False):
-    if command.startswith(("set ", "unset ")):
+    if command.startswith(("set ", "unset ", "handle ")):
         return ""
     if command.startswith("quit"):
         raise SystemExit(int(command.split()[1]))
@@ -1600,7 +1610,11 @@ def execute(command, to_string=False):
         world["continues"] += 1
         if scenario == "resume fails" and world["continues"] == 1:
             raise Error("Could not insert hardware watchpoint 2.")
-        if scenario != "given up":
+        if scenario == "trapped" and world["continues"] == 1:
+            # The program's own SIGTRAP, as gdb reports it: a stop of no
+            # signal and no breakpoint.
+            gdb.events.stop.fire(StopEvent())
+        elif scenario != "given up":
             exits(0)
     else:
         raise Error("not in the stand-in: " + command)
@@ -1612,7 +1626,7 @@ def no_stack():
 
 
 gdb.events = types.SimpleNamespace(stop=Registry(), exited=Registry())
-gdb.Breakpoint, gdb.FinishBreakpoint, gdb.SignalEvent = Breakpoint, FinishBreakpoint, type("SignalEvent", (), {})
+gdb.Breakpoint, gdb.FinishBreakpoint, gdb.StopEvent, gdb.BreakpointEvent, gdb.SignalEvent = Breakpoint, FinishBreakpoint, StopEvent, Stopped, type("SignalEvent", (StopEvent,), {})
 gdb.parse_and_eval, gdb.execute, gdb.selected_inferior, gdb.newest_frame, gdb.lookup_type = parse_and_eval, execute, Inferior, no_stack, lambda name: INT
 sys.modules["gdb"] = gdb
 try:
@@ -1668,6 +1682,13 @@ sys.exit(99)
         let killed = observed("given up");
         assert!(killed.cut && !killed.ended(), "{killed:?}");
         assert_eq!(decide(&field_plan(), &t, &t.facts, "/work", "r", &Ok(killed), Some(&field_control())).status, ObservationStatus::Unobserved);
+        // The program's own SIGTRAP, which gdb reports as a stop of no signal
+        // and no breakpoint and does not hand on: the script stops following
+        // the run there, and nothing is decided.
+        let trapped = observed("trapped");
+        assert!(trapped.traps == 1 && trapped.cut && !trapped.followed(), "{trapped:?}");
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &Ok(trapped), Some(&field_control()));
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("raised SIGTRAP"), "{}", d.why);
         // The debugger could not start the program: nothing ran, so nothing is decided.
         let unstarted = observed("unstarted");
         assert!(unstarted.started == Some(false) && unstarted.armed == 0, "{unstarted:?}");

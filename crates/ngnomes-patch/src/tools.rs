@@ -1585,9 +1585,10 @@ mod tests {
         let mut repro = Reproducer::new(cand.id);
         repro.outcome = ngnomes_core::domain::ReproOutcome::HangTimeout;
         j.reproducers = vec![ReproInfo { repro, files: vec![], report: String::new(), build: String::new(), run: "./.ngnomes-repro/repro".into(), target, observe: None, peer: None }];
-        let thread = |cpu: u32| format!(r#"{{"lwp": 7, "cpu": {cpu}, "syscall": -1, "frames": [{{"function": "g", "file": "/work/src/b.c", "line": 9}}, {{"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}}]}}"#);
-        // Stopped at the timer's times for the tests' limit of 1 s (the first stop at once, the second at the limit).
-        let record = format!(r#"{{"pid": 7, "samples": [{{"threads": [{}], "at": 10}}, {{"threads": [{}], "at": 1020}}], "sent": [2, 1003], "armed": [{{"lwp": 7, "function": "g", "file": "/work/src/b.c", "caller": {{"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}}}}], "returned": [], "end": {{"stopped": true}}, "errors": []}}"#, thread(1), thread(90));
+        let thread = |cpu: u32| format!(r#"{{"lwp": 7, "cpu": {cpu}, "syscall": -1, "frames": [{{"function": "g", "file": "/work/src/b.c", "line": 9, "sp": 140737488347000, "pc": 93824992235000}}, {{"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3, "sp": 140737488347136, "pc": 93824992236000}}]}}"#);
+        // Stopped at the timer's times for the tests' limit of 1 s (the first stop at once, the second at the limit),
+        // the driver's frame where it was at both.
+        let record = format!(r#"{{"pid": 7, "samples": [{{"threads": [{}], "at": 10}}, {{"threads": [{}], "at": 1020}}], "sent": [2, 1003], "armed": [{{"lwp": 7, "function": "g", "file": "/work/src/b.c", "caller": {{"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3, "sp": 140737488347136, "pc": 93824992236000}}}}], "returned": [], "end": {{"stopped": true}}, "errors": []}}"#, thread(1), thread(90));
         let sb = ScriptedSandbox::new();
         sb.on("/hang.py --args", 124, "");
         sb.on_stdout_fn(ngnomes_repro::hang::READ_RECORD, move |cmd, before| ngnomes_repro::hang::read_output_for(cmd, before, Some(7), None, "", Some(&record)));

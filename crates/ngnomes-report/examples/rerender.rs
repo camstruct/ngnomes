@@ -75,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let flags = ngnomes_repro::portable::flags_for(&rec.reproducer.sanitizer);
         rewrite_reproducers(&dir.join("reproducer"), &rec, &flags)?;
-        for name in ["sanitizer-report.txt", "run-log.txt"] {
+        for name in ["sanitizer-report.txt", "hang-stacks.txt", "run-log.txt"] {
             let path = dir.join("evidence").join(name);
             if let Ok(b) = std::fs::read(&path) {
                 std::fs::write(&path, portable_text(&b))?;

@@ -460,7 +460,9 @@ impl Layer for ReportLayer {
                 match artifacts_meta.get(id).map(String::as_str) {
                     Some("sanitizer-report") => {
                         if let Some(b) = ctx.store.artifact_bytes(ctx.scan, id)? {
-                            write_dir(&dir.join("evidence"), "sanitizer-report.txt", &portable_text(&b))?;
+                            // A hang's is no sanitizer's: the stacks the harness's debugger took.
+                            let name = if r.signature.as_ref().is_some_and(|g| g.tool == ngnomes_repro::outcome::TIMEOUT_TOOL) { "hang-stacks.txt" } else { "sanitizer-report.txt" };
+                            write_dir(&dir.join("evidence"), name, &portable_text(&b))?;
                             copied.push(id.clone());
                         }
                     }

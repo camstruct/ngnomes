@@ -1900,7 +1900,10 @@ async fn live_an_overrun_inside_the_object_is_seen_under_the_debugger() {
     let provider = DockerProvider::new(cfg.sandbox.clone());
     let sb = provider.create(&SandboxSpec::new(root.clone(), Some(image), false, "observe-live")).await.unwrap();
     assert!(ngnomes_repro::observe::available(sb.as_ref()).await, "the image needs gdb with Python scripting");
-    let driver = "#include <stdlib.h>\n#include \"pkt.h\"\nint main(int c, char **v) {\n    unsigned char d[80];\n    for (int i = 0; i < 80; i++) d[i] = 0x41;\n    pkt_t *p = pkt_new();\n    int r = pkt_parse(p, d, (unsigned)atoi(v[1]));\n    free(p);\n    return r;\n}\n";
+    // With a second argument the driver raises a signal before the parse:
+    // `trap`, SIGTRAP with a handler of its own, so that it runs on past it
+    // without a debugger; `int`, SIGINT, which ends it.
+    let driver = "#include <signal.h>\n#include <stdlib.h>\n#include \"pkt.h\"\nstatic void on_trap(int s) { (void)s; }\nint main(int c, char **v) {\n    unsigned char d[80];\n    for (int i = 0; i < 80; i++) d[i] = 0x41;\n    pkt_t *p = pkt_new();\n    if (c > 2 && v[2][0] == 't') { signal(SIGTRAP, on_trap); raise(SIGTRAP); }\n    if (c > 2 && v[2][0] == 'i') raise(SIGINT);\n    int r = pkt_parse(p, d, (unsigned)atoi(v[1]));\n    free(p);\n    return r;\n}\n";
     assert!(sb.exec(&write_command(".ngnomes-repro/repro.c", driver), &ExecOptions::timeout(30)).await.unwrap().success());
     let flags = Variant::AddressUndefined.flags(false);
     let mut env = Variant::AddressUndefined.runtime_env();
@@ -1929,6 +1932,18 @@ async fn live_an_overrun_inside_the_object_is_seen_under_the_debugger() {
     // The debugger names the line after a store, which is why a store is
     // attributed by its function and only a call site by its line.
     assert!(text.contains("pkt_parse() at src/pkt.c:1") && text.contains("writing `len`, which the facts say that code writes or was handed"), "{text}");
+    // A run that raises SIGTRAP of its own and handles it, which gdb keeps
+    // and does not hand on: the script stops following it there, and it
+    // decides nothing.
+    let (record, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, "", &format!("{LONG} trap"), Some(1), Some(&plan), None).await.unwrap();
+    assert!(!record.matched_expected, "{text}");
+    assert_eq!(record.observation.as_ref().unwrap().status, ObservationStatus::Unobserved, "{text}");
+    assert!(text.contains("raised SIGTRAP"), "{text}");
+    // A SIGINT of its own reaches it under the debugger too, and ends it
+    // before the parse, as it does without one: nothing is held.
+    let (record, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, "", &format!("{LONG} int"), Some(1), Some(&plan), None).await.unwrap();
+    assert!(!record.matched_expected, "{text}");
+    assert_ne!(record.observation.as_ref().map(|o| o.status), Some(ObservationStatus::Held), "{text}");
     sb.destroy().await.unwrap();
     fs::remove_dir_all(&root).ok();
 }

@@ -1306,10 +1306,10 @@ async fn sampled_outcome(sandbox: &dyn Sandbox, out: &ngnomes_sandbox::CommandOu
             s.debugged = true;
             let said = if read.log.is_empty() { String::new() } else { format!(" (the debugger said: {})", ngnomes_agent::truncate(&read.log, 400)) };
             if raw.traps > 0 {
-                // A trap the program raised, which the debugger keeps and
-                // cannot hand on: the program ran on past it as it would not
-                // have, so neither its end nor its stacks are the run's.
-                let why = format!("the program raised SIGTRAP {} time(s), which the debugger keeps for its breakpoints and cannot hand on: it ran on past each as it would not have without the debugger, and the execution showed nothing either way", raw.traps);
+                // A trap the program raised, which the debugger keeps and does
+                // not hand on: the script stopped following the program there,
+                // so neither its end nor its stacks are the run's.
+                let why = "the program raised SIGTRAP, which the debugger keeps for its breakpoints and does not hand on: the sampler stops following a program there, which without the debugger would not have run on past it, and the execution showed nothing either way".to_string();
                 s.observed = parse(&ngnomes_sandbox::CommandOutput { exit_code: None, ..out.clone() });
                 if s.observed.outcome == ReproOutcome::HangTimeout {
                     s.observed.stall = Some(hang::Stall::unsampled(why.clone()));
@@ -2449,16 +2449,19 @@ mod tests {
     /// `returned`, returning before the second.
     fn running_in(frame: &str, returned: bool) -> hang::Stall {
         let function = frame.split(' ').next().unwrap_or("").to_string();
-        let at = |cpu| hang::Thread { lwp: 7, frames: vec![frame.to_string(), "main .ngnomes-repro/repro.c:3".to_string()], inner: vec![], cpu: Some(cpu), syscall: Some(-1) };
-        let call = hang::Call { lwp: 7, function, caller: "main .ngnomes-repro/repro.c:3".into() };
+        // The driver's frame where it was at both stops: the call it made is the one followed.
+        let main = Some((0x7ffd_0000_1000, 0x5555_0000_1234));
+        let at = |cpu| hang::Thread { lwp: 7, frames: vec![frame.to_string(), "main .ngnomes-repro/repro.c:3".to_string()], inner: vec![], cpu: Some(cpu), syscall: Some(-1), places: vec![Some((0x7ffd_0000_0f00, 0x5555_0000_2000)), main] };
+        let call = hang::Call { lwp: 7, function, caller: "main .ngnomes-repro/repro.c:3".into(), at: main };
         hang::Stall { samples: vec![hang::Sample { threads: vec![at(100)] }, hang::Sample { threads: vec![at(200)] }], armed: vec![call.clone()], returned: if returned { vec![call] } else { vec![] }, gap_secs: 2, ..Default::default() }
     }
 
     /// The record the sampler's script writes of a run it stopped at the
     /// limit: one thread running in `function` of `file` under `main`.
     fn hang_record(function: &str, file: &str, returned: bool) -> String {
-        let frames = format!(r#"[{{"function": "{function}", "file": "/work/{file}", "line": 700}}, {{"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}}]"#);
-        let call = format!(r#"{{"lwp": 7, "function": "{function}", "file": "/work/{file}", "caller": {{"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3}}}}"#);
+        // Each frame where it is: the driver's `main` where it was at both stops.
+        let frames = format!(r#"[{{"function": "{function}", "file": "/work/{file}", "line": 700, "sp": 140737488347000, "pc": 93824992235000}}, {{"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3, "sp": 140737488347136, "pc": 93824992236000}}]"#);
+        let call = format!(r#"{{"lwp": 7, "function": "{function}", "file": "/work/{file}", "caller": {{"function": "main", "file": "/work/.ngnomes-repro/repro.c", "line": 3, "sp": 140737488347136, "pc": 93824992236000}}}}"#);
         let thread = |cpu: u32| format!(r#"{{"lwp": 7, "cpu": {cpu}, "syscall": -1, "frames": {frames}}}"#);
         // The timer's times for the tests' limit of 10 s: 8 s, then 2 s later.
         format!(r#"{{"pid": 7, "samples": [{{"threads": [{}], "at": 8010}}, {{"threads": [{}], "at": 10020}}], "sent": [8002, 10003], "armed": [{call}], "returned": [{}], "end": {{"stopped": true}}, "errors": []}}"#, thread(100), thread(200), if returned { call.as_str() } else { "" })
@@ -2512,15 +2515,15 @@ mod tests {
             let (record, obs, text) = run(Arc::clone(&sb), 1).await;
             assert!(obs.outcome == ReproOutcome::NotReproduced && record.unfinished.as_deref().is_some_and(|u| u.contains("is not its own")), "{status}: {:?} {:?} {text}", obs.outcome, record.unfinished);
         }
-        // A program that raised SIGTRAP ran on past it as it would not have
-        // without the debugger: neither its stacks nor its end are the run's.
-        let trapped = spinning.replace("\"errors\": []", "\"errors\": [], \"traps\": 2");
-        assert_ne!(trapped, spinning);
+        // A program that raised SIGTRAP, where the sampler stopped following
+        // it (as the script writes it: the trap counted, no end, status 125):
+        // neither its stacks nor its end are the run's.
+        let trapped = r#"{"pid": 7, "samples": [], "sent": [], "armed": [], "returned": [], "end": null, "started": true, "errors": [], "traps": 1}"#.to_string();
         let sb = Arc::new(ScriptedSandbox::new());
-        sb.on(sampler, 124, "").on_duration(sampler, 10_500).on_stdout("gcov", "NO_GCDA");
+        sb.on(sampler, 125, "").on_duration(sampler, 900).on_stdout("gcov", "NO_GCDA");
         sb.on_stdout_fn(hang::READ_RECORD, move |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "", Some(&trapped)));
         let (record, obs, text) = run(Arc::clone(&sb), 1).await;
-        assert!(!record.matched_expected && record.unfinished.as_deref().is_some_and(|u| u.contains("raised SIGTRAP 2 time(s)")), "{:?} {text}", record.unfinished);
+        assert!(!record.matched_expected && record.unfinished.as_deref().is_some_and(|u| u.contains("raised SIGTRAP") && u.contains("stops following a program there")), "{:?} {text}", record.unfinished);
         assert!(obs.outcome != ReproOutcome::HangTimeout && obs.stall.as_ref().is_none_or(|s| s.samples.is_empty()), "no stack of such a run places anything: {text}");
         // A debugger whose Python runs no thread while the program runs:
         // the program ran as it is, and the site says why.

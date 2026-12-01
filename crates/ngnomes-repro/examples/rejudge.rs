@@ -275,9 +275,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let raw = text.as_deref().and_then(ngnomes_repro::seal::sealed_body).and_then(hang::parse);
             // Stopped by the timer twice, in a run that lasted to its first
             // stop, as `tools::execute_run` reads it: a record the sampler
-            // ended early, with whatever stops it took, places nothing.
+            // ended early, with whatever stops it took, places nothing, nor
+            // does one of a program that raised a trap of its own.
             let first_stop_ms = limit.saturating_sub(hang::gap(limit)) * 1000;
-            if let Some(raw) = raw.filter(|r| r.stopped() && out.duration_ms >= first_stop_ms) {
+            if let Some(raw) = raw.filter(|r| r.stopped() && r.traps == 0 && out.duration_ms >= first_stop_ms) {
                 let stall = match hang::timed(&raw, limit) {
                     Ok(()) => hang::stall(&raw, &markers, hang::gap(limit)),
                     Err(why) => hang::Stall::unsampled(format!("the stacks the debugger took are not at the timer's times: {why}")),

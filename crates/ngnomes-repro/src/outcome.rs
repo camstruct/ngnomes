@@ -229,7 +229,7 @@ fn parse_primary(out: &CommandOutput, text: &str, program: &str, assertion: Opti
         // stack taken there, which a sampled run attaches (`stalled`).
         return Observed {
             outcome: ReproOutcome::HangTimeout,
-            signature: Some(CrashSignature { tool: "timeout".into(), kind: "hang".into(), frames: vec![], headline: TIMEOUT_HEADLINE.into() }),
+            signature: Some(CrashSignature { tool: TIMEOUT_TOOL.into(), kind: "hang".into(), frames: vec![], headline: TIMEOUT_HEADLINE.into() }),
             report: String::new(),
             stall: Some(crate::hang::Stall::unsampled(crate::hang::NOT_STOPPED)),
             ..Default::default()
@@ -244,6 +244,10 @@ fn parse_primary(out: &CommandOutput, text: &str, program: &str, assertion: Opti
 
 /// The headline of a run that ran out of time.
 pub const TIMEOUT_HEADLINE: &str = "execution exceeded its time limit";
+
+/// The tool a timeout's signature names: no sanitizer's (a hang is placed
+/// by the stacks the harness's debugger took, `hang`).
+pub const TIMEOUT_TOOL: &str = "timeout";
 
 /// The line the harness puts between a run's own standard error and what
 /// the sanitizers' runtimes wrote to their log, in the output it keeps of
