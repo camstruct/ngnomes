@@ -792,6 +792,8 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
     // Why the execution the run is read by was not sampled, where it was not.
     let mut not_sampled: Option<String> = None;
     let mut hang_record: Option<String> = None;
+    // The driver's functions as that record was read.
+    let mut hang_driver: Option<hang::DriverCode> = None;
     // What the peer saw of the last execution.
     let mut heard: Option<peer::Record> = None;
     let mut observed: Option<Observed> = None;
@@ -909,7 +911,10 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         let (obs, debugged) = if let Some(site) = &site {
             let s = sampled_outcome(sandbox, &out, log.as_deref(), &markers, limit, site).await?;
             let _ = sandbox.exec(&hang::remove_command(site), &ExecOptions::timeout(30)).await;
-            hang_record = s.record.or(hang_record);
+            if s.record.is_some() {
+                hang_record = s.record;
+                hang_driver = s.driver;
+            }
             if let Some(why) = s.unfinished {
                 unfinished.get_or_insert(why);
             }
@@ -1022,6 +1027,11 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         }
         if let Some(id) = hang_record.as_ref().and_then(|text| evidence.put("hang-record", text.as_bytes())) {
             record.artifacts.push(id);
+            // What the run read of the driver's sources, which a later
+            // reading of the record reads again (the example `rejudge`).
+            if let Some(id) = hang_driver.as_ref().and_then(|d| evidence.put(hang::DRIVER_CODE, d.describe().as_bytes())) {
+                record.artifacts.push(id);
+            }
         }
     }
     // The coverage of the execution the run is recorded as.
@@ -1246,6 +1256,9 @@ struct Sampled {
     not_own: Option<String>,
     /// The record is the sampler's own: the debugger had the program.
     debugged: bool,
+    /// The functions the driver's sources defined as the record was read
+    /// (`hang::DriverCode`), kept with it.
+    driver: Option<hang::DriverCode>,
 }
 
 /// Read a sampled execution: its site once (`hang::read_command`), and its
@@ -1267,7 +1280,7 @@ async fn sampled_outcome(sandbox: &dyn Sandbox, out: &ngnomes_sandbox::CommandOu
         Some(log) => outcome::parse_logged(out, log, markers),
         None => outcome::parse(out, markers),
     };
-    let mut s = Sampled { observed: parse(out), record: None, unfinished: None, not_own: None, debugged: false };
+    let mut s = Sampled { observed: parse(out), record: None, unfinished: None, not_own: None, debugged: false, driver: None };
     // A debugger that never gave the timer a pid started nothing, and
     // without a debugger the program ran as it is: what stands in the
     // record's place is no record of the sampler's, and the site says why.
@@ -1336,6 +1349,7 @@ async fn sampled_outcome(sandbox: &dyn Sandbox, out: &ngnomes_sandbox::CommandOu
                     Err(why) => hang::Stall::unsampled(format!("the stacks the debugger took are not at the timer's times: {why}")),
                 };
                 s.observed = sampled_stall(out, log, markers, &raw, stall);
+                s.driver = Some(driver);
             } else if !raw.ended() {
                 // The sampler ended the program itself, before it ended or
                 // was stopped at the limit (whatever stops it took).
@@ -1379,18 +1393,44 @@ pub fn sampled_stall(out: &ngnomes_sandbox::CommandOutput, log: Option<&str>, ma
     outcome::stalled(out, log, markers, stall)
 }
 
+/// How many of the reproducer's sources `driver_code` reads, and how many
+/// bytes of them in all: past either, they were not all read.
+const DRIVER_FILES: usize = 1024;
+const DRIVER_BYTES: usize = 32 << 20;
+/// The line that heads each source `driver_code` reads, before its path.
+const DRIVER_MARK: &str = "\n\u{1}ngnomes-source ";
+
 /// What the reproducer's own sources define (`hang::DriverCode`), read from
-/// its directory in the container: the files the compilers take as C,
-/// C++ or Objective-C.
+/// its directory in the container by one command: every file the compilers
+/// take as C, C++ or Objective-C (`screen::C_EXTENSIONS`, by name, before
+/// any is counted), in the order of their paths, the first `DRIVER_FILES`
+/// of them and `DRIVER_BYTES` in all. Where there were more, they were not
+/// all read, and the code says so (`DriverCode::unread`).
 async fn driver_code(sandbox: &dyn Sandbox) -> Result<hang::DriverCode> {
-    let list = sandbox.exec(&format!("find {REPRO_DIR} -type f -size -1024k 2>/dev/null | head -n 256"), &ExecOptions::timeout(30).capturing(64 << 10)).await?;
-    let mut files = Vec::new();
-    for path in list.stdout.lines().map(str::trim).filter(|p| screen::is_c_file(p)) {
-        if let Ok(bytes) = sandbox.read_file(path).await {
-            files.push((path.to_string(), String::from_utf8_lossy(&bytes).into_owned()));
-        }
+    // By name in either case, as `-name` reads it in every `find` (busybox
+    // builds may lack `-iname`): `*.[cC][pP][pP]`.
+    let names: Vec<String> = screen::C_EXTENSIONS.iter().map(|e| format!("-name '*.{}'", e.chars().map(|c| if c.is_ascii_alphabetic() { format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase()) } else { c.to_string() }).collect::<String>())).collect();
+    let command = format!(
+        "find {REPRO_DIR} -type f \\( {} \\) 2>/dev/null | LC_ALL=C sort | head -n {} | while IFS= read -r f; do printf '\\n\\001ngnomes-source %s\\n' \"$f\"; cat -- \"$f\" 2>/dev/null; done | head -c {}; true",
+        names.join(" -o "),
+        DRIVER_FILES + 1,
+        DRIVER_BYTES + 1
+    );
+    let out = sandbox.exec(&command, &ExecOptions::timeout(60).capturing(DRIVER_BYTES + (64 << 10))).await?;
+    Ok(driver_sources(&out.stdout))
+}
+
+/// The driver's functions from what `driver_code`'s command printed.
+fn driver_sources(text: &str) -> hang::DriverCode {
+    let files: Vec<(&str, &str)> = text.split(DRIVER_MARK).skip(1).filter_map(|chunk| chunk.split_once('\n').or(Some((chunk, "")))).map(|(path, body)| (path.trim(), body)).filter(|(path, _)| !path.is_empty()).collect();
+    let code = hang::DriverCode::of(files.iter().take(DRIVER_FILES).copied());
+    if files.len() > DRIVER_FILES {
+        return code.with_unread(format!("the reproducer's directory holds more than the {DRIVER_FILES} sources the harness reads"));
     }
-    Ok(hang::DriverCode::of(files.iter().map(|(p, t)| (p.as_str(), t.as_str()))))
+    if text.len() > DRIVER_BYTES {
+        return code.with_unread(format!("its sources hold more than the {} MiB the harness reads", DRIVER_BYTES >> 20));
+    }
+    code
 }
 
 /// The reproducer's scripts that a run command runs: files of its
@@ -2488,9 +2528,9 @@ mod tests {
         let function = frame.split(' ').next().unwrap_or("").to_string();
         // The driver's frame where it was at both stops: the call it made is the one followed.
         let main = Some((0x7ffd_0000_1000, 0x5555_0000_1234));
-        let at = |cpu| hang::Thread { lwp: 7, frames: vec![frame.to_string(), "main .ngnomes-repro/repro.c:3".to_string()], inner: vec![], cpu: Some(cpu), syscall: Some(-1), places: vec![Some((0x7ffd_0000_0f00, 0x5555_0000_2000)), main], blind: None, cut: false };
-        let call = hang::Call { lwp: 7, function, caller: "main .ngnomes-repro/repro.c:3".into(), at: main, via: String::new() };
-        hang::Stall { samples: vec![hang::Sample { threads: vec![at(100)] }, hang::Sample { threads: vec![at(200)] }], armed: vec![call.clone()], returned: if returned { vec![call] } else { vec![] }, gap_secs: 2, ..Default::default() }
+        let at = |cpu| hang::Thread { lwp: 7, frames: vec![frame.to_string(), "main .ngnomes-repro/repro.c:3".to_string()], inner: vec![], cpu: Some(cpu), syscall: Some(-1), places: vec![Some((0x7ffd_0000_0f00, 0x5555_0000_2000)), main], blind: None, cut: false, cut_by: String::new() };
+        let call = hang::Call { lwp: 7, function, caller: "main .ngnomes-repro/repro.c:3".into(), at: main, via: String::new(), inline: false };
+        hang::Stall { samples: vec![hang::Sample { threads: vec![at(100)], unread: 0 }, hang::Sample { threads: vec![at(200)], unread: 0 }], armed: vec![call.clone()], returned: if returned { vec![call] } else { vec![] }, gap_secs: 2, ..Default::default() }
     }
 
     /// The record the sampler's script writes of a run it stopped at the
@@ -2502,6 +2542,24 @@ mod tests {
         let thread = |cpu: u32| format!(r#"{{"lwp": 7, "cpu": {cpu}, "syscall": -1, "frames": {frames}}}"#);
         // The timer's times for the tests' limit of 10 s: 8 s, then 2 s later.
         format!(r#"{{"pid": 7, "samples": [{{"threads": [{}], "at": 8010}}, {{"threads": [{}], "at": 10020}}], "sent": [8002, 10003], "armed": [{call}], "returned": [{}], "end": {{"stopped": true}}, "errors": []}}"#, thread(100), thread(200), if returned { call.as_str() } else { "" })
+    }
+
+    /// The driver's sources are read by one command, every file of the C
+    /// family by its name: a function of an `.inc` a source includes counts,
+    /// and so does one of an Objective-C++ source, read as C++. Past the
+    /// files or the bytes the harness reads, the reading says it was not
+    /// whole.
+    #[test]
+    fn the_drivers_sources_are_read_whole_or_said_not_to_be() {
+        let mark = DRIVER_MARK;
+        let text = format!("{mark}.ngnomes-repro/a.c\nint main(void) {{ return helper(); }}\n{mark}.ngnomes-repro/work.inc\nstatic void *worker(void *a) {{ return a; }}\n{mark}.ngnomes-repro/k.mm\nvoid objc_cb(void) {{}}\n{mark}.ngnomes-repro/notes.txt\nvoid not_code(void) {{}}\n");
+        let code = driver_sources(&text);
+        assert!(code.defines("main") && code.defines("worker") && code.defines("objc_cb") && !code.defines("not_code") && code.unread().is_none(), "{code:?}");
+        let many: String = (0..=DRIVER_FILES).map(|i| format!("{mark}.ngnomes-repro/f{i}.c\nvoid f{i}(void) {{}}\n")).collect();
+        assert!(driver_sources(&many).unread().is_some_and(|u| u.contains("more than the 1024 sources")));
+        let big = format!("{mark}.ngnomes-repro/big.c\nvoid big(void) {{}}\n{}", "x".repeat(DRIVER_BYTES));
+        let read = driver_sources(&big);
+        assert!(read.defines("big") && read.unread().is_some_and(|u| u.contains("32 MiB")), "{read:?}");
     }
 
     /// The sampler's record is its own only under the seal the site's token
@@ -2765,6 +2823,20 @@ mod tests {
         assert!(text.contains("--- the stacks at the time limit ---") && text.contains("thread 7: running, 100 tick(s) of processor time"), "{text}");
         assert_eq!(record.signature.as_ref().unwrap().frames, vec!["inflate inflate.c:700".to_string(), "main .ngnomes-repro/repro.c:3".to_string()], "the signature shows the stack at the limit");
         assert!(kinds.contains(&"hang-record".to_string()) && kinds.contains(&"sanitizer-report".to_string()), "{kinds:?}");
+        // With a frame of the program's own code with no line information,
+        // the driver's sources are read, and what was read is kept with the
+        // record.
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on(sampler, 124, "").on_duration(sampler, 10_500).on_stdout("gcov", "NO_GCDA");
+        sb.on_stdout("ngnomes-source", format!("{DRIVER_MARK}.ngnomes-repro/repro.c\nint main(void) {{ return 0; }}\n"));
+        let rec = hang_record("inflate", "inflate.c", false).replace(r#""pc": 93824992236000}]"#, r#""pc": 93824992236000}, {"function": "_start", "file": "", "line": 0, "exe": true}]"#);
+        sb.on_stdout_fn(hang::READ_RECORD, move |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "", Some(&rec)));
+        let (ev, store) = evidence();
+        let (record, _, text) = execute_run(sb.as_ref(), &hang, &settings(), &ev, 0, "", ".ngnomes-repro/repro", Some(1), None, None).await.unwrap();
+        assert!(record.matched_expected, "{text}");
+        let kept = store.artifacts(ev.scan).unwrap().into_iter().find(|a| a.kind == hang::DRIVER_CODE).expect("the driver's functions are kept");
+        let bytes = store.artifact_bytes(ev.scan, &kept.id).unwrap().unwrap();
+        assert_eq!(hang::DriverCode::read(&String::from_utf8_lossy(&bytes)), hang::DriverCode::named(&["main"]));
         // A program that ended in the moment past the limit (a callback
         // followed there), with a report it wrote then, or whose report was
         // still being written when the moment ended: read by its stacks at

@@ -96,6 +96,10 @@ int lib_rec(int n) {
 int lib_deep(int n) {
     return lib_rec(n);
 }
+int lib_step(int n) {
+    for (int i = 0; i < 1000; i++) ticks += n;
+    return n;
+}
 ";
 
 /// The project's inline interface over its out-of-line functions: a driver
@@ -110,6 +114,47 @@ static inline int lib_spin_wrap(int n) {
 static inline int lib_walk_wrap(struct node *n) {
     return lib_walk(n) + 1;
 }
+";
+
+/// A project header's inline helper, which a driver computes an argument
+/// with.
+const NUM: &str = "static inline int lib_num(const char *s) {
+    return (s[0] - '0') * 10 + (s[1] - '0');
+}
+";
+
+/// The project's inline reader, which loops around its out-of-line step.
+const WRAP2: &str = "int lib_step(int n);
+static inline int lib_loop_wrap(int n) {
+    int r = 0;
+    for (;;) {
+        r += lib_step(n);
+        if (r < 0) break;
+    }
+    return r;
+}
+";
+
+/// The project's own program: its main processes its argument.
+const PROG: &str = "#include <stdlib.h>
+int lib_spin(int n);
+static void process(int x) {
+    lib_spin(x);
+}
+int main(int argc, char **argv) {
+    process(argc > 1 ? atoi(argv[1]) : 1);
+    return 0;
+}
+";
+
+/// A routine of the project's in assembly, with no unwinding information,
+/// that runs the project's C code on a stack of its own (x86-64).
+const TRAMP: &str = "volatile unsigned long tramp_ticks;
+static char tramp_stack[65536] __attribute__((aligned(16)));
+char *tramp_top = tramp_stack + sizeof tramp_stack;
+void lib_tramp_spin(void) { for (;;) tramp_ticks++; }
+void lib_lost(void) { __asm__ volatile(\"mov $0x10, %%rbp\\n1: incq tramp_ticks(%%rip)\\n jmp 1b\" ::: \"memory\"); }
+__asm__(\".text\\n.globl lib_tramp\\n.type lib_tramp,@function\\nlib_tramp:\\n  push %rbx\\n  mov %rsp,%rbx\\n  mov tramp_top(%rip),%rsp\\n  xor %ebp,%ebp\\n  call lib_tramp_spin\\n  mov %rbx,%rsp\\n  pop %rbx\\n  ret\\n.size lib_tramp,.-lib_tramp\\n\");
 ";
 
 /// A driver whose callback is a source of its own, built in a step of its
@@ -153,6 +198,136 @@ int main(void) {
     int r = walk_from(&a);
     printf(\"%d\\n\", r);
     return 0;
+}
+";
+
+/// A timer-and-jump driver whose helper ends in a sibling call (a jump, at
+/// -O2) into the candidate, which main calls from two lines: the first
+/// attempt from one, every later one from the other.
+const TAIL2: &str = "#include <setjmp.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/time.h>
+int lib_spin(int n);
+__attribute__((noinline)) int spin_from(int n) { return lib_spin(n); }
+static sigjmp_buf env;
+static void on_alarm(int s) { (void)s; siglongjmp(env, 1); }
+static void arm(long ms) { struct itimerval t = { {0, 0}, {ms / 1000, (ms % 1000) * 1000} }; setitimer(ITIMER_REAL, &t, 0); }
+int main(int argc, char **argv) {
+    long first = argc > 1 ? atol(argv[1]) : 3500, then = argc > 2 ? atol(argv[2]) : 300;
+    volatile int r = 0;
+    signal(SIGALRM, on_alarm);
+    if (sigsetjmp(env, 1) == 0) { arm(first); r += spin_from(1) * 3; }
+    for (;;)
+        if (sigsetjmp(env, 1) == 0) { arm(then); r += spin_from(2) + 7; }
+    return r;
+}
+";
+
+/// A driver that loops around calls of a bounded candidate through a
+/// sibling-call helper, from two lines.
+const ALT: &str = "#include <stdlib.h>
+void lib_busy(long ms);
+__attribute__((noinline)) void run_one(long ms) { lib_busy(ms); }
+int main(int argc, char **argv) {
+    long a = argc > 1 ? atol(argv[1]) : 700, b = argc > 2 ? atol(argv[2]) : 700;
+    for (;;) {
+        run_one(a);
+        run_one(b);
+    }
+}
+";
+
+/// A driver that calls the project's inline reader (`WRAP2`) once.
+const LOOPWRAP: &str = "#include \"../src/wrap2.h\"
+int main(void) {
+    return lib_loop_wrap(1);
+}
+";
+
+/// A driver whose helper, in a source of its own, loops around calls of a
+/// bounded candidate from two branches, one computing the argument with
+/// the project's inline helper (`NUM`): clang at -O1 sinks the calls into
+/// one with no line, which the debugger reads as the helper's line in the
+/// project's header.
+const DRIVE: &str = "#include <string.h>
+#include \"../src/num.h\"
+void lib_busy(long ms);
+void drive(int argc, char **argv) {
+    for (;;) {
+        if (argc > 2 && !strcmp(argv[1], \"num\"))
+            lib_busy(lib_num(argv[2]));
+        else
+            lib_busy(300);
+    }
+}
+";
+const MAIN2: &str = "void drive(int argc, char **argv);
+int main(int argc, char **argv) {
+    drive(argc, argv);
+    return 0;
+}
+";
+
+/// One call of the candidate from two branches of main, one computing its
+/// argument with the project's inline helper: under clang, one call with
+/// no line.
+const ONCE2: &str = "#include <stdio.h>
+#include \"../src/num.h\"
+int lib_spin(int n);
+int main(int argc, char **argv) {
+    int r;
+    if (argc < 2)
+        r = lib_spin(1);
+    else
+        r = lib_spin(lib_num(argv[1]));
+    printf(\"%d\\n\", r);
+    return 0;
+}
+";
+
+/// A driver that starts `n` threads that wait, and one that spins in the
+/// candidate, before them or after them (`last`).
+const THREADS: &str = "#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int lib_spin(int n);
+static void *idle(void *a) { (void)a; for (;;) pause(); return 0; }
+static void *spinner(void *a) { (void)a; lib_spin(1); return 0; }
+int main(int argc, char **argv) {
+    int n = argc > 1 ? atoi(argv[1]) : 70, last = argc > 2 && !strcmp(argv[2], \"last\");
+    pthread_t t, s;
+    if (!last) pthread_create(&s, 0, spinner, 0);
+    for (int i = 0; i < n; i++) pthread_create(&t, 0, idle, 0);
+    if (last) pthread_create(&s, 0, spinner, 0);
+    pthread_join(s, 0);
+    return 0;
+}
+";
+
+/// A driver that calls the project's routine on a stack of its own, or
+/// (`lost`) the one whose frame pointer it clobbers.
+const TRAMPED: &str = "void lib_tramp(void);
+void lib_lost(void);
+int main(int argc, char **argv) {
+    (void)argv;
+    if (argc > 1) lib_lost(); else lib_tramp();
+    return 0;
+}
+";
+
+/// A driver that calls a bounded candidate once through a sibling-call
+/// helper, while the first stop is due, then spins in its own code: the
+/// call's return goes past the helper's frame.
+const ONCE_TAIL: &str = "#include <unistd.h>
+void lib_busy(long ms);
+__attribute__((noinline)) void run_one(long ms) { lib_busy(ms); }
+static volatile unsigned long own;
+int main(void) {
+    usleep(2800000);
+    run_one(700);
+    for (;;) own++;
 }
 ";
 
@@ -740,6 +915,13 @@ fn tree() -> Tree {
     std::fs::write(dir.join(".ngnomes-repro/wrapped.c"), WRAPPED).unwrap();
     std::fs::write(dir.join(".ngnomes-repro/tail.c"), TAIL).unwrap();
     std::fs::write(dir.join(".ngnomes-repro/merged.c"), MERGED).unwrap();
+    std::fs::write(dir.join("src/num.h"), NUM).unwrap();
+    std::fs::write(dir.join("src/wrap2.h"), WRAP2).unwrap();
+    std::fs::write(dir.join("src/prog.c"), PROG).unwrap();
+    std::fs::write(dir.join("src/tramp.c"), TRAMP).unwrap();
+    for (name, text) in [("tail2.c", TAIL2), ("alt.c", ALT), ("loopwrap.c", LOOPWRAP), ("drive.c", DRIVE), ("main2.c", MAIN2), ("once2.c", ONCE2), ("threads.c", THREADS), ("tramped.c", TRAMPED), ("oncetail.c", ONCE_TAIL)] {
+        std::fs::write(dir.join(".ngnomes-repro").join(name), text).unwrap();
+    }
     std::fs::write(dir.join(".ngnomes-repro/repro.c"), DRIVER).unwrap();
     std::fs::write(dir.join(".ngnomes-repro/forge.c"), FORGE).unwrap();
     Tree(dir)
@@ -810,6 +992,31 @@ async fn run_case_in(sb: &dyn Sandbox, t: &Target, build: &str, run: &str, limit
     });
     (record, text, kept.map(|b| String::from_utf8_lossy(&b).into_owned()))
 }
+
+/// The sampler's record a run kept.
+fn kept_record(kept: &Option<String>) -> ngnomes_repro::hang::Raw {
+    ngnomes_repro::hang::parse(ngnomes_repro::seal::body(kept.as_deref().expect("the run kept the sampler's record"))).expect("the record reads")
+}
+
+/// The frames of every stack a record took.
+fn frames_of(raw: &ngnomes_repro::hang::Raw) -> impl Iterator<Item = &ngnomes_repro::hang::RawFrame> {
+    raw.samples.iter().flat_map(|s| &s.threads).flat_map(|t| &t.frames)
+}
+
+/// Whether every stop read a frame of `function` in a file ending `file`, at `line`.
+fn read_at(raw: &ngnomes_repro::hang::Raw, function: &str, file: &str, line: u32) -> bool {
+    raw.samples.len() == 2 && raw.samples.iter().all(|s| s.threads.iter().flat_map(|t| &t.frames).any(|f| f.function == function && f.file.ends_with(file) && f.line == line))
+}
+
+/// The variant's own flags, as a reproducer's build is given them.
+const VARIANT_FLAGS: &str = "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fsanitize-recover=alignment -fno-omit-frame-pointer -g -O1";
+
+/// The callback of the split driver in a shared object of its own, built
+/// without debugging information; and the same callback without it among
+/// three hundred other files of the reproducer's directory, its source
+/// past a megabyte.
+const SPLIT_SHARED: &str = "cc -O0 -shared -fPIC -o .ngnomes-repro/libcb.so .ngnomes-repro/cb.c && cc -g -O0 -pthread -o .ngnomes-repro/repro .ngnomes-repro/split.c src/lib.c -L.ngnomes-repro -lcb -Wl,-rpath,$PWD/.ngnomes-repro";
+const SPLIT_CROWDED: &str = "for i in $(seq 100 399); do : > .ngnomes-repro/a$i.txt; done && head -c 1100000 /dev/zero | tr '\\0' ' ' >> .ngnomes-repro/cb.c && cc -O0 -pthread -c .ngnomes-repro/cb.c -o .ngnomes-repro/cb.o && cc -g -O0 -pthread -o .ngnomes-repro/repro .ngnomes-repro/split.c .ngnomes-repro/cb.o src/lib.c";
 
 /// Whether the forger left a mark of what it did, and the mark removed.
 async fn marked(sb: &dyn Sandbox, name: &str) -> bool {
@@ -1038,7 +1245,7 @@ async fn a_call_the_debugger_cannot_follow_is_refused_saying_why() {
         eprintln!("skipping the live hang sampler: {why}");
         return;
     }
-    let trees: Vec<Tree> = (0..6).map(|_| tree()).collect();
+    let trees: Vec<Tree> = (0..8).map(|_| tree()).collect();
     let unlined = "cc -O0 -pthread -c .ngnomes-repro/repro.c -o .ngnomes-repro/repro.o && cc -g -O0 -pthread -o .ngnomes-repro/repro .ngnomes-repro/repro.o src/lib.c";
     let (spin, each) = (target("lib_spin", range_of("lib_spin"), "CWE-835"), target("lib_each", range_of("lib_each"), "CWE-835"));
     let mut inl = target("inl_spin", (2, 4), "CWE-835");
@@ -1058,6 +1265,14 @@ async fn a_call_the_debugger_cannot_follow_is_refused_saying_why() {
     // candidate's frame. Built with it, it is the driver's own code.
     let (split, split_text, _) = run_case(&sbs[4], &each, SPLIT_UNLINED, ".ngnomes-repro/repro", 4, 1, None).await;
     let (lined, lined_text, _) = run_case(&sbs[5], &each, SPLIT_LINED, ".ngnomes-repro/repro", 4, 1, None).await;
+    // In a shared object of its own under the tree, built without it: the
+    // program's own code too. And among three hundred other files, its
+    // source past a megabyte: the driver's sources are read by name.
+    let (shared, shared_text, shared_kept) = run_case(&sbs[6], &each, SPLIT_SHARED, ".ngnomes-repro/repro", 4, 1, None).await;
+    let (crowded, crowded_text, _) = run_case(&sbs[7], &each, SPLIT_CROWDED, ".ngnomes-repro/repro", 4, 1, None).await;
+    assert!(frames_of(&kept_record(&shared_kept)).any(|f| f.function == "wait_cb" && f.exe), "the shared object's callback is marked: {shared_kept:?}");
+    assert!(!shared.matched_expected && shared_text.contains("no debugging information (wait_cb())"), "{shared_text}");
+    assert!(!crowded.matched_expected && crowded_text.contains("no debugging information (wait_cb())"), "{crowded_text}");
     assert!(!split.matched_expected && split_text.contains("no debugging information (wait_cb())"), "{split_text}");
     assert!(!lined.matched_expected && lined_text.contains("the driver's own code") && !lined_text.contains("no debugging information"), "{lined_text}");
     assert!(!bounded.matched_expected && bounded_text.contains("no debugging information"), "{bounded_text}");
@@ -1149,12 +1364,115 @@ async fn a_call_under_an_inlined_wrapper_or_a_sibling_call_is_followed() {
     let (spin, walk) = (target("lib_spin", range_of("lib_spin"), "CWE-835"), target("lib_walk", range_of("lib_walk"), "CWE-835"));
     let sbs: Vec<HostSandbox> = trees.iter().map(|d| HostSandbox::new(&d.0)).collect();
     // One at a time: each spins on a processor.
-    let (wrapped, wrapped_text, _) = run_case(&sbs[0], &spin, &optimised("cc", "-O1", ".ngnomes-repro/wrapped.c"), ".ngnomes-repro/repro", 4, 1, None).await;
-    let (walked, walked_text, _) = run_case(&sbs[1], &walk, &optimised("cc", "-O1", ".ngnomes-repro/wrapped.c"), ".ngnomes-repro/repro walk", 4, 1, None).await;
-    let (tail, tail_text, _) = run_case(&sbs[2], &walk, &optimised("cc", "-O2", ".ngnomes-repro/tail.c"), ".ngnomes-repro/repro", 4, 1, None).await;
+    let (wrapped, wrapped_text, wrapped_kept) = run_case(&sbs[0], &spin, &optimised("cc", "-O1", ".ngnomes-repro/wrapped.c"), ".ngnomes-repro/repro", 4, 1, None).await;
+    let (walked, walked_text, walked_kept) = run_case(&sbs[1], &walk, &optimised("cc", "-O1", ".ngnomes-repro/wrapped.c"), ".ngnomes-repro/repro walk", 4, 1, None).await;
+    let (tail, tail_text, tail_kept) = run_case(&sbs[2], &walk, &optimised("cc", "-O2", ".ngnomes-repro/tail.c"), ".ngnomes-repro/repro", 4, 1, None).await;
+    wrapper_and_tail_shapes(&wrapped_kept, &walked_kept, &tail_kept);
     assert!(wrapped.matched_expected && wrapped_text.contains("under one call into lib_spin_wrap() made from main"), "{wrapped_text}");
     assert!(walked.matched_expected && walked_text.contains("was running with lib_walk() on its stack"), "{walked_text}");
     assert!(tail.matched_expected && tail_text.contains("was running with lib_walk() on its stack"), "{tail_text}");
+}
+
+/// The shapes the wrapper and sibling-call cases need the compiler to have
+/// made, from the records the runs kept: the inlined wrapper followed by
+/// the call it made in turn, and the helper's frame one a jump went on
+/// from. Without them the cases would pass for another reason.
+fn wrapper_and_tail_shapes(wrapped: &Option<String>, walked: &Option<String>, tail: &Option<String>) {
+    let via = |kept: &Option<String>, function: &str, inner: &str| kept_record(kept).armed.iter().any(|c| c.function == function && c.via == inner && c.inline);
+    assert!(via(wrapped, "lib_spin_wrap", "lib_spin"), "the wrapper was inlined and followed by its call: {wrapped:?}");
+    assert!(via(walked, "lib_walk_wrap", "lib_walk"), "the walk's wrapper was inlined and followed by its call: {walked:?}");
+    assert!(frames_of(&kept_record(tail)).any(|f| f.function == "walk_from" && f.jump), "walk_from went on by a jump: {tail:?}");
+}
+
+/// A sibling call is keyed by the frame that made the call instruction,
+/// where it was: a timer-and-jump driver whose helper jumps into the
+/// candidate, called from one line of main and then again and again from
+/// another, is no hang, and neither is a driver that loops around a bounded
+/// candidate through such a helper, whose return the debugger follows past
+/// the helper's frame. A loop the project's inline code makes around its
+/// out-of-line step, inlined into the driver, cannot be told from the
+/// driver's own: it is refused with what to change, and built out of line
+/// it is placed.
+#[tokio::test]
+async fn a_call_made_again_through_a_sibling_call_or_an_inlined_loop_is_no_hang() {
+    if let Some(why) = unavailable() {
+        eprintln!("skipping the live hang sampler: {why}");
+        return;
+    }
+    let trees: Vec<Tree> = (0..5).map(|_| tree()).collect();
+    let sbs: Vec<HostSandbox> = trees.iter().map(|d| HostSandbox::new(&d.0)).collect();
+    let (spin, busy, wrap) = (target("lib_spin", range_of("lib_spin"), "CWE-835"), target("lib_busy", range_of("lib_busy"), "CWE-835"), target("lib_loop_wrap", (2, 9), "CWE-835"));
+    let wrap = in_file(wrap, "src/wrap2.h");
+    let builds = [optimised("cc", "-O2", ".ngnomes-repro/tail2.c"), optimised("cc", "-O2", ".ngnomes-repro/alt.c"), optimised("cc", "-O1", ".ngnomes-repro/loopwrap.c"), optimised("cc", "-O1 -fno-inline", ".ngnomes-repro/loopwrap.c")];
+    // Two at a time: each spins on a processor.
+    let ((jumped, jumped_text, jumped_kept), (looped, looped_text, _)) = tokio::join!(
+        run_case(&sbs[0], &spin, &builds[0], ".ngnomes-repro/repro 3500 300", 4, 1, None),
+        run_case(&sbs[1], &busy, &builds[1], ".ngnomes-repro/repro 700 700", 4, 1, None)
+    );
+    let ((inline, inline_text, inline_kept), (apart, apart_text, _)) = tokio::join!(
+        run_case(&sbs[2], &wrap, &builds[2], ".ngnomes-repro/repro", 4, 1, None),
+        run_case(&sbs[3], &wrap, &builds[3], ".ngnomes-repro/repro", 4, 1, None)
+    );
+    sibling_and_inline_loop(&jumped, &jumped_text, &jumped_kept, &looped, &looped_text, &inline, &inline_text, &inline_kept, &apart, &apart_text);
+    let once = run_case(&sbs[4], &busy, &optimised("cc", "-O2", ".ngnomes-repro/oncetail.c"), ".ngnomes-repro/repro", 4, 1, None).await;
+    returned_through_a_sibling_call(&once);
+}
+
+/// One call that returned through a sibling-call helper: the return was
+/// followed past the helper's frame, which gdb 15's own return breakpoint
+/// never sees.
+fn returned_through_a_sibling_call((once, text, kept): &(RunRecord, String, Option<String>)) {
+    assert!(kept_record(kept).returned.iter().any(|c| c.function == "lib_busy" && c.caller.function == "run_one"), "the return past the helper was seen: {kept:?}");
+    assert!(!once.matched_expected && text.contains("the driver's calls into lib_busy() returned between the two stacks"), "{text}");
+}
+
+/// What the sibling-call and inline-loop cases show, under either debugger.
+#[allow(clippy::too_many_arguments)]
+fn sibling_and_inline_loop(jumped: &RunRecord, jumped_text: &str, jumped_kept: &Option<String>, looped: &RunRecord, looped_text: &str, inline: &RunRecord, inline_text: &str, inline_kept: &Option<String>, apart: &RunRecord, apart_text: &str) {
+    // The helper's frame went on by a jump, and has main's place, which
+    // changes with the line that called it.
+    let raw = kept_record(jumped_kept);
+    let places: Vec<_> = raw.samples.iter().map(|s| s.threads.iter().flat_map(|t| &t.frames).find(|f| f.function == "spin_from" && f.jump).and_then(|f| f.place())).collect();
+    assert!(places.len() == 2 && places[0].is_some() && places[0] != places[1], "the helper's frame, keyed by main's place at each stop: {places:?} {jumped_kept:?}");
+    assert!(!jumped.matched_expected && jumped_text.contains("is not the one the first stop followed"), "{jumped_text}");
+    assert!(!looped.matched_expected && looped_text.contains("the driver loops"), "{looped_text}");
+    assert!(kept_record(inline_kept).returned.iter().any(|c| c.function == "lib_loop_wrap" && c.via == "lib_step" && c.inline), "the inline reader was followed by its step, which returned: {inline_kept:?}");
+    assert!(!inline.matched_expected && inline_text.contains("cannot be told") && inline_text.contains("-fno-inline") && !inline_text.contains("the driver loops"), "{inline_text}");
+    assert!(apart.matched_expected && apart_text.contains("under one call into lib_loop_wrap() made from main"), "{apart_text}");
+}
+
+/// The run's program may be the project's own: its main, whose call is the
+/// main thread's outermost of the project, is followed past main, and a
+/// hang under it is placed.
+#[tokio::test]
+async fn the_projects_own_program_is_followed_from_its_main() {
+    if let Some(why) = unavailable() {
+        eprintln!("skipping the live hang sampler: {why}");
+        return;
+    }
+    let dir = tree();
+    let (ran, text, _) = run_case(&HostSandbox::new(&dir.0), &target("lib_spin", range_of("lib_spin"), "CWE-835"), "cc -g -O0 -pthread -o src/prog src/prog.c src/lib.c", "src/prog 1", 4, 1, None).await;
+    assert!(ran.matched_expected && text.contains("under one call into main() made from the thread's own start"), "{text}");
+}
+
+/// A thread past the first 1024 the debugger reads at a stop is not read:
+/// a hang there is not placed, and the run is not said to have run out of
+/// time elsewhere. One among those read is placed. (On the host only: a
+/// reproduction container holds fewer processes. At a limit of 10 s: the
+/// debugger stops every thread before it sees a stop, a third of a second
+/// for a thousand, and the first stop is held to a quarter of the gap.)
+#[tokio::test]
+async fn a_thread_the_debugger_did_not_read_places_nothing_and_is_said_to_be_unread() {
+    if let Some(why) = unavailable() {
+        eprintln!("skipping the live hang sampler: {why}");
+        return;
+    }
+    let trees: Vec<Tree> = (0..2).map(|_| tree()).collect();
+    let spin = target("lib_spin", range_of("lib_spin"), "CWE-835");
+    let (first, first_text, _) = run_built(&HostSandbox::new(&trees[0].0), &spin, ".ngnomes-repro/threads.c", ".ngnomes-repro/repro 100 last", 10).await;
+    let (last, last_text, _) = run_built(&HostSandbox::new(&trees[1].0), &spin, ".ngnomes-repro/threads.c", ".ngnomes-repro/repro 1100 last", 10).await;
+    assert!(first.matched_expected, "the hundred-and-second thread is read: {first_text}");
+    assert!(!last.matched_expected && last_text.contains("past the first 1024 were not read") && !last_text.contains("side observation"), "{last_text}");
 }
 
 /// A stack is read to a depth of 1024 frames: a hang under a recursion two
@@ -1173,6 +1491,30 @@ async fn a_stack_deeper_than_the_debugger_reads_places_nothing() {
     let (cut, cut_text) = case(&trees[1].0, &rec, "deep 1500").await;
     assert!(placed.matched_expected && placed_text.contains("under one call into lib_deep() made from main"), "{placed_text}");
     assert!(!cut.matched_expected && cut_text.contains("deeper than the 1024 frames the debugger reads"), "{cut_text}");
+    if cfg!(target_arch = "x86_64") {
+        let dirs: Vec<Tree> = (0..2).map(|_| tree()).collect();
+        let (lost, lost_text, _) = run_case(&HostSandbox::new(&dirs[0].0), &tramp_target(), TRAMP_BUILD, ".ngnomes-repro/repro", 4, 1, None).await;
+        assert!(!lost.matched_expected && lost_text.contains("could not unwind the thread's stack past lib_tramp()"), "{lost_text}");
+        let (bad, bad_text, _) = run_case(&HostSandbox::new(&dirs[1].0), &lost_target(), TRAMP_BUILD, ".ngnomes-repro/repro lost", 4, 1, None).await;
+        assert!(!bad.matched_expected && bad_text.contains("could not unwind the thread's stack past lib_lost()"), "{bad_text}");
+    }
+}
+
+/// The build of a driver that calls the project's routine on a stack of
+/// its own, and the candidate the routine runs.
+const TRAMP_BUILD: &str = "cc -g -O0 -fno-omit-frame-pointer -pthread -o .ngnomes-repro/repro .ngnomes-repro/tramped.c src/tramp.c";
+fn tramp_target() -> Target {
+    in_file(target("lib_tramp_spin", (4, 4), "CWE-835"), "src/tramp.c")
+}
+fn lost_target() -> Target {
+    in_file(target("lib_lost", (5, 5), "CWE-835"), "src/tramp.c")
+}
+
+/// A target whose function is in `file`, not `LIB`'s.
+fn in_file(mut t: Target, file: &str) -> Target {
+    t.file = file.into();
+    t.candidate.primary_location.file = file.into();
+    t
 }
 
 /// A stop of job control the program neither catches nor ignores would
@@ -1213,8 +1555,26 @@ async fn under_clang_the_drivers_frames_are_known_by_their_functions() {
     }
     let trees: Vec<Tree> = (0..2).map(|_| tree()).collect();
     let spin = target("lib_spin", range_of("lib_spin"), "CWE-835");
-    let (merged, merged_text, _) = run_case(&HostSandbox::new(&trees[0].0), &spin, &optimised("clang", "-O1", ".ngnomes-repro/merged.c"), ".ngnomes-repro/repro", 4, 1, None).await;
+    let (merged, merged_text, merged_kept) = run_case(&HostSandbox::new(&trees[0].0), &spin, &optimised("clang", "-O1", ".ngnomes-repro/merged.c"), ".ngnomes-repro/repro", 4, 1, None).await;
+    assert!(read_at(&kept_record(&merged_kept), "main", "/.ngnomes-repro/merged.c", 0), "main is read at its own file, its line not known: {merged_kept:?}");
     assert!(!merged.matched_expected && merged.outcome == ReproOutcome::HangTimeout && (merged_text.contains("the driver loops") || merged_text.contains("is the loop, not the target")), "{merged_text}");
+    // The line before the merged call a project header's inline helper's,
+    // under the variant's own flags: the driver's frames are still the
+    // driver's, its loop no hang and its one call a hang.
+    let variant = format!("cc -g -O0 -pthread -c src/lib.c -o .ngnomes-repro/lib.o && clang {VARIANT_FLAGS} --coverage -pthread -o .ngnomes-repro/repro");
+    let probe = std::process::Command::new("sh").arg("-c").arg(format!("{variant} .ngnomes-repro/once2.c .ngnomes-repro/lib.o")).current_dir(&trees[0].0).output().ok().is_some_and(|o| o.status.success());
+    if probe {
+        let busy = target("lib_busy", range_of("lib_busy"), "CWE-835");
+        let headers: Vec<Tree> = (0..2).map(|_| tree()).collect();
+        let (looped, looped_text, looped_kept) = run_case(&HostSandbox::new(&headers[0].0), &busy, &format!("{variant} .ngnomes-repro/main2.c .ngnomes-repro/drive.c .ngnomes-repro/lib.o"), ".ngnomes-repro/repro num 30", 4, 1, None).await;
+        let (once, once_text, once_kept) = run_case(&HostSandbox::new(&headers[1].0), &spin, &format!("{variant} .ngnomes-repro/once2.c .ngnomes-repro/lib.o"), ".ngnomes-repro/repro 12", 4, 1, None).await;
+        assert!(read_at(&kept_record(&looped_kept), "drive", "/.ngnomes-repro/drive.c", 0), "drive is read at its own file: {looped_kept:?}");
+        assert!(!looped.matched_expected && looped_text.contains("the driver loops"), "{looped_text}");
+        assert!(read_at(&kept_record(&once_kept), "main", "/.ngnomes-repro/once2.c", 0), "main is read at its own file: {once_kept:?}");
+        assert!(once.matched_expected && once_text.contains("under one call into lib_spin() made from main"), "{once_text}");
+    } else {
+        eprintln!("skipping the clang cases of a project header's line: clang cannot link the variant's runtimes here");
+    }
     let asan = "clang -fsanitize=address -g -O0 -pthread -o .ngnomes-repro/repro .ngnomes-repro/repro.c src/lib.c";
     let probe = std::process::Command::new("sh").arg("-c").arg(asan).current_dir(&trees[1].0).output().ok().is_some_and(|o| o.status.success());
     if !probe {
@@ -1233,7 +1593,9 @@ async fn under_clang_the_drivers_frames_are_known_by_their_functions() {
 /// arguments for a shell it then does not use (gdb 15) is handed plain
 /// words, and starts the program. Every forgery is refused, and so is a
 /// daemon a build left to wait for the next token: what the reproducer
-/// left running is ended before the token is written.
+/// left running is ended before the token is written. And every case of
+/// the host's above that the image's toolchain can build, under its
+/// debugger.
 #[tokio::test]
 async fn the_sampler_starts_the_program_under_a_containers_debugger() {
     let Some(sb) = container("hang-live").await else { return };
@@ -1276,10 +1638,23 @@ async fn the_sampler_starts_the_program_under_a_containers_debugger() {
     // deep, and one deeper than the debugger reads; a stop of job control
     // the program does not take, and one it does.
     let walk = target("lib_walk", range_of("lib_walk"), "CWE-835");
-    let (wrapped, wrapped_text, _) = run_case(sb.as_ref(), &spin, &optimised("cc", "-O1", ".ngnomes-repro/wrapped.c"), ".ngnomes-repro/repro", 4, 1, None).await;
-    let (wrapped_walk, wrapped_walk_text, _) = run_case(sb.as_ref(), &walk, &optimised("cc", "-O1", ".ngnomes-repro/wrapped.c"), ".ngnomes-repro/repro walk", 4, 1, None).await;
-    let (tail, tail_text, _) = run_case(sb.as_ref(), &walk, &optimised("cc", "-O2", ".ngnomes-repro/tail.c"), ".ngnomes-repro/repro", 4, 1, None).await;
+    let (wrapped, wrapped_text, wrapped_kept) = run_case(sb.as_ref(), &spin, &optimised("cc", "-O1", ".ngnomes-repro/wrapped.c"), ".ngnomes-repro/repro", 4, 1, None).await;
+    let (wrapped_walk, wrapped_walk_text, wrapped_walk_kept) = run_case(sb.as_ref(), &walk, &optimised("cc", "-O1", ".ngnomes-repro/wrapped.c"), ".ngnomes-repro/repro walk", 4, 1, None).await;
+    let (tail, tail_text, tail_kept) = run_case(sb.as_ref(), &walk, &optimised("cc", "-O2", ".ngnomes-repro/tail.c"), ".ngnomes-repro/repro", 4, 1, None).await;
     let (split, split_text, _) = run_case(sb.as_ref(), &target("lib_each", range_of("lib_each"), "CWE-835"), SPLIT_UNLINED, ".ngnomes-repro/repro", 4, 1, None).await;
+    let (shared, shared_text, _) = run_case(sb.as_ref(), &target("lib_each", range_of("lib_each"), "CWE-835"), SPLIT_SHARED, ".ngnomes-repro/repro", 4, 1, None).await;
+    // And: a call made again through a sibling call from another line, and
+    // one returning through it, whose return gdb 15 follows only past the
+    // helper's frame; the project's inline loop, and out of line; the
+    // project's own program; a stack the debugger cannot unwind.
+    let wrap = in_file(target("lib_loop_wrap", (2, 9), "CWE-835"), "src/wrap2.h");
+    let (jumped, jumped_text, jumped_kept) = run_case(sb.as_ref(), &spin, &optimised("cc", "-O2", ".ngnomes-repro/tail2.c"), ".ngnomes-repro/repro 3500 300", 4, 1, None).await;
+    let (alternated, alternated_text, _) = run_case(sb.as_ref(), &target("lib_busy", range_of("lib_busy"), "CWE-835"), &optimised("cc", "-O2", ".ngnomes-repro/alt.c"), ".ngnomes-repro/repro 700 700", 4, 1, None).await;
+    let once_through = run_case(sb.as_ref(), &target("lib_busy", range_of("lib_busy"), "CWE-835"), &optimised("cc", "-O2", ".ngnomes-repro/oncetail.c"), ".ngnomes-repro/repro", 4, 1, None).await;
+    let (inline_loop, inline_loop_text, inline_loop_kept) = run_case(sb.as_ref(), &wrap, &optimised("cc", "-O1", ".ngnomes-repro/loopwrap.c"), ".ngnomes-repro/repro", 4, 1, None).await;
+    let (apart, apart_text, _) = run_case(sb.as_ref(), &wrap, &optimised("cc", "-O1 -fno-inline", ".ngnomes-repro/loopwrap.c"), ".ngnomes-repro/repro", 4, 1, None).await;
+    let (prog, prog_text, _) = run_case(sb.as_ref(), &spin, "cc -g -O0 -pthread -o src/prog src/prog.c src/lib.c", "src/prog 1", 4, 1, None).await;
+    let lost = if cfg!(target_arch = "x86_64") { Some(run_case(sb.as_ref(), &tramp_target(), TRAMP_BUILD, ".ngnomes-repro/repro", 4, 1, None).await) } else { None };
     let (deep, deep_text) = run_in(sb.as_ref(), &target("lib_deep", range_of("lib_deep"), "CWE-835"), "deep 200", 4).await;
     let (cut, cut_text) = run_in(sb.as_ref(), &target("lib_rec", range_of("lib_rec"), "CWE-835"), "deep 1500", 4).await;
     let (tstp, tstp_text) = run_in(sb.as_ref(), &spin, "tstp", 4).await;
@@ -1306,10 +1681,18 @@ async fn the_sampler_starts_the_program_under_a_containers_debugger() {
     assert!(!bounded.matched_expected && (bounded_text.contains("the driver loops") || bounded_text.contains("is the loop, not the target")), "{bounded_text}");
     assert!(!deeper.matched_expected && deeper_text.contains("is not the one the first stop followed"), "{deeper_text}");
     assert!(!trapped.matched_expected && trapped.unfinished.as_deref().is_some_and(|u| u.contains("raised SIGTRAP")), "{:?} {trapped_text}", trapped.unfinished);
+    wrapper_and_tail_shapes(&wrapped_kept, &wrapped_walk_kept, &tail_kept);
     assert!(wrapped.matched_expected && wrapped_text.contains("under one call into lib_spin_wrap() made from main"), "{wrapped_text}");
     assert!(wrapped_walk.matched_expected, "{wrapped_walk_text}");
     assert!(tail.matched_expected, "{tail_text}");
     assert!(!split.matched_expected && split_text.contains("no debugging information (wait_cb())"), "{split_text}");
+    assert!(!shared.matched_expected && shared_text.contains("no debugging information (wait_cb())"), "{shared_text}");
+    sibling_and_inline_loop(&jumped, &jumped_text, &jumped_kept, &alternated, &alternated_text, &inline_loop, &inline_loop_text, &inline_loop_kept, &apart, &apart_text);
+    returned_through_a_sibling_call(&once_through);
+    assert!(prog.matched_expected && prog_text.contains("under one call into main() made from the thread's own start"), "{prog_text}");
+    if let Some((lost, lost_text, _)) = &lost {
+        assert!(!lost.matched_expected && lost_text.contains("could not unwind the thread's stack past"), "{lost_text}");
+    }
     assert!(deep.matched_expected, "{deep_text}");
     assert!(!cut.matched_expected && cut_text.contains("deeper than the 1024 frames the debugger reads"), "{cut_text}");
     assert!(!tstp.matched_expected && tstp.unfinished.as_deref().is_some_and(|u| u.contains("received SIGTSTP")), "{tstp_text}");

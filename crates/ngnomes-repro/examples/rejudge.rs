@@ -24,10 +24,17 @@
 //! times of the scan's run limit (`--limit`, 60 s by default, the
 //! configuration's own default); a record stored before records were sealed was kept
 //! unchecked and places nothing, as a run today refuses it, and so does one
-//! stored before the script read each stack to its end (`walk`): such a
-//! record has stacks cut at 96 frames with no mark, no mark on the driver's
-//! frames with no line information and no follow of a call under one the
-//! compiler inlined, and a run today would read it otherwise; a run that ran
+//! made under the script's earlier rules (`hang::Raw::version`): before it
+//! read each stack to its end, its stacks were cut at 96 frames with no mark
+//! and a call under one the compiler inlined was not followed (and before
+//! that, the driver's frames with no line information were not marked); a
+//! later one keyed a call under a sibling call by a frame no call site
+//! changes, read no stack past main and took no frame's file from its
+//! function's own; and a run today would read either otherwise. Where a
+//! frame of the program's own code with no line information is the
+//! driver's, the run's own reading of the driver's sources says
+//! (`hang::DRIVER_CODE`, kept with its record), else the record's sources;
+//! a run that ran
 //! out of time and stored none is refused, as a run is today; and one whose exit
 //! status 124 came well before its limit with no record of a stop is the
 //! reproducer's own `timeout`, no timeout of the sandbox's. A run's coverage is its stored
@@ -248,12 +255,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .collect();
         let (mut cluster_matches, mut cluster_with) = (false, false);
-        // The functions the record's own sources define: a frame of the
-        // program's own code with no line information is the driver's where
-        // one of them defines its function, as a run reads it today.
+        // The functions the record's own sources define, for a run that
+        // kept no reading of its own: a frame of the program's own code
+        // with no line information is the driver's where one of them
+        // defines its function. The record's sources are the matched run's,
+        // or the last written, which an earlier run may not have had.
         let ids = r.artifacts.iter().filter(|id| kinds.get(*id).map(String::as_str) == Some("reproducer-source"));
         let sources: Vec<(String, String)> = r.files.iter().zip(ids).filter_map(|(p, id)| store.artifact_bytes(scan, id).ok().flatten().map(|b| (p.clone(), String::from_utf8_lossy(&ngnomes_orchestrator::layer::gunzip(&b)).into_owned()))).collect();
-        let driver = hang::DriverCode::of(sources.iter().map(|(p, t)| (p.as_str(), t.as_str())));
+        let record_driver = hang::DriverCode::of(sources.iter().map(|(p, t)| (p.as_str(), t.as_str())));
         for run in &r.runs {
             // A replay of a campaign's input by its own rule, as every layer judges it.
             let target: &Target = if run.campaign.is_some() { &own } else { &path };
@@ -280,7 +289,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // as alone (a stop exits 124 within the sandbox's time), where
             // the record carries the seal the run found matched and its
             // stops came at the timer's times; and a timeout by what its
-            // command waited on.
+            // command waited on. The driver's functions are the ones the run
+            // read with that record, where it kept them.
+            let driver = run.artifacts.iter().find(|a| kinds.get(*a).map(String::as_str) == Some(hang::DRIVER_CODE)).and_then(|a| store.artifact_bytes(scan, a).ok().flatten()).map(|b| hang::DriverCode::read(&String::from_utf8_lossy(&ngnomes_orchestrator::layer::gunzip(&b)))).unwrap_or_else(|| record_driver.clone());
             let text = run.artifacts.iter().find(|a| kinds.get(*a).map(String::as_str) == Some("hang-record")).and_then(|a| store.artifact_bytes(scan, a).ok().flatten()).map(|b| String::from_utf8_lossy(&ngnomes_orchestrator::layer::gunzip(&b)).into_owned());
             let raw = text.as_deref().and_then(ngnomes_repro::seal::sealed_body).and_then(hang::parse);
             // Stopped by the timer twice, in a run that lasted to its first
@@ -289,12 +300,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // does one of a program that raised a trap of its own or that a
             // stop not the timer's held; one whose program ran on a moment
             // past the limit is read by its stacks alone. A record made
-            // before the script read stacks to their end (`Raw::walk`)
-            // places nothing: its cut stacks, its unmarked frames of the
-            // driver's code with no line information and its calls inlined
-            // into the driver are not read as a run reads them today.
+            // under the script's earlier rules (`Raw::version`) places
+            // nothing: its stacks and calls are not read as a run reads them
+            // today.
             let first_stop_ms = limit.saturating_sub(hang::gap(limit)) * 1000;
-            if let Some(raw) = raw.filter(|r| r.walk.is_some() && r.stopped() && r.traps == 0 && r.held == 0 && out.duration_ms >= first_stop_ms) {
+            if let Some(raw) = raw.filter(|r| r.version.is_some_and(|v| v >= hang::VERSION) && r.stopped() && r.traps == 0 && r.held == 0 && out.duration_ms >= first_stop_ms) {
                 let stall = match hang::timed(&raw, limit) {
                     Ok(()) => hang::stall(&raw, &markers, &driver, hang::gap(limit)),
                     Err(why) => hang::Stall::unsampled(format!("the stacks the debugger took are not at the timer's times: {why}")),

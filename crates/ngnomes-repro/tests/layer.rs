@@ -1905,8 +1905,8 @@ async fn live_an_overrun_inside_the_object_is_seen_under_the_debugger() {
     // without a debugger; `int`, SIGINT, which ends it; `stop`, a SIGSTOP,
     // only where it is traced (so the run without the debugger runs to its
     // end, and the stop comes in the observed run); `ignored`, a SIGTSTP
-    // it ignores, which stops nothing.
-    let driver = "#include <signal.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"pkt.h\"\nstatic void on_trap(int s) { (void)s; }\nstatic int traced(void) {\n    char line[256];\n    int t = 0;\n    FILE *f = fopen(\"/proc/self/status\", \"r\");\n    while (f && fgets(line, sizeof line, f)) if (!strncmp(line, \"TracerPid:\", 10)) t = atoi(line + 10);\n    if (f) fclose(f);\n    return t != 0;\n}\nint main(int c, char **v) {\n    unsigned char d[80];\n    for (int i = 0; i < 80; i++) d[i] = 0x41;\n    pkt_t *p = pkt_new();\n    if (c > 2 && v[2][0] == 't') { signal(SIGTRAP, on_trap); raise(SIGTRAP); }\n    if (c > 2 && v[2][0] == 'i' && v[2][1] == 'n') raise(SIGINT);\n    if (c > 2 && v[2][0] == 's' && traced()) raise(SIGSTOP);\n    if (c > 2 && v[2][0] == 'i' && v[2][1] == 'g') { signal(SIGTSTP, SIG_IGN); raise(SIGTSTP); }\n    int r = pkt_parse(p, d, (unsigned)atoi(v[1]));\n    free(p);\n    return r;\n}\n";
+    // it ignores, and `caught`, one its handler takes, which stop nothing.
+    let driver = "#include <signal.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"pkt.h\"\nstatic void on_trap(int s) { (void)s; }\nstatic int traced(void) {\n    char line[256];\n    int t = 0;\n    FILE *f = fopen(\"/proc/self/status\", \"r\");\n    while (f && fgets(line, sizeof line, f)) if (!strncmp(line, \"TracerPid:\", 10)) t = atoi(line + 10);\n    if (f) fclose(f);\n    return t != 0;\n}\nint main(int c, char **v) {\n    unsigned char d[80];\n    for (int i = 0; i < 80; i++) d[i] = 0x41;\n    pkt_t *p = pkt_new();\n    if (c > 2 && v[2][0] == 't') { signal(SIGTRAP, on_trap); raise(SIGTRAP); }\n    if (c > 2 && v[2][0] == 'i' && v[2][1] == 'n') raise(SIGINT);\n    if (c > 2 && v[2][0] == 's' && traced()) raise(SIGSTOP);\n    if (c > 2 && v[2][0] == 'i' && v[2][1] == 'g') { signal(SIGTSTP, SIG_IGN); raise(SIGTSTP); }\n    if (c > 2 && v[2][0] == 'c') { signal(SIGTSTP, on_trap); raise(SIGTSTP); }\n    int r = pkt_parse(p, d, (unsigned)atoi(v[1]));\n    free(p);\n    return r;\n}\n";
     assert!(sb.exec(&write_command(".ngnomes-repro/repro.c", driver), &ExecOptions::timeout(30)).await.unwrap().success());
     let flags = Variant::AddressUndefined.flags(false);
     let mut env = Variant::AddressUndefined.runtime_env();
@@ -1953,9 +1953,12 @@ async fn live_an_overrun_inside_the_object_is_seen_under_the_debugger() {
     let (record, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, "", &format!("{LONG} stop"), Some(1), Some(&plan), None).await.unwrap();
     assert!(!record.matched_expected && record.observation.as_ref().map(|o| o.status) == Some(ObservationStatus::Unobserved), "{text}");
     assert!(text.contains("received SIGSTOP") && text.contains("would have stopped it there without the debugger"), "{text}");
-    // One it ignores stops nothing: it is passed on, and the write is observed.
-    let (record, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, "", &format!("{LONG} ignored"), Some(1), Some(&plan), None).await.unwrap();
-    assert!(record.matched_expected && record.observation.as_ref().map(|o| o.status) == Some(ObservationStatus::Held), "{text}");
+    // One it ignores, or catches, stops nothing: it is passed on, and the
+    // write is observed.
+    for mode in ["ignored", "caught"] {
+        let (record, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, "", &format!("{LONG} {mode}"), Some(1), Some(&plan), None).await.unwrap();
+        assert!(record.matched_expected && record.observation.as_ref().map(|o| o.status) == Some(ObservationStatus::Held), "{mode}: {text}");
+    }
     sb.destroy().await.unwrap();
     fs::remove_dir_all(&root).ok();
 }

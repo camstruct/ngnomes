@@ -1483,9 +1483,14 @@ mod tests {
     /// the watch, then, as the scenario says, ends the program (exit 0),
     /// fails the first resume as a watchpoint the machine cannot hold, lets
     /// the program run on without a stop, stops it on its own SIGTRAP as
-    /// gdb reports one (an event of no signal and no breakpoint), or cannot
-    /// start the program. The live tests show that gdb does report it so.
-    const GDB_STAND_IN: &str = r#"import os, sys, types
+    /// gdb reports one (an event of no signal and no breakpoint), stops it
+    /// on a SIGSTOP or a SIGTSTP of its own, or cannot start the program.
+    /// The program's pid is one no process can have, whose dispositions
+    /// cannot be read, but where the scenario takes a SIGTSTP as it says
+    /// (`tstp-default`, `tstp-caught`, `tstp-ignored`): then it is the
+    /// stand-in's own, its SIGTSTP set so. The live tests show that gdb
+    /// does report these so.
+    const GDB_STAND_IN: &str = r#"import os, signal, sys, types
 
 scenario, script = sys.argv[1], sys.argv[2]
 
@@ -1614,7 +1619,13 @@ def execute(command, to_string=False):
     elif command == "run":
         if scenario == "unstarted":
             raise Error("During startup program exited with code 127.")
-        world["pid"] = 4242
+        if scenario.startswith("tstp-"):
+            how = {"tstp-default": signal.SIG_DFL, "tstp-ignored": signal.SIG_IGN, "tstp-caught": lambda *a: None}[scenario]
+            signal.signal(signal.SIGTSTP, how)
+            world["pid"] = os.getpid()
+        else:
+            # Past the kernel's highest pid: no process has it.
+            world["pid"] = 4194305
         gdb.events.stop.fire(Stopped([b for b in world["breakpoints"] if b.spec == "fill"]))
     elif command == "continue":
         world["continues"] += 1
@@ -1624,9 +1635,10 @@ def execute(command, to_string=False):
             # The program's own SIGTRAP, as gdb reports it: a stop of no
             # signal and no breakpoint.
             gdb.events.stop.fire(StopEvent())
-        elif scenario in ("stopped", "tstp") and world["continues"] == 1:
-            # A stop of its own: a SIGSTOP, or a SIGTSTP whose disposition
-            # cannot be read here (no such process), taken to stop it.
+        elif scenario.startswith(("stopped", "tstp")) and world["continues"] == 1:
+            # A stop of its own: a SIGSTOP, or a SIGTSTP, whose disposition
+            # is read from the program's (none, where no process has its
+            # pid, is taken to stop it).
             event = gdb.SignalEvent()
             event.stop_signal = "SIGSTOP" if scenario == "stopped" else "SIGTSTP"
             gdb.events.stop.fire(event)
@@ -1708,11 +1720,17 @@ sys.exit(99)
         // A stop of its own that would have held it without the debugger,
         // under which it would run on: the script stops following the run
         // there, and nothing is decided.
-        for (scenario, sig) in [("stopped", "SIGSTOP"), ("tstp", "SIGTSTP")] {
+        for (scenario, sig) in [("stopped", "SIGSTOP"), ("tstp", "SIGTSTP"), ("tstp-default", "SIGTSTP")] {
             let held = observed(scenario);
-            assert!(held.held == 1 && held.cut && !held.followed() && held.end.as_ref().and_then(|e| e.signal.as_deref()) == Some(sig), "{held:?}");
+            assert!(held.held == 1 && held.cut && !held.followed() && held.end.as_ref().and_then(|e| e.signal.as_deref()) == Some(sig), "{scenario}: {held:?}");
             let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &Ok(held), Some(&field_control()));
             assert!(d.status == ObservationStatus::Unobserved && d.why.contains(&format!("received {sig}")) && d.why.contains("would have stopped it there without the debugger"), "{}", d.why);
+        }
+        // A SIGTSTP the program catches or ignores is passed on, as without
+        // the debugger, and the run is watched to its end.
+        for scenario in ["tstp-caught", "tstp-ignored"] {
+            let passed = observed(scenario);
+            assert!(passed.held == 0 && !passed.cut && passed.followed(), "{scenario}: {passed:?}");
         }
         // The debugger could not start the program: nothing ran, so nothing is decided.
         let unstarted = observed("unstarted");
