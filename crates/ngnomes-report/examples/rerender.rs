@@ -75,6 +75,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let flags = ngnomes_repro::portable::flags_for(&rec.reproducer.sanitizer);
         rewrite_reproducers(&dir.join("reproducer"), &rec, &flags)?;
+        // A hang written before its stacks had a name of their own keeps them
+        // as a sanitizer's report: renamed to the name the advisory now gives.
+        let evidence = dir.join("evidence");
+        if rec.reproducer.signature.as_ref().is_some_and(|g| g.tool == ngnomes_repro::outcome::TIMEOUT_TOOL) && !evidence.join("hang-stacks.txt").exists() && evidence.join("sanitizer-report.txt").exists() {
+            std::fs::rename(evidence.join("sanitizer-report.txt"), evidence.join("hang-stacks.txt"))?;
+        }
         for name in ["sanitizer-report.txt", "hang-stacks.txt", "run-log.txt"] {
             let path = dir.join("evidence").join(name);
             if let Ok(b) = std::fs::read(&path) {

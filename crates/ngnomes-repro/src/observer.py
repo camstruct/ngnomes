@@ -27,10 +27,13 @@
 # following it before then (a resume that failed and gave the watch up, a
 # stop on a fatal signal, a program it killed): what came after was never
 # watched. Every signal of the program's reaches it, a SIGINT of its own
-# among them, but a SIGTRAP: one the program raises itself, which gdb reports as a stop
-# of no signal and no breakpoint and keeps for its breakpoints without
-# handing it on, is counted, and the script stops following the run there,
-# as at a fatal signal. The script quits
+# among them, but two kinds. A fatal one (SIGSEGV, SIGABRT, SIGBUS, SIGFPE,
+# SIGILL, SIGSYS) stops it: the script records the signal and where it
+# was and kills the program, so no handler of the program's, a sanitizer's
+# among them, runs. And a SIGTRAP the program raises itself, which gdb
+# reports as a stop of no signal and no breakpoint and keeps for its
+# breakpoints without handing it on, is counted, and the script stops
+# following the run there, as at a fatal signal. The script quits
 # with status 3 once the record is written: the harness reads no record of a
 # debugger that ended otherwise, nor one whose seal does not match.
 
@@ -414,8 +417,9 @@ def main():
     # The program is not told where the observer's files are.
     for name in ("NGNOMES_OBS_SPEC", "NGNOMES_OBS_OUT", "NGNOMES_OBS_TOKEN", "PYTHONNOUSERSITE"):
         gdb.execute("unset environment " + name, to_string=True)
-    # A SIGINT of the program's own reaches it, as every other signal but
-    # SIGTRAP does (gdb would keep it, stop and resume without it).
+    # A SIGINT of the program's own reaches it, as every other signal but a
+    # fatal one or a SIGTRAP does (gdb would keep it, stop and resume
+    # without it).
     gdb.execute("handle SIGINT nostop noprint pass", to_string=True)
     gdb.events.stop.connect(on_stop)
     gdb.events.exited.connect(on_exit)
@@ -451,9 +455,11 @@ def main():
         elif not isinstance(event, gdb.BreakpointEvent):
             # gdb reports the program's own SIGTRAP as a stop of no signal and
             # no breakpoint, keeps the signal for its breakpoints and does not
-            # hand it on: the program would run on as it would not have. Nor
-            # does the script know any other such stop. It stops following
-            # the run there, as at a fatal signal.
+            # hand it on: under the debugger the run past it is not the one the
+            # program makes without it (its handler, or the default action
+            # that ends it, never runs). Nor does the script know any other
+            # such stop. It stops following the run there, as at a fatal
+            # signal.
             res["traps"] += 1
             res["end"] = {"signal": "SIGTRAP", "frames": frames(8)}
             break

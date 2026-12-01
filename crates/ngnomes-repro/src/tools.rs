@@ -1305,11 +1305,16 @@ async fn sampled_outcome(sandbox: &dyn Sandbox, out: &ngnomes_sandbox::CommandOu
             s.record = read.record.clone();
             s.debugged = true;
             let said = if read.log.is_empty() { String::new() } else { format!(" (the debugger said: {})", ngnomes_agent::truncate(&read.log, 400)) };
-            if raw.traps > 0 {
+            if raw.traps > 0 || raw.held > 0 {
                 // A trap the program raised, which the debugger keeps and does
-                // not hand on: the script stopped following the program there,
+                // not hand on, or a SIGSTOP the timer did not send, which would
+                // have held it: the script stopped following the program there,
                 // so neither its end nor its stacks are the run's.
-                let why = "the program raised SIGTRAP, which the debugger keeps for its breakpoints and does not hand on: the sampler stops following a program there, which without the debugger would not have run on past it, and the execution showed nothing either way".to_string();
+                let why = if raw.traps > 0 {
+                    "the program raised SIGTRAP, which the debugger keeps for its breakpoints and does not hand on: under the debugger the run past it is not the one the program makes without it (its handler, or the default action that ends it, never runs), so the sampler stops following it there, and the execution showed nothing either way".to_string()
+                } else {
+                    "a SIGSTOP the harness's timer did not send stopped the program (its own, or one a process it started sent): without the debugger it would have held the program there, and under it the program would run on, so the sampler stops following it there, and the execution showed nothing either way".to_string()
+                };
                 s.observed = parse(&ngnomes_sandbox::CommandOutput { exit_code: None, ..out.clone() });
                 if s.observed.outcome == ReproOutcome::HangTimeout {
                     s.observed.stall = Some(hang::Stall::unsampled(why.clone()));
@@ -1327,7 +1332,14 @@ async fn sampled_outcome(sandbox: &dyn Sandbox, out: &ngnomes_sandbox::CommandOu
                     Ok(()) => hang::stall(&raw, markers, hang::gap(limit)),
                     Err(why) => hang::Stall::unsampled(format!("the stacks the debugger took are not at the timer's times: {why}")),
                 };
-                s.observed = outcome::stalled(out, log, markers, stall);
+                // A program that ended in the moment past the limit (a callback
+                // followed there) wrote what it wrote then past the run's end,
+                // which a plain run's limit makes: the run is read as the stacks
+                // at the limit say, never as a report raised after it.
+                s.observed = match raw.after_end {
+                    Some(_) => outcome::stalled(&ngnomes_sandbox::CommandOutput { stdout: String::new(), stderr: String::new(), ..out.clone() }, None, markers, stall),
+                    None => outcome::stalled(out, log, markers, stall),
+                };
             } else if !raw.ended() {
                 // The sampler ended the program itself, before it ended or
                 // was stopped at the limit (whatever stops it took).
@@ -2451,7 +2463,7 @@ mod tests {
         let function = frame.split(' ').next().unwrap_or("").to_string();
         // The driver's frame where it was at both stops: the call it made is the one followed.
         let main = Some((0x7ffd_0000_1000, 0x5555_0000_1234));
-        let at = |cpu| hang::Thread { lwp: 7, frames: vec![frame.to_string(), "main .ngnomes-repro/repro.c:3".to_string()], inner: vec![], cpu: Some(cpu), syscall: Some(-1), places: vec![Some((0x7ffd_0000_0f00, 0x5555_0000_2000)), main] };
+        let at = |cpu| hang::Thread { lwp: 7, frames: vec![frame.to_string(), "main .ngnomes-repro/repro.c:3".to_string()], inner: vec![], cpu: Some(cpu), syscall: Some(-1), places: vec![Some((0x7ffd_0000_0f00, 0x5555_0000_2000)), main], blind: None };
         let call = hang::Call { lwp: 7, function, caller: "main .ngnomes-repro/repro.c:3".into(), at: main };
         hang::Stall { samples: vec![hang::Sample { threads: vec![at(100)] }, hang::Sample { threads: vec![at(200)] }], armed: vec![call.clone()], returned: if returned { vec![call] } else { vec![] }, gap_secs: 2, ..Default::default() }
     }
@@ -2523,8 +2535,17 @@ mod tests {
         sb.on(sampler, 125, "").on_duration(sampler, 900).on_stdout("gcov", "NO_GCDA");
         sb.on_stdout_fn(hang::READ_RECORD, move |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "", Some(&trapped)));
         let (record, obs, text) = run(Arc::clone(&sb), 1).await;
-        assert!(!record.matched_expected && record.unfinished.as_deref().is_some_and(|u| u.contains("raised SIGTRAP") && u.contains("stops following a program there")), "{:?} {text}", record.unfinished);
+        assert!(!record.matched_expected && record.unfinished.as_deref().is_some_and(|u| u.contains("raised SIGTRAP") && u.contains("stops following it there")), "{:?} {text}", record.unfinished);
         assert!(obs.outcome != ReproOutcome::HangTimeout && obs.stall.as_ref().is_none_or(|s| s.samples.is_empty()), "no stack of such a run places anything: {text}");
+        // A SIGSTOP the timer did not send stopped the program (as the script
+        // writes it: counted, no end, status 125): without the debugger it
+        // would have been held there, and the execution showed nothing.
+        let held = r#"{"pid": 7, "samples": [], "sent": [], "armed": [], "returned": [], "end": null, "started": true, "errors": [], "held": 1}"#.to_string();
+        let sb = Arc::new(ScriptedSandbox::new());
+        sb.on(sampler, 125, "").on_duration(sampler, 900).on_stdout("gcov", "NO_GCDA");
+        sb.on_stdout_fn(hang::READ_RECORD, move |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "", Some(&held)));
+        let (record, obs, text) = run(Arc::clone(&sb), 1).await;
+        assert!(!record.matched_expected && obs.outcome != ReproOutcome::HangTimeout && record.unfinished.as_deref().is_some_and(|u| u.contains("SIGSTOP the harness's timer did not send")), "{:?} {text}", record.unfinished);
         // A debugger whose Python runs no thread while the program runs:
         // the program ran as it is, and the site says why.
         let plain = spinning.clone();
@@ -2712,6 +2733,18 @@ mod tests {
         assert!(text.contains("--- the stacks at the time limit ---") && text.contains("thread 7: running, 100 tick(s) of processor time"), "{text}");
         assert_eq!(record.signature.as_ref().unwrap().frames, vec!["inflate inflate.c:700".to_string(), "main .ngnomes-repro/repro.c:3".to_string()], "the signature shows the stack at the limit");
         assert!(kinds.contains(&"hang-record".to_string()) && kinds.contains(&"sanitizer-report".to_string()), "{kinds:?}");
+        // A program that ended in the moment past the limit (a callback
+        // followed there), with a report it wrote then: read by its stacks
+        // at the limit, never by that report. Without that moment the same
+        // report is the run's.
+        for (after, placed) in [(", \"after_from\": 10020, \"after_ms\": 1000, \"after_end\": {\"exit\": 1}", true), ("", false)] {
+            let sb = Arc::new(ScriptedSandbox::new());
+            sb.on(sampler, 124, ASAN).on_duration(sampler, 10_500).on_stdout("gcov", "NO_GCDA");
+            let rec = hang_record("inflate", "inflate.c", false).replace("\"errors\": []", &format!("\"errors\": []{after}"));
+            sb.on_stdout_fn(hang::READ_RECORD, move |cmd, before| hang::read_output_for(cmd, before, Some(7), None, "", Some(&rec)));
+            let (late, late_obs, late_text, _) = run(Arc::clone(&sb), ".ngnomes-repro/repro").await;
+            assert_eq!(late.matched_expected && late_obs.outcome == ReproOutcome::HangTimeout, placed, "{after}: {late_text}");
+        }
         let (command, opts) = sb.executed().into_iter().find(|(c, _)| c.contains(sampler)).unwrap();
         assert!(command.contains("--args sh /tmp/.ngnomes-hang-") && command.contains("/start.sh .ngnomes-repro/repro 3>&1") && opts.timeout == std::time::Duration::from_secs(100), "{command}");
         let at = |what: &str| sb.commands().iter().position(|c| c.contains(what));

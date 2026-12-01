@@ -456,12 +456,15 @@ impl Layer for ReportLayer {
                     }
                 }
             }
+            // A hang's matched run keeps no sanitizer's report but the stacks
+            // the harness's debugger took: its own artifact is written under a
+            // name of its own, and any other run's report as a report.
+            let stacks: std::collections::HashSet<&String> = if r.signature.as_ref().is_some_and(|g| g.tool == ngnomes_repro::outcome::TIMEOUT_TOOL) { r.runs.iter().filter(|run| run.matched_expected).flat_map(|run| run.artifacts.iter()).collect() } else { Default::default() };
             for id in &r.artifacts {
                 match artifacts_meta.get(id).map(String::as_str) {
                     Some("sanitizer-report") => {
                         if let Some(b) = ctx.store.artifact_bytes(ctx.scan, id)? {
-                            // A hang's is no sanitizer's: the stacks the harness's debugger took.
-                            let name = if r.signature.as_ref().is_some_and(|g| g.tool == ngnomes_repro::outcome::TIMEOUT_TOOL) { "hang-stacks.txt" } else { "sanitizer-report.txt" };
+                            let name = if stacks.contains(id) { "hang-stacks.txt" } else { "sanitizer-report.txt" };
                             write_dir(&dir.join("evidence"), name, &portable_text(&b))?;
                             copied.push(id.clone());
                         }

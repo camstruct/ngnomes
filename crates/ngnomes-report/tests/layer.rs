@@ -296,6 +296,43 @@ async fn without_a_model_the_description_is_generated_by_code() {
     fs::remove_dir_all(&data).ok();
 }
 
+/// A hang's matched run keeps the stacks the harness's debugger took, no
+/// sanitizer's report: they are evidence of their own (`hang-stacks.txt`),
+/// which the advisory names, and a report another run of the session kept
+/// stays a sanitizer's report.
+#[tokio::test]
+async fn a_hangs_stacks_are_evidence_of_their_own() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let mut cfg = Config::default();
+    let data = std::env::temp_dir().join(format!("ngnomes-report-data-{}", Uuid::new_v4()));
+    cfg.data_dir = Some(data.clone());
+    let c = ctx(&root, store.clone(), Arc::new(UnavailableProvider::new("no key")), cfg);
+    seed(&store, c.scan);
+    let mut all = store.reproducers(c.scan).unwrap();
+    let r = &mut all[0];
+    let earlier = r.artifacts[1].clone();
+    let stacks = store.put_artifact(c.scan, "sanitizer-report", "t", b"Stacks taken under the debugger at the time limit: 2 stops, 10 s apart\n").unwrap();
+    let sig = CrashSignature { tool: ngnomes_repro::outcome::TIMEOUT_TOOL.into(), kind: "hang".into(), frames: vec!["pkt_parse src/pkt.c:2".into()], headline: "execution exceeded its time limit".into() };
+    r.outcome = ReproOutcome::HangTimeout;
+    r.signature = Some(sig.clone());
+    r.artifacts.push(stacks.id.clone());
+    let unmatched = RunRecord { build_command: "cc repro.c".into(), run_command: "./repro".into(), executions: 1, outcome: ReproOutcome::SanitizerError, artifacts: vec![earlier], ..Default::default() };
+    r.runs = vec![unmatched, RunRecord { matched_expected: true, build_command: "cc repro.c".into(), run_command: "./repro".into(), executions: 1, signature: Some(sig), outcome: ReproOutcome::HangTimeout, artifacts: vec![stacks.id.clone()], ..Default::default() }];
+    store.replace_reproducers(c.scan, all).unwrap();
+    ReportLayer::new().run(&c).await.unwrap();
+    let rep = store.reports(c.scan).unwrap().into_iter().next().unwrap();
+    let dir = data.join(&rep.directory);
+    let held = fs::read_to_string(dir.join("evidence/hang-stacks.txt")).unwrap();
+    assert!(held.starts_with("Stacks taken under the debugger"), "{held}");
+    let other = fs::read_to_string(dir.join("evidence/sanitizer-report.txt")).unwrap();
+    assert!(other.contains("AddressSanitizer"), "the other run's report is a sanitizer's: {other}");
+    let md = fs::read_to_string(dir.join("REPORT.md")).unwrap();
+    assert!(md.contains("`evidence/hang-stacks.txt`"), "{md}");
+    fs::remove_dir_all(&root).ok();
+    fs::remove_dir_all(&data).ok();
+}
+
 /// A cluster whose reproduction the provider's safeguards refused is
 /// listed in the index apart from the candidates that did not reproduce,
 /// with its members and where its last reproducer files are kept.

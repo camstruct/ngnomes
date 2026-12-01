@@ -551,7 +551,7 @@ impl Raw {
         }
         if self.traps > 0 {
             let at = self.end.as_ref().and_then(|e| e.frames.iter().find(|f| !f.file.is_empty())).map(|f| format!(" in {} ({}:{})", f.function, f.file.rsplit('/').next().unwrap_or(&f.file), f.line)).unwrap_or_default();
-            return Some(format!("the {run} raised SIGTRAP{at}, which the debugger keeps for its breakpoints and does not hand on: the script stops following a run there, which without the debugger would not have run on past it, and what came after was never watched"));
+            return Some(format!("the {run} raised SIGTRAP{at}, which the debugger keeps for its breakpoints and does not hand on: the script stops following a run there, since under the debugger the run past it is not the one the program makes without it (its handler, or the default action that ends it, never runs), and what came after was never watched"));
         }
         if let Some(End { signal: Some(sig), frames, .. }) = self.end.as_ref().filter(|_| self.cut) {
             let at = frames.iter().find(|f| !f.file.is_empty()).or(frames.first()).map(|f| if f.file.is_empty() { format!(" in {}", f.function) } else { format!(" in {} ({}:{})", f.function, f.file.rsplit('/').next().unwrap_or(&f.file), f.line) }).unwrap_or_default();

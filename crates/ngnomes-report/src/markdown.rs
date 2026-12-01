@@ -156,7 +156,10 @@ pub fn report_markdown(f: &Facts) -> String {
                     ngnomes_repro::observe::TOOL => s.push_str(". No sanitizer reports this write: it stays inside memory the process owns, where AddressSanitizer keeps no guard. It was observed with a hardware write watchpoint under gdb, on the bytes next to the object, and the control run (the same program on an input that fits) reaches the same watch without it. The record is in `evidence/observation.txt`.\n\n"),
                     ngnomes_repro::observe::BREAKPOINT => s.push_str(". Nothing is corrupted until such a format holds a conversion, so no sanitizer reports it. It was observed under gdb with breakpoints on the C library's formatted-output functions: the format handed to one of them carries a canary that the reproducer supplied as data. The record is in `evidence/observation.txt`.\n\n"),
                     ngnomes_repro::observe::PEER => s.push_str(". No memory is corrupted, so no sanitizer reports it. It was observed by a loopback peer run next to the reproducer: the reproducer is given the address of one listener and sets a canary as the credential for it; a second listener on another loopback host, whose address the reproducer is not given and which the first listener named to the target (in its greeting or a reply it sent), receives that credential. That the target took the address from what the first listener sent, and not from the reproducer, is for a reader to check in the reproducer's source in `reproducer/`. The record is in `evidence/observation.txt`.\n\n"),
-                    ngnomes_repro::outcome::TIMEOUT_TOOL => s.push_str(". No sanitizer reports a hang. The harness ran the reproducer under gdb, stopped it twice (a gap before its time limit, and at it) and took every thread's stack each time, with the processor time each thread gained between the stops: the hang is a call into the project that did not return in that gap, on a thread that ran there all along. The stacks are in `evidence/hang-stacks.txt`.\n\n"),
+                    ngnomes_repro::outcome::TIMEOUT_TOOL => {
+                        let held = if ngnomes_repro::hang::locking(f.candidate) { "with threads blocked acquiring a lock all along" } else { "on a thread that ran on the processor for at least half of it, or, where the stacks say so, one blocked acquiring a lock the verifier quoted" };
+                        s.push_str(&format!(". No sanitizer reports a hang. The harness ran the reproducer under gdb, stopped it twice (a gap before its time limit, and at it) and took every thread's stack each time, with the processor time each thread gained between the stops: the hang is a call into the project that did not return in that gap, {held}. The stacks, and what each thread was doing, are in `evidence/hang-stacks.txt`.\n\n"));
+                    }
                     _ => s.push_str(". Sanitizer report in `evidence/`.\n\n"),
                 }
             }
@@ -506,7 +509,11 @@ mod tests {
         let report = DisclosureReport::new(c.id, true);
         let md = super::report_markdown(&super::Facts { report: &report, candidate: &c, reproducer: Some(&rep), patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[], fuzz_input: None });
         assert!(md.contains("No sanitizer reports a hang") && md.contains("under gdb") && md.contains("`evidence/hang-stacks.txt`"), "{md}");
-        assert!(!md.contains("Sanitizer report in `evidence/`"), "{md}");
+        assert!(md.contains("ran on the processor for at least half of it") && !md.contains("Sanitizer report in `evidence/`"), "{md}");
+        // A deadlock is placed by its blocked threads, which ran on nothing.
+        let deadlock = VulnerabilityCandidate { cwe: Some(Cwe("CWE-833".into())), family: CweFamily::Concurrency, ..c.clone() };
+        let md = super::report_markdown(&super::Facts { report: &report, candidate: &deadlock, reproducer: Some(&rep), patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[], fuzz_input: None });
+        assert!(md.contains("with threads blocked acquiring a lock all along") && !md.contains("ran on the processor"), "{md}");
     }
 
     #[test]

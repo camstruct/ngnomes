@@ -21,13 +21,15 @@
 # script: at each of NGNOMES_HANG_TIMES (milliseconds after the program's
 # pid is given) it stops the program with a SIGSTOP, which no program can
 # block or catch, and records when it sent it. A stop counts as the
-# timer's only where the kernel names this debugger as its sender; a
-# SIGSTOP from any other process is not passed on and takes nothing, and
-# every other signal reaches the program without a stop but a SIGTRAP,
-# which the debugger keeps for its breakpoints and does not hand on (gdb
-# reports the program's own as a stop of no signal and no breakpoint):
-# the script counts it and stops following the program there, since the
-# program would run on past it as it would not have without the debugger.
+# timer's only where the kernel names this debugger as its sender. Every
+# other signal reaches the program without a stop but two: a SIGSTOP the
+# timer did not send, which is not passed on, and a SIGTRAP, which the
+# debugger keeps for its breakpoints and does not hand on (gdb reports the
+# program's own as a stop of no signal and no breakpoint). The script
+# stops following the program at either, counting it (`held`, `traps`):
+# under the debugger the run past it is not the one the program makes
+# without it, held by the SIGSTOP, or its handler or the default action
+# that ends it run by the SIGTRAP.
 # The program can name this debugger as the sender of a SIGSTOP it sends
 # itself, and can hold the timer back or put off when a stop is taken or
 # seen; the record says when each was sent and seen, and the harness
@@ -43,7 +45,10 @@
 # again by the same call instruction, which it left some other way (a
 # jump out of it). Only that frame runs that instruction while the call
 # runs, so a loop inside the call, however deep it recurses, is not held
-# under the debugger. A watch is kept only until every call it follows
+# under the debugger. A call compiled into the driver's own code (inlined)
+# has no instruction that made it and no return, and is recorded as such,
+# not followed; and every frame of the program's own executable with no
+# line information (code compiled without debugging information) is marked. A watch is kept only until every call it follows
 # has ended, so a callback called again and again does not hold the
 # program under the debugger at each call. At the second stop, each call
 # of the driver's own code that a project frame made and that is still
@@ -85,7 +90,7 @@ MAX_STOPS = 1000
 # own code the project made, in progress there, to return (milliseconds).
 AFTER_MS = 1000
 
-res = {"pid": 0, "hz": os.sysconf("SC_CLK_TCK"), "samples": [], "armed": [], "returned": [], "end": None, "errors": [], "sent": [], "traps": 0, "after": [], "after_ms": AFTER_MS, "after_from": None}
+res = {"pid": 0, "hz": os.sysconf("SC_CLK_TCK"), "samples": [], "armed": [], "returned": [], "inlined": [], "end": None, "errors": [], "sent": [], "traps": 0, "held": 0, "after": [], "after_ms": AFTER_MS, "after_from": None, "after_end": None}
 # The token, kept in the debugger alone; and when the timer was given the
 # program's pid, which its stops are timed from.
 state = {"event": None, "exited": False, "between": False, "first": None, "token": None, "t0": None, "after": False, "pending": 0}
@@ -108,6 +113,10 @@ def on_stop(event):
 
 def on_exit(event):
     state["exited"] = True
+    if state["after"]:
+        # It ended in the moment past the limit: what it wrote then is no
+        # part of the run, which a plain run's limit would have ended.
+        res["after_end"] = {"exit": getattr(event, "exit_code", None)}
     if res["end"] is None:
         res["end"] = {"exit": getattr(event, "exit_code", None)}
 
@@ -152,6 +161,15 @@ def place(frame):
         return {}
 
 
+def own_code(frame):
+    """Whether a frame runs code of the program's own executable, not of a
+    shared library."""
+    try:
+        return gdb.solib_name(int(frame.pc())) is None
+    except (gdb.error, ValueError, RuntimeError):
+        return False
+
+
 def stack():
     """The selected thread's frames, innermost first, and gdb's frame objects."""
     frames, objects = [], []
@@ -164,6 +182,11 @@ def stack():
             sal = frame.find_sal()
             entry = {"function": frame.name() or "?", "file": sal.symtab.fullname() if sal.symtab else "", "line": int(sal.line or 0)}
             entry.update(place(frame))
+            if sal.symtab is None and own_code(frame):
+                # Code of the program's own executable with no line
+                # information: a source compiled without debugging
+                # information, whose calls cannot be told apart.
+                entry["exe"] = True
             frames.append(entry)
             objects.append(frame)
             frame = frame.older()
@@ -275,8 +298,11 @@ class Again(Watch):
                 ended(call)
 
 
-# The mnemonics of a call instruction: x86's, AArch64's.
+# The mnemonics of a call instruction: x86's, AArch64's; and the prefixes
+# an x86 call may carry (`addr32 call`, which a linker writes for a call
+# through the GOT relaxed to one inside the executable; `notrack`, `bnd`).
 CALLS = ("call", "callq", "calll", "bl", "blr")
+PREFIXES = ("addr32", "data16", "notrack", "bnd", "cs", "ds", "es", "ss", "fs", "gs")
 
 
 def call_site(caller):
@@ -291,6 +317,8 @@ def call_site(caller):
     for insn in caller.architecture().disassemble(sal.pc, resume - 1):
         if insn["addr"] + insn["length"] == resume:
             words = insn["asm"].split()
+            while words and words[0] in PREFIXES:
+                words = words[1:]
             return insn["addr"] if words and words[0] in CALLS else None
     return None
 
@@ -310,6 +338,7 @@ def watch_call(frame, call, caller):
                 recalls[spec] = Recall(spec)
             recalls[spec].calls.append((call, at))
             return
+        note("the call into %s was made by no call instruction the script reads; its entry is watched instead" % call["function"])
     except (ValueError, RuntimeError, gdb.error) as e:
         note("the call into %s could not be read: %s" % (call["function"], e))
     try:
@@ -342,6 +371,16 @@ def follow(lwp, frames, objects):
         if len(res["armed"]) >= MAX_FOLLOWED:
             return
         call = {"lwp": lwp, "function": f["function"], "file": f["file"], "caller": caller or {}}
+        try:
+            inlined = objects[k].type() == gdb.INLINE_FRAME
+        except gdb.error:
+            inlined = False
+        if inlined:
+            # Compiled into its caller's own code: no instruction made the
+            # call and no return ends it, so it cannot be followed.
+            if len(res["inlined"]) < MAX_FOLLOWED:
+                res["inlined"].append(call)
+            continue
         try:
             Back(objects[k], call)
             res["armed"].append(call)
@@ -553,11 +592,9 @@ def main():
         if state["after"]:
             # The moment past the limit ends at the timer's stop, once every
             # call followed past the limit has returned, or at anything else
-            # that stops the program but another process's SIGSTOP (a trap
-            # of its own among them, where without the debugger it would
-            # have ended).
-            if isinstance(event, gdb.SignalEvent) and event.stop_signal == "SIGSTOP" and not timer_stop(event):
-                continue
+            # that stops the program (a trap or a SIGSTOP of its own among
+            # them, past which the run under the debugger is not the one the
+            # program makes without it).
             break
         if not isinstance(event, (gdb.SignalEvent, gdb.BreakpointEvent)):
             # gdb reports the program's own SIGTRAP as a stop of no signal
@@ -569,8 +606,12 @@ def main():
             break
         if isinstance(event, gdb.SignalEvent) and event.stop_signal == "SIGSTOP":
             if not timer_stop(event):
-                # Another process's: not passed on, and nothing is taken.
-                continue
+                # Not the timer's: the program's own, or one a process it
+                # started sent. Without the debugger it would have held the
+                # program there; under it the program would run on, so the
+                # script stops following it there.
+                res["held"] += 1
+                break
             state["between"] = False
             sample()
             if len(res["samples"]) >= 2:
