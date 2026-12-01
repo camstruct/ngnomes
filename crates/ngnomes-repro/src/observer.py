@@ -27,13 +27,18 @@
 # following it before then (a resume that failed and gave the watch up, a
 # stop on a fatal signal, a program it killed): what came after was never
 # watched. Every signal of the program's reaches it, a SIGINT of its own
-# among them, but two kinds. A fatal one (SIGSEGV, SIGABRT, SIGBUS, SIGFPE,
-# SIGILL, SIGSYS) stops it: the script records the signal and where it
-# was and kills the program, so no handler of the program's, a sanitizer's
-# among them, runs. And a SIGTRAP the program raises itself, which gdb
-# reports as a stop of no signal and no breakpoint and keeps for its
+# among them, but three kinds. A fatal one (SIGSEGV, SIGABRT, SIGBUS,
+# SIGFPE, SIGILL, SIGSYS) stops it: the script records the signal and where
+# it was and kills the program, so no handler of the program's, a
+# sanitizer's among them, runs. A SIGTRAP the program raises itself, which
+# gdb reports as a stop of no signal and no breakpoint and keeps for its
 # breakpoints without handing it on, is counted, and the script stops
-# following the run there, as at a fatal signal. The script quits
+# following the run there, as at a fatal signal. And so it does at a stop
+# that would have held the program without the debugger, under which it
+# would run on: a SIGSTOP, or a job-control stop (SIGTSTP, SIGTTIN,
+# SIGTTOU) the program neither catches nor ignores, as the kernel's record
+# of its dispositions says; one it catches or ignores is passed on. The
+# script quits
 # with status 3 once the record is written: the harness reads no record of a
 # debugger that ended otherwise, nor one whose seal does not match.
 
@@ -41,6 +46,7 @@ import hashlib
 import hmac
 import json
 import os
+import signal as signals
 
 import gdb
 
@@ -57,8 +63,11 @@ MAX_HITS = 8
 MAX_FRAMES = 48
 SLOTS = 4 if SPEC["mode"] in ("block", "released") else 1
 FATAL = {"SIGSEGV", "SIGABRT", "SIGBUS", "SIGFPE", "SIGILL", "SIGSYS"}
+# The stop signals of job control: without the debugger each stops the
+# program unless it catches or ignores the signal; a SIGSTOP always does.
+JOB_STOPS = ("SIGTSTP", "SIGTTIN", "SIGTTOU")
 
-res = {"armed": 0, "arm": None, "hits": [], "errors": [], "end": None, "stops": 0, "truncated": False, "cut": False, "started": False, "at_hits": 0, "traps": 0}
+res = {"armed": 0, "arm": None, "hits": [], "errors": [], "end": None, "stops": 0, "truncated": False, "cut": False, "started": False, "at_hits": 0, "traps": 0, "held": 0}
 # The token is kept in the debugger alone.
 state = {"event": None, "exited": False, "depth": 0, "token": None}
 watches = []
@@ -406,6 +415,24 @@ def sealed(body):
     return "ngnomes-seal " + hmac.new(state["token"].encode(), body.encode(), hashlib.sha256).hexdigest() + "\n" + body
 
 
+def stops_it(name):
+    """Whether a job-control stop signal would stop the program without the
+    debugger: one it neither catches nor ignores, as the kernel's record of
+    its dispositions says. One that cannot be read is taken to."""
+    try:
+        bit = 1 << (int(getattr(signals, name)) - 1)
+        masks = 0
+        with open("/proc/%d/status" % gdb.selected_inferior().pid) as f:
+            for line in f:
+                key, _, value = line.partition(":")
+                if key in ("SigIgn", "SigCgt"):
+                    masks |= int(value.strip(), 16)
+        return not masks & bit
+    except (OSError, ValueError, AttributeError, gdb.error) as e:
+        note("how the program takes %s could not be read: %s" % (name, e))
+        return True
+
+
 def main():
     global at_bp, alloc_bp
     state["token"] = secret()
@@ -418,9 +445,11 @@ def main():
     for name in ("NGNOMES_OBS_SPEC", "NGNOMES_OBS_OUT", "NGNOMES_OBS_TOKEN", "PYTHONNOUSERSITE"):
         gdb.execute("unset environment " + name, to_string=True)
     # A SIGINT of the program's own reaches it, as every other signal but a
-    # fatal one or a SIGTRAP does (gdb would keep it, stop and resume
-    # without it).
+    # fatal one, a SIGTRAP and a stop does (gdb would keep it, stop and
+    # resume without it). A stop signal stops the debugger, so the script
+    # can read whether it would have held the program.
     gdb.execute("handle SIGINT nostop noprint pass", to_string=True)
+    gdb.execute("handle SIGSTOP %s stop print pass" % " ".join(JOB_STOPS), to_string=True)
     gdb.events.stop.connect(on_stop)
     gdb.events.exited.connect(on_exit)
     sinks = {}
@@ -450,6 +479,13 @@ def main():
             if event.stop_signal in FATAL:
                 # Where the script stops following the run: the signal and its
                 # frames are recorded, the program is killed, and the run is cut.
+                res["end"] = {"signal": event.stop_signal, "frames": frames(8)}
+                break
+            if event.stop_signal == "SIGSTOP" or (event.stop_signal in JOB_STOPS and stops_it(event.stop_signal)):
+                # A stop that would have held the program without the
+                # debugger, under which it would run on: the script stops
+                # following the run there, as at a fatal signal.
+                res["held"] += 1
                 res["end"] = {"signal": event.stop_signal, "frames": frames(8)}
                 break
         elif not isinstance(event, gdb.BreakpointEvent):

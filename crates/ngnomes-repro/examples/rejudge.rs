@@ -23,10 +23,11 @@
 //! matched the run's token), read with the gap and held to the timer's
 //! times of the scan's run limit (`--limit`, 60 s by default, the
 //! configuration's own default); a record stored before records were sealed was kept
-//! unchecked and places nothing, as a run today refuses it; one stored
-//! before frames carried where they were (fa101d8) places no hang under a
-//! call a driver frame made, and one stored before callbacks at the limit
-//! were followed past it places none inside a callback running there; a run that ran
+//! unchecked and places nothing, as a run today refuses it, and so does one
+//! stored before the script read each stack to its end (`walk`): such a
+//! record has stacks cut at 96 frames with no mark, no mark on the driver's
+//! frames with no line information and no follow of a call under one the
+//! compiler inlined, and a run today would read it otherwise; a run that ran
 //! out of time and stored none is refused, as a run is today; and one whose exit
 //! status 124 came well before its limit with no record of a stop is the
 //! reproducer's own `timeout`, no timeout of the sandbox's. A run's coverage is its stored
@@ -247,6 +248,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .collect();
         let (mut cluster_matches, mut cluster_with) = (false, false);
+        // The functions the record's own sources define: a frame of the
+        // program's own code with no line information is the driver's where
+        // one of them defines its function, as a run reads it today.
+        let ids = r.artifacts.iter().filter(|id| kinds.get(*id).map(String::as_str) == Some("reproducer-source"));
+        let sources: Vec<(String, String)> = r.files.iter().zip(ids).filter_map(|(p, id)| store.artifact_bytes(scan, id).ok().flatten().map(|b| (p.clone(), String::from_utf8_lossy(&ngnomes_orchestrator::layer::gunzip(&b)).into_owned()))).collect();
+        let driver = hang::DriverCode::of(sources.iter().map(|(p, t)| (p.as_str(), t.as_str())));
         for run in &r.runs {
             // A replay of a campaign's input by its own rule, as every layer judges it.
             let target: &Target = if run.campaign.is_some() { &own } else { &path };
@@ -280,18 +287,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // stop, as `tools::execute_run` reads it: a record the sampler
             // ended early, with whatever stops it took, places nothing, nor
             // does one of a program that raised a trap of its own or that a
-            // SIGSTOP not the timer's stopped; one that ended in the moment
-            // past the limit is read by its stacks alone.
+            // stop not the timer's held; one whose program ran on a moment
+            // past the limit is read by its stacks alone. A record made
+            // before the script read stacks to their end (`Raw::walk`)
+            // places nothing: its cut stacks, its unmarked frames of the
+            // driver's code with no line information and its calls inlined
+            // into the driver are not read as a run reads them today.
             let first_stop_ms = limit.saturating_sub(hang::gap(limit)) * 1000;
-            if let Some(raw) = raw.filter(|r| r.stopped() && r.traps == 0 && r.held == 0 && out.duration_ms >= first_stop_ms) {
+            if let Some(raw) = raw.filter(|r| r.walk.is_some() && r.stopped() && r.traps == 0 && r.held == 0 && out.duration_ms >= first_stop_ms) {
                 let stall = match hang::timed(&raw, limit) {
-                    Ok(()) => hang::stall(&raw, &markers, hang::gap(limit)),
+                    Ok(()) => hang::stall(&raw, &markers, &driver, hang::gap(limit)),
                     Err(why) => hang::Stall::unsampled(format!("the stacks the debugger took are not at the timer's times: {why}")),
                 };
-                obs = match raw.after_end {
-                    Some(_) => outcome::stalled(&ngnomes_sandbox::CommandOutput { stdout: String::new(), stderr: String::new(), ..out.clone() }, None, &markers, stall),
-                    None => outcome::stalled(&out, log.as_deref(), &markers, stall),
-                };
+                obs = ngnomes_repro::tools::sampled_stall(&out, log.as_deref(), &markers, &raw, stall);
             }
             if obs.outcome == ReproOutcome::HangTimeout {
                 if let Some(stall) = obs.stall.as_mut() {

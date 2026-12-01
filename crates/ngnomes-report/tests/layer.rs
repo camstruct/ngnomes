@@ -312,13 +312,17 @@ async fn a_hangs_stacks_are_evidence_of_their_own() {
     let mut all = store.reproducers(c.scan).unwrap();
     let r = &mut all[0];
     let earlier = r.artifacts[1].clone();
+    // An attempt that ran out of time and placed nothing kept stacks of its own.
+    let attempt = store.put_artifact(c.scan, "sanitizer-report", "t", b"Stacks taken under the debugger at the time limit: 2 stops, 10 s apart\n  thread 7: running: main .ngnomes-repro/repro.c:9 (the attempt the stacks refused)\n").unwrap();
     let stacks = store.put_artifact(c.scan, "sanitizer-report", "t", b"Stacks taken under the debugger at the time limit: 2 stops, 10 s apart\n").unwrap();
     let sig = CrashSignature { tool: ngnomes_repro::outcome::TIMEOUT_TOOL.into(), kind: "hang".into(), frames: vec!["pkt_parse src/pkt.c:2".into()], headline: "execution exceeded its time limit".into() };
     r.outcome = ReproOutcome::HangTimeout;
     r.signature = Some(sig.clone());
+    r.artifacts.push(attempt.id.clone());
     r.artifacts.push(stacks.id.clone());
     let unmatched = RunRecord { build_command: "cc repro.c".into(), run_command: "./repro".into(), executions: 1, outcome: ReproOutcome::SanitizerError, artifacts: vec![earlier], ..Default::default() };
-    r.runs = vec![unmatched, RunRecord { matched_expected: true, build_command: "cc repro.c".into(), run_command: "./repro".into(), executions: 1, signature: Some(sig), outcome: ReproOutcome::HangTimeout, artifacts: vec![stacks.id.clone()], ..Default::default() }];
+    let refused = RunRecord { build_command: "cc repro.c".into(), run_command: "./repro".into(), executions: 1, signature: Some(sig.clone()), outcome: ReproOutcome::HangTimeout, artifacts: vec![attempt.id.clone()], ..Default::default() };
+    r.runs = vec![unmatched, refused, RunRecord { matched_expected: true, build_command: "cc repro.c".into(), run_command: "./repro".into(), executions: 1, signature: Some(sig), outcome: ReproOutcome::HangTimeout, artifacts: vec![stacks.id.clone()], ..Default::default() }];
     store.replace_reproducers(c.scan, all).unwrap();
     ReportLayer::new().run(&c).await.unwrap();
     let rep = store.reports(c.scan).unwrap().into_iter().next().unwrap();
@@ -327,6 +331,11 @@ async fn a_hangs_stacks_are_evidence_of_their_own() {
     assert!(held.starts_with("Stacks taken under the debugger"), "{held}");
     let other = fs::read_to_string(dir.join("evidence/sanitizer-report.txt")).unwrap();
     assert!(other.contains("AddressSanitizer"), "the other run's report is a sanitizer's: {other}");
+    // The stacks of an attempt that placed nothing are no evidence, and no sanitizer's report.
+    for entry in fs::read_dir(dir.join("evidence")).unwrap() {
+        let text = fs::read_to_string(entry.unwrap().path()).unwrap_or_default();
+        assert!(!text.contains("the attempt the stacks refused"), "{text}");
+    }
     let md = fs::read_to_string(dir.join("REPORT.md")).unwrap();
     assert!(md.contains("`evidence/hang-stacks.txt`"), "{md}");
     fs::remove_dir_all(&root).ok();

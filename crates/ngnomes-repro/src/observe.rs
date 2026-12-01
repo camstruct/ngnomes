@@ -521,6 +521,10 @@ pub struct Raw {
     /// breakpoints and does not hand on (or another stop the script does not
     /// know): the script stopped following the run there.
     pub traps: u64,
+    /// A stop that would have held the program without the debugger (a
+    /// SIGSTOP, or a job-control stop it neither catches nor ignores), under
+    /// which it would run on: the script stopped following the run there.
+    pub held: u64,
 }
 
 impl Raw {
@@ -536,9 +540,10 @@ impl Raw {
 
     /// The run was watched to its end: started, not stopped early by the
     /// script, ended as the record says, and run as it would have been
-    /// without the debugger (no trap of its own that the debugger kept).
+    /// without the debugger (no trap of its own that the debugger kept, no
+    /// stop that would have held it).
     pub fn followed(&self) -> bool {
-        self.started != Some(false) && !self.truncated && !self.cut && self.traps == 0 && self.ended()
+        self.started != Some(false) && !self.truncated && !self.cut && self.traps == 0 && self.held == 0 && self.ended()
     }
 
     /// Why the run was not watched to its end, where it was not.
@@ -552,6 +557,11 @@ impl Raw {
         if self.traps > 0 {
             let at = self.end.as_ref().and_then(|e| e.frames.iter().find(|f| !f.file.is_empty())).map(|f| format!(" in {} ({}:{})", f.function, f.file.rsplit('/').next().unwrap_or(&f.file), f.line)).unwrap_or_default();
             return Some(format!("the {run} raised SIGTRAP{at}, which the debugger keeps for its breakpoints and does not hand on: the script stops following a run there, since under the debugger the run past it is not the one the program makes without it (its handler, or the default action that ends it, never runs), and what came after was never watched"));
+        }
+        if self.held > 0 {
+            let at = self.end.as_ref().and_then(|e| e.frames.iter().find(|f| !f.file.is_empty())).map(|f| format!(" in {} ({}:{})", f.function, f.file.rsplit('/').next().unwrap_or(&f.file), f.line)).unwrap_or_default();
+            let sig = self.end.as_ref().and_then(|e| e.signal.clone()).unwrap_or_else(|| "a stop signal".into());
+            return Some(format!("the {run} received {sig}{at}, which would have stopped it there without the debugger, and under it the program would run on: the script stops following a run there, and what came after was never watched"));
         }
         if let Some(End { signal: Some(sig), frames, .. }) = self.end.as_ref().filter(|_| self.cut) {
             let at = frames.iter().find(|f| !f.file.is_empty()).or(frames.first()).map(|f| if f.file.is_empty() { format!(" in {}", f.function) } else { format!(" in {} ({}:{})", f.function, f.file.rsplit('/').next().unwrap_or(&f.file), f.line) }).unwrap_or_default();
@@ -1614,6 +1624,12 @@ def execute(command, to_string=False):
             # The program's own SIGTRAP, as gdb reports it: a stop of no
             # signal and no breakpoint.
             gdb.events.stop.fire(StopEvent())
+        elif scenario in ("stopped", "tstp") and world["continues"] == 1:
+            # A stop of its own: a SIGSTOP, or a SIGTSTP whose disposition
+            # cannot be read here (no such process), taken to stop it.
+            event = gdb.SignalEvent()
+            event.stop_signal = "SIGSTOP" if scenario == "stopped" else "SIGTSTP"
+            gdb.events.stop.fire(event)
         elif scenario != "given up":
             exits(0)
     else:
@@ -1689,6 +1705,15 @@ sys.exit(99)
         assert!(trapped.traps == 1 && trapped.cut && !trapped.followed(), "{trapped:?}");
         let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &Ok(trapped), Some(&field_control()));
         assert!(d.status == ObservationStatus::Unobserved && d.why.contains("raised SIGTRAP"), "{}", d.why);
+        // A stop of its own that would have held it without the debugger,
+        // under which it would run on: the script stops following the run
+        // there, and nothing is decided.
+        for (scenario, sig) in [("stopped", "SIGSTOP"), ("tstp", "SIGTSTP")] {
+            let held = observed(scenario);
+            assert!(held.held == 1 && held.cut && !held.followed() && held.end.as_ref().and_then(|e| e.signal.as_deref()) == Some(sig), "{held:?}");
+            let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &Ok(held), Some(&field_control()));
+            assert!(d.status == ObservationStatus::Unobserved && d.why.contains(&format!("received {sig}")) && d.why.contains("would have stopped it there without the debugger"), "{}", d.why);
+        }
         // The debugger could not start the program: nothing ran, so nothing is decided.
         let unstarted = observed("unstarted");
         assert!(unstarted.started == Some(false) && unstarted.armed == 0, "{unstarted:?}");

@@ -458,10 +458,15 @@ impl Layer for ReportLayer {
             }
             // A hang's matched run keeps no sanitizer's report but the stacks
             // the harness's debugger took: its own artifact is written under a
-            // name of its own, and any other run's report as a report.
+            // name of its own. Another run that ran out of time kept stacks
+            // too, of an attempt that placed nothing: no evidence, and no
+            // sanitizer's report. Any other run's report is written as a
+            // report.
             let stacks: std::collections::HashSet<&String> = if r.signature.as_ref().is_some_and(|g| g.tool == ngnomes_repro::outcome::TIMEOUT_TOOL) { r.runs.iter().filter(|run| run.matched_expected).flat_map(|run| run.artifacts.iter()).collect() } else { Default::default() };
+            let refused: std::collections::HashSet<&String> = r.runs.iter().filter(|run| !run.matched_expected && run.outcome == ngnomes_core::domain::ReproOutcome::HangTimeout).flat_map(|run| run.artifacts.iter()).filter(|id| !stacks.contains(id)).collect();
             for id in &r.artifacts {
                 match artifacts_meta.get(id).map(String::as_str) {
+                    Some("sanitizer-report") if refused.contains(id) => {}
                     Some("sanitizer-report") => {
                         if let Some(b) = ctx.store.artifact_bytes(ctx.scan, id)? {
                             let name = if stacks.contains(id) { "hang-stacks.txt" } else { "sanitizer-report.txt" };
