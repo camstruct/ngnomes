@@ -28,12 +28,13 @@
 //! a jump went on from, the frame's that made the call), its processor
 //! time and the system call it is in.
 //! The calls the driver had made into the project at the first stop, and
-//! the project into the driver's code, are followed to their end: a
-//! return, or the frame that made the call making it again by the same
-//! call instruction, which a jump out of it leaves. A call the compiler
-//! inlined into its caller's code is followed by the call it makes in turn
-//! (`Call::via`). A call at the limit is the one followed only where the
-//! frame that made it is the same one, where it was then.
+//! the project into the driver's code, the first `Raw::follows` (the rest
+//! counted, `Raw::unfollowed`), are followed to their end: a return, or the
+//! frame that made the call making it again by the same call instruction,
+//! which a jump out of it leaves. A call the compiler inlined into its
+//! caller's code is followed by the call it makes in turn (`Call::via`). A
+//! call at the limit is the one followed only where the frame that made it
+//! is the same one, where it was then.
 //!
 //! `decide` holds the hang only where the stack at the limit has the
 //! candidate on it (`outcome::on_stack`), in a thread that is running: one
@@ -369,10 +370,18 @@ pub struct Raw {
     /// were read and its calls followed under. `None` in a record made
     /// before the script keyed a call under a sibling call by the frame
     /// that made it, followed its return past that frame, read stacks past
-    /// main, took a frame's file from its function's own, counted shared
-    /// objects under the tree as the program's own code, said why a stack
-    /// was cut and how many threads it did not read, and kept a returned
-    /// call's `via`.
+    /// main, took a frame's file from its function's own wherever the line
+    /// table names another file of the tree (before, only where it names
+    /// one outside the tree), counted shared objects under the tree as the
+    /// program's own code, said why a stack was cut and how many threads it
+    /// did not read, and kept a returned call's `via`. 2 in one made before
+    /// it followed every return by a breakpoint of its own (gdb's finish
+    /// breakpoint, which gdb deletes at a stop in another thread, followed
+    /// those not past a jump), took watches out of the program only while it
+    /// was stopped (one taken out of a running program's shared object left
+    /// its trap there), followed a callback that went on by a jump past it,
+    /// kept the line table's file for a frame named after inlined code that
+    /// went on by a jump, and counted the calls past those it follows.
     pub version: Option<u64>,
     pub pid: u64,
     /// The kernel's clock ticks per second, in which processor time is
@@ -389,6 +398,14 @@ pub struct Raw {
     /// How many threads the script reads at one stop, the first by the
     /// debugger's number (its `MAX_THREADS`).
     pub threads_read: Option<u64>,
+    /// How many calls the script follows at a stop (its `MAX_FOLLOWED`).
+    pub follows: Option<u64>,
+    /// The calls the first stop would have followed, or recorded as
+    /// inlined, past those it follows: not followed.
+    pub unfollowed: u64,
+    /// The calls of the driver's own code running at the second stop past
+    /// those it follows: not followed past the limit.
+    pub after_unfollowed: u64,
     pub samples: Vec<RawSample>,
     /// The calls into the program's code followed from the first stop.
     pub armed: Vec<RawCall>,
@@ -467,11 +484,11 @@ pub struct RawThread {
     pub syscall: Option<i64>,
     /// Its outermost frames were not read. Nothing on it was followed.
     pub cut: bool,
-    /// Why (`Cut`): the stack is deeper than the script reads
-    /// (`Raw::walk`), or than what that stop had left to read of its budget
-    /// (`Raw::stop_frames`); the debugger could not unwind it past its last
-    /// frame (an error it gave as the walk's reason to stop, or a frame of
-    /// no address); or it failed reading it.
+    /// Why: `depth` (the stack is deeper than the script reads,
+    /// `Raw::walk`), `budget` (deeper than what that stop had left to read
+    /// of its budget, `Raw::stop_frames`), `unwind` (the debugger could not
+    /// unwind it past its last frame: an error it gave as the walk's reason
+    /// to stop, or a frame of no address) or `error` (it failed reading it).
     pub cut_by: Option<String>,
 }
 
@@ -491,7 +508,8 @@ pub struct RawFrame {
     pub pc: Option<u64>,
     /// Code of the program's own with no line information, of its
     /// executable or of a shared object under the tree: a source compiled
-    /// without debugging information.
+    /// without debugging information, a linker's stub, the C library's
+    /// start.
     pub exe: bool,
     /// A frame that went on to its callee by a jump (a sibling call): it
     /// made no call instruction, and its place is the frame's that did.
@@ -505,6 +523,14 @@ impl RawFrame {
     /// resumes at, where the record says both.
     pub fn place(&self) -> Option<(u64, u64)> {
         self.sp.zip(self.pc)
+    }
+
+    /// Code of the program's own with no line information that may be the
+    /// driver's (`exe`): not a linker's stub (`malloc@plt`), which is no
+    /// one's code of its own, only a jump on to the function it stands for,
+    /// and made no call (it is a stack's innermost frame).
+    pub fn unlined(&self) -> bool {
+        self.exe && !self.function.ends_with("@plt")
     }
 }
 
@@ -711,6 +737,12 @@ pub struct Stall {
     pub stop_frames: u64,
     /// How many threads it read at one stop (`Raw::threads_read`).
     pub threads_read: u64,
+    /// How many calls it follows at a stop (`Raw::follows`), and the calls
+    /// past those, which it did not follow from the first stop
+    /// (`Raw::unfollowed`) or past the limit (`Raw::after_unfollowed`).
+    pub follows: u64,
+    pub unfollowed: u64,
+    pub after_unfollowed: u64,
     /// The functions the driver's sources define, and why they were not
     /// all read where they were not (`DriverCode::unread`): whether code
     /// with no line information is the driver's then cannot be told.
@@ -762,9 +794,10 @@ pub struct Thread {
     /// A frame of the driver's own code with no line information (a source
     /// of the driver's compiled without debugging information: a frame of
     /// the program's own code with no line information whose function the
-    /// driver's sources define, `DriverCode`, or any such frame where those
-    /// sources were not all read), wherever it is on the stack: its
-    /// function's name.
+    /// driver's sources define, `DriverCode`, or any such frame up to the
+    /// thread's outermost main where those sources were not all read; never
+    /// a linker's stub, `RawFrame::unlined`), wherever it is on the stack:
+    /// its function's name.
     pub blind: Option<String>,
     /// Its outermost frames were not read (`RawThread::cut`).
     pub cut: bool,
@@ -835,10 +868,12 @@ fn tree_frame(f: &RawFrame, markers: &[&str]) -> Option<String> {
 /// `$NGNOMES_CFLAGS`) only where one of the driver's sources defines its
 /// function. What else the program's own code holds with no line
 /// information, the C library's start, a sanitizer runtime linked into it
-/// (its thread start, its wrappers of the callbacks it passes on), a
-/// linker's stub, code of the project's own that its build compiled so,
-/// the driver defines none of. Where the sources were not all read
-/// (`unread`), whether such a frame is the driver's cannot be told.
+/// (its thread start, its wrappers of the callbacks it passes on), code of
+/// the project's own that its build compiled so, the driver defines none
+/// of; a linker's stub (`malloc@plt`) is no one's code, whatever function
+/// it stands for (`RawFrame::unlined`). Where the sources were not all read
+/// (`unread`), whether such a frame is the driver's cannot be told, but
+/// past a thread's outermost `main`, where the C library's start is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DriverCode {
     names: std::collections::BTreeSet<String>,
@@ -928,7 +963,7 @@ impl DriverCode {
 
 /// The version of the record the script writes (its `VERSION`), which a
 /// reader of stored records holds a record to (`Raw::version`).
-pub const VERSION: u64 = 2;
+pub const VERSION: u64 = 3;
 
 /// The kind of the artifact a sampled run keeps its driver's functions in
 /// (`DriverCode::describe`): what the run read of the reproducer's
@@ -937,10 +972,14 @@ pub const DRIVER_CODE: &str = "driver-code";
 
 /// A function's name as its definition writes it, from the name the
 /// debugger gives its frame: without a parameter list
-/// (`asan_thread_start(void*)`), a clone's or a stub's suffix
-/// (`cb.constprop.0`, `getenv@plt`, `f(int) [clone .cold]`) and the scopes
-/// it is declared in (`ns::cb`).
+/// (`asan_thread_start(void*)`), a clone's suffix or a symbol's version
+/// (`cb.constprop.0`, `f(int) [clone .cold]`, `cb@@V1`) and the scopes it
+/// is declared in (`ns::cb`). A linker's stub keeps its name
+/// (`getenv@plt`): it is no function's own code.
 fn own_name(function: &str) -> String {
+    if function.ends_with("@plt") {
+        return function.to_string();
+    }
     let f = function.split(" [clone").next().unwrap_or(function);
     let f = outcome::function_name(f);
     let f = f.rsplit("::").next().unwrap_or(&f);
@@ -960,8 +999,14 @@ pub fn stall(raw: &Raw, markers: &[&str], driver: &DriverCode, gap_secs: u64) ->
         // Anywhere on the stack, inside its frames in the tree (a callback)
         // or outside them (its main, a thread's start), a frame of the
         // program's own code with no line information that the driver's
-        // sources define, or any such frame where they were not all read.
-        blind: t.frames.iter().find(|f| f.exe && (driver.defines(&f.function) || driver.unread().is_some())).map(|f| f.function.clone()),
+        // sources define, or, where they were not all read, any such frame
+        // up to the thread's outermost main: past it is the C library's
+        // start (`_start`, which the executable holds), where a driver's
+        // own start would make main's calls again from the same frame.
+        blind: {
+            let main = t.frames.iter().rposition(|f| outcome::function_name(&f.function) == "main").map_or(t.frames.len(), |i| i + 1);
+            t.frames.iter().enumerate().find(|(i, f)| f.unlined() && (driver.defines(&f.function) || (driver.unread().is_some() && *i < main))).map(|(_, f)| f.function.clone())
+        },
         cut: t.cut,
         cut_by: match t.cut_by.as_deref() {
             // The last frame read at an address: one of none is what the
@@ -1024,6 +1069,9 @@ pub fn stall(raw: &Raw, markers: &[&str], driver: &DriverCode, gap_secs: u64) ->
         walk: raw.walk.unwrap_or(0),
         stop_frames: raw.stop_frames.unwrap_or(0),
         threads_read: raw.threads_read.unwrap_or(0),
+        follows: raw.follows.unwrap_or(0),
+        unfollowed: raw.unfollowed,
+        after_unfollowed: raw.after_unfollowed,
         driver: driver.clone(),
     }
 }
@@ -1272,7 +1320,8 @@ pub fn decide(target: &Target, stall: Option<&Stall>) -> std::result::Result<Str
                 // the driver calls the target again and again.
                 let driving = before.filter(|b| !b.frames.is_empty() && b.frames.iter().all(|f| outcome::is_driver_frame(f))).map(|b| format!(" At the first stop the thread was in the driver's own code ({}), between its calls: a driver that calls the target again and again is the loop, not the target", b.frames[0])).unwrap_or_default();
                 return Some((1, if began {
-                    format!("{name}() is on thread {}'s stack at the limit ({shown}), but whether the call into {function}() made from {from} returned between the two stacks could not be told (the debugger could not follow it to its return), so it is not known to be one call that never returned", t.lwp)
+                    let past = if stall.unfollowed > 0 { format!(": it follows the first {} calls it finds at the first stop, and {} more were not followed. Run fewer threads, or calls fewer deep", stall.follows, stall.unfollowed) } else { String::new() };
+                    format!("{name}() is on thread {}'s stack at the limit ({shown}), but whether the call into {function}() made from {from} returned between the two stacks could not be told (the debugger could not follow it to its return{past}), so it is not known to be one call that never returned", t.lwp)
                 } else {
                     format!("{name}() is on thread {}'s stack at the limit ({shown}), but the call into {function}() made from {from} had not begun {} s before the limit, when the first stack was taken: a hang is a call that does not return, and this one had run for less than that.{driving}", t.lwp, stall.gap_secs)
                 }));
@@ -1410,7 +1459,10 @@ fn in_drivers_code(stall: &Stall, before: Option<&Thread>, t: &Thread, at: usize
         match stall.after.iter().find(|a| a.lwp == t.lwp && a.function == function && a.caller == *caller && a.at.is_some() && a.at == place) {
             Some(a) if a.returned => {}
             Some(_) => return Some(format!("the thread was inside the driver's own code at the limit: {function}(), which {caller} called, did not return in the {:.1} s after the limit that the debugger followed it for", stall.after_ms as f64 / 1000.0)),
-            None => return Some(format!("the thread was inside the driver's own code at the limit: {function}(), which {caller} called, and the debugger could not follow it past the limit to see whether it returns")),
+            None => {
+                let past = if stall.after_unfollowed > 0 { format!(" (it follows the first {} such calls at the limit, and {} more were not followed: run fewer threads)", stall.follows, stall.after_unfollowed) } else { String::new() };
+                return Some(format!("the thread was inside the driver's own code at the limit: {function}(), which {caller} called, and the debugger could not follow it past the limit to see whether it returns{past}"));
+            }
         }
         // At the first stop too, inside a callback of the driver's under the
         // candidate's same call: the processor time the thread gained
@@ -1457,6 +1509,9 @@ pub fn render(stall: &Stall) -> String {
     if !stall.returned.is_empty() {
         let calls: Vec<String> = stall.returned.iter().take(6).map(|c| format!("{}() from {}", c.function, if c.caller.is_empty() { "a thread's start" } else { &c.caller })).collect();
         s.push_str(&format!("Calls followed from the first stop that ended between the stops: {}\n", calls.join("; ")));
+    }
+    if stall.unfollowed > 0 {
+        s.push_str(&format!("The debugger followed the first {} calls it found at the first stop; {} more were not followed.\n", stall.follows, stall.unfollowed));
     }
     if !stall.notes.is_empty() {
         s.push_str(&format!("The debugger noted: {}\n", stall.notes.join("; ")));
@@ -1601,8 +1656,10 @@ mod tests {
         // The script writes the version a reader of stored records holds a
         // record to.
         assert!(SCRIPT.contains(&format!("\nVERSION = {VERSION}\n")), "hang.py's VERSION is not {VERSION}");
-        let versioned = parse(r#"{"version": 2, "samples": [{"threads": [], "unread": 3}], "stop_frames": 8192, "threads_read": 1024}"#).unwrap();
-        assert_eq!((versioned.version, versioned.samples[0].unread, versioned.stop_frames, versioned.threads_read), (Some(2), 3, Some(8192), Some(1024)));
+        let versioned = parse(r#"{"version": 3, "samples": [{"threads": [], "unread": 3}], "stop_frames": 8192, "threads_read": 1024, "follows": 256, "unfollowed": 5, "after_unfollowed": 1}"#).unwrap();
+        assert_eq!((versioned.version, versioned.samples[0].unread, versioned.stop_frames, versioned.threads_read), (Some(3), 3, Some(8192), Some(1024)));
+        let s = super::stall(&versioned, &["/work"], &DriverCode::default(), 10);
+        assert_eq!((s.follows, s.unfollowed, s.after_unfollowed), (256, 5, 1));
         // What a run read of the driver's sources is kept with its record and read back.
         let code = DriverCode::named(&["main", "wait_cb"]).with_unread("why");
         assert_eq!(DriverCode::read(&code.describe()), code);
@@ -1705,6 +1762,11 @@ mod tests {
         // A call the debugger could not follow to its return says nothing.
         let unfollowed = stall(at(7, 188), at(9, 1188), vec![], vec![]);
         assert!(decide(&t, Some(&unfollowed)).unwrap_err().contains("could not be told"));
+        // Nor one past the calls a stop follows, which is said.
+        let past = Stall { follows: 256, unfollowed: 3, ..unfollowed };
+        let why = decide(&t, Some(&past)).unwrap_err();
+        assert!(why.contains("could not be told") && why.contains("it follows the first 256 calls it finds at the first stop, and 3 more were not followed. Run fewer threads"), "{why}");
+        assert!(render(&past).contains("The debugger followed the first 256 calls it found at the first stop; 3 more were not followed."), "{}", render(&past));
         // The candidate's thread was waiting, not running.
         let waiting = |cpu| thread(7, &["lib_spin src/lib.c:9", MAIN], &["poll", "__interceptor_poll"], cpu, Some(7));
         let why = decide(&t, Some(&stall(waiting(0), waiting(0), followed.clone(), vec![]))).unwrap_err();
@@ -1767,10 +1829,13 @@ mod tests {
     /// call reads as made from the thread's own start, and a callback the
     /// candidate called, which is no frame in the tree. What the driver
     /// does not define, the C library's start, a sanitizer runtime's thread
-    /// start and wrappers as the debugger names them, a linker's stub, the
-    /// kernel's page of code and a frame the debugger could not name, is no
-    /// driver's. A stack deeper than the debugger reads places nothing
-    /// either. And a call the compiler inlined into the driver, which no
+    /// start and wrappers as the debugger names them, the kernel's page of
+    /// code and a frame the debugger could not name, is no driver's, and a
+    /// linker's stub is no one's, whatever function it stands for. Where
+    /// the driver's sources were not all read, a frame up to the thread's
+    /// outermost main may be the driver's, the C library's start past it
+    /// not. A stack deeper than the debugger reads places nothing either.
+    /// And a call the compiler inlined into the driver, which no
     /// instruction made and no return ends, is refused with what to change;
     /// one that ended, followed by the call it made in turn, says so.
     #[test]
@@ -1836,6 +1901,20 @@ mod tests {
         assert_eq!(unknown.samples[1].threads[0].blind.as_deref(), Some("helper_cb"));
         let why = decide(&t, Some(&unknown)).unwrap_err();
         assert!(why.contains("(helper_cb()) is on that stack, and whether it is the driver's cannot be told: the reproducer's directory holds more than the 1024 sources"), "{why}");
+        // But not the C library's start past the thread's outermost main
+        // (`_start`, which the executable holds), nor a linker's stub, even
+        // one for a function the driver defines (an allocator it interposes).
+        let started = super::stall(&raw("", main, ""), &markers, &partial, 10);
+        assert!(started.samples[1].threads[0].blind.is_none() && decide(&t, Some(&started)).is_ok(), "{:?}", started.samples[1].threads[0]);
+        let interposer = DriverCode::named(&["main", "malloc"]);
+        for code in [interposer.clone(), interposer.with_unread("why")] {
+            let stub = super::stall(&raw(&unlined("malloc@plt"), main, ""), &markers, &code, 10);
+            assert!(stub.samples[1].threads[0].blind.is_none() && decide(&t, Some(&stub)).is_ok(), "{:?} {:?}", code, stub.samples[1].threads[0]);
+        }
+        assert!(!DriverCode::named(&["malloc"]).defines("malloc@plt") && DriverCode::named(&["cb"]).defines("cb@@V1"));
+        // A start of the driver's own with no line information is the driver's, past main too.
+        let own_start = super::stall(&raw("", main, ""), &markers, &DriverCode::named(&["main", "_start"]), 10);
+        assert_eq!(own_start.samples[1].threads[0].blind.as_deref(), Some("_start"));
         // A call inlined into the driver: nothing followed it.
         let at = |line: u32, cpu: u64| thread(7, &[&format!("lib_spin src/lib.c:{line}"), MAIN], &[], cpu, Some(-1));
         let inlined = Stall { inlined: vec![call(7, "lib_spin", MAIN)], ..stall(at(7, 188), at(9, 1188), vec![], vec![]) };
@@ -1973,6 +2052,8 @@ mod tests {
         let why = decide(&target("CWE-835"), Some(&with(again.clone(), after(false)))).unwrap_err();
         assert!(why.contains("spin_cb(), which lib_spin src/lib.c:9 called, did not return in the 1.0 s after the limit"), "{why}");
         assert!(decide(&target("CWE-835"), Some(&again)).unwrap_err().contains("could not follow it past the limit"), "a record that did not follow it says nothing of it");
+        let past = Stall { follows: 256, after_unfollowed: 2, ..again.clone() };
+        assert!(decide(&target("CWE-835"), Some(&past)).unwrap_err().contains("could not follow it past the limit to see whether it returns (it follows the first 256 such calls at the limit, and 2 more were not followed"), "past the calls it follows at the limit");
         let looping = |cpu| thread(7, &[parse, MAIN], &[], cpu, Some(-1));
         let began = stall(looping(188), inside(1100), vec![call(7, "lib_spin", MAIN)], vec![]);
         assert!(decide(&target("CWE-835"), Some(&with(began.clone(), after(true)))).is_ok(), "a callback that began after the first stop and returned at once");

@@ -525,6 +525,13 @@ pub struct Raw {
     /// SIGSTOP, or a job-control stop it neither catches nor ignores), under
     /// which it would run on: the script stopped following the run there.
     pub held: u64,
+    /// The allocator's calls while the watched function ran whose return
+    /// the script set out to follow (block mode): a run that armed nothing
+    /// with any is no run that never called it.
+    pub allocs: u64,
+    /// The release function's calls with a block whose return the script
+    /// set out to follow.
+    pub releases: u64,
 }
 
 impl Raw {
@@ -941,6 +948,8 @@ fn unarmed(raw: &Raw, p: &StatePrediction) -> Option<(ObservationStatus, String)
     if let StatePrediction::AccessAfterRelease { release, .. } = p {
         return Some(if raw.at_hits == 0 {
             (ObservationStatus::NotHeld, format!("{release}() was never called{}", if errors.is_empty() { String::new() } else { format!(" ({errors})") }))
+        } else if errors.is_empty() && raw.releases > 0 {
+            (ObservationStatus::Unobserved, format!("{release}() was called with a block {} time(s), but the debugger did not see it return, so no block was watched", raw.releases))
         } else {
             (ObservationStatus::Unobserved, format!("{release}() was called but the block could not be located: {}", if errors.is_empty() { "it was given a null pointer" } else { errors.as_str() }))
         });
@@ -952,6 +961,9 @@ fn unarmed(raw: &Raw, p: &StatePrediction) -> Option<(ObservationStatus, String)
         (ObservationStatus::Unobserved, format!("{at}() was entered but the object could not be located: {errors}"))
     } else {
         match object {
+            // Called, and nothing watched: its return was not seen (or it
+            // returned no block), which shows nothing either way.
+            WatchedObject::Block { allocator, .. } if raw.allocs > 0 => (ObservationStatus::Unobserved, format!("{allocator}() was called {} time(s) while {at}() ran, but no block it returned was watched: the debugger did not see it return, or it returned none", raw.allocs)),
             WatchedObject::Block { allocator, .. } => (ObservationStatus::NotHeld, format!("{allocator}() was not called while {at}() ran")),
             WatchedObject::Field { .. } => (ObservationStatus::Unobserved, format!("{at}() was entered but nothing was watched")),
         }
@@ -1810,6 +1822,22 @@ sys.exit(99)
         assert_eq!(decide(&field_plan(), &t, &t.facts, "/work", "r", &unreached, None).status, ObservationStatus::NotHeld);
         let no_watch = raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "errors": ["could not watch 0x3f0: no hardware watchpoint is available here"], "end": {"exit": 0}}));
         assert_eq!(decide(&field_plan(), &t, &t.facts, "/work", "r", &no_watch, None).status, ObservationStatus::Unobserved);
+        // The allocator called while the function ran, its return never seen
+        // (or no block returned): nothing was watched, which shows nothing.
+        // Never called: the state is absent.
+        let unseen = raw(json!({"armed": 0, "at_hits": 2, "allocs": 2, "end": {"exit": 0}}));
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &unseen, None);
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("pool_alloc() was called 2 time(s) while copy() ran, but no block it returned was watched"), "{}", d.why);
+        let uncalled = raw(json!({"armed": 0, "at_hits": 2, "allocs": 0, "end": {"exit": 0}}));
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &uncalled, None);
+        assert!(d.status == ObservationStatus::NotHeld && d.why.contains("pool_alloc() was not called while copy() ran"), "{}", d.why);
+        // The release function given a block, its return never seen.
+        let release = StatePrediction::AccessAfterRelease { at: "list_cursor_len".into(), release: "node_release".into(), object: "n".into(), allocator: "node_new".into(), size: vec![] };
+        let unreleased = raw(json!({"armed": 0, "at_hits": 1, "releases": 1, "end": {"exit": 0}}));
+        let (status, why) = unarmed(&unreleased.unwrap(), &release).unwrap();
+        assert!(status == ObservationStatus::Unobserved && why.contains("did not see it return"), "{why}");
+        let null = raw(json!({"armed": 0, "at_hits": 1, "releases": 0, "end": {"exit": 0}}));
+        assert!(unarmed(&null.unwrap(), &release).is_some_and(|(s, why)| s == ObservationStatus::Unobserved && why.contains("null pointer")));
     }
 
     #[test]

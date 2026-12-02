@@ -29,8 +29,14 @@
 //! and a call under one the compiler inlined was not followed (and before
 //! that, the driver's frames with no line information were not marked); a
 //! later one keyed a call under a sibling call by a frame no call site
-//! changes, read no stack past main and took no frame's file from its
-//! function's own; and a run today would read either otherwise. Where a
+//! changes, read no stack past main and took a frame's file from its
+//! function's own only where the line table named a file outside the tree;
+//! and one of version 2 took watches out of the running program (a trap
+//! left in a shared object's code read as the program's own), followed
+//! returns by gdb's finish breakpoints (deleted at a stop in another
+//! thread), followed no callback that went on by a jump past it and read a
+//! frame named after inlined code that went on by a jump at the file it was
+//! inlined into. A run today would read each otherwise. Where a
 //! frame of the program's own code with no line information is the
 //! driver's, the run's own reading of the driver's sources says
 //! (`hang::DRIVER_CODE`, kept with its record), else the record's sources;

@@ -44,38 +44,46 @@
 # debugger could not unwind past its last frame, is marked cut, with why,
 # and nothing on it is followed. Each frame is recorded with the file of
 # the function it runs (a frame the compiler did not inline is its
-# function's file's, which its symbol names, where the line table names
-# another) and its line, its stack pointer and the address it runs or
-# resumes at (a frame that went on to its callee by a jump, a sibling
-# call, has the place of the frame whose call instruction made the call),
-# with the processor time the kernel counts for the thread, the system
-# call it is in, and when the stop was seen. At the first stop, each call
-# a frame of the driver makes into the project's code, each call a frame
-# of the project makes into the driver's (a callback), and each thread's
-# outermost frame of the project (the project's own main among them, where
-# the program is the project's), is followed to its end: a call that
-# returns before the second stop is recorded, and so is one the frame that
-# made it makes again by the same call instruction, which it left some
-# other way (a jump out of it). Only that frame runs that instruction
-# while the call runs, so a loop inside the call, however deep it
-# recurses, is not held under the debugger; a frame that went on to its
-# callee by a jump made no call instruction, and its caller's is watched,
-# and the call's return is followed past it to that caller, where it
-# resumes on its thread with its stack pointer (gdb 15 puts its own
-# return breakpoint where the jump's frame would resume, which the return
-# never reaches). A call the compiler inlined into the driver's own code
-# has no instruction that made it and no return: where it makes a call of
-# its own into the project's code, that call is followed in its place,
-# and where it makes none it is recorded as such, not followed. Every
-# frame of the program's own code (its executable, or a shared object
-# under the tree) with no line information (code compiled without
-# debugging information) is marked. A watch is kept only until every call
-# it follows has ended, so a callback called again and again does not hold
-# the program under the debugger at each call. At the second stop, each
-# call of the driver's own code that a project frame made and that is
-# still running there (a callback) is followed for a moment past the limit
-# to its return: one the project calls again and again returns at once,
-# one that loops does not. Then the program is killed. A program that ends
+# function's file's, which its symbol names, where that file is the
+# program's and the line table names another, its line then not known, 0;
+# one named after code the compiler inlined keeps the line table's) and its
+# line, its stack pointer and the address it runs or resumes at (a frame
+# that went on to its callee by a jump, a sibling call, has the place of
+# the frame whose call instruction made the call), with the processor time
+# the kernel counts for the thread, the system call it is in, and when the
+# stop was seen. At the first stop, each call a frame of the driver makes
+# into the project's code, each call a frame of the project makes into the
+# driver's (a callback), and each thread's outermost frame of the project
+# (the project's own main among them, where the program is the project's),
+# the first MAX_FOLLOWED of them (the rest are counted), is followed to its
+# end: a call that returns before the second stop is recorded, and so is
+# one the frame that made it makes again by the same call instruction,
+# which it left some other way (a jump out of it). Only that frame runs
+# that instruction while the call runs, so a loop inside the call, however
+# deep it recurses, is not held under the debugger; a frame that went on
+# to its callee by a jump made no call instruction, and its caller's is
+# watched. A return is followed to the frame whose call instruction made
+# the call, past the frames that went on by a jump, where it resumes on
+# its thread with its stack pointer: by a breakpoint of the script's own,
+# not gdb's finish breakpoint, which gdb deletes at a stop in another
+# thread and which gdb 15 puts past a jump where the return never comes.
+# A call the compiler inlined into the driver's own code has no
+# instruction that made it and no return: where it makes a call of its own
+# into the project's code, that call is followed in its place, and where
+# it makes none it is recorded as such, not followed. Every frame of the
+# program's own code (its executable, or a shared object under the tree)
+# with no line information (code compiled without debugging information)
+# is marked. A watch is kept only until every call it follows has ended,
+# so a callback called again and again does not hold the program under the
+# debugger at each call: it stops the program once and is taken out at
+# that stop, with the returns already seen, since gdb takes a breakpoint
+# out of a program's code only while the program is stopped (one it could
+# not take out of a shared object it counts as gone, its trap left in the
+# code). At the second stop, each call of the driver's own code that a
+# project frame made and that is still running there (a callback), the
+# first MAX_FOLLOWED of them, is followed for a moment past the limit to
+# its return: one the project calls again and again returns at once, one
+# that loops does not. Then the program is killed. A program that ends
 # first is recorded with how it ended, and its exit status is the
 # debugger's.
 #
@@ -85,7 +93,9 @@
 # SIGSTOP, which the timer alone uses, and a SIGTRAP, which the debugger
 # keeps, and calls none of its functions. The record says under which rules
 # it was made (`version`), how deep it read each stack (`walk`), how many
-# frames a stop reads (`stop_frames`) and how many threads (`threads_read`).
+# frames a stop reads (`stop_frames`), how many threads (`threads_read`) and
+# how many calls it follows (`follows`), with the calls past those it did not
+# follow (`unfollowed`, and at the limit `after_unfollowed`).
 
 import hashlib
 import hmac
@@ -108,7 +118,7 @@ TIMES = [int(t) for t in os.environ.get("NGNOMES_HANG_TIMES", "").split(",") if 
 DRIVER = "/.ngnomes-repro/"
 # The record's version, which a reader of stored records holds it to: the
 # rules its stacks were read and its calls followed under.
-VERSION = 2
+VERSION = 3
 # How many threads are read at a stop, the first by the debugger's number;
 # the record counts the rest.
 MAX_THREADS = 1024
@@ -122,7 +132,7 @@ MAX_STOPS = 1000
 # own code the project made, in progress there, to return (milliseconds).
 AFTER_MS = 1000
 
-res = {"version": VERSION, "pid": 0, "hz": os.sysconf("SC_CLK_TCK"), "walk": MAX_FRAMES, "stop_frames": MAX_STOP_FRAMES, "threads_read": MAX_THREADS, "samples": [], "armed": [], "returned": [], "inlined": [], "end": None, "errors": [], "sent": [], "traps": 0, "held": 0, "after": [], "after_ms": AFTER_MS, "after_from": None, "after_end": None}
+res = {"version": VERSION, "pid": 0, "hz": os.sysconf("SC_CLK_TCK"), "walk": MAX_FRAMES, "stop_frames": MAX_STOP_FRAMES, "threads_read": MAX_THREADS, "follows": MAX_FOLLOWED, "unfollowed": 0, "after_unfollowed": 0, "samples": [], "armed": [], "returned": [], "inlined": [], "end": None, "errors": [], "sent": [], "traps": 0, "held": 0, "after": [], "after_ms": AFTER_MS, "after_from": None, "after_end": None}
 # The token, kept in the debugger alone; and when the timer was given the
 # program's pid, which its stops are timed from.
 state = {"event": None, "exited": False, "between": False, "first": None, "token": None, "t0": None, "after": False, "pending": 0}
@@ -229,6 +239,26 @@ def own_code(frame):
     return name is None or real_path(name).startswith(REAL_WORK)
 
 
+def inlined_instance(frame):
+    """Whether the function a frame is named after is code the compiler
+    inlined into another function's: the block it runs in lies inside
+    another function's. Such a frame is an inlined one, or one that went on
+    by a jump from inlined code (a sibling call the inlined function made),
+    which the debugger names after the inlined function."""
+    try:
+        block = frame.block()
+    except (RuntimeError, gdb.error):
+        return False
+    functions = 0
+    while block is not None:
+        if block.function is not None:
+            functions += 1
+            if functions > 1:
+                return True
+        block = block.superblock
+    return False
+
+
 def located(frame):
     """Where a frame's code is: the file and line of the line table's entry
     for it, and that entry. A frame the compiler did not inline runs the
@@ -239,12 +269,13 @@ def located(frame):
     reads as the entry before it, which may be another file's: a header of
     the C library's, or of the project's whose inlined code came just
     before; code compiled from another file's text (a `#line` of a
-    generator, a body a function includes) names that file. A frame the
-    compiler inlined keeps the entry's file: its symbol names the file of
-    the code it was inlined into."""
+    generator, a body a function includes) names that file. A frame named
+    after code the compiler inlined (an inlined frame, or one that went on
+    by a jump from inlined code) keeps the entry's file: its symbol names
+    the file of the code it was inlined into."""
     sal = frame.find_sal()
     here = sal.symtab.fullname() if sal.symtab else ""
-    if kind(frame) != gdb.INLINE_FRAME:
+    if kind(frame) != gdb.INLINE_FRAME and not inlined_instance(frame):
         try:
             symbol = frame.function()
             own = symbol.symtab.fullname() if symbol is not None and symbol.symtab is not None else ""
@@ -328,34 +359,52 @@ def ended(call):
         res["returned"].append({key: call[key] for key in ("lwp", "function", "file", "caller", "via", "inline") if key in call})
 
 
-class Back(gdb.FinishBreakpoint):
-    """A followed call returns."""
+# Breakpoints with nothing more to say, to be taken out of the program at
+# its next stop: a breakpoint is taken out of the program's code only while
+# the program is stopped. gdb cannot write the code of a program that runs,
+# and one it could not take out of a shared object it counts as gone (the
+# object may have been unloaded) while its trap stays in the code: the next
+# call there would read as the program's own SIGTRAP.
+to_retire = []
 
-    def __init__(self, frame, call):
-        super().__init__(frame, internal=True)
-        self.call = call
 
-    def stop(self):
-        ended(self.call)
-        return False
-
-    def out_of_scope(self):
-        # Called for another thread's frame at any stop reported in a
-        # different thread: it says nothing of a return.
-        pass
+def retire():
+    """Take out the breakpoints with nothing more to say: the program is
+    stopped, so gdb writes back the code each trap stood in."""
+    while to_retire:
+        bp = to_retire.pop()
+        if not bp.is_valid():
+            # gdb deletes a thread's own breakpoint once the thread is gone.
+            continue
+        try:
+            bp.enabled = False
+        except (RuntimeError, gdb.error) as e:
+            note("a watch could not be retired: %s" % e)
 
 
 class Return(gdb.Breakpoint):
-    """A call's return, past a frame that went on by a jump (a sibling
-    call), to the frame whose call instruction made it: where that frame
-    resumes, on its thread, with the stack pointer it has there, which it
-    has again at that address only once the call returned. `then` says
-    what the return does, and whether it stops the program. Once it has
-    returned the breakpoint is retired, as a watch is."""
+    """A followed call's return to the frame whose call instruction made
+    it: where that frame resumes, on its thread, with the stack pointer it
+    has there, which it has again at that address only once the call
+    returned. gdb's own finish breakpoint is none of the script's: at each
+    stop the program makes in one thread gdb deletes those of the others,
+    whose frames it does not find on that thread's stack, and gdb 15 puts
+    one past a frame that went on by a jump (a sibling call) where the
+    jump's frame would resume, which the return never reaches. `then` says
+    what the return does, and whether it stops the program in the moment
+    past the limit. Once it has returned the breakpoint has nothing more to
+    say, and is taken out at the program's next stop (`to_retire`): its
+    frame passes that address again only once its call instruction, which
+    a watch traps, has run again."""
 
     def __init__(self, made, lwp, then):
         super().__init__("*0x%x" % int(made.pc()), internal=True)
         self.lwp, self.sp, self.then, self.done = lwp, int(made.read_register("sp")), then, False
+        try:
+            # Its thread's alone: gdb asks no other thread's stop of it.
+            self.thread = gdb.selected_thread().global_num
+        except (RuntimeError, gdb.error, AttributeError):
+            pass
 
     def stop(self):
         if self.done:
@@ -366,32 +415,23 @@ class Return(gdb.Breakpoint):
         except (gdb.error, ValueError, RuntimeError):
             return False
         self.done = True
-        gdb.post_event(self.retire)
-        return self.then()
-
-    def retire(self):
-        try:
-            self.enabled = False
-        except (RuntimeError, gdb.error) as e:
-            note("a return watch could not be retired: %s" % e)
+        to_retire.append(self)
+        stops = self.then()
+        return bool(stops) and state["after"]
 
 
-def returning(frame, lwp, then, finish):
+def returning(frame, lwp, then):
     """Follow `frame` to its return to the frame that made the call it is
-    in. Where a frame between them went on by a jump (a sibling call), the
-    return goes past it, to the frame whose call instruction made the
-    call: `Return`, since gdb's own finish breakpoint is put where the
-    jump's frame would resume (gdb 15), which the return never reaches, and
-    which may be code the program runs all the while (the function after
-    it). Elsewhere gdb's own: `finish()`."""
-    older, jumped = frame.older(), False
+    in: past the frames between them that the compiler inlined into that
+    frame's code, and those that went on by a jump (sibling calls), which
+    made no call instruction of their own, `frame` itself among them."""
+    if kind(frame) == gdb.INLINE_FRAME:
+        raise ValueError("it is code the compiler inlined into its caller's, which no call entered and no return ends")
+    older = frame.older()
     while older is not None and kind(older) in (gdb.INLINE_FRAME, gdb.TAILCALL_FRAME):
-        jumped = jumped or kind(older) == gdb.TAILCALL_FRAME
         older = older.older()
-    if not jumped:
-        return finish()
     if older is None:
-        raise ValueError("no frame made the call it went on from by a jump")
+        raise ValueError("no frame made the call it is in")
     return Return(older, lwp, then)
 
 
@@ -423,9 +463,11 @@ class Watch(gdb.Breakpoint):
     """A breakpoint that watches for followed calls ending: it only
     watches. Once every call it watches has ended it has nothing more to
     say, and each time it traps would hold the thread under the debugger,
-    which the processor time the harness reads would show: it is retired,
-    once gdb is back in its event loop, since a breakpoint may not be
-    changed from its own stop."""
+    which the processor time the harness reads would show: it is retired.
+    A breakpoint may not be changed from its own stop, nor taken out of a
+    program that runs (`to_retire`): it stops the program once, and is
+    taken out at that stop. In the moment past the limit it is left as it
+    is, since any stop there ends the moment."""
 
     def __init__(self, spec):
         super().__init__(spec, internal=True)
@@ -434,25 +476,17 @@ class Watch(gdb.Breakpoint):
 
     def stop(self):
         if self.calls and all(call.get("ended") for call, _ in self.calls):
-            if not self.retiring:
-                self.retiring = True
-                gdb.post_event(self.retire)
-            return False
+            if self.retiring or state["after"]:
+                return False
+            self.retiring = True
+            to_retire.append(self)
+            return True
         if state["between"]:
             try:
                 self.seen(gdb.selected_thread().ptid[1])
             except (gdb.error, ValueError, RuntimeError):
                 pass
         return False
-
-    def retire(self):
-        try:
-            self.enabled = False
-        except (RuntimeError, gdb.error) as e:
-            # The next stop it traps posts the retirement again; the record
-            # says why the thread may have been held.
-            self.retiring = False
-            note("a watch could not be retired: %s" % e)
 
 
 class Recall(Watch):
@@ -573,8 +607,6 @@ def follow(lwp, frames, objects):
                 continue
         elif caller is not None and not driver(caller):
             continue
-        if len(res["armed"]) >= MAX_FOLLOWED:
-            return
         call = {"lwp": lwp, "function": f["function"], "file": f["file"], "caller": caller or {}}
         # The frame the call instruction went into: this one, or, where this
         # one is code the compiler inlined into its caller's, or one that
@@ -593,8 +625,14 @@ def follow(lwp, frames, objects):
                 # cannot be followed.
                 if len(res["inlined"]) < MAX_FOLLOWED:
                     res["inlined"].append(call)
+                else:
+                    res["unfollowed"] += 1
             else:
                 note("%s went on by a jump into code the compiler inlined, which cannot be followed to its return" % f["function"])
+            continue
+        if len(res["armed"]) >= MAX_FOLLOWED:
+            # Past the calls a stop follows: counted, not followed.
+            res["unfollowed"] += 1
             continue
         if j != k:
             call["via"] = frames[j]["function"]
@@ -604,30 +642,13 @@ def follow(lwp, frames, objects):
                 # cannot be told from that call's end.
                 call["inline"] = True
         try:
-            returning(objects[j], lwp, lambda call=call: bool(ended(call)), lambda: Back(objects[j], call))
+            returning(objects[j], lwp, lambda call=call: bool(ended(call)))
             res["armed"].append(call)
         except (ValueError, RuntimeError, gdb.error) as e:
             note("%s could not be followed to its return: %s" % (f["function"], e))
             continue
         if c is not None:
             watch_call(objects[j], call, objects[c])
-
-
-class After(gdb.FinishBreakpoint):
-    """A call of the driver's own code that the project made (a callback),
-    in progress at the limit, returns: when, in milliseconds after the
-    program's pid was given, as the debugger saw it. The last of them to
-    return stops the program, which ends the moment past the limit."""
-
-    def __init__(self, frame, entry):
-        super().__init__(frame, internal=True)
-        self.entry = entry
-
-    def stop(self):
-        return returned_after(self.entry)
-
-    def out_of_scope(self):
-        pass
 
 
 def returned_after(entry):
@@ -652,10 +673,11 @@ def in_progress(lwp, frames, objects):
         if c is None or driver(frames[c]):
             continue
         if len(res["after"]) >= MAX_FOLLOWED:
-            return
+            res["after_unfollowed"] += 1
+            continue
         entry = {"lwp": lwp, "function": f["function"], "file": f["file"], "caller": frames[c], "returned": None}
         try:
-            returning(objects[k], lwp, lambda entry=entry: returned_after(entry), lambda: After(objects[k], entry))
+            returning(objects[k], lwp, lambda entry=entry: returned_after(entry))
             res["after"].append(entry)
             state["pending"] += 1
         except (ValueError, RuntimeError, gdb.error) as e:
@@ -855,9 +877,18 @@ def main():
         stops += 1
         state["event"] = None
         gdb.execute("continue", to_string=True)
+        # Breakpoints with nothing more to say are taken out of the program,
+        # which only a stopped program allows; a watch stopped it for that.
+        own = any(isinstance(bp, Watch) for bp in to_retire)
+        retire()
         event = state["event"]
         if state["exited"] or event is None:
             break
+        if own and isinstance(event, gdb.BreakpointEvent) and not state["after"]:
+            # A stop of the script's own, not the program's: it counts for
+            # none of the stops the script allows.
+            stops -= 1
+            continue
         if state["after"]:
             # The moment past the limit ends at the timer's stop, once every
             # call followed past the limit has returned, or at anything else

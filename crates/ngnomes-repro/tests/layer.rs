@@ -2299,6 +2299,94 @@ async fn live_a_use_after_the_projects_own_release_is_seen_under_the_debugger() 
     fs::remove_dir_all(&root).ok();
 }
 
+/// The project's arena: its constructor is a sibling call into the
+/// allocator (a jump, built at -O2, as a project's own build may build it
+/// after the variant's flags), and its copy writes as many bytes as it is
+/// told into a block of the size it asks for: past the block, inside the
+/// arena, where no sanitizer looks.
+const ARENA_C: &str = "#include <stddef.h>\n#include \"arena.h\"\nstatic char arena[4096];\nstatic size_t used;\n__attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += n; return p; }\n__attribute__((noinline)) void *node_new(size_t n) { return pool_alloc(n); }\n";
+const COPY_C: &str = "#include <stddef.h>\n#include \"arena.h\"\nchar *copy(const char *s, size_t n, size_t m) {\n    char *d = node_new(n);\n    for (size_t i = 0; i < m; i++)\n        d[i] = s[i];\n    return d;\n}\n";
+const ARENA_H: &str = "#include <stddef.h>\nvoid *pool_alloc(size_t n);\nvoid *node_new(size_t n);\nchar *copy(const char *s, size_t n, size_t m);\n";
+
+/// Live: a block the project's allocator hands out through a sibling call
+/// is watched. Under gdb 15, whose own return breakpoint sits where the
+/// jump's frame would resume, the allocator's return was never seen (the
+/// run read as one that never called it), or was taken from the next
+/// function's entry for another block's. The run is observed, and the
+/// write past the block held.
+#[tokio::test]
+async fn live_a_block_handed_out_through_a_sibling_call_is_watched() {
+    use ngnomes_core::domain::{ApiRole, ObservationStatus, RoleKind, RoleSource, StatePrediction, WatchSide, WatchedObject};
+    use ngnomes_repro::observe::Plan;
+    use ngnomes_repro::sanitize::{BuildDirs, Variant};
+    use ngnomes_repro::tools::{execute_run, write_command, Evidence, RunSettings};
+    use ngnomes_sandbox::{DockerProvider, ExecOptions, SandboxProvider, SandboxSpec};
+    let Ok(image) = std::env::var("NGNOMES_LIVE_IMAGE") else {
+        eprintln!("skipping live arena test: NGNOMES_LIVE_IMAGE is not set");
+        return;
+    };
+    if DockerProvider::check_available().await.is_err() {
+        eprintln!("skipping live arena test: daemon not reachable");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("ngnomes-arena-{}", Uuid::new_v4()));
+    for (p, body) in [("include/arena.h", ARENA_H), ("src/arena.c", ARENA_C), ("src/copy.c", COPY_C), ("Makefile", "all:\n\tcc -Iinclude -c src/arena.c src/copy.c\n")] {
+        let full = root.join(p);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, body).unwrap();
+    }
+    let store = Arc::new(MemoryStore::new());
+    let cfg = Config::default();
+    let c = ctx(&root, store.clone(), RoutingMock::new(), cfg.clone(), Arc::new(ScriptedSandbox::new()));
+    let inv = inventory::resolve(&scope(&root)).unwrap();
+    store.put_inventory(c.scan, inv.clone()).unwrap();
+    let facts = extract(&root, &inv, &FactsOptions::default()).unwrap();
+    for f in &facts.functions {
+        store.put_function(c.scan, f.clone()).unwrap();
+    }
+    for e in &facts.call_edges {
+        store.put_call_edge(c.scan, e.clone()).unwrap();
+    }
+    let role = ApiRole { name: "pool_alloc".into(), function: facts.functions.iter().find(|f| f.name == "pool_alloc").map(|f| f.id), kind: RoleKind::Allocator, param: Some("n".into()), may_return_null: false, source: RoleSource::Model, note: String::new() };
+    store.put_api_roles(c.scan, vec![role]).unwrap();
+    let cand = candidate("copy", "copy writes past the block it asked for", CweFamily::Spatial, ExpectedSignal::Asan, &["copy"], 90, &store, c.scan);
+    let graph = ngnomes_discovery::graph::Graph::load(&c).unwrap();
+    let sources = ngnomes_context::sources::SourceCache::new(root.clone());
+    let target = ngnomes_repro::agent::target_for(&graph, &sources, &cand, Variant::AddressUndefined);
+
+    let provider = DockerProvider::new(cfg.sandbox.clone());
+    let sb = provider.create(&SandboxSpec::new(root.clone(), Some(image), false, "arena-live")).await.unwrap();
+    assert!(ngnomes_repro::observe::available(sb.as_ref()).await, "the image needs gdb with Python scripting");
+    let driver = "#include <stdio.h>\n#include <stdlib.h>\n#include \"arena.h\"\nint main(int argc, char **argv) {\n    char s[32] = \"0123456789abcdef0123456789abcde\";\n    char *d = copy(s, 8, argc > 1 ? (size_t)atoi(argv[1]) : 8);\n    printf(\"%c\\n\", d[0]);\n    return 0;\n}\n";
+    assert!(sb.exec(&write_command(".ngnomes-repro/repro.c", driver), &ExecOptions::timeout(30)).await.unwrap().success());
+    let flags = Variant::AddressUndefined.flags(false);
+    let mut env = Variant::AddressUndefined.runtime_env();
+    env.insert("NGNOMES_CFLAGS".into(), flags.clone());
+    env.insert("NGNOMES_LDFLAGS".into(), flags);
+    let settings = RunSettings { compile_timeout_secs: 120, run_timeout_secs: 30, repeat_runs: 1, tsan_repeat_runs: 1, coverage: false, env, dirs: BuildDirs::default(), project: String::new() };
+    let evidence = Evidence { store: store.clone(), scan: c.scan, created_by: "live".into() };
+    // The allocator's module as a project's build may make it, after the
+    // variant's flags; the copy with them.
+    let build = "cc $NGNOMES_CFLAGS -O2 -Iinclude -c src/arena.c -o .ngnomes-repro/arena.o && cc $NGNOMES_CFLAGS -Iinclude -c src/copy.c -o .ngnomes-repro/copy.o && cc $NGNOMES_CFLAGS -Iinclude .ngnomes-repro/repro.c .ngnomes-repro/arena.o .ngnomes-repro/copy.o -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let plan = Plan { prediction: StatePrediction::WriteOutsideObject { at: "copy".into(), object: WatchedObject::Block { allocator: "pool_alloc".into(), size: vec!["n".into()] }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro 8".into() };
+    if let Err(why) = ngnomes_repro::observe::validate(&plan.prediction, &target, &graph) {
+        panic!("{why}");
+    }
+    // Inside the arena: the sanitizers see nothing wrong.
+    let (plain, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, build, ".ngnomes-repro/repro 9", Some(1), None, None).await.unwrap();
+    assert!(!plain.matched_expected && plain.outcome == ReproOutcome::NotReproduced, "the sanitizers say nothing: {text}");
+    // The shape the case needs: the constructor's frame one a jump went on
+    // from, under the image's debugger.
+    let probe = sb.exec("ASAN_OPTIONS=detect_leaks=0 gdb -q -nx -batch -iex 'set debuginfod enabled off' -ex 'break pool_alloc' -ex run -ex 'python f = gdb.newest_frame().older(); print(\"older\", f.name(), f.type() == gdb.TAILCALL_FRAME)' --args .ngnomes-repro/repro 9 2>&1", &ExecOptions::timeout(120)).await.unwrap();
+    assert!(probe.stdout.contains("older node_new True"), "the allocator was entered by a jump from node_new: {}", probe.describe());
+    let (record, _, text) = execute_run(sb.as_ref(), &target, &settings, &evidence, 0, "", ".ngnomes-repro/repro 9", Some(1), Some(&plan), None).await.unwrap();
+    assert!(record.matched_expected && record.observation.as_ref().is_some_and(|o| o.status == ObservationStatus::Held), "{text}");
+    let sig = record.signature.as_ref().unwrap();
+    assert!(sig.frames[0].starts_with("copy src/copy.c:") && sig.headline.contains("past the end of the 8-byte block pool_alloc() returned"), "{sig:?}");
+    sb.destroy().await.unwrap();
+    fs::remove_dir_all(&root).ok();
+}
+
 // ---- fuzzing: off by default; these tests turn it on --------------------------
 
 /// The harness a fuzzing agent writes for the fixture: the bytes go to
