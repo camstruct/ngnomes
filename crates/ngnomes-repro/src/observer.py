@@ -32,20 +32,32 @@
 # pointer: gdb deletes its own finish breakpoints of the other threads at a
 # stop the program makes in one, and gdb 15 puts one past a jump where the
 # return never comes. The watched function's return is taken out in its own
-# stop once seen, as gdb takes out its own finish breakpoint there. An
-# allocation is followed only where the watched function is on the
-# allocating thread's stack: once it left by a jump, or where its breakpoint
-# caught a copy the compiler inlined, whose return no breakpoint follows
-# (counted, `unleft`), its thread's next allocation outside it ends its
-# entries. An allocator or release function inlined there has no return to
-# follow, and is noted; the allocator calls whose block the script could not
-# know are counted (`lost`). In block mode a watch is lifted when the
-# allocator hands out a later block over the bytes it watches (`covered`),
-# and a block whose edge lies in another block it handed out is not watched
-# (`skipped`). The record counts the allocations and releases whose return
-# the script set out to follow (`allocs`, `releases`) and the allocations
-# that handed out no block (`nulls`), so a run that watched no block says
-# whether any was to be watched. Every signal of the
+# stop once seen, as gdb takes out its own finish breakpoint there. In block
+# mode an allocation is followed while the watched function runs: where it
+# is on the allocating thread's stack, or on another thread's (a worker the
+# function waits for). Once it left by a jump, or where its breakpoint caught
+# a copy the compiler inlined, whose return no breakpoint follows (counted,
+# `unleft`), its thread's next allocation outside it ends its entries. Every
+# followed block's edge stays watched for the rest of the run: one whose
+# bytes another followed block holds (the next block of an arena, the block
+# before it) is marked shared with that block (`shared`), and a hit there is
+# decided by the harness against the control run, since a store there may be
+# that block's own; a block handed out over a followed one ends that one
+# (`reused`), and its watch. The record lists each followed block with its
+# size, the blocks it shares bytes with and until when it was watched
+# (`blocks`). An allocator or release function inlined where its breakpoint
+# stops has no return to follow, and is noted; the allocator calls whose
+# block the script could not know are counted (`lost`), and each hit says
+# how many came before it. The allocator's own stores (its headers) are
+# counted apart (`bookkeeping`) and do not end the run. In released mode
+# every allocation is followed while a released block is watched, so that
+# its watch is lifted when the allocator hands the block out again. The
+# record counts the block-mode allocations whose return the script set out
+# to follow (`allocs`) and those that handed out no block (`nulls`), and the
+# releases (`releases`), so a run that watched no block says whether any was
+# to be watched. Function names are read as the facts give them: a C++
+# function's last component, without its scope, template arguments or
+# parameters. Every signal of the
 # program's reaches it, a SIGINT of its own among them, but three kinds. A
 # fatal one (SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSYS) stops it: the
 # script records the signal and where it was and kills the program, so no
@@ -86,19 +98,29 @@ FATAL = {"SIGSEGV", "SIGABRT", "SIGBUS", "SIGFPE", "SIGILL", "SIGSYS"}
 # program unless it catches or ignores the signal; a SIGSTOP always does.
 JOB_STOPS = ("SIGTSTP", "SIGTTIN", "SIGTTOU")
 
-res = {"armed": 0, "arm": None, "hits": [], "errors": [], "end": None, "stops": 0, "truncated": False, "cut": False, "started": False, "at_hits": 0, "traps": 0, "held": 0, "allocs": 0, "releases": 0, "nulls": 0, "lost": 0, "unleft": 0, "covered": 0, "skipped": 0}
+res = {"armed": 0, "arm": None, "hits": [], "errors": [], "end": None, "stops": 0, "truncated": False, "cut": False, "started": False, "at_hits": 0, "traps": 0, "held": 0, "allocs": 0, "releases": 0, "nulls": 0, "lost": 0, "unleft": 0, "reused": 0, "plain": 0, "shared_hits": 0, "bookkeeping": 0, "blocks": [], "blocks_unrecorded": 0}
 # The token is kept in the debugger alone.
 state = {"event": None, "exited": False, "token": None}
 watches = []
 # Per thread, the entries of the watched function whose return has not
-# been seen (block mode): allocations are followed while any thread has one.
-inside = {}
-# The blocks the allocator handed out while they were followed (block
-# mode), the most recent last: bytes that lie in one are that block's.
-blocks = []
-MAX_BLOCKS = 256
-# How deep a stack is read for the watched function.
-MAX_WALK = 1 << 16
+# been seen (block mode): allocations are followed while a thread is inside
+# it. Each entry is its own object, which the return that ends it removes.
+entries = {}
+# The followed blocks no later block was handed out over (block mode), by
+# their first byte, the starts in order: bytes that lie in one are its own
+# too. The allocator hands out no live bytes twice, so a block handed out
+# over one ends it. Each followed block's account, by its ordinal.
+live = {}
+live_starts = []
+accounts = {}
+# How many followed blocks the record lists, and how many of the hits in
+# bytes another followed block holds (shared) it keeps; bounded by the
+# stops a run is allowed, two for each followed block.
+MAX_BLOCKS = 2048
+MAX_SHARED = 32
+# How deep a thread's stack is read for the watched function: deeper, the
+# function is taken to be on it while the thread has an entry.
+MAX_WALK = 32
 
 
 def note(message):
@@ -121,6 +143,21 @@ def alive():
     return not state["exited"] and gdb.selected_inferior().pid != 0
 
 
+def own_name(name):
+    """A function's name as the facts give it: its last component, without
+    a C++ scope, template arguments or parameters."""
+    name = name or "?"
+    depth = start = 0
+    for i, c in enumerate(name):
+        if c in "<(":
+            depth += 1
+        elif c in ">)":
+            depth -= 1
+        elif depth == 0 and name.startswith("::", i):
+            start = i + 2
+    return name[start:].split("<")[0].split("(")[0] or name
+
+
 def frames(limit=MAX_FRAMES):
     out = []
     try:
@@ -130,7 +167,7 @@ def frames(limit=MAX_FRAMES):
     while frame is not None and len(out) < limit:
         try:
             sal = frame.find_sal()
-            out.append({"function": frame.name() or "?", "file": sal.symtab.fullname() if sal.symtab else "", "line": int(sal.line or 0)})
+            out.append({"function": own_name(frame.name()), "file": sal.symtab.fullname() if sal.symtab else "", "line": int(sal.line or 0)})
             frame = frame.older()
         except gdb.error:
             break
@@ -162,7 +199,11 @@ def drop(watch):
         watches.remove(watch)
 
 
-def arm(info):
+def arm(info, shared=()):
+    """Watch the bytes next to an object's edge. In block mode `info`
+    carries the block's ordinal (`call`), and `shared` the followed blocks
+    those bytes lie in. A watch the slots have no room for any more is
+    dropped, the oldest first, and its block's account says when."""
     side = SPEC.get("side", "after")
     edge = info["address"] if side == "before" else info["address"] + info["size"]
     start, n = span(edge, side)
@@ -172,8 +213,12 @@ def arm(info):
     for watch in watches:
         if watch["start"] == start and watch["n"] == n:
             watch["arm"] = info
-            return
+            watch["shared"].update(shared)
+            return True
     while len(watches) >= SLOTS:
+        account = accounts.get(watches[0]["arm"].get("call"))
+        if account is not None and account["until"] is None:
+            account["until"] = info.get("call")
         drop(watches[0])
     try:
         # A released block is watched for reads as well as writes.
@@ -182,9 +227,11 @@ def arm(info):
         if bp.type not in (gdb.BP_HARDWARE_WATCHPOINT, gdb.BP_ACCESS_WATCHPOINT):
             bp.delete()
             raise gdb.error("no hardware watchpoint is available here")
-        watches.append({"bp": bp, "start": start, "n": n, "snap": read(start, n), "arm": info})
+        watches.append({"bp": bp, "start": start, "n": n, "snap": read(start, n), "arm": info, "shared": set(shared)})
+        return True
     except gdb.error as e:
         note("could not watch %#x: %s" % (start, e))
+        return False
 
 
 def function_block(frame):
@@ -278,9 +325,10 @@ class Return(gdb.Breakpoint):
     passed again before the call is made again, where every round of a
     loop in the caller joins), and deleted at the program's next stop."""
 
-    def __init__(self, made, role, size=0, block=None):
+    def __init__(self, made, role, size=0, block=None, entry=None, call=0):
         super().__init__("*0x%x" % int(made.pc()), internal=True)
         self.lwp, self.sp, self.role, self.size, self.block = gdb.selected_thread().ptid[1], int(made.read_register("sp")), role, size, block
+        self.entry, self.call = entry, call
         self.pointer, self.done = None, False
         try:
             # Its thread's alone: gdb asks no other thread's stop of it.
@@ -298,7 +346,11 @@ class Return(gdb.Breakpoint):
             return False
         self.done = True
         if self.role == "leave":
-            inside[self.lwp] = max(0, inside.get(self.lwp, 0) - 1)
+            mine = entries.get(self.lwp, [])
+            for i, entry in enumerate(mine):
+                if entry is self.entry:
+                    del mine[i]
+                    break
             take_out(self)
             spent.append(self)
             return False
@@ -333,43 +385,77 @@ def take_out(bp):
         note("a breakpoint could not be taken out in its own stop: %s" % e)
 
 
-def in_watched():
-    """Whether the watched function is on the stack of the thread that
-    stopped: a frame of its name, one the compiler inlined among them. A
-    stack deeper than MAX_WALK frames is taken to hold it, as one whose
-    reading stops short does not."""
+def thread_inside(lwp):
+    """Whether the selected thread is inside the watched function: it has
+    an entry whose return was not seen, and a frame of the function's name,
+    one the compiler inlined among them, is on its stack within MAX_WALK
+    frames (deeper, the function is taken to be on it). The stack grows
+    down, so a frame shallower than every entry's (its stack pointer
+    higher) holds none of them below it: a thread stopped there, or whose
+    walk reaches such a frame without meeting the function, left it where
+    no return was seen (inlined there, or by a jump), and its entries are
+    over. One whose stack cannot be read on keeps them, and is not taken to
+    be inside."""
+    mine = entries.get(lwp)
+    if not mine:
+        return False
+    top = max(entry["sp"] for entry in mine)
     try:
         frame = gdb.newest_frame()
+        above = int(frame.read_register("sp")) > top
     except gdb.error:
         return False
     depth = 0
-    while frame is not None:
-        if frame.name() == SPEC["at"]:
+    while frame is not None and not above:
+        if own_name(frame.name()) == SPEC["at"]:
             return True
         depth += 1
         if depth >= MAX_WALK:
             return True
         try:
             frame = frame.older()
+            above = frame is not None and int(frame.read_register("sp")) > top
         except gdb.error:
             return False
+    entries[lwp] = []
     return False
 
 
+def other_inside(me):
+    """Whether another thread than `me` is inside the watched function (an
+    allocation made while it runs there, a worker's it waits for): `me` is
+    selected again after."""
+    try:
+        for thread in gdb.selected_inferior().threads():
+            lwp = thread.ptid[1]
+            if lwp == me.ptid[1] or not entries.get(lwp):
+                continue
+            thread.switch()
+            if thread_inside(lwp):
+                return True
+        return False
+    finally:
+        me.switch()
+
+
 def following_allocations():
-    """Allocations are followed while a thread is inside the watched
+    """Allocations are followed while a thread has an entry of the watched
     function: its breakpoint is changed only while the program is stopped."""
-    on = any(inside.values())
+    on = any(entries.values())
     if alloc_bp is not None and alloc_bp.enabled != on:
         alloc_bp.enabled = on
 
 
 def at_block():
     lwp = gdb.selected_thread().ptid[1]
-    inside[lwp] = inside.get(lwp, 0) + 1
+    frame = gdb.newest_frame()
+    # Where its frame is: a frame of the thread's deeper than it has a lower
+    # stack pointer.
+    entry = {"sp": int(frame.read_register("sp"))}
+    entries.setdefault(lwp, []).append(entry)
     following_allocations()
     try:
-        following(gdb.newest_frame(), "leave")
+        following(frame, "leave", entry=entry)
     except (ValueError, gdb.error):
         # Inlined where its breakpoint caught it: no call entered it and no
         # return ends it. Its thread's next allocation outside it ends its
@@ -378,25 +464,24 @@ def at_block():
 
 
 def on_alloc():
+    call = 0
     if SPEC["mode"] == "block":
-        lwp = gdb.selected_thread().ptid[1]
-        if not in_watched():
-            # Not made while the watched function runs. On a thread that
-            # entered it, its entries are over: it returned where no return
-            # was seen (inlined there, or left by a jump).
-            if inside.get(lwp):
-                inside[lwp] = 0
-                following_allocations()
+        me = gdb.selected_thread()
+        if not thread_inside(me.ptid[1]) and not other_inside(me):
+            # Not made while the watched function runs, on this thread or
+            # another; an entry it found over no longer keeps following on.
+            following_allocations()
             return
         # Made while the watched function runs: its block is watched once
         # the allocator returns it.
         res["allocs"] += 1
+        call = res["allocs"]
     frame = gdb.newest_frame()
     try:
         size = 1
         for name in SPEC.get("size", []):
             size *= parameter(frame, name)
-        following(frame, "returned", size=size)
+        following(frame, "returned", size=size, call=call)
     except gdb.error as e:
         # A call whose block cannot be known (the allocator inlined where
         # its breakpoint caught it, its size unread): a block it hands out
@@ -424,23 +509,65 @@ def on_return(bp):
             alloc_bp.enabled = False
         return
     size = max(bp.size, 1)
-    # A watched edge that the new block covers is that block's own memory
-    # from now on: its stores are not past an earlier block.
-    for watch in list(watches):
-        if overlaps(watch["start"], watch["n"], bp.pointer, size):
-            res["covered"] += 1
-            drop(watch)
+    # A followed block this one is handed out over is over: the allocator
+    # handed its memory out again. Its watch says nothing more.
+    for block in live_in(bp.pointer, size):
+        forget(block)
+        res["reused"] += 1
+        account = accounts.get(block["call"])
+        if account is not None and account["until"] is None:
+            account["until"] = bp.call
+        for watch in list(watches):
+            if watch["arm"].get("call") == block["call"]:
+                drop(watch)
+    # A watched edge whose bytes this block holds is shared with it from now
+    # on: a store there may be this block's own.
+    for watch in watches:
+        if overlaps(watch["start"], watch["n"], bp.pointer, size) and bp.call not in watch["shared"]:
+            watch["shared"].add(bp.call)
+            account = accounts.get(watch["arm"].get("call"))
+            if account is not None:
+                account["shared"].append(bp.call)
     side = SPEC.get("side", "after")
     start, n = span(bp.pointer if side == "before" else bp.pointer + bp.size, side)
-    known = [b for b in blocks if overlaps(start, n, b[0], b[1])]
-    blocks.append((bp.pointer, size))
-    del blocks[:-MAX_BLOCKS]
-    if known:
-        # The edge lies in another block the allocator handed out: a store
-        # there is that block's, and is not watched.
-        res["skipped"] += 1
-        return
-    arm({"address": bp.pointer, "size": bp.size, "allocator": SPEC["allocator"]})
+    partners = [block["call"] for block in live_in(start, n)]
+    remember(bp.pointer, size, bp.call)
+    account = {"call": bp.call, "size": bp.size, "shared": list(partners), "until": None, "watched": False}
+    accounts[bp.call] = account
+    if len(res["blocks"]) < MAX_BLOCKS:
+        res["blocks"].append(account)
+    else:
+        res["blocks_unrecorded"] += 1
+    account["watched"] = arm({"address": bp.pointer, "size": bp.size, "allocator": SPEC["allocator"], "call": bp.call}, shared=partners)
+
+
+def live_in(start, n):
+    """The live followed blocks that hold any of the bytes [start,
+    start+n): disjoint, so those that do lie together in start order."""
+    import bisect
+    out = []
+    i = bisect.bisect_left(live_starts, start + n) - 1
+    while i >= 0:
+        block = live[live_starts[i]]
+        if block["start"] + block["size"] <= start:
+            break
+        out.append(block)
+        i -= 1
+    return out
+
+
+def remember(start, size, call):
+    import bisect
+    bisect.insort(live_starts, start)
+    live[start] = {"start": start, "size": size, "call": call}
+
+
+def forget(block):
+    import bisect
+    i = bisect.bisect_left(live_starts, block["start"])
+    if i < len(live_starts) and live_starts[i] == block["start"]:
+        del live_starts[i]
+    live.pop(block["start"], None)
 
 
 def on_release():
@@ -481,11 +608,43 @@ def on_returned(bp):
             pass
 
 
+def by_allocator(stack):
+    """Whether a store was made by the allocator's own code, under the
+    watched function: its frame comes before any of the function's."""
+    for frame in stack:
+        if frame["function"] == SPEC["at"]:
+            return False
+        if frame["function"] == SPEC.get("allocator"):
+            return True
+    return False
+
+
 def on_hit(watch):
     now = read(watch["start"], watch["n"])
     changed = [i for i in range(watch["n"]) if now[i] != watch["snap"][i]]
     watch["snap"] = now
-    res["hits"].append({"address": watch["start"], "length": watch["n"], "changed": changed, "frames": frames(), "arm": watch["arm"]})
+    stack = frames()
+    # With the allocator calls lost before it, and how many blocks had been
+    # followed when it came.
+    hit = {"address": watch["start"], "length": watch["n"], "changed": changed, "frames": stack, "arm": watch["arm"], "lost": res["lost"], "allocs": res["allocs"]}
+    if SPEC["mode"] == "block":
+        if watch["shared"]:
+            hit["shared"] = sorted(watch["shared"])
+        if by_allocator(stack):
+            # The allocator's own store (a header): counted apart, and the
+            # first few kept, so that it does not end the run.
+            hit["bookkeeping"] = True
+            res["bookkeeping"] += 1
+            if res["bookkeeping"] <= MAX_HITS:
+                res["hits"].append(hit)
+            return
+        if watch["shared"]:
+            res["shared_hits"] += 1
+            if res["shared_hits"] <= MAX_SHARED:
+                res["hits"].append(hit)
+            return
+    res["plain"] += 1
+    res["hits"].append(hit)
 
 
 ARGUMENT_REGISTERS = {"aarch64": ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"], "x86-64": ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]}
@@ -647,8 +806,11 @@ def main():
                 spent.pop().delete()
             except (gdb.error, RuntimeError):
                 pass
+        switched_off = False
         if SPEC["mode"] == "block":
+            was_on = alloc_bp is not None and alloc_bp.enabled
             following_allocations()
+            switched_off = was_on and not alloc_bp.enabled
         if isinstance(event, gdb.SignalEvent):
             if event.stop_signal in FATAL:
                 # Where the script stops following the run: the signal and its
@@ -674,7 +836,9 @@ def main():
             res["end"] = {"signal": "SIGTRAP", "frames": frames(8)}
             break
         else:
-            for bp in getattr(event, "breakpoints", []):
+            hit_by = getattr(event, "breakpoints", [])
+            before = (res["allocs"], res["lost"])
+            for bp in hit_by:
                 try:
                     if isinstance(bp, Return):
                         on_returned(bp)
@@ -696,7 +860,12 @@ def main():
                                 on_hit(watch)
                 except gdb.error as e:
                     note(e)
-            if len(res["hits"]) >= MAX_HITS:
+            if switched_off and len(hit_by) == 1 and hit_by[0].number == alloc_bp.number and (res["allocs"], res["lost"]) == before:
+                # A stop of the allocator's after the watched function
+                # returned, which only turned following off: it counts for
+                # none of the stops allowed.
+                res["stops"] -= 1
+            if res["plain"] >= MAX_HITS or res["shared_hits"] > MAX_SHARED:
                 res["truncated"] = True
                 break
         if not step("continue"):

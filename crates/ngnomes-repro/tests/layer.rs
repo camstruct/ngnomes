@@ -2299,11 +2299,6 @@ async fn live_a_use_after_the_projects_own_release_is_seen_under_the_debugger() 
     fs::remove_dir_all(&root).ok();
 }
 
-/// The project's arena: its constructor is a sibling call into the
-/// allocator (a jump, built at -O2, as a project's own build may build it
-/// after the variant's flags), and its copy writes as many bytes as it is
-/// told into a block of the size it asks for: past the block, inside the
-/// arena, where no sanitizer looks.
 /// The project's arena and a watched function that leaves by the project's
 /// error jump on a bad input, before it fills its block; after it the
 /// project takes blocks of its own.
@@ -2495,8 +2490,8 @@ struct rec *parse_pairs(const long *in, size_t count) {
 }
 "#;
 /// Parses the number of pairs its first argument names, once, in the
-/// middle of as many rounds of its own loop as the second names: where the
-/// parse returns, every round of the loop joins.
+/// middle of as many rounds of its own loop as the second names: the parse
+/// returns to the loop's test, which every round passes.
 const OBS_REC_MAIN: &str = r#"#include <stdio.h>
 #include <stdlib.h>
 struct rec { long key; long val; };
@@ -2506,10 +2501,10 @@ int main(int argc, char **argv) {
     long in[4] = {11, 22, 33, 44};
     size_t count = argc > 1 ? (size_t)atoi(argv[1]) : 1;
     long rounds = argc > 2 ? atol(argv[2]) : 1, at = rounds / 2;
-    for (long i = 0; i < rounds; i++) {
-        if (i == at)
-            parse_pairs(in, count);
+    for (long i = 0; i < rounds;) {
         sink += i;
+        if (++i == at + 1)
+            parse_pairs(in, count);
     }
     printf("%ld\n", (long)sink);
     return 0;
@@ -2724,7 +2719,7 @@ async fn live_a_watched_function_left_by_a_jump_follows_no_later_allocation() {
     let Some(o) = observe_live("jump", &[("src/lj.c", OBS_LJ_C)], &[("pool_alloc", RoleKind::Allocator)], "copy", CweFamily::Spatial, OBS_LJ_MAIN).await else { return };
     let build = "cc $NGNOMES_CFLAGS -c src/lj.c -o .ngnomes-repro/lj.o && cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c .ngnomes-repro/lj.o -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
     let (record, status, text) = o.run(build, &past_a_block("copy", ".ngnomes-repro/repro 0"), ".ngnomes-repro/repro 1").await;
-    assert!(!record.matched_expected && status == ObservationStatus::NotHeld, "{text}");
+    assert!(!record.matched_expected && status == ObservationStatus::NotHeld && text.contains("the watch was set 2 time(s) on the triggering run"), "the blocks taken after the jump were not followed: {text}");
     o.done().await;
     let Some(o) = observe_live("recover", &[("src/doc.c", OBS_DOC_C)], &[("pool_alloc", RoleKind::Allocator)], "copy_record", CweFamily::Spatial, OBS_DOC_MAIN).await else { return };
     let build = "cc $NGNOMES_CFLAGS -c src/doc.c -o .ngnomes-repro/doc.o && cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c .ngnomes-repro/doc.o -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
@@ -2753,33 +2748,397 @@ async fn live_an_inlined_watched_function_ends_with_its_threads_next_allocation(
     o.done().await;
 }
 
-/// An arena hands its next block out where the last one ends: the watched
-/// function's stores into a record of its own are no write past the record
-/// before it. The watch on the first is lifted when the second is handed
-/// out over the bytes it watches. The parse is made once in the middle of
-/// twenty million rounds of the driver's loop, which join where it
-/// returns: its return is taken out of the code once seen, or every round
-/// would stop under the debugger. And watched before its start, the second
-/// record's edge lies in the first: it is not watched, and the run's
-/// silence says nothing of it.
+/// An arena hands its next block out where the last one ends: the bytes
+/// past a record are the next record's too, and a store there may be its
+/// own. A control run that hands out the same blocks and stores there from
+/// the same code as often shows that it is: the run is silent. One that
+/// hands out fewer blocks cannot tell, and the run decides nothing. The
+/// parse is made once in the middle of twenty million rounds of the
+/// driver's loop, which come back to where it returns: its return is taken
+/// out of the code once seen, or every round would stop under the debugger.
 #[tokio::test]
 async fn live_the_next_block_of_an_arena_is_its_own() {
-    use ngnomes_core::domain::{ObservationStatus, RoleKind, StatePrediction, WatchSide, WatchedObject};
+    use ngnomes_core::domain::{ObservationStatus, RoleKind};
     let Some(o) = observe_live("adjacent", &[("src/rec.c", OBS_REC_C)], &[("pool_alloc", RoleKind::Allocator)], "parse_pairs", CweFamily::Spatial, OBS_REC_MAIN).await else { return };
     let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/rec.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
-    let (record, status, text) = o.run(build, &past_a_block("parse_pairs", ".ngnomes-repro/repro 1 20000000"), ".ngnomes-repro/repro 2 20000000").await;
-    assert!(!record.matched_expected && status == ObservationStatus::NotHeld && text.contains("1 watch(es) were lifted so"), "{text}");
-    let before = ngnomes_repro::observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "parse_pairs".into(), object: WatchedObject::Block { allocator: "pool_alloc".into(), size: vec!["n".into()] }, side: WatchSide::Before }, control_run: ".ngnomes-repro/repro 1".into() };
-    let (record, status, text) = o.run("", &before, ".ngnomes-repro/repro 2").await;
-    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("lay in another block it had handed out"), "{text}");
+    let (record, status, text) = o.run(build, &past_a_block("parse_pairs", ".ngnomes-repro/repro 2 20000000"), ".ngnomes-repro/repro 2 20000000").await;
+    assert!(!record.matched_expected && status == ObservationStatus::NotHeld && text.contains("that block's own stores"), "{text}");
+    let (record, status, text) = o.run("", &past_a_block("parse_pairs", ".ngnomes-repro/repro 1"), ".ngnomes-repro/repro 2").await;
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("the control run's block #1 had no block #2 in the bytes next to it"), "{text}");
+    o.done().await;
+}
+
+/// A record whose tag the arena hands out right after it, before its items
+/// are copied: the copy past the record lands in the tag's first bytes,
+/// which the control run, handing out the same blocks, leaves alone.
+const OBS_TAGGED_C: &str = r#"#include <stddef.h>
+#include <string.h>
+static char arena[4096];
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += n; return p; }
+struct rec { int count; int items[4]; };
+__attribute__((noinline)) struct rec *parse_rec(const int *in, int n)
+{
+    struct rec *r = pool_alloc(sizeof *r);
+    char *tag = pool_alloc(8);
+    memset(tag, 0, 8);
+    r->count = n;
+    for (int i = 0; i < n; i++)
+        r->items[i] = in[i];
+    return r;
+}
+"#;
+const OBS_TAGGED_MAIN: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+void *parse_rec(const int *in, int n);
+int main(int argc, char **argv)
+{
+    int in[8] = {11, 22, 33, 44, 55, 66, 77, 88};
+    int n = argc > 1 ? atoi(argv[1]) : 4;
+    parse_rec(in, n);
+    printf("parsed %d\n", n);
+    return 0;
+}
+"#;
+/// Fields of eight bytes from the arena, each with a marker at the
+/// position its input names: position 0 is the byte before the field,
+/// which lies in the field before it.
+const OBS_FIELDS_C: &str = r#"#include <stddef.h>
+static char arena[4096];
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += n; return p; }
+__attribute__((noinline)) int parse_fields(const unsigned char *in, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        size_t len = in[2 * i];
+        int pos = in[2 * i + 1];
+        char *f = pool_alloc(len);
+        for (size_t k = 0; k < len; k++)
+            f[k] = (char)('a' + i);
+        f[pos - 1] = '!';
+    }
+    return (int)count;
+}
+"#;
+const OBS_FIELDS_MAIN: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+int parse_fields(const unsigned char *in, size_t count);
+int main(int argc, char **argv)
+{
+    unsigned char in[4] = {8, 1, 8, (unsigned char)(argc > 1 ? atoi(argv[1]) : 1)};
+    printf("%d fields\n", parse_fields(in, 2));
+    return 0;
+}
+"#;
+
+/// A write past a block into bytes a block the arena handed out next to
+/// it holds: an overrun of a record into its tag, handed out before the
+/// copy, and a marker written before a field, in the field before it. The
+/// control run hands out the same blocks and does not write there: held.
+#[tokio::test]
+async fn live_a_write_into_the_next_block_or_the_one_before_is_held() {
+    use ngnomes_core::domain::{ObservationStatus, RoleKind, StatePrediction, WatchSide, WatchedObject};
+    let Some(o) = observe_live("tagged", &[("src/rec.c", OBS_TAGGED_C)], &[("pool_alloc", RoleKind::Allocator)], "parse_rec", CweFamily::Spatial, OBS_TAGGED_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/rec.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("parse_rec", ".ngnomes-repro/repro 4"), ".ngnomes-repro/repro 5").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held && text.contains("Those bytes lie in block #2 the allocator handed out too"), "{text}");
+    o.done().await;
+    let Some(o) = observe_live("fields", &[("src/fields.c", OBS_FIELDS_C)], &[("pool_alloc", RoleKind::Allocator)], "parse_fields", CweFamily::Spatial, OBS_FIELDS_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/fields.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let before = ngnomes_repro::observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "parse_fields".into(), object: WatchedObject::Block { allocator: "pool_alloc".into(), size: vec!["n".into()] }, side: WatchSide::Before }, control_run: ".ngnomes-repro/repro 1".into() };
+    let (record, status, text) = o.run(build, &before, ".ngnomes-repro/repro 0").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held && text.contains("just before the start of the 8-byte block") && text.contains("Those bytes lie in block #1"), "{text}");
+    o.done().await;
+}
+
+/// An arena reset after each record: the second record's block is handed
+/// out over the first's, which ends the first, and its copy past it is
+/// watched as any.
+const OBS_RESET_C: &str = r#"#include <stddef.h>
+static char arena[4096];
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += n; return p; }
+__attribute__((noinline)) void pool_reset(void) { used = 0; }
+__attribute__((noinline)) char *parse_record(const unsigned char *rec, size_t len)
+{
+    size_t n = rec[0];
+    char *name = pool_alloc(n);
+    for (size_t i = 0; i + 1 < len; i++)
+        name[i] = (char)rec[1 + i];
+    return name;
+}
+int parse_all(const unsigned char *buf, size_t size)
+{
+    size_t off = 0;
+    int count = 0;
+    while (off < size) {
+        size_t len = buf[off];
+        parse_record(buf + off + 1, len);
+        pool_reset();
+        off += 1 + len;
+        count++;
+    }
+    return count;
+}
+"#;
+/// Two records: declared d1 with b1 bytes, then declared d2 with b2.
+const OBS_RESET_MAIN: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int parse_all(const unsigned char *buf, size_t size);
+int main(int argc, char **argv)
+{
+    unsigned char buf[512];
+    size_t n = 0;
+    if (argc < 5)
+        return 2;
+    size_t d1 = atoi(argv[1]), b1 = atoi(argv[2]), d2 = atoi(argv[3]), b2 = atoi(argv[4]);
+    buf[n++] = (unsigned char)(1 + b1);
+    buf[n++] = (unsigned char)d1;
+    memset(buf + n, 'H', b1);
+    n += b1;
+    buf[n++] = (unsigned char)(1 + b2);
+    buf[n++] = (unsigned char)d2;
+    memset(buf + n, 'D', b2);
+    n += b2;
+    printf("%d records\n", parse_all(buf, n));
+    return 0;
+}
+"#;
+
+/// An arena reset between records hands a smaller block out where a larger
+/// one was: the larger one is over, and the smaller one's edge, in its
+/// former bytes, is watched as any. Its overrun is held, against a control
+/// of the same records and against one of small records only, whose
+/// blocks are laid out otherwise.
+#[tokio::test]
+async fn live_a_block_handed_out_again_after_a_reset_is_watched_anew() {
+    use ngnomes_core::domain::{ObservationStatus, RoleKind};
+    let Some(o) = observe_live("reset", &[("src/msg.c", OBS_RESET_C)], &[("pool_alloc", RoleKind::Allocator)], "parse_record", CweFamily::Spatial, OBS_RESET_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/msg.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("parse_record", ".ngnomes-repro/repro 32 32 8 8"), ".ngnomes-repro/repro 32 32 8 12").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held && text.contains("past the end of the 8-byte block"), "{text}");
+    let (record, status, text) = o.run("", &past_a_block("parse_record", ".ngnomes-repro/repro 8 8 8 8"), ".ngnomes-repro/repro 32 32 8 12").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held, "the first record's block is over once the second is handed out over it: {text}");
+    o.done().await;
+}
+
+/// Records whose node the project takes outside the watched function and
+/// whose payload it takes inside: once the function has returned, the
+/// next node's allocation stops the program only to turn following off.
+const OBS_RECORDS_C: &str = r#"#include <stddef.h>
+#include <string.h>
+static char arena[1 << 22];
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += n; return p; }
+__attribute__((noinline)) char *copy(const char *s, size_t n)
+{
+    char *d = pool_alloc(n);
+    memcpy(d, s, n);
+    return d;
+}
+__attribute__((noinline)) void parse(const char *s, size_t n, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        char **node = pool_alloc(sizeof(char *) * 2);
+        node[1] = copy(s, n);
+    }
+}
+"#;
+const OBS_RECORDS_MAIN: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+void parse(const char *s, size_t n, size_t count);
+int main(int argc, char **argv)
+{
+    size_t count = argc > 1 ? (size_t)atoi(argv[1]) : 10;
+    parse("0123456789abcdef", 16, count);
+    printf("done\n");
+    return 0;
+}
+"#;
+
+/// A stop of the allocator's that only turns following off, after the
+/// watched function returned, counts for none of the stops allowed: five
+/// thousand five hundred records, three stops each that count and one
+/// that does not, are followed to the end.
+#[tokio::test]
+async fn live_a_stop_that_only_turns_following_off_counts_for_none() {
+    use ngnomes_core::domain::{ObservationStatus, RoleKind};
+    let Some(o) = observe_live("records", &[("src/recs.c", OBS_RECORDS_C)], &[("pool_alloc", RoleKind::Allocator)], "copy", CweFamily::Spatial, OBS_RECORDS_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/recs.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("copy", ".ngnomes-repro/repro 5500"), ".ngnomes-repro/repro 5500").await;
+    assert!(!record.matched_expected && status == ObservationStatus::NotHeld && text.contains("exited with status 0"), "{text}");
+    o.done().await;
+}
+
+/// An arena whose blocks each carry a header with their size, which the
+/// allocator writes onto the previous block's watched edge at every
+/// allocation.
+const OBS_HDR_C: &str = r#"#include <stddef.h>
+static char arena[1 << 16];
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n)
+{
+    size_t *h = (size_t *)(arena + used);
+    *h = n;
+    used += sizeof *h + ((n + 7) & ~(size_t)7);
+    return h + 1;
+}
+__attribute__((noinline)) int parse_names(int count, int last)
+{
+    for (int i = 0; i < count; i++) {
+        char *b = pool_alloc(8);
+        int len = i == count - 1 ? last : 8;
+        for (int k = 0; k < len; k++)
+            b[k] = (char)('a' + i);
+    }
+    return count;
+}
+"#;
+const OBS_HDR_MAIN: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+int parse_names(int count, int last);
+int main(int argc, char **argv)
+{
+    if (argc < 3)
+        return 2;
+    printf("%d names\n", parse_names(atoi(argv[1]), atoi(argv[2])));
+    return 0;
+}
+"#;
+
+/// The allocator's own stores (a header before each block) land on the
+/// previous block's watched edge at every allocation: they are its own,
+/// and do not end the run. An overrun of the twelfth block is held.
+#[tokio::test]
+async fn live_the_allocators_own_headers_do_not_end_the_run() {
+    use ngnomes_core::domain::{ObservationStatus, RoleKind};
+    let Some(o) = observe_live("headers", &[("src/hdr.c", OBS_HDR_C)], &[("pool_alloc", RoleKind::Allocator)], "parse_names", CweFamily::Spatial, OBS_HDR_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/hdr.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("parse_names", ".ngnomes-repro/repro 12 8"), ".ngnomes-repro/repro 12 12").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held && text.contains("parse_names() at src/hdr.c:"), "{text}");
+    o.done().await;
+}
+
+/// The watched function has a worker thread take its record's block from
+/// the arena, waits for it, then copies into the block.
+const OBS_WORKER_C: &str = r#"#include <pthread.h>
+#include <stddef.h>
+static char arena[1 << 16];
+static size_t used;
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+__attribute__((noinline)) void *pool_alloc(size_t n)
+{
+    pthread_mutex_lock(&mu);
+    void *p = arena + used;
+    used += n;
+    pthread_mutex_unlock(&mu);
+    return p;
+}
+struct job { size_t n; char *out; };
+static void *worker(void *a)
+{
+    struct job *j = a;
+    j->out = pool_alloc(j->n);
+    return 0;
+}
+__attribute__((noinline)) char *copy(const char *s, size_t n, size_t m)
+{
+    struct job j = { n, 0 };
+    pthread_t t;
+    pthread_create(&t, 0, worker, &j);
+    pthread_join(t, 0);
+    for (size_t i = 0; i < m; i++)
+        j.out[i] = s[i];
+    return j.out;
+}
+"#;
+const OBS_WORKER_MAIN: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+char *copy(const char *s, size_t n, size_t m);
+int main(int argc, char **argv)
+{
+    char s[64] = "0123456789abcdef0123456789abcdef";
+    size_t m = argc > 1 ? (size_t)atoi(argv[1]) : 8;
+    char *d = copy(s, 8, m);
+    printf("%c\n", d[0]);
+    return 0;
+}
+"#;
+
+/// A block a worker thread takes while the watched function waits for it
+/// is taken while the function runs, and followed: its overrun is held.
+#[tokio::test]
+async fn live_a_block_a_worker_takes_while_the_function_waits_is_followed() {
+    use ngnomes_core::domain::{ObservationStatus, RoleKind};
+    let Some(o) = observe_live("worker", &[("src/mt.c", OBS_WORKER_C)], &[("pool_alloc", RoleKind::Allocator)], "copy", CweFamily::Spatial, OBS_WORKER_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS -pthread .ngnomes-repro/repro.c src/mt.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("copy", ".ngnomes-repro/repro 8"), ".ngnomes-repro/repro 9").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held && text.contains("copy() at src/mt.c:"), "{text}");
+    o.done().await;
+}
+
+/// The watched function out of line: it returns normally, and the twenty-
+/// five thousand allocations after it are not followed, so the control is
+/// followed to its end within the stops allowed.
+#[tokio::test]
+async fn live_allocations_after_the_watched_function_returns_are_not_followed() {
+    use ngnomes_core::domain::{ObservationStatus, RoleKind};
+    let source = OBS_INL_C.replace("static char *copy(", "__attribute__((noinline)) static char *copy(");
+    let Some(o) = observe_live("returned", &[("src/pool.c", &source)], &[("pool_alloc", RoleKind::Allocator)], "copy", CweFamily::Spatial, OBS_INL_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS -c src/pool.c -o .ngnomes-repro/pool.o && cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c .ngnomes-repro/pool.o -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("copy", ".ngnomes-repro/repro 8 25000"), ".ngnomes-repro/repro 9 25000").await;
+    let newest = o.stops_in("copy", ".ngnomes-repro/repro 8 1").await;
+    assert!(newest.contains("newest copy called"), "copy is out of line: {newest}");
+    assert!(record.matched_expected && status == ObservationStatus::Held, "{text}");
+    o.done().await;
+}
+
+/// A C++ method, which the debugger names with its class and namespace:
+/// its frames are read by the name the facts give it.
+const OBS_METHOD_CC: &str = r#"#include <cstddef>
+#include <cstdio>
+#include <cstring>
+static char arena[1 << 16];
+static size_t used;
+extern "C" __attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += n; return p; }
+namespace lib {
+struct Rec {
+    char *d;
+    __attribute__((noinline)) void copy(const char *s, size_t n) {
+        d = (char *)pool_alloc(n);
+        size_t m = strlen(s);
+        for (size_t i = 0; i < m; i++) d[i] = s[i];
+    }
+};
+}
+int main(int argc, char **argv) {
+    static lib::Rec r;
+    r.copy(argc > 1 ? argv[1] : "abc", 8);
+    printf("%c\n", r.d[0]);
+    return 0;
+}
+"#;
+
+/// The watched function a C++ method, `lib::Rec::copy` in the debugger's
+/// frames and `copy` in the facts: its allocation is followed and its
+/// overrun held.
+#[tokio::test]
+async fn live_a_cpp_method_is_watched_by_the_name_the_facts_give_it() {
+    use ngnomes_core::domain::{ObservationStatus, RoleKind};
+    let Some(o) = observe_live("method", &[("src/rec.cc", OBS_METHOD_CC)], &[("pool_alloc", RoleKind::Allocator)], "copy", CweFamily::Spatial, "int unused;
+").await else { return };
+    let build = "g++ $NGNOMES_CFLAGS src/rec.cc -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("copy", ".ngnomes-repro/repro 0123456"), ".ngnomes-repro/repro 0123456789AB").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held && text.contains("copy() at src/rec.cc:"), "{text}");
     o.done().await;
 }
 
 /// A pool whose allocator is inlined where its breakpoint stops, in the
 /// mode that watches a released block until the allocator hands it out
 /// again: the debugger cannot follow that call to the block it hands out,
-/// so the block's new owner cannot be told from a stale pointer, and the
-/// run decides nothing.
+/// so the block's new owner cannot be told from a stale pointer, and what
+/// comes after the call decides nothing. A stale use made before it stands.
 #[tokio::test]
 async fn live_an_allocator_the_debugger_cannot_follow_decides_nothing() {
     use ngnomes_core::domain::{ObservationStatus, RoleKind, StatePrediction};
@@ -2791,7 +3150,82 @@ async fn live_an_allocator_the_debugger_cannot_follow_decides_nothing() {
     assert!(newest.contains("newest node_new inlined"), "node_new is inlined where its breakpoint stops: {newest}");
     assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("node_new() was called 1 time(s) where the debugger could not follow it to the block it handed out"), "{text}");
     o.done().await;
+    let Some(o) = observe_live("stale", &[("include/pool.h", OBS_CURSOR_H), ("src/pool.c", OBS_CURSOR_C)], &[("node_new", RoleKind::Allocator), ("node_release", RoleKind::Deallocator)], "list_cursor_len", CweFamily::Temporal, OBS_CURSOR_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS -Iinclude .ngnomes-repro/repro.c src/pool.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let plan = ngnomes_repro::observe::Plan { prediction: StatePrediction::AccessAfterRelease { at: "list_cursor_len".into(), release: "node_release".into(), object: "n".into(), allocator: "node_new".into(), size: vec![] }, control_run: ".ngnomes-repro/repro".into() };
+    let (record, status, text) = o.run(build, &plan, ".ngnomes-repro/repro stale").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held && text.contains("list_cursor_len() at src/pool.c:"), "{text}");
+    o.done().await;
 }
+
+/// The pool again, with a cursor: the stale cursor is read, and only then
+/// does the pool hand the released node out again, through the inlined
+/// allocator.
+const OBS_CURSOR_H: &str = r#"#include <stddef.h>
+struct node { struct node *next; char name[24]; };
+struct list { struct node *head; struct node *cursor; };
+void node_release(struct node *n);
+void list_push(struct list *l, const char *name);
+void list_drop_head(struct list *l);
+size_t list_cursor_len(struct list *l);
+"#;
+const OBS_CURSOR_C: &str = r#"#include <stdio.h>
+#include <string.h>
+#include "pool.h"
+static struct node *freelist;
+static char arena[4096];
+static size_t used;
+static inline struct node *node_new(const char *name) {
+    struct node *n;
+    if (freelist) {
+        n = freelist;
+        freelist = n->next;
+    } else {
+        n = (struct node *)(arena + used);
+        used += sizeof *n;
+    }
+    n->next = 0;
+    snprintf(n->name, sizeof n->name, "%s", name);
+    return n;
+}
+void node_release(struct node *n) {
+    n->next = freelist;
+    freelist = n;
+}
+void list_push(struct list *l, const char *name) {
+    struct node *n = node_new(name);
+    n->next = l->head;
+    l->head = n;
+}
+void list_drop_head(struct list *l) {
+    struct node *h = l->head;
+    l->head = h->next;
+    node_release(h);
+}
+size_t list_cursor_len(struct list *l) {
+    size_t k = 0;
+    while (k < sizeof l->cursor->name && l->cursor->name[k])
+        k++;
+    return k + (l->cursor->next != 0);
+}
+"#;
+/// The cursor stays on the dropped head (argument given) or on the node
+/// after it; a node is pushed after the length is read.
+const OBS_CURSOR_MAIN: &str = r#"#include <stdio.h>
+#include "pool.h"
+int main(int argc, char **argv)
+{
+    struct list l = {0};
+    (void)argv;
+    list_push(&l, "alpha");
+    list_push(&l, "beta");
+    l.cursor = argc > 1 ? l.head : l.head->next;
+    list_drop_head(&l);
+    printf("%zu\n", list_cursor_len(&l));
+    list_push(&l, "gamma");
+    return 0;
+}
+"#;
 
 /// An allocator that hands out no block (the request does not fit): the
 /// state cannot be there.
@@ -2805,6 +3239,11 @@ async fn live_an_allocator_that_hands_out_no_block_is_not_held() {
     o.done().await;
 }
 
+/// The project's arena: its constructor is a sibling call into the
+/// allocator (a jump, built at -O2, as a project's own build may build it
+/// after the variant's flags), and its copy writes as many bytes as it is
+/// told into a block of the size it asks for: past the block, inside the
+/// arena, where no sanitizer looks.
 const ARENA_C: &str = "#include <stddef.h>\n#include \"arena.h\"\nstatic char arena[4096];\nstatic size_t used;\n__attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += n; return p; }\n__attribute__((noinline)) void *node_new(size_t n) { return pool_alloc(n); }\n";
 const COPY_C: &str = "#include <stddef.h>\n#include \"arena.h\"\nchar *copy(const char *s, size_t n, size_t m) {\n    char *d = node_new(n);\n    for (size_t i = 0; i < m; i++)\n        d[i] = s[i];\n    return d;\n}\n";
 const ARENA_H: &str = "#include <stddef.h>\nvoid *pool_alloc(size_t n);\nvoid *node_new(size_t n);\nchar *copy(const char *s, size_t n, size_t m);\n";

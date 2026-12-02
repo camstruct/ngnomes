@@ -632,6 +632,23 @@ campaigns into reproduction.
   counts as a miss. UBSan and a fortified C library already report an
   index or a `strcpy` past a fixed member; the watch is for a `memcpy`
   sized past one, a pointer walked past it, and anything in a pool block.
+- **Bytes two blocks share are decided by an aligned control.** An arena
+  hands out its next block where the last one ends, so the bytes past a
+  block are often the next block's own, and the bytes before one the
+  end of the block before it. Lifting the watch when the next block was
+  handed out kept a defect-free parser from being held, but missed every
+  overrun made after it (a record's tag taken before its items were
+  copied); not watching an edge that lay in another block missed every
+  underflow of an arena block but the first. So the edge stays watched,
+  and a store there is the defect's only where the control run handed out
+  the same blocks and did not make it from the same code as often: a
+  control that did shows the store to be the other block's, and one that
+  handed out other blocks decides nothing. Checked on the reviewers'
+  shapes in the measurement image: an overrun into the next block, an
+  underflow into the one before, an arena reset between records, a
+  header arena, a block a worker takes, all held; the defect-free parser
+  against a control of fewer records unobserved, and of as many silent;
+  two fixed trees silent.
 - **What only a misuse of the interface reaches is not reproduced.** A
   reproducer is itself a caller, so it can always produce the misuse. Of
   54 libxml2 advisories waiting to be sent, 43 did not survive a reading

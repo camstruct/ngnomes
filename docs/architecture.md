@@ -1036,7 +1036,7 @@ command and never says whether the state is wrong.
 | Input used as a format | input | gdb breakpoints on the C library's formatted-output functions, fortified variants included | a format carries the canary; the project made the call, with a frame in the candidate's function, its file or on its path; and the function the reproducer called does not itself take a format (variadic, a `va_list`, a format attribute) |
 | A credential at a host the application never named | logic, input | the peer's two listeners | the canary arrives in a credential position at both: an `Authorization`, `Proxy-Authorization` or `Cookie` header, or a `PASS`, `AUTH` or `LOGIN` command, plain or base64; and coverage shows the candidate's function executed |
 | An access after the project's own release | temporal, pointer | a hardware watchpoint on the first eight bytes of a block when the release function returns, on the four most recent releases, lifted when the allocator returns that block again | the named function is on the stack; the project's code made the access; neither the release function nor the allocator's bookkeeping is on the stack; and a control run releases a block the same way and leaves it alone |
-| A write outside an object | spatial, integer, arithmetic | a hardware write watchpoint on the first bytes next to the object's edge, with bounds from the debug information or from the size the allocator was asked for, while no other block the allocator handed out holds those bytes | the project's code makes the write while the named function is on the stack, with a frame in the candidate's function, its file or on its path; the bytes are not the writer's to write (below); and a control run on an input that fits reaches the same watch and shows no such write |
+| A write outside an object | spatial, integer, arithmetic | a hardware write watchpoint on the first bytes next to the object's edge, with bounds from the debug information or from the size the allocator was asked for | the project's code makes the write while the named function is on the stack, with a frame in the candidate's function, its file or on its path; the bytes are not the writer's to write (below); and a control run on an input that fits reaches the same watch and shows no such write, and where another block the allocator handed out holds those bytes too, hands out the same blocks and does not write there from the same code as often |
 
 Whose bytes they are is decided from the facts. For a struct member, the changed
 bytes must belong to another member, to padding or to memory past the struct; the
@@ -1077,17 +1077,18 @@ decides nothing.
 A prediction that holds is recorded as an assertion failure with a `watchpoint`,
 `breakpoint` or `peer` signature. A run that could not be observed (no debugger, the
 object optimised out, no hardware watchpoint, an allocator or release function
-called whose return the debugger did not see, an allocator called where the
-debugger could not follow it to the block it handed out, a block whose edge lay in
-another block the allocator had handed out) is recorded as *unobserved*, which is
-neither a match nor silence. So is a triggering run that shows the state while its
-control does not set it apart (the control never reached the watch, ended on a
-signal, was cut short, shows the same state, or could not tell its blocks apart),
-and a credential that leaked with no coverage to say whose code sent it: nothing
-was decided, and with a fix in, a replay whose triggering run still shows the state
-reads as one that could not run, never as the state gone. An allocator that handed
-out no block, a null pointer, each time it was called sets no state, and the run is
-not held.
+called whose return the debugger did not see, and from the first such call on, an
+allocator called where the debugger could not follow it to the block it handed
+out) is recorded as *unobserved*, which is neither a match nor silence. So is a
+triggering run that shows the state while its control does not set it apart (the
+control never reached the watch, ended on a signal, was cut short, shows the same
+state, did not hand out the same blocks where the write lay in bytes another block
+holds too, or could not follow an allocator call in block mode), and a credential
+that leaked with no coverage to say whose code sent it: nothing was decided, and
+with a fix in, a replay whose triggering run still shows the state reads as one
+that could not run, never as the state gone. An allocator that handed out no
+block, a null pointer, each time it was called sets no state, and the run is not
+held.
 
 A return (the watched function's, the allocator's, the release function's) is
 followed by a breakpoint of the script's own where the frame that made the call
@@ -1096,26 +1097,39 @@ which a project built at `-O2` makes), for that frame's thread and stack pointer
 gdb deletes its own return breakpoints of the other threads at any stop the
 program makes in one, and gdb 15 puts one past a jump where it never fires, or
 fires at the next function's entry for another call. The watched function's is
-taken out in its own stop once seen. An allocation is followed only where the
-watched function is on the allocating thread's stack: one made after the function
-left by a jump (a project's error handling with `longjmp`, to the driver or to the
-function's own caller that recovers record by record), or after a copy of it the
-compiler inlined where its breakpoint caught it, whose return no breakpoint can
-follow, is not, and that thread's next allocation outside the function ends its
-entries. Followed on, the blocks taken after the jump were watched, and the
-function's next run, storing into its own block just past one of them, read as a
-write past it. An allocator or release function the compiler inlined where the
-breakpoint caught it has no return to follow, and is noted: a block such a call
-handed out cannot be told from a watched one (a released block handed out again,
-whose new owner's use is no use after the release), so a run with any decides
-nothing. A watch on a block's edge is lifted when the allocator hands out a later
-block over those bytes, whose stores are that block's own (an arena hands out its
-next block where the last one ends), and a block whose edge lies in another block
-the allocator handed out while followed is not watched. A block handed out before
-the watched function was entered is not known: an edge that lies in one is watched,
-and a store into it reads as one past the watched block unless the control run
-makes it too. Code installs the debugger into the variant image when it is
-missing.
+taken out in its own stop once seen. In block mode an allocation is followed while
+the watched function runs: where it is on the allocating thread's stack (read to a
+few dozen frames, past which it is taken to be there), or on another thread's (a
+worker the function waits for). One made after the function left by a jump (a
+project's error handling with `longjmp`, to the driver or to the function's own
+caller that recovers record by record), or after a copy of it the compiler
+inlined where its breakpoint caught it, whose return no breakpoint can follow, is
+not, and that thread's next allocation outside the function ends its entries.
+
+Every followed block's edge stays watched, the four most recent at a time. The
+bytes past a block can be another followed block's too: an arena hands out its
+next block where the last one ends, and the bytes before a block are the end of
+the one before it. A store there may be that block's own, so a write there is the
+defect's only against a control run that handed out the same blocks (the same
+ordinal and size, the same block in those bytes, watched as far into the run) and
+did not write there from the same code as often; a control that wrote there as
+often shows the triggering run's stores to be the other block's own, and the run
+is silent, and one that handed out other blocks decides nothing. The record lists
+each followed block with its size, the blocks it shares bytes with and until when
+it was watched. A block handed out over a followed one ends that one, and its
+watch: the allocator handed its memory out again (an arena reset between records,
+a free list). The allocator's own stores on a watched edge (the header an arena
+writes before each block) are its bookkeeping, and do not end the run. An
+allocator or release function the compiler inlined where the breakpoint caught it
+has no return to follow, and is noted: a block such a call handed out cannot be
+told from a watched one (a released block handed out again, whose new owner's use
+is no use after the release), so a hit after the first such call decides
+nothing, while one before it stands. A block handed out before the watched
+function was entered is not known: an edge that lies in one is watched as
+unshared, and a store into it reads as one past the watched block unless the
+control run makes it too. Function names are read as the facts give them: a C++
+method's last component. Code installs the debugger into the variant image when
+it is missing.
 
 **Fuzzing** serves a defect reached through bytes the target parses, whose exact
 input a reproducer would otherwise have to reason out. It is off unless
@@ -1786,8 +1800,16 @@ The properties that matter have dedicated tests:
   sampler's first stack is read are refused by `hang::timed`, each by its unit test.
   In a container of the image `NGNOMES_LIVE_IMAGE` names (`tests/layer.rs`), the
   observer under its debugger: an overrun inside an object, a use after the
-  project's own release, and a block the project's allocator hands out through a
-  sibling call, its return followed past the jump.
+  project's own release, a block the project's allocator hands out through a
+  sibling call, its return followed past the jump, and the arena shapes: an overrun
+  into the next block and an underflow into the one before (held against a control
+  that hands out the same blocks), the next record's own stores (silent against
+  such a control, unobserved against one of fewer records), an arena reset between
+  records, a header before each block, a block a worker thread takes, an error jump
+  out of the watched function, the function inlined at -O1 and returning normally
+  before twenty-five thousand allocations, an allocator inlined in released mode
+  (a use before its call held, one after it unobserved), an allocator that hands
+  out no block, and a C++ method.
 - **Nothing in code names a project.** `crates/ngnomes-cli/tests/agnostic.rs` reads
   every source file, outside tests and comments, for the names and symbol prefixes
   of the projects nGnomes has been run on or measured against, and fails when one

@@ -506,15 +506,34 @@ int lib_pump(pump_read rd, void *ctx) {
 }
 ";
 
-/// A driver whose reader's input is empty.
+/// A driver whose reader's input is empty: its first call waits for input
+/// until the seconds its argument names, past the first stop, so that stop
+/// finds the thread in it; every later call finds none and returns at once.
 const PUMPED: &str = "#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
 typedef int (*pump_read)(void *ctx, char *buf, int len);
 int lib_pump(pump_read rd, void *ctx);
+static struct timespec t0;
+static double until;
+static volatile unsigned long work;
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (t.tv_sec - t0.tv_sec) + (t.tv_nsec - t0.tv_nsec) / 1e9; }
 static int empty_read(void *ctx, char *buf, int len) {
+    static int first = 1;
     (void)ctx; (void)buf; (void)len;
+    if (first) {
+        first = 0;
+        for (unsigned long i = 1;; i++) {
+            work += i;
+            if (i % (1UL << 20) == 0 && now() >= until)
+                break;
+        }
+    }
     return 0;
 }
-int main(void) {
+int main(int argc, char **argv) {
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    until = argc > 1 ? strtod(argv[1], 0) : 0;
     printf(\"%d\\n\", lib_pump(empty_read, NULL));
     return 0;
 }
@@ -1717,9 +1736,10 @@ fn own_frames_past_a_jump((two, two_text, two_kept): &(RunRecord, String, Option
 /// project's call is taken out in its own stop, which leaves no trap in
 /// the shared object's code (one taken out from gdb's event loop while the
 /// program ran was now and then left there, and read as the program's own
-/// SIGTRAP). Run until two
-/// first stops are in the callback, at most `tries` times (one run whose
-/// trap was taken out in time says little); every run is returned,
+/// SIGTRAP). The reader's first call runs past the first stop, so every
+/// run's first stop is in it; run until three such runs, at most `tries`
+/// times (one run whose trap was taken out in time says little); every run
+/// is returned,
 /// with the sampler's record where the run kept one: a run is kept only
 /// where it ran out of time, and one a trap left unfinished keeps none.
 async fn pumped(sb: &dyn Sandbox, tries: usize) -> Vec<(RunRecord, String, Option<ngnomes_repro::hang::Raw>)> {
@@ -1728,11 +1748,11 @@ async fn pumped(sb: &dyn Sandbox, tries: usize) -> Vec<(RunRecord, String, Optio
     let mut runs = Vec::new();
     let mut in_callback = 0;
     for _ in 0..tries {
-        let (record, text, kept) = run_case(sb, &t, &build, ".ngnomes-repro/repro", 4, 1, None).await;
+        let (record, text, kept) = run_case(sb, &t, &build, ".ngnomes-repro/repro 3.3", 4, 1, None).await;
         let raw = kept.is_some().then(|| kept_record(&kept));
         in_callback += usize::from(raw.as_ref().is_some_and(|raw| first_in(raw, "empty_read")));
         runs.push((record, text, raw));
-        if in_callback == 2 {
+        if in_callback == 3 {
             break;
         }
     }
