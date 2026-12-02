@@ -525,13 +525,32 @@ pub struct Raw {
     /// SIGSTOP, or a job-control stop it neither catches nor ignores), under
     /// which it would run on: the script stopped following the run there.
     pub held: u64,
-    /// The allocator's calls while the watched function ran whose return
-    /// the script set out to follow (block mode): a run that armed nothing
-    /// with any is no run that never called it.
+    /// The allocator's calls made with the watched function on their
+    /// thread's stack, whose return the script set out to follow (block
+    /// mode): a run that armed nothing with any is no run that never called
+    /// it.
     pub allocs: u64,
     /// The release function's calls with a block whose return the script
     /// set out to follow.
     pub releases: u64,
+    /// Of `allocs`, the calls that returned no block (a null pointer).
+    pub nulls: u64,
+    /// The allocator's calls whose block the script could not know (the
+    /// allocator inlined where its breakpoint caught it, its size unread):
+    /// a block such a call handed out cannot be told from a watched one.
+    pub lost: u64,
+    /// Entries of the watched function the script could not follow to their
+    /// return (inlined where its breakpoint caught it): its thread's next
+    /// allocation outside the function ended them.
+    pub unleft: u64,
+    /// Watches lifted because the allocator handed out a later block over
+    /// the bytes they watched, which are that block's from then on (block
+    /// mode).
+    pub covered: u64,
+    /// Blocks whose edge lay in another block the allocator had handed out,
+    /// where a store is that block's, and that were not watched (block
+    /// mode).
+    pub skipped: u64,
 }
 
 impl Raw {
@@ -961,12 +980,40 @@ fn unarmed(raw: &Raw, p: &StatePrediction) -> Option<(ObservationStatus, String)
         (ObservationStatus::Unobserved, format!("{at}() was entered but the object could not be located: {errors}"))
     } else {
         match object {
-            // Called, and nothing watched: its return was not seen (or it
-            // returned no block), which shows nothing either way.
-            WatchedObject::Block { allocator, .. } if raw.allocs > 0 => (ObservationStatus::Unobserved, format!("{allocator}() was called {} time(s) while {at}() ran, but no block it returned was watched: the debugger did not see it return, or it returned none", raw.allocs)),
+            // Every block it was asked for, none: the state cannot be there.
+            WatchedObject::Block { allocator, .. } if raw.allocs > 0 && raw.nulls >= raw.allocs => (ObservationStatus::NotHeld, format!("{allocator}() returned no block (a null pointer) each of the {} time(s) it was called while {at}() ran", raw.allocs)),
+            // A block handed out whose edge was not watched: silence says
+            // nothing of it.
+            WatchedObject::Block { allocator, .. } if raw.skipped > 0 => (ObservationStatus::Unobserved, format!("the edge of {} block(s) {allocator}() handed out while {at}() ran lay in another block it had handed out, where a store is that block's, and was not watched", raw.skipped)),
+            // Called, and nothing watched: its return was not seen, which
+            // shows nothing either way.
+            WatchedObject::Block { allocator, .. } if raw.allocs > 0 => (ObservationStatus::Unobserved, format!("{allocator}() was called {} time(s) while {at}() ran, but no block it returned was watched: the debugger did not see it return", raw.allocs)),
             WatchedObject::Block { allocator, .. } => (ObservationStatus::NotHeld, format!("{allocator}() was not called while {at}() ran")),
             WatchedObject::Field { .. } => (ObservationStatus::Unobserved, format!("{at}() was entered but nothing was watched")),
         }
+    })
+}
+
+/// The allocator a prediction names, where it names one.
+fn allocator_of(p: &StatePrediction) -> Option<&str> {
+    match p {
+        StatePrediction::WriteOutsideObject { object: WatchedObject::Block { allocator, .. }, .. } => Some(allocator),
+        StatePrediction::AccessAfterRelease { allocator, .. } => Some(allocator),
+        _ => None,
+    }
+}
+
+/// Why a run's blocks cannot be told apart, where they cannot: a call of
+/// the allocator the script could not follow handed out a block it does
+/// not know, which may lie where a watched edge is (its own stores would
+/// read as a write past a watched block) or be a watched released block
+/// handed out again (its new owner's uses would read as uses after the
+/// release).
+fn blocks_unknown(raw: &Raw, p: &StatePrediction, run: &str) -> Option<String> {
+    let allocator = allocator_of(p)?;
+    (raw.lost > 0).then(|| {
+        let errors = if raw.errors.is_empty() { String::new() } else { format!(" ({})", raw.errors.join("; ")) };
+        format!("on the {run} {allocator}() was called {} time(s) where the debugger could not follow it to the block it handed out{errors}: such a block cannot be told from a watched one, so the run shows nothing either way", raw.lost)
     })
 }
 
@@ -992,6 +1039,9 @@ fn trigger_violations(plan: &Plan, facts: &Facts, workdir: &str, trigger: &std::
             return Err(Box::new(Decision::of(ObservationStatus::Unobserved, why)));
         }
     }
+    if let Some(why) = blocks_unknown(raw, &plan.prediction, "triggering run") {
+        return Err(Box::new(Decision::of(ObservationStatus::Unobserved, why)));
+    }
     if let Some((status, why)) = unarmed(raw, &plan.prediction) {
         return Err(Box::new(Decision::of(status, format!("on the triggering run {why}"))));
     }
@@ -1016,6 +1066,9 @@ fn trigger_violations(plan: &Plan, facts: &Facts, workdir: &str, trigger: &std::
     if let Some(e) = raw.errors.iter().find(|e| e.contains("could not watch")) {
         return Err(Box::new(Decision::of(ObservationStatus::Unobserved, format!("the watchpoint could not be set: {e}"))));
     }
+    if raw.skipped > 0 {
+        return Err(Box::new(Decision::of(ObservationStatus::Unobserved, format!("on the triggering run the edge of {} block(s) the allocator handed out lay in another block it had handed out, where a store is that block's, and was not watched: the run's silence says nothing of those blocks", raw.skipped))));
+    }
     let released = matches!(plan.prediction, StatePrediction::AccessAfterRelease { .. });
     let seen = match (released, dismissed.is_empty()) {
         (false, true) => "no write changed the bytes next to the object".to_string(),
@@ -1024,9 +1077,10 @@ fn trigger_violations(plan: &Plan, facts: &Facts, workdir: &str, trigger: &std::
         (true, false) => format!("the only accesses to a released block were: {}", dismissed.join("; ")),
     };
     let covers = if released {
-        "The watch covers the first eight bytes of what `object` points to, on the four most recent releases: name the member the stale code touches (an array member is watched from its start), and release little else in between"
+        "The watch covers the first eight bytes of what `object` points to, on the four most recent releases: name the member the stale code touches (an array member is watched from its start), and release little else in between".to_string()
     } else {
-        "The watch covers the first byte(s) next to the object's edge and sees only a write that changes them: a contiguous overrun is seen, a write far past the edge or one that stores the value already there is not"
+        let lifted = if raw.covered > 0 { format!(" A watch is lifted when the allocator hands out a later block over the bytes it watches, which are that block's from then on; {} watch(es) were lifted so.", raw.covered) } else { String::new() };
+        format!("The watch covers the first byte(s) next to the object's edge and sees only a write that changes them: a contiguous overrun is seen, a write far past the edge or one that stores the value already there is not.{lifted}")
     };
     Err(Box::new(Decision::of(ObservationStatus::NotHeld, format!("the watch was set {} time(s) on the triggering run (it {}) and {seen}. {covers}", raw.armed, ended(raw)))))
 }
@@ -1055,6 +1109,12 @@ pub fn decide(plan: &Plan, target: &Target, facts: &Facts, workdir: &str, run: &
     // it: that the observation could not be made.
     if let Some((_, why)) = unarmed(control, &plan.prediction) {
         return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label}, but on the control run {why}: the control must take the same path with an input that fits, or it shows nothing"));
+    }
+    if let Some(why) = blocks_unknown(control, &plan.prediction, "control run") {
+        return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label}, but {why}"));
+    }
+    if control.skipped > 0 {
+        return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label}, but on the control run the edge of {} block(s) the allocator handed out lay in another block and was not watched: the control's silence says nothing of those blocks", control.skipped));
     }
     if matches!(&control.end, Some(End { signal: Some(_), .. })) || !control.followed() {
         let how = if control.started == Some(false) {
@@ -1822,9 +1882,9 @@ sys.exit(99)
         assert_eq!(decide(&field_plan(), &t, &t.facts, "/work", "r", &unreached, None).status, ObservationStatus::NotHeld);
         let no_watch = raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "errors": ["could not watch 0x3f0: no hardware watchpoint is available here"], "end": {"exit": 0}}));
         assert_eq!(decide(&field_plan(), &t, &t.facts, "/work", "r", &no_watch, None).status, ObservationStatus::Unobserved);
-        // The allocator called while the function ran, its return never seen
-        // (or no block returned): nothing was watched, which shows nothing.
-        // Never called: the state is absent.
+        // The allocator called while the function ran, its return never
+        // seen: nothing was watched, which shows nothing. Never called: the
+        // state is absent.
         let unseen = raw(json!({"armed": 0, "at_hits": 2, "allocs": 2, "end": {"exit": 0}}));
         let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &unseen, None);
         assert!(d.status == ObservationStatus::Unobserved && d.why.contains("pool_alloc() was called 2 time(s) while copy() ran, but no block it returned was watched"), "{}", d.why);
@@ -1838,6 +1898,59 @@ sys.exit(99)
         assert!(status == ObservationStatus::Unobserved && why.contains("did not see it return"), "{why}");
         let null = raw(json!({"armed": 0, "at_hits": 1, "releases": 0, "end": {"exit": 0}}));
         assert!(unarmed(&null.unwrap(), &release).is_some_and(|(s, why)| s == ObservationStatus::Unobserved && why.contains("null pointer")));
+    }
+
+    #[test]
+    fn a_block_the_observer_could_not_tell_apart_decides_nothing() {
+        let mut t = target("copy", "src/t.c", Facts::default());
+        t.scope_functions = vec!["copy".into()];
+        let overrun = json!({"address": 5008, "length": 8, "changed": [0], "arm": block_arm(), "frames": [frame("copy", "/work/src/t.c", 11), frame("main", "/work/.ngnomes-repro/repro.c", 17)]});
+        let clean = json!({"armed": 1, "at_hits": 1, "allocs": 1, "arm": block_arm(), "end": {"exit": 0}, "hits": []});
+        let inlined = "pool_alloc() is inlined into its caller there: no call entered it and no return ends it";
+        // Every block asked for, none: the state cannot be there.
+        let nulls = raw(json!({"armed": 0, "at_hits": 1, "allocs": 2, "nulls": 2, "end": {"exit": 0}}));
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &nulls, None);
+        assert!(d.status == ObservationStatus::NotHeld && d.why.contains("pool_alloc() returned no block (a null pointer) each of the 2 time(s) it was called while copy() ran"), "{}", d.why);
+        // One returned none and one was not seen: nothing shown.
+        let some = raw(json!({"armed": 0, "at_hits": 1, "allocs": 2, "nulls": 1, "end": {"exit": 0}}));
+        assert_eq!(decide(&block_plan(), &t, &t.facts, "/work", "r", &some, None).status, ObservationStatus::Unobserved);
+        // A call whose block the script could not know: a write next to a
+        // watched block may be that block's own, and silence says nothing.
+        let lost = raw(json!({"armed": 1, "at_hits": 1, "allocs": 2, "lost": 1, "errors": [inlined], "arm": block_arm(), "end": {"exit": 0}, "hits": [overrun.clone()]}));
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &lost, Some(&raw(clean.clone())));
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("pool_alloc() was called 1 time(s) where the debugger could not follow it to the block it handed out") && d.why.contains("inlined"), "{}", d.why);
+        let quiet = raw(json!({"armed": 1, "at_hits": 1, "allocs": 2, "lost": 1, "errors": [inlined], "arm": block_arm(), "end": {"exit": 0}}));
+        assert_eq!(decide(&block_plan(), &t, &t.facts, "/work", "r", &quiet, None).status, ObservationStatus::Unobserved);
+        // An edge that lay in another block handed out was not watched:
+        // silence says nothing of it.
+        let skipped = raw(json!({"armed": 1, "at_hits": 1, "allocs": 2, "skipped": 1, "arm": block_arm(), "end": {"exit": 0}}));
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &skipped, None);
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("lay in another block it had handed out"), "{}", d.why);
+        let all_skipped = raw(json!({"armed": 0, "at_hits": 1, "allocs": 2, "skipped": 2, "end": {"exit": 0}}));
+        assert_eq!(decide(&block_plan(), &t, &t.facts, "/work", "r", &all_skipped, None).status, ObservationStatus::Unobserved);
+        // A watch lifted when a later block covered its bytes: silence is
+        // still silence, and says so.
+        let covered = raw(json!({"armed": 2, "at_hits": 1, "allocs": 2, "covered": 1, "arm": block_arm(), "end": {"exit": 0}}));
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &covered, None);
+        assert!(d.status == ObservationStatus::NotHeld && d.why.contains("A watch is lifted when the allocator hands out a later block over the bytes it watches") && d.why.contains("1 watch(es) were lifted so."), "{}", d.why);
+        // A control that could not tell its blocks apart sets nothing apart.
+        let trigger = raw(json!({"armed": 1, "at_hits": 1, "allocs": 1, "arm": block_arm(), "end": {"exit": 0}, "hits": [overrun]}));
+        let unknown = raw(json!({"armed": 1, "at_hits": 1, "allocs": 2, "lost": 1, "errors": [inlined], "arm": block_arm(), "end": {"exit": 0}}));
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &trigger, Some(&unknown));
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("on the control run pool_alloc() was called 1 time(s)"), "{}", d.why);
+        let unwatched = raw(json!({"armed": 1, "at_hits": 1, "allocs": 2, "skipped": 1, "arm": block_arm(), "end": {"exit": 0}}));
+        assert_eq!(decide(&block_plan(), &t, &t.facts, "/work", "r", &trigger, Some(&unwatched)).status, ObservationStatus::Unobserved);
+        assert!(decide(&block_plan(), &t, &t.facts, "/work", "r", &trigger, Some(&raw(clean))).held());
+        // A released block's watch where a call of the allocator could not
+        // be followed: the block may have been handed out again, and its new
+        // owner's use is no use after the release.
+        let release = Plan { prediction: StatePrediction::AccessAfterRelease { at: "list_len".into(), release: "node_release".into(), object: "n".into(), allocator: "node_new".into(), size: vec![] }, control_run: ".ngnomes-repro/repro".into() };
+        let reused = raw(json!({"armed": 1, "at_hits": 1, "releases": 1, "lost": 1, "errors": ["node_new() is inlined into its caller there: no call entered it and no return ends it"], "arm": {"address": 7000, "size": 0, "release": "node_release", "expr": "n", "watched": [7000, 8]}, "end": {"exit": 0}, "hits": [
+            {"address": 7000, "length": 8, "changed": [], "arm": {"address": 7000, "size": 0, "release": "node_release", "expr": "n", "watched": [7000, 8]}, "frames": [frame("list_len", "/work/src/pool.c", 39), frame("main", "/work/.ngnomes-repro/repro.c", 12)]}]}));
+        let mut t = target("list_len", "src/pool.c", Facts::default());
+        t.scope_functions = vec!["list_len".into()];
+        let d = decide(&release, &t, &t.facts, "/work", "r", &reused, None);
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("node_new() was called 1 time(s) where the debugger could not follow it"), "{}", d.why);
     }
 
     #[test]

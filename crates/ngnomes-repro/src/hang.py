@@ -75,17 +75,20 @@
 # with no line information (code compiled without debugging information)
 # is marked. A watch is kept only until every call it follows has ended,
 # so a callback called again and again does not hold the program under the
-# debugger at each call: it stops the program once and is taken out at
-# that stop, with the returns already seen, since gdb takes a breakpoint
-# out of a program's code only while the program is stopped (one it could
-# not take out of a shared object it counts as gone, its trap left in the
-# code). At the second stop, each call of the driver's own code that a
-# project frame made and that is still running there (a callback), the
-# first MAX_FOLLOWED of them, is followed for a moment past the limit to
-# its return: one the project calls again and again returns at once, one
-# that loops does not. Then the program is killed. A program that ends
-# first is recorded with how it ended, and its exit status is the
-# debugger's.
+# debugger at each call, and a return only until it is seen, so a loop
+# that passes the address it stands at (the join point of a loop that
+# calls a hook now and then, a comparator's return in the C library's
+# sort) is not held at each pass: each is taken out in its own stop, as
+# gdb takes out its own finish breakpoint there, while the thread that hit
+# it is stopped. One taken out from gdb's event loop while the program ran
+# was now and then left in a shared object's code, and the next call there
+# raised it as the program's own SIGTRAP. At the second stop, each call of
+# the driver's own code that a project frame made and that is still
+# running there (a callback), the first MAX_FOLLOWED of them, is followed
+# for a moment past the limit to its return: one the project calls again
+# and again returns at once, one that loops does not. Then the program is
+# killed. A program that ends first is recorded with how it ended, and its
+# exit status is the debugger's.
 #
 # The script records what it saw and decides nothing: whether the run hangs
 # in the candidate is decided by the harness from this record. It changes no
@@ -118,7 +121,7 @@ TIMES = [int(t) for t in os.environ.get("NGNOMES_HANG_TIMES", "").split(",") if 
 DRIVER = "/.ngnomes-repro/"
 # The record's version, which a reader of stored records holds it to: the
 # rules its stacks were read and its calls followed under.
-VERSION = 3
+VERSION = 4
 # How many threads are read at a stop, the first by the debugger's number;
 # the record counts the rest.
 MAX_THREADS = 1024
@@ -359,27 +362,36 @@ def ended(call):
         res["returned"].append({key: call[key] for key in ("lwp", "function", "file", "caller", "via", "inline") if key in call})
 
 
-# Breakpoints with nothing more to say, to be taken out of the program at
-# its next stop: a breakpoint is taken out of the program's code only while
-# the program is stopped. gdb cannot write the code of a program that runs,
-# and one it could not take out of a shared object it counts as gone (the
-# object may have been unloaded) while its trap stays in the code: the next
-# call there would read as the program's own SIGTRAP.
+# Breakpoints with nothing more to say that could not be taken out in
+# their own stop: taken out at the program's next stop.
 to_retire = []
 
 
+def take_out(bp):
+    """Take a breakpoint with nothing more to say out of the program's
+    code in its own stop, as gdb takes out its own finish breakpoint there:
+    the thread that hit it is stopped. Whether it could not be (then it
+    waits for the program's next stop, `to_retire`)."""
+    try:
+        bp.enabled = False
+        return False
+    except (RuntimeError, gdb.error) as e:
+        note("a breakpoint could not be taken out in its own stop: %s" % e)
+        to_retire.append(bp)
+        return True
+
+
 def retire():
-    """Take out the breakpoints with nothing more to say: the program is
-    stopped, so gdb writes back the code each trap stood in."""
+    """Take out the breakpoints that could not be taken out in their own
+    stop: the program is stopped."""
     while to_retire:
         bp = to_retire.pop()
         if not bp.is_valid():
-            # gdb deletes a thread's own breakpoint once the thread is gone.
             continue
         try:
             bp.enabled = False
         except (RuntimeError, gdb.error) as e:
-            note("a watch could not be retired: %s" % e)
+            note("a breakpoint could not be taken out: %s" % e)
 
 
 class Return(gdb.Breakpoint):
@@ -393,9 +405,11 @@ class Return(gdb.Breakpoint):
     jump's frame would resume, which the return never reaches. `then` says
     what the return does, and whether it stops the program in the moment
     past the limit. Once it has returned the breakpoint has nothing more to
-    say, and is taken out at the program's next stop (`to_retire`): its
-    frame passes that address again only once its call instruction, which
-    a watch traps, has run again."""
+    say, and is taken out in its own stop (`take_out`): the address it
+    stands at can be passed again before its frame makes the call again,
+    where it is the join point of a loop in that frame's code, or a
+    comparator's return in the C library's sort, and every pass would hold
+    the thread under the debugger."""
 
     def __init__(self, made, lwp, then):
         super().__init__("*0x%x" % int(made.pc()), internal=True)
@@ -415,8 +429,10 @@ class Return(gdb.Breakpoint):
         except (gdb.error, ValueError, RuntimeError):
             return False
         self.done = True
-        to_retire.append(self)
         stops = self.then()
+        if take_out(self) and not state["after"]:
+            # Taken out at a stop of the script's own instead.
+            return True
         return bool(stops) and state["after"]
 
 
@@ -463,11 +479,10 @@ class Watch(gdb.Breakpoint):
     """A breakpoint that watches for followed calls ending: it only
     watches. Once every call it watches has ended it has nothing more to
     say, and each time it traps would hold the thread under the debugger,
-    which the processor time the harness reads would show: it is retired.
-    A breakpoint may not be changed from its own stop, nor taken out of a
-    program that runs (`to_retire`): it stops the program once, and is
-    taken out at that stop. In the moment past the limit it is left as it
-    is, since any stop there ends the moment."""
+    which the processor time the harness reads would show: it is taken
+    out in its own stop (`take_out`). One that cannot be stops the program
+    once and is taken out at that stop, a stop of the script's own, but in
+    the moment past the limit, where any stop ends the moment."""
 
     def __init__(self, spec):
         super().__init__(spec, internal=True)
@@ -476,11 +491,10 @@ class Watch(gdb.Breakpoint):
 
     def stop(self):
         if self.calls and all(call.get("ended") for call, _ in self.calls):
-            if self.retiring or state["after"]:
+            if self.retiring:
                 return False
             self.retiring = True
-            to_retire.append(self)
-            return True
+            return take_out(self) and not state["after"]
         if state["between"]:
             try:
                 self.seen(gdb.selected_thread().ptid[1])
@@ -877,9 +891,9 @@ def main():
         stops += 1
         state["event"] = None
         gdb.execute("continue", to_string=True)
-        # Breakpoints with nothing more to say are taken out of the program,
-        # which only a stopped program allows; a watch stopped it for that.
-        own = any(isinstance(bp, Watch) for bp in to_retire)
+        # Breakpoints that could not be taken out in their own stop are
+        # taken out now; one of them stopped the program for that.
+        own = bool(to_retire)
         retire()
         event = state["event"]
         if state["exited"] or event is None:

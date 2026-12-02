@@ -381,7 +381,12 @@ pub struct Raw {
     /// was stopped (one taken out of a running program's shared object left
     /// its trap there), followed a callback that went on by a jump past it,
     /// kept the line table's file for a frame named after inlined code that
-    /// went on by a jump, and counted the calls past those it follows.
+    /// went on by a jump, and counted the calls past those it follows. 3 in
+    /// one made before it took a return that fired and a watch with nothing
+    /// more to say out of the program in their own stop: a return waited
+    /// for the program's next stop, and a loop that passed its address again
+    /// in the meantime (the join point of a loop that calls a hook now and
+    /// then) was held under the debugger at each pass.
     pub version: Option<u64>,
     pub pid: u64,
     /// The kernel's clock ticks per second, in which processor time is
@@ -963,7 +968,7 @@ impl DriverCode {
 
 /// The version of the record the script writes (its `VERSION`), which a
 /// reader of stored records holds a record to (`Raw::version`).
-pub const VERSION: u64 = 3;
+pub const VERSION: u64 = 4;
 
 /// The kind of the artifact a sampled run keeps its driver's functions in
 /// (`DriverCode::describe`): what the run read of the reproducer's

@@ -36,7 +36,9 @@
 //! returns by gdb's finish breakpoints (deleted at a stop in another
 //! thread), followed no callback that went on by a jump past it and read a
 //! frame named after inlined code that went on by a jump at the file it was
-//! inlined into. A run today would read each otherwise. Where a
+//! inlined into; and one of version 3 left a return it had seen in the code
+//! until the program's next stop, holding a loop that passed its address
+//! under the debugger at each pass. A run today would read each otherwise. Where a
 //! frame of the program's own code with no line information is the
 //! driver's, the run's own reading of the driver's sources says
 //! (`hang::DRIVER_CODE`, kept with its record), else the record's sources;

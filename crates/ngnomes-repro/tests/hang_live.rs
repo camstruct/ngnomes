@@ -100,6 +100,15 @@ int lib_step(int n) {
     for (int i = 0; i < 1000; i++) ticks += n;
     return n;
 }
+int lib_loop2(int (*cb)(int), int outer) {
+    if (!outer)
+        return 1;
+    for (;;) {
+        for (int k = 0; k < 20000000; k++)
+            ticks++;
+        cb(1);
+    }
+}
 ";
 
 /// The project's inline interface over its out-of-line functions: a driver
@@ -312,17 +321,23 @@ int main(int argc, char **argv) {
 ";
 
 /// Two threads that call the candidate through one sibling-call helper
-/// from one line: the first once, spinning in it; the other again and
-/// again every ten milliseconds, its calls returning at once to where the
-/// first's would.
+/// (`run`), from the one call instruction of a helper of their own
+/// (`step`, which does something after the call, so that the call is no
+/// jump): the first once, spinning in it; the other again and again every
+/// ten milliseconds, its calls returning at once to where the first's
+/// would. The loop calls `step` and not `run`: at -O2 gcc puts the loop's
+/// first call apart from the others, and the calls after the first stop
+/// would return elsewhere.
 const TWO: &str = "#include <pthread.h>
 #include <unistd.h>
 int lib_spin(int n);
+static volatile int steps;
 __attribute__((noinline)) int run(int n) { return lib_spin(n); }
+__attribute__((noinline)) void step(int n) { run(n); steps++; }
 static void *worker(void *a) {
     int n = (int)(long)a;
     for (;;) {
-        run(n);
+        step(n);
         if (n > 0) return 0;
         usleep(10000);
     }
@@ -338,9 +353,9 @@ int main(void) {
 ";
 
 /// Two threads: one loops around a short call of the project's, whose
-/// watch is retired soon after the first stop, at a stop of its own; the
-/// other makes one call of 700 ms, which returns after the first stop, and
-/// then only sleeps.
+/// watch is taken out soon after the first stop, once that call has ended;
+/// the other makes one call of 700 ms, which returns after the first stop,
+/// and then only sleeps.
 const SCOPE: &str = "#include <pthread.h>
 #include <unistd.h>
 int lib_step(int n);
@@ -354,6 +369,64 @@ int main(void) {
     pthread_join(w, 0);
     return 0;
 }
+";
+
+/// The project's loop, which never ends: it calls the application's hook
+/// every `every` rounds, so the hook's return lands where every round of
+/// the loop joins (the branch that skips the call jumps there).
+const JOIN: &str = "struct loop { unsigned long every; void (*hook)(struct loop *, unsigned long); };
+volatile unsigned long join_sink;
+/* The project's loop: the hook's return lands where every round joins. */
+void lib_join(struct loop *l)
+{
+    unsigned long n = 0;
+    for (;;) {
+        join_sink += n;
+        if (++n % l->every == 0)
+            l->hook(l, n);
+    }
+}
+";
+
+/// The driver of `JOIN`: the hook's first call works until the seconds its
+/// argument names, past the first stop, and then asks to be called far
+/// less often, so the project's loop runs on its own to the limit.
+const JOINED: &str = "#include <stdlib.h>
+#include <time.h>
+struct loop { unsigned long every; void (*hook)(struct loop *, unsigned long); };
+void lib_join(struct loop *l);
+static struct timespec t0;
+static double until;
+static volatile unsigned long work;
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (t.tv_sec - t0.tv_sec) + (t.tv_nsec - t0.tv_nsec) / 1e9; }
+static void hook(struct loop *l, unsigned long n) {
+    for (unsigned long i = 1;; i++) {
+        work += i + n;
+        if (i % (1UL << 20) == 0 && now() >= until)
+            break;
+    }
+    l->every = 1UL << 40;
+}
+int main(int argc, char **argv) {
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    until = argc > 1 ? strtod(argv[1], 0) : 1;
+    struct loop l = { 1, hook };
+    lib_join(&l);
+    return 0;
+}
+";
+
+/// The project's loop calls back into the driver, which calls the project
+/// again through the same call instruction, from a deeper frame: that call
+/// returns at once, to where the outer one would.
+const REENTER: &str = "int lib_loop2(int (*cb)(int), int outer);
+int drv(int outer);
+static int cb(int x) { (void)x; return drv(0); }
+__attribute__((noinline)) int drv(int outer) {
+    int r = lib_loop2(cb, outer);
+    return r + 1;
+}
+int main(void) { return drv(1); }
 ";
 
 /// The project's loop, which calls the application's hook by its name.
@@ -1063,7 +1136,8 @@ fn tree() -> Tree {
     std::fs::write(dir.join("src/hook.c"), HOOK).unwrap();
     std::fs::write(dir.join("src/wrapb.h"), WRAPB).unwrap();
     std::fs::write(dir.join("src/pump.c"), PUMP).unwrap();
-    for (name, text) in [("tail2.c", TAIL2), ("alt.c", ALT), ("loopwrap.c", LOOPWRAP), ("drive.c", DRIVE), ("main2.c", MAIN2), ("once2.c", ONCE2), ("threads.c", THREADS), ("tramped.c", TRAMPED), ("oncetail.c", ONCE_TAIL), ("two.c", TWO), ("hooked.c", HOOKED), ("once3.c", ONCE3), ("pumped.c", PUMPED), ("scope.c", SCOPE)] {
+    std::fs::write(dir.join("src/join.c"), JOIN).unwrap();
+    for (name, text) in [("tail2.c", TAIL2), ("alt.c", ALT), ("loopwrap.c", LOOPWRAP), ("drive.c", DRIVE), ("main2.c", MAIN2), ("once2.c", ONCE2), ("threads.c", THREADS), ("tramped.c", TRAMPED), ("oncetail.c", ONCE_TAIL), ("two.c", TWO), ("hooked.c", HOOKED), ("once3.c", ONCE3), ("pumped.c", PUMPED), ("scope.c", SCOPE), ("joined.c", JOINED), ("reenter.c", REENTER)] {
         std::fs::write(dir.join(".ngnomes-repro").join(name), text).unwrap();
     }
     std::fs::write(dir.join(".ngnomes-repro/repro.c"), DRIVER).unwrap();
@@ -1564,9 +1638,9 @@ async fn a_call_made_again_through_a_sibling_call_or_an_inlined_loop_is_no_hang(
 }
 
 /// A return past a sibling call is its own thread's and frame's: a second
-/// thread whose calls through the same helper and line return again and
-/// again to where the first's would does not end the first's call, which
-/// is placed. A callback of the driver's that went on by a jump (its hook
+/// thread whose calls through the same helper and call instruction return
+/// again and again to where the first's would does not end the first's
+/// call, which is placed. A callback of the driver's that went on by a jump (its hook
 /// a sibling call, at -O2) is followed past the limit to its return, past
 /// its own frame, and the project's loop that calls it is placed. And a
 /// frame that went on by a jump from code the compiler inlined is named
@@ -1586,11 +1660,11 @@ async fn a_return_past_a_sibling_call_is_its_own_frames() {
     own_frames_past_a_jump(&two, &hooked, &wrapped);
 }
 
-/// A call's return is seen whatever another thread does: a stop the
-/// program makes in one thread to take a watch out of its code takes
-/// nothing of what is followed in another (gdb's own return breakpoints of
-/// the other threads it deletes at such a stop). The one call that
-/// returned after the first stop is among the calls that returned.
+/// A call's return is seen whatever another thread does: a watch taken out
+/// in one thread takes nothing of what is followed in another (gdb deletes
+/// its own return breakpoints of the other threads at any stop the program
+/// makes in one). The one call that returned after the first stop is among
+/// the calls that returned.
 #[tokio::test]
 async fn a_return_is_seen_whatever_another_thread_stops_for() {
     if let Some(why) = unavailable() {
@@ -1623,6 +1697,11 @@ fn wrapb_target() -> Target {
 fn own_frames_past_a_jump((two, two_text, two_kept): &(RunRecord, String, Option<String>), (hooked, hooked_text, hooked_kept): &(RunRecord, String, Option<String>), (wrapped, wrapped_text, wrapped_kept): &(RunRecord, String, Option<String>)) {
     let raw = kept_record(two_kept);
     assert!(frames_of(&raw).any(|f| f.function == "run" && f.jump), "run went on by a jump: {two_kept:?}");
+    // The call is keyed by the helper's frame, at the place of the frame
+    // whose call instruction made it: step's, the one the other thread's
+    // calls return through.
+    let step = raw.samples.first().and_then(|s| s.threads.iter().flat_map(|t| &t.frames).find(|f| f.function == "step")).and_then(|f| f.place());
+    assert!(step.is_some() && raw.armed.iter().any(|c| c.function == "lib_spin" && c.caller.function == "run" && c.caller.jump && c.caller.place() == step), "the call was followed from step's one call instruction, which the other thread's calls return through: {two_kept:?}");
     assert!(two.matched_expected && two_text.contains("was running with lib_spin() on its stack"), "the other thread's returns did not end the call: {two_text}");
     let raw = kept_record(hooked_kept);
     assert!(raw.samples.get(1).is_some_and(|s| s.threads.iter().flat_map(|t| &t.frames).any(|f| f.function == "user_hook" && f.jump)), "the limit caught the thread in the hook, which went on by a jump: {hooked_kept:?}");
@@ -1635,20 +1714,25 @@ fn own_frames_past_a_jump((two, two_text, two_kept): &(RunRecord, String, Option
 /// The project's loop in a shared object under the tree, around a callback
 /// of the driver's that returns at once: where the first stop caught the
 /// thread in the callback, the callback is followed, and the watch on the
-/// project's call is retired at a stop of its own, which leaves no trap in
-/// the shared object's code (one taken out of the running program was
-/// left there, and read as the program's own SIGTRAP). Run until a first
-/// stop is in the callback, at most `tries` times; every run is returned.
-async fn pumped(sb: &dyn Sandbox, tries: usize) -> Vec<(RunRecord, String, ngnomes_repro::hang::Raw)> {
+/// project's call is taken out in its own stop, which leaves no trap in
+/// the shared object's code (one taken out from gdb's event loop while the
+/// program ran was now and then left there, and read as the program's own
+/// SIGTRAP). Run until two
+/// first stops are in the callback, at most `tries` times (one run whose
+/// trap was taken out in time says little); every run is returned,
+/// with the sampler's record where the run kept one: a run is kept only
+/// where it ran out of time, and one a trap left unfinished keeps none.
+async fn pumped(sb: &dyn Sandbox, tries: usize) -> Vec<(RunRecord, String, Option<ngnomes_repro::hang::Raw>)> {
     let t = in_file(target("lib_pump", (2, 15), "CWE-835"), "src/pump.c");
     let build = format!("cc {VARIANT_FLAGS} -shared -fPIC -o src/libpump.so src/pump.c && cc {VARIANT_FLAGS} -o .ngnomes-repro/repro .ngnomes-repro/pumped.c -Lsrc -lpump -Wl,-rpath,$PWD/src");
     let mut runs = Vec::new();
+    let mut in_callback = 0;
     for _ in 0..tries {
         let (record, text, kept) = run_case(sb, &t, &build, ".ngnomes-repro/repro", 4, 1, None).await;
-        let raw = kept_record(&kept);
-        let in_callback = first_in(&raw, "empty_read");
+        let raw = kept.is_some().then(|| kept_record(&kept));
+        in_callback += usize::from(raw.as_ref().is_some_and(|raw| first_in(raw, "empty_read")));
         runs.push((record, text, raw));
-        if in_callback {
+        if in_callback == 2 {
             break;
         }
     }
@@ -1664,15 +1748,17 @@ fn first_in(raw: &ngnomes_repro::hang::Raw, function: &str) -> bool {
 /// What the runs of `pumped` show: no trap of the script's own, a first
 /// stop in the callback among them, and the loop placed wherever the limit
 /// found the thread in it.
-fn pumped_placed(runs: &[(RunRecord, String, ngnomes_repro::hang::Raw)]) {
+fn pumped_placed(runs: &[(RunRecord, String, Option<ngnomes_repro::hang::Raw>)]) {
     for (record, text, raw) in runs {
-        assert!(raw.traps == 0 && !record.unfinished.as_deref().is_some_and(|u| u.contains("SIGTRAP")), "no trap is left in the shared object: {text}");
+        assert!(!record.unfinished.as_deref().is_some_and(|u| u.contains("SIGTRAP")), "no trap is left in the shared object: {:?} {text}", record.unfinished);
+        let raw = raw.as_ref().unwrap_or_else(|| panic!("the run kept the sampler's record: {:?} {text}", record.unfinished));
+        assert!(raw.traps == 0, "no trap is left in the shared object: {text}");
         let last_in_loop = raw.samples.get(1).is_some_and(|s| s.threads.iter().any(|t| t.frames.iter().find(|f| !f.file.is_empty()).is_some_and(|f| f.function == "lib_pump")));
         if first_in(raw, "empty_read") && last_in_loop {
             assert!(record.matched_expected, "{text}");
         }
     }
-    assert!(runs.iter().any(|(_, _, raw)| first_in(raw, "empty_read")), "a first stop caught the thread in the callback: {:?}", runs.iter().map(|r| &r.1).collect::<Vec<_>>());
+    assert!(runs.iter().any(|(_, _, raw)| raw.as_ref().is_some_and(|raw| first_in(raw, "empty_read"))), "a first stop caught the thread in the callback: {:?}", runs.iter().map(|r| &r.1).collect::<Vec<_>>());
 }
 
 /// A project's loop in a shared object of its own around the driver's
@@ -1684,7 +1770,50 @@ async fn a_shared_objects_loop_around_a_callback_leaves_no_trap() {
         return;
     }
     let dir = tree();
-    pumped_placed(&pumped(&HostSandbox::new(&dir.0), 8).await);
+    pumped_placed(&pumped(&HostSandbox::new(&dir.0), 10).await);
+}
+
+/// The build of the project's loop that calls a hook now and then
+/// (`JOIN`, with the variant's flags) and of the driver whose hook runs
+/// past the first stop (`JOINED`).
+fn join_build() -> String {
+    format!("cc {VARIANT_FLAGS} -c src/join.c -o .ngnomes-repro/join.o && cc {VARIANT_FLAGS} -o .ngnomes-repro/repro .ngnomes-repro/joined.c .ngnomes-repro/join.o")
+}
+fn join_target() -> Target {
+    in_file(target("lib_join", (4, 12), "CWE-835"), "src/join.c")
+}
+
+/// What the hook loop and the re-entry show, under either debugger.
+fn joined_and_reentered((joined, joined_text, joined_kept): &(RunRecord, String, Option<String>), (reentered, reentered_text, reentered_kept): &(RunRecord, String, Option<String>)) {
+    let raw = kept_record(joined_kept);
+    assert!(first_in(&raw, "hook") && raw.returned.iter().any(|c| c.function == "hook" && c.caller.function == "lib_join"), "the first stop caught the thread in the hook, whose return was seen: {joined_kept:?}");
+    assert!(joined.matched_expected && joined_text.contains("was running with lib_join() on its stack"), "the loop ran free once the hook returned: {joined_text}");
+    let raw = kept_record(reentered_kept);
+    assert!(raw.armed.iter().any(|c| c.function == "lib_loop2" && c.caller.function == "drv"), "the outer call was followed: {reentered_kept:?}");
+    assert!(!raw.returned.iter().any(|c| c.function == "lib_loop2" && c.caller.function == "drv"), "the inner calls' returns did not end the outer one: {reentered_kept:?}");
+    assert!(reentered.matched_expected && reentered_text.contains("was running with lib_loop2() on its stack"), "{reentered_text}");
+}
+
+/// A return is taken out once it is seen, where the address it stands at
+/// is passed again before the call is made again: the project's loop calls
+/// the application's hook now and then, and the hook's return lands where
+/// every round of the loop joins (`JOIN`). Left in, it would stop every
+/// round under the debugger, and the loop would gain too little of the
+/// processor to be placed. And a return is its own frame's: the project's
+/// loop calls back into the driver, which calls the project again through
+/// the same call instruction from a deeper frame (`REENTER`), and that
+/// call's returns to the same address do not end the outer one.
+#[tokio::test]
+async fn a_seen_return_is_taken_out_and_a_deeper_frames_is_not_the_outer_ones() {
+    if let Some(why) = unavailable() {
+        eprintln!("skipping the live hang sampler: {why}");
+        return;
+    }
+    let trees: Vec<Tree> = (0..2).map(|_| tree()).collect();
+    let sbs: Vec<HostSandbox> = trees.iter().map(|d| HostSandbox::new(&d.0)).collect();
+    let joined = run_case(&sbs[0], &join_target(), &join_build(), ".ngnomes-repro/repro 8.6", 10, 1, None).await;
+    let reentered = run_built(&sbs[1], &target("lib_loop2", range_of("lib_loop2"), "CWE-835"), ".ngnomes-repro/reenter.c", ".ngnomes-repro/repro", 4).await;
+    joined_and_reentered(&joined, &reentered);
 }
 
 /// One call that returned through a sibling-call helper: the return was
@@ -1941,8 +2070,14 @@ async fn the_sampler_starts_the_program_under_a_containers_debugger() {
     let two = run_case(sb.as_ref(), &target("lib_spin", range_of("lib_spin"), "CWE-835"), &optimised("cc", "-O2", ".ngnomes-repro/two.c"), ".ngnomes-repro/repro", 4, 1, None).await;
     let hooked = run_case(sb.as_ref(), &hook_target(), HOOK_BUILD, ".ngnomes-repro/repro 3500", 4, 1, None).await;
     let wrapped_jump = run_case(sb.as_ref(), &wrapb_target(), &optimised("cc", "-O2", ".ngnomes-repro/once3.c"), ".ngnomes-repro/repro", 4, 1, None).await;
-    let pumps = pumped(sb.as_ref(), 8).await;
+    let pumps = pumped(sb.as_ref(), 10).await;
+    pumped_placed(&pumps);
     let scoped = run_built(sb.as_ref(), &target("lib_busy", range_of("lib_busy"), "CWE-835"), ".ngnomes-repro/scope.c", ".ngnomes-repro/repro", 4).await;
+    // And: a hook whose return lands where every round of the project's
+    // loop joins, and a call made again from a deeper frame through the
+    // same instruction.
+    let joined = run_case(sb.as_ref(), &join_target(), &join_build(), ".ngnomes-repro/repro 8.6", 10, 1, None).await;
+    let reentered = run_built(sb.as_ref(), &target("lib_loop2", range_of("lib_loop2"), "CWE-835"), ".ngnomes-repro/reenter.c", ".ngnomes-repro/repro", 4).await;
     let lost = if cfg!(target_arch = "x86_64") { Some(run_case(sb.as_ref(), &tramp_target(), TRAMP_BUILD, ".ngnomes-repro/repro", 4, 1, None).await) } else { None };
     let (deep, deep_text) = run_in(sb.as_ref(), &target("lib_deep", range_of("lib_deep"), "CWE-835"), "deep 200", 4).await;
     let (cut, cut_text) = run_in(sb.as_ref(), &target("lib_rec", range_of("lib_rec"), "CWE-835"), "deep 1500", 4).await;
@@ -1979,8 +2114,8 @@ async fn the_sampler_starts_the_program_under_a_containers_debugger() {
     sibling_and_inline_loop(&jumped, &jumped_text, &jumped_kept, &alternated, &alternated_text, &alternated_kept, &inline_loop, &inline_loop_text, &inline_loop_kept, &apart, &apart_text);
     returned_through_a_sibling_call(&once_through);
     own_frames_past_a_jump(&two, &hooked, &wrapped_jump);
-    pumped_placed(&pumps);
     scope_kept(&scoped);
+    joined_and_reentered(&joined, &reentered);
     assert!(prog.matched_expected && prog_text.contains("under one call into main() made from the thread's own start"), "{prog_text}");
     if let Some((lost, lost_text, _)) = &lost {
         assert!(!lost.matched_expected && lost_text.contains("could not unwind the thread's stack past"), "{lost_text}");
