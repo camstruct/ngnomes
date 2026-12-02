@@ -520,7 +520,7 @@ mod tests {
     fn an_observed_state_is_reported_with_the_way_to_watch_it_again() {
         use ngnomes_core::domain::*;
         let c = VulnerabilityCandidate { id: uuid::Uuid::new_v4(), title: "Copy runs over buf into len".into(), cwe: None, family: CweFamily::Spatial, severity: Severity::High, primary_location: CodeLocation { file: "src/pkt.c".into(), line_start: 7, line_end: 12 }, function: None, function_name: "pkt_parse".into(), landmarks: String::new(), description: String::new(), expected_signal: ExpectedSignal::Asan, trigger_scaffold: String::new(), trigger_conditions: vec![], supporting_units: vec![], score: 1.0, sources: vec![], subsystem: None, verification: None, priority: 1, triage: None, trigger: Default::default(), created_at: 0 };
-        let observation = Observation { prediction: StatePrediction::WriteOutsideObject { at: "pkt_parse".into(), object: WatchedObject::Field { expr: "p->buf".into() }, side: WatchSide::After }, control_run: "./.ngnomes-repro/repro 3".into(), status: ObservationStatus::Held, detail: String::new() };
+        let observation = Observation { prediction: StatePrediction::WriteOutsideObject { at: "pkt_parse".into(), object: WatchedObject::Field { expr: "p->buf".into() }, side: WatchSide::After }, control_run: "./.ngnomes-repro/repro 3".into(), status: ObservationStatus::Held, detail: String::new(), window: None };
         let mut rep = Reproducer::new(c.id);
         rep.outcome = ReproOutcome::AssertionFailure;
         rep.expected_matched = true;
@@ -541,7 +541,7 @@ mod tests {
         // the advisory ships the peer and says how to start it.
         let script = PeerScript { named: PeerListener { replies: vec![PeerReply { send: "HTTP/1.1 302 Found\r\nLocation: http://{{other}}/next\r\n\r\n".into(), close: true, ..Default::default() }], ..Default::default() }, other: Some(PeerListener::default()), dial: None };
         rep.signature = Some(CrashSignature { tool: "peer".into(), kind: "credential-at-unnamed-peer".into(), frames: vec![], headline: "a credential set for one peer was sent to another the application never named: `Authorization: Bearer ngn…`".into() });
-        rep.observation = Some(Observation { prediction: StatePrediction::CredentialAtUnnamedPeer, control_run: String::new(), status: ObservationStatus::Held, detail: String::new() });
+        rep.observation = Some(Observation { prediction: StatePrediction::CredentialAtUnnamedPeer, control_run: String::new(), status: ObservationStatus::Held, detail: String::new(), window: None });
         rep.runs[0].run_command = "./.ngnomes-repro/repro".into();
         rep.peer = Some(script);
         let md = super::report_markdown(&super::Facts { report: &report, candidate: &c, reproducer: Some(&rep), patch: None, operator: "op", disclosure_days: 90, sanitized_build: vec![], cluster_members: 1, guidance: vec![], project_rules: &[], fuzz_input: None });

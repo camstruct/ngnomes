@@ -632,23 +632,32 @@ campaigns into reproduction.
   counts as a miss. UBSan and a fortified C library already report an
   index or a `strcpy` past a fixed member; the watch is for a `memcpy`
   sized past one, a pointer walked past it, and anything in a pool block.
-- **Bytes two blocks share are decided by an aligned control.** An arena
-  hands out its next block where the last one ends, so the bytes past a
-  block are often the next block's own, and the bytes before one the
-  end of the block before it. Lifting the watch when the next block was
-  handed out kept a defect-free parser from being held, but missed every
-  overrun made after it (a record's tag taken before its items were
-  copied); not watching an edge that lay in another block missed every
-  underflow of an arena block but the first. So the edge stays watched,
-  and a store there is the defect's only where the control run handed out
-  the same blocks and did not make it from the same code as often: a
-  control that did shows the store to be the other block's, and one that
-  handed out other blocks decides nothing. Checked on the reviewers'
-  shapes in the measurement image: an overrun into the next block, an
-  underflow into the one before, an arena reset between records, a
-  header arena, a block a worker takes, all held; the defect-free parser
-  against a control of fewer records unobserved, and of as many silent;
-  two fixed trees silent.
+- **Bytes another block holds are not decided.** An arena hands out its
+  next block where the last one ends, so the bytes past a block are often
+  the next block's own, and the bytes before one the end of the block
+  before it. A store there may be that block's own, and nothing in a
+  record tells it from a write past the edge: not its address, not its
+  value (a watch sees no store of the value already there), not how often
+  it comes or from which code, all of which the next block's own filling
+  takes from the input. Comparing with a control run held defect-free
+  parsers on inputs whose next record differed from the control's (a
+  zero over zero, another helper, a longer name), so the observer does
+  not decide those bytes: a watch is lifted when a block is handed out
+  over it, an edge already in a block is not watched, and a run's
+  silence is read only where the edges were watched. An overrun into a
+  live neighbour (a record into the tag taken just before its items are
+  copied, a marker before a field) is then not held: the miss this design
+  prefers. A write into bytes no block holds is held as before, past the
+  last block of an arena or into its padding.
+- **A replay reads its silence where the write came.** Without the
+  neighbours' bytes, a fixed arena's run shows nothing either way, which
+  would leave every upstream fix of an arena overrun uncredited. The write
+  that held says past which allocation it came and once how many had been
+  made, and that is kept on the record: a replay on a patched tree is
+  silent of it where its own block of that ordinal was watched at least
+  that far, or never handed out. Checked in the measurement image: the
+  seventh of seven byte-filled names, held; the tree with the copy
+  bounded, silent with the window and unobserved without.
 - **What only a misuse of the interface reaches is not reproduced.** A
   reproducer is itself a caller, so it can always produce the misuse. Of
   54 libxml2 advisories waiting to be sent, 43 did not survive a reading

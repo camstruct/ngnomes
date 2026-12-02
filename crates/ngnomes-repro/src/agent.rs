@@ -726,7 +726,7 @@ mod tests {
         assert_eq!(confirmation(&ran, None), Confirmation::DidNotRepeat);
         let unfinished = RunRecord { unfinished: Some("the debugger could not start the program".into()), ..ran.clone() };
         assert!(matches!(confirmation(&unfinished, None), Confirmation::ShowedNothing(w) if w.contains("could not start")));
-        let unobserved = RunRecord { observation: Some(Observation { prediction: StatePrediction::InputAsFormat, control_run: String::new(), status: ObservationStatus::Unobserved, detail: "the debugger stopped following the run".into() }), ..ran.clone() };
+        let unobserved = RunRecord { observation: Some(Observation { prediction: StatePrediction::InputAsFormat, control_run: String::new(), status: ObservationStatus::Unobserved, detail: "the debugger stopped following the run".into(), window: None }), ..ran.clone() };
         assert!(matches!(confirmation(&unobserved, None), Confirmation::ShowedNothing(w) if w.contains("stopped following")));
         // A timeout: with no stack taken it showed nothing; with stacks that
         // placed it elsewhere, the hang did not repeat.

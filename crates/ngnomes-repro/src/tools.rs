@@ -1092,11 +1092,11 @@ pub async fn execute_run(sandbox: &dyn Sandbox, target: &Target, settings: &RunS
         let at_peer = plan.prediction == StatePrediction::CredentialAtUnnamedPeer;
         let went_past = obs.signature.as_ref().is_some_and(outcome::recoverable);
         let decision = if obs.outcome != ReproOutcome::NotReproduced && !went_past {
-            observe::Decision { status: ObservationStatus::Unobserved, why: format!("the run raised a signal before any state could be observed ({why})"), signature: None, report: String::new() }
+            observe::Decision { status: ObservationStatus::Unobserved, why: format!("the run raised a signal before any state could be observed ({why})"), signature: None, report: String::new(), window: None }
         } else if at_peer {
             match &heard {
                 Some(heard) => observe::decide_credential(target, heard, script.unwrap_or(&PeerScript::default()), &session.canary, &record.reachability),
-                None => observe::Decision { status: ObservationStatus::Unobserved, why: "there was no peer to receive anything".into(), signature: None, report: String::new() },
+                None => observe::Decision { status: ObservationStatus::Unobserved, why: "there was no peer to receive anything".into(), signature: None, report: String::new(), window: None },
             }
         } else {
             observe::run(sandbox, target, settings, &observe::Around { env: &env, peer: script.map(|s| (s, &session)), canary: &session.canary }, plan, run).await?
@@ -2377,7 +2377,7 @@ Under the debugger, `run` (and `control_run`) must be the program and plain argu
                 return Ok(ToolResult::error(why));
             }
         }
-        let plan = observe::Plan { prediction, control_run };
+        let plan = observe::Plan { prediction, control_run, window: None };
         let iteration = self.state.lock().unwrap().iteration;
         let files = current_files(&self.state);
         let (record, obs, report) = execute_run(self.sandbox.as_ref(), &self.target, &self.settings, &self.evidence, iteration, &build, &run, Some(1), Some(&plan), script.as_ref()).await?;
@@ -3577,7 +3577,7 @@ mod tests {
     /// after it: the predicted state is looked for, as after a silent run.
     #[tokio::test]
     async fn a_run_that_went_past_a_misaligned_access_is_observed() {
-        let plan = observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "inflate".into(), object: WatchedObject::Field { expr: "s->window".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro small".into() };
+        let plan = observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "inflate".into(), object: WatchedObject::Field { expr: "s->window".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro small".into(), window: None };
         let (ev, _) = evidence();
         for output in [MISALIGNED, ""] {
             let sb = ScriptedSandbox::new();
@@ -3609,7 +3609,7 @@ mod tests {
     /// the state is the matched run's.
     #[tokio::test]
     async fn a_state_observed_after_a_misaligned_access_keeps_the_access_as_a_signal() {
-        let plan = observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "inflate".into(), object: WatchedObject::Field { expr: "s->window".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro small".into() };
+        let plan = observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "inflate".into(), object: WatchedObject::Field { expr: "s->window".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro small".into(), window: None };
         let sb = ScriptedSandbox::new();
         sb.on("NGNOMES_OBS_TOKEN=/tmp/", observe::DONE, "");
         sb.on(".ngnomes-repro/repro big", 0, MISALIGNED);
@@ -3661,7 +3661,7 @@ mod tests {
     /// observed. A state the trigger's sealed record shows holds.
     #[tokio::test]
     async fn an_observed_runs_token_is_written_only_once_nothing_of_the_reproducers_runs() {
-        let plan = observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "inflate".into(), object: WatchedObject::Field { expr: "s->window".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro small".into() };
+        let plan = observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "inflate".into(), object: WatchedObject::Field { expr: "s->window".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro small".into(), window: None };
         let scripted = || {
             let sb = ScriptedSandbox::new();
             sb.on("NGNOMES_OBS_TOKEN=/tmp/", observe::DONE, "");

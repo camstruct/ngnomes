@@ -1729,6 +1729,21 @@ pub struct Observation {
     /// One line: what was seen, or why nothing could be.
     #[serde(default)]
     pub detail: String,
+    /// Where the write that held came, for a block the allocator handed
+    /// out: a replay's silence is read there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<BlockWindow>,
+}
+
+/// Where a write past a block the allocator handed out came on the run
+/// that showed it: past the run's `block`th followed allocation, when
+/// `followed` had been made. A replay's run is silent of that write only
+/// where its own block of that ordinal was watched at least that far, or
+/// was never handed out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockWindow {
+    pub block: u64,
+    pub followed: u64,
 }
 
 /// One execution of a reproducer, decided by code from the captured output.
