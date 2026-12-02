@@ -1820,7 +1820,8 @@ The properties that matter have dedicated tests:
   after another, an arena reset between records, a header before each block (and
   a run whose first block's watch gave way to the fifth's, unobserved), the last
   of 5500 records, a block a worker thread takes, one a coroutine takes, a
-  worker's allocation that returns after the watched function did, an error jump
+  worker's allocation that returns after the watched function did, writes the
+  project makes past the block after the watched function returned, an error jump
   out of the watched function, the function inlined at -O1 and returning normally
   before twenty-five thousand allocations, an allocator inlined in released mode
   (a use before its call held, one after it unobserved), the pool's own reuse of

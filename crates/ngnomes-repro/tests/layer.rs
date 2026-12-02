@@ -3565,6 +3565,56 @@ async fn live_an_allocation_that_returns_after_the_watched_function_is_followed_
     o.done().await;
 }
 
+/// A copy into a block of the arena, and code the project runs after it
+/// that keeps a counter of its own in the arena's next bytes, through a
+/// volatile pointer so that every store is made.
+const OBS_STAMP_C: &str = r#"#include <stddef.h>
+static char arena[4096];
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += n; return p; }
+__attribute__((noinline)) char *copy(const char *s, size_t n, size_t m)
+{
+    char *d = pool_alloc(n);
+    for (size_t i = 0; i < m; i++)
+        d[i] = s[i];
+    return d;
+}
+__attribute__((noinline)) void count_into(char *p, int rounds)
+{
+    volatile char *q = p;
+    for (int i = 0; i < rounds; i++)
+        q[0] = (char)(i + 1);
+}
+"#;
+const OBS_STAMP_MAIN: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+char *copy(const char *s, size_t n, size_t m);
+void count_into(char *p, int rounds);
+int main(int argc, char **argv)
+{
+    size_t m = argc > 1 ? (size_t)atoi(argv[1]) : 8;
+    char *d = copy("0123456789abcdef", 8, m);
+    count_into(d + 8, 20);
+    printf("%c\n", d[0]);
+    return 0;
+}
+"#;
+
+/// After the watched function has returned, the project writes the bytes
+/// past its block twenty times: hits with no frame of the watched function
+/// on their stack decide nothing, and do not end the run. The control,
+/// which makes them too, is followed to its end, and the overrun inside the
+/// function is held.
+#[tokio::test]
+async fn live_writes_outside_the_watched_function_do_not_end_the_run() {
+    use ngnomes_core::domain::{ObservationStatus, RoleKind};
+    let Some(o) = observe_live("stamp", &[("src/stamp.c", OBS_STAMP_C)], &[("pool_alloc", RoleKind::Allocator)], "copy", CweFamily::Spatial, OBS_STAMP_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/stamp.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("copy", ".ngnomes-repro/repro 8"), ".ngnomes-repro/repro 9").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held && text.contains("copy() at src/stamp.c:"), "{text}");
+    o.done().await;
+}
+
 /// The project's arena: its constructor is a sibling call into the
 /// allocator (a jump, built at -O2, as a project's own build may build it
 /// after the variant's flags), and its copy writes as many bytes as it is
