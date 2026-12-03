@@ -1354,10 +1354,9 @@ what they show does not change it. Its commit is the evidence of that.
 It was amended on 3 December: before any run, for the cap and the
 staged runs' models; after krb5's run had started, before any of its
 results or any staged run, to take the staged arms' repeats in turn
-rather than in two blocks; and twice while krb5's run went on, before
-any of its scores was read, to give capstone's discovery longer limits
-([below](#capstones-discovery-limits)), first on a condition read from
-krb5's scores, then whatever they show.
+rather than in two blocks; and three times while krb5's run went on,
+before any of its scores was read, to lift capstone's discovery limits
+([below](#capstones-discovery-limits)).
 
 ### The code
 
@@ -1423,22 +1422,24 @@ which it had spent by then. That was read from the scan's progress,
 before any of its scores. libXi's verification ran its whole queue, and
 capstone's set has 375 functions to krb5's 232.
 
-So capstone's discovery runs with `pipeline.budgets.discovery` at
-57,600 s (16 h, from 21,600) and `discovery.verify_token_budget` at
-500 M (from 150 M), whatever krb5's scores show: krb5's pace scaled to
-capstone's functions, with room. Under the registered limits capstone
-would have verified well under half its queue, and the runs are there to
-measure what reaches reproduction. The two values are written into the
-user's configuration between the two runs, so that no run's
-configuration changes while it runs; the staged runs read the same file
-and run no discovery. The cap of 300 M fresh tokens a scan stays.
+So capstone's discovery runs with neither: `pipeline.budgets.discovery`
+and `discovery.verify_token_budget` are 0, whatever krb5's scores show.
+Under the registered limits capstone would have verified well under half
+its queue. The runs are there to measure what reaches reproduction, and
+what that costs is read from the tokens each run spent, not set by a
+limit that cuts the run short. Discovery still ends by its own rules:
+the queue running out, the yield floor, the ceiling of 5,000 verdicts,
+each agent's steps. The two values are written into the user's
+configuration between the two runs, so that no run's configuration
+changes while it runs; the staged runs read the same file and run no
+discovery. The cap of 300 M fresh tokens a scan stays, as a guard.
 
-The first form of this amendment raised the limits only if krb5's
-scoreboard left a known defect at "not verified". It was replaced before
-any of krb5's scores was read: it set a parameter of one held-out run
-from another's known defects, and whether krb5's unverified points held
-one says little about capstone, whose queue would be cut much harder
-either way.
+Before this, the amendment raised the two limits only if krb5's
+scoreboard left a known defect at "not verified", then to 16 hours and
+500 M tokens whatever it showed, both before any of krb5's scores was
+read. The condition set a parameter of one held-out run from another's
+known defects, on an event that says little about capstone; and a
+higher limit would still cut short what the runs should only count.
 
 ### What is read, once, after every run is scored
 
@@ -1484,8 +1485,8 @@ A provider outage, a Docker failure or a usage-limit hold stops a run
 without measuring anything: the run is resumed, or made again, and the
 stop is reported. No run is made again because of what it showed, and no
 code changes between reading the results and reporting them. Capstone's
-longer discovery limits were set before any of krb5's scores was read,
-and wait on none of them.
+discovery limits were lifted before any of krb5's scores was read, and
+wait on none of them.
 
 ## Not yet measured
 
