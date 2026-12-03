@@ -1432,9 +1432,9 @@ limit that cuts the run short. Discovery still ends by its own rules:
 the queue running out, the yield floor, the ceiling of 5,000 verdicts,
 each agent's steps.
 
-Reproduction's time limit (`pipeline.budgets.reproduction`, six hours)
-is lifted too, for capstone's base scan and the staged runs, for the
-same reason, and because a staged repeat that runs out of time before
+Reproduction's time limit (24 hours: the layer's deadline is four times
+`pipeline.budgets.reproduction`, which is six hours) is lifted too, for
+capstone's base scan and the staged runs, for the same reason, and because a staged repeat that runs out of time before
 trying every cluster is not scored, and the fuzzing arm is the slower.
 A campaign keeps its own limits, per campaign and per cluster, which
 read the layer's time only where it has one; the token cap per cluster
