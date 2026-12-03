@@ -1205,8 +1205,9 @@ records to show it.
 
 Then, per metric (known defects at the fix, reproduced, silenced,
 patched and refused by the provider, clusters reproduced and refused,
-other upheld points, found by execution, tokens and fresh tokens per
-defect reached, those of the staged layers alone), each arm's values,
+clusters reproduced per million fresh tokens, other upheld points,
+found by execution, tokens and fresh tokens per defect reached, those of
+the staged layers alone), each arm's values,
 mean and range, and a verdict. Silenced and patched are counted over
 the defects the check spoke for in every record, and the output names
 those it left out; `patched` is a patch for the cluster of a silenced

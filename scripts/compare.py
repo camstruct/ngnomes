@@ -278,6 +278,17 @@ def spent(total, fresh):
     return total.get("fresh_tokens" if fresh else "tokens") or 0
 
 
+def clusters_per_fresh(total):
+    """A staged run's clusters reproduced per million fresh tokens of the
+    layers it ran: what a way of reproducing yields for what it spends.
+    None for a record that is no staged run, or that spent none."""
+    reproduced = (total.get("staged") or {}).get("clusters_reproduced")
+    millions = spent(total, True) / 1e6
+    if reproduced is None or not millions:
+        return None
+    return reproduced / millions
+
+
 def refused_clusters(total):
     """The clusters the provider's safeguards refused, as the scoreboard
     counts them (setscore's rule for a refused record), for a staged run
@@ -344,6 +355,7 @@ def metrics(by_silence, common=None):
         ("patched", lambda rows, t: sum(1 for r in rows if r["patched"] and counted(r)) if checked(t) else None, True),
         ("refused by the provider", lambda rows, t: refused_defects(rows), False),
         ("clusters reproduced", lambda rows, t: (t.get("staged") or {}).get("clusters_reproduced"), True),
+        ("clusters reproduced per M fresh tokens", lambda rows, t: clusters_per_fresh(t), True),
         ("clusters refused", lambda rows, t: refused_clusters(t), False),
         ("other upheld points", lambda rows, t: other_upheld(t), False),
         ("found by execution", lambda rows, t: found_by_execution(t), None),

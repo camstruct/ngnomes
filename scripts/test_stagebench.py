@@ -1684,6 +1684,19 @@ class Compare(ts.Scratch):
         self.assertRegex(self.line(text, "M tokens per defect reached"), r"2 \[2–2\] +2 \[2–2\] +no difference shown \(p = 1\.000; ")
         self.assertRegex(self.line(text, "clusters refused"), r"1 \[1–1\] +0 \[0–0\] +B better \(p = 0\.029\)$")
         self.assertIn("tokens are those of the layers each staged run ran", text)
+        # What a staged run yields for what it spends: 2 clusters for 1 M fresh tokens in both.
+        self.assertRegex(self.line(text, "clusters reproduced per M fresh tokens"), r"2 \[2–2\] +2 \[2–2\] +no difference shown \(p = 1\.000; ")
+        # The same clusters for half the fresh tokens in every record of B.
+        cheaper = self.arm("c", [scored(["silenced"], staged=dict(staged, fresh_tokens=500_000), refused=1)] * 4, [MANIFEST] * 4)
+        status, text = self.compared(a, cheaper)
+        self.assertEqual(status, 0, text)
+        self.assertRegex(self.line(text, "clusters reproduced per M fresh tokens"), r"2 \[2–2\] +4 \[4–4\] +B better \(p = 0\.029\)$")
+        # More clusters at a higher cost per cluster yields less.
+        dearer = self.arm("d", [scored(["silenced"], staged=dict(staged, clusters_reproduced=3, fresh_tokens=3_000_000), refused=1)] * 4, [MANIFEST] * 4)
+        status, text = self.compared(a, dearer)
+        self.assertEqual(status, 0, text)
+        self.assertRegex(self.line(text, "clusters reproduced per M fresh tokens"), r"2 \[2–2\] +1 \[1–1\] +B worse \(p = 0\.029\)$")
+        self.assertRegex(self.line(text, "clusters reproduced "), r"^clusters reproduced +2 \[2–2\] +3 \[3–3\] +B better \(p = 0\.029\)$")
 
     def test_the_refusals_compared_are_the_scoreboard_s_counts(self):
         # The scoreboard's count of refused clusters is the one read, whatever a
