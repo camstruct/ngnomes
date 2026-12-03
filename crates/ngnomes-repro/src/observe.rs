@@ -102,17 +102,40 @@ fn draw() -> Watch {
 /// What to observe on a run: the prediction and the benign run, and for
 /// a replay of a run that showed a write past a block the allocator handed
 /// out, where it came (`window`), which is where the replay's silence is
-/// read.
+/// read. `window_gone` says why a replay on another tree cannot read the
+/// window there (its changes deleted a line it names).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub prediction: StatePrediction,
     pub control_run: String,
     pub window: Option<BlockWindow>,
+    pub window_gone: Option<String>,
 }
 
 impl Plan {
     pub fn of(o: &Observation) -> Plan {
-        Plan { prediction: o.prediction.clone(), control_run: o.control_run.clone(), window: o.window }
+        Plan { prediction: o.prediction.clone(), control_run: o.control_run.clone(), window: o.window.clone(), window_gone: None }
+    }
+
+    /// The plan for a replay on a tree whose lines `moved` reads: a line of
+    /// the tree as scanned to the line it stands at there, or `None` where
+    /// the changes deleted it. The window's lines move; one that is gone
+    /// leaves the window unreadable there.
+    pub fn moved(&self, moved: impl Fn(&str, u32) -> Option<u32>) -> Plan {
+        let mut plan = self.clone();
+        if let Some(w) = plan.window.as_mut() {
+            match (moved(&w.site_file, w.site_line), moved(&w.file, w.line)) {
+                (Some(site), Some(line)) => {
+                    w.site_line = site;
+                    w.line = line;
+                }
+                (site, _) => {
+                    let gone = if site.is_none() { format!("{}:{}", w.site_file, w.site_line) } else { format!("{}:{}", w.file, w.line) };
+                    plan.window_gone = Some(format!("the changes deleted {gone}, where the write that held was placed, so whether it could still come is not known"));
+                }
+            }
+        }
+        plan
     }
 }
 
@@ -292,6 +315,16 @@ pub struct FieldExpr {
 /// Parse `ident ( "->" ident | "." ident | "[" digits "]" )*`, ending in a
 /// member. Nothing else is accepted: the expression is evaluated by the
 /// debugger, where a call or an assignment would change the program.
+/// A variable as it reads in the watched function, or a member of one
+/// (`used`, `pool->used`, `p->d.last`): the arena's cursor or its start.
+pub fn path_expr(text: &str) -> std::result::Result<String, String> {
+    let expr: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if is_ident(&expr) {
+        return Ok(expr);
+    }
+    field_expr(&expr).map(|f| f.expr).map_err(|_| format!("`{text}` is not a variable or a member of one, as it reads in the function (`used`, `pool->used`, `p->d.last`)"))
+}
+
 pub fn field_expr(text: &str) -> std::result::Result<FieldExpr, String> {
     let expr: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let bad = |why: &str| Err(format!("`{text}` is not a member expression ({why}); write it as it reads inside the function, e.g. `ctx->name` or `p->items[2].label`"));
@@ -367,14 +400,19 @@ pub fn spec(p: &StatePrediction, canary: &str) -> std::result::Result<Value, Str
             let f = field_expr(expr)?;
             Ok(json!({"mode": "field", "at": at, "expr": f.expr, "parent": f.parent, "side": side}))
         }
-        WatchedObject::Block { allocator, size } => {
+        WatchedObject::Block { allocator, size, cursor, base } => {
             if !is_ident(allocator) {
                 return Err(format!("`{allocator}` is not a function name"));
             }
             if size.is_empty() || size.len() > 2 || !size.iter().all(|s| is_ident(s)) {
                 return Err("`size` names one parameter of the allocator, or the two whose product is the size".into());
             }
-            Ok(json!({"mode": "block", "at": at, "allocator": allocator, "size": size, "side": side}))
+            if cursor.trim().is_empty() {
+                return Err("`cursor` is needed: the arena's fill mark as it reads in `at` at its entry, a pointer to the first free byte (`pool->next`) or an offset from the arena's start (`used`, with `base`)".into());
+            }
+            let cursor = path_expr(cursor)?;
+            let base = base.as_deref().map(str::trim).filter(|b| !b.is_empty()).map(path_expr).transpose()?;
+            Ok(json!({"mode": "block", "at": at, "allocator": allocator, "size": size, "side": side, "cursor": cursor, "base": base}))
         }
     }
 }
@@ -478,7 +516,7 @@ pub fn validate(p: &StatePrediction, target: &Target, graph: &Graph) -> std::res
     let StatePrediction::WriteOutsideObject { at, object, .. } = p else { return Ok(()) };
     spec(p, "")?;
     placed(at)?;
-    if let WatchedObject::Block { allocator, size } = object {
+    if let WatchedObject::Block { allocator, size, .. } = object {
         if !allocates(graph, allocator) {
             return Err(format!("`{allocator}` is not known to hand out memory: it has no allocator role in the facts, and it is not a function of the project that returns a pointer and reaches malloc/calloc/realloc/mmap. Name the function whose return value is the block"));
         }
@@ -541,55 +579,105 @@ pub struct Raw {
     pub nulls: u64,
     /// The allocator's calls whose block the script could not know (the
     /// allocator inlined where its breakpoint caught it, its size unread):
-    /// a block such a call handed out cannot be told from a watched one,
-    /// from the call on (each hit says how many came before it).
+    /// in released mode a block such a call handed out cannot be told from
+    /// a watched one, from the call on (each hit says how many came before
+    /// it); in block mode its move of the cursor is another hand-out.
     pub lost: u64,
     /// Entries of the watched function the script could not follow to their
     /// return (inlined where its breakpoint caught it): its thread's next
     /// allocation outside the function ended them.
     pub unleft: u64,
-    /// Followed blocks a later block was handed out over, which ended them
-    /// and their watch (block mode).
-    pub reused: u64,
-    /// Watches lifted because a block was handed out over the watched
-    /// bytes, where a store may be that block's own (block mode).
-    pub covered: u64,
-    /// Followed blocks whose edge lay in another followed block's bytes
-    /// when they were handed out, and was not watched (block mode).
-    pub within: u64,
     /// Hits that can decide something: the run ends after `MAX_HITS` of
-    /// them (a format-mode call that carries the canary is one).
+    /// them (a format-mode call that carries the canary is one; in block
+    /// mode a write into the free space counts once no hand-out claimed it
+    /// and a followed block showed the cursor to be the arena's).
     pub plain: u64,
     /// Hits that can decide nothing (no frame of the watched function on
     /// the stack, or a frame of the allocator's or of the release
     /// function's before it), which do not end the run.
     pub aside: u64,
-    /// Each followed block's account, in the order they were handed out
-    /// (block mode).
+    /// Hits whose stack was not read to where the watched function stands
+    /// (past the frames read, or at a frame the debugger could not read
+    /// on): they decide nothing either way.
+    pub unread: u64,
+    /// Block mode: writes into the free space that the code which wrote
+    /// them then handed out (`claimed`), those another hand-out covered
+    /// (`undecided`), and those no hand-out covered in a chunk where no
+    /// followed block lay where its call moved the cursor, which so never
+    /// showed itself to be the arena's (`unproven`).
+    pub claimed: u64,
+    pub undecided: u64,
+    #[serde(default)]
+    pub unproven: u64,
+    /// Block mode: moves of the cursor no followed call made (another way
+    /// into the arena, a block grown in place, a call the debugger could
+    /// not follow), moves back (resets), and moves to another chunk.
+    pub others: u64,
+    pub resets: u64,
+    pub chunks: u64,
+    /// Block mode: the cursor as the script read it, and how often it could
+    /// not be read or watched.
+    pub cursor: Option<Cursor>,
+    pub cursor_lost: u64,
+    /// Block mode: why the cursor named is not the arena's, where a
+    /// followed block did not lie where its call moved it.
+    pub inconsistent: Option<String>,
+    /// A replay's window: whether its line could be stopped at, and how
+    /// often it ran while its block's edge could not be decided.
+    pub window: Option<WindowSeen>,
+    /// Each followed allocation's account, in the order made (block mode).
     pub blocks: Vec<Account>,
-    /// Followed blocks past those `blocks` lists.
+    /// Followed allocations past those `blocks` lists.
     pub blocks_unrecorded: u64,
 }
 
-/// A followed block's account (block mode).
+/// The arena's cursor as the script read it (block mode).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Cursor {
+    pub address: u64,
+    pub size: u64,
+    pub pointer: bool,
+    pub base: u64,
+}
+
+/// What a replay's window line showed (block mode).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct WindowSeen {
+    pub set: bool,
+    pub undecidable: u64,
+    pub frames: Vec<Frame>,
+}
+
+/// A followed allocation's account (block mode).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Account {
-    /// The ordinal of the allocation that handed it out, from 1.
+    /// The ordinal of the allocation, from 1.
     pub call: u64,
     pub size: u64,
-    /// The followed blocks whose bytes its edge lay in when it was handed
-    /// out: then it was not watched.
-    pub within: Vec<u64>,
-    /// The ordinal of the allocation whose block ended its watch; `None`
-    /// where it was watched to the end of the run.
-    pub until: Option<u64>,
-    /// How that ended it: `covered` (handed out over the watched bytes),
-    /// `reused` (handed out over the block itself, which is then over) or
-    /// `slots` (the watch gave its register to a newer one).
-    pub ended: Option<String>,
-    /// Whether its watch was set.
+    /// The line of the call that made the allocation, as the debugger read
+    /// the caller's frame at the allocator's entry.
+    pub site: Site,
+    /// What lay past the block's edge: `padding` (bytes its own call moved
+    /// the cursor over, watched), `cursor` (the free space, watched while
+    /// it lay there) or `none` (another hand-out's bytes: never decided).
+    pub edge: String,
+    /// Whether its edge was watched.
     pub watched: bool,
+    /// After how many followed allocations its edge could no longer be
+    /// decided, and why: `covered` (the bytes there were handed out),
+    /// `slots` (its padding watch gave its register to a newer one),
+    /// `reset` (the arena took it back), `chunk` (the arena went on in
+    /// another chunk). `None` where it could be to the end of the run.
+    pub until: Option<u64>,
+    pub ended: Option<String>,
+    /// The call returned no block.
+    pub null: bool,
+    /// The call returned after the watched function had: no write it makes
+    /// can be past this block.
+    pub late: bool,
 }
 
 impl Raw {
@@ -684,6 +772,37 @@ pub struct Hit {
     pub allocs: Option<u64>,
     /// A hit that can decide nothing (`Raw::aside`).
     pub aside: bool,
+    /// A hit whose stack was not read to where the watched function stands
+    /// (`Raw::unread`).
+    pub unread: bool,
+    /// Block mode: a write into the free space at the cursor, with what was
+    /// handed out last below it, and what the cursor's next move made of it
+    /// (`claim`: none, `append`, `other`, or `unproven` where no followed
+    /// block showed the cursor to be the arena's).
+    pub free: Option<FreeSpace>,
+    pub claim: Option<String>,
+    /// Block mode: a write into a block's own padding.
+    pub padding: bool,
+}
+
+/// Where code stood: its function, file and line.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Site {
+    pub function: String,
+    pub file: String,
+    pub line: u32,
+}
+
+/// What lay below the free space when a write landed there (block mode):
+/// the last hand-out, `block` (followed, its ordinal `call`), `other` or
+/// `none`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct FreeSpace {
+    pub last: String,
+    pub call: u64,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -881,8 +1000,8 @@ struct Violation {
     what: String,
     /// The allocation whose block it lay past (block mode).
     call: Option<u64>,
-    /// How many allocations had been followed when it came.
-    allocs: u64,
+    /// Where the watched function stood when it came (file, line).
+    stood: Option<(String, u32)>,
 }
 
 fn relative(file: &str, workdir: &str) -> Option<String> {
@@ -899,35 +1018,58 @@ fn relative(file: &str, workdir: &str) -> Option<String> {
     file.strip_prefix(w).and_then(|r| r.strip_prefix('/')).map(str::to_string)
 }
 
+/// What a recorded write or access is: outside the object by the facts
+/// (`Violation`), legitimate or none of the watched code's (`Dismissed`),
+/// or one nothing recorded decides either way (`Undecided`; `true` where it
+/// could be of the predicted kind, so that a control run showing it does
+/// not set that state apart).
+enum Attributed {
+    Violation(Violation),
+    Dismissed(String),
+    Undecided(String, bool),
+}
+
 /// Is this write outside the object, or what makes it legitimate?
-fn attribute(hit: &Hit, p: &StatePrediction, facts: &Facts, workdir: &str) -> std::result::Result<Violation, String> {
+fn attribute(hit: &Hit, p: &StatePrediction, facts: &Facts, workdir: &str) -> Attributed {
+    use Attributed::{Dismissed, Undecided};
+    let (at, kind) = match p {
+        StatePrediction::AccessAfterRelease { at, .. } => (at.as_str(), "access"),
+        StatePrediction::WriteOutsideObject { at, .. } => (at.as_str(), "write"),
+        _ => return Dismissed("not a watched state".into()),
+    };
+    // A stack the debugger did not read to where the watched function
+    // stands decides nothing either way.
+    if hit.unread {
+        return Undecided(format!("a {kind} whose stack the debugger did not read as far as {at}() (past the frames it reads, or at a frame it could not read on), so whether {at}() made it is not known"), true);
+    }
     if let StatePrediction::AccessAfterRelease { at, release, object, allocator, .. } = p {
         let Some(depth) = hit.frames.iter().position(|f| &f.function == at) else {
-            return Err(format!("an access outside {at}()"));
+            return Dismissed(format!("an access with no frame of {at}() on its stack"));
         };
         let in_tree: Vec<(String, String)> = hit.frames[..=depth].iter().filter(|f| f.function != "?").filter_map(|f| relative(&f.file, workdir).map(|file| (f.function.clone(), format!("{file}:{}", f.line)))).collect();
-        let Some((writer, place)) = in_tree.first().cloned() else { return Err("an access with no frame of the project on its stack".into()) };
+        let Some((writer, place)) = in_tree.first().cloned() else { return Dismissed("an access with no frame of the project on its stack".into()) };
         if place.contains(outcome::DRIVER_DIR) {
-            return Err(format!("an access by the reproducer's own code ({writer}): a caller that keeps a pointer past the release breaks the API, the target does not"));
+            return Dismissed(format!("an access by the reproducer's own code ({writer}): a caller that keeps a pointer past the release breaks the API, the target does not"));
         }
         // The release function and the allocator work on released blocks
         // by design: their free lists live there.
         if let Some(f) = hit.frames[..=depth].iter().find(|f| &f.function == release || facts.bookkeeping(&f.function, allocator)) {
-            return Err(format!("the allocator's own bookkeeping ({}())", f.function));
+            return Dismissed(format!("the allocator's own bookkeeping ({}())", f.function));
         }
         let frames = in_tree.iter().filter(|(_, place)| !place.contains(outcome::DRIVER_DIR)).map(|(f, place)| format!("{f} {place}")).collect();
-        return Ok(Violation { frames, writer, place, what: format!("accessed the block `{object}` pointed to after {release}() released it and before {allocator}() handed it out again"), call: hit.arm.call, allocs: hit.allocs.unwrap_or(0) });
+        let stood = at_line(hit, at, workdir);
+        return Attributed::Violation(Violation { frames, writer, place, what: format!("accessed the block `{object}` pointed to after {release}() released it and before {allocator}() handed it out again"), call: hit.arm.call, stood });
     }
-    let StatePrediction::WriteOutsideObject { at, object, side } = p else { return Err("not a watched state".into()) };
+    let StatePrediction::WriteOutsideObject { at, object, side } = p else { return Dismissed("not a watched state".into()) };
     let Some(depth) = hit.frames.iter().position(|f| &f.function == at) else {
-        return Err(format!("a write after {at}() had returned"));
+        return Dismissed(format!("a write with no frame of {at}() on its stack (after it returned, or on another thread)"));
     };
     // The project's frames from the store up to `at`, each with its
     // position on the stack: position 0 made the store itself, any other
     // is a call site, whose line is exact.
     let calls: Vec<(usize, &Frame)> = hit.frames[..=depth].iter().enumerate().filter(|(_, f)| f.function != "?" && relative(&f.file, workdir).is_some()).collect();
     let in_tree: Vec<(String, String)> = calls.iter().map(|(_, f)| (f.function.clone(), format!("{}:{}", relative(&f.file, workdir).unwrap_or_default(), f.line))).collect();
-    let Some((writer, place)) = in_tree.first().cloned() else { return Err("a write with no frame of the project on its stack".into()) };
+    let Some((writer, place)) = in_tree.first().cloned() else { return Dismissed("a write with no frame of the project on its stack".into()) };
     let entitled = |member: &str| {
         calls.iter().enumerate().any(|(n, (at, f))| match (*at, n) {
             (0, _) => facts.writes(&f.function, member),
@@ -936,21 +1078,37 @@ fn attribute(hit: &Hit, p: &StatePrediction, facts: &Facts, workdir: &str) -> st
         })
     };
     if place.contains(outcome::DRIVER_DIR) {
-        return Err(format!("a write by the reproducer's own code ({writer})"));
+        return Dismissed(format!("a write by the reproducer's own code ({writer})"));
     }
     if hit.changed.is_empty() {
-        return Err("a write that changed nothing".into());
+        return Dismissed("a write that changed nothing".into());
     }
     let edge = match side {
         WatchSide::After => "past the end of",
         WatchSide::Before => "before the start of",
     };
     let what = match object {
-        WatchedObject::Block { allocator, .. } => {
+        WatchedObject::Block { allocator, cursor, .. } => {
             if let Some(f) = hit.frames[..depth].iter().find(|f| facts.bookkeeping(&f.function, allocator)) {
-                return Err(format!("the allocator's own bookkeeping ({}())", f.function));
+                return Dismissed(format!("the allocator's own bookkeeping ({}())", f.function));
             }
-            format!("changed {} byte(s) just {edge} the {}-byte block {allocator}() returned", hit.changed.len(), hit.arm.size)
+            let n = hit.changed.len();
+            match &hit.free {
+                Some(free) => {
+                    match hit.claim.as_deref() {
+                        Some("append") => return Dismissed(format!("{writer}() at {place} wrote into the arena's free space and then handed those bytes out itself, moving the cursor past them: an append")),
+                        Some("unproven") => return Undecided(format!("{writer}() at {place} wrote where the cursor `{cursor}` says the arena's free space begins, but no block {allocator}() handed out while {at}() ran lay where its call moved that cursor, so it never showed itself to be the arena's fill mark, and whether those bytes were free is not known"), true),
+                        Some(_) => return Undecided(format!("{writer}() at {place} wrote into the arena's free space, which a hand-out other code made then covered: whether the write was that hand-out's or one past the block before it cannot be told"), true),
+                        None => {}
+                    }
+                    match free.last.as_str() {
+                        "block" => format!("changed {n} byte(s) in the arena's free space at its cursor, just past the end of the {}-byte block {allocator}() returned", free.size),
+                        "other" => format!("changed {n} byte(s) in the arena's free space at its cursor, past its last hand-out, which no call of {allocator}() made"),
+                        _ => format!("changed {n} byte(s) in the arena's free space at its cursor"),
+                    }
+                }
+                None => format!("changed {n} byte(s) just {edge} the {}-byte block {allocator}() returned, in the block's own padding", hit.arm.size),
+            }
         }
         WatchedObject::Field { expr } => {
             let member = field_expr(expr).map(|f| f.member).unwrap_or_default();
@@ -958,10 +1116,11 @@ fn attribute(hit: &Hit, p: &StatePrediction, facts: &Facts, workdir: &str) -> st
             let size = hit.arm.type_size.unwrap_or(0) as i128;
             let mut foreign: BTreeSet<String> = BTreeSet::new();
             let mut legitimate: BTreeSet<String> = BTreeSet::new();
+            let mut outside = 0usize;
             for off in &hit.changed {
                 let rel = hit.address as i128 + *off as i128 - base;
                 if rel < 0 || rel >= size {
-                    foreign.insert("memory outside the struct".into());
+                    outside += 1;
                     continue;
                 }
                 let owners: Vec<&Member> = hit.arm.members.iter().filter(|m| rel >= m.offset as i128 && rel < (m.offset + m.size) as i128).collect();
@@ -977,13 +1136,31 @@ fn attribute(hit: &Hit, p: &StatePrediction, facts: &Facts, workdir: &str) -> st
                 }
             }
             if foreign.is_empty() {
-                return Err(format!("{writer}() at {place} writing `{}`, which the facts say that code writes or was handed", legitimate.into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join("`, `")));
+                // Bytes outside the struct may be another object's (the next
+                // element of an array, the next block of an arena), whose own
+                // stores nothing tells from a write past the member.
+                if outside > 0 {
+                    return Undecided(format!("{writer}() at {place} changed {outside} byte(s) {edge} struct {}, in memory another object may hold (the next element of an array, the next block of an arena), whose own stores nothing tells from a write {edge} `{expr}`", hit.arm.type_name.as_deref().unwrap_or("?")), false);
+                }
+                return Dismissed(format!("{writer}() at {place} writing `{}`, which the facts say that code writes or was handed", legitimate.into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join("`, `")));
             }
-            format!("changed {} byte(s) {edge} `{expr}` ({} bytes): {} of struct {}", hit.changed.len(), hit.arm.size, foreign.into_iter().collect::<Vec<_>>().join(", "), hit.arm.type_name.as_deref().unwrap_or("?"))
+            format!("changed {} byte(s) {edge} `{expr}` ({} bytes): {} of struct {}", hit.changed.len() - outside, hit.arm.size, foreign.into_iter().collect::<Vec<_>>().join(", "), hit.arm.type_name.as_deref().unwrap_or("?"))
         }
     };
     let frames = in_tree.iter().filter(|(_, place)| !place.contains(outcome::DRIVER_DIR)).map(|(f, place)| format!("{f} {place}")).collect();
-    Ok(Violation { frames, writer, place, what, call: hit.arm.call, allocs: hit.allocs.unwrap_or(0) })
+    let call = match (&hit.free, hit.arm.call) {
+        (Some(free), _) => (free.last == "block").then_some(free.call),
+        (None, call) => call,
+    };
+    let stood = at_line(hit, at, workdir);
+    Attributed::Violation(Violation { frames, writer, place, what, call, stood })
+}
+
+/// Where the watched function stood when a write came: its innermost
+/// frame's file (relative to the tree) and line.
+fn at_line(hit: &Hit, at: &str, workdir: &str) -> Option<(String, u32)> {
+    let f = hit.frames.iter().find(|f| f.function == at)?;
+    relative(&f.file, workdir).filter(|_| f.line > 0).map(|file| (file, f.line))
 }
 
 /// The states a family's defects can show as (`CweFamily::observable_states`).
@@ -1010,12 +1187,27 @@ pub fn describe(p: &StatePrediction) -> String {
     };
     match object {
         WatchedObject::Field { expr } => format!("while {at}() runs, a write lands {edge} `{expr}`"),
-        WatchedObject::Block { allocator, size } => format!("while {at}() runs, a write lands {edge} a block {allocator}() returned ({} bytes)", size.join(" × ")),
+        WatchedObject::Block { allocator, size, cursor, .. } => format!("while {at}() runs, a write lands {edge} a block {allocator}() returned ({} bytes), in bytes the arena's cursor `{cursor}` says no object holds", size.join(" × ")),
     }
 }
 
-/// Why a run that armed nothing did so; `None` when it armed.
+/// Why a run that armed nothing did so; `None` when it armed. In block
+/// mode the free space at the cursor is watched at each entry of the
+/// watched function: what is said here is that it was never entered, or
+/// that every block the allocator was asked for while it ran was none and
+/// no write was seen; the cursor and the silence rules say the rest.
 fn unarmed(raw: &Raw, p: &StatePrediction) -> Option<(ObservationStatus, String)> {
+    if let StatePrediction::WriteOutsideObject { at, object: WatchedObject::Block { allocator, .. }, .. } = p {
+        let errors = raw.errors.join("; ");
+        if raw.at_hits == 0 {
+            return Some((ObservationStatus::NotHeld, format!("{at}() was never entered{}", if errors.is_empty() { String::new() } else { format!(" ({errors})") })));
+        }
+        // Every block it was asked for, none: the state cannot be there.
+        if raw.allocs > 0 && raw.nulls >= raw.allocs && raw.plain == 0 && raw.undecided == 0 && raw.unread == 0 && raw.unproven == 0 {
+            return Some((ObservationStatus::NotHeld, format!("{allocator}() returned no block (a null pointer) each of the {} time(s) it was called while {at}() ran", raw.allocs)));
+        }
+        return None;
+    }
     if raw.armed > 0 {
         return None;
     }
@@ -1034,16 +1226,8 @@ fn unarmed(raw: &Raw, p: &StatePrediction) -> Option<(ObservationStatus, String)
         (ObservationStatus::NotHeld, format!("{at}() was never entered{}", if errors.is_empty() { String::new() } else { format!(" ({errors})") }))
     } else {
         match object {
-            // Called where its block could not be known: nothing shows.
-            WatchedObject::Block { .. } if raw.lost > 0 => (ObservationStatus::Unobserved, lost_reason(raw, p, "")),
             _ if !errors.is_empty() => (ObservationStatus::Unobserved, format!("{at}() was entered but the object could not be located: {errors}")),
-            // Every block it was asked for, none: the state cannot be there.
-            WatchedObject::Block { allocator, .. } if raw.allocs > 0 && raw.nulls >= raw.allocs => (ObservationStatus::NotHeld, format!("{allocator}() returned no block (a null pointer) each of the {} time(s) it was called while {at}() ran", raw.allocs)),
-            // Called, and nothing watched: its return was not seen, which
-            // shows nothing either way.
-            WatchedObject::Block { allocator, .. } if raw.allocs > 0 => (ObservationStatus::Unobserved, format!("{allocator}() was called {} time(s) while {at}() ran, but no block it returned was watched: the debugger did not see it return", raw.allocs)),
-            WatchedObject::Block { allocator, .. } => (ObservationStatus::NotHeld, format!("{allocator}() was not called while {at}() ran, on its thread or another")),
-            WatchedObject::Field { .. } => (ObservationStatus::Unobserved, format!("{at}() was entered but nothing was watched")),
+            _ => (ObservationStatus::Unobserved, format!("{at}() was entered but nothing was watched")),
         }
     })
 }
@@ -1086,56 +1270,66 @@ fn ended(raw: &Raw) -> String {
 /// outside the object it showed, or the status and reason when it showed
 /// none.
 fn trigger_violations(plan: &Plan, facts: &Facts, workdir: &str, trigger: &std::result::Result<Raw, String>) -> std::result::Result<Vec<Violation>, Box<Decision>> {
+    let unobserved = |why: String| Err(Box::new(Decision::of(ObservationStatus::Unobserved, why)));
     let raw = match trigger {
         Ok(r) => r,
-        Err(e) => return Err(Box::new(Decision::of(ObservationStatus::Unobserved, format!("the triggering run could not be observed: {e}")))),
+        Err(e) => return unobserved(format!("the triggering run could not be observed: {e}")),
     };
     // A run not watched to its end that showed nothing decides nothing:
     // what it would have shown came after.
     if raw.hits.is_empty() {
         if let Some(why) = raw.unfollowed("triggering run") {
-            return Err(Box::new(Decision::of(ObservationStatus::Unobserved, why)));
+            return unobserved(why);
         }
     }
     if let Some((status, why)) = unarmed(raw, &plan.prediction) {
         return Err(Box::new(Decision::of(status, format!("on the triggering run {why}"))));
     }
+    // Block mode reads which bytes are handed out from the arena's cursor:
+    // one that is not the arena's, or could not be followed, says nothing.
+    if let Some(why) = cursor_unread(raw, &plan.prediction, "triggering run") {
+        return unobserved(why);
+    }
     let released = matches!(plan.prediction, StatePrediction::AccessAfterRelease { .. });
     let mut dismissed: Vec<String> = Vec::new();
+    let mut undecided: Vec<String> = Vec::new();
     let mut found = Vec::new();
     let mut unknown = false;
     for hit in &raw.hits {
-        if after_lost(raw, hit) {
+        // Released mode: after an allocator call it could not follow, the
+        // watched block may be that call's, handed out again.
+        if released && after_lost(raw, hit) {
             unknown = true;
             continue;
         }
         match attribute(hit, &plan.prediction, facts, workdir) {
-            Ok(v) => found.push(v),
-            Err(why) if !dismissed.contains(&why) => dismissed.push(why),
-            Err(_) => {}
+            Attributed::Violation(v) => found.push(v),
+            Attributed::Dismissed(why) if !dismissed.contains(&why) => dismissed.push(why),
+            Attributed::Undecided(why, _) if !undecided.contains(&why) => undecided.push(why),
+            _ => {}
         }
     }
     if !found.is_empty() {
         return Ok(found);
     }
-    // After a call it could not follow, a block mode run's silence says
-    // nothing of the block that call handed out, and any run's hits from
-    // then on show nothing either way.
-    if unknown || (!released && raw.lost > 0) {
-        return Err(Box::new(Decision::of(ObservationStatus::Unobserved, lost_reason(raw, &plan.prediction, "triggering run"))));
+    if unknown {
+        return unobserved(lost_reason(raw, &plan.prediction, "triggering run"));
     }
     if raw.truncated {
-        return Err(Box::new(Decision::of(ObservationStatus::Unobserved, "the triggering run was stopped after too many debugger stops before any write outside the object was seen; watch a function that is entered less often, or shorten the input")));
+        return unobserved("the triggering run was stopped after too many debugger stops before any write outside the object was seen; watch a function that is entered less often, or shorten the input".into());
     }
     if let Some(why) = raw.unfollowed("triggering run") {
-        return Err(Box::new(Decision::of(ObservationStatus::Unobserved, why)));
+        return unobserved(why);
     }
     if let Some(e) = raw.errors.iter().find(|e| e.contains("could not watch")) {
-        return Err(Box::new(Decision::of(ObservationStatus::Unobserved, format!("the watchpoint could not be set: {e}"))));
+        return unobserved(format!("the watchpoint could not be set: {e}"));
     }
-    // Silence is read only where the edges were watched.
-    if let Some(why) = unwatched(raw, plan) {
-        return Err(Box::new(Decision::of(ObservationStatus::Unobserved, why)));
+    if !undecided.is_empty() {
+        return unobserved(format!("on the triggering run no write outside the object was decided, and {}: what the run showed is neither the state nor its absence", undecided.join("; ")));
+    }
+    // Silence is read only where the bytes were watched.
+    if let Some(why) = silence_gap(raw, plan, workdir) {
+        return unobserved(why);
     }
     let seen = match (released, dismissed.is_empty()) {
         (false, true) => "no write changed the bytes next to the object".to_string(),
@@ -1145,57 +1339,86 @@ fn trigger_violations(plan: &Plan, facts: &Facts, workdir: &str, trigger: &std::
     };
     let sees = "and sees only a write that changes them: a contiguous overrun is seen, a write far past the edge or one that stores the value already there is not";
     let covers = match &plan.prediction {
-        StatePrediction::WriteOutsideObject { object: WatchedObject::Block { .. }, .. } => format!("The watch covers the first byte(s) next to each block's edge while no other block the allocator handed out holds them, {sees}"),
-        StatePrediction::WriteOutsideObject { .. } => format!("The watch covers the first byte(s) next to the member's edge at the function's latest entry, {sees}"),
+        StatePrediction::WriteOutsideObject { object: WatchedObject::Block { .. }, .. } => format!("The watch covers the first byte(s) of the arena's free space at its cursor, and of each block's own padding, while the function runs, {sees}; a write into another object the arena handed out is not seen"),
+        StatePrediction::WriteOutsideObject { .. } => format!("The watch covers the first byte(s) next to the member's edge at the function's latest entry, inside the struct, {sees}"),
         _ => "The watch covers the first eight bytes of what `object` points to, on the four most recent releases: name the member the stale code touches (an array member is watched from its start), and release little else in between".to_string(),
     };
     Err(Box::new(Decision::of(ObservationStatus::NotHeld, format!("the watch was set {} time(s) on the triggering run (it {}) and {seen}. {covers}", raw.armed, ended(raw)))))
 }
 
-fn blocks(calls: &[u64]) -> String {
-    calls.iter().map(|c| format!("#{c}")).collect::<Vec<_>>().join(", ")
+/// Block mode: why a run's record says nothing of which bytes were handed
+/// out, where it does not: the cursor could not be read or watched, or a
+/// followed block did not lie where its call moved it.
+fn cursor_unread(raw: &Raw, p: &StatePrediction, run: &str) -> Option<String> {
+    let StatePrediction::WriteOutsideObject { at, object: WatchedObject::Block { cursor, .. }, .. } = p else { return None };
+    if let Some(why) = &raw.inconsistent {
+        return Some(format!("on the {run} {why}: name as `cursor` the arena's fill mark as {at}() reads it, the variable every hand-out of the arena moves"));
+    }
+    if raw.cursor.is_none() || raw.cursor_lost > 0 {
+        let errors = raw.errors.iter().filter(|e| e.contains("cursor")).cloned().collect::<Vec<_>>().join("; ");
+        return Some(format!("on the {run} the arena's cursor `{cursor}` could not be followed{}", if errors.is_empty() { String::new() } else { format!(" ({errors})") }));
+    }
+    None
 }
 
-/// Where a block-mode run's silence was not watched, and why: the first
-/// followed block whose edge went unwatched while the run could still have
-/// written past it (its edge in another followed block's bytes from the
-/// start, a block handed out over the watched bytes, its watch's register
-/// given to a newer one); a block handed out again over itself was watched
-/// for as long as it lived. With the window of the write a replayed run
-/// showed, only that block counts, watched at least as far as the write
-/// came, or never handed out. `None` where the silence was watched. The
-/// blocks are numbered by the allocation that handed them out, in the
-/// order the allocator was called while the watched function ran.
-fn unwatched(raw: &Raw, plan: &Plan) -> Option<String> {
+/// Where a block-mode run's silence was not watched, and why. A run of the
+/// reproduction agent's: a followed block whose edge could not be decided
+/// at some time while the watched function ran (it lay in the hand-out
+/// before the block, the bytes past it were handed out, its padding watch
+/// gave way to a newer one, the arena went on in another chunk); a block
+/// the arena took back was decided for as long as it lived, and a call
+/// that returned no block has no edge. A replay with a window: the window's
+/// line ran while its block's edge could not be decided, the line could not
+/// be stopped at, the block was made at another place, or the changes
+/// deleted a line the window names. `None` where the silence was watched.
+fn silence_gap(raw: &Raw, plan: &Plan, workdir: &str) -> Option<String> {
     let StatePrediction::WriteOutsideObject { at, object: WatchedObject::Block { allocator, .. }, .. } = &plan.prediction else { return None };
     let gap = |a: &Account| -> Option<String> {
-        if !a.watched {
-            return Some(if a.within.is_empty() {
-                format!("block #{}'s edge could not be watched", a.call)
-            } else {
-                format!("block #{}'s edge lay in the bytes of block {} when {allocator}() handed it out, so it was not watched: a store there may be that block's own, and nothing tells it from a write past the edge", a.call, blocks(&a.within))
-            });
+        if a.null || a.late {
+            return None;
         }
-        let until = a.until?;
+        if a.edge == "none" {
+            return Some(format!("block #{}'s edge lay in the hand-out before it, so it was not watched", a.call));
+        }
+        if !a.watched {
+            return Some(format!("block #{}'s edge could not be watched", a.call));
+        }
         match a.ended.as_deref() {
-            Some("covered") => Some(format!("block #{}'s edge became part of block #{until} when {allocator}() handed that one out, and its watch was lifted: a store there may be that block's own from then on, and nothing tells it from a write past the edge", a.call)),
-            Some("slots") => Some(format!("block #{}'s watch gave its debug register to block #{until}'s (four edges are watched at a time)", a.call)),
+            Some("covered") => Some(format!("the bytes past block #{}'s edge were handed out while {at}() ran (after {} allocation(s) of {allocator}()'s), and from then on a write there could be their new owner's", a.call, a.until.unwrap_or(0))),
+            Some("slots") => Some(format!("block #{}'s padding watch gave its debug register to a newer one (two are watched at a time)", a.call)),
+            Some("chunk") => Some(format!("the arena went on in another chunk, and the free space past block #{} was no longer watched", a.call)),
             _ => None,
         }
     };
-    let why = match plan.window {
-        Some(w) => match raw.blocks.iter().find(|a| a.call == w.block) {
-            Some(a) if !a.watched => gap(a),
-            Some(a) if a.until.is_some_and(|u| u <= w.followed) => gap(a).map(|g| format!("{g}, before the point where the replayed run's write came (once {} allocation(s) had been made)", w.followed)),
-            Some(_) => None,
-            // Never handed out: no write past it can come.
-            None if raw.allocs < w.block => None,
-            None if raw.blocks_unrecorded > 0 => Some(format!("the record lists the first {} blocks the run followed, and block #{} is not among them", raw.blocks.len(), w.block)),
-            None => Some(format!("{allocator}()'s allocation #{} handed out no block the debugger followed, past which the replayed run's write came", w.block)),
-        },
-        None => raw.blocks.iter().find_map(gap).or_else(|| (raw.blocks_unrecorded > 0).then(|| format!("the record lists the first {} blocks the run followed, and {} more could not be checked", raw.blocks.len(), raw.blocks_unrecorded))),
+    let why = match (&plan.window, &plan.window_gone) {
+        (_, Some(gone)) => Some(gone.clone()),
+        (Some(w), None) => {
+            let seen = raw.window.clone().unwrap_or_default();
+            match raw.blocks.iter().find(|a| a.call == w.block) {
+                _ if !seen.set => Some(format!("{}:{}, the line where {at}() stood at the write that held, could not be stopped at", w.file, w.line)),
+                Some(a) if !a.null && (relative(&a.site.file, workdir).as_deref(), a.site.line) != (Some(w.site_file.as_str()), w.site_line) => {
+                    Some(format!("block #{} was handed out at {}:{} on this run, where the run that held made it at {}:{}", w.block, relative(&a.site.file, workdir).unwrap_or_default(), a.site.line, w.site_file, w.site_line))
+                }
+                // Not made: nothing could be written past it.
+                None if raw.allocs < w.block => None,
+                None => Some(format!("{allocator}()'s allocation #{} could not be followed to its block", w.block)),
+                _ if seen.undecidable > 0 => Some(format!("{}:{}, where {at}() stood at the write that held, ran while block #{}'s edge could not be decided (the bytes past it handed out, its watch given up, or the arena in another chunk), so a write past it there would not have been seen", w.file, w.line, w.block)),
+                _ => None,
+            }
+        }
+        (None, None) => {
+            // A call followed to no block: its own padding was not watched.
+            let returned = raw.blocks.len() as u64 + raw.blocks_unrecorded;
+            if raw.lost > 0 {
+                Some(lost_reason(raw, &plan.prediction, "").replace("such a block cannot be told from a watched one, so nothing after the first such call shows either way", "a write into such a block's own padding would not have been seen"))
+            } else if raw.allocs > returned {
+                Some(format!("{} call(s) of {allocator}() made while {at}() ran did not return while the debugger followed them, so where their blocks ended is not known", raw.allocs - returned))
+            } else {
+                raw.blocks.iter().find_map(gap).or_else(|| (raw.blocks_unrecorded > 0).then(|| format!("the record lists the first {} allocations the run followed, and {} more could not be checked", raw.blocks.len(), raw.blocks_unrecorded)))
+            }
+        }
     }?;
-    Some(format!("on the triggering run no write outside a block was seen, but {why}, so its silence shows nothing either way. Blocks are numbered in the order {allocator}() handed them out while {at}() ran. A write next to a block's edge is seen while no other block of {allocator}()'s holds those bytes: choose an input whose write comes before {allocator}() hands out a block there, or a block whose neighbour is none of {allocator}()'s"))
+    Some(format!("on the triggering run no write outside a block was seen, but {why}, so its silence shows nothing either way. Blocks are numbered in the order {allocator}() handed them out while {at}() ran. A write is seen only where no object holds the bytes: the arena's free space at its cursor, and a block's own padding; choose an input whose write comes before the arena hands out the bytes past the block"))
 }
 
 /// The verdict on a prediction from both runs' records.
@@ -1220,11 +1443,8 @@ pub fn decide(plan: &Plan, target: &Target, facts: &Facts, workdir: &str, run: &
     if let Some((_, why)) = unarmed(control, &plan.prediction) {
         return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label}, but on the control run {why}: the control must take the same path with an input that fits, or it shows nothing"));
     }
-    // A block the control run could not know was not watched there, and
-    // its silence says nothing of it. In released mode such a call never
-    // lifts a watch and only adds hits, which count against the control.
-    if !released && control.lost > 0 {
-        return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label}, but {}", lost_reason(control, &plan.prediction, "control run")));
+    if let Some(why) = cursor_unread(control, &plan.prediction, "control run") {
+        return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label}, but {why}"));
     }
     if matches!(&control.end, Some(End { signal: Some(_), .. })) || !control.followed() {
         let how = if control.started == Some(false) {
@@ -1249,8 +1469,14 @@ pub fn decide(plan: &Plan, target: &Target, facts: &Facts, workdir: &str, run: &
     if !in_scope(first) {
         return Decision::of(ObservationStatus::NotHeld, format!("{}() at {} {}, but that function is neither {}() nor on its path or in its file: a {label} elsewhere is not this candidate's defect", first.writer, first.place, first.what, target.function));
     }
-    if let Some(v) = control.hits.iter().find_map(|h| attribute(h, &plan.prediction, facts, workdir).ok()) {
-        return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label}, but the control run shows the same kind of {kind} ({}() at {} {}): either this is what the code does with any input, or the control input is not benign. Choose an object whose neighbour only the defect writes, or a control that fits", v.writer, v.place, v.what));
+    // A control that shows the same kind of write, or one that cannot be
+    // told from it, does not set the triggering run's apart.
+    for h in &control.hits {
+        match attribute(h, &plan.prediction, facts, workdir) {
+            Attributed::Violation(v) => return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label}, but the control run shows the same kind of {kind} ({}() at {} {}): either this is what the code does with any input, or the control input is not benign. Choose an object whose neighbour only the defect writes, or a control that fits", v.writer, v.place, v.what)),
+            Attributed::Undecided(why, true) => return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label}, but on the control run {why}, so the control does not set it apart")),
+            _ => {}
+        }
     }
     let sig = CrashSignature { tool: TOOL.into(), kind: plan.prediction.kind().into(), frames: first.frames.clone(), headline: format!("{label}: {}() at {} {}", first.writer, first.place, first.what) };
     let mut report = format!("State observed under gdb (hardware watchpoint), decided by code.\nPrediction: {}.\n\nTriggering run: {}\n", describe(&plan.prediction), run.trim());
@@ -1264,8 +1490,11 @@ pub fn decide(plan: &Plan, target: &Target, facts: &Facts, workdir: &str, run: &
     let why = format!("MATCH (observed state): {}() at {} {}; the control run reached the same watch without it. submit_reproducer will be accepted for this exact build/run", first.writer, first.place, first.what);
     // Where the write came, past a block the allocator handed out: a
     // replay's silence is read there.
-    let window = match &plan.prediction {
-        StatePrediction::WriteOutsideObject { object: WatchedObject::Block { .. }, .. } => first.call.map(|block| BlockWindow { block, followed: first.allocs }),
+    let window = match (&plan.prediction, trigger) {
+        (StatePrediction::WriteOutsideObject { object: WatchedObject::Block { .. }, .. }, Ok(raw)) => first.call.zip(first.stood.clone()).and_then(|(block, (file, line))| {
+            let site = &raw.blocks.iter().find(|a| a.call == block)?.site;
+            Some(BlockWindow { block, site_file: relative(&site.file, workdir)?, site_line: site.line, file, line })
+        }),
         _ => None,
     };
     Decision { status: ObservationStatus::Held, why, signature: Some(sig), report, window }
@@ -1381,10 +1610,15 @@ pub fn decide_credential(target: &Target, record: &crate::peer::Record, script: 
 /// format, the one run.
 pub async fn run(sandbox: &dyn Sandbox, target: &Target, settings: &RunSettings, with: &Around<'_>, plan: &Plan, run: &str) -> Result<Decision> {
     let early = |why: String| Ok(Decision::of(ObservationStatus::Unobserved, why));
-    let spec = match spec(&plan.prediction, with.canary) {
+    let mut spec = match spec(&plan.prediction, with.canary) {
         Ok(s) => s,
         Err(e) => return early(e),
     };
+    // A replay's window: the script stops at its line while its block's
+    // edge cannot be decided.
+    if let (Some(w), None, Some("block")) = (&plan.window, &plan.window_gone, spec["mode"].as_str()) {
+        spec["window"] = json!({"block": w.block, "file": w.file, "line": w.line});
+    }
     let control = plan.prediction.needs_control();
     if let Err(e) = direct(run).and_then(|_| if control { direct(&plan.control_run) } else { Ok(()) }) {
         return early(e);
@@ -1455,7 +1689,7 @@ pub fn by_hand(rep: &ngnomes_core::domain::Reproducer, dir: &str) -> Option<ByHa
 
 /// The record of a decision, as it is stored on the run.
 pub fn observation(plan: &Plan, d: &Decision) -> Observation {
-    Observation { prediction: plan.prediction.clone(), control_run: plan.control_run.clone(), status: d.status, detail: d.signature.as_ref().map(|s| s.headline.clone()).unwrap_or_else(|| d.why.clone()), window: d.window }
+    Observation { prediction: plan.prediction.clone(), control_run: plan.control_run.clone(), status: d.status, detail: d.signature.as_ref().map(|s| s.headline.clone()).unwrap_or_else(|| d.why.clone()), window: d.window.clone() }
 }
 
 /// Make sure the variant image holds a debugger the scripts can run in
@@ -1496,11 +1730,11 @@ mod tests {
     }
 
     fn field_plan() -> Plan {
-        Plan { prediction: StatePrediction::WriteOutsideObject { at: "fill".into(), object: WatchedObject::Field { expr: "r->name".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro ok".into(), window: None }
+        Plan { prediction: StatePrediction::WriteOutsideObject { at: "fill".into(), object: WatchedObject::Field { expr: "r->name".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro ok".into(), window: None, window_gone: None }
     }
 
     fn block_plan() -> Plan {
-        Plan { prediction: StatePrediction::WriteOutsideObject { at: "copy".into(), object: WatchedObject::Block { allocator: "pool_alloc".into(), size: vec!["n".into()] }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro ok".into(), window: None }
+        Plan { prediction: StatePrediction::WriteOutsideObject { at: "copy".into(), object: WatchedObject::Block { allocator: "pool_alloc".into(), size: vec!["n".into()], cursor: "used".into(), base: Some("arena".into()) }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro ok".into(), window: None, window_gone: None }
     }
 
     fn frame(function: &str, file: &str, line: u32) -> Value {
@@ -1548,11 +1782,20 @@ mod tests {
         let s = spec(&field_plan().prediction, "").unwrap();
         assert_eq!(s, json!({"mode": "field", "at": "fill", "expr": "r->name", "parent": "r", "side": "after"}));
         let s = spec(&block_plan().prediction, "").unwrap();
-        assert_eq!(s["size"], json!(["n"]));
+        assert_eq!((s["size"].clone(), s["cursor"].clone(), s["base"].clone()), (json!(["n"]), json!("used"), json!("arena")));
         let bad = StatePrediction::WriteOutsideObject { at: "fill; shell id".into(), object: WatchedObject::Field { expr: "r->name".into() }, side: WatchSide::After };
         assert!(spec(&bad, "").is_err());
-        let bad = StatePrediction::WriteOutsideObject { at: "copy".into(), object: WatchedObject::Block { allocator: "pool_alloc".into(), size: vec!["n*2".into()] }, side: WatchSide::After };
-        assert!(spec(&bad, "").is_err());
+        let block = |size: &str, cursor: &str, base: Option<&str>| StatePrediction::WriteOutsideObject { at: "copy".into(), object: WatchedObject::Block { allocator: "pool_alloc".into(), size: vec![size.into()], cursor: cursor.into(), base: base.map(Into::into) }, side: WatchSide::After };
+        assert!(spec(&block("n*2", "used", None), "").is_err());
+        // The arena's cursor is needed, and it and its start are a variable
+        // or a member of one, as the function reads them.
+        assert!(spec(&block("n", "", None), "").is_err_and(|e| e.contains("`cursor` is needed")));
+        for bad in ["used + 1", "*p", "f()", "a[i]"] {
+            assert!(spec(&block("n", bad, None), "").is_err(), "{bad}");
+            assert!(spec(&block("n", "used", Some(bad)), "").is_err(), "base {bad}");
+        }
+        let s = spec(&block("n", "pool -> d.last", None), "").unwrap();
+        assert_eq!((s["cursor"].clone(), s["base"].clone()), (json!("pool->d.last"), Value::Null));
     }
 
     #[test]
@@ -1951,7 +2194,7 @@ sys.exit(99)
         let after = raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "end": {"exit": 0}, "hits": [
             {"address": 1008, "length": 8, "changed": [0], "arm": rec_arm(), "frames": [frame("later", "/work/src/t.c", 30), frame("main", "/work/.ngnomes-repro/repro.c", 5)]}]}));
         let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &after, None);
-        assert!(d.why.contains("a write after fill() had returned"), "{}", d.why);
+        assert!(d.why.contains("a write with no frame of fill() on its stack"), "{}", d.why);
     }
 
     #[test]
@@ -1960,14 +2203,40 @@ sys.exit(99)
         let hit = raw(json!({"armed": 1, "at_hits": 1, "arm": arm, "end": {"exit": 0}, "hits": [
             {"address": 1014, "length": 2, "changed": [0, 1], "arm": arm, "frames": [frame("fill", "/work/src/t.c", 10)]},
             {"address": 1016, "length": 8, "changed": [0], "arm": arm, "frames": [frame("fill", "/work/src/t.c", 11)]}]}));
-        let plan = Plan { prediction: StatePrediction::WriteOutsideObject { at: "fill".into(), object: WatchedObject::Field { expr: "r->tag".into() }, side: WatchSide::After }, control_run: "c".into(), window: None };
+        let plan = Plan { prediction: StatePrediction::WriteOutsideObject { at: "fill".into(), object: WatchedObject::Field { expr: "r->tag".into() }, side: WatchSide::After }, control_run: "c".into(), window: None, window_gone: None };
         let found = trigger_violations(&plan, &Facts::default(), "/work", &hit).unwrap();
-        assert!(found[0].what.contains("padding of struct rec"), "{}", found[0].what);
-        assert!(found[1].what.contains("memory outside the struct"), "{}", found[1].what);
+        assert!(found.len() == 1 && found[0].what.contains("padding of struct rec"), "{:?}", found.iter().map(|v| &v.what).collect::<Vec<_>>());
+        // Bytes past the struct may be the next object's, the next element
+        // of an array: alone, such a write decides nothing either way.
+        let outside = raw(json!({"armed": 1, "at_hits": 1, "arm": arm, "end": {"exit": 0}, "hits": [
+            {"address": 1016, "length": 8, "changed": [0], "arm": arm, "frames": [frame("fill", "/work/src/t.c", 11)]}]}));
+        let d = decide(&plan, &target("fill", "src/t.c", Facts::default()), &Facts::default(), "/work", "r", &outside, None);
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("in memory another object may hold"), "{}", d.why);
+        // Nor does it set a write into another member apart, on the control.
+        let d = decide(&plan, &target("fill", "src/t.c", Facts::default()), &Facts::default(), "/work", "r", &hit, Some(&outside));
+        assert!(d.held(), "{}", d.why);
+    }
+
+    /// A hit whose stack the debugger did not read as far as the watched
+    /// function decides nothing either way, in every mode; on the control
+    /// it does not set the triggering run's write apart.
+    #[test]
+    fn a_stack_not_read_to_the_watched_function_decides_nothing() {
+        let t = target("set_name", "src/t.c", rec_facts());
+        let deep = raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "end": {"exit": 0}, "unread": 1, "hits": [
+            {"address": 1008, "length": 8, "changed": [0], "arm": rec_arm(), "unread": true, "frames": [frame("descend", "/work/src/t.c", 30), frame("descend", "/work/src/t.c", 31)]}]}));
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &deep, None);
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("did not read as far as fill()"), "{}", d.why);
+        let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &field_trigger(), Some(&deep));
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("so the control does not set it apart"), "{}", d.why);
     }
 
     fn block_arm() -> Value {
-        json!({"address": 5000, "size": 8, "allocator": "pool_alloc", "watched": [5008, 8]})
+        json!({"address": 5000, "size": 8, "allocator": "pool_alloc", "call": 1, "watched": [5008, 8]})
+    }
+
+    fn cursor() -> Value {
+        json!({"address": 4000, "size": 8, "pointer": false, "base": 4096})
     }
 
     #[test]
@@ -1976,19 +2245,19 @@ sys.exit(99)
         t.scope_functions = vec!["copy".into()];
         let header = json!({"address": 5008, "length": 8, "changed": [0, 1, 2, 3, 4, 5, 6, 7], "arm": block_arm(), "frames": [frame("pool_alloc", "/work/src/t.c", 7), frame("copy", "/work/src/t.c", 11), frame("main", "/work/.ngnomes-repro/repro.c", 17)]});
         let grow = json!({"address": 5008, "length": 8, "changed": [0], "arm": block_arm(), "frames": [frame("__interceptor_malloc", "", 0), frame("pool_grow", "/work/src/t.c", 3), frame("copy", "/work/src/t.c", 11)]});
-        let overrun = json!({"address": 5008, "length": 8, "changed": [0], "arm": block_arm(), "frames": [frame("copy", "/work/src/t.c", 11), frame("main", "/work/.ngnomes-repro/repro.c", 17)]});
-        let control = raw(json!({"armed": 2, "at_hits": 1, "arm": block_arm(), "end": {"exit": 0}, "hits": [header.clone(), grow.clone()]}));
-        let trigger = raw(json!({"armed": 2, "at_hits": 1, "arm": block_arm(), "end": {"exit": 0}, "hits": [overrun, header]}));
+        let overrun = json!({"address": 5008, "length": 8, "changed": [0], "arm": block_arm(), "padding": true, "frames": [frame("copy", "/work/src/t.c", 11), frame("main", "/work/.ngnomes-repro/repro.c", 17)]});
+        let control = raw(json!({"armed": 2, "at_hits": 1, "arm": block_arm(), "cursor": cursor(), "end": {"exit": 0}, "hits": [header.clone(), grow.clone()]}));
+        let trigger = raw(json!({"armed": 2, "at_hits": 1, "arm": block_arm(), "cursor": cursor(), "end": {"exit": 0}, "hits": [overrun, header]}));
         let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &trigger, Some(&control));
         assert!(d.held(), "{}", d.why);
-        assert!(d.signature.unwrap().headline.contains("copy() at src/t.c:11 changed 1 byte(s) just past the end of the 8-byte block pool_alloc() returned"));
+        assert!(d.signature.unwrap().headline.contains("copy() at src/t.c:11 changed 1 byte(s) just past the end of the 8-byte block pool_alloc() returned, in the block's own padding"));
         let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &control, Some(&control));
         assert_eq!(d.status, ObservationStatus::NotHeld);
         assert!(d.why.contains("the allocator's own bookkeeping (pool_alloc())") && d.why.contains("bookkeeping (__interceptor_malloc())"), "{}", d.why);
         // A wrapper that asks the allocator for a block and overruns it is
         // a client, whatever its own role.
-        let dup = raw(json!({"armed": 1, "at_hits": 1, "arm": block_arm(), "end": {"exit": 0}, "hits": [
-            {"address": 5008, "length": 8, "changed": [0], "arm": block_arm(), "frames": [frame("pool_dup", "/work/src/t.c", 20), frame("copy", "/work/src/t.c", 11)]}]}));
+        let dup = raw(json!({"armed": 1, "at_hits": 1, "arm": block_arm(), "cursor": cursor(), "end": {"exit": 0}, "hits": [
+            {"address": 5008, "length": 8, "changed": [0], "arm": block_arm(), "padding": true, "frames": [frame("pool_dup", "/work/src/t.c", 20), frame("copy", "/work/src/t.c", 11)]}]}));
         assert!(trigger_violations(&block_plan(), &t.facts, "/work", &dup).is_ok());
     }
 
@@ -2009,12 +2278,17 @@ sys.exit(99)
         // The allocator called while the function ran, its return never
         // seen: nothing was watched, which shows nothing. Never called: the
         // state is absent.
-        let unseen = raw(json!({"armed": 0, "at_hits": 2, "allocs": 2, "end": {"exit": 0}}));
+        let unseen = raw(json!({"armed": 1, "at_hits": 2, "allocs": 2, "cursor": cursor(), "end": {"exit": 0}}));
         let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &unseen, None);
-        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("pool_alloc() was called 2 time(s) while copy() ran, but no block it returned was watched"), "{}", d.why);
-        let uncalled = raw(json!({"armed": 0, "at_hits": 2, "allocs": 0, "end": {"exit": 0}}));
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("2 call(s) of pool_alloc() made while copy() ran did not return while the debugger followed them"), "{}", d.why);
+        // In block mode the free space is watched whether or not the
+        // allocator is called: a run that called it never shows nothing.
+        let uncalled = raw(json!({"armed": 1, "at_hits": 2, "allocs": 0, "cursor": cursor(), "end": {"exit": 0}}));
         let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &uncalled, None);
-        assert!(d.status == ObservationStatus::NotHeld && d.why.contains("pool_alloc() was not called while copy() ran"), "{}", d.why);
+        assert_eq!(d.status, ObservationStatus::NotHeld, "{}", d.why);
+        let unread = raw(json!({"armed": 0, "at_hits": 2, "allocs": 0, "end": {"exit": 0}}));
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &unread, None);
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("the arena's cursor `used` could not be followed"), "{}", d.why);
         // The release function given a block, its return never seen.
         let release = StatePrediction::AccessAfterRelease { at: "list_cursor_len".into(), release: "node_release".into(), object: "n".into(), allocator: "node_new".into(), size: vec![] };
         let unreleased = raw(json!({"armed": 0, "at_hits": 1, "releases": 1, "end": {"exit": 0}}));
@@ -2030,50 +2304,41 @@ sys.exit(99)
         t.scope_functions = vec!["copy".into()];
         let inlined = "pool_alloc() is inlined into its caller there: no call entered it and no return ends it";
         let overrun = |lost: Option<u64>| {
-            let mut hit = json!({"address": 5008, "length": 8, "changed": [0], "arm": block_arm(), "allocs": 1, "frames": [frame("copy", "/work/src/t.c", 11), frame("main", "/work/.ngnomes-repro/repro.c", 17)]});
+            let mut hit = json!({"address": 5008, "length": 8, "changed": [0], "arm": block_arm(), "allocs": 1, "padding": true, "frames": [frame("copy", "/work/src/t.c", 11), frame("main", "/work/.ngnomes-repro/repro.c", 17)]});
             if let Some(n) = lost {
                 hit["lost"] = json!(n);
             }
             hit
         };
-        let clean = json!({"armed": 1, "at_hits": 1, "allocs": 1, "arm": block_arm(), "end": {"exit": 0}, "hits": []});
+        let clean = json!({"armed": 1, "at_hits": 1, "allocs": 1, "arm": block_arm(), "cursor": cursor(), "end": {"exit": 0}, "hits": []});
         // Every block asked for, none: the state cannot be there.
         let nulls = raw(json!({"armed": 0, "at_hits": 1, "allocs": 2, "nulls": 2, "end": {"exit": 0}}));
         let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &nulls, None);
         assert!(d.status == ObservationStatus::NotHeld && d.why.contains("pool_alloc() returned no block (a null pointer) each of the 2 time(s) it was called while copy() ran"), "{}", d.why);
         // One returned none and one was not seen: nothing shown.
-        let some = raw(json!({"armed": 0, "at_hits": 1, "allocs": 2, "nulls": 1, "end": {"exit": 0}}));
+        let some = raw(json!({"armed": 1, "at_hits": 1, "allocs": 2, "nulls": 1, "cursor": cursor(), "blocks": [{"call": 1, "null": true, "edge": "none"}], "end": {"exit": 0}}));
         assert_eq!(decide(&block_plan(), &t, &t.facts, "/work", "r", &some, None).status, ObservationStatus::Unobserved);
-        // Nothing armed, and a call it could not follow: said so, not that
-        // the allocator was never called.
-        let none_known = raw(json!({"armed": 0, "at_hits": 1, "allocs": 1, "lost": 1, "errors": [inlined], "end": {"exit": 0}}));
+        // A call it could not follow: its move of the cursor is another
+        // hand-out, but its own padding was not watched, and a silent run
+        // shows nothing either way.
+        let none_known = raw(json!({"armed": 1, "at_hits": 1, "allocs": 1, "lost": 1, "others": 1, "errors": [inlined], "cursor": cursor(), "end": {"exit": 0}}));
         let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &none_known, None);
-        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("pool_alloc() was called 1 time(s) where the debugger could not follow it to the block it handed out") && d.why.contains("inlined"), "{}", d.why);
-        // A write seen before the first such call stands.
-        let before = raw(json!({"armed": 1, "at_hits": 1, "allocs": 2, "lost": 1, "errors": [inlined], "arm": block_arm(), "end": {"exit": 0}, "hits": [overrun(Some(0))]}));
-        assert!(decide(&block_plan(), &t, &t.facts, "/work", "r", &before, Some(&raw(clean.clone()))).held());
-        // One after it may be in the block that call handed out, and
-        // silence after it says nothing of that block; a record that does
-        // not say per hit reads every hit as after.
-        for hit in [overrun(Some(1)), overrun(None)] {
-            let after = raw(json!({"armed": 1, "at_hits": 1, "allocs": 2, "lost": 1, "errors": [inlined], "arm": block_arm(), "end": {"exit": 0}, "hits": [hit]}));
-            let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &after, Some(&raw(clean.clone())));
-            assert!(d.status == ObservationStatus::Unobserved && d.why.contains("nothing after the first such call shows either way"), "{}", d.why);
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("pool_alloc() was called 1 time(s) where the debugger could not follow it to the block it handed out") && d.why.contains("inlined") && d.why.contains("a write into such a block's own padding would not have been seen"), "{}", d.why);
+        // Block mode reads the hand-outs from the cursor: such a call's move
+        // of it is another hand-out, and a write before or after it stands,
+        // on either run.
+        for hit in [overrun(Some(0)), overrun(Some(1)), overrun(None)] {
+            let run = raw(json!({"armed": 1, "at_hits": 1, "allocs": 2, "lost": 1, "others": 1, "errors": [inlined], "arm": block_arm(), "cursor": cursor(), "end": {"exit": 0}, "hits": [hit]}));
+            assert!(decide(&block_plan(), &t, &t.facts, "/work", "r", &run, Some(&raw(clean.clone()))).held());
         }
-        let quiet = raw(json!({"armed": 1, "at_hits": 1, "allocs": 2, "lost": 1, "errors": [inlined], "arm": block_arm(), "end": {"exit": 0}}));
-        assert_eq!(decide(&block_plan(), &t, &t.facts, "/work", "r", &quiet, None).status, ObservationStatus::Unobserved);
-        // A block-mode control with such a call sets nothing apart: its
-        // silence says nothing of that call's block.
-        let trigger = raw(json!({"armed": 1, "at_hits": 1, "allocs": 1, "arm": block_arm(), "end": {"exit": 0}, "hits": [overrun(Some(0))]}));
-        let unknown = raw(json!({"armed": 1, "at_hits": 1, "allocs": 2, "lost": 1, "errors": [inlined], "arm": block_arm(), "end": {"exit": 0}}));
-        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &trigger, Some(&unknown));
-        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("on the control run pool_alloc() was called 1 time(s)"), "{}", d.why);
-        assert!(decide(&block_plan(), &t, &t.facts, "/work", "r", &trigger, Some(&raw(clean))).held());
+        let trigger = raw(json!({"armed": 1, "at_hits": 1, "allocs": 1, "arm": block_arm(), "cursor": cursor(), "end": {"exit": 0}, "hits": [overrun(Some(0))]}));
+        let unknown = raw(json!({"armed": 1, "at_hits": 1, "allocs": 2, "lost": 1, "others": 1, "errors": [inlined], "arm": block_arm(), "cursor": cursor(), "end": {"exit": 0}}));
+        assert!(decide(&block_plan(), &t, &t.facts, "/work", "r", &trigger, Some(&unknown)).held());
         // Released mode: a use seen before the first such call stands, the
         // control's such calls only adding hits outside the watched
         // function; one seen only after it decides nothing, since the call
         // may have handed the watched block out again.
-        let release = Plan { prediction: StatePrediction::AccessAfterRelease { at: "list_len".into(), release: "node_release".into(), object: "n".into(), allocator: "node_new".into(), size: vec![] }, control_run: ".ngnomes-repro/repro".into(), window: None };
+        let release = Plan { prediction: StatePrediction::AccessAfterRelease { at: "list_len".into(), release: "node_release".into(), object: "n".into(), allocator: "node_new".into(), size: vec![] }, control_run: ".ngnomes-repro/repro".into(), window: None, window_gone: None };
         let released = json!({"address": 7000, "size": 0, "release": "node_release", "expr": "n", "watched": [7000, 8]});
         let used = |lost: u64, function: &str, line: u32| json!({"address": 7000, "length": 8, "changed": [], "arm": released, "lost": lost, "frames": [frame(function, "/work/src/pool.c", line), frame("main", "/work/.ngnomes-repro/repro.c", 12)]});
         let node_new = "node_new() is inlined into its caller there: no call entered it and no return ends it";
@@ -2088,76 +2353,162 @@ sys.exit(99)
         assert!(d.status == ObservationStatus::Unobserved && d.why.contains("node_new() was called 1 time(s) where the debugger could not follow it"), "{}", d.why);
     }
 
-    /// In block mode a run's silence is read only where the edges were
-    /// watched: a block handed out over a watched edge, an edge in another
-    /// block's bytes from the start, or a watch's register given to a newer
-    /// one leaves the run showing nothing either way, and a block handed
-    /// out again over itself was watched for as long as it lived. A replay
-    /// with the window of the write its record showed reads its silence
-    /// there alone. A write that holds gives that window.
+    /// In block mode a run's silence is read only where the bytes past each
+    /// block were watched: in its own padding, or at the cursor until
+    /// another hand-out covered them. A block the arena took back was
+    /// watched for as long as it lived, and a call that returned no block
+    /// has no edge. A replay with the window of the write its record showed
+    /// reads its silence at that block alone: made at the same place, and
+    /// the window's line never run while that block's edge could not be
+    /// decided. A write that holds gives that window.
     #[test]
     fn a_blocks_silence_is_read_only_where_its_edge_was_watched() {
         let mut t = target("copy", "src/t.c", Facts::default());
         t.scope_functions = vec!["copy".into()];
-        let account = |call: u64, until: Option<u64>, ended: Option<&str>, watched: bool, within: &[u64]| json!({"call": call, "size": 16, "within": within, "until": until, "ended": ended, "watched": watched});
-        let silent = |blocks: Vec<Value>, allocs: u64| raw(json!({"armed": 2, "at_hits": 1, "allocs": allocs, "arm": block_arm(), "end": {"exit": 0}, "hits": [], "blocks": blocks}));
-        let watched = account(1, None, None, true, &[]);
-        // Watched to the end: silent.
-        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &silent(vec![watched.clone(), account(2, None, None, true, &[])], 2), None);
-        assert!(d.status == ObservationStatus::NotHeld && d.why.contains("while no other block the allocator handed out holds them"), "{}", d.why);
-        // Handed out again over itself: watched for as long as it lived.
-        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &silent(vec![account(1, Some(2), Some("reused"), true, &[]), account(2, None, None, true, &[])], 2), None);
-        assert_eq!(d.status, ObservationStatus::NotHeld, "{}", d.why);
+        let account = |call: u64, edge: &str, ended: Option<&str>, line: u32| json!({"call": call, "size": 16, "site": {"function": "copy", "file": "/work/src/t.c", "line": line}, "edge": edge, "watched": edge != "none", "until": ended.map(|_| call + 1), "ended": ended});
+        let silent = |blocks: Vec<Value>, allocs: u64, extra: Value| {
+            let mut run = json!({"armed": 2, "at_hits": 1, "allocs": allocs, "arm": block_arm(), "cursor": cursor(), "end": {"exit": 0}, "hits": [], "blocks": blocks});
+            for (k, v) in extra.as_object().unwrap() {
+                run[k] = v.clone();
+            }
+            raw(run)
+        };
+        // Watched for as long as they lived: silent. A call that returned
+        // after the function did has no edge the function could write past.
+        for blocks in [vec![account(1, "padding", None, 5), account(2, "cursor", None, 6)], vec![account(1, "cursor", Some("reset"), 5), account(2, "cursor", None, 6)], vec![json!({"call": 1, "null": true, "edge": "none"}), account(2, "cursor", None, 6)], vec![account(1, "cursor", None, 5), json!({"call": 2, "size": 16, "late": true, "edge": "none", "watched": false})]] {
+            let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &silent(blocks, 2, json!({})), None);
+            assert!(d.status == ObservationStatus::NotHeld && d.why.contains("the arena's free space at its cursor, and of each block's own padding"), "{}", d.why);
+        }
         // Not watched for as long: nothing either way.
         for (gap, why) in [
-            (account(1, Some(2), Some("covered"), true, &[]), "block #1's edge became part of block #2 when pool_alloc() handed that one out, and its watch was lifted"),
-            (account(1, Some(5), Some("slots"), true, &[]), "block #1's watch gave its debug register to block #5's"),
-            (account(1, None, None, false, &[2]), "block #1's edge lay in the bytes of block #2 when pool_alloc() handed it out, so it was not watched"),
+            (account(1, "cursor", Some("covered"), 5), "the bytes past block #1's edge were handed out while copy() ran"),
+            (account(1, "padding", Some("slots"), 5), "block #1's padding watch gave its debug register to a newer one"),
+            (account(1, "cursor", Some("chunk"), 5), "the arena went on in another chunk, and the free space past block #1 was no longer watched"),
+            (account(1, "none", None, 5), "block #1's edge lay in the hand-out before it, so it was not watched"),
         ] {
-            let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &silent(vec![gap, account(2, None, None, true, &[])], 5), None);
+            let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &silent(vec![gap, account(2, "cursor", None, 6)], 2, json!({})), None);
             assert!(d.status == ObservationStatus::Unobserved && d.why.contains(why) && d.why.contains("its silence shows nothing either way") && d.why.contains("Blocks are numbered in the order pool_alloc() handed them out while copy() ran"), "{why}: {}", d.why);
         }
-        let unlisted = raw(json!({"armed": 2, "at_hits": 1, "allocs": 3000, "arm": block_arm(), "end": {"exit": 0}, "hits": [], "blocks": [watched], "blocks_unrecorded": 2999}));
-        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &unlisted, None);
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &silent(vec![account(1, "padding", None, 5)], 3000, json!({"blocks_unrecorded": 2999})), None);
         assert!(d.status == ObservationStatus::Unobserved && d.why.contains("2999 more could not be checked"), "{}", d.why);
         // A field's watch moves with each entry, as ever.
         let field = raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "end": {"exit": 0}, "hits": []}));
         let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &field, None);
-        assert!(d.status == ObservationStatus::NotHeld && d.why.contains("next to the member's edge at the function's latest entry") && !d.why.contains("blocks"), "{}", d.why);
-        // A replay of a write past block #2, once 2 allocations had been
-        // made: only that block counts, watched at least that far, or never
-        // handed out.
-        let replay = Plan { window: Some(BlockWindow { block: 2, followed: 2 }), ..block_plan() };
-        for (blocks, allocs, status, why) in [
-            (vec![account(1, Some(2), Some("covered"), true, &[]), account(2, None, None, true, &[])], 2, ObservationStatus::NotHeld, ""),
-            (vec![account(1, Some(2), Some("covered"), true, &[]), account(2, Some(3), Some("covered"), true, &[])], 3, ObservationStatus::NotHeld, ""),
-            (vec![account(1, None, None, true, &[])], 1, ObservationStatus::NotHeld, ""),
-            (vec![account(2, Some(2), Some("slots"), true, &[])], 2, ObservationStatus::Unobserved, "before the point where the replayed run's write came (once 2 allocation(s) had been made)"),
-            (vec![account(2, None, None, false, &[1])], 2, ObservationStatus::Unobserved, "block #2's edge lay in the bytes of block #1"),
-            (vec![account(1, None, None, true, &[])], 2, ObservationStatus::Unobserved, "pool_alloc()'s allocation #2 handed out no block the debugger followed"),
+        assert!(d.status == ObservationStatus::NotHeld && d.why.contains("next to the member's edge at the function's latest entry") && !d.why.contains("cursor"), "{}", d.why);
+        // A replay of a write past block #2, made at src/t.c:6, with copy()
+        // at src/t.c:11: only that block counts.
+        let window = BlockWindow { block: 2, site_file: "src/t.c".into(), site_line: 6, file: "src/t.c".into(), line: 11 };
+        let replay = Plan { window: Some(window.clone()), ..block_plan() };
+        let seen = |undecidable: u64| json!({"window": {"set": true, "undecidable": undecidable}});
+        for (blocks, allocs, extra, status, why) in [
+            // The other blocks' gaps are none of its business.
+            (vec![account(1, "cursor", Some("covered"), 5), account(2, "cursor", Some("covered"), 6)], 3, seen(0), ObservationStatus::NotHeld, ""),
+            // Never made: nothing could be written past it.
+            (vec![account(1, "cursor", None, 5)], 1, seen(0), ObservationStatus::NotHeld, ""),
+            (vec![account(1, "cursor", Some("covered"), 5), json!({"call": 2, "null": true, "edge": "none", "site": {"function": "copy", "file": "/work/src/t.c", "line": 6}})], 2, seen(0), ObservationStatus::NotHeld, ""),
+            (vec![account(1, "cursor", Some("covered"), 5), account(2, "cursor", Some("covered"), 6)], 3, seen(1), ObservationStatus::Unobserved, "src/t.c:11, where copy() stood at the write that held, ran while block #2's edge could not be decided"),
+            (vec![account(1, "cursor", Some("covered"), 5), account(2, "cursor", None, 7)], 2, seen(0), ObservationStatus::Unobserved, "block #2 was handed out at src/t.c:7 on this run, where the run that held made it at src/t.c:6"),
+            (vec![account(1, "cursor", None, 5)], 2, seen(0), ObservationStatus::Unobserved, "pool_alloc()'s allocation #2 could not be followed to its block"),
+            (vec![account(2, "cursor", None, 6)], 2, json!({"window": {"set": false, "undecidable": 0}}), ObservationStatus::Unobserved, "src/t.c:11, the line where copy() stood at the write that held, could not be stopped at"),
         ] {
-            let d = decide(&replay, &t, &t.facts, "/work", "r", &silent(blocks, allocs), None);
+            let d = decide(&replay, &t, &t.facts, "/work", "r", &silent(blocks, allocs, extra), None);
             assert!(d.status == status && d.why.contains(why), "{why}: {}", d.why);
         }
-        // What holds gives the window: past the allocation it lay past, once
-        // so many had been made; a field's gives none.
+        // A changes that deleted a line the window names: unreadable there.
+        let gone = replay.moved(|file, line| (file == "src/t.c" && line != 11).then_some(line + 2));
+        assert!(gone.window_gone.as_deref().is_some_and(|w| w.contains("the changes deleted src/t.c:11")), "{gone:?}");
+        let d = decide(&gone, &t, &t.facts, "/work", "r", &silent(vec![account(2, "cursor", None, 6)], 2, seen(0)), None);
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("the changes deleted src/t.c:11"), "{}", d.why);
+        let moved = replay.moved(|_, line| Some(line + 2));
+        assert_eq!(moved.window, Some(BlockWindow { site_line: 8, line: 13, ..window.clone() }));
+        // What holds gives the window: the block its padding or the free
+        // space past it lay in, where that block was made, where copy() stood.
         let arm = json!({"address": 5000, "size": 16, "allocator": "pool_alloc", "call": 2, "watched": [5016, 8]});
-        let overrun = raw(json!({"armed": 2, "at_hits": 1, "allocs": 3, "arm": arm, "end": {"exit": 0}, "blocks": [watched, account(2, None, None, true, &[])], "hits": [
-            {"address": 5016, "length": 8, "changed": [0], "arm": arm, "lost": 0, "allocs": 3, "frames": [frame("copy", "/work/src/t.c", 11), frame("main", "/work/.ngnomes-repro/repro.c", 17)]}]}));
-        let clean = silent(vec![account(1, None, None, true, &[])], 1);
+        let overrun = raw(json!({"armed": 2, "at_hits": 1, "allocs": 2, "arm": arm, "cursor": cursor(), "end": {"exit": 0}, "blocks": [account(1, "cursor", Some("covered"), 5), account(2, "padding", None, 6)], "plain": 1, "hits": [
+            {"address": 5016, "length": 8, "changed": [0], "arm": arm, "padding": true, "lost": 0, "allocs": 2, "frames": [frame("copy", "/work/src/t.c", 11), frame("main", "/work/.ngnomes-repro/repro.c", 17)]}]}));
+        let clean = silent(vec![account(1, "cursor", None, 5)], 1, json!({}));
         let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &overrun, Some(&clean));
-        assert!(d.held() && d.window == Some(BlockWindow { block: 2, followed: 3 }), "{:?} {}", d.window, d.why);
+        assert!(d.held() && d.window == Some(window.clone()), "{:?} {}", d.window, d.why);
         let stored = observation(&block_plan(), &d);
-        assert_eq!(Plan::of(&stored).window, Some(BlockWindow { block: 2, followed: 3 }));
+        assert_eq!(Plan::of(&stored).window, Some(window));
         let ft = target("set_name", "src/t.c", rec_facts());
         let d = decide(&field_plan(), &ft, &ft.facts, "/work", "r", &field_trigger(), Some(&field_control()));
         assert!(d.held() && d.window.is_none(), "{}", d.why);
         // The control's write past a block of its own, whichever block, is
         // the same kind of write.
-        let theirs = raw(json!({"armed": 1, "at_hits": 1, "allocs": 1, "arm": arm, "end": {"exit": 0}, "blocks": [watched], "hits": [
-            {"address": 5016, "length": 8, "changed": [0], "arm": arm, "lost": 0, "allocs": 1, "frames": [frame("copy", "/work/src/t.c", 14)]}]}));
+        let theirs = raw(json!({"armed": 1, "at_hits": 1, "allocs": 1, "arm": arm, "cursor": cursor(), "end": {"exit": 0}, "hits": [
+            {"address": 5016, "length": 8, "changed": [0], "arm": arm, "padding": true, "lost": 0, "allocs": 1, "frames": [frame("copy", "/work/src/t.c", 14)]}]}));
         let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &overrun, Some(&theirs));
         assert!(d.status == ObservationStatus::Unobserved && d.why.contains("the control run shows the same kind of write"), "{}", d.why);
+    }
+
+    /// A write into the arena's free space is decided at the cursor's next
+    /// move: covered by the followed call, the write came first and holds;
+    /// covered by a hand-out the same activation then made, it was that
+    /// code's to write; covered otherwise, it cannot be told; never
+    /// covered, it holds, past the last hand-out whoever made it.
+    #[test]
+    fn writes_into_the_free_space_are_decided_by_the_cursors_next_move() {
+        let mut t = target("copy", "src/t.c", Facts::default());
+        t.scope_functions = vec!["copy".into()];
+        let free = |claim: Option<&str>, last: &str| {
+            let mut hit = json!({"address": 6000, "length": 8, "changed": [0, 1], "arm": {"address": 6000, "size": 0, "allocator": "pool_alloc", "free": true}, "free": {"last": last, "call": if last == "block" { 3 } else { 0 }, "size": 12}, "lost": 0, "allocs": 3, "frames": [frame("copy", "/work/src/t.c", 11), frame("main", "/work/.ngnomes-repro/repro.c", 17)]});
+            if let Some(c) = claim {
+                hit["claim"] = json!(c);
+            }
+            hit
+        };
+        let blocks = json!([{"call": 1, "size": 12, "edge": "cursor", "watched": true, "until": 2, "ended": "covered"}, {"call": 2, "size": 12, "edge": "cursor", "watched": true, "until": 3, "ended": "covered"}, {"call": 3, "size": 12, "edge": "cursor", "watched": true}]);
+        let run = |hit: Value| raw(json!({"armed": 2, "at_hits": 1, "allocs": 3, "arm": block_arm(), "cursor": cursor(), "end": {"exit": 0}, "hits": [hit], "blocks": blocks.clone()}));
+        let clean = raw(json!({"armed": 2, "at_hits": 1, "allocs": 3, "arm": block_arm(), "cursor": cursor(), "end": {"exit": 0}, "hits": [], "blocks": blocks.clone()}));
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &run(free(None, "block")), Some(&clean));
+        assert!(d.held() && d.why.contains("changed 2 byte(s) in the arena's free space at its cursor, just past the end of the 12-byte block pool_alloc() returned"), "{}", d.why);
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &run(free(None, "other")), Some(&clean));
+        assert!(d.held() && d.why.contains("past its last hand-out, which no call of pool_alloc() made") && d.window.is_none(), "{}", d.why);
+        let alone = raw(json!({"armed": 2, "at_hits": 1, "allocs": 1, "arm": block_arm(), "cursor": cursor(), "end": {"exit": 0}, "hits": [free(Some("append"), "block")], "blocks": [{"call": 1, "size": 12, "edge": "cursor", "watched": true}]}));
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &alone, None);
+        assert!(d.status == ObservationStatus::NotHeld && d.why.contains("an append"), "{}", d.why);
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &run(free(Some("other"), "block")), None);
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("which a hand-out other code made then covered"), "{}", d.why);
+        // On the control, a write that cannot be told does not set the
+        // triggering run's apart; an append does.
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &run(free(None, "block")), Some(&run(free(Some("other"), "block"))));
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("so the control does not set it apart"), "{}", d.why);
+        assert!(decide(&block_plan(), &t, &t.facts, "/work", "r", &run(free(None, "block")), Some(&run(free(Some("append"), "block")))).held());
+        // A write into the free space of a chunk no followed block showed
+        // the cursor to be the arena's for decides nothing, on either run.
+        let unproven = raw(json!({"armed": 1, "at_hits": 1, "allocs": 0, "arm": block_arm(), "cursor": cursor(), "unproven": 1, "end": {"exit": 0}, "hits": [free(Some("unproven"), "none")]}));
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &unproven, Some(&clean));
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("so it never showed itself to be the arena's fill mark"), "{}", d.why);
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &run(free(None, "block")), Some(&unproven));
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("so the control does not set it apart"), "{}", d.why);
+        // Every block asked for none, but a write was seen: not a run the
+        // state cannot be in.
+        let nulls = raw(json!({"armed": 1, "at_hits": 1, "allocs": 1, "nulls": 1, "arm": block_arm(), "cursor": cursor(), "unproven": 1, "end": {"exit": 0}, "hits": [free(Some("unproven"), "none")], "blocks": [{"call": 1, "null": true, "edge": "none"}]}));
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &nulls, Some(&clean));
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("so it never showed itself to be the arena's fill mark"), "{}", d.why);
+    }
+
+    /// The cursor tells which bytes are handed out only where it is the
+    /// arena's: one a followed block did not lie under, or that could not
+    /// be followed, decides nothing, on either run, whatever the hits.
+    #[test]
+    fn a_cursor_that_is_not_the_arenas_decides_nothing() {
+        let mut t = target("copy", "src/t.c", Facts::default());
+        t.scope_functions = vec!["copy".into()];
+        let hit = json!({"address": 5008, "length": 8, "changed": [0], "arm": block_arm(), "padding": true, "frames": [frame("copy", "/work/src/t.c", 11)]});
+        let wrong = raw(json!({"armed": 2, "at_hits": 1, "allocs": 1, "arm": block_arm(), "cursor": cursor(), "inconsistent": "pool_alloc() handed out block #1 at 0x1388 without moving the cursor `used` (it stayed at 0x1000): it is not the cursor of the arena that block came from, or the block came from a free list", "end": {"exit": 0}, "hits": [hit.clone()]}));
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &wrong, None);
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("without moving the cursor `used`") && d.why.contains("name as `cursor` the arena's fill mark as copy() reads it"), "{}", d.why);
+        let unread = raw(json!({"armed": 0, "at_hits": 1, "allocs": 0, "cursor_lost": 1, "errors": ["the cursor could not be followed: `used` has no address here"], "end": {"exit": 0}}));
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &unread, None);
+        assert_eq!(d.status, ObservationStatus::Unobserved, "{}", d.why);
+        let unread = raw(json!({"armed": 1, "at_hits": 1, "allocs": 1, "cursor_lost": 1, "errors": ["the cursor could not be followed: `used` has no address here"], "end": {"exit": 0}, "hits": [hit.clone()]}));
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &unread, None);
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("the arena's cursor `used` could not be followed (the cursor could not be followed: `used` has no address here)"), "{}", d.why);
+        let good = raw(json!({"armed": 2, "at_hits": 1, "allocs": 1, "arm": block_arm(), "cursor": cursor(), "end": {"exit": 0}, "hits": [hit]}));
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &good, Some(&wrong));
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("on the control run pool_alloc() handed out block #1"), "{}", d.why);
     }
 
     #[test]
@@ -2309,7 +2660,7 @@ sys.exit(99)
     }
 
     fn release_plan() -> Plan {
-        Plan { prediction: StatePrediction::AccessAfterRelease { at: "list_cursor_len".into(), release: "node_release".into(), object: "n".into(), allocator: "node_new".into(), size: vec![] }, control_run: "./r".into(), window: None }
+        Plan { prediction: StatePrediction::AccessAfterRelease { at: "list_cursor_len".into(), release: "node_release".into(), object: "n".into(), allocator: "node_new".into(), size: vec![] }, control_run: "./r".into(), window: None, window_gone: None }
     }
 
     #[test]
@@ -2332,7 +2683,7 @@ sys.exit(99)
         // The control as the trigger: only the allocator and the release function touched it.
         let d = decide(&release_plan(), &t, &t.facts, "/work", "./r", &control, Some(&control));
         assert_eq!(d.status, ObservationStatus::NotHeld);
-        assert!(d.why.contains("an access outside list_cursor_len()") && d.why.contains("the allocator's own bookkeeping (node_release())") && d.why.contains("name the member the stale code touches"), "{}", d.why);
+        assert!(d.why.contains("an access with no frame of list_cursor_len() on its stack") && d.why.contains("the allocator's own bookkeeping (node_release())") && d.why.contains("name the member the stale code touches"), "{}", d.why);
         // A reproducer that keeps the pointer itself breaks the API; the target did nothing.
         let by_driver = raw(json!({"armed": 1, "at_hits": 1, "arm": arm, "end": {"exit": 0}, "hits": [hit(json!([frame("peek", "/work/.ngnomes-repro/repro.c", 4), frame("list_cursor_len", "/work/src/u.c", 10)]))]}));
         assert!(decide(&release_plan(), &t, &t.facts, "/work", "./r", &by_driver, None).why.contains("a caller that keeps a pointer past the release breaks the API"));

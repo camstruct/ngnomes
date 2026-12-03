@@ -794,8 +794,11 @@ async fn run_each(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, 
         }
         // As many executions as the reproduction needed to show the signal, at least.
         let repeat = crate::replay_executions(&r.repro).max(ngnomes_repro::tools::default_executions(&r.target, &job.settings));
-        let patched = if alone && !diff.trim().is_empty() { Arc::new(crate::upstream::moved_ties(&r.target, diff)) } else { Arc::clone(&r.target) };
-        let (record, obs, text) = execute_run(sandbox, &patched, &job.settings, evidence, iteration, &r.build, &r.run, Some(repeat), r.observe.as_ref(), r.peer.as_ref()).await?;
+        let moving = alone && !diff.trim().is_empty();
+        let patched = if moving { Arc::new(crate::upstream::moved_ties(&r.target, diff)) } else { Arc::clone(&r.target) };
+        // An observed state's window, read on the patched tree's lines.
+        let observe = r.observe.as_ref().map(|p| if moving { p.moved(|file, line| crate::upstream::moved_line(diff, file, line)) } else { p.clone() });
+        let (record, obs, text) = execute_run(sandbox, &patched, &job.settings, evidence, iteration, &r.build, &r.run, Some(repeat), observe.as_ref(), r.peer.as_ref()).await?;
         let still = record.matched_expected;
         // A state that could not be observed says nothing: it is not silence.
         let unobserved = record.observation.as_ref().map(|o| o.status == ngnomes_core::domain::ObservationStatus::Unobserved).unwrap_or(false);
@@ -1800,7 +1803,7 @@ mod tests {
     async fn an_observed_state_is_replayed_by_observing_it_again() {
         use ngnomes_core::domain::{ProjectKey, ReproOutcome, StatePrediction, WatchSide, WatchedObject};
         let run = "./.ngnomes-repro/repro 65";
-        let plan = ngnomes_repro::observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "f".into(), object: WatchedObject::Field { expr: "p->buf".into() }, side: WatchSide::After }, control_run: "./.ngnomes-repro/repro 3".into(), window: None };
+        let plan = ngnomes_repro::observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "f".into(), object: WatchedObject::Field { expr: "p->buf".into() }, side: WatchSide::After }, control_run: "./.ngnomes-repro/repro 3".into(), window: None, window_gone: None };
         let arm = json!({"address": 4096, "size": 64, "expr": "p->buf", "base": 4096, "type": "pkt", "type_size": 68, "members": [{"name": "buf", "offset": 0, "size": 64}, {"name": "len", "offset": 64, "size": 4}]});
         let record = |hits: Value| json!({"armed": 1, "at_hits": 1, "arm": arm, "end": {"exit": 0}, "hits": hits}).to_string();
         let overrun = json!([{"address": 4160, "length": 8, "changed": [0], "arm": arm, "frames": [{"function": "memcpy", "file": "", "line": 0}, {"function": "f", "file": "/work/src/a.c", "line": 2}]}]);

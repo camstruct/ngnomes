@@ -632,32 +632,51 @@ campaigns into reproduction.
   counts as a miss. UBSan and a fortified C library already report an
   index or a `strcpy` past a fixed member; the watch is for a `memcpy`
   sized past one, a pointer walked past it, and anything in a pool block.
-- **Bytes another block holds are not decided.** An arena hands out its
-  next block where the last one ends, so the bytes past a block are often
-  the next block's own, and the bytes before one the end of the block
-  before it. A store there may be that block's own, and nothing in a
-  record tells it from a write past the edge: not its address, not its
-  value (a watch sees no store of the value already there), not how often
-  it comes or from which code, all of which the next block's own filling
-  takes from the input. Comparing with a control run held defect-free
-  parsers on inputs whose next record differed from the control's (a
-  zero over zero, another helper, a longer name), so the observer does
-  not decide those bytes: a watch is lifted when a block is handed out
-  over it, an edge already in a block is not watched, and a run's
-  silence is read only where the edges were watched. An overrun into a
-  live neighbour (a record into the tag taken just before its items are
-  copied, a marker before a field) is then not held: the miss this design
-  prefers. A write into bytes no block holds is held as before, past the
-  last block of an arena or into its padding.
+- **Which bytes are handed out is read from the arena's cursor.** An
+  arena hands out its next block where the last one ends, so the bytes
+  past a block are often the next block's own, and the bytes before one
+  the end of the block before it. A store there may be that block's own,
+  and nothing in a record tells it from a write past the edge: not its
+  address, not its value (a watch sees no store of the value already
+  there), not how often it comes or from which code, all of which the
+  next block's own filling takes from the input. Comparing with a control
+  run held defect-free parsers on inputs whose next record differed from
+  the control's (a zero over zero, another helper, a longer name). And
+  following the named allocator alone gives a wrong map of the arena
+  wherever a block is handed out some other way: a second function that
+  bumps the arena itself, a block grown in place, a reset, an allocator
+  call inlined where no breakpoint stops. The arena's own fill mark
+  settles it, since every hand-out moves it, whoever makes it. So the
+  model names the cursor, code watches it while the function runs and
+  accounts for every move, and a followed block that does not lie where
+  its call moved the cursor says the cursor is not the arena's, which
+  decides nothing. Until one does lie there, the cursor is only the
+  model's word, and a write into what it calls free space waits for that
+  proof: without it, the write decides nothing. Only bytes no object holds are decided: the free space
+  at the cursor, and a block's own padding. A write into the free space
+  is decided when the cursor next moves, since code may write where the
+  arena ends and then hand those bytes out itself (a string built in
+  place): a move the writing function's own activation makes is such an
+  append, and one any other code makes leaves the write undecided. An
+  overrun into a live neighbour (a record into the tag taken just before
+  its items are copied, a marker before a field) is not held: the miss
+  this design prefers.
 - **A replay reads its silence where the write came.** Without the
   neighbours' bytes, a fixed arena's run shows nothing either way, which
-  would leave every upstream fix of an arena overrun uncredited. The write
-  that held says past which allocation it came and once how many had been
-  made, and that is kept on the record: a replay on a patched tree is
-  silent of it where its own block of that ordinal was watched at least
-  that far, or never handed out. Checked in the measurement image: the
-  seventh of seven byte-filled names, held; the tree with the copy
-  bounded, silent with the window and unobserved without.
+  would leave every upstream fix of an arena overrun uncredited. The
+  write that held keeps its block, the block's allocation site and the
+  line where the watched function stood, and a replay breaks at that
+  line, moved through the fix's hunks, while that block's edge cannot be
+  decided. A fix that bounds the copy runs the line while the edge is
+  watched, and is silent; a patch that takes another block between the
+  block and the copy runs it with the edge covered, and shows nothing
+  either way. An ordinal and a count of allocations alone would read a
+  patch that changes how many blocks come before the written one at
+  another block, and code that reaches the line later at the wrong time.
+  Checked in the measurement image: the seventh of seven byte-filled
+  names, held, and the tree with the copy bounded silent with the window
+  and unobserved without; a tag sized to the input, silent; a name copied
+  through a scratch block taken before the copy, unobserved.
 - **What only a misuse of the interface reaches is not reproduced.** A
   reproducer is itself a caller, so it can always produce the misuse. Of
   54 libxml2 advisories waiting to be sent, 43 did not survive a reading

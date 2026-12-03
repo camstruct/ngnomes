@@ -2233,9 +2233,10 @@ pub fn prediction_of(args: &Value) -> std::result::Result<StatePrediction, Strin
                 Value::Array(a) => a.iter().filter_map(|v| v.as_str()).map(|s| s.trim().to_string()).collect(),
                 _ => Vec::new(),
             };
-            WatchedObject::Block { allocator, size }
+            let base = text("base");
+            WatchedObject::Block { allocator, size, cursor: text("cursor"), base: (!base.is_empty()).then_some(base) }
         }
-        _ => return Err("name the object once: either `field` (a struct member) or `allocator` with `size` (a block the project's allocator returns)".into()),
+        _ => return Err("name the object once: either `field` (a struct member) or `allocator` with `size` and `cursor` (a block the project's arena allocator returns)".into()),
     };
     Ok(StatePrediction::WriteOutsideObject { at, object, side })
 }
@@ -2312,7 +2313,7 @@ impl Tool for ObserveReproducer {
         ToolSpec {
             name: "observe_reproducer".into(),
             description: "For a defect that raises no signal. Builds and runs like run_reproducer; when nothing fires, code looks for the state you predict and decides. \
-`write_outside_object` (spatial, integer, arithmetic): a write that stays inside memory the process owns, past a struct member into the next member or past a block handed out by the project's own pool or arena allocator. The run is repeated under a debugger with a write watchpoint on the first byte(s) next to the object you name, while the function `at` runs. The write must come from the project's code under `at`, must not be the neighbouring member's own writer or the allocator's bookkeeping, and `control_run` (the same program on an input that fits) must reach the same watch without it. Bytes another block of the allocator's holds are not watched: a store there cannot be told from that block's own. \
+`write_outside_object` (spatial, integer, arithmetic): a write that stays inside memory the process owns, past a struct member into the next member or past a block handed out by the project's own pool or arena allocator. The run is repeated under a debugger with a write watchpoint on the first byte(s) next to the object you name, while the function `at` runs. The write must come from the project's code under `at`, must not be the neighbouring member's own writer or the allocator's bookkeeping, and `control_run` (the same program on an input that fits) must reach the same watch without it. A block of the project's arena needs the arena's `cursor`, its fill mark as it reads in `at` (a pointer to the first free byte, or an offset from `base`, the arena's start): only bytes no object holds are watched, the free space at the cursor and a block's own padding, so a write into another block the arena handed out is not seen, and a write counts only once a block the allocator hands out while `at` runs lies where its call moved the cursor. \
 `access_after_release` (temporal, pointer): a block that a pool or arena of the project keeps is used after the project's own release function gave it back. The memory stays allocated, so AddressSanitizer says nothing. Name `release` (the releasing function), `object` (the pointer it is given, or an array member of what it is given, as it reads at its entry: `n`, `pool->start`, `n->name`), `allocator` (the project function that hands such blocks out again, which ends the watch) and `at` (the function that uses the stale pointer); give a `control_run`. The first eight bytes of what `object` points to are watched for reads and writes after `release` returns; the release function's and the allocator's own accesses do not count, nor does an access by the reproducer. A release function that hands its memory to free() is refused: that use AddressSanitizer reports. \
 `input_as_format` (input): bytes the target received as data are used as the format of a printf-family call. Plant $NGNOMES_CANARY where the project takes data (or {{canary}} in a peer's reply); the run is repeated under a debugger that stops at every formatted-output call and reads its format. A function that takes a format itself, called by the reproducer with the canary as that format, shows nothing. \
 `credential_at_unnamed_peer` (logic, input): the target sends a credential to a host the application never named. Needs `peer` with `other`. Give the target $NGNOMES_CANARY as the credential for $NGNOMES_PEER through its API; the first peer's reply sends the target to {{other}}. The state holds when both peers receive the canary in a credential position (an Authorization, Proxy-Authorization or Cookie header; a PASS, AUTH or LOGIN command) and coverage shows the candidate's function ran. An option of the project that is documented to forward credentials shows documented behaviour, not a defect. \
@@ -2327,6 +2328,8 @@ Under the debugger, `run` (and `control_run`) must be the program and plain argu
                 "object":{"type":"string","description":"access_after_release: the pointer released, as it reads at the entry of `release` (`n`, `pool->start`), or an array member of it (`n->name`)"},
                 "field":{"type":"string","description":"write_outside_object: the struct member overrun, as it reads inside `at` at its entry: `ctx->name`, `p->items[2].label` (only ->, . and [number])"},
                 "allocator":{"type":"string","description":"write_outside_object, instead of `field`: the project function that returns the block overrun, called while `at` runs. access_after_release: the project function that hands released blocks out again"},
+                "cursor":{"type":"string","description":"write_outside_object with `allocator`: the arena's fill mark as it reads in `at` at its entry, the variable every hand-out of the arena moves: a pointer to the first free byte (`pool->next`) or an offset from the arena's start (`used`, with `base`)"},
+                "base":{"type":"string","description":"with an offset `cursor`: the arena's start as it reads in `at` (`arena`, `pool->data`)"},
                 "size":{"type":"array","items":{"type":"string"},"description":"with `allocator`: the name of its parameter that is the block's size in bytes (two names when the size is their product); optional for access_after_release"},
                 "side":{"type":"string","enum":["after","before"],"description":"which edge the write crosses; default after"},
                 "peer": peer_schema()},
@@ -2377,7 +2380,7 @@ Under the debugger, `run` (and `control_run`) must be the program and plain argu
                 return Ok(ToolResult::error(why));
             }
         }
-        let plan = observe::Plan { prediction, control_run, window: None };
+        let plan = observe::Plan { prediction, control_run, window: None, window_gone: None };
         let iteration = self.state.lock().unwrap().iteration;
         let files = current_files(&self.state);
         let (record, obs, report) = execute_run(self.sandbox.as_ref(), &self.target, &self.settings, &self.evidence, iteration, &build, &run, Some(1), Some(&plan), script.as_ref()).await?;
@@ -3577,7 +3580,7 @@ mod tests {
     /// after it: the predicted state is looked for, as after a silent run.
     #[tokio::test]
     async fn a_run_that_went_past_a_misaligned_access_is_observed() {
-        let plan = observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "inflate".into(), object: WatchedObject::Field { expr: "s->window".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro small".into(), window: None };
+        let plan = observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "inflate".into(), object: WatchedObject::Field { expr: "s->window".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro small".into(), window: None, window_gone: None };
         let (ev, _) = evidence();
         for output in [MISALIGNED, ""] {
             let sb = ScriptedSandbox::new();
@@ -3609,7 +3612,7 @@ mod tests {
     /// the state is the matched run's.
     #[tokio::test]
     async fn a_state_observed_after_a_misaligned_access_keeps_the_access_as_a_signal() {
-        let plan = observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "inflate".into(), object: WatchedObject::Field { expr: "s->window".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro small".into(), window: None };
+        let plan = observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "inflate".into(), object: WatchedObject::Field { expr: "s->window".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro small".into(), window: None, window_gone: None };
         let sb = ScriptedSandbox::new();
         sb.on("NGNOMES_OBS_TOKEN=/tmp/", observe::DONE, "");
         sb.on(".ngnomes-repro/repro big", 0, MISALIGNED);
@@ -3661,7 +3664,7 @@ mod tests {
     /// observed. A state the trigger's sealed record shows holds.
     #[tokio::test]
     async fn an_observed_runs_token_is_written_only_once_nothing_of_the_reproducers_runs() {
-        let plan = observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "inflate".into(), object: WatchedObject::Field { expr: "s->window".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro small".into(), window: None };
+        let plan = observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "inflate".into(), object: WatchedObject::Field { expr: "s->window".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro small".into(), window: None, window_gone: None };
         let scripted = || {
             let sb = ScriptedSandbox::new();
             sb.on("NGNOMES_OBS_TOKEN=/tmp/", observe::DONE, "");

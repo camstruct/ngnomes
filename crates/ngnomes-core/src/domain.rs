@@ -1685,7 +1685,18 @@ pub enum WatchedObject {
     Field { expr: String },
     /// A block returned by `allocator` while the watched function runs;
     /// its size is the product of the named parameters of the allocator.
-    Block { allocator: String, size: Vec<String> },
+    /// `cursor` is the arena's fill mark as it reads in the watched function
+    /// at its entry: a pointer to the first free byte, or an offset from
+    /// `base`, the arena's start. Every hand-out moves it, so it says which
+    /// bytes are handed out and which are free.
+    Block {
+        allocator: String,
+        size: Vec<String>,
+        #[serde(default)]
+        cursor: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+    },
 }
 
 /// Which edge of the object the write crosses.
@@ -1735,15 +1746,24 @@ pub struct Observation {
     pub window: Option<BlockWindow>,
 }
 
-/// Where a write past a block the allocator handed out came on the run
-/// that showed it: past the run's `block`th followed allocation, when
-/// `followed` had been made. A replay's run is silent of that write only
-/// where its own block of that ordinal was watched at least that far, or
-/// was never handed out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Where a write that held, past a block the allocator handed out, came on
+/// the run that showed it: the block (the run's `block`th followed
+/// allocation), the line of the call that made it (`site_file`,
+/// `site_line`), and the line where the watched function stood (`file`,
+/// `line`). A replay is silent of it only where its own block of that
+/// ordinal was made at the same place, and that line never ran, while the
+/// function ran, with the block's edge where no write past it could be
+/// seen. A replay on another tree reads the lines moved through its
+/// changes. A window recorded in another shape reads with no place, which
+/// no replay can match.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BlockWindow {
     pub block: u64,
-    pub followed: u64,
+    pub site_file: String,
+    pub site_line: u32,
+    pub file: String,
+    pub line: u32,
 }
 
 /// One execution of a reproducer, decided by code from the captured output.
@@ -2911,6 +2931,18 @@ pub struct SourceInventory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An observation stored before arenas were read by their cursor still
+    /// reads: a block named without one, and a window of the earlier shape,
+    /// which keeps its block and no place, so no replay matches it.
+    #[test]
+    fn an_observation_stored_before_the_cursor_still_reads() {
+        let stored = r#"{"prediction": {"kind": "write_outside_object", "at": "copy", "object": {"in": "block", "allocator": "pool_alloc", "size": ["n"]}, "side": "after"}, "control_run": "./r 8", "status": "held", "detail": "d", "window": {"block": 7, "followed": 7}}"#;
+        let o: Observation = serde_json::from_str(stored).unwrap();
+        let Some(w) = &o.window else { panic!("{o:?}") };
+        assert_eq!((w.block, w.site_file.as_str(), w.site_line, w.line), (7, "", 0, 0));
+        assert!(matches!(&o.prediction, StatePrediction::WriteOutsideObject { object: WatchedObject::Block { cursor, base: None, .. }, .. } if cursor.is_empty()));
+    }
 
     #[test]
     fn the_ledger_counts_cache_reads_in_the_total_but_not_in_what_the_caps_see() {
