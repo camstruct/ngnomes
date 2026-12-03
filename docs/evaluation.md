@@ -12,6 +12,7 @@ provider's cache.
 - [Discovery benchmarks](#discovery-benchmarks)
 - [Ordering the verification queue](#ordering-the-verification-queue)
 - [Layer measurements](#layer-measurements)
+- [Pre-registered: the held-out runs of December 2026](#pre-registered-the-held-out-runs-of-december-2026)
 - [Not yet measured](#not-yet-measured)
 
 ## Summary
@@ -1345,6 +1346,96 @@ CVE scans and libXi's set.
 
 **Observability.** Event emission took 5 ms of a 181-second run; full
 model input and output for its 26 calls took 129 KiB compressed.
+
+## Pre-registered: the held-out runs of December 2026
+
+This section was committed before any of the runs it describes ran, and
+what they show does not change it. Its commit is the evidence of that.
+
+### The code
+
+- Commit `5a4a7b1`, its binaries pinned as `r19` (`scripts/pin.sh`): the
+  scanner, the upstream check and the helpers the bench calls. Every run
+  below is given them (`NGNOMES_BIN`, `NGNOMES_UPSTREAM_CHECK` and
+  `NGNOMES_GRADER` for `setbench.sh`, `--bin` and `--check` for
+  `stagebench.sh`).
+- The measurement code marked reviewed at `0c37b8f` (marker `b76147b`).
+  It differs from `5a4a7b1` in tests, documents, the marker and one
+  measure of `compare.py`, clusters reproduced per million fresh tokens,
+  in which the fuzzing decision is stated. The upstream check's code is
+  the same, so the gate holds the pinned check to the review, and every
+  run starts through `measured.py gate` without `--unreviewed`.
+- The models and settings are those the configuration names
+  (`--print-config`): reproduction by `claude-fable-5-2`, at most 60
+  clusters, refused clusters not made again (`retry_refused` off), a cap
+  of 150 M fresh tokens a scan. Each run's manifest records them, and the
+  models its calls named.
+
+### The runs
+
+1. **krb5, the held-out reproduction milestone.** Set `krb5-964fca1305`
+   (`bench/sets.json`: 10 known defects in 10 files), held out for every
+   layer. One run of `scripts/setbench.sh --sets krb5-964fca1305 --until
+   reproduction --cutoff 2026-06-30`: a discovery scan of the set's
+   files, its scoreboard, reproduction limited to what the scoreboard can
+   credit, the upstream check, and the scoreboard again. Fuzzing off.
+2. **capstone, fuzzing off against fuzzing on.** Set
+   `capstone-0055d669ed` (`bench/sets-capstone.json`: 12 known defects in
+   9 files, every one fixed after the set's tree), held out for every
+   layer. One run of `scripts/setbench.sh --file bench/sets-capstone.json
+   --sets capstone-0055d669ed --until reproduction --cutoff 2026-06-30`,
+   fuzzing off, as for krb5: the staged repeats need the build its first
+   step makes, and its reproduction is capstone's own held-out
+   reproduction measurement. Then `scripts/stagebench.sh` on that scan's
+   discovery output with two configurations that differ only in
+   `reproduction.fuzz.enabled`, four repeats each, the same pinned
+   scanner and check, the default seed (`credited`). The arms are
+   compared by `scripts/compare.py --factor
+   config.reproduction.fuzz.enabled`, fuzzing off as arm A and on as
+   arm B.
+
+### What is read, once, after every run is scored
+
+- **krb5:** per known defect the last stage it reached; recall by
+  execution (known defects whose reproducer its upstream fix silences,
+  of those in the tree); defects reproduced; the other upheld points with
+  the precision proxy; tokens per defect silenced. A known defect in
+  code the scan's build does not compile stays among the set's known
+  defects, as the scoreboard counts it, and is named apart; recall is
+  given of all known defects and of those the build compiles. It is the
+  first measurement on a held-out project since the reproduction changes
+  made on libXi, and nothing is compared with it.
+- **capstone:** the base scan read as krb5's is. Per arm of the staged
+  runs the clusters reproduced, the known defects silenced, the fresh
+  tokens and the clusters reproduced per million fresh tokens, each with
+  `compare.py`'s verdict at its level (p at most 0.05, an exact
+  permutation test over four records an arm).
+- **Readers, blind:** every matched record of the runs, or where there
+  are more than twenty for a project and an arm, twenty drawn with seed
+  20261124, is shown to readers with the candidate's claim, its
+  function's source, the run's report and the reproducer's sources,
+  without the arm, the project's cases or the rule that accepted it. Each
+  is judged the candidate's defect, another defect of the project, no
+  defect of the project (the categories of the placement census in
+  [the design](design.md#where-a-drivers-report-is-placed)), or cannot
+  tell. The readers are models, named in the record; their verdicts are
+  reported beside the scoreboards and change no score.
+
+### What decides
+
+Fuzzing becomes on by default only if all three hold: `compare.py`'s
+verdict on clusters reproduced per million fresh tokens is that arm B,
+fuzzing on, is better; arm B reproduces, on average, no fewer clusters
+than arm A; and the readers judge at least as large a share of arm B's
+matched records the candidate's defect as of arm A's. Otherwise it stays
+off. Either way the numbers are reported as they came out.
+
+### What is not a result
+
+A provider outage, a Docker failure or a usage-limit hold stops a run
+without measuring anything: the run is resumed, or made again, and the
+stop is reported. No run is made again because of what it showed, and no
+code changes between reading the results and reporting them.
 
 ## Not yet measured
 
