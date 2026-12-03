@@ -1351,6 +1351,10 @@ model input and output for its 26 calls took 129 KiB compressed.
 
 This section was committed before any of the runs it describes ran, and
 what they show does not change it. Its commit is the evidence of that.
+It was amended twice on 3 December: before any run, for the cap and the
+staged runs' models; and after krb5's run had started, before any of
+its results or any staged run, to take the staged arms' repeats in turn
+rather than in two blocks.
 
 ### The code
 
@@ -1374,7 +1378,9 @@ what they show does not change it. Its commit is the evidence of that.
   names the tiers by the provider's aliases (`sonnet`, `opus`), which on
   3 December answered as `claude-sonnet-5-5` and `claude-opus-5-5`; the
   staged runs' two configurations name those ids, since an alias can come
-  to stand for another model with nothing in the records to show it.
+  to stand for another model with nothing in the records to show it, and
+  the provider (`claude-code`), as the configurations `setbench.sh` writes
+  do.
 
 ### The runs
 
@@ -1394,8 +1400,11 @@ what they show does not change it. Its commit is the evidence of that.
    reproduction measurement. Then `scripts/stagebench.sh` on that scan's
    discovery output with two configurations that differ only in
    `reproduction.fuzz.enabled`, four repeats each, the same pinned
-   scanner and check, the default seed (`credited`), the four repeats
-   with fuzzing off first, then the four with it on. The arms are
+   scanner and check, the default seed (`credited`), the arms' repeats
+   taken in turn (fuzzing off, then on, four times over, each a
+   `stagebench.sh --repeats 1` run labelled `capstone-fuzz-off-N` or
+   `capstone-fuzz-on-N`), as the user guide's protocol takes them, so
+   that what drifts over the days falls on both arms. The arms are
    compared by `scripts/compare.py --factor
    config.reproduction.fuzz.enabled`, fuzzing off as arm A and on as
    arm B.
