@@ -2,7 +2,7 @@
 
 What happened when nGnomes ran on real projects. All runs used
 `--provider claude-code` (a local Claude Code login) on one workstation
-with Docker, between late October and mid November 2026. Token counts
+with Docker, between late October and early December 2026. Token counts
 are prompt plus completion; most prompt tokens are served from the
 provider's cache.
 
@@ -21,7 +21,7 @@ provider's cache.
 | Given the function, does it find a defect someone else published? | 16 of 24 on the development half (OpenSSL 7 of 7, curl 9 of 17) before the losses were studied | [Replication](#replicating-published-findings) |
 | Where are known defects lost? | Five of the eight losses were dismissals: some pass had the behaviour in front of it and let it go as harmless, intended or unlikely | [What the lost cases had in common](#what-the-lost-cases-had-in-common) |
 | Given only the files, does a scan find them? | Half: 7 of 14 in one scan of eight curl files by a model's reading, 9 of 13 by the place of the fix, the two agreeing on 6 | [Fourteen known defects in one scan](#fourteen-known-defects-in-one-scan) |
-| And on a project it was never tuned on? | Discovery yes: every one of the 16 known defects of libXi's tree at the place of the fix, and by the grader. Reproduction no: one defect found by execution, its losses traced to three defects of the harness, since fixed | [The first held-out set](#the-first-held-out-set-libxi) |
+| And on a project it was never tuned on? | Discovery yes: every one of the 16 known defects of libXi's tree at the place of the fix, and by the grader. Reproduction no: one defect found by execution, its losses traced to three defects of the harness, since fixed. Resumed after those fixes, on what is dev data since: 9 of the 16 silenced by their fix, 7 patched | [The first held-out set](#the-first-held-out-set-libxi), [checked again](#the-libxi-scan-checked-again) |
 | How is a change judged? | On scan sets of projects held out for the layer it changes (78 known defects in six projects held out for every layer), where "found" means a reproducer that the upstream fix silences, read beside how the reproduction of everything else it upheld ended | [Two measurements](#two-measurements) |
 | Does it work end to end? | Yes, for defects a sanitizer can witness: full scans of libexpat, libxml2 and curl ended in reproduced findings with validated patches | [End-to-end scans](#end-to-end-scans) |
 | Is what it confirms a vulnerability? | Mostly not: input alone triggers 10 to 29% of the points a verifier finds real | [Where the points go](#where-the-points-go) |
@@ -651,6 +651,52 @@ Reproduction is the layer to work on next, and it can only be measured
 by running it. This scan is what the reproduction layer was then fixed
 by, and its outcomes were read for discovery measurements too, so libXi
 is dev data for both layers now ([Held out, per layer](#held-out-per-layer)).
+
+### The libXi scan, checked again
+
+The stored libXi scan was resumed after the reproduction layer's fixes,
+and its matched reproducers were checked against the upstream fixes with
+the binaries pinned at each review of the measurement code, every check
+scored by the reviewed scoreboard:
+
+| Check | Binaries | At the fix | Reproduced | Silenced by the fix | Patched |
+|---|---|---|---|---|---|
+| 24 November | r17 | 16 | 13 | 8 | 6 |
+| 25 November | r18 | 16 | 13 | 9 | 7 |
+| 3 December | r19 | 16 | 13 | 9 | 7 |
+
+The r18 check found two defects of the instrument, both since fixed: it
+rebuilt the variant under the reproduction layer's limits, where the
+project's threaded build deadlocked on its process limit, and the hang
+sampler never started a program in a container, whose debugger split the
+start command at its spaces. With both fixed, the r19 check ran 38 of
+the 40 reproducers it can run on the tree as scanned, against 36, and no
+count moved:
+
+- The two ThreadSanitizer records the deadlock had kept from running now
+  run: one fires on every replay, and one was silent on all three, a race
+  that did not recur, which counts for nothing.
+- The one record matched on a time limit now runs under the sampler, and
+  its stacks place nothing: the driver waits in `poll()`, using no
+  processor time, while the loopback peer still holds three of its six
+  scripted replies, and the candidate is on no thread's stack. It was
+  matched in the scan on the timeout alone, before hangs were placed by
+  stacks. The check counts it for nothing; the precision proxy,
+  which reads the scan's own records, still lists its point as reproduced
+  by its own reproducer.
+- The other record that could not run in either check names a build that
+  builds nothing and runs a driver its files do not hold. It was accepted
+  before such a record was marked as not self-contained.
+- One reproducer of a class-parsing advisory, silent under that fix in
+  both checks, now shows the defect's lines run there and counts as
+  silenced; r18's replay did not show them. Another reproducer had
+  silenced that defect in both checks.
+
+Of the 40 matched records the check replays, 33 matched on a sanitizer's
+report (18 AddressSanitizer, 12 UndefinedBehaviorSanitizer, 2
+ThreadSanitizer, 1 LeakSanitizer), 6 on an assertion, 1 on the time limit
+and none on the state observer: the rounds of review that hardened the
+observer's and the sampler's records changed no libXi count.
 
 ### What the shapes select
 
@@ -1303,8 +1349,7 @@ model input and output for its 26 calls took 129 KiB compressed.
 ## Not yet measured
 
 - The held-out scan sets (krb5's is the next reproduction milestone,
-  FFmpeg's stays held out), and libXi's reproduction again under the
-  fixes it led to, now on dev data.
+  FFmpeg's stays held out).
 - Fuzzing against no fuzzing, on capstone's set: four repeats an arm,
   the fewest `compare.py` can tell apart. krb5's set, the next
   reproduction milestone, is mostly leaks a campaign cannot match, and
