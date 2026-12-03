@@ -1368,8 +1368,13 @@ what they show does not change it. Its commit is the evidence of that.
 - The models and settings are those the configuration names
   (`--print-config`): reproduction by `claude-fable-5-2`, at most 60
   clusters, refused clusters not made again (`retry_refused` off), a cap
-  of 150 M fresh tokens a scan. Each run's manifest records them, and the
-  models its calls named.
+  of 300 M fresh tokens a scan, raised from 150 M before these runs so
+  that none has to change its configuration midway. Each run's manifest
+  records them, and the models its calls named. The user's configuration
+  names the tiers by the provider's aliases (`sonnet`, `opus`), which on
+  3 December answered as `claude-sonnet-5-5` and `claude-opus-5-5`; the
+  staged runs' two configurations name those ids, since an alias can come
+  to stand for another model with nothing in the records to show it.
 
 ### The runs
 
@@ -1389,7 +1394,8 @@ what they show does not change it. Its commit is the evidence of that.
    reproduction measurement. Then `scripts/stagebench.sh` on that scan's
    discovery output with two configurations that differ only in
    `reproduction.fuzz.enabled`, four repeats each, the same pinned
-   scanner and check, the default seed (`credited`). The arms are
+   scanner and check, the default seed (`credited`), the four repeats
+   with fuzzing off first, then the four with it on. The arms are
    compared by `scripts/compare.py --factor
    config.reproduction.fuzz.enabled`, fuzzing off as arm A and on as
    arm B.
