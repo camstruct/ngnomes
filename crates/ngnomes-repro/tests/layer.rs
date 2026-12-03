@@ -3631,13 +3631,53 @@ int main(int argc, char **argv)
 /// function, into the padding, is held.
 #[tokio::test]
 async fn live_writes_outside_the_watched_function_do_not_end_the_run() {
-    use ngnomes_core::domain::{ObservationStatus, RoleKind};
+    use ngnomes_core::domain::{ObservationStatus, RoleKind, StatePrediction, WatchSide, WatchedObject};
     let Some(o) = observe_live("stamp", &[("src/stamp.c", OBS_STAMP_C)], &[("pool_alloc", RoleKind::Allocator)], "copy", CweFamily::Spatial, OBS_STAMP_MAIN).await else { return };
     let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/stamp.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
     let (record, status, text) = o.run(build, &past_a_block("copy", ".ngnomes-repro/repro 12"), ".ngnomes-repro/repro 13").await;
     assert!(record.matched_expected && status == ObservationStatus::Held && text.contains("copy() at src/stamp.c:") && text.contains("in the block's own padding"), "{text}");
     o.done().await;
+    // A member's watch stays set between calls: the driver's own stores
+    // into the next member between them are set aside, and the second
+    // call's overrun is held.
+    let Some(o) = observe_live("between", &[("src/name.c", OBS_BETWEEN_C)], &[], "set_name", CweFamily::Spatial, OBS_BETWEEN_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/name.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let plan = ngnomes_repro::observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "set_name".into(), object: WatchedObject::Field { expr: "c->name".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro abc abcdefgh".into(), window: None, window_gone: None };
+    let (record, status, text) = o.run(build, &plan, ".ngnomes-repro/repro abc abcdefghij").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held && text.contains("set_name() at src/name.c:"), "{text}");
+    o.done().await;
 }
+
+/// A name copied with the length the input gives into eight bytes, before
+/// the context's flags.
+const OBS_BETWEEN_C: &str = r#"#include <stddef.h>
+#include <string.h>
+struct ctx { char name[8]; int flags; int depth; };
+__attribute__((noinline)) int set_name(struct ctx *c, const char *in)
+{
+    size_t len = strlen(in);
+    memcpy(c->name, in, len);
+    return (int)len;
+}
+"#;
+/// `repro FIRST SECOND`: the first name set, the flags stored a dozen
+/// times, then the second name set.
+const OBS_BETWEEN_MAIN: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+struct ctx { char name[8]; int flags; int depth; };
+int set_name(struct ctx *c, const char *in);
+int main(int argc, char **argv)
+{
+    struct ctx *c = calloc(1, sizeof *c);
+    set_name(c, argc > 1 ? argv[1] : "abc");
+    for (int i = 0; i < 12; i++)
+        ((volatile struct ctx *)c)->flags = i + 1;
+    set_name(c, argc > 2 ? argv[2] : "abc");
+    printf("flags %d\n", c->flags);
+    free(c);
+    return 0;
+}
+"#;
 
 /// One arena, two ways in: `pool_alloc` for strings of any size, and
 /// `tok_new` for the fixed-size token records, which bumps the arena's
@@ -3832,6 +3872,41 @@ int parse_lines(char **lines, int count)
 }
 "#;
 
+/// Lines read by one call that resets the arena before each: the first
+/// line kept in a block rounded to sixteen bytes, each later one appended
+/// in place where the arena ends. No defect.
+const OBS_RESET_IN_C: &str = r#"#include <stddef.h>
+#include <string.h>
+static char arena[4096];
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += (n + 15) & ~(size_t)15; return p; }
+__attribute__((noinline)) void pool_reset(void) { used = 0; }
+__attribute__((noinline)) int parse_lines(char **lines, int count)
+{
+    for (int i = 0; i < count; i++) {
+        pool_reset();
+        size_t len = strlen(lines[i]);
+        if (i == 0) {
+            char *copy = pool_alloc(len);
+            memcpy(copy, lines[i], len);
+        } else {
+            char *p = arena + used;
+            memcpy(p, lines[i], len);
+            used += len;
+        }
+    }
+    return count;
+}
+"#;
+const OBS_RESET_IN_MAIN: &str = r#"#include <stdio.h>
+int parse_lines(char **lines, int count);
+int main(int argc, char **argv)
+{
+    printf("%d lines\n", parse_lines(argv + 1, argc - 1));
+    return 0;
+}
+"#;
+
 /// The arena is reset between records: the cursor's move back ends every
 /// block past it, and the second record's name, handed out where the
 /// first one's was, runs past its block into free space, before its tag is
@@ -3840,7 +3915,9 @@ int parse_lines(char **lines, int count)
 /// there next, the reset being made while nothing watched the cursor: the
 /// first line's block's padding is the second line's own bytes, which it
 /// fills as it should; the run is silent, and its silence shows nothing of
-/// the first line's block.
+/// the first line's block. A reset made while the function runs ends the
+/// blocks past it there: the next line, appended in place over the first
+/// line's padding, is its own, and the run is silent.
 #[tokio::test]
 async fn live_an_arena_reset_between_records_frees_what_lay_past_it() {
     use ngnomes_core::domain::{ObservationStatus, RoleKind};
@@ -3853,6 +3930,10 @@ async fn live_an_arena_reset_between_records_frees_what_lay_past_it() {
     let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/lines.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
     let (record, status, text) = o.run(build, &past_a_block("parse_record", ".ngnomes-repro/repro abcd abcd"), ".ngnomes-repro/repro abcdefghijkl abcdefghijklmnopqrstuvwxyz012345").await;
     assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("parse_record() was entered again after the activation that took block #1 returned"), "{text}");
+    o.done().await;
+    let Some(o) = observe_live("resetin", &[("src/lines.c", OBS_RESET_IN_C)], &[("pool_alloc", RoleKind::Allocator)], "parse_lines", CweFamily::Spatial, OBS_RESET_IN_MAIN).await else { return };
+    let (record, status, text) = o.run(build, &past_a_block("parse_lines", ".ngnomes-repro/repro abcd abcd"), ".ngnomes-repro/repro abcdefghijkl abcdefghijklmnopqrstuvwxyz012345").await;
+    assert!(!record.matched_expected && status == ObservationStatus::NotHeld, "{text}");
     o.done().await;
 }
 
@@ -3910,13 +3991,45 @@ int parse_lines(char **lines, int count)
 }
 "#;
 
+/// The same two arenas, where a line of "-" only marks where the arena in
+/// use ends, writing a byte at its cursor without taking a block.
+const OBS_MARKS_C: &str = r#"#include <stddef.h>
+#include <string.h>
+struct pool { size_t used; char data[1024]; };
+static struct pool a, b;
+struct pool *cur = &a;
+__attribute__((noinline)) void *pool_alloc(size_t n) { void *p = cur->data + cur->used; cur->used += n; return p; }
+__attribute__((noinline)) char *parse_name(const char *s)
+{
+    size_t len = strlen(s);
+    if (s[0] == '-') {
+        cur->data[cur->used] = '#';
+        return cur->data + cur->used;
+    }
+    char *name = pool_alloc(len + 1);
+    memcpy(name, s, len + 1);
+    return name;
+}
+int parse_lines(char **lines, int count)
+{
+    for (int i = 0; i < count; i++) {
+        cur = i % 2 ? &b : &a;
+        parse_name(lines[i]);
+    }
+    return count;
+}
+"#;
+
 /// While the watched function does not run nothing watches the cursor: a
 /// hand-out made then, or a reset, or another chunk, is not known, so what
 /// was known of a block's edge ends with the activation that took it. A
 /// name block taken once and filled again at each line, a note taken
 /// between the lines; and an arena switched between lines: both parsers
 /// have no defect, and both runs show nothing either way of the first
-/// line's block. An overrun into the free space is held in either.
+/// line's block. An overrun into the free space is held in either. A
+/// cursor at another address at the next entry is another chunk, which no
+/// block shows to be the arena's until one is handed out there: a byte the
+/// function writes at its cursor before then decides nothing.
 #[tokio::test]
 async fn live_hand_outs_between_entries_and_another_chunk_end_what_was_known() {
     use ngnomes_core::domain::{ObservationStatus, RoleKind};
@@ -3933,6 +4046,11 @@ async fn live_hand_outs_between_entries_and_another_chunk_end_what_was_known() {
     assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("parse_name() was entered again after the activation that took block #1 returned"), "{text}");
     let (record, status, _) = o.run("", &past_a_block_in("parse_name", ".ngnomes-repro/repro abc def", "cur->used", Some("cur->data")), ".ngnomes-repro/repro abc defghijkl").await;
     assert!(record.matched_expected && status == ObservationStatus::Held);
+    o.done().await;
+    let Some(o) = observe_live("marks", &[("src/marks.c", OBS_MARKS_C)], &[("pool_alloc", RoleKind::Allocator)], "parse_name", CweFamily::Spatial, OBS_LINES_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/marks.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block_in("parse_name", ".ngnomes-repro/repro abc def", "cur->used", Some("cur->data")), ".ngnomes-repro/repro abc -").await;
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("so it never showed itself to be the arena's fill mark"), "{text}");
     o.done().await;
 }
 
@@ -5520,7 +5638,7 @@ int main(int argc, char **argv)
 /// bytes out unseen, and a defect-free function's own stores there are no
 /// write past it. A pool made afresh over one buffer for each request, at
 /// another address: the second request's word lies over the first's
-/// padding. A padded block grown in place over its padding. An arena the
+/// padding (another chunk, and the function entered again, each end it). A padded block grown in place over its padding. An arena the
 /// caller resets for each line between two calls of the watched function,
 /// where the next line's copy reaches as far as the last or farther. Each
 /// silent run then says its silence shows nothing. And a write past a
@@ -5535,7 +5653,7 @@ async fn live_bytes_the_arena_may_have_handed_out_unseen_decide_nothing() {
     let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/words.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
     let plan = past_a_block_in("dup_word", ".ngnomes-repro/repro abcdefg abcdefgh", "p->used", Some("p->data"));
     let (record, status, text) = o.run(build, &plan, ".ngnomes-repro/repro abcd abcdefgh").await;
-    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("dup_word() was entered again after the activation that took block #1 returned"), "{text}");
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved, "{text}");
     o.done().await;
     let Some(o) = observe_live("growpad", &[("src/sb.c", OBS_GROWPAD_C)], &[("pool_alloc", RoleKind::Allocator)], "join", CweFamily::Spatial, OBS_GROWPAD_MAIN).await else { return };
     let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/sb.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
@@ -5544,11 +5662,14 @@ async fn live_bytes_the_arena_may_have_handed_out_unseen_decide_nothing() {
     o.done().await;
     let Some(o) = observe_live("hidden", &[("src/lines.c", OBS_HIDDEN_C)], &[("pool_alloc", RoleKind::Allocator)], "split", CweFamily::Spatial, OBS_HIDDEN_MAIN).await else { return };
     let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/lines.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    // The next line's copy reaches past the old cursor, or ends exactly
+    // there, so that the cursor reads as never moved: only the function's
+    // exit says what was known of the first line's block is over.
     let first = format!("ab_cd {}", "a".repeat(19));
-    for second in [format!("{first}_{}", "b".repeat(36)), format!("{first}_bbbbb")] {
-        let (record, status, text) = o.run(build, &past_a_block("split", ".ngnomes-repro/repro ab_cd xy_z"), &format!(".ngnomes-repro/repro {second}")).await;
-        assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("split() was entered again after the activation that took block #1 returned"), "{second}: {text}");
-    }
+    let (record, status, text) = o.run(build, &past_a_block("split", ".ngnomes-repro/repro ab_cd xy_z"), &format!(".ngnomes-repro/repro {first}_{}", "b".repeat(36))).await;
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved, "{text}");
+    let (record, status, text) = o.run(build, &past_a_block("split", ".ngnomes-repro/repro ab_cd xy_z"), &format!(".ngnomes-repro/repro {first}_bbbbb")).await;
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("split() was entered again after the activation that took block #1 returned"), "{text}");
     o.done().await;
     let Some(o) = observe_live("switch", &[("src/lex.c", OBS_SWITCH_C)], &[("pool_alloc", RoleKind::Allocator)], "lex_word", CweFamily::Spatial, OBS_SWITCH_MAIN).await else { return };
     let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/lex.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
@@ -6279,6 +6400,7 @@ __attribute__((noinline)) int intern_all(const char *const *words, int count, ch
     return count;
 }
 "#;
+/// `repro N [FIRST]`: N words of three letters, the first FIRST if given.
 const OBS_INTERN_MAIN: &str = r#"#include <stdio.h>
 #include <stdlib.h>
 int intern_all(const char *const *words, int count, char **out);
@@ -6289,7 +6411,7 @@ int main(int argc, char **argv)
     char **out = malloc(sizeof *out * (size_t)n);
     static const char *pool[] = { "abc", "bcd", "cde", "def" };
     for (int i = 0; i < n; i++)
-        words[i] = pool[i % 4];
+        words[i] = i == 0 && argc > 2 ? argv[2] : pool[i % 4];
     printf("%d words\n", intern_all(words, n, out));
     free(out);
     free(words);
@@ -6333,15 +6455,20 @@ int main(int argc, char **argv)
 /// A run the debugger stops following leaves the writes into the free
 /// space it had not yet decided undecided: words built in place, the
 /// debugger's stops running out between a word's bytes and the move that
-/// takes it, decide nothing. A write past a block repeated thousands of
-/// times before the cursor moves is kept once, and held.
+/// takes it, decide nothing. Each word costs a stop per byte that changes
+/// and one for the move: a first word of one letter or of two puts the
+/// last stop allowed inside a later word, whichever stop the rest of the
+/// run costs. A write past a block repeated thousands of times before the
+/// cursor moves is kept once, and held.
 #[tokio::test]
 async fn live_writes_into_the_free_space_are_kept_bounded_and_a_cut_decides_none() {
     use ngnomes_core::domain::{ObservationStatus, RoleKind};
     let Some(o) = observe_live("intern", &[("src/intern.c", OBS_INTERN_C)], &[("pool_alloc", RoleKind::Allocator)], "intern_all", CweFamily::Spatial, OBS_INTERN_MAIN).await else { return };
     let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/intern.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
-    let (record, status, text) = o.run(build, &past_a_block("intern_all", ".ngnomes-repro/repro 10"), ".ngnomes-repro/repro 12000").await;
-    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("too many debugger stops"), "{text}");
+    for first in ["a", "ab"] {
+        let (record, status, text) = o.run(build, &past_a_block("intern_all", ".ngnomes-repro/repro 10"), &format!(".ngnomes-repro/repro 12000 {first}")).await;
+        assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("too many debugger stops"), "{first}: {text}");
+    }
     o.done().await;
     let Some(o) = observe_live("sum", &[("src/sum.c", OBS_SUM_C)], &[("pool_alloc", RoleKind::Allocator)], "sum", CweFamily::Spatial, OBS_SUM_MAIN).await else { return };
     let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/sum.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
