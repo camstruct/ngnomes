@@ -3849,17 +3849,20 @@ async fn live_an_arena_reset_between_records_frees_what_lay_past_it() {
     o.done().await;
 }
 
-/// A name taken for each line, and between the lines a note the caller
-/// takes from the same arena, while the parser does not run.
+/// A name block taken once, at the first line, and filled again for each
+/// line; between the lines a note the caller takes from the same arena,
+/// while the parser does not run.
 const OBS_NOTES_C: &str = r#"#include <stddef.h>
 #include <string.h>
 static char arena[4096];
 static size_t used;
+static char *name;
 __attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += n; return p; }
 __attribute__((noinline)) char *parse_name(const char *s)
 {
     size_t len = strlen(s);
-    char *name = pool_alloc(8);
+    if (!name)
+        name = pool_alloc(8);
     for (size_t k = 0; k <= len; k++)
         name[k] = s[k];
     return name;
@@ -3902,11 +3905,11 @@ int parse_lines(char **lines, int count)
 
 /// A hand-out made while the watched function does not run moves the
 /// cursor where nothing watches it: the next entry reads the move, and the
-/// bytes past the block before it were handed out. A cursor at another
-/// address at the next entry is another chunk, and the free space past
-/// the last chunk's block is no longer watched. Both parsers have no
-/// defect, and both runs show nothing either way; the second line's
-/// overrun is held in either.
+/// bytes past the block before it were handed out, though that entry takes
+/// no block of its own. A cursor at another address at the next entry is
+/// another chunk, and the free space past the last chunk's block is no
+/// longer watched. Both parsers have no defect, and both runs show nothing
+/// either way; an overrun into the free space is held in either.
 #[tokio::test]
 async fn live_hand_outs_between_entries_and_another_chunk_end_what_was_known() {
     use ngnomes_core::domain::{ObservationStatus, RoleKind};
@@ -3914,8 +3917,8 @@ async fn live_hand_outs_between_entries_and_another_chunk_end_what_was_known() {
     let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/notes.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
     let (record, status, text) = o.run(build, &past_a_block("parse_name", ".ngnomes-repro/repro abc def"), ".ngnomes-repro/repro abc defg").await;
     assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("the bytes past block #1's edge were handed out while parse_name() ran"), "{text}");
-    let (record, status, _) = o.run("", &past_a_block("parse_name", ".ngnomes-repro/repro abc def"), ".ngnomes-repro/repro abc defghijkl").await;
-    assert!(record.matched_expected && status == ObservationStatus::Held);
+    let (record, status, text) = o.run("", &past_a_block("parse_name", ".ngnomes-repro/repro abc def"), ".ngnomes-repro/repro abcdefghijkl def").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held, "{text}");
     o.done().await;
     let Some(o) = observe_live("chunks", &[("src/chunks.c", OBS_CHUNKS_C)], &[("pool_alloc", RoleKind::Allocator)], "parse_name", CweFamily::Spatial, OBS_LINES_MAIN).await else { return };
     let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/chunks.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
@@ -4204,6 +4207,60 @@ async fn live_a_check_put_right_after_the_allocation_leaves_the_block_where_it_w
     let after = line("pool_alloc(8)");
     let plan = ngnomes_repro::observe::Plan::of(&stored).moved(|_, line| Some(if line > after { line + 2 } else { line }));
     let Some(o) = observe_live("fill-fixed", &[("src/fill.c", &fixed)], &[("pool_alloc", RoleKind::Allocator)], "take", CweFamily::Spatial, OBS_FILL_MAIN).await else { return };
+    let (record, status, text) = o.run(build, &plan, ".ngnomes-repro/repro abcdefghijkl").await;
+    assert!(!record.matched_expected && status == ObservationStatus::NotHeld, "{text}");
+    o.done().await;
+}
+
+/// A tag taken and handed straight to the call that fills it, with the
+/// length the input gives.
+const OBS_HANDOFF_C: &str = r#"#include <stddef.h>
+static char arena[4096];
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += n; return p; }
+__attribute__((noinline)) void fill(char *d, const char *s, size_t len)
+{
+    for (size_t i = 0; i < len; i++)
+        d[i] = s[i];
+}
+__attribute__((noinline)) void take(const char *s, size_t len)
+{
+    char *tag = pool_alloc(8);
+    fill(tag, s, len);
+}
+"#;
+const OBS_HANDOFF_MAIN: &str = r#"#include <string.h>
+void take(const char *s, size_t len);
+int main(int argc, char **argv)
+{
+    const char *s = argc > 1 ? argv[1] : "abcd";
+    take(s, strlen(s));
+    return 0;
+}
+"#;
+
+/// A block whose pointer goes straight into the next line's call: the code
+/// after the allocator's call is that line's, and the block is still read
+/// at the line of the call that made it. A fix that puts its check between
+/// the two lines leaves the block where it was made, and the replay of the
+/// held write is silent.
+#[tokio::test]
+async fn live_a_block_handed_straight_to_the_next_call_is_read_where_it_was_made() {
+    use ngnomes_core::domain::{ObservationStatus, RoleKind};
+    let Some(o) = observe_live("handoff-scan", &[("src/handoff.c", OBS_HANDOFF_C)], &[("pool_alloc", RoleKind::Allocator)], "take", CweFamily::Spatial, OBS_HANDOFF_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/handoff.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("take", ".ngnomes-repro/repro abcd"), ".ngnomes-repro/repro abcdefghijkl").await;
+    let line = |needle: &str| OBS_HANDOFF_C.lines().position(|l| l.contains(needle)).unwrap() as u32 + 1;
+    assert!(record.matched_expected && status == ObservationStatus::Held && text.contains("fill() at src/handoff.c:"), "{text}");
+    let stored = record.observation.clone().unwrap();
+    let window = stored.window.clone().unwrap();
+    assert_eq!((window.site_line, window.line), (line("pool_alloc(8)"), line("fill(tag, s, len)")), "{window:?}");
+    o.done().await;
+    let taken = "    char *tag = pool_alloc(8);\n";
+    let fixed = OBS_HANDOFF_C.replace(taken, &format!("{taken}    if (len > 8)\n        len = 8;\n"));
+    let after = line("pool_alloc(8)");
+    let plan = ngnomes_repro::observe::Plan::of(&stored).moved(|_, line| Some(if line > after { line + 2 } else { line }));
+    let Some(o) = observe_live("handoff-fixed", &[("src/handoff.c", &fixed)], &[("pool_alloc", RoleKind::Allocator)], "take", CweFamily::Spatial, OBS_HANDOFF_MAIN).await else { return };
     let (record, status, text) = o.run(build, &plan, ".ngnomes-repro/repro abcdefghijkl").await;
     assert!(!record.matched_expected && status == ObservationStatus::NotHeld, "{text}");
     o.done().await;
