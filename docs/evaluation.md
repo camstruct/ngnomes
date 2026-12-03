@@ -1354,9 +1354,10 @@ what they show does not change it. Its commit is the evidence of that.
 It was amended on 3 December: before any run, for the cap and the
 staged runs' models; after krb5's run had started, before any of its
 results or any staged run, to take the staged arms' repeats in turn
-rather than in two blocks; and three times while krb5's run went on,
-before any of its scores was read, to lift capstone's discovery limits
-([below](#capstones-discovery-limits)).
+rather than in two blocks; and four times while krb5's run went on,
+before any of its scores was read, to lift the limits that cut
+capstone's runs short and to add a secondary analysis of krb5
+([below](#capstones-limits)).
 
 ### The code
 
@@ -1411,7 +1412,7 @@ before any of its scores was read, to lift capstone's discovery limits
    config.reproduction.fuzz.enabled`, fuzzing off as arm A and on as
    arm B.
 
-### Capstone's discovery limits
+### Capstone's limits
 
 krb5's discovery stopped verifying at 15:10 on 3 December, with about
 1,080 verdicts given and some 180 points still waiting. Two limits met
@@ -1429,17 +1430,39 @@ its queue. The runs are there to measure what reaches reproduction, and
 what that costs is read from the tokens each run spent, not set by a
 limit that cuts the run short. Discovery still ends by its own rules:
 the queue running out, the yield floor, the ceiling of 5,000 verdicts,
-each agent's steps. The two values are written into the user's
-configuration between the two runs, so that no run's configuration
-changes while it runs; the staged runs read the same file and run no
-discovery. The cap of 300 M fresh tokens a scan stays, as a guard.
+each agent's steps.
 
-Before this, the amendment raised the two limits only if krb5's
-scoreboard left a known defect at "not verified", then to 16 hours and
-500 M tokens whatever it showed, both before any of krb5's scores was
-read. The condition set a parameter of one held-out run from another's
-known defects, on an event that says little about capstone; and a
-higher limit would still cut short what the runs should only count.
+Reproduction's time limit (`pipeline.budgets.reproduction`, six hours)
+is lifted too, for capstone's base scan and the staged runs, for the
+same reason, and because a staged repeat that runs out of time before
+trying every cluster is not scored, and the fuzzing arm is the slower.
+A campaign keeps its own limits, per campaign and per cluster, which
+read the layer's time only where it has one; the token cap per cluster
+stays, in both arms.
+
+The three values are written into the user's configuration between the
+two runs, so that no run's configuration changes while it runs; the
+staged runs read the same file. The cap of 300 M fresh tokens a scan
+stays, as a guard.
+
+Before this, the amendment raised discovery's two limits only if
+krb5's scoreboard left a known defect at "not verified", then to 16
+hours and 500 M tokens whatever it showed, both before any of krb5's
+scores was read. The condition set a parameter of one held-out run from
+another's known defects, on an event that says little about capstone;
+and a higher limit would still cut short what the runs should only
+count.
+
+### krb5 without the limits, a secondary analysis
+
+Once every run above is scored and reported, a copy of krb5's scan is
+carried on under capstone's settings: its verification finished, with
+the passes the limits kept from running, reproduction of what that adds
+and of any cluster the reproduction limit left, then the upstream check
+and the scoreboard, with the same binaries and measurement code. It is
+reported beside krb5's result, as what the limits cost in known defects
+reached and in tokens. krb5's registered result is the one made under
+the limits, and the copy changes none of it.
 
 ### What is read, once, after every run is scored
 
@@ -1485,8 +1508,8 @@ A provider outage, a Docker failure or a usage-limit hold stops a run
 without measuring anything: the run is resumed, or made again, and the
 stop is reported. No run is made again because of what it showed, and no
 code changes between reading the results and reporting them. Capstone's
-discovery limits were lifted before any of krb5's scores was read, and
-wait on none of them.
+limits were lifted before any of krb5's scores was read, and wait on
+none of them.
 
 ## Not yet measured
 
