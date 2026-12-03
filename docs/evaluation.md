@@ -1351,10 +1351,12 @@ model input and output for its 26 calls took 129 KiB compressed.
 
 This section was committed before any of the runs it describes ran, and
 what they show does not change it. Its commit is the evidence of that.
-It was amended twice on 3 December: before any run, for the cap and the
-staged runs' models; and after krb5's run had started, before any of
-its results or any staged run, to take the staged arms' repeats in turn
-rather than in two blocks.
+It was amended three times on 3 December: before any run, for the cap
+and the staged runs' models; after krb5's run had started, before any
+of its results or any staged run, to take the staged arms' repeats in
+turn rather than in two blocks; and while krb5's run went on, before any
+of its scores was read, to say when capstone's discovery is given longer
+limits ([below](#capstones-discovery-limits)).
 
 ### The code
 
@@ -1409,6 +1411,33 @@ rather than in two blocks.
    config.reproduction.fuzz.enabled`, fuzzing off as arm A and on as
    arm B.
 
+### Capstone's discovery limits
+
+krb5's discovery stopped verifying at 15:10 on 3 December, with about
+1,080 verdicts given and some 180 points still waiting. Two limits met
+there: 92% of the layer's six hours, where verification stops so that
+the layer can end inside its time, and verification's own budget of
+150 M tokens (`discovery.verify_token_budget`, cache reads counted),
+which it had spent by then. That was read from the scan's progress,
+before any of its scores. libXi's verification ran its whole queue, and
+capstone's set has 375 functions to krb5's 232.
+
+So, once krb5's run has ended and before capstone's starts, code reads
+krb5's scored record and its discovery's summary:
+
+- if krb5's verification ended for a limit, the layer's time or that
+  budget, and its scoreboard leaves at least one known defect at "not
+  verified", capstone's discovery runs with `pipeline.budgets.discovery`
+  at 57,600 s (16 h, from 21,600) and `discovery.verify_token_budget` at
+  500 M (from 150 M): krb5's pace scaled to capstone's functions, with
+  room;
+- otherwise capstone runs as registered.
+
+The two values are written into the user's configuration between the two
+runs, so that no run's configuration changes while it runs; the staged
+runs read the same file and run no discovery. The cap of 300 M fresh
+tokens a scan stays.
+
 ### What is read, once, after every run is scored
 
 - **krb5:** per known defect the last stage it reached; recall by
@@ -1419,7 +1448,9 @@ rather than in two blocks.
   defects, as the scoreboard counts it, and is named apart; recall is
   given of all known defects and of those the build compiles. It is the
   first measurement on a held-out project since the reproduction changes
-  made on libXi, and nothing is compared with it.
+  made on libXi, and nothing is compared with it. Its verification
+  stopped before its queue was done: the points it left without a
+  verdict, and the known defects among them, are read too.
 - **capstone:** the base scan read as krb5's is. Per arm of the staged
   runs the clusters reproduced, the known defects silenced, the fresh
   tokens and the clusters reproduced per million fresh tokens, each with
@@ -1450,7 +1481,9 @@ off. Either way the numbers are reported as they came out.
 A provider outage, a Docker failure or a usage-limit hold stops a run
 without measuring anything: the run is resumed, or made again, and the
 stop is reported. No run is made again because of what it showed, and no
-code changes between reading the results and reporting them.
+code changes between reading the results and reporting them. The one
+choice that waits on a result, capstone's discovery limits, was stated
+before krb5's scores were read and is made by code.
 
 ## Not yet measured
 
